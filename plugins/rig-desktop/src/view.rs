@@ -1,5 +1,7 @@
 //! The desktop of the agent you look at, live beside the terminal in Rig's window.
 
+use std::sync::Arc;
+
 use bevy::asset::{Assets, Handle, RenderAssetUsages};
 use bevy::image::Image;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
@@ -22,11 +24,18 @@ struct Wanted(bool);
 #[derive(Component)]
 struct Split;
 
-/// The node that shows the picture, and which one it shows.
+/// The node that shows the picture, and which one it shows: two desktops count their own, so a count
+/// alone would take one agent's for another's.
 #[derive(Component)]
 struct Live {
     image: Handle<Image>,
-    count: u64,
+    pixels: Arc<Vec<u8>>,
+}
+
+impl Live {
+    fn shows(&self, picture: &Picture) -> bool {
+        Arc::ptr_eq(&self.pixels, &picture.pixels)
+    }
 }
 
 pub fn add(app: &mut App) {
@@ -118,11 +127,11 @@ fn follow(
         if (node.width, node.height) != (Val::Px(width), Val::Px(height)) {
             (node.width, node.height) = (Val::Px(width), Val::Px(height));
         }
-        if live.count != picture.count
+        if !live.shows(&picture)
             && let Some(mut shown) = images.get_mut(&live.image)
         {
             shown.data = Some(picture.pixels.to_vec());
-            live.count = picture.count;
+            live.pixels = picture.pixels;
         }
         return;
     }
@@ -153,7 +162,7 @@ fn follow(
         split.spawn((terminal, WindowPlugin::surface_slot()));
         let live = Live {
             image: handle.clone(),
-            count: picture.count,
+            pixels: picture.pixels,
         };
         split.spawn((live, shown, ImageNode::new(handle)));
     });
