@@ -383,18 +383,18 @@ fn reconcile(world: &mut World) {
     if !wanted.open || running.is_some() {
         return;
     }
+    if let (Err(why), false) = (&provider, piped) {
+        return refuse(world, why);
+    }
     let Some(me) = orchestrator::find(world) else {
         return refuse(world, "agent 33, the orchestrator, is not running");
     };
-    if piped {
+    // Only the pipeline is none of the live providers here.
+    let Ok(provider) = provider else {
         if let Err(why) = pipeline::open(world, me, &settings) {
             refuse(world, &why);
         }
         return;
-    }
-    let provider = match provider {
-        Ok(provider) => provider,
-        Err(why) => return refuse(world, &why),
     };
     let model = match provider {
         Provider::OpenAi => &settings.openai_model,
