@@ -27,6 +27,15 @@ use crate::fox::Mood;
 use crate::screen::{Picture, Wait, first, folder, make, png, rows, shown_size};
 use crate::system::Host;
 
+#[test]
+fn the_shared_action_schema_distinguishes_both_uses_of_close() {
+    let schema = rig_core::tool::args_schema::<ActArgs>();
+    let action = schema.pointer("/properties/action").map(Value::to_string);
+    let action = action.unwrap_or_default();
+    assert!(action.contains("`computer`: release control"), "{action}");
+    assert!(action.contains("`virtual_desktop`: end"), "{action}");
+}
+
 /// An agent's use of a computer.
 pub struct Agent {
     host: Host,
@@ -225,7 +234,13 @@ pub fn touches(agent: Agent, [elsewhere, hand]: [&(dyn Fn() + Sync); 2], all: &s
     let after = after.unwrap_or_default();
     assert!(after.contains("the user touched the mouse"), "{after}");
     let closed = agent.does(json!({"action": "close"}));
-    assert!(closed.is_ok(), "{closed:?}");
+    assert!(
+        closed.as_ref().is_ok_and(|text| {
+            text.contains("computer: released control")
+                && text.contains("Virtual desktops are unaffected")
+        }),
+        "{closed:?}"
+    );
     let red = until("the fox to turn red", || {
         let seen = camera(&host);
         glows(&seen, Mood::Stopped).then_some(seen)

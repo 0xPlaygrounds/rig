@@ -90,11 +90,16 @@ fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
     let none = does(&hold, json!({"action": "look"}))
         .err()
         .unwrap_or_default();
-    assert!(none.contains("no desktop is running"), "{none}");
-    assert!(done(&hold, json!({"action": "close"})).contains("No desktop"));
+    assert!(none.contains("no virtual desktop is running"), "{none}");
+    let absent = done(&hold, json!({"action": "close"}));
+    assert!(
+        absent.contains("virtual_desktop: no virtual desktop"),
+        "{absent}"
+    );
 
     // Without a program it opens empty, and its first picture already has the background.
     let empty = done(&hold, json!({"action": "open"}));
+    assert!(empty.contains("virtual_desktop: 1280x800"), "{empty:.300}");
     assert!(empty.contains("Windows: none"), "{empty:.300}");
     let first = hold
         .place()
@@ -251,7 +256,8 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
         "{failed:.300}"
     );
 
-    assert!(done(&hold, json!({"action": "close"})).contains("closed"));
+    let closed = done(&hold, json!({"action": "close"}));
+    assert!(closed.contains("virtual_desktop: closed"), "{closed}");
     until("every process to end", || (inside(&dir) == 0).then_some(()));
     until("the folder to go", || (!dir.exists()).then_some(()));
     fs::remove_dir_all(&scratch).ok();
@@ -385,7 +391,7 @@ fn a_linux_computer_is_used_until_someone_touches_it() {
     // It sees what another program's screenshot does.
     let looked = agent.done(json!({"action": "look"}));
     assert!(
-        looked.contains("1280x800") && looked.contains("Windows: none"),
+        looked.contains("computer: 1280x800") && looked.contains("Windows: none"),
         "{looked:.300}"
     );
     let fox_at = until("the fox", || {
