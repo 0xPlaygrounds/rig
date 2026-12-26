@@ -2,7 +2,7 @@
 //!
 //! Every cell that names a width rig can promise pins one invariant: the vectors
 //! Doubleword returns are exactly `EmbeddingModel::ndims()` wide. A vector store
-//! sizes its index from that number (`rig-neo4j` validates and creates indexes
+//! sizes its index from that number (`rig_stores::neo4j` validates and creates indexes
 //! with it, `rig-sqlite` sizes its table from it), so a width rig reports but
 //! never receives is a broken index. The `width_default_*` and
 //! `builder_*_default_*` cells pin the model's default width, and the
