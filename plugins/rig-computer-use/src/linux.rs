@@ -22,10 +22,6 @@ macro_rules! ignore_registry {
     };
 }
 
-// Stands in for the Linux part until that is merged.
-pub mod toy {
-    pub fn add(_: &mut rig_harness::prelude::App) {}
-}
 mod ear;
 mod eye;
 mod hands;

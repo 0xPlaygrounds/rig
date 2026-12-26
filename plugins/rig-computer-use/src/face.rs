@@ -138,7 +138,7 @@ pub struct Face {
     fox: Option<Fox>,
     number: Option<usize>,
     /// The line is about to open, once it is known what is in front.
-    pinning: Option<Task<Option<Window>>>,
+    pinning: Option<Task<Option<Option<Window>>>>,
     /// The line is open, and this window was in front as it opened.
     line: Option<Option<Window>>,
     /// Written, and sent once the keys are back, or at this time.
