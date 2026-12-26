@@ -293,6 +293,40 @@ off = ["rig-tui", "rig-plugins/traffic"]"#,
 }
 
 #[test]
+fn virtual_desktop_uses_no_plugin_feature_and_patches_its_window_dependency() {
+    let home = Home::at("/home/rig");
+    let desktop = "rig_virtual_desktop::VirtualDesktopPlugin";
+    let plugins = Plugins {
+        on: vec![desktop.to_owned()],
+        ..Plugins::default()
+    };
+    let local = RigSource::Local(checkout());
+    let path = quoted_path(&checkout().join("plugins/rig-virtual-desktop"));
+    for (source, from) in [
+        (RigSource::Registry, format!("version = \"={VERSION}\"")),
+        (local, format!("path = {path}")),
+    ] {
+        let (text, _) = need_ok!(manifest(&home, &plugins, &source));
+        let (deps, patches) = text.split_once("[patch.crates-io]").unwrap_or((&text, ""));
+        assert!(
+            deps.contains(&format!("\nrig-virtual-desktop = {{ {from} }}\n")),
+            "{text}"
+        );
+        assert!(main_rs(&home, &plugins, &source).contains(&added(desktop)));
+        if matches!(source, RigSource::Local(_)) {
+            for name in ["rig-virtual-desktop", "rig-tui", "rig-harness"] {
+                assert!(
+                    patches.contains(&format!("\n{name} = {{ path = ")),
+                    "{text}"
+                );
+            }
+        } else {
+            assert!(patches.is_empty());
+        }
+    }
+}
+
+#[test]
 fn the_checkout_patches_only_the_rig_dependencies_of_active_features() {
     let source = RigSource::Local(checkout());
     let home = Home::at("/home/rig");
