@@ -559,7 +559,7 @@ fn her_window_needs_no_winit() {
     rig.after(|| {}, &["ready"]);
     println!("without a renderer: {}", rig.log().trim());
     rig.after(|| rig.order("exit"), &["ended"]);
-    rig.sway(&["exec", "swaynag", "-e", "bottom", "-m", "bar"]);
+    rig.sway(&["exec swaynag -e bottom -m bar"]);
     sleep(Duration::from_secs(1));
     let rig = Child::start(&desktop, "terminal");
     rig.after(

@@ -280,6 +280,7 @@ fn obey(
         "window" => {
             commands.spawn(Window {
                 title: "second".to_owned(),
+                present_mode: PresentMode::Mailbox,
                 ..Window::default()
             });
         }

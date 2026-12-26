@@ -20,7 +20,7 @@ use bevy::render::{
 };
 use bevy::text::Font;
 use bevy::ui::UiSystems;
-use bevy::window::{ExitCondition, PrimaryWindow, WindowRef};
+use bevy::window::{ExitCondition, PresentMode, PrimaryWindow, WindowRef};
 use bevy::winit::{
     EventLoopProxyWrapper, RawWinitWindowEvent, UpdateMode, WINIT_WINDOWS, WinitSettings,
     WinitUserEvent, converters,
@@ -128,6 +128,13 @@ fn install(app: &mut App) {
         primary_window: Some(Window {
             title: "rig".into(),
             ime_enabled: true,
+            // A Wayland compositor asks for no pictures of a window out of sight, and waiting to be
+            // asked stops the whole app, its agents too.
+            present_mode: if cfg!(target_os = "linux") {
+                PresentMode::Mailbox
+            } else {
+                PresentMode::default()
+            },
             ..Default::default()
         }),
         // Another plugin's window beside it does not keep Rig running.
