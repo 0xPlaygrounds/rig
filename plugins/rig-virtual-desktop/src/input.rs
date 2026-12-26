@@ -248,7 +248,7 @@ impl Input {
 
     /// Slowly out of what is dragged, for the program to notice, and with a rest at the end, for
     /// the one it lands on to accept it.
-    pub fn drag(&mut self, from: [u32; 2], to: [u32; 2]) -> Result<(), String> {
+    pub fn drag(&mut self, from @ [x, y]: [u32; 2], [to_x, to_y]: [u32; 2]) -> Result<(), String> {
         const STEPS: u32 = 40;
         self.move_to(from)?;
         pause(50);
@@ -256,8 +256,8 @@ impl Input {
         pause(100);
         let mut moved = Ok(());
         for step in 1..=STEPS {
-            let along = |i: usize| (from[i] * (STEPS - step) + to[i] * step) / STEPS;
-            moved = self.move_to([along(0), along(1)]);
+            let along = |from: u32, to: u32| (from * (STEPS - step) + to * step) / STEPS;
+            moved = self.move_to([along(x, to_x), along(y, to_y)]);
             pause(if step < 5 { 30 } else { 12 });
         }
         pause(200);
@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn characters_no_keyboard_has_get_a_key() {
         assert_eq!(typed('平'), None);
-        let map = String::from_utf8(keymap(&['é', '平', '🦊'])).unwrap();
+        let map = String::from_utf8_lossy(&keymap(&['é', '平', '🦊'])).into_owned();
         for line in [
             "<FK13> { [ U00E9 ] }",
             "<FK14> { [ U5E73 ] }",

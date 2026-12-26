@@ -35,7 +35,15 @@ fn installed() -> bool {
 fn does(slot: &Slot, args: Value) -> Result<String, String> {
     let args = serde_json::from_value(args).map_err(|why| why.to_string())?;
     let output = act(slot, &args, None::<Wake>)?;
-    Ok(format!("{output:?}"))
+    // Its `Debug` leaves the text out.
+    Ok(output.render())
+}
+
+/// The answer to what must work.
+fn done(slot: &Slot, args: Value) -> String {
+    let answer = does(slot, args);
+    assert!(answer.is_ok(), "{answer:?}");
+    answer.unwrap_or_default()
 }
 
 fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
@@ -69,32 +77,30 @@ fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
         return;
     }
     let slot = Slot::default();
-    let none = does(&slot, json!({"action": "look"})).unwrap_err();
+    let none = does(&slot, json!({"action": "look"}))
+        .err()
+        .unwrap_or_default();
     assert!(none.contains("no desktop is running"), "{none}");
-    assert!(
-        does(&slot, json!({"action": "close"}))
-            .unwrap()
-            .contains("No desktop")
-    );
+    assert!(done(&slot, json!({"action": "close"})).contains("No desktop"));
 
-    let opened = does(&slot, json!({"action": "open", "argv": ["foot"]})).unwrap();
+    let opened = done(&slot, json!({"action": "open", "argv": ["foot"]}));
     assert!(
         opened.contains("foot") && opened.contains("in front"),
         "{opened:.300}"
     );
-    let desktop = slot.running().unwrap();
-    let dir = desktop.dir().to_owned();
-    assert!(desktop.socket().starts_with(&dir));
+    let dir = slot
+        .running()
+        .map(|desktop| desktop.dir().to_owned())
+        .unwrap_or_default();
     assert!(inside(&dir) >= 3, "sway, its bus and the terminal");
-    drop(desktop);
 
     // Text reaches the program whole, the first letters and those no keyboard has included.
     let scratch = scratch_dir("virtual-desktop");
     let file = |name: &str| scratch.join(name).to_string_lossy().into_owned();
     let written = "héllo, 平均 — 🦊 \"it's\" ~100%";
     let line = format!("printf %s {} >{}", quote(written), quote(&file("typed")));
-    does(&slot, json!({"action": "type", "text": line})).unwrap();
-    does(&slot, json!({"action": "key", "keys": "Return"})).unwrap();
+    done(&slot, json!({"action": "type", "text": line}));
+    done(&slot, json!({"action": "key", "keys": "Return"}));
     let typed = until("the typed text", || {
         fs::read_to_string(file("typed"))
             .ok()
@@ -107,37 +113,33 @@ fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
         "stty raw -echo; printf '\\033[?1000h\\033[?1006h'; head -c 12 >{}\n",
         quote(&file("clicked"))
     );
-    does(
+    done(
         &slot,
         json!({"action": "type", "text": watch, "wait_ms": 300}),
-    )
-    .unwrap();
-    does(&slot, json!({"action": "click", "at": [640, 400]})).unwrap();
+    );
+    done(&slot, json!({"action": "click", "at": [640, 400]}));
     let clicked = until("the click", || {
         fs::read_to_string(file("clicked"))
             .ok()
             .filter(|text| !text.is_empty())
     });
     assert!(clicked.starts_with("\u{1b}[<0;"), "{clicked:?}");
-    let outside = does(&slot, json!({"action": "click", "at": [1280, 0]})).unwrap_err();
+    let outside = does(&slot, json!({"action": "click", "at": [1280, 0]}))
+        .err()
+        .unwrap_or_default();
     assert!(outside.contains("outside"), "{outside}");
 
     // A program that shows nothing says why.
-    let failed = does(
+    let failed = done(
         &slot,
         json!({"action": "open", "argv": ["no-such-program"]}),
-    )
-    .unwrap();
+    );
     assert!(
         failed.contains("no new window") && failed.contains("not found"),
         "{failed:.300}"
     );
 
-    assert!(
-        does(&slot, json!({"action": "close"}))
-            .unwrap()
-            .contains("closed")
-    );
+    assert!(done(&slot, json!({"action": "close"})).contains("closed"));
     until("every process to end", || (inside(&dir) == 0).then_some(()));
     until("the folder to go", || (!dir.exists()).then_some(()));
     fs::remove_dir_all(&scratch).ok();

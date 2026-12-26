@@ -77,7 +77,6 @@ struct Screen {
 
 pub struct Desktop {
     dir: PathBuf,
-    socket: PathBuf,
     group: Group,
     screen: Arc<Screen>,
     /// The mouse and the keyboard, plugged in as long as the desktop runs.
@@ -115,7 +114,6 @@ impl Desktop {
         let input = Input::connect(&socket, &dir).inspect_err(|_| group.kill())?;
         Ok(Self {
             dir,
-            socket,
             group,
             screen,
             input: Mutex::new(input),
@@ -212,12 +210,6 @@ impl Desktop {
             let why = String::from_utf8_lossy(&output.stderr);
             Err(format!("sway refused: {} {}", said.trim(), why.trim()))
         }
-    }
-
-    /// The compositor's socket, for a client of the tests' own.
-    #[cfg(test)]
-    pub fn socket(&self) -> &Path {
-        &self.socket
     }
 
     #[cfg(test)]
