@@ -100,9 +100,8 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   In `rig-stores`, changes confined to `src/<feature>/` select just that
   store and the suites enabling it. Keep shared code outside those folders.
   Edits across modules or to shared files keep the whole package selected.
-  To add a store, gate its module and dependencies on its feature, forward
-  it through the facade, and add the module to the planner's suite test.
-  Put any Docker suite behind the same `rig-service-tests` feature.
+  See [Adding a store](crates/rig-stores/README.md#adding-a-store) and
+  [Adding a plugin](plugins/rig-plugins/README.md#adding-a-plugin).
 - `doctests` runs over the packages and features `tests` runs, so the cache
   `stable / test` saves covers it: no store, no store feature, nor
   rig-derive, whose doctests run in `derive`. `cargo test --doc` skips the

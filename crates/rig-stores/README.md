@@ -32,3 +32,16 @@ After setting up the service and credentials, run an example from a Rig checkout
 ```sh
 cargo run -p rig-stores --features qdrant --example qdrant_vector_search
 ```
+
+## Adding a store
+
+1. Put the adapter in `src/<feature>/mod.rs`. Gate it and its optional
+   dependencies on that feature. Keep shared code outside the module so CI
+   selects all affected stores. Set `required-features` on examples.
+2. Forward the feature in the root `Cargo.toml`, re-export the module in
+   `src/lib.rs` at the repository root, and import a public type in
+   `tests/fixtures/tool_facade/src/main.rs`.
+3. Gate the service suite, if any, on the same feature in
+   `test-support/service-tests`. Record the driver owner in
+   `xtask/src/verify/execute.rs`. Add the module and expected suite selection
+   to `xtask/src/verify/plan/tests.rs`.

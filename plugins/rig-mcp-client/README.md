@@ -254,3 +254,5 @@ only the failures, but every notice for a `/command` prompt.
 
 A server that says it offers no tools (only resources or prompts, say)
 connects with none. Resources and prompts of MCP servers are not offered.
+
+See [Adding a plugin](../rig-plugins/README.md#adding-a-plugin).
