@@ -58,21 +58,14 @@ pub(crate) const OWN_CHECK: [&str; 4] = [
 /// Their unit tests run beside the Docker suites (`service-tests`), which
 /// compile them anyway, and the main test run compiles none of them: it
 /// leaves out every feature that brings one in.
-pub(crate) const STORES: [&str; 14] = [
+pub(crate) const STORES: [&str; 7] = [
     "rig-db-sessions",
     "rig-fastembed",
-    "rig-helixdb",
     "rig-lancedb",
-    "rig-milvus",
-    "rig-mongodb",
-    "rig-neo4j",
     "rig-postgres",
-    "rig-qdrant",
-    "rig-s3vectors",
-    "rig-scylladb",
     "rig-sqlite",
+    "rig-stores",
     "rig-surrealdb",
-    "rig-vectorize",
 ];
 
 /// Inputs every check reads; a change to one runs the full plan.
