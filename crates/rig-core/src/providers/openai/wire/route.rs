@@ -23,9 +23,6 @@ use crate::message::{
 use crate::operation::Completion;
 use crate::providers::internal::object;
 use crate::providers::openai::responses_api::wire::Responses;
-use crate::providers::openai::responses_api::{
-    ResponsesToolDefinition, SystemInstructionsPlacement,
-};
 use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Reader, Wire};
 
 use super::chat::Chat;
@@ -350,38 +347,6 @@ impl OpenAiWire {
         }
     }
 
-    /// Add a provider-side tool to every request: a Responses shape, so a
-    /// no-op on the chat route, which carries no wire-level tools.
-    pub fn with_tool(self, tool: impl Into<ResponsesToolDefinition>) -> Self {
-        self.on_responses(|wire| wire.with_tool(tool))
-    }
-
-    /// Add provider-side tools to every request: a no-op on the chat
-    /// route, which carries no wire-level tools.
-    pub fn with_tools<I, Tool>(self, tools: I) -> Self
-    where
-        I: IntoIterator<Item = Tool>,
-        Tool: Into<ResponsesToolDefinition>,
-    {
-        self.on_responses(|wire| wire.with_tools(tools))
-    }
-
-    /// Put Rig's system instructions somewhere other than the dialect's
-    /// default placement: a no-op on the chat route, where a system message
-    /// has one place to go.
-    pub fn with_system_instructions_placement(
-        self,
-        placement: SystemInstructionsPlacement,
-    ) -> Self {
-        self.on_responses(|wire| wire.with_system_instructions_placement(placement))
-    }
-
-    /// Send Rig's system instructions as `system` messages in `input`: a
-    /// no-op on the chat route, which sends them that way already.
-    pub fn with_system_instructions_as_messages(self) -> Self {
-        self.on_responses(Responses::with_system_instructions_as_messages)
-    }
-
     /// The same wire, encoding with `facts` and pricing its replies by
     /// them, on whichever route this is.
     pub fn with_facts(self, facts: ModelFacts) -> Self {
@@ -389,7 +354,7 @@ impl OpenAiWire {
     }
 
     /// Apply a Responses-route option; the chat route is left as it is.
-    fn on_responses(self, option: impl FnOnce(Responses) -> Responses) -> Self {
+    pub fn on_responses(self, option: impl FnOnce(Responses) -> Responses) -> Self {
         match self {
             Self::Responses(wire) => Self::Responses(option(wire)),
             chat => chat,

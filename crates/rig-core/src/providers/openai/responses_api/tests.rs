@@ -421,11 +421,12 @@ fn system_instruction_placement_and_document_ordering() {
 
 #[test]
 fn tool_strictness_states_sanitization_and_hosted_tools() {
-    let strict_fn = ResponsesToolDefinition::strict_function(
+    let strict_fn = ResponsesToolDefinition::function(
         "get_weather",
         "Get the weather",
         weather_tool().parameters,
-    );
+    )
+    .with_strict();
     assert_eq!(strict_fn.strict, Some(true));
     assert_eq!(strict_fn.parameters["additionalProperties"], json!(false));
     assert_eq!(
@@ -547,7 +548,7 @@ fn tool_strictness_states_sanitization_and_hosted_tools() {
     );
 
     for tool in [
-        ResponsesToolDefinition::web_search().with_config("strict", json!(true)),
+        ResponsesToolDefinition::hosted("web_search").with_config("strict", json!(true)),
         ResponsesToolDefinition::hosted("custom").with_config("strict", json!(false)),
     ] {
         let json = serde_json::to_value(&tool).expect("serialize");
