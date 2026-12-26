@@ -1,9 +1,10 @@
 //! Quitting on a Mac: Cmd+Q, the menu, the Dock and a logout have AppKit end the program at once. Winit
 //! lets it, and Rig would end without stopping its agents or telling the launcher. Here AppKit waits while
-//! Rig ends as by `/quit`.
+//! Rig ends as by `/quit`, for [`STOP_WAIT`] at most.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 
 use bevy_app::OnAppExitSystems;
 use bevy_app::prelude::*;
@@ -14,6 +15,7 @@ use objc2::runtime::{AnyClass, AnyObject, Imp, Sel};
 use objc2::{MainThreadMarker, sel};
 use objc2_app_kit::NSApplication;
 use rig_ecs::tasks::Wake;
+use rig_harness::harness_protocol::{SIGNAL_EXIT_CODE, STOP_WAIT};
 use rig_harness::prelude::{Exit, ExitReason};
 
 /// Rig was asked to end, and this wakes it.
@@ -24,8 +26,11 @@ pub(super) fn add(app: &mut App) {
     app.add_systems(Startup, answer)
         .add_systems(
             First,
-            (|mut commands: Commands| commands.trigger(Exit(ExitReason::Quit)))
-                .run_if(|| ASKED.swap(false, Ordering::Relaxed)),
+            (|mut commands: Commands| commands.trigger(Exit(ExitReason::Quit))).run_if(
+                |mut told: Local<bool>| {
+                    ASKED.load(Ordering::Relaxed) && !std::mem::replace(&mut *told, true)
+                },
+            ),
         )
         .add_systems(
             Last,
@@ -57,7 +62,13 @@ fn answer(wake: Res<Wake>, _: NonSendMarker) {
 }
 
 extern "C-unwind" fn should_terminate(_: &AnyObject, _: Sel, _: *mut AnyObject) -> usize {
-    ASKED.store(true, Ordering::Relaxed);
+    if !ASKED.swap(true, Ordering::Relaxed) {
+        // As the launcher does with an agent that does not end: a logout must not wait for ever.
+        thread::spawn(|| {
+            thread::sleep(STOP_WAIT);
+            std::process::exit(SIGNAL_EXIT_CODE.into());
+        });
+    }
     if let Some(wake) = WAKE.get() {
         wake.wake();
     }
