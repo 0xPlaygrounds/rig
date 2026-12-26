@@ -25,7 +25,7 @@ const TUI: &str = "rig_tui::TuiPlugin";
 
 /// The window view, whose plugin alone needs rig-tui's `window` feature:
 /// the window, renderer and font crates build only with it.
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 const WINDOW: &str = "rig_tui::WindowPlugin";
 
 /// The generated package's name, and so its binary's.
