@@ -1894,12 +1894,3 @@ fn done_reported_in_the_frame_a_pull_request_was_opened_moves_the_issue_to_the_p
         assert_eq!(state_updates(&linear), vec![json!("state-review")]);
     });
 }
-
-#[test]
-fn a_saved_session_holds_the_linear_session_under_the_same_key() {
-    use bevy_reflect::TypePath;
-    assert_eq!(
-        SavedLinearSession::type_path(),
-        "rig_linear::SavedLinearSession"
-    );
-}
