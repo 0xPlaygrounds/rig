@@ -394,7 +394,9 @@ fn editor(agent: &Agent, note: &std::path::Path) {
     };
     let middle = within(after, after.size.width / 2.0, after.size.height / 2.0);
     let (then, size) = look();
-    let text = [middle[0] - 250, middle[1] - 100, 200, 200];
+    // The numbers after `line`.
+    let [left, top] = within(after, 41.0, after.size.height / 2.0 - 100.0);
+    let text = [left, top, 22, 200];
     let far = [[0, 0]; 2];
     agent.done(json!({"action": "scroll", "at": middle, "amount": -10}));
     let (now, _) = look();
