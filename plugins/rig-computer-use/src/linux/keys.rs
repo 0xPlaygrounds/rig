@@ -3,24 +3,15 @@
 
 use std::ffi::{CString, c_char};
 
+use rig_tui::Editor;
 use xkbcommon_dl::{
-    XkbCommon, XkbCommonCompose, keysyms, xkb_compose_compile_flags::XKB_COMPOSE_COMPILE_NO_FLAGS,
-    xkb_compose_state, xkb_compose_state_flags::XKB_COMPOSE_STATE_NO_FLAGS,
-    xkb_compose_status as Status, xkb_context_flags::XKB_CONTEXT_NO_FLAGS,
-    xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
-    xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1, xkb_state, xkbcommon_compose_option,
-    xkbcommon_option,
+    XKB_MOD_NAME_ALT, XKB_MOD_NAME_CTRL, XkbCommon, XkbCommonCompose, keysyms,
+    xkb_compose_compile_flags::XKB_COMPOSE_COMPILE_NO_FLAGS, xkb_compose_state,
+    xkb_compose_state_flags::XKB_COMPOSE_STATE_NO_FLAGS, xkb_compose_status as Status,
+    xkb_context_flags::XKB_CONTEXT_NO_FLAGS, xkb_keymap_compile_flags::XKB_KEYMAP_COMPILE_NO_FLAGS,
+    xkb_keymap_format::XKB_KEYMAP_FORMAT_TEXT_V1, xkb_state, xkb_state_component,
+    xkbcommon_compose_option, xkbcommon_option,
 };
-
-/// What pressing a key does to a line.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Press {
-    /// Types this, which may be nothing.
-    Text(String),
-    Backspace,
-    Enter,
-    Escape,
-}
 
 /// A keyboard with the layout and the modifiers the compositor told of.
 pub struct Keys {
@@ -91,18 +82,46 @@ impl Keys {
         };
     }
 
-    /// Presses `key`, by Linux's code.
-    pub fn press(&mut self, key: u32) -> Press {
+    /// Whether the modifier `name`, which ends with a zero, is held.
+    fn holds(&self, name: &'static [u8]) -> bool {
+        let effective = xkb_state_component::XKB_STATE_MODS_EFFECTIVE;
+        // SAFETY: the state is valid as long as this is, and the name ends with a zero.
+        unsafe {
+            (self.xkb.xkb_state_mod_name_is_active)(self.state, name.as_ptr().cast(), effective) > 0
+        }
+    }
+
+    /// Presses `key`, by Linux's code, which edits `line` as Rig's own input does. If it ends the
+    /// line, whether that sends it.
+    pub fn press(&mut self, key: u32, line: &mut Editor) -> Option<bool> {
         // X counts from 8.
         let key = key + 8;
         // SAFETY: the state is valid as long as this is, and any number may be asked for.
         let sym = unsafe { (self.xkb.xkb_state_key_get_one_sym)(self.state, key) };
-        match sym {
-            keysyms::Return | keysyms::KP_Enter => return Press::Enter,
-            keysyms::Escape => return Press::Escape,
-            keysyms::BackSpace => return Press::Backspace,
+        let (ctrl, alt) = (self.holds(XKB_MOD_NAME_CTRL), self.holds(XKB_MOD_NAME_ALT));
+        match (sym, ctrl, alt) {
+            (keysyms::Return | keysyms::KP_Enter, ..) => return Some(true),
+            (keysyms::Escape, ..) => return Some(false),
+            (keysyms::BackSpace, false, false) => line.backspace(),
+            (keysyms::BackSpace, ..) | (keysyms::w, true, _) => line.delete_word_before(),
+            (keysyms::Delete, false, false) => line.delete(),
+            (keysyms::Delete, ..) | (keysyms::d, _, true) => line.delete_word_after(),
+            (keysyms::Left, false, false) | (keysyms::b, true, _) => line.left(),
+            (keysyms::Left, ..) | (keysyms::b, _, true) => line.word_left(),
+            (keysyms::Right, false, false) | (keysyms::f, true, _) => line.right(),
+            (keysyms::Right, ..) | (keysyms::f, _, true) => line.word_right(),
+            (keysyms::Home, ..) | (keysyms::a, true, _) => line.home(),
+            (keysyms::End, ..) | (keysyms::e, true, _) => line.end(),
+            (keysyms::u, true, _) => line.delete_to_line_start(),
+            (keysyms::k, true, _) => line.delete_to_line_end(),
+            (_, false, false) => line.insert(&self.types(key, sym)),
             _ => {}
         }
+        None
+    }
+
+    /// The text of a key, which may be none.
+    fn types(&mut self, key: u32, sym: u32) -> String {
         if let Some((compose, state)) = self.compose {
             // SAFETY: as above.
             let status = unsafe {
@@ -112,24 +131,24 @@ impl Keys {
             match status {
                 Status::XKB_COMPOSE_NOTHING => {}
                 Status::XKB_COMPOSE_COMPOSED => {
-                    return Press::Text(told(|into, size| {
+                    return told(|into, size| {
                         // SAFETY: it writes at most `size` bytes.
                         unsafe { (compose.xkb_compose_state_get_utf8)(state, into, size) }
-                    }));
+                    });
                 }
                 Status::XKB_COMPOSE_COMPOSING | Status::XKB_COMPOSE_CANCELLED => {
-                    return Press::Text(String::new());
+                    return String::new();
                 }
             }
         }
-        Press::Text(told(|into, size| {
+        told(|into, size| {
             // SAFETY: it writes at most `size` bytes.
             unsafe { (self.xkb.xkb_state_key_get_utf8)(self.state, key, into, size) }
-        }))
+        })
     }
 }
 
-/// The text `tell` writes, but for control characters: Ctrl and a letter is no text.
+/// The text `tell` writes, but for control characters, such as Tab.
 fn told(tell: impl FnOnce(*mut c_char, usize) -> i32) -> String {
     let mut bytes = [0_u8; 64];
     let long = tell(bytes.as_mut_ptr().cast(), bytes.len());

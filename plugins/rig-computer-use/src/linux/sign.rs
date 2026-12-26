@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rig_tui::Editor;
 use wayland_client::backend::WaylandError;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer,
@@ -36,7 +37,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use super::connect;
-use super::keys::{Keys, Press};
+use super::keys::Keys;
 use super::paint::{ACROSS, BOX, DOWN, Painter};
 use super::shortcuts::{
     hyprland_global_shortcut_v1::{self, HyprlandGlobalShortcutV1},
@@ -50,8 +51,6 @@ use crate::screen::text;
 const LEFT: u32 = 272;
 /// How long until she looks for a screen again when hers was unplugged.
 const AGAIN: Duration = Duration::from_secs(2);
-/// The most a line holds, in bytes.
-const LONGEST: usize = 8_000;
 
 /// The fox on the person's screen, until it is dropped.
 pub struct Sign {
@@ -95,7 +94,7 @@ impl Sign {
             drawn: None,
             painter: None,
             pointer: None,
-            typed: String::new(),
+            typed: Editor::default(),
             can_type: false,
             keyboard: None,
             keys: None,
@@ -227,11 +226,11 @@ struct Shape {
     /// When to put her on a screen again.
     again: Option<Instant>,
     look: Option<Look>,
-    /// How she was last drawn, and with what typed.
-    drawn: Option<(Look, String)>,
+    /// How she was last drawn, with what typed and where the cursor was.
+    drawn: Option<(Look, String, usize)>,
     painter: Option<Painter>,
     pointer: Option<(WlPointer, Option<WpCursorShapeDeviceV1>)>,
-    typed: String,
+    typed: Editor,
     /// Whether there is a keyboard at all.
     can_type: bool,
     /// Listened to only while the line is open.
@@ -283,7 +282,7 @@ impl Shape {
         let was_open = self.is_open();
         self.look = Some(look);
         if self.is_open() && !was_open {
-            self.typed.clear();
+            self.typed = Editor::default();
             self.ending = None;
             self.listen(handle);
         }
@@ -308,21 +307,22 @@ impl Shape {
         let (Some((surface, layer, true)), Some(look)) = (&self.surface, &self.look) else {
             return;
         };
-        let now = (look.clone(), self.typed.clone());
+        let (typed, cursor) = (self.typed.text(), self.typed.cursor());
+        let now = (look.clone(), typed.to_owned(), cursor);
         if self.drawn.as_ref() == Some(&now) {
             return;
         }
         let painter = self.painter.get_or_insert_with(Painter::new);
         if self
             .memory
-            .write_all_at(&painter.paint(look, &self.typed), 0)
+            .write_all_at(&painter.paint(look, typed, cursor), 0)
             .is_err()
         {
             return;
         }
         let open = look.beside == Beside::Line;
         let was_open = self.drawn.as_ref();
-        let was_open = was_open.is_some_and(|(look, _)| look.beside == Beside::Line);
+        let was_open = was_open.is_some_and(|(look, ..)| look.beside == Beside::Line);
         if open != was_open {
             layer.set_keyboard_interactivity(if open {
                 KeyboardInteractivity::Exclusive
@@ -352,20 +352,9 @@ impl Shape {
         let Some(keys) = self.keys.as_mut().filter(|_| self.ending.is_none()) else {
             return;
         };
-        let press = keys.press(key);
-        if !matches!(press, Press::Enter | Press::Escape) && !self.repeat.1.is_zero() {
+        self.ending = keys.press(key, &mut self.typed).map(|sends| (key, sends));
+        if self.ending.is_none() && !self.repeat.1.is_zero() {
             self.held = Some((key, Instant::now() + self.repeat.0));
-        }
-        match press {
-            Press::Text(text) if self.typed.len() + text.len() <= LONGEST => {
-                self.typed.push_str(&text);
-            }
-            Press::Text(_) => {}
-            Press::Backspace => {
-                self.typed.pop();
-            }
-            Press::Enter => self.ending = Some((key, true)),
-            Press::Escape => self.ending = Some((key, false)),
         }
     }
 
@@ -380,7 +369,7 @@ impl Shape {
     fn end(&mut self) {
         self.held = None;
         if let Some((_, sends)) = self.ending.take() {
-            let wrote = sends.then(|| self.typed.clone());
+            let wrote = sends.then(|| self.typed.take());
             self.tell.send(Event::Wrote(wrote)).ok();
         }
     }

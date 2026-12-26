@@ -14,7 +14,7 @@ fn look(mood: Mood, beside: Beside) -> Look {
 
 /// The picture on something dark, for a person to look at.
 fn painted(name: &str, painter: &mut Painter, look: &Look, typed: &str) -> Vec<u8> {
-    let pixels = painter.paint(look, typed);
+    let pixels = painter.paint(look, typed, typed.len());
     let over = pixels.as_chunks::<4>().0.iter().flat_map(|pixel| {
         let [blue, green, red, alpha] = *pixel;
         [blue, green, red, 255].map(|part: u8| part.saturating_add((255 - alpha) / 5))
@@ -58,8 +58,10 @@ fn she_is_drawn_with_and_without_a_line() {
     assert_ne!(empty, typed);
     let long = "one word after another, ".repeat(200);
     let end = painted("fox-long.png", &mut painter, &line, &long);
-    let other = painter.paint(&line, &format!("{long}!"));
+    let other = painter.paint(&line, &format!("{long}!"), long.len() + 1);
     assert_ne!(end, other, "what is typed now is in sight");
+    let first = painter.paint(&line, &long, 0);
+    assert_ne!(end, first, "and so is the caret at the start");
 
     let said = |text: &str| look(Mood::Resting, Beside::Said(text.to_owned()));
     let short = painted("fox-said.png", &mut painter, &said("Done, Zoë."), "");
@@ -69,7 +71,7 @@ fn she_is_drawn_with_and_without_a_line() {
     assert!(solid(&much, 0) > 40_000);
 
     let mut working = look(Mood::Acting, Beside::Nothing);
-    let hers = painter.paint(&working, "");
+    let hers = painter.paint(&working, "", 0);
     working.number = Some(12);
     assert_ne!(painted("fox-of-12.png", &mut painter, &working, ""), hers);
     // Screens want no colour stronger than its alpha.

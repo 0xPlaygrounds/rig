@@ -59,8 +59,8 @@ To call her, click her, or use a key:
 - **Hyprland:** choose one: `bind = SUPER, space, global, rig:33`. Other compositors have no such way yet.
 - **macOS:** Control+Option+Command+Space. She needs no permission of her own.
 
-On Linux your keyboard layout, dead keys and Compose work, input methods such as fcitx do not, and Backspace is
-all there is to edit with. On macOS it is a text field of the system's, with input methods and paste.
+On Linux your keyboard layout, dead keys and Compose work, and the editing keys of Rig's own input. There is no
+paste yet, and input methods such as fcitx do not work. On macOS it is a text field of the system's, with input methods and paste.
 
 ## A virtual desktop
 

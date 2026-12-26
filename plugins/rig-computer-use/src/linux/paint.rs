@@ -97,6 +97,10 @@ impl Painter {
     }
 
     fn width(&mut self, text: &str) -> f32 {
+        // No text is laid out as wide as a space.
+        if text.is_empty() {
+            return 0.0;
+        }
         self.lay_out(text, TEXT).full_width()
     }
 
@@ -165,8 +169,8 @@ impl Painter {
         }
     }
 
-    /// The fox and what is beside her, with `typed` in the line.
-    pub fn paint(&mut self, look: &Look, typed: &str) -> Vec<u8> {
+    /// The fox and what is beside her, with `typed` in the line and the caret at its byte `cursor`.
+    pub fn paint(&mut self, look: &Look, typed: &str, cursor: usize) -> Vec<u8> {
         let mut canvas = Canvas(vec![0; ACROSS * DOWN * 4]);
         let fox = picture(look.mood);
         for (row, fox) in canvas
@@ -187,12 +191,13 @@ impl Painter {
                 let all = 0..end as i32;
                 self.write(&mut canvas, "33 ›", [TEXT, PAD, feet], &all, EDGE);
                 let begin = PAD + self.width("33 ›") + 12.0;
-                // What is typed now stays in sight.
-                let over = (begin + self.width(typed) + 6.0 - end).max(0.0);
+                // The caret stays in sight.
+                let before = self.width(typed.get(..cursor).unwrap_or(typed));
+                let over = (begin + before + 6.0 - end).max(0.0);
                 let room = begin as i32..end as i32;
                 let place = [TEXT, begin - over, feet];
                 self.write(&mut canvas, typed, place, &room, LIGHT);
-                let caret = (begin - over + self.width(typed)) as i32 + 2;
+                let caret = (begin - over + before) as i32 + 1;
                 for y in feet as i32 - 24..feet as i32 + 6 {
                     (caret..caret + 3).for_each(|x| canvas.blend(x, y, LIGHT, 1.0));
                 }

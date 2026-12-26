@@ -16,33 +16,44 @@ fn keyboard(layout: &str) -> Option<Keys> {
     keys
 }
 
-fn text(typed: &str) -> Press {
-    Press::Text(typed.to_owned())
+/// What `line` holds once `key` was pressed.
+fn after(keys: &mut Keys, key: u32, line: &mut Editor) -> String {
+    assert_eq!(keys.press(key, line), None);
+    line.text().to_owned()
 }
 
 #[test]
-fn keys_type_what_the_layout_says() {
+fn keys_type_what_the_layout_says_and_edit_as_in_rig() {
     let (Some(mut us), Some(mut german)) = (keyboard("us"), keyboard("de")) else {
         println!("skipped: needs libxkbcommon and its layouts");
         return;
     };
-    assert_eq!(us.press(21), text("y"));
-    assert_eq!(german.press(21), text("z"));
-    assert_eq!(german.press(26), text("ü"));
+    let mut line = Editor::default();
+    assert_eq!(after(&mut us, 21, &mut line), "y");
+    assert_eq!(after(&mut german, 21, &mut line), "yz");
+    assert_eq!(after(&mut german, 26, &mut line), "yzü");
     german.modify([1, 0, 0, 0]);
-    assert_eq!(german.press(26), text("Ü"));
-    // Ctrl and a letter is no text, nor is Shift.
-    us.modify([4, 0, 0, 0]);
-    assert_eq!(us.press(46), text(""));
-    assert_eq!(us.press(42), text(""));
-    us.modify([0; 4]);
-    for (key, press) in [
-        (1, Press::Escape),
-        (14, Press::Backspace),
-        (28, Press::Enter),
-        (96, Press::Enter),
+    assert_eq!(after(&mut german, 26, &mut line), "yzüÜ");
+    // Left, Delete, Home, Tab, which is no text, and Shift alone.
+    for (key, text) in [
+        (105, "yzüÜ"),
+        (111, "yzü"),
+        (102, "yzü"),
+        (15, "yzü"),
+        (42, "yzü"),
     ] {
-        assert_eq!(us.press(key), press);
+        assert_eq!(after(&mut us, key, &mut line), text);
+    }
+    assert_eq!(line.cursor(), 0);
+    assert_eq!(after(&mut us, 57, &mut line), " yzü");
+    assert_eq!(after(&mut us, 107, &mut line), " yzü");
+    // Ctrl+W, and Ctrl+S, which does nothing.
+    us.modify([4, 0, 0, 0]);
+    assert_eq!(after(&mut us, 17, &mut line), " ");
+    assert_eq!(after(&mut us, 31, &mut line), " ");
+    us.modify([0; 4]);
+    for (key, sends) in [(1, false), (28, true), (96, true)] {
+        assert_eq!(us.press(key, &mut line), Some(sends));
     }
 }
 
