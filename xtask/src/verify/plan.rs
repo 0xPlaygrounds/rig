@@ -71,27 +71,22 @@ pub(crate) const STORES: [&str; 7] = [
 /// Only a change confined to one store module can narrow the merged
 /// package. Shared files and changes to dependencies keep the full set.
 fn narrow_store(graph: &Graph, paths: &BTreeSet<String>, tests: &mut BTreeMap<String, Features>) {
-    let Some(stores) = graph.index("rig-stores") else {
-        return;
-    };
-    let Some(module) = paths
-        .first()
-        .and_then(|path| path.strip_prefix("crates/rig-stores/src/"))
-        .and_then(|path| path.split_once('/').map(|(module, _)| module))
+    let Some((stores, package)) = graph
+        .packages
+        .iter()
+        .enumerate()
+        .find(|(_, p)| p.name == "rig-stores")
     else {
         return;
     };
-    let prefix = format!("crates/rig-stores/src/{module}/");
-    if !paths.iter().all(|path| path.starts_with(&prefix))
-        || !graph
-            .packages
-            .get(stores)
-            .is_some_and(|p| p.feature_names().any(|f| f == module))
-    {
+    let Some(module) = package.feature_names().find(|module| {
+        let prefix = format!("crates/rig-stores/src/{module}/");
+        !paths.is_empty() && paths.iter().all(|path| path.starts_with(&prefix))
+    }) else {
         return;
-    }
+    };
     tests.insert(
-        "rig-stores".to_owned(),
+        package.name.clone(),
         Features::Default(BTreeSet::from([module.to_owned()])),
     );
     // Keep the facade and service features that actually enable this store.

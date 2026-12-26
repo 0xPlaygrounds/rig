@@ -748,29 +748,14 @@ pub(super) fn all() -> Vec<Check> {
         ("rig-rmcp", "the `rmcp` feature is native-only"),
         ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
         ("vad_marks", "vad_marks uses the native ONNX runtime"),
+        ("rig-mcp-client", "rig-mcp-client needs a native target"),
     ] {
-        checks.push(check(
-            &format!("native-only-{package}"),
-            vec![Step::new("@native-only", &[package, message])],
-        ));
+        let mut steps = vec![Step::new("@native-only", &[package, message])];
+        if package == "rig-mcp-client" {
+            steps.push(Step::new("@native-only", &[package, message, "acp"]));
+        }
+        checks.push(check(&format!("native-only-{package}"), steps));
     }
-    checks.push(check(
-        "native-only-rig-mcp-client",
-        vec![
-            Step::new(
-                "@native-only",
-                &["rig-mcp-client", "rig-mcp-client needs a native target"],
-            ),
-            Step::new(
-                "@native-only",
-                &[
-                    "rig-mcp-client",
-                    "rig-mcp-client needs a native target",
-                    "acp",
-                ],
-            ),
-        ],
-    ));
     checks
 }
 /// The CI job (a job id in `.github/workflows/ci.yaml`) that runs check `id`.

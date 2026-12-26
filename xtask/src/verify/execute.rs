@@ -37,7 +37,7 @@ pub(super) fn command(root: &Path, step: &Step, target: &Path) -> Command {
         .env_remove("NEXTEST_RETRIES");
     cmd
 }
-fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
+fn internal(root: &Path, target: &Path, step: &Step, metadata: &Value) -> Result<(), Error> {
     match step.program.as_str() {
         "@bevy-sources" => {
             let metadata = output(
@@ -106,23 +106,7 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
                 "crossterm",
                 "ignore",
             ];
-            let tree = output(
-                root,
-                "cargo",
-                &[
-                    "tree",
-                    "--locked",
-                    "-p",
-                    "rig-ecs",
-                    "--all-features",
-                    "-e",
-                    "normal",
-                    "--prefix",
-                    "none",
-                    "--format",
-                    "{p}",
-                ],
-            )?;
+            let tree = normal_tree(root, &["-p", "rig-ecs", "--all-features"])?;
             if let Some(name) = tree
                 .lines()
                 .filter_map(|line| line.split_whitespace().next())
@@ -196,25 +180,12 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
             }
             Ok(())
         }
-        "@each-feature" => {
-            let (package, sets) = step
-                .args
-                .split_first()
-                .ok_or_else(|| invalid("each-feature package missing"))?;
-            each_feature(root, target, package, sets)
-        }
+        "@each-feature" => each_feature(root, target, step, metadata),
         "@native-only" => {
-            // A native-only crate on wasm must fail with exactly its one
-            // `compile_error!` sentence; an item outside the `not(wasm)` gate
-            // leaks follow-on errors.
-            let package = step
-                .args
-                .first()
-                .ok_or_else(|| invalid("native-only package missing"))?;
-            let expected = step
-                .args
-                .get(1)
-                .ok_or_else(|| invalid("native-only diagnostic missing"))?;
+            // A leaked dependency or ungated item produces follow-on errors.
+            let [package, expected, features @ ..] = step.args.as_slice() else {
+                return Err(invalid("native-only needs a package and diagnostic"));
+            };
             let mut cargo = Step::new(
                 "cargo",
                 &[
@@ -227,7 +198,7 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
                 ],
             )
             .env("CARGO_TERM_COLOR", "never");
-            if let Some(feature) = step.args.get(2) {
+            for feature in features {
                 cargo
                     .args
                     .extend(["--features".to_owned(), feature.clone()]);
@@ -255,8 +226,20 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<(), Error> {
         ))),
     }
 }
+/// The normal dependencies of the exact package and feature selection under test.
+fn normal_tree(root: &Path, selection: &[&str]) -> Result<String, Error> {
+    let mut args = vec!["tree", "--locked", "-e", "normal", "--prefix", "none"];
+    args.extend_from_slice(selection);
+    Ok(output(root, "cargo", &args)?)
+}
+
 /// A successful build does not catch a sibling feature leaking a driver.
-fn isolated_dependencies(root: &Path, package: &str, features: &str) -> Result<(), Error> {
+fn isolated_dependencies(
+    root: &Path,
+    package: &str,
+    features: &str,
+    selection: &[&str],
+) -> Result<(), Error> {
     let owners: &[(&str, &[&str])] = match package {
         "rig-plugins" => &[
             ("rig-harness", &["fold", "watch", "inspect", "traffic"]),
@@ -284,21 +267,7 @@ fn isolated_dependencies(root: &Path, package: &str, features: &str) -> Result<(
         ],
         _ => return Ok(()),
     };
-    let mut args = vec![
-        "tree",
-        "--locked",
-        "-p",
-        package,
-        "--no-default-features",
-        "-e",
-        "normal",
-        "--prefix",
-        "none",
-    ];
-    if !features.is_empty() {
-        args.extend(["--features", features]);
-    }
-    let tree = output(root, "cargo", &args)?;
+    let tree = normal_tree(root, selection)?;
     for &(driver, allowed) in owners {
         if !features
             .split(',')
@@ -319,19 +288,19 @@ fn isolated_dependencies(root: &Path, package: &str, features: &str) -> Result<(
 /// each of its features alone and with each of `sets`. Its test targets are
 /// left out, so a dev-dependency cannot supply what a feature forgot.
 /// Every one is tried before the failures are reported.
-fn each_feature(root: &Path, target: &Path, package: &str, sets: &[String]) -> Result<(), Error> {
-    let metadata: Value = serde_json::from_str(&output(
-        root,
-        "cargo",
-        &["metadata", "--locked", "--no-deps", "--format-version", "1"],
-    )?)?;
-    let features = features_of(&metadata, package)?;
+fn each_feature(root: &Path, target: &Path, step: &Step, metadata: &Value) -> Result<(), Error> {
+    let Some((package, sets)) = step.args.split_first() else {
+        return Err(invalid("each-feature package missing"));
+    };
+    let features = features_of(metadata, package)?;
     let mut failed = Vec::new();
     for features in std::iter::once("").chain(features.iter().chain(sets).map(String::as_str)) {
-        let mut args = vec!["check", "--locked", "-p", package, "--no-default-features"];
+        let mut selection = vec!["-p", package, "--no-default-features"];
         if !features.is_empty() {
-            args.extend(["--features", features]);
+            selection.extend(["--features", features]);
         }
+        let mut args = vec!["check", "--locked"];
+        args.extend_from_slice(&selection);
         println!("STEP cargo {}", args.join(" "));
         let start = Instant::now();
         let passed = command(root, &Step::new("cargo", &args), target)
@@ -344,7 +313,7 @@ fn each_feature(root: &Path, target: &Path, package: &str, sets: &[String]) -> R
         );
         if !passed {
             failed.push(format!("[{features}]"));
-        } else if let Err(error) = isolated_dependencies(root, package, features) {
+        } else if let Err(error) = isolated_dependencies(root, package, features, &selection) {
             failed.push(error.to_string());
         }
     }
@@ -410,7 +379,7 @@ pub(super) fn run(
         let outcome = check.steps.iter().try_for_each(|step| {
             println!("STEP {} {}", step.program, step.args.join(" "));
             if step.program.starts_with('@') {
-                internal(root, target, step)
+                internal(root, target, step, metadata)
             } else if command(root, step, target).status()?.success() {
                 Ok(())
             } else {
