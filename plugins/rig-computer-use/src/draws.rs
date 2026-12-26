@@ -28,8 +28,8 @@ use crate::system;
 
 /// Has a terminal's run look for it.
 pub fn offer(app: &mut App) {
-    let run = app.world().get_resource::<Invoked>();
-    let terminal = run.is_some_and(|run| run.interactive() && !run.args.has_flag(WINDOW_FLAG));
+    let invoked = app.world().get_resource::<Invoked>();
+    let terminal = invoked.is_some_and(|run| run.interactive() && !run.args.has_flag(WINDOW_FLAG));
     if terminal && !app.world().contains_resource::<WindowRunner>() {
         app.insert_resource(WindowRunner(|app| {
             if app.runs_front(rig_tui::FRONT) {
