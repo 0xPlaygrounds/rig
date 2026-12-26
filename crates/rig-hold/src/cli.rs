@@ -27,7 +27,7 @@ Commands:
 
 Environment:
   RIG_HOME  Root directory (default: ~/.rig). Sockets live at
-            $RIG_HOME/link/services/term-<name>.sock.
+            $RIG_HOME/hold/term-<name>.sock.
 ";
 
 /// Parsed `rig-hold` command.

@@ -1,12 +1,11 @@
 //! Name validation, `RIG_HOME` resolution, and socket directory layout.
 //!
-//! Held terminal sockets live at `$RIG_HOME/link/services/term-<name>.sock`
-//! (mode `0600`) inside `link/` and `link/services/` directories created with
-//! mode `0700`. Internal locks and control sockets live in `$RIG_HOME/link/hold/`
-//! so `link/services/` contains only service sockets.
+//! Terminal sockets, control sockets and name locks share `$RIG_HOME/hold/`
+//! (mode `0700`). Distinct suffixes keep the three namespaces disjoint.
 
 use std::env;
 use std::fs;
+#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -105,22 +104,12 @@ impl HoldLayout {
         &self.rig_home
     }
 
-    /// `$RIG_HOME/link` (created with mode `0700`).
-    pub fn link_dir(&self) -> PathBuf {
-        self.rig_home.join("link")
-    }
-
-    /// `$RIG_HOME/link/services` (created with mode `0700`).
-    pub fn services_dir(&self) -> PathBuf {
-        self.link_dir().join("services")
-    }
-
-    /// `$RIG_HOME/link/hold` for holder locks and control sockets (mode `0700`).
+    /// `$RIG_HOME/hold` for sockets and locks (mode `0700`).
     pub fn hold_dir(&self) -> PathBuf {
-        self.link_dir().join("hold")
+        self.rig_home.join("hold")
     }
 
-    /// `$RIG_HOME/link/services/term-<name>.sock`.
+    /// `$RIG_HOME/hold/term-<name>.sock`.
     ///
     /// # Errors
     ///
@@ -128,11 +117,11 @@ impl HoldLayout {
     pub fn socket_path(&self, name: &str) -> Result<PathBuf, HoldError> {
         validate_name(name)?;
         Ok(self
-            .services_dir()
+            .hold_dir()
             .join(format!("{SOCKET_PREFIX}{name}{SOCKET_SUFFIX}")))
     }
 
-    /// `$RIG_HOME/link/hold/<name>.lock`.
+    /// `$RIG_HOME/hold/<name>.lock`.
     ///
     /// # Errors
     ///
@@ -142,46 +131,45 @@ impl HoldLayout {
         Ok(self.hold_dir().join(format!("{name}.lock")))
     }
 
-    /// Local-only control socket `$RIG_HOME/link/hold/<name>.sock`.
+    /// Control socket `$RIG_HOME/hold/<name>.ctl`.
     ///
     /// # Errors
     ///
     /// Returns [`HoldError::InvalidName`] if `name` is invalid.
     pub fn control_path(&self, name: &str) -> Result<PathBuf, HoldError> {
         validate_name(name)?;
-        Ok(self.hold_dir().join(format!("{name}.sock")))
+        Ok(self.hold_dir().join(format!("{name}.ctl")))
     }
 
-    /// Create `link/`, `link/services/`, and `link/hold/` with mode `0700`.
+    /// Create `$RIG_HOME` if needed and enforce mode `0700` on its `hold/` directory.
     ///
     /// # Errors
     ///
-    /// Returns [`HoldError::Io`] if any directory cannot be created or chmodded.
+    /// Returns [`HoldError::Io`] if a directory cannot be created or secured.
     pub fn ensure_dirs(&self) -> Result<(), HoldError> {
         fs::create_dir_all(&self.rig_home)?;
-        ensure_private_dir(&self.link_dir())?;
-        ensure_private_dir(&self.services_dir())?;
-        ensure_private_dir(&self.hold_dir())?;
+        let dir = self.hold_dir();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&dir)?;
+            let meta = fs::symlink_metadata(&dir)?;
+            if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "hold must be a directory owned by the current user",
+                )
+                .into());
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        #[cfg(not(unix))]
+        fs::create_dir_all(dir)?;
         Ok(())
     }
-}
-
-/// Create `dir` if missing and enforce mode `0700` on Unix.
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-    }
-    #[cfg(not(unix))]
-    {
-        fs::create_dir_all(dir)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

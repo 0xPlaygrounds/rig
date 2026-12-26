@@ -1,8 +1,8 @@
-//! PTY holder and terminal attach client for Rig remote workspaces.
+//! PTY holder and terminal attach client for Rig workspaces.
 //!
 //! `rig-hold` runs a program inside a pseudo-terminal, keeps it alive when no
 //! client is attached, and serves attach clients over a Unix domain socket at
-//! `$RIG_HOME/link/services/term-<name>.sock` using a simple binary frame
+//! `$RIG_HOME/hold/term-<name>.sock` using a simple binary frame
 //! protocol.
 //!
 //! ```no_run

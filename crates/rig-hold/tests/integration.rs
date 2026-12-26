@@ -519,11 +519,11 @@ fn first_frame_must_be_resize() {
     // Holder must close the misbehaving client without sending frames.
     assert!(matches!(read_server_frame(&mut bad), Ok(None)));
 
-    // Local control commands must not work over forwarded terminal sockets.
-    let mut forwarded = checked(UnixStream::connect(&sock));
-    assert!(forwarded.set_read_timeout(Some(IO_TIMEOUT)).is_ok());
-    assert!(forwarded.write_all(b"!").is_ok());
-    assert!(matches!(read_server_frame(&mut forwarded), Ok(None)));
+    // Control commands must not work over terminal sockets.
+    let mut control = checked(UnixStream::connect(&sock));
+    assert!(control.set_read_timeout(Some(IO_TIMEOUT)).is_ok());
+    assert!(control.write_all(b"!").is_ok());
+    assert!(matches!(read_server_frame(&mut control), Ok(None)));
 
     // Good client still gets clean input/output.
     let mut good = connect_client(&layout, "strict", 80, 24);
@@ -533,6 +533,23 @@ fn first_frame_must_be_resize() {
     assert!(!out.contains("GOT:bad"), "bad input should not reach PTY");
     assert_eq!(exit, 0);
     assert!(matches!(handle.join(), Ok(Ok(0))));
+}
+
+#[test]
+fn hold_directory_cannot_be_a_symlink() {
+    let home = TempRigHome::new("symlink");
+    let layout = home.layout();
+    checked(std::os::unix::fs::symlink(home.path(), layout.hold_dir()));
+    assert!(layout.ensure_dirs().is_err());
+}
+
+#[test]
+fn an_overlong_socket_path_is_rejected_before_launch() {
+    let home = TempRigHome::new("long");
+    let layout = HoldLayout::new(home.path().join("a".repeat(128)));
+    let result = run_holder(&layout, &shell("dev", "exit 0"), None);
+    assert!(matches!(result, Err(HoldError::Io(_))));
+    assert!(!checked(layout.lock_path("dev")).exists());
 }
 
 #[test]
@@ -557,8 +574,8 @@ fn permissions_and_term_and_cwd_match_contract() {
     assert!(status.is_ok_and(|s| s.success()));
 
     let mode = |path: &Path| checked(fs::metadata(path)).permissions().mode() & 0o777;
-    assert_eq!(mode(&layout.link_dir()), 0o700);
-    assert_eq!(mode(&layout.services_dir()), 0o700);
+    assert_eq!(mode(&layout.hold_dir()), 0o700);
+    assert_eq!(mode(&checked(layout.control_path("envcheck"))), 0o600);
     assert_eq!(mode(&checked(layout.socket_path("envcheck"))), 0o600);
 
     let mut client = connect_client(&layout, "envcheck", 80, 24);
@@ -676,7 +693,7 @@ fn detached_delays_must_fit_the_launcher_wire_format() {
         let invalid =
             |error| matches!(error, HoldError::Io(e) if e.kind() == io::ErrorKind::InvalidInput);
         assert!(start_detached(&layout, &config, Path::new("missing-holder")).is_err_and(invalid));
-        assert!(!layout.link_dir().exists());
+        assert!(!layout.hold_dir().exists());
     }
 }
 

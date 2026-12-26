@@ -35,8 +35,12 @@ fn layout_paths_match_contract() {
     assert_eq!(
         layout.socket_path("dev-1").ok(),
         Some(std::path::PathBuf::from(
-            "/tmp/rig-test-home/link/services/term-dev-1.sock"
+            "/tmp/rig-test-home/hold/term-dev-1.sock"
         ))
+    );
+    assert_eq!(
+        layout.control_path("term-dev-1").ok(),
+        Some(layout.hold_dir().join("term-dev-1.ctl"))
     );
     assert!(layout.socket_path("INVALID").is_err());
 }

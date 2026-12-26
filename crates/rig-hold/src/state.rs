@@ -1,7 +1,7 @@
 //! Per-session ownership and the local-only control socket for `list` and `stop`.
 //!
-//! The control socket is outside the forwarded services directory. A stop request
-//! and its completion stay on the same connection, even across a name reuse.
+//! A stop request and its completion stay on the same connection, even across
+//! a name reuse.
 
 use std::time::Duration;
 
@@ -220,9 +220,9 @@ mod unix {
     ///
     /// # Errors
     ///
-    /// Returns [`HoldError::Io`] if the services directory exists but cannot be read.
+    /// Returns [`HoldError::Io`] if the hold directory exists but cannot be read.
     pub fn list_sessions(layout: &HoldLayout) -> Result<Vec<SessionInfo>, HoldError> {
-        let entries = match fs::read_dir(layout.services_dir()) {
+        let entries = match fs::read_dir(layout.hold_dir()) {
             Ok(entries) => entries,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(err) => return Err(err.into()),

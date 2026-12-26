@@ -1,6 +1,6 @@
 //! Interactive terminal attach client (`rig-hold attach NAME`).
 //!
-//! Connects to `$RIG_HOME/link/services/term-<name>.sock`, switches the local
+//! Connects to `$RIG_HOME/hold/term-<name>.sock`, switches the local
 //! terminal to raw mode with an RAII restoration guard, sends the terminal
 //! size as the first frame, forwards `SIGWINCH` as resize frames, streams
 //! stdin/stdout, and detaches cleanly on `Ctrl+\` (`0x1c`) twice within one
