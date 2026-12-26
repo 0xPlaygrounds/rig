@@ -304,9 +304,18 @@ fn features_name_their_own_dependencies(
 
 fn uses(sources: &[String], dependency: &str) -> bool {
     let identifier = dependency.replace('-', "_");
-    sources
-        .iter()
-        .any(|source| names(source, &identifier) || derives_into(source, &identifier))
+    // A local `url` or a mention of settings.toml is not a crate path.
+    let prefix = format!("{identifier}::");
+    sources.iter().any(|source| {
+        derives_into(source, &identifier)
+            || source
+                .lines()
+                .filter(|line| !line.trim_start().starts_with("//"))
+                .flat_map(|line| {
+                    line.split(|c: char| !(c.is_alphanumeric() || c == '_' || c == ':'))
+                })
+                .any(|path| path.trim_start_matches(':').starts_with(&prefix))
+    })
 }
 
 /// 4. The facade additivity fixture enables every root feature.

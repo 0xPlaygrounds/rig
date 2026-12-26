@@ -154,20 +154,32 @@ fn a_bundle_rejects_unused_drivers_unconditional_drivers_and_sibling_features() 
             ],
             "features": {"fold": if optional { vec!["dep:rig-tui"] } else { vec![] }, "watch": edges}
         }]});
-        let packages = super::packages(&metadata).unwrap();
-        super::features_name_their_own_dependencies(&packages).unwrap()
+        super::features_name_their_own_dependencies(&super::packages(&metadata)?)
     };
-    assert!(check(true, &[]).is_empty());
+    assert_eq!(check(true, &[]), Ok(vec![]));
     assert_eq!(
         check(true, &["dep:rig-tui"]),
-        ["rig-plugins/watch: module does not use `dep:rig-tui`"]
+        Ok(vec![
+            "rig-plugins/watch: module does not use `dep:rig-tui`".into()
+        ])
     );
     assert_eq!(
         check(false, &[]),
-        ["rig-plugins: `rig-tui` must be optional"]
+        Ok(vec!["rig-plugins: `rig-tui` must be optional".into()])
     );
     assert_eq!(
         check(true, &["fold"]),
-        ["rig-plugins/watch: module does not use `fold`"]
+        Ok(vec!["rig-plugins/watch: module does not use `fold`".into()])
     );
+}
+
+#[test]
+fn module_dependencies_need_a_crate_path_or_derive() {
+    let sources = ["// settings.toml uses url::Url
+let url = http_url::parse(x);"
+        .to_owned()];
+    assert!(!super::uses(&sources, "url"));
+    assert!(!super::uses(&sources, "toml"));
+    assert!(super::uses(&sources, "http-url"));
+    assert!(super::uses(&["#[derive(Resource)]".to_owned()], "bevy_ecs"));
 }
