@@ -316,7 +316,7 @@ fn non_success_preserves_status_and_a_bounded_body() {
     assert!(body.contains("larger than the 7-byte limit"));
     assert!(!body.contains("denied"));
 
-    let http = DynHttpClient::new(crate::test_utils::HttpErrorStreamingClient::new(
+    let http = DynHttpClient::new(crate::test_utils::MockHttpResponse::error(
         http::StatusCode::FORBIDDEN,
         "account denied",
     ));

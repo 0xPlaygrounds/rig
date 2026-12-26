@@ -735,7 +735,7 @@ async fn completion_captures_the_provider_body_as_raw() {
     headers.insert("x-request-id", http::HeaderValue::from_static(REQUEST_ID));
     let model = crate::driver::Model::new(
         responses_wire("gpt-4o-mini"),
-        RecordingHttpClient::with_error_response_headers(http::StatusCode::OK, raw_str, headers),
+        RecordingHttpClient::with_error_headers(http::StatusCode::OK, raw_str, headers),
     );
     let response = model
         .call(CompletionRequest::new("hello"))
