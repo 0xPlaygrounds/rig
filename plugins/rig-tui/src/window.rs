@@ -24,7 +24,9 @@ use bevy::render::{
 };
 use bevy::text::Font;
 use bevy::ui::UiSystems;
-use bevy::window::{ExitCondition, PresentMode, PrimaryWindow, RawHandleWrapper, WindowRef};
+use bevy::window::{
+    ExitCondition, PresentMode, PrimaryWindow, RawHandleWrapper, WindowRef, WindowTheme,
+};
 #[cfg(target_os = "linux")]
 use bevy::window::{Monitor, OnMonitor};
 use bevy::winit::{
@@ -136,6 +138,8 @@ fn install(app: &mut App) {
     let window = bevy::window::WindowPlugin {
         primary_window: Some(Window {
             title: "rig".into(),
+            // Else a Mac shows it white until the first frame.
+            window_theme: cfg!(target_os = "macos").then_some(WindowTheme::Dark),
             // A Wayland compositor asks for no pictures of a window out of sight, and waiting to be
             // asked stops the whole app, its agents too.
             present_mode: if cfg!(target_os = "linux") {

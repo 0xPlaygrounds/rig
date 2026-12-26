@@ -14,7 +14,7 @@ use super::super::fox::{Told, example};
 use super::super::until;
 use super::panel::{PAUSE, Work, end, in_front, kind, see};
 use super::{window, within};
-use crate::screen::lock;
+use crate::screen::{lock, rows};
 use crate::system::Host;
 
 struct Rig {
@@ -44,6 +44,15 @@ impl Rig {
             child: child.ok()?,
             told,
         };
+        // Dark from its first moment, as Rig is.
+        let [x, y] = within(rig.frame(), 200.0, 200.0);
+        let seen = camera(&Host);
+        keep("39-window-opens.png", &seen);
+        let at = rows(&seen.pixels, seen.size[0], [x, y, 1, 1])
+            .flatten()
+            .next();
+        let dark = at.is_some_and(|[blue, green, red, _]| blue.max(green).max(red) < &90);
+        assert!(dark, "{at:?}");
         // It is 80 until its first frame.
         for _ in 0..200 {
             if rig.told("columns").as_u64().is_some_and(|wide| wide > 80) && in_front() == "fox" {
