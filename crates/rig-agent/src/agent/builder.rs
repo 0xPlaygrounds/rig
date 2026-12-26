@@ -16,12 +16,12 @@ use crate::handlers::Handlers;
 use rig_core::serve::adapters::{ModelAdapter, RetrieveAdapter};
 use rig_core::serve::{ErasedHandler, Recorder};
 use rig_core::{
-    completion::{Document, ModelRef, ProviderOptions, ProviderToolDefinition},
+    completion::{Document, ModelRef, OutputSchema, ProviderOptions, ProviderToolDefinition},
     effect::{HandlerKey, Key, RetrieveQuery},
     vector_store::{VectorSearchRequest, VectorStoreIndex, request::DynamicSearchFilter},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
-use schemars::{JsonSchema, Schema, schema_for};
+use schemars::{JsonSchema, schema_for};
 
 use crate::{
     agent::{AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch},
@@ -225,16 +225,10 @@ impl AgentBuilder {
         self.output_schema_raw(schema_for!(T))
     }
 
-    /// Constrain the output to a raw JSON schema.
-    pub fn output_schema_raw(self, schema: Schema) -> Self {
-        self.with_output_schema(rig_core::completion::OutputSchema::new(schema))
-    }
-
-    /// Constrain the output to a configured
-    /// [`OutputSchema`](rig_core::completion::OutputSchema) (with explicit wire
-    /// name or sanitization override).
-    pub fn with_output_schema(mut self, schema: rig_core::completion::OutputSchema) -> Self {
-        self.config.spec_mut().output_schema = Some(schema);
+    /// Constrain the output to a raw JSON schema or an [`OutputSchema`]
+    /// with an explicit wire name or sanitization override.
+    pub fn output_schema_raw(mut self, schema: impl Into<OutputSchema>) -> Self {
+        self.config.spec_mut().output_schema = Some(schema.into());
         self
     }
 

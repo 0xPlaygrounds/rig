@@ -848,13 +848,8 @@ impl AgentRun {
     }
 
     /// Canonical content for the accepted model turn awaiting advancement.
-    pub fn accepted_turn_choice(&self) -> Option<Vec<AssistantContent>> {
-        self.accepted_content()
-            .filter(|items| !items.is_empty())
-            .cloned()
-    }
-
-    pub(crate) fn accepted_content(&self) -> Option<&Vec<AssistantContent>> {
+    /// An accepted turn can be empty. Returns `None` outside that state.
+    pub fn accepted_content(&self) -> Option<&Vec<AssistantContent>> {
         match &self.state {
             RunState::AwaitingAdvance(turn) => Some(&turn.items),
             _ => None,

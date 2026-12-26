@@ -134,8 +134,9 @@ fn configure(
         builder = builder.tool_choice(choice.tool_choice());
     }
     if let Some(schema) = program.output_schema {
-        builder = builder
-            .output_schema_raw(serde_json::from_value(schema()).expect("the schema is a schema"));
+        builder = builder.output_schema_raw(
+            serde_json::from_value::<schemars::Schema>(schema()).expect("the schema is a schema"),
+        );
     }
     if let Some(mode) = program.output_mode {
         builder = builder.output_mode(mode.mode());
