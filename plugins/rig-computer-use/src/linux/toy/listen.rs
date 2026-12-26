@@ -80,6 +80,8 @@ pub enum Told {
     Button(MouseButton, ButtonState),
     /// Whether there is a keyboard at all.
     CanType(bool),
+    /// Whether it is known what the keys of the keyboard mean.
+    Reads(bool),
     Key {
         code: KeyCode,
         key: Key,
@@ -577,7 +579,12 @@ impl Dispatch<WlSeat, ()> for Listener {
             let device = mice.map(|mice| mice.get_pointer(&pointer, handle, ()));
             listener.pointer = Some((pointer, motion, device));
         }
-        listener.say(Told::CanType(has.contains(Capability::Keyboard)));
+        let can = has.contains(Capability::Keyboard);
+        if !can {
+            listener.keys = None;
+            listener.blur();
+        }
+        listener.say(Told::CanType(can));
     }
 }
 
@@ -680,6 +687,11 @@ impl Dispatch<WlKeyboard, ()> for Listener {
                 let mut map = vec![0; size as usize];
                 let read = File::from(fd).read_exact_at(&mut map, 0);
                 listener.keys = read.ok().and_then(|()| Keys::new(&map));
+                let reads = listener.keys.is_some();
+                if !reads {
+                    listener.blur();
+                }
+                listener.say(Told::Reads(reads));
             }
             // The keys held already type nothing here, and which modifiers are held comes next.
             On::Enter { .. } => {

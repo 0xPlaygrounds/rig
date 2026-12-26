@@ -19,7 +19,7 @@ use bevy::camera::{Camera, Camera2d, ClearColorConfig, RenderTarget};
 use bevy::color::Color;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::math::{IVec2, Rect, Vec2};
+use bevy::math::{Rect, Vec2};
 use bevy::render::RenderPlugin;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::ui::{BackgroundColor, Node, PositionType, UiTargetCamera, px};
@@ -315,7 +315,9 @@ struct LineBox;
 struct Line {
     text: String,
     ended: Option<Key>,
-    grabbed: Option<(Vec2, IVec2)>,
+    /// Where in her window, and where the mouse is in it now.
+    grabbed: Option<Vec2>,
+    cursor: Vec2,
     travelled: bool,
     held: Vec<Key>,
 }
@@ -388,10 +390,14 @@ fn hear(
         return;
     };
     let open = shown.0.beside == Beside::Line;
+    let WindowPosition::At(base) = window.position else {
+        return;
+    };
+    let scale = window.scale_factor();
     for event in events.read() {
         match event {
             WindowEvent::MouseButtonInput(button) if button.window == entity => {
-                let at = window.cursor_position().unwrap_or_default();
+                let at = line.cursor;
                 let down = button.state.is_pressed();
                 let way = if down { "down" } else { "up" };
                 let of = button.button;
@@ -401,13 +407,22 @@ fn hear(
                     at.x, at.y, all.x, all.y
                 ));
                 if down {
-                    let WindowPosition::At(place) = window.position else {
-                        continue;
-                    };
-                    line.grabbed = Some((at, place));
+                    line.grabbed = Some(at);
                     line.travelled = false;
                 } else if line.grabbed.take().is_some() && !line.travelled {
                     told.write(Did::Called);
+                }
+            }
+            WindowEvent::CursorMoved(to) if to.window == entity => {
+                line.cursor = to.position;
+                if let Some(from) = line.grabbed {
+                    let by = to.position - from;
+                    line.travelled |= by.length() > 4.0;
+                    if line.travelled {
+                        // All of these messages are of where she was before them.
+                        let place = base + (by * scale).round().as_ivec2();
+                        window.position = WindowPosition::At(place);
+                    }
                 }
             }
             WindowEvent::CursorEntered(entered) if entered.window == entity => {
@@ -463,17 +478,8 @@ fn hear(
             _ => {}
         }
     }
-    let scale = window.scale_factor();
-    if let (Some((from, _)), Some(at)) = (line.grabbed, window.cursor_position()) {
-        let by = at - from;
-        line.travelled |= by.length() > 4.0;
-        if line.travelled
-            && by.length() > 0.5
-            && let WindowPosition::At(place) = window.position
-        {
-            let place = place + (by * scale).round().as_ivec2();
-            window.position = WindowPosition::At(place);
-        }
+    if let WindowPosition::At(place) = window.position {
+        line.cursor -= (place - base).as_vec2() / scale;
     }
 }
 

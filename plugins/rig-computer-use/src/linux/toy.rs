@@ -7,6 +7,7 @@
 mod layer;
 mod listen;
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -56,7 +57,10 @@ pub fn add(app: &mut App) {
         .add_systems(
             Last,
             (
-                begin.run_if(not(resource_exists::<Toy>)),
+                begin
+                    .run_if(not(resource_exists::<Toy>))
+                    .run_if(not(resource_exists::<Reaching>)),
+                meet.run_if(resource_exists::<Reaching>),
                 tend.run_if(resource_exists::<Toy>),
             )
                 .chain()
@@ -86,6 +90,11 @@ struct Toy {
     can_type: bool,
     /// Listened to only while the line is open.
     keyboard: Option<WlKeyboard>,
+    /// What its keys mean is known. Only then does she take them: else nobody could close the line, nor
+    /// type anywhere else.
+    reads: bool,
+    /// What they mean cannot be known, for as long as this line is open.
+    deaf: bool,
 }
 
 /// A surface on its way.
@@ -153,28 +162,67 @@ impl Toy {
         self.sheet = None;
         self.coming = None;
         self.over = false;
+        self.unlisten();
+    }
+
+    /// Lets go of the keyboard.
+    fn unlisten(&mut self) {
+        self.reads = false;
         if let Some(keyboard) = self.keyboard.take() {
             keyboard.release();
         }
     }
 }
 
-/// Connects to the compositor when she is first wanted.
+/// The connection on its way, with what the compositor says on it.
+#[derive(Resource)]
+struct Reaching(Mutex<Receiver<Result<(Layers, Receiver<Told>), String>>>);
+
+/// Connects to the compositor at `socket`, or else to the person's own, on the thread that then listens
+/// to it: one that does not answer holds up nothing else.
+fn reach(socket: Option<PathBuf>, wake: Wake) -> Result<Reaching, String> {
+    let (tell, reached) = channel();
+    let live = move || {
+        let (say, told) = channel();
+        match Layers::connect(socket.as_deref(), say) {
+            Ok((layers, listener, queue)) => {
+                if tell.send(Ok((layers, told))).is_ok() {
+                    wake.wake();
+                    listener.live(queue, &wake);
+                }
+            }
+            Err(why) => {
+                tell.send(Err(why)).ok();
+                wake.wake();
+            }
+        }
+    };
+    thread::Builder::new()
+        .name("fox-screen".to_owned())
+        .spawn(live)
+        .map_err(|why| why.to_string())?;
+    Ok(Reaching(Mutex::new(reached)))
+}
+
+/// Looks for the compositor when she is first wanted.
 fn begin(her: Query<(), Added<FoxWindow>>, wake: Res<Wake>, mut commands: Commands) {
     if her.is_empty() {
         return;
     }
-    let (tell, told) = channel();
-    let begun = Layers::connect(tell).and_then(|(layers, listener, queue)| {
-        let wake = wake.clone();
-        thread::Builder::new()
-            .name("fox-screen".to_owned())
-            .spawn(move || listener.live(queue, &wake))
-            .map_err(|why| why.to_string())?;
-        Ok(layers)
-    });
-    match begun {
-        Ok(layers) => commands.insert_resource(Toy {
+    match reach(None, wake.clone()) {
+        Ok(reaching) => commands.insert_resource(reaching),
+        Err(why) => warn!("no fox: {why}"),
+    }
+}
+
+/// Goes on once the compositor answered.
+fn meet(reaching: Res<Reaching>, mut commands: Commands) {
+    let Ok(reached) = lock(&reaching.0).try_recv() else {
+        return;
+    };
+    commands.remove_resource::<Reaching>();
+    match reached {
+        Ok((layers, told)) => commands.insert_resource(Toy {
             layers,
             told: Mutex::new(told),
             screens: Vec::new(),
@@ -187,6 +235,8 @@ fn begin(her: Query<(), Added<FoxWindow>>, wake: Res<Wake>, mut commands: Comman
             shape: None,
             can_type: false,
             keyboard: None,
+            reads: false,
+            deaf: false,
         }),
         Err(why) => warn!("no fox: this desktop has no place for her: {why}"),
     }
@@ -219,6 +269,17 @@ fn hear(world: &mut World) {
                 }
                 Told::CanType(can) => {
                     toy.can_type = can;
+                    if !can {
+                        // It never speaks again, also when there is another.
+                        toy.unlisten();
+                    }
+                    continue;
+                }
+                Told::Reads(reads) => {
+                    if !reads {
+                        toy.unlisten();
+                    }
+                    (toy.reads, toy.deaf) = (reads, !reads);
                     continue;
                 }
                 Told::Called => {
@@ -226,10 +287,8 @@ fn hear(world: &mut World) {
                     continue;
                 }
                 Told::LetGo => {
-                    if !line(world.get_resource::<Shown>())
-                        && let Some(keyboard) = toy.keyboard.take()
-                    {
-                        keyboard.release();
+                    if !line(world.get_resource::<Shown>()) {
+                        toy.unlisten();
                     }
                     continue;
                 }
@@ -364,7 +423,7 @@ fn hear_one(world: &mut World, toy: &mut Toy, window: Entity, told: Told) {
                 say(world, WindowFocused { window, focused });
             }
         }
-        Told::Screens(_) | Told::CanType(_) | Told::Called | Told::LetGo => {}
+        Told::Screens(_) | Told::CanType(_) | Told::Reads(_) | Told::Called | Told::LetGo => {}
     }
 }
 
@@ -513,6 +572,7 @@ fn tend(
     her: Query<(&Window, Option<&CursorIcon>), With<FoxWindow>>,
     shown: Option<Res<Shown>>,
     mut mouse: ResMut<Mouse>,
+    mut did: MessageWriter<Did>,
 ) {
     let toy = toy.bypass_change_detection();
     let Ok((window, icon)) = her.single() else {
@@ -531,7 +591,12 @@ fn tend(
                 toy.probe(Some(&on), Some(place));
             }
         }
-        if line(shown.as_deref()) && toy.can_type && toy.keyboard.is_none() {
+        if !line(shown.as_deref()) {
+            toy.deaf = false;
+        } else if !toy.can_type || toy.deaf {
+            // Nothing can be written in it, and no key would close it.
+            did.write(Did::Wrote(None));
+        } else if toy.keyboard.is_none() {
             toy.keyboard = Some(toy.layers.keyboard());
         }
         let shape = match icon {
@@ -597,7 +662,7 @@ fn commit(
             .round()
             .as_ivec2(),
         solid: solid.0.clone(),
-        keys: line(shown.as_ref().map(|shown| &**shown)),
+        keys: toy.reads && line(shown.as_ref().map(|shown| &**shown)),
     };
     if last.as_ref() != Some(&asks) {
         let had = last.is_some_and(|last| last.keys);

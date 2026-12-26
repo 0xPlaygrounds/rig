@@ -82,6 +82,13 @@ fn a_dead_key_waits_for_its_letter() {
     assert_eq!(german.read(18, true), letter("É"));
     german.modify([0; 4]);
     assert_eq!(german.read(18, true), letter("e"));
+    // Before Space it is the accent alone, and the next Space is one.
+    german.read(13, true);
+    let (key, text) = german.read(57, true);
+    let accent = text.clone().unwrap_or_default();
+    assert!(!accent.trim().is_empty(), "{text:?}");
+    assert_eq!((key, text), letter(&accent));
+    assert_eq!(german.read(57, true).0, Key::Space);
 }
 
 #[test]

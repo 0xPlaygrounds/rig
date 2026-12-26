@@ -134,7 +134,7 @@ fn go_on(mut app: App) -> AppExit {
 
 /// The graphics card, for as little memory and power as it goes, if one can draw on this desktop. Bevy
 /// looks for one itself, but ends Rig where there is none.
-async fn renderer() -> Option<RenderCreation> {
+pub async fn renderer() -> Option<RenderCreation> {
     let shown = system::canvas().or_else(|| {
         bevy_log::info!("no desktop that has a place for the fox");
         None
