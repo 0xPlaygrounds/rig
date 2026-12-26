@@ -20,7 +20,7 @@ use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
 use crate::log::{self, Kind, PanelState, VoiceLog};
 use crate::roster::{self, Seats};
 use crate::tools::{self, Guard};
-use crate::trace::{self, Trace};
+use crate::trace::Trace;
 
 /// Voice control of rig through a live model: `[voice]` in settings.toml.
 #[derive(Default)]
@@ -106,10 +106,19 @@ const DEFAULT_GATE: u32 = 350;
 impl VoiceTuning {
     /// What `/voice-config` can set: each name and what it does.
     const NAMES: [(&str, &str); 4] = [
-        ("echo_cancel", "on or off: cancel the speaker's echo, so you can speak over a reply on loudspeakers"),
-        ("barge_in", "on or off: keep listening while a reply plays, with nothing cancelled (headphones)"),
+        (
+            "echo_cancel",
+            "on or off: cancel the speaker's echo, so you can speak over a reply on loudspeakers",
+        ),
+        (
+            "barge_in",
+            "on or off: keep listening while a reply plays, with nothing cancelled (headphones)",
+        ),
         ("mute", "on or off: do not play the replies"),
-        ("gate", "0 to 32767: how loud the microphone must be to send anything"),
+        (
+            "gate",
+            "0 to 32767: how loud the microphone must be to send anything",
+        ),
     ];
 
     /// `settings` with what was set here in place of its own.
@@ -129,12 +138,18 @@ impl VoiceTuning {
             (switch(now.echo_cancel), self.echo_cancel.is_some()),
             (switch(now.barge_in), self.barge_in.is_some()),
             (switch(now.mute), self.mute.is_some()),
-            (now.gate.unwrap_or(DEFAULT_GATE).to_string(), self.gate.is_some()),
+            (
+                now.gate.unwrap_or(DEFAULT_GATE).to_string(),
+                self.gate.is_some(),
+            ),
         ];
-        let rows = Self::NAMES.iter().zip(rows).map(|((name, what), (value, set))| {
-            let from = if set { "set here" } else { "settings" };
-            format!("{name} = {value} ({from})  {what}")
-        });
+        let rows = Self::NAMES
+            .iter()
+            .zip(rows)
+            .map(|((name, what), (value, set))| {
+                let from = if set { "set here" } else { "settings" };
+                format!("{name} = {value} ({from})  {what}")
+            });
         let how = "/voice-config NAME VALUE sets one for this session; NAME default returns it to the settings.";
         format!("Voice:\n{}\n{how}", rows.collect::<Vec<_>>().join("\n"))
     }
@@ -150,14 +165,19 @@ impl VoiceTuning {
         };
         let value = words.next();
         if let Some(extra) = words.next() {
-            return Err(format!("/voice-config takes a name and one value, not `{extra}` after them"));
+            return Err(format!(
+                "/voice-config takes a name and one value, not `{extra}` after them"
+            ));
         }
         let known = || Self::NAMES.map(|(name, _)| name).join(", ");
         let switch = |value: Option<&str>| match value {
             Some("on" | "true") => Ok(Some(true)),
             Some("off" | "false") => Ok(Some(false)),
             Some("default") => Ok(None),
-            other => Err(format!("{name} takes on, off or default, not `{}`", other.unwrap_or(""))),
+            other => Err(format!(
+                "{name} takes on, off or default, not `{}`",
+                other.unwrap_or("")
+            )),
         };
         match name {
             "echo_cancel" => self.echo_cancel = switch(value)?,
@@ -167,8 +187,15 @@ impl VoiceTuning {
                 self.gate = match value {
                     Some("default") => None,
                     other => {
-                        let loud = other.and_then(|word| word.parse().ok()).filter(|loud| *loud <= 32_767);
-                        let bad = || format!("gate takes 0 to 32767 or default, not `{}`", other.unwrap_or(""));
+                        let loud = other
+                            .and_then(|word| word.parse().ok())
+                            .filter(|loud| *loud <= 32_767);
+                        let bad = || {
+                            format!(
+                                "gate takes 0 to 32767 or default, not `{}`",
+                                other.unwrap_or("")
+                            )
+                        };
                         Some(loud.ok_or_else(bad)?)
                     }
                 }
@@ -403,7 +430,7 @@ fn reconcile(world: &mut World) {
         _ => Trace::default(),
     };
     let record = voice_dir.filter(|_| settings.record);
-    let record = record.map(|dir| dir.join(format!("mic-{}.wav", trace::now_ms())));
+    let record = record.map(|dir| dir.join(format!("mic-{}.wav", rig_harness::rig_core::now_ms())));
     let model = model
         .clone()
         .unwrap_or_else(|| provider.default_model().to_owned());
@@ -488,7 +515,10 @@ fn refuse(world: &mut World, agent: Option<Entity>, why: String) {
 fn pump(world: &mut World) {
     // A terminal backlog still belongs to the screen that received it. Don't
     // switch that screen out from under the remainder of a terminal frame.
-    if world.get_resource::<rig_tui::PendingInput>().is_some_and(|input| !input.0.is_empty()) {
+    if world
+        .get_resource::<rig_tui::PendingInput>()
+        .is_some_and(|input| !input.0.is_empty())
+    {
         world.resource::<Wake>().wake();
         return;
     }
@@ -525,7 +555,10 @@ fn pump(world: &mut World) {
             Up::ClaimCheck(text) => {
                 let selected = roster::selection(world);
                 let live = world.resource::<Live>();
-                live.trace.record("claim_check", serde_json::json!({"said": text, "selected": selected}));
+                live.trace.record(
+                    "claim_check",
+                    serde_json::json!({"said": text, "selected": selected}),
+                );
                 let told = format!(
                     "{FROM_RIG} You said: \"{text}\". You made no tool call in that reply, so \
                      nothing was done. {selected} If the person asked for that action, call the \
@@ -607,7 +640,10 @@ pub(crate) const FROM_RIG: &str = "[From rig, not spoken by the person]";
 fn tell_turn_end(
     settled: On<Add<Settled>>,
     turns: Query<(&TurnOutcome, &ForAgent)>,
-    (background, parents): (rig_harness::rig_ecs::turn::BackgroundWork, Query<&SpawnedBy>),
+    (background, parents): (
+        rig_harness::rig_ecs::turn::BackgroundWork,
+        Query<&SpawnedBy>,
+    ),
     agents: Query<(&AgentId, &Name), With<Agent>>,
     live: Res<Live>,
     seats: Res<Seats>,
@@ -656,7 +692,10 @@ fn tell_turn_end(
             format!("{FROM_RIG} {who} stopped."),
         ),
     };
-    if background.owners().any(|owner| parents.iter_ancestors(owner).last().unwrap_or(owner) == agent) {
+    if background
+        .owners()
+        .any(|owner| parents.iter_ancestors(owner).last().unwrap_or(owner) == agent)
+    {
         let remaining = "A tool is still running in the background.";
         note(
             &live,
@@ -686,7 +725,9 @@ struct Waiting {
 
 impl Waiting {
     fn next(&self) -> Option<SystemTime> {
-        [30, 120].get(self.reminders).map(|&s| self.opened + Duration::from_secs(s))
+        [30, 120]
+            .get(self.reminders)
+            .map(|&s| self.opened + Duration::from_secs(s))
     }
 }
 
@@ -726,18 +767,30 @@ fn tell_changes_at(world: &mut World, now: SystemTime) {
     }
     let open = roster::questions(world);
     world.resource_scope(|world, mut live: Mut<Live>| {
-        live.questions.retain(|entity, _| open.iter().any(|q| q.entity == *entity));
+        live.questions
+            .retain(|entity, _| open.iter().any(|q| q.entity == *entity));
         for q in open {
             let waiting = live.questions.entry(q.entity).or_insert_with(|| {
                 let shown = q.describe(world);
                 news.push((shown.clone(), format!("{FROM_RIG} {shown}")));
-                Waiting { opened: now, reminders: 0, open: Arc::new(()) }
+                Waiting {
+                    opened: now,
+                    reminders: 0,
+                    open: Arc::new(()),
+                }
             });
             if waiting.next().is_some_and(|at| now >= at) {
                 waiting.reminders += 1;
                 let open = Arc::downgrade(&waiting.open);
-                let ask = world.get::<Ask>(q.entity).map(tools::question).unwrap_or_default();
-                let shown = format!("{} still waits for the person's answer to question {}: {ask}", q.who(world), q.id);
+                let ask = world
+                    .get::<Ask>(q.entity)
+                    .map(tools::question)
+                    .unwrap_or_default();
+                let shown = format!(
+                    "{} still waits for the person's answer to question {}: {ask}",
+                    q.who(world),
+                    q.id
+                );
                 let text = format!("{FROM_RIG} {shown} Ask the person again in a few words.");
                 if let Some(Ok(handle)) = live.session.as_ref().map(|(_, handle)| handle.lock()) {
                     handle.send(Down::Reminder { text, open });
@@ -747,7 +800,10 @@ fn tell_changes_at(world: &mut World, now: SystemTime) {
         }
         // Wake even a sleeping front, without attaching timers to harness questions.
         let next = live.questions.values().filter_map(Waiting::next).min();
-        let armed = live.question_wake.and_then(|e| world.get::<WakeAt>(e)).map(|w| w.0);
+        let armed = live
+            .question_wake
+            .and_then(|e| world.get::<WakeAt>(e))
+            .map(|w| w.0);
         if armed != next {
             if let Some(alarm) = live.question_wake.take() {
                 world.despawn(alarm);
