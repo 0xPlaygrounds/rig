@@ -114,7 +114,7 @@ fn main() -> rig_harness::prelude::AppExit {
                     }
                     let took = asked.elapsed();
                     longest = longest.max(took);
-                    if took > Duration::from_millis(40) {
+                    if took > Duration::from_millis(100) {
                         stalls.push(format!("{took:.0?} at {:.0?}", begun.elapsed()));
                     }
                     std::thread::sleep(Duration::from_millis(5));
