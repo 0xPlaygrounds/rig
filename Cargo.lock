@@ -10719,9 +10719,6 @@ version = "0.48.0-rc.3"
 dependencies = [
  "anyhow",
  "rig",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -13633,7 +13630,6 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
