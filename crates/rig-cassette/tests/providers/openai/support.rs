@@ -110,6 +110,47 @@ where
     .await
 }
 
+/// Runs `test_body` on `route` against `app`, a server on this machine that
+/// stands in for a reply shape no configured endpoint sends. Only recording
+/// reaches the server, and it stops with the test's runtime.
+pub(super) async fn with_openai_local_server_cassette<F, Fut>(
+    spec: impl Into<CassetteSpec>,
+    route: Route,
+    app: axum::Router,
+    test_body: F,
+) where
+    F: FnOnce(OpenAiModels) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the local OpenAI-compatible server should bind");
+    let addr = listener
+        .local_addr()
+        .expect("the local OpenAI-compatible server should have an address");
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .await
+            .expect("the local OpenAI-compatible server should run");
+    });
+    crate::provider_support::run_cassette(
+        "openai",
+        spec,
+        &format!("http://{addr}/v1"),
+        false,
+        |cassette| {
+            OpenAiModels::new(
+                OpenAIConfig::new("dummy-openai-compatible-key")
+                    .with_base_url(cassette.base_url())
+                    .with_route(route),
+                rig_test_support::cassettes::local_http(),
+            )
+        },
+        test_body,
+    )
+    .await;
+}
+
 pub(super) async fn with_openai_completions_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
