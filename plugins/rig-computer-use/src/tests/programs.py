@@ -15,7 +15,11 @@ from gi.repository import Gdk, GLib, Gtk
 
 kind, file = sys.argv[1:]
 # The glow of the fox is told by its colour, which light behind it would hide.
-Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+colours = Gtk.CssProvider()
+colours.load_from_data(b"* { background: #181818; color: #dddddd; }")
+Gtk.StyleContext.add_provider_for_screen(
+    Gdk.Screen.get_default(), colours, Gtk.STYLE_PROVIDER_PRIORITY_USER
+)
 window = Gtk.Window(title=f"{kind} {os.path.basename(file)}")
 window.set_decorated(False)
 window.connect("destroy", Gtk.main_quit)
