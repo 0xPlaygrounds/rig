@@ -27,8 +27,8 @@ pub fn resample(samples: &[i16], from: u32, to: u32) -> Vec<i16> {
 }
 
 #[derive(Default)]
-struct Shared {
-    samples: VecDeque<i16>,
+pub(crate) struct Shared {
+    pub(crate) samples: VecDeque<i16>,
     failed: Option<String>,
 }
 
@@ -37,10 +37,21 @@ pub struct Device {
     /// Samples a second of the device.
     pub rate: u32,
     shared: Arc<Mutex<Shared>>,
-    _stream: cpal::Stream,
+    _stream: Option<cpal::Stream>,
 }
 
 impl Device {
+    /// A device with nothing behind it but what the test `shared` with it.
+    #[cfg(test)]
+    pub(crate) fn pretend(rate: u32, shared: &Arc<Mutex<Shared>>) -> Self {
+        let shared = shared.clone();
+        Self {
+            rate,
+            shared,
+            _stream: None,
+        }
+    }
+
     fn shared(&self) -> Result<MutexGuard<'_, Shared>, String> {
         let shared = self.shared.lock();
         let shared = shared.map_err(|_| "the audio thread panicked".to_owned())?;
@@ -104,7 +115,7 @@ pub fn microphone() -> Result<Device, String> {
     Ok(Device {
         rate,
         shared,
-        _stream: stream,
+        _stream: Some(stream),
     })
 }
 
@@ -132,7 +143,7 @@ pub fn speaker() -> Result<Device, String> {
     Ok(Device {
         rate,
         shared,
-        _stream: stream,
+        _stream: Some(stream),
     })
 }
 
@@ -181,6 +192,32 @@ pub fn read_wav(path: &Path) -> Result<(Vec<i16>, u32), String> {
     Ok((samples, rate))
 }
 
+/// The header of a 16-bit mono PCM WAV file of `size` bytes of samples.
+fn wav_header(rate: u32, size: u32) -> Vec<u8> {
+    let mut header = Vec::with_capacity(44);
+    header.extend_from_slice(b"RIFF");
+    header.extend_from_slice(&size.saturating_add(36).to_le_bytes());
+    header.extend_from_slice(b"WAVEfmt ");
+    header.extend_from_slice(&16_u32.to_le_bytes());
+    header.extend_from_slice(&1_u16.to_le_bytes());
+    header.extend_from_slice(&1_u16.to_le_bytes());
+    header.extend_from_slice(&rate.to_le_bytes());
+    header.extend_from_slice(&(rate * 2).to_le_bytes());
+    header.extend_from_slice(&2_u16.to_le_bytes());
+    header.extend_from_slice(&16_u16.to_le_bytes());
+    header.extend_from_slice(b"data");
+    header.extend_from_slice(&size.to_le_bytes());
+    header
+}
+
+/// `samples` as a 16-bit mono PCM WAV file.
+pub(crate) fn wav(samples: &[i16], rate: u32) -> Vec<u8> {
+    let size = u32::try_from(samples.len() * 2).unwrap_or(u32::MAX);
+    let mut file = wav_header(rate, size);
+    file.extend(samples.iter().flat_map(|sample| sample.to_le_bytes()));
+    file
+}
+
 /// A 16-bit mono PCM WAV file written as the samples come. Its header says
 /// how long it is once it is dropped; a file never closed still plays.
 pub struct WavWriter {
@@ -194,20 +231,7 @@ impl WavWriter {
             std::fs::create_dir_all(parent)?;
         }
         let mut file = std::fs::File::create(path)?;
-        let mut header = Vec::with_capacity(44);
-        header.extend_from_slice(b"RIFF");
-        header.extend_from_slice(&u32::MAX.to_le_bytes());
-        header.extend_from_slice(b"WAVEfmt ");
-        header.extend_from_slice(&16_u32.to_le_bytes());
-        header.extend_from_slice(&1_u16.to_le_bytes());
-        header.extend_from_slice(&1_u16.to_le_bytes());
-        header.extend_from_slice(&rate.to_le_bytes());
-        header.extend_from_slice(&(rate * 2).to_le_bytes());
-        header.extend_from_slice(&2_u16.to_le_bytes());
-        header.extend_from_slice(&16_u16.to_le_bytes());
-        header.extend_from_slice(b"data");
-        header.extend_from_slice(&u32::MAX.to_le_bytes());
-        file.write_all(&header)?;
+        file.write_all(&wav_header(rate, u32::MAX))?;
         Ok(Self { file, bytes: 0 })
     }
 

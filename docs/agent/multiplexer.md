@@ -1,6 +1,6 @@
 # The agent multiplexer
 
-`rig_voice::MultiplexerPlugin` provides the terminal controls. `VoicePlugin` includes it. The keyboard and the voice operator control the same agents in one ECS world.
+`rig_voice::MultiplexerPlugin` provides the terminal controls. `VoicePlugin` includes it. On a call you speak to agent 33, the orchestrator, whichever agent is on screen; the keyboard goes to the one on screen. Both control the same agents in one ECS world.
 
 The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you talk to, with its own number, name and directory. A **pane** is a sub-agent of the agent on screen. A **workspace** is a whole rig, held on this machine by `rig-hold` and shown in this one by `rig-workspaces`; `{` and `}` move between them, `w` lists them and `W` returns to this rig.
 
@@ -17,14 +17,14 @@ The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you
 ## Rename an agent
 
 - Run `/agent rename NAME` to rename the agent on screen. A sub-agent on screen is renamed itself, not the agent it belongs to.
-- Run `/agent rename 2 NAME` to rename agent 2 from anywhere. A leading number is an address only when a name follows it. Say **“Rename agent two to billing.”** and the operator calls `rename_agent` with the explicit number.
+- Run `/agent rename 2 NAME` to rename agent 2 from anywhere. A leading number is an address only when a name follows it. Say **“Rename agent two to billing.”** and 33 calls `rename_agent` with the explicit number.
 - The name is a label. The number, the agent id, running work, drafts and history do not change, and messages between agents keep using ids. The new name is saved with the session and shown in the bar, `/agent`, the list of agents to choose from and `/agents`.
 - A name is one line of at most 40 characters with a letter in it, so it cannot be mistaken for an agent number. A refusal changes nothing.
 
 ## Close an agent
 
-- Press **Ctrl+B x** or **F9**, or run `/agent close`, to close the agent on screen. It asks first: `y` closes it, `n` or Esc cancels. Use `/agent close 2` to address an agent directly, even in the background.
-- Say **“Close agent two.”** The operator calls `close_agent` with the explicit number. This is not `stop_turn`, `/quit` or deletion of the session.
+- Press **Ctrl+B x** or **F9**, or run `/agent close`, to close the agent on screen. Nothing asks first. The orchestrator, agent 33, stays open. Use `/agent close 2` to address an agent directly, even in the background.
+- Say **“Close agent two.”** 33 calls `close_agent` with the explicit number. This is not `stop_turn`, `/quit` or deletion of the session.
 - A number identifies a top-level agent. Closing it retires the whole idle tree, including finished workers. If you are viewing a sub-agent, the agent it belongs to is the one closed, not just that sub-agent. `/agents --all` lists retained agents, not retired ones.
 - A refusal leaves the tree and focus intact. Resolve outstanding questions, send or clear drafts, and wait for pending work or explicitly stop it before retrying. Closing never implies permission to stop work. The last agent stays open.
 - Closing a background agent leaves the exact shown agent alone. If the shown agent belongs to the closed tree, focus goes to the next higher live number, or the previous lower one at the end. Numbers are not compacted or recycled. The voice session stays connected.
@@ -41,7 +41,7 @@ Rig session                         Zellij session
       agent owns effects                  program runs in a PTY
       agent has a conversation            pane has terminal state and scrollback
   view shows an agent                 client focuses a tab and pane
-  operator addresses an agent         action can name a tab or pane ID
+  33 addresses an agent               action can name a tab or pane ID
 ```
 
 | Concept | Zellij source and meaning | Rig equivalent or deliberate difference |

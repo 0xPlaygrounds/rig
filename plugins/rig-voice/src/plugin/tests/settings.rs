@@ -56,6 +56,9 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
         script: Some("missing.jsonl".into()),
         ..VoiceSettings::default()
     };
+    let boss = |app: &mut App| {
+        spawn_root(app.world_mut(), ORCHESTRATOR_ID.clone());
+    };
     let (mut app, _) = started(script(Some("gemni")), None);
     app.world_mut().resource_mut::<VoiceWanted>().open = true;
     reconcile(app.world_mut());
@@ -66,6 +69,14 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
 
     for (named, provider) in [(None, Provider::OpenAi), (Some("google"), Provider::Gemini)] {
         let (mut app, _) = started(script(named), None);
+        app.world_mut().resource_mut::<VoiceWanted>().open = true;
+        reconcile(app.world_mut());
+        // There is nobody to call without 33.
+        assert!(app.world().resource::<Live>().session.is_none());
+        let said = notices(&mut app);
+        assert!(said.contains("agent 33"), "{said}");
+
+        boss(&mut app);
         app.world_mut().resource_mut::<VoiceWanted>().open = true;
         reconcile(app.world_mut());
         let live = app.world().resource::<Live>();

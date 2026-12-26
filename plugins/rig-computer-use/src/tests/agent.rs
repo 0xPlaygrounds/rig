@@ -24,6 +24,7 @@ use crate::call::Hold;
 use crate::computer::{self, Computer};
 use crate::desk::Place;
 use crate::fox::Mood;
+use crate::person::QUIET;
 use crate::screen::{Picture, Wait, first, folder, make, png, rows, shown_size};
 use crate::system::Host;
 
@@ -58,7 +59,7 @@ impl Agent {
         let args: ActArgs = serde_json::from_value(args).map_err(|why| why.to_string())?;
         let told = self.told.clone();
         let taken = move || told.store(true, Ordering::Relaxed);
-        let done = computer::act(&self.hold, &args, &self.host, taken);
+        let done = computer::act(&self.hold, &args, &self.host, None, taken);
         done.map(|output| output.render())
     }
 
@@ -164,6 +165,7 @@ pub fn glows(picture: &Picture, mood: Mood) -> bool {
     match mood {
         Mood::Stopped | Mood::Acting => red > blue * 3 / 2,
         Mood::Looking | Mood::Thinking => blue > red * 5 / 4,
+        Mood::Resting => false,
     }
 }
 
@@ -283,19 +285,28 @@ pub fn touches(agent: Agent, [elsewhere, hand]: [&(dyn Fn() + Sync); 2], all: &s
     });
 
     // While someone is busy, it does not begin.
-    let agent = Agent::new(&host);
-    let busy = AtomicBool::new(true);
-    let refused = thread::scope(|scope| {
-        scope.spawn(|| {
-            while busy.load(Ordering::Relaxed) {
-                hand();
-                thread::sleep(Duration::from_millis(30));
-            }
-        });
-        thread::sleep(Duration::from_millis(200));
-        let refused = agent.does(json!({"action": "look"})).err();
-        busy.store(false, Ordering::Relaxed);
-        refused.unwrap_or_default()
+    let refused = until("a hand that never rests", || {
+        let agent = Agent::new(&host);
+        let busy = AtomicBool::new(true);
+        thread::scope(|scope| {
+            let rests = scope.spawn(|| {
+                let mut longest = Duration::ZERO;
+                while busy.load(Ordering::Relaxed) {
+                    hand();
+                    let rests = Instant::now();
+                    thread::sleep(Duration::from_millis(30));
+                    longest = longest.max(rests.elapsed());
+                }
+                longest
+            });
+            thread::sleep(Duration::from_millis(200));
+            let refused = agent.does(json!({"action": "look"})).err();
+            busy.store(false, Ordering::Relaxed);
+            // On a slow machine it may rest, and an agent that begins then is right to.
+            let rested = rests.join().ok()? >= QUIET / 2;
+            let refused = refused.unwrap_or_default();
+            (!rested || refused.contains("the user is using")).then_some(refused)
+        })
     });
     assert!(refused.contains("the user is using the mouse"), "{refused}");
 }

@@ -219,6 +219,23 @@ pub enum Purpose<'a> {
     Stty,
 }
 
+/// Whether this runs in someone's session at the Mac's own screen. Over SSH windows would open there
+/// too, far from who asked for them. In a tmux it goes by where that was started.
+#[cfg(target_os = "macos")]
+pub fn at_screen() -> bool {
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SessionGetInfo(session: u32, id: *mut u32, attributes: *mut u32) -> i32;
+    }
+    /// The session of the program that asks, and what one at the screen has.
+    const CALLER: u32 = u32::MAX;
+    const GRAPHIC: u32 = 0x10;
+    let (mut id, mut attributes) = (0, 0);
+    // SAFETY: as declared in AuthSession.h, with places to write to that outlive the call.
+    let failed = unsafe { SessionGetInfo(CALLER, &mut id, &mut attributes) };
+    failed == 0 && attributes & GRAPHIC != 0
+}
+
 /// The graphical display inherited by the agent, in winit's preference order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Display {

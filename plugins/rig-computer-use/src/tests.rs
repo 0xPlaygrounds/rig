@@ -1,8 +1,9 @@
 //! What every system shares, and in `linux` and `macos` the real thing on each.
 
-mod agent;
+pub mod agent;
+mod fox;
 #[cfg(target_os = "linux")]
-mod linux;
+pub mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 mod settling;
@@ -16,7 +17,7 @@ use crate::screen::{Picture, shown_size};
 /// The size of the pictures here.
 const SIZE: [u32; 2] = [1280, 800];
 
-fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
+pub fn until<T>(what: &str, mut found: impl FnMut() -> Option<T>) -> T {
     let begun = Instant::now();
     loop {
         if let Some(found) = found() {

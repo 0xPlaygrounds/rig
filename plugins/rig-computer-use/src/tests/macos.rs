@@ -4,6 +4,8 @@
 
 use std::fs;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,19 +14,27 @@ use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_core_graphics::{
     CGEvent, CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton,
 };
+use rig_harness::rig_tools::process::Process;
 use rig_harness_test_support::scratch_dir;
 use serde_json::json;
 
-use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
+use super::agent::{Agent, camera, fox, glows, in_rig, keep, run, sees_as_in, touches};
+use super::fox::{Person, calls_33, costs, example};
 use super::until;
 use crate::act::unchanged;
 use crate::desk::Place;
 use crate::fox::{MARGIN, Mood, SCALE, SIDE};
-use crate::screen::Wait;
+use crate::input::Input;
+use crate::screen::{Wait, lock, shown_size};
 use crate::system::windows::{Info, all};
-use crate::system::{Element, Host};
+use crate::system::{Element, Hands, Host};
+
+mod panel;
+mod window;
 
 const NOTE: &str = "note.txt";
+/// Held by the test that uses the screen.
+static SCREEN: Mutex<()> = Mutex::new(());
 
 /// Someone else's hand on the mouse.
 fn nudge() {
@@ -81,6 +91,7 @@ fn a_mac_is_used_until_someone_touches_it() {
         println!("skipped: it takes over the screen; RIG_DESKTOP=required runs it");
         return;
     }
+    let _alone = lock(&SCREEN);
     let scratch = scratch_dir("mac");
     let note = scratch.join(NOTE);
     assert!(fs::write(&note, "").is_ok());
@@ -149,7 +160,122 @@ fn a_mac_is_used_until_someone_touches_it() {
         "/usr/bin/killall",
         &["-KILL", "TextEdit", "Calculator"],
     );
+    let third = scratch.join("third.txt");
+    assert!(fs::write(&third, "").is_ok());
+    let file = third.to_string_lossy();
+    run(&Host, "/usr/bin/open", &["-a", "TextEdit", &file]);
+    window("third.txt");
+    thread::sleep(Duration::from_secs(2));
+    let size = shown_size(camera(&Host).size);
+    let person = Person {
+        input: &Mutex::new(Input::new(Hands::theirs(), size, None)),
+        title: "third.txt",
+        file: &third,
+        save: "cmd+s",
+        key: Some("ctrl+alt+cmd+space"),
+    };
+    let told = scratch.join("told");
+    let rig = in_a_terminal(&scratch, &[format!("RIG_FOX_TOLD={}", told.display())], "");
+    calls_33(&Host, &person, ("mac", &told), &nudge);
+    // Its terminal goes, and she with it.
+    assert!(rig.is_some_and(|mut rig| rig.kill().is_ok()));
+    until("her to go", || fox(&camera(&Host)).is_none().then_some(()));
+    run(&Host, "/usr/bin/killall", &["-KILL", "TextEdit"]);
     fs::remove_dir_all(&scratch).ok();
+}
+
+/// Rig in a terminal and in its own window, with her and without.
+#[test]
+fn what_the_fox_costs() {
+    if std::env::var_os("RIG_DESKTOP").is_none() {
+        println!("skipped: it takes over the screen; RIG_DESKTOP=required runs it");
+        return;
+    }
+    let _screen = lock(&SCREEN);
+    for (kind, window, fox) in [
+        ("a terminal alone", false, false),
+        ("a terminal and the fox", false, true),
+        ("a window alone", true, false),
+        ("a window and the fox", true, true),
+    ] {
+        let scratch = scratch_dir("costs");
+        let rig = Mutex::new(None);
+        let start = |keeps: &[String]| {
+            let mut keeps = keeps.to_vec();
+            keeps.extend((!fox).then(|| "RIG_NO_FOX=1".to_owned()));
+            let shows = if window { "--window" } else { "" };
+            *lock(&rig) = in_a_terminal(&scratch, &keeps, shows);
+        };
+        let pid = || {
+            let example = example();
+            let found = run(&Host, "/usr/bin/pgrep", &["-x", "fox"]);
+            println!("{} runs as {found}", example.display());
+            found.lines().next()?.trim().parse().ok()
+        };
+        costs(&Host, kind, &start, &scratch.join("stalls"), &pid);
+        if let Some(rig) = lock(&rig).as_mut() {
+            assert!(rig.kill().is_ok());
+        }
+        thread::sleep(Duration::from_secs(2));
+        fs::remove_dir_all(&scratch).ok();
+    }
+}
+
+/// Over SSH, with someone at the screen of the same Mac: it is not theirs who logged in.
+#[test]
+fn there_is_no_fox_over_ssh() {
+    if std::env::var_os("RIG_SSH").is_none() {
+        println!("skipped: RIG_SSH is the command that logs in to this Mac");
+        return;
+    }
+    let _screen = lock(&SCREEN);
+    let scratch = scratch_dir("ssh");
+    let told = scratch.join("told");
+    let line = line(
+        &scratch,
+        &[format!("RIG_FOX_TOLD='{}'", told.display())],
+        "",
+    );
+    let rig = starts("/bin/sh", &["-c", "exec $RIG_SSH -tt \"$0\"", &line]);
+    until("Rig over SSH", || told.exists().then_some(()));
+    // At the screen she is there well before that.
+    thread::sleep(Duration::from_secs(5));
+    let seen = camera(&Host);
+    keep("50-over-ssh.png", &seen);
+    assert_eq!(fox(&seen), None);
+    assert!(rig.is_some_and(|mut rig| rig.kill().is_ok()));
+    fs::remove_dir_all(&scratch).ok();
+}
+
+/// What a shell is told to start the example in a terminal.
+fn line(scratch: &Path, keeps: &[String], args: &str) -> String {
+    format!(
+        "stty rows 40 cols 120; RIG_HOME='{}' {} exec '{}' {args}",
+        scratch.join("home").display(),
+        keeps.join(" "),
+        example().display()
+    )
+}
+
+/// The example with `args`, started in a terminal as Rig is on a Mac.
+fn in_a_terminal(scratch: &Path, keeps: &[String], args: &str) -> Option<Process> {
+    let line = line(scratch, keeps, args);
+    starts(
+        "/usr/bin/script",
+        &["-q", "/dev/null", "/bin/sh", "-c", &line],
+    )
+}
+
+fn starts(program: &str, args: &[&str]) -> Option<Process> {
+    let mut command = Command::new(program);
+    command
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let started = Process::start_with_stdio(command);
+    assert!(started.is_ok(), "{:?}", started.err());
+    started.ok()
 }
 
 /// Typing, shortcuts, clicks, a drag and scrolling, by what TextEdit saves.
@@ -258,12 +384,10 @@ fn editor(agent: &Agent, note: &Path) {
     );
     agent.keep("04-scrolled-up.png");
     agent.done(json!({"action": "scroll", "at": middle, "amount": 50}));
-    let (now, _) = look();
-    assert_eq!(
-        unchanged([&then, &now], size, text, far),
-        Ok(true),
-        "back down"
-    );
+    until("the lines back down", || {
+        let (now, _) = look();
+        (unchanged([&then, &now], size, text, far) == Ok(true)).then_some(())
+    });
     saves(&lines.concat());
     let zoomed = agent.done(json!({"action": "look", "region": [text[0], text[1], 160, 100]}));
     assert!(zoomed.contains("8 times as large"), "{zoomed:.300}");

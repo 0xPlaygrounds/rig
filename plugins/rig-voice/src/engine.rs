@@ -122,7 +122,7 @@ pub struct Config {
     pub gate: u32,
     /// OpenAI audio.input.turn_detection, default semantic VAD.
     pub turn_detection: Option<serde_json::Map<String, Value>>,
-    /// Reconcile interrupted requests for the operator, not a test caller.
+    /// Reconcile interrupted requests for 33, not a test caller.
     pub recover_bursts: bool,
     /// End the session after this long with nothing heard, said or called.
     pub idle_close: Option<Duration>,
@@ -166,14 +166,9 @@ pub enum Down {
         id: u64,
         output: String,
     },
-    /// Text for the model that the person did not say, such as news of
-    /// the agent's turn. The model answers it aloud.
+    /// Text for the model that the person did not say, such as what they
+    /// typed or news of an agent's turn. The model answers it aloud.
     Note(String),
-    /// Discard this note if its question closes before the line goes quiet.
-    Reminder {
-        text: String,
-        open: std::sync::Weak<()>,
-    },
     Stop,
 }
 
@@ -753,8 +748,7 @@ where
                             active_at = now;
                         }
                     }
-                    Ok(Down::Note(note)) => notes.push_back((note, None)),
-                    Ok(Down::Reminder { text, open }) => notes.push_back((text, Some(open))),
+                    Ok(Down::Note(note)) => notes.push_back(note),
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
                         if !stopping {
                             stopping = true;
@@ -822,14 +816,13 @@ where
                 && let Some(action) = burst.settle(trace)
             {
                 match action {
-                    FollowUp::Recover(note) => notes.push_front((note, None)),
+                    FollowUp::Recover(note) => notes.push_front(note),
                     FollowUp::Check(text) => tell(Up::ClaimCheck(text)),
                 }
             }
             if quiet
                 && !stopping
-                && let Some((note, open)) = notes.pop_front()
-                && open.is_none_or(|token| token.upgrade().is_some())
+                && let Some(note) = notes.pop_front()
             {
                 trace.record("note_sent", json!({"text": note}));
                 // The answer to it takes a moment to begin.

@@ -14,17 +14,18 @@ use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
 use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
+use super::fox::{Person, calls_33, costs, example};
 use super::until;
 use crate::act::unchanged;
 use crate::call::Hold;
-use crate::desk::Place;
+use crate::desk::{Place, open};
 use crate::fox::Mood;
 use crate::input::chord;
 use crate::screen::{Picture, Wait, lock};
 use crate::tool::act;
 use crate::virtual_desktop::{Desktop, Drawn, SIZE, quote};
 
-fn installed() -> bool {
+pub fn installed() -> bool {
     let has = |program: &str| {
         let mut which = Command::new("sh");
         which.args(["-c", &format!("command -v {program}")]);
@@ -72,11 +73,12 @@ fn done(hold: &Hold<Desktop>, args: Value) -> String {
 
 /// How many processes were started for the desktop in `dir`.
 fn inside(dir: &Path) -> usize {
-    let dir = dir.to_string_lossy();
+    // With what follows it: another's name may begin with this one's.
+    let dir = format!("{}/", dir.display());
     let running = fs::read_dir("/proc").into_iter().flatten().flatten();
     let environment = running.filter_map(|process| fs::read(process.path().join("environ")).ok());
     environment
-        .filter(|env| String::from_utf8_lossy(env).contains(&*dir))
+        .filter(|env| String::from_utf8_lossy(env).contains(&dir))
         .count()
 }
 
@@ -291,14 +293,15 @@ fn the_processor_draws_where_no_graphics_card_does() {
     assert!(shown.is_ok_and(|(drawn, picture)| drawn == Drawn::Cpu && is_blue(&picture)));
 }
 
-/// A window's place on the desktop, below its tab.
-fn frame(desktop: &Desktop, named: &str) -> [u32; 2] {
-    fn find(node: &Value, named: &str) -> Option<[u64; 2]> {
+/// A window's place on the desktop, below its tab, and its size.
+fn frame(desktop: &Desktop, named: &str) -> [u32; 4] {
+    fn find(node: &Value, named: &str) -> Option<[u64; 4]> {
         let is = |name: &Value| name.as_str().is_some_and(|name| name.contains(named));
         if node.get("pid").is_some() && node.get("name").is_some_and(is) {
             let side = |of: &str, side: &str| node.get(of)?.get(side)?.as_u64();
             let at = |way: &str| Some(side("rect", way)? + side("window_rect", way)?);
-            return Some([at("x")?, at("y")?]);
+            let [wide, high] = ["width", "height"].map(|way| side("window_rect", way));
+            return Some([at("x")?, at("y")?, wide?, high?]);
         }
         let children = node.get("nodes").and_then(Value::as_array);
         children
@@ -316,14 +319,14 @@ fn frame(desktop: &Desktop, named: &str) -> [u32; 2] {
 }
 
 /// One of the programs in `programs.py`, on the desktop.
-struct Program<'a> {
+pub struct Program<'a> {
     desktop: &'a Desktop,
-    title: String,
+    pub title: String,
     file: PathBuf,
 }
 
 impl<'a> Program<'a> {
-    fn new(desktop: &'a Desktop, kind: &str, file: &Path) -> Self {
+    pub fn new(desktop: &'a Desktop, kind: &str, file: &Path) -> Self {
         assert!(fs::write(file, "").is_ok());
         let name = file.file_name().unwrap_or_default().to_string_lossy();
         Self {
@@ -333,7 +336,7 @@ impl<'a> Program<'a> {
         }
     }
 
-    fn argv(&self) -> [String; 4] {
+    pub fn argv(&self) -> [String; 4] {
         let script = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/programs.py");
         let kind = self.title.split(' ').next().unwrap_or_default();
         let file = self.file.to_string_lossy().into_owned();
@@ -346,23 +349,25 @@ impl<'a> Program<'a> {
     }
 
     /// Where a part of it is on the desktop, and its size.
-    fn part(&self, name: &str) -> [u32; 4] {
-        let [left, top] = frame(self.desktop, &self.title);
+    pub fn part(&self, name: &str) -> [u32; 4] {
+        let [left, top, wide, high] = frame(self.desktop, &self.title);
         let [x, y, width, height] = until(name, || {
             let places = format!("{}.places", self.file.display());
             let places: Value = serde_json::from_str(&fs::read_to_string(places).ok()?).ok()?;
-            serde_json::from_value::<[u32; 4]>(places.get(name)?.clone()).ok()
+            let of = |name| serde_json::from_value::<[u32; 4]>(places.get(name)?.clone()).ok();
+            // Its parts are elsewhere for a moment, while it is not yet as large as it was made.
+            of(name).filter(|_| of("window") == Some([0, 0, wide, high]))
         });
         [left + x, top + y, width, height]
     }
 
-    fn middle(&self, name: &str) -> [u32; 2] {
+    pub fn middle(&self, name: &str) -> [u32; 2] {
         let [x, y, width, height] = self.part(name);
         [x + width / 2, y + height / 2]
     }
 
     /// Waits until its file holds `expected`.
-    fn holds(&self, expected: &str) {
+    pub fn holds(&self, expected: &str) {
         let begun = Instant::now();
         let read = || fs::read_to_string(&self.file).unwrap_or_default();
         while read() != expected && begun.elapsed() < Duration::from_secs(5) {
@@ -483,6 +488,220 @@ fn a_linux_computer_is_used_until_someone_touches_it() {
     fs::remove_dir_all(&scratch).ok();
 }
 
+/// In Rig's own window, which is then behind the editor.
+#[test]
+fn agent_33_is_written_to_through_the_fox() {
+    fox_of("window", &|example| vec![example, "--window".to_owned()]);
+}
+
+/// In a terminal, where Rig has no window but hers.
+#[test]
+fn agent_33_is_written_to_from_a_terminals_fox() {
+    fox_of("terminal", &|example| {
+        vec!["foot".to_owned(), "-e".to_owned(), example]
+    });
+}
+
+/// A compositor that takes a program in and says nothing, and a computer without a graphics card.
+#[test]
+fn rig_goes_on_where_the_fox_has_no_place() {
+    if !installed() {
+        println!("skipped: needs a virtual desktop's programs");
+        return;
+    }
+    let started = Desktop::start(|| {});
+    assert!(started.is_ok(), "{:?}", started.err());
+    let Ok(desktop) = started else {
+        return;
+    };
+    let scratch = scratch_dir("placeless");
+    let socket = scratch.join("socket");
+    let silent = std::os::unix::net::UnixListener::bind(&socket);
+    assert!(silent.is_ok(), "{:?}", silent.err());
+    for (kind, without) in [
+        ("silent", format!("WAYLAND_DISPLAY={}", socket.display())),
+        ("cardless", "VK_DRIVER_FILES=/nonexistent".to_owned()),
+    ] {
+        let stalls = scratch.join(kind);
+        let argv = [
+            "foot".to_owned(),
+            "-e".to_owned(),
+            "env".to_owned(),
+            without,
+            format!("RIG_HOME={}", scratch.join("home").display()),
+            format!("RIG_FOX_STALLS={}", stalls.display()),
+            example().to_string_lossy().into_owned(),
+        ];
+        assert_eq!(open(&desktop, &argv), Ok(None));
+        // Written after ten seconds of frames.
+        std::thread::sleep(Duration::from_secs(8));
+        let told = until(kind, || fs::read_to_string(&stalls).ok());
+        println!("{kind}: {told}");
+        // The silent one as late as is waited for it, the other at once.
+        let first = told.split([',', ' ']).nth(2).unwrap_or_default();
+        assert_eq!(first, if kind == "silent" { "2s" } else { first }, "{told}");
+        assert!(super::agent::fox(&camera(&desktop.desk().host)).is_none());
+    }
+    fs::remove_dir_all(&scratch).ok();
+}
+
+/// However Rig ends with her there, the terminal is as before, and she is gone.
+#[test]
+fn the_terminal_is_given_back_with_the_fox_there() {
+    if !installed() {
+        println!("skipped: needs a virtual desktop's programs");
+        return;
+    }
+    let started = Desktop::start(|| {});
+    assert!(started.is_ok(), "{:?}", started.err());
+    let Ok(desktop) = started else {
+        return;
+    };
+    let host = &desktop.desk().host;
+    let scratch = scratch_dir("given-back");
+    for kind in ["ended", "failed"] {
+        let (written, fails) = (scratch.join(kind), scratch.join(format!("{kind}-now")));
+        let rig = format!(
+            "RIG_HOME={0} RIG_FOX_FAILS={1} RIG_FOX_TOLD={2} {3}",
+            quote(&scratch.join("home").to_string_lossy()),
+            quote(&fails.to_string_lossy()),
+            quote(&scratch.join("told").to_string_lossy()),
+            quote(&example().to_string_lossy()),
+        );
+        let argv = [
+            "foot",
+            "-e",
+            "script",
+            "-qfec",
+            &rig,
+            &written.to_string_lossy(),
+        ];
+        assert_eq!(open(&desktop, &argv.map(str::to_owned)), Ok(None));
+        for _ in 0..100 {
+            if super::agent::fox(&camera(host)).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        until("the fox", || super::agent::fox(&camera(host)));
+        let wrote = || {
+            let wrote = fs::read(&written).unwrap_or_default();
+            String::from_utf8_lossy(&wrote).into_owned()
+        };
+        assert!(wrote().contains("\u{1b}[?1049h") && !wrote().contains("\u{1b}[?1049l"));
+        if kind == "failed" {
+            assert!(fs::write(&fails, "").is_ok());
+        } else {
+            // Ctrl+D on an empty input, in the terminal, which has the keys.
+            let keys = chord("ctrl+d").unwrap_or_default();
+            assert_eq!(lock(&desktop.desk().input).press(&keys, 50), Ok(()));
+        }
+        until("the terminal to be given back", || {
+            wrote().contains("\u{1b}[?1049l").then_some(())
+        });
+        until("her to go", || {
+            super::agent::fox(&camera(host)).is_none().then_some(())
+        });
+    }
+    fs::remove_dir_all(&scratch).ok();
+}
+
+/// Rig's window and a terminal, with her and without.
+#[test]
+fn what_the_fox_costs() {
+    if !installed() {
+        println!("skipped: needs a virtual desktop's programs");
+        return;
+    }
+    let example = example().to_string_lossy().into_owned();
+    let window = || vec![example.clone(), "--window".to_owned()];
+    let terminal = || vec!["foot".to_owned(), "-e".to_owned(), example.clone()];
+    for (kind, rig, fox) in [
+        ("a window alone", window(), false),
+        ("a window and the fox", window(), true),
+        ("a terminal alone", terminal(), false),
+        ("a terminal and the fox", terminal(), true),
+    ] {
+        let started = Desktop::start(|| {});
+        assert!(started.is_ok(), "{:?}", started.err());
+        let Ok(desktop) = started else {
+            return;
+        };
+        let scratch = scratch_dir("costs");
+        let stalls = scratch.join("stalls");
+        let start = |keep: &[String]| {
+            let mut argv = vec!["env".to_owned()];
+            argv.push(format!("RIG_HOME={}", scratch.join("home").display()));
+            argv.extend(keep.iter().cloned());
+            argv.extend((!fox).then(|| "RIG_NO_FOX=1".to_owned()));
+            argv.extend(rig.clone());
+            assert_eq!(open(&desktop, &argv), Ok(None));
+        };
+        // The example itself, not its terminal.
+        let pid = || {
+            let running = fs::read_dir("/proc").into_iter().flatten().flatten();
+            let mut running = running.filter(|process| {
+                let is = |file: &str, what: &Path| {
+                    let what = what.to_string_lossy().into_owned();
+                    let told = fs::read(process.path().join(file)).unwrap_or_default();
+                    String::from_utf8_lossy(&told).contains(&what)
+                };
+                let program = fs::read_link(process.path().join("exe"));
+                program.is_ok_and(|program| program.ends_with("examples/fox"))
+                    && is("environ", &stalls)
+            });
+            running.next()?.file_name().to_str()?.parse().ok()
+        };
+        costs(&desktop.desk().host, kind, &start, &stalls, &pid);
+        fs::remove_dir_all(&scratch).ok();
+    }
+}
+
+/// As on the computer above, but for agent 33, with Rig as `start` starts the example.
+fn fox_of(kind: &str, start: &dyn Fn(String) -> Vec<String>) {
+    if !installed() {
+        println!("skipped: needs a virtual desktop's programs, GTK 3 for Python, grim and wtype");
+        return;
+    }
+    let started = Desktop::start(|| {});
+    assert!(started.is_ok(), "{:?}", started.err());
+    let Ok(desktop) = started else {
+        return;
+    };
+    let host = desktop.desk().host.clone();
+    let scratch = scratch_dir(&format!("fox-{kind}"));
+    let note = Program::new(&desktop, "editor", &scratch.join("note.txt"));
+    assert_eq!(open(&desktop, &note.argv()), Ok(None));
+    note.part("text");
+    let person = Person {
+        input: &desktop.desk().input,
+        title: &note.title,
+        file: &note.file,
+        save: "ctrl+s",
+        key: None,
+    };
+    let hand = || {
+        for x in 0..40 {
+            assert_eq!(lock(person.input).move_to([300 + x, 300]), Ok(()));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    };
+    // Rig's window opens over the editor, which the person goes back to.
+    let told = scratch.join("told");
+    let home = format!("RIG_HOME={}", scratch.join("home").display());
+    let keeps = format!("RIG_FOX_TOLD={}", told.display());
+    let example = example().to_string_lossy().into_owned();
+    let mut rig = vec!["env".to_owned(), home, keeps];
+    rig.extend(start(example));
+    assert_eq!(open(&desktop, &rig), Ok(None));
+    let windows = desktop.desk().windows().unwrap_or_default();
+    let editor = windows.iter().find(|window| window.title == note.title);
+    let focused = desktop.desk().focus(editor.map_or(0, |window| window.id));
+    assert_eq!(focused, Ok(()));
+    calls_33(&host, &person, (kind, &told), &hand);
+    fs::remove_dir_all(&scratch).ok();
+}
+
 /// Text longer than is typed at once reaches a shell whole.
 fn terminal(agent: &Agent, scratch: &Path) {
     let opened = agent.done(json!({"action": "open", "argv": ["foot"]}));
@@ -572,12 +791,10 @@ fn editor(agent: &Agent, note: &Program) {
     );
     agent.keep("04-scrolled-up.png");
     agent.done(json!({"action": "scroll", "at": below, "amount": 50}));
-    let (now, _) = look();
-    assert_eq!(
-        unchanged([&then, &now], size, text, far),
-        Ok(true),
-        "back down"
-    );
+    until("the lines back down", || {
+        let (now, _) = look();
+        (unchanged([&then, &now], size, text, far) == Ok(true)).then_some(())
+    });
     saves(&lines.concat());
     let zoomed = agent.done(json!({"action": "look", "region": [x, y, 160, 100]}));
     assert!(zoomed.contains("8 times as large"), "{zoomed:.300}");

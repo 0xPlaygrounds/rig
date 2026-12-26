@@ -5,9 +5,8 @@
 //! answered it: a plugin delays the exit by holding it (`HoldOf`), and
 //! nothing cancels it. The launcher learns the reason from the agent's
 //! end record ([`AgentEnd`]), so only a reason asks it to reload or run
-//! another session. An exit written as a plain `AppExit`, such as a
-//! window closing, gets its reason from its code and cannot be held. Code
-//! that runs on the way out reads the reason in Bevy's
+//! another session. An exit written as a plain `AppExit` gets its reason
+//! from its code and cannot be held. Code that runs on the way out reads the reason in Bevy's
 //! `OnAppExitSystems`, such as a plugin that leaves its background jobs
 //! running across a reload and stops them on a quit.
 

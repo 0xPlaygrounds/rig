@@ -26,9 +26,13 @@ pub struct Info {
     shown: bool,
 }
 
-/// All that a person would call a window, the frontmost first.
+/// All that a person would call a window, in no order to rely on.
 pub fn all() -> Vec<Info> {
-    let which = CGWindowListOption::OptionAll | CGWindowListOption::ExcludeDesktopElements;
+    list(CGWindowListOption::OptionAll)
+}
+
+fn list(which: CGWindowListOption) -> Vec<Info> {
+    let which = which | CGWindowListOption::ExcludeDesktopElements;
     let Some(list) = CGWindowListCopyWindowInfo(which, 0) else {
         return Vec::new();
     };
@@ -73,8 +77,10 @@ fn info(window: &CFDictionary<CFString, CFType>) -> Option<Info> {
 }
 
 /// The window keys go to: the first of the program in front.
-fn in_front(windows: &[Info]) -> Option<u64> {
-    let mut shown = windows.iter().filter(|window| window.shown);
+pub fn in_front() -> Option<u64> {
+    // Only those on the screen are listed from front to back.
+    let windows = list(CGWindowListOption::OptionOnScreenOnly);
+    let mut shown = windows.iter();
     let found = match Element::in_front().and_then(|front| front.pid()) {
         Some(pid) => shown.find(|window| window.pid == pid),
         None => shown.next(),
@@ -85,7 +91,7 @@ fn in_front(windows: &[Info]) -> Option<u64> {
 impl Windows {
     pub fn list(&mut self) -> Result<Vec<Window>, String> {
         let mut windows = all();
-        let front = in_front(&windows);
+        let front = in_front();
         // In an order that stays, as their numbers do.
         windows.sort_by_key(|window| window.id);
         let windows = windows.into_iter().map(|window| Window {
@@ -123,7 +129,7 @@ impl Windows {
             element.perform("AXRaise");
         }
         let begun = Instant::now();
-        while in_front(&all()) != Some(id) {
+        while in_front() != Some(id) {
             if begun.elapsed() > Duration::from_secs(3) {
                 return Err(format!("window #{id} did not come to the front"));
             }

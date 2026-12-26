@@ -1,6 +1,6 @@
 # rig-computer-use
 
-Two optional plugins that let agents use graphical programs:
+Optional plugins that let agents use graphical programs, and [a fox](#the-fox) who calls agent 33:
 
 | | `virtual_desktop` | `computer` |
 |---|---|---|
@@ -20,12 +20,12 @@ window comes to the front or a place that should be `unchanged` is not; and `loo
 
 ## Your computer
 
-The agent sees what you see and does what you could do, with nothing asked in between. It is told to ask you in the
-conversation before it sends, posts, deletes, buys, merges or signs in; nothing enforces that.
+The agent sees what you see and does what you could do, with nothing asked in between: not before it sends,
+posts, deletes, buys, merges or signs in either.
 
 - **Touch the mouse or keyboard and it stops,** its turn with it, also in the middle of typing. It
   hears that someone is there, not what you press.
-- **A small fox in the corner** shows that an agent has your computer: blue while it looks, orange while it acts,
+- **A small fox** shows that an agent has your computer, [your own](#the-fox) or one in the corner: blue while it looks, orange while it acts,
   violet while it thinks, and red when you stopped it. Clicks go through it.
 - **One agent has it at a time,** until its turn ends. Others are told who, those in another Rig too.
 - Whatever is on your screen goes to the model. Close what it should not see.
@@ -41,6 +41,34 @@ It uses the first monitor, and works on:
   it type into a password field, macOS hides keys from every other program, so touch the mouse to stop it there.
   Shortcuts go by the places of keys on a US keyboard: on another layout, `cmd+a` may be another letter's. Text
   comes out right on all.
+
+## The fox
+
+`rig plugin enable rig_computer_use::FoxPlugin` keeps a small fox on your desktop for agent 33, the orchestrator that
+`rig_voice::VoicePlugin` adds, while Rig runs, in its own window or in a terminal. Of several Rigs, one has her.
+
+In a browser or any other application, call her and one line opens: `33 ›`. Enter sends it to agent 33 as your
+own message, Escape closes it, and your application has the keys again. Agent 33 is also told the application and
+title of the window you were in, so "unsubscribe me from this" is enough. With `ComputerPlugin` it can then use
+that window; it may begin at once, and a later touch of yours stops it as ever.
+
+Its answer shows beside her as one line for a few seconds; the whole is in its conversation. So do its questions,
+and the line answers one that takes text. What you ask agent 33 in Rig itself is answered only there. While an
+agent has your computer she is its fox, with its number below her if it is not 33.
+
+Drag her where you like: she stays there until Rig ends, and never takes the keys but for the open line. To call
+her, click her, or use a key:
+
+- **Hyprland:** choose one, `hl.bind("SUPER + space", hl.dsp.global("rig:33"))` in a Lua configuration or
+  `bind = SUPER, space, global, rig:33` in one of the older kind. Other compositors have no such way yet.
+- **macOS:** Control+Option+Command+Space. She needs no permission of her own.
+
+The line has the keys of Rig's own input, your bindings included, and Ctrl+V or Cmd+V pastes. On Linux, dead keys
+and Compose work and input methods such as fcitx do not; on macOS they do.
+
+She is a window of Rig's own app, drawn by Bevy. Beside Rig's window she costs next to nothing; a run in a terminal
+loads a renderer for her. Where there is no graphics card, no desktop, as over SSH, or on Linux a compositor without
+wlr's layer shell, such as GNOME's, there is no fox, and Rig runs as without the plugin.
 
 ## A virtual desktop
 

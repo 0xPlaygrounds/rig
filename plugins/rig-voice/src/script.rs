@@ -179,7 +179,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
         loop {
             match self.recv_until(deadline) {
                 Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Err(Flow::Stop),
-                Ok(Down::Note(text) | Down::Reminder { text, .. }) => {
+                Ok(Down::Note(text)) => {
                     if wanted(&text) {
                         return Ok(Some(text));
                     }
@@ -263,7 +263,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
         let output = loop {
             match self.recv_until(deadline) {
                 Ok(Down::Stop) | Err(RecvTimeoutError::Disconnected) => return Flow::Stop,
-                Ok(Down::Note(text) | Down::Reminder { text, .. }) => self.queue_note(text),
+                Ok(Down::Note(text)) => self.queue_note(text),
                 Ok(Down::Result { id, output }) if id == call_id => break output,
                 Ok(Down::Result { id, output }) => {
                     self.trace.record(
@@ -448,7 +448,7 @@ impl<F: Fn(Up)> Runner<'_, F> {
         while let Ok(down) = self.downs.recv() {
             match down {
                 Down::Stop => break,
-                Down::Note(text) | Down::Reminder { text, .. } => {
+                Down::Note(text) => {
                     self.trace
                         .record("script_note_trailing", json!({"text": text}));
                 }

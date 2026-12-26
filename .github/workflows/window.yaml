@@ -107,7 +107,7 @@ jobs:
       matrix:
         os: [macos-15, macos-26]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
@@ -115,23 +115,38 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           components: clippy
-      - run: cargo test --locked -p rig-computer-use --no-run
+      - run: cargo test --locked -p rig-tui -p rig-computer-use --no-run
       # What is typed must be what is saved.
       - name: Turn autocorrection off
         run: |
           for what in SpellingCorrection Capitalization PeriodSubstitution InlinePrediction; do
             defaults write -g "NSAutomatic${what}Enabled" -bool false
           done
+      - name: Let the tests log in over SSH
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ssh"
+          cat "$RUNNER_TEMP/ssh.pub" >>~/.ssh/authorized_keys
+          chmod 700 ~/.ssh
+          chmod 600 ~/.ssh/authorized_keys
+          echo "RIG_SSH=ssh -F none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i $RUNNER_TEMP/ssh $USER@localhost" >>"$GITHUB_ENV"
+      - name: Open a window at the screen, and not over SSH
+        env:
+          RIG_DESKTOP: required
+        run: |
+          test=$(cargo test --locked -p rig-cli --lib --no-run --message-format=json | jq -r 'select(.executable and .target.name == "rig_cli") | .executable')
+          "$test" a_mac_opens_windows
+          $RIG_SSH "RIG_DESKTOP=required '$test' a_mac_opens_windows"
       - name: Use a real Mac
-        timeout-minutes: 10
+        timeout-minutes: 25
         env:
           RIG_DESKTOP: required
           RIG_DESKTOP_SEEN: ${{ runner.temp }}/seen
         run: |
           mkdir -p "$RIG_DESKTOP_SEEN"
-          cargo test --locked -p rig-computer-use -- --nocapture
+          cargo test --locked -p rig-tui -p rig-computer-use -- --nocapture
       - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p rig-computer-use --all-targets -- -D warnings
+        run: cargo clippy --locked -p rig-cli -p rig-tui -p rig-computer-use --all-targets -- -D warnings
       - name: Picture the screen as it was left
         if: ${{ !cancelled() }}
         run: mkdir -p "$RUNNER_TEMP/seen" && screencapture -x "$RUNNER_TEMP/seen/99-as-left.png"

@@ -25,18 +25,28 @@ macro_rules! ignore_registry {
 mod ear;
 mod eye;
 mod hands;
+mod keys;
+mod shortcuts;
 mod sign;
+pub mod toy;
 mod windows;
 
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+    RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle, WindowHandle,
+};
 use wayland_client::globals::{GlobalList, GlobalListContents, registry_queue_init};
-use wayland_client::protocol::wl_registry::WlRegistry;
-use wayland_client::{Connection, Dispatch, EventQueue};
+use wayland_client::protocol::{
+    wl_compositor::WlCompositor, wl_registry::WlRegistry, wl_surface::WlSurface,
+};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, delegate_noop};
 
 pub use ear::Ear;
 pub use eye::Eye;
@@ -106,6 +116,54 @@ impl Host {
         }
     }
 }
+
+/// A surface on the person's desktop that never shows, to ask what can draw there.
+pub struct Canvas {
+    surface: WlSurface,
+    connection: Connection,
+}
+
+/// One, if there is a compositor that has a place for the fox. Waits for it to answer.
+pub fn canvas() -> Option<Option<Canvas>> {
+    let (globals, queue) = connect::<Blank>(None).ok()?;
+    let mut known = globals.contents().clone_list().into_iter();
+    known.find(|global| global.interface == "zwlr_layer_shell_v1")?;
+    let handle = queue.handle();
+    let compositor: WlCompositor = globals.bind(&handle, 1..=4, ()).ok()?;
+    let surface = compositor.create_surface(&handle, ());
+    let connection = Connection::from_backend(surface.backend().upgrade()?);
+    connection.flush().ok()?;
+    Some(Some(Canvas {
+        surface,
+        connection,
+    }))
+}
+
+impl HasWindowHandle for Canvas {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        let surface = NonNull::new(self.surface.id().as_ptr()).ok_or(HandleError::Unavailable)?;
+        let handle = WaylandWindowHandle::new(surface.cast());
+        // SAFETY: it is there as long as the connection, which this keeps.
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Wayland(handle)) })
+    }
+}
+
+impl HasDisplayHandle for Canvas {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        let display = self.connection.backend().display_ptr();
+        let display = NonNull::new(display).ok_or(HandleError::Unavailable)?;
+        let handle = WaylandDisplayHandle::new(display.cast());
+        // SAFETY: this keeps the connection.
+        Ok(unsafe { DisplayHandle::borrow_raw(RawDisplayHandle::Wayland(handle)) })
+    }
+}
+
+/// Hears nothing of a [`Canvas`].
+struct Blank;
+
+ignore_registry!(Blank);
+delegate_noop!(Blank: ignore WlCompositor);
+delegate_noop!(Blank: ignore WlSurface);
 
 /// Connects to the compositor at `socket`, or else to the person's own.
 fn connect<S>(socket: Option<&Path>) -> Result<(GlobalList, EventQueue<S>), String>

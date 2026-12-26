@@ -3,7 +3,7 @@ use crate::multiplexer;
 use rig_harness::rig_ecs::commands::run_chosen;
 
 fn rename(world: &mut World, number: usize, name: &str) -> String {
-    tools::call(
+    call(
         world,
         "rename_agent",
         &json!({"agent": number, "name": name}),
@@ -92,7 +92,7 @@ fn a_refused_rename_changes_nothing() -> Result<(), String> {
         assert_eq!(name(world, api), "api");
     }
     assert!(rename(world, 9, "ghost").contains("Unknown or closed"));
-    let said = tools::call(world, "rename_agent", &json!({"name": "nobody"}));
+    let said = call(world, "rename_agent", &json!({"name": "nobody"}));
     assert!(said.contains("number is required"), "{said}");
 
     // A lone number is not a name for the shown agent either.
@@ -103,7 +103,7 @@ fn a_refused_rename_changes_nothing() -> Result<(), String> {
     );
 
     // A closed number is never renamed, and no later agent inherits it.
-    let closed = tools::call(world, "close_agent", &json!({"agent": 2}));
+    let closed = call(world, "close_agent", &json!({"agent": 2}));
     assert!(closed.starts_with("Closed"), "{closed}");
     assert!(rename(world, 2, "revived").contains("Unknown or closed"));
     Ok(())

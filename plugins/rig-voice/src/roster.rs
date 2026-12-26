@@ -4,7 +4,7 @@ pub use crate::multiplexer::selected;
 use crate::multiplexer::{self, root, roots};
 use rig_harness::prelude::*;
 use rig_harness::roster::RosterPlugin;
-pub(crate) use rig_harness::roster::Seats;
+pub(crate) use rig_harness::roster::{ORCHESTRATOR_ID, ORCHESTRATOR_SEAT, Seats};
 
 use crate::tools::{head, question, tail};
 
@@ -45,6 +45,56 @@ pub fn label(world: &World, agent: Entity) -> Option<String> {
     let number = multiplexer::number(world, agent)?;
     let name = world.get::<Name>(agent)?;
     Some(format!("agent {number} ({name})"))
+}
+
+/// `agent` as news and answers name it, a sub-agent with the agent it is under.
+pub fn who(world: &World, agent: Entity) -> String {
+    if let Some(label) = label(world, agent) {
+        return label;
+    }
+    let name = world.get::<Name>(agent).map_or("agent", Name::as_str);
+    match root(world, agent).and_then(|top| label(world, top)) {
+        Some(top) => format!("sub-agent {name} of {top}"),
+        None => name.to_owned(),
+    }
+}
+
+/// `text` with its first letter a capital.
+pub fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    let first = letters.next().map(|c| c.to_ascii_uppercase());
+    first.into_iter().chain(letters).collect()
+}
+
+/// The sub-agent `wanted` names below `agent`, by name or id.
+pub fn sub_agent(world: &World, agent: Entity, wanted: &str) -> Result<Entity, String> {
+    let below = multiplexer::tree(world, agent).into_iter().skip(1);
+    let below: Vec<_> = below
+        .filter_map(|agent| {
+            let id = world.get::<AgentId>(agent)?;
+            Some((agent, id, world.get::<Name>(agent)?.as_str()))
+        })
+        .collect();
+    let named = |(_, id, name): &&(Entity, &AgentId, &str)| {
+        id.0 == wanted || id.short() == wanted || name.eq_ignore_ascii_case(wanted)
+    };
+    let mut found = below.iter().filter(named);
+    if let (Some((agent, ..)), None) = (found.next(), found.next()) {
+        return Ok(*agent);
+    }
+    let all: Vec<_> = below
+        .iter()
+        .map(|(_, id, name)| format!("{name} (id {})", id.short()))
+        .collect();
+    let all = if all.is_empty() {
+        "none".to_owned()
+    } else {
+        all.join(", ")
+    };
+    let who = who(world, agent);
+    Err(format!(
+        "No single sub-agent of {who} is `{wanted}`. Its sub-agents: {all}."
+    ))
 }
 
 pub fn selection(world: &World) -> String {
@@ -122,7 +172,7 @@ pub(crate) fn rename_shown(world: &mut World, name: &str) -> Result<String, Stri
     Ok(format!("Renamed this sub-agent to {name}."))
 }
 
-/// Dispatcher effect IDs start over on reload. Numbers in the voice log must not.
+/// Dispatcher effect IDs start over on reload. Numbers told to a model must not.
 #[derive(Resource, Reflect, Default)]
 #[reflect(Resource, Saved)]
 struct LastQuestion(u64);
@@ -196,9 +246,7 @@ pub(crate) fn state(world: &World, entity: Entity, open: &[Question]) -> &'stati
 }
 
 fn describe(world: &mut World, agent: Entity, open: &[Question]) -> String {
-    let who = label(world, agent)
-        .unwrap_or_default()
-        .replacen("agent", "Agent", 1);
+    let who = capital(&who(world, agent));
     let selected = if selected(world) == Some(agent) {
         " [selected]"
     } else {
@@ -215,11 +263,12 @@ fn describe(world: &mut World, agent: Entity, open: &[Question]) -> String {
         "{who}{selected} — {state_here} · {model} · {}",
         dir.display()
     )];
-    let mut children = world.query_filtered::<(Entity, &Name), (With<Agent>, With<SpawnedBy>)>();
-    for (child, name) in children.iter(world) {
-        if root(world, child) == Some(agent) {
-            lines.push(format!("  Sub-agent {name}: {}", state(world, child, open)));
-        }
+    for child in multiplexer::tree(world, agent).into_iter().skip(1) {
+        let (Some(name), Some(id)) = (world.get::<Name>(child), world.get::<AgentId>(child)) else {
+            continue;
+        };
+        let state = state(world, child, open);
+        lines.push(format!("  Sub-agent {name}: {state} · id {}", id.short()));
     }
     lines.extend(
         open.iter()
@@ -267,7 +316,8 @@ pub fn status(world: &mut World, agent: Entity) -> String {
         .map(|(reply, _)| reply.text.clone());
     if let Some(log) = world.get::<Conversation>(agent) {
         let task = log.entries().rev().find_map(|entry| {
-            if crate::tools::non_user_author(entry).is_some() {
+            let sent = crate::tools::non_user_author(entry);
+            if sent.is_some_and(|author| author.from.as_ref() != Some(&ORCHESTRATOR_ID.0)) {
                 return None;
             }
             let message::Message::User { content } = entry.message else {
@@ -278,6 +328,10 @@ pub fn status(world: &mut World, agent: Entity) -> String {
                 .filter_map(UserContent::as_text)
                 .collect::<Vec<_>>()
                 .join(" ");
+            // What the orchestrator sent has a line above it that names it.
+            let work = sent.and_then(|_| text.split_once('\n'));
+            let work = work.map(|(_, work)| work.to_owned());
+            let text = work.unwrap_or(text);
             (!text.is_empty()).then_some(text)
         });
         if let Some(task) = task {

@@ -1018,23 +1018,27 @@ fn act(action: InputAction, target: &mut Target, context: &mut Context) {
         && editing
             .is_some_and(|ask| answering.is_none() && context.choices.takes_line_of(ask, agent));
     let commands = &mut context.commands;
+    if action.edit(input) {
+        return;
+    }
     match action {
-        Do::Clear => input.clear(),
         Do::Exit if input.is_empty() => commands.trigger(Exit(ExitReason::Quit)),
         Do::Exit => {}
-        Do::NewLine => input.insert_char('\n'),
-        Do::LineStart => input.home(),
-        Do::LineEnd => input.end(),
-        Do::Left => input.left(),
-        Do::Right => input.right(),
-        Do::WordLeft => input.word_left(),
-        Do::WordRight => input.word_right(),
-        Do::Backspace => input.backspace(),
-        Do::Delete => input.delete(),
-        Do::DeleteWordBefore => input.delete_word_before(),
-        Do::DeleteWordAfter => input.delete_word_after(),
-        Do::DeleteToLineStart => input.delete_to_line_start(),
-        Do::DeleteToLineEnd => input.delete_to_line_end(),
+        // Done above.
+        Do::Clear
+        | Do::NewLine
+        | Do::LineStart
+        | Do::LineEnd
+        | Do::Left
+        | Do::Right
+        | Do::WordLeft
+        | Do::WordRight
+        | Do::Backspace
+        | Do::Delete
+        | Do::DeleteWordBefore
+        | Do::DeleteWordAfter
+        | Do::DeleteToLineStart
+        | Do::DeleteToLineEnd => {}
         Do::Up | Do::LineUp => {
             // Cancel the original so editing and re-sending replaces it.
             if *main

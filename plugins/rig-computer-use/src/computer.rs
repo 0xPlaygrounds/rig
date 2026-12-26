@@ -4,7 +4,7 @@
 //! person touches the mouse or keyboard.
 
 use std::fs::{self, File, TryLockError};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -18,6 +18,7 @@ use rig_harness::rig_tools::process::Process;
 use crate::act::{Act, ActArgs};
 use crate::call::{self, Hold};
 use crate::desk::{Desk, Place};
+use crate::face::{Face, Fox, Worn};
 use crate::fox::Mood;
 use crate::person::Person;
 use crate::screen::{Screen, first, folder, follow, lock, make, text};
@@ -25,12 +26,12 @@ use crate::system::{self, Ear, Host, Sign, TOLD_APART};
 
 /// The tool's name.
 pub const COMPUTER_TOOL: &str = "computer";
+const STOPPED: &str = "the turn was stopped before it had the computer";
 
 const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, windows, programs and sign-ins, as \
     they sit before it. Use it when they want something done there or shown to them; for what does not need \
     theirs, use a virtual desktop, a terminal or files, and leave them their screen. You act in their name: \
-    unless they already told you to, ask in the conversation before anything that reaches others or cannot be \
-    undone, such as sending, posting, deleting, buying, merging or signing in. Except for `close`, actions return a \
+    do what they asked for without asking again. Except for `close`, actions return a \
     picture of the screen once it settled, and the windows on all workspaces; `focus` goes to one. Look before \
     you type: keys go to the window in front, and the focus may follow the mouse. A click, drag, move or scroll is \
     based on the last picture, so only one of them fits in a reply; keys and text may go together, and `steps` \
@@ -41,28 +42,41 @@ const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, win
 /// How often a picture is taken at most: this screen is large, and often moves somewhere.
 const FRAME: Duration = Duration::from_millis(80);
 
+/// The fox that shows an agent has the computer.
+enum Shows {
+    /// Agent 33's, who is there anyway.
+    Hers(Worn),
+    /// One of its own, where Rig draws no windows. Without one, all else still works.
+    Own(Mutex<Option<Sign>>),
+}
+
 /// The person's computer in an agent's hands. Dropped, it is theirs again.
 pub struct Computer {
     desk: Desk,
     pub person: Arc<Person>,
-    fox: Mutex<Option<Sign>>,
+    fox: Shows,
     _ear: Ear,
     /// Held against every other Rig.
-    _only: File,
+    only: Mutex<Option<File>>,
 }
 
 impl Computer {
-    /// Takes the computer `host`. `taken` is called when the person takes it back.
-    pub fn take(host: Host, taken: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
+    /// Takes the computer `host`, shown by agent 33's `fox` if there is one. Gives up once `stopped`
+    /// holds. `taken` is called when the person takes it back.
+    pub fn take(
+        host: Host,
+        fox: Option<Fox>,
+        stopped: &dyn Fn() -> bool,
+        taken: impl Fn() + Send + Sync + 'static,
+    ) -> Result<Self, String> {
         host.allowed()?;
+        // First of all: the line the person finishes to the fox is no touch, and holds the lock.
+        let hers = fox.map(|fox| fox.take(stopped)).transpose()?;
         let dir = folder("computer");
-        let only = File::create(host.shared(&dir).join("rig-computer.lock")).map_err(text)?;
-        only.try_lock().map_err(|why| match why {
-            TryLockError::WouldBlock => "an agent in another Rig is using the computer".to_owned(),
-            TryLockError::Error(why) => why.to_string(),
-        })?;
+        let only = lock_out(&host.shared(&dir))?
+            .ok_or("an agent or the user in another Rig is using the computer")?;
         make(&dir)?;
-        let made = Self::start(host, taken, dir.clone(), only);
+        let made = Self::start(host, hers, taken, dir.clone(), only);
         made.inspect_err(|_| {
             fs::remove_dir_all(&dir).ok();
         })
@@ -70,6 +84,7 @@ impl Computer {
 
     fn start(
         host: Host,
+        hers: Option<Worn>,
         taken: impl Fn() + Send + Sync + 'static,
         dir: PathBuf,
         only: File,
@@ -77,8 +92,10 @@ impl Computer {
         let person = Arc::new(Person::new(TOLD_APART, taken));
         let ear = host.ear(person.clone())?;
         person.greet(Duration::from_secs(5))?;
-        // Without one, all else still works.
-        let fox = host.sign(&dir).ok();
+        let fox = match hers {
+            Some(hers) => Shows::Hers(hers),
+            None => Shows::Own(Mutex::new(host.sign(&dir).ok())),
+        };
         let mut eye = host.eye(&dir)?;
         let (shown, size) = first(&mut eye)?;
         let screen = Arc::new(Screen::default());
@@ -91,15 +108,20 @@ impl Computer {
         Ok(Self {
             desk: Desk::new(host, dir, screen, Some(person.clone()))?,
             person,
-            fox: Mutex::new(fox),
+            fox,
             _ear: ear,
-            _only: only,
+            only: Mutex::new(Some(only)),
         })
     }
 
     fn show(&self, mood: Mood) {
-        if let Some(fox) = &mut *lock(&self.fox) {
-            fox.show(mood);
+        match &self.fox {
+            Shows::Hers(fox) => fox.show(mood),
+            Shows::Own(fox) => {
+                if let Some(fox) = &mut *lock(fox) {
+                    fox.show(mood);
+                }
+            }
         }
     }
 }
@@ -154,6 +176,16 @@ impl Place for Computer {
     }
 }
 
+/// Locks every other Rig out of the computer, by a file in `shared`. None if one has it.
+pub fn lock_out(shared: &Path) -> Result<Option<File>, String> {
+    let only = File::create(shared.join("rig-computer.lock")).map_err(text)?;
+    match only.try_lock() {
+        Ok(()) => Ok(Some(only)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(why)) => Err(why.to_string()),
+    }
+}
+
 /// Lets go of a process, which is the person's from here on and outlives the agent; how it ends.
 pub fn release(mut process: Process) -> Receiver<ExitStatus> {
     process.release();
@@ -171,28 +203,35 @@ pub fn release(mut process: Process) -> Receiver<ExitStatus> {
     ended
 }
 
-impl Hold<Computer> {
-    /// Gives it back, whatever is still being done with it.
-    fn give_back(&self) {
-        let Some(computer) = self.replace(None) else {
-            return;
-        };
-        computer.person.let_go();
-        if computer.person.has_taken() {
-            // Long enough to see that it stopped.
-            thread::spawn(move || {
-                computer.show(Mood::Stopped);
-                thread::sleep(Duration::from_millis(1_200));
-            });
-        }
+/// Gives a computer back, whatever is still being done with it.
+fn give_up(computer: Option<Arc<Computer>>) {
+    let Some(computer) = computer else {
+        return;
+    };
+    computer.person.let_go();
+    if computer.person.has_taken() {
+        // The person may write to the fox at once, or another agent have it.
+        lock(&computer.only).take();
+        // Long enough to see that it stopped.
+        thread::spawn(move || {
+            computer.show(Mood::Stopped);
+            thread::sleep(Duration::from_millis(1_200));
+        });
     }
 }
 
 /// The computer, and the agent that has it.
 #[derive(Resource)]
-struct Control {
+pub struct Control {
     host: Host,
     held: Option<(Entity, Hold<Computer>)>,
+}
+
+impl Control {
+    /// The agent that has the computer.
+    pub fn holder(&self) -> Option<Entity> {
+        self.held.as_ref().map(|(agent, _)| *agent)
+    }
 }
 
 /// Lets agents have the computer `host`.
@@ -208,6 +247,7 @@ fn on_call(
     places: Query<&InReply>,
     names: Query<&Name>,
     mut control: ResMut<Control>,
+    face: Option<Res<Face>>,
     wake: Res<Wake>,
     mut decisions: Query<&mut Decision>,
     mut commands: Commands,
@@ -229,7 +269,8 @@ fn on_call(
         return call::refuse(&mut decisions, called.call, why);
     }
     let (hold, args, waker) = (hold.clone(), called.args.clone(), wake.clone());
-    let work = move || act(&hold, &args, &host, move || waker.wake());
+    let fox = face.and_then(|face| face.fox());
+    let work = move || act(&hold, &args, &host, fox, move || waker.wake());
     call::run(&mut commands, called.call, &wake, work);
 }
 
@@ -238,11 +279,12 @@ pub fn act(
     hold: &Hold<Computer>,
     args: &ActArgs,
     host: &Host,
+    fox: Option<Fox>,
     taken: impl Fn() + Send + Sync + 'static,
 ) -> Result<ToolOutput, String> {
     let _turn = hold.turn();
     if args.action == Act::Close {
-        hold.give_back();
+        give_up(hold.replace(None));
         return Ok(ToolOutput::text(
             "computer: released control of the user's computer. Virtual desktops are unaffected.",
         ));
@@ -250,8 +292,11 @@ pub fn act(
     let computer = match hold.place() {
         Some(computer) => computer,
         None => {
-            let computer = Arc::new(Computer::take(host.clone(), taken)?);
-            hold.replace(Some(computer.clone()));
+            let stopped = || hold.has_ended();
+            let computer = Arc::new(Computer::take(host.clone(), fox, &stopped, taken)?);
+            if !hold.install(computer.clone()) {
+                return Err(STOPPED.to_owned());
+            }
             computer
         }
     };
@@ -286,7 +331,7 @@ fn give_back(
         notices.write(Notice::warn(agent, said));
     }
     if taken || !turns.contains(agent) {
-        hold.give_back();
+        give_up(hold.end());
         control.held = None;
     }
 }
