@@ -29,8 +29,6 @@ use crate::screen::{lock, shown_size};
 use crate::system::windows::{Info, all};
 use crate::system::{Element, Hands, Host};
 
-mod panel;
-
 const NOTE: &str = "note.txt";
 /// Held by the test that uses the screen.
 static SCREEN: Mutex<()> = Mutex::new(());

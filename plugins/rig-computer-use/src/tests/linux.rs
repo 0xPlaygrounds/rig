@@ -498,7 +498,7 @@ fn rig_goes_on_where_the_fox_has_no_place() {
         return;
     };
     let scratch = scratch_dir("placeless");
-    let socket = scratch.join("silent");
+    let socket = scratch.join("socket");
     let silent = std::os::unix::net::UnixListener::bind(&socket);
     assert!(silent.is_ok(), "{:?}", silent.err());
     for (kind, without) in [
@@ -520,6 +520,9 @@ fn rig_goes_on_where_the_fox_has_no_place() {
         std::thread::sleep(Duration::from_secs(8));
         let told = until(kind, || fs::read_to_string(&stalls).ok());
         println!("{kind}: {told}");
+        // The silent one as late as is waited for it, the other at once.
+        let first = told.split([',', ' ']).nth(2).unwrap_or_default();
+        assert_eq!(first, if kind == "silent" { "2s" } else { first }, "{told}");
         assert!(super::agent::fox(&camera(&desktop.desk().host)).is_none());
     }
     fs::remove_dir_all(&scratch).ok();

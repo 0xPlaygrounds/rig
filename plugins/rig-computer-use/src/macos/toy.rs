@@ -147,7 +147,11 @@ impl Drop for Panel {
             // SAFETY: it is one that `NSEvent` gave.
             unsafe { NSEvent::removeMonitor(monitor) };
         }
+        // Bevy closes a window a frame after it is gone, which may be a second, and until then it
+        // would have the keys.
         WRITES.set(false);
+        give_back(&self.reach.window, self.before.take());
+        self.reach.window.orderOut(None);
         HERS.set(null());
     }
 }
