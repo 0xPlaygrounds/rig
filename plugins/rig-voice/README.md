@@ -3,7 +3,8 @@
 Talk to agent 33, the orchestrator, through a live model: OpenAI Realtime,
 Gemini Live or Grok Voice. An open microphone, toggled with a key, streams to
 the model, which speaks and listens as 33: it directs every agent with 33's
-tools and speaks its answers.
+tools and speaks its answers. Or, with no live model, through [speech to text
+and text to speech](#without-a-live-model) around 33's own model.
 
 **Status: working prototype, in development.** It is not yet a member of the
 rig workspace: it builds as a user plugin, outside the workspace lints and
@@ -21,7 +22,7 @@ rig plugin add rig_voice::VoicePlugin --path ~/.rig/plugins/rig-voice --crate ri
 ```
 
 `/reload`, then Ctrl+T opens and closes the microphone; the status line shows
-`● mic <provider>`. `/voice [on|off|openai|gemini|xai]` does the same and
+`● mic <provider>`. `/voice [on|off|openai|gemini|xai|pipeline]` does the same and
 chooses the provider. The key is read from
 `RIG_HOME/auth/keys/<provider>.json` (`/login <provider>`), else
 `OPENAI_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY`.
@@ -54,6 +55,72 @@ Gemini and xAI ignore it.
 After interrupted replies or several utterances in a row, 33 gets one
 quiet-time note listing the requests and tools already called (`recovered` in
 the debug trace).
+
+## Without a live model
+
+`/voice pipeline`, or `provider = "pipeline"` under `[voice]`, talks to 33's own
+model instead, so 33 has all its tools. Your speech is transcribed and sent to
+33 as your message, and its answer is read aloud a sentence at a time while it
+streams.
+
+- **Ctrl+T starts recording; Ctrl+T again ends it and sends it.** Starting to
+  record stops what is being spoken. The microphone is open only in between, for
+  at most 5 minutes. `/voice off` drops a recording.
+- The status line shows `● rec`, `transcribing …` and `speaking`, or `voice` when
+  it waits for you.
+- 33's answers are spoken from when you speak to it until you type to it, those
+  to news of work it gave other agents too. One that begins while you record is
+  not. Code blocks, tables and links' addresses are skipped.
+- The interrupt key, with 33 on screen, stops the speech too.
+
+Both services speak OpenAI's audio endpoints, `/audio/transcriptions` and
+`/audio/speech` with `response_format = "pcm"` (24 kHz, 16-bit mono). With no
+tables they are OpenAI's, with the key saved by `/login openai` or in
+`OPENAI_API_KEY`:
+
+| | `[voice.stt]` | `[voice.tts]` |
+| --- | --- | --- |
+| `base_url` | OpenAI | OpenAI |
+| `model` | `gpt-4o-transcribe` | `gpt-4o-mini-tts` |
+| `voice` | | `marin` |
+| `key_env` | | |
+
+With another `base_url`, name its `model` and `voice`. Your OpenAI key is never
+sent there: a server that needs a key gets the one in the environment variable
+`key_env` names.
+
+All local, both on [Speaches](https://speaches.ai), once its two models are
+downloaded:
+
+```toml
+[voice]
+provider = "pipeline"
+
+[voice.stt]
+base_url = "http://localhost:8000/v1"
+model = "Systran/faster-distil-whisper-small.en"
+
+[voice.tts]
+base_url = "http://localhost:8000/v1"
+model = "speaches-ai/Kokoro-82M-v1.0-ONNX"
+voice = "af_heart"
+```
+
+Mixed, OpenAI hears and a local
+[Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI) speaks:
+
+```toml
+[voice]
+provider = "pipeline"
+
+[voice.tts]
+base_url = "http://localhost:8880/v1"
+model = "kokoro"
+voice = "af_heart"
+```
+
+Any server with OpenAI's audio endpoints works. Of the other `[voice]`
+settings, only `key` and `mute` apply.
 
 ## A call is a conversation with 33
 
@@ -310,6 +377,8 @@ does not record websockets, so it shows nothing of a live session.
 - `roster.rs`: saved numbers, open questions, status and the `/agent` command.
 - `orchestrator.rs`: 33, its tools, and what it is told.
 - `tools.rs`: 33's own tools, on a call or not.
+- `pipeline.rs`: talking with no live model: its thread, the two services and
+  what is read aloud; `sentences.rs` cuts an answer into what is said.
 - `plugin.rs`: settings, `/voice`, the key, and what joins a call to 33.
 - `trace.rs`: the debug trace.
 - `audio.rs`: the default microphone and speaker through `cpal`.
@@ -327,6 +396,9 @@ does not record websockets, so it shows nothing of a live session.
 - What a provider allows for the length of the instructions is not checked: a
   long `AGENTS.md` may be refused.
 - The toggle key does nothing while a list or question is open.
+- The pipeline has not been tried with a real service, microphone or speaker.
+  It has no voice activity detection, so you cannot speak over an answer without
+  the key, and a transcriber may make words up from silence.
 - GPT Live is not supported: it takes no tool list.
 
 Run `cargo test` in `plugins/rig-voice` in this checkout for headless
