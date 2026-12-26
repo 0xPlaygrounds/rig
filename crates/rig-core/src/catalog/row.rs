@@ -134,45 +134,50 @@ struct Cost {
     context_over_200k: Option<Rates>,
 }
 
-/// The facts models.dev does not carry, entered by hand under `rig`.
-/// [`Catalog::from_overrides`](super::Catalog::from_overrides) rejects a key
-/// it does not name.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-struct Facts {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<Format>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_default: Option<Effort>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_control: Option<ReasoningControl>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cache: Option<Vec<CacheRetention>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sampling: Option<Sampling>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_field: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adaptive_thinking: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    thinking_off: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mid_conversation_system: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rejects_forced_tool_choice: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    binds_context: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_cache_options: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chat_tools: Option<ChatTools>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prefill: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bills_output: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pricing_tiers: Option<Vec<TierPricing>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pinned: Option<Vec<Pinned>>,
+/// Declare [`Facts`] and how one is laid over another. A line `key: Type,` is
+/// an optional key of `rig`, which the fact laid over replaces whole when it
+/// sets it.
+macro_rules! facts {
+    ($($key:ident: $ty:ty,)*) => {
+        /// The facts models.dev does not carry, entered by hand under `rig`.
+        /// [`Catalog::from_overrides`](super::Catalog::from_overrides) rejects
+        /// a key it does not name.
+        #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+        struct Facts {
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                $key: Option<$ty>,
+            )*
+        }
+
+        impl Facts {
+            fn overlay(self, over: Facts) -> Facts {
+                Facts {
+                    $($key: over.$key.or(self.$key),)*
+                }
+            }
+        }
+    };
+}
+
+facts! {
+    format: Format,
+    reasoning_default: Effort,
+    reasoning_control: ReasoningControl,
+    cache: Vec<CacheRetention>,
+    sampling: Sampling,
+    reasoning_field: String,
+    adaptive_thinking: bool,
+    thinking_off: String,
+    mid_conversation_system: bool,
+    rejects_forced_tool_choice: bool,
+    binds_context: bool,
+    prompt_cache_options: bool,
+    chat_tools: ChatTools,
+    prefill: bool,
+    bills_output: bool,
+    pricing_tiers: Vec<TierPricing>,
+    pinned: Vec<Pinned>,
 }
 
 /// A row key that rig's review or the generator's joins set, written by
@@ -687,32 +692,6 @@ impl CostDetails {
 }
 
 impl Facts {
-    fn overlay(self, over: Facts) -> Facts {
-        Facts {
-            format: over.format.or(self.format),
-            reasoning_default: over.reasoning_default.or(self.reasoning_default),
-            reasoning_control: over.reasoning_control.or(self.reasoning_control),
-            cache: over.cache.or(self.cache),
-            sampling: over.sampling.or(self.sampling),
-            reasoning_field: over.reasoning_field.or(self.reasoning_field),
-            adaptive_thinking: over.adaptive_thinking.or(self.adaptive_thinking),
-            thinking_off: over.thinking_off.or(self.thinking_off),
-            mid_conversation_system: over
-                .mid_conversation_system
-                .or(self.mid_conversation_system),
-            rejects_forced_tool_choice: over
-                .rejects_forced_tool_choice
-                .or(self.rejects_forced_tool_choice),
-            binds_context: over.binds_context.or(self.binds_context),
-            prompt_cache_options: over.prompt_cache_options.or(self.prompt_cache_options),
-            chat_tools: over.chat_tools.or(self.chat_tools),
-            prefill: over.prefill.or(self.prefill),
-            bills_output: over.bills_output.or(self.bills_output),
-            pricing_tiers: over.pricing_tiers.or(self.pricing_tiers),
-            pinned: over.pinned.or(self.pinned),
-        }
-    }
-
     fn compat(&self) -> Compat {
         Compat {
             reasoning_field: self.reasoning_field.clone(),
