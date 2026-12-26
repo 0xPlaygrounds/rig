@@ -668,9 +668,19 @@ fn an_unknown_branch_is_refused_naming_it_and_its_fix() {
     }
 }
 
-/// One plugin of `settings_names.txt`: whether it is on by default, its
-/// name, the branch holding it, its label and its targets.
-type Frozen = (bool, &'static str, &'static str, &'static str, &'static str);
+/// One plugin of `settings_names.txt`.
+#[derive(Debug, PartialEq, Eq)]
+struct Frozen {
+    /// Whether it is on by default.
+    on: bool,
+    /// The name that turns it on and off.
+    plugin: &'static str,
+    /// The branch holding it.
+    branch: &'static str,
+    label: &'static str,
+    /// The targets it builds on, comma-separated; empty for every one.
+    targets: String,
+}
 
 /// The plugins people's files may already name.
 fn frozen() -> Vec<Frozen> {
@@ -680,7 +690,13 @@ fn frozen() -> Vec<Frozen> {
         .map(|line| {
             let mut fields = line.split('\t');
             let mut next = || fields.next().unwrap_or_default();
-            (next() == "on", next(), next(), next(), next())
+            Frozen {
+                on: next() == "on",
+                plugin: next(),
+                branch: next(),
+                label: next(),
+                targets: next().to_owned(),
+            }
         })
         .collect()
 }
@@ -699,17 +715,26 @@ fn names_on(text: &str) -> Vec<String> {
 #[test]
 fn every_name_a_settings_file_may_hold_keeps_its_meaning() {
     let frozen = frozen();
-    let now: Vec<_> = (BUILT_IN.iter())
-        .filter(|it| frozen.iter().any(|old| old.1 == it.plugin))
-        .map(|it| (it.on, it.plugin, it.krate, it.name, it.targets.join(",")))
+    let now: Vec<Frozen> = (BUILT_IN.iter())
+        .filter(|it| frozen.iter().any(|old| old.plugin == it.plugin))
+        .map(|it| Frozen {
+            on: it.on,
+            plugin: it.plugin,
+            branch: it.krate,
+            label: it.name,
+            targets: it.targets.join(","),
+        })
         .collect();
-    let then: Vec<_> = (frozen.iter())
-        .map(|&(on, plugin, krate, name, targets)| (on, plugin, krate, name, targets.to_owned()))
-        .collect();
-    assert_eq!(now, then, "default, name, branch, label, targets");
+    assert_eq!(now, frozen);
 
     let defaults = names_on("");
-    for (default, plugin, _, _, targets) in &frozen {
+    for Frozen {
+        on: default,
+        plugin,
+        targets,
+        ..
+    } in &frozen
+    {
         let without = names_on(&format!("[plugins]\ndisable = [\"{plugin}\"]\n"));
         let rest: Vec<String> = (defaults.iter())
             .filter(|on| on != plugin)
@@ -732,17 +757,17 @@ fn every_branch_a_settings_file_may_turn_off_holds_the_same_plugins() {
     // Every plugin that builds here is on, so a branch that held more or
     // fewer of them would show.
     let enable: Vec<String> = (frozen.iter())
-        .filter(|(.., targets)| builds_here(targets))
-        .map(|(_, plugin, ..)| format!("\"{plugin}\""))
+        .filter(|it| builds_here(&it.targets))
+        .map(|it| format!("\"{}\"", it.plugin))
         .collect();
     let enable = format!("[plugins]\nenable = [{}]\n", enable.join(", "));
     let all = names_on(&enable);
     let mut branches: Vec<String> = Vec::new();
-    for (_, plugin, krate, _, _) in &frozen {
-        branches.push((*krate).to_owned());
+    for Frozen { plugin, branch, .. } in &frozen {
+        branches.push((*branch).to_owned());
         // `rig_basics::sessions::forks::ForksPlugin` is in `rig-basics/sessions`.
         if let [_, area, _, ..] = plugin.split("::").collect::<Vec<_>>().as_slice() {
-            branches.push(format!("{krate}/{area}"));
+            branches.push(format!("{branch}/{area}"));
         }
     }
     for branch in branches {
@@ -754,8 +779,8 @@ fn every_branch_a_settings_file_may_turn_off_holds_the_same_plugins() {
             }
         };
         let held: Vec<&str> = (frozen.iter())
-            .filter(|(_, plugin, krate, _, _)| inside(plugin, krate))
-            .map(|(_, plugin, ..)| *plugin)
+            .filter(|it| inside(it.plugin, it.branch))
+            .map(|it| it.plugin)
             .collect();
         let on = names_on(&format!("{enable}off = [\"{branch}\"]\n"));
         let rest: Vec<String> = (all.iter())
