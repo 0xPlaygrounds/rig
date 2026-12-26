@@ -97,24 +97,17 @@ impl<'a> Child<'a> {
         String::new()
     }
 
-    /// Prints what it said, and what each of its threads does.
+    /// Prints what it said and did, and whether it still runs.
     fn stuck(&self) {
         let said = fs::read_to_string(self.dir.join("said")).unwrap_or_default();
         println!("it said:\n{said}\nand logged:\n{}", self.log());
         let dir = format!("RIG_TOY_DIR={}\0", self.dir.display());
-        for process in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let mut running = fs::read_dir("/proc").into_iter().flatten().flatten();
+        let runs = running.any(|process| {
             let env = fs::read(process.path().join("environ")).unwrap_or_default();
-            if !String::from_utf8_lossy(&env).contains(&dir) {
-                continue;
-            }
-            let id = process.file_name().to_string_lossy().into_owned();
-            let ran = std::process::Command::new("sudo")
-                .args(["-n", "timeout", "60", "gdb", "-batch", "-p", &id])
-                .args(["-ex", "thread apply all backtrace 30"])
-                .output();
-            let ran = ran.map(|ran| String::from_utf8_lossy(&ran.stdout).into_owned());
-            println!("the threads of {id}: {}", ran.unwrap_or_default());
-        }
+            String::from_utf8_lossy(&env).contains(&dir)
+        });
+        println!("it {}", if runs { "still runs" } else { "ended" });
     }
 
     /// Has it do `what`.
@@ -135,7 +128,8 @@ impl<'a> Child<'a> {
                 }
                 sleep(Duration::from_millis(20));
             }
-            // As is known of Fifo, which is there to compare with.
+            // Fifo, which is there to compare with, does none out of sight: `vkQueuePresentKHR` then
+            // waits in `wl_display_dispatch_queue`, without a limit, to be asked for the next picture.
             if !self.dir.ends_with("toy-fifo") {
                 self.stuck();
             }
