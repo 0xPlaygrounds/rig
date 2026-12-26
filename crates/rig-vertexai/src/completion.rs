@@ -30,9 +30,9 @@ use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::operation::Completion;
-use rig_core::providers::gemini::completion as rest;
 use rig_core::providers::gemini::streaming::document::GenerateContentResponse;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
+use rig_core::providers::gemini::{bare_model, completion as rest};
 use rig_core::wire::{Descriptor, Mode, Reader, Wire};
 use serde_json::{Map, Value};
 
@@ -72,10 +72,7 @@ impl Wire for GenerateContent {
     type Frame = GenerateContentChunk;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(PROVIDER_NAME)
-            .model(rig_core::providers::gemini::bare_model(&self.model))
-            .facts(&self.facts)
-            .replay(self)
+        rest::GenerateContentWire::descriptor(self)
     }
 
     /// The REST wire's request, read into the SDK's types: every field the
@@ -87,7 +84,7 @@ impl Wire for GenerateContent {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<vertexai::model::GenerateContentRequest, EncodeError> {
-        let model = rig_core::providers::gemini::bare_model(&self.model);
+        let model = bare_model(&self.model);
         crate::client::validate_resource_segment("model", model)
             .map_err(|err| EncodeError::request(err.to_string()))?;
         let body = rest::request_body(&request, self, model, None, |body| {
@@ -156,16 +153,8 @@ fn vertex_parts(contents: &mut [Value]) {
 impl rest::GenerateContentWire for GenerateContent {
     const ROUTE: rest::Route = rest::Route::Vertex;
 
-    fn provider_name(&self) -> &'static str {
-        PROVIDER_NAME
-    }
-
-    fn wire_model(&self) -> &str {
-        rig_core::providers::gemini::bare_model(&self.model)
-    }
-
-    fn wire_facts(&self) -> &rig_core::catalog::ModelFacts {
-        &self.facts
+    fn wire_identity(&self) -> (&'static str, &str, &rig_core::catalog::ModelFacts) {
+        (PROVIDER_NAME, bare_model(&self.model), &self.facts)
     }
 }
 

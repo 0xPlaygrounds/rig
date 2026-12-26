@@ -24,9 +24,9 @@ use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::operation::Completion;
-use rig_core::providers::gemini::completion as rest;
 use rig_core::providers::gemini::streaming::document::GenerateContentResponse as Document;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
+use rig_core::providers::gemini::{bare_model, completion as rest};
 use rig_core::telemetry::GenAiOperation;
 use rig_core::wire::{Descriptor, Mode, Reader, Wire};
 use serde_json::Value;
@@ -69,11 +69,7 @@ impl Wire for GenerateContent {
     type Frame = GenerateContentChunk;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(PROVIDER_NAME)
-            .model(rig_core::providers::gemini::bare_model(&self.model))
-            .facts(&self.facts)
-            .telemetry(|_| GenAiOperation::GenerateContent)
-            .replay(self)
+        rest::GenerateContentWire::descriptor(self).telemetry(|_| GenAiOperation::GenerateContent)
     }
 
     /// The REST wire's request, transcoded: every field the shared encoder
@@ -99,16 +95,8 @@ impl Wire for GenerateContent {
 impl rest::GenerateContentWire for GenerateContent {
     const ROUTE: rest::Route = rest::Route::Grpc;
 
-    fn provider_name(&self) -> &'static str {
-        PROVIDER_NAME
-    }
-
-    fn wire_model(&self) -> &str {
-        rig_core::providers::gemini::bare_model(&self.model)
-    }
-
-    fn wire_facts(&self) -> &rig_core::catalog::ModelFacts {
-        &self.facts
+    fn wire_identity(&self) -> (&'static str, &str, &rig_core::catalog::ModelFacts) {
+        (PROVIDER_NAME, bare_model(&self.model), &self.facts)
     }
 
     /// The proto declares no `store` or `labels` and no

@@ -167,11 +167,8 @@ impl Wire for GenerateContent {
     type Frame = crate::wire::WireFrame;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(PROVIDER_NAME)
-            .model(super::bare_model(&self.model))
-            .facts(&self.facts)
+        self.descriptor()
             .telemetry(|_| GenAiOperation::GenerateContent)
-            .replay(self)
     }
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
@@ -220,16 +217,8 @@ pub(super) fn generate_content(
 impl GenerateContentWire for GenerateContent {
     const ROUTE: Route = Route::Rest;
 
-    fn provider_name(&self) -> &'static str {
-        PROVIDER_NAME
-    }
-
-    fn wire_model(&self) -> &str {
-        super::bare_model(&self.model)
-    }
-
-    fn wire_facts(&self) -> &crate::catalog::ModelFacts {
-        &self.facts
+    fn wire_identity(&self) -> (&'static str, &str, &crate::catalog::ModelFacts) {
+        (PROVIDER_NAME, super::bare_model(&self.model), &self.facts)
     }
 
     fn cache_handle(&self) -> Option<&str> {
@@ -247,14 +236,20 @@ pub trait GenerateContentWire: std::fmt::Debug + crate::wasm_compat::WasmCompatS
     /// takes file URLs, and the service tiers.
     const ROUTE: Route;
 
-    /// The descriptor name of the provider the wire speaks to.
-    fn provider_name(&self) -> &'static str;
+    /// The provider name, bare model id and model facts for encoding, replay and pricing.
+    fn wire_identity(&self) -> (&'static str, &str, &crate::catalog::ModelFacts);
 
-    /// The model the wire addresses.
-    fn wire_model(&self) -> &str;
-
-    /// The model facts the encoder reads and replies are priced by.
-    fn wire_facts(&self) -> &crate::catalog::ModelFacts;
+    /// Describe the same provider and model that replay targets.
+    fn descriptor(&self) -> Descriptor<'_>
+    where
+        Self: Sized,
+    {
+        let (provider, model, facts) = self.wire_identity();
+        Descriptor::new(provider)
+            .model(model)
+            .facts(facts)
+            .replay(self)
+    }
 
     /// The `cachedContents` handle every request reads its prefix from.
     fn cache_handle(&self) -> Option<&str> {
@@ -284,7 +279,7 @@ impl<W: GenerateContentWire> ReplayTarget for W {
     }
 
     fn facts(&self) -> Option<&crate::catalog::ModelFacts> {
-        Some(self.wire_facts())
+        Some(self.wire_identity().2)
     }
 
     fn api(&self) -> crate::message::Api {
@@ -295,11 +290,11 @@ impl<W: GenerateContentWire> ReplayTarget for W {
     }
 
     fn provider(&self) -> &str {
-        self.provider_name()
+        self.wire_identity().0
     }
 
     fn model(&self) -> &str {
-        self.wire_model()
+        self.wire_identity().1
     }
 
     fn accepts(&self, model: &str) -> Accepts {
@@ -354,8 +349,8 @@ impl<W: GenerateContentWire> ReplayTarget for W {
         _request: &CompletionRequest,
         option: crate::completion::options::SetOption<'_>,
     ) -> crate::completion::options::Mapping {
-        let model = self.wire_model();
-        Api::GenerateContent(W::ROUTE).option(self.wire_facts(), model, option)
+        let (_, model, facts) = self.wire_identity();
+        Api::GenerateContent(W::ROUTE).option(facts, model, option)
     }
 }
 
