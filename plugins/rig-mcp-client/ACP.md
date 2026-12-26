@@ -10,11 +10,11 @@ your sign-in, its tools and plugins, its sessions and its slash commands.
 In Rust, enable the `acp` feature of `rig-mcp-client` and add
 `rig_mcp_client::acp::AcpPlugin`. It requires a native target.
 
-In rig settings, the plugin name is `rig_acp::AcpPlugin`. It is off by
+In rig settings, the plugin name is `rig_mcp_client::acp::AcpPlugin`. It is off by
 default. Turn it on, and the next start builds it:
 
 ```sh
-rig plugin enable rig_acp::AcpPlugin
+rig plugin enable rig_mcp_client::acp::AcpPlugin
 ```
 
 Sign in with `rig` first (`/login` in the terminal view): the client gets the

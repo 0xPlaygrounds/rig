@@ -902,7 +902,7 @@ fn stop_cancelled(
         return;
     };
     for mut decision in &mut messages {
-        decision.decide(Decider::plugin("rig-acp"), Outcome::custom("cancelled"));
+        decision.decide(Decider::plugin("acp"), Outcome::custom("cancelled"));
     }
     // Stopping the main agent stops the agents below it, idle or not, and
     // work that is no turn, such as a sign-in, however late it started.

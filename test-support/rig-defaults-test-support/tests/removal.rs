@@ -34,27 +34,22 @@ const LEAVE_OUT: &str = "RIG_TEST_LEAVE_OUT";
 /// lists as `off` except for the database sessions plugin, which builds the
 /// SQL stores this crate's test run leaves out.
 macro_rules! off_by_default {
-    (@name $path:expr) => { $path };
-    (@name $path:expr, $id:literal) => { $id };
     (@keep [$($kept:tt)*]) => { &[$($kept)*] };
-    (@keep [$($kept:tt)*] off rig_db_sessions::DbSessionsPlugin, $package:literal,
-        [$($id:literal, $branch:literal, $feature:literal)?], $name:literal,
+    (@keep [$($kept:tt)*] off rig_db_sessions::DbSessionsPlugin, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)*] $($more)*)
     };
-    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $package:literal,
-        [$($id:literal, $branch:literal, $feature:literal)?], $name:literal,
+    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)* (
-            off_by_default!(@name concat!(stringify!($first) $(, "::", stringify!($rest))*) $(, $id)?),
+            concat!(stringify!($first) $(, "::", stringify!($rest))*),
             |app: &mut App| {
-                load::<$first $(:: $rest)*>(app, $package, "");
+                load::<$first $(:: $rest)*>(app, $krate, "");
                 assert!(app.is_plugin_added::<$first $(:: $rest)*>());
             },
         ),] $($more)*)
     };
-    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $package:literal,
-        [$($id:literal, $branch:literal, $feature:literal)?], $name:literal,
+    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)*] $($more)*)
     };

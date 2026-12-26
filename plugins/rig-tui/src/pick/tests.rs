@@ -412,7 +412,7 @@ fn typing_lists_the_items_it_names_before_those_it_describes() {
     for (keys, selected) in [("enter", 1), ("down enter", 0)] {
         let (mut app, _) = pick_app();
         let mut picker = Picker::new("Plugins")
-            .item("rig_inspect::InspectPlugin", "")
+            .item("rig_plugins::inspect::InspectPlugin", "")
             .item("rig_basics::reload::ReloadPlugin", "");
         if let Some(item) = picker.items.first_mut() {
             item.detail = Some("[runs until the next reload] The inspect tool.".to_owned());

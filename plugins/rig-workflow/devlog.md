@@ -9,7 +9,7 @@ branch PR diffs or replaying full transcripts.
 Turn it on with:
 
 ```sh
-rig plugin enable rig_devlog::DevlogPlugin
+rig plugin enable rig_workflow::devlog::DevlogPlugin
 ```
 
 When enabled, it stays inert (no `devlog` tool registered, no prompt section,

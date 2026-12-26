@@ -61,7 +61,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     let main = main_rs(&home, &plugins, &source);
     for built_in in BUILT_IN {
         assert_eq!(
-            main.contains(&added(built_in.rust_path)),
+            main.contains(&added(built_in.plugin)),
             built_in.on,
             "{}: {main}",
             built_in.plugin
@@ -130,7 +130,7 @@ fn enabling_database_sessions_builds_the_sql_stores() {
 
 #[test]
 fn enable_and_disable_change_the_programs_plugin_group() {
-    const FOLD: &str = "rig_fold::FoldPlugin";
+    const FOLD: &str = "rig_plugins::fold::FoldPlugin";
     const SKILLS: &str = "rig_basics::skills::SkillsPlugin";
     let source = RigSource::Registry;
     let home = Home::at("/home/rig");
@@ -140,10 +140,7 @@ fn enable_and_disable_change_the_programs_plugin_group() {
     assert!(plugins.is_ok(), "{plugins:?}");
     let plugins = plugins.unwrap_or_default();
     let main = main_rs(&home, &plugins, &source);
-    assert!(
-        main.contains(&added("rig_plugins::fold::FoldPlugin")),
-        "{main}"
-    );
+    assert!(main.contains(&added(FOLD)), "{main}");
     assert!(!main.contains(&added(SKILLS)), "{main}");
     let (manifest, _) = manifest(&home, &plugins, &source).unwrap_or_default();
     assert!(
@@ -175,12 +172,47 @@ fn enable_and_disable_change_the_programs_plugin_group() {
 }
 
 #[test]
-fn independent_settings_branches_share_a_dependency_but_not_registrations() {
+fn a_bundle_branch_turns_off_every_module() {
+    let plugins = home_with(
+        r#"[plugins]
+enable = ["rig_mcp_client::acp::AcpPlugin", "rig_mcp_client::approval::McpApprovalPlugin", "rig_plugins::watch::WatchPlugin"]
+off = ["rig-mcp-client", "rig-plugins"]"#,
+    );
+    assert!(plugins.is_ok(), "{plugins:?}");
+    let home = Home::at("/home/rig");
+    let (text, _) =
+        manifest(&home, &plugins.unwrap_or_default(), &RigSource::Registry).unwrap_or_default();
+    assert!(
+        !text.contains("rig-plugins") && !text.contains("rig-mcp-client"),
+        "{text}"
+    );
+}
+
+#[test]
+fn mcp_approval_is_not_a_cargo_feature() {
+    let plugins = home_with(
+        r#"[plugins]
+enable = ["rig_mcp_client::McpPlugin", "rig_mcp_client::approval::McpApprovalPlugin"]"#,
+    )
+    .unwrap_or_default();
+    let home = Home::at("/home/rig");
+    let (text, _) = manifest(&home, &plugins, &RigSource::Registry).unwrap_or_default();
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("rig-mcp-client = ") && !line.contains("features")),
+        "{text}"
+    );
+    let main = main_rs(&home, &plugins, &RigSource::Registry);
+    assert!(main.contains("::McpPlugin") && main.contains("::McpApprovalPlugin"));
+}
+
+#[test]
+fn areas_share_a_dependency_but_not_registrations() {
     let home = Home::at("/home/rig");
     let plugins = home_with(
         r#"[plugins]
-enable = ["rig_acp::AcpPlugin", "rig_watch::WatchPlugin", "rig_fold::FoldPlugin", "rig_linear::LinearPlugin", "rig_devlog::DevlogPlugin"]
-off = ["rig-mcp-client", "rig-tui", "rig-traffic"]"#,
+enable = ["rig_mcp_client::acp::AcpPlugin", "rig_plugins::watch::WatchPlugin", "rig_plugins::fold::FoldPlugin", "rig_workflow::linear::LinearPlugin", "rig_workflow::devlog::DevlogPlugin"]
+off = ["rig-tui", "rig-plugins/traffic"]"#,
     );
     assert!(plugins.is_ok(), "{plugins:?}");
     let plugins = plugins.unwrap_or_default();
@@ -220,11 +252,19 @@ fn the_checkout_patches_only_the_rig_dependencies_of_active_features() {
     let source = RigSource::Local(checkout());
     let home = Home::at("/home/rig");
     for (name, expected, absent) in [
-        ("rig_traffic::TrafficPlugin", "rig-cassette", "rig-tui"),
-        ("rig_fold::FoldPlugin", "rig-tui", "rig-cassette"),
-        ("rig_watch::WatchPlugin", "rig-plugins", "rig-tui"),
-        ("rig_acp::AcpPlugin", "rig-basics", "rig-tui"),
-        ("rig_linear::LinearPlugin", "rig-reqwest", "rig-tui"),
+        (
+            "rig_plugins::traffic::TrafficPlugin",
+            "rig-cassette",
+            "rig-tui",
+        ),
+        ("rig_plugins::fold::FoldPlugin", "rig-tui", "rig-cassette"),
+        ("rig_plugins::watch::WatchPlugin", "rig-plugins", "rig-tui"),
+        ("rig_mcp_client::acp::AcpPlugin", "rig-basics", "rig-tui"),
+        (
+            "rig_workflow::linear::LinearPlugin",
+            "rig-reqwest",
+            "rig-tui",
+        ),
     ] {
         let plugins = Plugins {
             on: vec![name.to_owned()],
@@ -236,56 +276,6 @@ fn the_checkout_patches_only_the_rig_dependencies_of_active_features() {
             "{name}: {used:?}"
         );
         assert!(text.contains(&format!("[profile.dev.package.{expected}]")));
-    }
-}
-
-#[test]
-fn a_path_plugin_can_share_the_bundles_package_name() {
-    let root = TempDir::created("rig-path-deps", "bundle");
-    manifest_at(
-        &root,
-        r#"[package]
-name = "rig-plugins"
-version = "0.1.0"
-[dependencies]
-rig-workflow = { version = "0.1", features = ["linear"], optional = true }
-rig-tui = { version = "0.1", optional = true }
-[features]
-default = ["extras"]
-extras = ["dep:rig-workflow", "rig-tui?/window"]
-"#,
-    );
-    let mut plugins = only(&[extra(
-        "rig_plugins::MyPlugin",
-        "rig-plugins",
-        root.path().to_owned(),
-    )]);
-    plugins
-        .on
-        .insert(0, "rig_traffic::TrafficPlugin".to_owned());
-    let home = Home::at("/home/rig");
-    for source in [RigSource::Registry, RigSource::Local(checkout())] {
-        let (text, used) = manifest(&home, &plugins, &source).unwrap_or_default();
-        let document = text.parse::<Document<String>>();
-        assert!(document.is_ok(), "{text}");
-        let package = document
-            .as_ref()
-            .ok()
-            .and_then(|doc| doc.get("dependencies"))
-            .and_then(|deps| deps.get("builtin-rig-plugins"))
-            .and_then(|dep| dep.get("package"))
-            .and_then(Item::as_str);
-        assert_eq!(package, Some("rig-plugins"));
-        let main = main_rs(&home, &plugins, &source);
-        assert!(
-            main.contains(&added("builtin_rig_plugins::traffic::TrafficPlugin")),
-            "{main}"
-        );
-        assert!(main.contains(&added("rig_plugins::MyPlugin")), "{main}");
-        if matches!(source, RigSource::Local(_)) {
-            assert!(used.contains("rig-workflow") && used.contains("rig-reqwest"));
-            assert!(!used.contains("rig-tui"));
-        }
     }
 }
 
@@ -357,7 +347,7 @@ fn a_path_plugins_own_path_dependencies_keep_line_tables() {
 fn a_crate_of_another_rig_checkout_by_path_is_refused() {
     let checkout = checkout();
     let acp = extra(
-        "rig_acp::AcpPlugin",
+        "rig_mcp_client::acp::AcpPlugin",
         "rig-mcp-client",
         checkout.join("plugins/rig-mcp-client"),
     );

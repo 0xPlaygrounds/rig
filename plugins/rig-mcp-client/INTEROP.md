@@ -7,7 +7,7 @@ test `a_streamable_http_server_connects_lists_answers_and_changes_its_tools`
 in `src/tests.rs`.
 
 Each run used a disposable home (`HOME`, `XDG_*`, `RIG_HOME`) with
-`rig_mcp_client::McpPlugin` and `rig_acp::AcpPlugin` on, and a scripted
+`rig_mcp_client::McpPlugin` and `rig_mcp_client::acp::AcpPlugin` on, and a scripted
 local model (`ollama/qwen3` at `OLLAMA_API_BASE_URL`) that calls the listed
 tools in order. `rig -p --json` ran the MCP rows; the terminal view also
 connected the filesystem server over stdio and server-everything over HTTP

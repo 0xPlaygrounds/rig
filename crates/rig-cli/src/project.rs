@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use rig_harness_protocol::Home;
 use rig_harness_protocol::config::toml_edit::{Document, Item, Value};
-use rig_harness_protocol::config::{BUILT_IN, BuiltIn, Extra, Plugins, Source, built_in};
+use rig_harness_protocol::config::{BUILT_IN, BuiltIn, Extra, Plugins, Source, area, built_in};
 use rig_harness_protocol::fs;
 
 use super::{LONG_VERSION, VERSION};
@@ -364,10 +364,7 @@ pub fn foreign_rig_crate(extra: &Extra, source: &RigSource) -> Option<String> {
     };
     let name = &extra.krate;
     let checkout = checkout.display();
-    let entry = if BUILT_IN
-        .iter()
-        .any(|it| it.package == name || it.krate == name)
-    {
+    let entry = if BUILT_IN.iter().any(|built_in| built_in.krate == name) {
         "Its plugins are rig's own: name them in `[plugins] enable` instead, or build"
     } else {
         "rig ships no crate of that name; build"
@@ -474,23 +471,6 @@ pub(super) fn generate(
     Ok(used)
 }
 
-/// A user may already have an extra with the name of a bundled package.
-/// Leave its imports alone and rename our dependency, not the package.
-fn alias(plugins: &Plugins, package: &str) -> Option<String> {
-    let mut key = package.to_owned();
-    loop {
-        let library = key.replace('-', "_");
-        let taken = plugins.extras_on().any(|extra| {
-            extra.krate.replace('-', "_") == library
-                || extra.plugin.split("::").next() == Some(library.as_str())
-        });
-        if !taken {
-            return (key != package).then_some(key);
-        }
-        key.insert_str(0, "builtin-");
-    }
-}
-
 fn manifest(
     home: &Home,
     plugins: &Plugins,
@@ -514,13 +494,14 @@ fn manifest(
     );
     let mut built_ins = BTreeMap::<String, BTreeSet<String>>::new();
     for plugin in built(plugins) {
-        let features = built_ins.entry(plugin.package.to_owned()).or_default();
-        if let Some(feature) = plugin.feature {
-            features.insert(feature.to_owned());
-        }
-        if plugin.plugin == WINDOW {
-            features.insert("window".to_owned());
-        }
+        let features = built_ins.entry(plugin.krate.to_owned()).or_default();
+        let feature = match (plugin.krate, area(plugin.plugin)) {
+            ("rig-plugins" | "rig-workflow", module) => module,
+            ("rig-mcp-client", Some("acp")) => Some("acp"),
+            _ if plugin.plugin == WINDOW => Some("window"),
+            _ => None,
+        };
+        features.extend(feature.map(str::to_owned));
     }
     // Fold can depend on rig-tui without registering the terminal view.
     if built_ins.contains_key("rig-tui")
@@ -542,12 +523,7 @@ fn manifest(
         if name != "rig-basics" {
             features.insert("default".to_owned());
         }
-        let key = alias(plugins, name);
-        if key.is_some() {
-            from.push_str(&format!(", package = {name:?}"));
-        }
-        let key = key.as_deref().unwrap_or(name);
-        text.push_str(&format!("{key} = {{ {from} }}\n"));
+        text.push_str(&format!("{name} = {{ {from} }}\n"));
     }
     let mut listed = BTreeSet::new();
     for extra in plugins.extras_on() {
@@ -693,18 +669,7 @@ fn main_rs(home: &Home, plugins: &Plugins, source: &RigSource) -> String {
         ));
     };
     for it in built(plugins) {
-        let from = rig_origin(source, it.package);
-        if let Some(key) = alias(plugins, it.package)
-            && let Some((_, path)) = it.rust_path.split_once("::")
-        {
-            register(
-                &format!("{}::{path}", key.replace('-', "_")),
-                it.package,
-                from,
-            );
-        } else {
-            register(it.rust_path, it.package, from);
-        }
+        register(it.plugin, it.krate, rig_origin(source, it.krate));
     }
     for extra in plugins.extras_on() {
         register(&extra.plugin, &extra.krate, extra.source.to_string());

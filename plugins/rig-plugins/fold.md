@@ -2,12 +2,12 @@
 
 `rig_plugins::fold::FoldPlugin` folds finished tool calls in the rig agent's terminal
 view. It is off by default: without it every call is drawn whole. Turn it on
-with `rig plugin enable rig_fold::FoldPlugin`, in `/plugins`, or in
+with `rig plugin enable rig_plugins::fold::FoldPlugin`, in `/plugins`, or in
 `$RIG_HOME/settings.toml`:
 
 ```toml
 [plugins]
-enable = ["rig_fold::FoldPlugin"]
+enable = ["rig_plugins::fold::FoldPlugin"]
 ```
 
 A finished call shows its header, the first lines after it, a line that

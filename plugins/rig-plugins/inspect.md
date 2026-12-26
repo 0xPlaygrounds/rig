@@ -12,7 +12,7 @@ It is off by default. Name it in `[plugins] enable` of
 `/reload` builds the agent with it:
 
 ```bash
-rig plugin enable rig_inspect::InspectPlugin
+rig plugin enable rig_plugins::inspect::InspectPlugin
 ```
 
 Only read-only methods are sent. A plugin that adds its own Bevy Remote

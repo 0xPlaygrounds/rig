@@ -183,7 +183,7 @@ fn on_inspect(
     let mut fail = |why: String| {
         if let Ok(mut call) = calls.get_mut(called.call) {
             call.decide(
-                Decider::plugin("rig-inspect"),
+                Decider::plugin("inspect"),
                 ToolResult::failed(ToolExecutionError::refused(why)),
             );
         }

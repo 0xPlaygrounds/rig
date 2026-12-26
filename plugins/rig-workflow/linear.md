@@ -9,7 +9,7 @@ webhooks, which whatever receives them forwards to a port the run opens.
 The launcher lists it off. Turn it on with:
 
 ```sh
-rig plugin enable rig_linear::LinearPlugin
+rig plugin enable rig_workflow::linear::LinearPlugin
 ```
 
 On, it does nothing and sends nothing unless it has both a token and a

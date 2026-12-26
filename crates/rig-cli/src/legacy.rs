@@ -6,7 +6,7 @@
 
 use std::path::Path;
 
-use rig_harness_protocol::config::{SettingsFile, built_in, renamed, toml_edit};
+use rig_harness_protocol::config::{SettingsFile, built_in, toml_edit};
 use rig_harness_protocol::{Home, fs, shell_word};
 
 #[cfg(test)]
@@ -79,7 +79,7 @@ fn warning(old: &Path, what: &str, table: &str, settings: &Path, moves: &[String
 /// `rig plugin add` for each crate of another source comes first; a
 /// relative path is made absolute against the folder of `settings`, which
 /// held the list too. Then a `rig plugin enable` or `disable` for each of
-/// rig's plugins, by the name it has now, it turns on or off against
+/// rig's plugins it turns on or off against
 /// today's default (with the approval plugin beside MCP on, as v0.46.0's
 /// MCP plugin asked before a project's server ran), a `disable` for a
 /// crate of its own it lists off, and a line for each of rig's plugins that
@@ -111,7 +111,6 @@ fn plugin_moves(text: &str, settings: &Path) -> Vec<String> {
         let own = ["path", "git", "version"]
             .iter()
             .all(|key| get(key).is_none());
-        let plugin = renamed(plugin).filter(|_| own).unwrap_or(plugin);
         match built_in(plugin) {
             Some(rigs) if rigs.on != on => {
                 let verb = if on { "enable" } else { "disable" };

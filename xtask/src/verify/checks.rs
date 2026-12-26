@@ -765,7 +765,7 @@ pub(super) fn all() -> Vec<Check> {
                 "@native-only",
                 &[
                     "rig-mcp-client",
-                    "rig-acp runs sessions as processes: it needs a native target",
+                    "rig-mcp-client needs a native target",
                     "acp",
                 ],
             ),

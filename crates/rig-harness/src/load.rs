@@ -289,12 +289,6 @@ pub fn load<P: Plugin + Default>(app: &mut App, package: &str, source: &str) {
         return;
     }
     let plugin = P::default();
-    // Bevy looks up plugins by their Rust type name. Only the entity uses
-    // the permanent name from settings, which can differ from that path.
-    let name = rig_harness_protocol::config::BUILT_IN
-        .iter()
-        .find(|it| it.rust_path == std::any::type_name::<P>())
-        .map_or_else(|| plugin.name(), |it| it.plugin);
     let source = PluginSource {
         package: package.to_owned(),
         source: source.to_owned(),
@@ -302,7 +296,9 @@ pub fn load<P: Plugin + Default>(app: &mut App, package: &str, source: &str) {
     // A plugin loaded in another's `build` ends the other's attribution,
     // which resumes once this one is built.
     let outer = stop_attributing(app.world_mut());
-    let mut entity = app.world_mut().spawn((Name::new(name.to_owned()), source));
+    let mut entity = app
+        .world_mut()
+        .spawn((Name::new(plugin.name().to_owned()), source));
     if let Some(outer) = outer {
         entity.insert(ProvidedBy(outer));
     }

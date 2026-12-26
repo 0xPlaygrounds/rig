@@ -14,22 +14,18 @@ pub use rig_harness as __rig_harness;
 /// [`built_in_plugins!`](rig_harness::harness_protocol::built_in_plugins)
 /// lists as `on`, from its entries.
 macro_rules! on_by_default {
-    (@name $path:expr) => { $path };
-    (@name $path:expr, $id:literal) => { $id };
     (@keep [$($kept:tt)*]) => { &[$($kept)*] };
-    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $package:literal,
-        [$($id:literal, $branch:literal, $feature:literal)?], $name:literal,
+    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         on_by_default!(@keep [$($kept)* (
-            on_by_default!(@name concat!(stringify!($first) $(, "::", stringify!($rest))*) $(, $id)?),
+            concat!(stringify!($first) $(, "::", stringify!($rest))*),
             |app: &mut App| {
-                rig_harness::load::<$first $(:: $rest)*>(app, $package, "");
+                rig_harness::load::<$first $(:: $rest)*>(app, $krate, "");
                 assert!(app.is_plugin_added::<$first $(:: $rest)*>());
             },
         ),] $($more)*)
     };
-    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $package:literal,
-        [$($id:literal, $branch:literal, $feature:literal)?], $name:literal,
+    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         on_by_default!(@keep [$($kept)*] $($more)*)
     };
@@ -86,11 +82,7 @@ macro_rules! stages_ordered_test {
 /// );
 /// ```
 pub fn assert_stages_ordered_replacing<R: Plugin, M>(plugins: impl Plugins<M>) {
-    let path = std::any::type_name::<R>();
-    let replaced = rig_harness::harness_protocol::config::BUILT_IN
-        .iter()
-        .find(|it| it.rust_path == path)
-        .map_or(path, |it| it.plugin);
+    let replaced = std::any::type_name::<R>();
     let app = assert_ordered(replaced, plugins);
     assert!(
         !app.is_plugin_added::<R>(),

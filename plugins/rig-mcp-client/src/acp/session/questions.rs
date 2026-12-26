@@ -123,7 +123,7 @@ impl Asking<'_, '_> {
                 Session::post(&sender, &wake, Request::Answered(entity, answer)).await;
             })
         } else {
-            decision.decide(Decider::plugin("rig-acp"), Outcome::refused(UNSHOWN));
+            decision.decide(Decider::plugin("acp"), Outcome::refused(UNSHOWN));
             return;
         };
         self.commands

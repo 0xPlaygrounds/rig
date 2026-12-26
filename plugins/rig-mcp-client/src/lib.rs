@@ -28,9 +28,7 @@
 
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
-#[cfg(all(target_family = "wasm", feature = "acp"))]
-compile_error!("rig-acp runs sessions as processes: it needs a native target");
-#[cfg(all(target_family = "wasm", not(feature = "acp")))]
+#[cfg(target_family = "wasm")]
 compile_error!("rig-mcp-client needs a native target");
 
 #[cfg(all(not(target_family = "wasm"), feature = "acp"))]
