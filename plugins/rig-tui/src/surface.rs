@@ -67,7 +67,7 @@ pub struct TuiSurface {
 
 impl TuiSurface {
     /// One of `columns` by `rows` cells in `window`, to spawn on a UI node.
-    pub fn new(window: Entity, columns: u16, rows: u16) -> impl Bundle {
+    pub fn bundle(window: Entity, columns: u16, rows: u16) -> impl Bundle {
         let image = ImageNode {
             image_mode: NodeImageMode::Stretch,
             ..Default::default()
