@@ -1,4 +1,4 @@
-name: Native window
+name: Native window and desktop
 on:
   pull_request:
     paths:
@@ -23,7 +23,7 @@ jobs:
       - name: Install headless compositor and software graphics
         run: |
           sudo apt-get update
-          sudo apt-get install -y sway swaybg wtype tmux jq grim foot dbus-daemon util-linux mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y sway swaybg wtype tmux jq grim foot dbus-daemon util-linux mesa-vulkan-drivers libwayland-dev libxkbcommon-dev python3-gi gir1.2-gtk-3.0
       - run: cargo build --locked -p rig-tui --features window --example window_smoke
       - name: Exercise the native window and compare command discovery with a PTY
         timeout-minutes: 4
@@ -63,8 +63,10 @@ jobs:
         timeout-minutes: 15
         env:
           RIG_DESKTOP: required
+          RIG_DESKTOP_SEEN: ${{ runner.temp }}/seen
           LANG: C.UTF-8
         run: |
+          mkdir -p "$RIG_DESKTOP_SEEN"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           export XDG_RUNTIME_DIR=$(mktemp -d)
           cargo test --locked -p rig-computer-use -- --nocapture
@@ -80,7 +82,9 @@ jobs:
         if: ${{ !cancelled() }}
         with:
           name: virtual-desktop
-          path: ${{ runner.temp }}/desktop*.png
+          path: |
+            ${{ runner.temp }}/desktop*.png
+            ${{ runner.temp }}/seen
           retention-days: 3
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
@@ -88,3 +92,45 @@ jobs:
           name: isolated-command-search
           path: ${{ runner.temp }}/help-*.png
           retention-days: 3
+  # GitHub's Macs let a job see the screen and use the mouse and keyboard.
+  macos:
+    name: macOS desktop (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+      - run: cargo test --locked -p rig-computer-use --no-run
+      # What is typed must be what is saved.
+      - name: Turn autocorrection off
+        run: |
+          for what in SpellingCorrection Capitalization PeriodSubstitution InlinePrediction; do
+            defaults write -g "NSAutomatic${what}Enabled" -bool false
+          done
+      - name: Use a real Mac
+        timeout-minutes: 10
+        env:
+          RIG_DESKTOP: required
+          RIG_DESKTOP_SEEN: ${{ runner.temp }}/seen
+        run: |
+          mkdir -p "$RIG_DESKTOP_SEEN"
+          cargo test --locked -p rig-computer-use -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p rig-computer-use --all-targets -- -D warnings
+      - name: Picture the screen as it was left
+        if: ${{ !cancelled() }}
+        run: mkdir -p "$RUNNER_TEMP/seen" && screencapture -x "$RUNNER_TEMP/seen/99-as-left.png"
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.os }}-desktop
+          path: ${{ runner.temp }}/seen
+          retention-days: 7

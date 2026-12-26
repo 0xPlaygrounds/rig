@@ -12,8 +12,9 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     },
 };
 
+use super::connect;
 use crate::act::Window;
-use crate::screen::{connect, text};
+use crate::screen::text;
 
 pub struct Windows {
     queue: EventQueue<Open>,

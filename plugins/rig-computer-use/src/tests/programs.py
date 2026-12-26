@@ -1,0 +1,79 @@
+"""An editor and a calculator for the tests: windows of a common toolkit that hold what they are
+given, and write where on them things are. `programs.py editor FILE` or `programs.py calculator FILE`.
+"""
+
+import json
+import os
+import sys
+
+os.environ["GDK_BACKEND"] = "wayland"
+import gi
+
+gi.require_version("Gdk", "3.0")
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gdk, GLib, Gtk
+
+kind, file = sys.argv[1:]
+window = Gtk.Window(title=f"{kind} {os.path.basename(file)}")
+window.set_decorated(False)
+window.connect("destroy", Gtk.main_quit)
+parts = {}
+
+
+def write(path, text):
+    with open(path + ".new", "w") as new:
+        new.write(text)
+    os.rename(path + ".new", path)
+
+
+def tell():
+    places = {}
+    for name, part in parts.items():
+        x, y = part.translate_coordinates(window, 0, 0)
+        places[name] = [x, y, part.get_allocated_width(), part.get_allocated_height()]
+    write(file + ".places", json.dumps(places))
+
+
+if kind == "editor":
+    text = Gtk.TextView(monospace=True)
+    words = text.get_buffer()
+    words.set_text(open(file).read())
+    parts["text"] = text
+
+    def key(_, event):
+        if event.keyval == Gdk.KEY_s and event.state & Gdk.ModifierType.CONTROL_MASK:
+            write(file, words.get_text(*words.get_bounds(), True))
+            return True
+        return False
+
+    text.connect("key-press-event", key)
+    inside = Gtk.ScrolledWindow()
+    # So that it scrolls at once.
+    inside.set_kinetic_scrolling(False)
+    parts["text"] = inside
+    inside.add(text)
+else:
+    shown = Gtk.Label(label="")
+    inside = Gtk.Grid(column_homogeneous=True, row_homogeneous=True)
+    inside.attach(shown, 0, 0, 4, 1)
+
+    def press(_, name):
+        now = shown.get_text()
+        if name == "=":
+            now = str(eval(now.replace("×", "*")))
+        else:
+            now = "" if name == "C" else now + name
+        shown.set_text(now)
+        write(file, now)
+
+    # The + is in the corner where the fox sits.
+    for place, name in enumerate("789×456-123=0C.+"):
+        button = Gtk.Button(label=name, hexpand=True, vexpand=True)
+        button.connect("clicked", press, name)
+        inside.attach(button, place % 4, place // 4 + 1, 1, 1)
+        parts[name] = button
+
+window.add(inside)
+window.connect_after("size-allocate", lambda *_: GLib.idle_add(tell))
+window.show_all()
+Gtk.main()
