@@ -9,8 +9,6 @@ use rig_harness_protocol::config::SettingsFile;
 
 use super::*;
 
-const WINDOW: &str = "rig_tui::WindowPlugin";
-
 fn checkout() -> PathBuf {
     std::path::absolute(CHECKOUT).unwrap_or_default()
 }
@@ -565,7 +563,11 @@ fn a_merged_package_is_built_with_the_features_of_the_plugins_on() {
         manifest(&home, &home_with(&text).unwrap_or_default(), &source).unwrap_or_default()
     };
     let (both, used) = of(&["rig_mcp_client::McpPlugin", "rig_inspect::InspectPlugin"]);
-    assert_eq!(both.matches("\nrig-plugins = ").count(), 1, "{both}");
+    let wanted = both
+        .split("\n[patch.crates-io]\n")
+        .next()
+        .unwrap_or_default();
+    assert_eq!(wanted.matches("\nrig-plugins = ").count(), 1, "{both}");
     assert!(
         line(&both, "rig-plugins").ends_with("features = [\"inspect\", \"mcp-client\"] }"),
         "{both}"
@@ -649,6 +651,7 @@ fn an_extra_crate_named_as_a_built_one_is_refused() {
 #[cfg(target_os = "linux")]
 #[test]
 fn only_the_window_view_builds_rig_tuis_window_feature() {
+    const WINDOW: &str = "rig_tui::WindowPlugin";
     let source = RigSource::Local(checkout());
     let home = Home::at("/home/rig");
     let feature = "\"window\"";
