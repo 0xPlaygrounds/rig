@@ -4,19 +4,16 @@
 alive when nobody is attached, and serves attach clients over a Unix domain
 socket.
 
-Sockets live at `$RIG_HOME/link/services/term-<name>.sock` (with `RIG_HOME`
-defaulting to `~/.rig`). `link/` and `link/services/` are created with mode
-`0700`, and each socket is created with mode `0600`. Session names match
-`[a-z0-9-]{1,59}`.
+Install just the holder with `cargo install rig-workspaces --no-default-features`.
+From a matching Rig checkout, use
+`cargo install --locked --path plugins/rig-workspaces --no-default-features`.
 
-Each holder owns a name lock and a private control socket in
-`$RIG_HOME/link/hold/`. Only the terminal socket is forwarded. `list` and
-`stop` contact the holder directly instead of reading PID files. When upgrading,
-exit older sessions through `attach` and restart them. They have no control
-socket, so the new `list` skips them and `stop` cannot manage them.
-
-Install from a checkout with `cargo install --locked --path crates/rig-hold`.
-This package is not published to crates.io.
+Sockets live at `$RIG_HOME/hold/term-<name>.sock` (`RIG_HOME` defaults to
+`~/.rig`). The `hold/` directory is private to the user (mode `0700`), and
+sockets use mode `0600`. Names match `[a-z0-9-]{1,59}`. Each holder owns
+`<name>.lock` and a control socket `<name>.ctl` in the same directory.
+`list` and `stop` contact holders directly instead of reading PID files.
+Stop sessions with the old binary before upgrading to this layout.
 
 ## Commands
 
@@ -67,7 +64,7 @@ leader’s process group rather than risk targeting a reused group ID.
 
 ## Library launcher
 
-Pass a trusted path to the matching `rig-hold` binary as the third argument to
+Use `rig_workspaces::hold` for the library API. Pass a trusted path to the matching `rig-hold` binary as the third argument to
 `start_detached(&layout, &config, executable)`. The CLI uses its own binary.
 The launcher waits up to ten seconds for readiness after spawning the holder,
 including acknowledgment and confirmation. It returns a `std::process::Child`.
@@ -81,7 +78,7 @@ unresponsive holder, check for a surviving program before retrying.
 
 ## Protocol
 
-Binary frames over the Unix stream socket `$RIG_HOME/link/services/term-<name>.sock`:
+Binary frames over the Unix stream socket `$RIG_HOME/hold/term-<name>.sock`:
 
 - **Client to holder:**
   - `0x00 u32le(len) bytes`: input bytes for the held program (max 1 MiB per frame).
