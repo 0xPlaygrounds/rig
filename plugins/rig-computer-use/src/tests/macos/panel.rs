@@ -66,6 +66,12 @@ impl Panel {
         })
     }
 
+    fn shown(args: &[&str]) -> Option<Self> {
+        let panel = Self::start(args);
+        assert!(panel.is_some(), "it did not start");
+        panel
+    }
+
     /// Has it do `what`, in a frame of its own.
     fn does(&mut self, what: &str) {
         assert!(writeln!(self.tell, "{what}").is_ok());
@@ -322,9 +328,7 @@ fn the_foxs_window_closes_and_ends_cleanly() {
     let Some(work) = Work::begin("closes") else {
         return;
     };
-    let panel = Panel::start(&[]);
-    assert!(panel.is_some());
-    let Some(mut panel) = panel else {
+    let Some(mut panel) = Panel::shown(&[]) else {
         return;
     };
     see("her");
@@ -351,9 +355,7 @@ fn the_foxs_window_closes_and_ends_cleanly() {
         panel.says("fox focused false");
     }
     panel.ends();
-    let panel = Panel::start(&[]);
-    assert!(panel.is_some());
-    let Some(mut panel) = panel else {
+    let Some(mut panel) = Panel::shown(&[]) else {
         return;
     };
     see("her for the last time");
@@ -369,9 +371,7 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
         return;
     };
     // She is there at rest, from the start.
-    let panel = Panel::start(&[]);
-    assert!(panel.is_some());
-    let Some(mut panel) = panel else {
+    let Some(mut panel) = Panel::shown(&[]) else {
         return;
     };
     let panel_id = panel.child.id();
@@ -419,12 +419,6 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
 
     // A whole line, over the editor.
     writes(&work, &mut panel, "secret");
-    // A dead key, as input methods compose: Option+E, then E. Only its keyboard says what a key types.
-    work.presses("alt+e");
-    work.presses("e");
-    let said = panel.says("fox commit");
-    assert!(has(&said, "fox commit é"), "{said:?}");
-    keep("32-panel-line.png", &camera(&Host));
     let gone = thread::scope(|scope| {
         let gone = scope.spawn(|| time_off_the_screen(panel_id));
         thread::sleep(Duration::from_millis(100));
@@ -440,6 +434,38 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     assert_eq!(typed(&panel.rest()), "");
     assert!(fox(&camera(&Host)).is_some(), "she stays");
 
+    panel.ends();
+    work.ends();
+}
+
+#[test]
+fn what_is_composed_reaches_the_foxs_window() {
+    let Some(work) = Work::begin("composed") else {
+        return;
+    };
+    let Some(mut panel) = Panel::shown(&[]) else {
+        return;
+    };
+    writes(&work, &mut panel, "secret");
+    // A dead key, as input methods compose: Option+E, then E. Only its keyboard says what a key types.
+    work.presses("alt+e");
+    work.presses("e");
+    let said = panel.says("fox commit");
+    assert!(has(&said, "fox commit é"), "{said:?}");
+    keep("32-panel-line.png", &camera(&Host));
+    panel.ends();
+    work.ends();
+}
+
+#[test]
+fn the_foxs_key_leaves_nothing_in_her_line() {
+    let Some(work) = Work::begin("key") else {
+        return;
+    };
+    let Some(mut panel) = Panel::shown(&[]) else {
+        return;
+    };
+    see("the fox");
     // By her key, whose modifiers stay down for a while.
     let key = chord("ctrl+alt+cmd").unwrap_or_default();
     let held = lock(&work.input).holding(&key, |input| {
@@ -469,8 +495,22 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     panel.does("close");
     panel.says("fox focused false");
     work.types("four");
-    work.saves("onetwothreefour");
+    work.saves("four");
+    panel.ends();
+    work.ends();
+}
 
+#[test]
+fn a_click_beside_the_fox_reaches_what_is_under_her() {
+    let Some(work) = Work::begin("under") else {
+        return;
+    };
+    let Some(mut panel) = Panel::shown(&[]) else {
+        return;
+    };
+    let there = see("the fox");
+    work.types("text");
+    work.saves("text");
     // A click beside her, within her window, reaches the editor.
     println!("the editor is at {:?}", work.editor.frame);
     let end = [
@@ -493,8 +533,20 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     keep("33-panel-over-the-editor.png", &camera(&Host));
     assert!(!has(&panel.rest(), "clicked"));
     work.types("!");
-    work.saves("onetwothreefour!");
+    work.saves("text!");
+    panel.ends();
+    work.ends();
+}
 
+#[test]
+fn the_fox_is_over_a_program_that_fills_the_screen() {
+    let Some(work) = Work::begin("full") else {
+        return;
+    };
+    let Some(mut panel) = Panel::shown(&[]) else {
+        return;
+    };
+    see("the fox");
     // Beside a program that fills the screen.
     work.presses("ctrl+cmd+f");
     thread::sleep(Duration::from_secs(3));
@@ -504,7 +556,7 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     panel.does("close");
     panel.says("fox focused false");
     work.types("5");
-    work.saves("onetwothreefour!5");
+    work.saves("5");
     work.still("in full screen");
     work.presses("ctrl+cmd+f");
     thread::sleep(Duration::from_secs(2));
@@ -517,9 +569,7 @@ fn the_foxs_window_beside_rigs_own() {
     let Some(work) = Work::begin("beside") else {
         return;
     };
-    let panel = Panel::start(&["own"]);
-    assert!(panel.is_some());
-    let Some(mut panel) = panel else {
+    let Some(mut panel) = Panel::shown(&["own"]) else {
         return;
     };
     // Bevy asks for it to be the active program, which macOS may refuse.
