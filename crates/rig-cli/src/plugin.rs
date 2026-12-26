@@ -906,6 +906,7 @@ fn check(home: &Home, source: Option<&Path>) -> Result<(), Box<dyn Error>> {
         .filter_map(|extra| check_plugin(extra, &source))
         .collect();
     if problems.is_empty() {
+        super::project::manifest(home, &chosen, &source)?;
         println!(
             "{}: {} plugins on, all valid; `rig plugin check --build` builds the agent with \
              them and checks how their agent-loop systems are ordered.",

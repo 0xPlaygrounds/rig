@@ -176,6 +176,29 @@ fn the_scaffold_names_the_plugin_and_its_command() {
 }
 
 #[test]
+fn check_reports_extra_crate_collisions_before_building() {
+    for name in ["rig-plugins", "rig_plugins"] {
+        let home = home_with(
+            name,
+            &format!(
+                r#"[[plugins.extra]]
+plugin = "rig_plugins::Mine"
+crate = "{name}"
+version = "1"
+"#
+            ),
+        );
+        let refusal = run(&home, &["check"]).err().map(|err| err.to_string());
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|message| message.contains("Rename") && message.contains(name)),
+            "{refusal:?}"
+        );
+    }
+}
+
+#[test]
 fn names_are_lowercase_crate_names_not_the_agents_own() {
     let registry = &RigSource::Registry;
     assert!(validate_name("agent-viz", registry).is_ok());

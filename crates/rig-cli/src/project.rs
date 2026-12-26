@@ -488,7 +488,7 @@ pub(super) fn generate(
     Ok(used)
 }
 
-fn manifest(
+pub(super) fn manifest(
     home: &Home,
     plugins: &Plugins,
     source: &RigSource,
