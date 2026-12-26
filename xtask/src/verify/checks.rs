@@ -70,6 +70,17 @@ pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
     ("rig-plugins", &[]),
     ("rig-workflow", &[]),
     ("rig-mcp-client", &[]),
+    (
+        "rig-stores",
+        &[
+            "helixdb,rustls",
+            "helixdb,native-tls",
+            "milvus,rustls",
+            "milvus,native-tls",
+            "vectorize,rustls",
+            "vectorize,native-tls",
+        ],
+    ),
 ];
 pub(crate) fn harness_clippy(packages: &[&str]) -> [Step; 2] {
     let step = |mode| {

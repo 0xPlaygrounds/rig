@@ -95,6 +95,12 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   tests in the `stable / services` job, with that store's suite of
   `rig-service-tests` when it has one (surrealdb, milvus, helixdb, s3vectors
   and fastembed have none), and the facade's default tests in `tests`.
+  In `rig-stores`, changes confined to `src/<feature>/` select just that
+  store and the suites enabling it. Keep shared code outside those folders.
+  Edits across modules or to shared files keep the whole package selected.
+  To add a store, gate its module and dependencies on its feature, forward
+  it through the facade, and add the module to the planner's suite test.
+  Put any Docker suite behind the same `rig-service-tests` feature.
 - `doctests` runs over the packages and features `tests` runs, so the cache
   `stable / test` saves covers it: no store, no store feature, nor
   rig-derive, whose doctests run in `derive`. `cargo test --doc` skips the

@@ -58,22 +58,57 @@ pub(crate) const OWN_CHECK: [&str; 4] = [
 /// Their unit tests run beside the Docker suites (`service-tests`), which
 /// compile them anyway, and the main test run compiles none of them: it
 /// leaves out every feature that brings one in.
-pub(crate) const STORES: [&str; 14] = [
+pub(crate) const STORES: [&str; 7] = [
     "rig-db-sessions",
     "rig-fastembed",
-    "rig-helixdb",
     "rig-lancedb",
-    "rig-milvus",
-    "rig-mongodb",
-    "rig-neo4j",
     "rig-postgres",
-    "rig-qdrant",
-    "rig-s3vectors",
-    "rig-scylladb",
     "rig-sqlite",
+    "rig-stores",
     "rig-surrealdb",
-    "rig-vectorize",
 ];
+
+/// Only a change confined to one store module can narrow the merged
+/// package. Shared files and changes to dependencies keep the full set.
+fn narrow_store(graph: &Graph, paths: &BTreeSet<String>, tests: &mut BTreeMap<String, Features>) {
+    let Some(stores) = graph.index("rig-stores") else {
+        return;
+    };
+    let Some(module) = paths
+        .first()
+        .and_then(|path| path.strip_prefix("crates/rig-stores/src/"))
+        .and_then(|path| path.split_once('/').map(|(module, _)| module))
+    else {
+        return;
+    };
+    let prefix = format!("crates/rig-stores/src/{module}/");
+    if !paths.iter().all(|path| path.starts_with(&prefix))
+        || !graph
+            .packages
+            .get(stores)
+            .is_some_and(|p| p.feature_names().any(|f| f == module))
+    {
+        return;
+    }
+    tests.insert(
+        "rig-stores".to_owned(),
+        Features::Default(BTreeSet::from([module.to_owned()])),
+    );
+    // Keep the facade and service features that actually enable this store.
+    for name in ["rig", "rig-service-tests"] {
+        if let Some(package) = graph.index(name)
+            && let Some(Features::Default(extra)) = tests.get_mut(name)
+        {
+            extra.retain(|feature| {
+                let requested = Features::Default(BTreeSet::from([feature.clone()]));
+                graph
+                    .resolve(package, &requested, true)
+                    .get(&stores)
+                    .is_none_or(|enabled| enabled.contains(module))
+            });
+        }
+    }
+}
 
 /// Inputs every check reads; a change to one runs the full plan.
 fn shared(path: &str) -> bool {
@@ -321,6 +356,7 @@ pub(crate) fn plan(
             tests.insert(graph.name(p).to_owned(), features);
         }
     }
+    narrow_store(graph, paths, &mut tests);
     let name =
         |set: &BTreeSet<usize>| -> Vec<&str> { set.iter().map(|&p| graph.name(p)).collect() };
     why.push(format!(
