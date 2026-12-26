@@ -86,6 +86,13 @@ impl Panel {
         new
     }
 
+    /// Has it end by itself.
+    fn ends(mut self) {
+        self.does("quit");
+        let ended = until("its end", || self.child.try_wait().ok().flatten());
+        assert!(ended.success(), "{ended}");
+    }
+
     fn cpu(&self) -> String {
         let id = self.child.id().to_string();
         run(&Host, "/bin/ps", &["-o", "cputime=", "-p", &id])
@@ -97,6 +104,37 @@ impl Drop for Panel {
         self.child.kill().ok();
         self.child.wait().ok();
     }
+}
+
+/// How long a program is one of the Dock's as it starts, as the system tells.
+fn time_in_the_dock(id: u32) {
+    let begun = Instant::now();
+    let mut kinds: Vec<(String, Duration)> = Vec::new();
+    while begun.elapsed() < Duration::from_secs(12) {
+        let script = format!("lsappinfo info -only ApplicationType -app pid={id}");
+        let kind = run(&Host, "/bin/sh", &["-c", &script]).trim().to_owned();
+        if kinds.last().is_none_or(|(last, _)| *last != kind) {
+            kinds.push((kind, begun.elapsed()));
+        }
+    }
+    println!("what the system calls the program, and since when: {kinds:?}");
+    let last = kinds.last().map(|(kind, _)| kind.as_str());
+    assert!(
+        last.is_some_and(|kind| kind.contains("UIElement")),
+        "{kinds:?}"
+    );
+}
+
+/// The program whose menus the system shows.
+fn menus() -> String {
+    let script = "ObjC.import('AppKit'); \
+                  $.NSWorkspace.sharedWorkspace.menuBarOwningApplication.localizedName.js";
+    let said = run(
+        &Host,
+        "/usr/bin/osascript",
+        &["-l", "JavaScript", "-e", script],
+    );
+    said.trim().to_owned()
 }
 
 /// The program that the system says is in front.
@@ -168,10 +206,18 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
         }
         assert_eq!(read(), expected);
     };
-    let still = |when: &str| assert_eq!(in_front(), "TextEdit", "in front {when}");
+    let still = |when: &str| {
+        let now = [in_front(), menus()];
+        assert_eq!(
+            now,
+            ["TextEdit", "TextEdit"],
+            "in front, and with the menus, {when}"
+        );
+    };
 
     // She is there at rest, from the start.
     let mut panel = Panel::start(&[]);
+    time_in_the_dock(panel.child.id());
     let see = |what: &str| until(what, || fox(&camera(&Host)));
     let at = {
         let begun = Instant::now();
@@ -307,8 +353,22 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     still("in full screen");
     presses("ctrl+cmd+f");
     thread::sleep(Duration::from_secs(2));
-    assert!(panel.child.try_wait().is_ok_and(|ended| ended.is_none()));
-    drop(panel);
+
+    // Closed with the line open, made again, and ended as Rig ends.
+    panel.does("line");
+    panel.says("fox focused true");
+    panel.does("away");
+    until("her to go", || fox(&camera(&Host)).is_none().then_some(()));
+    types("6");
+    saves("onetwothreefour!56");
+    still("once she is closed");
+    panel.does("close");
+    panel.does("back");
+    hover(see("her again"));
+    click(see("her again"));
+    panel.says("clicked");
+    still("after a click on her again");
+    panel.ends();
 
     beside_rigs_own(&see, &hover, &click, &types);
     run(&Host, "/usr/bin/killall", &["-KILL", "TextEdit"]);
@@ -363,4 +423,5 @@ fn beside_rigs_own(
     click(at);
     panel.says("clicked");
     keep("36-panel-alone.png", &camera(&Host));
+    panel.ends();
 }
