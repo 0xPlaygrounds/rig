@@ -301,7 +301,7 @@ impl OpenAIConfig {
 }
 
 const CODESTRAL_WIDTH: ModelWidth = ModelWidth {
-    model: crate::providers::mistral::embedding::CODESTRAL_EMBED,
+    model: crate::providers::mistral::CODESTRAL_EMBED,
     default: Some(1_536),
     accepted: AcceptedWidths::Range {
         // Mistral documents only a ceiling. The floor is rig's own
@@ -313,7 +313,7 @@ const CODESTRAL_WIDTH: ModelWidth = ModelWidth {
 };
 
 const MISTRAL_WIDTH: ModelWidth = ModelWidth {
-    model: crate::providers::mistral::embedding::MISTRAL_EMBED,
+    model: crate::providers::mistral::MISTRAL_EMBED,
     default: Some(1_024),
     accepted: AcceptedWidths::Fixed,
 };

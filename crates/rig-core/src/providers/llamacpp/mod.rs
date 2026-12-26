@@ -11,10 +11,17 @@
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
 
-pub mod completion;
 pub mod extension;
 
-pub use completion::LLAMA_CPP;
+/// Conventional identifier for a single-model server. For a multi-model router,
+/// use an identifier from its model listing instead.
+///
+/// Server timings stay in the response's `raw` value.
+///
+/// ```
+/// assert_eq!(rig_core::providers::llamacpp::LLAMA_CPP, "LLaMA_CPP");
+/// ```
+pub const LLAMA_CPP: &str = "LLaMA_CPP";
 
 /// The provider key: the dialect name, a reply's `Origin::provider` and
 /// the typed provider-options key.

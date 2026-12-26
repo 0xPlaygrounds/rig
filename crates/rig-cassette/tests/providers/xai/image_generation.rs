@@ -23,7 +23,7 @@ async fn image_generation_smoke() {
                     .with_base_url(responses.config.base_url),
                 responses.http,
             )
-            .image_generation(xai::image_generation::GROK_IMAGINE_IMAGE_PRO);
+            .image_generation(xai::GROK_IMAGINE_IMAGE_PRO);
 
             let response = model
                 .call(
