@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 readme = "README.md"
+exclude = ["/src/**/CHANGELOG.md"]
 description = "Optional Rig plugins for cross-session devlogs and Linear agent sessions."
 repository = "https://github.com/0xPlaygrounds/rig"
 

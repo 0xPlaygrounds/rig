@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license = "MIT"
 readme = "README.md"
+exclude = ["/src/**/CHANGELOG.md"]
 description = "MCP server tools over stdio and streamable HTTP for the Rig coding agent, with optional ACP support for editors."
 repository = "https://github.com/0xPlaygrounds/rig"
 

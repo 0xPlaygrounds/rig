@@ -42,6 +42,5 @@ cargo run -p rig-stores --features qdrant --example qdrant_vector_search
    `src/lib.rs` at the repository root, and import a public type in
    `tests/fixtures/tool_facade/src/main.rs`.
 3. Gate the service suite, if any, on the same feature in
-   `test-support/service-tests`. Record the driver owner in
-   `xtask/src/verify/execute.rs`. Add the module and expected suite selection
+   `test-support/service-tests`. Add the module and expected suite selection
    to `xtask/src/verify/plan/tests.rs`.

@@ -23,5 +23,4 @@ Use the Rust path in `settings.toml` and `rig plugin enable`.
    and leave Bevy's `Plugin::name` alone.
 3. Enable the feature in `test-support/rig-defaults-test-support`: under
    dependencies for a default plugin or dev-dependencies for an optional one.
-   Update driver owners in `xtask/src/verify/execute.rs`.
    List any new bundle in `EACH_FEATURE` in `xtask/src/verify/checks.rs`.
