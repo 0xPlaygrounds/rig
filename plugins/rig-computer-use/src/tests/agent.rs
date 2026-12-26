@@ -24,6 +24,7 @@ use crate::call::Hold;
 use crate::computer::{self, Computer};
 use crate::desk::Place;
 use crate::fox::Mood;
+use crate::person::QUIET;
 use crate::screen::{Picture, Wait, first, folder, make, png, rows, shown_size};
 use crate::system::Host;
 
@@ -269,19 +270,28 @@ pub fn touches(agent: Agent, [elsewhere, hand]: [&(dyn Fn() + Sync); 2], all: &s
     });
 
     // While someone is busy, it does not begin.
-    let agent = Agent::new(&host);
-    let busy = AtomicBool::new(true);
-    let refused = thread::scope(|scope| {
-        scope.spawn(|| {
-            while busy.load(Ordering::Relaxed) {
-                hand();
-                thread::sleep(Duration::from_millis(30));
-            }
-        });
-        thread::sleep(Duration::from_millis(200));
-        let refused = agent.does(json!({"action": "look"})).err();
-        busy.store(false, Ordering::Relaxed);
-        refused.unwrap_or_default()
+    let refused = until("a hand that never rests", || {
+        let agent = Agent::new(&host);
+        let busy = AtomicBool::new(true);
+        thread::scope(|scope| {
+            let rests = scope.spawn(|| {
+                let mut longest = Duration::ZERO;
+                while busy.load(Ordering::Relaxed) {
+                    hand();
+                    let rests = Instant::now();
+                    thread::sleep(Duration::from_millis(30));
+                    longest = longest.max(rests.elapsed());
+                }
+                longest
+            });
+            thread::sleep(Duration::from_millis(200));
+            let refused = agent.does(json!({"action": "look"})).err();
+            busy.store(false, Ordering::Relaxed);
+            // On a slow machine it may rest, and an agent that begins then is right to.
+            let rested = rests.join().ok()? >= QUIET / 2;
+            let refused = refused.unwrap_or_default();
+            (!rested || refused.contains("the user is using")).then_some(refused)
+        })
     });
     assert!(refused.contains("the user is using the mouse"), "{refused}");
 }

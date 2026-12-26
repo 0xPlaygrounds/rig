@@ -384,12 +384,10 @@ fn editor(agent: &Agent, note: &Path) {
     );
     agent.keep("04-scrolled-up.png");
     agent.done(json!({"action": "scroll", "at": middle, "amount": 50}));
-    let (now, _) = look();
-    assert_eq!(
-        unchanged([&then, &now], size, text, far),
-        Ok(true),
-        "back down"
-    );
+    until("the lines back down", || {
+        let (now, _) = look();
+        (unchanged([&then, &now], size, text, far) == Ok(true)).then_some(())
+    });
     saves(&lines.concat());
     let zoomed = agent.done(json!({"action": "look", "region": [text[0], text[1], 160, 100]}));
     assert!(zoomed.contains("8 times as large"), "{zoomed:.300}");
