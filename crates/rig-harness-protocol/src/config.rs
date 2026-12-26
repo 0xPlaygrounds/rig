@@ -175,8 +175,8 @@ picker.";
             on rig_basics::telemetry::usage::UsagePlugin => rig_basics::telemetry::usage::UsagePlugin,
                 "rig-basics", "rig-basics", [], "Usage", [], None,
                 "What model calls cost, and /usage.";
-            on rig_traffic::TrafficPlugin => rig_traffic::TrafficPlugin,
-                "rig-traffic", "rig-traffic", [], "Traffic log", [], None,
+            on rig_traffic::TrafficPlugin => rig_plugins::traffic::TrafficPlugin,
+                "rig-traffic", "rig-plugins", ["traffic"], "Traffic log", [], None,
                 "Records nothing until --traffic-log or [traffic] log = true; then provider HTTP \
 in traffic.jsonl.";
             on rig_basics::activity::ActivityPlugin => rig_basics::activity::ActivityPlugin,
@@ -247,8 +247,8 @@ asks whether to rebuild the agent now or at the next start.";
                 "rig-basics", "rig-basics", [], "Welcome", [], None,
                 "The welcome at the top of the transcript: rig's mark, its version, the model and \
 the project's directory. Never sent to the model.";
-            off rig_inspect::InspectPlugin => rig_inspect::InspectPlugin,
-                "rig-inspect", "rig-inspect", [], "Inspect tool", [], None,
+            off rig_inspect::InspectPlugin => rig_plugins::inspect::InspectPlugin,
+                "rig-inspect", "rig-plugins", ["inspect"], "Inspect tool", [], None,
                 "The inspect tool, with which the agent reads its own running world through Bevy \
 Remote.";
             on rig_basics::print::PrintPlugin => rig_basics::print::PrintPlugin,
@@ -286,8 +286,8 @@ mark_nonce_env names the variable holding the shell's mark nonce.";
                 "rig-tui", "rig-tui", [], "Sticky prompt", [], None,
                 "Pins the most recent user message scrolled above the top of the transcript \
 over its top row, and hides it whenever that message is visible on screen.";
-            off rig_fold::FoldPlugin => rig_fold::FoldPlugin,
-                "rig-fold", "rig-fold", [], "Folded output", [], None,
+            off rig_fold::FoldPlugin => rig_plugins::fold::FoldPlugin,
+                "rig-fold", "rig-plugins", ["fold"], "Folded output", [], None,
                 "Folded tool output in the terminal view: a finished call shows its first and last \
 lines, and Ctrl+O ([fold] key) shows the selected call, or every call, whole. Off, \
 every call is drawn whole.";
@@ -308,40 +308,40 @@ session's effects.jsonl.";
                 "rig-basics", "rig-basics", [],
                 "Diagnostics", [], None,
                 "The warnings and errors the agent logs, kept as data for the inspect tool.";
-            off rig_mcp_client::McpPlugin => rig_mcp_client::McpPlugin,
-                "rig-mcp-client", "rig-mcp-client", [], "MCP servers", [], None,
+            off rig_mcp_client::McpPlugin => rig_plugins::mcp_client::McpPlugin,
+                "rig-mcp-client", "rig-plugins", ["mcp-client"], "MCP servers", [], None,
                 "MCP servers: those of RIG_HOME/mcp.json and the project's .rig/mcp.json, their \
 tools as <server>__<tool>, and /mcp.";
             // Off: rig trusts a project's MCP servers as it trusts its other files.
-            off rig_mcp_client::approval::McpApprovalPlugin => rig_mcp_client::approval::McpApprovalPlugin,
-                "rig-mcp-client", "rig-mcp-client", [],
+            off rig_mcp_client::approval::McpApprovalPlugin => rig_plugins::mcp_client::approval::McpApprovalPlugin,
+                "rig-mcp-client", "rig-plugins", ["mcp-client"],
                 "MCP approval", [], None,
                 "With McpPlugin on, asks before a server of the project's .rig/mcp.json starts, \
 and again once its entry changes: /mcp approve and /mcp deny.";
-            off rig_acp::AcpPlugin => rig_acp::AcpPlugin,
-                "rig-acp", "rig-acp", [], "Editor protocol (ACP)", [], None,
+            off rig_acp::AcpPlugin => rig_plugins::acp::AcpPlugin,
+                "rig-acp", "rig-plugins", ["acp"], "Editor protocol (ACP)", [], None,
                 "ACP: `rig acp` serves the Agent Client Protocol on stdin and stdout, so an editor \
 such as Zed uses rig, each session in a process of its own, with the MCP servers \
 the editor names, and /mcp.";
-            off rig_linear::LinearPlugin => rig_linear::LinearPlugin,
-                "rig-linear", "rig-linear", [], "Linear agent session", [], None,
+            off rig_linear::LinearPlugin => rig_plugins::linear::LinearPlugin,
+                "rig-linear", "rig-plugins", ["linear"], "Linear agent session", [], None,
                 "Linear: with a token and --linear-issue or --linear-session, shows the run on \
 the issue as an agent session (its plan, notes, tool calls and result), with the \
 report_outcome tool. Without both it sends nothing.";
-            off rig_devlog::DevlogPlugin => rig_devlog::DevlogPlugin,
-                "rig-devlog", "rig-devlog", [], "Cross-session devlog", [], None,
+            off rig_devlog::DevlogPlugin => rig_plugins::devlog::DevlogPlugin,
+                "rig-devlog", "rig-plugins", ["devlog"], "Cross-session devlog", [], None,
                 "Devlog: persists devlog.md and state.json under an out-of-band Git ref \
 (refs/rig/devlog/<ISSUE> by default) with uncommitted WIP commits on sibling -wip refs, \
 restoring them on resume and syncing SessionPlan.";
-            off rig_bridge::BridgePlugin => rig_bridge::BridgePlugin,
-                "rig-bridge", "rig-bridge", [], "rig-bridge",
+            off rig_bridge::BridgePlugin => rig_plugins::bridge::BridgePlugin,
+                "rig-bridge", "rig-plugins", ["bridge"], "rig-bridge",
                 ["linux", "macos"], None,
                 "Bridge: `claude-code/*`, `grok-build/*`, `antigravity/*`, `codex/*`, `muse/*` \
 and `copilot-cli/*` models answered by the `claude`, `grok`, `agy`, `codex`, `muse` and `copilot` \
 programs with their own sign-ins, each run for inference alone: none of its tools, instructions \
 or memory, and rig's tools over MCP.";
-            off rig_watch::WatchPlugin => rig_watch::WatchPlugin,
-                "rig-watch", "rig-watch", [], "rig-watch", [], None,
+            off rig_watch::WatchPlugin => rig_plugins::watch::WatchPlugin,
+                "rig-watch", "rig-plugins", ["watch"], "rig-watch", [], None,
                 "The watch tool and /watch: the agent says which files it waits on (one there, \
 gone, or holding a text) and is woken with a message when one changes, and every few minutes \
 while none does, until it says it is done.";
@@ -351,8 +351,8 @@ while none does, until it says it is done.";
                 "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
 [db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
 Nothing changes until one is named.";
-            off rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin => rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin,
-                "rig-hidden-desktop-wayland", "rig-hidden-desktop-wayland", [],
+            off rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin => rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin,
+                "rig-hidden-desktop-wayland", "rig-plugins", ["hidden-desktop-wayland"],
                 "rig-hidden-desktop-wayland", ["linux"], None,
                 "Hidden Wayland desktop: the desktop and screen tools and /desktop, running GUI \
 apps and disposable Firefox profiles on an isolated headless Wayland compositor (sway) with \
