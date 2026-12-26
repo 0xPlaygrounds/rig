@@ -394,6 +394,7 @@ fn every_dialects_listing_and_verify_urls_match_the_recorded_paths() {
             Some("https://api.together.xyz/models"),
         ),
         (&PERPLEXITY, "https://api.perplexity.ai/models", None),
+        (&INFERENCE_NET, "https://api.inference.net/v1/models", None),
         (
             &crate::providers::xai::DIALECT,
             "https://api.x.ai/v1/models",
@@ -650,4 +651,40 @@ fn a_key_that_is_optional_may_be_unset() {
         ..dialects::GROQ
     };
     assert!(OpenAIConfig::from_env_with(&missing).is_err());
+}
+
+#[test]
+fn inference_net_dialect_routes_and_encodes_chat_requests() {
+    use crate::completion::CompletionRequest;
+    use crate::test_utils::json_body;
+    use crate::wire::{Mode, Wire};
+    use serde_json::json;
+
+    let dialect = by_name(crate::providers::inference_net::PROVIDER_NAME)
+        .expect("inference_net dialect is registered");
+    assert_eq!(dialect.base_url, "https://api.inference.net/v1");
+    assert_eq!(dialect.api_key_env, "INFERENCE_API_KEY");
+    assert_eq!(dialect.base_url_env, Some("INFERENCE_NET_API_BASE"));
+
+    let config = OpenAIConfig::with_key(dialect, "inf-test-key");
+    let encoded = config
+        .chat(crate::providers::inference_net::KIMI_K3_1_PRO)
+        .encode(CompletionRequest::new("Say hello"), Mode::Unary)
+        .expect("inference_net chat request encodes");
+    assert_eq!(
+        encoded.request.uri().to_string(),
+        "https://api.inference.net/v1/chat/completions"
+    );
+    assert_eq!(
+        encoded
+            .request
+            .headers()
+            .get("authorization")
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer inf-test-key")
+    );
+    assert_eq!(
+        json_body(&encoded.request).get("model"),
+        Some(&json!("moonshotai/kimi-k3.1-pro"))
+    );
 }
