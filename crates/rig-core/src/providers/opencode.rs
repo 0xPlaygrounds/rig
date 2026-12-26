@@ -48,22 +48,12 @@ pub(crate) const GO: &str = "opencode-go";
 /// The header Go routes a conversation's requests together by.
 pub(crate) const SESSION_HEADER: &str = "x-opencode-session";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::OPENCODE, "OpenCode Zen");
-crate::client::macros::openai_vendor!(
-    crate::providers::openai::wire::OPENCODE_GO,
+crate::client::macros::vendor!(@both OPENCODE, "OpenCode Zen");
+crate::client::macros::vendor!(
+    @both OPENCODE_GO,
     "OpenCode Go",
     go_from_env,
-    go_new
-);
-crate::client::macros::anthropic_vendor!(
-    crate::providers::anthropic::wire::OPENCODE,
-    "OpenCode Zen",
-    anthropic_from_env,
-    anthropic_new
-);
-crate::client::macros::anthropic_vendor!(
-    crate::providers::anthropic::wire::OPENCODE_GO,
-    "OpenCode Go",
+    go_new,
     go_anthropic_from_env,
     go_anthropic_new
 );

@@ -235,41 +235,6 @@ impl super::SubRoute {
 }
 
 impl OpenAIConfig {
-    /// The embeddings wire for `model`.
-    pub(crate) fn embedding(&self, model: impl Into<String>, ndims: Option<usize>) -> Embeddings {
-        Embeddings::new(self.clone(), model, ndims)
-    }
-
-    /// The rerank wire for `model`.
-    pub(crate) fn rerank(&self, model: impl Into<String>) -> Rerank {
-        Rerank::new(self.clone(), model)
-    }
-
-    /// The transcription wire for `model`.
-    pub(crate) fn transcription(&self, model: impl Into<String>) -> Transcriptions {
-        Transcriptions::new(self.clone(), model)
-    }
-
-    /// The model-listing wire.
-    pub(crate) fn models(&self) -> Models {
-        Models::new(self.clone())
-    }
-
-    /// The credential-check wire.
-    pub(crate) fn verify(&self) -> Verify {
-        Verify::new(self.clone())
-    }
-
-    /// The image-generation wire for `model`.
-    pub(crate) fn image_generation(&self, model: impl Into<String>) -> Images {
-        Images::new(self.clone(), model)
-    }
-
-    /// The speech wire for `model`.
-    pub(crate) fn audio_generation(&self, model: impl Into<String>) -> Speech {
-        Speech::new(self.clone(), model)
-    }
-
     /// Resolve a fixed or model-addressed modality URL.
     /// Return an error if the selected sub-route does not serve model-routed endpoints.
     pub(crate) fn modality_uri(

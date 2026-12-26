@@ -64,7 +64,7 @@ pub const DIALECT: Dialect = Dialect {
     ..Dialect::gateway(PROVIDER_NAME, "https://api.x.ai", "XAI_API_KEY")
 };
 
-crate::client::macros::openai_vendor!(DIALECT, "xAI");
+crate::client::macros::vendor!(DIALECT, "xAI");
 
 /// Whether the xAI `model`, an id the catalog does not list, reads images:
 /// Grok 2 only in its vision models, and neither Grok 3 nor Grok Code.

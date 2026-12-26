@@ -16,57 +16,174 @@ use crate::completion::{CacheRetention, Effort};
 use crate::json_utils::struct_fields;
 use crate::providers::registry::{Format, ProviderId};
 
-/// A models.dev model row, every field models.dev publishes but its `id`,
-/// which is the row's key. Every field is optional, so an override row
-/// names only what it changes.
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub(super) struct Row {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    family: Option<String>,
-    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
-    kind: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    canonical_model_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_options: Option<Vec<ReasoningOption>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tool_call: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    structured_output: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    temperature: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    attachment: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    interleaved: Option<Interleaved>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    modalities: Option<RowModalities>,
-    #[serde(default, skip_serializing_if = "is_default")]
-    limit: Limit,
-    #[serde(default, skip_serializing_if = "is_default")]
-    cost: Cost,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    knowledge: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    release_date: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    last_updated: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    open_weights: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    status: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    provider: Option<ProviderOverride>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    experimental: Option<Experimental>,
-    #[serde(default, skip_serializing_if = "is_default")]
-    rig: Facts,
+/// Declare [`Row`] with its groups, the [`Pinned`] key of each field, and
+/// `Row::merge`.
+///
+/// A line `field: Type => Pin;` is an optional field, the pin that keeps it
+/// through a refresh, and the rule that the row laid over replaces it when it
+/// sets it. `merged by f` lays one value over the other with `f` instead, and
+/// `as "key"` is the row's key where it is not the field's name. In a group a
+/// line also gives the pin's key, `= "group.field"`. Fields serialize and pins
+/// are listed in the order of the lines. `provider`, `experimental` and `rig`
+/// come last and are written out, as each merges its own way.
+macro_rules! row {
+    (
+        before {
+            $(
+                $before:ident $(as $key:literal)?: $before_ty:ty
+                    => $before_pin:ident $(merged by $before_merge:expr)?;
+            )*
+        }
+        $(
+            group $group:ident: $Group:ident {
+                $(
+                    $part:ident: $part_ty:ty
+                        => $part_pin:ident = $part_key:literal $(merged by $part_merge:expr)?;
+                )*
+            }
+        )*
+        after {
+            $($after:ident: $after_ty:ty => $after_pin:ident;)*
+        }
+    ) => {
+        /// A models.dev model row, every field models.dev publishes but its
+        /// `id`, which is the row's key. Every field is optional, so an
+        /// override row names only what it changes.
+        #[derive(Clone, Debug, Default, Deserialize, Serialize)]
+        pub(super) struct Row {
+            $(
+                #[serde($(rename = $key,)? skip_serializing_if = "Option::is_none")]
+                $before: Option<$before_ty>,
+            )*
+            $(
+                #[serde(default, skip_serializing_if = "is_default")]
+                $group: $Group,
+            )*
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                $after: Option<$after_ty>,
+            )*
+            #[serde(skip_serializing_if = "Option::is_none")]
+            provider: Option<ProviderOverride>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            experimental: Option<Experimental>,
+            #[serde(default, skip_serializing_if = "is_default")]
+            rig: Facts,
+        }
+
+        $(
+            #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+            struct $Group {
+                $(
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    $part: Option<$part_ty>,
+                )*
+            }
+        )*
+
+        /// A row key that rig's review or the generator's joins set, written by
+        /// `cargo xtask catalog sync` under `rig.pinned`.
+        /// [`Catalog::with_models_dev`](super::Catalog::with_models_dev) leaves a
+        /// pinned key as it is, so a refresh from models.dev keeps it.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+        #[serde(rename_all = "snake_case")]
+        pub(super) enum Pinned {
+            $($before_pin,)*
+            $($(
+                #[serde(rename = $part_key)]
+                $part_pin,
+            )*)*
+            $($after_pin,)*
+            Provider,
+            Experimental,
+        }
+
+        impl Row {
+            fn merge(&self, over: Row, layer: Layer<'_>) -> Row {
+                Row {
+                    $(
+                        $before: row!(
+                            @merge layer, $before_pin, self.$before, over.$before
+                            $(, $before_merge)?
+                        ),
+                    )*
+                    $(
+                        $group: $Group {
+                            $(
+                                $part: row!(
+                                    @merge layer, $part_pin, self.$group.$part, over.$group.$part
+                                    $(, $part_merge)?
+                                ),
+                            )*
+                        },
+                    )*
+                    $($after: layer.pick(Pinned::$after_pin, &self.$after, over.$after),)*
+                    provider: match layer {
+                        Layer::Override => both(self.provider.clone(), over.provider, provider),
+                        Layer::Refresh(_) => {
+                            layer.pick(Pinned::Provider, &self.provider, over.provider)
+                        }
+                    },
+                    experimental: layer.merge(
+                        Pinned::Experimental,
+                        &self.experimental,
+                        over.experimental,
+                        Experimental::overlay,
+                    ),
+                    rig: self.rig.clone().overlay(over.rig),
+                }
+            }
+        }
+    };
+    (@merge $layer:ident, $pin:ident, $base:expr, $over:expr) => {
+        $layer.pick(Pinned::$pin, &$base, $over)
+    };
+    (@merge $layer:ident, $pin:ident, $base:expr, $over:expr, $merge:expr) => {
+        $layer.merge(Pinned::$pin, &$base, $over, $merge)
+    };
+}
+
+row! {
+    before {
+        name: String => Name;
+        description: String => Description;
+        family: String => Family;
+        kind as "type": String => Type;
+        canonical_model_id: String => CanonicalModelId;
+        reasoning: bool => Reasoning;
+        reasoning_options: Vec<ReasoningOption> => ReasoningOptions;
+        tool_call: bool => ToolCall;
+        structured_output: bool => StructuredOutput;
+        temperature: bool => Temperature;
+        attachment: bool => Attachment;
+        interleaved: Interleaved => Interleaved;
+        modalities: RowModalities => Modalities merged by RowModalities::overlay;
+    }
+    group limit: Limit {
+        context: u64 => LimitContext = "limit.context";
+        input: u64 => LimitInput = "limit.input";
+        output: u64 => LimitOutput = "limit.output";
+    }
+    group cost: Cost {
+        input: f64 => CostInput = "cost.input";
+        output: f64 => CostOutput = "cost.output";
+        cache_read: f64 => CostCacheRead = "cost.cache_read";
+        cache_write: f64 => CostCacheWrite = "cost.cache_write";
+        reasoning: f64 => CostReasoning = "cost.reasoning";
+        input_audio: f64 => CostInputAudio = "cost.input_audio";
+        cache_read_audio: f64 => CostCacheReadAudio = "cost.cache_read_audio";
+        output_audio: f64 => CostOutputAudio = "cost.output_audio";
+        session_per_minute: f64 => CostSessionPerMinute = "cost.session_per_minute";
+        tiers: Vec<CostTier> => CostTiers = "cost.tiers";
+        context_over_200k: Rates => CostContextOver200k = "cost.context_over_200k" merged by rates;
+    }
+    after {
+        knowledge: String => Knowledge;
+        release_date: String => ReleaseDate;
+        last_updated: String => LastUpdated;
+        open_weights: bool => OpenWeights;
+        status: String => Status;
+    }
 }
 
 /// A row's `experimental` features: the service modes it is offered in.
@@ -98,138 +215,50 @@ struct RowModalities {
     output: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-struct Limit {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    context: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output: Option<u64>,
+/// Declare [`Facts`] and how one is laid over another. A line `key: Type,` is
+/// an optional key of `rig`, which the fact laid over replaces whole when it
+/// sets it.
+macro_rules! facts {
+    ($($key:ident: $ty:ty,)*) => {
+        /// The facts models.dev does not carry, entered by hand under `rig`.
+        /// [`Catalog::from_overrides`](super::Catalog::from_overrides) rejects
+        /// a key it does not name.
+        #[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+        struct Facts {
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                $key: Option<$ty>,
+            )*
+        }
+
+        impl Facts {
+            fn overlay(self, over: Facts) -> Facts {
+                Facts {
+                    $($key: over.$key.or(self.$key),)*
+                }
+            }
+        }
+    };
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-struct Cost {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cache_read: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cache_write: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    input_audio: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cache_read_audio: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    output_audio: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    session_per_minute: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tiers: Option<Vec<CostTier>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    context_over_200k: Option<Rates>,
-}
-
-/// The facts models.dev does not carry, entered by hand under `rig`.
-/// [`Catalog::from_overrides`](super::Catalog::from_overrides) rejects a key
-/// it does not name.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-struct Facts {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    format: Option<Format>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_default: Option<Effort>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_control: Option<ReasoningControl>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cache: Option<Vec<CacheRetention>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sampling: Option<Sampling>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_field: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    adaptive_thinking: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    thinking_off: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mid_conversation_system: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    rejects_forced_tool_choice: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    binds_context: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prompt_cache_options: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    chat_tools: Option<ChatTools>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    prefill: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    bills_output: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pricing_tiers: Option<Vec<TierPricing>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pinned: Option<Vec<Pinned>>,
-}
-
-/// A row key that rig's review or the generator's joins set, written by
-/// `cargo xtask catalog sync` under `rig.pinned`.
-/// [`Catalog::with_models_dev`](super::Catalog::with_models_dev) leaves a
-/// pinned key as it is, so a refresh from models.dev keeps it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum Pinned {
-    Name,
-    Description,
-    Family,
-    Type,
-    CanonicalModelId,
-    Reasoning,
-    ReasoningOptions,
-    ToolCall,
-    StructuredOutput,
-    Temperature,
-    Attachment,
-    Interleaved,
-    Modalities,
-    #[serde(rename = "limit.context")]
-    LimitContext,
-    #[serde(rename = "limit.input")]
-    LimitInput,
-    #[serde(rename = "limit.output")]
-    LimitOutput,
-    #[serde(rename = "cost.input")]
-    CostInput,
-    #[serde(rename = "cost.output")]
-    CostOutput,
-    #[serde(rename = "cost.cache_read")]
-    CostCacheRead,
-    #[serde(rename = "cost.cache_write")]
-    CostCacheWrite,
-    #[serde(rename = "cost.reasoning")]
-    CostReasoning,
-    #[serde(rename = "cost.input_audio")]
-    CostInputAudio,
-    #[serde(rename = "cost.cache_read_audio")]
-    CostCacheReadAudio,
-    #[serde(rename = "cost.output_audio")]
-    CostOutputAudio,
-    #[serde(rename = "cost.session_per_minute")]
-    CostSessionPerMinute,
-    #[serde(rename = "cost.tiers")]
-    CostTiers,
-    #[serde(rename = "cost.context_over_200k")]
-    CostContextOver200k,
-    Knowledge,
-    ReleaseDate,
-    LastUpdated,
-    OpenWeights,
-    Status,
-    Provider,
-    Experimental,
+facts! {
+    format: Format,
+    reasoning_default: Effort,
+    reasoning_control: ReasoningControl,
+    cache: Vec<CacheRetention>,
+    sampling: Sampling,
+    reasoning_field: String,
+    adaptive_thinking: bool,
+    thinking_off: String,
+    mid_conversation_system: bool,
+    rejects_forced_tool_choice: bool,
+    binds_context: bool,
+    prompt_cache_options: bool,
+    chat_tools: ChatTools,
+    prefill: bool,
+    bills_output: bool,
+    pricing_tiers: Vec<TierPricing>,
+    pinned: Vec<Pinned>,
 }
 
 /// What a reasoning row that lists no `reasoning_options` means, entered by
@@ -256,6 +285,16 @@ impl Layer<'_> {
 
     fn pick<T: Clone>(&self, key: Pinned, base: &Option<T>, value: Option<T>) -> Option<T> {
         self.incoming(key, value).or_else(|| base.clone())
+    }
+
+    fn merge<T: Clone>(
+        &self,
+        key: Pinned,
+        base: &Option<T>,
+        value: Option<T>,
+        merge: impl FnOnce(T, T) -> T,
+    ) -> Option<T> {
+        both(base.clone(), self.incoming(key, value), merge)
     }
 }
 
@@ -424,88 +463,6 @@ impl Row {
 
     pub(super) fn pinned(&self) -> &[Pinned] {
         self.rig.pinned.as_deref().unwrap_or_default()
-    }
-
-    fn merge(&self, over: Row, layer: Layer<'_>) -> Row {
-        use Pinned::*;
-        let cost = &self.cost;
-        let prices = over.cost;
-        Row {
-            name: layer.pick(Name, &self.name, over.name),
-            description: layer.pick(Description, &self.description, over.description),
-            family: layer.pick(Family, &self.family, over.family),
-            kind: layer.pick(Type, &self.kind, over.kind),
-            canonical_model_id: layer.pick(
-                CanonicalModelId,
-                &self.canonical_model_id,
-                over.canonical_model_id,
-            ),
-            reasoning: layer.pick(Reasoning, &self.reasoning, over.reasoning),
-            reasoning_options: layer.pick(
-                ReasoningOptions,
-                &self.reasoning_options,
-                over.reasoning_options,
-            ),
-            tool_call: layer.pick(ToolCall, &self.tool_call, over.tool_call),
-            structured_output: layer.pick(
-                StructuredOutput,
-                &self.structured_output,
-                over.structured_output,
-            ),
-            temperature: layer.pick(Temperature, &self.temperature, over.temperature),
-            attachment: layer.pick(Attachment, &self.attachment, over.attachment),
-            interleaved: layer.pick(Interleaved, &self.interleaved, over.interleaved),
-            modalities: both(
-                self.modalities.clone(),
-                layer.incoming(Modalities, over.modalities),
-                RowModalities::overlay,
-            ),
-            limit: Limit {
-                context: layer.pick(LimitContext, &self.limit.context, over.limit.context),
-                input: layer.pick(LimitInput, &self.limit.input, over.limit.input),
-                output: layer.pick(LimitOutput, &self.limit.output, over.limit.output),
-            },
-            cost: Cost {
-                input: layer.pick(CostInput, &cost.input, prices.input),
-                output: layer.pick(CostOutput, &cost.output, prices.output),
-                cache_read: layer.pick(CostCacheRead, &cost.cache_read, prices.cache_read),
-                cache_write: layer.pick(CostCacheWrite, &cost.cache_write, prices.cache_write),
-                reasoning: layer.pick(CostReasoning, &cost.reasoning, prices.reasoning),
-                input_audio: layer.pick(CostInputAudio, &cost.input_audio, prices.input_audio),
-                cache_read_audio: layer.pick(
-                    CostCacheReadAudio,
-                    &cost.cache_read_audio,
-                    prices.cache_read_audio,
-                ),
-                output_audio: layer.pick(CostOutputAudio, &cost.output_audio, prices.output_audio),
-                session_per_minute: layer.pick(
-                    CostSessionPerMinute,
-                    &cost.session_per_minute,
-                    prices.session_per_minute,
-                ),
-                tiers: layer.pick(CostTiers, &cost.tiers, prices.tiers),
-                context_over_200k: both(
-                    cost.context_over_200k,
-                    layer.incoming(CostContextOver200k, prices.context_over_200k),
-                    rates,
-                ),
-            },
-            knowledge: layer.pick(Knowledge, &self.knowledge, over.knowledge),
-            release_date: layer.pick(ReleaseDate, &self.release_date, over.release_date),
-            last_updated: layer.pick(LastUpdated, &self.last_updated, over.last_updated),
-            open_weights: layer.pick(OpenWeights, &self.open_weights, over.open_weights),
-            status: layer.pick(Status, &self.status, over.status),
-            provider: match layer {
-                Layer::Override => both(self.provider.clone(), over.provider, provider),
-                Layer::Refresh(_) => layer.pick(Provider, &self.provider, over.provider),
-            },
-            experimental: both(
-                self.experimental.clone(),
-                layer.incoming(Experimental, over.experimental),
-                self::Experimental::overlay,
-            ),
-            rig: self.rig.clone().overlay(over.rig),
-        }
     }
 
     /// The protocol family the row's `rig` facts name, if any.
@@ -687,32 +644,6 @@ impl CostDetails {
 }
 
 impl Facts {
-    fn overlay(self, over: Facts) -> Facts {
-        Facts {
-            format: over.format.or(self.format),
-            reasoning_default: over.reasoning_default.or(self.reasoning_default),
-            reasoning_control: over.reasoning_control.or(self.reasoning_control),
-            cache: over.cache.or(self.cache),
-            sampling: over.sampling.or(self.sampling),
-            reasoning_field: over.reasoning_field.or(self.reasoning_field),
-            adaptive_thinking: over.adaptive_thinking.or(self.adaptive_thinking),
-            thinking_off: over.thinking_off.or(self.thinking_off),
-            mid_conversation_system: over
-                .mid_conversation_system
-                .or(self.mid_conversation_system),
-            rejects_forced_tool_choice: over
-                .rejects_forced_tool_choice
-                .or(self.rejects_forced_tool_choice),
-            binds_context: over.binds_context.or(self.binds_context),
-            prompt_cache_options: over.prompt_cache_options.or(self.prompt_cache_options),
-            chat_tools: over.chat_tools.or(self.chat_tools),
-            prefill: over.prefill.or(self.prefill),
-            bills_output: over.bills_output.or(self.bills_output),
-            pricing_tiers: over.pricing_tiers.or(self.pricing_tiers),
-            pinned: over.pinned.or(self.pinned),
-        }
-    }
-
     fn compat(&self) -> Compat {
         Compat {
             reasoning_field: self.reasoning_field.clone(),

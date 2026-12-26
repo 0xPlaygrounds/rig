@@ -27,6 +27,76 @@ pub use mapping::{Mapping, OptionPolicy, SetOption};
 pub use merge::{BaseInput, FinalBody, RawAt, Rewrite, check, param, request_params};
 pub(crate) use merge::{CatalogRefusal, any_param, collect_refusals};
 
+/// Declare the generation-option setters that `GenerationOptions`,
+/// `CompletionRequest` and rig-agent's `AgentBuilder` share.
+/// `__option_setters!(self => place)` writes each value to its field of the
+/// `GenerationOptions` at `place`. The caller passes `self`, as a macro cannot
+/// name its caller's. Not part of rig-core's stable public API.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __option_setters {
+    ($this:ident => $options:expr) => {
+        /// Set the reasoning level or budget, keeping the other generation
+        /// options.
+        pub fn reasoning(
+            mut $this,
+            reasoning: impl Into<$crate::completion::Reasoning>,
+        ) -> Self {
+            $options.reasoning = Some(reasoning.into());
+            $this
+        }
+
+        /// Set the cache retention, keeping the other generation options.
+        pub fn cache(mut $this, cache: $crate::completion::CacheRetention) -> Self {
+            $options.cache = Some(cache);
+            $this
+        }
+
+        /// Set the service tier, keeping the other generation options.
+        pub fn service_tier(mut $this, tier: $crate::completion::ServiceTier) -> Self {
+            $options.service_tier = Some(tier);
+            $this
+        }
+
+        /// Set the answer verbosity, keeping the other generation options.
+        pub fn verbosity(mut $this, verbosity: $crate::completion::Verbosity) -> Self {
+            $options.verbosity = Some(verbosity);
+            $this
+        }
+
+        /// Set whether the model may call several tools in one turn, keeping
+        /// the other generation options.
+        pub fn parallel_tool_calls(mut $this, parallel: bool) -> Self {
+            $options.parallel_tool_calls = Some(parallel);
+            $this
+        }
+
+        /// Set the nucleus sampling probability mass, keeping the other
+        /// generation options.
+        pub fn top_p(mut $this, top_p: f64) -> Self {
+            $options.top_p = Some(top_p);
+            $this
+        }
+
+        /// Set the sampling seed, keeping the other generation options.
+        pub fn seed(mut $this, seed: u64) -> Self {
+            $options.seed = Some(seed);
+            $this
+        }
+
+        /// Set what happens to an option the wire or model cannot honour,
+        /// keeping the other generation options. Each model checks its calls at
+        /// encode time, including after a route change. `Error` refuses the
+        /// call before sending it. `Ignore` drops unsupported fields with a
+        /// warning. Use `DynModel::check` to inspect all refusals before
+        /// sending anything.
+        pub fn on_unsupported(mut $this, policy: $crate::completion::OnUnsupported) -> Self {
+            $options.on_unsupported = Some(policy);
+            $this
+        }
+    };
+}
+
 /// Provider-neutral generation knobs for one request. An unset field leaves
 /// the provider's default. A field the wire or model cannot honour is
 /// reported through [`Self::unsupported_policy`], never silently dropped.
@@ -96,51 +166,11 @@ impl GenerationOptions {
         self.on_unsupported.unwrap_or_default()
     }
 
-    /// Set the reasoning level or budget.
-    pub fn reasoning(mut self, reasoning: impl Into<Reasoning>) -> Self {
-        self.reasoning = Some(reasoning.into());
-        self
-    }
-
-    /// Set the cache retention.
-    pub fn cache(mut self, cache: CacheRetention) -> Self {
-        self.cache = Some(cache);
-        self
-    }
+    crate::__option_setters!(self => self);
 
     /// Set the prompt-cache mode.
     pub fn cache_mode(mut self, mode: CacheMode) -> Self {
         self.cache_mode = Some(mode);
-        self
-    }
-
-    /// Set the service tier.
-    pub fn service_tier(mut self, tier: ServiceTier) -> Self {
-        self.service_tier = Some(tier);
-        self
-    }
-
-    /// Set the answer verbosity.
-    pub fn verbosity(mut self, verbosity: Verbosity) -> Self {
-        self.verbosity = Some(verbosity);
-        self
-    }
-
-    /// Allow or forbid several tool calls in one turn.
-    pub fn parallel_tool_calls(mut self, parallel: bool) -> Self {
-        self.parallel_tool_calls = Some(parallel);
-        self
-    }
-
-    /// Set the nucleus sampling probability mass.
-    pub fn top_p(mut self, top_p: f64) -> Self {
-        self.top_p = Some(top_p);
-        self
-    }
-
-    /// Set the sampling seed.
-    pub fn seed(mut self, seed: u64) -> Self {
-        self.seed = Some(seed);
         self
     }
 
@@ -153,12 +183,6 @@ impl GenerationOptions {
     /// Set the prompt-cache routing key.
     pub fn cache_key(mut self, key: impl Into<String>) -> Self {
         self.cache_key = Some(key.into());
-        self
-    }
-
-    /// Set what happens to an option the wire or model cannot honour.
-    pub fn on_unsupported(mut self, policy: OnUnsupported) -> Self {
-        self.on_unsupported = Some(policy);
         self
     }
 

@@ -16,4 +16,4 @@
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "mira";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::MIRA, "Mira");
+crate::client::macros::vendor!(crate::providers::openai::wire::MIRA, "Mira");

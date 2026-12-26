@@ -341,7 +341,7 @@ fn definition<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "deepseek";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::DEEPSEEK, "DeepSeek");
+crate::client::macros::vendor!(crate::providers::openai::wire::DEEPSEEK, "DeepSeek");
 
 #[cfg(test)]
 mod tests;

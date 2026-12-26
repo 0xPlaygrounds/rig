@@ -12,7 +12,6 @@
 
 use std::sync::Arc;
 
-use rig_core::completion::{IntoOpt, KeyTarget, MapOptionKey, OptionKey};
 use rig_core::message::ToolChoice;
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
@@ -35,11 +34,11 @@ pub struct AgentBuilder<S = Building> {
 }
 
 macro_rules! option_setter {
-    ($($(#[$doc:meta])* $name:ident($arg:ident: $ty:ty) => $($path:ident).+;)*) => {
+    ($($(#[$doc:meta])* $name:ident($arg:ident: $ty:ty) => $field:ident;)*) => {
         $(
             $(#[$doc])*
             pub fn $name(mut self, $arg: $ty) -> Self {
-                self.config.spec_mut().$($path).+ = Some($arg);
+                self.config.spec_mut().$field = Some($arg);
                 self
             }
         )*
@@ -65,11 +64,8 @@ impl<S> AgentBuilder<S> {
         self
     }
 
-    /// Set the reasoning level or budget, keeping other generation options.
-    pub fn reasoning(mut self, reasoning: impl Into<rig_core::completion::Reasoning>) -> Self {
-        self.config.spec_mut().options.reasoning = Some(reasoning.into());
-        self
-    }
+    rig_core::__option_setters!(self => self.config.spec_mut().options);
+    rig_core::__provider_option_setters!(self => self.config.spec_mut().provider_options);
 
     option_setter! {
         /// Set the tool-choice policy.
@@ -84,64 +80,6 @@ impl<S> AgentBuilder<S> {
         /// which a typed run wraps in
         /// [`StructuredOutputError::Prompt`](crate::completion::StructuredOutputError::Prompt).
         max_turns(max_turns: usize) => max_turns;
-        /// Set the cache retention, keeping other generation options.
-        cache(cache: rig_core::completion::CacheRetention) => options.cache;
-        /// Set the service tier, keeping other generation options.
-        service_tier(tier: rig_core::completion::ServiceTier) => options.service_tier;
-        /// Set the answer verbosity, keeping other generation options.
-        verbosity(verbosity: rig_core::completion::Verbosity) => options.verbosity;
-        /// Set whether the model may call several tools in one turn, keeping other generation options.
-        parallel_tool_calls(parallel: bool) => options.parallel_tool_calls;
-        /// Set the nucleus sampling probability mass, keeping other generation options.
-        top_p(top_p: f64) => options.top_p;
-        /// Set the sampling seed, keeping other generation options.
-        seed(seed: u64) => options.seed;
-        /// Set what happens to an option the wire or model cannot honour, keeping other generation options.
-        /// Each model checks its calls at encode time, including after a route
-        /// change. `Error` refuses the call before sending it. `Ignore` drops
-        /// unsupported fields with a warning. Use [`DynModel::check`](rig_core::DynModel::check)
-        /// to inspect all refusals before starting a run.
-        on_unsupported(policy: rig_core::completion::OnUnsupported) => options.on_unsupported;
-    }
-
-    /// Set the typed provider option `key` to `value`, replacing the value
-    /// there and keeping the others ([`ProviderOptions::set`]). A value
-    /// that does not serialize fails each request's encode.
-    ///
-    /// [`ProviderOptions::set`]: rig_core::completion::ProviderOptions::set
-    pub fn opt<V>(mut self, key: OptionKey<impl KeyTarget, V>, value: impl IntoOpt<V>) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).set(key, value);
-        self
-    }
-
-    /// Append `item` to the typed list option `key`, after the items
-    /// already there ([`ProviderOptions::push`]).
-    ///
-    /// [`ProviderOptions::push`]: rig_core::completion::ProviderOptions::push
-    pub fn push_opt<T>(
-        mut self,
-        key: OptionKey<impl KeyTarget, Vec<T>>,
-        item: impl IntoOpt<T>,
-    ) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).push(key, item);
-        self
-    }
-
-    /// Set entry `name` of the typed map option `key`, beside the entries
-    /// already there ([`ProviderOptions::insert`]).
-    ///
-    /// [`ProviderOptions::insert`]: rig_core::completion::ProviderOptions::insert
-    pub fn insert_opt<K: ToString, V: serde::Serialize>(
-        mut self,
-        key: MapOptionKey<impl KeyTarget, K, V>,
-        name: impl IntoOpt<K>,
-        value: impl IntoOpt<V>,
-    ) -> Self {
-        let spec = self.config.spec_mut();
-        spec.provider_options = std::mem::take(&mut spec.provider_options).insert(key, name, value);
-        self
     }
 
     /// Record sensitive request, response, and tool content on GenAI

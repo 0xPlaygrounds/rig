@@ -42,4 +42,4 @@ pub mod extension;
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "azure.openai";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::AZURE, "Azure OpenAI");
+crate::client::macros::vendor!(crate::providers::openai::wire::AZURE, "Azure OpenAI");

@@ -1294,8 +1294,11 @@ fn a_streamed_embedding_records_its_response_on_the_span() {
 
     const REPLY: &str = r#"{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#;
     let capture = TraceCapture::default();
-    let wire = crate::providers::openai::wire::OpenAIConfig::new("sk-test")
-        .embedding("text-embedding-3-small", None);
+    let wire = crate::providers::openai::wire::Embeddings::new(
+        crate::providers::openai::wire::OpenAIConfig::new("sk-test"),
+        "text-embedding-3-small",
+        None,
+    );
     let model = Model::new(
         wire,
         SequencedHttpClient::new([MockHttpResponse::success(REPLY)]),

@@ -521,6 +521,56 @@ impl PartialEq for Failure {
     }
 }
 
+/// Declare the typed provider-option setters that `CompletionRequest` and
+/// rig-agent's `AgentBuilder` share. `__provider_option_setters!(self => place)`
+/// writes to the `ProviderOptions` at `place`. The caller passes `self`, as a
+/// macro cannot name its caller's, and its crate depends on `serde`. Not part
+/// of rig-core's stable public API.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __provider_option_setters {
+    ($this:ident => $options:expr) => {
+        /// Set the typed provider option `key` to `value`, replacing the value
+        /// there and keeping the others (`ProviderOptions::set`). An unbound
+        /// key sets its schema's own provider; `key.on::<P>()` sets provider
+        /// `P`. A value that does not serialize fails each request's encode.
+        pub fn opt<V>(
+            mut $this,
+            key: $crate::completion::OptionKey<impl $crate::completion::KeyTarget, V>,
+            value: impl $crate::completion::IntoOpt<V>,
+        ) -> Self {
+            let options = &mut $options;
+            *options = ::std::mem::take(options).set(key, value);
+            $this
+        }
+
+        /// Append `item` to the typed list option `key`, after the items
+        /// already there (`ProviderOptions::push`).
+        pub fn push_opt<T>(
+            mut $this,
+            key: $crate::completion::OptionKey<impl $crate::completion::KeyTarget, Vec<T>>,
+            item: impl $crate::completion::IntoOpt<T>,
+        ) -> Self {
+            let options = &mut $options;
+            *options = ::std::mem::take(options).push(key, item);
+            $this
+        }
+
+        /// Set entry `name` of the typed map option `key` to `value`, beside
+        /// the entries already there (`ProviderOptions::insert`).
+        pub fn insert_opt<K: ToString, V: ::serde::Serialize>(
+            mut $this,
+            key: $crate::completion::MapOptionKey<impl $crate::completion::KeyTarget, K, V>,
+            name: impl $crate::completion::IntoOpt<K>,
+            value: impl $crate::completion::IntoOpt<V>,
+        ) -> Self {
+            let options = &mut $options;
+            *options = ::std::mem::take(options).insert(key, name, value);
+            $this
+        }
+    };
+}
+
 /// Typed options for several providers, one entry per provider key. Each
 /// wire reads only the entry named by its own provider. Equality and the
 /// serialized form are the pointers and values set, by provider and

@@ -12,26 +12,11 @@ http_client!(
     /// A Messages-format provider: its [`AnthropicConfig`] on a transport.
     /// Every model it builds sends through that transport.
     Anthropic,
-    AnthropicConfig
+    AnthropicConfig,
+    api_key
 );
 
 impl Anthropic {
-    /// Anthropic with `api_key` and default settings, on the shared reqwest
-    /// client.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn new(api_key: impl Into<crate::wire::Secret>) -> Self {
-        AnthropicConfig::new(api_key).client()
-    }
-
-    /// Anthropic from `ANTHROPIC_API_KEY` and `ANTHROPIC_BASE_URL`, on the
-    /// shared reqwest client.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn from_env() -> Result<Self, crate::client::env::EnvError> {
-        Ok(AnthropicConfig::from_env()?.client())
-    }
-
     /// The Messages model for `model`.
     pub fn completion(&self, model: impl Into<String>) -> Model<Messages> {
         self.model(self.config.completion(model))
