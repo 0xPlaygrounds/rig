@@ -61,7 +61,8 @@ her, click her, or use a key:
 
 - **Hyprland:** choose one, `hl.bind("SUPER + space", hl.dsp.global("rig:33"))` in a Lua configuration or
   `bind = SUPER, space, global, rig:33` in one of the older kind. Other compositors have no such way yet.
-- **macOS:** Control+Option+Command+Space. She needs no permission of her own.
+- **macOS:** Control+Option+Command+Space. She needs no permission. With **Screen & System Audio Recording**, agent
+  33 is also told the title of the window you were in, not only its program.
 
 The line has the keys of Rig's own input, your bindings included, and Ctrl+V or Cmd+V pastes. On Linux, dead keys
 and Compose work and input methods such as fcitx do not; on macOS they do.

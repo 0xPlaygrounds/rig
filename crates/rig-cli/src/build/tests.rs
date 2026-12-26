@@ -1292,3 +1292,19 @@ fn a_foreign_bevy_is_refused_before_cargo_compiles_and_the_advice_leads() {
         Some("error: registry unavailable")
     );
 }
+
+#[test]
+fn the_report_of_a_build_a_launcher_holds_is_kept() {
+    let home = TempHome::new("rig-describe", "held");
+    let own = locks::builds(&home.run(1)).join("0");
+    need_ok!(fs::create_dir_all(&own));
+    need_ok!(write_script(&own.join("rig"), "exit 0"));
+    let held = home.described(&need_ok!(stamp(&own.join("rig"))));
+    let gone = home.described("1 1\n");
+    need_ok!(fs::create_dir_all(held.parent().unwrap_or(&own)));
+    for report in [&held, &gone] {
+        need_ok!(fs::write(report, "rig-describe 1\n"));
+    }
+    prune_described(&home);
+    assert_eq!([held.exists(), gone.exists()], [true, false]);
+}

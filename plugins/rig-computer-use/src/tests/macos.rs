@@ -30,7 +30,6 @@ use crate::system::windows::{Info, all};
 use crate::system::{Element, Hands, Host};
 
 mod panel;
-mod real;
 mod window;
 
 const NOTE: &str = "note.txt";

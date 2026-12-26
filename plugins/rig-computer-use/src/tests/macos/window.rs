@@ -184,7 +184,8 @@ fn rigs_window_is_used_as_any_other() {
     keep("42-window-smaller.png", &camera(&Host));
 
     // The wheel scrolls what was sent, and a click takes a selection away.
-    let lines = "for line in $(seq 80); do echo \"line $line\"; done | pbcopy";
+    // Each line is unlike the others, for a scroll to change more than a few pixels.
+    let lines = "for line in $(seq 80); do openssl rand -hex 25; done | pbcopy";
     run(&Host, "/bin/sh", &["-c", lines]);
     work.presses("cmd+v");
     work.presses("Return");
@@ -198,6 +199,7 @@ fn rigs_window_is_used_as_any_other() {
         unchanged([then, &now], size, [x, y, wide, high], [[0, 0]; 2]) == Ok(true)
     };
     thread::sleep(PAUSE * 3);
+    keep("43-window-sent.png", &camera(&Host));
     let (sent, _) = shows();
     let becomes = |what: &str, as_sent: bool| {
         until(what, || (same(&sent, shows()) == as_sent).then_some(()));
