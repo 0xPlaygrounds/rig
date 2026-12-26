@@ -20,6 +20,7 @@ rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", defa
 base64 = { workspace = true }
 bevy = { workspace = true, features = ["bevy_asset", "bevy_clipboard", "bevy_image", "bevy_input_focus", "bevy_render", "bevy_text", "bevy_ui", "bevy_ui_render", "bevy_window", "keyboard", "mouse"] }
 bevy_ecs = { workspace = true }
+bevy_log = { workspace = true }
 bevy_tasks = { workspace = true }
 libc = { workspace = true }
 png = "0.18"
@@ -28,11 +29,10 @@ rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", features = ["window"] 
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+# As Bevy has it, to look for a graphics card where there may be none.
+wgpu = { version = "30", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-# The fox's text: laid out, then drawn.
-parley = "0.11"
-swash = "0.2"
 wayland-client = "0.31"
 # `unstable` for the shape of the mouse.
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
@@ -47,13 +47,15 @@ xkbcommon-dl = "0.4"
 block2 = "0.6"
 dispatch2 = "0.3"
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSGraphicsContext", "NSPanel", "NSResponder", "NSRunningApplication", "NSScreen", "NSView", "NSWindow", "block2", "objc2-core-foundation"] }
 objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "AXError", "AXUIElement", "AXValue", "HIServices", "libc"] }
 objc2-core-foundation = "0.3.2"
-objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDirectDisplay", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGWindow", "libc", "objc2"] }
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDirectDisplay", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGSession", "CGWindow", "libc", "objc2"] }
 objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMSampleBuffer", "CMTime", "objc2", "objc2-core-video"] }
 objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "objc2"] }
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSError", "NSString"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSDictionary", "NSEnumerator", "NSError", "NSGeometry", "NSKeyValueObserving", "NSString", "objc2-core-foundation"] }
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
+raw-window-handle = "0.6"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 bevy_picking = { version = "=0.20.1", default-features = false }

@@ -5,6 +5,7 @@ mod element;
 mod eye;
 mod hands;
 mod sign;
+pub mod toy;
 pub mod windows;
 
 use std::path::{Path, PathBuf};
@@ -104,6 +105,12 @@ impl Host {
 
     /// Has `command` show its windows there, as all do.
     pub fn show_on(&self, _: &mut Command) {}
+}
+
+/// Whether this runs in someone's session at the screen. Elsewhere, as over SSH, AppKit ends a program
+/// that asks for a window.
+pub fn shows_windows() -> bool {
+    objc2_core_graphics::CGSessionCopyCurrentDictionary().is_some()
 }
 
 /// The main screen's place and size, in points.

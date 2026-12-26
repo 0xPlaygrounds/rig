@@ -109,6 +109,18 @@ impl Host {
     }
 }
 
+/// Whether there is a compositor that has a place for the fox.
+pub fn shows_windows() -> bool {
+    struct Asks;
+    ignore_registry!(Asks);
+    connect::<Asks>(None).is_ok_and(|(globals, _)| {
+        let globals = globals.contents().clone_list();
+        globals
+            .iter()
+            .any(|global| global.interface == "zwlr_layer_shell_v1")
+    })
+}
+
 /// Connects to the compositor at `socket`, or else to the person's own.
 fn connect<S>(socket: Option<&Path>) -> Result<(GlobalList, EventQueue<S>), String>
 where
