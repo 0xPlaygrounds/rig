@@ -516,7 +516,7 @@ impl Peer for GeminiPeer {
             _ => {}
         }
         let asked = matches!(turn, Turn::Asked(_));
-        if event.get("toolCall").is_some() {
+        if event.get("toolCall").is_some() && *turn != Turn::Speaks {
             *turn = Turn::Free;
         } else if event.pointer("/serverContent/modelTurn").is_some() && asked {
             *turn = Turn::Answered;

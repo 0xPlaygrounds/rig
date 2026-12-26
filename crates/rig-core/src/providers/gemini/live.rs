@@ -1319,8 +1319,7 @@ impl GeminiLive {
 
         if let Some(tool_call) = event.tool_call.0 {
             recognized = true;
-            // The model waits for this side now.
-            self.floor.clear();
+            self.floor.calls();
             self.give(out)?;
             // Skip repeats and calls that name no tool before opening a reply
             // or mutating `Replies`: neither can be answered.
