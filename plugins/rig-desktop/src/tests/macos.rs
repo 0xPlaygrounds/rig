@@ -242,7 +242,7 @@ fn a_mac_is_used_until_someone_touches_it() {
     );
 
     editor(&agent, &note);
-    calculator(&agent, fox_at);
+    calculator(&agent);
 
     // Between windows, by their numbers.
     let id = window(NOTE).id;
@@ -267,7 +267,8 @@ fn a_mac_is_used_until_someone_touches_it() {
     touches(agent, &note);
     run("/usr/bin/killall", &["-KILL", "TextEdit", "Calculator"]);
     the_plugin(&scratch.join("second.txt"));
-    run("/usr/bin/killall", &["-KILL", "TextEdit"]);
+    under_the_fox(fox_at);
+    run("/usr/bin/killall", &["-KILL", "TextEdit", "Calculator"]);
     fs::remove_dir_all(&scratch).ok();
 }
 
@@ -418,57 +419,73 @@ fn editor(agent: &Agent, note: &std::path::Path) {
     assert!(zoomed.contains("8 times as large"), "{zoomed:.300}");
 }
 
-/// Clicks that go where they are aimed, also through the fox.
-fn calculator(agent: &Agent, fox: [u32; 2]) {
-    agent.done(json!({"action": "open", "argv": ["open", "-a", "Calculator"]}));
-    let find = |name: &str| {
-        until(name, || {
-            let app = Element::application(window("Calculator").pid);
-            let windows = app.elements("AXWindows");
-            windows.iter().find_map(|window| button(window, name, 12))
-        })
-    };
-    find("7");
-    // Clear of the Dock.
+/// The middle of a button of the calculator.
+fn calculators(name: &str) -> [u32; 2] {
+    until(name, || {
+        let app = Element::application(window("Calculator").pid);
+        let windows = app.elements("AXWindows");
+        windows.iter().find_map(|window| button(window, name, 12))
+    })
+}
+
+/// What it shows, by copying it.
+fn calculated(agent: &Agent) -> String {
+    run("/usr/bin/pbcopy", &[]);
+    agent.keys("cmd+c");
+    run("/usr/bin/pbpaste", &[]).trim().to_owned()
+}
+
+/// Where its title bar has nothing on it.
+fn handle() -> [u32; 2] {
     let frame = window("Calculator").frame;
-    let from = within(frame, frame.size.width * 0.4, 12.0);
-    agent.done(json!({"action": "drag", "at": from, "to": [420, 130]}));
+    within(frame, frame.size.width * 0.4, 12.0)
+}
+
+/// Clicks that go where they are aimed.
+fn calculator(agent: &Agent) {
+    agent.done(json!({"action": "open", "argv": ["open", "-a", "Calculator"]}));
+    calculators("7");
+    // Clear of the Dock.
+    agent.done(json!({"action": "drag", "at": handle(), "to": [420, 130]}));
     for name in ["1", "7", "Multiply", "2", "3", "Equals"] {
-        agent.click(find(name));
+        agent.click(calculators(name));
     }
     agent.keep("05-calculated.png");
-    let shows = || {
-        run("/usr/bin/pbcopy", &[]);
-        agent.keys("cmd+c");
-        run("/usr/bin/pbpaste", &[]).trim().to_owned()
-    };
-    assert_eq!(shows(), "391");
+    assert_eq!(calculated(agent), "391");
+}
 
-    // Its + under the fox, which a Mac lets the window go far enough for.
-    agent.keys("escape");
-    let (plus, frame) = (find("Add"), window("Calculator").frame);
-    let from = within(frame, frame.size.width * 0.4, 12.0);
-    let along = |side: usize| {
-        let (from, plus, fox) = match side {
-            0 => (from[0], plus[0], fox[0]),
-            _ => (from[1], plus[1], fox[1]),
-        };
-        from + fox - plus
-    };
-    agent.done(json!({"action": "drag", "at": from, "to": [along(0), along(1)]}));
-    let plus = find("Add");
+/// Clicks go through the fox, to the calculator's + below it.
+fn under_the_fox(fox: [u32; 2]) {
+    let agent = Agent::new();
+    agent.done(json!({"action": "open", "argv": ["open", "-a", "Calculator"]}));
     let near = (SIDE / SCALE / 4) as u32;
+    let mut plus = calculators("Add");
+    // A window sticks at the edges of the screen and the Dock, and goes on when dragged again.
+    for _ in 0..8 {
+        let from = handle();
+        let to = [0, 1].map(|side: usize| {
+            let at = |place: [u32; 2]| place.get(side).copied().unwrap_or_default();
+            (at(from) + at(fox)).saturating_sub(at(plus))
+        });
+        agent.done(json!({"action": "drag", "at": from, "to": to}));
+        plus = calculators("Add");
+        println!("the + is at {plus:?}, the fox at {fox:?}");
+        if plus[0].abs_diff(fox[0]) < near && plus[1].abs_diff(fox[1]) < near {
+            break;
+        }
+    }
     assert!(
         plus[0].abs_diff(fox[0]) < near && plus[1].abs_diff(fox[1]) < near,
         "the + is at {plus:?} and the fox at {fox:?}, {MARGIN} from the corner"
     );
-    agent.keep("06-under-the-fox.png");
+    agent.keys("escape");
+    agent.keep("10-under-the-fox.png");
     agent.type_text("5");
     agent.click(plus);
     agent.type_text("6");
     agent.keys("Return");
-    agent.keep("07-clicked-through-the-fox.png");
-    assert_eq!(shows(), "11");
+    agent.keep("11-clicked-through-the-fox.png");
+    assert_eq!(calculated(&agent), "11");
 }
 
 /// Someone else's input ends it: while it thinks, and in the middle of an act.
