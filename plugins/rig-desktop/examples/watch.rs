@@ -4,10 +4,10 @@
 #[cfg(target_os = "linux")]
 fn main() -> rig_harness::prelude::AppExit {
     use rig_core::Model;
+    use rig_desktop::{VIRTUAL_DESKTOP_TOOL, VirtualDesktopPlugin};
     use rig_harness::prelude::*;
     use rig_harness_test_support::{calls, connect, first_agent, reply};
     use rig_tui::{TuiPlugin, WindowPlugin};
-    use rig_virtual_desktop::{VIRTUAL_DESKTOP_TOOL, VirtualDesktopPlugin};
     use serde_json::json;
 
     let line = "for c in 1 2 3 4 5 6; do printf \"\\033[4${c}m %60s \\033[0m\\n\" \"line $c\"; sleep .3; done\n";

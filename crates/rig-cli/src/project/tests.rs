@@ -293,15 +293,16 @@ off = ["rig-tui", "rig-plugins/traffic"]"#,
 }
 
 #[test]
-fn virtual_desktop_uses_no_plugin_feature_and_patches_its_window_dependency() {
+fn desktop_plugins_share_one_featureless_dependency_and_patch_the_window() {
     let home = Home::at("/home/rig");
-    let desktop = "rig_virtual_desktop::VirtualDesktopPlugin";
+    let desktop = "rig_desktop::VirtualDesktopPlugin";
+    let computer = "rig_desktop::ComputerPlugin";
     let plugins = Plugins {
-        on: vec![desktop.to_owned()],
+        on: vec![desktop.to_owned(), computer.to_owned()],
         ..Plugins::default()
     };
     let local = RigSource::Local(checkout());
-    let path = quoted_path(&checkout().join("plugins/rig-virtual-desktop"));
+    let path = quoted_path(&checkout().join("plugins/rig-desktop"));
     for (source, from) in [
         (RigSource::Registry, format!("version = \"={VERSION}\"")),
         (local, format!("path = {path}")),
@@ -309,12 +310,16 @@ fn virtual_desktop_uses_no_plugin_feature_and_patches_its_window_dependency() {
         let (text, _) = need_ok!(manifest(&home, &plugins, &source));
         let (deps, patches) = text.split_once("[patch.crates-io]").unwrap_or((&text, ""));
         assert!(
-            deps.contains(&format!("\nrig-virtual-desktop = {{ {from} }}\n")),
+            deps.contains(&format!("\nrig-desktop = {{ {from} }}\n")),
             "{text}"
         );
-        assert!(main_rs(&home, &plugins, &source).contains(&added(desktop)));
+        assert_eq!(deps.matches("\nrig-desktop = ").count(), 1, "{text}");
+        let main = main_rs(&home, &plugins, &source);
+        for plugin in [desktop, computer] {
+            assert!(main.contains(&added(plugin)), "{main}");
+        }
         if matches!(source, RigSource::Local(_)) {
-            for name in ["rig-virtual-desktop", "rig-tui", "rig-harness"] {
+            for name in ["rig-desktop", "rig-tui", "rig-harness"] {
                 assert!(
                     patches.contains(&format!("\n{name} = {{ path = ")),
                     "{text}"

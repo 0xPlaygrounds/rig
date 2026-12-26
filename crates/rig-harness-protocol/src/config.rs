@@ -226,7 +226,7 @@ agent answers -p or what is piped in, and says so when started on a terminal.";
                 "The terminal view in a window of its own: the same screen, keys and plugins. \
 With it, `rig` on a terminal of a graphical desktop opens the window, `rig --window` \
 opens it without a terminal, and `rig --terminal` stays in the terminal. Needs the \
-terminal view. The virtual desktop also builds the window and GPU stack.";
+terminal view. Either rig-desktop plugin also builds the window and GPU stack.";
             on rig_tui::status::StatusLinePlugin, "rig-tui", "Status line", [], None,
                 "The status line under the input: the model, what the agent is doing, what the \
 session spends. Off, that row stays empty. [status] hide in settings.toml names the \
@@ -294,11 +294,15 @@ while none does, until it says it is done.";
                 "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
 [db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
 Nothing changes until one is named.";
-            off rig_virtual_desktop::VirtualDesktopPlugin,
-                "rig-virtual-desktop", "rig-virtual-desktop", ["linux"], None,
+            off rig_desktop::VirtualDesktopPlugin,
+                "rig-desktop", "Virtual desktop", ["linux"], None,
                 "A virtual desktop for each agent: the virtual_desktop tool, with which it opens \
 and uses GUI programs and browsers apart from your own screen, live beside the terminal in rig \
 --window, and /virtual-desktop, which hides or shows it.";
+            off rig_desktop::ComputerPlugin, "rig-desktop", "Your computer", ["linux"], None,
+                "The user's own computer: the computer tool, with which one agent at a time sees \
+their screen and uses their mouse, keyboard, windows and sign-ins, until they touch the mouse or \
+keyboard. A small fox in the corner shows it.";
         }
     };
 }

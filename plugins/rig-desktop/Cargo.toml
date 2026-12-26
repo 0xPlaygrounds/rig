@@ -1,5 +1,5 @@
 [package]
-name = "rig-virtual-desktop"
+name = "rig-desktop"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -7,11 +7,8 @@ license = "MIT"
 readme = "README.md"
 # The CI demo uses checkout-only rig-harness-test-support.
 exclude = ["/examples"]
-description = "An optional Linux rig-harness plugin: an agent works on a virtual desktop of its own, and you watch it live in Rig's window."
+description = "Optional Linux rig-harness plugins: a virtual desktop for each agent, watched live in Rig's window, and the user's own computer in an agent's hands."
 repository = "https://github.com/0xPlaygrounds/rig"
-
-[package.metadata.docs.rs]
-targets = ["x86_64-unknown-linux-gnu"]
 
 [lints]
 workspace = true
@@ -31,6 +28,7 @@ schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
