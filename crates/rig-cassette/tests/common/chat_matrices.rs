@@ -132,6 +132,26 @@ pub(crate) enum MetadataShape {
     Tool,
 }
 
+/// One row of a terminal metadata matrix.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MetadataCell {
+    pub(crate) transport: Transport,
+    pub(crate) model: &'static str,
+    pub(crate) shape: MetadataShape,
+}
+
+pub(crate) fn metadata_cell(
+    transport: Transport,
+    model: &'static str,
+    shape: MetadataShape,
+) -> MetadataCell {
+    MetadataCell {
+        transport,
+        model,
+        shape,
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct MetadataObservation {
     pub(crate) raw: Value,
@@ -401,6 +421,29 @@ pub(crate) enum HistoryShape {
     Text,
     SingleTool,
     ParallelTool,
+}
+
+/// One row of a history roundtrip matrix.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HistoryCell {
+    pub(crate) transport: Transport,
+    pub(crate) model: &'static str,
+    pub(crate) surface: Surface,
+    pub(crate) shape: HistoryShape,
+}
+
+pub(crate) fn history_cell(
+    transport: Transport,
+    model: &'static str,
+    surface: Surface,
+    shape: HistoryShape,
+) -> HistoryCell {
+    HistoryCell {
+        transport,
+        model,
+        surface,
+        shape,
+    }
 }
 
 #[derive(Debug)]
@@ -718,6 +761,29 @@ pub(crate) enum Top {
     Absent,
     Zero,
     Two,
+}
+
+/// One row of a streaming logprobs matrix.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LogprobsCell {
+    pub(crate) transport: Transport,
+    pub(crate) model: &'static str,
+    pub(crate) termination: Termination,
+    pub(crate) top: Top,
+}
+
+pub(crate) fn logprobs_cell(
+    transport: Transport,
+    model: &'static str,
+    termination: Termination,
+    top: Top,
+) -> LogprobsCell {
+    LogprobsCell {
+        transport,
+        model,
+        termination,
+        top,
+    }
 }
 
 #[derive(Debug)]

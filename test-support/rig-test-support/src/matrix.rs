@@ -56,13 +56,9 @@ pub use turn_termination_matrix::turn_termination_matrix_case;
 pub mod tool_lifecycle_matrix;
 pub use tool_lifecycle_matrix::tool_lifecycle_matrix_case;
 
-#[path = "matrix/streaming_logprobs_matrix.rs"]
-mod streaming_logprobs_matrix;
-pub use streaming_logprobs_matrix::streaming_logprobs_matrix_case;
-
-#[path = "matrix/history_roundtrip_matrix.rs"]
-mod history_roundtrip_matrix;
-pub use history_roundtrip_matrix::history_roundtrip_matrix_case;
+#[path = "matrix/configured_matrix.rs"]
+mod configured_matrix;
+pub use configured_matrix::configured_matrix_case;
 
 #[path = "matrix/history_survival_matrix.rs"]
 mod history_survival_matrix;
@@ -71,10 +67,6 @@ pub use history_survival_matrix::history_survival_case;
 #[path = "matrix/portability_matrix.rs"]
 mod portability_matrix;
 pub use portability_matrix::portability_case;
-
-#[path = "matrix/terminal_metadata_matrix.rs"]
-mod terminal_metadata_matrix;
-pub use terminal_metadata_matrix::terminal_metadata_matrix_case;
 
 #[path = "matrix/wire_cases.rs"]
 mod wire_cases;
