@@ -1,3 +1,5 @@
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 //! Optional Rig plugins for folded tool output, world inspection, HTTP recording and file watches.
 //!
 //! Enable each plugin with the Cargo feature of the same name as its module.

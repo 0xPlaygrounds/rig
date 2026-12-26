@@ -13,6 +13,7 @@ repository = "https://github.com/0xPlaygrounds/rig"
 workspace = true
 
 [package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
 features = ["acp"]
 
 [features]

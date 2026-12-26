@@ -10,6 +10,7 @@ description = "Optional Rig plugins for folded tool output, world inspection, HT
 repository = "https://github.com/0xPlaygrounds/rig"
 
 [package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
 all-features = true
 
 [lints]

@@ -10,6 +10,7 @@ description = "Optional Rig plugins for cross-session devlogs and Linear agent s
 repository = "https://github.com/0xPlaygrounds/rig"
 
 [package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
 all-features = true
 
 [lints]
