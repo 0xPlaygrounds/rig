@@ -18,7 +18,7 @@ use rig_harness::rig_tools::process::Process;
 use rig_harness_test_support::scratch_dir;
 use serde_json::json;
 
-use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
+use super::agent::{Agent, camera, fox, glows, in_rig, keep, run, sees_as_in, touches};
 use super::fox::{Person, calls_33, costs, example};
 use super::until;
 use crate::act::unchanged;
@@ -221,17 +221,55 @@ fn what_the_fox_costs() {
     }
 }
 
-/// The example with `args`, started in a terminal as Rig is on a Mac.
-fn in_a_terminal(scratch: &Path, keeps: &[String], args: &str) -> Option<Process> {
-    let line = format!(
+/// Over SSH, with someone at the screen of the same Mac: it is not theirs who logged in.
+#[test]
+fn there_is_no_fox_over_ssh() {
+    if std::env::var_os("RIG_SSH").is_none() {
+        println!("skipped: RIG_SSH is the command that logs in to this Mac");
+        return;
+    }
+    let _screen = lock(&SCREEN);
+    let scratch = scratch_dir("ssh");
+    let told = scratch.join("told");
+    let line = line(
+        &scratch,
+        &[format!("RIG_FOX_TOLD='{}'", told.display())],
+        "",
+    );
+    let rig = starts("/bin/sh", &["-c", "exec $RIG_SSH -tt \"$0\"", &line]);
+    until("Rig over SSH", || told.exists().then_some(()));
+    // At the screen she is there well before that.
+    thread::sleep(Duration::from_secs(5));
+    let seen = camera(&Host);
+    keep("50-over-ssh.png", &seen);
+    assert_eq!(fox(&seen), None);
+    assert!(rig.is_some_and(|mut rig| rig.kill().is_ok()));
+    fs::remove_dir_all(&scratch).ok();
+}
+
+/// What a shell is told to start the example in a terminal.
+fn line(scratch: &Path, keeps: &[String], args: &str) -> String {
+    format!(
         "stty rows 40 cols 120; RIG_HOME='{}' {} exec '{}' {args}",
         scratch.join("home").display(),
         keeps.join(" "),
         example().display()
-    );
-    let mut command = Command::new("/usr/bin/script");
+    )
+}
+
+/// The example with `args`, started in a terminal as Rig is on a Mac.
+fn in_a_terminal(scratch: &Path, keeps: &[String], args: &str) -> Option<Process> {
+    let line = line(scratch, keeps, args);
+    starts(
+        "/usr/bin/script",
+        &["-q", "/dev/null", "/bin/sh", "-c", &line],
+    )
+}
+
+fn starts(program: &str, args: &[&str]) -> Option<Process> {
+    let mut command = Command::new(program);
     command
-        .args(["-q", "/dev/null", "/bin/sh", "-c", &line])
+        .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null());

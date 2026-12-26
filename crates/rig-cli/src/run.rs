@@ -215,7 +215,7 @@ pub fn run(
         keeps_terminal: report.keeps_terminal(args),
     };
     let window = match window(report, &invocation, seat)
-        .and_then(|choice| reachable(choice, || shows_windows(launch)))
+        .and_then(|choice| reachable(choice, || shows_windows(&launch)))
     {
         Ok(window) => window,
         Err(why) => {
@@ -374,13 +374,10 @@ fn shows_windows(launch: &Launch) -> bool {
     launch.display.as_ref().is_none_or(display_available)
 }
 
-/// Whether this runs in someone's session at the Mac's screen. Over SSH a window would open there too,
-/// far from who asked for it. A Mac's `DISPLAY` is of another desktop.
+/// Whether a window can open on the desktop this runs on. A Mac's `DISPLAY` is of another one.
 #[cfg(target_os = "macos")]
-fn shows_windows(launch: &Launch) -> bool {
-    let mut session = launch.build_child(Purpose::Launchctl);
-    let session = session.arg("managername").output();
-    session.is_ok_and(|session| session.stdout.trim_ascii() == b"Aqua")
+fn shows_windows(_: &Launch) -> bool {
+    rig_harness_protocol::launch::at_screen()
 }
 
 #[cfg(target_os = "linux")]

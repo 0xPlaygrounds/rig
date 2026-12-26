@@ -2646,3 +2646,19 @@ fn a_display_without_its_socket_shows_no_windows() {
     let missing = Display::Wayland(PathBuf::from("/nonexistent/rig-wayland"));
     assert!(!display_available(&missing));
 }
+
+/// CI runs it at the screen and over SSH.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_mac_opens_windows_at_its_screen_and_not_over_ssh() {
+    if std::env::var_os("RIG_DESKTOP").is_none() {
+        return;
+    }
+    let shows = rig_harness_protocol::launch::at_screen();
+    let asked = reachable(Window::Asked, || shows);
+    if std::env::var_os("SSH_CONNECTION").is_none() {
+        assert_eq!(asked, Ok(Window::Asked));
+    } else {
+        assert!(asked.is_err_and(|why| why.contains("SSH")));
+    }
+}

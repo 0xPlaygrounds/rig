@@ -114,10 +114,9 @@ impl Host {
 /// What to ask a graphics card about: nothing here, since every one draws on every screen.
 pub struct Canvas;
 
-/// None unless this runs in someone's session at the screen. Elsewhere, as over SSH, AppKit ends a
-/// program that asks for a window.
+/// None unless this runs at the Mac's own screen.
 pub fn canvas() -> Option<Option<Canvas>> {
-    objc2_core_graphics::CGSessionCopyCurrentDictionary().map(|_| None)
+    rig_harness::harness_protocol::launch::at_screen().then_some(None)
 }
 
 impl HasWindowHandle for Canvas {

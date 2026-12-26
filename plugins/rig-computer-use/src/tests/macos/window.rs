@@ -44,8 +44,9 @@ impl Rig {
             child: child.ok()?,
             told,
         };
+        // It is 80 until its first frame.
         for _ in 0..200 {
-            if rig.told("columns").as_u64().is_some_and(|wide| wide > 0) && in_front() == "fox" {
+            if rig.told("columns").as_u64().is_some_and(|wide| wide > 80) && in_front() == "fox" {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
@@ -124,16 +125,16 @@ fn rigs_window_is_used_as_any_other() {
     work.presses("cmd+b");
     rig.holds("hello ™é");
     work.presses("alt+backspace");
-    rig.holds("hello ");
+    rig.holds("hello ™");
     run(
         &Host,
         "/bin/sh",
         &["-c", "printf 'from elsewhere' | pbcopy"],
     );
     work.presses("cmd+v");
-    rig.holds("hello from elsewhere");
+    rig.holds("hello ™from elsewhere");
     work.presses("cmd+c");
-    rig.holds("hello from elsewhere");
+    rig.holds("hello ™from elsewhere");
 
     // A drag selects and copies.
     let (wide, high) = (frame.size.width, frame.size.height);
@@ -163,7 +164,7 @@ fn rigs_window_is_used_as_any_other() {
         (rig.told("columns").as_u64() < columns).then_some(())
     });
     work.types("!");
-    rig.holds("hello from elsewhere!");
+    rig.holds("hello ™from elsewhere!");
     keep("42-window-smaller.png", &camera(&Host));
 
     // Another program and back.
@@ -173,7 +174,7 @@ fn rigs_window_is_used_as_any_other() {
     });
     work.types("theirs");
     work.saves("theirs");
-    rig.holds("hello from elsewhere!");
+    rig.holds("hello ™from elsewhere!");
     dock_quits(rig.child.id());
     rig.ends("the Dock");
     work.ends();

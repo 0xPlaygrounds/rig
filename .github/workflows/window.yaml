@@ -115,6 +115,21 @@ jobs:
           for what in SpellingCorrection Capitalization PeriodSubstitution InlinePrediction; do
             defaults write -g "NSAutomatic${what}Enabled" -bool false
           done
+      - name: Let the tests log in over SSH
+        run: |
+          mkdir -p ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ssh"
+          cat "$RUNNER_TEMP/ssh.pub" >>~/.ssh/authorized_keys
+          chmod 700 ~/.ssh
+          chmod 600 ~/.ssh/authorized_keys
+          echo "RIG_SSH=ssh -F none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i $RUNNER_TEMP/ssh $USER@localhost" >>"$GITHUB_ENV"
+      - name: Open a window at the screen, and not over SSH
+        env:
+          RIG_DESKTOP: required
+        run: |
+          test=$(cargo test --locked -p rig-cli --lib --no-run --message-format=json | jq -r 'select(.executable and .target.name == "rig_cli") | .executable')
+          "$test" a_mac_opens_windows
+          $RIG_SSH "RIG_DESKTOP=required '$test' a_mac_opens_windows"
       - name: Use a real Mac
         timeout-minutes: 25
         env:

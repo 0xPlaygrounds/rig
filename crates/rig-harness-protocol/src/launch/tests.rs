@@ -102,16 +102,11 @@ fn children(launch: &Launch) -> Vec<Command> {
         Purpose::Install(Path::new("/opt/rig")),
         Purpose::Rebuild,
         Purpose::Stty,
-        Purpose::Launchctl,
     ];
     // A new purpose fails to compile here until it is listed above.
     for purpose in all {
         match purpose {
-            Purpose::Cargo
-            | Purpose::Install(_)
-            | Purpose::Rebuild
-            | Purpose::Stty
-            | Purpose::Launchctl => {}
+            Purpose::Cargo | Purpose::Install(_) | Purpose::Rebuild | Purpose::Stty => {}
         }
     }
     let describing = launch.describing(

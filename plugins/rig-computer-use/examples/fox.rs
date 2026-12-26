@@ -62,13 +62,13 @@ fn main() -> rig_harness::prelude::AppExit {
         })
         .add_systems(
             Last,
-            |agents: Query<(&AgentId, &Conversation)>,
-             ended: Res<Ended>,
-             outputs: Res<ToolOutputs>,
-             input: Query<&rig_tui::Editor, With<rig_tui::MainEditor>>,
-             size: Res<rig_tui::TerminalSize>,
-             ends: Option<Res<ExitReason>>,
-             mut before: Local<String>| {
+            (|agents: Query<(&AgentId, &Conversation)>,
+              ended: Res<Ended>,
+              outputs: Res<ToolOutputs>,
+              input: Query<&rig_tui::Editor, With<rig_tui::MainEditor>>,
+              size: Res<rig_tui::TerminalSize>,
+              ends: Option<Res<ExitReason>>,
+              mut before: Local<String>| {
                 let mut agents = agents.iter();
                 let agent = agents.find(|(id, _)| **id == *ORCHESTRATOR_ID);
                 let said = agent.into_iter().flat_map(|(_, all)| all.entries());
@@ -81,7 +81,7 @@ fn main() -> rig_harness::prelude::AppExit {
                     "outputs": outputs.0,
                     "input": input,
                     "columns": size.0.width,
-                    "ends": ends.map(|ends| format!("{ends:?}")),
+                    "ends": ends.map(|ends| format!("{:?}", *ends)),
                 })
                 .to_string();
                 let Some(told) = std::env::var_os("RIG_FOX_TOLD").map(PathBuf::from) else {
@@ -94,7 +94,8 @@ fn main() -> rig_harness::prelude::AppExit {
                         *before = now;
                     }
                 }
-            },
+            })
+            .after(OnAppExitSystems),
         );
     // Fails once she is there and this file is, for what a failure leaves of the terminal.
     if let Some(file) = std::env::var_os("RIG_FOX_FAILS").map(PathBuf::from) {
