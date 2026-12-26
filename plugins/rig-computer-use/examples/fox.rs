@@ -4,6 +4,8 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn main() -> rig_harness::prelude::AppExit {
     use std::path::PathBuf;
+    use std::sync::mpsc::channel;
+    use std::time::Instant;
 
     use rig_computer_use::{COMPUTER_TOOL, ComputerPlugin, FoxPlugin};
     use rig_core::Model;
@@ -15,6 +17,7 @@ fn main() -> rig_harness::prelude::AppExit {
     };
     use serde_json::json;
 
+    let begun = Instant::now();
     let answer = "Done, Zoë: you are unsubscribed from this newsletter, and from the two others \
                   they send.\n\nAnything else?";
     let computer = |id: &str, args| calls(id, COMPUTER_TOOL, args);
@@ -81,6 +84,35 @@ fn main() -> rig_harness::prelude::AppExit {
                 }
             },
         );
+    // How soon Rig has its first frame, and the longest it keeps from another while it starts, which is
+    // what the person feels. For ten seconds only: asking for frames keeps it awake.
+    if let Some(file) = std::env::var_os("RIG_FOX_STALLS").map(PathBuf::from) {
+        let (tell, frames) = channel::<()>();
+        let frames = std::sync::Mutex::new(Some(frames));
+        app.add_systems(First, move |wake: Res<Wake>| {
+            tell.send(()).ok();
+            let taken = frames.lock().ok().and_then(|mut frames| frames.take());
+            let Some(frames) = taken else {
+                return;
+            };
+            let (first, wake, file) = (begun.elapsed(), wake.clone(), file.clone());
+            std::thread::spawn(move || {
+                let (since, mut longest) = (Instant::now(), Duration::ZERO);
+                while since.elapsed() < Duration::from_secs(10) {
+                    frames.try_iter().for_each(drop);
+                    let asked = Instant::now();
+                    wake.wake();
+                    if frames.recv().is_err() {
+                        return;
+                    }
+                    longest = longest.max(asked.elapsed());
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let told = format!("first frame {first:.0?}, longest stall {longest:.0?}");
+                std::fs::write(file, told).ok();
+            });
+        });
+    }
     rig_harness::run(app)
 }
 

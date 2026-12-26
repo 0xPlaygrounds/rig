@@ -14,7 +14,7 @@ use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
 use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
-use super::fox::{Person, calls_33, example};
+use super::fox::{Person, calls_33, costs, example};
 use super::until;
 use crate::act::unchanged;
 use crate::call::Hold;
@@ -73,11 +73,12 @@ fn done(hold: &Hold<Desktop>, args: Value) -> String {
 
 /// How many processes were started for the desktop in `dir`.
 fn inside(dir: &Path) -> usize {
-    let dir = dir.to_string_lossy();
+    // With what follows it: another's name may begin with this one's.
+    let dir = format!("{}/", dir.display());
     let running = fs::read_dir("/proc").into_iter().flatten().flatten();
     let environment = running.filter_map(|process| fs::read(process.path().join("environ")).ok());
     environment
-        .filter(|env| String::from_utf8_lossy(env).contains(&*dir))
+        .filter(|env| String::from_utf8_lossy(env).contains(&dir))
         .count()
 }
 
@@ -482,6 +483,57 @@ fn agent_33_is_written_to_from_a_terminals_fox() {
     fox_of("terminal", &|example| {
         vec!["foot".to_owned(), "-e".to_owned(), example]
     });
+}
+
+/// Rig's window and a terminal, with her and without.
+#[test]
+fn what_the_fox_costs() {
+    if !installed() {
+        println!("skipped: needs a virtual desktop's programs");
+        return;
+    }
+    let example = example().to_string_lossy().into_owned();
+    let window = || vec![example.clone(), "--window".to_owned()];
+    let terminal = || vec!["foot".to_owned(), "-e".to_owned(), example.clone()];
+    for (kind, rig, fox) in [
+        ("a window alone", window(), false),
+        ("a window and the fox", window(), true),
+        ("a terminal alone", terminal(), false),
+        ("a terminal and the fox", terminal(), true),
+    ] {
+        let started = Desktop::start(|| {});
+        assert!(started.is_ok(), "{:?}", started.err());
+        let Ok(desktop) = started else {
+            return;
+        };
+        let scratch = scratch_dir("costs");
+        let stalls = scratch.join("stalls");
+        let start = |keep: &[String]| {
+            let mut argv = vec!["env".to_owned()];
+            argv.push(format!("RIG_HOME={}", scratch.join("home").display()));
+            argv.extend(keep.iter().cloned());
+            argv.extend((!fox).then(|| "RIG_NO_FOX=1".to_owned()));
+            argv.extend(rig.clone());
+            assert_eq!(open(&desktop, &argv), Ok(None));
+        };
+        // The example itself, not its terminal.
+        let pid = || {
+            let running = fs::read_dir("/proc").into_iter().flatten().flatten();
+            let mut running = running.filter(|process| {
+                let is = |file: &str, what: &Path| {
+                    let what = what.to_string_lossy().into_owned();
+                    let told = fs::read(process.path().join(file)).unwrap_or_default();
+                    String::from_utf8_lossy(&told).contains(&what)
+                };
+                let program = fs::read_link(process.path().join("exe"));
+                program.is_ok_and(|program| program.ends_with("examples/fox"))
+                    && is("environ", &stalls)
+            });
+            running.next()?.file_name().to_str()?.parse().ok()
+        };
+        costs(&desktop.desk().host, kind, &start, &stalls, &pid);
+        fs::remove_dir_all(&scratch).ok();
+    }
 }
 
 /// As on the computer above, but for agent 33, with Rig as `start` starts the example.

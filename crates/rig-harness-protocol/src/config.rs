@@ -306,9 +306,9 @@ their screen and uses their mouse, keyboard, windows and sign-ins, until they to
 keyboard. A small fox in the corner shows it.";
             off rig_computer_use::FoxPlugin,
                 "rig-computer-use", "The fox", ["linux", "macos"], None,
-                "A small fox in the corner of the screen for agent 33, the orchestrator: click her in \
-any application to write it one line, sent with the window you were in, and its answer shows \
-beside her. Needs rig_voice::OrchestratorPlugin and the terminal view.";
+                "A small fox on your desktop for agent 33, the orchestrator: click her in any application to \
+write it one line, sent with the window you were in, and its answer shows beside her. Needs \
+rig_voice::OrchestratorPlugin and the terminal view, and draws with the GPU.";
         }
     };
 }

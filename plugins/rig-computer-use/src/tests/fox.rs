@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::agent::{camera, fox, keep};
+use super::agent::{camera, fox, keep, run};
 use super::until;
 use crate::input::{Button, Input, chord};
 use crate::screen::{Picture, lock, rows};
@@ -213,4 +213,70 @@ pub fn calls_33(
     see("the fox at rest", &|seen| {
         fox(seen).is_some_and(|[x, y]| x.abs_diff(at[0]) + y.abs_diff(at[1]) < 4)
     });
+}
+
+/// Prints what a run of the example costs, which `start` starts with these variables, and checks that
+/// it does nothing at rest. `pid` finds its process by one of them.
+pub fn costs(
+    host: &Host,
+    kind: &str,
+    start: &dyn Fn(&[String]),
+    stalls: &Path,
+    pid: &dyn Fn() -> Option<u32>,
+) {
+    start(&[format!("RIG_FOX_STALLS={}", stalls.display())]);
+    let mut told = String::new();
+    for _ in 0..300 {
+        told = fs::read_to_string(stalls).unwrap_or_default();
+        if !told.is_empty() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    let pid = pid().unwrap_or_default();
+    thread::sleep(Duration::from_secs(3));
+    let (before, memory) = used(host, pid);
+    thread::sleep(Duration::from_secs(15));
+    let idle = used(host, pid).0.saturating_sub(before);
+    println!("costs of {kind}: {told}, idle {idle:?} in 15 s, {memory}");
+    assert!(!told.is_empty() && !memory.is_empty(), "{kind} did not run");
+    assert!(
+        idle < Duration::from_millis(1_500),
+        "{kind} works at rest: {idle:?}"
+    );
+}
+
+/// The processor time a process used so far, and its memory.
+fn used(host: &Host, pid: u32) -> (Duration, String) {
+    if cfg!(target_os = "linux") {
+        let read = |file: &str| fs::read_to_string(format!("/proc/{pid}/{file}"));
+        let stat = read("stat").unwrap_or_default();
+        let after = stat.rsplit(')').next().unwrap_or_default();
+        let ticks = after.split_whitespace().skip(11).take(2);
+        let ticks: u64 = ticks.filter_map(|ticks| ticks.parse::<u64>().ok()).sum();
+        let memory = read("smaps_rollup").unwrap_or_default();
+        let told = ["Rss:", "Pss:", "Pss_Anon:", "Private_Dirty:"];
+        let memory = memory
+            .lines()
+            .filter(|line| told.iter().any(|name| line.starts_with(name)));
+        let memory: Vec<String> = memory
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect();
+        return (Duration::from_millis(ticks * 10), memory.join(", "));
+    }
+    let pid = pid.to_string();
+    let told = run(host, "/bin/ps", &["-o", "time=,rss=", "-p", &pid]);
+    let mut told = told.split_whitespace();
+    // Minutes, seconds and hundredths.
+    let time = told.next().unwrap_or_default().split(':');
+    let time = time.fold(0.0, |sum, part| sum * 60.0 + part.parse().unwrap_or(0.0));
+    let footprint = run(host, "/usr/bin/vmmap", &["-summary", &pid]);
+    let footprint = footprint
+        .lines()
+        .find(|line| line.starts_with("Physical footprint:"));
+    let memory = told.next().map(|kib| {
+        let footprint = footprint.unwrap_or_default();
+        format!("Rss: {kib} kB, {footprint}")
+    });
+    (Duration::from_secs_f64(time), memory.unwrap_or_default())
 }
