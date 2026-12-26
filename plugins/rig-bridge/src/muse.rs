@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use rig_harness::rig_core::ProviderResponseError;
 use rig_harness::rig_core::completion::{FinishReason, Usage};
@@ -15,6 +15,7 @@ use rig_harness::rig_core::error::ErrorReport;
 use rig_harness::rig_core::http_client::StatusCode;
 use serde_json::{Value, json};
 use tokio::io::{AsyncRead, AsyncWrite};
+use uuid::{NoContext, Timestamp, Uuid};
 
 use crate::harness::{
     Controls, Event, Harness, Launch, Part, Prompt, Running, ToolChannel, blocks,
@@ -114,24 +115,11 @@ pub(crate) struct Opening {
     pub mcp_token: String,
 }
 
-/// A UUIDv7 string for MSP `commandId` fields (48-bit Unix ms timestamp +
-/// version 7 + random payload from `Uuid::new_v4()`).
+/// A UUIDv7 for MSP `commandId` fields, with Unix milliseconds and a random payload.
 pub(crate) fn uuidv7() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis() as u64)
-        .unwrap_or_default();
-    let mut bytes = *uuid::Uuid::new_v4().as_bytes();
-    let ts = millis.to_be_bytes();
-    bytes[0] = ts[2];
-    bytes[1] = ts[3];
-    bytes[2] = ts[4];
-    bytes[3] = ts[5];
-    bytes[4] = ts[6];
-    bytes[5] = ts[7];
-    bytes[6] = (bytes[6] & 0x0f) | 0x70;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    uuid::Uuid::from_bytes(bytes).to_string()
+    let elapsed = UNIX_EPOCH.elapsed().unwrap_or_default();
+    let timestamp = Timestamp::from_unix(NoContext, elapsed.as_secs(), elapsed.subsec_nanos());
+    Uuid::new_v7(timestamp).to_string()
 }
 
 /// What the program said that a turn waits for.
