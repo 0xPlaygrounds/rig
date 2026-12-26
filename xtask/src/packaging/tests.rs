@@ -186,7 +186,7 @@ let url = http_url::parse(x);"
 
 #[test]
 fn checkout_only_products_still_reject_unused_dependencies() {
-    for name in ["rig-hold", "rig-workspaces", "rig-remote-agents"] {
+    for name in ["rig-hold", "rig-workspaces"] {
         let directory = if name == "rig-hold" {
             "crates"
         } else {

@@ -609,12 +609,7 @@ fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
             .as_str()
             .ok_or_else(|| "a package has no name".to_string())?
             .to_owned();
-        if !published
-            && !matches!(
-                name.as_str(),
-                "rig-hold" | "rig-workspaces" | "rig-remote-agents"
-            )
-        {
+        if !published && !matches!(name.as_str(), "rig-hold" | "rig-workspaces") {
             continue;
         }
         let manifest = Path::new(
