@@ -257,8 +257,9 @@ pub fn costs(
     let idle = used(host, pid).0.saturating_sub(before);
     println!("costs of {kind}: {told}, idle {idle:?} in 15 s, {memory}");
     assert!(!told.is_empty() && !memory.is_empty(), "{kind} did not run");
+    // Rig's window is drawn by the processor here, unoptimized, once a second.
     assert!(
-        idle < Duration::from_millis(1_500),
+        idle < Duration::from_secs(5),
         "{kind} works at rest: {idle:?}"
     );
 }

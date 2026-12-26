@@ -35,13 +35,51 @@ const MAX_FRAME_GAP: Duration = Duration::from_secs(60);
 /// Finishes and cleans up the app's plugins, as Bevy's runners do before
 /// their first frame (`bevy_app/src/schedule_runner.rs`), which Bevy does
 /// not expose.
-pub(crate) fn finish_plugins(app: &mut App) {
+pub fn finish_plugins(app: &mut App) {
     if app.plugins_state() != PluginsState::Cleaned {
         while app.plugins_state() == PluginsState::Adding {
             bevy_tasks::tick_global_task_pools_on_main_thread();
         }
         app.finish();
         app.cleanup();
+    }
+}
+
+/// What a [`Wake`] of the loop is heard by.
+#[derive(Resource, Clone)]
+pub struct Wakes(crossbeam_channel::Receiver<()>);
+
+impl Wakes {
+    /// Waits for a wake; whether one can still come.
+    pub fn wait(&self) -> bool {
+        self.0.recv().is_ok()
+    }
+}
+
+/// Runs frames of an app whose plugins are finished as [`RunnerPlugin`]'s loop does, until the app
+/// exits, or until `enough` says so after a frame.
+pub fn frames(app: &mut App, mut enough: impl FnMut() -> bool) -> Option<AppExit> {
+    let wakes = app.world().get_resource::<Wakes>().cloned();
+    let mut due = NextFrame::from_world(app.world_mut());
+    loop {
+        let started = Instant::now();
+        app.update();
+        if let Some(exit) = app.should_exit() {
+            return Some(exit);
+        }
+        if enough() {
+            return None;
+        }
+        let sleep = due.after(app.world()).saturating_sub(started.elapsed());
+        match &wakes {
+            Some(Wakes(wakes)) => {
+                wakes.recv_timeout(sleep).ok();
+            }
+            None => std::thread::sleep(sleep),
+        }
+        if let Some(rest) = FRAME.checked_sub(started.elapsed()) {
+            std::thread::sleep(rest);
+        }
     }
 }
 
@@ -55,22 +93,11 @@ impl Plugin for RunnerPlugin {
         let (sender, wakes) = crossbeam_channel::bounded(1);
         app.insert_resource(Wake::new(move || {
             sender.try_send(()).ok();
-        }));
-        app.set_runner(move |mut app: App| {
+        }))
+        .insert_resource(Wakes(wakes));
+        app.set_runner(|mut app: App| {
             finish_plugins(&mut app);
-            let mut due = NextFrame::from_world(app.world_mut());
-            loop {
-                let started = Instant::now();
-                app.update();
-                if let Some(exit) = app.should_exit() {
-                    return exit;
-                }
-                let sleep = due.after(app.world()).saturating_sub(started.elapsed());
-                wakes.recv_timeout(sleep).ok();
-                if let Some(rest) = FRAME.checked_sub(started.elapsed()) {
-                    std::thread::sleep(rest);
-                }
-            }
+            frames(&mut app, || false).unwrap_or(AppExit::Success)
         });
     }
 

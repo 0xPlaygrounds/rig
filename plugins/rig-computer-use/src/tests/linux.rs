@@ -485,6 +485,46 @@ fn agent_33_is_written_to_from_a_terminals_fox() {
     });
 }
 
+/// A compositor that takes a program in and says nothing, and a computer without a graphics card.
+#[test]
+fn rig_goes_on_where_the_fox_has_no_place() {
+    if !installed() {
+        println!("skipped: needs a virtual desktop's programs");
+        return;
+    }
+    let started = Desktop::start(|| {});
+    assert!(started.is_ok(), "{:?}", started.err());
+    let Ok(desktop) = started else {
+        return;
+    };
+    let scratch = scratch_dir("placeless");
+    let socket = scratch.join("silent");
+    let silent = std::os::unix::net::UnixListener::bind(&socket);
+    assert!(silent.is_ok(), "{:?}", silent.err());
+    for (kind, without) in [
+        ("silent", format!("WAYLAND_DISPLAY={}", socket.display())),
+        ("cardless", "VK_DRIVER_FILES=/nonexistent".to_owned()),
+    ] {
+        let stalls = scratch.join(kind);
+        let argv = [
+            "foot".to_owned(),
+            "-e".to_owned(),
+            "env".to_owned(),
+            without,
+            format!("RIG_HOME={}", scratch.join("home").display()),
+            format!("RIG_FOX_STALLS={}", stalls.display()),
+            example().to_string_lossy().into_owned(),
+        ];
+        assert_eq!(open(&desktop, &argv), Ok(None));
+        // Written after ten seconds of frames.
+        std::thread::sleep(Duration::from_secs(8));
+        let told = until(kind, || fs::read_to_string(&stalls).ok());
+        println!("{kind}: {told}");
+        assert!(super::agent::fox(&camera(&desktop.desk().host)).is_none());
+    }
+    fs::remove_dir_all(&scratch).ok();
+}
+
 /// Rig's window and a terminal, with her and without.
 #[test]
 fn what_the_fox_costs() {
