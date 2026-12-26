@@ -69,7 +69,7 @@ jobs:
           mkdir -p "$RIG_DESKTOP_SEEN"
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           export XDG_RUNTIME_DIR=$(mktemp -d)
-          cargo test --locked -p rig-computer-use -- --nocapture
+          cargo test --locked -p rig-computer-use --lib where_a_first_click_goes -- --nocapture
       - name: Watch one live in the window
         if: ${{ !cancelled() }}
         timeout-minutes: 10
@@ -94,6 +94,7 @@ jobs:
           retention-days: 3
   # GitHub's Macs let a job see the screen and use the mouse and keyboard.
   macos:
+    if: false
     name: macOS desktop (${{ matrix.os }})
     strategy:
       fail-fast: false

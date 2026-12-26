@@ -79,6 +79,17 @@ else:
         inside.attach(button, place % 4, place // 4 + 1, 1, 1)
         parts[name] = button
 
+
+
+def hear(event, *_):
+    if event.type == Gdk.EventType.BUTTON_PRESS:
+        _, x, y = event.get_root_coords()
+        with open(file + ".presses", "a") as presses:
+            presses.write(f"{x:.0f},{y:.0f} ")
+    Gtk.main_do_event(event)
+
+
+Gdk.event_handler_set(hear)
 window.add(inside)
 window.connect_after("size-allocate", lambda *_: GLib.idle_add(tell))
 window.show_all()

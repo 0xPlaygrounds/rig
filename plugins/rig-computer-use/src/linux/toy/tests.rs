@@ -670,3 +670,96 @@ fn her_window_needs_no_winit() {
     rests(&rig);
     rig.after(|| rig.order("exit"), &["ended"]);
 }
+
+/// The first click after a window opened: where the test aimed, and where it went.
+#[test]
+fn where_a_first_click_goes() {
+    let Some(desktop) = desktop() else {
+        return;
+    };
+    let scratch = scratch_dir("first-click");
+    let note = Program::new(&desktop, "editor", &scratch.join("note.txt"));
+    assert_eq!(open(&desktop, &note.argv()), Ok(None));
+    note.part("text");
+    // As busy as the machine is among the other tests.
+    let busy = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    for _ in 0..6 {
+        let busy = busy.clone();
+        std::thread::spawn(move || {
+            while busy.load(std::sync::atomic::Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        });
+    }
+    let mut number = 0;
+    let mut round = |who: &str, late: bool, rig: Option<&Child>| {
+        let (mut lost, mut moved, mut lost_unmoved) = (0, 0, 0);
+        for _ in 0..30 {
+            number += 1;
+            let file = scratch.join(format!("sums-{number}"));
+            let sums = Program::new(&desktop, "calculator", &file);
+            assert_eq!(open(&desktop, &sums.argv()), Ok(None));
+            let first = sums.part("+");
+            let screen = &desktop.desk().screen;
+            assert!(screen.settled(0, Instant::now(), Wait::LONG).is_ok());
+            let last = sums.part("+");
+            let [x, y, _, height] = if late { last } else { first };
+            let at = [x + 40, y + height - 36];
+            let hers = || rig.map_or(0, |rig| rig.log().matches("down ").count());
+            let before = hers();
+            let clicked = lock(&desktop.desk().input).click(at, Button::Left, 1);
+            assert_eq!(clicked, Ok(()));
+            let mut holds = String::new();
+            for _ in 0..75 {
+                holds = fs::read_to_string(&file).unwrap_or_default();
+                if !holds.is_empty() {
+                    break;
+                }
+                sleep(Duration::from_millis(20));
+            }
+            let presses = format!("{}.presses", file.display());
+            let presses = fs::read_to_string(presses).unwrap_or_default();
+            let took = hers() - before;
+            moved += u32::from(first != last);
+            if holds != "+" {
+                lost += 1;
+                lost_unmoved += u32::from(first == last || late);
+            }
+            if holds != "+" || first != last {
+                println!(
+                    "CLICK {who} late={late}: first {first:?} last {last:?} aimed {at:?} \
+                     holds {holds:?} gtk got [{presses}] she got {took}"
+                );
+            }
+            let title = format!("[title=\"^{}$\"]", sums.title);
+            let socket = desktop.desk().dir.join("sway.sock");
+            let sway = ["-s", &socket.to_string_lossy(), &title, "kill"];
+            run(&desktop.desk().host, "swaymsg", &sway);
+            until("it to go", || {
+                let now = desktop.desk().windows().unwrap_or_default();
+                (!now.iter().any(|window| window.title == sums.title)).then_some(())
+            });
+        }
+        println!(
+            "CLICKS {who}, aimed {}: {lost} of 30 lost, the place moved in {moved}, lost where aimed \
+             right {lost_unmoved}",
+            if late { "late" } else { "early" }
+        );
+    };
+    round("without her", false, None);
+    round("without her", true, None);
+    let rig = Child::start(&desktop, "window");
+    rig.after(|| {}, &["placed"]);
+    rig.sway(&[
+        "[title=\"^rig$\"]",
+        "move",
+        "container",
+        "to",
+        "workspace",
+        "2",
+    ]);
+    sleep(Duration::from_secs(1));
+    round("with her", false, Some(&rig));
+    round("with her", true, Some(&rig));
+    busy.store(false, std::sync::atomic::Ordering::Relaxed);
+}
