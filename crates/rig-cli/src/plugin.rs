@@ -853,8 +853,8 @@ fn manifest(name: &str, rig_version: &str, source: &RigSource) -> String {
          # kernel (`rig_harness::rig_ecs`). Another plugin's types come from its\n\
          # crate, at the same version: the terminal view's panels from rig-tui (with\n\
          # `rig_tui::ratatui`), what agents do from rig-basics. Add rig-basics with\n\
-         # `default-features = false` unless this plugin draws in the terminal view:\n\
-         # its default `tui` feature builds rig-tui. The agent builds every plugin\n\
+         # `default-features = false, features = [\"basics\"]` unless this plugin draws\n\
+         # in the terminal view: its default `tui` feature builds rig-tui. The agent builds every plugin\n\
          # with its own rig crates. A Bevy crate, such as `bevy` for a window, takes\n\
          # \"{bevy}\" too: cargo builds it with the agent's Bevy.\n\
          rig-harness = \"{rig_version}\"\n\

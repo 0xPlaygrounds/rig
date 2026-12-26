@@ -100,7 +100,7 @@ fn the_agent_speaks_v1_to_a_client_that_offers_2_and_says_what_it_takes() {
     stray.extend(lines.filter(|line| serde_json::from_str::<Value>(line).is_err()));
     stray.retain(|line| {
         let line = line.trim();
-        !line.is_empty() && line != "running 1 test" && !line.starts_with("test tests::agent")
+        !line.is_empty() && line != "running 1 test" && !line.starts_with("test acp::tests::agent")
     });
     assert!(stray.is_empty(), "{stray:?}");
     assert!(router.wait().is_ok_and(|status| status.success()));

@@ -20,6 +20,7 @@ basics = [
     "dep:ratatui-core",
     "dep:rig-cassette",
     "dep:rig-markdown",
+    "dep:rig-reqwest",
     "dep:serde_yaml",
     "rig-cassette/jsonl",
 ]
@@ -60,7 +61,7 @@ rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
 # The token estimate and the checkpoint compaction decides by.
 rig-memory = { path = "../../crates/rig-memory", version = "0.48.0-rc.3", default-features = false }
 # The shared HTTP client sign-in and signed-in model calls use.
-rig-reqwest = { workspace = true }
+rig-reqwest = { workspace = true, optional = true }
 # The coding tools, the rebuild's process group and the defaults file.
 rig-tools = { path = "../../crates/rig-tools", version = "0.48.0-rc.3" }
 # `-p`'s answer drawn from its markdown and wrapped on a terminal.

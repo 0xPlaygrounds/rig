@@ -67,3 +67,35 @@ fn warnings_and_errors_are_kept_tagged_and_bounded() {
     let oldest = kept.front().map(|logged| logged.message.as_str());
     assert_eq!((kept.len(), oldest), (MAX_DIAGNOSTICS, Some("warning 2")));
 }
+
+/// A moved plugin is found by the module it is in now, and shown by its
+/// settings name; a plugin at a crate's root holds only what no other does.
+#[test]
+fn a_warning_names_the_plugin_of_the_innermost_module() {
+    let plugins = [
+        "rig_basics::BasicCommandsPlugin",
+        "rig_traffic::TrafficPlugin",
+        "rig_tui::TuiPlugin",
+        "rig_tui::WindowPlugin",
+        "rig_fold::FoldPlugin",
+        "rig_linear::LinearPlugin",
+        "mine::MyPlugin",
+    ];
+    for (target, name) in [
+        ("rig_basics::traffic", Some("rig_traffic::TrafficPlugin")),
+        ("rig_basics", Some("rig_basics::BasicCommandsPlugin")),
+        ("rig_tui::fold", Some("rig_fold::FoldPlugin")),
+        ("rig_tui::view", None),
+        (
+            "rig_plugins::linear::send",
+            Some("rig_linear::LinearPlugin"),
+        ),
+        ("rig_plugins", None),
+        ("mine::inner", Some("mine::MyPlugin")),
+        ("mines", None),
+        ("bevy_app::hierarchy", None),
+    ] {
+        let found = owner(target, plugins.into_iter());
+        assert_eq!(found.as_deref(), name, "{target}");
+    }
+}

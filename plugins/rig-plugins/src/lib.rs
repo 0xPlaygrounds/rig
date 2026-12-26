@@ -5,9 +5,11 @@
 //! lists them.
 //!
 //! ```no_run
+//! # #[cfg(feature = "mcp-client")] {
 //! use rig_harness::prelude::*;
 //!
 //! App::new().add_plugins(rig_plugins::mcp_client::McpPlugin);
+//! # }
 //! ```
 
 #[cfg(all(
