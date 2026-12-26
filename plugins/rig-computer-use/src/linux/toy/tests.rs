@@ -567,7 +567,7 @@ fn her_window_needs_no_winit() {
 
     let came = rig.after(|| rig.click([x, y]), &["focused true"]);
     assert!(came.contains("down Left 468,28"), "{came}");
-    let came = rig.after(
+    rig.after(
         || {
             rig.types("hi");
             rig.presses("Return");
