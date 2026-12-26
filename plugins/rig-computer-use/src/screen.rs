@@ -85,6 +85,17 @@ impl Picture {
         (shrink(&self.pixels, self.size, size), size)
     }
 
+    /// [`shown`](Self::shown), ready to send.
+    fn shot(&self) -> Result<Shot, String> {
+        let (pixels, size) = self.shown();
+        Ok(Shot {
+            count: self.count,
+            file: png(&pixels, size)?,
+            pixels,
+            size,
+        })
+    }
+
     /// `region` of what [`shown`](Self::shown) gives, from the picture itself and as large as is
     /// useful: its pixels, its size, and how many times larger than shown it is.
     pub fn closer(&self, [x, y, w, h]: [u32; 4]) -> Result<(Vec<u8>, [u32; 2], f32), String> {
@@ -116,6 +127,16 @@ impl Picture {
         };
         Ok((pixels, size, size[0] as f32 / w as f32))
     }
+}
+
+/// A picture as an agent gets it.
+pub struct Shot {
+    /// Which picture it is of.
+    pub count: u64,
+    pub pixels: Vec<u8>,
+    pub size: [u32; 2],
+    /// The same as a PNG file.
+    pub file: Vec<u8>,
 }
 
 /// The size a picture of `size` is shown to agents in.
@@ -234,6 +255,8 @@ pub struct Screen {
     /// The newest picture, and why there are no more, once there are none.
     state: Mutex<(Picture, Option<String>)>,
     changed: Condvar,
+    /// The last picture an agent got: most of an act's time would go into making it again.
+    shot: Mutex<Option<Arc<Shot>>>,
 }
 
 impl Screen {
@@ -269,28 +292,63 @@ impl Screen {
         }
     }
 
-    /// The picture once the screen answered what was just done, begun after picture `since`: it
-    /// changed, then held still for a moment, counted from now, since letting go of a key may
-    /// change it too. What never holds still, such as a video, is not waited for long.
-    pub fn settled(&self, since: u64) -> Result<Picture, String> {
-        const ANSWER: Duration = Duration::from_millis(800);
-        const STILL: Duration = Duration::from_millis(200);
+    /// The picture once the screen answered what was done until `done`, begun after picture `since`: it
+    /// changed, then held still for a moment. What never holds still, such as a video, is not waited
+    /// for long, nor is what does not answer.
+    pub fn settled(&self, since: u64, done: Instant) -> Result<Picture, String> {
+        self.settle(since, done, |_| {})
+    }
+
+    /// [`settled`](Self::settled), as an agent gets it. It is made while the screen is waited for.
+    pub fn shot(&self, since: u64, done: Instant) -> Result<Arc<Shot>, String> {
+        let mut made = lock(&self.shot).clone().map(Ok);
+        let mut make = |picture: &Picture| {
+            if !matches!(&made, Some(Ok(shot)) if shot.count == picture.count) {
+                made = Some(picture.shot().map(Arc::new));
+            }
+        };
+        let picture = self.settle(since, done, &mut make)?;
+        make(&picture);
+        let made = made.ok_or("there is no picture")??;
+        *lock(&self.shot) = Some(made.clone());
+        Ok(made)
+    }
+
+    /// Waits as [`settled`](Self::settled) says. `meanwhile` is given each picture that may be the one.
+    fn settle(
+        &self,
+        since: u64,
+        done: Instant,
+        mut meanwhile: impl FnMut(&Picture),
+    ) -> Result<Picture, String> {
+        const ANSWER: Duration = Duration::from_millis(400);
+        const STILL: Duration = Duration::from_millis(120);
         const MOST: Duration = Duration::from_millis(2_500);
-        let begun = Instant::now();
+        let mut given = 0;
         let mut state = lock(&self.state);
         loop {
             if let Some(why) = &state.1 {
                 return Err(format!("the screen is gone: {why}"));
             }
-            let until = match state.0.at {
-                Some(at) if state.0.count > since => (at.max(begun) + STILL).min(begun + MOST),
+            let picture = &state.0;
+            let answered = picture.count > since;
+            let until = match picture.at {
+                Some(at) if answered => (at.max(done) + STILL).min(done + MOST),
                 // The first picture is worth the wait: without it there is nothing to show.
-                _ if state.0.count == 0 => begun + START,
-                _ => begun + ANSWER,
+                _ if picture.count == 0 => done + START,
+                _ => done + ANSWER,
             };
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Ok(state.0.clone());
+                return Ok(picture.clone());
+            }
+            if answered && given != picture.count {
+                let picture = picture.clone();
+                drop(state);
+                given = picture.count;
+                meanwhile(&picture);
+                state = lock(&self.state);
+                continue;
             }
             let waited = self.changed.wait_timeout(state, left);
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
@@ -327,4 +385,26 @@ pub fn first(eye: &mut Eye) -> Result<(Vec<u8>, [u32; 2]), String> {
         }
     }
     Err("the screen gave no picture".to_owned())
+}
+
+/// Blue, green, red and alpha `pixels` as a PNG file.
+pub fn png(pixels: &[u8], [width, height]: [u32; 2]) -> Result<Vec<u8>, String> {
+    let rgb: Vec<u8> = pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .flat_map(|&[blue, green, red, _]| [red, green, blue])
+        .collect();
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, width, height);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    // Filters make a screenshot no smaller, and take three times as long.
+    encoder.set_filter(png::Filter::NoFilter);
+    let mut writer = encoder.write_header().map_err(|why| why.to_string())?;
+    writer
+        .write_image_data(&rgb)
+        .map_err(|why| why.to_string())?;
+    writer.finish().map_err(|why| why.to_string())?;
+    Ok(file)
 }

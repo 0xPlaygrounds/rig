@@ -233,7 +233,8 @@ fn editor(agent: &Agent, note: &Path) {
     agent.type_text(&lines.concat());
     let look = || {
         let computer = agent.hold.place();
-        let seen = computer.and_then(|computer| computer.desk().screen.settled(0).ok());
+        let seen =
+            computer.and_then(|computer| computer.desk().screen.settled(0, Instant::now()).ok());
         seen.unwrap_or_default().shown()
     };
     let middle = within(after, after.size.width / 2.0, after.size.height / 2.0);
