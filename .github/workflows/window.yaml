@@ -23,7 +23,7 @@ jobs:
       - name: Install headless compositor and software graphics
         run: |
           sudo apt-get update
-          sudo apt-get install -y sway wtype tmux jq grim foot dbus-daemon util-linux mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y sway swaybg wtype tmux jq grim foot dbus-daemon util-linux mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
       - run: cargo build --locked -p rig-tui --features window --example window_smoke
       - name: Exercise the native window and compare command discovery with a PTY
         timeout-minutes: 4

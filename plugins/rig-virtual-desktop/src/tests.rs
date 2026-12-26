@@ -91,6 +91,21 @@ fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
     assert!(none.contains("no desktop is running"), "{none}");
     assert!(done(&slot, json!({"action": "close"})).contains("No desktop"));
 
+    // Without a program it opens empty, and its first picture already has the background.
+    let empty = done(&slot, json!({"action": "open"}));
+    assert!(empty.contains("Windows: none"), "{empty:.300}");
+    let first = slot
+        .running()
+        .and_then(|desktop| desktop.picture().ok())
+        .unwrap_or_default();
+    let blue = first
+        .pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel.starts_with(&[0x4a, 0x30, 0x20]));
+    assert!(blue.count() > 1_000_000, "the background is not drawn yet");
+
     let opened = done(&slot, json!({"action": "open", "argv": ["foot"]}));
     assert!(
         opened.contains("foot") && opened.contains("in front"),
@@ -101,6 +116,10 @@ fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
         .map(|desktop| desktop.dir().to_owned())
         .unwrap_or_default();
     assert!(inside(&dir) >= 3, "sway, its bus and the terminal");
+    // Asked for again without one, it stays as it is.
+    let again = done(&slot, json!({"action": "open", "argv": []}));
+    let same = slot.running().is_some_and(|desktop| desktop.dir() == dir);
+    assert!(same && again.contains("foot"), "{again:.300}");
 
     // Text reaches the program whole, the first letters and those no keyboard has included.
     let scratch = scratch_dir("virtual-desktop");

@@ -35,7 +35,7 @@ const ABOUT: &str = "A virtual desktop of your own, 1280x800, for graphical prog
 #[derive(Deserialize, JsonSchema, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Act {
-    /// Start the program `argv`, and the desktop if it is not running.
+    /// Start the desktop if it is not running, and the program `argv` on it if there is one.
     Open,
     /// Only look.
     Look,
@@ -74,7 +74,8 @@ pub enum ButtonName {
 pub struct ComputerArgs {
     /// What to do.
     pub action: Act,
-    /// For `open`: the program and its arguments, such as `["firefox", "https://example.org"]`. No shell.
+    /// For `open`: a program and its arguments, such as `["firefox", "https://example.org"]`. No shell. Left
+    /// out, the desktop opens empty, or stays as it is.
     pub argv: Option<Vec<String>>,
     /// `[x, y]` in the picture.
     pub at: Option<[u32; 2]>,
@@ -285,17 +286,18 @@ pub fn act(slot: &Slot, args: &ComputerArgs, wake: Option<Wake>) -> Result<ToolO
             .as_ref()
             .is_none_or(|desktop| desktop.picture().is_err())
     {
-        needed(args.argv.as_ref().filter(|argv| !argv.is_empty()), "argv")?;
         running = Some(Arc::new(Desktop::start(wake)?));
         lock(&slot.0.desktop).clone_from(&running);
     }
-    let desktop = running.ok_or("no desktop is running; `open` a program first")?;
+    let desktop = running.ok_or("no desktop is running; `open` one first")?;
+    let program = args.argv.as_ref().filter(|argv| !argv.is_empty());
     let since = desktop.picture()?.count;
     let mut note = String::new();
     match args.action {
         Act::Open => {
-            let argv = needed(args.argv.as_ref().filter(|argv| !argv.is_empty()), "argv")?;
-            if let Some(said) = desktop.open(argv, Duration::from_secs(10))? {
+            if let Some(argv) = program
+                && let Some(said) = desktop.open(argv, Duration::from_secs(10))?
+            {
                 note = format!("; {said}");
             }
             wait(args.wait_ms)?;
@@ -313,7 +315,13 @@ pub fn act(slot: &Slot, args: &ComputerArgs, wake: Option<Wake>) -> Result<ToolO
             wait(args.wait_ms)?;
         }
     }
-    let picture = desktop.settled(if args.action == Act::Look { 0 } else { since })?;
+    // Only looked at, the screen need not change first.
+    let looks = match args.action {
+        Act::Look => true,
+        Act::Open => program.is_none(),
+        _ => false,
+    };
+    let picture = desktop.settled(if looks { 0 } else { since })?;
     let (pixels, size) = match args.region.filter(|_| args.action == Act::Look) {
         Some(region) => {
             let (pixels, size, times) = enlarge(&picture.pixels, region)?;
