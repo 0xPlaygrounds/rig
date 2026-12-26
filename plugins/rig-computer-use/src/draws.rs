@@ -25,8 +25,9 @@ use rig_tui::TuiSurfacePlugin;
 
 use crate::system;
 
-/// How long Rig waits for the desktop and the graphics card. Only a broken one takes this long.
-const LIMIT: Duration = Duration::from_secs(3);
+/// How long Rig waits for the desktop and the graphics card. Only a broken one takes this long: a
+/// tenth of a second is usual, half a second the longest seen.
+const LIMIT: Duration = Duration::from_secs(2);
 
 /// What the thread that looks for them finds.
 #[derive(Resource)]
