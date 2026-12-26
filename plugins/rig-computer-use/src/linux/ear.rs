@@ -9,8 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use wayland_client::globals::GlobalListContents;
-use wayland_client::protocol::{wl_registry::WlRegistry, wl_seat::WlSeat};
+use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols::ext::idle_notify::v1::client::{
     ext_idle_notification_v1::{Event, ExtIdleNotificationV1},
@@ -117,17 +116,7 @@ impl Dispatch<ExtIdleNotificationV1, ()> for Listener {
     }
 }
 
-impl Dispatch<WlRegistry, GlobalListContents> for Listener {
-    fn event(
-        _: &mut Self,
-        _: &WlRegistry,
-        _: <WlRegistry as Proxy>::Event,
-        _: &GlobalListContents,
-        _: &Connection,
-        _: &QueueHandle<Self>,
-    ) {
-    }
-}
+ignore_registry!(Listener);
 
 delegate_noop!(Listener: ignore WlSeat);
 delegate_noop!(Listener: ExtIdleNotifierV1);

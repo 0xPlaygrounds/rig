@@ -14,6 +14,8 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
 kind, file = sys.argv[1:]
+# The glow of the fox is told by its colour, which light behind it would hide.
+Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
 window = Gtk.Window(title=f"{kind} {os.path.basename(file)}")
 window.set_decorated(False)
 window.connect("destroy", Gtk.main_quit)

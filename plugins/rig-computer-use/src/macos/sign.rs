@@ -10,7 +10,7 @@ use std::process::{Command, Stdio};
 
 use rig_harness::rig_tools::process::Process;
 
-use crate::computer::reap;
+use crate::computer::release;
 use crate::fox::{MARGIN, Mood, SCALE, SIDE, picture};
 use crate::screen::text;
 
@@ -43,10 +43,8 @@ impl Sign {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let mut process = Process::start_with_stdio(command).map_err(text)?;
         // It outlives the call that starts it, and ends by itself.
-        process.release();
-        reap(process);
+        release(Process::start_with_stdio(command).map_err(text)?);
         Ok(sign)
     }
 

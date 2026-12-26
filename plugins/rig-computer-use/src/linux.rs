@@ -1,5 +1,27 @@
 //! Linux, on a Wayland compositor with wlr's protocols.
 
+/// Has a type hear nothing of the globals that come and go.
+macro_rules! ignore_registry {
+    ($listener:ty) => {
+        impl
+            wayland_client::Dispatch<
+                wayland_client::protocol::wl_registry::WlRegistry,
+                wayland_client::globals::GlobalListContents,
+            > for $listener
+        {
+            fn event(
+                _: &mut Self,
+                _: &wayland_client::protocol::wl_registry::WlRegistry,
+                _: wayland_client::protocol::wl_registry::Event,
+                _: &wayland_client::globals::GlobalListContents,
+                _: &wayland_client::Connection,
+                _: &wayland_client::QueueHandle<Self>,
+            ) {
+            }
+        }
+    };
+}
+
 mod ear;
 mod eye;
 mod hands;

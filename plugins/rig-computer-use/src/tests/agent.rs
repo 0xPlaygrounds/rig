@@ -19,8 +19,10 @@ use serde_json::{Value, json};
 
 use super::until;
 use crate::COMPUTER_TOOL;
-use crate::act::{ActArgs, Place, png};
-use crate::computer::{self, Hold};
+use crate::act::{ActArgs, png};
+use crate::call::Hold;
+use crate::computer::{self, Computer};
+use crate::desk::Place;
 use crate::fox::Mood;
 use crate::screen::{Picture, first, folder, make, rows, shown_size};
 use crate::system::Host;
@@ -28,7 +30,7 @@ use crate::system::Host;
 /// An agent's use of a computer.
 pub struct Agent {
     host: Host,
-    pub hold: Hold,
+    pub hold: Hold<Computer>,
     /// Whether it was told that the person took it back.
     pub told: Arc<AtomicBool>,
 }
@@ -73,8 +75,8 @@ impl Agent {
 
     /// Keeps what it sees now.
     pub fn keep(&self, name: &str) {
-        let shown = self.hold.computer();
-        let shown = shown.and_then(|computer| computer.screen().settled(0).ok());
+        let shown = self.hold.place();
+        let shown = shown.and_then(|computer| computer.desk().screen.settled(0).ok());
         assert!(shown.is_some(), "no picture for {name}");
         keep(name, &shown.unwrap_or_default());
     }
@@ -181,8 +183,8 @@ pub fn sees_as_in(agent: &Agent, file: &Path) {
     let Some((theirs, info)) = theirs else {
         return;
     };
-    let computer = agent.hold.computer();
-    let ours = computer.and_then(|computer| computer.screen().picture().ok());
+    let computer = agent.hold.place();
+    let ours = computer.and_then(|computer| computer.desk().screen.picture().ok());
     let ours = ours.unwrap_or_default();
     assert_eq!([info.width, info.height], ours.size);
     let theirs = theirs.chunks(info.color_type.samples());

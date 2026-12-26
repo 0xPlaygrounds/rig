@@ -17,7 +17,8 @@ use serde_json::json;
 
 use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
 use super::until;
-use crate::act::{Place, unchanged};
+use crate::act::unchanged;
+use crate::desk::Place;
 use crate::fox::{MARGIN, Mood, SCALE, SIDE};
 use crate::system::windows::{Info, all};
 use crate::system::{Element, Host};
@@ -112,12 +113,8 @@ fn a_mac_is_used_until_someone_touches_it() {
 
     // Between windows, by their numbers.
     let id = window(NOTE).id;
-    let focused = agent.done(json!({"action": "focus", "window": id}));
-    let front = focused.lines().find(|line| line.ends_with("in front"));
-    assert!(
-        front.is_some_and(|line| line.contains(&format!("#{id} "))),
-        "{focused:.500}"
-    );
+    agent.done(json!({"action": "focus", "window": id}));
+    assert_eq!(agent.window(NOTE), Some((id, true)));
     agent.keep("08-back-to-the-editor.png");
     let gone = agent.does(json!({"action": "focus", "window": 999_999_999_u64}));
     assert!(gone.is_err_and(|why| why.contains("no window #999999999")));
@@ -235,8 +232,8 @@ fn editor(agent: &Agent, note: &Path) {
     agent.keys("cmd+a");
     agent.type_text(&lines.concat());
     let look = || {
-        let computer = agent.hold.computer();
-        let seen = computer.and_then(|computer| computer.screen().settled(0).ok());
+        let computer = agent.hold.place();
+        let seen = computer.and_then(|computer| computer.desk().screen.settled(0).ok());
         seen.unwrap_or_default().shown()
     };
     let middle = within(after, after.size.width / 2.0, after.size.height / 2.0);

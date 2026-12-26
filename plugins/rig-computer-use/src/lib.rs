@@ -4,8 +4,9 @@
 //!   back, and `fox` is what shows them that an agent has it.
 //! - `virtual_desktop` and `tool`, on Linux: a desktop without a screen for each agent, with
 //!   everything on it in a process space of its own. `view` shows it live in Rig's window.
-//! - Shared by both: `act`, what an agent can do and how it is answered; `input`, a mouse and a
-//!   keyboard; and `screen`, following what is on one.
+//! - Shared by both: `call`, a tool's calls; `act`, what an agent can do and how it is answered; and
+//!   `desk`, what it does that on, with `input`, a mouse and a keyboard, and `screen`, following what
+//!   is on one.
 //! - `system` is what only the system can do, `linux` or `macos`, each with the same parts: an `Eye`
 //!   sees, `Hands` point and type, an `Ear` hears that someone uses the computer, a `Sign` shows the
 //!   fox, and `Windows` lists them.
@@ -15,7 +16,11 @@
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod act;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod call;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod computer;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod desk;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fox;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

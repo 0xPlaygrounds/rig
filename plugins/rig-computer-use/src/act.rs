@@ -9,62 +9,19 @@ use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use rig_harness::prelude::*;
 use rig_harness::rig_core::message::{ImageMediaType, ToolResultContent};
 use rig_harness::rig_core::tool::ToolOutput;
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::input::{Button, Input, chord};
-use crate::screen::{Screen, lock, rows, shown_size, within_picture};
-
-/// A window that is open.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Window {
-    pub id: u64,
-    pub app: String,
-    pub title: String,
-    pub focused: bool,
-}
-
-/// A desktop to act on.
-pub trait Place {
-    fn screen(&self) -> &Screen;
-    fn input(&self) -> &Mutex<Input>;
-    fn windows(&self) -> Result<Vec<Window>, String>;
-    /// Brings a window to the front.
-    fn focus(&self, id: u64) -> Result<(), String>;
-    /// Starts `argv`, and returns once there is a new window. Without one, says so once the program
-    /// ended or `limit` passed.
-    fn open(&self, argv: &[String], limit: Duration) -> Result<Option<String>, String>;
-}
+use crate::desk::{Desk, Place, open};
+use crate::input::{Button, chord};
+use crate::screen::{lock, rows, shown_size, within_picture};
 
 /// The last whole picture an agent got, and where the mouse was in it.
 pub struct Seen {
     pixels: Vec<u8>,
     mouse: [u32; 2],
-}
-
-/// The reply of an agent that last pointed at something.
-#[derive(Default)]
-pub struct Pointed(Option<CallRef>);
-
-impl Pointed {
-    /// Why the call `args` at `place` in its reply may not go on: it points, and another of that
-    /// reply did, so what it points at was never seen.
-    pub fn refuses(&mut self, args: &ActArgs, place: Option<CallRef>) -> Option<&'static str> {
-        if !args.points() {
-            return None;
-        }
-        let same = |a: CallRef, b: CallRef| a.reply == b.reply && a.index != b.index;
-        if self.0.zip(place).is_some_and(|(last, now)| same(last, now)) {
-            return Some(
-                "only one click, drag, move or scroll fits in a reply: see what the first did",
-            );
-        }
-        self.0 = place;
-        None
-    }
 }
 
 /// What a desktop's tool does.
@@ -185,7 +142,7 @@ impl ActArgs {
     }
 
     /// Whether it goes to a place in the last picture.
-    fn points(&self) -> bool {
+    pub fn points(&self) -> bool {
         let steps = self.steps.iter().flatten().map(|step| step.action);
         steps.chain([self.action]).any(Act::points)
     }
@@ -222,13 +179,14 @@ pub fn answer(
     seen: &Mutex<Option<Seen>>,
     by: &str,
 ) -> Result<ToolOutput, String> {
+    let desk = place.desk();
     let program = args.argv.as_ref().filter(|argv| !argv.is_empty());
-    let since = place.screen().picture()?.count;
+    let since = desk.screen.picture()?.count;
     let mut note = String::new();
     match args.action {
         Act::Open => {
             if let Some(argv) = program
-                && let Some(said) = place.open(argv, Duration::from_secs(10))?
+                && let Some(said) = open(place, argv)?
             {
                 note = format!("; {said}");
             }
@@ -238,9 +196,9 @@ pub fn answer(
             if !(1..=5).contains(&steps.len()) {
                 return Err("`steps` takes 1 to 5 of them".to_owned());
             }
-            note = follow(place, steps, lock(seen).as_ref())?;
+            note = follow(desk, steps, lock(seen).as_ref())?;
         }
-        _ => perform(place, &args.step())?,
+        _ => perform(desk, &args.step())?,
     }
     wait(args.wait_ms)?;
     // Only looked at, the screen need not change first.
@@ -249,7 +207,7 @@ pub fn answer(
         Act::Open => program.is_none(),
         _ => false,
     };
-    let picture = place.screen().settled(if looks { 0 } else { since })?;
+    let picture = desk.screen.settled(if looks { 0 } else { since })?;
     let [width, height] = shown_size(picture.size);
     let (pixels, size) = match args.region.filter(|_| args.action == Act::Look) {
         Some(region) => {
@@ -262,7 +220,7 @@ pub fn answer(
         None => {
             let (pixels, size) = picture.shown();
             // What a step may ask to be unchanged is what the agent saw whole.
-            let mouse = lock(place.input()).at;
+            let mouse = lock(&desk.input).at;
             *lock(seen) = Some(Seen {
                 pixels: pixels.clone(),
                 mouse,
@@ -271,7 +229,7 @@ pub fn answer(
         }
     };
     let mut said = format!("{width}x{height}{by}{note}. Windows:");
-    let windows = place.windows()?;
+    let windows = desk.windows()?;
     if windows.is_empty() {
         said.push_str(" none");
     }
@@ -317,9 +275,9 @@ fn within<T: PartialOrd + Display>(
 
 /// Does `steps` until one should not or cannot be done; what became of them. `seen` is what the
 /// agent chose them by.
-fn follow(place: &dyn Place, steps: &[Step], seen: Option<&Seen>) -> Result<String, String> {
+fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<String, String> {
     let in_front = || {
-        let windows = place.windows()?;
+        let windows = desk.windows()?;
         Ok::<_, String>(
             windows
                 .iter()
@@ -334,8 +292,8 @@ fn follow(place: &dyn Place, steps: &[Step], seen: Option<&Seen>) -> Result<Stri
             return stopped("another window came to the front");
         }
         if let Some(area) = step.unchanged {
-            let now = place.screen().picture()?;
-            let mouse = lock(place.input()).at;
+            let now = desk.screen.picture()?;
+            let mouse = lock(&desk.input).at;
             let (now, size) = now.shown();
             let same =
                 seen.map(|then| unchanged([&then.pixels, &now], size, area, [then.mouse, mouse]));
@@ -345,12 +303,12 @@ fn follow(place: &dyn Place, steps: &[Step], seen: Option<&Seen>) -> Result<Stri
                 _ => return stopped(&format!("{area:?} looks different now")),
             }
         }
-        let since = place.screen().picture()?.count;
-        if let Err(why) = perform(place, step).and_then(|()| wait(step.wait_ms)) {
+        let since = desk.screen.picture()?.count;
+        if let Err(why) = perform(desk, step).and_then(|()| wait(step.wait_ms)) {
             return stopped(&why);
         }
         if step.action != Act::Look {
-            place.screen().settled(since)?;
+            desk.screen.settled(since)?;
         }
         if step.action == Act::Focus {
             front = in_front()?;
@@ -360,11 +318,11 @@ fn follow(place: &dyn Place, steps: &[Step], seen: Option<&Seen>) -> Result<Stri
 }
 
 /// Does one act on the open windows.
-fn perform(place: &dyn Place, step: &Step) -> Result<(), String> {
-    let size = shown_size(place.screen().picture()?.size);
+fn perform(desk: &Desk, step: &Step) -> Result<(), String> {
+    let size = shown_size(desk.screen.picture()?.size);
     let held = step.hold.as_deref().map(chord).transpose()?;
     let held = held.unwrap_or_default();
-    let mut input = lock(place.input());
+    let mut input = lock(&desk.input);
     match step.action {
         Act::Look => Ok(()),
         Act::Click => {
@@ -401,7 +359,7 @@ fn perform(place: &dyn Place, step: &Step) -> Result<(), String> {
             let ms = within(step.hold_ms, 50, 1..=5_000, "hold_ms")?;
             input.acting(|input| input.press(&keys, ms))
         }
-        Act::Focus => place.focus(needed(step.window, "window")?),
+        Act::Focus => desk.focus(needed(step.window, "window")?),
         Act::Open | Act::Close | Act::Steps => Err("that is no step".to_owned()),
     }
 }
@@ -451,6 +409,8 @@ pub fn png(pixels: &[u8], [width, height]: [u32; 2]) -> Result<Vec<u8>, String> 
     let mut encoder = png::Encoder::new(&mut file, width, height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
+    // Filters make a screenshot no smaller, and take three times as long.
+    encoder.set_filter(png::Filter::NoFilter);
     let mut writer = encoder.write_header().map_err(|why| why.to_string())?;
     writer
         .write_image_data(&rgb)

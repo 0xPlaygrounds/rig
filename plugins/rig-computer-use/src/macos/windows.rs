@@ -10,7 +10,7 @@ use objc2_core_foundation::{
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 
 use super::element::Element;
-use crate::act::Window;
+use crate::desk::Window;
 
 pub struct Windows;
 

@@ -15,13 +15,14 @@ use serde_json::{Value, json};
 
 use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
 use super::until;
-use crate::act::{Place, unchanged};
+use crate::act::unchanged;
+use crate::call::Hold;
+use crate::desk::Place;
 use crate::fox::Mood;
 use crate::input::chord;
 use crate::screen::{Picture, lock};
-use crate::system::Host;
-use crate::tool::{Slot, act};
-use crate::virtual_desktop::{Desktop, Drawn, SIZE, list, quote};
+use crate::tool::act;
+use crate::virtual_desktop::{Desktop, Drawn, SIZE, quote};
 
 fn installed() -> bool {
     let has = |program: &str| {
@@ -55,16 +56,16 @@ fn installed() -> bool {
     all
 }
 
-fn does(slot: &Slot, args: Value) -> Result<String, String> {
+fn does(hold: &Hold<Desktop>, args: Value) -> Result<String, String> {
     let args = serde_json::from_value(args).map_err(|why| why.to_string())?;
-    let output = act(slot, &args, None::<Wake>)?;
+    let output = act(hold, &args, None::<Wake>)?;
     // Its `Debug` leaves the text out.
     Ok(output.render())
 }
 
 /// The answer to what must work.
-fn done(slot: &Slot, args: Value) -> String {
-    let answer = does(slot, args);
+fn done(hold: &Hold<Desktop>, args: Value) -> String {
+    let answer = does(hold, args);
     assert!(answer.is_ok(), "{answer:?}");
     answer.unwrap_or_default()
 }
@@ -85,38 +86,40 @@ fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
         println!("skipped: needs sway, foot, python3, dbus-run-session, unshare and setpriv");
         return;
     }
-    let slot = Slot::default();
-    let none = does(&slot, json!({"action": "look"}))
+    let hold = Hold::default();
+    let none = does(&hold, json!({"action": "look"}))
         .err()
         .unwrap_or_default();
     assert!(none.contains("no desktop is running"), "{none}");
-    assert!(done(&slot, json!({"action": "close"})).contains("No desktop"));
+    assert!(done(&hold, json!({"action": "close"})).contains("No desktop"));
 
     // Without a program it opens empty, and its first picture already has the background.
-    let empty = done(&slot, json!({"action": "open"}));
+    let empty = done(&hold, json!({"action": "open"}));
     assert!(empty.contains("Windows: none"), "{empty:.300}");
-    let first = slot
-        .running()
-        .and_then(|desktop| desktop.screen().picture().ok());
+    let first = hold
+        .place()
+        .and_then(|desktop| desktop.desk().screen.picture().ok());
     assert!(
         is_blue(&first.unwrap_or_default()),
         "no background yet, or in the wrong colours"
     );
-    println!("drawn by {:?}", slot.running().map(|desktop| desktop.drawn));
+    println!("drawn by {:?}", hold.place().map(|desktop| desktop.drawn));
 
-    let opened = done(&slot, json!({"action": "open", "argv": ["foot"]}));
+    let opened = done(&hold, json!({"action": "open", "argv": ["foot"]}));
     assert!(
         opened.contains("foot") && opened.contains("in front"),
         "{opened:.300}"
     );
-    let dir = slot
-        .running()
-        .map(|desktop| desktop.dir().to_owned())
+    let dir = hold
+        .place()
+        .map(|desktop| desktop.desk().dir.clone())
         .unwrap_or_default();
     assert!(inside(&dir) >= 3, "sway, its bus and the terminal");
     // Asked for again without one, it stays as it is.
-    let again = done(&slot, json!({"action": "open", "argv": []}));
-    let same = slot.running().is_some_and(|desktop| desktop.dir() == dir);
+    let again = done(&hold, json!({"action": "open", "argv": []}));
+    let same = hold
+        .place()
+        .is_some_and(|desktop| desktop.desk().dir == dir);
     assert!(same && again.contains("foot"), "{again:.300}");
 
     // Text reaches the program whole, the first letters and those no keyboard has included.
@@ -124,8 +127,8 @@ fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
     let file = |name: &str| scratch.join(name).to_string_lossy().into_owned();
     let written = "héllo, 平均 — 🦊 \"it's\" ~100%";
     let line = format!("printf %s {} >{}", quote(written), quote(&file("typed")));
-    done(&slot, json!({"action": "type", "text": line}));
-    done(&slot, json!({"action": "key", "keys": "Return"}));
+    done(&hold, json!({"action": "type", "text": line}));
+    done(&hold, json!({"action": "key", "keys": "Return"}));
     let typed = until("the typed text", || {
         fs::read_to_string(file("typed"))
             .ok()
@@ -152,10 +155,10 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
         let words = [&*file("hear.py"), &*file("heard"), on, off, last].map(quote);
         let run = format!("python3 {}\n", words.join(" "));
         done(
-            &slot,
+            &hold,
             json!({"action": "type", "text": run, "wait_ms": 500}),
         );
-        done(&slot, args);
+        done(&hold, args);
         let heard = until("what was heard", || fs::read_to_string(file("heard")).ok());
         let (took, what) = heard.split_once(' ').unwrap_or_default();
         (took.parse::<u64>().unwrap_or_default(), what.to_owned())
@@ -173,9 +176,9 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
     let (_, what) = hears(mouse, click);
     assert!(what.contains("[<0;"), "Ctrl is still down: {what}");
     // Also when what was done with it failed.
-    let desktop = slot.running();
+    let desktop = hold.place();
     let failed = desktop.zip(chord("ctrl").ok()).map(|(desktop, ctrl)| {
-        lock(desktop.input()).holding(&ctrl, |_| Err::<(), _>("planned".to_owned()))
+        lock(&desktop.desk().input).holding(&ctrl, |_| Err::<(), _>("planned".to_owned()))
     });
     assert_eq!(failed, Some(Err("planned".to_owned())));
     let (_, what) = hears(mouse, json!({"action": "click", "at": [640, 400]}));
@@ -184,7 +187,7 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
         "Ctrl is still down after a failure: {what}"
     );
     let long = does(
-        &slot,
+        &hold,
         json!({"action": "key", "keys": "w", "hold_ms": 6000}),
     );
     assert!(long.is_err_and(|why| why.contains("`hold_ms` is 6000, not 1 to 5000")));
@@ -206,7 +209,7 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
     let line = |text: String| json!({"action": "type", "text": text});
     let enter = json!({"action": "key", "keys": "Return"});
     let both = json!({"action": "steps", "steps": [line(format!("echo a >{}", quote(&file("a")))), enter]});
-    assert!(done(&slot, both).contains("did all 2 steps"));
+    assert!(done(&hold, both).contains("did all 2 steps"));
     let a = until("the first step's file", || {
         fs::read_to_string(file("a"))
             .ok()
@@ -217,30 +220,30 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
     let text = format!("echo b >{}\n", quote(&file("b")));
     let guarded = json!({"action": "type", "text": text, "unchanged": everything});
     let fill = line("clear; seq 100\n".to_owned());
-    let stopped = done(&slot, json!({"action": "steps", "steps": [fill, guarded]}));
+    let stopped = done(&hold, json!({"action": "steps", "steps": [fill, guarded]}));
     assert!(
         stopped.contains("stopped before step 2") && stopped.contains("different"),
         "{stopped:.300}"
     );
     assert!(!scratch.join("b").exists());
-    let none = does(&slot, json!({"action": "steps", "steps": []}))
+    let none = does(&hold, json!({"action": "steps", "steps": []}))
         .err()
         .unwrap_or_default();
     assert!(none.contains("1 to 5"), "{none}");
 
     let zoomed = done(
-        &slot,
+        &hold,
         json!({"action": "look", "region": [0, 30, 160, 100]}),
     );
     assert!(zoomed.contains("8 times as large"), "{zoomed:.300}");
-    let outside = does(&slot, json!({"action": "click", "at": [1280, 0]}))
+    let outside = does(&hold, json!({"action": "click", "at": [1280, 0]}))
         .err()
         .unwrap_or_default();
     assert!(outside.contains("outside"), "{outside}");
 
     // A program that shows nothing says why.
     let failed = done(
-        &slot,
+        &hold,
         json!({"action": "open", "argv": ["no-such-program"]}),
     );
     assert!(
@@ -248,7 +251,7 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
         "{failed:.300}"
     );
 
-    assert!(done(&slot, json!({"action": "close"})).contains("closed"));
+    assert!(done(&hold, json!({"action": "close"})).contains("closed"));
     until("every process to end", || (inside(&dir) == 0).then_some(()));
     until("the folder to go", || (!dir.exists()).then_some(()));
     fs::remove_dir_all(&scratch).ok();
@@ -270,27 +273,8 @@ fn the_processor_draws_where_no_graphics_card_does() {
         return;
     }
     let desktop = Desktop::start_on(&[Drawn::Cpu], || {});
-    let shown = desktop.and_then(|desktop| Ok((desktop.drawn, desktop.screen().settled(0)?)));
+    let shown = desktop.and_then(|desktop| Ok((desktop.drawn, desktop.desk().screen.settled(0)?)));
     assert!(shown.is_ok_and(|(drawn, picture)| drawn == Drawn::Cpu && is_blue(&picture)));
-}
-
-#[test]
-fn windows_are_found_wherever_they_are_in_the_tree() {
-    let tree = json!({"type": "root", "id": 1, "nodes": [{"type": "workspace", "id": 2, "nodes": [
-        {"type": "con", "id": 5, "pid": 9, "app_id": "foot", "name": "sh", "focused": false},
-        {"type": "con", "id": 6, "nodes": [
-            {"type": "con", "id": 7, "pid": 8, "app_id": null, "name": "Old", "focused": true}]},
-    ], "floating_nodes": [{"type": "floating_con", "id": 8, "pid": 7, "app_id": "soffice", "name": "Save"}]}]});
-    let mut found = Vec::new();
-    list(&tree, &mut found);
-    let seen: Vec<_> = found
-        .iter()
-        .map(|w| (w.id, w.app.as_str(), w.focused))
-        .collect();
-    assert_eq!(
-        seen,
-        [(5, "foot", false), (7, "", true), (8, "soffice", false)]
-    );
 }
 
 /// A window's place on the desktop, below its tab.
@@ -309,7 +293,9 @@ fn frame(desktop: &Desktop, named: &str) -> [u32; 2] {
             .find_map(|child| find(child, named))
     }
     until(named, || {
-        let tree = desktop.sway(&["-t", "get_tree", "-r"]).ok()?;
+        let socket = desktop.desk().dir.join("sway.sock");
+        let of = ["-s", &socket.to_string_lossy(), "-t", "get_tree", "-r"];
+        let tree = run(&desktop.desk().host, "swaymsg", &of);
         let tree = serde_json::from_str(&tree).ok()?;
         find(&tree, named).map(|at| at.map(|side| side as u32))
     })
@@ -384,7 +370,7 @@ fn a_linux_computer_is_used_until_someone_touches_it() {
     let Ok(desktop) = started else {
         return;
     };
-    let host = Host::at(&desktop.socket);
+    let host = desktop.desk().host.clone();
     let scratch = scratch_dir("computer");
     let agent = Agent::new(&host);
 
@@ -441,7 +427,7 @@ fn a_linux_computer_is_used_until_someone_touches_it() {
     // the middle of the agent's own does not count.
     let hand = || {
         for x in 0..40 {
-            assert_eq!(lock(desktop.input()).move_to([300 + x, 300]), Ok(()));
+            assert_eq!(lock(&desktop.desk().input).move_to([300 + x, 300]), Ok(()));
             std::thread::sleep(Duration::from_millis(30));
         }
     };
@@ -450,7 +436,7 @@ fn a_linux_computer_is_used_until_someone_touches_it() {
     let agent = Agent::new(&host);
     agent.done(json!({"action": "look"}));
     let shift = chord("shift").unwrap_or_default();
-    assert_eq!(lock(desktop.input()).press(&shift, 50), Ok(()));
+    assert_eq!(lock(&desktop.desk().input).press(&shift, 50), Ok(()));
     until("the key to be noticed", || {
         agent.told.load(Ordering::Relaxed).then_some(())
     });
@@ -550,8 +536,8 @@ fn editor(agent: &Agent, note: &Program) {
     agent.keys("ctrl+a");
     agent.type_text(&lines.concat());
     let look = || {
-        let computer = agent.hold.computer();
-        let seen = computer.and_then(|computer| computer.screen().settled(0).ok());
+        let computer = agent.hold.place();
+        let seen = computer.and_then(|computer| computer.desk().screen.settled(0).ok());
         seen.unwrap_or_default().shown()
     };
     let (then, size) = look();

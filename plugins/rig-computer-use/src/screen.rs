@@ -4,7 +4,7 @@ use std::fs;
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -255,7 +255,7 @@ impl Screen {
         self.changed.notify_all();
     }
 
-    pub fn end(&self, why: String) {
+    fn end(&self, why: String) {
         lock(&self.state).1 = Some(why);
         self.changed.notify_all();
     }
@@ -296,19 +296,25 @@ impl Screen {
             state = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
     }
+}
 
-    /// Shows what `eye` sees, at most every `every`, until it sees no more or `go_on` says so; why
-    /// it ended.
-    pub fn follow(&self, mut eye: Eye, every: Duration, mut go_on: impl FnMut() -> bool) -> String {
-        while go_on() {
-            thread::sleep(every);
-            match eye.next() {
-                Ok(Some((pixels, size))) => self.show(pixels, size),
-                Ok(None) => {}
-                Err(why) => return why,
+/// Shows on `screen` what `eye` sees, at most every `every`, and calls `new` for each picture, until
+/// it sees no more or the screen is dropped.
+pub fn follow(screen: &Weak<Screen>, mut eye: Eye, every: Duration, new: impl Fn()) {
+    loop {
+        thread::sleep(every);
+        let next = eye.next();
+        let Some(screen) = screen.upgrade() else {
+            return;
+        };
+        match next {
+            Ok(Some((pixels, size))) => {
+                screen.show(pixels, size);
+                new();
             }
+            Ok(None) => {}
+            Err(why) => return screen.end(why),
         }
-        "nobody looks any more".to_owned()
     }
 }
 
