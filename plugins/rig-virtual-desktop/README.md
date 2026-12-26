@@ -1,0 +1,32 @@
+# rig-virtual-desktop
+
+`rig_virtual_desktop::VirtualDesktopPlugin` gives each agent a desktop of its own, and shows it to you
+live beside the terminal in Rig's window (`rig --window`). The agent opens programs and browsers there and
+uses them with a mouse and keyboard that are not yours.
+
+```toml
+[[plugins.extra]]
+crate = "rig-virtual-desktop"
+plugin = "rig_virtual_desktop::VirtualDesktopPlugin"
+path = "/path/to/rig/plugins/rig-virtual-desktop"
+```
+
+- **The agent** has one tool, `computer`: `open`, `look`, `click`, `move`, `drag`, `scroll`, `type`,
+  `key`, `focus` and `close`. Each answers with the screen once it changed and held still, so the agent
+  need not guess how long a page takes.
+- **You** see the desktop of the agent you look at, as it works. It appears when the agent opens
+  something and goes with the desktop. `/computer` hides and shows it. In the terminal view the tool works
+  too, but there is nothing to see it in.
+
+It needs Linux with `sway`, `dbus-run-session`, and `unshare` and `setpriv` (util-linux), and user
+namespaces for everyone; Ubuntu allows those with
+`sysctl kernel.apparmor_restrict_unprivileged_userns=0`.
+
+## What it is and is not
+
+Everything on a desktop is in a process space of its own that ends with it, and with Rig, however Rig ends.
+Programs get an empty home folder and none of your environment's keys. It is **not a sandbox**: they run as
+you and can read and write your files.
+
+`rig-hidden-desktop-wayland` does similar work without a view. Use one of them, or an agent has two
+desktops to choose from.

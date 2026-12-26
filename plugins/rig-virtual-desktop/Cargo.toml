@@ -1,0 +1,34 @@
+[package]
+name = "rig-virtual-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "An optional Linux rig-harness plugin: an agent works on a virtual desktop of its own, and you watch it live in Rig's window."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[lints]
+workspace = true
+
+[dependencies]
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+base64 = { workspace = true }
+bevy = { workspace = true, features = ["bevy_asset", "bevy_image", "bevy_render", "bevy_ui", "bevy_window"] }
+bevy_ecs = { workspace = true }
+bevy_tasks = { workspace = true }
+png = "0.18"
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", features = ["window"] }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+wayland-client = "0.31"
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+rig-core = { workspace = true, features = ["test-utils"] }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support" }
