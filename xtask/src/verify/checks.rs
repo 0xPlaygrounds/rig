@@ -69,6 +69,7 @@ pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
     ("rig-http", &[]),
     ("rig-plugins", &[]),
     ("rig-workflow", &[]),
+    ("rig-workspaces", &[]),
     ("rig-mcp-client", &[]),
     (
         "rig-stores",
@@ -257,7 +258,8 @@ pub(super) fn all() -> Vec<Check> {
                 "run",
                 "--locked",
                 "-p",
-                "rig-hold",
+                "rig-workspaces",
+                "--no-default-features",
                 "--test",
                 "integration",
                 "--test",

@@ -24,8 +24,9 @@ mod integration {
     };
 
     use super::socket::{TIMEOUT, TempHome, accept, need_ok};
-    use crate::protocol::{TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget};
-    use crate::{ActiveWorkspace, WorkspacePane, WorkspacesPlugin, is_workspace_shown};
+    use crate::WorkspacesPlugin;
+    use crate::plugin::protocol::{TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget};
+    use crate::plugin::{ActiveWorkspace, WorkspacePane, is_workspace_shown};
 
     #[derive(Component)]
     struct FakeBar;
@@ -158,7 +159,7 @@ mod integration {
 
     fn write_output_frame(stream: &mut impl Write, data: &[u8]) -> io::Result<()> {
         let mut frame = Vec::new();
-        rig_hold::protocol::encode_data_frame(data, &mut frame);
+        crate::hold::protocol::encode_data_frame(data, &mut frame);
         stream.write_all(&frame)
     }
 
@@ -676,17 +677,23 @@ mod integration {
             .resource::<RecordedNotices>()
             .0
             .iter()
-            .filter(|(level, text)| *level == NoticeLevel::Error && text == crate::NOT_SENT)
+            .filter(|(level, text)| *level == NoticeLevel::Error && text == crate::plugin::NOT_SENT)
             .count()
     }
 
     #[test]
     fn paste_limit_counts_utf8_and_both_bracket_markers() {
         for bracketed in [false, true] {
-            let bytes = crate::keys::encode_paste("é", bracketed);
+            let bytes = crate::plugin::keys::encode_paste("é", bracketed);
             let limit = bytes.len();
-            assert_eq!(crate::bounded_paste("é", bracketed, limit), Some(bytes));
-            assert_eq!(crate::bounded_paste("é", bracketed, limit - 1), None);
+            assert_eq!(
+                crate::plugin::bounded_paste("é", bracketed, limit),
+                Some(bytes)
+            );
+            assert_eq!(
+                crate::plugin::bounded_paste("é", bracketed, limit - 1),
+                None
+            );
         }
     }
 
@@ -696,11 +703,14 @@ mod integration {
         run_command(&mut app, agent, "workspace show busy");
         let mut first = need_ok!(accept(|| app.update(), &listener));
         send_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
-        paste(&mut app, "x".repeat(crate::transport::INPUT_BYTES + 1));
+        paste(
+            &mut app,
+            "x".repeat(crate::plugin::transport::INPUT_BYTES + 1),
+        );
         let refused = |app: &App| {
             let screen = screen(app).rows();
             assert!(screen.first().is_some_and(|s| s.contains("input not sent")));
-            assert_eq!(active(app).status(), Some(crate::NOT_SENT));
+            assert_eq!(active(app).status(), Some(crate::plugin::NOT_SENT));
         };
         assert_eq!(refusals(&app), 1);
         pump_until(&mut app, connected);
@@ -745,11 +755,9 @@ mod integration {
         send_key(&mut app, KeyCode::Char('a'), KeyModifiers::NONE);
         expect_input(&mut first, b"a");
         // Stop pumping frames until the reader observes EOF behind a full queue.
-        need_ok!(
-            first.write_all(
-                &[TAG_DATA, 1, 0, 0, 0, b'x'].repeat(crate::transport::CHANNEL_CAPACITY)
-            )
-        );
+        need_ok!(first.write_all(
+            &[TAG_DATA, 1, 0, 0, 0, b'x'].repeat(crate::plugin::transport::CHANNEL_CAPACITY)
+        ));
         need_ok!(first.shutdown(std::net::Shutdown::Write));
         assert_eq!(need_ok!(first.read(&mut [0])), 0);
         pump_until(&mut app, |app| !connected(app));
@@ -786,9 +794,9 @@ mod integration {
         pump_until(&mut app, connected);
         expect_resize(&mut first, 80, 23);
         // Disconnect while a paste larger than the socket buffer is in flight.
-        paste(&mut app, "x".repeat(crate::transport::INPUT_BYTES));
+        paste(&mut app, "x".repeat(crate::plugin::transport::INPUT_BYTES));
         need_ok!(first.read_exact(&mut [0; 5]));
-        assert_ne!(active(&app).status(), Some(crate::NOT_SENT));
+        assert_ne!(active(&app).status(), Some(crate::plugin::NOT_SENT));
         drop(first);
 
         let mut retry = need_ok!(accept(|| app.update(), &listener));
@@ -797,7 +805,7 @@ mod integration {
         assert_eq!(refusals(&app), 1);
         send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(refusals(&app), 1);
-        assert_eq!(active(&app).status(), Some(crate::NOT_SENT));
+        assert_eq!(active(&app).status(), Some(crate::plugin::NOT_SENT));
         run_command(&mut app, agent, "workspace local");
         assert_eq!(need_ok!(retry.read(&mut [0])), 0);
     }
@@ -816,7 +824,7 @@ mod integration {
         pump_until(&mut app, connected);
         expect_resize(&mut second, 80, 23);
         send_key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(active(&app).status(), Some(crate::NOT_SENT));
+        assert_eq!(active(&app).status(), Some(crate::plugin::NOT_SENT));
         run_command(&mut app, agent, "workspace local");
         assert_eq!(need_ok!(second.read(&mut [0])), 0);
     }
@@ -1065,8 +1073,10 @@ mod integration {
                 // A retry coming due in this frame is not an explicit selection.
                 let mut active = app.world_mut().resource_mut::<ActiveWorkspace>();
                 let pane = need_ok!(active.pane.as_mut().ok_or("missing pane"));
-                pane.connection =
-                    crate::Connection::Backoff(crate::WakeAt(std::time::UNIX_EPOCH), String::new());
+                pane.connection = crate::plugin::Connection::Backoff(
+                    crate::plugin::WakeAt(std::time::UNIX_EPOCH),
+                    String::new(),
+                );
                 app.update();
                 assert_eq!(app.world().resource::<rig_tui::KeyFocus>().0, Some(panel));
             }

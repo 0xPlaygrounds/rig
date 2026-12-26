@@ -9,8 +9,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
-use rig_hold::{ClientFrame, HolderConfig, start_detached, write_client_frame};
-use rig_hold::{HoldLayout, MAX_FRAME_LEN, RIG_HOME_ENV, ServerFrame, write_server_frame};
+use rig_workspaces::hold::{ClientFrame, HolderConfig, start_detached, write_client_frame};
+use rig_workspaces::hold::{
+    HoldLayout, MAX_FRAME_LEN, RIG_HOME_ENV, ServerFrame, write_server_frame,
+};
 
 mod common;
 use common::{Process, drain, until};

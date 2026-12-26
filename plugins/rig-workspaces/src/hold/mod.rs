@@ -6,14 +6,14 @@
 //! protocol.
 //!
 //! ```no_run
-//! use rig_hold::{HoldLayout, HolderConfig, start_detached};
+//! use rig_workspaces::hold::{HoldLayout, HolderConfig, start_detached};
 //!
 //! let layout = HoldLayout::from_env()?;
 //! let config = HolderConfig::new("dev", "sh", Vec::new());
 //! let mut holder = start_detached(&layout, &config, std::path::Path::new("/usr/bin/rig-hold"))?;
 //! // Other work can run here while the session is active.
 //! holder.wait()?;
-//! # Ok::<(), rig_hold::HoldError>(())
+//! # Ok::<(), rig_workspaces::hold::HoldError>(())
 //! ```
 
 pub mod attach;

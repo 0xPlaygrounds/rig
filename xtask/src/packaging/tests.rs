@@ -185,26 +185,19 @@ let url = http_url::parse(x);"
 }
 
 #[test]
-fn checkout_only_products_still_reject_unused_dependencies() {
-    for name in ["rig-hold", "rig-workspaces"] {
-        let directory = if name == "rig-hold" {
-            "crates"
-        } else {
-            "plugins"
-        };
-        let manifest = crate::workspace_root()
-            .join(directory)
-            .join(name)
-            .join("Cargo.toml");
-        let metadata = json!({"packages": [{
-            "name": name, "manifest_path": manifest, "publish": [], "features": {},
-            "dependencies": [{"name": "unused-driver"}]
-        }]});
-        let failures =
-            super::packages(&metadata).and_then(|packages| super::dependencies_are_used(&packages));
-        assert!(
-            matches!(&failures, Ok(errors) if errors.len() == 1 && errors.iter().any(|e| e.contains(name) && e.contains("unused-driver"))),
-            "{failures:?}"
-        );
-    }
+fn the_holder_must_not_require_viewer_dependencies() {
+    let manifest = crate::workspace_root().join("plugins/rig-workspaces/Cargo.toml");
+    let metadata = json!({"packages": [{
+        "name": "rig-workspaces", "manifest_path": manifest,
+        "features": {"default": ["plugin"], "plugin": ["dep:rig-tui"]},
+        "dependencies": [{"name": "libc", "optional": false}, {"name": "rig-harness", "optional": false}]
+    }]});
+    let failures = super::packages(&metadata)
+        .and_then(|packages| super::features_name_their_own_dependencies(&packages));
+    assert_eq!(
+        failures,
+        Ok(vec![
+            "rig-workspaces: `rig-harness` must be optional".into()
+        ])
+    );
 }

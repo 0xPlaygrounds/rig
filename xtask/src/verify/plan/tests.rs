@@ -63,6 +63,7 @@ fn the_harness_and_each_bundle_select_the_merged_features() {
     for (package, module) in [
         ("rig-plugins", "watch/mod.rs"),
         ("rig-workflow", "linear/mod.rs"),
+        ("rig-workspaces", "plugin/mod.rs"),
         ("rig-mcp-client", "acp.rs"),
     ] {
         let plugin = planned(&[&format!("plugins/{package}/src/{module}")]);
@@ -295,12 +296,12 @@ fn holder_process_tests_run_on_macos_beside_the_normal_linux_suite() {
     let id = "holder-process-tests";
     assert_eq!(checks::job(id), "macos");
     for path in [
-        "crates/rig-hold/src/pty.rs",
-        "crates/rig-hold/tests/pressure.rs",
+        "plugins/rig-workspaces/src/hold/pty.rs",
+        "plugins/rig-workspaces/tests/pressure.rs",
     ] {
         let plan = planned(&[path]);
         assert!(plan.contains_key(id));
-        assert!(packages(&plan, "tests").contains_key("rig-hold"));
+        assert!(packages(&plan, "tests").contains_key("rig-workspaces"));
         assert!(!plan.contains_key("process-tests"));
     }
     assert!(!planned(&["crates/rig-cli/src/run.rs"]).contains_key(id));

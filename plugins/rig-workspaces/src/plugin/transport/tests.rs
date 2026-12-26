@@ -6,12 +6,12 @@ mod unix_tests {
     use std::thread;
     use std::time::Instant;
 
+    use crate::hold::ClientFrame;
     use rig_harness::rig_ecs::tasks::Wake;
-    use rig_hold::ClientFrame;
 
-    use crate::protocol::{TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget};
-    use crate::tests::socket::{TIMEOUT, TempHome, accept, need_ok};
-    use crate::transport::{
+    use crate::plugin::protocol::{TAG_DATA, TAG_EXIT, TAG_RESIZE, WorkspaceTarget};
+    use crate::plugin::tests::socket::{TIMEOUT, TempHome, accept, need_ok};
+    use crate::plugin::transport::{
         CHANNEL_CAPACITY, INPUT_BYTES, Input, SessionEvent, WorkspaceSession, list_local_workspaces,
     };
 
@@ -116,20 +116,23 @@ mod unix_tests {
     fn maximum_output_frame_drains_before_exit() {
         let (session, mut stream) = need_ok!(pair());
         let mut tail = Vec::new();
-        let bytes: Vec<_> = (0..=250u8).cycle().take(rig_hold::MAX_FRAME_LEN).collect();
-        rig_hold::encode_data_frame(&bytes, &mut tail);
+        let bytes: Vec<_> = (0..=250u8)
+            .cycle()
+            .take(crate::hold::MAX_FRAME_LEN)
+            .collect();
+        crate::hold::encode_data_frame(&bytes, &mut tail);
         tail.extend([TAG_EXIT, 0, 0, 0, 0]);
         need_ok!(stream.write_all(&tail));
         let mut events = collect(
             &session,
-            2 + bytes.len().div_ceil(crate::transport::READ_CHUNK),
+            2 + bytes.len().div_ceil(crate::plugin::transport::READ_CHUNK),
         );
         assert_eq!(events.pop(), Some(SessionEvent::Exited(0)));
         assert_eq!(events.first(), Some(&SessionEvent::Connected));
         let mut got = Vec::new();
         for event in events.into_iter().skip(1) {
             assert!(
-                matches!(&event, SessionEvent::Output(part) if part.len() <= crate::transport::READ_CHUNK)
+                matches!(&event, SessionEvent::Output(part) if part.len() <= crate::plugin::transport::READ_CHUNK)
             );
             if let SessionEvent::Output(part) = event {
                 got.extend(part);
@@ -178,7 +181,7 @@ mod unix_tests {
         }
 
         // Compare the byte stream, not the writer's choice of frame boundaries.
-        let mut decoder = rig_hold::FrameDecoder::new();
+        let mut decoder = crate::hold::FrameDecoder::new();
         let mut got = Vec::new();
         let mut buf = [0; 4096];
         let deadline = Instant::now() + TIMEOUT;
@@ -299,7 +302,7 @@ mod unix_tests {
         assert!(session.send_input(bytes.clone()));
         // A paste larger than the socket buffer keeps the writer occupied
         // until we drain it, so only the latest resize should follow it.
-        let frames = bytes.len().div_ceil(rig_hold::MAX_FRAME_LEN);
+        let frames = bytes.len().div_ceil(crate::hold::MAX_FRAME_LEN);
         let mut wire = vec![0; bytes.len() + 5 * (frames + 1)];
         let (header, rest) = wire.split_at_mut(5);
         need_ok!(stream.read_exact(header));
@@ -307,7 +310,7 @@ mod unix_tests {
         session.send_resize(90, 25);
         session.send_resize(110, 35);
         need_ok!(stream.read_exact(rest));
-        let mut decoder = rig_hold::FrameDecoder::new();
+        let mut decoder = crate::hold::FrameDecoder::new();
         decoder.push(&wire);
         let mut payload = Vec::new();
         let mut sizes = Vec::new();

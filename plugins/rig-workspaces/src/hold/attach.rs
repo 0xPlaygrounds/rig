@@ -27,11 +27,11 @@ mod unix {
 
     use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGWINCH};
 
-    use crate::HoldError;
-    use crate::detach::{DetachFilter, FilterOutcome};
-    use crate::paths::{HoldLayout, validate_name};
-    use crate::poll::{Signals, flush, slot, wait};
-    use crate::protocol::{FrameDecoder, ServerFrame, data_header, encode_resize};
+    use crate::hold::HoldError;
+    use crate::hold::detach::{DetachFilter, FilterOutcome};
+    use crate::hold::paths::{HoldLayout, validate_name};
+    use crate::hold::poll::{Signals, flush, slot, wait};
+    use crate::hold::protocol::{FrameDecoder, ServerFrame, data_header, encode_resize};
 
     use super::AttachOutcome;
 
@@ -317,11 +317,11 @@ pub use unix::attach;
 ///
 /// # Errors
 ///
-/// Always returns [`HoldError::UnsupportedPlatform`] on non-Unix targets.
+/// Always returns [`crate::hold::HoldError::UnsupportedPlatform`] on non-Unix targets.
 #[cfg(not(unix))]
 pub fn attach(
-    _layout: &crate::paths::HoldLayout,
+    _layout: &crate::hold::HoldLayout,
     _name: &str,
-) -> Result<AttachOutcome, crate::HoldError> {
-    Err(crate::HoldError::UnsupportedPlatform)
+) -> Result<AttachOutcome, crate::hold::HoldError> {
+    Err(crate::hold::HoldError::UnsupportedPlatform)
 }

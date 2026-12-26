@@ -9,7 +9,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::HoldError;
+use crate::hold::HoldError;
 
 /// Environment variable selecting the root directory (defaults to `~/.rig`).
 pub const RIG_HOME_ENV: &str = "RIG_HOME";

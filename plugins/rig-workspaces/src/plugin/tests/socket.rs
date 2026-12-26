@@ -44,7 +44,7 @@ impl TempHome {
     }
 
     pub(crate) fn hold_dir(&self) -> PathBuf {
-        rig_hold::HoldLayout::new(self.path()).hold_dir()
+        crate::hold::HoldLayout::new(self.path()).hold_dir()
     }
 }
 

@@ -3,5 +3,5 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    rig_hold::cli::main()
+    rig_workspaces::hold::cli::main()
 }

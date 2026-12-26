@@ -6,9 +6,9 @@
 use std::time::Duration;
 
 #[cfg(not(unix))]
-use crate::HoldError;
+use crate::hold::HoldError;
 #[cfg(not(unix))]
-use crate::paths::HoldLayout;
+use crate::hold::paths::HoldLayout;
 
 /// Summary of one live held terminal returned by [`list_sessions`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,9 +38,9 @@ mod unix {
 
     use socket2::{Domain, SockAddr, Socket, Type};
 
-    use crate::HoldError;
-    use crate::paths::{HoldLayout, parse_socket_name};
-    use crate::poll::slot;
+    use crate::hold::HoldError;
+    use crate::hold::paths::{HoldLayout, parse_socket_name};
+    use crate::hold::poll::slot;
 
     use super::SessionInfo;
 

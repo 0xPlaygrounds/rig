@@ -183,7 +183,7 @@ fn builds(id: &str) -> Option<Vec<(String, Features)>> {
             ],
             &default,
         ),
-        "holder-process-tests" => with(&["rig-hold"], &default),
+        "holder-process-tests" => with(&["rig-workspaces"], &default),
         "process-tests" => with(
             &[
                 "rig-tools",

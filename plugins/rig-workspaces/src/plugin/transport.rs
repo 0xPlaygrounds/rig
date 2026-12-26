@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 #[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
+use crate::hold::encode_data_frame;
 use async_channel::{Receiver, Sender, bounded};
 use rig_harness::rig_ecs::tasks::Wake;
-#[cfg(unix)]
-use rig_hold::encode_data_frame;
 use tokio::sync::{Notify, watch};
 #[cfg(unix)]
 use tokio::{
@@ -19,9 +19,9 @@ use tokio::{
     time::timeout,
 };
 
-use crate::protocol::WorkspaceTarget;
+use crate::plugin::protocol::WorkspaceTarget;
 #[cfg(unix)]
-use crate::protocol::{FrameDecoder, ServerFrame, encode_resize};
+use crate::plugin::protocol::{FrameDecoder, ServerFrame, encode_resize};
 
 #[cfg(test)]
 mod tests;
@@ -200,7 +200,7 @@ impl Drop for WorkspaceSession {
 
 /// Lists locally held terminals in `$RIG_HOME/hold/term-*.sock`, sorted.
 pub fn list_local_workspaces(rig_home: &Path) -> Vec<String> {
-    let dir = rig_hold::HoldLayout::new(rig_home).hold_dir();
+    let dir = crate::hold::HoldLayout::new(rig_home).hold_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -217,7 +217,7 @@ pub fn list_local_workspaces(rig_home: &Path) -> Vec<String> {
             if entry.file_type().ok()?.is_dir() {
                 return None;
             }
-            rig_hold::parse_socket_name(entry.file_name().to_str()?).map(str::to_owned)
+            crate::hold::parse_socket_name(entry.file_name().to_str()?).map(str::to_owned)
         })
         .collect();
     names.sort();
@@ -323,7 +323,7 @@ async fn run_session(
                 }
                 _ = keys.ready.notified() => {
                     // Reuse one frame of scratch, not the largest paste so far.
-                    for part in keys.take().chunks(rig_hold::MAX_FRAME_LEN) {
+                    for part in keys.take().chunks(crate::hold::MAX_FRAME_LEN) {
                         encoded.clear();
                         encoded.reserve_exact(5 + part.len());
                         encode_data_frame(part, &mut encoded);

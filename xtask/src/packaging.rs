@@ -105,13 +105,12 @@ const GENERATED_CODE_DEPENDENCIES: &[(&str, &str, &str)] = &[
 
 pub(crate) fn check(workspace: &Path) -> Result<(), String> {
     let metadata = metadata(workspace, &["--no-deps"])?;
-    let mut packages = packages(&metadata)?;
+    let packages = packages(&metadata)?;
 
     let mut failures = Vec::new();
     failures.extend(facade_ships_only_its_source(workspace)?);
     failures.extend(dependencies_are_used(&packages)?);
     failures.extend(features_name_their_own_dependencies(&packages)?);
-    packages.retain(|_, package| package.published);
     failures.extend(packages_stay_under_the_ceiling(workspace, &packages)?);
     failures.extend(facade_guard_covers_every_feature(workspace, &packages)?);
     failures.extend(docs_rs_documents_every_feature(&metadata, &packages)?);
@@ -264,12 +263,16 @@ fn features_name_their_own_dependencies(
         if name == "rig-http" {
             continue;
         }
-        // ACP also hosts MCP servers, so the MCP core is always compiled.
+        // ACP hosts MCP servers. The workspace viewer speaks the holder's
+        // protocol, and the holder binary also builds without the viewer.
+        let shared: &[&str] = match name {
+            "rig-mcp-client" => &["mcp", "approval", "config"],
+            "rig-workspaces" => &["hold"],
+            _ => &[],
+        };
         let mut baseline = Vec::new();
-        if name == "rig-mcp-client" {
-            for module in ["mcp", "approval", "config"] {
-                baseline.extend(package.module_sources(module)?);
-            }
+        for module in shared {
+            baseline.extend(package.module_sources(module)?);
         }
         for dep in &package.required {
             if !uses(&baseline, dep) {
@@ -279,10 +282,14 @@ fn features_name_their_own_dependencies(
         for (feature, edges) in &package.features {
             let sources = package.module_sources(feature)?;
             for edge in edges {
-                // Weak TLS forwarding doesn't activate a driver. The default
-                // feature may select the TLS policy but not a module.
+                // Weak TLS forwarding doesn't activate a driver. Only the
+                // TLS policy and the workspace viewer are on by default.
                 if edge.contains("?/")
-                    || (name == "rig-stores" && feature == "default" && edge == "rustls")
+                    || matches!(
+                        (name, feature.as_str(), edge.as_str()),
+                        ("rig-stores", "default", "rustls")
+                            | ("rig-workspaces", "default", "plugin")
+                    )
                 {
                     continue;
                 }
@@ -534,7 +541,6 @@ fn package_listing(workspace: &Path, name: &str) -> Result<Vec<String>, String> 
 }
 
 struct Package {
-    published: bool,
     root: std::path::PathBuf,
     dependencies: Vec<Dependency>,
     features: BTreeMap<String, Vec<String>>,
@@ -595,23 +601,23 @@ fn read(path: &Path) -> Result<String, String> {
         .map_err(|error| format!("could not read {}: {error}", path.display()))
 }
 
-/// Published packages and checkout-only products, keyed by package name.
+/// Published packages, keyed by package name.
 fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
     let listed = field(metadata, "packages")
         .as_array()
         .ok_or_else(|| "cargo metadata reported no packages".to_string())?;
     let mut packages = BTreeMap::new();
     for package in listed {
-        let published = !field(package, "publish")
+        if field(package, "publish")
             .as_array()
-            .is_some_and(Vec::is_empty);
+            .is_some_and(Vec::is_empty)
+        {
+            continue;
+        }
         let name = field(package, "name")
             .as_str()
             .ok_or_else(|| "a package has no name".to_string())?
             .to_owned();
-        if !published && !matches!(name.as_str(), "rig-hold" | "rig-workspaces") {
-            continue;
-        }
         let manifest = Path::new(
             field(package, "manifest_path")
                 .as_str()
@@ -642,7 +648,6 @@ fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
         packages.insert(
             name,
             Package {
-                published,
                 root: manifest.parent().unwrap_or(manifest).to_path_buf(),
                 dependencies,
                 required,

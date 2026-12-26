@@ -6,7 +6,7 @@ use rig_tui::ratatui::buffer::Buffer;
 use rig_tui::ratatui::layout::Rect;
 use rig_tui::ratatui::style::{Color, Modifier, Style};
 
-use crate::keys::InputModes;
+use crate::plugin::keys::InputModes;
 
 #[cfg(test)]
 mod tests;

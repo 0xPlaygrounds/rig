@@ -5,10 +5,11 @@ use std::io;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use crate::attach::{AttachOutcome, attach};
-use crate::holder::{HolderConfig, run_holder, start_detached};
-use crate::paths::{HoldLayout, validate_name};
-use crate::state::{DEFAULT_STOP_WAIT, list_sessions, stop_session};
+use crate::hold::HoldError;
+use crate::hold::attach::{AttachOutcome, attach};
+use crate::hold::holder::{HolderConfig, run_holder, start_detached};
+use crate::hold::paths::{HoldLayout, validate_name};
+use crate::hold::state::{DEFAULT_STOP_WAIT, list_sessions, stop_session};
 
 const USAGE: &str = "\
 Usage:
@@ -159,7 +160,7 @@ fn parse_launch(sub: &str, rest: &[OsString]) -> Result<Command, String> {
 pub fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     let (launch, args) = match args.as_slice() {
-        [flag, limit, grace, bounce, rest @ ..] if flag == crate::holder::READY_FLAG => {
+        [flag, limit, grace, bounce, rest @ ..] if flag == crate::hold::holder::READY_FLAG => {
             (Some([limit, grace, bounce]), rest)
         }
         args => (None, args),
@@ -181,7 +182,7 @@ pub fn main() -> ExitCode {
     }
 }
 
-fn execute(command: Command, launch: Option<[&OsString; 3]>) -> Result<ExitCode, crate::HoldError> {
+fn execute(command: Command, launch: Option<[&OsString; 3]>) -> Result<ExitCode, HoldError> {
     let detached = matches!(command, Command::Start { .. });
     match command {
         Command::Help => {
@@ -219,9 +220,9 @@ fn execute(command: Command, launch: Option<[&OsString; 3]>) -> Result<ExitCode,
             config.stop_grace = std::time::Duration::from_nanos(parse(grace)?);
             config.bounce_delay = std::time::Duration::from_nanos(parse(bounce)?);
             #[cfg(not(unix))]
-            return Err(crate::HoldError::UnsupportedPlatform);
+            return Err(HoldError::UnsupportedPlatform);
             #[cfg(unix)]
-            crate::holder::run_launched(layout, &config).map(exit_code_from_i32)
+            crate::hold::holder::run_launched(layout, &config).map(exit_code_from_i32)
         }
         Command::List => {
             let sessions = list_sessions(&HoldLayout::from_env()?)?;

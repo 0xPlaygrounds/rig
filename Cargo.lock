@@ -14440,19 +14440,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-hold"
-version = "0.48.0-rc.3"
-dependencies = [
- "crossterm",
- "libc",
- "ratatui",
- "rustix 1.1.4",
- "signal-hook 0.4.6",
- "socket2 0.6.3",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "rig-http"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -14907,13 +14894,18 @@ dependencies = [
  "async-channel",
  "bevy_ecs",
  "bevy_log",
+ "crossterm",
  "futures",
+ "libc",
+ "ratatui",
  "rig-harness",
- "rig-hold",
  "rig-http",
  "rig-tui",
+ "rustix 1.1.4",
  "serde",
- "serde_json",
+ "signal-hook 0.4.6",
+ "socket2 0.6.3",
+ "thiserror 2.0.21",
  "tokio",
  "vt100",
 ]

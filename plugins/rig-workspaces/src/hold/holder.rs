@@ -79,12 +79,12 @@ mod unix {
     use rustix::process::{Pid, Signal, kill_process};
     use signal_hook::consts::{SIGCHLD, SIGHUP, SIGINT, SIGTERM};
 
-    use crate::HoldError;
-    use crate::paths::{HoldLayout, validate_name};
-    use crate::poll::{Signals, flush, slot, wait};
-    use crate::protocol::{ClientFrame, FrameDecoder, data_header, encode_exit};
-    use crate::pty::PtyChild;
-    use crate::state::{Binding, Control};
+    use crate::hold::HoldError;
+    use crate::hold::paths::{HoldLayout, validate_name};
+    use crate::hold::poll::{Signals, flush, slot, wait};
+    use crate::hold::protocol::{ClientFrame, FrameDecoder, data_header, encode_exit};
+    use crate::hold::pty::PtyChild;
+    use crate::hold::state::{Binding, Control};
 
     use super::HolderConfig;
 
@@ -218,7 +218,7 @@ mod unix {
             cmd.arg("--cwd").arg(dir);
         }
         cmd.arg("--").arg(&config.program).args(&config.args);
-        cmd.env(crate::paths::RIG_HOME_ENV, layout.rig_home());
+        cmd.env(crate::hold::paths::RIG_HOME_ENV, layout.rig_home());
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -634,7 +634,7 @@ mod unix {
             Ok(n) => {
                 if client.state == ClientState::Handshake
                     && !client.decoder.has_buffered_bytes()
-                    && buf.first() != Some(&crate::protocol::TAG_RESIZE)
+                    && buf.first() != Some(&crate::hold::protocol::TAG_RESIZE)
                 {
                     client.state = ClientState::Closed;
                     return;
@@ -733,26 +733,26 @@ pub use unix::{run_holder, start_detached};
 ///
 /// # Errors
 ///
-/// Always returns [`HoldError::UnsupportedPlatform`] on non-Unix targets.
+/// Always returns [`crate::hold::HoldError::UnsupportedPlatform`] on non-Unix targets.
 #[cfg(not(unix))]
 pub fn start_detached(
-    _layout: &crate::paths::HoldLayout,
+    _layout: &crate::hold::HoldLayout,
     _config: &HolderConfig,
     _executable: &std::path::Path,
-) -> Result<std::process::Child, crate::HoldError> {
-    Err(crate::HoldError::UnsupportedPlatform)
+) -> Result<std::process::Child, crate::hold::HoldError> {
+    Err(crate::hold::HoldError::UnsupportedPlatform)
 }
 
 /// Run a holder in the foreground.
 ///
 /// # Errors
 ///
-/// Always returns [`HoldError::UnsupportedPlatform`] on non-Unix targets.
+/// Always returns [`crate::hold::HoldError::UnsupportedPlatform`] on non-Unix targets.
 #[cfg(not(unix))]
 pub fn run_holder(
-    _layout: &crate::paths::HoldLayout,
+    _layout: &crate::hold::HoldLayout,
     _config: &HolderConfig,
     _on_ready: Option<Box<dyn FnOnce() + Send>>,
-) -> Result<i32, crate::HoldError> {
-    Err(crate::HoldError::UnsupportedPlatform)
+) -> Result<i32, crate::hold::HoldError> {
+    Err(crate::hold::HoldError::UnsupportedPlatform)
 }

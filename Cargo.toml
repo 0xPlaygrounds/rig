@@ -163,6 +163,7 @@ default-members = [
 exclude = [
     # Only the generated changelogs remain.
     "crates/rig-helixdb",
+    "crates/rig-hold",
     "crates/rig-milvus",
     "crates/rig-mongodb",
     "crates/rig-neo4j",

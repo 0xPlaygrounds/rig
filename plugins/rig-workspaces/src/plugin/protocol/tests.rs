@@ -1,5 +1,5 @@
 use super::*;
-use rig_hold::parse_socket_name;
+use crate::hold::parse_socket_name;
 
 #[test]
 fn decodes_frames_across_arbitrary_chunk_boundaries() {
@@ -92,9 +92,9 @@ fn parses_targets_and_rejects_invalid_ones() {
 
 #[test]
 fn terminal_names_use_holder_grammar() {
-    let max = "x".repeat(rig_hold::MAX_NAME_LEN);
+    let max = "x".repeat(crate::hold::MAX_NAME_LEN);
     for name in ["-", "Build", "a.b", "é", &max, &format!("{max}x")] {
-        let valid = rig_hold::validate_name(name).is_ok();
+        let valid = crate::hold::validate_name(name).is_ok();
         let expected = valid.then_some(name);
         assert_eq!(name.parse::<WorkspaceTarget>().is_ok(), valid);
         assert_eq!(parse_socket_name(&format!("term-{name}.sock")), expected);

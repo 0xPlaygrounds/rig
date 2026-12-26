@@ -1,4 +1,4 @@
-//! End-to-end integration tests for `rig-hold` library and binary.
+//! End-to-end integration tests for the holder and the `rig-hold` binary.
 //!
 //! Runs real programs inside PTYs, including a real `ratatui` + `crossterm`
 //! full-screen program to verify same-size reattach repaints.
@@ -16,9 +16,10 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use rig_hold::{
-    ClientFrame, HoldError, HoldLayout, HolderConfig, RIG_HOME_ENV, ServerFrame, list_sessions,
-    read_server_frame, run_holder, start_detached, stop_session, write_client_frame,
+use rig_workspaces::hold::{
+    ClientFrame, FrameDecoder, HoldError, HoldLayout, HolderConfig, MAX_FRAME_LEN, RIG_HOME_ENV,
+    ServerFrame, list_sessions, read_server_frame, run_holder, start_detached, stop_session,
+    write_client_frame,
 };
 
 mod common;
@@ -207,7 +208,7 @@ fn output_and_input_reach_client_and_program() {
 fn backpressured_input_reaches_raw_pty_in_order() {
     let home = TempRigHome::new("paste");
     let layout = home.layout();
-    let mut bytes = vec![b'x'; rig_hold::MAX_FRAME_LEN];
+    let mut bytes = vec![b'x'; MAX_FRAME_LEN];
     bytes.extend_from_slice(b"tail");
     let expected = home.path().join("expected");
     assert!(fs::write(&expected, &bytes).is_ok());
@@ -629,7 +630,7 @@ fn a_full_input_queue_does_not_hide_a_detach() {
     let mut client = connect_client(&layout, "full", 80, 24);
     input(&mut client, b"\n");
     read_until_contains(&mut client, "READY");
-    input(&mut client, vec![b'p'; rig_hold::MAX_FRAME_LEN]);
+    input(&mut client, vec![b'p'; MAX_FRAME_LEN]);
     assert!(list_sessions(&layout).is_ok_and(|s| matches!(s.as_slice(), [info] if info.attached)));
     drop(client);
     let deadline = Instant::now() + Duration::from_secs(1);
@@ -907,7 +908,7 @@ fn cli_attach_flushes_a_backpressured_paste_before_detaching() {
     ));
     let mut stdin = checked(attach.0.stdin.take().ok_or("missing stdin pipe"));
     let mut stream = checked(attach.accept(listener, IO_TIMEOUT));
-    let paste_len = 4 * rig_hold::MAX_FRAME_LEN;
+    let paste_len = 4 * MAX_FRAME_LEN;
     let writer = thread::spawn(move || {
         stdin.write_all(&vec![b'p'; paste_len])?;
         stdin.write_all(&[0x1c, 0x1c])
@@ -937,7 +938,7 @@ fn cli_attach_flushes_a_backpressured_paste_before_detaching() {
     }
     assert!(attach.wait(IO_TIMEOUT).is_ok_and(|status| status.success()));
     assert!(matches!(writer.join(), Ok(Ok(()))));
-    let mut decoder = rig_hold::FrameDecoder::new();
+    let mut decoder = FrameDecoder::new();
     decoder.push(&wire);
     assert!(matches!(
         decoder.next_client_frame(),

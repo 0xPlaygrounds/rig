@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-pub use rig_hold::protocol::{
+pub use crate::hold::protocol::{
     FrameDecoder, MAX_FRAME_LEN, ProtocolError as DecodeError, ServerFrame, TAG_DATA, TAG_EXIT,
     TAG_RESIZE, encode_resize,
 };
@@ -30,7 +30,7 @@ impl WorkspaceTarget {
 
     /// Path under `rig_home` for a valid target, otherwise `None`.
     pub fn local_socket_path(&self, rig_home: &Path) -> Option<PathBuf> {
-        rig_hold::HoldLayout::new(rig_home)
+        crate::hold::HoldLayout::new(rig_home)
             .socket_path(self.name())
             .ok()
     }
@@ -65,7 +65,7 @@ impl FromStr for WorkspaceTarget {
     /// Parses a held terminal name.
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let name = raw.trim();
-        rig_hold::validate_name(name).map_err(|_| ParseTargetError {
+        crate::hold::validate_name(name).map_err(|_| ParseTargetError {
             input: name.to_owned(),
             reason: "expected a terminal name matching [a-z0-9-]{1,59}",
         })?;
@@ -81,6 +81,6 @@ pub fn encode_input(data: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let mut out = Vec::with_capacity(data.len().saturating_add(5));
-    rig_hold::protocol::encode_data_frame(data, &mut out);
+    crate::hold::protocol::encode_data_frame(data, &mut out);
     out
 }
