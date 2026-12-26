@@ -119,6 +119,10 @@ impl Desktop {
 }
 
 impl Place for Desktop {
+    fn tool_name(&self) -> &'static str {
+        crate::VIRTUAL_DESKTOP_TOOL
+    }
+
     fn desk(&self) -> &Desk {
         &self.desk
     }
