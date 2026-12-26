@@ -122,8 +122,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ))
     };
     let text = |about: &str| json!({"type": "string", "description": about});
-    let agent =
-        json!({"type": "integer", "description": "Agent number, as in list_agents."});
+    let agent = json!({"type": "integer", "description": "Agent number, as in list_agents."});
     [
         tool("list_agents", "Show selected agent, last send_prompt recipient, work, sub-agents and questions.", json!({}), &[]),
         tool("new_agent", "Create without switching. Copy settings from agent 1 (or the oldest surviving agent), not the selection.", json!({

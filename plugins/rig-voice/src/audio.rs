@@ -153,9 +153,17 @@ pub fn read_wav(path: &Path) -> Result<(Vec<i16>, u32), String> {
         let end = (body + size as usize).min(bytes.len());
         match id {
             b"fmt " => {
-                let channels = bytes.get(body + 2..body + 4).map(|b| u16::from_le_bytes([b[0], b[1]]));
-                let bits = bytes.get(body + 14..body + 16).map(|b| u16::from_le_bytes([b[0], b[1]]));
-                format = Some((channels.ok_or_else(bad)?, word(body + 4).ok_or_else(bad)?, bits.ok_or_else(bad)?));
+                let channels = bytes
+                    .get(body + 2..body + 4)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]));
+                let bits = bytes
+                    .get(body + 14..body + 16)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]));
+                format = Some((
+                    channels.ok_or_else(bad)?,
+                    word(body + 4).ok_or_else(bad)?,
+                    bits.ok_or_else(bad)?,
+                ));
             }
             b"data" => data = bytes.get(body..end),
             _ => {}
@@ -206,7 +214,9 @@ impl WavWriter {
     /// Adds little-endian 16-bit samples.
     pub fn write(&mut self, pcm: &[u8]) {
         if self.file.write_all(pcm).is_ok() {
-            self.bytes = self.bytes.saturating_add(u32::try_from(pcm.len()).unwrap_or(u32::MAX));
+            self.bytes = self
+                .bytes
+                .saturating_add(u32::try_from(pcm.len()).unwrap_or(u32::MAX));
         }
     }
 }
@@ -287,7 +297,9 @@ impl Wire {
             output: output.into(),
             playing: VecDeque::new(),
         };
-        wire.socket.set_nonblocking(true).map_err(|why| why.to_string())?;
+        wire.socket
+            .set_nonblocking(true)
+            .map_err(|why| why.to_string())?;
         Ok(wire)
     }
 

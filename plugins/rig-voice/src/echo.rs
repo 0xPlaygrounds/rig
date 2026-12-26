@@ -47,7 +47,9 @@ pub fn stale(modules: &str, alive: impl Fn(u32) -> bool) -> Vec<String> {
 }
 
 fn text(value: &Value) -> String {
-    value.as_str().map_or_else(|| value.to_string(), str::to_owned)
+    value
+        .as_str()
+        .map_or_else(|| value.to_string(), str::to_owned)
 }
 
 /// The streams in `streams` that belong to `process`, by the clients in
@@ -66,15 +68,26 @@ pub fn streams_of(process: u32, clients: &str, streams: &str, on: &str) -> Vec<(
         .collect();
     list(streams)
         .iter()
-        .filter(|stream| stream.get("client").is_some_and(|client| ours.contains(&text(client))))
-        .filter_map(|stream| Some((text(stream.get("index")?), stream.get(on).map(text).unwrap_or_default())))
+        .filter(|stream| {
+            stream
+                .get("client")
+                .is_some_and(|client| ours.contains(&text(client)))
+        })
+        .filter_map(|stream| {
+            Some((
+                text(stream.get("index")?),
+                stream.get(on).map(text).unwrap_or_default(),
+            ))
+        })
         .collect()
 }
 
 /// The index of the device called `name` in `devices` (`pactl -f json list sinks`).
 pub fn index_of(name: &str, devices: &str) -> Option<String> {
     let devices: Vec<Value> = serde_json::from_str(devices).unwrap_or_default();
-    let device = devices.iter().find(|device| device.get("name").and_then(Value::as_str) == Some(name))?;
+    let device = devices
+        .iter()
+        .find(|device| device.get("name").and_then(Value::as_str) == Some(name))?;
     device.get("index").map(text)
 }
 
@@ -137,7 +150,12 @@ impl EchoCancel {
         };
         let mut heard = false;
         for _ in 0..TRIES {
-            heard = settled("source-outputs", "source", "move-source-output", &self.source)?;
+            heard = settled(
+                "source-outputs",
+                "source",
+                "move-source-output",
+                &self.source,
+            )?;
             let played = !speaker || settled("sink-inputs", "sink", "move-sink-input", &self.sink)?;
             if heard && played {
                 return Ok(());
@@ -145,7 +163,9 @@ impl EchoCancel {
             std::thread::sleep(TRY_EVERY);
         }
         let missing = if heard { "speaker" } else { "microphone" };
-        Err(format!("echo_cancel: this rig's {missing} stream never reached the canceller"))
+        Err(format!(
+            "echo_cancel: this rig's {missing} stream never reached the canceller"
+        ))
     }
 }
 

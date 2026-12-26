@@ -72,8 +72,14 @@ impl VoiceLog {
         };
         self.entries.clear();
         self.file = file;
-        if let Some(text) = self.file.as_ref().and_then(|file| std::fs::read_to_string(file).ok()) {
-            let read = text.lines().filter_map(|line| serde_json::from_str(line).ok());
+        if let Some(text) = self
+            .file
+            .as_ref()
+            .and_then(|file| std::fs::read_to_string(file).ok())
+        {
+            let read = text
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok());
             self.entries.extend(read);
         }
         for entry in unsaved {
@@ -92,11 +98,17 @@ impl VoiceLog {
         let Some(file) = &self.file else {
             return;
         };
-        let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| {
-            let mut out = std::fs::OpenOptions::new().create(true).append(true).open(file)?;
-            let line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
-            writeln!(out, "{line}")
-        });
+        let written = file
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
+            .and_then(|()| {
+                let mut out = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(file)?;
+                let line = serde_json::to_string(entry).map_err(std::io::Error::other)?;
+                writeln!(out, "{line}")
+            });
         // The log in memory goes on; the next entry tries the file again.
         drop(written);
     }
@@ -107,7 +119,9 @@ impl VoiceLog {
         if text.is_empty() {
             return;
         }
-        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
         let at_ms = u64::try_from(since.as_millis()).unwrap_or(u64::MAX);
         let entry = Entry { at_ms, kind, text };
         self.write(&entry);
@@ -119,7 +133,10 @@ impl VoiceLog {
 /// Follows the session: its log is read when the session is known, and
 /// again when another session takes its place.
 pub fn follow_session(paths: Option<Res<SessionPaths>>, mut log: ResMut<VoiceLog>) {
-    let dir = paths.as_ref().map(|paths| paths.path()).filter(|dir| dir.is_dir());
+    let dir = paths
+        .as_ref()
+        .map(|paths| paths.path())
+        .filter(|dir| dir.is_dir());
     let file = dir.map(|dir| dir.join(FILE));
     if log.file != file {
         log.attach(file);
@@ -216,7 +233,11 @@ pub fn draw_panel(
             }
             let text = format!("{who}: {}", entry.text);
             let wrapped = wrap(&text, width);
-            rows.extend(wrapped.into_iter().map(|row| Line::from(Span::styled(row, style))));
+            rows.extend(
+                wrapped
+                    .into_iter()
+                    .map(|row| Line::from(Span::styled(row, style))),
+            );
         }
         let from = rows.len().saturating_sub(height);
         let rows: Vec<Line<'static>> = rows.drain(from..).collect();

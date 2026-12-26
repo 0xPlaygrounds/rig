@@ -14,8 +14,7 @@ use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::http_client::{NoBody, Request};
 use rig_harness::rig_core::link::socket::Sockets;
 use rig_harness::rig_core::live::{
-    LiveControl, LiveEvent, LiveMachine, LiveMedia, LiveSetup, LiveSocket, ReplyStatus,
-    VoiceId,
+    LiveControl, LiveEvent, LiveMachine, LiveMedia, LiveSetup, LiveSocket, ReplyStatus, VoiceId,
 };
 use rig_harness::rig_core::providers::gemini::{GeminiConfig, live::GeminiLive};
 use rig_harness::rig_core::providers::openai::{OpenAIConfig, realtime::Realtime};
@@ -144,7 +143,11 @@ pub enum Up {
     Said(String),
     /// Check an unsupported spoken action against the current roster.
     ClaimCheck(String),
-    Call { id: u64, name: String, arguments: String },
+    Call {
+        id: u64,
+        name: String,
+        arguments: String,
+    },
     /// Cumulative usage, as the provider reports it.
     Usage(String),
     /// The provider refused something; the session goes on.
@@ -159,12 +162,18 @@ pub enum Up {
 /// What the holder tells the session.
 #[derive(Clone, Debug)]
 pub enum Down {
-    Result { id: u64, output: String },
+    Result {
+        id: u64,
+        output: String,
+    },
     /// Text for the model that the person did not say, such as news of
     /// the agent's turn. The model answers it aloud.
     Note(String),
     /// Discard this note if its question closes before the line goes quiet.
-    Reminder { text: String, open: std::sync::Weak<()> },
+    Reminder {
+        text: String,
+        open: std::sync::Weak<()>,
+    },
     Stop,
 }
 
@@ -231,8 +240,14 @@ fn start(
                     let called = std::cell::Cell::new(false);
                     crate::script::run(script, &config, &downs, &|event| {
                         let claim = match &event {
-                            Up::Heard(_) => { called.set(false); None }
-                            Up::Call { .. } => { called.set(true); None }
+                            Up::Heard(_) => {
+                                called.set(false);
+                                None
+                            }
+                            Up::Call { .. } => {
+                                called.set(true);
+                                None
+                            }
                             Up::Said(text) if !called.replace(false) && claims_action(text) => {
                                 Some(text.clone())
                             }
@@ -242,7 +257,8 @@ fn start(
                         if let Some(text) = claim {
                             tell(Up::ClaimCheck(text));
                         }
-                    }).map(|()| Over::Stopped)
+                    })
+                    .map(|()| Over::Stopped)
                 }
                 (_, Ok(runtime)) => runtime.block_on(async {
                     let mut io = Io::open(&config)?;
@@ -255,7 +271,9 @@ fn start(
                 Ok(Over::Provider(why)) | Err(why) => why.clone(),
             };
             let lasted = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
-            config.trace.record("session_over", json!({"why": how, "lasted_ms": lasted}));
+            config
+                .trace
+                .record("session_over", json!({"why": how, "lasted_ms": lasted}));
             tell(match over {
                 Ok(Over::Stopped) => Up::Ended(Ok(())),
                 Ok(Over::Provider(_)) | Err(_) if began.elapsed() > Duration::from_secs(60) => {
@@ -287,7 +305,10 @@ enum Over {
     Provider(String),
 }
 
-fn session_extra(provider: Provider, detection: Option<&serde_json::Map<String, Value>>) -> Option<Value> {
+fn session_extra(
+    provider: Provider,
+    detection: Option<&serde_json::Map<String, Value>>,
+) -> Option<Value> {
     (provider == Provider::OpenAi).then(|| {
         let vad = detection.map_or_else(|| json!({"type":"semantic_vad"}), |map| json!(map));
         json!({"audio": {"input": {"turn_detection": vad}}})
@@ -312,7 +333,9 @@ async fn dial(
     match config.provider {
         Provider::OpenAi => {
             let provider = OpenAIConfig::new(config.key.clone());
-            let dial = provider.realtime_socket(&config.model).map_err(|e| text(&e))?;
+            let dial = provider
+                .realtime_socket(&config.model)
+                .map_err(|e| text(&e))?;
             converse(Realtime::new(setup), dial, config, io, downs, tell).await
         }
         Provider::Gemini => {
@@ -360,7 +383,10 @@ impl Io {
         let echo = cancelled.then(EchoCancel::load).transpose()?;
         match &config.source {
             Source::Wire(input) => {
-                let output = config.wire_out.as_deref().ok_or("missing wire output path")?;
+                let output = config
+                    .wire_out
+                    .as_deref()
+                    .ok_or("missing wire output path")?;
                 wire = Some(audio::Wire::open(input, output)?);
             }
             Source::Microphone => microphone = Some(audio::microphone()?),
@@ -370,7 +396,9 @@ impl Io {
             }
             Source::Script(_) => {}
         }
-        let speaker = (config.speaker && wire.is_none()).then(audio::speaker).transpose()?;
+        let speaker = (config.speaker && wire.is_none())
+            .then(audio::speaker)
+            .transpose()?;
         if let Some(echo) = &echo {
             echo.adopt(speaker.is_some())?;
         }
@@ -452,7 +480,10 @@ impl Io {
 
     fn playing(&self) -> bool {
         self.wire.as_ref().is_some_and(audio::Wire::playing)
-            || self.speaker.as_ref().is_some_and(|speaker| speaker.held() > 0)
+            || self
+                .speaker
+                .as_ref()
+                .is_some_and(|speaker| speaker.held() > 0)
     }
 }
 
@@ -487,13 +518,15 @@ fn loudness(frame: &[i16]) -> u32 {
 /// Only direct, first-person or subjectless confirmations, not recaps or status.
 fn claims_action(text: &str) -> bool {
     static CLAIM: std::sync::LazyLock<Result<regex::Regex, regex::Error>> =
-        std::sync::LazyLock::new(|| regex::Regex::new(concat!(
-            r"(?ix)^\s*(?:(?:all\s*right|okay|ok|sure|done)[,.!—:\s]+)?",
-            r"(?:(?:i(?:['’](?:m|ve)|\s+(?:am|have))?\s+)?(?:just\s+)?",
-            r"(?:switch(?:ing|ed)\s+(?:over\s+)?to|sent|sending|stopped|stopping|",
-            r"allowed|denied|answered|created|clos(?:ed|ing)\s+agent)|",
-            r"(?:(?:you|we)(?:['’]re|\s+are)\s+)?now\s+on\s+agent\s+\w+)\b",
-        )));
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(concat!(
+                r"(?ix)^\s*(?:(?:all\s*right|okay|ok|sure|done)[,.!—:\s]+)?",
+                r"(?:(?:i(?:['’](?:m|ve)|\s+(?:am|have))?\s+)?(?:just\s+)?",
+                r"(?:switch(?:ing|ed)\s+(?:over\s+)?to|sent|sending|stopped|stopping|",
+                r"allowed|denied|answered|created|clos(?:ed|ing)\s+agent)|",
+                r"(?:(?:you|we)(?:['’]re|\s+are)\s+)?now\s+on\s+agent\s+\w+)\b",
+            ))
+        });
     CLAIM.as_ref().is_ok_and(|pattern| pattern.is_match(text))
 }
 
@@ -523,13 +556,18 @@ impl Burst {
             LiveEvent::PersonStarted { item: Some(id) } => {
                 self.utterances.push((Some(id.clone()), String::new()));
             }
-            LiveEvent::Heard { item, text, done, .. } => {
+            LiveEvent::Heard {
+                item, text, done, ..
+            } => {
                 if let Some(id) = item {
                     // A partial transcription is not a request.
                     if !done {
                         return;
                     }
-                    let slot = self.utterances.iter_mut().find(|(key, _)| key.as_ref() == Some(id));
+                    let slot = self
+                        .utterances
+                        .iter_mut()
+                        .find(|(key, _)| key.as_ref() == Some(id));
                     if let Some((_, words)) = slot {
                         words.clone_from(text);
                     } else {
@@ -554,7 +592,9 @@ impl Burst {
                 }
                 self.spoken.push_str(text);
             }
-            LiveEvent::ToolCall { name, arguments, .. } => {
+            LiveEvent::ToolCall {
+                name, arguments, ..
+            } => {
                 self.output = true;
                 self.calls.push(format!("{name} {arguments}"));
             }
@@ -570,7 +610,8 @@ impl Burst {
 
     fn finish_fragments(&mut self) {
         if !self.fragments.is_empty() {
-            self.utterances.push((None, std::mem::take(&mut self.fragments)));
+            self.utterances
+                .push((None, std::mem::take(&mut self.fragments)));
         }
     }
 
@@ -580,24 +621,40 @@ impl Burst {
         }
         self.finish_fragments();
         let burst = std::mem::take(self);
-        let utterances: Vec<_> = burst.utterances.iter().map(|(_, s)| s.trim())
-            .filter(|s| !s.is_empty()).collect();
+        let utterances: Vec<_> = burst
+            .utterances
+            .iter()
+            .map(|(_, s)| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
         if utterances.is_empty() || (!burst.cut && utterances.len() == 1) {
             // A tool result can start a separate provider reply immediately.
             // Its confirmation still belongs to the same unsettled turn.
             return (burst.calls.is_empty() && claims_action(&burst.spoken))
                 .then_some(FollowUp::Check(burst.spoken));
         }
-        trace.record("recovered", json!({"utterances": utterances, "calls": burst.calls}));
-        let said = utterances.iter().enumerate().map(|(i, s)| format!("{}. {s}", i + 1))
-            .collect::<Vec<_>>().join(" ");
-        let called = if burst.calls.is_empty() { "no tools".to_owned() } else { burst.calls.join("; ") };
+        trace.record(
+            "recovered",
+            json!({"utterances": utterances, "calls": burst.calls}),
+        );
+        let said = utterances
+            .iter()
+            .enumerate()
+            .map(|(i, s)| format!("{}. {s}", i + 1))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let called = if burst.calls.is_empty() {
+            "no tools".to_owned()
+        } else {
+            burst.calls.join("; ")
+        };
         Some(FollowUp::Recover(format!(
             "{} The person said several things in a row and your replies to the earlier ones \
              were cut off before you acted. They said, in order: {said} Since then you called: \
              {called}. Do now, in order, each request among them that you have not done yet, \
              one tool call each. Do not repeat anything already done. If nothing is missing, \
-             say nothing.", crate::plugin::FROM_RIG
+             say nothing.",
+            crate::plugin::FROM_RIG
         )))
     }
 }
@@ -614,10 +671,15 @@ where
     M: LiveMachine<Link = LiveSocket>,
 {
     let failed = |error: &dyn std::fmt::Display| error.to_string();
-    let (input_rate, output_rate) = (machine.input_format().rate(), machine.output_format().rate());
+    let (input_rate, output_rate) = (
+        machine.input_format().rate(),
+        machine.output_format().rate(),
+    );
     let frame_len = (u64::from(input_rate) * FRAME_MS / 1000) as usize;
     let clock = Instant::now();
-    let mut session = LinkSession::open_validated(machine, &Sockets::new(TungsteniteClient::new()), dial).map_err(|e| failed(&e))?;
+    let mut session =
+        LinkSession::open_validated(machine, &Sockets::new(TungsteniteClient::new()), dial)
+            .map_err(|e| failed(&e))?;
     let trace = &config.trace;
     if trace.on() {
         session = session.with_observer(Arc::new(trace.clone()));
@@ -625,7 +687,8 @@ where
     let record = config.record.as_deref();
     let mut recording = record.and_then(|path| WavWriter::create(path, input_rate).ok());
     // The gate as last traced, and the microphone's levels since.
-    let (mut traced, mut levels, mut levels_at) = ((false, false), Levels::default(), Duration::ZERO);
+    let (mut traced, mut levels, mut levels_at) =
+        ((false, false), Levels::default(), Duration::ZERO);
     let mut sounded = true;
     let mut next_frame = None::<Duration>;
     // The calls that wait for a result, by the id the holder knows them by.
@@ -675,8 +738,16 @@ where
                         if let Some((reply, call)) = calls.remove(&id) {
                             settled_at = now;
                             trace.record("result_sent", json!({"id": id}));
-                            let result = LiveControl::ToolResult { reply, call, output };
-                            if session.control(now, result).map_err(|e| failed(&e))?.is_break() {
+                            let result = LiveControl::ToolResult {
+                                reply,
+                                call,
+                                output,
+                            };
+                            if session
+                                .control(now, result)
+                                .map_err(|e| failed(&e))?
+                                .is_break()
+                            {
                                 over.get_or_insert(Over::Provider("the session closed".to_owned()));
                             }
                             active_at = now;
@@ -732,27 +803,43 @@ where
             levels.note(loud, open);
             if traced != (open, echo) {
                 traced = (open, echo);
-                trace.record("gate", json!({"open": open, "echo": echo, "loudness": loud, "gate": config.gate}));
+                trace.record(
+                    "gate",
+                    json!({"open": open, "echo": echo, "loudness": loud, "gate": config.gate}),
+                );
             }
             if now >= levels_at + Duration::from_secs(5) {
                 levels_at = now;
                 trace.record("levels", std::mem::take(&mut levels).json());
             }
-            let quiet = !replying && calls.is_empty() && !speaking && !open && now >= settled_at + NOTE_AFTER;
-            if quiet && !stopping && let Some(action) = burst.settle(trace) {
+            let quiet = !replying
+                && calls.is_empty()
+                && !speaking
+                && !open
+                && now >= settled_at + NOTE_AFTER;
+            if quiet
+                && !stopping
+                && let Some(action) = burst.settle(trace)
+            {
                 match action {
                     FollowUp::Recover(note) => notes.push_front((note, None)),
                     FollowUp::Check(text) => tell(Up::ClaimCheck(text)),
                 }
             }
-            if quiet && !stopping && let Some((note, open)) = notes.pop_front()
+            if quiet
+                && !stopping
+                && let Some((note, open)) = notes.pop_front()
                 && open.is_none_or(|token| token.upgrade().is_some())
             {
                 trace.record("note_sent", json!({"text": note}));
                 // The answer to it takes a moment to begin.
                 settled_at = now + NOTE_AFTER;
                 active_at = now;
-                if session.control(now, LiveControl::Text(note)).map_err(|e| failed(&e))?.is_break() {
+                if session
+                    .control(now, LiveControl::Text(note))
+                    .map_err(|e| failed(&e))?
+                    .is_break()
+                {
                     over.get_or_insert(Over::Provider("the session closed".to_owned()));
                 }
             }
@@ -765,7 +852,11 @@ where
                 active_at = now;
                 for audio in recent.drain(..).chain([bytes]) {
                     let media = LiveMedia::Audio(audio.into());
-                    if session.media(now, media).map_err(|e| failed(&e))?.is_break() {
+                    if session
+                        .media(now, media)
+                        .map_err(|e| failed(&e))?
+                        .is_break()
+                    {
                         over.get_or_insert(Over::Provider("the session closed".to_owned()));
                     }
                 }
@@ -820,7 +911,10 @@ where
                     flush(&mut heard, Up::Heard);
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
-                    trace.record("reply_ended", json!({"reply": reply, "status": format!("{status:?}")}));
+                    trace.record(
+                        "reply_ended",
+                        json!({"reply": reply, "status": format!("{status:?}")}),
+                    );
                     (replying, settled_at) = (false, now);
                     flush(&mut said, Up::Said);
                 }
@@ -842,7 +936,12 @@ where
                     played_at = Some(now);
                     io.play(&chunk.data, output_rate)?;
                 }
-                LiveEvent::ToolCall { reply, call, name, arguments } => {
+                LiveEvent::ToolCall {
+                    reply,
+                    call,
+                    name,
+                    arguments,
+                } => {
                     flush(&mut heard, Up::Heard);
                     active_at = now;
                     next_call += 1;
@@ -855,16 +954,19 @@ where
                     });
                 }
                 LiveEvent::Usage { usage, .. } => {
-                    trace.record("usage", json!({
-                        "input_tokens": usage.input_tokens,
-                        "output_tokens": usage.output_tokens,
-                        "input_audio_tokens": usage.input_audio_tokens,
-                        "output_audio_tokens": usage.output_audio_tokens,
-                        "input_text_tokens": usage.input_text_tokens,
-                        "output_text_tokens": usage.output_text_tokens,
-                        "input_cached_tokens": usage.input_cached_tokens,
-                        "session_seconds": usage.session_time.map(|time| time.as_secs_f64()),
-                    }));
+                    trace.record(
+                        "usage",
+                        json!({
+                            "input_tokens": usage.input_tokens,
+                            "output_tokens": usage.output_tokens,
+                            "input_audio_tokens": usage.input_audio_tokens,
+                            "output_audio_tokens": usage.output_audio_tokens,
+                            "input_text_tokens": usage.input_text_tokens,
+                            "output_text_tokens": usage.output_text_tokens,
+                            "input_cached_tokens": usage.input_cached_tokens,
+                            "session_seconds": usage.session_time.map(|time| time.as_secs_f64()),
+                        }),
+                    );
                     tell(Up::Usage(format!("{usage:?}")));
                 }
                 // A refusal need not end the session: the link's end says so.
@@ -890,7 +992,6 @@ where
         }
     }
 }
-
 
 #[cfg(all(test, unix))]
 mod tests;
