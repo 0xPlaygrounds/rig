@@ -18,7 +18,7 @@ use rig_harness_test_support::scratch_dir;
 use serde_json::json;
 
 use super::agent::{Agent, camera, fox, glows, in_rig, run, sees_as_in, touches};
-use super::fox::{Person, calls_33, example};
+use super::fox::{Person, calls_33, costs, example};
 use super::until;
 use crate::act::unchanged;
 use crate::desk::Place;
@@ -173,7 +173,7 @@ fn a_mac_is_used_until_someone_touches_it() {
         key: Some("ctrl+alt+cmd+space"),
     };
     let told = scratch.join("told");
-    let rig = in_a_terminal(&scratch, &told);
+    let rig = in_a_terminal(&scratch, &[format!("RIG_FOX_TOLD={}", told.display())]);
     calls_33(&Host, &person, ("mac", &told), &nudge);
     // Its terminal goes, and she with it.
     assert!(rig.is_some_and(|mut rig| rig.kill().is_ok() && rig.wait().is_ok()));
@@ -182,12 +182,46 @@ fn a_mac_is_used_until_someone_touches_it() {
     fs::remove_dir_all(&scratch).ok();
 }
 
+/// Rig in a terminal, with her and without.
+#[test]
+fn what_the_fox_costs() {
+    if std::env::var_os("RIG_DESKTOP").is_none() {
+        println!("skipped: it takes over the screen; RIG_DESKTOP=required runs it");
+        return;
+    }
+    let _screen = lock(&SCREEN);
+    for (kind, fox) in [
+        ("a terminal alone", false),
+        ("a terminal and the fox", true),
+    ] {
+        let scratch = scratch_dir("costs");
+        let rig = Mutex::new(None);
+        let start = |keeps: &[String]| {
+            let mut keeps = keeps.to_vec();
+            keeps.extend((!fox).then(|| "RIG_NO_FOX=1".to_owned()));
+            *lock(&rig) = in_a_terminal(&scratch, &keeps);
+        };
+        let pid = || {
+            let example = example();
+            let found = run(&Host, "/usr/bin/pgrep", &["-x", "fox"]);
+            println!("{} runs as {found}", example.display());
+            found.lines().next()?.trim().parse().ok()
+        };
+        costs(kind, &start, &scratch.join("stalls"), &pid);
+        if let Some(rig) = lock(&rig).as_mut() {
+            assert!(rig.kill().is_ok() && rig.wait().is_ok());
+        }
+        thread::sleep(Duration::from_secs(2));
+        fs::remove_dir_all(&scratch).ok();
+    }
+}
+
 /// The example in a terminal, as Rig runs on a Mac.
-fn in_a_terminal(scratch: &Path, told: &Path) -> Option<Child> {
+fn in_a_terminal(scratch: &Path, keeps: &[String]) -> Option<Child> {
     let line = format!(
-        "stty rows 40 cols 120; RIG_HOME='{}' RIG_FOX_TOLD='{}' exec '{}'",
+        "stty rows 40 cols 120; RIG_HOME='{}' {} exec '{}'",
         scratch.join("home").display(),
-        told.display(),
+        keeps.join(" "),
         example().display()
     );
     let started = Command::new("/usr/bin/script")
