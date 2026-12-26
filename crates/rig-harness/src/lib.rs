@@ -62,7 +62,7 @@ pub mod workspace;
 pub use describe::run;
 pub use load::{
     AppKeepsExt, Keeps, Loaded, PluginEntity, PluginSource, PluginSystems, ProvidedBy, Provides,
-    SavedAs, check_stages_at_start, load, stage_conflicts,
+    SavedAs, check_stages_at_start, load, load_named, stage_conflicts,
 };
 
 use bevy::MinimalPlugins;

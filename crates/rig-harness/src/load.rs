@@ -256,6 +256,7 @@ fn systems(
 /// }
 /// ```
 pub struct Loaded<P> {
+    name: Option<&'static str>,
     package: &'static str,
     source: &'static str,
     plugin: PhantomData<fn() -> P>,
@@ -266,16 +267,27 @@ impl<P> Loaded<P> {
     /// it, such as `path /home/me/.rig/plugins/viz` or `version 0.3`.
     pub const fn new(package: &'static str, source: &'static str) -> Self {
         Self {
+            name: None,
             package,
             source,
             plugin: PhantomData,
         }
     }
+
+    /// Sets the `Name` component recorded on this plugin's entity instead of
+    /// `Plugin::name`, keeping Bevy's `is_plugin_added::<P>()` lookup intact.
+    pub const fn named(mut self, name: &'static str) -> Self {
+        self.name = Some(name);
+        self
+    }
 }
 
 impl<P: Plugin + Default> Plugin for Loaded<P> {
     fn build(&self, app: &mut App) {
-        load::<P>(app, self.package, self.source);
+        match self.name {
+            Some(name) => load_named::<P>(app, name, self.package, self.source),
+            None => load::<P>(app, self.package, self.source),
+        }
     }
 }
 
@@ -285,10 +297,21 @@ impl<P: Plugin + Default> Plugin for Loaded<P> {
 /// plugin's `build`, its entity is [`ProvidedBy`] that plugin, which is how
 /// a plugin adds one it needs so the running agent shows who added it.
 pub fn load<P: Plugin + Default>(app: &mut App, package: &str, source: &str) {
+    load_with::<P>(app, None, package, source);
+}
+
+/// Like [`load`], but records `name` as the plugin entity's `Name` while
+/// leaving `Plugin::name` unchanged for Bevy's plugin registration checks.
+pub fn load_named<P: Plugin + Default>(app: &mut App, name: &str, package: &str, source: &str) {
+    load_with::<P>(app, Some(name), package, source);
+}
+
+fn load_with<P: Plugin + Default>(app: &mut App, name: Option<&str>, package: &str, source: &str) {
     if app.is_plugin_added::<P>() {
         return;
     }
     let plugin = P::default();
+    let entity_name = name.unwrap_or_else(|| plugin.name()).to_owned();
     let source = PluginSource {
         package: package.to_owned(),
         source: source.to_owned(),
@@ -296,9 +319,7 @@ pub fn load<P: Plugin + Default>(app: &mut App, package: &str, source: &str) {
     // A plugin loaded in another's `build` ends the other's attribution,
     // which resumes once this one is built.
     let outer = stop_attributing(app.world_mut());
-    let mut entity = app
-        .world_mut()
-        .spawn((Name::new(plugin.name().to_owned()), source));
+    let mut entity = app.world_mut().spawn((Name::new(entity_name), source));
     if let Some(outer) = outer {
         entity.insert(ProvidedBy(outer));
     }

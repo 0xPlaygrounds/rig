@@ -33,10 +33,17 @@ use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 /// [`built_in_plugins!`](crate::built_in_plugins) lists it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuiltIn {
-    /// Its type's path, such as `rig_tui::TuiPlugin`, which names it.
+    /// Its permanent settings identifier, such as `rig_tui::TuiPlugin`.
     pub plugin: &'static str,
-    /// The crate it is in.
+    /// Its permanent settings branch name, such as `rig-tui`, used in
+    /// `[plugins] off` and as the plugin's logical crate label.
     pub krate: &'static str,
+    /// The Cargo package that provides this plugin, such as `rig-plugins`.
+    pub package: &'static str,
+    /// The Rust type path inside `package`, such as `rig_plugins::watch::WatchPlugin`.
+    pub type_path: &'static str,
+    /// The Cargo features of `package` required to compile this plugin.
+    pub features: &'static [&'static str],
     /// A short name for people, such as `Terminal view`.
     pub name: &'static str,
     /// Whether it runs unless the user's settings turn it off.
@@ -108,194 +115,245 @@ fn check_target(builtin: Option<&BuiltIn>) -> Result<(), Error> {
 }
 
 /// Calls the macro `$then` with every one of rig's own plugins, in the
-/// order the agent adds them: whether it is on by default, its type, its
-/// crate, its short name, the `target_os` values it builds
-/// on (none for every one), what goes without it when that takes away the
-/// way back, and what it adds.
+/// order the agent adds them: whether it is on by default, its permanent
+/// settings name, its Rust type path (`=>`), its permanent settings branch,
+/// its Cargo package, the Cargo features of that package it needs, its short
+/// name, the `target_os` values it builds on (none for every one), what goes
+/// without it when that takes away the way back, and what it adds.
 /// [`BUILT_IN`] is made from it, and so is a test's list of the defaults,
 /// so there is one list.
 #[macro_export]
 macro_rules! built_in_plugins {
     ($then:ident) => {
         $then! {
-            on rig_basics::prompt::DefaultPromptPlugin, "rig-basics",
+            on rig_basics::prompt::DefaultPromptPlugin => rig_basics::prompt::DefaultPromptPlugin,
+                "rig-basics", "rig-basics", [],
                 "System prompt", [], None,
                 "rig's own system prompt: one fixed text, so the prompt cache keeps it.";
-            on rig_basics::agents_md::AgentsMdPlugin, "rig-basics",
+            on rig_basics::agents_md::AgentsMdPlugin => rig_basics::agents_md::AgentsMdPlugin,
+                "rig-basics", "rig-basics", [],
                 "AGENTS.md files", [], None,
                 "The AGENTS.md files of the working directory and the directories above it up to \
 the repository root, and RIG_HOME/AGENTS.md, in the system prompt.";
-            on rig_basics::skills::SkillsPlugin, "rig-basics", "Skills", [], None,
+            on rig_basics::skills::SkillsPlugin => rig_basics::skills::SkillsPlugin,
+                "rig-basics", "rig-basics", [], "Skills", [], None,
                 "Skills: each SKILL.md in .rig/skills and .agents/skills (up to the repository \
 root), RIG_HOME/skills and ~/.agents/skills, listed in the system prompt for the \
 model to read, and /skill:<name>.";
-            on rig_basics::models::ModelsPlugin, "rig-basics", "Model picker", [], None,
+            on rig_basics::models::ModelsPlugin => rig_basics::models::ModelsPlugin,
+                "rig-basics", "rig-basics", [], "Model picker", [], None,
                 "/model, /effort and the model picker.";
-            on rig_basics::login::LoginPlugin, "rig-basics", "Sign-in", [], None,
+            on rig_basics::login::LoginPlugin => rig_basics::login::LoginPlugin,
+                "rig-basics", "rig-basics", [], "Sign-in", [], None,
                 "/login and /logout: the ChatGPT plan, and providers' API keys; the keys saved \
 with /login, which it loads at start; [login] app_name in settings.toml names the \
 app the sign-in pages return to.";
-            on rig_basics::models::defaults::DefaultsPlugin, "rig-basics",
+            on rig_basics::models::defaults::DefaultsPlugin => rig_basics::models::defaults::DefaultsPlugin,
+                "rig-basics", "rig-basics", [],
                 "Model defaults", [], None,
                 "The model and reasoning a new session starts with: [model] in settings.toml, \
 which the last choice rewrites.";
-            on rig_basics::sessions::SessionsPlugin, "rig-basics", "Sessions", [], None,
+            on rig_basics::sessions::SessionsPlugin => rig_basics::sessions::SessionsPlugin,
+                "rig-basics", "rig-basics", [], "Sessions", [], None,
                 "/new, /resume and /name, and the listing of this session that /resume in \
 other windows reads.";
-            off rig_basics::agent_picker::AgentPickerPlugin, "rig-basics",
+            off rig_basics::agent_picker::AgentPickerPlugin => rig_basics::agent_picker::AgentPickerPlugin,
+                "rig-basics", "rig-basics", [],
                 "Agent picker", [], None,
                 "/agents: this session's agents (forks, subagents), to show one. Forks and \
 Subagents add it.";
-            off rig_basics::sessions::forks::ForksPlugin, "rig-basics",
+            off rig_basics::sessions::forks::ForksPlugin => rig_basics::sessions::forks::ForksPlugin,
+                "rig-basics", "rig-basics", [],
                 "Forks and rewind", [], None,
                 "/tree (browse branches and /tree label), rewind (Alt+Up to an earlier message \
 of yours, then Enter), and /fork (extract an independent session). Adds the agent \
 picker.";
-            on rig_basics::compaction::CompactionPlugin, "rig-basics",
+            on rig_basics::compaction::CompactionPlugin => rig_basics::compaction::CompactionPlugin,
+                "rig-basics", "rig-basics", [],
                 "Compaction", [], None,
                 "Summarizing a conversation near the context window, and /compact.";
-            on rig_basics::telemetry::usage::UsagePlugin, "rig-basics", "Usage", [], None,
+            on rig_basics::telemetry::usage::UsagePlugin => rig_basics::telemetry::usage::UsagePlugin,
+                "rig-basics", "rig-basics", [], "Usage", [], None,
                 "What model calls cost, and /usage.";
-            on rig_traffic::TrafficPlugin, "rig-traffic", "Traffic log", [], None,
+            on rig_traffic::TrafficPlugin => rig_traffic::TrafficPlugin,
+                "rig-traffic", "rig-traffic", [], "Traffic log", [], None,
                 "Records nothing until --traffic-log or [traffic] log = true; then provider HTTP \
 in traffic.jsonl.";
-            on rig_basics::activity::ActivityPlugin, "rig-basics", "Activity", [], None,
+            on rig_basics::activity::ActivityPlugin => rig_basics::activity::ActivityPlugin,
+                "rig-basics", "rig-basics", [], "Activity", [], None,
                 "What the agent is doing, in the status line: writing, running tools or the \
 question it waits on.";
-            on rig_basics::activity::animation::WorkingAnimationPlugin, "rig-basics",
+            on rig_basics::activity::animation::WorkingAnimationPlugin => rig_basics::activity::animation::WorkingAnimationPlugin,
+                "rig-basics", "rig-basics", [],
                 "Working animation", [], None,
                 "The bars before what the agent is doing in the status line, moving while it \
 works, and the pulse of rig's mark in the welcome; [activity] animate = false in \
 settings.toml keeps them still. Off, the status has no bars and the mark is still.";
-            on rig_basics::coding_tools::ReadTool, "rig-basics", "Read tool", [], None,
+            on rig_basics::coding_tools::ReadTool => rig_basics::coding_tools::ReadTool,
+                "rig-basics", "rig-basics", [], "Read tool", [], None,
                 "The read tool.";
-            on rig_basics::coding_tools::EditTool, "rig-basics", "Edit tool", [], None,
+            on rig_basics::coding_tools::EditTool => rig_basics::coding_tools::EditTool,
+                "rig-basics", "rig-basics", [], "Edit tool", [], None,
                 "The edit tool.";
-            on rig_basics::coding_tools::WriteTool, "rig-basics", "Write tool", [], None,
+            on rig_basics::coding_tools::WriteTool => rig_basics::coding_tools::WriteTool,
+                "rig-basics", "rig-basics", [], "Write tool", [], None,
                 "The write tool.";
-            on rig_basics::coding_tools::ShellTool, "rig-basics", "Shell tool", [], None,
+            on rig_basics::coding_tools::ShellTool => rig_basics::coding_tools::ShellTool,
+                "rig-basics", "rig-basics", [], "Shell tool", [], None,
                 "The shell tool.";
-            on rig_basics::coding_tools::AttachPlugin, "rig-basics",
+            on rig_basics::coding_tools::AttachPlugin => rig_basics::coding_tools::AttachPlugin,
+                "rig-basics", "rig-basics", [],
                 "@file attachments", [], None,
                 "Files named as @path in what the user types go with the message.";
-            off rig_basics::redact::RedactPlugin, "rig-basics",
+            off rig_basics::redact::RedactPlugin => rig_basics::redact::RedactPlugin,
+                "rig-basics", "rig-basics", [],
                 "Secret redaction", [], None,
                 "API keys, tokens and private keys become placeholders (\u{2039}SECRET_1\u{203a}) \
 where they come in, so the model, logs and views never see them; a tool call \
 naming one runs with the real value. Without it nothing is redacted.";
-            on rig_basics::coding_tools::remote::RemoteHostsPlugin, "rig-basics",
+            on rig_basics::coding_tools::remote::RemoteHostsPlugin => rig_basics::coding_tools::remote::RemoteHostsPlugin,
+                "rig-basics", "rig-basics", [],
                 "Remote hosts", [], None,
                 "Paths written HOST:PATH reach the hosts [remote.hosts] in settings.toml names \
 (ssh, koh exec, ...); nothing without hosts.";
-            off rig_basics::approval::ApprovalPlugin, "rig-basics", "Approvals", [], None,
+            off rig_basics::approval::ApprovalPlugin => rig_basics::approval::ApprovalPlugin,
+                "rig-basics", "rig-basics", [], "Approvals", [], None,
                 "One question for every effect a plugin wants approved; nothing asks by default. \
 SubagentsPlugin adds it.";
-            off rig_basics::preview::PreviewPlugin, "rig-basics",
+            off rig_basics::preview::PreviewPlugin => rig_basics::preview::PreviewPlugin,
+                "rig-basics", "rig-basics", [],
                 "Change preview", [], None,
                 "What a tool call would change on disk, before it runs, for gates that ask \
 (Preview).";
-            on rig_basics::reload::ReloadPlugin, "rig-basics", "Reload", [],
+            on rig_basics::reload::ReloadPlugin => rig_basics::reload::ReloadPlugin,
+                "rig-basics", "rig-basics", [], "Reload", [],
                 Some("/reload, so a change applies only when rig starts again"),
                 "/reload, which rebuilds the agent when the plugins settings.toml turns on or a \
 plugin crate changed, and restarts it. Without it the agent runs as it started.";
-            on rig_basics::reload::update::UpdatePlugin, "rig-basics", "Update", [], None,
+            on rig_basics::reload::update::UpdatePlugin => rig_basics::reload::update::UpdatePlugin,
+                "rig-basics", "rig-basics", [], "Update", [], None,
                 "/update, which reinstalls rig with cargo, builds the agent with it and restarts \
 on the same session. `rig update` in a shell works without it.";
-            on rig_basics::reload::plugins::PluginsPlugin, "rig-basics",
+            on rig_basics::reload::plugins::PluginsPlugin => rig_basics::reload::plugins::PluginsPlugin,
+                "rig-basics", "rig-basics", [],
                 "Plugins picker", [],
                 Some("/plugins itself"),
                 "/plugins: every plugin, on and off, to turn on and off; leaving with changes \
 asks whether to rebuild the agent now or at the next start.";
-            on rig_basics::BasicCommandsPlugin, "rig-basics", "Help and quit", [], None,
+            on rig_basics::BasicCommandsPlugin => rig_basics::BasicCommandsPlugin,
+                "rig-basics", "rig-basics", [], "Help and quit", [], None,
                 "/help and /quit.";
-            on rig_basics::welcome::WelcomePlugin, "rig-basics", "Welcome", [], None,
+            on rig_basics::welcome::WelcomePlugin => rig_basics::welcome::WelcomePlugin,
+                "rig-basics", "rig-basics", [], "Welcome", [], None,
                 "The welcome at the top of the transcript: rig's mark, its version, the model and \
 the project's directory. Never sent to the model.";
-            off rig_inspect::InspectPlugin, "rig-inspect", "Inspect tool", [], None,
+            off rig_inspect::InspectPlugin => rig_inspect::InspectPlugin,
+                "rig-inspect", "rig-inspect", [], "Inspect tool", [], None,
                 "The inspect tool, with which the agent reads its own running world through Bevy \
 Remote.";
-            on rig_basics::print::PrintPlugin, "rig-basics", "Print mode", [], None,
+            on rig_basics::print::PrintPlugin => rig_basics::print::PrintPlugin,
+                "rig-basics", "rig-basics", [], "Print mode", [], None,
                 "-p and --json: answers one prompt, or what is piped in, and drives the agent with \
 JSON lines on stdin and stdout; the front of every run that is not on an \
 interactive terminal.";
-            on rig_tui::TuiPlugin, "rig-tui", "Terminal view", [],
+            on rig_tui::TuiPlugin => rig_tui::TuiPlugin,
+                "rig-tui", "rig-tui", [], "Terminal view", [],
                 Some("the terminal view, leaving only -p and piped prompts"),
                 "The terminal view, the front of a run on an interactive terminal. Without it the \
 agent answers -p or what is piped in, and says so when started on a terminal.";
-            off rig_tui::WindowPlugin, "rig-tui", "Window view", ["linux"], None,
+            off rig_tui::WindowPlugin => rig_tui::WindowPlugin,
+                "rig-tui", "rig-tui", ["window"], "Window view", ["linux"], None,
                 "The terminal view in a window of its own: the same screen, keys and plugins. \
 With it, `rig` on a terminal of a graphical desktop opens the window, `rig --window` \
 opens it without a terminal, and `rig --terminal` stays in the terminal. Needs the \
 terminal view; builds the window and GPU stack only when on.";
-            on rig_tui::status::StatusLinePlugin, "rig-tui", "Status line", [], None,
+            on rig_tui::status::StatusLinePlugin => rig_tui::status::StatusLinePlugin,
+                "rig-tui", "rig-tui", [], "Status line", [], None,
                 "The status line under the input: the model, what the agent is doing, what the \
 session spends. Off, that row stays empty. [status] hide in settings.toml names the \
 parts it leaves out, such as [\"cost\", \"cache\"].";
-            on rig_tui::hints::KeyHintsPlugin, "rig-tui", "Key hints", [], None,
+            on rig_tui::hints::KeyHintsPlugin => rig_tui::hints::KeyHintsPlugin,
+                "rig-tui", "rig-tui", [], "Key hints", [], None,
                 "The keys an empty input lists over its text: Enter sends, / commands, @ files \
 and the rest, or while a turn runs, Enter steers and Esc stops. Off, that row is empty; \
 the keys out of a question, a panel or an earlier prompt still show.";
-            on rig_tui::title::TerminalTitlePlugin, "rig-tui", "Terminal title", [], None,
+            on rig_tui::title::TerminalTitlePlugin => rig_tui::title::TerminalTitlePlugin,
+                "rig-tui", "rig-tui", [], "Terminal title", [], None,
                 "The terminal's title (rig · working, needs you, error or idle) and the prompt \
 marks around each turn that let a terminal jump between prompts; [title] \
 mark_nonce_env names the variable holding the shell's mark nonce.";
-            on rig_tui::sticky::StickyPromptPlugin, "rig-tui", "Sticky prompt", [], None,
+            on rig_tui::sticky::StickyPromptPlugin => rig_tui::sticky::StickyPromptPlugin,
+                "rig-tui", "rig-tui", [], "Sticky prompt", [], None,
                 "Pins the most recent user message scrolled above the top of the transcript \
 over its top row, and hides it whenever that message is visible on screen.";
-            off rig_fold::FoldPlugin, "rig-fold", "Folded output", [], None,
+            off rig_fold::FoldPlugin => rig_fold::FoldPlugin,
+                "rig-fold", "rig-fold", [], "Folded output", [], None,
                 "Folded tool output in the terminal view: a finished call shows its first and last \
 lines, and Ctrl+O ([fold] key) shows the selected call, or every call, whole. Off, \
 every call is drawn whole.";
-            off rig_basics::budget::BudgetPlugin, "rig-basics", "Budget", [], None,
+            off rig_basics::budget::BudgetPlugin => rig_basics::budget::BudgetPlugin,
+                "rig-basics", "rig-basics", [], "Budget", [], None,
                 "A budget for what the session spends: [budget] usd and tokens in settings.toml, \
 and /budget.";
-            off rig_basics::subagents::SubagentsPlugin, "rig-basics", "Subagents", [], None,
+            off rig_basics::subagents::SubagentsPlugin => rig_basics::subagents::SubagentsPlugin,
+                "rig-basics", "rig-basics", [], "Subagents", [], None,
                 "Subagents: the task, message and wait tools, with which the agent starts other \
 agents, messages them and waits on their reports. Adds the agent picker.";
-            off rig_basics::telemetry::effect_log::EffectLogPlugin, "rig-basics",
+            off rig_basics::telemetry::effect_log::EffectLogPlugin => rig_basics::telemetry::effect_log::EffectLogPlugin,
+                "rig-basics", "rig-basics", [],
                 "Effect log", [], None,
                 "The effect log: every model call, tool call and message, as a record in the \
 session's effects.jsonl.";
-            off rig_basics::telemetry::diagnostics::DiagnosticsPlugin, "rig-basics",
+            off rig_basics::telemetry::diagnostics::DiagnosticsPlugin => rig_basics::telemetry::diagnostics::DiagnosticsPlugin,
+                "rig-basics", "rig-basics", [],
                 "Diagnostics", [], None,
                 "The warnings and errors the agent logs, kept as data for the inspect tool.";
-            off rig_mcp_client::McpPlugin, "rig-mcp-client", "MCP servers", [], None,
+            off rig_mcp_client::McpPlugin => rig_mcp_client::McpPlugin,
+                "rig-mcp-client", "rig-mcp-client", [], "MCP servers", [], None,
                 "MCP servers: those of RIG_HOME/mcp.json and the project's .rig/mcp.json, their \
 tools as <server>__<tool>, and /mcp.";
             // Off: rig trusts a project's MCP servers as it trusts its other files.
-            off rig_mcp_client::approval::McpApprovalPlugin, "rig-mcp-client",
+            off rig_mcp_client::approval::McpApprovalPlugin => rig_mcp_client::approval::McpApprovalPlugin,
+                "rig-mcp-client", "rig-mcp-client", [],
                 "MCP approval", [], None,
                 "With McpPlugin on, asks before a server of the project's .rig/mcp.json starts, \
 and again once its entry changes: /mcp approve and /mcp deny.";
-            off rig_acp::AcpPlugin, "rig-acp", "Editor protocol (ACP)", [], None,
+            off rig_acp::AcpPlugin => rig_acp::AcpPlugin,
+                "rig-acp", "rig-acp", [], "Editor protocol (ACP)", [], None,
                 "ACP: `rig acp` serves the Agent Client Protocol on stdin and stdout, so an editor \
 such as Zed uses rig, each session in a process of its own, with the MCP servers \
 the editor names, and /mcp.";
-            off rig_linear::LinearPlugin, "rig-linear", "Linear agent session", [], None,
+            off rig_linear::LinearPlugin => rig_linear::LinearPlugin,
+                "rig-linear", "rig-linear", [], "Linear agent session", [], None,
                 "Linear: with a token and --linear-issue or --linear-session, shows the run on \
 the issue as an agent session (its plan, notes, tool calls and result), with the \
 report_outcome tool. Without both it sends nothing.";
-            off rig_devlog::DevlogPlugin, "rig-devlog", "Cross-session devlog", [], None,
+            off rig_devlog::DevlogPlugin => rig_devlog::DevlogPlugin,
+                "rig-devlog", "rig-devlog", [], "Cross-session devlog", [], None,
                 "Devlog: persists devlog.md and state.json under an out-of-band Git ref \
 (refs/rig/devlog/<ISSUE> by default) with uncommitted WIP commits on sibling -wip refs, \
 restoring them on resume and syncing SessionPlan.";
-            off rig_bridge::BridgePlugin, "rig-bridge", "rig-bridge",
+            off rig_bridge::BridgePlugin => rig_bridge::BridgePlugin,
+                "rig-bridge", "rig-bridge", [], "rig-bridge",
                 ["linux", "macos"], None,
                 "Bridge: `claude-code/*`, `grok-build/*`, `antigravity/*`, `codex/*`, `muse/*` \
 and `copilot-cli/*` models answered by the `claude`, `grok`, `agy`, `codex`, `muse` and `copilot` \
 programs with their own sign-ins, each run for inference alone: none of its tools, instructions \
 or memory, and rig's tools over MCP.";
-            off rig_watch::WatchPlugin, "rig-watch", "rig-watch", [], None,
+            off rig_watch::WatchPlugin => rig_watch::WatchPlugin,
+                "rig-watch", "rig-watch", [], "rig-watch", [], None,
                 "The watch tool and /watch: the agent says which files it waits on (one there, \
 gone, or holding a text) and is woken with a message when one changes, and every few minutes \
 while none does, until it says it is done.";
-            off rig_db_sessions::DbSessionsPlugin, "rig-db-sessions", "Database sessions",
+            off rig_db_sessions::DbSessionsPlugin => rig_db_sessions::DbSessionsPlugin,
+                "rig-db-sessions", "rig-db-sessions", [], "Database sessions",
                 [], None,
                 "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
 [db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
 Nothing changes until one is named.";
-            off rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin,
-                "rig-hidden-desktop-wayland", "rig-hidden-desktop-wayland", ["linux"], None,
+            off rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin => rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin,
+                "rig-hidden-desktop-wayland", "rig-hidden-desktop-wayland", [],
+                "rig-hidden-desktop-wayland", ["linux"], None,
                 "Hidden Wayland desktop: the desktop and screen tools and /desktop, running GUI \
 apps and disposable Firefox profiles on an isolated headless Wayland compositor (sway) with \
 persistent virtual input, inline PNG screenshots, isolated clipboard, and crash-safe teardown.";
@@ -305,12 +363,16 @@ persistent virtual input, inline PNG screenshots, isolated clipboard, and crash-
 
 /// [`BUILT_IN`] from [`built_in_plugins!`](crate::built_in_plugins).
 macro_rules! built_in_table {
-    ($($state:ident $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
+    ($($state:ident $first:ident $(:: $rest:ident)* => $tfirst:ident $(:: $trest:ident)*,
+        $krate:literal, $package:literal, [$($feat:literal),*], $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal;)*) => {
         /// Every one of rig's own plugins, in the order the agent adds them.
         pub const BUILT_IN: &[BuiltIn] = &[$(BuiltIn {
             plugin: concat!(stringify!($first) $(, "::", stringify!($rest))*),
             krate: $krate,
+            package: $package,
+            type_path: concat!(stringify!($tfirst) $(, "::", stringify!($trest))*),
+            features: &[$($feat),*],
             name: $name,
             on: built_in_table!(@on $state),
             targets: &[$($os),*],
