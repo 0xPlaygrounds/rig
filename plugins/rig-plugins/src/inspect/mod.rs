@@ -99,10 +99,6 @@ pub struct ReadOnlyMethod;
 pub struct InspectPlugin;
 
 impl Plugin for InspectPlugin {
-    fn name(&self) -> &str {
-        "rig_inspect::InspectPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         app.ensure_plugin(RemotePlugin::default());
         let world = app.world_mut();

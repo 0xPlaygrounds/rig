@@ -22,7 +22,10 @@ macro_rules! on_by_default {
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         on_by_default!(@keep [$($kept)* (
             on_by_default!(@name concat!(stringify!($first) $(, "::", stringify!($rest))*) $(, $id)?),
-            |app: &mut App| rig_harness::load::<$first $(:: $rest)*>(app, $package, ""),
+            |app: &mut App| {
+                rig_harness::load::<$first $(:: $rest)*>(app, $package, "");
+                assert!(app.is_plugin_added::<$first $(:: $rest)*>());
+            },
         ),] $($more)*)
     };
     (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $package:literal,

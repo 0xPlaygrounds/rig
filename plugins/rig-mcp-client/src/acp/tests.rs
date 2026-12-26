@@ -39,10 +39,15 @@ mod lifecycle;
 
 #[test]
 fn acp_keeps_its_settings_name_and_adds_only_the_mcp_core() {
-    assert_eq!(AcpPlugin.name(), "rig_acp::AcpPlugin");
     let mut app = App::new();
-    app.insert_resource(Settings::from_toml(""))
-        .add_plugins(AcpPlugin);
+    app.insert_resource(Settings::from_toml(""));
+    rig_harness::load::<AcpPlugin>(&mut app, "rig-mcp-client", "");
+    assert!(app.is_plugin_added::<AcpPlugin>());
+    let entity = app.world().resource::<PluginEntity<AcpPlugin>>().entity();
+    assert_eq!(
+        app.world().get::<Name>(entity).map(Name::as_str),
+        Some("rig_acp::AcpPlugin")
+    );
     assert!(app.is_plugin_added::<crate::McpCorePlugin>());
     assert!(!app.is_plugin_added::<crate::McpPlugin>());
     assert!(!app.is_plugin_added::<crate::approval::McpApprovalPlugin>());

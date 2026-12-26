@@ -147,10 +147,6 @@ impl Persistence {
 struct DevlogStarting;
 
 impl Plugin for DevlogPlugin {
-    fn name(&self) -> &str {
-        "rig_devlog::DevlogPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         let override_settings = app.world().get_resource::<DevlogSettings>().cloned();
         app.add_setting::<DevlogSettings>("devlog");

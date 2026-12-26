@@ -464,10 +464,6 @@ impl Linear {
 }
 
 impl Plugin for LinearPlugin {
-    fn name(&self) -> &str {
-        "rig_linear::LinearPlugin"
-    }
-
     fn build(&self, app: &mut App) {
         app.add_flag(
             Flag::new(
