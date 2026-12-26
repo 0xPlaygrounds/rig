@@ -1,0 +1,51 @@
+//! The fox as a desk toy: an ordinary Bevy window of Rig's own app, drawn by a camera of its own.
+//!
+//! - The system's part (`linux::toy` or `macos::toy`) gives [`FoxWindow`] a surface above all others,
+//!   and Bevy's own input messages for it.
+//! - `toy::body` draws her and moves her: the pixel fox, her eyes, a drag, and the line beside her.
+//! - `face` decides what there is to see, [`Shown`], and does what [`Did`] says.
+//!
+//! Each part knows the others only by the types here.
+
+use bevy_ecs::prelude::*;
+
+use crate::fox::Look;
+
+/// The size of her window, in logical pixels: she is at its middle, and the line has room at either
+/// side of her. It never changes, so her surface is made once.
+pub const WINDOW: [f32; 2] = [936.0, 56.0];
+
+/// On the entity of her Bevy `Window`, which `face` spawns: transparent, without a frame, not focused
+/// and [`WINDOW`] in size.
+///
+/// - `Window::position` is `WindowPosition::At` its place among all screens, in physical pixels.
+///   `toy::body` sets it as she is dragged, and the system's part puts her there. The system's part
+///   sets the first one, in the bottom right corner of the screen the person is at.
+/// - `Window::focused` says whether she has the keys. The system's part gives them to her while
+///   [`Look::beside`] is the line, and else gives them back to the program that had them.
+/// - It has Bevy's `RawHandleWrapper` while there is a surface. Without one she is not drawn.
+#[derive(Component, Debug, Default)]
+pub struct FoxWindow;
+
+/// What there is to see of her. Set by `face` alone.
+#[derive(Resource, Debug, Clone, PartialEq, Eq)]
+pub struct Shown(pub Look);
+
+/// Where her window takes the mouse, in logical pixels from its top left. Clicks elsewhere reach what
+/// is under it. Set by `toy::body` alone.
+#[derive(Component, Debug, Clone, PartialEq, Default)]
+pub struct Solid(pub Vec<bevy::math::Rect>);
+
+/// Where the mouse is among all screens, in physical pixels, when the system says so without being
+/// asked again and again. Set by the system's part alone.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
+pub struct Mouse(pub Option<bevy::math::Vec2>);
+
+/// What the person did to her.
+#[derive(Message, Debug, Clone, PartialEq, Eq)]
+pub enum Did {
+    /// Clicked her, which a drag is not, or pressed her key.
+    Called,
+    /// Ended the line, once the key that ended it is up: with what was written, or none for Escape.
+    Wrote(Option<String>),
+}

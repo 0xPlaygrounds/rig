@@ -41,6 +41,8 @@ mod screen;
 mod tests;
 #[cfg(target_os = "linux")]
 mod tool;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod toy;
 #[cfg(target_os = "linux")]
 mod view;
 #[cfg(target_os = "linux")]
