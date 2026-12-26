@@ -26,6 +26,17 @@ const TUI: &str = "rig_tui::TuiPlugin";
 /// the window, renderer and font crates build only with it.
 const WINDOW: &str = "rig_tui::WindowPlugin";
 
+/// Bundled plugins use their module's feature. The window view is the
+/// one feature-gated plugin at a crate root.
+fn feature(plugin: &BuiltIn) -> Option<String> {
+    match (plugin.krate, area(plugin.plugin)) {
+        ("rig-plugins" | "rig-workflow", Some(module)) => Some(module.replace('_', "-")),
+        ("rig-mcp-client", Some("acp")) => Some("acp".to_owned()),
+        _ if plugin.plugin == WINDOW => Some("window".to_owned()),
+        _ => None,
+    }
+}
+
 /// The generated package's name, and so its binary's.
 pub const PACKAGE: &str = "rig-harness-agent";
 
@@ -500,14 +511,10 @@ fn manifest(
     );
     let mut built_ins = BTreeMap::<String, BTreeSet<String>>::new();
     for plugin in built(plugins) {
-        let features = built_ins.entry(plugin.krate.to_owned()).or_default();
-        let feature = match (plugin.krate, area(plugin.plugin)) {
-            ("rig-plugins" | "rig-workflow", module) => module,
-            ("rig-mcp-client", Some("acp")) => Some("acp"),
-            _ if plugin.plugin == WINDOW => Some("window"),
-            _ => None,
-        };
-        features.extend(feature.map(str::to_owned));
+        built_ins
+            .entry(plugin.krate.to_owned())
+            .or_default()
+            .extend(feature(plugin));
     }
     // Fold can depend on rig-tui without registering the terminal view.
     if built_ins.contains_key("rig-tui")

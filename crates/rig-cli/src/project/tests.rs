@@ -4,7 +4,7 @@
 )]
 
 use crate::LONG_VERSION;
-use crate::test_support::{TempDir, TempHome, manifest_at};
+use crate::test_support::{TempDir, TempHome, manifest_at, need, need_ok};
 use rig_harness_protocol::config::SettingsFile;
 
 use super::*;
@@ -50,6 +50,24 @@ fn the_core_crates_are_rig_harness_and_its_rig_dependencies() {
             .collect();
     core.insert("rig-harness".to_owned());
     assert_eq!(core, CORE_CRATES.map(str::to_owned).into());
+}
+
+#[test]
+fn plugin_features_match_their_manifests() {
+    let root = checkout();
+    for plugin in BUILT_IN {
+        let dir = need!(crate_dir(&root, plugin.krate), "{} missing", plugin.krate);
+        let manifest = need_ok!(Manifest::read(&dir));
+        let module = if plugin.plugin == WINDOW {
+            Some("window")
+        } else {
+            area(plugin.plugin)
+        };
+        let declared = module
+            .map(|name| name.replace('_', "-"))
+            .filter(|name| manifest.item(&["features", name]).is_some());
+        assert_eq!(feature(plugin), declared, "{}", plugin.plugin);
+    }
 }
 
 #[test]
