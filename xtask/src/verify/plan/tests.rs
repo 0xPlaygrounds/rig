@@ -62,7 +62,7 @@ fn the_harness_and_each_bundle_select_the_merged_features() {
     let harness = planned(&["crates/rig-harness/src/lib.rs"]);
     for (package, module) in [
         ("rig-plugins", "watch/mod.rs"),
-        ("rig-issues", "linear/mod.rs"),
+        ("rig-linear", "linear/mod.rs"),
         ("rig-workspaces", "plugin/mod.rs"),
         ("rig-mcp-client", "acp.rs"),
     ] {
@@ -627,7 +627,7 @@ fn a_facade_or_cassette_test_run_is_split_in_three_shards() {
     assert_eq!(Shards::of(&tests_of("rig-cassette")), Shards::Three);
     assert_eq!(Shards::of(&full(&checks::all())), Shards::Three);
     assert_eq!(Shards::of(&BTreeMap::new()), Shards::One);
-    let plugin = planned(&["plugins/rig-issues/src/linear/mod.rs"]);
+    let plugin = planned(&["plugins/rig-linear/src/linear/mod.rs"]);
     assert!(plugin.contains_key("tests"), "{plugin:?}");
     assert_eq!(Shards::of(&plugin), Shards::One);
     assert_eq!(Shards::Three.names(), ["1/3", "2/3", "3/3"]);

@@ -6,12 +6,12 @@
 //! (`--linear-issue`, `--linear-session` or their variables). A person's
 //! messages and stops reach the run through a port it opens for Linear's
 //! webhooks, which whatever receives them forwards. The
-//! [Linear guide](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-issues/linear.md)
+//! [Linear guide](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-linear/linear.md)
 //! lists the settings, the plan file and what is sent and heard when.
 //!
 //! ```no_run
 //! use rig_harness::prelude::*;
-//! use rig_issues::linear::LinearPlugin;
+//! use rig_linear::linear::LinearPlugin;
 //!
 //! let mut app = App::new();
 //! app.insert_resource(Secrets::from_iter([("linear", "lin_api_…")]))

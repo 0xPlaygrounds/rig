@@ -129,7 +129,7 @@ fn a_home_without_plugins_builds_exactly_rigs_defaults() {
     for name in ["rig-memory", "rig-reqwest", "rig-tui", "rig-basics"] {
         assert!(used.contains(name), "{name} is used");
     }
-    assert!(!used.contains("rig-issues") && !used.contains("rig-agent"));
+    assert!(!used.contains("rig-linear") && !used.contains("rig-agent"));
     // No SQL driver in the default agent: the session stores come only
     // with rig-db-sessions.
     for sql in ["rig-db-sessions", "rig-sqlite", "rig-postgres"] {
@@ -256,7 +256,7 @@ fn areas_share_a_dependency_but_not_registrations() {
     let home = Home::at("/home/rig");
     let plugins = home_with(
         r#"[plugins]
-enable = ["rig_mcp_client::acp::AcpPlugin", "rig_plugins::watch::WatchPlugin", "rig_plugins::fold::FoldPlugin", "rig_issues::linear::LinearPlugin", "rig_issues::devlog::DevlogPlugin"]
+enable = ["rig_mcp_client::acp::AcpPlugin", "rig_plugins::watch::WatchPlugin", "rig_plugins::fold::FoldPlugin", "rig_linear::linear::LinearPlugin", "rig_linear::devlog::DevlogPlugin"]
 off = ["rig-tui", "rig-plugins/traffic"]"#,
     );
     assert!(plugins.is_ok(), "{plugins:?}");
@@ -276,7 +276,7 @@ off = ["rig-tui", "rig-plugins/traffic"]"#,
             .unwrap_or_default();
         for (package, features) in [
             ("rig-plugins", r#"["fold", "watch"]"#),
-            ("rig-issues", r#"["devlog", "linear"]"#),
+            ("rig-linear", r#"["devlog", "linear"]"#),
             ("rig-mcp-client", r#"["acp"]"#),
         ] {
             let mut lines = deps
@@ -344,7 +344,7 @@ fn the_checkout_patches_only_the_rig_dependencies_of_active_features() {
         ("rig_plugins::fold::FoldPlugin", "rig-tui", "rig-cassette"),
         ("rig_plugins::watch::WatchPlugin", "rig-plugins", "rig-tui"),
         ("rig_mcp_client::acp::AcpPlugin", "rig-basics", "rig-tui"),
-        ("rig_issues::linear::LinearPlugin", "rig-reqwest", "rig-tui"),
+        ("rig_linear::linear::LinearPlugin", "rig-reqwest", "rig-tui"),
     ] {
         let plugins = Plugins {
             on: vec![name.to_owned()],
@@ -368,7 +368,7 @@ fn checkout_patches_include_workspace_and_member_features_of_a_path_extra() {
 members = ["extra"]
 [workspace.dependencies]
 rig-plugins = { version = "1", default-features = false, features = ["traffic"] }
-workflow = { package = "rig-issues", version = "1", features = ["linear"] }
+workflow = { package = "rig-linear", version = "1", features = ["linear"] }
 "#,
     );
     let member = root.join("extra");
@@ -388,7 +388,7 @@ workflow = { workspace = true, optional = true }
     );
     assert!(
         inherited
-            .get("rig-issues")
+            .get("rig-linear")
             .is_some_and(|features| features.contains("linear"))
     );
     let plugins = only(&[extra("extra::Plugin", "extra", member)]);
@@ -400,7 +400,7 @@ workflow = { workspace = true, optional = true }
             "{text}"
         );
     }
-    assert!(!used.contains("rig-issues"));
+    assert!(!used.contains("rig-linear"));
 }
 
 #[test]

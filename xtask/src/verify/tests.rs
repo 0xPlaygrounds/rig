@@ -143,7 +143,7 @@ fn full_covers_workspace_and_example_targets() {
         })
         .collect();
     assert!(bundles.contains("rig-mcp-client/acp"));
-    assert!(bundles.contains("rig-issues/linear"));
+    assert!(bundles.contains("rig-linear/linear"));
     assert!(bundles.contains("rig-plugins/watch"));
     for (check, expected) in [
         (clippy, &expected_harness),

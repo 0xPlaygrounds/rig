@@ -33,7 +33,7 @@ rig-plugins = { path = "../../plugins/rig-plugins", features = ["fold", "inspect
 rig-bridge = { path = "../../plugins/rig-bridge" }
 rig-computer-use = { path = "../../plugins/rig-computer-use" }
 rig-mcp-client = { path = "../../plugins/rig-mcp-client", features = ["acp"] }
-rig-issues = { path = "../../plugins/rig-issues", features = ["devlog", "linear"] }
+rig-linear = { path = "../../plugins/rig-linear", features = ["devlog", "linear"] }
 serde_json = { workspace = true }
 # Named by the derives of the plugin `rig plugin new` writes.
 bevy_reflect = { workspace = true }

@@ -1,5 +1,5 @@
 //! Shared components, resources and schedule sets through which companion
-//! plugins coordinate with an external session front such as `rig-issues/linear`.
+//! plugins coordinate with an external session front such as `rig-linear/linear`.
 //!
 //! A plugin spawns [`SessionLink`] entities to attach external links, writes
 //! [`SessionPlan`] to mirror live task progress, and reads [`ExternalSession`]
@@ -132,7 +132,7 @@ pub struct ExternalSession {
 /// the systems that flush final session updates, links and close requests to
 /// an external session on exit.
 ///
-/// An active external-session front (such as `rig-issues/linear`) configures this set
+/// An active external-session front (such as `rig-linear/linear`) configures this set
 /// in `Last` after [`RecordRedactSystems`](crate::redact::RecordRedactSystems);
 /// when no front is active, the set stays empty and ordering
 /// `.before(SessionCloseSystems)` is a no-op. The order holds only for writers
