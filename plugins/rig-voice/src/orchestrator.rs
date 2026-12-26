@@ -81,7 +81,7 @@ impl Plugin for OrchestratorPlugin {
 }
 
 /// What works for an orchestrator that is there, in any front.
-fn install(app: &mut App) {
+pub(crate) fn install(app: &mut App) {
     app.register_type::<Directed>()
         .register_type::<Resuming>()
         .init_resource::<Resuming>()
@@ -141,7 +141,7 @@ pub(crate) struct Directed;
 struct Resuming(bool);
 
 /// The live orchestrator.
-fn find(world: &mut World) -> Option<Entity> {
+pub(crate) fn find(world: &mut World) -> Option<Entity> {
     let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
     ORCHESTRATOR_ID.find_in(agents.iter(world))
 }
@@ -242,7 +242,7 @@ fn on_call(called: On<ToolCalled<Value>>, mut commands: Commands) {
 
 /// Does what the calls ask, where voice's are done.
 fn answer_calls(world: &mut World) {
-    // As for voice: the screen the rest of a terminal frame is for stays.
+    // As for a call: the screen the rest of a terminal frame is for stays.
     let typed = world.get_resource::<rig_tui::PendingInput>();
     if typed.is_some_and(|input| !input.0.is_empty()) {
         world.resource::<Wake>().wake();
@@ -257,11 +257,7 @@ fn answer_calls(world: &mut World) {
             continue;
         };
         let result = if me == Some(asked.agent) {
-            let rebuild = (asked.name == "run_command").then(|| rebuilds(&asked.arguments));
-            if let Some(asks) = rebuild.flatten() {
-                world.resource_mut::<Resuming>().0 = asks;
-            }
-            let said = tools::call_by(world, me, &asked.name, &asked.arguments);
+            let said = call(world, asked.agent, &asked.name, &asked.arguments);
             ToolResult::success(said.into())
         } else {
             ToolResult::failed(ToolExecutionError::other(
@@ -273,6 +269,16 @@ fn answer_calls(world: &mut World) {
         }
     }
     world.resource::<Wake>().wake();
+}
+
+/// Does a call of the orchestrator `me`, typed or spoken to. One that asks
+/// for a rebuild has it carry on after the restart.
+pub(crate) fn call(world: &mut World, me: Entity, name: &str, arguments: &Value) -> String {
+    let rebuild = (name == "run_command").then(|| rebuilds(arguments));
+    if let Some(asks) = rebuild.flatten() {
+        world.resource_mut::<Resuming>().0 = asks;
+    }
+    tools::call(world, me, name, arguments)
 }
 
 /// Whether a `run_command` call asks for a rebuild, or takes one back;

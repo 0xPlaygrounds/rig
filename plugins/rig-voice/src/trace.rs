@@ -1,6 +1,6 @@
 //! The voice session's debug trace: `voice/debug.jsonl` of the session's
 //! directory, one JSON object a line, each with `at_ms` (milliseconds since
-//! the Unix epoch) and `t` (what it is). It holds what the voice log leaves
+//! the Unix epoch) and `t` (what it is). It holds what 33's conversation leaves
 //! out: the session's settings and briefing, the microphone gate's
 //! decisions and levels, when replies began and sounded, tool results,
 //! usage, and the wire's frames without their audio. It is written from

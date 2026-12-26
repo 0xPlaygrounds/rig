@@ -1,0 +1,223 @@
+//! A call is a conversation with agent 33: what is said lands in it, and
+//! what comes in for 33 meanwhile is said on the line.
+use super::*;
+
+/// A session on a call with 33.
+fn on_call(fresh: bool, store: &MemoryStore) -> Result<(App, Receiver<()>, Entity), String> {
+    let (mut app, wakes) = open(store, fresh, true);
+    let me = orchestrator::find(app.world_mut()).ok_or("no 33")?;
+    Ok((app, wakes, me))
+}
+
+/// The live model's side does `up`.
+fn live(app: &mut App, up: Up) -> Result<(), String> {
+    let sent = app.world().resource::<Line>().0.send(up);
+    sent.map_err(|why| why.to_string())?;
+    app.update();
+    Ok(())
+}
+
+fn calls(name: &str, arguments: Value) -> Up {
+    Up::Call {
+        id: 1,
+        name: name.into(),
+        arguments: arguments.to_string(),
+    }
+}
+
+/// What was said to and by `agent`, a line each.
+fn said(world: &World, agent: Entity) -> String {
+    let said = tools::conversation(world, agent);
+    let lines: Vec<_> = said
+        .iter()
+        .map(|(who, text)| format!("{who}: {text}"))
+        .collect();
+    lines.join("\n")
+}
+
+/// 33 at work on a typed message, with something heard meanwhile.
+fn heard_during_a_turn(store: &MemoryStore) -> Result<(App, Receiver<()>, Entity), String> {
+    let (mut app, wakes, me) = on_call(true, store)?;
+    app.add_systems(
+        AgentPass,
+        rig_harness_test_support::hold_turn_calls.in_set(Stage::Gate),
+    );
+    app.world_mut().resource_mut::<Live>().phase = Phase::Connecting;
+    let typed = Deliver::new(me, "typed before", DeliveryMode::Steer);
+    app.world_mut().trigger(typed);
+    app.update();
+    live(&mut app, Up::Listening)?;
+    live(&mut app, Up::Heard("heard meanwhile".into()))?;
+    let world = app.world();
+    assert!(world.get::<ActiveTurn>(me).is_some());
+    let text = said(world, me);
+    assert!(text.contains("typed before"), "{text}");
+    assert!(!text.contains("heard meanwhile"), "{text}");
+    Ok((app, wakes, me))
+}
+
+#[test]
+fn what_is_said_is_kept_in_order_and_survives_a_restart() -> Result<(), String> {
+    let store = MemoryStore::default();
+    let (mut app, _, me) = on_call(true, &store)?;
+    live(&mut app, Up::Heard("how is the build".into()))?;
+    live(&mut app, calls("list_agents", json!({})))?;
+    live(&mut app, Up::Said("all green".into()))?;
+    live(&mut app, Up::Heard("thanks".into()))?;
+    let before = said(app.world(), me);
+    let places: Vec<_> = [
+        "User: how is the build",
+        "rig \"voice\": ",
+        "list_agents → Agents:",
+        "Agent: all green",
+        "User: thanks",
+    ]
+    .iter()
+    .map(|text| before.find(text))
+    .collect();
+    assert!(
+        places.iter().all(Option::is_some) && places.is_sorted(),
+        "{before}"
+    );
+    drop(app);
+
+    let (mut app, _, me) = on_call(false, &store)?;
+    app.update();
+    assert_eq!(said(app.world(), me), before);
+    // Nothing said is owed an answer, and the agent nobody used is there.
+    assert!(app.world().get::<ActiveTurn>(me).is_none());
+    roster::resolve(app.world_mut(), Some(1))?;
+    Ok(())
+}
+
+#[test]
+fn what_is_typed_or_told_to_33_is_said_on_the_line() -> Result<(), String> {
+    let (mut app, _, me) = on_call(true, &MemoryStore::default())?;
+    let typed = Deliver::new(me, "typed words", DeliveryMode::Steer);
+    let news = Deliver::new(me, "agent news", DeliveryMode::Steer);
+    app.world_mut().trigger(typed);
+    app.world_mut()
+        .trigger(news.with_author(Author::plugin(orchestrator::NAME)));
+    app.update();
+    app.update();
+    let world = app.world();
+    let told = notes(world);
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert_eq!(told.first().map(String::as_str), Some("typed words"));
+    assert!(
+        told.get(1)
+            .is_some_and(|note| note.starts_with(FROM_RIG) && note.ends_with("\nagent news")),
+        "{told:?}"
+    );
+    assert!(world.get::<ActiveTurn>(me).is_none());
+    let text = said(world, me);
+    let (first, second) = (text.find("User: typed words"), text.find("agent news"));
+    assert!(first.zip(second).is_some_and(|(a, b)| a < b), "{text}");
+    assert!(!text.contains("typed answer"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn with_no_call_what_is_typed_starts_a_turn() -> Result<(), String> {
+    let (mut app, wakes, me) = on_call(true, &MemoryStore::default())?;
+    live(&mut app, Up::Heard("said before".into()))?;
+    app.insert_resource(Live::default());
+    let typed = Deliver::new(me, "typed words", DeliveryMode::Steer);
+    app.world_mut().trigger(typed);
+    run_until(&mut app, &wakes, |world| {
+        said(world, me).contains("Agent: typed answer")
+    });
+    let text = said(app.world(), me);
+    assert!(text.contains("User: said before"), "{text}");
+    Ok(())
+}
+
+#[test]
+fn work_given_by_voice_is_33s_and_its_end_is_told_on_the_line() -> Result<(), String> {
+    let (mut app, wakes, me) = on_call(true, &MemoryStore::default())?;
+    let main = roster::resolve(app.world_mut(), Some(1))?;
+    let work = json!({"agent": 1, "text": "build it"});
+    live(&mut app, calls("send_prompt", work))?;
+    run_until(&mut app, &wakes, |world| {
+        said(world, me).contains("finished its turn")
+    });
+    let world = app.world();
+    let work = said(world, main);
+    assert!(work.starts_with("agent orchestrator"), "{work}");
+    assert!(work.contains("build it"), "{work}");
+    let told = notes(world);
+    let end = |note: &String| note.starts_with(FROM_RIG) && note.contains("compiled cleanly");
+    assert!(told.iter().any(end), "{told:?}");
+    assert!(world.get::<ActiveTurn>(me).is_none());
+    Ok(())
+}
+
+#[test]
+fn nothing_is_written_during_a_turn_and_a_closed_call_loses_nothing() -> Result<(), String> {
+    let (mut app, wakes, me) = heard_during_a_turn(&MemoryStore::default())?;
+    app.insert_resource(Live::default());
+    app.world_mut().trigger(StopTurn::new(me));
+    run_until(&mut app, &wakes, |world| {
+        said(world, me).contains("User: heard meanwhile")
+    });
+    assert!(app.world().get::<ActiveTurn>(me).is_none());
+    Ok(())
+}
+
+#[test]
+fn what_waits_for_a_turn_survives_a_restart() -> Result<(), String> {
+    let store = MemoryStore::default();
+    drop(heard_during_a_turn(&store)?);
+    let (mut app, wakes, me) = on_call(false, &store)?;
+    run_until(&mut app, &wakes, |world| {
+        said(world, me).contains("User: heard meanwhile")
+    });
+    assert_eq!(said(app.world(), me).matches("heard meanwhile").count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_switch_by_voice_is_not_told_again() -> Result<(), String> {
+    let (mut app, _, _) = on_call(true, &MemoryStore::default())?;
+    create(app.world_mut(), "api", 2)?;
+    multiplexer::select(app.world_mut(), 1);
+    app.update();
+    notes(app.world());
+    live(&mut app, calls("switch_agent", json!({"agent": 2})))?;
+    app.update();
+    assert_eq!(roster::selection(app.world()), "Selected: agent 2 (api).");
+    assert_eq!(notes(app.world()), Vec::<String>::new());
+    Ok(())
+}
+
+#[test]
+fn the_live_model_is_told_what_33_is_then_how_to_speak() -> Result<(), String> {
+    let (mut app, _, me) = on_call(true, &MemoryStore::default())?;
+    let world = app.world_mut();
+    let main = roster::resolve(world, Some(1))?;
+    let rules = PromptSection::new(PromptSection::ORDER_PROJECT, "rules", "Never push.");
+    world.spawn(rules);
+    let other = PromptSection::new(PromptSection::ORDER_ROLE, "other", "You are a tester.");
+    world.spawn((other, SectionOf(main)));
+    world
+        .entity_mut(me)
+        .insert(SystemPrompt("Own words.".into()));
+    let text = instructions(world, me, Some("Call me Sam."));
+    let places: Vec<_> = [
+        "Own words.",
+        "You are 33, the orchestrator",
+        "<rules>\nNever push.",
+        "You are on a call",
+        "Call me Sam.",
+        "Briefing",
+    ]
+    .iter()
+    .map(|part| text.find(part))
+    .collect();
+    assert!(
+        places.iter().all(Option::is_some) && places.is_sorted(),
+        "{text}"
+    );
+    assert!(!text.contains("You are a tester."), "{text}");
+    Ok(())
+}

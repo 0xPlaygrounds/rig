@@ -106,7 +106,7 @@ fn it_comes_first_is_shown_and_stays() -> Result<(), String> {
     assert_eq!(model(world, api).as_deref(), Some("test/coder"));
 
     // It stays open, and the agent beside a closed one is shown.
-    let refused = tools::call_by(world, Some(me), "close_agent", &json!({"agent": 33}));
+    let refused = tools::call(world, me, "close_agent", &json!({"agent": 33}));
     assert!(refused.contains("stays open"), "{refused}");
     multiplexer::select(world, 1);
     multiplexer::close(world, 1)?;
@@ -268,7 +268,7 @@ fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> 
     let id = world.get::<AgentId>(child).cloned().ok_or("no id")?;
     let status = |world: &mut World, sub: &str| {
         let args = json!({"agent": 1, "sub_agent": sub});
-        tools::call_by(world, Some(me), "agent_status", &args)
+        tools::call(world, me, "agent_status", &args)
     };
     for name in ["fix the parser", id.short()] {
         let said = status(world, name);
@@ -290,7 +290,7 @@ fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> 
     let world = app.world_mut();
     assert_eq!(said(world, me).matches("rewrite it?").count(), 1);
     let answer = json!({"choice": "yes"});
-    let answered = tools::call_by(world, Some(me), "answer_question", &answer);
+    let answered = tools::call(world, me, "answer_question", &answer);
     assert!(answered.contains("Answered."), "{answered}");
     Ok(())
 }

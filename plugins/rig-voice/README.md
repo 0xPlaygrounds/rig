@@ -1,8 +1,9 @@
 # rig-voice
 
-Voice control of the rig agent through a live model: OpenAI Realtime, Gemini
-Live or Grok Voice. An open microphone, toggled with a key, streams to the
-model; the model operates rig with a few general tools and speaks its answers.
+Talk to agent 33, the orchestrator, through a live model: OpenAI Realtime,
+Gemini Live or Grok Voice. An open microphone, toggled with a key, streams to
+the model, which speaks and listens as 33: it directs every agent with 33's
+tools and speaks its answers.
 
 **Status: working prototype, in development.** It is not yet a member of the
 rig workspace: it builds as a user plugin, outside the workspace lints and
@@ -21,8 +22,7 @@ rig plugin add rig_voice::VoicePlugin --path ~/.rig/plugins/rig-voice --crate ri
 
 `/reload`, then Ctrl+T opens and closes the microphone; the status line shows
 `● mic <provider>`. `/voice [on|off|openai|gemini|xai]` does the same and
-chooses the provider; `/voice log` shows the voice log's panel while the
-microphone is closed. The key is read from
+chooses the provider. The key is read from
 `RIG_HOME/auth/keys/<provider>.json` (`/login <provider>`), else
 `OPENAI_API_KEY`, `GEMINI_API_KEY` or `XAI_API_KEY`.
 
@@ -30,7 +30,7 @@ microphone is closed. The key is read from
 `xai_model`, `voice` (each provider speaks in a female voice unless one is
 named: marin, Kore, Ara), `key`, `barge_in` (keep listening while a reply plays:
 headphones), `echo_cancel` (the same on loudspeakers, below), `gate` (how loud the microphone must be to send, default 350),
-`instructions`, `mute`, `panel_width`, `debug`, `record`, and `clip` (a WAV
+`instructions`, `mute`, `debug`, `record`, and `clip` (a WAV
 file in the microphone's place, for tests).
 
 On loudspeakers the microphone hears the reply, so it is closed while one
@@ -51,14 +51,34 @@ instead, set `turn_detection = { type = "server_vad", silence_duration_ms = 700 
 under `[voice]`. This table replaces the default `audio.input.turn_detection`;
 Gemini and xAI ignore it.
 
-After interrupted replies or several utterances in a row, the operator gets
-one quiet-time note listing the requests and tools already called (`recovered`
-in the debug trace). An agent waiting on a question is blocked. The operator
-gets reminders at 30 seconds and two minutes if it remains unanswered.
+After interrupted replies or several utterances in a row, 33 gets one
+quiet-time note listing the requests and tools already called (`recovered` in
+the debug trace).
+
+## A call is a conversation with 33
+
+The microphone always goes to 33, whichever agent is on screen. The keyboard
+goes to the agent on screen. There is one conversation, 33's, saved with the
+session, whether you speak or type:
+
+- **During a call**, what you type to 33, and the news it is sent, goes to the
+  live model. A slash command still runs, and a message with an image still goes
+  to 33's own model. A turn 33 is in when the call starts finishes first, and
+  takes what is typed meanwhile.
+- **With no call**, 33 answers with its own model and knows what was said.
+- What was heard and said, and a line for each tool call, goes in 33's
+  conversation. Look at 33 to read it. What is said while a turn of 33 runs is
+  added when that turn ends.
+
+On connect the live model is told what 33's own model is (its instructions, the
+project's and yours from `AGENTS.md`), how to speak, `[voice] instructions`, the
+agents, the selection and the end of the conversation. It has 33's tools below,
+not the file, shell and web tools 33 has when you type: it gives that work to an
+agent.
 
 ## Numbered agents
 
-One operator stays on the line while several coding agents work. The first
+33 stays on the line while several coding agents work. The first
 is agent 1; there is no need to say a number when working with just one.
 Try “create an agent named api”, “switch to agent two”, “check the build”,
 “switch back to one”, and later “what is two doing?” Switching changes the
@@ -96,8 +116,8 @@ Looking at a sub-agent selects the top-level agent it belongs to for voice tasks
 
 ## 33, the orchestrator
 
-`VoicePlugin` includes `rig_voice::OrchestratorPlugin`, which also works alone,
-without a microphone. It adds agent 33: a normal agent you type to, first in the
+`VoicePlugin` needs `rig_voice::OrchestratorPlugin` and includes it; it also works
+alone, without a microphone. It adds agent 33: a normal agent you type to, first in the
 bar and on screen when a new session starts. It cannot be closed, and no other
 agent gets its number.
 
@@ -194,10 +214,10 @@ terminal keeps its existing shared editor.
 
 ## What the model can do
 
-- `send_prompt` requires `agent` and `text`. The operator supplies the number
+- `send_prompt` requires `agent` and `text`. 33 supplies the number
   intended when the person spoke, even if the view has since moved.
   The roster remembers the last recipient separately from the selection.
-  `stop_turn` also requires `agent`: asking the operator to be quiet should
+  `stop_turn` also requires `agent`: asking 33 to be quiet should
   leave agents working. `agent_status` and `read_conversation` take optional `agent`,
   defaulting to the selected agent. Status includes the last task,
   open or recent tools with arguments and the end of the latest reply.
@@ -207,12 +227,8 @@ terminal keeps its existing shared editor.
   the screen. A list shows the first 1,500 characters of each message, or
   the text around a search's match, and says how many there are; `message`
   (the number in brackets) and `from` read one message in parts of up to
-  6,000 characters, so a long answer or code block is read whole. A turn-end
-  note that cut an answer says so. On connect the model is briefed on the roster and selection,
-  the selected agent's latest messages and the end of the voice log.
-- `read_instructions` for the person's own `RIG_HOME/AGENTS.md`, by heading or search. A short background
-  file, `RIG_HOME/voice/background.md` (or `[voice] background`), is told to the model whole at each connect:
-  who the person is, how they work, the names it will hear.
+  6,000 characters, so a long answer or code block is read whole. News of
+  an answer that was cut says so.
 - `answer_question` with `question` (an id like `q7`), `choice` and/or `text`.
   Only a lone question can be answered without its id. `type_text` and
   `press_keys` operate on the screen at execution, not on a numbered root.
@@ -224,13 +240,9 @@ terminal keeps its existing shared editor.
 - History and the briefing identify Rig, plugin and agent messages by
   their recorded authors, even when the provider calls their role `user`.
   `look` reads the current input, but the status line is from the last draw.
-- Rig names the agent when its turn ends or fails, when it or one
-  of its sub-agents asks a question, and when the selection changes.
-
-What was heard, said and done is kept in `voice/log.jsonl` of the session's
-directory, apart from the agent's conversation, and shown in a panel on the
-right. It survives `/reload` and resuming the session, and its end briefs the
-next live session, which otherwise remembers nothing.
+- On a call too, 33 is told when work it gave ends, fails or asks a question.
+  Work you gave an agent yourself is not announced. The live model is also told,
+  silently, when you change the selection.
 
 ## Testing with a second voice
 
@@ -251,11 +263,11 @@ The persona file is plain text, for example:
 
 > You're a developer at a keyboard you cannot use. Ask which agent is
 > selected. Ask to switch to agent two. Ask what it is doing. Report whether
-> the operator named agent two and described its state.
+> 33 named agent two and described its state.
 
 The caller starts speaking, waits for spoken replies, and ends with
 `done {verdict, notes}`. It defaults to 20 seconds idle and 90 seconds total.
-**Stop the operator separately** with `/voice off`; the caller limits do not
+**Stop the call in Rig separately** with `/voice off`; the caller limits do not
 limit Rig. The sockets `operator.sock` and `caller.sock` carry one 40 ms
 frame per datagram (24 kHz mono s16le). Missing peers sound like silence;
 a slow reader loses packets. Keep both traces private. Provider usage, when
@@ -265,7 +277,7 @@ before the frame text is shortened. Don't count the same usage again from
 
 ## Finding out what went wrong
 
-Beside the voice log, the session's `voice` directory holds:
+The session's `voice` directory holds:
 
 - `debug.jsonl`, unless `debug = false`: one JSON object a line with `at_ms`
   and `t`. `session_open` has the settings and the instructions with their
@@ -297,9 +309,8 @@ does not record websockets, so it shows nothing of a live session.
 - `menu.rs`: the table of commands, the Ctrl+B list and what it asks next.
 - `roster.rs`: saved numbers, open questions, status and the `/agent` command.
 - `orchestrator.rs`: 33, its tools, and what it is told.
-- `tools.rs`: the tools the live model and 33 share.
-- `log.rs`: the voice log, its file and its panel.
-- `plugin.rs`: settings, `/voice`, the key, the briefing and the events.
+- `tools.rs`: 33's own tools, on a call or not.
+- `plugin.rs`: settings, `/voice`, the key, and what joins a call to 33.
 - `trace.rs`: the debug trace.
 - `audio.rs`: the default microphone and speaker through `cpal`.
 - `examples/probe.rs` speaks a clip to one provider and prints what it heard,
@@ -311,7 +322,10 @@ does not record websockets, so it shows nothing of a live session.
   yet by a person at a microphone. The echo gate is untested beyond one
   laptop's speakers.
 - A live session that the provider ends is replaced by a new one that knows
-  only the briefing.
+  only its instructions and the briefing. What was typed to 33 just before a
+  session ends may go unanswered; it is in the conversation.
+- What a provider allows for the length of the instructions is not checked: a
+  long `AGENTS.md` may be refused.
 - The toggle key does nothing while a list or question is open.
 - GPT Live is not supported: it takes no tool list.
 
