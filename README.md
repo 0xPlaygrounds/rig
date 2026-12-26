@@ -144,7 +144,7 @@ and the tool stay as they are.
 Integrations such as vector stores, local models and saved conversations are
 Cargo features, for example `cargo add rig --features memory,fastembed`.
 [docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
-For Qdrant and other vector stores, see [rig-stores](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-stores/README.md).
+For Qdrant and other vector stores, see [rig-vector-stores](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-vector-stores/README.md).
 For scoped SQLite or PostgreSQL sessions, see [rig-memory](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-memory/README.md)
 and the [rig-ecs persistence guide](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-ecs/README.md#rig-ecs).
 

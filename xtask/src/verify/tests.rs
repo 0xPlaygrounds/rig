@@ -83,7 +83,7 @@ fn full_covers_workspace_and_example_targets() {
     // Cargo's default target selection, which a narrowing flag would drop.
     assert_eq!(
         plan::STORES.join(" "),
-        "rig-db-sessions rig-fastembed rig-lancedb rig-postgres rig-sqlite rig-stores rig-surrealdb"
+        "rig-db-sessions rig-fastembed rig-lancedb rig-postgres rig-sqlite rig-surrealdb rig-vector-stores"
     );
     let graph = graph::Graph::from_metadata(&metadata).unwrap();
     let checked = ["tests", "service-tests", "clippy"];
@@ -143,7 +143,7 @@ fn full_covers_workspace_and_example_targets() {
         })
         .collect();
     assert!(bundles.contains("rig-mcp-client/acp"));
-    assert!(bundles.contains("rig-workflow/linear"));
+    assert!(bundles.contains("rig-issues/linear"));
     assert!(bundles.contains("rig-plugins/watch"));
     for (check, expected) in [
         (clippy, &expected_harness),
@@ -1357,7 +1357,7 @@ fn broad_clippy_uses_warmed_groups_and_narrow_clippy_stays_scoped() {
                 graph::Features::Default(BTreeSet::from(["qdrant".to_owned()])),
             ),
             (
-                "rig-stores".to_owned(),
+                "rig-vector-stores".to_owned(),
                 graph::Features::Default(BTreeSet::from(["qdrant".to_owned()])),
             ),
             (
@@ -1371,7 +1371,7 @@ fn broad_clippy_uses_warmed_groups_and_narrow_clippy_stays_scoped() {
     assert!(
         steps
             .first()
-            .is_some_and(|step| step.args.contains(&"rig-stores/qdrant".to_owned()))
+            .is_some_and(|step| step.args.contains(&"rig-vector-stores/qdrant".to_owned()))
     );
 }
 

@@ -68,11 +68,11 @@ pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
 pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
     ("rig-http", &[]),
     ("rig-plugins", &[]),
-    ("rig-workflow", &[]),
+    ("rig-issues", &[]),
     ("rig-workspaces", &[]),
     ("rig-mcp-client", &[]),
     (
-        "rig-stores",
+        "rig-vector-stores",
         &[
             "helixdb,rustls",
             "helixdb,native-tls",

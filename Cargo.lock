@@ -11284,6 +11284,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-application-services"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69282c2b5bc58fba07cb9de2113619532eb551e98efe3d8d695509ef45fbd53b"
+dependencies = [
+ "bitflags 2.13.1",
+ "libc",
+ "objc2-core-foundation",
+]
+
+[[package]]
 name = "objc2-audio-toolbox"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11388,6 +11399,7 @@ checksum = "e022c9d066895efa1345f8e33e584b9f958da2fd4cd116792e15e07e4720a807"
 dependencies = [
  "bitflags 2.13.1",
  "dispatch2",
+ "libc",
  "objc2 0.6.5",
  "objc2-core-foundation",
  "objc2-io-surface",
@@ -11418,6 +11430,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "objc2-core-media"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "05ec576860167a15dd9fce7fbee7512beb4e31f532159d3482d1f9c6caedf31d"
+dependencies = [
+ "bitflags 2.13.1",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-audio",
+ "objc2-core-audio-types",
+ "objc2-core-foundation",
+ "objc2-core-video",
+]
+
+[[package]]
 name = "objc2-core-text"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11425,6 +11452,19 @@ checksum = "0cde0dfb48d25d2b4862161a4d5fcc0e3c24367869ad306b0c9ec0073bfed92d"
 dependencies = [
  "bitflags 2.13.1",
  "objc2-core-foundation",
+]
+
+[[package]]
+name = "objc2-core-video"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d425caf1df73233f29fd8a5c3e5edbc30d2d4307870f802d18f00d83dc5141a6"
+dependencies = [
+ "bitflags 2.13.1",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-io-surface",
 ]
 
 [[package]]
@@ -11541,6 +11581,21 @@ dependencies = [
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
  "objc2-metal 0.3.2",
+]
+
+[[package]]
+name = "objc2-screen-capture-kit"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74b7c5390f477482f001bc354d6571a70db7e4f8d5288e860c45521fbce11394"
+dependencies = [
+ "block2 0.6.2",
+ "dispatch2",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-foundation 0.3.2",
 ]
 
 [[package]]
@@ -13992,10 +14047,10 @@ dependencies = [
  "rig-reqwest",
  "rig-rmcp",
  "rig-sqlite",
- "rig-stores",
  "rig-surrealdb",
  "rig-test-support",
  "rig-typesafeai",
+ "rig-vector-stores",
  "rig-vertexai",
  "rig-webrtc",
  "schemars 1.2.1",
@@ -14206,6 +14261,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-computer-use"
+version = "0.48.0-rc.3"
+dependencies = [
+ "base64 0.23.1",
+ "bevy",
+ "bevy_ecs",
+ "bevy_tasks",
+ "block2 0.6.2",
+ "dispatch2",
+ "libc",
+ "objc2 0.6.5",
+ "objc2-application-services",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-media",
+ "objc2-core-video",
+ "objc2-foundation 0.3.2",
+ "objc2-screen-capture-kit",
+ "png",
+ "rig-core",
+ "rig-harness",
+ "rig-harness-test-support",
+ "rig-tui",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "wayland-client",
+ "wayland-protocols",
+ "wayland-protocols-misc",
+ "wayland-protocols-wlr",
+]
+
+[[package]]
 name = "rig-core"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -14284,15 +14372,15 @@ dependencies = [
  "bevy_reflect",
  "rig-basics",
  "rig-bridge",
+ "rig-computer-use",
  "rig-core",
- "rig-desktop",
  "rig-ecs",
  "rig-harness",
  "rig-harness-test-support",
+ "rig-issues",
  "rig-mcp-client",
  "rig-plugins",
  "rig-tui",
- "rig-workflow",
  "serde_json",
 ]
 
@@ -14314,28 +14402,6 @@ dependencies = [
  "tokio",
  "tracing-subscriber",
  "trybuild",
-]
-
-[[package]]
-name = "rig-desktop"
-version = "0.48.0-rc.3"
-dependencies = [
- "base64 0.23.1",
- "bevy",
- "bevy_ecs",
- "bevy_tasks",
- "png",
- "rig-core",
- "rig-harness",
- "rig-harness-test-support",
- "rig-tui",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "wayland-client",
- "wayland-protocols",
- "wayland-protocols-misc",
- "wayland-protocols-wlr",
 ]
 
 [[package]]
@@ -14476,6 +14542,32 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.29.0",
+ "url",
+]
+
+[[package]]
+name = "rig-issues"
+version = "0.48.0-rc.3"
+dependencies = [
+ "async-channel",
+ "axum",
+ "bevy_ecs",
+ "bevy_log",
+ "bevy_reflect",
+ "chrono",
+ "hmac 0.13.0",
+ "rig-basics",
+ "rig-core",
+ "rig-harness",
+ "rig-reqwest",
+ "rig-tools",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
  "url",
 ]
 
@@ -14689,35 +14781,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rig-stores"
-version = "0.48.0-rc.3"
-dependencies = [
- "anyhow",
- "aws-config",
- "aws-sdk-s3vectors",
- "aws-smithy-types",
- "chrono",
- "futures",
- "httpmock",
- "mongodb",
- "neo4rs",
- "qdrant-client",
- "reqwest 0.13.5",
- "rig-core",
- "rig-reqwest",
- "scylla",
- "serde",
- "serde_json",
- "term_size",
- "textwrap",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "uuid",
-]
-
-[[package]]
 name = "rig-surrealdb"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -14826,6 +14889,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "rig-vector-stores"
+version = "0.48.0-rc.3"
+dependencies = [
+ "anyhow",
+ "aws-config",
+ "aws-sdk-s3vectors",
+ "aws-smithy-types",
+ "chrono",
+ "futures",
+ "httpmock",
+ "mongodb",
+ "neo4rs",
+ "qdrant-client",
+ "reqwest 0.13.5",
+ "rig-core",
+ "rig-reqwest",
+ "scylla",
+ "serde",
+ "serde_json",
+ "term_size",
+ "textwrap",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "rig-vertexai"
 version = "0.48.0-rc.3"
 dependencies = [
@@ -14860,32 +14952,6 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "web-time",
-]
-
-[[package]]
-name = "rig-workflow"
-version = "0.48.0-rc.3"
-dependencies = [
- "async-channel",
- "axum",
- "bevy_ecs",
- "bevy_log",
- "bevy_reflect",
- "chrono",
- "hmac 0.13.0",
- "rig-basics",
- "rig-core",
- "rig-harness",
- "rig-reqwest",
- "rig-tools",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror 2.0.21",
- "tokio",
- "toml",
- "url",
 ]
 
 [[package]]

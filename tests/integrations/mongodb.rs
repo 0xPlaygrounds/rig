@@ -147,7 +147,7 @@ async fn vector_search(host: &str, port: u16) {
         driver.is_ok_and(|driver| {
             driver
                 .get_str("name")
-                .is_ok_and(|name| name.ends_with("|rig-stores"))
+                .is_ok_and(|name| name.ends_with("|rig-vector-stores"))
                 && driver.get_str("version").is_ok_and(|version| {
                     version.ends_with(&format!("|{}", env!("CARGO_PKG_VERSION")))
                 })
@@ -155,7 +155,7 @@ async fn vector_search(host: &str, port: u16) {
     });
     assert!(
         tagged,
-        "no connection carried the rig-stores handshake: {connections:?}"
+        "no connection carried the rig-vector-stores handshake: {connections:?}"
     );
 
     let query = "What is a linglingdong?";

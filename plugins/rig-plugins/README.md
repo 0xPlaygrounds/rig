@@ -14,7 +14,7 @@ Use the Rust path in `settings.toml` and `rig plugin enable`.
 
 ## Adding a plugin
 
-1. In `rig-plugins` or `rig-workflow`, gate the module and its optional
+1. In `rig-plugins`, or `rig-issues` for work on tracked issues, gate the module and its optional
    dependencies on a feature named for the module (`_` becomes `-`). For a
    mixed package like `rig-mcp-client`, also update `feature` in
    `crates/rig-cli/src/project.rs`.

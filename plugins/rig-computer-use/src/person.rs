@@ -1,0 +1,189 @@
+//! Noticing the person at the computer.
+//!
+//! The system's `Ear` says when the mouse or keyboard are used, and this decides whose use it was.
+//! Where the system marks an agent's own input, all else is the person's. Where it does not, a touch
+//! is theirs when it comes while the agent does nothing, or when input does not fall quiet after the
+//! agent's own. Nothing here knows which key it was.
+
+use std::sync::{Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::screen::lock;
+
+/// How long without input counts as quiet.
+pub const QUIET: Duration = Duration::from_millis(150);
+/// How much later than that the system may say so.
+const LATE: Duration = Duration::from_millis(350);
+
+pub const TAKEN: &str = "the user touched the mouse or keyboard and has their computer back; do not \
+    use it again until they ask";
+
+struct Heard {
+    /// When input last fell quiet, unless it was used since.
+    quiet: Option<Instant>,
+    /// When it was last used.
+    used: Instant,
+    /// The agent has not begun yet, so nothing stops it.
+    greeting: bool,
+    /// The agent's own input is under way.
+    acting: bool,
+    /// The person touched something, or the agent let go.
+    over: bool,
+    taken: bool,
+}
+
+pub struct Person {
+    heard: Mutex<Heard>,
+    changed: Condvar,
+    /// Whether the agent's own input is never heard here.
+    told_apart: bool,
+}
+
+impl Person {
+    pub fn new(told_apart: bool) -> Self {
+        let heard = Heard {
+            quiet: None,
+            used: Instant::now(),
+            greeting: true,
+            acting: false,
+            over: false,
+            taken: false,
+        };
+        Self {
+            heard: Mutex::new(heard),
+            changed: Condvar::new(),
+            told_apart,
+        }
+    }
+
+    /// Input was used, or else fell `quiet`. Whether the person thereby took their computer back.
+    pub fn hear(&self, quiet: bool) -> bool {
+        let mut heard = lock(&self.heard);
+        let now = Instant::now();
+        heard.quiet = quiet.then_some(now);
+        if !quiet {
+            heard.used = now;
+        }
+        let own = heard.acting && !self.told_apart;
+        let theirs = !quiet && !own && !heard.greeting && !heard.over;
+        if theirs {
+            heard.over = true;
+            heard.taken = true;
+        }
+        drop(heard);
+        self.changed.notify_all();
+        theirs
+    }
+
+    /// Whether the person took their computer back.
+    pub fn has_taken(&self) -> bool {
+        lock(&self.heard).taken
+    }
+
+    /// Fails once the person touched something or the agent let go.
+    pub fn check(&self) -> Result<(), String> {
+        if lock(&self.heard).over {
+            Err(TAKEN.to_owned())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Ends whatever the agent still does.
+    pub fn let_go(&self) {
+        lock(&self.heard).over = true;
+        self.changed.notify_all();
+    }
+
+    /// Waits until `done` holds, for at most `limit`; whether it does.
+    fn until(&self, limit: Duration, done: impl Fn(&Heard) -> bool) -> bool {
+        let heard = lock(&self.heard);
+        let waited = self
+            .changed
+            .wait_timeout_while(heard, limit, |heard| !done(heard));
+        let (heard, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        done(&heard)
+    }
+
+    /// Waits for a quiet moment to begin in: a hand on its way from the keyboard is no refusal.
+    /// What comes after it is.
+    pub fn greet(&self, limit: Duration) -> Result<(), String> {
+        let quiet = if self.told_apart {
+            self.unused(limit)
+        } else {
+            self.until(limit, |heard| heard.quiet.is_some())
+        };
+        lock(&self.heard).greeting = false;
+        if quiet {
+            Ok(())
+        } else {
+            Err("the user is using the mouse or keyboard; ask them to let you have it".to_owned())
+        }
+    }
+
+    /// Waits until nobody used the input for a moment, for at most `limit`; whether nobody did.
+    fn unused(&self, limit: Duration) -> bool {
+        let begun = Instant::now();
+        loop {
+            let left = QUIET.saturating_sub(lock(&self.heard).used.max(begun).elapsed());
+            if left.is_zero() || begun.elapsed() > limit {
+                return left.is_zero();
+            }
+            thread::sleep(left);
+        }
+    }
+
+    /// Before the agent's own input.
+    pub fn begin(&self) -> Result<(), String> {
+        self.check()?;
+        lock(&self.heard).acting = true;
+        Ok(())
+    }
+
+    /// Waits until the agent's input fell quiet. If it does not, someone else's goes on.
+    pub fn rest(&self) -> Result<(), String> {
+        if self.told_apart {
+            return self.check();
+        }
+        let last = Instant::now();
+        let quiet = |heard: &Heard| {
+            heard.over
+                || heard
+                    .quiet
+                    .is_some_and(|at| at + LATE > last + QUIET + LATE / 2)
+        };
+        if !self.until(QUIET + LATE, quiet) {
+            let mut heard = lock(&self.heard);
+            heard.over = true;
+            heard.taken = true;
+        }
+        self.check()
+    }
+
+    /// After the agent's own input.
+    pub fn end(&self) {
+        lock(&self.heard).acting = false;
+    }
+
+    /// Waits for `time` while the agent holds something down, or until the person touches
+    /// something.
+    pub fn wait(&self, time: Duration) -> Result<(), String> {
+        if self.told_apart {
+            self.until(time, |heard| heard.over);
+            return self.check();
+        }
+        if time <= QUIET + LATE {
+            thread::sleep(time);
+            return self.check();
+        }
+        let begun = Instant::now();
+        self.rest()?;
+        lock(&self.heard).acting = false;
+        self.until(time.saturating_sub(begun.elapsed()), |heard| heard.over);
+        self.begin()
+    }
+}
+
+#[cfg(test)]
+mod tests;

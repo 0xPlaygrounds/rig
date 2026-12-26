@@ -97,7 +97,7 @@ model, request struct, or message conversion.
 
 ## Vector Store Changes
 
-Add pure vector stores as [features of `rig-stores`](crates/rig-stores/README.md#adding-a-store).
+Add pure vector stores as [features of `rig-vector-stores`](crates/rig-vector-stores/README.md#adding-a-store).
 Implement both the scored-document and the
 id-only search methods, use an appropriate backend-specific filter type,
 return the vector-store error enum's variants instead of ad hoc string
