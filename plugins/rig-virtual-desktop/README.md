@@ -4,11 +4,10 @@
 live beside the terminal in Rig's window (`rig --window`). The agent opens programs and browsers there and
 uses them with a mouse and keyboard that are not yours.
 
-```toml
-[[plugins.extra]]
-crate = "rig-virtual-desktop"
-plugin = "rig_virtual_desktop::VirtualDesktopPlugin"
-path = "/path/to/rig/plugins/rig-virtual-desktop"
+It is off by default. Turn it on in `/plugins`, or with
+
+```sh
+rig plugin enable rig_virtual_desktop::VirtualDesktopPlugin
 ```
 
 - **The agent** has one tool, `virtual_desktop`: `open`, `look`, `click`, `move`, `drag`, `scroll`, `type`,
@@ -33,6 +32,3 @@ the processor does, which is slow for 3D; `open` tells the agent which.
 Everything on a desktop is in a process space of its own that ends with it, and with Rig, however Rig ends.
 Programs get an empty home folder and none of your environment's keys. It is **not a sandbox**: they run as
 you and can read and write your files.
-
-`rig-hidden-desktop-wayland` does similar work without a view. Use one of them, or an agent has two
-desktops to choose from.
