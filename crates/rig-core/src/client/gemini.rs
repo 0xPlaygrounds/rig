@@ -19,25 +19,11 @@ http_client!(
     /// Gemini: its [`GeminiConfig`] on a transport. Every model it builds
     /// sends through that transport.
     Gemini,
-    GeminiConfig
+    GeminiConfig,
+    api_key
 );
 
 impl Gemini {
-    /// Gemini with `api_key` and the public base URL, on the shared reqwest
-    /// client.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn new(api_key: impl Into<crate::wire::Secret>) -> Self {
-        GeminiConfig::new(api_key).client()
-    }
-
-    /// Gemini from `GEMINI_API_KEY`, on the shared reqwest client.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn from_env() -> Result<Self, crate::client::env::EnvError> {
-        Ok(GeminiConfig::from_env()?.client())
-    }
-
     /// The `generateContent` / `streamGenerateContent` model for `model`.
     pub fn completion(&self, model: impl Into<String>) -> Model<GenerateContent> {
         self.model(GenerateContent::new(self.config.clone(), model))

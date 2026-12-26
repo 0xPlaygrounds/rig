@@ -3,10 +3,12 @@
 
 /// Declare `$client`, the configuration `$config` on an erased HTTP
 /// transport, with the transport-handling methods every HTTP provider
-/// client has: `config`, and the configuration's `connect` and `client`. Each provider writes its own constructors and capability
-/// methods beside it, through the crate-private `model`.
+/// client has: `config`, `from_env`, and the configuration's `connect` and
+/// `client`. Naming the key argument adds `new`, for a provider that needs a
+/// key. Each provider writes its capability methods beside it, through the
+/// crate-private `model`.
 macro_rules! http_client {
-    ($(#[$meta:meta])* $client:ident, $config:ident) => {
+    ($(#[$meta:meta])* $client:ident, $config:ident $(, $api_key:ident)?) => {
         $(#[$meta])*
         #[derive(Clone, Debug)]
         pub struct $client {
@@ -15,6 +17,27 @@ macro_rules! http_client {
         }
 
         impl $client {
+            $(
+                /// The provider with `api_key` and default settings, on the
+                /// shared reqwest client.
+                #[cfg(feature = "reqwest")]
+                #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
+                pub fn new($api_key: impl Into<$crate::wire::Secret>) -> Self {
+                    $config::new($api_key).client()
+                }
+            )?
+
+            #[doc = concat!(
+                "The provider from the environment variables [`",
+                stringify!($config),
+                "::from_env`] reads, on the shared reqwest client."
+            )]
+            #[cfg(feature = "reqwest")]
+            #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
+            pub fn from_env() -> Result<Self, $crate::client::env::EnvError> {
+                Ok($config::from_env()?.client())
+            }
+
             /// The configuration this client sends with.
             pub fn config(&self) -> &$config {
                 &self.config

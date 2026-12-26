@@ -31,25 +31,11 @@ http_client!(
     /// # }
     /// ```
     OpenAI,
-    OpenAIConfig
+    OpenAIConfig,
+    api_key
 );
 
 impl OpenAI {
-    /// Official OpenAI with `api_key`, on the shared reqwest client.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn new(api_key: impl Into<crate::wire::Secret>) -> Self {
-        OpenAIConfig::new(api_key).client()
-    }
-
-    /// Official OpenAI from `OPENAI_API_KEY` and the optional
-    /// `OPENAI_BASE_URL`, on the shared reqwest client.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn from_env() -> Result<Self, crate::client::env::EnvError> {
-        Ok(OpenAIConfig::from_env()?.client())
-    }
-
     /// The completion model for `model` on the configuration's
     /// [`completion_route`](OpenAIConfig::completion_route).
     pub fn completion(&self, model: impl Into<String>) -> Model<OpenAiWire> {
