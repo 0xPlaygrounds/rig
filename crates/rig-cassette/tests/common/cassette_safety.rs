@@ -27,8 +27,7 @@ const PROVIDER_CASSETTE_SUITES: &[ProviderCassetteSuite] = &[
             "with_openai_cassette_result",
             "with_openai_completions_cassette_result",
             "with_openai_vllm_cassette",
-            "with_local_reasoning_content_cassette",
-            "with_local_dual_reasoning_keys_cassette",
+            "with_openai_local_server_cassette",
             "with_openai_truncation_cassette",
             "with_openai_audio_cassette",
             "with_openai_websocket_cassette",
@@ -36,7 +35,6 @@ const PROVIDER_CASSETTE_SUITES: &[ProviderCassetteSuite] = &[
             "with_openai_voice_cassette",
             "with_openai_call_cassette",
             "with_openai_long_run_cassette",
-            "with_openai_model_session_cassette",
         ],
     },
     ProviderCassetteSuite {

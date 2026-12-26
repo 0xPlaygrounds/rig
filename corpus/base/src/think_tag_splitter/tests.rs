@@ -4,7 +4,7 @@ use rig_core::Model;
 use rig_core::test_utils::MockStreamEvent;
 use rig_harness::rig_ecs::session_log::SessionLogPlugin;
 use rig_harness_test_support::MemoryStore;
-use rig_harness_test_support::{Ended, app_on, connect, log_ended, reply, run_until};
+use rig_harness_test_support::{Ended, app_on, connect, first_agent, log_ended, reply, run_until};
 
 use rig_harness::rig_core::streaming::StreamRecord;
 
@@ -58,10 +58,7 @@ fn think_tags_stream_as_reasoning_and_stay_out_of_the_answer() {
         reply("Yes."),
     ]);
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next();
+    let agent = first_agent(world);
     let connection = connect(&model);
     assert!(
         agent.is_some() && connection.is_some(),

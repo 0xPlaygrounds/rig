@@ -9,24 +9,9 @@ use serde_json::json;
 
 use super::super::support::{pinned_order, with_openrouter_cassette_result};
 use crate::chat_matrices::{
-    MetadataExpect, MetadataObservation, MetadataShape as Shape, Transport, assert_metadata_cell,
-    run_metadata_cell,
+    MetadataCell as Cell, MetadataExpect, MetadataObservation, MetadataShape as Shape, Transport,
+    assert_metadata_cell, metadata_cell as cell, run_metadata_cell,
 };
-
-#[derive(Clone, Copy, Debug)]
-struct Cell {
-    transport: Transport,
-    model: &'static str,
-    shape: Shape,
-}
-
-fn cell(transport: Transport, model: &'static str, shape: Shape) -> Cell {
-    Cell {
-        transport,
-        model,
-        shape,
-    }
-}
 
 fn max_tokens(c: Cell) -> u64 {
     if c.shape == Shape::Tool { 48 } else { 1 }
@@ -82,7 +67,7 @@ fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<MetadataObser
 }
 
 crate::matrix::case_matrix! {
-    wrapper: with_openrouter_cassette_result, family: terminal_metadata_matrix_case;
+    wrapper: with_openrouter_cassette_result, family: configured_matrix_case;
     #[tokio::test]
     blocking_gpt_4o_mini_tiny_plain_one: ("terminal_metadata_matrix/blocking_gpt_4o_mini_tiny_plain_one", configured, cell(Transport::Blocking, "openai/gpt-4o-mini", Shape::PlainOne));
     #[tokio::test]

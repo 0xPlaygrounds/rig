@@ -18,7 +18,8 @@ use crate::support::{
     STREAMING_PROMPT, STREAMING_TOOLS_PREAMBLE, STREAMING_TOOLS_PROMPT, SmokePerson,
     SmokeStructuredOutput, Subtract, TOOLS_PREAMBLE, TOOLS_PROMPT,
     assert_contains_any_case_insensitive, assert_mentions_expected_number,
-    assert_nonempty_response, assert_smoke_structured_output, collect_stream_final_response,
+    assert_nonempty_response, assert_person_name, assert_smoke_structured_output,
+    collect_stream_final_response,
 };
 use rig::completion::CompletionRequest;
 
@@ -144,24 +145,7 @@ async fn responses_extractor_smoke() {
         .await
         .expect("extractor request should succeed");
 
-    assert_nonempty_response(
-        response
-            .output
-            .first_name
-            .as_deref()
-            .expect("first name should be present"),
-    );
-    assert_nonempty_response(
-        response
-            .output
-            .last_name
-            .as_deref()
-            .expect("last name should be present"),
-    );
-    assert!(
-        response.usage.total_tokens.is_some_and(|n| n > 0),
-        "usage should be populated"
-    );
+    assert_person_name(&response);
 }
 
 #[tokio::test]
@@ -367,24 +351,7 @@ async fn chat_completions_extractor_smoke() {
         .await
         .expect("chat completions extractor request should succeed");
 
-    assert_nonempty_response(
-        response
-            .output
-            .first_name
-            .as_deref()
-            .expect("first name should be present"),
-    );
-    assert_nonempty_response(
-        response
-            .output
-            .last_name
-            .as_deref()
-            .expect("last name should be present"),
-    );
-    assert!(
-        response.usage.total_tokens.is_some_and(|n| n > 0),
-        "usage should be populated"
-    );
+    assert_person_name(&response);
 }
 
 #[tokio::test]

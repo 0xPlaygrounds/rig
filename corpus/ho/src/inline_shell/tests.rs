@@ -1,34 +1,12 @@
 use rig_basics::BasicCommandsPlugin;
 use rig_core::Model;
 use rig_core::completion::Message;
-use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
-    Collected, Ended, MemoryStore, app_on, collect, connect, log_ended, reply, run_until,
+    Collected, Ended, MemoryStore, app_on, collect, connect, first_agent, last_user_text,
+    log_ended, reply, run_until,
 };
 
 use super::*;
-
-/// The text of the last message of the last request `model` got, if it is
-/// the user's.
-fn last_user_text(model: &Model<MockScript, MockRuntime>) -> Option<String> {
-    let requests = model.requests();
-    let Some(Message::User { content }) = requests
-        .last()?
-        .chat_history
-        .last()
-        .map(|message| (**message).clone())
-    else {
-        return None;
-    };
-    let texts: Vec<String> = content
-        .iter()
-        .filter_map(|item| match item {
-            UserContent::Text(text) => Some(text.text.clone()),
-            _ => None,
-        })
-        .collect();
-    Some(texts.join("\n"))
-}
 
 #[test]
 fn typed_commands_are_expanded_in_parallel_with_a_timeout() {
@@ -49,10 +27,7 @@ fn typed_commands_are_expanded_in_parallel_with_a_timeout() {
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next();
+    let agent = first_agent(world);
     let ready = agent.zip(connect(&model));
     assert!(ready.is_some(), "an agent, and the catalog lists the model");
     let Some((agent, connection)) = ready else {

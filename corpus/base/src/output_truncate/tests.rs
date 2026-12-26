@@ -6,7 +6,7 @@ use rig_basics::coding_tools::ShellTool;
 use rig_core::Model;
 use rig_harness::rig_core::message::{self, UserContent};
 use rig_harness_test_support::MemoryStore;
-use rig_harness_test_support::{app_on, calls, connect, reply, run_until};
+use rig_harness_test_support::{app_on, calls, connect, first_agent, reply, run_until};
 use serde_json::json;
 
 use super::*;
@@ -65,11 +65,7 @@ fn a_long_shell_output_reaches_the_model_cut_and_is_kept_whole() {
         reply("Counted."),
     ]);
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next()
-        .unwrap_or(Entity::PLACEHOLDER);
+    let agent = first_agent(world).unwrap_or(Entity::PLACEHOLDER);
     if let Some(connection) = connect(&model) {
         world.entity_mut(agent).insert(connection);
     }

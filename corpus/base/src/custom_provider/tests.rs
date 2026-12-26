@@ -5,7 +5,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use rig_basics::models::ModelsPlugin;
 use rig_basics::telemetry::usage::{AgentUsage, UsagePlugin};
 use rig_harness_test_support::MemoryStore;
-use rig_harness_test_support::{Ended, app_on, log_ended, run_until};
+use rig_harness_test_support::{Ended, app_on, first_agent, log_ended, run_until};
 use rig_tui::{CompletionSource, Editor, MainEditor};
 
 use super::*;
@@ -76,11 +76,7 @@ fn start(store: &MemoryStore, config: &str) -> (App, Receiver<()>, Option<Entity
         .add_observer(log_ended);
     app.finish();
     app.update();
-    let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next();
+    let agent = first_agent(app.world_mut());
     (app, wakes, agent)
 }
 

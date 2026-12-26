@@ -54,6 +54,55 @@ pub fn call_deltas() -> Vec<Value> {
     ]
 }
 
+/// A rich reply of `reasoning_content`, text and a call.
+pub fn reasoning_call() -> Value {
+    json!({
+        "role": "assistant",
+        "content": "looking it up",
+        "reasoning_content": "plan the lookup",
+        "tool_calls": [call()],
+    })
+}
+
+/// The deltas [`reasoning_call`] streams as.
+pub fn reasoning_call_deltas() -> Vec<Value> {
+    let mut deltas = vec![
+        json!({"role": "assistant", "reasoning_content": "plan "}),
+        json!({"reasoning_content": "the lookup"}),
+        json!({"content": "looking it up"}),
+    ];
+    deltas.extend(call_deltas());
+    deltas
+}
+
+/// A rich reply of text and a call.
+pub fn text_call() -> Value {
+    json!({"role": "assistant", "content": "looking it up", "tool_calls": [call()]})
+}
+
+/// The deltas [`text_call`] streams as.
+pub fn text_call_deltas() -> Vec<Value> {
+    let mut deltas = vec![
+        json!({"role": "assistant", "content": "looking "}),
+        json!({"content": "it up"}),
+    ];
+    deltas.extend(call_deltas());
+    deltas
+}
+
+/// A rich reply of text alone.
+pub fn text_only() -> Value {
+    json!({"role": "assistant", "content": "looking it up"})
+}
+
+/// The deltas [`text_only`] streams as.
+pub fn text_only_deltas() -> Vec<Value> {
+    vec![
+        json!({"role": "assistant", "content": "looking "}),
+        json!({"content": "it up"}),
+    ]
+}
+
 fn usage() -> Value {
     json!({"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15,
         "prompt_tokens_details": {"cached_tokens": 2}})

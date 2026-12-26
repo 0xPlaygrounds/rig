@@ -1,8 +1,8 @@
-//! Shared history roundtrip matrix execution with explicit per-wire cell descriptors.
+//! Shared matrix execution for suites that pass each row its configured cell.
 
 /// Run the declared cell through the wire and retain its complete observation assertions.
 #[macro_export]
-macro_rules! history_roundtrip_matrix_case {
+macro_rules! configured_matrix_case {
     ($(#[$attribute:meta])* $name:ident, $wrapper:path, $scenario:literal, configured, $cell:expr) => {
         $(#[$attribute])*
         async fn $name() -> Result<()> {
@@ -20,4 +20,4 @@ macro_rules! history_roundtrip_matrix_case {
     };
 }
 
-pub use history_roundtrip_matrix_case;
+pub use configured_matrix_case;

@@ -99,7 +99,7 @@ fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<LogprobsObser
 }
 
 crate::matrix::case_matrix! {
-    wrapper: with_deepseek_cassette_result, family: streaming_logprobs_matrix_case;
+    wrapper: with_deepseek_cassette_result, family: configured_matrix_case;
     #[tokio::test]
     blocking_disabled_stop_top_zero: ("streaming_logprobs_matrix/blocking_disabled_stop_top_zero", configured, cell(Transport::Blocking, Thinking::Disabled, Termination::Stop, Top::Zero));
     #[tokio::test]

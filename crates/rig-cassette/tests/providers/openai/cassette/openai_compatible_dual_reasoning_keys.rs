@@ -9,9 +9,6 @@
 //! alone; the server refuses a continuation that does not echo
 //! `reasoning_content` back, as reasoning endpoints do.
 
-use std::future::Future;
-use std::net::SocketAddr;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -19,16 +16,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Json, Router, routing::post};
-use futures::FutureExt;
 use rig::completion::Message;
-use rig::providers::openai::{OpenAIConfig, Route};
-use rig_test_support::cassette_models::OpenAiModels;
+use rig::providers::openai::Route;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
-use crate::cassettes::ProviderCassette;
+use super::super::support::with_openai_local_server_cassette;
 use crate::reasoning::{self, WeatherTool};
 
 const SCENARIO: &str = "openai_compatible/dual_reasoning_keys_tool_roundtrip";
@@ -44,8 +36,13 @@ const SURFACE_REASONING: &str = "Calling get_weather for Tokyo.";
 async fn dual_reasoning_keys_tool_roundtrip() {
     let call_count = Arc::new(AtomicUsize::new(0));
     let invocations = call_count.clone();
-    with_local_dual_reasoning_keys_cassette(
+    let gateway = Router::new()
+        .route("/v1/chat/completions", post(chat_completions))
+        .with_state(Arc::new(AtomicUsize::new(0)));
+    with_openai_local_server_cassette(
         "openai_compatible/dual_reasoning_keys_tool_roundtrip",
+        Route::Chat,
+        gateway,
         |client| async move {
             let agent = rig::AgentBuilder::new(client.completion(MODEL))
                 .preamble(reasoning::TOOL_SYSTEM_PROMPT)
@@ -99,78 +96,6 @@ async fn dual_reasoning_keys_tool_roundtrip() {
         )
     };
     assert_eq!(call(echoed), call(replied), "the tool call is replayed");
-}
-
-async fn with_local_dual_reasoning_keys_cassette<F, Fut>(scenario: &'static str, test_body: F)
-where
-    F: FnOnce(OpenAiModels) -> Fut,
-    Fut: Future<Output = ()>,
-{
-    let server = LocalGatewayServer::start().await;
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "openai",
-        scenario,
-        &server.base_url(),
-    )
-    .await;
-    let client = OpenAIConfig::new("dummy-openai-compatible-key")
-        .with_base_url(cassette.base_url())
-        .with_route(Route::Chat);
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test(result).await;
-}
-
-struct LocalGatewayServer {
-    addr: SocketAddr,
-    shutdown: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
-}
-
-impl LocalGatewayServer {
-    async fn start() -> Self {
-        let app = Router::new()
-            .route("/v1/chat/completions", post(chat_completions))
-            .with_state(Arc::new(AtomicUsize::new(0)));
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("the local gateway binds");
-        let addr = listener
-            .local_addr()
-            .expect("the local gateway has an address");
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-                .expect("the local gateway serves");
-        });
-        Self {
-            addr,
-            shutdown: Some(shutdown_tx),
-            task,
-        }
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://{}/v1", self.addr)
-    }
-}
-
-impl Drop for LocalGatewayServer {
-    fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        self.task.abort();
-    }
 }
 
 async fn chat_completions(
