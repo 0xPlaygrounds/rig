@@ -15,6 +15,7 @@ use super::super::fox::{Told, example};
 use super::super::until;
 use super::panel::{PAUSE, Work, end, in_front, kind, see};
 use super::{window, within};
+use crate::act::unchanged;
 use crate::screen::{lock, rows};
 use crate::system::Host;
 
@@ -182,6 +183,35 @@ fn rigs_window_is_used_as_any_other() {
     rig.holds("hello ™from elsewhere!");
     keep("42-window-smaller.png", &camera(&Host));
 
+    // The wheel scrolls what was sent, and a click takes a selection away.
+    let lines = "for line in $(seq 80); do echo \"line $line\"; done | pbcopy";
+    run(&Host, "/bin/sh", &["-c", lines]);
+    work.presses("cmd+v");
+    work.presses("Return");
+    rig.holds("");
+    let frame = rig.frame();
+    let [x, y] = within(frame, 12.0, 100.0);
+    let [wide, high] = [frame.size.width as u32 - 60, frame.size.height as u32 - 300];
+    let middle = [x + wide / 2, y + high / 2];
+    let shows = || camera(&Host).shown();
+    let same = |then: &[u8], (now, size): (Vec<u8>, [u32; 2])| {
+        unchanged([then, &now], size, [x, y, wide, high], [[0, 0]; 2]) == Ok(true)
+    };
+    thread::sleep(PAUSE * 3);
+    let (sent, _) = shows();
+    let becomes = |what: &str, as_sent: bool| {
+        until(what, || (same(&sent, shows()) == as_sent).then_some(()));
+    };
+    assert_eq!(lock(&work.input).scroll(middle, -8), Ok(()));
+    becomes("the lines scrolled up", false);
+    keep("44-window-scrolled.png", &camera(&Host));
+    assert_eq!(lock(&work.input).scroll(middle, 30), Ok(()));
+    becomes("the lines back down", true);
+    assert_eq!(lock(&work.input).drag([x, middle[1]], middle), Ok(()));
+    becomes("a selection", false);
+    work.click(middle);
+    becomes("no selection", true);
+
     // Another program and back.
     run(&Host, "/usr/bin/open", &["-a", "TextEdit"]);
     until("the editor in front", || {
@@ -189,7 +219,7 @@ fn rigs_window_is_used_as_any_other() {
     });
     work.types("theirs");
     work.saves("theirs");
-    rig.holds("hello ™from elsewhere!");
+    rig.holds("");
     dock_quits(rig.child.id());
     rig.ends("the Dock");
     work.ends();
