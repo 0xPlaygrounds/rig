@@ -34,7 +34,8 @@ async fn main() -> Result<()> {
         .prompt(INPUT_PROMPT)
         .await?
         .output();
-    let follow_up = follow_up_prompt(category.trim())?;
+    // The reply is free text, so its case and spacing are the model's choice.
+    let follow_up = follow_up_prompt(&category.trim().to_lowercase())?;
     let response = Agent::new(gpt4).prompt(follow_up).await?.output();
 
     println!("Classifier chose: {}", category.trim());
