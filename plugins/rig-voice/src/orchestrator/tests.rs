@@ -9,8 +9,6 @@ use rig_harness_test_support::{
 use serde_json::json;
 use std::sync::mpsc::Receiver;
 
-type Turns = Vec<Vec<MockStreamEvent>>;
-
 /// The tools each agent's last request offered.
 #[derive(Resource, Default)]
 struct Offered(std::collections::HashMap<Entity, Vec<String>>);
@@ -22,8 +20,8 @@ struct Reloads(usize);
 fn session(
     store: &MemoryStore,
     start: StartReason,
-    boss: Turns,
-    coder: Turns,
+    boss: Vec<Vec<MockStreamEvent>>,
+    coder: Vec<Vec<MockStreamEvent>>,
 ) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
     let (boss, coder) = (
