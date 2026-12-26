@@ -16,7 +16,7 @@ use bevy_ecs::system::NonSendMarker;
 use block2::RcBlock;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
-use objc2::{ClassType, MainThreadMarker, define_class};
+use objc2::{ClassType, MainThreadMarker, define_class, msg_send, sel};
 use objc2_app_kit::{
     NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventMask, NSEventModifierFlags,
     NSEventType, NSPanel, NSScreen, NSView, NSWindow, NSWindowCollectionBehavior,
@@ -216,8 +216,9 @@ fn become_panel(window: &NSWindow) -> bool {
     unsafe { window.removeObserver_forKeyPath(observer, name) };
     let same = object.class().instance_size() == FoxPanel::class().instance_size();
     if same {
-        // SAFETY: both are an `NSWindow` without fields of their own, as their equal size shows, and
-        // `FoxPanel` has every method that winit's class adds to it.
+        // SAFETY: both classes are an `NSWindow` without fields of their own, as their equal size
+        // shows. Winit calls only `NSWindow`'s methods on it, which a panel has too, and the two it
+        // overrides itself are the two that `FoxPanel` does.
         unsafe { AnyObject::set_class(object, FoxPanel::class()) };
     }
     let options = NSKeyValueObservingOptions::New | NSKeyValueObservingOptions::Old;
@@ -229,6 +230,12 @@ fn become_panel(window: &NSWindow) -> bool {
         return false;
     }
     window.setStyleMask(NSWindowStyleMask::NonactivatingPanel);
+    // A panel tells the window server at its making that a click on it activates nothing, and not when
+    // it becomes one. AppKit has no other way to say so later.
+    if object.class().responds_to(sel!(_setPreventsActivation:)) {
+        // SAFETY: AppKit's own method, which takes a `BOOL` and gives nothing.
+        let () = unsafe { msg_send![window, _setPreventsActivation: true] };
+    }
     window.makeFirstResponder(window.contentView().as_deref().map(|view| view.as_ref()));
     window.setLevel(LEVEL);
     window.setHidesOnDeactivate(false);

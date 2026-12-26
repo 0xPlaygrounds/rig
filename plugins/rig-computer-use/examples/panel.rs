@@ -55,6 +55,10 @@ mod mac {
     #[derive(Component)]
     struct LineBox;
 
+    /// On all that is hers.
+    #[derive(Component)]
+    struct Hers;
+
     pub fn run(own: bool) -> AppExit {
         let resting = Look {
             mood: Mood::Resting,
@@ -84,7 +88,7 @@ mod mac {
         .configure_sets(Update, ToySystems::Face)
         .configure_sets(PostUpdate, ToySystems::Body)
         .configure_sets(Last, ToySystems::System)
-        .add_systems(Startup, (listen, spawn))
+        .add_systems(Startup, (listen, spawn_her))
         .add_systems(Update, (obey, hear, drag).in_set(ToySystems::Face))
         .add_systems(PostUpdate, solid.in_set(ToySystems::Body));
         crate::system::add(&mut app);
@@ -106,7 +110,7 @@ mod mac {
     }
 
     /// Her window, as `face` spawns it.
-    fn spawn(mut commands: Commands) {
+    fn spawn_her(mut commands: Commands) {
         let [wide, high] = WINDOW;
         let window = Window {
             title: "fox".to_owned(),
@@ -121,10 +125,13 @@ mod mac {
             ime_enabled: true,
             ..Default::default()
         };
-        let window = commands.spawn((FoxWindow, window, Solid::default())).id();
+        let window = commands
+            .spawn((FoxWindow, window, Solid::default(), Hers))
+            .id();
         let camera = commands
             .spawn((
                 Camera2d,
+                Hers,
                 Camera {
                     clear_color: ClearColorConfig::Custom(Color::NONE),
                     ..Default::default()
@@ -146,16 +153,24 @@ mod mac {
             place((wide - high) / 2.0, high),
             fur,
             UiTargetCamera(camera),
+            Hers,
         ));
         let none = BackgroundColor(Color::NONE);
         let left = (wide - high) / 2.0 - 4.0;
-        commands.spawn((place(0.0, left), none, UiTargetCamera(camera), LineBox));
+        commands.spawn((
+            place(0.0, left),
+            none,
+            UiTargetCamera(camera),
+            LineBox,
+            Hers,
+        ));
     }
 
     fn obey(
         told: Res<Told>,
         mut shown: ResMut<Shown>,
         own: Query<Entity, With<PrimaryWindow>>,
+        hers: Query<Entity, With<Hers>>,
         mut windows: Query<&mut Window>,
         mut exits: MessageWriter<AppExit>,
         mut commands: Commands,
@@ -175,6 +190,8 @@ mod mac {
                         own.set_minimized(true);
                     }
                 }
+                "away" => hers.iter().for_each(|part| commands.entity(part).despawn()),
+                "back" => commands.run_system_cached(spawn_her),
                 "own gone" => own.iter().for_each(|own| commands.entity(own).despawn()),
                 _ => {
                     exits.write(AppExit::Success);
