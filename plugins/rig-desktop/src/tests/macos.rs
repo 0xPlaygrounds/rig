@@ -444,29 +444,31 @@ fn calculator(agent: &Agent, fox: [u32; 2]) {
     };
     assert_eq!(shows(), "391");
 
-    // Its 9 under the fox, held by a place that stays on the screen.
+    // Its + under the fox, which a Mac lets the window go far enough for.
     agent.keys("escape");
-    let (nine, frame) = (find("9"), window("Calculator").frame);
+    let (plus, frame) = (find("Add"), window("Calculator").frame);
     let from = within(frame, frame.size.width * 0.4, 12.0);
     let along = |side: usize| {
-        let (from, nine, fox) = match side {
-            0 => (from[0], nine[0], fox[0]),
-            _ => (from[1], nine[1], fox[1]),
+        let (from, plus, fox) = match side {
+            0 => (from[0], plus[0], fox[0]),
+            _ => (from[1], plus[1], fox[1]),
         };
-        from + fox - nine
+        from + fox - plus
     };
     agent.done(json!({"action": "drag", "at": from, "to": [along(0), along(1)]}));
-    let nine = find("9");
+    let plus = find("Add");
     let near = (SIDE / SCALE / 4) as u32;
     assert!(
-        nine[0].abs_diff(fox[0]) < near && nine[1].abs_diff(fox[1]) < near,
-        "the 9 is at {nine:?} and the fox at {fox:?}, {MARGIN} from the corner"
+        plus[0].abs_diff(fox[0]) < near && plus[1].abs_diff(fox[1]) < near,
+        "the + is at {plus:?} and the fox at {fox:?}, {MARGIN} from the corner"
     );
     agent.keep("06-under-the-fox.png");
-    agent.click(nine);
-    agent.click(nine);
+    agent.type_text("5");
+    agent.click(plus);
+    agent.type_text("6");
+    agent.keys("Return");
     agent.keep("07-clicked-through-the-fox.png");
-    assert_eq!(shows(), "99");
+    assert_eq!(shows(), "11");
 }
 
 /// Someone else's input ends it: while it thinks, and in the middle of an act.
