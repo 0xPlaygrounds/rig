@@ -1639,10 +1639,36 @@ pub mod fixtures {
             }))
         }
 
-        fn tool_call_done() -> WireInput {
+        fn tool_call_added(name: &str) -> WireInput {
+            sse(&json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "sequence_number": 1,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "arguments": "",
+                    "call_id": "call_1",
+                    "name": name,
+                    "status": "in_progress",
+                },
+            }))
+        }
+
+        fn tool_arguments_delta(sequence_number: u64, delta: &str) -> WireInput {
+            sse(&json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 0,
+                "sequence_number": sequence_number,
+                "delta": delta,
+            }))
+        }
+
+        fn tool_call_done(output_index: u64) -> WireInput {
             sse(&json!({
                 "type": "response.output_item.done",
-                "output_index": 0,
+                "output_index": output_index,
                 "sequence_number": 2,
                 "item": {
                     "type": "function_call",
@@ -1663,33 +1689,9 @@ pub mod fixtures {
         /// ends with a genuine `response.incomplete` terminal.
         pub fn incomplete_mid_tool_call_frames() -> Vec<WireInput> {
             vec![
-                sse(&json!({
-                    "type": "response.output_item.added",
-                    "output_index": 0,
-                    "sequence_number": 1,
-                    "item": {
-                        "type": "function_call",
-                        "id": "fc_1",
-                        "arguments": "",
-                        "call_id": "call_1",
-                        "name": "add",
-                        "status": "in_progress",
-                    },
-                })),
-                sse(&json!({
-                    "type": "response.function_call_arguments.delta",
-                    "item_id": "fc_1",
-                    "output_index": 0,
-                    "sequence_number": 2,
-                    "delta": "{\"x",
-                })),
-                sse(&json!({
-                    "type": "response.function_call_arguments.delta",
-                    "item_id": "fc_1",
-                    "output_index": 0,
-                    "sequence_number": 3,
-                    "delta": "\":48151",
-                })),
+                tool_call_added("add"),
+                tool_arguments_delta(2, "{\"x"),
+                tool_arguments_delta(3, "\":48151"),
                 sse(&json!({
                     "type": "response.function_call_arguments.done",
                     "item_id": "fc_1",
@@ -1765,29 +1767,11 @@ pub mod fixtures {
                 driver: driver(),
                 text_frames: vec![text_delta("hi")],
                 expected_texts: vec!["hi"],
-                tool_call_frames: vec![tool_call_done()],
+                tool_call_frames: vec![tool_call_done(0)],
                 expected_tool_name: "get_weather",
                 partial_tool_call_frames: Some(vec![
-                    sse(&json!({
-                        "type": "response.output_item.added",
-                        "output_index": 0,
-                        "sequence_number": 1,
-                        "item": {
-                            "type": "function_call",
-                            "id": "fc_1",
-                            "arguments": "",
-                            "call_id": "call_1",
-                            "name": "get_weather",
-                            "status": "in_progress",
-                        },
-                    })),
-                    sse(&json!({
-                        "type": "response.function_call_arguments.delta",
-                        "item_id": "fc_1",
-                        "output_index": 0,
-                        "sequence_number": 2,
-                        "delta": "{\"cit",
-                    })),
+                    tool_call_added("get_weather"),
+                    tool_arguments_delta(2, "{\"cit"),
                 ]),
                 terminal_frames: vec![terminal(Some(&usage_json()), &json!([]))],
                 expected_usage_total: 15,
@@ -1957,19 +1941,7 @@ pub mod fixtures {
                     "delta": "full ",
                 })),
                 // The call is the reply's next output item.
-                sse(&json!({
-                    "type": "response.output_item.done",
-                    "output_index": 1,
-                    "sequence_number": 2,
-                    "item": {
-                        "type": "function_call",
-                        "id": "fc_1",
-                        "arguments": "{\"city\":\"Tokyo\"}",
-                        "call_id": "call_1",
-                        "name": "get_weather",
-                        "status": "completed",
-                    },
-                })),
+                tool_call_done(1),
                 reasoning_done_item(
                     "rs_2",
                     &json!([]),
@@ -2270,6 +2242,27 @@ pub mod fixtures {
             }))
         }
 
+        fn tool_start() -> WireInput {
+            sse(&json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "get_weather",
+                    "input": {},
+                },
+            }))
+        }
+
+        fn tool_delta(partial_json: &str) -> WireInput {
+            sse(&json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": partial_json},
+            }))
+        }
+
         /// The Anthropic fixture.
         pub fn fixture() -> ProviderWireFixture {
             ProviderWireFixture {
@@ -2289,43 +2282,14 @@ pub mod fixtures {
                 ],
                 expected_texts: vec!["hi"],
                 tool_call_frames: vec![
-                    sse(&json!({
-                        "type": "content_block_start",
-                        "index": 0,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": "toolu_1",
-                            "name": "get_weather",
-                            "input": {},
-                        },
-                    })),
-                    sse(&json!({
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "input_json_delta", "partial_json": "{\"city\":\"Tokyo\"}"},
-                    })),
+                    tool_start(),
+                    tool_delta("{\"city\":\"Tokyo\"}"),
                     // `content_block_stop` completes the call; the stream
                     // terminal (`message_delta`) is deliberately absent.
                     sse(&json!({"type": "content_block_stop", "index": 0})),
                 ],
                 expected_tool_name: "get_weather",
-                partial_tool_call_frames: Some(vec![
-                    sse(&json!({
-                        "type": "content_block_start",
-                        "index": 0,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": "toolu_1",
-                            "name": "get_weather",
-                            "input": {},
-                        },
-                    })),
-                    sse(&json!({
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "input_json_delta", "partial_json": "{\"cit"},
-                    })),
-                ]),
+                partial_tool_call_frames: Some(vec![tool_start(), tool_delta("{\"cit")]),
                 terminal_frames: vec![sse(&json!({
                     "type": "message_delta",
                     "delta": {"stop_reason": "end_turn", "stop_sequence": null},

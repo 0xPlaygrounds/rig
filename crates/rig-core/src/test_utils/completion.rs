@@ -140,16 +140,7 @@ impl MockTurn {
 
     /// Create a response turn from one assistant content item.
     pub fn from_content(content: AssistantContent) -> Self {
-        Self {
-            response: Ok(MockTurnResponse {
-                choice: vec![content],
-                usage: Usage::default(),
-                response_id: None,
-                provider_request_id: None,
-                finish_reason: None,
-                raw: None,
-            }),
-        }
+        Self::from_contents([content])
     }
 
     /// Create a response turn from assistant content items.
