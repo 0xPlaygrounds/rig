@@ -189,7 +189,9 @@ mod mac {
                 "hears" => shown.0.hears = true,
                 "frames" => println!("frames {}", std::mem::take(&mut *frames)),
                 "minimize" => {
-                    if let Ok(mut own) = own.single().and_then(|own| windows.get_mut(own)) {
+                    if let Some(mut own) =
+                        own.single().ok().and_then(|own| windows.get_mut(own).ok())
+                    {
                         own.set_minimized(true);
                     }
                 }

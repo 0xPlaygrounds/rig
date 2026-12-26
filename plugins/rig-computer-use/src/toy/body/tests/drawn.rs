@@ -10,7 +10,7 @@ use bevy::asset::Handle;
 use bevy::camera::ImageRenderTarget;
 use bevy::diagnostic::FrameCountPlugin;
 use bevy::render::RenderPlugin;
-use bevy::render::gpu_readback::{ReadbackComplete, ReadbackOnce};
+use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_resource::TextureUsages;
 use bevy::render::settings::{WgpuSettings, WgpuSettingsPriority};
@@ -117,15 +117,18 @@ impl Drawn {
     fn read(&mut self) -> Vec<u8> {
         let read = Arc::new(Mutex::new(None));
         let kept = read.clone();
-        self.app
+        let reader = self
+            .app
             .world_mut()
-            .spawn(ReadbackOnce::texture(self.target.clone()))
+            .spawn(Readback::texture(self.target.clone()))
             .observe(move |done: On<ReadbackComplete>| {
-                *lock(&kept) = Some(done.data.clone());
-            });
+                lock(&kept).get_or_insert_with(|| done.data.clone());
+            })
+            .id();
         for _ in 0..500 {
             self.frames(1);
             if let Some(pixels) = lock(&read).take() {
+                self.app.world_mut().despawn(reader);
                 return pixels;
             }
         }
