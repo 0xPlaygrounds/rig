@@ -14,6 +14,9 @@ path = "/path/to/rig/plugins/rig-virtual-desktop"
 - **The agent** has one tool, `computer`: `open`, `look`, `click`, `move`, `drag`, `scroll`, `type`,
   `key`, `focus` and `close`. Each answers with the screen once it changed and held still, so the agent
   need not guess how long a page takes.
+  A key is down for 50 ms, or `hold_ms`, so that games see it; `hold` keeps keys such as `ctrl` or `space`
+  down during a mouse act and always lets go; `steps` does up to five acts in one call, stopping if another
+  window comes to the front or a place that should be `unchanged` is not; and `look` enlarges a `region`.
 - **You** see the desktop of the agent you look at, as it works. It appears when the agent opens
   something and goes with the desktop. `/computer` hides and shows it. In the terminal view the tool works
   too, but there is nothing to see it in.

@@ -109,38 +109,74 @@ fn typed(c: char) -> Option<Stroke> {
     })
 }
 
-/// A chord such as `ctrl+l`, `Return` or `alt+F4`.
-pub fn chord(text: &str) -> Result<Stroke, String> {
-    let (held, key) = text
-        .rsplit_once('+')
-        .map_or((None, text), |(held, key)| (Some(held), key));
-    let key = key.trim();
-    let lower = key.to_lowercase();
-    // With a modifier, `ctrl+L` means the key; alone, `L` is typed with Shift.
-    let letters = if held.is_some() { &lower } else { key };
-    let mut letters = letters.chars();
-    let single = letters.next().filter(|_| letters.next().is_none());
-    let named = NAMED.iter().find(|(name, _)| *name == lower);
-    let mut stroke = match (named, single.and_then(typed)) {
-        // The plus key is the equals key with Shift.
-        (Some(("plus", key)), _) => Stroke {
-            key: *key,
-            held: SHIFT,
-        },
-        (Some((_, key)), _) => Stroke { key: *key, held: 0 },
-        (None, Some(stroke)) => stroke,
-        (None, None) => return Err(format!("there is no key `{key}` in `{text}`")),
-    };
-    for name in held.into_iter().flat_map(|held| held.split('+')) {
-        let name = name.trim().to_lowercase();
-        let found = MODIFIERS
-            .iter()
-            .find(|(names, ..)| names.contains(&name.as_str()));
-        stroke.held |= found
-            .ok_or_else(|| format!("there is no modifier `{name}` in `{text}`"))?
-            .2;
+/// Keys held down together: their codes, in the order they go down, and the modifiers among them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Held {
+    keys: Vec<u32>,
+    modifiers: u32,
+}
+
+impl Held {
+    fn modifier(&mut self, bit: u32) {
+        let before = self.modifiers;
+        let codes = MODIFIERS.iter().filter(|(.., other)| bit & other != 0);
+        for (_, code, bit) in codes.filter(|(.., other)| before & other == 0) {
+            self.keys.push(*code);
+            self.modifiers |= bit;
+        }
     }
-    Ok(stroke)
+}
+
+impl From<Stroke> for Held {
+    fn from(stroke: Stroke) -> Self {
+        let mut held = Self::default();
+        held.modifier(stroke.held);
+        held.keys.push(stroke.key);
+        held
+    }
+}
+
+/// Keys such as `ctrl+l`, `Return`, `ctrl` or `w+d`.
+pub fn chord(text: &str) -> Result<Held, String> {
+    // The last `+` of `ctrl++` is the key.
+    let (rest, plus) = match text.strip_suffix('+') {
+        Some(rest) if rest.is_empty() || rest.ends_with('+') => (rest.trim_end_matches('+'), true),
+        _ => (text, false),
+    };
+    let mut names: Vec<&str> = rest.split('+').map(str::trim).collect();
+    if plus {
+        names.retain(|name| !name.is_empty());
+        names.push("plus");
+    }
+    let alone = names.len() == 1;
+    let mut held = Held::default();
+    for name in names {
+        let lower = name.to_lowercase();
+        let modifier = MODIFIERS
+            .iter()
+            .find(|(names, ..)| names.contains(&lower.as_str()));
+        if let Some((.., bit)) = modifier {
+            held.modifier(*bit);
+            continue;
+        }
+        // With others, `ctrl+L` means the key; alone, `L` is typed with Shift.
+        let mut letters = if alone { name } else { &lower }.chars();
+        let single = letters.next().filter(|_| letters.next().is_none());
+        let named = NAMED.iter().find(|(name, _)| *name == lower);
+        let stroke = match (named, single.and_then(typed)) {
+            // The plus key is the equals key with Shift.
+            (Some(("plus", key)), _) => Stroke {
+                key: *key,
+                held: SHIFT,
+            },
+            (Some((_, key)), _) => Stroke { key: *key, held: 0 },
+            (None, Some(stroke)) => stroke,
+            (None, None) => return Err(format!("there is no key `{name}` in `{text}`")),
+        };
+        held.modifier(stroke.held);
+        held.keys.push(stroke.key);
+    }
+    Ok(held)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +207,8 @@ pub struct Input {
     extra: Vec<char>,
     keymap: PathBuf,
     begun: Instant,
+    /// Where the mouse is.
+    pub at: [u32; 2],
 }
 
 fn pause(ms: u64) {
@@ -194,6 +232,7 @@ impl Input {
             extra: Vec::new(),
             keymap: dir.join("keymap"),
             begun: Instant::now(),
+            at: [0, 0],
         };
         input.send_keymap()?;
         Ok(input)
@@ -225,6 +264,7 @@ impl Input {
     pub fn move_to(&mut self, [x, y]: [u32; 2]) -> Result<(), String> {
         let [width, height] = SIZE;
         self.mouse.motion_absolute(self.now(), x, y, width, height);
+        self.at = [x, y];
         self.mouse.frame();
         self.sync()
     }
@@ -282,23 +322,38 @@ impl Input {
         Ok(())
     }
 
-    pub fn press(&mut self, Stroke { key, held }: Stroke) -> Result<(), String> {
-        let modifiers = || MODIFIERS.iter().filter(|(.., bit)| held & bit != 0);
-        for (_, code, _) in modifiers() {
-            self.keyboard.key(self.now(), *code, 1);
+    /// Does `work` with keys held down, and lets go of them however it went.
+    pub fn holding<T>(
+        &mut self,
+        Held { keys, modifiers }: &Held,
+        work: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        // The compositor does not work these out from the keys, and a key means what they say as it
+        // goes down.
+        self.keyboard.modifiers(*modifiers, 0, 0, 0);
+        for key in keys {
+            self.keyboard.key(self.now(), *key, 1);
         }
-        // The compositor does not work these out from the keys.
-        self.keyboard.modifiers(held, 0, 0, 0);
-        self.keyboard.key(self.now(), key, 1);
-        self.keyboard.key(self.now(), key, 0);
-        for (_, code, _) in modifiers() {
-            self.keyboard.key(self.now(), *code, 0);
+        let done = self.sync().and_then(|()| work(self));
+        for key in keys.iter().rev() {
+            self.keyboard.key(self.now(), *key, 0);
         }
         self.keyboard.modifiers(0, 0, 0, 0);
-        self.sync()
+        self.sync()?;
+        done
     }
 
-    pub fn type_text(&mut self, text: &str) -> Result<(), String> {
+    /// Presses keys for `ms`. A game that looks at the keys once a frame misses a shorter press
+    /// than a frame.
+    pub fn press(&mut self, held: &Held, ms: u64) -> Result<(), String> {
+        self.holding(held, |_| {
+            pause(ms);
+            Ok(())
+        })
+    }
+
+    /// Types `text`, each key down for `ms`.
+    pub fn type_text(&mut self, text: &str, ms: u64) -> Result<(), String> {
         for c in text.chars() {
             let stroke = match typed(c) {
                 Some(stroke) => stroke,
@@ -307,7 +362,7 @@ impl Input {
                     held: 0,
                 },
             };
-            self.press(stroke)?;
+            self.press(&stroke.into(), ms)?;
             pause(4);
         }
         Ok(())

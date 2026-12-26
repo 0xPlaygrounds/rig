@@ -11,8 +11,8 @@ use rig_harness::rig_tools::process::{Process, Spawn};
 use rig_harness_test_support::scratch_dir;
 use serde_json::{Value, json};
 
-use crate::desktop::{list, quote};
-use crate::tool::{Slot, act};
+use crate::desktop::{SIZE, list, quote};
+use crate::tool::{Slot, act, enlarge, unchanged};
 
 fn installed() -> bool {
     let has = |program: &str| {
@@ -21,9 +21,16 @@ fn installed() -> bool {
         let found = Process::start(which, Spawn::default()).and_then(|which| which.output(None));
         found.is_ok_and(|found| found.status.success())
     };
-    let all = ["sway", "foot", "dbus-run-session", "unshare", "setpriv"]
-        .into_iter()
-        .all(has);
+    let all = [
+        "sway",
+        "foot",
+        "python3",
+        "dbus-run-session",
+        "unshare",
+        "setpriv",
+    ]
+    .into_iter()
+    .all(has);
     let required = std::env::var_os("RIG_VIRTUAL_DESKTOP").is_some();
     assert!(
         all || !required,
@@ -73,7 +80,7 @@ fn inside(dir: &Path) -> usize {
 #[test]
 fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
     if !installed() {
-        println!("skipped: needs sway, foot, dbus-run-session, unshare and setpriv");
+        println!("skipped: needs sway, foot, python3, dbus-run-session, unshare and setpriv");
         return;
     }
     let slot = Slot::default();
@@ -108,22 +115,90 @@ fn a_desktop_is_worked_on_and_leaves_nothing_behind() {
     });
     assert_eq!(typed, written);
 
-    // The terminal reports clicks to a program that asks: the left button, then where.
-    let watch = format!(
-        "stty raw -echo; printf '\\033[?1000h\\033[?1006h'; head -c 12 >{}\n",
-        quote(&file("clicked"))
+    // What a program is told of the mouse and the keys: it asks the terminal for every press and
+    // release, and notes what came and how long that took.
+    let script = r#"import os, sys, termios, time, tty
+file, on, off, last = sys.argv[1:]
+before = termios.tcgetattr(0)
+tty.setraw(0); os.write(1, on.encode().decode("unicode_escape").encode())
+heard = os.read(0, 64); begun = time.time()
+while last.encode() not in heard: heard += os.read(0, 64)
+took = int((time.time() - begun) * 1000)
+os.write(1, off.encode().decode("unicode_escape").encode()); time.sleep(.2)
+termios.tcsetattr(0, termios.TCSAFLUSH, before)
+open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", file)
+"#;
+    assert!(fs::write(scratch.join("hear.py"), script).is_ok());
+    let hears = |[on, off, last]: [&str; 3], args: Value| {
+        fs::remove_file(file("heard")).ok();
+        let words = [&*file("hear.py"), &*file("heard"), on, off, last].map(quote);
+        let run = format!("python3 {}\n", words.join(" "));
+        done(
+            &slot,
+            json!({"action": "type", "text": run, "wait_ms": 500}),
+        );
+        done(&slot, args);
+        let heard = until("what was heard", || fs::read_to_string(file("heard")).ok());
+        let (took, what) = heard.split_once(' ').unwrap_or_default();
+        (took.parse::<u64>().unwrap_or_default(), what.to_owned())
+    };
+    let mouse = [r"\x1b[?1000h\x1b[?1006h", r"\x1b[?1000l\x1b[?1006l", "m"];
+    // The left button, 16 more with Ctrl, then where.
+    let click = json!({"action": "click", "at": [640, 400]});
+    let (_, what) = hears(mouse, click.clone());
+    assert!(what.contains("[<0;"), "{what}");
+    let (_, what) = hears(
+        mouse,
+        json!({"action": "click", "at": [640, 400], "hold": "ctrl"}),
     );
-    done(
-        &slot,
-        json!({"action": "type", "text": watch, "wait_ms": 300}),
-    );
-    done(&slot, json!({"action": "click", "at": [640, 400]}));
-    let clicked = until("the click", || {
-        fs::read_to_string(file("clicked"))
+    assert!(what.contains("[<16;"), "{what}");
+    let (_, what) = hears(mouse, click);
+    assert!(what.contains("[<0;"), "Ctrl is still down: {what}");
+    // A key is down long enough for a game to see it, and as long as asked.
+    let keys = [r"\x1b[>11u", r"\x1b[<u", "119;1:3u"];
+    for (args, least, most) in [
+        (json!({"action": "key", "keys": "w"}), 40, 250),
+        (
+            json!({"action": "key", "keys": "w", "hold_ms": 600}),
+            590,
+            900,
+        ),
+    ] {
+        let (took, what) = hears(keys, args);
+        assert!((least..most).contains(&took), "down for {took} ms: {what}");
+    }
+
+    // Steps run in one call, and stop before one whose place changed.
+    let line = |text: String| json!({"action": "type", "text": text});
+    let enter = json!({"action": "key", "keys": "Return"});
+    let both = json!({"action": "steps", "steps": [line(format!("echo a >{}", quote(&file("a")))), enter]});
+    assert!(done(&slot, both).contains("did all 2 steps"));
+    let a = until("the first step's file", || {
+        fs::read_to_string(file("a"))
             .ok()
             .filter(|text| !text.is_empty())
     });
-    assert!(clicked.starts_with("\u{1b}[<0;"), "{clicked:?}");
+    assert_eq!(a, "a\n");
+    let everything = [0, 0, SIZE[0], SIZE[1]];
+    let text = format!("echo b >{}\n", quote(&file("b")));
+    let guarded = json!({"action": "type", "text": text, "unchanged": everything});
+    let fill = line("clear; seq 100\n".to_owned());
+    let stopped = done(&slot, json!({"action": "steps", "steps": [fill, guarded]}));
+    assert!(
+        stopped.contains("stopped before step 2") && stopped.contains("different"),
+        "{stopped:.300}"
+    );
+    assert!(!scratch.join("b").exists());
+    let none = does(&slot, json!({"action": "steps", "steps": []}))
+        .err()
+        .unwrap_or_default();
+    assert!(none.contains("1 to 5"), "{none}");
+
+    let zoomed = done(
+        &slot,
+        json!({"action": "look", "region": [0, 30, 160, 100]}),
+    );
+    assert!(zoomed.contains("8 times as large"), "{zoomed:.300}");
     let outside = does(&slot, json!({"action": "click", "at": [1280, 0]}))
         .err()
         .unwrap_or_default();
@@ -161,5 +236,58 @@ fn windows_are_found_wherever_they_are_in_the_tree() {
     assert_eq!(
         seen,
         [(5, "foot", false), (7, "", true), (8, "soffice", false)]
+    );
+}
+
+#[test]
+fn a_region_is_enlarged_to_squares_and_compared_but_for_the_mouse() {
+    let black = vec![0; (SIZE[0] * SIZE[1] * 4) as usize];
+    let paint = |spots: &[[u32; 2]]| {
+        let mut pixels = black.clone();
+        for [x, y] in spots {
+            let at = ((y * SIZE[0] + x) * 4) as usize;
+            pixels
+                .iter_mut()
+                .skip(at)
+                .take(4)
+                .for_each(|byte| *byte = 255);
+        }
+        pixels
+    };
+    let one = paint(&[[101, 50]]);
+    let (large, size, times) = enlarge(&one, [100, 50, 2, 1]).unwrap_or_default();
+    assert_eq!((size, times), ([1280, 640], 640));
+    let row: Vec<bool> = large
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| pixel[0] == 255)
+        .take(1280)
+        .collect();
+    assert!(
+        row.iter()
+            .enumerate()
+            .all(|(x, white)| *white == (x >= 640))
+    );
+    assert!(enlarge(&one, [1279, 0, 2, 1]).is_err() && enlarge(&one, [0, 0, 0, 5]).is_err());
+
+    let away = [[900, 700]; 2];
+    let area = [90, 40, 20, 20];
+    let several: Vec<[u32; 2]> = (90..110).map(|x| [x, 50]).collect();
+    assert_eq!(
+        unchanged(&black, &one, area, away),
+        Ok(true),
+        "a speck, such as a caret"
+    );
+    assert_eq!(unchanged(&black, &paint(&several), area, away), Ok(false));
+    assert_eq!(
+        unchanged(&black, &paint(&several), area, [[95, 45], [900, 700]]),
+        Ok(true),
+        "the mouse"
+    );
+    assert_eq!(
+        unchanged(&black, &paint(&several), [300, 300, 9, 9], away),
+        Ok(true),
+        "elsewhere"
     );
 }

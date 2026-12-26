@@ -24,7 +24,8 @@ const ABOUT: &str = "A virtual desktop of your own, 1280x800, for graphical prog
     separate from the user's screen, mouse, keyboard, clipboard and browser; they can watch it. `open` starts it. \
     Every action answers with a picture of the screen once it settled, and the open windows. Windows are tabs: \
     `focus` one to see it. A click, drag, move or scroll is based on the last picture, so only one of them fits in \
-    a reply; keys and text may go together. Press what you see, not what you remember. If something is still \
+    a reply; keys and text may go together, and `steps` runs a few acts whose places you can already tell. Press \
+    what you see, not what you remember. If something is still \
     loading, `look` again with `wait_ms` rather than doing it twice. Programs have an empty home folder but see the \
     user's files, so give whole paths.";
 
@@ -50,6 +51,8 @@ pub enum Act {
     Key,
     /// Bring `window` to the front.
     Focus,
+    /// Do `steps` one after the other, for when the later ones do not depend on what the first show.
+    Steps,
     /// End the desktop and every program on it.
     Close,
 }
@@ -83,12 +86,70 @@ pub struct ComputerArgs {
     pub amount: Option<i32>,
     /// For `type`.
     pub text: Option<String>,
-    /// For `key`: such as `ctrl+l`, `Return` or `alt+F4`.
+    /// For `key`: such as `ctrl+l`, `Return` or, for two at once, `w+d`.
     pub keys: Option<String>,
+    /// For `key`: how long it is down, 1 to 5000 (default 50). For `type`: each character, at most 100
+    /// (default 0).
+    pub hold_ms: Option<u64>,
+    /// For `click`, `drag`, `move` and `scroll`: keys held down meanwhile, such as `ctrl` or `space`.
+    pub hold: Option<String>,
     /// For `focus`: a window's number.
     pub window: Option<u64>,
+    /// For `look`: only this `[x, y, width, height]`, enlarged. Places stay those of the whole picture.
+    pub region: Option<[u32; 4]>,
+    /// For `steps`: 1 to 5 of them. They stop early if another window comes to the front.
+    pub steps: Option<Vec<Step>>,
     /// Wait this long before the picture, at most 10000, on top of the usual moment.
     pub wait_ms: Option<u64>,
+}
+
+/// One of `steps`: an act on the open windows, its fields as in a call of its own.
+#[derive(Deserialize, JsonSchema, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Step {
+    /// `click`, `move`, `drag`, `scroll`, `type`, `key`, `focus` or `look`.
+    pub action: Act,
+    pub at: Option<[u32; 2]>,
+    pub to: Option<[u32; 2]>,
+    pub button: Option<ButtonName>,
+    pub clicks: Option<u32>,
+    pub amount: Option<i32>,
+    pub text: Option<String>,
+    pub keys: Option<String>,
+    pub hold_ms: Option<u64>,
+    pub hold: Option<String>,
+    pub window: Option<u64>,
+    pub wait_ms: Option<u64>,
+    /// Stop before this step unless this `[x, y, width, height]` still looks as in the last picture you got.
+    pub unchanged: Option<[u32; 4]>,
+}
+
+impl ComputerArgs {
+    /// Its own act, as a step.
+    fn step(&self) -> Step {
+        let args = self.clone();
+        Step {
+            action: args.action,
+            at: args.at,
+            to: args.to,
+            button: args.button,
+            clicks: args.clicks,
+            amount: args.amount,
+            text: args.text,
+            keys: args.keys,
+            hold_ms: args.hold_ms,
+            hold: args.hold,
+            window: args.window,
+            wait_ms: args.wait_ms,
+            unchanged: None,
+        }
+    }
+
+    /// Whether it goes to a place in the last picture.
+    fn points(&self) -> bool {
+        let steps = self.steps.iter().flatten().map(|step| step.action);
+        steps.chain([self.action]).any(Act::points)
+    }
 }
 
 impl Act {
@@ -108,6 +169,8 @@ struct Inner {
     turn: Mutex<()>,
     /// Held only to read or replace it, so it is watched while a call acts.
     desktop: Mutex<Option<Arc<Desktop>>>,
+    /// The last whole picture the agent got, and where the mouse was in it.
+    seen: Mutex<Option<(Picture, [u32; 2])>>,
 }
 
 impl Slot {
@@ -147,7 +210,7 @@ fn on_computer(
     let mut fresh = Computer::default();
     let mut existing = computers.get_mut(called.agent).ok();
     let computer = existing.as_deref_mut().unwrap_or(&mut fresh);
-    if args.action.points() {
+    if args.points() {
         let same = |a: CallRef, b: CallRef| a.reply == b.reply && a.index != b.index;
         if let (Some(last), Some(now)) = (computer.pointed, place)
             && same(last, now)
@@ -224,13 +287,44 @@ pub fn act(slot: &Slot, args: &ComputerArgs, wake: Option<Wake>) -> Result<ToolO
         lock(&slot.0.desktop).clone_from(&running);
     }
     let desktop = running.ok_or("no desktop is running; `open` a program first")?;
-    let before = desktop.picture()?.count;
-    let note = perform(&desktop, args)?;
-    if let Some(ms) = args.wait_ms {
-        thread::sleep(Duration::from_millis(ms.min(10_000)));
+    let since = desktop.picture()?.count;
+    let mut note = String::new();
+    match args.action {
+        Act::Open => {
+            let argv = needed(args.argv.as_ref().filter(|argv| !argv.is_empty()), "argv")?;
+            if let Some(said) = desktop.open(argv, Duration::from_secs(10))? {
+                note = format!("; no new window in 10 s. The program said: {said:?}");
+            }
+            wait(args.wait_ms);
+        }
+        Act::Steps => {
+            let steps = args.steps.as_deref().unwrap_or_default();
+            if !(1..=5).contains(&steps.len()) {
+                return Err("`steps` takes 1 to 5 of them".to_owned());
+            }
+            note = follow(&desktop, steps, lock(&slot.0.seen).as_ref())?;
+            wait(args.wait_ms);
+        }
+        _ => {
+            perform(&desktop, &args.step())?;
+            wait(args.wait_ms);
+        }
     }
-    let since = if args.action == Act::Look { 0 } else { before };
-    let picture = desktop.settled(since)?;
+    let picture = desktop.settled(if args.action == Act::Look { 0 } else { since })?;
+    let (pixels, size) = match args.region.filter(|_| args.action == Act::Look) {
+        Some(region) => {
+            let (pixels, size, times) = enlarge(&picture.pixels, region)?;
+            note = format!(
+                "; only {region:?} of it, {times} times as large. Places stay those of the whole"
+            );
+            (pixels, size)
+        }
+        None => {
+            // What a step may ask to be unchanged is what the agent saw whole.
+            *lock(&slot.0.seen) = Some((picture.clone(), lock(&desktop.input).at));
+            (picture.pixels.to_vec(), SIZE)
+        }
+    };
     let mut said = format!("{}x{}{note}. Windows:", SIZE[0], SIZE[1]);
     let windows = desktop.windows()?;
     if windows.is_empty() {
@@ -246,7 +340,7 @@ pub fn act(slot: &Slot, args: &ComputerArgs, wake: Option<Wake>) -> Result<ToolO
     ToolOutput::content(vec![
         ToolResultContent::text(said),
         ToolResultContent::image_base64(
-            STANDARD.encode(png(&picture)?),
+            STANDARD.encode(png(&pixels, size)?),
             Some(ImageMediaType::PNG),
             None,
         ),
@@ -254,55 +348,183 @@ pub fn act(slot: &Slot, args: &ComputerArgs, wake: Option<Wake>) -> Result<ToolO
     .map_err(|why| why.to_string())
 }
 
-/// Does what `args` says; what to add to the answer.
-fn perform(desktop: &Desktop, args: &ComputerArgs) -> Result<String, String> {
-    let mut input = lock(&desktop.input);
-    match args.action {
-        Act::Open => {
-            let argv = needed(args.argv.as_ref().filter(|argv| !argv.is_empty()), "argv")?;
-            if let Some(said) = desktop.open(argv, Duration::from_secs(10))? {
-                return Ok(format!(
-                    "; no new window in 10 s. The program said: {said:?}"
-                ));
+fn wait(ms: Option<u64>) {
+    thread::sleep(Duration::from_millis(ms.unwrap_or(0).min(10_000)));
+}
+
+/// Does `steps` until one should not or cannot be done; what became of them. `seen` is what the
+/// agent chose them by.
+fn follow(
+    desktop: &Desktop,
+    steps: &[Step],
+    seen: Option<&(Picture, [u32; 2])>,
+) -> Result<String, String> {
+    let in_front = || {
+        let windows = desktop.windows()?;
+        Ok::<_, String>(
+            windows
+                .iter()
+                .find(|window| window.focused)
+                .map(|window| window.id),
+        )
+    };
+    let mut front = in_front()?;
+    for (done, step) in steps.iter().enumerate() {
+        let stopped = |why: &str| Ok(format!("; stopped before step {}: {why}", done + 1));
+        if in_front()? != front {
+            return stopped("another window came to the front");
+        }
+        if let Some(area) = step.unchanged {
+            let now = desktop.picture()?;
+            let mouse = lock(&desktop.input).at;
+            match seen.map(|(then, was)| unchanged(&then.pixels, &now.pixels, area, [*was, mouse]))
+            {
+                Some(Ok(true)) => {}
+                Some(Err(why)) => return stopped(&why),
+                _ => return stopped(&format!("{area:?} looks different now")),
             }
         }
-        Act::Look | Act::Close => {}
+        let since = desktop.picture()?.count;
+        if let Err(why) = perform(desktop, step) {
+            return stopped(&why);
+        }
+        wait(step.wait_ms);
+        if step.action != Act::Look {
+            desktop.settled(since)?;
+        }
+        if step.action == Act::Focus {
+            front = in_front()?;
+        }
+    }
+    Ok(format!("; did all {} steps", steps.len()))
+}
+
+/// Does one act on the open windows.
+fn perform(desktop: &Desktop, step: &Step) -> Result<(), String> {
+    let mut input = lock(&desktop.input);
+    let held = step
+        .hold
+        .as_deref()
+        .map(chord)
+        .transpose()?
+        .unwrap_or_default();
+    match step.action {
+        Act::Look => Ok(()),
         Act::Click => {
-            let button = match args.button.unwrap_or(ButtonName::Left) {
+            let at = place(step.at, "at")?;
+            let button = match step.button.unwrap_or(ButtonName::Left) {
                 ButtonName::Left => Button::Left,
                 ButtonName::Right => Button::Right,
                 ButtonName::Middle => Button::Middle,
             };
-            input.click(
-                place(args.at, "at")?,
-                button,
-                args.clicks.unwrap_or(1).clamp(1, 3),
-            )?;
+            let times = step.clicks.unwrap_or(1).clamp(1, 3);
+            input.holding(&held, |input| input.click(at, button, times))
         }
-        Act::Move => input.move_to(place(args.at, "at")?)?,
-        Act::Drag => input.drag(place(args.at, "at")?, place(args.to, "to")?)?,
-        Act::Scroll => input.scroll(
-            place(args.at, "at")?,
-            args.amount.unwrap_or(3).clamp(-50, 50),
-        )?,
-        Act::Type => input.type_text(&needed(args.text.clone(), "text")?)?,
-        Act::Key => input.press(chord(&needed(args.keys.clone(), "keys")?)?)?,
-        Act::Focus => desktop.focus(needed(args.window, "window")?)?,
+        Act::Move => {
+            let at = place(step.at, "at")?;
+            input.holding(&held, |input| input.move_to(at))
+        }
+        Act::Drag => {
+            let (from, to) = (place(step.at, "at")?, place(step.to, "to")?);
+            input.holding(&held, |input| input.drag(from, to))
+        }
+        Act::Scroll => {
+            let at = place(step.at, "at")?;
+            let notches = step.amount.unwrap_or(3).clamp(-50, 50);
+            input.holding(&held, |input| input.scroll(at, notches))
+        }
+        Act::Type => {
+            let text = needed(step.text.as_deref(), "text")?;
+            input.type_text(text, step.hold_ms.unwrap_or(0).min(100))
+        }
+        Act::Key => {
+            let keys = chord(needed(step.keys.as_deref(), "keys")?)?;
+            // Three frames of a game, so that it sees the key down.
+            input.press(&keys, step.hold_ms.unwrap_or(50).clamp(1, 5_000))
+        }
+        Act::Focus => desktop.focus(needed(step.window, "window")?),
+        Act::Open | Act::Close | Act::Steps => Err("that is no step".to_owned()),
     }
-    Ok(String::new())
 }
 
-/// `picture` as a PNG file.
-pub fn png(picture: &Picture) -> Result<Vec<u8>, String> {
-    let rgb: Vec<u8> = picture
-        .pixels
+/// The rows of a `[x, y, width, height]` within the picture `pixels`.
+fn rows(
+    pixels: &[u8],
+    [x, y, width, height]: [u32; 4],
+) -> Result<impl Iterator<Item = &[[u8; 4]]>, String> {
+    let inside = |from: u32, length: u32, most: u32| {
+        length > 0 && from.checked_add(length).is_some_and(|end| end <= most)
+    };
+    if !(inside(x, width, SIZE[0]) && inside(y, height, SIZE[1])) {
+        return Err(format!(
+            "[{x}, {y}, {width}, {height}] is not inside the {}x{} picture",
+            SIZE[0], SIZE[1]
+        ));
+    }
+    let rows = pixels.as_chunks::<4>().0.chunks(SIZE[0] as usize);
+    let rows = rows.skip(y as usize).take(height as usize);
+    Ok(rows.filter_map(move |row| row.get(x as usize..(x + width) as usize)))
+}
+
+/// Whether `area` looks the same in two pictures, but for the mouse, which was at `mice`.
+pub fn unchanged(
+    then: &[u8],
+    now: &[u8],
+    area: [u32; 4],
+    mice: [[u32; 2]; 2],
+) -> Result<bool, String> {
+    let [left, top, ..] = area;
+    // A mouse's picture is around its place, most of it below and to the right.
+    let hidden = |x: u32, y: u32| {
+        let near = |at: u32, mouse: u32| at + 12 >= mouse && at <= mouse + 28;
+        mice.iter()
+            .any(|[across, down]| near(x, *across) && near(y, *down))
+    };
+    let (mut looked, mut differ) = (0_u32, 0_u32);
+    for ((then, now), y) in rows(then, area)?.zip(rows(now, area)?).zip(top..) {
+        for ((then, now), x) in then.iter().zip(now).zip(left..) {
+            if !hidden(x, y) {
+                looked += 1;
+                differ += u32::from(
+                    then.iter()
+                        .zip(now)
+                        .any(|(then, now)| then.abs_diff(*now) > 16),
+                );
+            }
+        }
+    }
+    // One in fifty may differ, as a blinking caret does.
+    Ok(differ * 50 <= looked)
+}
+
+/// `region` as large as fits in a whole picture, each pixel a square: its pixels, size and factor.
+pub fn enlarge(pixels: &[u8], region: [u32; 4]) -> Result<(Vec<u8>, [u32; 2], u32), String> {
+    let rows = rows(pixels, region)?;
+    let [.., width, height] = region;
+    let times = (SIZE[0] / width).min(SIZE[1] / height).max(1);
+    let repeat = times as usize;
+    let mut large = Vec::new();
+    for row in rows {
+        let row: Vec<u8> = row
+            .iter()
+            .flat_map(|pixel| std::iter::repeat_n(*pixel, repeat))
+            .flatten()
+            .collect();
+        std::iter::repeat_n(&row, repeat).for_each(|row| large.extend_from_slice(row));
+    }
+    Ok((large, [width * times, height * times], times))
+}
+
+/// Blue, green, red and alpha `pixels` as a PNG file.
+pub fn png(pixels: &[u8], [width, height]: [u32; 2]) -> Result<Vec<u8>, String> {
+    let rgb: Vec<u8> = pixels
         .as_chunks::<4>()
         .0
         .iter()
         .flat_map(|&[blue, green, red, _]| [red, green, blue])
         .collect();
     let mut file = Vec::new();
-    let mut encoder = png::Encoder::new(&mut file, SIZE[0], SIZE[1]);
+    let mut encoder = png::Encoder::new(&mut file, width, height);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder.write_header().map_err(|why| why.to_string())?;
