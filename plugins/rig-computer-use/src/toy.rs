@@ -15,10 +15,24 @@ use crate::fox::Look;
 /// side of her. It never changes, so her surface is made once.
 pub const WINDOW: [f32; 2] = [936.0, 56.0];
 
+/// The order in which a frame does them, so that all of a change takes effect in the frame it is made.
+///
+/// An agent acts only once clicks go through her, which is after [`System`](Self::System) had an empty
+/// [`Solid`].
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ToySystems {
+    /// In `Update`: `face` reads [`Did`] and sets [`Shown`].
+    Face,
+    /// In `PostUpdate`: `toy::body` sets [`Solid`] and what is drawn.
+    Body,
+    /// In `Last`: the system's part does what [`Solid`], the window's place and the line ask for.
+    System,
+}
+
 /// On the entity of her Bevy `Window`, which `face` spawns: transparent, without a frame, not focused
 /// and [`WINDOW`] in size.
 ///
-/// - `Window::position` is `WindowPosition::At` its place among all screens, in physical pixels.
+/// - `Window::position` is `WindowPosition::At` its place on her present screen, in physical pixels.
 ///   `toy::body` sets it as she is dragged, and the system's part puts her there. The system's part
 ///   sets the first one, in the bottom right corner of the screen the person is at.
 /// - `Window::focused` says whether she has the keys. The system's part gives them to her while
