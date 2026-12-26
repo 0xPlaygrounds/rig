@@ -19,7 +19,6 @@ use bevy::camera::{Camera, Camera2d, ClearColorConfig, RenderTarget};
 use bevy::color::Color;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::input_focus::FocusedInput;
 use bevy::math::{IVec2, Rect, Vec2};
 use bevy::render::RenderPlugin;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
@@ -176,11 +175,6 @@ impl Plugin for Stand {
         app.insert_resource(Shown(resting))
             .add_message::<Did>()
             .init_resource::<Line>()
-            .add_observer(
-                |key: On<FocusedInput<KeyboardInput>>, mut log: ResMut<Log>| {
-                    log.say(format!("handed on {:?}", key.input.key_code));
-                },
-            )
             .add_systems(Startup, appear)
             .add_systems(Update, (hear, answer).chain().in_set(ToySystems::Face))
             .add_systems(PostUpdate, (draw, note_editor).in_set(ToySystems::Body))
