@@ -28,8 +28,9 @@
 //! those features, schema properties and JSON text in prompts, embeddings and
 //! tool results use sorted object keys, and parsed floats can differ in their
 //! low bits. Cargo unifies features: `rig-cassette` with `traffic` (including
-//! the `traffic` feature of `rig-plugins`) enables both; `rig-mcp-client` and `rig-mongodb`
-//! through BSON enable `preserve_order`. Rig has no forwarding feature for either setting.
+//! `rig-plugins` with `traffic`) enables both. `rig-mcp-client` and the
+//! `mongodb` feature of `rig-stores` (through BSON) enable `preserve_order`.
+//! Rig has no forwarding feature for either setting.
 
 pub use rig_core::*;
 
