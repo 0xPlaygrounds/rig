@@ -105,6 +105,12 @@ jobs:
         with:
           components: clippy
       - run: cargo test --locked -p rig-desktop --no-run
+      # Its bubble takes the next shortcut for itself.
+      - name: Turn autocorrection off
+        run: |
+          for what in SpellingCorrection Capitalization PeriodSubstitution InlinePrediction; do
+            defaults write -g "NSAutomatic${what}Enabled" -bool false
+          done
       - name: Use a real Mac
         timeout-minutes: 10
         env:
