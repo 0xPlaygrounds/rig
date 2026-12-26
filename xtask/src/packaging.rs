@@ -105,13 +105,14 @@ const GENERATED_CODE_DEPENDENCIES: &[(&str, &str, &str)] = &[
 
 pub(crate) fn check(workspace: &Path) -> Result<(), String> {
     let metadata = metadata(workspace, &["--no-deps"])?;
-    let packages = packages(&metadata)?;
+    let mut packages = packages(&metadata)?;
 
     let mut failures = Vec::new();
     failures.extend(facade_ships_only_its_source(workspace)?);
-    failures.extend(packages_stay_under_the_ceiling(workspace, &packages)?);
     failures.extend(dependencies_are_used(&packages)?);
     failures.extend(features_name_their_own_dependencies(&packages)?);
+    packages.retain(|_, package| package.published);
+    failures.extend(packages_stay_under_the_ceiling(workspace, &packages)?);
     failures.extend(facade_guard_covers_every_feature(workspace, &packages)?);
     failures.extend(docs_rs_documents_every_feature(&metadata, &packages)?);
     failures.extend(one_package_owns_the_rig_binary(&metadata));
@@ -207,7 +208,7 @@ fn packages_stay_under_the_ceiling(
     Ok(failures)
 }
 
-/// 3. Every non-target dependency a published crate declares is named by its
+/// 3. Every non-target dependency a product crate declares is named by its
 ///    own sources. Target-conditional entries are exempt: a `cfg`-gated
 ///    dependency is sometimes present only to activate a feature on a crate
 ///    another dependency pulls in.
@@ -231,13 +232,8 @@ fn dependencies_are_used(packages: &BTreeMap<String, Package>) -> Result<Vec<Str
                     .iter()
                     .any(|source| names(source, &identifier) || derives_into(source, &identifier))
             {
-                unused.push(format!(
-                    "{} (as `{identifier}`)",
-                    dependency
-                        .rename
-                        .clone()
-                        .unwrap_or_else(|| dependency.name.clone())
-                ));
+                let key = dependency.rename.as_ref().unwrap_or(&dependency.name);
+                unused.push(format!("{key} (as `{identifier}`)"));
             }
         }
         if !unused.is_empty() {
@@ -538,12 +534,14 @@ fn package_listing(workspace: &Path, name: &str) -> Result<Vec<String>, String> 
 }
 
 struct Package {
+    published: bool,
     root: std::path::PathBuf,
     dependencies: Vec<Dependency>,
     features: BTreeMap<String, Vec<String>>,
     required: Vec<String>,
 }
 
+#[derive(serde::Deserialize)]
 struct Dependency {
     name: String,
     rename: Option<String>,
@@ -597,25 +595,28 @@ fn read(path: &Path) -> Result<String, String> {
         .map_err(|error| format!("could not read {}: {error}", path.display()))
 }
 
-/// Published workspace members, keyed by package name.
+/// Published packages and checkout-only products, keyed by package name.
 fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
     let listed = field(metadata, "packages")
         .as_array()
         .ok_or_else(|| "cargo metadata reported no packages".to_string())?;
     let mut packages = BTreeMap::new();
     for package in listed {
-        // `publish = []` is the manifest's own statement that a package is not
-        // distributed; only what consumers can depend on is in scope here.
-        if field(package, "publish")
+        let published = !field(package, "publish")
             .as_array()
-            .is_some_and(|deny| deny.is_empty())
-        {
-            continue;
-        }
+            .is_some_and(Vec::is_empty);
         let name = field(package, "name")
             .as_str()
             .ok_or_else(|| "a package has no name".to_string())?
             .to_owned();
+        if !published
+            && !matches!(
+                name.as_str(),
+                "rig-hold" | "rig-workspaces" | "rig-remote-agents" | "rig-virtual-desktop"
+            )
+        {
+            continue;
+        }
         let manifest = Path::new(
             field(package, "manifest_path")
                 .as_str()
@@ -638,19 +639,15 @@ fn packages(metadata: &Value) -> Result<BTreeMap<String, Package>, String> {
             .collect();
         let dependencies = dependencies
             .filter(|dep| field(dep, "target").is_null())
-            .map(|dependency| Dependency {
-                name: field(dependency, "name")
-                    .as_str()
-                    .unwrap_or_default()
-                    .to_owned(),
-                rename: field(dependency, "rename").as_str().map(str::to_owned),
-            })
-            .collect();
+            .map(|dep| serde_json::from_value(dep.clone()))
+            .collect::<Result<_, _>>()
+            .map_err(|error| error.to_string())?;
         let features = serde_json::from_value(field(package, "features").clone())
             .map_err(|error| format!("{name}: invalid features: {error}"))?;
         packages.insert(
             name,
             Package {
+                published,
                 root: manifest.parent().unwrap_or(manifest).to_path_buf(),
                 dependencies,
                 required,

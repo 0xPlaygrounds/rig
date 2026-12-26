@@ -183,3 +183,33 @@ let url = http_url::parse(x);"
     assert!(super::uses(&sources, "http-url"));
     assert!(super::uses(&["#[derive(Resource)]".to_owned()], "bevy_ecs"));
 }
+
+#[test]
+fn checkout_only_products_still_reject_unused_dependencies() {
+    for name in [
+        "rig-hold",
+        "rig-workspaces",
+        "rig-remote-agents",
+        "rig-virtual-desktop",
+    ] {
+        let directory = if name == "rig-hold" {
+            "crates"
+        } else {
+            "plugins"
+        };
+        let manifest = crate::workspace_root()
+            .join(directory)
+            .join(name)
+            .join("Cargo.toml");
+        let metadata = json!({"packages": [{
+            "name": name, "manifest_path": manifest, "publish": [], "features": {},
+            "dependencies": [{"name": "unused-driver"}]
+        }]});
+        let failures =
+            super::packages(&metadata).and_then(|packages| super::dependencies_are_used(&packages));
+        assert!(
+            matches!(&failures, Ok(errors) if errors.len() == 1 && errors.iter().any(|e| e.contains(name) && e.contains("unused-driver"))),
+            "{failures:?}"
+        );
+    }
+}
