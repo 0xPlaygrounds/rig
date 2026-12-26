@@ -7,7 +7,7 @@ license = "MIT"
 readme = "README.md"
 # The CI demo uses checkout-only rig-harness-test-support.
 exclude = ["/examples"]
-description = "Optional Linux rig-harness plugins: a virtual desktop for each agent, watched live in Rig's window, and the user's own computer in an agent's hands."
+description = "Optional rig-harness plugins: the user's own computer in an agent's hands, on Linux and macOS, and on Linux a virtual desktop for each agent, watched live in Rig's window."
 repository = "https://github.com/0xPlaygrounds/rig"
 
 [lints]
@@ -16,22 +16,38 @@ workspace = true
 [dependencies]
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", default-features = false }
 
-[target.'cfg(target_os = "linux")'.dependencies]
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 base64 = { workspace = true }
-bevy = { workspace = true, features = ["bevy_asset", "bevy_image", "bevy_render", "bevy_ui", "bevy_window"] }
 bevy_ecs = { workspace = true }
 bevy_tasks = { workspace = true }
+libc = { workspace = true }
 png = "0.18"
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
-rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", features = ["window"] }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+bevy = { workspace = true, features = ["bevy_asset", "bevy_image", "bevy_render", "bevy_ui", "bevy_window"] }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", features = ["window"] }
 serde_json = { workspace = true }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 
-[target.'cfg(target_os = "linux")'.dev-dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6"
+dispatch2 = "0.3"
+objc2 = "0.6"
+objc2-application-services = { version = "0.3.2", default-features = false, features = ["std", "AXError", "AXUIElement", "AXValue", "HIServices", "libc"] }
+objc2-core-foundation = "0.3.2"
+objc2-core-graphics = { version = "0.3.2", default-features = false, features = ["std", "CGColorSpace", "CGDirectDisplay", "CGEvent", "CGEventSource", "CGEventTypes", "CGRemoteOperation", "CGWindow", "libc", "objc2"] }
+objc2-core-media = { version = "0.3.2", default-features = false, features = ["std", "CMSampleBuffer", "CMTime", "objc2", "objc2-core-video"] }
+objc2-core-video = { version = "0.3.2", default-features = false, features = ["std", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVReturn", "objc2"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSError", "NSString"] }
+objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support" }
+serde_json = { workspace = true }

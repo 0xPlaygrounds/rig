@@ -299,7 +299,8 @@ Nothing changes until one is named.";
                 "A virtual desktop for each agent: the virtual_desktop tool, with which it opens \
 and uses GUI programs and browsers apart from your own screen, live beside the terminal in rig \
 --window, and /virtual-desktop, which hides or shows it.";
-            off rig_desktop::ComputerPlugin, "rig-desktop", "Your computer", ["linux"], None,
+            off rig_desktop::ComputerPlugin,
+                "rig-desktop", "Your computer", ["linux", "macos"], None,
                 "The user's own computer: the computer tool, with which one agent at a time sees \
 their screen and uses their mouse, keyboard, windows and sign-ins, until they touch the mouse or \
 keyboard. A small fox in the corner shows it.";

@@ -19,7 +19,8 @@ use serde_json::Value;
 
 use crate::act::{Place, Window};
 use crate::input::Input;
-use crate::screen::{Eye, START, Screen, folder, make, text};
+use crate::screen::{START, Screen, first, folder, make, text};
+use crate::system::{Eye, Host};
 
 /// The desktop's width and height.
 pub const SIZE: [u32; 2] = [1280, 800];
@@ -104,13 +105,13 @@ impl Desktop {
         let (group, socket, drawn) = started
             .recv_timeout(START * 3)
             .map_err(|_| "the desktop did not start in time".to_owned())??;
-        let input = Input::connect(Some(&socket), dir.join("keymap"), SIZE, None);
-        let input = input.inspect_err(|_| group.kill())?;
+        let hands = Host::at(&socket).hands(&dir);
+        let hands = hands.inspect_err(|_| group.kill())?;
         Ok(Self {
             dir,
             group,
             screen,
-            input: Mutex::new(input),
+            input: Mutex::new(Input::new(hands, SIZE, None)),
             #[cfg(test)]
             socket,
             programs: AtomicU32::new(0),
@@ -354,8 +355,8 @@ fn begin(dir: &Path, drawn: Drawn) -> Result<(Process, PathBuf, Eye, Vec<u8>), S
         thread::sleep(Duration::from_millis(5));
     };
     let socket = dir.join(display);
-    let mut eye = Eye::connect(Some(&socket), dir).map_err(failed)?;
-    let (first, size) = eye.next().map_err(failed)?;
+    let mut eye = Host::at(&socket).eye(dir).map_err(failed)?;
+    let (first, size) = first(&mut eye).map_err(failed)?;
     if size != SIZE {
         return Err(failed(format!("its picture is {size:?}")));
     }

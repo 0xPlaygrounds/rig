@@ -5,7 +5,7 @@
 
 use std::fs::{self, File, TryLockError};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,11 +18,11 @@ use rig_harness::rig_core::tool::ToolOutput;
 use rig_harness::rig_tools::process::Process;
 
 use crate::act::{Act, ActArgs, Place, Pointed, Seen, Window, answer};
-use crate::fox::{Fox, Mood};
+use crate::fox::Mood;
 use crate::input::Input;
 use crate::person::Person;
-use crate::screen::{Eye, Screen, folder, lock, make, shown_size, text};
-use crate::windows::Windows;
+use crate::screen::{Screen, first, folder, lock, make, shown_size, text};
+use crate::system::{self, Ear, Host, OPENS_LATE, Sign, TOLD_APART, Windows};
 
 /// The tool's name.
 pub const COMPUTER_TOOL: &str = "computer";
@@ -45,51 +45,51 @@ const FRAME: Duration = Duration::from_millis(80);
 /// The person's computer in an agent's hands. Dropped, it is theirs again.
 pub struct Computer {
     dir: PathBuf,
-    /// Its compositor, unless it is the one this runs on.
-    socket: Option<PathBuf>,
+    host: Host,
     screen: Arc<Screen>,
     input: Mutex<Input>,
     windows: Mutex<Windows>,
     pub person: Arc<Person>,
-    fox: Mutex<Option<Fox>>,
+    fox: Mutex<Option<Sign>>,
     /// Whether anyone still looks at the screen.
     in_use: Arc<AtomicBool>,
+    _ear: Ear,
     /// Held against every other Rig.
     _only: File,
 }
 
 impl Computer {
-    /// Takes the computer whose compositor is at `socket`, or else the one this runs on. `taken` is
-    /// called when the person takes it back.
-    pub fn take(socket: Option<&Path>, taken: impl Fn() + Send + 'static) -> Result<Self, String> {
+    /// Takes the computer `host`. `taken` is called when the person takes it back.
+    pub fn take(host: Host, taken: impl Fn() + Send + 'static) -> Result<Self, String> {
+        host.allowed()?;
         let dir = folder("computer");
-        let beside = socket.unwrap_or(&dir).parent().unwrap_or(&dir);
-        let only = File::create(beside.join("rig-computer.lock")).map_err(text)?;
+        let only = File::create(host.shared(&dir).join("rig-computer.lock")).map_err(text)?;
         only.try_lock().map_err(|why| match why {
             TryLockError::WouldBlock => "an agent in another Rig is using the computer".to_owned(),
             TryLockError::Error(why) => why.to_string(),
         })?;
         make(&dir)?;
-        let made = Self::start(socket, taken, dir.clone(), only);
+        let made = Self::start(host, taken, dir.clone(), only);
         made.inspect_err(|_| {
             fs::remove_dir_all(&dir).ok();
         })
     }
 
     fn start(
-        socket: Option<&Path>,
+        host: Host,
         taken: impl Fn() + Send + 'static,
         dir: PathBuf,
         only: File,
     ) -> Result<Self, String> {
-        let person = Person::listen(socket, taken)?;
+        let person = Arc::new(Person::new(TOLD_APART));
+        let ear = host.ear(person.clone(), taken)?;
         person.greet(Duration::from_secs(5))?;
         // Without one, all else still works.
-        let fox = Fox::appear(socket, &dir).ok();
-        let mut eye = Eye::connect(socket, &dir)?;
-        let (first, size) = eye.next()?;
+        let fox = host.sign(&dir).ok();
+        let mut eye = host.eye(&dir)?;
+        let (shown, size) = first(&mut eye)?;
         let screen = Arc::new(Screen::default());
-        screen.show(first, size);
+        screen.show(shown, size);
         let in_use = Arc::new(AtomicBool::new(true));
         let (shared, looked_at) = (screen.clone(), in_use.clone());
         thread::Builder::new()
@@ -99,17 +99,17 @@ impl Computer {
                 shared.end(why);
             })
             .map_err(text)?;
-        let keymap = dir.join("keymap");
-        let input = Input::connect(socket, keymap, shown_size(size), Some(person.clone()))?;
+        let input = Input::new(host.hands(&dir)?, shown_size(size), Some(person.clone()));
         Ok(Self {
-            windows: Mutex::new(Windows::connect(socket)?),
-            socket: socket.map(Path::to_owned),
+            windows: Mutex::new(host.windows()?),
+            host,
             dir,
             screen,
             input: Mutex::new(input),
             person,
             fox: Mutex::new(fox),
             in_use,
+            _ear: ear,
             _only: only,
         })
     }
@@ -152,17 +152,14 @@ impl Place for Computer {
         };
         let path = self.dir.join("program.log");
         let log = File::create(&path).map_err(text)?;
-        let newest = |windows: Vec<Window>| windows.iter().map(|window| window.id).max();
-        let before = newest(self.windows()?);
+        let before: Vec<u64> = self.windows()?.iter().map(|window| window.id).collect();
         let mut command = Command::new(program);
         command
             .args(args)
             .stdin(Stdio::null())
             .stdout(log.try_clone().map_err(text)?)
             .stderr(log);
-        if let Some(socket) = &self.socket {
-            command.env("WAYLAND_DISPLAY", socket);
-        }
+        self.host.show_on(&mut command);
         let mut process =
             Process::start_with_stdio(command).map_err(|why| format!("`{program}`: {why}"))?;
         // It is the person's from here on, and outlives the agent.
@@ -170,18 +167,26 @@ impl Place for Computer {
         let since = Instant::now();
         let mut ended = None;
         let mut opened = false;
-        while since.elapsed() < limit && ended.is_none() && !opened {
+        let mut until = since + limit;
+        while Instant::now() < until && !opened {
             self.person.check()?;
-            ended = process.try_wait().map_err(text)?;
-            opened = newest(self.windows()?) > before;
+            // Read before the windows, so one it opened before it ended counts.
+            let status = process.try_wait().map_err(text)?;
+            let is_new = |window: &Window| !before.contains(&window.id);
+            opened = self.windows()?.iter().any(is_new);
+            if let Some(status) = status.filter(|_| ended.is_none()) {
+                ended = Some(status);
+                let late = if status.success() {
+                    OPENS_LATE
+                } else {
+                    Duration::ZERO
+                };
+                until = until.min(Instant::now() + late);
+            }
             thread::sleep(Duration::from_millis(50));
         }
         if ended.is_none() {
-            thread::spawn(move || {
-                while matches!(process.try_wait(), Ok(None)) {
-                    thread::sleep(Duration::from_secs(1));
-                }
-            });
+            reap(process);
         }
         if opened {
             return Ok(None);
@@ -205,6 +210,15 @@ impl Place for Computer {
             ),
         }))
     }
+}
+
+/// Waits for a process that was let go of to end, in the background, so that nothing is left of it.
+pub fn reap(mut process: Process) {
+    thread::spawn(move || {
+        while matches!(process.try_wait(), Ok(None)) {
+            thread::sleep(Duration::from_secs(1));
+        }
+    });
 }
 
 /// Where the computer is once an agent has it.
@@ -254,8 +268,9 @@ pub fn add(app: &mut App) {
     let options = ToolOptions {
         footprint: Some(Touches::Writes(Scope::Anything)),
     };
+    let about = format!("{ABOUT}{}", system::ABOUT);
     app.init_resource::<Control>()
-        .add_open_tool(COMPUTER_TOOL, ABOUT, options, on_call)
+        .add_open_tool(COMPUTER_TOOL, &about, options, on_call)
         .add_systems(Update, give_back);
 }
 
@@ -296,7 +311,8 @@ fn on_call(
     let waker = wake.clone();
     let task = async move {
         let taken = move || waker.wake();
-        let work = move || act(&hold, &args, None, taken).map_err(ToolExecutionError::other);
+        let work =
+            move || act(&hold, &args, &Host::default(), taken).map_err(ToolExecutionError::other);
         match blocking(work).await {
             Ok(output) => ToolResult::success(output),
             Err(error) => ToolResult::failed(error),
@@ -310,7 +326,7 @@ fn on_call(
 pub fn act(
     hold: &Hold,
     args: &ActArgs,
-    socket: Option<&Path>,
+    host: &Host,
     taken: impl Fn() + Send + 'static,
 ) -> Result<ToolOutput, String> {
     let _turn = lock(&hold.0.turn);
@@ -321,7 +337,7 @@ pub fn act(
     let computer = match hold.computer() {
         Some(computer) => computer,
         None => {
-            let computer = Arc::new(Computer::take(socket, taken)?);
+            let computer = Arc::new(Computer::take(host.clone(), taken)?);
             *lock(&hold.0.computer) = Some(computer.clone());
             computer
         }
