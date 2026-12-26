@@ -8,14 +8,14 @@ use bevy::input::InputPlugin;
 use bevy::input::keyboard::{Key, KeyCode, KeyboardInput};
 use bevy::math::UVec2;
 use bevy::mesh::MeshPlugin;
-use bevy::prelude::MinimalPlugins;
+use bevy::prelude::{ComputedNode, MinimalPlugins, UiGlobalTransform};
 use bevy::text::TextPlugin;
 use bevy::time::TimeUpdateStrategy;
 use bevy::ui::UiPlugin;
 use bevy::window::{Ime, PrimaryWindow, WindowResolution};
 
 use rig_tui::crossterm::event::KeyCode as code;
-use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, TuiSurfacePlugin};
+use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, RatatuiTerminal, TuiSurfacePlugin};
 
 use super::*;
 use crate::fox::{Look, picture};
