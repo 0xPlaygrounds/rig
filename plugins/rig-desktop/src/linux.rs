@@ -33,10 +33,15 @@ pub const OPENS_LATE: Duration = Duration::ZERO;
 pub const ABOUT: &str = "";
 
 /// The computer this runs on, or else the one whose compositor is at a socket.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Host(Option<PathBuf>);
 
 impl Host {
+    /// The one this runs on.
+    pub fn own() -> Self {
+        Self(None)
+    }
+
     pub fn at(socket: &Path) -> Self {
         Self(Some(socket.to_owned()))
     }

@@ -41,10 +41,15 @@ pub const ABOUT: &str = " It is a Mac: shortcuts use `cmd`, `alt` is Option, and
     with a command such as [\"open\", \"-a\", \"TextEdit\", \"/a/file\"].";
 
 /// The computer this runs on.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Host;
 
 impl Host {
+    /// The one this runs on.
+    pub fn own() -> Self {
+        Self
+    }
+
     /// Whether the person allows it. Asks them if not, and says what to do.
     pub fn allowed(&self) -> Result<(), String> {
         let mut missing = Vec::new();

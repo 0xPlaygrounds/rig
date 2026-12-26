@@ -312,7 +312,7 @@ fn on_call(
     let task = async move {
         let taken = move || waker.wake();
         let work =
-            move || act(&hold, &args, &Host::default(), taken).map_err(ToolExecutionError::other);
+            move || act(&hold, &args, &Host::own(), taken).map_err(ToolExecutionError::other);
         match blocking(work).await {
             Ok(output) => ToolResult::success(output),
             Err(error) => ToolResult::failed(error),

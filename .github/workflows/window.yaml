@@ -104,7 +104,6 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           components: clippy
-      - run: cargo clippy --locked -p rig-desktop --all-targets -- -D warnings
       - run: cargo test --locked -p rig-desktop --no-run
       - name: Use a real Mac
         timeout-minutes: 10
@@ -114,6 +113,8 @@ jobs:
         run: |
           mkdir -p "$RIG_DESKTOP_SEEN"
           cargo test --locked -p rig-desktop -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked -p rig-desktop --all-targets -- -D warnings
       - name: Picture the screen as it was left
         if: ${{ !cancelled() }}
         run: mkdir -p "$RUNNER_TEMP/seen" && screencapture -x "$RUNNER_TEMP/seen/99-as-left.png"
