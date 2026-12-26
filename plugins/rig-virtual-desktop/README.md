@@ -4,6 +4,16 @@
 live beside the terminal in Rig's window (`rig --window`). The agent opens programs and browsers there and
 uses them with a mouse and keyboard that are not yours.
 
+This plugin is checkout-only. From the matching Rig checkout, run:
+
+```sh
+export RIG_SOURCE="$PWD"
+rig plugin add rig_virtual_desktop::VirtualDesktopPlugin --path plugins/rig-virtual-desktop
+```
+
+Keep `RIG_SOURCE` set when launching Rig from a registry installation.
+If editing `settings.toml` instead of running `rig plugin add`, use the absolute path:
+
 ```toml
 [[plugins.extra]]
 crate = "rig-virtual-desktop"
