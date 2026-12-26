@@ -1,9 +1,12 @@
 //! Native device for the shared TUI. Install the runner only after front selection.
 
 use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use bevy::app::PluginGroup;
 use bevy::asset::Assets;
+use bevy::camera::RenderTarget;
 use bevy::color::Alpha;
 use bevy::input::InputSystems as BevyInputSystems;
 use bevy::input::keyboard::{Key, KeyboardInput};
@@ -13,13 +16,20 @@ use bevy::prelude::{
     ImageNode, InheritedVisibility, JustifySelf, Node, NodeImageMode, PositionType, UVec2,
     UiGlobalTransform, UiScale, Val, Vec2, Window, px,
 };
+#[cfg(target_os = "macos")]
+use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::{
     RenderPlugin,
     settings::{WgpuSettings, WgpuSettingsPriority},
 };
 use bevy::text::Font;
 use bevy::ui::UiSystems;
-use bevy::window::PrimaryWindow;
+use bevy::window::{
+    ExitCondition, PresentMode, PrimaryWindow, RawHandleWrapper, WindowCloseRequested, WindowRef,
+    WindowTheme,
+};
+#[cfg(target_os = "linux")]
+use bevy::window::{Monitor, OnMonitor};
 use bevy::winit::{
     EventLoopProxyWrapper, RawWinitWindowEvent, UpdateMode, WINIT_WINDOWS, WinitSettings,
     WinitUserEvent, converters,
@@ -38,11 +48,15 @@ use ratatui::layout::Size;
 use rig_ecs::tasks::Wake;
 use rig_harness::{
     harness_protocol::WINDOW_FLAG,
-    prelude::{AppCliExt, Front, Invoked},
+    prelude::{AppCliExt, Exit, ExitReason, Front, Invoked},
 };
 use winit::event::{Ime, MouseButton as Button, MouseScrollDelta, WindowEvent};
 
+use crate::surface::{Shipped, TuiSurfacePlugin};
 use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, WindowPlugin, input};
+
+#[cfg(target_os = "macos")]
+mod quit;
 
 impl WindowPlugin {
     /// Returns a marker bundle that hosts the graphical terminal surface inside
@@ -125,9 +139,20 @@ fn install(app: &mut App) {
     let window = bevy::window::WindowPlugin {
         primary_window: Some(Window {
             title: "rig".into(),
-            ime_enabled: true,
+            // Else a Mac shows it white until the first frame.
+            window_theme: cfg!(target_os = "macos").then_some(WindowTheme::Dark),
+            // A Wayland compositor asks for no pictures of a window out of sight, and waiting to be
+            // asked stops the whole app, its agents too.
+            present_mode: if cfg!(target_os = "linux") {
+                PresentMode::Mailbox
+            } else {
+                PresentMode::default()
+            },
             ..Default::default()
         }),
+        // `closed` ends Rig in its own way.
+        exit_condition: ExitCondition::DontExit,
+        close_when_requested: false,
         ..Default::default()
     };
     let mode = UpdateMode::reactive_low_power(Duration::from_secs(1));
@@ -141,15 +166,18 @@ fn install(app: &mut App) {
         .into(),
         ..Default::default()
     };
+    let plugins = rig_harness::windowed(DefaultPlugins.set(window).set(render));
+    // On a Mac Rig does not always end while a thread of its own draws: each may wait for the other.
+    #[cfg(target_os = "macos")]
+    let plugins = plugins.disable::<PipelinedRenderingPlugin>();
     app.insert_resource(Selected)
-        .add_plugins(rig_harness::windowed(
-            DefaultPlugins.set(window).set(render),
-        ))
+        .add_plugins(plugins)
         .insert_resource(WinitSettings {
             focused_mode: mode,
             unfocused_mode: mode,
         })
         .add_systems(Startup, warm_up_highlight)
+        .add_systems(Update, (compose, closed))
         .configure_sets(
             PreUpdate,
             (
@@ -162,13 +190,17 @@ fn install(app: &mut App) {
         .add_systems(PreUpdate, read.in_set(WindowSystems::Read))
         .configure_sets(PostUpdate, TuiSystems::Render.before(TerminalSystems::Sync))
         .add_systems(Last, (copy, next_frame).after(bevy_app::OnAppExitSystems));
+    #[cfg(target_os = "linux")]
+    app.add_systems(First, pace);
+    #[cfg(target_os = "macos")]
+    quit::add(app);
     add_surface_systems(app);
 }
 
 /// Registers the Bevy terminal surface, layout fitting, presentation, and IME
 /// caret tracking systems. Shared between [`WindowPlugin`] and headless UI tests.
 fn add_surface_systems(app: &mut App) {
-    app.add_plugins(RatatuiPlugin)
+    app.add_plugins((RatatuiPlugin, TuiSurfacePlugin))
         .add_systems(Startup, setup_surface)
         .add_systems(
             PreUpdate,
@@ -186,13 +218,31 @@ fn add_surface_systems(app: &mut App) {
         );
 }
 
+/// Has input methods write to the window. Bevy takes that only from a window that is there already.
+fn compose(mut windows: Query<&mut Window, (With<PrimaryWindow>, Added<RawHandleWrapper>)>) {
+    for mut window in &mut windows {
+        window.ime_enabled = true;
+    }
+}
+
+/// Closing Rig's window is `/quit`.
+fn closed(
+    mut asked: MessageReader<WindowCloseRequested>,
+    own: Query<(), With<PrimaryWindow>>,
+    mut commands: Commands,
+) {
+    if asked.read().any(|asked| own.contains(asked.window)) {
+        commands.trigger(Exit(ExitReason::Quit));
+    }
+}
+
 fn warm_up_highlight() {
     crate::highlight::warm_up(std::thread::Builder::new());
 }
 
 /// JetBrains Mono, so the window has real bold and italics on every machine.
 /// The system's fonts supply what it lacks.
-fn shipped_font(fonts: &mut Assets<Font>) -> FontFaces {
+pub(crate) fn shipped_font(fonts: &mut Assets<Font>) -> FontFaces {
     let mut add = |bytes: &[u8]| FontSource::from(fonts.add(Font::from_bytes(bytes.to_vec())));
     FontFaces {
         bold: Some(add(include_bytes!("../fonts/JetBrainsMono-Bold.ttf"))),
@@ -204,8 +254,10 @@ fn shipped_font(fonts: &mut Assets<Font>) -> FontFaces {
 
 /// Spawns the window's camera, terminal entity, and presentation UI node.
 fn setup_surface(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
+    let shipped = Shipped(shipped_font(&mut fonts));
+    commands.insert_resource(shipped.clone());
     let config = TerminalRenderConfig {
-        font: shipped_font(&mut fonts),
+        font: shipped.0,
         ..Default::default()
     };
     commands.insert_resource(ClearColor(config.theme.background));
@@ -358,6 +410,17 @@ fn viewport_rect(window: &Window, camera: Option<&Camera>) -> (UVec2, UVec2) {
         .unwrap_or((UVec2::ZERO, window.physical_size()))
 }
 
+/// The camera of Rig's own window. Another plugin's window has its own.
+fn own_camera<'a>(
+    cameras: &'a Query<(&Camera, &RenderTarget), With<Camera2d>>,
+) -> Option<&'a Camera> {
+    let mut own = cameras
+        .iter()
+        .filter(|(_, target)| matches!(target, RenderTarget::Window(WindowRef::Primary)))
+        .map(|(camera, _)| camera);
+    own.next().filter(|_| own.next().is_none())
+}
+
 fn active_slot<'a>(
     slots: &'a Query<(Entity, &ComputedNode), With<TerminalSlot>>,
 ) -> Option<&'a ComputedNode> {
@@ -451,7 +514,7 @@ fn attach_surface(
 fn fit(
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     ui_scale: Option<Res<UiScale>>,
-    camera: Query<&Camera, With<Camera2d>>,
+    cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
     slots: Query<(Entity, &ComputedNode), With<TerminalSlot>>,
     screen: Option<
         Single<(
@@ -474,7 +537,7 @@ fn fit(
     let Some(grid) = fitted_grid(
         &window,
         ui_scale.as_deref(),
-        camera.single().ok(),
+        own_camera(&cameras),
         slot,
         texture,
     ) else {
@@ -495,7 +558,7 @@ fn fit(
 fn present(
     window: Option<Single<&Window, With<PrimaryWindow>>>,
     ui_scale: Option<Res<UiScale>>,
-    camera: Query<&Camera, With<Camera2d>>,
+    cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
     slots: Query<(Entity, &ComputedNode), With<TerminalSlot>>,
     added_slots: Query<(), Added<TerminalSlot>>,
     screen: Option<Single<(&TerminalTexture, &WindowScreen)>>,
@@ -506,7 +569,7 @@ fn present(
         return;
     };
     let (mut node, image) = view.into_inner();
-    let camera = camera.single().ok();
+    let camera = own_camera(&cameras);
     let slot = active_slot(&slots);
     let viewport_non_empty = window
         .as_deref()
@@ -576,7 +639,7 @@ fn present(
 fn sync_ime(
     window: Option<Single<&mut Window, With<PrimaryWindow>>>,
     ui_scale: Option<Res<UiScale>>,
-    camera: Query<&Camera, With<Camera2d>>,
+    cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
     slots: Query<(Entity, &ComputedNode), With<TerminalSlot>>,
     changed_slots: Query<(), (With<TerminalSlot>, Changed<ComputedNode>)>,
     screen: Option<Single<(&RatatuiTerminal, &TerminalTexture, &WindowScreen)>>,
@@ -588,7 +651,7 @@ fn sync_ime(
     };
     let mut window = window.into_inner();
     let (terminal, texture, marker) = *screen;
-    let camera = camera.single().ok();
+    let camera = own_camera(&cameras);
     if !changed_slots.is_empty()
         && let Some(wake) = wake.as_deref()
     {
@@ -618,6 +681,25 @@ fn sync_ime(
     }
 }
 
+/// Keeps frames as far apart as the screen shows them, since on Linux drawing does not wait for it. A
+/// frame that comes later than that is not held up.
+#[cfg(target_os = "linux")]
+fn pace(
+    window: Option<Single<&OnMonitor, With<PrimaryWindow>>>,
+    monitors: Query<&Monitor>,
+    mut last: Local<Option<Instant>>,
+) {
+    let monitor = window.and_then(|on| monitors.get(on.0).ok());
+    let rate = monitor.and_then(|monitor| monitor.refresh_rate_millihertz);
+    // Not every screen has a rate.
+    let rate = rate.filter(|rate| *rate >= 30_000).unwrap_or(60_000);
+    let frame = Duration::from_secs(1_000) / rate;
+    if let Some(rest) = last.and_then(|last| frame.checked_sub(last.elapsed())) {
+        std::thread::sleep(rest);
+    }
+    *last = Some(Instant::now());
+}
+
 /// Paces winit's reactive wake interval with the harness [`NextFrame`] clock.
 fn next_frame(world: &mut World, mut due: Local<rig_harness::host::runner::NextFrame>) {
     let wait = due.after(world).max(Duration::from_millis(16));
@@ -642,7 +724,7 @@ fn copy(
 
 /// Stateful translator from ordered winit window events into crossterm events.
 #[derive(Default)]
-struct Device {
+pub(crate) struct Device {
     state: winit::keyboard::ModifiersState,
     held: Vec<(bevy::input::keyboard::KeyCode, KeyEvent)>,
     pointer: Option<Vec2>,
@@ -650,10 +732,39 @@ struct Device {
     button: Option<MouseButton>,
     wheel: f32,
     size: Option<Size>,
+    /// The modifier keys down, for a window whose modifiers nothing else tells.
+    sides: Vec<(
+        bevy::input::keyboard::KeyCode,
+        winit::keyboard::ModifiersState,
+    )>,
 }
 
 impl Device {
-    fn modifiers(&self) -> KeyModifiers {
+    /// Takes in a modifier key's own press or release, for a window whose modifiers nothing else
+    /// tells.
+    pub(crate) fn modifier(&mut self, key: &KeyboardInput) {
+        use winit::keyboard::ModifiersState as Held;
+        let held = match key.logical_key {
+            Key::Shift => Held::SHIFT,
+            Key::Control => Held::CONTROL,
+            Key::Alt => Held::ALT,
+            Key::Super => Held::SUPER,
+            _ => return,
+        };
+        // There are two of each.
+        self.sides.retain(|(side, _)| *side != key.key_code);
+        if key.state.is_pressed() {
+            self.sides.push((key.key_code, held));
+        }
+        self.state = self.sides.iter().map(|(_, held)| *held).collect();
+    }
+
+    /// Whether any key is down.
+    pub(crate) fn is_held(&self) -> bool {
+        !self.held.is_empty() || !self.state.is_empty()
+    }
+
+    pub(crate) fn modifiers(&self) -> KeyModifiers {
         let mut mods = KeyModifiers::NONE;
         mods.set(KeyModifiers::SHIFT, self.state.shift_key());
         mods.set(KeyModifiers::CONTROL, self.state.control_key());
@@ -668,18 +779,19 @@ impl Device {
         }
     }
 
-    fn blur(&mut self, mut send: impl FnMut(Event)) {
+    pub(crate) fn blur(&mut self, mut send: impl FnMut(Event)) {
         for (_, release) in self.held.drain(..) {
             send(Event::Key(release));
         }
         self.state = Default::default();
+        self.sides.clear();
         self.button = None;
         self.pointer = None;
         self.wheel = 0.0;
         send(Event::FocusLost);
     }
 
-    fn key(&mut self, key: &KeyboardInput, mut send: impl FnMut(Event)) {
+    pub(crate) fn key(&mut self, key: &KeyboardInput, mut send: impl FnMut(Event)) {
         // A release belongs to the chord that was pressed, even if the
         // modifier was released first or focus moved to another window.
         if !key.state.is_pressed() {
@@ -692,7 +804,14 @@ impl Device {
             });
             return;
         }
-        let mods = self.modifiers();
+        let mut mods = self.modifiers();
+        // Option types on a Mac, such as @ on a German keyboard.
+        if cfg!(target_os = "macos")
+            && mods.difference(KeyModifiers::SHIFT) == KeyModifiers::ALT
+            && matches!(key.logical_key, Key::Character(_) | Key::Space)
+        {
+            mods.remove(KeyModifiers::ALT);
+        }
         let kind = if key.repeat {
             KeyEventKind::Repeat
         } else {
@@ -775,7 +894,7 @@ impl Device {
         emit(code);
     }
 
-    fn ime_commit(&mut self, value: &str, mut send: impl FnMut(Event)) {
+    pub(crate) fn ime_commit(&mut self, value: &str, mut send: impl FnMut(Event)) {
         for ch in value.chars() {
             send(Event::Key(KeyEvent::from(KeyCode::Char(ch))));
         }
@@ -893,14 +1012,16 @@ impl Device {
     }
 }
 
-/// Terminal-emulator paste gestures: `Shift+Insert` and `Ctrl+Shift+V`.
+/// Terminal-emulator paste gestures: `Shift+Insert` and `Ctrl+Shift+V`, and
+/// `Cmd+V` on a Mac.
 /// Plain `Ctrl+V` stays unbound here so Rig's own image/text paste binding runs.
-fn is_paste_gesture(key: &KeyboardInput, modifiers: KeyModifiers) -> bool {
+pub(crate) fn is_paste_gesture(key: &KeyboardInput, modifiers: KeyModifiers) -> bool {
     match &key.logical_key {
         Key::Insert => modifiers == KeyModifiers::SHIFT,
         Key::Character(ch) => {
             ch.eq_ignore_ascii_case("v")
-                && modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                && (modifiers == (KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                    || cfg!(target_os = "macos") && modifiers == KeyModifiers::SUPER)
         }
         _ => false,
     }
@@ -1033,7 +1154,7 @@ fn read(
     primary: Option<Single<(Entity, &Window), With<PrimaryWindow>>>,
     screen: Option<Single<(&RatatuiTerminal, &TerminalTexture, &WindowScreen)>>,
     view: Option<Single<TerminalViewLayout, With<TerminalView>>>,
-    camera: Query<&Camera, With<Camera2d>>,
+    cameras: Query<(&Camera, &RenderTarget), With<Camera2d>>,
 ) {
     let (Some(mut pending), Some(primary), Some(screen)) = (pending, primary, screen) else {
         return;
@@ -1054,7 +1175,7 @@ fn read(
             texture,
             marker,
             view,
-            camera.single().ok(),
+            own_camera(&cameras),
         )
     });
     let physical_cell_height = texture

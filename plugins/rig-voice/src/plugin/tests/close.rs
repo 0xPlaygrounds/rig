@@ -3,7 +3,7 @@ use crate::multiplexer;
 use rig_harness::rig_ecs::commands::run_chosen;
 
 fn close(world: &mut World, number: usize) -> String {
-    tools::call(world, "close_agent", &json!({"agent":number}))
+    call(world, "close_agent", &json!({"agent":number}))
 }
 
 #[test]
@@ -14,7 +14,7 @@ fn close_preserves_history_and_never_reassigns_the_address() -> Result<(), Strin
     let main = roster::resolve(world, None)?;
     let api = create(world, "api", 2)?;
     let id = world.get::<AgentId>(api).ok_or("missing id")?.clone();
-    tools::call(
+    call(
         world,
         "send_prompt",
         &json!({"agent":2,"text":"check build"}),
@@ -40,7 +40,7 @@ fn close_preserves_history_and_never_reassigns_the_address() -> Result<(), Strin
     assert_eq!(multiplexer::roots(world).len(), 1);
     let replacement = create(world, "api", 3)?;
     for action in ["send_prompt", "stop_turn", "switch_agent", "close_agent"] {
-        let reply = tools::call(world, action, &json!({"agent":2,"text":"never"}));
+        let reply = call(world, action, &json!({"agent":2,"text":"never"}));
         assert!(reply.contains("Unknown or closed"), "{reply}");
     }
     assert_eq!(multiplexer::resolve(world, 3), Some(replacement));
@@ -129,13 +129,13 @@ fn close_rejects_missing_stale_and_in_flight_requests_without_switching() -> Res
         json!({"agent":0}),
         json!({"agent":"2"}),
     ] {
-        let reply = tools::call(world, "close_agent", &args);
+        let reply = call(world, "close_agent", &args);
         assert!(!reply.starts_with("Closed"), "{reply}");
         assert_eq!(multiplexer::roots(world).len(), 2);
     }
     // A close asked for earlier and run late names its agent by number.
     let delayed = "agent close 2";
-    let prompt = tools::call(world, "send_prompt", &json!({"agent":2,"text":"work"}));
+    let prompt = call(world, "send_prompt", &json!({"agent":2,"text":"work"}));
     assert!(prompt.starts_with("Sent"));
     assert!(close(world, 2).contains("stop"));
     assert_eq!(multiplexer::resolve(world, 2), Some(other));
@@ -177,7 +177,7 @@ fn close_cannot_cancel_a_tool_that_outlived_its_turn() -> Result<(), String> {
     let world = app.world_mut();
     assert!(close(world, 2).contains("stop"));
     assert!(multiplexer::background(world, other));
-    tools::call(world, "stop_turn", &json!({"agent":2}));
+    call(world, "stop_turn", &json!({"agent":2}));
     app.update();
     app.update();
     assert!(close(app.world_mut(), 2).starts_with("Closed"));

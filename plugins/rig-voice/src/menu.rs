@@ -1,6 +1,6 @@
 //! The command column: the prefix key lists every command of the agent
 //! multiplexer with its key in the bottom right corner, and the same
-//! corner holds what a command asks next: a name, a choice, a yes or no.
+//! corner holds what a command asks next: a name or a choice.
 //!
 //! The levels are a terminal multiplexer's. A tab is a top-level agent,
 //! and the bar shows the tabs. A pane is a sub-agent of the agent on
@@ -71,7 +71,7 @@ pub(crate) enum Does {
     ChooseSub,
     /// Asks for text, then does something with it.
     Ask(Asks),
-    /// Asks before it closes the top-level agent on screen.
+    /// Closes the top-level agent on screen.
     Close,
     /// Runs another slash command, if rig has it.
     Command(&'static str),
@@ -185,6 +185,7 @@ pub(crate) fn unavailable(world: &mut World, action: &Action) -> Option<String> 
         Does::Close if multiplexer::roots(world).len() < 2 => {
             Some("The last agent stays open.".into())
         }
+        Does::Close if on_orchestrator(world) => Some("The orchestrator stays open.".into()),
         Does::Last if !multiplexer::has_earlier(world) => {
             Some("No earlier agent to return to.".into())
         }
@@ -194,6 +195,13 @@ pub(crate) fn unavailable(world: &mut World, action: &Action) -> Option<String> 
         }
         _ => None,
     }
+}
+
+/// Whether the agent on screen is the orchestrator or below it.
+fn on_orchestrator(world: &World) -> bool {
+    let current = multiplexer::selected(world);
+    let number = current.and_then(|agent| multiplexer::number(world, agent));
+    number == Some(roster::ORCHESTRATOR_SEAT)
 }
 
 /// Whether rig has the slash command `line` starts with.
@@ -216,8 +224,6 @@ pub(crate) enum Mode {
     },
     /// A text being typed.
     Text { asks: Asks, typed: String },
-    /// Whether to close the top-level agent `number`.
-    Confirm { number: usize, name: String },
 }
 
 /// The open corner surface, if one is open.
@@ -318,8 +324,7 @@ pub(crate) fn act(world: &mut World, action: &Action) -> Option<Mode> {
         Does::Close => {
             let current = multiplexer::selected(world)?;
             let number = multiplexer::number(world, current)?;
-            let name = multiplexer::tab_name(world, current);
-            return Some(Mode::Confirm { number, name });
+            roster::close(world, number)
         }
         Does::Command(line) => {
             if let Some(agent) = world.resource::<ShownAgent>().0 {
@@ -497,7 +502,9 @@ pub(crate) fn keys(world: &mut World) {
                 None
             }
             _ => {
-                let plain = !modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+                let plain = !modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                );
                 match code {
                     KeyCode::Backspace => {
                         typed.pop();
@@ -507,15 +514,6 @@ pub(crate) fn keys(world: &mut World) {
                 }
                 Some(Mode::Text { asks, typed })
             }
-        },
-        Mode::Confirm { number, name } => match code {
-            KeyCode::Char('y') => {
-                let closed = roster::close(world, number);
-                say(world, closed);
-                None
-            }
-            KeyCode::Char('n') | KeyCode::Esc => None,
-            _ => Some(Mode::Confirm { number, name }),
         },
     };
     world.resource_mut::<Menu>().0 = next;
@@ -546,7 +544,6 @@ pub(crate) enum Look {
     Typed,
     /// Help with the keys.
     Hint,
-    Plain,
 }
 
 /// How a key is written in the column.
@@ -612,13 +609,6 @@ pub(crate) fn rows(world: &mut World, mode: &Mode) -> (Vec<(String, Look)>, Opti
             at = Some(lines.len());
             lines.push((format!("{typed}▏"), Look::Typed));
             lines.push(("Enter accepts · Esc cancels".to_owned(), Look::Hint));
-        }
-        Mode::Confirm { number, name } => {
-            lines.push((format!("Close agent {number} ({name})?"), Look::Heading));
-            let kept = "Its sub-agents close with it. History is kept.";
-            lines.push((kept.to_owned(), Look::Plain));
-            at = Some(lines.len());
-            lines.push(("y closes · n or Esc cancels".to_owned(), Look::Hint));
         }
     }
     (lines, at)
@@ -721,7 +711,6 @@ pub(crate) fn draw(world: &mut World) {
                 }
                 Look::Typed => base.add_modifier(Modifier::REVERSED),
                 Look::Hint => base.add_modifier(Modifier::DIM),
-                Look::Plain => base,
             };
             let line = Line::styled(format!(" {text}"), style);
             canvas.buffer_mut().set_line(area.x, y, &line, area.width);

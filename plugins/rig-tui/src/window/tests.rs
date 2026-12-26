@@ -756,6 +756,50 @@ fn device_translates_special_keys_ime_paste_and_resize() {
     ));
     assert!(is_paste_gesture(&shift_ins, KeyModifiers::SHIFT));
     assert!(!is_paste_gesture(&shift_ins, KeyModifiers::NONE));
+    assert_eq!(
+        is_paste_gesture(&ctrl_v, KeyModifiers::SUPER),
+        cfg!(target_os = "macos")
+    );
+}
+
+/// What `logical` types with `held` down.
+fn typed_with(held: &[(PhysicalKey, Key)], logical: Key, text: &str) -> Vec<KeyEvent> {
+    let mut device = Device::default();
+    let press = |code, logical, text| key_input(code, logical, ButtonState::Pressed, text, false);
+    for (code, key) in held {
+        device.modifier(&press(*code, key.clone(), None));
+    }
+    let mut sent = Vec::new();
+    device.key(&press(PhysicalKey::KeyL, logical, Some(text)), |event| {
+        if let Event::Key(key) = event {
+            sent.push(key);
+        }
+    });
+    sent
+}
+
+/// On a Mac Option types, unless Control or Cmd is held too, and never where a key types nothing.
+#[test]
+fn option_types_characters_on_a_mac_and_is_alt_elsewhere() {
+    let option = (PhysicalKey::AltLeft, Key::Alt);
+    let shift = (PhysicalKey::ShiftLeft, Key::Shift);
+    let command = (PhysicalKey::SuperLeft, Key::Super);
+    let at = || Key::Character("@".into());
+    let mac = cfg!(target_os = "macos");
+    let alt = |held: KeyModifiers| if mac { held } else { held | KeyModifiers::ALT };
+    for (held, modifiers) in [
+        (vec![option.clone()], alt(KeyModifiers::NONE)),
+        (vec![option.clone(), shift], alt(KeyModifiers::SHIFT)),
+        (
+            vec![option.clone(), command],
+            KeyModifiers::ALT | KeyModifiers::SUPER,
+        ),
+    ] {
+        let sent = typed_with(&held, at(), "@");
+        assert_eq!(sent, [KeyEvent::new(KeyCode::Char('@'), modifiers)]);
+    }
+    let left = typed_with(&[option], Key::ArrowLeft, "");
+    assert_eq!(left, [KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)]);
 }
 
 #[test]

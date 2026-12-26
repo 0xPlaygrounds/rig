@@ -21,18 +21,12 @@ fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
             rig_tui::status::StatusLinePlugin,
         ))
         .init_resource::<rig_tui::AgentPositions>()
-        .init_resource::<Guard>()
-        .init_resource::<VoiceLog>()
         .insert_resource(Live {
             session: Some((Provider::OpenAi, Mutex::new(handle))),
             phase: Phase::Listening,
             ..Default::default()
-        })
-        .add_systems(
-            Update,
-            pump.after(CurrentAgentSystems)
-                .before(rig_tui::ChoiceSystems),
-        );
+        });
+    connect(&mut app);
     #[derive(Resource, Default)]
     struct Quits(usize);
     app.add_plugins(VoicePlugin)
@@ -41,8 +35,12 @@ fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
             quits.0 += 1
         });
     let first = spawn_root(app.world_mut(), ModelChoice("test/model".into())).id();
+    let boss = (ORCHESTRATOR_ID.clone(), ModelChoice("test/model".into()));
+    spawn_root(app.world_mut(), boss);
     app.finish();
     rig_tui::add_view(&mut app);
+    app.update();
+    multiplexer::select(app.world_mut(), 1);
     app.update();
     let second = create(app.world_mut(), "other", 2)?;
     for (id, name, args) in [
@@ -83,22 +81,13 @@ fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
     assert!(tools::conversation(world, second).is_empty());
     let mut editors = world.query_filtered::<&Editor, With<MainEditor>>();
     assert_eq!(editors.single(world).map(Editor::text).ok(), Some("b"));
-    crate::multiplexer::select(world, 1);
-    let reply = tools::call(world, "type_text", &json!({"text":"/quit", "submit":true}));
-    assert!(reply.contains("spoken yes"), "{reply}");
-    app.update();
-    assert_eq!(app.world().resource::<Quits>().0, 0);
-    // The same check applies when the command spans calls, including a key
-    // sequence. The actual keyboard should not acquire the voice guard.
-    let w = app.world_mut();
-    tools::call(w, "type_text", &json!({"text":"/qui"}));
-    let refused = tools::call(w, "press_keys", &json!({"keys":["t", "enter"]}));
-    assert!(refused.contains("spoken yes"), "{refused}");
-    app.update();
-    assert_eq!(app.world().resource::<Quits>().0, 0);
-    app.world_mut()
-        .trigger(Deliver::new(first, "/quit", DeliveryMode::Steer));
+    multiplexer::select(world, 1);
+    // Nothing asks first, however the command is given.
+    call(world, "type_text", &json!({"text":"/quit", "submit":true}));
     app.update();
     assert_eq!(app.world().resource::<Quits>().0, 1);
+    call(app.world_mut(), "run_command", &json!({"line":"/quit"}));
+    app.update();
+    assert_eq!(app.world().resource::<Quits>().0, 2);
     Ok(())
 }

@@ -5,6 +5,7 @@ mod element;
 mod eye;
 mod hands;
 mod sign;
+pub mod toy;
 pub mod windows;
 
 use std::path::{Path, PathBuf};
@@ -27,6 +28,10 @@ pub use eye::Eye;
 pub use hands::Hands;
 pub use sign::Sign;
 pub use windows::Windows;
+
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, WindowHandle,
+};
 
 use crate::person::Person;
 
@@ -104,6 +109,26 @@ impl Host {
 
     /// Has `command` show its windows there, as all do.
     pub fn show_on(&self, _: &mut Command) {}
+}
+
+/// What to ask a graphics card about: nothing here, since every one draws on every screen.
+pub struct Canvas;
+
+/// None unless this runs at the Mac's own screen.
+pub fn canvas() -> Option<Option<Canvas>> {
+    rig_harness::harness_protocol::launch::at_screen().then_some(None)
+}
+
+impl HasWindowHandle for Canvas {
+    fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
+        Err(HandleError::NotSupported)
+    }
+}
+
+impl HasDisplayHandle for Canvas {
+    fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
+        Err(HandleError::NotSupported)
+    }
 }
 
 /// The main screen's place and size, in points.

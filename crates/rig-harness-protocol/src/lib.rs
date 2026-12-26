@@ -2037,7 +2037,7 @@ impl AgentDescription {
         if flag.strip_prefix("--") == Some(WINDOW_FLAG) {
             return format!(
                 "{unknown}\n--{WINDOW_FLAG} needs the window view, which this build is \
-                 without: `rig plugin enable rig_tui::WindowPlugin` turns it on (Linux only)"
+                 without: `rig plugin enable rig_tui::WindowPlugin` turns it on (Linux and macOS)"
             );
         }
         unknown
