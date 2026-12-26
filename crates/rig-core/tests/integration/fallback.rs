@@ -424,7 +424,7 @@ async fn gemini_image_generation_fallback_works_on_layer_and_dyn_chain() -> Resu
         http.paths()
     );
 
-    // 2. Erased `DynModel::with_fallbacks` across Gemini image models with `on_fallback` hook.
+    // 2. Erased `DynModel::layer(Fallback)` across Gemini image models with `on_fallback` hook.
     let http2 = FallbackHttp::new(vec![
         ReplyAction::Response(StatusCode::NOT_FOUND, gemini_not_found("gemini-bad-image")),
         ReplyAction::Response(StatusCode::OK, gemini_image_ok("gemini-3.1-flash-image")),
@@ -485,7 +485,7 @@ async fn dyn_fallback_chain_handles_invalid_uri_cross_provider_and_refits_option
     let chain = client
         .completion("gemini-4-neon ")
         .erase()
-        .with_fallbacks([client.completion("gemini-4-hydrogen")]);
+        .layer(Fallback::to([client.completion("gemini-4-hydrogen")]));
     let resp = chain.call(CompletionRequest::new("hi")).await?;
     ensure!(resp.text() == "saved-from-bad-flag");
     ensure!(http.paths() == vec!["/v1beta/models/gemini-4-hydrogen:generateContent"]);
@@ -510,7 +510,7 @@ async fn dyn_fallback_chain_handles_invalid_uri_cross_provider_and_refits_option
     openai_fallback.wire = openai_fallback
         .wire
         .with_facts(ModelFacts::new(plain_spec).with_catalog(Catalog::builtin()));
-    let cross = gemini_primary.with_fallbacks([openai_fallback]);
+    let cross = gemini_primary.layer(Fallback::to([openai_fallback]));
     // Request asks for xhigh reasoning (unsupported by plain-openai); fit_options drops it.
     let req =
         CompletionRequest::new("hi").options(GenerationOptions::default().reasoning(Effort::XHigh));
@@ -568,7 +568,7 @@ async fn dyn_fallback_chain_handles_invalid_uri_cross_provider_and_refits_option
         .connect(DynHttpClient::new(backup_http.clone()))
         .completion("gemini-4-hydrogen")
         .erase();
-    let stream_chain = primary_stream.with_fallbacks([backup_stream]);
+    let stream_chain = primary_stream.layer(Fallback::to([backup_stream]));
     let mut stream = stream_chain.stream(CompletionRequest::new("stream"))?;
     use futures::StreamExt;
     let mut saw_ok = false;
@@ -646,7 +646,7 @@ async fn dyn_fallback_chain_handles_invalid_uri_cross_provider_and_refits_option
         .chat("gpt-5-mini")
         .erase();
     let mut relay = relay_gemini
-        .with_fallbacks([relay_openai])
+        .layer(Fallback::to([relay_openai]))
         .stream(CompletionRequest::new("hello"))?
         .into_relay();
     let first = relay.next().await.transpose()?;
