@@ -129,7 +129,10 @@ impl Drawn {
             self.frames(1);
             if let Some(pixels) = lock(&read).take() {
                 self.app.world_mut().despawn(reader);
-                return pixels;
+                // Each row is as long as the graphics card copies them.
+                let row = self.size.x as usize * 4;
+                let rows = pixels.chunks_exact(row.next_multiple_of(256));
+                return rows.flat_map(|all| all.iter().take(row).copied()).collect();
             }
         }
         Vec::new()

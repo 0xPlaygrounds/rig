@@ -52,8 +52,8 @@ pub fn grid(window: Entity) -> impl Bundle {
     )
 }
 
-/// Edits the line with what is typed in her window, and tells how it ends once the key that ends it
-/// is up.
+/// Edits the line with what is typed in her window, and tells how it ends: once the key that ends it
+/// is up, or as with Escape when her window had the keys and loses them.
 pub fn be_typed(
     keys: EditorKeys,
     window: Single<&Window, With<FoxWindow>>,
@@ -89,8 +89,9 @@ pub fn be_typed(
         }
     }
     if left {
-        // Its release may go to another window.
-        over = over.or(text.ending.map(|(_, sends)| sends));
+        // The person went on elsewhere: nobody waits for the rest, nor for a key's release that goes to
+        // another window.
+        over = over.or(Some(text.ending.is_some_and(|(_, sends)| sends)));
     }
     if let Some(sends) = over {
         text.ended = true;
