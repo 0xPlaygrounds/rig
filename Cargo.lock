@@ -388,9 +388,11 @@ name = "agent_with_tools"
 version = "0.48.0-rc.3"
 dependencies = [
  "anyhow",
+ "reqwest 0.13.5",
  "rig",
  "schemars 1.2.1",
  "serde",
+ "serde_json",
  "tokio",
 ]
 
