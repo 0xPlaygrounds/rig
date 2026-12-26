@@ -196,14 +196,15 @@ fn she_looks_like_a_fox_in_every_mood() {
         seen(&mut fox, "an empty line");
         for c in "Unsubscribe me from ça, Zoë".chars() {
             let text = c.to_string();
-            fox.app.world_mut().write_message(KeyboardInput {
+            let input = KeyboardInput {
                 key_code: KeyCode::KeyQ,
                 logical_key: Key::Character(text.as_str().into()),
                 state: ButtonState::Pressed,
                 text: Some(text.as_str().into()),
                 repeat: false,
                 window: fox.window,
-            });
+            };
+            fox.app.world_mut().write_message(WindowEvent::from(input));
         }
         fox.frames(5);
         seen(&mut fox, "a line");
