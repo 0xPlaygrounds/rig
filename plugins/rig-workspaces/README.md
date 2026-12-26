@@ -7,11 +7,12 @@ running while detached. See the [holder commands and protocol](https://github.co
 ## Install on Linux or macOS
 
 From crates.io, install the holder without the viewer dependencies, then
-add the plugin to Rig. Use the release matching your Rig installation:
+add the plugin to Rig. Replace `<version>` with the version from
+`rig --version`. Use a release that includes `rig-hold`:
 
 ```sh
-cargo install rig-workspaces --no-default-features --version '=0.48.0-rc.3'
-rig plugin add rig_workspaces::WorkspacesPlugin --crate rig-workspaces --version '=0.48.0-rc.3'
+cargo install rig-workspaces --no-default-features --version '=<version>'
+rig plugin add rig_workspaces::WorkspacesPlugin --crate rig-workspaces --version '=<version>'
 ```
 
 Or run these commands from a matching Rig checkout:
