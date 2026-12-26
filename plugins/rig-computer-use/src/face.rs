@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use bevy::render::renderer::RenderDevice;
 use bevy::window::{
-    CompositeAlphaMode, PresentMode, RawHandleWrapper, Window as Surface, WindowLevel,
+    CompositeAlphaMode, PresentMode, PrimaryWindow, RawHandleWrapper, Window as Surface,
+    WindowLevel,
 };
 use bevy_tasks::futures::check_ready;
 use bevy_tasks::{IoTaskPool, Task};
@@ -298,6 +299,7 @@ fn orchestrator(agents: &Query<(Entity, &AgentId), With<Agent>>) -> Option<Entit
 fn come_and_go(
     agents: Query<(Entity, &AgentId), With<Agent>>,
     windows: Query<(Entity, Has<RawHandleWrapper>), With<FoxWindow>>,
+    primary: Query<(), With<PrimaryWindow>>,
     draws: Option<Res<RenderDevice>>,
     wake: Res<Wake>,
     mut face: ResMut<Face>,
@@ -320,12 +322,14 @@ fn come_and_go(
     let Ok((_, there)) = windows.single() else {
         if windows.is_empty() {
             let mut window = commands.spawn((FoxWindow, surface()));
+            // Bevy hands on keys only where there is one.
+            if primary.is_empty() {
+                window.insert(PrimaryWindow);
+            }
             // Winit makes a window for whatever has these, and its kind takes the keys. This way it
             // passes hers over, and `linux::toy` gives it a surface.
             #[cfg(target_os = "linux")]
             window.remove::<bevy::window::CursorOptions>();
-            #[cfg(not(target_os = "linux"))]
-            let _ = &mut window;
         }
         return;
     };
