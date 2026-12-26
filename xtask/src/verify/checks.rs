@@ -115,7 +115,22 @@ fn check(id: &str, steps: Vec<Step>) -> Check {
 }
 pub(super) fn all() -> Vec<Check> {
     let mut checks = vec![
-        check("fmt", vec![cargo(&["fmt", "--all", "--", "--check"])]),
+        check(
+            "fmt",
+            vec![
+                cargo(&["fmt", "--all", "--", "--check"]),
+                // Cargo fmt does not follow include! at the MCP crate root.
+                Step::new(
+                    "rustfmt",
+                    &[
+                        "--edition",
+                        "2024",
+                        "--check",
+                        "plugins/rig-mcp-client/src/mcp.rs",
+                    ],
+                ),
+            ],
+        ),
         check(
             "source-guards",
             vec![
@@ -730,14 +745,20 @@ pub(super) fn all() -> Vec<Check> {
     }
     checks.push(check(
         "native-only-rig-mcp-client",
-        vec![Step::new(
-            "@native-only",
-            &[
-                "rig-mcp-client",
-                "rig-acp runs sessions as processes: it needs a native target",
-                "acp",
-            ],
-        )],
+        vec![
+            Step::new(
+                "@native-only",
+                &["rig-mcp-client", "rig-mcp-client needs a native target"],
+            ),
+            Step::new(
+                "@native-only",
+                &[
+                    "rig-mcp-client",
+                    "rig-acp runs sessions as processes: it needs a native target",
+                    "acp",
+                ],
+            ),
+        ],
     ));
     checks
 }
