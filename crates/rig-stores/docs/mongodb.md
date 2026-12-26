@@ -18,7 +18,7 @@
 
 `rig_stores::mongodb` implements a Rig vector store based on MongoDB.
 
-`MongoDbVectorIndex::new` appends `rig-mongodb` and its version to the client's
+`MongoDbVectorIndex::new` appends `rig-stores` and its version to the client's
 handshake metadata, so MongoDB servers can attribute the traffic. Connections
 the client opened before that call keep their old metadata.
 

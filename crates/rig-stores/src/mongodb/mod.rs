@@ -5,7 +5,7 @@
 //! `rig` facade re-exports this module as `rig::mongodb` under the `mongodb`
 //! feature.
 //!
-//! Creating an index appends `rig-mongodb` and its version to the client's
+//! Creating an index appends `rig-stores` and its version to the client's
 //! handshake metadata, so servers can attribute the traffic.
 
 use futures::StreamExt;
@@ -245,7 +245,7 @@ where
     /// `vector` field. See the MongoDB [documentation](https://www.mongodb.com/docs/atlas/atlas-vector-search/vector-search-type/)
     /// on creating vector indexes.
     ///
-    /// Appends `rig-mongodb` and its version to the collection's client
+    /// Appends `rig-stores` and its version to the collection's client
     /// handshake metadata, so servers can attribute the traffic. Connections
     /// the client opened before this call keep their old metadata.
     pub async fn new(
@@ -255,7 +255,7 @@ where
         search_params: SearchParams,
     ) -> Result<Self, VectorStoreError> {
         let driver_info = mongodb::options::DriverInfo::builder()
-            .name("rig-mongodb")
+            .name(env!("CARGO_PKG_NAME"))
             .version(env!("CARGO_PKG_VERSION").to_string())
             .build();
         collection
