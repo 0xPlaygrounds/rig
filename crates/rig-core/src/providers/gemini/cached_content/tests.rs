@@ -217,7 +217,11 @@ fn model_qualification_is_total_and_idempotent() {
         ("models/", "models/"),
         ("tunedModels/x", "models/tunedModels/x"),
     ] {
-        assert_eq!(qualify_model(input), expected, "input {input:?}");
+        assert_eq!(
+            NewCachedContent::new(input).model,
+            expected,
+            "input {input:?}"
+        );
     }
 }
 

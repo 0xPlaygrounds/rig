@@ -20,7 +20,7 @@ fn model_of(mut entry: Value) -> Option<ModelInfo> {
         .map(str::trim)
         .filter(|id| !id.is_empty());
     let name = entry.str("name").map(str::trim).unwrap_or_default();
-    let name = name.strip_prefix("models/").unwrap_or(name);
+    let name = super::bare_model(name);
     let id = id.or((!name.is_empty()).then_some(name))?;
     let limit = |key: &str| entry.u64(key).and_then(|limit| u32::try_from(limit).ok());
     let mut model = ModelInfo::from_id(id);
