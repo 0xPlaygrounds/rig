@@ -1,15 +1,15 @@
 //! Bevy's renderer in a run whose front is a terminal, for the fox to have a window beside it.
 //!
-//! With Rig's own window there is a renderer already, and nothing here is done. Rig is there first: a
-//! thread then looks for a desktop and a graphics card, and what draws joins the app once it found
-//! them. Where the system shows no windows, such as over SSH, or has no card that can draw on them,
-//! Rig goes on as it would without the fox.
+//! With Rig's own window there is a renderer already, and nothing here is done. A thread looks for a
+//! desktop and a graphics card while the other plugins are built. Where the system shows no windows,
+//! such as over SSH, or has no card that can draw on them, Rig runs as it would without the fox.
 
-use std::sync::mpsc::channel;
+use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, channel};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use bevy::app::{MainScheduleOrder, PanicHandlerPlugin};
-use bevy::ecs::schedule::{Schedules, SingleThreadedExecutor};
+use bevy::app::PanicHandlerPlugin;
 use bevy::prelude::{DefaultPlugins, PluginGroup};
 use bevy::render::RenderPlugin;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
@@ -19,72 +19,53 @@ use bevy::render::renderer::{
 use bevy::render::settings::RenderCreation;
 use bevy::window::{ExitCondition, WindowPlugin};
 use rig_harness::describe::WindowRunner;
-use rig_harness::harness_protocol::WINDOW_FLAG;
-use rig_harness::host::runner::{finish_plugins, frames};
+use rig_harness::harness_protocol::{WINDOW_FLAG, env};
 use rig_harness::prelude::*;
 use rig_tui::TuiSurfacePlugin;
 
 use crate::system;
 
-/// Has a terminal's run look for it.
+/// How long Rig waits for the desktop and the graphics card. Only a broken one takes this long.
+const LIMIT: Duration = Duration::from_secs(3);
+
+/// What the thread that looks for them finds.
+#[derive(Resource)]
+struct Looks(Mutex<Receiver<Option<RenderCreation>>>);
+
+/// Has a terminal's run look for them, and draw if it finds them.
 pub fn offer(app: &mut App) {
     let invoked = app.world().get_resource::<Invoked>();
-    let terminal = invoked.is_some_and(|run| run.interactive() && !run.args.has_flag(WINDOW_FLAG));
-    if terminal && !app.world().contains_resource::<WindowRunner>() {
-        app.insert_resource(WindowRunner(|app| {
-            if app.runs_front(rig_tui::FRONT) {
-                app.set_runner(run);
-            }
-        }));
-    }
-}
-
-/// Rig's own loop, and once there is a renderer, the same with it.
-fn run(mut app: App) -> AppExit {
-    finish_plugins(&mut app);
-    let (tell, found) = channel();
-    let mut tell = Some(tell);
-    let mut card = None;
-    let wake = app.world().get_resource::<Wake>().cloned();
-    let exit = frames(&mut app, || {
-        // Rig's first frame is there.
-        if let (Some(tell), Some(wake)) = (tell.take(), wake.clone()) {
-            let looks = move || {
-                tell.send(bevy_tasks::block_on(renderer())).ok();
-                wake.wake();
-            };
-            thread::Builder::new()
-                .name("fox-card".to_owned())
-                .spawn(looks)
-                .ok();
-        }
-        card = found.try_recv().ok().flatten();
-        card.is_some()
+    let terminal = invoked.is_some_and(|run| {
+        run.interactive() && !run.args.has_flag(WINDOW_FLAG) && run.command().is_none()
     });
-    match (exit, card) {
-        (Some(exit), _) => exit,
-        (None, Some(card)) => go_on(joined(app, card)),
-        (None, None) => AppExit::Success,
+    let describes = std::env::var_os(env::DESCRIBE).is_some();
+    if !terminal || describes || app.world().contains_resource::<WindowRunner>() {
+        return;
+    }
+    let (tell, looks) = channel();
+    let look = move || tell.send(bevy_tasks::block_on(renderer())).ok();
+    let thread = thread::Builder::new().name("fox-card".to_owned());
+    if thread.spawn(look).is_ok() {
+        app.insert_resource(Looks(Mutex::new(looks)))
+            .insert_resource(WindowRunner(install));
     }
 }
 
-/// `before`, with what it takes to draw. Bevy takes plugins only before an app runs, so its world goes
-/// on in a new app.
-fn joined(mut before: App, renderer: RenderCreation) -> App {
-    let mut app = App::empty();
-    app.main_mut().update_schedule = before.main().update_schedule;
-    std::mem::swap(app.world_mut(), before.world_mut());
-    app.set_error_handler(rig_harness::error::warn);
-    // What was to start has: from here on, these are for what comes now.
-    let order = app.world().get_resource::<MainScheduleOrder>();
-    let starts = order.map(|order| order.startup_labels.clone());
-    let starts = starts.unwrap_or_default();
-    if let Some(mut schedules) = app.world_mut().get_resource_mut::<Schedules>() {
-        for start in &starts {
-            schedules.remove(*start);
-        }
+fn install(app: &mut App) {
+    let looks = app.world_mut().remove_resource::<Looks>();
+    if !app.runs_front(rig_tui::FRONT) {
+        return;
     }
-
+    let begun = Instant::now();
+    let looks = looks.and_then(|looks| looks.0.into_inner().ok());
+    let Some(Ok(found)) = looks.map(|looks| looks.recv_timeout(LIMIT)) else {
+        bevy_log::warn!("no fox: the desktop or the graphics card does not answer");
+        return;
+    };
+    let Some(renderer) = found else {
+        return;
+    };
+    let waited = begun.elapsed();
     let window = WindowPlugin {
         // The terminal is what the person works in, and what ends the run.
         primary_window: None,
@@ -106,47 +87,30 @@ fn joined(mut before: App, renderer: RenderCreation) -> App {
     let plugins = plugins.disable::<bevy::winit::WinitPlugin>();
     app.add_plugins((plugins, TuiSurfacePlugin));
     #[cfg(target_os = "macos")]
-    pace::add(&mut app);
-    crate::fox(&mut app);
-    finish_plugins(&mut app);
-    // As Rig runs them all.
-    if let Some(mut schedules) = app.world_mut().get_resource_mut::<Schedules>() {
-        for (_, schedule) in schedules.iter_mut() {
-            schedule.set_executor(SingleThreadedExecutor::new());
-        }
-    }
-    for start in starts {
-        app.world_mut().try_run_schedule(start).ok();
-    }
-    app
-}
-
-#[cfg(target_os = "linux")]
-fn go_on(mut app: App) -> AppExit {
-    frames(&mut app, || false).unwrap_or(AppExit::Success)
-}
-
-/// On winit's loop, which macOS needs for a window.
-#[cfg(target_os = "macos")]
-fn go_on(mut app: App) -> AppExit {
-    app.run()
+    pace::add(app);
+    let took = begun.elapsed();
+    bevy_log::info!("fox: waited {waited:.0?} for the card, ready to draw after {took:.0?}");
 }
 
 /// The graphics card, for as little memory and power as it goes, if one can draw on this desktop. Bevy
 /// looks for one itself, but ends Rig where there is none.
 pub async fn renderer() -> Option<RenderCreation> {
-    let shown = system::canvas().or_else(|| {
-        bevy_log::info!("no desktop that has a place for the fox");
-        None
-    })?;
+    let begun = Instant::now();
+    let Some(shown) = system::canvas() else {
+        bevy_log::info!("no fox: no desktop that has a place for her");
+        return None;
+    };
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
         ..wgpu::InstanceDescriptor::new_without_display_handle()
     });
+    let made = begun.elapsed();
     let creation = on(&instance, shown).await;
     if creation.is_none() {
-        bevy_log::info!("no graphics card that can draw the fox");
+        bevy_log::info!("no fox: no graphics card that can draw her");
     }
+    let took = begun.elapsed();
+    bevy_log::info!("fox: the desktop and the driver took {made:.0?}, with the card {took:.0?}");
     creation
 }
 
@@ -180,27 +144,19 @@ async fn on(instance: &wgpu::Instance, shown: Option<system::Canvas>) -> Option<
     ))
 }
 
-/// Winit's loop, woken and paced as Rig's own.
+/// Winit's loop, which macOS needs for a window, woken and paced as Rig's own.
 #[cfg(target_os = "macos")]
 mod pace {
-    use std::thread;
-
     use bevy::winit::{EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent};
-    use rig_harness::host::runner::{NextFrame, Wakes};
+    use rig_harness::host::runner::NextFrame;
     use rig_harness::prelude::*;
 
     pub fn add(app: &mut App) {
-        // Whatever holds Rig's `Wake` goes on using it.
-        let proxy = app.world().get_resource::<EventLoopProxyWrapper>();
-        let wakes = app.world().get_resource::<Wakes>().cloned();
-        if let (Some(proxy), Some(wakes)) = (proxy, wakes) {
+        if let Some(proxy) = app.world().get_resource::<EventLoopProxyWrapper>() {
             let proxy = (**proxy).clone();
-            let hands_on =
-                move || while wakes.wait() && proxy.send_event(WinitUserEvent::WakeUp).is_ok() {};
-            thread::Builder::new()
-                .name("fox-wake".to_owned())
-                .spawn(hands_on)
-                .ok();
+            app.insert_resource(Wake::new(move || {
+                proxy.send_event(WinitUserEvent::WakeUp).ok();
+            }));
         }
         app.add_systems(Last, next_frame.after(OnAppExitSystems));
     }

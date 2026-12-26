@@ -104,6 +104,7 @@ fn main() -> rig_harness::prelude::AppExit {
             let (first, wake, file) = (begun.elapsed(), wake.clone(), file.clone());
             std::thread::spawn(move || {
                 let (since, mut longest) = (Instant::now(), Duration::ZERO);
+                let mut stalls = Vec::new();
                 while since.elapsed() < Duration::from_secs(10) {
                     frames.try_iter().for_each(drop);
                     let asked = Instant::now();
@@ -111,10 +112,17 @@ fn main() -> rig_harness::prelude::AppExit {
                     if frames.recv().is_err() {
                         return;
                     }
-                    longest = longest.max(asked.elapsed());
+                    let took = asked.elapsed();
+                    longest = longest.max(took);
+                    if took > Duration::from_millis(40) {
+                        stalls.push(format!("{took:.0?} at {:.0?}", begun.elapsed()));
+                    }
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                let told = format!("first frame {first:.0?}, longest stall {longest:.0?}");
+                let told = format!(
+                    "first frame {first:.0?}, longest stall {longest:.0?} of {}",
+                    stalls.join(", ")
+                );
                 std::fs::write(file, told).ok();
             });
         });
