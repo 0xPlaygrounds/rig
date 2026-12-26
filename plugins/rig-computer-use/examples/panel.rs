@@ -89,18 +89,18 @@ mod mac {
             .set(window)
             .disable::<PipelinedRenderingPlugin>();
         app.add_plugins(plugins)
-        .insert_resource(WinitSettings {
-            focused_mode: mode,
-            unfocused_mode: mode,
-        })
-        .insert_resource(Shown(resting))
-        .add_message::<Did>()
-        .configure_sets(Update, ToySystems::Face)
-        .configure_sets(PostUpdate, ToySystems::Body)
-        .configure_sets(Last, ToySystems::System)
-        .add_systems(Startup, (listen, spawn_her))
-        .add_systems(Update, (obey, hear, drag).in_set(ToySystems::Face))
-        .add_systems(PostUpdate, solid.in_set(ToySystems::Body));
+            .insert_resource(WinitSettings {
+                focused_mode: mode,
+                unfocused_mode: mode,
+            })
+            .insert_resource(Shown(resting))
+            .add_message::<Did>()
+            .configure_sets(Update, ToySystems::Face)
+            .configure_sets(PostUpdate, ToySystems::Body)
+            .configure_sets(Last, ToySystems::System)
+            .add_systems(Startup, (listen, spawn_her))
+            .add_systems(Update, (obey, hear, drag).in_set(ToySystems::Face))
+            .add_systems(PostUpdate, solid.in_set(ToySystems::Body));
         crate::system::add(&mut app);
         app.run()
     }
