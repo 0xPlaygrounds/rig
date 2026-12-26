@@ -419,9 +419,9 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
 
     // A whole line, over the editor.
     writes(&work, &mut panel, "secret");
-    // A dead key, as input methods compose: Option+E, then E.
+    // A dead key, as input methods compose: Option+E, then E. Only its keyboard says what a key types.
     work.presses("alt+e");
-    work.types("e");
+    work.presses("e");
     let said = panel.says("fox commit");
     assert!(has(&said, "fox commit é"), "{said:?}");
     keep("32-panel-line.png", &camera(&Host));
