@@ -107,14 +107,20 @@ impl Plugin for FoxPlugin {
         {
             use bevy::render::RenderApp;
             use rig_harness::prelude::AppCliExt as _;
-            // There is one, or there is no window for her.
+            // Rig's own window has one. In a terminal it comes later, with her.
             if app.runs_front(rig_tui::FRONT) && app.get_sub_app(RenderApp).is_some() {
-                face::add(app, system::Host::own());
-                toy::body::add(app);
-                system::toy::add(app);
+                fox(app);
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = app;
     }
+}
+
+/// Adds the fox to an app that draws windows.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn fox(app: &mut App) {
+    face::add(app, system::Host::own());
+    toy::body::add(app);
+    system::toy::add(app);
 }

@@ -23,7 +23,7 @@ use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::prelude::{ImageNode, Node, NodeImageMode, Window, px};
 use bevy::text::Font;
 use bevy::ui::UiSystems;
-use bevy::window::Ime;
+use bevy::window::{Ime, WindowEvent};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_terminal_ratatui::prelude::{
@@ -43,7 +43,8 @@ impl Plugin for TuiSurfacePlugin {
         if !app.is_plugin_added::<RatatuiPlugin>() {
             app.add_plugins(RatatuiPlugin);
         }
-        app.add_systems(PreUpdate, read.after(InputSystems))
+        app.add_message::<WindowEvent>()
+            .add_systems(PreUpdate, read.after(InputSystems))
             .add_systems(
                 PostUpdate,
                 (
@@ -139,38 +140,35 @@ fn present(mut surfaces: Query<(&TerminalTexture, &mut Node, &mut ImageNode), Wi
 /// starts anew: whatever is held as it gets them, such as the keys that called it, is told again or
 /// does not count.
 fn read(
-    mut keys: MessageReader<KeyboardInput>,
-    mut imes: MessageReader<Ime>,
+    // Of all kinds, in the order they came: a text composed goes before the key that ends the line.
+    mut happened: MessageReader<WindowEvent>,
     windows: Query<&Window>,
     mut surfaces: Query<(&TuiSurface, &mut SurfaceEvents, &mut Typing)>,
-    clipboard: Option<ResMut<bevy::clipboard::Clipboard>>,
+    mut clipboard: Option<ResMut<bevy::clipboard::Clipboard>>,
 ) {
-    let keys: Vec<&KeyboardInput> = keys.read().collect();
-    let imes: Vec<&Ime> = imes.read().collect();
-    let mut clipboard = clipboard;
+    let happened: Vec<&WindowEvent> = happened.read().collect();
     for (surface, mut events, mut typing) in &mut surfaces {
         if !events.0.is_empty() {
             events.0.clear();
         }
         let device = &mut typing.0;
-        let mine = keys.iter().filter(|key| key.window == surface.window);
-        for key in mine {
-            device.modifier(key);
-            let mut send = |event| events.0.push(event);
-            if !key.state.is_pressed() || !is_paste(key, device) {
-                device.key(key, &mut send);
-            } else if !key.repeat
-                && let Some(clipboard) = &mut clipboard
-                && let Some(Ok(text)) = clipboard.fetch_text().poll_result()
-            {
-                send(Event::Paste(text));
-            }
-        }
-        for ime in &imes {
-            if let Ime::Commit { window, value } = ime
-                && *window == surface.window
-            {
-                device.ime_commit(value, |event| events.0.push(event));
+        for event in &happened {
+            match event {
+                WindowEvent::KeyboardInput(key) if key.window == surface.window => {
+                    device.modifier(key);
+                    if !key.state.is_pressed() || !is_paste(key, device) {
+                        device.key(key, |event| events.0.push(event));
+                    } else if !key.repeat
+                        && let Some(clipboard) = &mut clipboard
+                        && let Some(Ok(text)) = clipboard.fetch_text().poll_result()
+                    {
+                        events.0.push(Event::Paste(text));
+                    }
+                }
+                WindowEvent::Ime(Ime::Commit { window, value }) if *window == surface.window => {
+                    device.ime_commit(value, |event| events.0.push(event));
+                }
+                _ => {}
             }
         }
         let focused = windows
