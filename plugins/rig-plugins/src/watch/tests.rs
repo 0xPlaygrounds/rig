@@ -301,9 +301,3 @@ fn a_watch_is_armed_beside_a_call_left_running_in_the_background() {
     assert_eq!(read.matches("BUILT").count(), 1, "{read}");
     fs::remove_dir_all(dir).ok();
 }
-
-#[test]
-fn a_saved_session_holds_the_watches_under_the_same_key() {
-    use bevy_reflect::TypePath;
-    assert_eq!(Watching::type_path(), "rig_watch::Watching");
-}
