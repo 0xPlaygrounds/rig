@@ -22,7 +22,6 @@
 //! ```
 
 mod build;
-mod legacy;
 mod locks;
 mod plugin;
 mod project;

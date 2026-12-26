@@ -76,9 +76,8 @@ pub mod env {
     pub const NOTICE: &str = "RIG_NOTICE";
     /// What the agent warns of at startup, which a run nobody sits at
     /// shows too: what the launcher changed of what was asked, such as a
-    /// resumed session's directory that is gone, and the files of a rig
-    /// 0.46 home it no longer reads, as a TOML array of strings. Written
-    /// by [`Launch`](super::launch::Launch), read by
+    /// resumed session's directory that is gone, as a TOML array of
+    /// strings. Written by [`Launch`](super::launch::Launch), read by
     /// [`warnings`](super::warnings).
     pub const WARNING: &str = "RIG_WARNING";
     /// Why the build before this start failed, so an older build runs:
@@ -135,10 +134,6 @@ pub mod env {
     /// on it: the session its agent switched away from to the one the new
     /// launcher resumes.
     pub const SWITCHED_FROM: &str = "RIG_SWITCHED_FROM";
-    /// Set to `1` by a launcher on the launcher it starts in its place
-    /// once its run warned of a 0.46 home, which the new launcher then
-    /// does not warn of again.
-    pub const WARNED: &str = "RIG_WARNED";
 }
 
 /// The launcher that started this agent, if one did: it sets both

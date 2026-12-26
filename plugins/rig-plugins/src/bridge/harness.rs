@@ -5,7 +5,7 @@
 use std::fmt;
 use std::path::Path;
 use std::process::Command;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rig_harness::prelude::Processes;
@@ -19,11 +19,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::bridge::mcp::{Entry, McpHost};
-
-/// Locks `mutex`, recovering the inner value if a thread panicked while holding it.
-pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+pub(crate) use crate::shared::{env_dir_or_home, env_path, lock};
 
 /// Every coding-agent vendor bridged by this plugin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -593,13 +589,6 @@ pub(crate) fn clear_nested_tmpdir(command: &mut Command, cwd: &Path) {
     }
 }
 
-/// Reads a non-empty path from environment variable `var`.
-pub(crate) fn env_path(var: &str) -> Option<std::path::PathBuf> {
-    std::env::var_os(var)
-        .filter(|value| !value.is_empty())
-        .map(std::path::PathBuf::from)
-}
-
 /// Symlinks `source` to `dest` when `source` names an existing file, so
 /// renewed credentials stay shared with the user's own sessions.
 pub(crate) fn link_auth(source: Option<std::path::PathBuf>, dest: &Path) -> Result<(), String> {
@@ -717,17 +706,11 @@ where
         .stderr(std::process::Stdio::piped());
     let mut process = Process::start_with_stdio(command)
         .map_err(|why| format!("could not start `{program}`: {why}"))?;
-    let pipes = (
-        process.take_stdin(),
-        process.take_stdout(),
-        process.take_stderr(),
-    );
-    let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
-        return Err(format!("`{program}` has no pipes"));
-    };
-    let pipe_error = |why| format!("`{program}`'s pipes: {why}");
-    let stdin = tokio::process::ChildStdin::from_std(stdin).map_err(pipe_error)?;
-    let stdout = tokio::process::ChildStdout::from_std(stdout).map_err(pipe_error)?;
+    let pipe_error = |why: std::io::Error| format!("`{program}`'s pipes: {why}");
+    let (stdin, stdout) = crate::shared::tokio_stdio(&mut process).map_err(pipe_error)?;
+    let stderr = process
+        .take_stderr()
+        .ok_or_else(|| format!("`{program}` has no pipes"))?;
     let stderr = Stderr::follow(tokio::process::ChildStderr::from_std(stderr).map_err(pipe_error)?);
     let (prompts, prompted) = mpsc::unbounded_channel();
     let (steers, steered) = mpsc::unbounded_channel();

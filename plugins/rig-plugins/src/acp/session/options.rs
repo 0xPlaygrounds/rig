@@ -8,6 +8,7 @@ use bevy_ecs::system::SystemParam;
 use rig_harness::prelude::*;
 
 use super::{Reply, Session};
+use crate::acp::reply::invalid;
 
 /// The option that picks the model.
 const MODEL: &str = "model";
@@ -89,16 +90,10 @@ impl Options<'_, '_> {
         &mut self,
         change: &acp::SetSessionConfigOptionRequest,
     ) -> Result<Asked, Error> {
-        let invalid = |why: String| crate::acp::error(Error::invalid_params(), why);
-        let agent = main_agent(&self.primary).ok_or_else(|| invalid("no agent".to_owned()))?;
-        let (chosen, _, busy) = self
-            .agents
-            .get(agent)
-            .map_err(|_| invalid("no agent".to_owned()))?;
+        let agent = main_agent(&self.primary).ok_or_else(|| invalid("no agent"))?;
+        let (chosen, _, busy) = self.agents.get(agent).map_err(|_| invalid("no agent"))?;
         if busy {
-            return Err(invalid(
-                "a turn is running: change it once the turn ended".to_owned(),
-            ));
+            return Err(invalid("a turn is running: change it once the turn ended"));
         }
         let value = match &change.value {
             acp::SessionConfigOptionValue::ValueId { value } => value.to_string(),
@@ -107,9 +102,7 @@ impl Options<'_, '_> {
         let catalog = self.models.0.catalog();
         match change.config_id.to_string().as_str() {
             MODEL => {
-                let found = catalog
-                    .resolve(&value)
-                    .map_err(|why| invalid(why.to_string()))?;
+                let found = catalog.resolve(&value).map_err(invalid)?;
                 let model = found.spec.reference();
                 self.commands.trigger(SetModel {
                     entity: agent,
@@ -119,12 +112,9 @@ impl Options<'_, '_> {
                 Ok(Asked::Model(model))
             }
             REASONING => {
-                let model = chosen.ok_or_else(|| invalid("choose a model first".to_owned()))?;
-                let found = catalog
-                    .resolve(&model.0)
-                    .map_err(|why| invalid(why.to_string()))?;
-                let effort = ReasoningSetting::parse(found.spec, &value)
-                    .map_err(|why| invalid(why.to_string()))?;
+                let model = chosen.ok_or_else(|| invalid("choose a model first"))?;
+                let found = catalog.resolve(&model.0).map_err(invalid)?;
+                let effort = ReasoningSetting::parse(found.spec, &value).map_err(invalid)?;
                 self.commands.trigger(SetSetting {
                     entity: agent,
                     setting: effort,
@@ -204,13 +194,10 @@ pub(super) fn changed(
         };
         // A change not taken says its own refusal over an older one.
         let answer = match (took, refusals.get(agent), said) {
-            (false, _, Some(why)) => Err(crate::acp::error(Error::invalid_params(), why)),
-            (_, Ok(ModelRefused(why)), _) => Err(crate::acp::error(Error::invalid_params(), why)),
+            (false, _, Some(why)) => Err(invalid(why)),
+            (_, Ok(ModelRefused(why)), _) => Err(invalid(why)),
             (true, Err(_), _) => Ok(acp::SetSessionConfigOptionResponse::new(current.clone())),
-            (false, Err(_), None) => Err(crate::acp::error(
-                Error::invalid_params(),
-                "rig did not change it",
-            )),
+            (false, Err(_), None) => Err(invalid("rig did not change it")),
         };
         // A refused change leaves the options as they are now, which the
         // client is told after the refusal, so it shows them last.

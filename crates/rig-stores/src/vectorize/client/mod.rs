@@ -1,20 +1,43 @@
 //! HTTP client for the Cloudflare Vectorize v2 API.
 
-mod error;
 mod filter;
 mod types;
 
-pub use error::VectorizeError;
 pub use filter::VectorizeFilter;
-pub use types::{
-    DeleteByIdsRequest, DeleteResult, ListVectorsResult, QueryRequest, QueryResult, ReturnMetadata,
-    UpsertRequest, UpsertResult, VectorIdEntry, VectorInput, VectorMatch,
-};
+pub use types::*;
 
 use reqwest::Client;
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tracing::instrument;
-use types::ApiResponse;
+
+#[derive(Deserialize)]
+struct ApiResponse<T> {
+    success: bool,
+    result: Option<T>,
+    errors: Vec<ApiErrorDetail>,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorDetail {
+    code: u32,
+    message: String,
+}
+
+/// Errors that can occur when interacting with Cloudflare Vectorize.
+#[derive(Debug, thiserror::Error)]
+pub enum VectorizeError {
+    #[error("HTTP request failed: {0}")]
+    HttpError(#[from] reqwest::Error),
+
+    #[error("Vectorize API error (code: {code}): {message}")]
+    ApiError { code: u32, message: String },
+
+    #[error("JSON serialization error: {0}")]
+    SerializationError(#[from] serde_json::Error),
+
+    #[error("Unsupported filter operation: {0}")]
+    UnsupportedFilterOperation(String),
+}
 
 /// Sends a request, logs the response body, and unwraps the API envelope.
 /// `what` names the operation in log and error messages.

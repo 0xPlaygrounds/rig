@@ -1109,107 +1109,6 @@ fn a_refused_switch_on_the_new_launcher_goes_back_to_the_session_it_left() {
     );
 }
 
-/// The warnings each start of a run of `home` got, one start per item,
-/// from an agent that reloads once and then exits.
-#[cfg(unix)]
-fn warned(home: &Home) -> Result<Vec<Vec<String>>, Box<dyn Error>> {
-    let log = || sh("printf '%s\\n---\\n' \"$RIG_WARNING\" >> \"$RIG_HOME/warned\"");
-    let agent = fake_agent::script(&[
-        &[log(), Step::Ready, Step::End(AgentEnd::Reload)],
-        &[log(), Step::Ready],
-    ]);
-    write_both_builds(home, &agent)?;
-    run_claimed(home, Start::New, Invocation::default(), false)?;
-    let warned = fs::read_to_string(home.root().join("warned"))?;
-    Ok(warned
-        .split_terminator("---\n")
-        .map(|start| rig_harness_protocol::warnings(start.trim_end()))
-        .collect())
-}
-
-/// A home rig 0.46 left, with `plugins.toml` and `defaults.json` that
-/// `settings.toml` has no `[plugins]` or `[model]` for, is warned of once
-/// per run, a warning per file naming the file, the table its settings
-/// move to and MIGRATING.md, even when the home's path holds a line break,
-/// and its files are left as they are. A home whose settings cover them,
-/// even with empty tables, and a fresh home, are not warned of.
-#[cfg(unix)]
-#[test]
-fn a_0_46_home_is_warned_of_once_per_run_and_left_as_it_is() {
-    let plugins = "[[plugin]]\ncrate = \"rig-basics\"\nplugin = \"rig_basics::prompt::DefaultPromptPlugin\"\n";
-    let defaults = "{\n  \"model\": \"ollama/qwen3\",\n  \"effort\": null\n}";
-    for name in ["legacy-old", "legacy-old\nline"] {
-        let old = builds(name, "", "");
-        need_ok!(fs::write(old.root().join("plugins.toml"), plugins));
-        need_ok!(fs::write(old.root().join("defaults.json"), defaults));
-        let starts = need_ok!(warned(&old));
-        assert_eq!(starts.len(), 2, "{starts:?}");
-        let warnings = starts.first().cloned().unwrap_or_default();
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        for (file, table) in [("plugins.toml", "[plugins]"), ("defaults.json", "[model]")] {
-            let path = old.root().join(file).display().to_string();
-            assert!(
-                warnings.iter().any(|warning| {
-                    warning.starts_with("rig no longer reads ")
-                        && warning.contains(&path)
-                        && warning.contains(table)
-                        && warning.contains("MIGRATING.md")
-                }),
-                "no warning names {path}, {table} and MIGRATING.md: {warnings:?}"
-            );
-        }
-        assert_eq!(starts.get(1), Some(&Vec::new()), "a reload warned again");
-        assert_eq!(
-            (
-                fs::read_to_string(old.root().join("plugins.toml")).ok(),
-                fs::read_to_string(old.root().join("defaults.json")).ok(),
-            ),
-            (Some(plugins.to_owned()), Some(defaults.to_owned()))
-        );
-    }
-
-    for (name, settings) in [
-        (
-            "legacy-covered",
-            Some("[plugins]\ndisable = []\n\n[model]\ndefault = \"ollama/qwen3\"\n"),
-        ),
-        ("legacy-empty", Some("[plugins]\n\n[model]\n")),
-        ("legacy-fresh", None),
-    ] {
-        let home = builds(name, "", "");
-        if let Some(settings) = settings {
-            need_ok!(fs::write(home.root().join("plugins.toml"), plugins));
-            need_ok!(fs::write(home.root().join("defaults.json"), defaults));
-            need_ok!(fs::write(home.settings(), settings));
-        }
-        assert_eq!(
-            need_ok!(warned(&home)),
-            vec![Vec::<String>::new(), Vec::new()]
-        );
-    }
-}
-
-/// A run whose new build stops before it is ready still warns of a 0.46
-/// home: the previous build it rolls back to gets the warning.
-#[cfg(unix)]
-#[test]
-fn a_rolled_back_first_start_still_warns_of_a_0_46_home() {
-    let good = fake_agent::commands(&[
-        sh("printf %s \"$RIG_WARNING\" > \"$RIG_HOME/warned\""),
-        Step::Ready,
-    ]);
-    let home = builds("legacy-rollback", "exit 1", &good);
-    need_ok!(fs::write(home.root().join("plugins.toml"), "[[plugin]]\n"));
-    need_ok!(run_claimed(&home, Start::New, Invocation::default(), false));
-    assert_eq!(
-        fs::read_to_string(home.root().join("ran")).unwrap_or_default(),
-        "trial\ngood\n",
-        "no rollback"
-    );
-    let warned = need_ok!(fs::read_to_string(home.root().join("warned")));
-    assert!(warned.contains("plugins.toml"), "{warned}");
-}
-
 /// Two launchers on one home, their steps called in order: launcher A runs
 /// the build whose description it read its command line and secrets
 /// against, when B claims the shared staged build in between, and when B
@@ -1442,15 +1341,13 @@ fn two_launchers_starting_after_rig_build_both_run_the_new_build() {
 
 /// A reload after the launcher's file was replaced goes on, on the new
 /// launcher, as the same reload would on this one: its agent is told it
-/// reloaded, not that the session was resumed, is not warned again of a
-/// 0.46 home the run warned of already, and gets the secrets typed at the
-/// old launcher's prompt.
+/// reloaded, not that the session was resumed, and gets the secrets typed
+/// at the old launcher's prompt.
 #[cfg(unix)]
 #[test]
 fn a_reload_on_the_new_launcher_starts_as_a_reload() {
     let home = builds("replaced-carry", "", "");
     let run = need_ok!(locks::hold_run(&home));
-    need_ok!(fs::write(home.root().join("plugins.toml"), ""));
     let session = need_ok!(home.saved_session());
     let launcher = need_ok!(make_launcher(&home));
     let log = || {
@@ -1488,12 +1385,9 @@ fn a_reload_on_the_new_launcher_starts_as_a_reload() {
     let started = need_ok!(fs::read_to_string(home.root().join("started")));
     let lines: Vec<&str> = started.lines().collect();
     assert_eq!(lines.len(), 2, "{started:?}");
-    assert!(
-        lines.first().is_some_and(|first| {
-            first.starts_with("resumed|Resumed the session.|[")
-                && first.contains("rig no longer reads ")
-                && first.ends_with("|typed")
-        }),
+    assert_eq!(
+        lines.first().copied(),
+        Some("resumed|Resumed the session.||typed"),
         "{lines:?}"
     );
     assert_eq!(lines.get(1).copied(), Some("reloaded|||typed"), "{lines:?}");

@@ -39,7 +39,7 @@ impl<T: JsonRpcResponse> Reply<T> {
 
     /// Answers with `result`, unless answered already.
     pub(crate) fn send(&self, result: Result<T, Error>) {
-        let mut slot = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = crate::shared::lock(&self.pending);
         if let Some(responder) = slot.take() {
             responder.respond_with_result(result).ok();
         }
@@ -95,4 +95,14 @@ pub(crate) fn initialized() -> acp::InitializeResponse {
 pub(crate) fn error(mut kind: Error, why: impl ToString) -> Error {
     kind.message = why.to_string();
     kind
+}
+
+/// An invalid-params error with `why` as its message.
+pub(crate) fn invalid(why: impl ToString) -> Error {
+    error(Error::invalid_params(), why)
+}
+
+/// An internal error with `why` as its message.
+pub(crate) fn internal(why: impl ToString) -> Error {
+    error(Error::internal_error(), why)
 }

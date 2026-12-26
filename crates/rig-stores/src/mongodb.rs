@@ -22,14 +22,9 @@ use rig_core::{
 };
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchIndex {
-    id: String,
-    name: String,
-    #[serde(rename = "type")]
-    index_type: String,
-    status: String,
     queryable: bool,
     latest_definition: LatestDefinition,
 }
@@ -322,13 +317,11 @@ impl SearchFilter for MongoDbSearchFilter {
     }
 
     fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        let key = key.as_ref().to_owned();
-        Self(doc! { key: { "$gt": value } })
+        Self::op(key.as_ref(), "$gt", value)
     }
 
     fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        let key = key.as_ref().to_owned();
-        Self(doc! { key: { "$lt": value } })
+        Self::op(key.as_ref(), "$lt", value)
     }
 
     fn and(self, rhs: Self) -> Self {
@@ -341,14 +334,17 @@ impl SearchFilter for MongoDbSearchFilter {
 }
 
 impl MongoDbSearchFilter {
-    pub fn gte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
+    fn op(key: impl Into<String>, op: &str, value: impl Into<Bson>) -> Self {
         let key = key.into();
-        Self(doc! { key: { "$gte": value } })
+        Self(doc! { key: { op: value.into() } })
+    }
+
+    pub fn gte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
+        Self::op(key, "$gte", value)
     }
 
     pub fn lte(key: impl Into<String>, value: <Self as SearchFilter>::Value) -> Self {
-        let key = key.into();
-        Self(doc! { key: { "$lte": value } })
+        Self::op(key, "$lte", value)
     }
 
     pub fn not(self) -> Self {
@@ -357,25 +353,21 @@ impl MongoDbSearchFilter {
 
     /// Matches values at `key` whose BSON type alias is `typ`.
     pub fn is_type(key: impl Into<String>, typ: &'static str) -> Self {
-        let key = key.into();
-        Self(doc! { key: { "$type": typ } })
+        Self::op(key, "$type", typ)
     }
 
     pub fn size(key: impl Into<String>, size: i32) -> Self {
-        let key = key.into();
-        Self(doc! { key: { "$size": size } })
+        Self::op(key, "$size", size)
     }
 
     /// Matches arrays at `key` containing every one of `values`.
     pub fn all(key: impl Into<String>, values: Vec<Bson>) -> Self {
-        let key = key.into();
-        Self(doc! { key: { "$all": values } })
+        Self::op(key, "$all", values)
     }
 
     /// Matches arrays at `key` with at least one element satisfying `condition`.
     pub fn any(key: impl Into<String>, condition: Document) -> Self {
-        let key = key.into();
-        Self(doc! { key: { "$elemMatch": condition } })
+        Self::op(key, "$elemMatch", condition)
     }
 }
 

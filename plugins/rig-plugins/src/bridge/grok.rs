@@ -11,7 +11,7 @@ use rig_harness::rig_core::completion::{Effort, Usage};
 use serde_json::{Value, json};
 
 use crate::bridge::acp::{Agent, Opening, SERVER, Steering};
-use crate::bridge::harness::{Part, effort_wire, env_path, parse_usage};
+use crate::bridge::harness::{Part, effort_wire, env_dir_or_home, env_path, parse_usage};
 
 #[cfg(test)]
 mod tests;
@@ -61,21 +61,13 @@ enabled = false
 /// another model it rebuilds the prompt from this file's body instead of
 /// dropping Rig's prompt.
 fn profile(system: &str) -> String {
-    let mut text = String::from(
-        "---\n\
-name: rig\n\
+    crate::bridge::acp::agent_markdown(
+        "name: rig\n\
 description: A model for Rig, with Rig's tools.\n\
 tools: search_tool, use_tool\n\
-mcpInheritance: none\n\
----\n",
-    );
-    if !system.is_empty() {
-        text.push_str(system);
-        if !system.ends_with('\n') {
-            text.push('\n');
-        }
-    }
-    text
+mcpInheritance: none\n",
+        system,
+    )
 }
 
 /// The built-in tools the profile keeps.
@@ -87,10 +79,8 @@ pub(crate) struct Grok;
 
 /// Where the user's Grok sign-in file lives.
 pub(crate) fn signed_in() -> Option<PathBuf> {
-    env_path("GROK_AUTH_PATH").or_else(|| {
-        let home = env_path("GROK_HOME").or_else(|| Some(env_path("HOME")?.join(".grok")))?;
-        Some(home.join("auth.json"))
-    })
+    env_path("GROK_AUTH_PATH")
+        .or_else(|| Some(env_dir_or_home("GROK_HOME", ".grok")?.join("auth.json")))
 }
 
 impl Agent for Grok {

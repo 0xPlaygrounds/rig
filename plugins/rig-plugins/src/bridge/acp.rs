@@ -578,6 +578,30 @@ fn rpc_failure(why: RpcError) -> ErrorReport {
     }
 }
 
+/// Renders a YAML-frontmatter agent profile with `system` as its body.
+pub(crate) fn agent_markdown(frontmatter: &str, system: &str) -> String {
+    let mut text = format!("---\n{frontmatter}---\n");
+    if !system.is_empty() {
+        text.push_str(system);
+        if !system.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// ACP v1 `initialize` parameters advertising Rig with no client capabilities.
+pub(crate) fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": 1,
+        "clientCapabilities": {
+            "fs": { "readTextFile": false, "writeTextFile": false },
+            "terminal": false,
+        },
+        "clientInfo": { "name": "rig", "title": "Rig", "version": env!("CARGO_PKG_VERSION") },
+    })
+}
+
 /// Runs the ACP startup handshake (`initialize`, `session/new`, optional auth,
 /// and model/effort selection).
 async fn handshake<R, W, A: Agent>(
@@ -593,14 +617,7 @@ where
         move |why: RpcError| failure(format!("{what}: {why}"))
     };
     let agent = peer.codec.agent;
-    let mut hello = json!({
-        "protocolVersion": 1,
-        "clientCapabilities": {
-            "fs": { "readTextFile": false, "writeTextFile": false },
-            "terminal": false,
-        },
-        "clientInfo": { "name": "rig", "title": "Rig", "version": env!("CARGO_PKG_VERSION") },
-    });
+    let mut hello = initialize_params();
     if let (Some(meta), Some(hello)) = (agent.initialize_meta(), hello.as_object_mut()) {
         hello.insert("_meta".to_owned(), meta);
     }

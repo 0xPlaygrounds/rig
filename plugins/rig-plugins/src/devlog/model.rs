@@ -81,7 +81,7 @@ impl Task {
             id: spec.id.trim().to_owned(),
             title: spec.title.trim().to_owned(),
             status: spec.status.unwrap_or_default(),
-            notes: normalize_opt(spec.notes),
+            notes: spec.notes.as_deref().and_then(super::non_empty_trim),
         }
     }
 }
@@ -280,7 +280,7 @@ impl DevlogState {
             task.status = status;
         }
         if notes.is_some() {
-            task.notes = normalize_opt(notes);
+            task.notes = notes.as_deref().and_then(super::non_empty_trim);
         }
         Ok(())
     }
@@ -338,13 +338,6 @@ pub fn scrub_text(input: &str, secrets: Option<&Secrets>) -> String {
         secrets.redact_values(input, MIN_SECRET_LEN, REDACTED)
     });
     redact_text(&cleaned).into_owned()
-}
-
-fn normalize_opt(value: Option<String>) -> Option<String> {
-    value.and_then(|s| {
-        let trimmed = s.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    })
 }
 
 /// Validates non-empty task IDs, non-empty titles, and uniqueness.

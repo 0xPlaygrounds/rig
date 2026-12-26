@@ -292,16 +292,12 @@ impl ProjectedIndex for HelixDBVectorStore {
         let mut hits = Vec::new();
         for hit in result.vec_docs {
             if hit.matches(&req)? {
-                hits.push(hit);
+                hits.push(P::project(hit.similarity(), hit.id, || {
+                    Ok(serde_json::from_str(&hit.json_payload)?)
+                })?);
             }
         }
-        hits.into_iter()
-            .map(|hit| {
-                P::project(hit.similarity(), hit.id, || {
-                    Ok(serde_json::from_str(&hit.json_payload)?)
-                })
-            })
-            .collect()
+        Ok(hits)
     }
 }
 

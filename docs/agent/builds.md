@@ -60,10 +60,7 @@ A headless run does not pick up a new launcher
   [Install and run](../agent.md#install-and-run).
 - **0.46.0 settings.** It kept the plugin list in `RIG_HOME/plugins.toml`
   and the saved model in `RIG_HOME/defaults.json`. This version reads
-  neither. Each start warns, for the plugin list until `settings.toml` has
-  `[plugins]` and for the model until it has `[model]`, and prints the
-  `rig plugin` commands and `[model]` lines that move them into
-  `settings.toml`
+  neither; configure plugins and models in `settings.toml`
   ([Plugins](plugins.md#settingstoml)). The
   [0.46 → 0.47 migration guide](../../MIGRATING.md#046--047) lists every
   step.

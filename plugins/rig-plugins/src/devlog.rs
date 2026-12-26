@@ -748,7 +748,7 @@ fn bool_env(name: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<bool> {
     }
 }
 
-fn non_empty_trim(raw: &str) -> Option<String> {
+pub(crate) fn non_empty_trim(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }

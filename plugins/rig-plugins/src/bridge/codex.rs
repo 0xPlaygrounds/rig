@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 
 use crate::bridge::harness::{
     Call, ContextSnapshot, Controls, Event, Harness, Launch, Listed, Outcome, Part, Prompt,
-    Running, ToolChannel, effort_wire, env_path, failure, link_auth, parse_effort,
+    Running, ToolChannel, effort_wire, env_dir_or_home, failure, link_auth, parse_effort,
     parse_reasoning_levels, parse_usage, provider_failure, signed_out, spawn_driver,
 };
 use crate::bridge::rpc::{
@@ -150,8 +150,7 @@ impl Codex {
 
 /// Where the user's sign-in is kept.
 pub(crate) fn signed_in() -> Option<PathBuf> {
-    let home = env_path("CODEX_HOME").or_else(|| Some(env_path("HOME")?.join(".codex")))?;
-    Some(home.join("auth.json"))
+    Some(env_dir_or_home("CODEX_HOME", ".codex")?.join("auth.json"))
 }
 
 impl Harness for Codex {

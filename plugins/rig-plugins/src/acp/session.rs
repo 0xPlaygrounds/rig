@@ -37,6 +37,7 @@ use rig_harness::services::WorkDir;
 
 use rig_harness::rig_core::completion::message::{Message as Said, StopReason as Stop};
 
+use crate::acp::reply::{internal, invalid};
 use crate::acp::router::GRACE;
 use crate::acp::{Reply, translate};
 
@@ -684,18 +685,10 @@ impl Requested<'_, '_> {
         }
         let parts = match translate::prompt(&prompt.prompt) {
             Ok(parts) => parts,
-            Err(why) => {
-                return reply.send(Err(crate::acp::error(
-                    Error::invalid_params(),
-                    why.to_string(),
-                )));
-            }
+            Err(why) => return reply.send(Err(invalid(why))),
         };
         let Some(agent) = main_agent(&self.primary) else {
-            return reply.send(Err(crate::acp::error(
-                Error::internal_error(),
-                "the session has no agent",
-            )));
+            return reply.send(Err(internal("the session has no agent")));
         };
         let mut message = Incoming::new("", DeliveryMode::Steer);
         message.parts = parts;
@@ -752,10 +745,7 @@ impl Requested<'_, '_> {
             None
         };
         match refused {
-            Some(why) => opening.answer(
-                &mut self.session,
-                Err(crate::acp::error(Error::invalid_params(), why)),
-            ),
+            Some(why) => opening.answer(&mut self.session, Err(invalid(why))),
             None => self.session.opening = Some(opening),
         }
     }
@@ -814,10 +804,7 @@ struct Opened<'w, 's> {
 fn open(mut opened: Opened) {
     if let Some(why) = opened.start.take_refusal() {
         if let Some(opening) = opened.session.opening.take() {
-            opening.answer(
-                &mut opened.session,
-                Err(crate::acp::error(Error::invalid_params(), &why)),
-            );
+            opening.answer(&mut opened.session, Err(invalid(&why)));
         }
         opened.commands.trigger(Exit(ExitReason::Refused(why)));
         return;
@@ -938,7 +925,7 @@ fn ended(
 fn stop_reason(ended: &TurnOutcome) -> Result<acp::StopReason, Error> {
     match ended {
         TurnOutcome::Stopped(stop) => Ok(stopped(stop.cause())),
-        TurnOutcome::Failed(why) => Err(crate::acp::error(Error::internal_error(), why)),
+        TurnOutcome::Failed(why) => Err(internal(why)),
         TurnOutcome::Answered(Said::Assistant(reply)) if reply.stop == Some(Stop::Length) => {
             Ok(acp::StopReason::MaxTokens)
         }

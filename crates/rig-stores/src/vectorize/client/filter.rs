@@ -163,16 +163,11 @@ fn same_value(lhs: &Value, rhs: &Value) -> bool {
 
 /// Compares exactly: integers past 2^53 are not rounded to `f64` first.
 fn same_number(lhs: &Number, rhs: &Number) -> bool {
-    let integer = |n: &Number| {
-        n.as_i64()
-            .map(i128::from)
-            .or_else(|| n.as_u64().map(i128::from))
-    };
     let equals_float = |int: i128, float: Option<f64>| {
         float.is_some_and(|float| float.fract() == 0.0 && float as i128 == int)
     };
 
-    match (integer(lhs), integer(rhs)) {
+    match (lhs.as_i128(), rhs.as_i128()) {
         (Some(lhs), Some(rhs)) => lhs == rhs,
         (Some(int), None) => equals_float(int, rhs.as_f64()),
         (None, Some(int)) => equals_float(int, lhs.as_f64()),

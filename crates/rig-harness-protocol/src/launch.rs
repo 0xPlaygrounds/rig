@@ -111,9 +111,6 @@ pub struct Carry {
     /// Why the agent starts ([`env::START`]). A re-exec'd launcher's first
     /// start goes on with it instead of its claim's.
     pub reason: Option<StartReason>,
-    /// Whether the run warned of a 0.46 home already ([`env::WARNED`]).
-    /// Launchers only.
-    pub warned: bool,
     /// What the agent warns of at startup ([`env::WARNING`]).
     pub warnings: Vec<String>,
     /// A line the agent shows at startup ([`env::NOTICE`]).
@@ -144,18 +141,10 @@ impl Carry {
                 .map_err(|why| LaunchError::new(name, why))
         }
         let reason = variable(vars, env::START)?;
-        let warned = match variable::<String>(vars, env::WARNED)?.as_deref() {
-            None => false,
-            Some("1") => true,
-            Some(other) => {
-                return Err(LaunchError::new(env::WARNED, format!("`{other}` is not 1")));
-            }
-        };
         Ok(Self {
             session: variable(vars, env::SESSION)?,
             left: variable(vars, env::SWITCHED_FROM)?,
             reason,
-            warned,
             warnings: variable::<String>(vars, env::WARNING)?
                 .as_deref()
                 .map_or_else(Vec::new, warnings),
@@ -185,14 +174,13 @@ impl Carry {
 }
 
 /// Every variable a [`Launch`] command sets or drops, besides the secrets.
-const VARIABLES: [&str; 7] = [
+const VARIABLES: [&str; 6] = [
     env::HOME,
     env::LAUNCHER,
     env::SOURCE,
     env::DESCRIBE,
     env::DESCRIBE_SETTINGS,
     env::SWITCHED_FROM,
-    env::WARNED,
 ];
 
 /// One start of an agent ([`Launch::agent`]).
@@ -468,9 +456,6 @@ impl Launch {
         self.carry_to(&mut command, self.here.as_deref());
         if let Some(left) = &self.carry.left {
             command.env(env::SWITCHED_FROM, left.as_str());
-        }
-        if self.carry.warned {
-            command.env(env::WARNED, "1");
         }
         command
     }

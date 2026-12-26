@@ -26,11 +26,7 @@
 
 mod client;
 
-pub use client::{
-    DeleteByIdsRequest, DeleteResult, ListVectorsResult, QueryRequest, QueryResult, ReturnMetadata,
-    UpsertRequest, UpsertResult, VectorIdEntry, VectorInput, VectorMatch, VectorizeClient,
-    VectorizeError, VectorizeFilter,
-};
+pub use client::*;
 
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::vector_store::{InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError};

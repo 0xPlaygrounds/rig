@@ -39,29 +39,6 @@ pub enum ReturnMetadata {
     All,
 }
 
-/// Response from the Vectorize API (wrapped in Cloudflare API envelope).
-#[derive(Debug, Clone, Deserialize)]
-pub struct ApiResponse<T> {
-    /// Whether the request was successful.
-    pub success: bool,
-
-    /// The result payload.
-    pub result: Option<T>,
-
-    /// Error messages if the request failed.
-    pub errors: Vec<ApiErrorDetail>,
-}
-
-/// Error detail from the Cloudflare API.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ApiErrorDetail {
-    /// Error code.
-    pub code: u32,
-
-    /// Error message.
-    pub message: String,
-}
-
 /// Result payload from a query request.
 #[derive(Debug, Clone, Deserialize)]
 pub struct QueryResult {

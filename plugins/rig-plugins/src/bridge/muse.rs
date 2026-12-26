@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::bridge::harness::{
     Controls, Event, Harness, Launch, Part, Prompt, Running, ToolChannel, blocks,
-    clear_nested_tmpdir, env_path, failure, link_auth, note, provider_failure, spawn_driver,
+    clear_nested_tmpdir, env_dir_or_home, failure, link_auth, note, provider_failure, spawn_driver,
     sum_io,
 };
 use crate::bridge::rpc::{RpcCodec, RpcError, TurnCodec, Wire, method_not_found, startup};
@@ -43,8 +43,7 @@ pub(crate) struct Muse;
 
 /// Where the user's Muse sign-in lives.
 fn signed_in() -> Option<PathBuf> {
-    let config = env_path("XDG_CONFIG_HOME").or_else(|| Some(env_path("HOME")?.join(".config")))?;
-    Some(config.join("muse").join("auth.json"))
+    Some(env_dir_or_home("XDG_CONFIG_HOME", ".config")?.join("muse/auth.json"))
 }
 
 impl Harness for Muse {

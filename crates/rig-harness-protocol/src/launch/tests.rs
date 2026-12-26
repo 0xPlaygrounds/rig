@@ -82,7 +82,6 @@ fn a_reexec_reads_back_as_the_launch_it_carries() {
             session: "1-2".parse().ok(),
             left: "3-4".parse().ok(),
             reason: Some(StartReason::Reloaded),
-            warned: true,
             warnings: warnings
                 .get(..count)
                 .unwrap_or_default()
@@ -173,7 +172,6 @@ fn each_process_gets_only_the_variables_it_is_told() {
         (env::LAUNCHER_STAMP, "1.2:3"),
         (env::VERSION, "0.46.0 (abc)"),
         (env::SWITCHED_FROM, "5-6"),
-        (env::WARNED, "1"),
     ];
     let given = launch(&inherited);
     assert!(given.is_ok(), "{given:?}");
@@ -247,7 +245,6 @@ fn each_process_gets_only_the_variables_it_is_told() {
         env::LAUNCHER,
         env::LAUNCHER_STAMP,
         env::SWITCHED_FROM,
-        env::WARNED,
     ] {
         assert!(removed.iter().any(|removed| removed == name), "{name}");
     }
@@ -262,7 +259,6 @@ fn a_value_that_does_not_read_names_its_variable() {
         (env::START, "rebooted"),
         (env::SESSION, "abc"),
         (env::SWITCHED_FROM, "../x"),
-        (env::WARNED, "yes"),
     ] {
         let read = launch(&[(name, value)]).map_err(|failure| failure.to_string());
         assert!(

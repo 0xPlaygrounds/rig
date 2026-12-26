@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::schema::v1 as acp;
@@ -38,6 +38,7 @@ use rig_harness::run::TOOLS;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{oneshot, watch};
 
+use crate::acp::reply::{internal, invalid};
 use crate::acp::{Reply, session};
 
 /// How long a session process may take to end once asked, before it is
@@ -172,10 +173,7 @@ struct Child {
     pending: watch::Sender<()>,
 }
 
-/// Locks `mutex`, whatever a panicking holder left.
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use crate::shared::lock as locked;
 
 impl Child {
     /// Ends the process and waits until it was cleaned up.
@@ -188,11 +186,6 @@ impl Child {
 /// `path` with its links resolved, else as it is.
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned())
-}
-
-/// An error the client gets for a request it made wrong.
-fn invalid(why: impl ToString) -> Error {
-    crate::acp::error(Error::invalid_params(), why)
 }
 
 /// Waits until `process` ended, checking every few milliseconds.
@@ -242,11 +235,6 @@ impl Drop for Unshown<'_> {
             *held = std::mem::take(&mut self.list);
         }
     }
-}
-
-/// An error the client gets for one of the router's own failures.
-fn internal(why: impl ToString) -> Error {
-    crate::acp::error(Error::internal_error(), why)
 }
 
 impl Router {
@@ -299,11 +287,7 @@ impl Router {
         // Killed with its group as it is dropped, and listed for this
         // agent's launcher to kill should this agent die first.
         let mut process = Process::start_with_stdio(command).map_err(internal)?;
-        let (Some(input), Some(output)) = (process.take_stdin(), process.take_stdout()) else {
-            return Err(internal("the session process has no pipes"));
-        };
-        let input = tokio::process::ChildStdin::from_std(input).map_err(internal)?;
-        let output = tokio::process::ChildStdout::from_std(output).map_err(internal)?;
+        let (input, output) = crate::shared::tokio_stdio(&mut process).map_err(internal)?;
         let (ready, connected) = oneshot::channel();
         let (stop, stopping) = watch::channel(false);
         let (router, key) = (self.clone(), id.as_str().to_owned());

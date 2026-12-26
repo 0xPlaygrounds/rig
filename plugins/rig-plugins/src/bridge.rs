@@ -16,51 +16,30 @@
 //! App::new().add_plugins(rig_plugins::bridge::BridgePlugin);
 //! ```
 
-#[cfg(target_family = "wasm")]
-compile_error!(
-    "rig-plugins' `bridge` feature runs other agents' programs: it needs a native target"
-);
-
-#[cfg(not(target_family = "wasm"))]
 mod acp;
-#[cfg(not(target_family = "wasm"))]
 mod antigravity;
-#[cfg(not(target_family = "wasm"))]
 mod claude;
-#[cfg(not(target_family = "wasm"))]
 mod codex;
-#[cfg(not(target_family = "wasm"))]
 mod commands;
-#[cfg(not(target_family = "wasm"))]
 mod copilot;
-#[cfg(not(target_family = "wasm"))]
 mod grok;
-#[cfg(not(target_family = "wasm"))]
 mod harness;
-#[cfg(not(target_family = "wasm"))]
 mod mcp;
-#[cfg(not(target_family = "wasm"))]
 mod muse;
-#[cfg(not(target_family = "wasm"))]
 mod rpc;
-#[cfg(not(target_family = "wasm"))]
 mod saved;
-#[cfg(not(target_family = "wasm"))]
 mod session;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod test_support;
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 mod tests;
 
-#[cfg(not(target_family = "wasm"))]
 pub use plugin::BridgeSettings;
 
 /// Adds the models of the harnesses in [`BridgeSettings`].
-#[cfg(not(target_family = "wasm"))]
 #[derive(Default)]
 pub struct BridgePlugin;
 
-#[cfg(not(target_family = "wasm"))]
 mod plugin {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;

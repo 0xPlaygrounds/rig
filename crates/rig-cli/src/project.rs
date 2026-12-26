@@ -539,18 +539,15 @@ fn manifest(
         }
         text.push_str(&format!("{name} = {{ {from} }}\n"));
     }
-    let mut listed: BTreeSet<String> = ["rig-harness"]
+    let built_in_crates: BTreeSet<String> = ["rig-harness"]
         .into_iter()
         .chain(built_ins.keys().copied())
         .map(|name| name.replace('_', "-"))
         .collect();
+    let mut listed = built_in_crates.clone();
     for extra in plugins.extras_on() {
         let normalized = extra.krate.replace('_', "-");
-        if normalized == "rig-harness"
-            || built_ins
-                .keys()
-                .any(|name| name.replace('_', "-") == normalized)
-        {
+        if built_in_crates.contains(&normalized) {
             return Err(format!(
                 "extra plugin `{}` uses crate `{}`, which collides with a built-in package",
                 extra.plugin, extra.krate

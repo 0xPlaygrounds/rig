@@ -405,51 +405,36 @@ fn narrow_merged_features(
     readers: &BTreeSet<usize>,
     unnarrowable: &BTreeSet<usize>,
 ) -> Features {
-    let Some(package) = graph.packages.get(package_index) else {
-        return Features::All;
-    };
-    let merged = EACH_FEATURE
-        .iter()
-        .any(|(name, _)| *name == package.name.as_str());
-    if !merged || unnarrowable.contains(&package_index) || readers.contains(&package_index) {
-        return Features::All;
-    }
-    if graph
-        .resolve(package_index, &Features::All, true)
-        .keys()
-        .any(|&dep| dep != package_index && changed.contains(&dep))
-    {
-        return Features::All;
-    }
-    let Ok(pkg_rel) = package.dir.strip_prefix(root) else {
-        return Features::All;
-    };
-    let mut selected = BTreeSet::new();
-    let mut matched_any = false;
-    for path in paths {
-        if matches!(path.as_str(), "Cargo.lock" | "Cargo.toml") || inert(path) {
-            continue;
+    let narrowed = (|| -> Option<BTreeSet<String>> {
+        let package = graph.packages.get(package_index)?;
+        let merged = EACH_FEATURE
+            .iter()
+            .any(|(name, _)| *name == package.name.as_str());
+        if !merged
+            || unnarrowable.contains(&package_index)
+            || readers.contains(&package_index)
+            || graph
+                .resolve(package_index, &Features::All, true)
+                .keys()
+                .any(|&dep| dep != package_index && changed.contains(&dep))
+        {
+            return None;
         }
-        if graph.owner(root, path) != Some(package_index) {
-            continue;
+        let pkg_rel = package.dir.strip_prefix(root).ok()?;
+        let mut selected = BTreeSet::new();
+        for path in paths {
+            if matches!(path.as_str(), "Cargo.lock" | "Cargo.toml")
+                || inert(path)
+                || graph.owner(root, path) != Some(package_index)
+            {
+                continue;
+            }
+            let rel = Path::new(path).strip_prefix(pkg_rel).ok()?.to_str()?;
+            selected.extend(merged_path_features(package, rel)?);
         }
-        matched_any = true;
-        let Ok(rel) = Path::new(path).strip_prefix(pkg_rel) else {
-            return Features::All;
-        };
-        let Some(rel) = rel.to_str() else {
-            return Features::All;
-        };
-        let Some(features) = merged_path_features(package, rel) else {
-            return Features::All;
-        };
-        selected.extend(features);
-    }
-    if matched_any && !selected.is_empty() {
-        Features::Default(selected)
-    } else {
-        Features::All
-    }
+        (!selected.is_empty()).then_some(selected)
+    })();
+    narrowed.map_or(Features::All, Features::Default)
 }
 
 /// Maps a package-relative path of a merged crate to the feature(s) that
@@ -461,27 +446,19 @@ fn merged_path_features(package: &super::graph::Package, rel: &str) -> Option<Ve
             "bridge".to_owned(),
         ]);
     }
-    let after_src = rel.strip_prefix("src/")?;
-    if after_src == "lib.rs" {
-        return None;
-    }
-    let head = after_src.split('/').next()?;
-    let module = head.strip_suffix(".rs").unwrap_or(head);
-    let feature = module.replace('_', "-");
-    if !package.feature_names().any(|f| f == feature) {
-        return None;
-    }
-    let mut features = vec![feature.clone()];
-    if package.name == "rig-plugins" {
-        if feature == "mcp-client" {
-            features.push("acp".to_owned());
-        } else if feature == "hidden-desktop-wayland" {
-            features.push("bridge".to_owned());
-        } else if feature == "bridge" {
-            features.push("hidden-desktop-wayland".to_owned());
-        }
-    }
-    Some(features)
+    let head = rel.strip_prefix("src/")?.split('/').next()?;
+    let feature = head.strip_suffix(".rs").unwrap_or(head).replace('_', "-");
+    package.feature_names().any(|f| f == feature).then(|| {
+        let extra: &[&str] = match (package.name.as_str(), feature.as_str()) {
+            ("rig-plugins", "mcp-client") => &["acp"],
+            ("rig-plugins", "hidden-desktop-wayland") => &["bridge"],
+            ("rig-plugins", "bridge") => &["hidden-desktop-wayland"],
+            _ => &[],
+        };
+        std::iter::once(feature)
+            .chain(extra.iter().map(|&f| f.to_owned()))
+            .collect()
+    })
 }
 
 /// The packages a scoped check runs over, from the observing test set (in

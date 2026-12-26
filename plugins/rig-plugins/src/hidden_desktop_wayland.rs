@@ -34,11 +34,7 @@ pub use plugin::{
 };
 
 #[cfg(target_os = "linux")]
-fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
+use crate::shared::lock;
 
 /// Optional rig-harness plugin providing the `desktop` and `screen` tools and `/desktop` on
 /// Linux. Elsewhere, where headless sway is not available, it adds nothing.

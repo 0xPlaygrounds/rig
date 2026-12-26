@@ -142,9 +142,7 @@ impl Drop for SessionDir {
 
 /// The lock on `dir`, unless a session holds it.
 fn locked(dir: &Path) -> Option<File> {
-    let mut options = File::options();
-    let lock = options.create(true).truncate(false).write(true);
-    let lock = lock.open(dir.join(LOCK)).ok()?;
+    let lock = rig_harness::harness_protocol::lock_file(&dir.join(LOCK), true).ok()?;
     lock.try_lock().ok()?;
     Some(lock)
 }

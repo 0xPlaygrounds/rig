@@ -14,11 +14,30 @@
 //! - `bridge`: external coding agent CLIs as model providers (`bridge::BridgePlugin`)
 //! - `hidden-desktop-wayland`: isolated headless Wayland desktop tools on Linux (`hidden_desktop_wayland::HiddenDesktopWaylandPlugin`)
 
-#[cfg(feature = "acp")]
+#[cfg(all(
+    any(
+        feature = "acp",
+        feature = "bridge",
+        feature = "mcp-client",
+        all(feature = "hidden-desktop-wayland", target_os = "linux"),
+    ),
+    not(target_family = "wasm")
+))]
+mod shared;
+
+#[cfg(all(feature = "acp", not(target_family = "wasm")))]
 pub mod acp;
 
-#[cfg(feature = "bridge")]
+#[cfg(all(target_family = "wasm", feature = "acp"))]
+compile_error!("rig-plugins' `acp` feature runs sessions as processes: it needs a native target");
+
+#[cfg(all(feature = "bridge", not(target_family = "wasm")))]
 pub mod bridge;
+
+#[cfg(all(target_family = "wasm", feature = "bridge"))]
+compile_error!(
+    "rig-plugins' `bridge` feature runs other agents' programs: it needs a native target"
+);
 
 #[cfg(all(feature = "devlog", not(target_family = "wasm")))]
 pub mod devlog;

@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::ErrorKind;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -433,12 +433,7 @@ pub fn lock(path: &Path) -> Result<File, String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(failed)?;
     }
-    let lock = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(path)
-        .map_err(failed)?;
+    let lock = rig_harness::harness_protocol::lock_file(path, true).map_err(failed)?;
     lock.lock().map_err(failed)?;
     Ok(lock)
 }

@@ -102,14 +102,9 @@ pub fn scope_glob(unit_prefix: &str) -> String {
 
 /// Disk-backed cache root for hidden-desktop sessions (never `/tmp`).
 fn cache_root() -> Result<PathBuf, DesktopError> {
-    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME")
-        && !xdg.is_empty()
-    {
-        return Ok(PathBuf::from(xdg).join("rig-hidden-desktop"));
-    }
-    let home =
-        std::env::var("HOME").map_err(|_| failed("neither XDG_CACHE_HOME nor HOME is set"))?;
-    Ok(PathBuf::from(home).join(".cache/rig-hidden-desktop"))
+    crate::shared::env_dir_or_home("XDG_CACHE_HOME", ".cache")
+        .map(|dir| dir.join("rig-hidden-desktop"))
+        .ok_or_else(|| failed("neither XDG_CACHE_HOME nor HOME is set"))
 }
 
 fn create_private_dir(dir: &Path) -> Result<(), DesktopError> {

@@ -72,7 +72,7 @@ once every plugin finished and no `rig_harness::run::Starting` entity is
 left, a run refuses a name no registered tool has, with exit code 2, before
 any model or tool call: a print or JSON run with its lines, a TUI run as its
 view closes. A plugin whose tools come in the background, such as
-rig-mcp-client's MCP servers, holds the start until they are in, so their
+`rig-plugins`'s `mcp-client` servers, holds the start until they are in, so their
 tools can be named; until then the agent runs no turn, request or prompt.
 This limit also applies to subagents, including their normally supplied
 `message` and `wait` tools: include those names when children need them. A

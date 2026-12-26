@@ -15,7 +15,9 @@ use rig_harness::rig_core::catalog::ReasoningSupport;
 use rig_harness::rig_core::completion::Effort;
 use serde_json::{Value, json};
 
-use crate::bridge::acp::{Agent, Opening, SERVER, effort_option, set_effort_request};
+use crate::bridge::acp::{
+    Agent, Opening, SERVER, agent_markdown, effort_option, initialize_params, set_effort_request,
+};
 use crate::bridge::harness::{Listed, effort_wire, listed_reasoning, parse_reasoning_levels};
 use crate::bridge::rpc;
 use crate::bridge::saved::SessionDir;
@@ -32,15 +34,10 @@ pub(crate) struct Copilot;
 
 /// Renders `rig.agent.md` with Rig's system prompt as its body.
 fn agent_definition(system: &str) -> String {
-    let mut text =
-        format!("---\nname: {AGENT}\ndescription: A model for Rig, with Rig's tools.\n---\n");
-    if !system.is_empty() {
-        text.push_str(system);
-        if !system.ends_with('\n') {
-            text.push('\n');
-        }
-    }
-    text
+    agent_markdown(
+        &format!("name: {AGENT}\ndescription: A model for Rig, with Rig's tools.\n"),
+        system,
+    )
 }
 
 /// Applies the isolation flags and environment shared by Copilot sessions and
@@ -214,14 +211,7 @@ pub(crate) fn discover_models(
             "jsonrpc": "2.0",
             "id": 1,
             "method": "initialize",
-            "params": {
-                "protocolVersion": 1,
-                "clientCapabilities": {
-                    "fs": { "readTextFile": false, "writeTextFile": false },
-                    "terminal": false,
-                },
-                "clientInfo": { "name": "rig", "version": env!("CARGO_PKG_VERSION") },
-            }
+            "params": initialize_params(),
         }),
         json!({
             "jsonrpc": "2.0",

@@ -28,7 +28,7 @@ use std::io;
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_channel::Sender;
 use bevy_ecs::system::SystemParam;
@@ -637,7 +637,7 @@ impl Default for Groups {
 
 impl Groups {
     fn live(&self) -> MutexGuard<'_, Option<Vec<process::Group>>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::shared::lock(&self.0)
     }
 
     /// Starts `command`, its process in the registry; none once closed.
@@ -669,7 +669,7 @@ impl Start {
     async fn run(&self, outbox: &Outbox) -> Result<(), String> {
         let refused = Arc::<Mutex<Option<TooLarge>>>::default();
         let ran = self.connection(outbox, &refused).await;
-        match *refused.lock().unwrap_or_else(PoisonError::into_inner) {
+        match *crate::shared::lock(&refused) {
             Some(too_large) => Err(format!("the server sent a message of {too_large}")),
             None => ran,
         }
@@ -769,14 +769,8 @@ impl Start {
                     .spawn(launched)
                     .map_err(|error| format!("could not start `{command}`: {error}"))?;
                 outbox.send(ServerEvent::Connecting(Some(child.id()))).await;
-                let pipes = (child.take_stdout(), child.take_stdin());
-                let (Some(stdout), Some(stdin)) = pipes else {
-                    return Err(format!("`{command}` has no pipes"));
-                };
-                let pipes = tokio::process::ChildStdout::from_std(stdout)
-                    .and_then(|stdout| Ok((stdout, tokio::process::ChildStdin::from_std(stdin)?)));
-                let (stdout, stdin) =
-                    pipes.map_err(|error| format!("`{command}`'s pipes: {error}"))?;
+                let (stdin, stdout) = crate::shared::tokio_stdio(&mut child)
+                    .map_err(|error| format!("`{command}`'s pipes: {error}"))?;
                 // rmcp frames the lines; only a line past the limit ends them.
                 let stdout = Limited::new(stdout, self.line_limit, refused.clone());
                 let service = client

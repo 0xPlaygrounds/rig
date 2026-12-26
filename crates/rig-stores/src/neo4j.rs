@@ -276,8 +276,6 @@ impl Neo4jClient {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct IndexOptions {
-            #[allow(dead_code)]
-            index_provider: Option<String>,
             index_config: IndexConfigDetails,
         }
 

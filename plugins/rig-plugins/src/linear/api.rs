@@ -611,8 +611,6 @@ struct WireId {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WireNamed {
-    #[serde(rename = "id")]
-    _id: Option<String>,
     name: Option<String>,
 }
 
@@ -631,13 +629,6 @@ struct WireState {
     #[serde(rename = "type")]
     kind: Option<String>,
     position: Option<f64>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default)]
-struct WireParent {
-    identifier: Option<String>,
-    title: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -705,8 +696,6 @@ struct WireRelation {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct WireTeam {
-    #[serde(rename = "id")]
-    _id: Option<String>,
     states: Option<WireNodes<WireState>>,
 }
 
@@ -732,7 +721,7 @@ pub(crate) struct WireIssue {
     delegate: Option<WireId>,
     state: Option<WireState>,
     assignee: Option<WireActor>,
-    parent: Option<WireParent>,
+    parent: Option<WireLinkedNode>,
     project: Option<WireNamed>,
     labels: Option<WireNodes<WireNamed>>,
     attachments: Option<WireNodes<WireAttachment>>,
@@ -741,15 +730,6 @@ pub(crate) struct WireIssue {
     relations: Option<WireNodes<WireRelation>>,
     inverse_relations: Option<WireNodes<WireRelation>>,
     team: Option<WireTeam>,
-}
-
-#[derive(Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
-struct WireSourceComment {
-    id: Option<String>,
-    body: Option<String>,
-    user: Option<WireActor>,
-    external_user: Option<WireActor>,
 }
 
 #[derive(Deserialize, Default)]
@@ -780,7 +760,7 @@ struct WireSession {
     created_at: Option<String>,
     url: Option<String>,
     plan: Option<Value>,
-    source_comment: Option<WireSourceComment>,
+    source_comment: Option<WireComment>,
     issue: Option<WireIssue>,
     activities: Option<Value>,
     answers: Option<WireNodes<WireAnswer>>,
