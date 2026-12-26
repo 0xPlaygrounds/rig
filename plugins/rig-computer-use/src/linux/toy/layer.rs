@@ -1,5 +1,6 @@
 //! Her surface on wlr's layer shell, and what is asked of the compositor for it.
 
+use std::path::Path;
 use std::ptr::NonNull;
 use std::sync::Mutex;
 use std::sync::mpsc::Sender;
@@ -153,9 +154,13 @@ impl Drop for Layers {
 }
 
 impl Layers {
-    /// Connects to the person's compositor, whose events `tell` gets once the listener lives.
-    pub fn connect(tell: Sender<Told>) -> Result<(Self, Listener, EventQueue<Listener>), String> {
-        let (globals, queue) = connect::<Listener>(None)?;
+    /// Connects to the compositor at `socket`, or else to the person's own, whose events `tell` gets
+    /// once the listener lives. Waits for its answer.
+    pub fn connect(
+        socket: Option<&Path>,
+        tell: Sender<Told>,
+    ) -> Result<(Self, Listener, EventQueue<Listener>), String> {
+        let (globals, queue) = connect::<Listener>(socket)?;
         let handle = queue.handle();
         let Some(backend) = globals.registry().backend().upgrade() else {
             return Err("the connection is closed".to_owned());

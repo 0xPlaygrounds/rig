@@ -122,7 +122,10 @@ impl Keys {
             }),
             _ => None,
         };
-        let key = named(sym).unwrap_or_else(|| match &text {
+        // Space after an accent makes the accent alone, and is then no space.
+        let made = composed == Status::XKB_COMPOSE_COMPOSED && text.is_some();
+        let name = named(sym).filter(|_| !made);
+        let key = name.unwrap_or_else(|| match &text {
             _ if composed == Status::XKB_COMPOSE_COMPOSING => Key::Dead(None),
             Some(text) => Key::Character(text.as_str().into()),
             None => Key::Unidentified(NativeKey::Xkb(sym)),

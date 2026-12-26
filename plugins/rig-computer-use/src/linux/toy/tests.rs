@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::Duration;
 
+use rig_harness::prelude::Wake;
 use rig_harness_test_support::scratch_dir;
 use serde_json::Value;
 use wayland_client::protocol::{wl_pointer::ButtonState, wl_seat::WlSeat};
@@ -18,14 +19,14 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 
 use crate::desk::{Place, open};
-use crate::input::{Button, chord};
+use crate::input::{Button, Input, chord};
 use crate::linux::connect;
 use crate::screen::{Picture, lock};
 use crate::system::Host;
 use crate::tests::agent::{keep, run};
 use crate::tests::linux::{Program, installed};
 use crate::tests::until;
-use crate::virtual_desktop::{Desktop, quote};
+use crate::virtual_desktop::{Desktop, SIZE, quote};
 
 /// Her middle in the corner of the first screen, 1280 by 800.
 const CORNER: [u32; 2] = [1244, 764];
@@ -323,6 +324,7 @@ fn her_window_in_rig_is_above_all_others_and_no_window_of_the_desktop() {
 
     beside_her(&desktop, &scratch, &rig);
     types(&desktop, &note, &rig);
+    unplugged(&desktop, &note, &rig);
     let at = drags(&desktop, &rig);
     assert_eq!(at, [640, 400]);
     to_another_screen(&desktop, &rig);
@@ -442,6 +444,49 @@ fn types(desktop: &Desktop, note: &Program, rig: &Child) {
     rig.after(|| rig.presses("escape"), &["focused false"]);
     let editor = rig.log();
     assert!(!editor.contains("rig's editor"), "{editor}");
+}
+
+/// The last keyboard goes while the line is open: she lets go of the keys, and has those of the next.
+fn unplugged(desktop: &Desktop, note: &Program, rig: &Child) {
+    let other = Desktop::start(|| {});
+    assert!(other.is_ok(), "{:?}", other.as_ref().err());
+    let Ok(other) = other else {
+        return;
+    };
+    let input = &desktop.desk().input;
+    rig.after(|| rig.click(CORNER), &["focused true"]);
+    // The desktop's own mouse and keyboard go with the other one.
+    std::mem::swap(&mut *lock(input), &mut *lock(&other.desk().input));
+    rig.after(|| drop(other), &["focused false", "never mind"]);
+    let hands = desktop.desk().host.hands(&rig.dir);
+    assert!(hands.is_ok(), "{:?}", hands.as_ref().err());
+    let Ok(hands) = hands else {
+        return;
+    };
+    *lock(input) = Input::new(hands, SIZE, None);
+    sleep(Duration::from_millis(500));
+    rig.types("!");
+    rig.presses("ctrl+s");
+    note.holds("mine!");
+    rig.after(|| rig.click(CORNER), &["focused true"]);
+    let wrote = || {
+        rig.types("again");
+        rig.presses("Return");
+    };
+    rig.after(wrote, &["wrote again\n", "focused false"]);
+}
+
+#[test]
+fn a_compositor_that_says_nothing_holds_up_nothing() {
+    let dir = scratch_dir("toy-silent");
+    let socket = dir.join("silent");
+    let silent = std::os::unix::net::UnixListener::bind(&socket);
+    assert!(silent.is_ok(), "{:?}", silent.err());
+    let begun = std::time::Instant::now();
+    let reaching = super::reach(Some(socket), Wake::default());
+    assert!(begun.elapsed() < Duration::from_millis(500));
+    let answer = reaching.map(|reaching| lock(&reaching.0).try_recv().is_err());
+    assert_eq!(answer, Ok(true), "it is still waited for");
 }
 
 /// Drags her into each corner and out of it again; where she is in the end.
