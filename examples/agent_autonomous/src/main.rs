@@ -42,9 +42,15 @@ async fn main() -> Result<()> {
             .await?
             .output
             .number;
-        println!("Step {step}: {current_number} -> {next_number}");
+        // The extractor checks the reply's shape, not its arithmetic. The model
+        // sometimes returns only the number it meant to add.
+        if next_number < current_number {
+            println!("Step {step}: {current_number} -> {next_number} (rejected: lower)");
+        } else {
+            println!("Step {step}: {current_number} -> {next_number}");
+            current_number = next_number;
+        }
 
-        current_number = next_number;
         if current_number >= TARGET_NUMBER {
             break;
         }
