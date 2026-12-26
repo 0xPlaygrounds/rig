@@ -16,7 +16,8 @@ pub const VIRTUAL_DESKTOP_TOOL: &str = "virtual_desktop";
 
 const ABOUT: &str = "A virtual desktop of your own, 1280x800, for graphical programs and web browsers. It is \
     separate from the user's screen, mouse, keyboard, clipboard and browser; they can watch it. `open` starts it. \
-    Every action answers with a picture of the screen once it settled, and the open windows. Windows are tabs: \
+    Use this tool's `close` to end the virtual desktop and all its programs. Every other action answers with \
+    a picture of the screen once it settled, and the open windows. Windows are tabs: \
     `focus` one to see it. A click, drag, move or scroll is based on the last picture, so only one of them fits in \
     a reply; keys and text may go together, and `steps` runs up to ten acts whose places you can already tell. Press \
     what you see, not what you remember. If something is still \
@@ -69,9 +70,9 @@ pub fn act(hold: &Hold<Desktop>, args: &ActArgs, wake: Option<Wake>) -> Result<T
         let had = hold.replace(None).is_some();
         wake();
         let said = if had {
-            "The desktop is closed."
+            "virtual_desktop: closed the virtual desktop."
         } else {
-            "No desktop was running."
+            "virtual_desktop: no virtual desktop was running."
         };
         return Ok(ToolOutput::text(said));
     }
@@ -88,6 +89,6 @@ pub fn act(hold: &Hold<Desktop>, args: &ActArgs, wake: Option<Wake>) -> Result<T
         hold.replace(Some(desktop.clone()));
         running = Some(desktop);
     }
-    let desktop = running.ok_or("no desktop is running; `open` one first")?;
+    let desktop = running.ok_or("no virtual desktop is running; `open` one first")?;
     hold.answer(&desktop, args, by)
 }

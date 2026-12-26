@@ -27,6 +27,7 @@ pub struct Window {
 
 /// Where a desk is, and how a program starts there.
 pub trait Place {
+    fn tool_name(&self) -> &'static str;
     fn desk(&self) -> &Desk;
 
     /// Starts `argv`, which writes to `log`. Returns what tells how it ended, once it has: well, or
