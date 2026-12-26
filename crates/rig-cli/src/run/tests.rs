@@ -1342,15 +1342,19 @@ fn two_launchers_starting_after_rig_build_both_run_the_new_build() {
 /// A reload after the launcher's file was replaced goes on, on the new
 /// launcher, as the same reload would on this one: its agent is told it
 /// reloaded, not that the session was resumed, and gets the secrets typed
-/// at the old launcher's prompt.
+/// at the old launcher's prompt. Only the first start warns of the missing directory.
 #[cfg(unix)]
 #[test]
 fn a_reload_on_the_new_launcher_starts_as_a_reload() {
     let home = builds("replaced-carry", "", "");
     let run = need_ok!(locks::hold_run(&home));
-    let session = need_ok!(home.saved_session());
+    let (session, _) = need_ok!(saved_in(&home, &home.root().join("gone")));
     let launcher = need_ok!(make_launcher(&home));
-    let log = || sh("echo \"$RIG_START|$RIG_NOTICE|$RIG_SECRET_TYPED\" >> \"$RIG_HOME/started\"");
+    let log = || {
+        sh(
+            "echo \"$RIG_START|$RIG_NOTICE|${RIG_WARNING:+warned}|$RIG_SECRET_TYPED\" >> \"$RIG_HOME/started\"",
+        )
+    };
     let agent = fake_agent::script(&[
         &[
             log(),
@@ -1381,7 +1385,7 @@ fn a_reload_on_the_new_launcher_starts_as_a_reload() {
     let started = need_ok!(fs::read_to_string(home.root().join("started")));
     assert_eq!(
         started,
-        "resumed|Resumed the session.|typed\nreloaded||typed\n"
+        "resumed|Resumed the session.|warned|typed\nreloaded|||typed\n"
     );
 }
 
