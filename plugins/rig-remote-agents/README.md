@@ -1,5 +1,14 @@
 # Remote agents
 
+This plugin is checkout-only. From the matching Rig checkout, run:
+
+```sh
+export RIG_SOURCE="$PWD"
+rig plugin add rig_remote_agents::RemoteAgentsPlugin --path plugins/rig-remote-agents
+```
+
+Keep `RIG_SOURCE` set when launching Rig from a registry installation.
+
 `rig_remote_agents::RemoteAgentsPlugin` lets two running Rig sessions on Unix exchange messages without sharing a screen. Run the link daemon and enable the plugin on both sides. Only one Rig per home serves `$RIG_HOME/link/services/agents.sock`. A second Rig gives a notice and can still ask other peers.
 
 - `/remote` lists enrolled peers and their agents. Each agent is `idle`, `working`, or `asking` a question.

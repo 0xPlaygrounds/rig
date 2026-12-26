@@ -15,6 +15,9 @@ Each holder owns a name lock and a private control socket in
 exit older sessions through `attach` and restart them. They have no control
 socket, so the new `list` skips them and `stop` cannot manage them.
 
+Install from a checkout with `cargo install --locked --path crates/rig-hold`.
+This package is not published to crates.io.
+
 ## Commands
 
 ```text

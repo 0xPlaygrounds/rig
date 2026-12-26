@@ -1,5 +1,14 @@
 # rig-workspaces
 
+This plugin is checkout-only. From the matching Rig checkout, run:
+
+```sh
+export RIG_SOURCE="$PWD"
+rig plugin add rig_workspaces::WorkspacesPlugin --path plugins/rig-workspaces
+```
+
+Keep `RIG_SOURCE` set when launching Rig from a registry installation.
+
 Open a program running here or on a linked machine inside Rig. Detach with
 `Ctrl+B W` and the program keeps running. Use `/workspace pick` to return.
 

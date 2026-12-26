@@ -234,7 +234,7 @@ instead, as one whose diff passes 256 KiB always does.
 
 ### Folded output
 
-The optional [`rig_fold::FoldPlugin`](../../plugins/rig-fold) folds each
+The optional [`rig_fold::FoldPlugin`](../../plugins/rig-plugins/fold.md) folds each
 finished call to its header, its first lines (`[fold] head`, 4), a line
 counting those left out, and its last lines (`[fold] tail`, 8). It is off by
 default:

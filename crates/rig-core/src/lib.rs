@@ -25,7 +25,7 @@
 //! `serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }`.
 //!
 //! Cargo unifies these features: `rig-cassette` with `traffic` (including
-//! `rig-traffic`) enables both; `rig-mcp-client` and `rig-mongodb`
+//! the `traffic` feature of `rig-plugins`) enables both; `rig-mcp-client` and `rig-mongodb`
 //! through BSON enable `preserve_order`. Rig has no forwarding feature for either setting.
 //!
 //! ```no_run

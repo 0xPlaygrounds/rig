@@ -78,7 +78,7 @@ The settings tables this guide describes:
 | `[retry]`, `[tools]` | [Context](context.md#retries) |
 | `[remote.hosts]` | [Remote hosts](tools.md#remote-hosts) |
 | `[subagents]` | [Subagents](tools.md#subagents) |
-| `[traffic]` | The [`rig-traffic` README](../../plugins/rig-traffic) |
+| `[traffic]` | The [`rig-traffic` README](../../plugins/rig-plugins/traffic.md) |
 
 ### Sign-in and sessions
 
