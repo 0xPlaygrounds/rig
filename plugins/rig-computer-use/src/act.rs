@@ -3,9 +3,9 @@
 
 use std::fmt::Display;
 use std::ops::RangeInclusive;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -16,11 +16,14 @@ use serde::Deserialize;
 
 use crate::desk::{Desk, Place, open};
 use crate::input::{Button, chord};
-use crate::screen::{lock, rows, shown_size, within_picture};
+use crate::screen::{Shot, Wait, lock, png, rows, shown_size, within_picture};
+
+/// How many steps one call may have.
+const MOST_STEPS: usize = 10;
 
 /// The last whole picture an agent got, and where the mouse was in it.
 pub struct Seen {
-    pixels: Vec<u8>,
+    shot: Arc<Shot>,
     mouse: [u32; 2],
 }
 
@@ -93,7 +96,7 @@ pub struct ActArgs {
     pub window: Option<u64>,
     /// For `look`: only this `[x, y, width, height]`, enlarged. Places stay those of the whole picture.
     pub region: Option<[u32; 4]>,
-    /// For `steps`: 1 to 5 of them. They stop early if another window comes to the front.
+    /// For `steps`: 1 to 10 of them. They stop early if another window comes to the front.
     pub steps: Option<Vec<Step>>,
     /// Wait this long before the picture, at most 10000, on top of the usual moment.
     pub wait_ms: Option<u64>,
@@ -148,6 +151,28 @@ impl ActArgs {
     }
 }
 
+impl Step {
+    /// How long its answer is waited for.
+    fn wait(&self) -> Wait {
+        let enters = |keys: &str| {
+            let keys = keys.to_lowercase();
+            keys.contains("return") || keys.contains("enter")
+        };
+        let loads = match self.action {
+            Act::Open | Act::Click => true,
+            Act::Type => self.enters(),
+            Act::Key => self.keys.as_deref().is_some_and(enters),
+            _ => false,
+        };
+        if loads { Wait::LONG } else { Wait::SHORT }
+    }
+
+    /// Whether it types to the end of a line.
+    fn enters(&self) -> bool {
+        self.text.as_deref().is_some_and(|text| text.contains('\n'))
+    }
+}
+
 impl Act {
     /// Whether it goes to a place in the last picture.
     fn points(self) -> bool {
@@ -181,7 +206,7 @@ pub fn answer(
 ) -> Result<ToolOutput, String> {
     let desk = place.desk();
     let program = args.argv.as_ref().filter(|argv| !argv.is_empty());
-    let since = desk.screen.picture()?.count;
+    let mut since = desk.screen.picture()?.count;
     let mut note = String::new();
     match args.action {
         Act::Open => {
@@ -193,10 +218,10 @@ pub fn answer(
         }
         Act::Steps => {
             let steps = args.steps.as_deref().unwrap_or_default();
-            if !(1..=5).contains(&steps.len()) {
-                return Err("`steps` takes 1 to 5 of them".to_owned());
+            if !(1..=MOST_STEPS).contains(&steps.len()) {
+                return Err(format!("`steps` takes 1 to {MOST_STEPS} of them"));
             }
-            note = follow(desk, steps, lock(seen).as_ref())?;
+            (note, since) = follow(desk, steps, lock(seen).as_ref())?;
         }
         _ => perform(desk, &args.step())?,
     }
@@ -207,25 +232,33 @@ pub fn answer(
         Act::Open => program.is_none(),
         _ => false,
     };
-    let picture = desk.screen.settled(if looks { 0 } else { since })?;
-    let [width, height] = shown_size(picture.size);
-    let (pixels, size) = match args.region.filter(|_| args.action == Act::Look) {
+    let since = if looks { 0 } else { since };
+    // What an act is still followed by, such as a program that starts or a wait, counts as its end.
+    let done = match args.action {
+        Act::Look | Act::Open => Instant::now(),
+        _ => lock(&desk.input).done,
+    };
+    let last = args.steps.as_deref().and_then(<[Step]>::last);
+    let wait = last.map_or_else(|| args.step().wait(), Step::wait);
+    let (file, [width, height]) = match args.region.filter(|_| args.action == Act::Look) {
         Some(region) => {
+            let picture = desk.screen.settled(since, done, wait)?;
             let (pixels, size, times) = picture.closer(region)?;
             note = format!(
                 "; only {region:?} of it, {times} times as large. Places stay those of the whole"
             );
-            (pixels, size)
+            (png(&pixels, size)?, shown_size(picture.size))
         }
         None => {
-            let (pixels, size) = picture.shown();
+            let shot = desk.screen.shot(since, done, wait)?;
+            if !looks && shot.count == since {
+                note.push_str("; nothing on the screen changed");
+            }
+            let answer = (shot.file.clone(), shot.size);
             // What a step may ask to be unchanged is what the agent saw whole.
             let mouse = lock(&desk.input).at;
-            *lock(seen) = Some(Seen {
-                pixels: pixels.clone(),
-                mouse,
-            });
-            (pixels, size)
+            *lock(seen) = Some(Seen { shot, mouse });
+            answer
         }
     };
     let mut said = format!("{width}x{height}{by}{note}. Windows:");
@@ -242,11 +275,7 @@ pub fn answer(
     }
     ToolOutput::content(vec![
         ToolResultContent::text(said),
-        ToolResultContent::image_base64(
-            STANDARD.encode(png(&pixels, size)?),
-            Some(ImageMediaType::PNG),
-            None,
-        ),
+        ToolResultContent::image_base64(STANDARD.encode(&file), Some(ImageMediaType::PNG), None),
     ])
     .map_err(|why| why.to_string())
 }
@@ -273,9 +302,9 @@ fn within<T: PartialOrd + Display>(
     }
 }
 
-/// Does `steps` until one should not or cannot be done; what became of them. `seen` is what the
-/// agent chose them by.
-fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<String, String> {
+/// Does `steps` until one should not or cannot be done; what became of them, and the picture before
+/// the last. `seen` is what the agent chose them by.
+fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<(String, u64), String> {
     let in_front = || {
         let windows = desk.windows()?;
         Ok::<_, String>(
@@ -286,8 +315,9 @@ fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<String, St
         )
     };
     let mut front = in_front()?;
+    let mut since = desk.screen.picture()?.count;
     for (done, step) in steps.iter().enumerate() {
-        let stopped = |why: &str| Ok(format!("; stopped before step {}: {why}", done + 1));
+        let stopped = |why: &str| Ok((format!("; stopped before step {}: {why}", done + 1), since));
         if in_front()? != front {
             return stopped("another window came to the front");
         }
@@ -295,26 +325,35 @@ fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<String, St
             let now = desk.screen.picture()?;
             let mouse = lock(&desk.input).at;
             let (now, size) = now.shown();
-            let same =
-                seen.map(|then| unchanged([&then.pixels, &now], size, area, [then.mouse, mouse]));
+            let same = seen
+                .map(|then| unchanged([&then.shot.pixels, &now], size, area, [then.mouse, mouse]));
             match same {
                 Some(Ok(true)) => {}
                 Some(Err(why)) => return stopped(&why),
                 _ => return stopped(&format!("{area:?} looks different now")),
             }
         }
-        let since = desk.screen.picture()?.count;
+        let before = desk.screen.picture()?.count;
         if let Err(why) = perform(desk, step).and_then(|()| wait(step.wait_ms)) {
             return stopped(&why);
         }
-        if step.action != Act::Look {
-            desk.screen.settled(since)?;
+        since = before;
+        // The last is waited for by whoever asked. Text opens no window and moves nothing a next step
+        // is aimed at, unless a line of it ends.
+        let quiet = match step.action {
+            Act::Look => true,
+            Act::Type => !step.enters(),
+            _ => false,
+        };
+        if !quiet && done + 1 < steps.len() {
+            let done = lock(&desk.input).done;
+            desk.screen.settled(since, done, step.wait())?;
         }
         if step.action == Act::Focus {
             front = in_front()?;
         }
     }
-    Ok(format!("; did all {} steps", steps.len()))
+    Ok((format!("; did all {} steps", steps.len()), since))
 }
 
 /// Does one act on the open windows.
@@ -359,7 +398,11 @@ fn perform(desk: &Desk, step: &Step) -> Result<(), String> {
             let ms = within(step.hold_ms, 50, 1..=5_000, "hold_ms")?;
             input.acting(|input| input.press(&keys, ms))
         }
-        Act::Focus => desk.focus(needed(step.window, "window")?),
+        Act::Focus => {
+            desk.focus(needed(step.window, "window")?)?;
+            input.done = Instant::now();
+            Ok(())
+        }
         Act::Open | Act::Close | Act::Steps => Err("that is no step".to_owned()),
     }
 }
@@ -395,26 +438,4 @@ pub fn unchanged(
     }
     // One in fifty may differ, as a blinking caret does.
     Ok(differ * 50 <= looked)
-}
-
-/// Blue, green, red and alpha `pixels` as a PNG file.
-pub fn png(pixels: &[u8], [width, height]: [u32; 2]) -> Result<Vec<u8>, String> {
-    let rgb: Vec<u8> = pixels
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|&[blue, green, red, _]| [red, green, blue])
-        .collect();
-    let mut file = Vec::new();
-    let mut encoder = png::Encoder::new(&mut file, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    // Filters make a screenshot no smaller, and take three times as long.
-    encoder.set_filter(png::Filter::NoFilter);
-    let mut writer = encoder.write_header().map_err(|why| why.to_string())?;
-    writer
-        .write_image_data(&rgb)
-        .map_err(|why| why.to_string())?;
-    writer.finish().map_err(|why| why.to_string())?;
-    Ok(file)
 }

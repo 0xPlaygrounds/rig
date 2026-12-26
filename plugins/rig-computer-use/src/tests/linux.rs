@@ -20,7 +20,7 @@ use crate::call::Hold;
 use crate::desk::Place;
 use crate::fox::Mood;
 use crate::input::chord;
-use crate::screen::{Picture, lock};
+use crate::screen::{Picture, Wait, lock};
 use crate::tool::act;
 use crate::virtual_desktop::{Desktop, Drawn, SIZE, quote};
 
@@ -229,7 +229,7 @@ open(file + ".part", "w").write(f"{took} {heard!r}"); os.rename(file + ".part", 
     let none = does(&hold, json!({"action": "steps", "steps": []}))
         .err()
         .unwrap_or_default();
-    assert!(none.contains("1 to 5"), "{none}");
+    assert!(none.contains("1 to 10"), "{none}");
 
     let zoomed = done(
         &hold,
@@ -273,7 +273,15 @@ fn the_processor_draws_where_no_graphics_card_does() {
         return;
     }
     let desktop = Desktop::start_on(&[Drawn::Cpu], || {});
-    let shown = desktop.and_then(|desktop| Ok((desktop.drawn, desktop.desk().screen.settled(0)?)));
+    let shown = desktop.and_then(|desktop| {
+        Ok((
+            desktop.drawn,
+            desktop
+                .desk()
+                .screen
+                .settled(0, Instant::now(), Wait::SHORT)?,
+        ))
+    });
     assert!(shown.is_ok_and(|(drawn, picture)| drawn == Drawn::Cpu && is_blue(&picture)));
 }
 
@@ -537,7 +545,13 @@ fn editor(agent: &Agent, note: &Program) {
     agent.type_text(&lines.concat());
     let look = || {
         let computer = agent.hold.place();
-        let seen = computer.and_then(|computer| computer.desk().screen.settled(0).ok());
+        let seen = computer.and_then(|computer| {
+            computer
+                .desk()
+                .screen
+                .settled(0, Instant::now(), Wait::SHORT)
+                .ok()
+        });
         seen.unwrap_or_default().shown()
     };
     let (then, size) = look();

@@ -20,6 +20,7 @@ use super::until;
 use crate::act::unchanged;
 use crate::desk::Place;
 use crate::fox::{MARGIN, Mood, SCALE, SIDE};
+use crate::screen::Wait;
 use crate::system::windows::{Info, all};
 use crate::system::{Element, Host};
 
@@ -233,7 +234,13 @@ fn editor(agent: &Agent, note: &Path) {
     agent.type_text(&lines.concat());
     let look = || {
         let computer = agent.hold.place();
-        let seen = computer.and_then(|computer| computer.desk().screen.settled(0).ok());
+        let seen = computer.and_then(|computer| {
+            computer
+                .desk()
+                .screen
+                .settled(0, Instant::now(), Wait::SHORT)
+                .ok()
+        });
         seen.unwrap_or_default().shown()
     };
     let middle = within(after, after.size.width / 2.0, after.size.height / 2.0);
