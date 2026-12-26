@@ -2132,6 +2132,50 @@ fn a_provider_that_falls_silent_on_a_reply_it_owes_ends_the_session() {
     lives(&mut bench, limit * 99);
 }
 
+/// Where the app ends the turns, the provider answers them only when asked, and it refuses
+/// to while it still makes a reply. Nobody else asks for that answer.
+#[test]
+fn a_turn_the_provider_refused_to_answer_is_asked_for_again_when_its_reply_ends() {
+    let busy = || {
+        json!({"type": "error", "error": {"type": "invalid_request_error", "event_id": null,
+            "code": "conversation_already_has_active_response", "message": "in progress"}})
+    };
+    let turn = ["input_audio_buffer.commit", "response.create"];
+    let again = ["response.create"];
+    let result = ["conversation.item.create", "response.create"];
+    let refused = || {
+        let mut bench = ready(true);
+        bench.feed("created:a call:a:c1");
+        bench.media(LiveMedia::Activity(Activity::Started));
+        bench.answer(1, "c1");
+        bench.media(LiveMedia::Activity(Activity::Ended));
+        bench.media(LiveMedia::EndOfSpeech);
+        bench.read([busy()]);
+        bench.assert_kinds(1, &turn);
+        bench
+    };
+    for end in ["ok:a", "done:a:failed"] {
+        let mut bench = refused();
+        bench.feed(end);
+        bench.assert_kinds(3, &again);
+        // What waits for the answer to them does not stand before it.
+        bench.feed("created:b");
+        bench.assert_kinds(4, &[]);
+        bench.feed("ok:b");
+        bench.assert_kinds(4, &result);
+    }
+
+    // They speak on: the end of that turn asks for the answer.
+    let mut bench = refused();
+    bench.media(LiveMedia::Activity(Activity::Started));
+    bench.feed("ok:a");
+    bench.assert_kinds(3, &[]);
+    bench.media(LiveMedia::EndOfSpeech);
+    bench.assert_kinds(3, &turn);
+    bench.feed("created:b ok:b");
+    bench.assert_kinds(5, &result);
+}
+
 /// The model does not begin to tell a result over the person, and not before it has
 /// answered them.
 #[test]

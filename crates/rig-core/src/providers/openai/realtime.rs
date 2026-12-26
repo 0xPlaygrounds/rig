@@ -900,12 +900,27 @@ impl<W: LiveWire> Realtime<W> {
     /// what the person wrote. It waits until the provider generates no reply and owes the
     /// person none: what comes during another stands before what that one says, and the
     /// model then takes it as dealt with. A reply to a result is asked for once none of
-    /// its reply's calls is left.
+    /// its reply's calls is left. The answer to a turn the app ended is asked for again
+    /// where the provider refused it: it does not wait for itself.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         // It would refuse a second request too.
-        if self.generating.is_some() || self.asked || !self.floor.is_free() {
+        if self.generating.is_some() || self.asked {
             return Ok(());
         }
+        if self.floor.is_free() {
+            self.give(out)?;
+        } else if !(self.manual && self.floor.is_asked()) {
+            return Ok(());
+        }
+        if std::mem::take(&mut self.owes) {
+            send(out, signal("response.create"))?;
+            self.asked = true;
+        }
+        Ok(())
+    }
+
+    /// Put in the conversation what waited for the provider and the person.
+    fn give(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
         for (reply, call, output) in self.replies.due(Reply::has_ended) {
             let of = |(_, asked): &(_, &Option<String>)| asked.as_deref() == Some(&*call);
             let command = self.item_errors.pending().rev().find(of);
@@ -920,10 +935,6 @@ impl<W: LiveWire> Realtime<W> {
             let (event_id, item) = (event_id.as_deref(), ResponseItem::user(said));
             send(out, ConversationCreate { event_id, item })?;
             self.owes = true;
-        }
-        if std::mem::take(&mut self.owes) {
-            send(out, signal("response.create"))?;
-            self.asked = true;
         }
         Ok(())
     }

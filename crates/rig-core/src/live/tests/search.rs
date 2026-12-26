@@ -21,6 +21,8 @@ const COUGH: Duration = Duration::from_secs(5);
 /// How long a call goes on once nobody does anything more.
 const SETTLES: u32 = 900;
 
+/// What Realtime says to a request during a response.
+const ACTIVE: &str = "conversation_already_has_active_response";
 /// What Realtime says to the cancel of a response that is over.
 const NOT_ACTIVE: &str = "response_cancel_not_active";
 
@@ -223,6 +225,8 @@ struct RealtimePeer<const PRESSED: bool> {
     generates: bool,
     /// The client ended the person's turn, and asks for the answer next.
     ended: bool,
+    /// The client knows that a request was refused, and of no response since.
+    refused: bool,
     /// Sound has gone out for the current response.
     sounded: bool,
     /// An un-sounded reply interrupted before audio went out, to answer once quiet.
@@ -319,7 +323,7 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
         match text(frame, "/type") {
             "response.create" if self.common.answer.is_some() => {
                 self.common.says.push(json!({"type": "error", "error": {
-                    "code": "conversation_already_has_active_response", "message": "busy"}}));
+                    "code": ACTIVE, "message": "busy"}}));
             }
             "response.create" => {
                 if self.common.asked.is_empty() {
@@ -392,8 +396,11 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
         match text(event, "/type") {
             "input_audio_buffer.speech_started" => *turn = Turn::Speaks,
             "input_audio_buffer.speech_stopped" => *turn = Turn::Asked(now),
-            "response.created" => (self.generates, *turn) = (true, Turn::Free),
+            "response.created" => {
+                (self.generates, self.refused, *turn) = (true, false, Turn::Free);
+            }
             "response.done" => self.generates = false,
+            "error" => self.refused |= text(event, "/error/code") == ACTIVE,
             _ => {}
         }
     }
@@ -404,7 +411,10 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
         let result = is(frame, "conversation.item.create");
         let ended = std::mem::replace(&mut self.ended, is(frame, "input_audio_buffer.commit"));
         let create = is(frame, "response.create") && !ended;
-        if (result || create) && (self.generates || self.common.turn.swallows(self.common.now)) {
+        // Nobody but the client asks for the answer to a turn it ended.
+        let again = PRESSED && create && self.refused && matches!(self.common.turn, Turn::Asked(_));
+        let swallowed = self.common.turn.swallows(self.common.now) && !again;
+        if (result || create) && (self.generates || swallowed) {
             let what = if result {
                 "a result"
             } else {
