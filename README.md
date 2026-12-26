@@ -43,7 +43,7 @@ rig
 It runs on Linux and macOS with Rust 1.97.1 or newer.
 
 - `/plugins` lists the plugins and turns each one on or off.
-- On Linux, `rig plugin enable rig_tui::WindowPlugin` lets you open the
+- On Linux, `rig plugin enable rig_tui::window::WindowPlugin` lets you open the
   same view with `rig --window`. With it enabled, bare `rig` in a desktop
   terminal opens a window too. Use `rig --terminal` to stay in the terminal.
 - `/help` lists every command.
@@ -62,12 +62,12 @@ The [agent guide](docs/agent.md) covers the rest, and the
 [plugin guide](crates/rig-harness/PLUGINS.md) shows how to write a plugin.
 
 Already paying for another coding agent? The optional
-[`rig-bridge`](plugins/rig-plugins/src/bridge) plugin uses Claude Code, Codex, Grok
+[bridge](plugins/rig-plugins/src/bridge) plugin uses Claude Code, Codex, Grok
 Build, Antigravity, Muse or Copilot CLI as a model provider, with that
 program's own sign-in and no API key. Rig keeps the conversation and tools.
 
 ```bash
-rig plugin enable rig_bridge::BridgePlugin
+rig plugin enable rig_plugins::bridge::BridgePlugin
 rig --model claude-code/claude-opus-5-5
 ```
 

@@ -19,8 +19,8 @@ or replaced. `rig plugin list` lists them, and the
 The agent is built with exactly the plugins that are on, which it adds as
 one Bevy `PluginGroup`. So turning a plugin on or off, or changing an
 `extra` crate, rebuilds the agent at the next start or `/reload`. The
-generated crate compiles again, and the plugin's package when it is new to
-the build or its features change; [Reload](builds.md#reload) says when that is.
+generated crate compiles again, and the plugin's crate when it is new to the
+build or its features change ([Reload](builds.md#reload)).
 
 Only your `settings.toml` says which plugins run. `/reload` and anything
 else a session starts run the same home's build, as the settings are then.
@@ -59,16 +59,13 @@ plugin = "hello::HelloPlugin"     # implements Plugin + Default
 
 The plugins form a tree.
 
-- Each plugin's name starts with its branch, such as `rig-tui` for
-  `rig_tui::TuiPlugin`. The branch of one of your extras is its crate.
-- Each area in a branch is a branch too. An area is the second part of a
-  longer name, so `rig_basics::sessions::forks::ForksPlugin` is in
-  `rig-basics/sessions`.
-- A plugin with no such part, such as `rig_basics::BasicCommandsPlugin`, is
+- Each crate is a branch, such as `rig-tui`.
+- Each area in a crate is a branch too. An area is the module under the
+  crate's root in a plugin's type path, so
+  `rig_basics::sessions::forks::ForksPlugin` is in `rig-basics/sessions`.
+- A plugin at a crate's root, such as `rig_basics::BasicCommandsPlugin`, is
   in no area.
-- The names and branches of rig's own plugins stay when a plugin moves to
-  another crate: `rig_mcp_client::McpPlugin` is in the branch
-  `rig-mcp-client` and built from the crate `rig-plugins`.
+- Moving a plugin to another module changes its area.
 
 A plugin runs when its own choice is on and no branch in `off` holds it.
 Its own choice is rig's default, then `disable`, then `enable`.
@@ -189,7 +186,7 @@ With `--build` it also builds the agent with its plugins in
 ## Plugins in the agent
 
 `/plugins` reads `settings.toml` itself and opens at once as a folded tree:
-the main branches at the top, rig-basics' areas under it (such as `sessions` and
+the crates at the top, rig-basics' areas under it (such as `sessions` and
 `coding_tools`), and each plugin by a short name, such as "Terminal view".
 Your extras come last, by crate. A crate or an area of one plugin is that
 plugin's row, unless `off` names it.
@@ -216,7 +213,7 @@ plugin's row, unless `off` names it.
 
 The pane beside the list shows more about the highlighted row:
 
-- **For a plugin:** its area, branch, name (what `settings.toml` and
+- **For a plugin:** its area, crate, type path (what `settings.toml` and
   `rig plugin enable` take), default, state in `settings.toml`, whether it
   runs now, what an essential one takes away when off, and what it adds.
 - **For a branch:** the state its tick box shows, what Enter does there, an
@@ -298,17 +295,17 @@ the details.
 
 | Plugin | Turn on with `rig plugin enable` | What it adds |
 | --- | --- | --- |
-| [`rig-bridge`](../../plugins/rig-plugins/src/bridge) | `rig_bridge::BridgePlugin` | `claude-code/*`, `grok-build/*`, `antigravity/*`, `codex/*`, `muse/*` and `copilot-cli/*` models, answered by the Claude Code, Grok Build, Antigravity, Codex, Meta AI Muse and GitHub Copilot programs with the sign-ins those programs already have. Each program is run for inference alone, without its own tools, instructions or memory, and calls rig's tools, which rig runs. Its README says what each program is left with. |
-| [`rig-mcp-client`](../../plugins/rig-plugins/src/mcp_client) | `rig_mcp_client::McpPlugin` | The tools of MCP servers, stdio or streamable HTTP, named in `$RIG_HOME/mcp.json` and in the project's `.rig/mcp.json`, which start with no question. Its README covers the file format, `/mcp`, `--tools`, which can name an MCP server's tools in every front, and `approval::McpApprovalPlugin`, which asks before a project's server starts. |
-| [`rig-acp`](../../plugins/rig-plugins/src/acp) | `rig_acp::AcpPlugin` | `rig acp`, which serves the Agent Client Protocol on stdin and stdout, so an editor such as Zed uses rig's models, tools, sessions and slash commands. Its README has the editor's settings. |
-| [`rig-watch`](../../plugins/rig-basics/src/watch) | `rig_watch::WatchPlugin` | The `watch` tool and `/watch`. The agent says which files it waits on and is woken when one changes, and every few minutes while none does, until it says it is done. |
+| [`bridge`](../../plugins/rig-plugins/src/bridge) | `rig_plugins::bridge::BridgePlugin` | `claude-code/*`, `grok-build/*`, `antigravity/*`, `codex/*`, `muse/*` and `copilot-cli/*` models, answered by the Claude Code, Grok Build, Antigravity, Codex, Meta AI Muse and GitHub Copilot programs with the sign-ins those programs already have. Each program is run for inference alone, without its own tools, instructions or memory, and calls rig's tools, which rig runs. Its README says what each program is left with. |
+| [`mcp_client`](../../plugins/rig-plugins/src/mcp_client) | `rig_plugins::mcp_client::McpPlugin` | The tools of MCP servers, stdio or streamable HTTP, named in `$RIG_HOME/mcp.json` and in the project's `.rig/mcp.json`, which start with no question. Its README covers the file format, `/mcp`, `--tools`, which can name an MCP server's tools in every front, and `approval::McpApprovalPlugin`, which asks before a project's server starts. |
+| [`acp`](../../plugins/rig-plugins/src/acp) | `rig_plugins::acp::AcpPlugin` | `rig acp`, which serves the Agent Client Protocol on stdin and stdout, so an editor such as Zed uses rig's models, tools, sessions and slash commands. Its README has the editor's settings. |
+| [`watch`](../../plugins/rig-basics/src/watch) | `rig_basics::watch::WatchPlugin` | The `watch` tool and `/watch`. The agent says which files it waits on and is woken when one changes, and every few minutes while none does, until it says it is done. |
 | [`rig-db-sessions`](../../plugins/rig-db-sessions) | `rig_db_sessions::DbSessionsPlugin` | Sessions kept in a SQLite file or a Postgres database, named with `--session-db` or `[db_sessions]` in `settings.toml`. A password is taken only from a secret, `PGPASSWORD` or `~/.pgpass`. Nothing changes until a database is named. |
-| [`rig-hidden-desktop-wayland`](../../plugins/rig-plugins/src/hidden_desktop_wayland) | `rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin` | The `desktop` and `screen` tools and `/desktop` (Linux). Launches and drives GUI apps and disposable Firefox profiles on an isolated headless Wayland desktop with persistent virtual input, inline PNG screenshots, and crash-safe teardown. |
-| [`rig-inspect`](../../plugins/rig-plugins/src/inspect) | `rig_inspect::InspectPlugin` | The `inspect` tool, with which the agent reads its own Bevy world, read-only. |
-| [`rig-linear`](../../plugins/rig-plugins/src/linear) | `rig_linear::LinearPlugin` | Shows a run on a Linear issue as an agent session: its plan, notes, tool calls and result. The people watching can write to the agent or stop it from the session, through the Linear webhooks a port of the run takes, and `--linear-claim` delegates the issue to the app and starts it. It sends nothing without a token and `--linear-issue` or `--linear-session`. Its README lists the secrets, settings, plan file and the webhooks it takes. |
-| [`rig-devlog`](../../plugins/rig-plugins/src/devlog) | `rig_devlog::DevlogPlugin` | Persists cross-session devlogs and ordered task checklists under an out-of-band Git ref (`refs/rig/devlog/<ISSUE>` by default) plus uncommitted edits as Git WIP commits under `refs/rig/devlog-wip/<ISSUE>`, restoring saved branches and WIP changes onto clean checkouts on resume and syncing with `SessionPlan` and `SessionLink`. Its README lists the `[devlog]` settings and `RIG_DEVLOG_*` environment variables. |
-| [`rig-fold`](../../plugins/rig-tui/src/fold) | `rig_fold::FoldPlugin` | [Folded output](terminal.md#folded-output) in the terminal view. |
-| [`rig-traffic`](../../plugins/rig-basics/src/traffic) | On by default | Optionally records provider HTTP exchanges in the session's `traffic.jsonl`. Its README covers `--traffic-log`, persistent settings, transport coverage, and joining traffic with the separately enabled effect log. |
+| [`hidden_desktop_wayland`](../../plugins/rig-plugins/src/hidden_desktop_wayland) | `rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin` | The `desktop` and `screen` tools and `/desktop` (Linux). Launches and drives GUI apps and disposable Firefox profiles on an isolated headless Wayland desktop with persistent virtual input, inline PNG screenshots, and crash-safe teardown. |
+| [`inspect`](../../plugins/rig-plugins/src/inspect) | `rig_plugins::inspect::InspectPlugin` | The `inspect` tool, with which the agent reads its own Bevy world, read-only. |
+| [`linear`](../../plugins/rig-plugins/src/linear) | `rig_plugins::linear::LinearPlugin` | Shows a run on a Linear issue as an agent session: its plan, notes, tool calls and result. The people watching can write to the agent or stop it from the session, through the Linear webhooks a port of the run takes, and `--linear-claim` delegates the issue to the app and starts it. It sends nothing without a token and `--linear-issue` or `--linear-session`. Its README lists the secrets, settings, plan file and the webhooks it takes. |
+| [`devlog`](../../plugins/rig-plugins/src/devlog) | `rig_plugins::devlog::DevlogPlugin` | Persists cross-session devlogs and ordered task checklists under an out-of-band Git ref (`refs/rig/devlog/<ISSUE>` by default) plus uncommitted edits as Git WIP commits under `refs/rig/devlog-wip/<ISSUE>`, restoring saved branches and WIP changes onto clean checkouts on resume and syncing with `SessionPlan` and `SessionLink`. Its README lists the `[devlog]` settings and `RIG_DEVLOG_*` environment variables. |
+| [`fold`](../../plugins/rig-tui/src/fold) | `rig_tui::fold::FoldPlugin` | [Folded output](terminal.md#folded-output) in the terminal view. |
+| [`traffic`](../../plugins/rig-basics/src/traffic) | On by default | Optionally records provider HTTP exchanges in the session's `traffic.jsonl`. Its README covers `--traffic-log`, persistent settings, transport coverage, and joining traffic with the separately enabled effect log. |
 
 Some of `rig-basics`' own optional plugins:
 

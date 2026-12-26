@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::Write;
 
 use rig_harness::prelude::*;
-use rig_tui::{Editor, InputContext, MainEditor, Sent, TuiPlugin, WindowPlugin};
+use rig_tui::{Editor, InputContext, MainEditor, Sent, TuiPlugin, window::WindowPlugin};
 
 fn main() -> std::io::Result<AppExit> {
     let mut app = App::new();

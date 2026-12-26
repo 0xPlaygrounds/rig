@@ -1,6 +1,6 @@
-# rig-acp
+# ACP
 
-`rig_acp::AcpPlugin` adds `rig acp`, which serves the
+`rig_plugins::acp::AcpPlugin` adds `rig acp`, which serves the
 [Agent Client Protocol](https://agentclientprotocol.com) (ACP) on stdin and
 stdout. An ACP client, such as an editor, then uses rig: its models with
 your sign-in, its tools and plugins, its sessions and its slash commands.
@@ -10,7 +10,7 @@ your sign-in, its tools and plugins, its sessions and its slash commands.
 It is off by default. Turn it on, and the next start builds it:
 
 ```sh
-rig plugin enable rig_acp::AcpPlugin
+rig plugin enable rig_plugins::acp::AcpPlugin
 ```
 
 Sign in with `rig` first (`/login` in the terminal view): the client gets the
@@ -71,16 +71,16 @@ to use a new one.
   session instead of `/quit`), and `/fork` and `/agents`, which switch the
   session to another agent; typed anyway, they work when their plugin is
   on, and the editor follows the top-level agent of the one shown. With
-  rig-acp on, `/mcp` is in every rig run,
-  the terminal view's too, as rig-acp brings rig-mcp-client's core: it lists
+  the plugin on, `/mcp` is in every rig run,
+  the terminal view's too, as it brings the MCP client's core: it lists
   an editor's servers, and the files' ones only with `McpPlugin` on.
 - **MCP servers:** those the editor names for a session (stdio, and
-  streamable HTTP with its headers) connect through rig-mcp-client for that
+  streamable HTTP with its headers) connect through `mcp_client` for that
   session only: never saved, never held, values taken as they are. The
   session opens once each one connected or failed (at most
   `[mcp] connect_timeout_secs`); one that fails is reported and fails
   nothing else. Your own `mcp.json` servers join only when
-  `rig_mcp_client::McpPlugin` is on. An editor's server takes its name over
+  `rig_plugins::mcp_client::McpPlugin` is on. An editor's server takes its name over
   yours and the project's for that session, which `/mcp` and a notice show.
   SSE servers are not supported.
 - **Notices:** what rig tells you (an MCP server that failed, a command's

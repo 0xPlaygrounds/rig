@@ -1,7 +1,7 @@
 use super::*;
 use crate::test_support::{TempDir, TempHome, need_ok};
 
-const MCP: &str = "rig_mcp_client::McpPlugin";
+const MCP: &str = "rig_plugins::mcp_client::McpPlugin";
 const SKILLS: &str = "rig_basics::skills::SkillsPlugin";
 const SAVE: &str = "reactor_save::SavePlugin";
 
@@ -151,7 +151,7 @@ fn missing_or_unknown_plugin_commands_are_refused_without_creating_a_home() {
 fn enabling_an_unknown_type_does_not_change_the_file() {
     let original = "# An older home.\n";
     let home = home_with("unknown", original);
-    let failure = run(&home, &["enable", "rig_mcp_client::UnknownPlugin"])
+    let failure = run(&home, &["enable", "rig_plugins::mcp_client::UnknownPlugin"])
         .err()
         .map(|why| why.to_string());
     assert!(

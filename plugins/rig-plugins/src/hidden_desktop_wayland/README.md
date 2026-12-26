@@ -1,15 +1,15 @@
-# rig-hidden-desktop-wayland
+# Hidden desktop
 
-`rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin` lets the rig agent
+`rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin` lets the rig agent
 launch, see, and drive graphical applications and browsers on an isolated,
 invisible headless Wayland desktop on Linux without disturbing the user's real
 display, focus, clipboard, or browser profile. It is off by default. Turn it on
-with `rig plugin enable rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin`,
+with `rig plugin enable rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin`,
 in `/plugins`, or in `$RIG_HOME/settings.toml`:
 
 ```toml
 [plugins]
-enable = ["rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin"]
+enable = ["rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin"]
 ```
 
 ## What it adds
@@ -35,7 +35,7 @@ enable = ["rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin"]
     before the next.
   - For stateless models, keeps only the newest `keep_screenshots` desktop
     PNGs in request history. Handlers that require stable history, such as
-    `rig-bridge`, choose which images to replay themselves.
+    `bridge`, choose which images to replay themselves.
 - **`/desktop` command:** prints desktop status; `/desktop close` tears it down.
 
 ## Settings

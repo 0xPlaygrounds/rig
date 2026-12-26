@@ -1,6 +1,6 @@
-# rig-traffic
+# Traffic log
 
-`rig_traffic::TrafficPlugin` records provider HTTP exchanges in the session
+`rig_basics::traffic::TrafficPlugin` records provider HTTP exchanges in the session
 store's `traffic.jsonl`, beside `effects.jsonl`. The default disk store puts
 it at `$RIG_HOME/sessions/<id>/files/traffic.jsonl`. It appends across restarts.
 

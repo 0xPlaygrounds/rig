@@ -3,9 +3,7 @@
 The default plugins of the [rig coding agent](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-harness), and
 the services only some plugins add. One crate, one module per area, all on
 rig-harness's public API. Each plugin is its own name in `[plugins]` of
-`settings.toml`, so each can be turned off alone. The feature `basics`, which
-the default `tui` turns on, builds them all; `traffic` and `watch` are
-features and settings branches of their own, and build without the rest.
+`settings.toml`, so each can be turned off alone.
 
 - the root: `BasicCommandsPlugin` (`/help`, `/quit`);
 - `prompt`: rig's fixed system prompt for an agent without one
@@ -53,6 +51,10 @@ features and settings branches of their own, and build without the rest.
 - `print`: `--print` and `--json`, the fronts of a run with `-p`, piped
   stdin or JSON lines (`PrintPlugin`), and the loop of any run nobody sits
   at (`AppHeadlessExt`);
+- `traffic` (feature `traffic`): provider HTTP in the session's
+  `traffic.jsonl` ([README](src/traffic/README.md));
+- `watch` (feature `watch`): the `watch` tool, which wakes the agent when a
+  file changes ([README](src/watch/README.md));
 - `budget`: `[budget]` and `/budget`, which bound what the session spends,
   in dollars (priced calls only) or tokens (`BudgetPlugin`);
 - `subagents`: the `task`, `message` and `wait` tools (`SubagentsPlugin`).
@@ -74,7 +76,7 @@ once every plugin finished and no `rig_harness::run::Starting` entity is
 left, a run refuses a name no registered tool has, with exit code 2, before
 any model or tool call: a print or JSON run with its lines, a TUI run as its
 view closes. A plugin whose tools come in the background, such as
-rig-mcp-client's MCP servers, holds the start until they are in, so their
+`mcp_client`'s MCP servers, holds the start until they are in, so their
 tools can be named; until then the agent runs no turn, request or prompt.
 This limit also applies to subagents, including their normally supplied
 `message` and `wait` tools: include those names when children need them. A
@@ -100,9 +102,7 @@ usage details or prices leave a partial estimate; previously saved estimates
 are not retroactively recalculated.
 
 `settings.toml` names a plugin by its type's path through the module that
-defines it, the one path the type has, which `/plugins` and inspect show too
-(`traffic` and `watch` keep the names they had in crates of their own,
-`rig_traffic::TrafficPlugin` and `rig_watch::WatchPlugin`):
+defines it, the one path the type has, which `/plugins` and inspect show too:
 
 ```toml
 [plugins]
@@ -121,8 +121,7 @@ default. A plugin that needs another adds it when it is missing, as
 `ApprovalPlugin`, and `BudgetPlugin` adds `UsagePlugin`.
 
 With the default `tui` feature, each plugin also draws its part in the
-terminal view; `default-features = false, features = ["basics"]` leaves that
-out.
+terminal view; `default-features = false` leaves that out.
 
 `coding_tools::remote::RemoteHostsPlugin` makes a path written `HOST:PATH` another
 machine's for every tool: `read bench:~/app/src/lib.rs`, `edit` and `write`

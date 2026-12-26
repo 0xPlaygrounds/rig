@@ -1,6 +1,6 @@
-# rig-linear
+# Linear
 
-`rig_linear::LinearPlugin` shows a rig run on a Linear issue as an
+`rig_plugins::linear::LinearPlugin` shows a rig run on a Linear issue as an
 [agent session](https://linear.app/developers/agents), so the people watching
 the issue see the agent's plan, notes, tool calls and result, and can write to
 the agent or stop it from the session: their prompts reach the run as Linear's
@@ -9,7 +9,7 @@ webhooks, which whatever receives them forwards to a port the run opens.
 The launcher lists it off. Turn it on with:
 
 ```sh
-rig plugin enable rig_linear::LinearPlugin
+rig plugin enable rig_plugins::linear::LinearPlugin
 ```
 
 On, it does nothing and sends nothing unless it has both a token and a
@@ -68,7 +68,7 @@ when `[linear] started_state` (`RIG_LINEAR_STARTED_STATE`) is set, any
 non-terminal, non-protected state moves to that named state; otherwise it falls
 back to the `started` state with the lowest position, leaving issues already in
 a `started` state type untouched. When another app or user already owns
-`delegate` on the issue, `rig-linear` leaves both `delegate` and workflow
+`delegate` on the issue, `linear` leaves both `delegate` and workflow
 state untouched on claim and transitions. A failure is a warning and the run goes on.
 Leave claiming off for runs an automation started on un-triaged issues:
 Linear asks agents to keep those issues in triage and leave their
@@ -177,7 +177,7 @@ Linear session has no plan yet (such as a brand-new webhook session) and
 leaves an existing remote plan intact; a reload also leaves the session's
 plan intact. When another plugin sets
 `SessionPlan` (`rig_basics::external_session`, re-exported here),
-`rig-linear` mirrors those updates instead and skips `[linear] plan`
+`linear` mirrors those updates instead and skips `[linear] plan`
 triggers. Each change sends the plan whole.
 
 `ExternalSession` and `ReportedOutcome` expose the active session's
@@ -200,7 +200,7 @@ The plugin's own supplied token and client secret (and any exchanged app
 token, and the webhook secret) are scrubbed from everything it sends before
 any truncation. Other secrets are `rig_basics::redact::RedactPlugin`'s,
 which the plugin loads when it is active, so they reach Linear as
-`‹SECRET_n›` placeholders: effect records are redacted before `rig-linear`
+`‹SECRET_n›` placeholders: effect records are redacted before `linear`
 reads them.
 
 ## What it hears

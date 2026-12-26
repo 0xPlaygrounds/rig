@@ -510,7 +510,7 @@ fn terminal_is_the_launchers_wherever_an_option_goes() {
     assert!(
         refused
             .as_ref()
-            .is_err_and(|why| why.contains("rig_tui::WindowPlugin")),
+            .is_err_and(|why| why.contains("rig_tui::window::WindowPlugin")),
         "{refused:?}"
     );
     let mut windowed = report.clone();

@@ -18,7 +18,7 @@ home, some from the project, some from both:
 | Model and reasoning (`[model]`) and other settings | `RIG_HOME/settings.toml` | no: a project has no settings |
 | Instructions | `RIG_HOME/AGENTS.md` | `AGENTS.md` from the working directory up to the project root |
 | Skills | `RIG_HOME/skills`, `~/.agents/skills` | `.rig/skills` and `.agents/skills` from the working directory up to the project root |
-| MCP servers, with the optional `rig-mcp-client` plugin | `RIG_HOME/mcp.json` | `.rig/mcp.json` |
+| MCP servers, with the optional `mcp_client` plugin | `RIG_HOME/mcp.json` | `.rig/mcp.json` |
 | Sign-in, sessions, builds | `auth/`, `sessions/`, `target/` | no |
 
 ### A home per project
@@ -51,7 +51,7 @@ export RIG_HOME="$HOME/.rig-homes/myproject"
 | `settings.toml` | The one file you edit: which plugins run (`[plugins]`), the model a new session starts with (`[model]`), and settings, such as `[remote.hosts]`, `[traffic]` and `[activity]`. |
 | `AGENTS.md`, `skills/` | Your own instructions and skills, read in every project. A new home gets the `writing-rig-plugins` skill once. |
 | `plugins/` | The plugin crates `rig plugin new` makes. |
-| `mcp.json` | The MCP servers of the optional `rig-mcp-client` plugin, in every project, with its locks `mcp.lock` and `mcp-approvals.lock`. |
+| `mcp.json` | The MCP servers of the optional `mcp_client` plugin, in every project, with its locks `mcp.lock` and `mcp-approvals.lock`. |
 | `.cargo/config.toml`, `rust-toolchain.toml` | Optional. cargo settings and the toolchain for rig's builds ([Faster builds](builds.md#faster-builds)). |
 
 `settings.toml` is checked at start:
@@ -78,7 +78,7 @@ The settings tables this guide describes:
 | `[retry]`, `[tools]` | [Context](context.md#retries) |
 | `[remote.hosts]` | [Remote hosts](tools.md#remote-hosts) |
 | `[subagents]` | [Subagents](tools.md#subagents) |
-| `[traffic]` | The [`rig-traffic` README](../../plugins/rig-basics/src/traffic) |
+| `[traffic]` | The [`traffic` README](../../plugins/rig-basics/src/traffic) |
 
 ### Sign-in and sessions
 

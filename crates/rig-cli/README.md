@@ -21,9 +21,9 @@ only your changes to rig's built-in list (`enable`, `disable`, the branches
 of the plugin tree in `off`, such as `rig-basics/sessions`, and
 `[[plugins.extra]]` crates). Turning a plugin on or off rebuilds the agent at
 the next start: the generated crate compiles again, and the plugin's
-package when it is new to the build or its features change.
+crate when it is new to the build or its features change.
 
-On Linux, `rig plugin enable rig_tui::WindowPlugin` adds the graphical
+On Linux, `rig plugin enable rig_tui::window::WindowPlugin` adds the graphical
 backend to the generated agent. `rig --window` opens it even without a
 terminal. With this plugin enabled, bare `rig` on a terminal also opens a
 window when `WAYLAND_DISPLAY` or `DISPLAY` is set. If the local display

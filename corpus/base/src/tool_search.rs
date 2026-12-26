@@ -30,7 +30,7 @@ const TOP: usize = 5;
 
 /// Which tools are deferred, offered only once an agent activated them:
 /// the `[tool_search]` table of the settings, such as
-/// `tools = ["jira_*"]` and `plugins = ["rig-mcp-client"]`.
+/// `tools = ["jira_*"]` and `plugins = ["rig-plugins"]`.
 #[derive(Resource, Deserialize, Clone, Debug, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeferredTools {

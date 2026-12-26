@@ -60,13 +60,8 @@ A headless run does not pick up a new launcher
   [Install and run](../agent.md#install-and-run).
 - **0.46.0 settings.** It kept the plugin list in `RIG_HOME/plugins.toml`
   and the saved model in `RIG_HOME/defaults.json`. This version reads
-  neither. Each start warns, for the plugin list until `settings.toml` has
-  `[plugins]` and for the model until it has `[model]`, and prints the
-  `rig plugin` commands and `[model]` lines that move them into
-  `settings.toml`
-  ([Plugins](plugins.md#settingstoml)). The
-  [0.46 → 0.47 migration guide](../../MIGRATING.md#046--047) lists every
-  step.
+  neither: write them in `settings.toml`
+  ([Plugins](plugins.md#settingstoml)).
 
 ## Reload
 
@@ -74,9 +69,9 @@ A headless run does not pick up a new launcher
 plugin crate changed, and restarts it on the same session.
 
 The agent holds only the plugins that are on, so turning one on or off
-rebuilds it. The generated crate compiles again, and the plugin's package
+rebuilds it. The generated crate compiles again, and the plugin's crate
 when it is new to the build or its features change. The optional plugins of
-`rig-plugins` are one package, so turning one on compiles those that are on
+`rig-plugins` are one crate, so turning one on compiles those that are on
 again. `rig-basics`, and what depends on it, compiles again when the
 terminal view, the traffic log or the watch tool is turned on or off.
 

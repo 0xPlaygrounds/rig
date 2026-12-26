@@ -1,6 +1,6 @@
-# rig-devlog
+# Devlog
 
-`rig_devlog::DevlogPlugin` persists a cross-session devlog, ordered task
+`rig_plugins::devlog::DevlogPlugin` persists a cross-session devlog, ordered task
 checklist, and out-of-band Git WIP commits for a `rig` run (`refs/rig/devlog/<ISSUE>`
 and `refs/rig/devlog-wip/<ISSUE>` by default), so resumed runs restore their
 branch, uncommitted edits, and concise `<devlog>` context without polluting
@@ -9,7 +9,7 @@ branch PR diffs or replaying full transcripts.
 Turn it on with:
 
 ```sh
-rig plugin enable rig_devlog::DevlogPlugin
+rig plugin enable rig_plugins::devlog::DevlogPlugin
 ```
 
 When enabled, it stays inert (no `devlog` tool registered, no prompt section,

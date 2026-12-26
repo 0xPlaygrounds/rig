@@ -12,7 +12,7 @@ plugin declares the parts it draws with `app.add_status_part(&item, "Label")`
 own keys after them with `app.add_key_hint(KeyHint::new(..))` (`AppKeyHintsExt`). `sticky::StickyPromptPlugin` pins the most recent
 user message scrolled above the top of a transcript pane over its top row, and
 hides it while that message is visible. `fold::FoldPlugin`, off by default and
-named `rig_fold::FoldPlugin` in `settings.toml`, folds long tool output
+named `rig_tui::fold::FoldPlugin` in `settings.toml`, folds long tool output
 ([README](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-tui/src/fold)). An app or test that adds the view
 itself adds `TuiPlugins`, the view with such parts.
 
@@ -21,7 +21,7 @@ in the help text registered with `add_command`. Tab inserts the selected
 command. Enter in a help list still submits the original line.
 
 On Linux the optional `WindowPlugin` (`window` feature) presents the same
-screen in a native window. Enable it with `rig plugin enable rig_tui::WindowPlugin`,
+screen in a native window. Enable it with `rig plugin enable rig_tui::window::WindowPlugin`,
 then run `rig --window` or `rig --terminal`. The two use the same session
 home, `TuiKeys` schedule, panel layout and frame composition. Bindings and
 panels need no window-specific code. The window draws in JetBrains Mono,

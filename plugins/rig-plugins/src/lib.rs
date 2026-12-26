@@ -1,7 +1,6 @@
 //! rig's optional plugins, one per feature and module. None is on by
 //! default, and one that is off adds no dependency. The agent's launcher
-//! turns on the features of the plugins `settings.toml` enables, where each
-//! has a name of its own, such as `rig_mcp_client::McpPlugin`; the README
+//! turns on the features of the plugins `settings.toml` enables; the README
 //! lists them.
 //!
 //! ```no_run

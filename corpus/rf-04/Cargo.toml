@@ -13,7 +13,7 @@ bevy_ecs = { workspace = true }
 bevy_reflect = { workspace = true }
 glob = { workspace = true }
 regex = { workspace = true }
-rig-basics = { path = "../../plugins/rig-basics", default-features = false, features = ["basics"] }
+rig-basics = { path = "../../plugins/rig-basics", default-features = false }
 rig-harness = { path = "../../crates/rig-harness" }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

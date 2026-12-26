@@ -41,11 +41,9 @@ const WAKES_MAX: u32 = 60;
 /// The minutes between wakes with nothing fired, when a call names none.
 const EVERY_MINUTES: u32 = 10;
 
-/// The tool and the command.
+/// The tool, the command, and the name the plugin decides its calls and
+/// writes its wakes as ([`Decider::plugin`], [`Author::plugin`]).
 const NAME: &str = "watch";
-/// The name the plugin decides its calls and writes its wakes as
-/// ([`Decider::plugin`], [`Author::plugin`]).
-const ORIGIN: &str = "rig-watch";
 
 const HELP: &str = "What the agent waits on: /watch lists it, /watch off ends it";
 
@@ -251,7 +249,7 @@ fn on_watch(
         Err(why) => ToolResult::failed(ToolExecutionError::other(why)),
     };
     if let Ok(mut call) = calls.get_mut(called.call) {
-        call.decide(Decider::plugin(ORIGIN), result);
+        call.decide(Decider::plugin(NAME), result);
     }
 }
 
@@ -368,7 +366,7 @@ fn look(
         if let Some(text) = wake(watching.bypass_change_detection(), at) {
             watching.set_changed();
             let message = Deliver::new(agent, text, DeliveryMode::Queue);
-            commands.trigger(message.with_author(Author::plugin(ORIGIN)));
+            commands.trigger(message.with_author(Author::plugin(NAME)));
         }
     }
     commands.entity(due.entity).insert(WakeAt::after(LOOK));

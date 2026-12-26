@@ -22,7 +22,6 @@
 //! ```
 
 mod build;
-mod legacy;
 mod locks;
 mod plugin;
 mod project;
@@ -75,7 +74,7 @@ stdin; `rig help-agents` says how.
                          the plugins [plugins] in RIG_HOME/settings.toml turns
                          on, so turning one on or off rebuilds it: the
                          generated crate compiles again, and the plugin's
-                         package when it is new or its features change.
+                         crate when it is new or its features change.
   rig update             Reinstall rig with `cargo install --force`, from
                          crates.io, or from the checkout it was installed
                          from as it is now, then build the agent with it.
@@ -85,7 +84,7 @@ stdin; `rig help-agents` says how.
                          over its stdin and stdout (-p, --json).
   rig --version          The launcher's version, with the commit when it was
                          built in a rig checkout.
-  rig --window           With the window view on (rig_tui::WindowPlugin, off by
+  rig --window           With the window view on (rig_tui::window::WindowPlugin, off by
                          default, Linux): the same view in a window, with or
                          without a terminal. A bare `rig` on a terminal of a
                          graphical desktop opens it too.

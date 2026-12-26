@@ -17,8 +17,7 @@
 //! [`TuiPlugin`] is [`TuiViewPlugin`] plus [`DefaultScreenPlugin`];
 //! [`TuiPlugins`] adds it with the parts a user may leave out, such as
 //! the [`status`] line, the [`hints`], the terminal's title ([`title`])
-//! and the [`sticky`] prompt bar. [`fold`] is off by default and has a
-//! settings branch of its own.
+//! and the [`sticky`] prompt bar. [`fold`] is off by default.
 //! Where a plugin hooks in:
 //!
 //! - **Panels:** [`TuiPanel`], drawn in [`TuiSystems::Draw`] ([`panel`]);
@@ -74,8 +73,6 @@ mod view;
 #[cfg(feature = "window")]
 pub mod window;
 pub use rig_markdown::wrap;
-#[cfg(feature = "window")]
-pub use window::WindowPlugin;
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;

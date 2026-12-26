@@ -42,15 +42,12 @@ use bevy_reflect::prelude::*;
 use rig_ecs::prelude::Notice;
 use rig_ecs::restore::SavedKeys;
 use rig_ecs::stage::AgentPass;
-use rig_harness_protocol::config::settings_name;
 
 /// Where a plugin comes from, on the entity [`load`] spawns for it.
 #[derive(Component, Reflect, Clone, Debug)]
 #[reflect(Component, Clone, Debug)]
 pub struct PluginSource {
-    /// Its package, such as `rig-harness`. For one of rig's own plugins, its
-    /// branch in `settings.toml`, such as `rig-mcp-client`, which stays when
-    /// the plugin moves to another package.
+    /// Its package, such as `rig-harness`.
     pub package: String,
     /// Where the package is built from, as the launcher names it, such
     /// as `path /home/me/.rig/plugins/viz` or `version 0.3`; empty for a
@@ -284,10 +281,9 @@ impl<P: Plugin + Default> Plugin for Loaded<P> {
 
 /// Adds `P`, unless the app has it already (another plugin added it), as
 /// [`Loaded`] adds each plugin the settings turn on: with an entity of its
-/// own, named as `settings.toml` names it, from `package` at `source`.
-/// Loaded in another plugin's `build`, its entity is [`ProvidedBy`] that
-/// plugin, which is how a plugin adds one it needs so the running agent
-/// shows who added it.
+/// own, named after it, from `package` at `source`. Loaded in another
+/// plugin's `build`, its entity is [`ProvidedBy`] that plugin, which is how
+/// a plugin adds one it needs so the running agent shows who added it.
 pub fn load<P: Plugin + Default>(app: &mut App, package: &str, source: &str) {
     if app.is_plugin_added::<P>() {
         return;
@@ -302,7 +298,7 @@ pub fn load<P: Plugin + Default>(app: &mut App, package: &str, source: &str) {
     let outer = stop_attributing(app.world_mut());
     let mut entity = app
         .world_mut()
-        .spawn((Name::new(settings_name(plugin.name()).to_owned()), source));
+        .spawn((Name::new(plugin.name().to_owned()), source));
     if let Some(outer) = outer {
         entity.insert(ProvidedBy(outer));
     }

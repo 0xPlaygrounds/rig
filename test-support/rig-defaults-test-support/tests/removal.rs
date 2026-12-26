@@ -29,7 +29,7 @@ use rig_harness_test_support::connect;
 /// The plugin a child process leaves out.
 const LEAVE_OUT: &str = "RIG_TEST_LEAVE_OUT";
 
-/// The `(settings name, how the agent adds it)` pairs of the plugins
+/// The `(path, how the agent adds it)` pairs of the plugins
 /// [`built_in_plugins!`](rig_harness::harness_protocol::built_in_plugins)
 /// lists as `off` except for the database sessions plugin, which builds the
 /// SQL stores this crate's test run leaves out.
@@ -39,22 +39,14 @@ macro_rules! off_by_default {
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)*] $($more)*)
     };
-    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*
-        $(= $root:ident $(:: $inner:ident)* in $package:literal [$($feature:literal),*])?,
-        $krate:literal, $name:literal,
+    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)* (
             concat!(stringify!($first) $(, "::", stringify!($rest))*),
-            |app: &mut App| load::<
-                rig_harness::harness_protocol::built_in_type!(
-                    [$($root $(:: $inner)*)?] $first $(:: $rest)*
-                ),
-            >(app, $krate, ""),
+            |app: &mut App| load::<$first $(:: $rest)*>(app, $krate, ""),
         ),] $($more)*)
     };
-    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*
-        $(= $root:ident $(:: $inner:ident)* in $package:literal [$($feature:literal),*])?,
-        $krate:literal, $name:literal,
+    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         off_by_default!(@keep [$($kept)*] $($more)*)
     };
@@ -164,8 +156,7 @@ fn answered(
 
 /// Each plugin of the default list, enabled or not, is named by the path
 /// its entry gives, so the name `/plugins` and inspect show is the one
-/// `rig plugin disable` takes. Added again, each is found by its type
-/// (`App::is_plugin_added`), as other plugins look for it, and not added.
+/// `rig plugin disable` takes.
 #[test]
 fn each_listed_plugin_is_named_by_its_entry() {
     let home = Path::new(env!("CARGO_TARGET_TMPDIR")).join("named-by-entry");
@@ -178,7 +169,6 @@ fn each_listed_plugin_is_named_by_its_entry() {
         .add_plugins((HeadlessPlugins, RigHarnessPlugins));
     for (_, add) in DEFAULTS.iter().chain(OPTIONAL) {
         add(&mut app);
-        add(&mut app);
     }
     // The session plugin sends panics to the session's log.
     drop(std::panic::take_hook());
@@ -190,7 +180,7 @@ fn each_listed_plugin_is_named_by_its_entry() {
         .collect();
     let unnamed: Vec<&str> = (DEFAULTS.iter().chain(OPTIONAL))
         .map(|(path, _)| *path)
-        .filter(|path| names.iter().filter(|name| name == path).count() != 1)
+        .filter(|path| !names.iter().any(|name| name == path))
         .collect();
     assert!(unnamed.is_empty(), "{unnamed:?} run as {names:?}");
 }

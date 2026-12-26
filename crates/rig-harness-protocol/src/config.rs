@@ -1,8 +1,9 @@
 //! `settings.toml`, the one file a user edits, as both the launcher and the
 //! agent read it. Its `[plugins]` table holds only the user's changes to
 //! rig's built-in plugins ([`BUILT_IN`]): `enable` and `disable` name
-//! plugins, `off` names branches of the plugin tree (such as `rig-tui`, or
-//! an area of one, such as `rig-basics/sessions`), and `[[plugins.extra]]` tables add crates that are not rig's. A plugin runs
+//! plugins, `off` names branches of the plugin tree (a crate, such as
+//! `rig-tui`, or an area of one, such as `rig-basics/sessions`), and
+//! `[[plugins.extra]]` tables add crates that are not rig's. A plugin runs
 //! when its own choice is on and no branch holding it is off. The agent is
 //! built with exactly the plugins on. Every edit rig makes ([`edit`])
 //! keeps the user's comments and layout.
@@ -32,21 +33,10 @@ use toml_edit::{Array, DocumentMut, Item, TableLike, Value};
 /// [`built_in_plugins!`](crate::built_in_plugins) lists it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BuiltIn {
-    /// Its name in `settings.toml`, such as `rig_tui::TuiPlugin`. People
-    /// have it in their files, so it stays when the plugin moves; the
-    /// running plugin's entity has it as its `Name` ([`settings_name`]).
+    /// Its type's path, such as `rig_tui::TuiPlugin`, which names it.
     pub plugin: &'static str,
-    /// The branch of the plugin tree it is in, such as `rig-tui`, which
-    /// `off` takes; it stays as the name does.
+    /// The crate it is in.
     pub krate: &'static str,
-    /// Its type's path in Rust, through the module that defines it, as
-    /// `std::any::type_name` has it: [`BuiltIn::plugin`] unless it moved.
-    pub path: &'static str,
-    /// The Cargo package it is built from, [`BuiltIn::krate`] unless it
-    /// moved.
-    pub package: &'static str,
-    /// The features of the package it is built with.
-    pub features: &'static [&'static str],
     /// A short name for people, such as `Terminal view`.
     pub name: &'static str,
     /// Whether it runs unless the user's settings turn it off.
@@ -60,8 +50,8 @@ pub struct BuiltIn {
     pub about: &'static str,
 }
 
-/// The area of the plugin `plugin` within its branch: the module under the
-/// root in its settings name, `sessions` for
+/// The area of the plugin `plugin` within its crate: the module under the
+/// crate's root in its type path, `sessions` for
 /// `rig_basics::sessions::forks::ForksPlugin`. A plugin at the root has
 /// none. The branch `<crate>/<area>` holds every plugin of the area.
 pub fn area(plugin: &str) -> Option<&str> {
@@ -70,8 +60,8 @@ pub fn area(plugin: &str) -> Option<&str> {
     segments.next().map(|_| area)
 }
 
-/// Whether the branch `branch` holds the plugin `plugin` of the branch or
-/// crate `krate`: it names that, or that and the plugin's [`area`].
+/// Whether the branch `branch` holds the plugin `plugin` of the crate
+/// `krate`: it names the crate, or the crate and the plugin's [`area`].
 pub fn holds(branch: &str, krate: &str, plugin: &str) -> bool {
     match branch.split_once('/') {
         None => branch == krate,
@@ -118,14 +108,10 @@ fn check_target(builtin: Option<&BuiltIn>) -> Result<(), Error> {
 }
 
 /// Calls the macro `$then` with every one of rig's own plugins, in the
-/// order the agent adds them: whether it is on by default, its settings
-/// name, its branch, its short name, the `target_os` values it builds
+/// order the agent adds them: whether it is on by default, its type, its
+/// crate, its short name, the `target_os` values it builds
 /// on (none for every one), what goes without it when that takes away the
-/// way back, and what it adds. The name and the branch are also its type's
-/// path and its package, unless `= <type path> in <package> [<features>]`
-/// after the name says otherwise
-/// ([`built_in_type!`](crate::built_in_type) picks the type). A new plugin
-/// takes a name and a branch for good, whatever package it is in.
+/// way back, and what it adds.
 /// [`BUILT_IN`] is made from it, and so is a test's list of the defaults,
 /// so there is one list.
 #[macro_export]
@@ -170,9 +156,7 @@ picker.";
                 "Summarizing a conversation near the context window, and /compact.";
             on rig_basics::telemetry::usage::UsagePlugin, "rig-basics", "Usage", [], None,
                 "What model calls cost, and /usage.";
-            on rig_traffic::TrafficPlugin
-                = rig_basics::traffic::TrafficPlugin in "rig-basics" ["traffic"],
-                "rig-traffic", "Traffic log", [], None,
+            on rig_basics::traffic::TrafficPlugin, "rig-basics", "Traffic log", [], None,
                 "Records nothing until --traffic-log or [traffic] log = true; then provider HTTP \
 in traffic.jsonl.";
             on rig_basics::activity::ActivityPlugin, "rig-basics", "Activity", [], None,
@@ -227,9 +211,7 @@ asks whether to rebuild the agent now or at the next start.";
             on rig_basics::welcome::WelcomePlugin, "rig-basics", "Welcome", [], None,
                 "The welcome at the top of the transcript: rig's mark, its version, the model and \
 the project's directory. Never sent to the model.";
-            off rig_inspect::InspectPlugin
-                = rig_plugins::inspect::InspectPlugin in "rig-plugins" ["inspect"],
-                "rig-inspect", "Inspect tool", [], None,
+            off rig_plugins::inspect::InspectPlugin, "rig-plugins", "Inspect tool", [], None,
                 "The inspect tool, with which the agent reads its own running world through Bevy \
 Remote.";
             on rig_basics::print::PrintPlugin, "rig-basics", "Print mode", [], None,
@@ -240,9 +222,7 @@ interactive terminal.";
                 Some("the terminal view, leaving only -p and piped prompts"),
                 "The terminal view, the front of a run on an interactive terminal. Without it the \
 agent answers -p or what is piped in, and says so when started on a terminal.";
-            off rig_tui::WindowPlugin
-                = rig_tui::window::WindowPlugin in "rig-tui" ["window"],
-                "rig-tui", "Window view", ["linux"], None,
+            off rig_tui::window::WindowPlugin, "rig-tui", "Window view", ["linux"], None,
                 "The terminal view in a window of its own: the same screen, keys and plugins. \
 With it, `rig` on a terminal of a graphical desktop opens the window, `rig --window` \
 opens it without a terminal, and `rig --terminal` stays in the terminal. Needs the \
@@ -262,9 +242,7 @@ mark_nonce_env names the variable holding the shell's mark nonce.";
             on rig_tui::sticky::StickyPromptPlugin, "rig-tui", "Sticky prompt", [], None,
                 "Pins the most recent user message scrolled above the top of the transcript \
 over its top row, and hides it whenever that message is visible on screen.";
-            off rig_fold::FoldPlugin
-                = rig_tui::fold::FoldPlugin in "rig-tui" [],
-                "rig-fold", "Folded output", [], None,
+            off rig_tui::fold::FoldPlugin, "rig-tui", "Folded output", [], None,
                 "Folded tool output in the terminal view: a finished call shows its first and last \
 lines, and Ctrl+O ([fold] key) shows the selected call, or every call, whole. Off, \
 every call is drawn whole.";
@@ -281,47 +259,33 @@ session's effects.jsonl.";
             off rig_basics::telemetry::diagnostics::DiagnosticsPlugin, "rig-basics",
                 "Diagnostics", [], None,
                 "The warnings and errors the agent logs, kept as data for the inspect tool.";
-            off rig_mcp_client::McpPlugin
-                = rig_plugins::mcp_client::McpPlugin in "rig-plugins" ["mcp-client"],
-                "rig-mcp-client", "MCP servers", [], None,
+            off rig_plugins::mcp_client::McpPlugin, "rig-plugins", "MCP servers", [], None,
                 "MCP servers: those of RIG_HOME/mcp.json and the project's .rig/mcp.json, their \
 tools as <server>__<tool>, and /mcp.";
             // Off: rig trusts a project's MCP servers as it trusts its other files.
-            off rig_mcp_client::approval::McpApprovalPlugin
-                = rig_plugins::mcp_client::approval::McpApprovalPlugin in "rig-plugins" ["mcp-client"],
-                "rig-mcp-client",
+            off rig_plugins::mcp_client::approval::McpApprovalPlugin, "rig-plugins",
                 "MCP approval", [], None,
                 "With McpPlugin on, asks before a server of the project's .rig/mcp.json starts, \
 and again once its entry changes: /mcp approve and /mcp deny.";
-            off rig_acp::AcpPlugin
-                = rig_plugins::acp::AcpPlugin in "rig-plugins" ["acp"],
-                "rig-acp", "Editor protocol (ACP)", [], None,
+            off rig_plugins::acp::AcpPlugin, "rig-plugins", "Editor protocol (ACP)", [], None,
                 "ACP: `rig acp` serves the Agent Client Protocol on stdin and stdout, so an editor \
 such as Zed uses rig, each session in a process of its own, with the MCP servers \
 the editor names, and /mcp.";
-            off rig_linear::LinearPlugin
-                = rig_plugins::linear::LinearPlugin in "rig-plugins" ["linear"],
-                "rig-linear", "Linear agent session", [], None,
+            off rig_plugins::linear::LinearPlugin, "rig-plugins", "Linear agent session", [], None,
                 "Linear: with a token and --linear-issue or --linear-session, shows the run on \
 the issue as an agent session (its plan, notes, tool calls and result), with the \
 report_outcome tool. Without both it sends nothing.";
-            off rig_devlog::DevlogPlugin
-                = rig_plugins::devlog::DevlogPlugin in "rig-plugins" ["devlog"],
-                "rig-devlog", "Cross-session devlog", [], None,
+            off rig_plugins::devlog::DevlogPlugin, "rig-plugins", "Cross-session devlog", [], None,
                 "Devlog: persists devlog.md and state.json under an out-of-band Git ref \
 (refs/rig/devlog/<ISSUE> by default) with uncommitted WIP commits on sibling -wip refs, \
 restoring them on resume and syncing SessionPlan.";
-            off rig_bridge::BridgePlugin
-                = rig_plugins::bridge::BridgePlugin in "rig-plugins" ["bridge"],
-                "rig-bridge", "rig-bridge",
+            off rig_plugins::bridge::BridgePlugin, "rig-plugins", "Other agents' CLIs",
                 ["linux", "macos"], None,
                 "Bridge: `claude-code/*`, `grok-build/*`, `antigravity/*`, `codex/*`, `muse/*` \
 and `copilot-cli/*` models answered by the `claude`, `grok`, `agy`, `codex`, `muse` and `copilot` \
 programs with their own sign-ins, each run for inference alone: none of its tools, instructions \
 or memory, and rig's tools over MCP.";
-            off rig_watch::WatchPlugin
-                = rig_basics::watch::WatchPlugin in "rig-basics" ["watch"],
-                "rig-watch", "rig-watch", [], None,
+            off rig_basics::watch::WatchPlugin, "rig-basics", "Watch", [], None,
                 "The watch tool and /watch: the agent says which files it waits on (one there, \
 gone, or holding a text) and is woken with a message when one changes, and every few minutes \
 while none does, until it says it is done.";
@@ -330,9 +294,8 @@ while none does, until it says it is done.";
                 "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
 [db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
 Nothing changes until one is named.";
-            off rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin
-                = rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin in "rig-plugins" ["hidden-desktop-wayland"],
-                "rig-hidden-desktop-wayland", "rig-hidden-desktop-wayland", ["linux"], None,
+            off rig_plugins::hidden_desktop_wayland::HiddenDesktopWaylandPlugin,
+                "rig-plugins", "Hidden desktop", ["linux"], None,
                 "Hidden Wayland desktop: the desktop and screen tools and /desktop, running GUI \
 apps and disposable Firefox profiles on an isolated headless Wayland compositor (sway) with \
 persistent virtual input, inline PNG screenshots, isolated clipboard, and crash-safe teardown.";
@@ -340,28 +303,14 @@ persistent virtual input, inline PNG screenshots, isolated clipboard, and crash-
     };
 }
 
-/// The type of an entry of [`built_in_plugins!`](crate::built_in_plugins):
-/// the path in the brackets, what stands between the entry's `=` and `in`,
-/// or else the settings name after them.
-#[macro_export]
-macro_rules! built_in_type {
-    ([] $($name:tt)*) => { $($name)* };
-    ([$($path:tt)+] $($name:tt)*) => { $($path)+ };
-}
-
 /// [`BUILT_IN`] from [`built_in_plugins!`](crate::built_in_plugins).
 macro_rules! built_in_table {
-    ($($state:ident $first:ident $(:: $rest:ident)*
-        $(= $root:ident $(:: $inner:ident)* in $package:literal [$($feature:literal),*])?,
-        $krate:literal, $name:literal,
+    ($($state:ident $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal;)*) => {
         /// Every one of rig's own plugins, in the order the agent adds them.
         pub const BUILT_IN: &[BuiltIn] = &[$(BuiltIn {
             plugin: concat!(stringify!($first) $(, "::", stringify!($rest))*),
             krate: $krate,
-            path: built_in_table!(@path [$($root $(:: $inner)*)?] $first $(:: $rest)*),
-            package: built_in_table!(@package [$($package)?] $krate),
-            features: &[$($($feature),*)?],
             name: $name,
             on: built_in_table!(@on $state),
             targets: &[$($os),*],
@@ -371,12 +320,6 @@ macro_rules! built_in_table {
     };
     (@on on) => { true };
     (@on off) => { false };
-    (@path [] $first:ident $(:: $rest:ident)*) => {
-        concat!(stringify!($first) $(, "::", stringify!($rest))*)
-    };
-    (@path [$($path:tt)+] $($name:tt)*) => { built_in_table!(@path [] $($path)+) };
-    (@package [] $krate:literal) => { $krate };
-    (@package [$package:literal] $krate:literal) => { $package };
 }
 
 built_in_plugins!(built_in_table);
@@ -384,16 +327,6 @@ built_in_plugins!(built_in_table);
 /// The built-in plugin `plugin` names.
 pub fn built_in(plugin: &str) -> Option<&'static BuiltIn> {
     BUILT_IN.iter().find(|built_in| built_in.plugin == plugin)
-}
-
-/// What `settings.toml` calls the plugin whose type's path is `path`: the
-/// name in [`BUILT_IN`] of one of rig's own, else the path. A plugin does not
-/// override Bevy's `Plugin::name` for it, which would hide the plugin from
-/// `App::is_plugin_added`.
-pub fn settings_name(path: &str) -> &str {
-    (BUILT_IN.iter())
-        .find(|built_in| built_in.path == path)
-        .map_or(path, |built_in| built_in.plugin)
 }
 
 /// What goes when the plugin `plugin` is left out, if its absence takes
@@ -654,25 +587,6 @@ fn is_branch(branch: &str, extras: &[Extra]) -> bool {
     catalog(extras).any(|(krate, plugin, _)| holds(branch, krate, plugin))
 }
 
-/// Plugins of rig's that have a new type path, as (old, new): a settings
-/// file naming the old one is refused naming the new one.
-const RENAMED: &[(&str, &str)] = &[(
-    "rig_basics::sessions::agents::AgentsPlugin",
-    "rig_basics::sessions::forks::ForksPlugin",
-)];
-
-/// The settings name of `plugin` when it is not one but was in an earlier
-/// version, or is the type path of a plugin of rig's that moved.
-pub fn renamed(plugin: &str) -> Option<&'static str> {
-    let moved = BUILT_IN
-        .iter()
-        .map(|it| (it.path, it.plugin))
-        .filter(|(path, name)| path != name);
-    (RENAMED.iter().copied().chain(moved))
-        .find(|(old, _)| *old == plugin)
-        .map(|(_, now)| now)
-}
-
 /// The plugins the home's settings file `home` turns on, over
 /// [`BUILT_IN`]'s defaults: its `disable`, then its `enable`, then those
 /// its `off` branches hold turned off.
@@ -778,11 +692,6 @@ fn choices<'a>(
                 format!(
                     "`{plugin}` in `{list}` is a branch, and branches go in [plugins] off: {fix}"
                 )
-            } else if let Some(now) = renamed(plugin) {
-                format!(
-                    "unknown plugin `{plugin}` in `{list}`, now `{now}`: {fix}, then \
-                     `rig plugin {list} {now}` sets the new one"
-                )
             } else if list == "enable" && extra_path(plugin).is_ok() {
                 format!(
                     "unknown plugin `{plugin}` in `{list}`: {fix}, or `rig plugin add {plugin}` \
@@ -839,9 +748,9 @@ fn extra(table: &dyn TableLike, base: &Path) -> Result<Extra, String> {
     };
     let plugin = text("plugin")?.ok_or("`plugin` (the type path) is missing")?;
     extra_path(&plugin)?;
-    if let Some(own) = built_in(&plugin).map(|it| it.plugin).or(renamed(&plugin)) {
+    if built_in(&plugin).is_some() {
         return Err(format!(
-            "`{plugin}` is one of rig's own plugins; name `{own}` in `enable` instead"
+            "`{plugin}` is one of rig's own plugins; name it in `enable` instead"
         ));
     }
     let krate = text("crate")?.ok_or("`crate` (the package name) is missing")?;

@@ -37,11 +37,9 @@ describes using it.
 
 rig's built-in plugins are listed, in the order the agent adds them, by
 `built_in_plugins!` in `rig-harness-protocol`'s `config` module; `rig plugin
-list` prints them with what each adds and whether it is on. An entry's name
-and branch are what `settings.toml` holds, so they stay for good; where the
-type now is, its package and the features it needs come after them.
-[`rig-plugins`](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-plugins)'
-README says how to add one.
+list` prints them with what each adds and whether it is on. Most are in
+[`rig-basics`](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics),
+whose README lists its modules.
 
 The agent builds rig's own crates from crates.io at the launcher's version, or
 from the rig checkout it is built from (`RIG_SOURCE`); a crate that is not

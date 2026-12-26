@@ -1,12 +1,12 @@
-# rig-watch
+# Watch
 
-`rig_watch::WatchPlugin` wakes the rig agent when something it waits on
+`rig_basics::watch::WatchPlugin` wakes the rig agent when something it waits on
 happens. It is off by default. Turn it on with `rig plugin enable
-rig_watch::WatchPlugin`, in `/plugins`, or in `$RIG_HOME/settings.toml`:
+rig_basics::watch::WatchPlugin`, in `/plugins`, or in `$RIG_HOME/settings.toml`:
 
 ```toml
 [plugins]
-enable = ["rig_watch::WatchPlugin"]
+enable = ["rig_basics::watch::WatchPlugin"]
 ```
 
 An agent that directs other processes (workers in terminal panes, reviewers,

@@ -52,7 +52,7 @@ same session; a failed build keeps the running agent. The agent guide's
   lints and tests every one, so they stay current.
 - [`rig-basics`] holds the default plugins: the coding tools, approval,
   compaction, subagents, sessions, models, `--print`.
-- The optional [`rig-inspect`] plugin adds an `inspect` tool that lists the
+- The optional [`inspect`] plugin adds an `inspect` tool that lists the
   reflected types of the running agent and what each plugin added.
 
 # A slash command
@@ -304,9 +304,6 @@ module under its crate in its type path:
 `rig_basics::BasicCommandsPlugin`, directly under the crate root, is in none.
 Nothing declares an area, so plugins that belong together go in one module.
 
-rig's own plugins keep the name and branch they have in `settings.toml` when
-they move, so for those the crate and path here may differ from Rust's.
-
 `[plugins] off = ["rig-basics/sessions"]` turns a crate or an area off: the
 agent loads none of its plugins, whatever their own choice in `enable` and
 `disable`. What an author needs to know of it:
@@ -361,7 +358,7 @@ something happens; copy what you need from it.
 
 [plugin corpus]: https://github.com/0xPlaygrounds/rig/tree/main/corpus
 [`rig-basics`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics
-[`rig-inspect`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-plugins/src/inspect
+[`inspect`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-plugins/src/inspect
 [plugins page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md
 [what Enter does]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md#what-enter-does
 [builds page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/builds.md

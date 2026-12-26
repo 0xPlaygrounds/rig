@@ -1,4 +1,4 @@
-//! Contract and invariant tests for `rig-hidden-desktop-wayland`.
+//! Contract and invariant tests for the hidden desktop.
 
 #![allow(clippy::disallowed_methods, reason = "test fixtures")]
 

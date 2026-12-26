@@ -469,7 +469,7 @@ and prose require eight bytes.
 defines the live recorder and its JSON-line format. The scrubber's `Traffic`
 purpose keeps every response header but credentials and keeps timestamps as
 sent; the `Cassette` purpose keeps the fixture rules. The coding agent's
-[`rig-traffic` plugin](../../plugins/rig-basics/src/traffic) documents session recording.
+[`traffic` plugin](../../plugins/rig-basics/src/traffic) documents session recording.
 
 A traffic line writes a JSON request body against an earlier one by top-level
 field (`request.after`, `request.keep`). The effect log's delta lines look

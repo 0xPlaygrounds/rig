@@ -55,7 +55,7 @@ pub const USAGE: &str =
                          `disable` also takes out a name nothing provides.
                          The agent holds only the plugins on, so the next
                          start, or /reload, rebuilds it: the generated crate
-                         compiles again, and the plugin's package when it is
+                         compiles again, and the plugin's crate when it is
                          new to the build or its features change.
   rig plugin new <name>  Make a plugin crate in RIG_HOME/plugins/<name> and add
                          it to [[plugins.extra]]; the next start, or /reload,
@@ -91,9 +91,6 @@ pub fn run(launch: &Launch, args: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     if args.iter().any(|arg| matches!(*arg, "--help" | "-h")) {
         print!("{USAGE}");
         return Ok(ExitCode::SUCCESS);
-    }
-    for warning in super::legacy::warnings(home) {
-        eprintln!("warning: {warning}");
     }
     match args {
         ["new", name] => new(home, name, source),
@@ -853,8 +850,8 @@ fn manifest(name: &str, rig_version: &str, source: &RigSource) -> String {
          # kernel (`rig_harness::rig_ecs`). Another plugin's types come from its\n\
          # crate, at the same version: the terminal view's panels from rig-tui (with\n\
          # `rig_tui::ratatui`), what agents do from rig-basics. Add rig-basics with\n\
-         # `default-features = false, features = [\"basics\"]` unless this plugin draws\n\
-         # in the terminal view: its default `tui` feature builds rig-tui. The agent builds every plugin\n\
+         # `default-features = false` unless this plugin draws in the terminal view:\n\
+         # its default `tui` feature builds rig-tui. The agent builds every plugin\n\
          # with its own rig crates. A Bevy crate, such as `bevy` for a window, takes\n\
          # \"{bevy}\" too: cargo builds it with the agent's Bevy.\n\
          rig-harness = \"{rig_version}\"\n\

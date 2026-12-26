@@ -702,7 +702,7 @@ impl Model {
             self.bridge.signal(BridgeSignal::Notice {
                 notice: Notice::warn(
                     None,
-                    format!("rig-bridge ({}/{}): {note}", self.vendor, self.model),
+                    format!("bridge ({}/{}): {note}", self.vendor, self.model),
                 ),
                 release: None,
             });

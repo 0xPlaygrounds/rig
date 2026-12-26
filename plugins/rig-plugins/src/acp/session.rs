@@ -445,7 +445,7 @@ pub(crate) fn install(app: &mut App) {
 }
 
 /// The servers rig runs for the client's list `servers`: by name, the first
-/// of a name, as rig-mcp-client keeps it. The list's order and the order of
+/// of a name, as `mcp_client` keeps it. The list's order and the order of
 /// a server's variables or headers start the same servers, so they are not
 /// part of it; a server's arguments keep their order.
 fn running(servers: &[acp::McpServer]) -> BTreeMap<String, Result<ServerSpec, String>> {
@@ -456,7 +456,7 @@ fn running(servers: &[acp::McpServer]) -> BTreeMap<String, Result<ServerSpec, St
     running
 }
 
-/// One of the client's MCP servers as rig-mcp-client takes it, with the
+/// One of the client's MCP servers as `mcp_client` takes it, with the
 /// name the client gave it; `None` for one of a kind ACP may add later.
 fn mcp_server(server: &acp::McpServer) -> Option<(&str, AddMcpServer)> {
     let (name, spec) = match server {
@@ -908,7 +908,7 @@ fn stop_cancelled(
         return;
     };
     for mut decision in &mut messages {
-        decision.decide(Decider::plugin("rig-acp"), Outcome::custom("cancelled"));
+        decision.decide(Decider::plugin("acp"), Outcome::custom("cancelled"));
     }
     // Stopping the main agent stops the agents below it, idle or not, and
     // work that is no turn, such as a sign-in, however late it started.

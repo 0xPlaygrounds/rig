@@ -821,7 +821,7 @@ fn write_disposable_firefox_prefs(profile_dir: &Path) -> Result<(), DesktopError
         .map_err(|e| failed(format!("cannot write disposable Firefox user.js: {e}")))?;
     writeln!(
         file,
-        "\n// Added by rig-hidden-desktop-wayland (disposable profile)\n\
+        "\n// Added by rig's hidden desktop (disposable profile)\n\
          user_pref(\"identity.fxaccounts.enabled\", false);\n\
          user_pref(\"services.sync.enabled\", false);\n\
          user_pref(\"browser.shell.checkDefaultBrowser\", false);\n\

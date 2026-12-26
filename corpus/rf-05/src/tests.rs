@@ -321,7 +321,7 @@ fn the_terminal_view_draws_the_file_and_its_count() {
 
 /// rig's plugins on by default, in their order, as
 /// `rig_harness::harness_protocol::built_in_plugins!` lists them, but
-/// rig-traffic's and the remote hosts': the list names them as data, so this
+/// the traffic log's and the remote hosts': the list names them as data, so this
 /// copy, which adds them, must follow it.
 fn add_defaults(app: &mut App) {
     use rig_basics::*;

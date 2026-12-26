@@ -156,7 +156,7 @@ futures = { workspace = true, optional = true }
 hmac = { workspace = true, optional = true }
 # A streamable HTTP server's headers.
 http = { workspace = true, optional = true }
-rig-basics = { path = "../rig-basics", version = "0.48.0-rc.3", default-features = false, features = ["basics"], optional = true }
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.3", default-features = false, optional = true }
 rig-core = { workspace = true, optional = true }
 # The plugin API of the agent these are loaded into.
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", optional = true }
@@ -192,7 +192,7 @@ wayland-scanner = { version = "0.31.2", optional = true }
 # The streamable HTTP server the MCP loopback test serves.
 axum = { workspace = true }
 bevy_tasks = { workspace = true }
-rig-basics = { path = "../rig-basics", default-features = false, features = ["basics"] }
+rig-basics = { path = "../rig-basics", default-features = false }
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }

@@ -113,7 +113,7 @@ fn libtest(name: &str) -> Vec<OsString> {
     .collect()
 }
 
-/// This test binary as rig with rig-acp on, `rig acp` or, with
+/// This test binary as rig with the plugin on, `rig acp` or, with
 /// `acp-session` among its arguments, a session's process. Its models are
 /// scripted, one per behaviour a test picks with the `model` option.
 #[test]

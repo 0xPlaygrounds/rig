@@ -78,7 +78,7 @@ pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
             "vectorize,native-tls",
         ],
     ),
-    ("rig-basics", &["basics,traffic,watch"]),
+    ("rig-basics", &["traffic,watch"]),
     (
         "rig-plugins",
         &["bridge,hidden-desktop-wayland", "devlog,linear"],

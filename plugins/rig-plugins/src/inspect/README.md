@@ -1,4 +1,4 @@
-# rig-inspect
+# Inspect
 
 An optional plugin of the [`rig-harness`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-harness) coding agent: the
 `inspect` tool, with which the agent reads its own running Bevy world through
@@ -12,7 +12,7 @@ It is off by default. Name it in `[plugins] enable` of
 `/reload` builds the agent with it:
 
 ```bash
-rig plugin enable rig_inspect::InspectPlugin
+rig plugin enable rig_plugins::inspect::InspectPlugin
 ```
 
 Only read-only methods are sent; a plugin

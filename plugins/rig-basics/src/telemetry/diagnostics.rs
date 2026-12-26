@@ -1,12 +1,11 @@
 //! Warnings and errors the process logs, Bevy's own included, as data (the
-//! [`Diagnostics`] resource, which the optional `rig-inspect` plugin's
-//! `inspect` tool reads), not as notes in turns. Each names the
+//! [`Diagnostics`] resource, which the optional inspect
+//! tool reads), not as notes in turns. Each names the
 //! plugin whose module logged it: the one with the innermost module around
 //! it, when that is one plugin's, so Bevy's own name none.
 
 use std::collections::VecDeque;
 
-use rig_harness::harness_protocol::config;
 use rig_harness::prelude::*;
 
 /// How many warnings and errors [`Diagnostics`] keeps.
@@ -49,10 +48,7 @@ fn owner<'a>(target: &str, plugins: impl Iterator<Item = &'a str>) -> Option<Str
     let mut innermost = 0;
     let mut owner = None;
     for name in plugins {
-        // One of rig's own is named as settings.toml names it, wherever its
-        // module now is.
-        let path = config::built_in(name).map_or(name, |it| it.path);
-        let module = path.rsplit_once("::").map_or("", |(module, _)| module);
+        let module = name.rsplit_once("::").map_or("", |(module, _)| module);
         if module.len() < innermost || !target.starts_with(&format!("{module}::")) {
             continue;
         }

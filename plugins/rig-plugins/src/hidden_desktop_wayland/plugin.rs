@@ -26,7 +26,7 @@ use crate::hidden_desktop_wayland::supervise::DesktopSession;
 use crate::hidden_desktop_wayland::sway_ipc;
 
 /// Plugin origin name used in decisions, approvals, and conversation edits.
-pub const PLUGIN_NAME: &str = "rig-hidden-desktop-wayland";
+pub const PLUGIN_NAME: &str = "hidden-desktop";
 /// Name of the desktop lifecycle, window, and clipboard tool.
 pub const DESKTOP_TOOL: &str = "desktop";
 /// Name of the screenshot and virtual input tool.
