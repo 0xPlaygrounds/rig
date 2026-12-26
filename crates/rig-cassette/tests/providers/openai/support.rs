@@ -91,25 +91,6 @@ where
     .await
 }
 
-pub(super) async fn with_openai_model_session_cassette<F, Fut>(
-    spec: impl Into<CassetteSpec>,
-    test_body: F,
-) -> rig_test_support::model_session::Session
-where
-    F: FnOnce(OpenAiCassette, crate::cassettes::CassetteClock) -> Fut,
-    Fut: Future<Output = rig_test_support::model_session::Session>,
-{
-    crate::provider_support::run_cassette_returning(
-        "openai",
-        spec,
-        OPENAI_BASE_URL,
-        true,
-        openai_from_cassette,
-        test_body,
-    )
-    .await
-}
-
 /// Runs `test_body` on `route` against `app`, a server on this machine that
 /// stands in for a reply shape no configured endpoint sends. Only recording
 /// reaches the server, and it stops with the test's runtime.
