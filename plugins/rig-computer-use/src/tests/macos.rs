@@ -23,11 +23,15 @@ use crate::act::unchanged;
 use crate::desk::Place;
 use crate::fox::{MARGIN, Mood, SCALE, SIDE};
 use crate::input::Input;
-use crate::screen::shown_size;
+use crate::screen::{lock, shown_size};
 use crate::system::windows::{Info, all};
 use crate::system::{Element, Hands, Host};
 
+mod panel;
+
 const NOTE: &str = "note.txt";
+/// Held by the test that uses the screen.
+static SCREEN: Mutex<()> = Mutex::new(());
 
 /// Someone else's hand on the mouse.
 fn nudge() {
@@ -84,6 +88,7 @@ fn a_mac_is_used_until_someone_touches_it() {
         println!("skipped: it takes over the screen; RIG_DESKTOP=required runs it");
         return;
     }
+    let _alone = lock(&SCREEN);
     let scratch = scratch_dir("mac");
     let note = scratch.join(NOTE);
     assert!(fs::write(&note, "").is_ok());

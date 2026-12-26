@@ -24,6 +24,8 @@ mod computer;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod desk;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod draws;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod face;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fox;
@@ -93,16 +95,23 @@ impl Plugin for ComputerPlugin {
 pub struct FoxPlugin;
 
 impl Plugin for FoxPlugin {
-    fn build(&self, _: &mut App) {}
+    fn build(&self, app: &mut App) {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        draws::offer(app);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = app;
+    }
 
     fn finish(&self, app: &mut App) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         {
+            use bevy::render::RenderApp;
             use rig_harness::prelude::AppCliExt as _;
-            if app.runs_front(rig_tui::FRONT) {
+            // There is one, or there is no window for her.
+            if app.runs_front(rig_tui::FRONT) && app.get_sub_app(RenderApp).is_some() {
                 face::add(app, system::Host::own());
-                #[cfg(target_os = "linux")]
-                system::toy::add(app, system::Host::own());
+                toy::body::add(app);
+                system::toy::add(app);
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]

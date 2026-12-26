@@ -43,6 +43,7 @@ use rig_harness::{
 };
 use winit::event::{Ime, MouseButton as Button, MouseScrollDelta, WindowEvent};
 
+use crate::surface::{Shipped, TuiSurfacePlugin};
 use crate::{CopyToClipboard, KeyInput, PendingInput, TuiSystems, WindowPlugin, input};
 
 impl WindowPlugin {
@@ -171,7 +172,7 @@ fn install(app: &mut App) {
 /// Registers the Bevy terminal surface, layout fitting, presentation, and IME
 /// caret tracking systems. Shared between [`WindowPlugin`] and headless UI tests.
 fn add_surface_systems(app: &mut App) {
-    app.add_plugins(RatatuiPlugin)
+    app.add_plugins((RatatuiPlugin, TuiSurfacePlugin))
         .add_systems(Startup, setup_surface)
         .add_systems(
             PreUpdate,
@@ -195,7 +196,7 @@ fn warm_up_highlight() {
 
 /// JetBrains Mono, so the window has real bold and italics on every machine.
 /// The system's fonts supply what it lacks.
-fn shipped_font(fonts: &mut Assets<Font>) -> FontFaces {
+pub(crate) fn shipped_font(fonts: &mut Assets<Font>) -> FontFaces {
     let mut add = |bytes: &[u8]| FontSource::from(fonts.add(Font::from_bytes(bytes.to_vec())));
     FontFaces {
         bold: Some(add(include_bytes!("../fonts/JetBrainsMono-Bold.ttf"))),
@@ -207,8 +208,10 @@ fn shipped_font(fonts: &mut Assets<Font>) -> FontFaces {
 
 /// Spawns the window's camera, terminal entity, and presentation UI node.
 fn setup_surface(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
+    let shipped = Shipped(shipped_font(&mut fonts));
+    commands.insert_resource(shipped.clone());
     let config = TerminalRenderConfig {
-        font: shipped_font(&mut fonts),
+        font: shipped.0,
         ..Default::default()
     };
     commands.insert_resource(ClearColor(config.theme.background));
@@ -656,7 +659,7 @@ fn copy(
 
 /// Stateful translator from ordered winit window events into crossterm events.
 #[derive(Default)]
-struct Device {
+pub(crate) struct Device {
     state: winit::keyboard::ModifiersState,
     held: Vec<(bevy::input::keyboard::KeyCode, KeyEvent)>,
     pointer: Option<Vec2>,
@@ -667,7 +670,26 @@ struct Device {
 }
 
 impl Device {
-    fn modifiers(&self) -> KeyModifiers {
+    /// Takes in a modifier key's own press or release, for a window whose modifiers nothing else
+    /// tells.
+    pub(crate) fn modifier(&mut self, key: &KeyboardInput) {
+        use winit::keyboard::ModifiersState as Held;
+        let held = match key.logical_key {
+            Key::Shift => Held::SHIFT,
+            Key::Control => Held::CONTROL,
+            Key::Alt => Held::ALT,
+            Key::Super => Held::SUPER,
+            _ => return,
+        };
+        self.state.set(held, key.state.is_pressed());
+    }
+
+    /// Whether any key is down.
+    pub(crate) fn is_held(&self) -> bool {
+        !self.held.is_empty() || !self.state.is_empty()
+    }
+
+    pub(crate) fn modifiers(&self) -> KeyModifiers {
         let mut mods = KeyModifiers::NONE;
         mods.set(KeyModifiers::SHIFT, self.state.shift_key());
         mods.set(KeyModifiers::CONTROL, self.state.control_key());
@@ -682,7 +704,7 @@ impl Device {
         }
     }
 
-    fn blur(&mut self, mut send: impl FnMut(Event)) {
+    pub(crate) fn blur(&mut self, mut send: impl FnMut(Event)) {
         for (_, release) in self.held.drain(..) {
             send(Event::Key(release));
         }
@@ -693,7 +715,7 @@ impl Device {
         send(Event::FocusLost);
     }
 
-    fn key(&mut self, key: &KeyboardInput, mut send: impl FnMut(Event)) {
+    pub(crate) fn key(&mut self, key: &KeyboardInput, mut send: impl FnMut(Event)) {
         // A release belongs to the chord that was pressed, even if the
         // modifier was released first or focus moved to another window.
         if !key.state.is_pressed() {
@@ -789,7 +811,7 @@ impl Device {
         emit(code);
     }
 
-    fn ime_commit(&mut self, value: &str, mut send: impl FnMut(Event)) {
+    pub(crate) fn ime_commit(&mut self, value: &str, mut send: impl FnMut(Event)) {
         for ch in value.chars() {
             send(Event::Key(KeyEvent::from(KeyCode::Char(ch))));
         }
@@ -909,7 +931,7 @@ impl Device {
 
 /// Terminal-emulator paste gestures: `Shift+Insert` and `Ctrl+Shift+V`.
 /// Plain `Ctrl+V` stays unbound here so Rig's own image/text paste binding runs.
-fn is_paste_gesture(key: &KeyboardInput, modifiers: KeyModifiers) -> bool {
+pub(crate) fn is_paste_gesture(key: &KeyboardInput, modifiers: KeyModifiers) -> bool {
     match &key.logical_key {
         Key::Insert => modifiers == KeyModifiers::SHIFT,
         Key::Character(ch) => {
