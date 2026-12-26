@@ -85,19 +85,26 @@ impl Told<'_> {
         serde_json::from_str(&text).unwrap_or_default()
     }
 
+    fn list(&self, name: &str) -> Vec<String> {
+        let list = self.read().get(name).cloned().unwrap_or_default();
+        serde_json::from_value(list).unwrap_or_default()
+    }
+
     /// What was said to agent 33.
     fn said(&self) -> Vec<String> {
-        serde_json::from_value(self.read()["said"].take()).unwrap_or_default()
+        self.list("said")
     }
 
     /// How each turn ended.
     fn ended(&self) -> Vec<String> {
-        serde_json::from_value(self.read()["ended"].take()).unwrap_or_default()
+        self.list("ended")
     }
 
     fn output(&self, id: &str) -> String {
-        self.read()["outputs"][id]
-            .as_str()
+        let read = self.read();
+        let output = read.get("outputs").and_then(|outputs| outputs.get(id));
+        output
+            .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned()
     }

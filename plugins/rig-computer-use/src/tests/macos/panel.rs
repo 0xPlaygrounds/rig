@@ -4,11 +4,12 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rig_harness::rig_tools::process::Process;
 use rig_harness_test_support::scratch_dir;
 
 use super::super::agent::{camera, fox, keep, run};
@@ -19,7 +20,7 @@ use crate::screen::{lock, shown_size};
 use crate::system::{Hands, Host};
 
 struct Panel {
-    child: Child,
+    child: Process,
     tell: ChildStdin,
     said: Arc<Mutex<Vec<String>>>,
     /// How much of what it said was read.
@@ -27,25 +28,19 @@ struct Panel {
 }
 
 impl Panel {
-    fn start(args: &[&str]) -> Self {
+    fn start(args: &[&str]) -> Option<Self> {
         let test = std::env::current_exe().unwrap_or_default();
         let built = test.parent().and_then(Path::parent).unwrap_or(&test);
-        let started = Command::new(built.join("examples/panel"))
+        let mut command = Command::new(built.join("examples/panel"));
+        command
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .spawn();
-        assert!(started.is_ok(), "{:?}", started.err());
-        let Ok(mut child) = started else {
-            unreachable!()
-        };
+            .stderr(Stdio::inherit());
+        let mut child = Process::start_with_stdio(command).ok()?;
         let id = child.id();
         thread::spawn(move || time_in_the_dock(id));
-        let ends = child.stdin.take().zip(child.stdout.take());
-        assert!(ends.is_some());
-        let Some((tell, out)) = ends else {
-            unreachable!()
-        };
+        let (tell, out) = child.take_stdin().zip(child.take_stdout())?;
         let said = Arc::<Mutex<Vec<String>>>::default();
         let keeps = said.clone();
         thread::spawn(move || {
@@ -60,12 +55,12 @@ impl Panel {
             thread::sleep(PAUSE);
         }
         println!("she is there after {:?}", begun.elapsed());
-        Self {
+        Some(Self {
             child,
             tell,
             said,
             read: 0,
-        }
+        })
     }
 
     /// Has it do `what`, in a frame of its own.
@@ -119,7 +114,6 @@ impl Panel {
 impl Drop for Panel {
     fn drop(&mut self) {
         self.child.kill().ok();
-        self.child.wait().ok();
     }
 }
 
@@ -199,10 +193,7 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
         return;
     }
     let _alone = lock(&SCREEN);
-    Command::new("/usr/bin/killall")
-        .args(["-KILL", "TextEdit"])
-        .output()
-        .ok();
+    run(&Host, "/bin/sh", &["-c", "killall -KILL TextEdit || true"]);
     let scratch = scratch_dir("panel");
     let note = scratch.join("panel.txt");
     assert!(fs::write(&note, "").is_ok());
@@ -248,7 +239,11 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     let crashed_before = crashes();
 
     // She is there at rest, from the start.
-    let mut panel = Panel::start(&[]);
+    let panel = Panel::start(&[]);
+    assert!(panel.is_some());
+    let Some(mut panel) = panel else {
+        return;
+    };
     let see = |what: &str| until(what, || fox(&camera(&Host)));
     let at = see("the fox");
     keep("30-panel-at-rest.png", &camera(&Host));
@@ -404,7 +399,11 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
         panel.says("fox focused false");
     }
     panel.ends();
-    let mut panel = Panel::start(&[]);
+    let panel = Panel::start(&[]);
+    assert!(panel.is_some());
+    let Some(mut panel) = panel else {
+        return;
+    };
     see("her for the last time");
     panel.does("line");
     panel.says("fox focused true");
@@ -425,7 +424,11 @@ fn beside_rigs_own(
     click: &dyn Fn([u32; 2]),
     types: &dyn Fn(&str),
 ) {
-    let mut panel = Panel::start(&["own"]);
+    let panel = Panel::start(&["own"]);
+    assert!(panel.is_some());
+    let Some(mut panel) = panel else {
+        return;
+    };
     panel.says("own focused true");
     let at = see("the fox beside Rig's own window");
     keep("35-panel-beside-own.png", &camera(&Host));
