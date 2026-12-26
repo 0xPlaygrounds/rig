@@ -1,7 +1,6 @@
 use rig_basics::BasicCommandsPlugin;
 use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
-use rig_core::completion::Message;
 use rig_core::operation::Completion;
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::ErasedHandler;
@@ -11,29 +10,9 @@ use rig_harness::watch::WatchPlugin;
 use rig_harness_test_support::MemoryStore;
 
 use super::*;
-use rig_harness_test_support::{Ended, app_on, connect, log_ended, reply, run_until};
-
-/// The text of the last message of the last request `model` got, if it is
-/// the user's.
-fn last_user_text(model: &Model<MockScript, MockRuntime>) -> Option<String> {
-    let requests = model.requests();
-    let Some(Message::User { content }) = requests
-        .last()?
-        .chat_history
-        .last()
-        .map(|message| (**message).clone())
-    else {
-        return None;
-    };
-    let texts: Vec<String> = content
-        .iter()
-        .filter_map(|item| match item {
-            UserContent::Text(text) => Some(text.text.clone()),
-            _ => None,
-        })
-        .collect();
-    Some(texts.join("\n"))
-}
+use rig_harness_test_support::{
+    Ended, app_on, connect, first_agent, last_user_text, log_ended, reply, run_until,
+};
 
 /// The catalog, with `templates/big`, answered by `big`.
 fn models_with(big: &Model<MockScript, MockRuntime>) -> Option<Models> {
@@ -95,10 +74,7 @@ fn a_template_is_a_command_that_sends_its_expansion() {
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next();
+    let agent = first_agent(world);
     let ready = agent.zip(connect(&model));
     assert!(ready.is_some(), "an agent, and the catalog lists the model");
     let Some((agent, connection)) = ready else {

@@ -6,8 +6,8 @@ use serde_json::json;
 
 use super::*;
 use rig_harness_test_support::{
-    MemoryStore, ToolOutputs, app_on, calls, log_tool_outputs, reply, run_until, scripted_models,
-    start_call,
+    MemoryStore, ToolOutputs, app_on, calls, first_agent, log_tool_outputs, reply, run_until,
+    scripted_models, start_call,
 };
 
 /// The kernel and the board on `store`, with the scripted models.
@@ -121,8 +121,7 @@ fn claims_are_refused_posts_reach_the_other_subscribers_and_the_board_is_restore
     restored.finish();
     restored.update();
     let world = restored.world_mut();
-    let mut agents = world.query_filtered::<Entity, With<Agent>>();
-    let agent = agents.iter(world).next().unwrap_or(Entity::PLACEHOLDER);
+    let agent = first_agent(world).unwrap_or(Entity::PLACEHOLDER);
     let read = start_call(world, agent, (BOARD_READ, "r1"), json!({}));
     assert!(read.is_some());
     run_until(&mut restored, &wakes, |world| {

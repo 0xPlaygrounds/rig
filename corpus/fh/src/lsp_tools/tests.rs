@@ -8,7 +8,9 @@ use rig_harness_test_support::MemoryStore;
 use serde_json::{Value, json};
 
 use super::*;
-use rig_harness_test_support::{app_on, calls, connect, reply, run_until, scratch_dir};
+use rig_harness_test_support::{
+    app_on, calls, connect, first_agent, reply, run_until, scratch_dir,
+};
 
 /// Set in the environment of the fake server this test binary runs as:
 /// the file it logs each text it is given to.
@@ -250,10 +252,7 @@ fn a_fake_server_answers_follows_edits_restarts_and_shuts_down() {
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next();
+    let agent = first_agent(world);
     let connection = connect(&model);
     assert!(agent.is_some() && connection.is_some());
     let (Some(agent), Some(connection)) = (agent, connection) else {
