@@ -253,9 +253,9 @@ fn differs(then: &Picture, now: &[u8], size: [u32; 2]) -> bool {
 #[derive(Clone, Copy)]
 pub struct Wait {
     /// To answer.
-    answer: Duration,
+    pub answer: Duration,
     /// To hold still.
-    still: Duration,
+    pub still: Duration,
 }
 
 impl Wait {
@@ -269,6 +269,18 @@ impl Wait {
         answer: Duration::from_millis(800),
         still: Duration::from_millis(200),
     };
+
+    /// Until when, if it is `picture` that the screen shows now, for what was done until `done`, begun
+    /// after picture `since`.
+    pub fn until(self, picture: &Picture, since: u64, done: Instant) -> Instant {
+        const MOST: Duration = Duration::from_millis(2_500);
+        match picture.at {
+            Some(at) if picture.count > since => (at.max(done) + self.still).min(done + MOST),
+            // The first picture is worth the wait: without it there is nothing to show.
+            _ if picture.count == 0 => done + START,
+            _ => done + self.answer,
+        }
+    }
 }
 
 /// What the thread that follows a screen shares.
@@ -344,7 +356,6 @@ impl Screen {
         wait: Wait,
         mut meanwhile: impl FnMut(&Picture),
     ) -> Result<Picture, String> {
-        const MOST: Duration = Duration::from_millis(2_500);
         let mut given = 0;
         let mut state = lock(&self.state);
         loop {
@@ -352,18 +363,12 @@ impl Screen {
                 return Err(format!("the screen is gone: {why}"));
             }
             let picture = &state.0;
-            let answered = picture.count > since;
-            let until = match picture.at {
-                Some(at) if answered => (at.max(done) + wait.still).min(done + MOST),
-                // The first picture is worth the wait: without it there is nothing to show.
-                _ if picture.count == 0 => done + START,
-                _ => done + wait.answer,
-            };
+            let until = wait.until(picture, since, done);
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 return Ok(picture.clone());
             }
-            if answered && given != picture.count {
+            if picture.count > since && given != picture.count {
                 let picture = picture.clone();
                 drop(state);
                 given = picture.count;

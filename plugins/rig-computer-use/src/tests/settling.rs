@@ -1,4 +1,5 @@
-//! When a screen has answered, by a screen that is told what to show.
+//! When a screen has answered. These wait far longer than the pauses they make: a busy machine may
+//! take its time between two lines.
 
 use std::sync::Arc;
 use std::thread;
@@ -7,65 +8,71 @@ use std::time::{Duration, Instant};
 use crate::screen::{Screen, Wait};
 
 const SIZE: [u32; 2] = [320, 200];
+const PATIENT: Wait = Wait {
+    answer: Duration::from_secs(5),
+    still: Duration::from_secs(1),
+};
 
-/// A picture all of one grey.
-fn grey(shade: u8) -> Vec<u8> {
-    vec![shade; (SIZE[0] * SIZE[1] * 4) as usize]
+/// Shows a picture all of one grey.
+fn show(screen: &Screen, shade: u8) {
+    screen.show(vec![shade; (SIZE[0] * SIZE[1] * 4) as usize], SIZE);
 }
 
-/// A screen that shows one picture, and then more, each so many ms after `done`.
-fn screen(later: &'static [(u64, u8)]) -> (Arc<Screen>, Instant) {
+fn screen() -> Arc<Screen> {
     let screen = Arc::new(Screen::default());
-    screen.show(grey(0), SIZE);
-    let (shows, done) = (screen.clone(), Instant::now());
-    thread::spawn(move || {
-        for (at, shade) in later {
-            let at = Duration::from_millis(*at);
-            thread::sleep(at.saturating_sub(done.elapsed()));
-            shows.show(grey(*shade), SIZE);
-        }
-    });
-    (screen, done)
+    show(&screen, 0);
+    screen
 }
 
 #[test]
 fn an_agent_gets_what_came_last_before_it_held_still() {
-    let (screen, done) = screen(&[(60, 10), (120, 20), (180, 30)]);
-    let shot = screen.shot(1, done, Wait::SHORT);
+    let screen = screen();
+    let (shows, done) = (screen.clone(), Instant::now());
+    thread::spawn(move || {
+        for shade in [10, 20, 30] {
+            thread::sleep(Duration::from_millis(50));
+            show(&shows, shade);
+        }
+    });
+    let shot = screen.shot(1, done, PATIENT);
     assert!(shot.is_ok_and(|shot| shot.count == 4 && shot.pixels.first() == Some(&30)));
-    assert!(done.elapsed() >= Duration::from_millis(280), "too soon");
+    assert!(done.elapsed() >= Duration::from_millis(1_150), "too soon");
 }
 
 #[test]
 fn what_does_not_answer_is_told_by_its_picture_and_not_made_again() {
-    let (screen, _) = screen(&[]);
+    let screen = screen();
     let first = screen.shot(0, Instant::now(), Wait::SHORT).ok();
     let done = Instant::now();
     let again = screen.shot(1, done, Wait::SHORT).ok();
-    assert!(done.elapsed() >= Duration::from_millis(380), "it may yet");
-    let same = first
-        .zip(again)
-        .is_some_and(|(a, b)| Arc::ptr_eq(&a, &b) && b.count == 1);
-    assert!(same);
+    assert!(done.elapsed() >= Wait::SHORT.answer, "it may yet");
+    let same = first.zip(again);
+    assert!(same.is_some_and(|(a, b)| Arc::ptr_eq(&a, &b) && b.count == 1));
 }
 
 #[test]
 fn a_moment_that_passed_already_is_not_waited_for_again() {
-    let (screen, done) = screen(&[(1, 10)]);
-    thread::sleep(Duration::from_millis(400));
+    let screen = screen();
+    let done = Instant::now();
+    show(&screen, 10);
+    thread::sleep(PATIENT.still + Duration::from_millis(100));
     let since = Instant::now();
-    assert!(
-        screen
-            .settled(1, done, Wait::SHORT)
-            .is_ok_and(|picture| picture.count == 2)
-    );
-    assert!(since.elapsed() < Duration::from_millis(60));
+    let settled = screen.settled(1, done, PATIENT);
+    assert!(settled.is_ok_and(|picture| picture.count == 2));
+    assert!(since.elapsed() < PATIENT.still / 2);
 }
 
 #[test]
 fn what_may_load_a_page_is_given_longer() {
-    let (short, done) = screen(&[(60, 10), (230, 20)]);
-    let shown = |wait| short.settled(1, done, wait).map(|picture| picture.count);
-    assert_eq!(shown(Wait::SHORT), Ok(2));
-    assert_eq!(shown(Wait::LONG), Ok(3));
+    let screen = screen();
+    let picture = screen.picture().unwrap_or_default();
+    let done = Instant::now();
+    // To answer, and to hold still once it did.
+    for (since, more) in [(1, 400), (0, 80)] {
+        let [short, long] = [Wait::SHORT, Wait::LONG].map(|wait| wait.until(&picture, since, done));
+        assert_eq!(long - short, Duration::from_millis(more));
+    }
+    let later = done + Duration::from_secs(60);
+    let until = Wait::SHORT.until(&picture, 0, later);
+    assert_eq!(until - later, Wait::SHORT.still, "from the end of the act");
 }
