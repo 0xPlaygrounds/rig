@@ -221,7 +221,7 @@ function run([folder, ...numbers]) {
 function registerKey() {
   try {
     ObjC.bindFunction('GetApplicationEventTarget', ['void *', []]);
-    ObjC.bindFunction('RegisterEventHotKey', ['int', ['uint', 'uint', 'unsigned long', 'void *', 'uint', 'void *']]);
+    ObjC.bindFunction('RegisterEventHotKey', ['int', ['unsigned int', 'unsigned int', 'unsigned long', 'void *', 'unsigned int', 'void *']]);
     $.RegisterEventHotKey(49, 0x1900, 33, $.GetApplicationEventTarget(), 0, Ref());
   } catch (why) {
     // Clicking her still works.
