@@ -16,14 +16,14 @@ use bevy::asset::{Assets, Handle, RenderAssetUsages};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ClearColorConfig, RenderTarget};
 use bevy::image::{Image, ImageSampler};
+use bevy::input::ButtonState;
 use bevy::input::mouse::{MouseButton, MouseButtonInput};
-use bevy::input::{ButtonState, InputSystems};
 use bevy::math::{IVec2, Rect, Vec2};
 use bevy::prelude::{
     AlignItems, BackgroundColor, BorderColor, BorderRadius, CalculatedClip, Camera, Camera2d,
-    Color, ComputedNode, Display, ImageNode, JustifyContent, Msaa, Node, NodeImageMode, Overflow,
-    PositionType, Text, TextColor, TextFont, TextLayout, UiGlobalTransform, UiRect, UiTargetCamera,
-    Val, percent, px,
+    Color, ComputedNode, Display, ImageNode, JustifyContent, Msaa, Node, NodeImageMode,
+    PositionType, Text, TextColor, TextFont, UiGlobalTransform, UiRect, UiTargetCamera, Val,
+    percent, px,
 };
 use bevy::render::render_resource::{Extent3d, PipelineCache, TextureDimension, TextureFormat};
 use bevy::render::sync_world::MainEntity;

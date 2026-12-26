@@ -45,7 +45,7 @@ pub fn grid(window: Entity) -> impl Bundle {
     // It would take a frame each time.
     config.cursor.blink_hz = None;
     (
-        TuiSurface::new(window, 1, 1),
+        TuiSurface::bundle(window, 1, 1),
         config,
         Text::default(),
         Editor::default(),
