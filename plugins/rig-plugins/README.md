@@ -4,18 +4,18 @@ Optional `rig-harness` plugins for the Rig coding agent, grouped into one crate
 behind off-by-default Cargo features so each plugin only compiles its own
 dependencies when turned on.
 
-| Feature | Module | Plugin(s) | Settings ID |
-| --- | --- | --- | --- |
-| `traffic` | `traffic` | `TrafficPlugin` | `rig_traffic::TrafficPlugin` |
-| `fold` | `fold` | `FoldPlugin` | `rig_fold::FoldPlugin` |
-| `watch` | `watch` | `WatchPlugin` | `rig_watch::WatchPlugin` |
-| `inspect` | `inspect` | `InspectPlugin` | `rig_inspect::InspectPlugin` |
-| `devlog` | `devlog` | `DevlogPlugin` | `rig_devlog::DevlogPlugin` |
-| `linear` | `linear` | `LinearPlugin` | `rig_linear::LinearPlugin` |
-| `acp` | `acp` | `AcpPlugin` | `rig_acp::AcpPlugin` |
-| `mcp-client` | `mcp_client` | `McpPlugin`, `approval::McpApprovalPlugin` | `rig_mcp_client::McpPlugin`, `rig_mcp_client::approval::McpApprovalPlugin` |
-| `bridge` | `bridge` | `BridgePlugin` | `rig_bridge::BridgePlugin` |
-| `hidden-desktop-wayland` | `hidden_desktop_wayland` | `HiddenDesktopWaylandPlugin` | `rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin` |
+| Feature | Module | Plugin(s) | Settings ID | Guide |
+| --- | --- | --- | --- | --- |
+| `traffic` | `traffic` | `TrafficPlugin` | `rig_traffic::TrafficPlugin` | [traffic](docs/traffic.md) |
+| `fold` | `fold` | `FoldPlugin` | `rig_fold::FoldPlugin` | [fold](docs/fold.md) |
+| `watch` | `watch` | `WatchPlugin` | `rig_watch::WatchPlugin` | [watch](docs/watch.md) |
+| `inspect` | `inspect` | `InspectPlugin` | `rig_inspect::InspectPlugin` | [inspect](docs/inspect.md) |
+| `devlog` | `devlog` | `DevlogPlugin` | `rig_devlog::DevlogPlugin` | [devlog](docs/devlog.md) |
+| `linear` | `linear` | `LinearPlugin` | `rig_linear::LinearPlugin` | [linear](docs/linear.md) |
+| `acp` | `acp` | `AcpPlugin` | `rig_acp::AcpPlugin` | [acp](docs/acp.md) |
+| `mcp-client` | `mcp_client` | `McpPlugin`, `approval::McpApprovalPlugin` | `rig_mcp_client::McpPlugin`, `rig_mcp_client::approval::McpApprovalPlugin` | [mcp-client](docs/mcp-client.md) |
+| `bridge` | `bridge` | `BridgePlugin` | `rig_bridge::BridgePlugin` | [bridge](docs/bridge.md) |
+| `hidden-desktop-wayland` | `hidden_desktop_wayland` | `HiddenDesktopWaylandPlugin` | `rig_hidden_desktop_wayland::HiddenDesktopWaylandPlugin` | [hidden-desktop-wayland](docs/hidden-desktop-wayland.md) |
 
 ## Adding a plugin to `rig-plugins`
 
