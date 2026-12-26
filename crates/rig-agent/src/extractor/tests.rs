@@ -173,7 +173,7 @@ async fn hook_termination_preserves_billed_usage_at_either_phase() {
                 if event.completion().is_some() && calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     OutcomeAction::stop("stop first billed response")
                 } else {
-                    OutcomeAction::proceed()
+                    OutcomeAction::Proceed
                 }
             }))
         } else {

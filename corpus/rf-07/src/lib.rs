@@ -137,7 +137,7 @@ pub struct Observer(pub Arc<AtomicU64>);
 impl AgentHook for Observer {
     async fn on_dispatch(&self, _ctx: &HookContext, _event: DispatchEvent<'_>) -> DispatchAction {
         self.0.fetch_add(1, Ordering::SeqCst);
-        DispatchAction::proceed()
+        DispatchAction::Proceed
     }
 }
 

@@ -19,7 +19,7 @@
 //!                 response.usage
 //!             );
 //!         }
-//!         OutcomeAction::proceed()
+//!         OutcomeAction::Proceed
 //!     }
 //! }
 //! ```
@@ -544,16 +544,6 @@ impl DispatchAction {
         }
     }
 
-    /// Dispatch as is.
-    pub fn proceed() -> Self {
-        Self::Proceed
-    }
-
-    /// Dispatch this effect instead.
-    pub fn patch(kind: EffectKind) -> Self {
-        Self::Patch(kind)
-    }
-
     /// Deny with a report.
     pub fn deny(report: ErrorReport) -> Self {
         Self::Deny(DispatchDenial {
@@ -640,16 +630,6 @@ pub enum OutcomeAction {
 }
 
 impl OutcomeAction {
-    /// Keep the answer.
-    pub fn proceed() -> Self {
-        Self::Proceed
-    }
-
-    /// Use this answer instead.
-    pub fn replace(outcome: Result<Answered, ErrorReport>) -> Self {
-        Self::Replace(outcome)
-    }
-
     /// Stop the run with `reason`: a replacement whose error is `Cancelled`
     /// terminates the run instead of being delivered. This is how a hook
     /// that observed an answer (a completion, a tool result) ends the run.

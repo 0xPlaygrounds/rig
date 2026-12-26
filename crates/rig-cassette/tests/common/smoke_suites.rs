@@ -609,13 +609,13 @@ impl AgentHook for SessionIdHook<'_> {
         event: OutcomeEvent<'_>,
     ) -> OutcomeAction {
         let Some(response) = event.completion() else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         self.response_calls.fetch_add(1, Ordering::SeqCst);
         match self.seen_response.lock() {
             Ok(mut seen_response) => {
                 *seen_response = Some(format!("{:?}", response.choice));
-                OutcomeAction::proceed()
+                OutcomeAction::Proceed
             }
             Err(_) => OutcomeAction::stop("response hook state unavailable"),
         }

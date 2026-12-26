@@ -602,7 +602,7 @@ fn invalid_tool_call_fail_returns_unknown_tool_call() {
     assert_eq!(context.chat_history.len(), 2);
 
     let err = run
-        .resolve_invalid_tool_call(InvalidToolCallAction::fail())
+        .resolve_invalid_tool_call(InvalidToolCallAction::Fail)
         .expect_err("fail action should error");
     assert!(matches!(
         err,

@@ -796,7 +796,7 @@ impl AgentRun {
     /// The fallback when no hook resolves the call. `None` drops it.
     fn unhandled_action(&self) -> Option<InvalidToolCallAction> {
         match self.unhandled_invalid_tool_call {
-            UnhandledInvalidToolCall::Fail => Some(InvalidToolCallAction::fail()),
+            UnhandledInvalidToolCall::Fail => Some(InvalidToolCallAction::Fail),
             UnhandledInvalidToolCall::Ignore => None,
         }
     }

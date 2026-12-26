@@ -179,7 +179,7 @@ async fn a_call_dropped_by_a_sibling_ending_the_run_reports_no_start() {
                 if ev.tool_args().is_some_and(|a| a.contains("\"x\":1")) {
                     DispatchAction::stop("stop the run")
                 } else {
-                    DispatchAction::proceed()
+                    DispatchAction::Proceed
                 }
             }))
             .stream(),
@@ -219,7 +219,7 @@ async fn a_hook_skipped_call_reports_a_start_but_no_commit() {
                 if ev.tool_args().is_some() {
                     DispatchAction::skip("blocked by policy")
                 } else {
-                    DispatchAction::proceed()
+                    DispatchAction::Proceed
                 }
             }))
             .stream(),

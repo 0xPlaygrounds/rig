@@ -57,7 +57,7 @@ impl AgentHook for LoggingHook {
                 response.choice
             );
         }
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
 }
 

@@ -3119,7 +3119,7 @@ async fn a_repeated_call_id_tags_the_result_whose_body_ran() {
             if ev.tool_args().is_some_and(|a| a.contains("100")) {
                 DispatchAction::skip("blocked by policy")
             } else {
-                DispatchAction::proceed()
+                DispatchAction::Proceed
             }
         }))
         .build();

@@ -160,7 +160,7 @@ impl AgentHook for DefaultApiRepairHook {
         Some(if context.tool_name == "default_api" {
             InvalidToolCallAction::repair(JavaScript::NAME)
         } else {
-            InvalidToolCallAction::fail()
+            InvalidToolCallAction::Fail
         })
     }
 }

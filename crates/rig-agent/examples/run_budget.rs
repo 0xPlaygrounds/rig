@@ -54,7 +54,7 @@ impl AgentHook for RunBudget {
             ctx.scratchpad()
                 .update(|used: &mut Used| used.tokens += tokens);
         }
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
 
     /// Runs before every model call, a retry included.
@@ -72,7 +72,7 @@ impl AgentHook for RunBudget {
 
     async fn on_dispatch(&self, ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         if !matches!(event.kind, EffectKind::ToolCall { .. }) {
-            return DispatchAction::proceed();
+            return DispatchAction::Proceed;
         }
         let calls = ctx.scratchpad().update(|used: &mut Used| {
             used.tool_calls += 1;
@@ -85,7 +85,7 @@ impl AgentHook for RunBudget {
                 self.max_tool_calls
             ));
         }
-        DispatchAction::proceed()
+        DispatchAction::Proceed
     }
 }
 

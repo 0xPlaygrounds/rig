@@ -543,7 +543,7 @@ impl AgentHook for ConformanceHook {
                     object.insert((*key).to_string(), value.clone());
                     return DispatchAction::rewrite_tool_args(event.kind, arguments);
                 }
-                DispatchAction::proceed()
+                DispatchAction::Proceed
             }
             Self::ObserveArgs(seen) => {
                 if let Some(args) = event.tool_args() {
@@ -551,9 +551,9 @@ impl AgentHook for ConformanceHook {
                         .unwrap_or_else(|_| serde_json::Value::String(args.to_string()));
                     crate::lock(seen).push(value);
                 }
-                DispatchAction::proceed()
+                DispatchAction::Proceed
             }
-            _ => DispatchAction::proceed(),
+            _ => DispatchAction::Proceed,
         }
     }
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -566,7 +566,7 @@ impl AgentHook for ConformanceHook {
                     &event,
                     format!("[{}]", result.output().render()),
                 ),
-                _ => OutcomeAction::proceed(),
+                _ => OutcomeAction::Proceed,
             },
             Self::StopAfterResult(reason) if event.tool_name() == Some(CountingAdd::NAME) => {
                 OutcomeAction::stop(*reason)
@@ -577,10 +577,10 @@ impl AgentHook for ConformanceHook {
                         Some(ModelTurn::from_policy(response, TurnPolicy::default()));
                     OutcomeAction::stop("captured conformance model turn")
                 } else {
-                    OutcomeAction::proceed()
+                    OutcomeAction::Proceed
                 }
             }
-            _ => OutcomeAction::proceed(),
+            _ => OutcomeAction::Proceed,
         }
     }
 }
@@ -1228,7 +1228,7 @@ where
     let mut fail = restricted_recovery_run(PROMPT, turn.clone(), 0)?;
     let error = expect_err(
         SCENARIO,
-        fail.resolve_invalid_tool_call(InvalidToolCallAction::fail()),
+        fail.resolve_invalid_tool_call(InvalidToolCallAction::Fail),
         "fail action",
     )?;
     validate_unknown_tool_failure(&error, CountingAdd::NAME, &[CountingSum::NAME])?;

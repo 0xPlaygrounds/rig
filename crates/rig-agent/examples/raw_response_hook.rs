@@ -28,7 +28,7 @@ impl AgentHook for PrintOpenAiFields {
     /// The keys read the Chat Completions reply document on both surfaces.
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let Some(response) = event.completion() else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         let read = |key| {
             response.extra(key).unwrap_or_else(|error| {
@@ -46,7 +46,7 @@ impl AgentHook for PrintOpenAiFields {
             system_fingerprint,
             service_tier,
         );
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
 }
 
