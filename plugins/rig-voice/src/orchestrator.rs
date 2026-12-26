@@ -180,13 +180,26 @@ fn seat(world: &mut World) {
 }
 
 /// Tells an orchestrator, made or restored, what it is, and any other agent
-/// whom it speaks for.
-fn brief(added: On<Add<Agent>>, ids: Query<&AgentId>, mut commands: Commands) {
-    let id = ids.get(added.entity);
-    let me = id.is_ok_and(|id| *id == *ORCHESTRATOR_ID);
-    let text = if me { ROLE } else { FOR_THE_USER };
-    let role = PromptSection::new(PromptSection::ORDER_ROLE, NAME, text);
-    commands.spawn((role, SectionOf(added.entity)));
+/// beside it whom it speaks for.
+fn brief(
+    added: On<Add<Agent>>,
+    agents: Query<(Entity, &AgentId), With<Agent>>,
+    mut commands: Commands,
+) {
+    let Some(me) = ORCHESTRATOR_ID.find_in(&agents) else {
+        return;
+    };
+    let mut tell = |agent, text: String| {
+        let section = PromptSection::new(PromptSection::ORDER_ROLE, NAME, text);
+        commands.spawn((section, SectionOf(agent)));
+    };
+    if added.entity != me {
+        return tell(added.entity, for_the_user());
+    }
+    tell(me, ROLE.to_owned());
+    for (other, _) in agents.iter().filter(|(agent, _)| *agent != me) {
+        tell(other, for_the_user());
+    }
 }
 
 /// Once the orchestrator is used, a restart keeps the agents nobody has
@@ -262,7 +275,7 @@ fn answer_calls(world: &mut World) {
             ToolResult::success(said.into())
         } else {
             ToolResult::failed(ToolExecutionError::other(
-                "Only the orchestrator has this tool.",
+                "Only the orchestrator has this tool. Do not call it again.",
             ))
         };
         if let Some(mut decision) = world.get_mut::<Decision>(asking) {
@@ -276,10 +289,13 @@ fn answer_calls(world: &mut World) {
 /// for a rebuild has it carry on after the restart.
 pub(crate) fn call(world: &mut World, me: Entity, name: &str, arguments: &Value) -> String {
     let rebuild = (name == "run_command").then(|| rebuilds(arguments));
-    if let Some(asks) = rebuild.flatten() {
-        world.resource_mut::<Resuming>().0 = asks;
-    }
-    tools::call(world, me, name, arguments)
+    let Some(asks) = rebuild.flatten() else {
+        return tools::call(world, me, name, arguments);
+    };
+    world.resource_mut::<Resuming>().0 = asks;
+    // Its own whatever agent it names: who asked is told when it fails.
+    let line = arguments.get("line").cloned().unwrap_or_default();
+    tools::call(world, me, name, &serde_json::json!({ "line": line }))
 }
 
 /// Whether a `run_command` call asks for a rebuild, or takes one back;

@@ -250,6 +250,50 @@ fn it_is_woken_when_its_rebuild_fails() -> Result<(), String> {
 }
 
 #[test]
+fn a_rebuild_is_its_own_whatever_agent_it_names() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
+    let world = app.world_mut();
+    let me = boss(world)?;
+    #[derive(Resource)]
+    struct For(Option<Entity>);
+    world.insert_resource(For(None));
+    app.add_command(
+        "update",
+        "test",
+        |In(args): In<CommandArgs>, mut asked: ResMut<For>| asked.0 = Some(args.agent),
+    );
+    for agent in [1, 999] {
+        let world = app.world_mut();
+        world.resource_mut::<For>().0 = None;
+        let named = json!({"line": "/update", "agent": agent});
+        call(world, me, "run_command", &named);
+        assert_eq!(world.resource::<For>().0, Some(me));
+        assert!(world.resource::<Resuming>().0);
+    }
+    Ok(())
+}
+
+#[test]
+fn without_it_no_agent_is_told_of_it() {
+    let (mut app, _) = app_on(&MemoryStore::default());
+    app.add_plugins((
+        AgentPlugin,
+        SessionLogPlugin,
+        CurrentAgentPlugin,
+        CommandPlugin,
+    ));
+    roster::install(&mut app);
+    multiplexer::install(&mut app);
+    install(&mut app);
+    spawn_root(app.world_mut(), Name::new("main"));
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let mut sections = world.query::<&PromptSection>();
+    assert!(sections.iter(world).all(|section| section.tag != NAME));
+}
+
+#[test]
 fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> {
     let (mut app, wakes) = session(
         &MemoryStore::default(),

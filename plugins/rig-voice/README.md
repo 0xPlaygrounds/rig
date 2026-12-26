@@ -392,7 +392,7 @@ does not record websockets, so it shows nothing of a live session.
   laptop's speakers.
 - A live session that the provider ends is replaced by a new one that knows
   only its instructions and the briefing. What was typed to 33 just before a
-  session ends may go unanswered; it is in the conversation.
+  session ends is answered by 33's own model, in writing.
 - What a provider allows for the length of the instructions is not checked: a
   long `AGENTS.md` may be refused.
 - The toggle key does nothing while a list or question is open.

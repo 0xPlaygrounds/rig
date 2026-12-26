@@ -190,6 +190,8 @@ struct Live {
     phase: Phase,
     /// The selection the model knows of.
     announced: Option<Entity>,
+    /// It was told something that it has not answered yet.
+    owes: bool,
     /// The running session's debug trace.
     trace: Trace,
 }
@@ -280,10 +282,15 @@ fn connect(app: &mut App) {
         .init_resource::<Unwritten>()
         .add_systems(
             Update,
-            (pump, tell_changes)
-                .chain()
-                .after(CurrentAgentSystems)
-                .before(rig_tui::ChoiceSystems),
+            (
+                // Before what comes in for 33: what was said is kept in
+                // order, and a session that ended takes nothing.
+                pump.before(AgentLoop),
+                (pump, tell_changes)
+                    .chain()
+                    .after(CurrentAgentSystems)
+                    .before(rig_tui::ChoiceSystems),
+            ),
         )
         // Once every plugin had its say of a message, such as to redact it.
         // The order against the kernel's own fallbacks does not matter.
@@ -323,7 +330,6 @@ fn voice_config(
     In(args): In<CommandArgs>,
     settings: Res<VoiceSettings>,
     mut tuning: ResMut<VoiceTuning>,
-    mut live: ResMut<Live>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
@@ -334,7 +340,7 @@ fn voice_config(
     };
     if *tuning != next {
         *tuning = next;
-        (live.session, live.phase) = (None, Phase::Off);
+        commands.queue(hang_up);
         commands.queue(pipeline::close);
     }
 }
@@ -376,8 +382,7 @@ fn reconcile(world: &mut World) {
         .as_ref()
         .map(|(provider, _)| *provider);
     if running.is_some() && (!wanted.open || running != provider.as_ref().ok().copied()) {
-        let mut live = world.resource_mut::<Live>();
-        (live.session, live.phase) = (None, Phase::Off);
+        hang_up(world);
         return;
     }
     if !wanted.open || running.is_some() {
@@ -489,6 +494,21 @@ pub(crate) fn report(world: &mut World, why: &str) {
     world.write_message(Notice::error(agent, format!("Voice: {why}.")));
 }
 
+/// Ends the session here. What it was told and did not answer, 33's own model
+/// answers.
+fn hang_up(world: &mut World) {
+    let mut live = world.resource_mut::<Live>();
+    (live.session, live.phase) = (None, Phase::Off);
+    if !std::mem::take(&mut live.owes) {
+        return;
+    }
+    if let Some(me) = orchestrator::find(world) {
+        let text = "The call ended before you answered what you were last told above. Answer it now.";
+        let owed = Deliver::new(me, text, DeliveryMode::Steer);
+        world.trigger(owed.with_author(Author::plugin("rig-voice")));
+    }
+}
+
 /// Tells the session `down`, if one runs.
 fn send(world: &World, down: Down) {
     if let Some((_, handle)) = &world.resource::<Live>().session
@@ -570,15 +590,17 @@ fn take_over(world: &mut World) {
         })
         .map(|(entity, effect, message, ..)| {
             let text = message.joined_text().trim().to_owned();
-            (effect.id(), entity, message.author.clone(), text)
+            let asks = message.mode != DeliveryMode::Inform;
+            (effect.id(), entity, message.author.clone(), text, asks)
         })
         .collect();
     taken.sort_unstable_by_key(|(id, ..)| *id);
     // Told as one: each note is answered, and what comes with a message, such
     // as the window it was written in, is no message of its own.
     let several = taken.len() > 1;
+    let answer = taken.iter().any(|(.., asks)| *asks);
     let mut told = Vec::new();
-    for (_, message, author, text) in taken {
+    for (_, message, author, text, _) in taken {
         if let Some(mut decision) = world.get_mut::<Decision>(message) {
             decision.decide(Decider::plugin("rig-voice"), Outcome::custom("spoken"));
         }
@@ -589,7 +611,10 @@ fn take_over(world: &mut World) {
         });
         keep(world, entry(author, &text));
     }
-    if !told.is_empty() {
+    // A live model answers whatever it is told, so what needs no answer, such
+    // as that the user stopped an agent, is only kept.
+    if answer {
+        world.resource_mut::<Live>().owes = true;
         send(world, Down::Note(told.join("\n\n")));
     }
 }
@@ -630,6 +655,7 @@ fn pump(world: &mut World) {
                     .resource::<Live>()
                     .trace
                     .record("said", serde_json::json!({"text": text}));
+                world.resource_mut::<Live>().owes = false;
                 keep(world, Entry::new(message::Message::assistant(text)));
             }
             Up::ClaimCheck(text) => {
@@ -657,6 +683,7 @@ fn pump(world: &mut World) {
                     _ => String::new(),
                 };
                 tell_changes(world);
+                world.resource_mut::<Live>().owes = false;
                 let began = std::time::Instant::now();
                 let output = match orchestrator::find(world) {
                     Some(me) => orchestrator::call(world, me, &name, &arguments),
@@ -677,13 +704,9 @@ fn pump(world: &mut World) {
                 world.resource::<Wake>().wake();
             }
             // The wish stands, so the next frame opens another, briefed anew.
-            Up::Expired => {
-                let mut live = world.resource_mut::<Live>();
-                (live.session, live.phase) = (None, Phase::Off);
-            }
+            Up::Expired => hang_up(world),
             Up::Ended(ended) => {
-                let mut live = world.resource_mut::<Live>();
-                (live.session, live.phase) = (None, Phase::Off);
+                hang_up(world);
                 // Asked to stop, the wish already says so: a provider change reopens.
                 if let Err(why) = ended {
                     refuse(world, &why);

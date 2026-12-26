@@ -251,6 +251,52 @@ fn sentences_are_said_in_order_before_the_answer_ends_and_without_markdown() {
 }
 
 #[test]
+fn a_reply_made_anew_is_not_said_twice_over() {
+    let mut talk = answering("pipeline-retry");
+    talk.streams("The build succeeded");
+    let world = talk.app.world_mut();
+    let mut calls = world.query_filtered::<Entity, With<TurnCall>>();
+    let failed = calls.single(world).expect("one model call");
+    let again = world.spawn_empty().id();
+    world.entity_mut(failed).insert(SupersededBy(again));
+    for text in [" so far", ". Next"] {
+        talk.streams(text);
+    }
+    talk.app.update();
+    assert_eq!(talk.spoken(), Vec::<String>::new());
+}
+
+#[test]
+fn a_late_failure_does_not_end_a_later_recording() {
+    let mut talk = talk("pipeline-late", "how is it", json!({}), json!({}));
+    let opened = std::sync::atomic::AtomicBool::new(false);
+    let good = talk.app.world().resource::<Devices>().clone();
+    let microphone = good.microphone.clone();
+    let flaky = Devices {
+        microphone: Arc::new(move || {
+            match opened.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                false => Err("busy".to_owned()),
+                true => microphone(),
+            }
+        }),
+        ..good
+    };
+    // Opened anew, for the devices to be taken up.
+    talk.app.insert_resource(flaky);
+    for open in [false, true] {
+        talk.app.world_mut().resource_mut::<VoiceWanted>().open = open;
+        talk.app.update();
+    }
+    // The first cannot record, which is only heard of after the second began.
+    for _ in 0..3 {
+        talk.press();
+    }
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+    talk.press();
+    talk.says(&["typed answer"]);
+}
+
+#[test]
 fn stopping_33_stops_the_speech() {
     let mut talk = answering("pipeline-stop");
     talk.streams("One. Two");

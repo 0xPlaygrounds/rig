@@ -142,6 +142,77 @@ fn with_no_call_what_is_typed_starts_a_turn() -> Result<(), String> {
 }
 
 #[test]
+fn what_a_call_leaves_unanswered_33s_own_model_answers() -> Result<(), String> {
+    let (mut app, wakes, me) = on_call(true, &MemoryStore::default())?;
+    let typed = Deliver::new(me, "typed words", DeliveryMode::Steer);
+    app.world_mut().trigger(typed);
+    app.update();
+    // The session ended before it could answer, or even read it.
+    live(&mut app, Up::Ended(Ok(())))?;
+    run_until(&mut app, &wakes, |world| {
+        said(world, me).contains("Agent: typed answer")
+    });
+    let text = said(app.world(), me);
+    assert_eq!(text.matches("User: typed words").count(), 1, "{text}");
+    Ok(())
+}
+
+#[test]
+fn what_comes_in_as_a_call_ends_goes_to_33s_own_model() -> Result<(), String> {
+    let (mut app, wakes, me) = on_call(true, &MemoryStore::default())?;
+    // The session is over, and says so in the frame the message comes.
+    let sent = app.world().resource::<Line>().0.send(Up::Expired);
+    sent.map_err(|why| why.to_string())?;
+    let typed = Deliver::new(me, "answer me", DeliveryMode::Steer);
+    app.world_mut().trigger(typed);
+    run_until(&mut app, &wakes, |world| {
+        said(world, me).contains("Agent: typed answer")
+    });
+    let text = said(app.world(), me);
+    assert_eq!(text.matches("User: answer me").count(), 1, "{text}");
+    assert!(notes(app.world()).is_empty());
+    Ok(())
+}
+
+#[test]
+fn an_answer_said_before_a_message_is_kept_before_it() -> Result<(), String> {
+    let (mut app, _, me) = on_call(true, &MemoryStore::default())?;
+    let sent = app
+        .world()
+        .resource::<Line>()
+        .0
+        .send(Up::Said("first answer".into()));
+    sent.map_err(|why| why.to_string())?;
+    let typed = Deliver::new(me, "second question", DeliveryMode::Steer);
+    app.world_mut().trigger(typed);
+    app.update();
+    let text = said(app.world(), me);
+    let (answer, question) = (text.find("Agent: first answer"), text.find("User: second"));
+    assert!(answer.zip(question).is_some_and(|(a, q)| a < q), "{text}");
+    Ok(())
+}
+
+#[test]
+fn a_call_that_answered_leaves_nothing_to_33s_own_model() -> Result<(), String> {
+    let (mut app, _, me) = on_call(true, &MemoryStore::default())?;
+    let typed = Deliver::new(me, "typed words", DeliveryMode::Steer);
+    app.world_mut().trigger(typed);
+    app.update();
+    live(&mut app, Up::Said("spoken answer".into()))?;
+    // Only to be known: nothing is said of it, and nothing is owed for it.
+    let known = Deliver::new(me, "agent 2 was stopped", DeliveryMode::Inform);
+    app.world_mut()
+        .trigger(known.with_author(Author::plugin(orchestrator::NAME)));
+    app.update();
+    assert_eq!(notes(app.world()), ["typed words"]);
+    assert!(said(app.world(), me).contains("agent 2 was stopped"));
+    live(&mut app, Up::Ended(Ok(())))?;
+    app.update();
+    assert!(app.world().get::<ActiveTurn>(me).is_none());
+    Ok(())
+}
+
+#[test]
 fn work_given_by_voice_is_33s_and_its_end_is_told_on_the_line() -> Result<(), String> {
     let (mut app, wakes, me) = on_call(true, &MemoryStore::default())?;
     let main = roster::resolve(app.world_mut(), Some(1))?;

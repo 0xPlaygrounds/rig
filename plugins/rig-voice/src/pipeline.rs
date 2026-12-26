@@ -106,7 +106,8 @@ pub(crate) enum Doing {
 }
 
 enum Down {
-    Record,
+    /// The number of this recording.
+    Record(u32),
     Transcribe,
     Say(String),
     Hush,
@@ -115,8 +116,8 @@ enum Down {
 enum Up {
     Doing(Doing),
     Heard(String),
-    /// The microphone does not record.
-    Deaf(String),
+    /// The microphone does not record, in the recording of this number.
+    Deaf(u32, String),
     Problem(String),
 }
 
@@ -143,6 +144,8 @@ pub(crate) struct Pipeline {
     pub(crate) doing: Doing,
     /// Whether the key was last pressed to record.
     recording: bool,
+    /// How often it was, which tells a late failure from one of now.
+    records: u32,
     mute: bool,
     /// Whether the user's last message to 33 was spoken.
     aloud: bool,
@@ -167,7 +170,8 @@ impl Pipeline {
         self.recording = !self.recording;
         if self.recording {
             self.hush();
-            self.send(Down::Record);
+            self.records += 1;
+            self.send(Down::Record(self.records));
         } else {
             self.send(Down::Transcribe);
         }
@@ -196,6 +200,7 @@ pub(crate) fn install(app: &mut App) {
         .init_resource::<Devices>()
         .add_observer(on_delivered)
         .add_observer(on_stop)
+        .add_observer(on_retry)
         .add_systems(Update, pump.before(AgentLoop))
         .add_systems(PostUpdate, read_aloud);
 }
@@ -251,7 +256,7 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
     });
     // The key that turned voice on also starts to record.
     if pipeline.recording {
-        pipeline.send(Down::Record);
+        pipeline.send(Down::Record(pipeline.records));
     }
     Ok(())
 }
@@ -359,8 +364,9 @@ fn pump(world: &mut World) {
         match up {
             Up::Doing(doing) => world.resource_mut::<Pipeline>().doing = doing,
             Up::Heard(text) => hear(world, text.trim()),
-            Up::Deaf(why) => {
-                world.resource_mut::<Pipeline>().recording = false;
+            Up::Deaf(number, why) => {
+                let mut pipeline = world.resource_mut::<Pipeline>();
+                pipeline.recording &= pipeline.records != number;
                 report(world, &why);
             }
             Up::Problem(why) => report(world, &why),
@@ -409,12 +415,18 @@ fn on_stop(stop: On<StopTurn>, ids: Query<&AgentId>, mut pipeline: ResMut<Pipeli
     }
 }
 
+/// A reply that failed is made anew: what of it was not said is dropped.
+fn on_retry(retried: On<Add<SupersededBy>>, mut pipeline: ResMut<Pipeline>) {
+    let failed = |(call, ..): &mut (Entity, String, usize)| *call == retried.entity;
+    pipeline.reply.take_if(failed);
+}
+
 /// Has each sentence of 33's replies said once it is whole. Whether a reply
 /// is spoken is settled as it begins. Read from the deltas: a reply that ends
 /// has no `Partial` left.
 fn read_aloud(
     mut deltas: MessageReader<StreamDelta>,
-    calls: Query<(&ForAgent, Has<Settled>), With<TurnCall>>,
+    calls: Query<(&ForAgent, Has<Settled>), (With<TurnCall>, Without<SupersededBy>)>,
     ids: Query<&AgentId>,
     mut pipeline: ResMut<Pipeline>,
 ) {
@@ -473,6 +485,7 @@ struct Worker {
 }
 
 struct Recording {
+    number: u32,
     /// Closed once [`LONGEST`] is recorded.
     microphone: Option<Device>,
     samples: Vec<i16>,
@@ -521,15 +534,16 @@ impl Worker {
             tokio::select! {
                 down = downs.next() => match down {
                     None => return,
-                    Some(Down::Record) => {
+                    Some(Down::Record(number)) => {
                         (speech, failed) = (None, false);
                         match (self.devices.microphone)() {
                             Ok(microphone) => recording = Some(Recording {
+                                number,
                                 rate: microphone.rate,
                                 microphone: Some(microphone),
                                 samples: Vec::new(),
                             }),
-                            Err(why) => (self.tell)(Up::Deaf(format!("cannot record: {why}"))),
+                            Err(why) => (self.tell)(Up::Deaf(number, format!("cannot record: {why}"))),
                         }
                     }
                     Some(Down::Transcribe) => if let Some(mut recording) = recording.take() {
@@ -577,8 +591,9 @@ impl Worker {
                 () = tokio::time::sleep(POLL), if recording.is_some() => {
                     let Some(now) = &mut recording else { continue };
                     if let Err(why) = now.take() {
+                        let number = now.number;
                         recording = None;
-                        (self.tell)(Up::Deaf(why));
+                        (self.tell)(Up::Deaf(number, why));
                     } else if now.samples.len() > LONGEST * now.rate as usize
                         && now.microphone.take().is_some()
                     {
