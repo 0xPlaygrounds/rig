@@ -1,0 +1,51 @@
+name: the real rig
+on:
+  push:
+    branches: [tmp/real-rig]
+permissions:
+  contents: read
+jobs:
+  real:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    env:
+      RIG_DESKTOP: required
+      RIG_DESKTOP_SEEN: ${{ github.workspace }}/seen
+      REAL: ${{ github.workspace }}/../../_temp/real
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: |
+          for what in SpellingCorrection Capitalization PeriodSubstitution InlinePrediction; do
+            defaults write -g "NSAutomatic${what}Enabled" -bool false
+          done
+          mkdir -p "$RIG_DESKTOP_SEEN" ~/.ssh
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ssh"
+          cat "$RUNNER_TEMP/ssh.pub" >>~/.ssh/authorized_keys
+          chmod 700 ~/.ssh
+          chmod 600 ~/.ssh/authorized_keys
+          echo "RIG_SSH=ssh -F none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i $RUNNER_TEMP/ssh $USER@localhost" >>"$GITHUB_ENV"
+          echo "REAL=$RUNNER_TEMP/real" >>"$GITHUB_ENV"
+      - run: bash .github/real/setup.sh
+      - run: cargo test --locked -p rig-computer-use --lib --no-run && cargo build --locked -p rig-computer-use --example fox --example panel
+      - run: bash .github/real/ssh.sh
+        timeout-minutes: 3
+      - if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        run: cargo test --locked -p rig-computer-use --lib tests::macos::real -- --nocapture
+      - if: ${{ !cancelled() }}
+        timeout-minutes: 8
+        run: cargo test --locked -p rig-computer-use --lib rigs_window_is_used -- --nocapture
+      - if: ${{ !cancelled() }}
+        run: cat "$REAL/requests"; tail -n 40 "$REAL"/home/sessions/*/*.log || true
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.os }}-real
+          path: seen

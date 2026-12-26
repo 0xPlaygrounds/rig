@@ -22,7 +22,7 @@ pub fn example() -> PathBuf {
 }
 
 /// Whether there is a box beside her.
-fn boxed(picture: &Picture) -> bool {
+pub fn boxed(picture: &Picture) -> bool {
     let Some([x, y]) = fox(picture) else {
         return false;
     };
