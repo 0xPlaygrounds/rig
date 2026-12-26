@@ -4,6 +4,7 @@ on:
     paths:
       - .github/workflows/window.yaml
       - plugins/rig-tui/**
+      - plugins/rig-virtual-desktop/**
       - crates/rig-ecs/src/commands.rs
       - crates/rig-harness/src/host/**
       - crates/rig-harness-protocol/src/**
@@ -13,7 +14,7 @@ permissions:
 jobs:
   wayland:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
         with:
@@ -22,7 +23,7 @@ jobs:
       - name: Install headless compositor and software graphics
         run: |
           sudo apt-get update
-          sudo apt-get install -y sway wtype tmux jq grim mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          sudo apt-get install -y sway swaybg wtype tmux jq grim foot dbus-daemon util-linux mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
       - run: cargo build --locked -p rig-tui --features window --example window_smoke
       - name: Exercise the native window and compare command discovery with a PTY
         timeout-minutes: 4
@@ -57,6 +58,30 @@ jobs:
           wait "$app"
           grep -Fx 'Window editor received hello' window.log
           bash plugins/rig-tui/examples/command_search_smoke.sh target/debug/examples/window_smoke
+      - name: Work on a real virtual desktop
+        if: ${{ !cancelled() }}
+        timeout-minutes: 15
+        env:
+          RIG_VIRTUAL_DESKTOP: required
+          LANG: C.UTF-8
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          export XDG_RUNTIME_DIR=$(mktemp -d)
+          cargo test --locked -p rig-virtual-desktop -- --nocapture
+      - name: Watch one live in the window
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        env:
+          LANG: C.UTF-8
+        run: |
+          cargo build --locked -p rig-virtual-desktop --example watch
+          bash plugins/rig-virtual-desktop/examples/watch.sh target/debug/examples/watch "$RUNNER_TEMP/desktop"
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: virtual-desktop
+          path: ${{ runner.temp }}/desktop*.png
+          retention-days: 3
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
