@@ -9,14 +9,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_foundation::{
+    CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGRect,
+};
 use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use rig_harness::rig_tools::process::Process;
 use rig_harness_test_support::scratch_dir;
 
 use super::super::agent::{camera, fox, keep, run};
 use super::super::until;
-use super::{Info, SCREEN, window};
+use super::{SCREEN, window};
 use crate::input::{Button, Input, chord};
 use crate::screen::{lock, shown_size};
 use crate::system::windows::in_front as window_in_front;
@@ -226,7 +228,6 @@ const PAUSE: Duration = Duration::from_millis(300);
 /// A person at work in an editor, for as long as nobody else uses the screen.
 struct Work {
     input: Mutex<Input>,
-    editor: Info,
     scratch: PathBuf,
     note: PathBuf,
     crashed: Vec<String>,
@@ -248,18 +249,30 @@ impl Work {
         assert!(fs::write(&note, "").is_ok());
         let file = note.to_string_lossy();
         run(&Host, "/usr/bin/open", &["-a", "TextEdit", &file]);
-        let editor = window(&title);
+        window(&title);
         until("the editor in front", || {
             (in_front() == "TextEdit").then_some(())
         });
         let size = shown_size(camera(&Host).size);
         Some(Self {
             input: Mutex::new(Input::new(Hands::theirs(), size, None)),
-            editor,
             scratch,
             note,
             crashed: crashes(),
             _alone: alone,
+        })
+    }
+
+    /// Where the editor is, once it no longer grows as it opens.
+    fn editor(&self) -> CGRect {
+        let title = self.note.file_name().unwrap_or_default().to_string_lossy();
+        let mut before = CGRect::ZERO;
+        until("the editor to be still", || {
+            let now = window(&title).frame;
+            let still = now == before && now.size.width > 300.0;
+            before = now;
+            thread::sleep(PAUSE);
+            still.then_some(now)
         })
     }
 
@@ -512,10 +525,11 @@ fn a_click_beside_the_fox_reaches_what_is_under_her() {
     work.types("text");
     work.saves("text");
     // A click beside her, within her window, reaches the editor.
-    println!("the editor is at {:?}", work.editor.frame);
+    let editor = work.editor();
+    println!("the editor is at {editor:?}");
     let end = [
-        (work.editor.frame.origin.x + work.editor.frame.size.width - 60.0) as u32,
-        (work.editor.frame.origin.y + work.editor.frame.size.height - 45.0) as u32,
+        (editor.origin.x + editor.size.width - 60.0) as u32,
+        (editor.origin.y + editor.size.height - 45.0) as u32,
     ];
     let beside = [there[0], end[1]];
     assert!(
