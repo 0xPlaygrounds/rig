@@ -38,7 +38,7 @@ fn the_view_returns_to_the_last_agent_and_goes_where_it_is_needed() -> Result<()
     app.update();
 
     // A agent that finishes off screen is marked until it is looked at.
-    tools::call(
+    call(
         app.world_mut(),
         "send_prompt",
         &json!({"agent":2,"text":"check build"}),
@@ -68,7 +68,7 @@ fn the_view_returns_to_the_last_agent_and_goes_where_it_is_needed() -> Result<()
     // A closed agent is not returned to.
     multiplexer::select(world, 3);
     app.update();
-    let closed = tools::call(app.world_mut(), "close_agent", &json!({"agent": 2}));
+    let closed = call(app.world_mut(), "close_agent", &json!({"agent": 2}));
     assert!(closed.starts_with("Closed"), "{closed}");
     assert!(multiplexer::last(app.world_mut()).is_err());
     assert_eq!(roster::selected(app.world()), Some(docs));
@@ -163,8 +163,6 @@ fn screen(width: u16, height: u16) -> App {
             rig_tui::TuiPlugin,
             rig_tui::status::StatusLinePlugin,
         ))
-        .init_resource::<Live>()
-        .init_resource::<VoiceLog>()
         .init_resource::<multiplexer::Keys>();
     roster::install(&mut app);
     multiplexer::install(&mut app);
@@ -314,7 +312,7 @@ fn the_bar_grows_to_a_second_row_only_when_one_does_not_hold_the_agents() -> Res
     // Back to few, back to one row.
     for number in (4..=20).rev() {
         multiplexer::select(app.world_mut(), 1);
-        let closed = tools::call(app.world_mut(), "close_agent", &json!({"agent": number}));
+        let closed = call(app.world_mut(), "close_agent", &json!({"agent": number}));
         assert!(closed.starts_with("Closed"), "{closed}");
     }
     let drawn = rows(&mut app);

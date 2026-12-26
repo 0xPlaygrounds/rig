@@ -166,7 +166,7 @@ pub(crate) fn rename_shown(world: &mut World, name: &str) -> Result<String, Stri
     Ok(format!("Renamed this sub-agent to {name}."))
 }
 
-/// Dispatcher effect IDs start over on reload. Numbers in the voice log must not.
+/// Dispatcher effect IDs start over on reload. Numbers told to a model must not.
 #[derive(Resource, Reflect, Default)]
 #[reflect(Resource, Saved)]
 struct LastQuestion(u64);

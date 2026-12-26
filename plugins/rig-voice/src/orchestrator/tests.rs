@@ -106,7 +106,7 @@ fn it_comes_first_is_shown_and_stays() -> Result<(), String> {
     assert_eq!(model(world, api).as_deref(), Some("test/coder"));
 
     // It stays open, and the agent beside a closed one is shown.
-    let refused = tools::call_by(world, Some(me), "close_agent", &json!({"agent": 33}));
+    let refused = tools::call(world, me, "close_agent", &json!({"agent": 33}));
     assert!(refused.contains("stays open"), "{refused}");
     multiplexer::select(world, 1);
     multiplexer::close(world, 1)?;
@@ -250,6 +250,50 @@ fn it_is_woken_when_its_rebuild_fails() -> Result<(), String> {
 }
 
 #[test]
+fn a_rebuild_is_its_own_whatever_agent_it_names() -> Result<(), String> {
+    let (mut app, _) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
+    let world = app.world_mut();
+    let me = boss(world)?;
+    #[derive(Resource)]
+    struct For(Option<Entity>);
+    world.insert_resource(For(None));
+    app.add_command(
+        "update",
+        "test",
+        |In(args): In<CommandArgs>, mut asked: ResMut<For>| asked.0 = Some(args.agent),
+    );
+    for agent in [1, 999] {
+        let world = app.world_mut();
+        world.resource_mut::<For>().0 = None;
+        let named = json!({"line": "/update", "agent": agent});
+        call(world, me, "run_command", &named);
+        assert_eq!(world.resource::<For>().0, Some(me));
+        assert!(world.resource::<Resuming>().0);
+    }
+    Ok(())
+}
+
+#[test]
+fn without_it_no_agent_is_told_of_it() {
+    let (mut app, _) = app_on(&MemoryStore::default());
+    app.add_plugins((
+        AgentPlugin,
+        SessionLogPlugin,
+        CurrentAgentPlugin,
+        CommandPlugin,
+    ));
+    roster::install(&mut app);
+    multiplexer::install(&mut app);
+    install(&mut app);
+    spawn_root(app.world_mut(), Name::new("main"));
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let mut sections = world.query::<&PromptSection>();
+    assert!(sections.iter(world).all(|section| section.tag != NAME));
+}
+
+#[test]
 fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> {
     let (mut app, wakes) = session(
         &MemoryStore::default(),
@@ -268,7 +312,7 @@ fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> 
     let id = world.get::<AgentId>(child).cloned().ok_or("no id")?;
     let status = |world: &mut World, sub: &str| {
         let args = json!({"agent": 1, "sub_agent": sub});
-        tools::call_by(world, Some(me), "agent_status", &args)
+        tools::call(world, me, "agent_status", &args)
     };
     for name in ["fix the parser", id.short()] {
         let said = status(world, name);
@@ -290,8 +334,32 @@ fn it_reaches_sub_agents_and_hears_their_questions_once() -> Result<(), String> 
     let world = app.world_mut();
     assert_eq!(said(world, me).matches("rewrite it?").count(), 1);
     let answer = json!({"choice": "yes"});
-    let answered = tools::call_by(world, Some(me), "answer_question", &answer);
+    let answered = tools::call(world, me, "answer_question", &answer);
     assert!(answered.contains("Answered."), "{answered}");
+    Ok(())
+}
+
+#[test]
+fn a_command_runs_for_33_unless_an_agent_is_named() -> Result<(), String> {
+    #[derive(Resource, Default)]
+    struct Ran(Vec<Entity>);
+    let (mut app, _) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
+    app.init_resource::<Ran>().add_command(
+        "mark",
+        "test",
+        |args: In<CommandArgs>, mut ran: ResMut<Ran>| ran.0.push(args.agent),
+    );
+    let world = app.world_mut();
+    let me = boss(world)?;
+    let api = multiplexer::create(world, "", "api", "")?;
+    // The agent on screen is not taken for the one meant.
+    multiplexer::select(world, 1);
+    let mine = tools::call(world, me, "run_command", &json!({"line": "mark"}));
+    assert!(mine.contains("for agent 33 ("), "{mine}");
+    let named = json!({"line": "mark", "agent": 2});
+    let named = tools::call(world, me, "run_command", &named);
+    assert!(named.contains("for agent 2 (api)"), "{named}");
+    assert_eq!(world.resource::<Ran>().0, [me, api]);
     Ok(())
 }
 

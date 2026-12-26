@@ -1,4 +1,4 @@
-//! The live model's tools: what each is, and what it does in rig.
+//! 33's own tools, spoken or typed to: what each is, and what it does in rig.
 
 use crate::roster;
 use rig_harness::pick::Picker;
@@ -53,7 +53,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
             "Run a requested Rig slash command. Quit, new, resume, update and logout require explicit requests, never goodbyes.",
             json!({
                 "line": text("The command line without its slash, such as `reload`, `plugins`, `model xai/grok-4`."),
-                "agent": {"type": "integer", "description": "The agent it runs for, when it is for a certain one, such as `compact`."},
+                "agent": {"type": "integer", "description": "The agent it runs for; left out, you, agent 33. A command about an agent, such as `compact` or `model`, needs its number: the one on screen when the user says “this”."},
             }),
             &["line"],
         ),
@@ -69,12 +69,6 @@ pub fn definitions() -> Vec<ToolDefinition> {
                 "message": {"type": "integer", "description": "Read this one message, by the number in brackets a list shows, up to 6000 characters a call."},
                 "from": {"type": "integer", "description": "The character to read that message from; 0 if left out. Given alone, it reads the latest message."},
             }),
-            &[],
-        ),
-        tool(
-            "read_instructions",
-            "Read the person's standing instructions for their agents (AGENTS.md): the headings, or the sections that mention a text.",
-            json!({"search": text("A few words; the sections that hold most of them are returned. Left out, the headings are listed.")}),
             &[],
         ),
         tool(
@@ -245,15 +239,9 @@ pub fn conversation(world: &World, agent: Entity) -> Vec<(Cow<'static, str>, Str
     said.filter(|(_, text)| !text.trim().is_empty()).collect()
 }
 
-/// A call of the live voice model, which acts as the person.
-pub fn call(world: &mut World, name: &str, arguments: &Value) -> String {
-    call_by(world, None, name, arguments)
-}
-
-/// A call of the agent `by`, else of the person's voice. Resolve a number
-/// once, at the action boundary. Only screen tools use the shown entity
-/// itself, which may be a child.
-pub fn call_by(world: &mut World, by: Option<Entity>, name: &str, arguments: &Value) -> String {
+/// A call of the agent `by`. Resolve a number once, at the action boundary.
+/// Only screen tools use the shown entity itself, which may be a child.
+pub fn call(world: &mut World, by: Entity, name: &str, arguments: &Value) -> String {
     let number = match arguments.get("agent") {
         Some(value) => match value.as_u64().and_then(|n| usize::try_from(n).ok()) {
             Some(n) => Some(n),
@@ -278,15 +266,7 @@ pub fn call_by(world: &mut World, by: Option<Entity>, name: &str, arguments: &Va
             let Some(number) = number else {
                 return "Nothing closed. An agent number is required.".into();
             };
-            match roster::close(world, number) {
-                Ok(result) => {
-                    if by.is_none() {
-                        crate::plugin::switch_reported(world);
-                    }
-                    result
-                }
-                Err(why) => why,
-            }
+            roster::close(world, number).unwrap_or_else(|why| why)
         }
         "rename_agent" => {
             let Some(number) = number else {
@@ -295,16 +275,10 @@ pub fn call_by(world: &mut World, by: Option<Entity>, name: &str, arguments: &Va
             let name = arguments.get("name").and_then(Value::as_str);
             roster::rename(world, number, name.unwrap_or_default()).unwrap_or_else(|why| why)
         }
-        "switch_agent" => match roster::switch(world, number.unwrap_or_default()) {
-            Ok(result) => {
-                if by.is_none() {
-                    crate::plugin::switch_reported(world);
-                }
-                result
-            }
-            Err(why) => why,
-        },
-        "answer_question" => answer_question(world, by, arguments),
+        "switch_agent" => {
+            roster::switch(world, number.unwrap_or_default()).unwrap_or_else(|why| why)
+        }
+        "answer_question" => answer_question(world, arguments),
         "send_prompt" | "stop_turn" | "read_conversation" | "agent_status" => {
             if name == "stop_turn" && number.is_none() {
                 return format!(
@@ -327,7 +301,7 @@ pub fn call_by(world: &mut World, by: Option<Entity>, name: &str, arguments: &Va
                 },
                 None => agent,
             };
-            if by == Some(agent) && matches!(name, "send_prompt" | "stop_turn") {
+            if by == agent && matches!(name, "send_prompt" | "stop_turn") {
                 return "That agent is you.".into();
             }
             let who = roster::who(world, agent);
@@ -337,11 +311,7 @@ pub fn call_by(world: &mut World, by: Option<Entity>, name: &str, arguments: &Va
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .trim();
-                let sent = match by {
-                    Some(by) => crate::orchestrator::send(world, by, agent, prompt),
-                    None => crate::multiplexer::send(world, agent, prompt),
-                };
-                if let Err(why) = sent {
+                if let Err(why) = crate::orchestrator::send(world, by, agent, prompt) {
                     format!("Not sent to {who}: {why}.")
                 } else {
                     world.insert_resource(roster::LastSent(who.clone()));
@@ -359,12 +329,12 @@ pub fn call_by(world: &mut World, by: Option<Entity>, name: &str, arguments: &Va
         }
         _ => {
             let runs = name == "run_command";
-            let agent = match (number, by) {
-                (Some(_), _) if runs => match roster::resolve(world, number) {
+            let agent = match number {
+                Some(_) if runs => match roster::resolve(world, number) {
                     Ok(agent) => Some(agent),
                     Err(why) => return why,
                 },
-                (None, Some(by)) if runs => Some(by),
+                None if runs => Some(by),
                 _ => world.resource::<ShownAgent>().0,
             };
             let Some(agent) = agent else {
@@ -410,6 +380,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
             if line.is_empty() {
                 return "No command line was given.".to_owned();
             }
+            let who = roster::who(world, agent);
             let mut cursor = world.resource::<Messages<Notice>>().get_cursor_current();
             run_chosen(agent, line.clone()).apply(world);
             let notices = world.resource::<Messages<Notice>>();
@@ -418,7 +389,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
                 true => "rig said nothing yet".to_owned(),
                 false => format!("rig said: {}", tail(&said.join(" | "), 1500)),
             };
-            format!("Ran /{line}; {said}. Call look to see what it opened or changed.")
+            format!("Ran /{line} for {who}; {said}. Call look to see what it opened or changed.")
         }
         "list_commands" => {
             let mut commands = world.query::<(&Name, &SlashCommand)>();
@@ -471,14 +442,6 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
                 _ => format!("None of the {} messages mentions that.", said.len()),
             }
         }
-        "read_instructions" => {
-            let home = RigHome::of(world);
-            let file = home.root().join("AGENTS.md");
-            match std::fs::read_to_string(&file) {
-                Ok(written) => sections(&written, text("search").trim()),
-                Err(why) => format!("{} could not be read: {why}.", file.display()),
-            }
-        }
         "type_text" => {
             let value = text("text");
             let submit = arguments.get("submit").and_then(Value::as_bool) == Some(true);
@@ -522,7 +485,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
     }
 }
 
-fn answer_question(world: &mut World, by: Option<Entity>, arguments: &Value) -> String {
+fn answer_question(world: &mut World, arguments: &Value) -> String {
     let open = roster::questions(world);
     let question = match arguments.get("question") {
         Some(value) => open.iter().find(|q| Some(q.id.as_str()) == value.as_str()),
@@ -539,11 +502,7 @@ fn answer_question(world: &mut World, by: Option<Entity>, arguments: &Value) -> 
             choices.join("\n")
         );
     };
-    let decider = match by {
-        Some(_) => Decider::plugin(crate::orchestrator::NAME),
-        None => Decider::Person,
-    };
-    let result = decide(world, q.entity, decider, arguments);
+    let result = decide(world, q.entity, arguments);
     with_selection(
         world,
         q.root,
@@ -551,7 +510,7 @@ fn answer_question(world: &mut World, by: Option<Entity>, arguments: &Value) -> 
     )
 }
 
-fn decide(world: &mut World, entity: Entity, by: Decider, arguments: &Value) -> String {
+fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
     let Some(ask) = world.get::<Ask>(entity) else {
         return "The question closed.".into();
     };
@@ -588,62 +547,13 @@ fn decide(world: &mut World, entity: Entity, by: Decider, arguments: &Value) -> 
             labels.join(" | ")
         );
     }
+    let by = Decider::plugin(crate::orchestrator::NAME);
     let decided = world
         .get_mut::<Decision>(entity)
         .is_some_and(|mut decision| decision.decide(by, answer.outcome()));
     match decided {
         true => "Answered.".to_owned(),
         false => "The question was already answered.".to_owned(),
-    }
-}
-
-/// The sections of a Markdown text that mention `search`, each under its heading, or with no search its
-/// headings: at most 6000 characters, and a word on what was left out.
-fn sections(written: &str, search: &str) -> String {
-    let mut parts: Vec<(&str, Vec<&str>)> = vec![("(before the first heading)", Vec::new())];
-    for line in written.lines() {
-        match (line.starts_with('#'), parts.last_mut()) {
-            (false, Some((_, body))) => body.push(line),
-            _ => parts.push((line.trim_start_matches('#').trim(), Vec::new())),
-        }
-    }
-    if search.is_empty() {
-        let headings: Vec<&str> = parts.iter().skip(1).map(|(heading, _)| *heading).collect();
-        return format!(
-            "Headings; call again with a search to read a section:\n{}",
-            headings.join("\n")
-        );
-    }
-    // The sections that hold the most of the search's words, the best first: a search need not be a phrase.
-    let wanted = search.to_lowercase();
-    let words: Vec<&str> = wanted
-        .split_whitespace()
-        .filter(|word| word.len() > 2)
-        .collect();
-    let mut found: Vec<(usize, usize, String)> = parts
-        .iter()
-        .enumerate()
-        .filter_map(|(at, (heading, body))| {
-            let text = format!("{heading}\n{}", body.join("\n")).to_lowercase();
-            let hits = words.iter().filter(|word| text.contains(**word)).count();
-            (hits > 0).then(|| {
-                (
-                    hits,
-                    at,
-                    format!("## {heading}\n{}", body.join("\n").trim()),
-                )
-            })
-        })
-        .collect();
-    found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-    let best: Vec<String> = found
-        .into_iter()
-        .take(3)
-        .map(|(_, _, section)| section)
-        .collect();
-    match best.is_empty() {
-        true => format!("No section mentions {search}. Call with no search for the headings."),
-        false => head(&best.join("\n\n"), 6000),
     }
 }
 
