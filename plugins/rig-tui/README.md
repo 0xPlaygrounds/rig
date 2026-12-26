@@ -11,7 +11,9 @@ plugin declares the parts it draws with `app.add_status_part(&item, "Label")`
 `hints::KeyHintsPlugin`, so a user can turn them off; plugins append their
 own keys after them with `app.add_key_hint(KeyHint::new(..))` (`AppKeyHintsExt`). `sticky::StickyPromptPlugin` pins the most recent
 user message scrolled above the top of a transcript pane over its top row, and
-hides it while that message is visible. An app or test that adds the view
+hides it while that message is visible. `fold::FoldPlugin`, off by default and
+named `rig_fold::FoldPlugin` in `settings.toml`, folds long tool output
+([README](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-tui/src/fold)). An app or test that adds the view
 itself adds `TuiPlugins`, the view with such parts.
 
 When no command name matches a leading slash and a word, the editor looks

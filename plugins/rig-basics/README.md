@@ -119,7 +119,8 @@ default. A plugin that needs another adds it when it is missing, as
 `ApprovalPlugin`, and `BudgetPlugin` adds `UsagePlugin`.
 
 With the default `tui` feature, each plugin also draws its part in the
-terminal view; `default-features = false` leaves that out.
+terminal view; `default-features = false, features = ["basics"]` leaves that
+out.
 
 `coding_tools::remote::RemoteHostsPlugin` makes a path written `HOST:PATH` another
 machine's for every tool: `read bench:~/app/src/lib.rs`, `edit` and `write`

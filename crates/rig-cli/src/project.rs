@@ -416,8 +416,10 @@ fn dependencies(
             .collect();
         let named = passed.get(name).into_iter().flatten();
         features.extend(named.map(|&feature| feature.to_owned()));
-        let defaults = inherited.unwrap_or(item).get("default-features");
-        if defaults.and_then(Item::as_bool) != Some(false) {
+        // A member can turn on the defaults its workspace turns off, not the
+        // other way round.
+        let defaults = |item: &Item| item.get("default-features").and_then(Item::as_bool);
+        if defaults(item) == Some(true) || defaults(inherited.unwrap_or(item)) != Some(false) {
             features.insert(DEFAULT.to_owned());
         }
         found.push(Dependency {

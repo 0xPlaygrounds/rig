@@ -179,7 +179,8 @@ toml = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, features = ["v4"], optional = true }
 
-# The hidden desktop's; elsewhere its plugin adds nothing.
+# The hidden desktop's own. Elsewhere its plugin does nothing, and the
+# launcher refuses to turn it on.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = { workspace = true, optional = true }
 png = { version = "0.18", optional = true }
