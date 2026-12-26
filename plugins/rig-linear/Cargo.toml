@@ -1,5 +1,5 @@
 [package]
-name = "rig-issues"
+name = "rig-linear"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
