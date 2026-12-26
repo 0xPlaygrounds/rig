@@ -912,33 +912,18 @@ impl<W: LiveWire> Realtime<W> {
     /// where the provider refused it: it does not wait for itself, but for the results of
     /// the reply that was in the way.
     fn answer(&mut self, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
+        let (free, refused_in) = (self.floor.is_free(), self.refused_in);
+        let again = self.manual && self.floor.is_asked();
         // It would refuse a second request too.
-        if self.generating.is_some() || self.asked {
+        if self.generating.is_some()
+            || self.asked
+            || !(free || again)
+            || (again && refused_in.is_some_and(|reply| self.replies.awaits(reply)))
+        {
             return Ok(());
         }
-        if self.floor.is_free() {
-            self.give(None, out)?;
-        } else if !(self.manual && self.floor.is_asked()) {
-            return Ok(());
-        } else if let Some(reply) = self.refused_in {
-            if self.replies.awaits(reply) {
-                return Ok(());
-            }
-            self.give(Some(reply), out)?;
-        }
-        if std::mem::take(&mut self.owes) {
-            send(out, signal("response.create"))?;
-            self.asked = true;
-        }
-        Ok(())
-    }
-
-    /// Put in the conversation what waited for the provider and the person, or the results
-    /// of one reply `only`.
-    fn give(&mut self, only: Option<u64>, out: &mut Tx<W, LiveEvent>) -> Result<(), ProviderError> {
-        let mut due = self.replies.due(Reply::has_ended);
-        due.retain(|(reply, ..)| only.is_none_or(|only| only == *reply));
-        for (reply, call, output) in due {
+        let due = |reply: &Reply| reply.has_ended() && (free || refused_in == Some(reply.number));
+        for (reply, call, output) in self.replies.due(due) {
             let of = |(_, asked): &(_, &Option<String>)| asked.as_deref() == Some(&*call);
             let command = self.item_errors.pending().rev().find(of);
             let event_id = command.map(|(command, _)| format!("{}-{command}", self.ids.prefix()));
@@ -948,13 +933,35 @@ impl<W: LiveWire> Realtime<W> {
             self.replies.queued(&call, out)?;
             self.owes |= !self.replies.has_waiting_calls(reply);
         }
-        if only.is_some() {
-            return Ok(());
-        }
-        for (event_id, said) in self.written.drain(..) {
+        let written = if free { self.written.len() } else { 0 };
+        for (event_id, said) in self.written.drain(..written) {
             let (event_id, item) = (event_id.as_deref(), ResponseItem::user(said));
             send(out, ConversationCreate { event_id, item })?;
             self.owes = true;
+        }
+        if std::mem::take(&mut self.owes) {
+            send(out, signal("response.create"))?;
+            self.asked = true;
+        }
+        Ok(())
+    }
+
+    /// The provider begins the reply it calls `id`.
+    fn begins(
+        &mut self,
+        id: &str,
+        text_only: bool,
+        out: &mut Tx<W, LiveEvent>,
+    ) -> Result<(), ProviderError> {
+        (self.generating, self.asked, self.skipped) = (Some(id.to_owned()), false, false);
+        (self.owes, self.refused_in) = (false, None);
+        self.floor.answers();
+        if self.replies.of(id).is_none() {
+            self.replies.make_room(out)?;
+        }
+        if let Some(reply) = self.replies.named(id, text_only)? {
+            self.interrupting = false;
+            out.emit(LiveEvent::ReplyStarted { reply })?;
         }
         Ok(())
     }
@@ -1285,14 +1292,14 @@ impl<W: LiveWire> Realtime<W> {
             return Ok(ControlFlow::Continue(()));
         };
         let response_id = event.response_id.as_str();
-        self.skipped &= event.kind.as_str() != "response.created";
         let of = event.response.0.as_ref().map(|of| of.id.as_str());
         let named = of.unwrap_or(response_id);
-        if self.skipped && !named.is_empty() && self.replies.of(named).is_none() {
-            // Its start was skipped: it begins as if that came now.
-            let start = json!({"type": "response.created", "response": {"id": named}});
-            let start = Input::Frame(LiveLane::Control, start.to_string());
-            let _continues = self.advance(now, start, out)?;
+        if self.skipped
+            && event.kind.as_str() != "response.created"
+            && !named.is_empty()
+            && self.replies.of(named).is_none()
+        {
+            self.begins(named, self.text_only, out)?;
         }
         let (reply, mode) = self.replies.output(response_id).unzip();
         let text_only = mode.unwrap_or(self.text_only);
@@ -1353,17 +1360,8 @@ impl<W: LiveWire> Realtime<W> {
                 let Some(response) = event.response.0 else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                (self.generating, self.asked) = (Some(response.id.as_str().to_owned()), false);
-                (self.owes, self.refused_in) = (false, None);
-                self.floor.answers();
                 let text_only = self.text_mode(response.output_modalities.as_ref());
-                if self.replies.of(response.id.as_str()).is_none() {
-                    self.replies.make_room(out)?;
-                }
-                if let Some(reply) = self.replies.named(response.id.as_str(), text_only)? {
-                    self.interrupting = false;
-                    out.emit(LiveEvent::ReplyStarted { reply })?;
-                }
+                self.begins(response.id.as_str(), text_only, out)?;
             }
             // Where the audio is on a track or elsewhere, none is taken from an event.
             _ if output == Some("audio.delta") && W::AUDIO == AudioRoute::Events => {
@@ -1413,14 +1411,12 @@ impl<W: LiveWire> Realtime<W> {
                 mirror = text_only || done;
             }
             "response.function_call_arguments.done" => {
-                let (call, name) = (event.call_id.as_str(), event.name.as_str());
+                let (call, name) = (event.call_id.as_str(), Caller::Client(event.name.as_str()));
                 let arguments = event.arguments.into_owned();
                 // A call is announced once: one without a name waits for the final report.
                 if let Some(reply) = reply
-                    && !(self.terminal_calls && name.is_empty())
-                    && let Some(called) =
-                        self.replies
-                            .announce(reply, call, Caller::Client(name), arguments)?
+                    && !(self.terminal_calls && event.name.as_str().is_empty())
+                    && let Some(called) = self.replies.announce(reply, call, name, arguments)?
                 {
                     out.emit(called)?;
                 }

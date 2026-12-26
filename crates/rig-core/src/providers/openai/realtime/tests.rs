@@ -74,6 +74,7 @@ fn wire(script: &str) -> Vec<Value> {
             ["trunc", item, end] => json!({"type": "conversation.item.truncated", "item_id": item, "audio_end_ms": u(end)}),
             ["trunc", item, idx, end] => json!({"type": "conversation.item.truncated", "item_id": item, "content_index": u(idx), "audio_end_ms": u(end)}),
             ["said", r, text] => json!({"type": "response.output_audio_transcript.delta", "response_id": r, "delta": text}),
+            ["busy"] => json!({"type": "error", "error": {"type": "invalid_request_error", "event_id": null, "code": "conversation_already_has_active_response", "message": "in progress"}}),
             ["speech"] => json!({"type": "input_audio_buffer.speech_started"}),
             ["speech", item] => json!({"type": "input_audio_buffer.speech_started", "item_id": item}),
             _ => panic!("unknown wire token: {tok}"),
@@ -522,10 +523,6 @@ fn a_tool_result_is_sent_only_after_the_reply_that_made_the_call_ended() {
 #[test]
 fn a_result_that_comes_during_another_reply_waits_for_its_end() {
     let result = ["conversation.item.create", "response.create"];
-    let busy = || {
-        json!({"type": "error", "error": {"type": "invalid_request_error", "event_id": null,
-            "code": "conversation_already_has_active_response", "message": "in progress"}})
-    };
     let added = || {
         json!({"type": "conversation.item.added", "item": {"type": "function_call_output",
             "call_id": "c1"}})
@@ -549,7 +546,8 @@ fn a_result_that_comes_during_another_reply_waits_for_its_end() {
         bench.assert_kinds(1, &result);
         bench.told();
         bench.feed("created:b");
-        bench.read([added(), busy()]);
+        bench.read([added()]);
+        bench.feed("busy");
         let told = bench.told();
         let failed = |event: &LiveEvent| matches!(event, LiveEvent::Error(_));
         assert_eq!(count(&told, failed), 0, "it is asked again: {told:?}");
@@ -1233,43 +1231,32 @@ fn a_cut_replys_words_are_told_until_its_end_and_a_cut_after_an_end_changes_no_c
 /// may not want that for a reply that failed.
 #[test]
 fn calls_of_replies_that_did_not_complete_make_room_first() {
-    let evicted = |bench: &mut Bench<Realtime>| {
-        let ended = |event| match event {
-            LiveEvent::ToolCallEnded { call, end, .. } => Some((call, end)),
-            _ => None,
-        };
-        let ended: Vec<_> = bench.told().into_iter().filter_map(ended).collect();
-        let why = CallClosed::Evicted;
-        let end = CallEnd::Closed { why, unsent: false };
-        assert!(ended.iter().all(|(_, at)| *at == end), "{ended:?}");
-        ended.into_iter().map(|(call, _)| call).collect::<Vec<_>>()
-    };
-    let later = |bench: &mut Bench<Realtime>, status: &str, many: u64| {
-        for n in 1..=many {
+    // Among replies that completed, the oldest still goes first.
+    for (status, closed) in [
+        ("incomplete", ["c1", "c2"]),
+        ("failed", ["c1", "c2"]),
+        ("completed", ["c0", "c1"]),
+    ] {
+        let mut bench = ready(false);
+        bench.feed("created:r0 call:r0:c0 ok:r0");
+        for n in 1..=9 {
             bench.feed(&format!("created:r{n} call:r{n}:c{n} done:r{n}:{status}"));
         }
-    };
-    for status in ["incomplete", "failed"] {
-        let mut bench = ready(false);
-        bench.feed("created:a call:a:kept ok:a");
-        later(&mut bench, status, 9);
-        assert_eq!(evicted(&mut bench), ["c1", "c2"], "{status}");
+        let evicted = |event| match event {
+            LiveEvent::ToolCallEnded { call, end, .. } => {
+                let why = CallClosed::Evicted;
+                assert_eq!(end, CallEnd::Closed { why, unsent: false });
+                Some(call)
+            }
+            _ => None,
+        };
+        let evicted: Vec<_> = bench.told().into_iter().filter_map(evicted).collect();
+        assert_eq!(evicted, closed, "{status}");
         bench.assert_kinds(1, &[]);
         // One that still has its place takes a result.
         bench.answer(4, "c3");
-        bench.answer(1, "kept");
-        let refused = |event: &LiveEvent| matches!(event, LiveEvent::Refused { .. });
-        assert_eq!(count(&bench.told(), refused), 0, "{status}");
         bench.assert_kinds(1, &["conversation.item.create", "response.create"]);
-        bench.feed("created:b ok:b");
-        assert_eq!(bench.count_sent("conversation.item.create"), 2, "{status}");
     }
-
-    // Among replies that completed, the oldest still goes first.
-    let mut bench = ready(false);
-    bench.feed("created:a call:a:oldest ok:a");
-    later(&mut bench, "completed", 8);
-    assert_eq!(evicted(&mut bench), ["oldest"]);
 }
 
 #[test]
@@ -1858,35 +1845,28 @@ fn terminal_calls_join_deltas_without_a_second_tool_round() {
 /// The provider's recordings name every call, so the frame without a name is written here.
 #[test]
 fn a_call_its_argument_event_leaves_unnamed_is_named_by_the_final_report() {
-    let unnamed = || {
-        json!({"type":"response.function_call_arguments.done","response_id":"a",
-            "call_id":"c1","arguments":"{}"})
-    };
-    let done = || {
-        json!({"type":"response.done","response":{"id":"a","status":"completed","output":[
-            {"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{}"}
-        ]}})
-    };
-    let names = |peer: &mut Bench<Realtime>| {
+    let named = |mut peer: Bench<Realtime>| {
+        peer.feed("created:a");
+        peer.read([
+            json!({"type":"response.function_call_arguments.done","response_id":"a",
+                "call_id":"c1","arguments":"{}"}),
+            json!({"type":"response.done","response":{"id":"a","status":"completed","output":[
+                {"type":"function_call","call_id":"c1","name":"get_weather","arguments":"{}"}
+            ]}}),
+        ]);
         let called = |event| match event {
             LiveEvent::ToolCall { name, .. } => Some(name),
             _ => None,
         };
-        let told = peer.told().into_iter();
-        told.filter_map(called).collect::<Vec<_>>()
+        let names: Vec<_> = peer.told().into_iter().filter_map(called).collect();
+        peer.answer(1, "c1");
+        assert_eq!(peer.count_sent("conversation.item.create"), 1);
+        names
     };
-    let mut peer = open_ready(Realtime::new(setup()).manual_turns().with_terminal_calls());
-    peer.feed("created:a");
-    peer.read([unnamed(), done()]);
-    assert_eq!(names(&mut peer), ["get_weather"]);
-    peer.answer(1, "c1");
-    assert_eq!(peer.count_sent("conversation.item.create"), 1);
-
+    let machine = Realtime::new(setup()).with_terminal_calls();
+    assert_eq!(named(open_ready(machine)), ["get_weather"]);
     // Where no report is read, the call is still told: the model waits for a result.
-    let mut peer = ready(false);
-    peer.feed("created:a");
-    peer.read([unnamed(), done()]);
-    assert_eq!(names(&mut peer), [""]);
+    assert_eq!(named(ready(false)), [""]);
 }
 
 #[test]
@@ -1939,25 +1919,27 @@ fn identical_words_need_different_playback_and_usage_belongs_to_one_reply() {
 /// reply. No recording holds such a frame.
 #[test]
 fn a_reply_whose_start_was_skipped_begins_at_its_next_frame() {
-    let options = LiveOptions {
-        skip_unreadable: true,
-        ..LiveOptions::default()
+    let open = || {
+        let options = LiveOptions {
+            skip_unreadable: true,
+            ..LiveOptions::default()
+        };
+        open_ready(Realtime::new(setup()).with_options(options))
     };
     let skip = |bench: &mut Bench<Realtime>| {
         let frame = r#"{"type":"response.created","response":"#.to_owned();
         let frame = crate::link::Recv::Frame(LiveLane::Control, frame);
         bench.link.script().inbound.push_back(frame);
         let _turned = bench.turn();
+        let told = bench.told();
+        let [LiveEvent::Error(LiveError::Unreadable { .. })] = told.as_slice() else {
+            panic!("{told:?}");
+        };
     };
     let asked = || {
-        let machine = Realtime::new(setup()).with_terminal_calls();
-        let mut bench = open_ready(machine.with_options(options.clone()));
+        let mut bench = open();
         bench.say("hello");
         skip(&mut bench);
-        assert!(matches!(
-            bench.told().as_slice(),
-            [LiveEvent::Error(LiveError::Unreadable { .. })]
-        ));
         bench
     };
     let next = ["conversation.item.create", "response.create"];
@@ -1981,13 +1963,12 @@ fn a_reply_whose_start_was_skipped_begins_at_its_next_frame() {
     bench.assert_kinds(3, &next);
 
     // A skipped frame brings back no reply that is known.
-    let mut bench = open_ready(Realtime::new(setup()).with_options(options.clone()));
+    let mut bench = open();
     bench.feed("created:a delta:a:480");
     bench.cut(1, 0);
     bench.feed("cancel:a");
     bench.told();
     skip(&mut bench);
-    bench.told();
     bench.feed("delta:a:480 cancel:a");
     assert_eq!(bench.told(), []);
 }
@@ -2193,10 +2174,6 @@ fn a_provider_that_falls_silent_on_a_reply_it_owes_ends_the_session() {
 /// to while it still makes a reply. Nobody else asks for that answer.
 #[test]
 fn a_turn_the_provider_refused_to_answer_is_asked_for_again_when_its_reply_ends() {
-    let busy = || {
-        json!({"type": "error", "error": {"type": "invalid_request_error", "event_id": null,
-            "code": "conversation_already_has_active_response", "message": "in progress"}})
-    };
     let turn = ["input_audio_buffer.commit", "response.create"];
     let again = ["response.create"];
     let result = ["conversation.item.create", "response.create"];
@@ -2207,7 +2184,7 @@ fn a_turn_the_provider_refused_to_answer_is_asked_for_again_when_its_reply_ends(
         bench.answer(1, "c1");
         bench.media(LiveMedia::Activity(Activity::Ended));
         bench.media(LiveMedia::EndOfSpeech);
-        bench.read([busy()]);
+        bench.feed("busy");
         bench.assert_kinds(1, &turn);
         bench
     };

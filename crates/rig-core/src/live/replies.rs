@@ -165,7 +165,7 @@ pub struct ReplyUsage {
 
 #[derive(Default)]
 pub(crate) struct Reply {
-    number: u64,
+    pub(crate) number: u64,
     /// The provider's name for it, where it gave one.
     key: Option<String>,
     text_only: bool,

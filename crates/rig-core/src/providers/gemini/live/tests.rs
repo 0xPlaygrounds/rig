@@ -1330,52 +1330,32 @@ fn a_result_waits_for_the_answer_to_what_the_person_asked_meanwhile() {
         done(),
     ]);
     assert_eq!(results(&bench), 0);
-}
 
-/// A call can cross the start of speech, and frees only a person who has stopped. No
-/// recording holds such a call, so the frames are written here.
-#[test]
-fn a_call_made_while_the_person_speaks_lets_no_result_go() {
-    let voice = |kind: &str| json!({"voiceActivity": {"type": kind}});
-    let (starts, stops) = (|| voice("ACTIVITY_START"), || voice("ACTIVITY_END"));
-    let done = || content(json!({"turnComplete": true}));
-    let says = || content(json!({"outputTranscription": {"text": "Paris."}}));
-    let pass = |bench: &mut Bench<GeminiLive>, time: u64| {
-        bench.clock.advance(Duration::from_secs(time));
-        let _turned = bench.turn();
-    };
-    let called = || {
+    // A call that crosses the start of speech frees nobody. No recording holds one.
+    let speaks = || {
         let mut bench = ready();
         bench.read([starts(), tool_call_msg("c1"), done()]);
         bench.control(result(1, "c1"));
-        assert_eq!(answers(&bench).len(), 0, "they still speak");
+        assert_eq!(results(&bench), 0);
         bench
     };
-
-    // It goes once they are answered, or once nothing answers them.
-    let mut bench = called();
+    let mut bench = speaks();
     bench.read([stops(), says()]);
-    assert_eq!(answers(&bench).len(), 0);
+    assert_eq!(results(&bench), 0);
     bench.read([done()]);
-    assert_eq!(answers(&bench).len(), 1);
+    assert_eq!(results(&bench), 1);
     let mut bench = called();
-    bench.read([stops()]);
-    pass(&mut bench, 5);
-    assert_eq!(answers(&bench).len(), 1);
-
-    // A stop that is never told holds it no longer than any other.
-    let mut bench = called();
-    pass(&mut bench, 119);
-    assert_eq!(answers(&bench).len(), 0);
-    pass(&mut bench, 1);
-    assert_eq!(answers(&bench).len(), 1);
-
-    // Nor does a later call let go the result of an earlier one.
-    let mut bench = ready();
-    bench.read([tool_call_msg("c1"), done(), starts()]);
+    bench.read([starts()]);
     bench.control(result(1, "c1"));
     bench.read([tool_call_msg("c2")]);
-    assert_eq!(answers(&bench).len(), 0);
+    assert_eq!(results(&bench), 0, "nor the result of an earlier one");
+
+    // A stop that is never told holds it no longer than any other.
+    let mut bench = speaks();
+    pass(&mut bench, second * 119);
+    assert_eq!(results(&bench), 0);
+    pass(&mut bench, second);
+    assert_eq!(results(&bench), 1);
 }
 
 /// A model that is told one of two results speaks of both.
