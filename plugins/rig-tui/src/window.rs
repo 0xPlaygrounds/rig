@@ -128,9 +128,13 @@ fn install(app: &mut App) {
         primary_window: Some(Window {
             title: "rig".into(),
             ime_enabled: true,
-            // On Wayland, waiting for the screen would stop Rig and its agents while the window is out
-            // of sight. A frame is made only when there is something new.
-            present_mode: PresentMode::AutoNoVsync,
+            // A Wayland compositor asks for no pictures of a window out of sight, and waiting to be
+            // asked stops the whole app, its agents too.
+            present_mode: if cfg!(target_os = "linux") {
+                PresentMode::Mailbox
+            } else {
+                PresentMode::default()
+            },
             ..Default::default()
         }),
         // Another plugin's window beside it does not keep Rig running.
