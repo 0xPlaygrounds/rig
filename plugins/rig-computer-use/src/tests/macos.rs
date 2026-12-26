@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -14,6 +14,7 @@ use objc2_core_foundation::{CGPoint, CGRect};
 use objc2_core_graphics::{
     CGEvent, CGEventTapLocation, CGEventType, CGMainDisplayID, CGMouseButton,
 };
+use rig_harness::rig_tools::process::Process;
 use rig_harness_test_support::scratch_dir;
 use serde_json::json;
 
@@ -176,7 +177,7 @@ fn a_mac_is_used_until_someone_touches_it() {
     let rig = in_a_terminal(&scratch, &[format!("RIG_FOX_TOLD={}", told.display())]);
     calls_33(&Host, &person, ("mac", &told), &nudge);
     // Its terminal goes, and she with it.
-    assert!(rig.is_some_and(|mut rig| rig.kill().is_ok() && rig.wait().is_ok()));
+    assert!(rig.is_some_and(|mut rig| rig.kill().is_ok()));
     until("her to go", || fox(&camera(&Host)).is_none().then_some(()));
     run(&Host, "/usr/bin/killall", &["-KILL", "TextEdit"]);
     fs::remove_dir_all(&scratch).ok();
@@ -207,9 +208,9 @@ fn what_the_fox_costs() {
             println!("{} runs as {found}", example.display());
             found.lines().next()?.trim().parse().ok()
         };
-        costs(kind, &start, &scratch.join("stalls"), &pid);
+        costs(&Host, kind, &start, &scratch.join("stalls"), &pid);
         if let Some(rig) = lock(&rig).as_mut() {
-            assert!(rig.kill().is_ok() && rig.wait().is_ok());
+            assert!(rig.kill().is_ok());
         }
         thread::sleep(Duration::from_secs(2));
         fs::remove_dir_all(&scratch).ok();
@@ -217,18 +218,20 @@ fn what_the_fox_costs() {
 }
 
 /// The example in a terminal, as Rig runs on a Mac.
-fn in_a_terminal(scratch: &Path, keeps: &[String]) -> Option<Child> {
+fn in_a_terminal(scratch: &Path, keeps: &[String]) -> Option<Process> {
     let line = format!(
         "stty rows 40 cols 120; RIG_HOME='{}' {} exec '{}'",
         scratch.join("home").display(),
         keeps.join(" "),
         example().display()
     );
-    let started = Command::new("/usr/bin/script")
+    let mut command = Command::new("/usr/bin/script");
+    command
         .args(["-q", "/dev/null", "/bin/sh", "-c", &line])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .spawn();
+        .stderr(Stdio::null());
+    let started = Process::start_with_stdio(command);
     assert!(started.is_ok(), "{:?}", started.err());
     started.ok()
 }

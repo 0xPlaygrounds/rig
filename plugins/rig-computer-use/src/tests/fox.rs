@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use super::agent::{camera, fox, keep};
+use super::agent::{camera, fox, keep, run};
 use super::until;
 use crate::input::{Button, Input, chord};
 use crate::screen::{Picture, lock, rows};
@@ -85,19 +85,26 @@ impl Told<'_> {
         serde_json::from_str(&text).unwrap_or_default()
     }
 
+    fn list(&self, name: &str) -> Vec<String> {
+        let list = self.read().get(name).cloned().unwrap_or_default();
+        serde_json::from_value(list).unwrap_or_default()
+    }
+
     /// What was said to agent 33.
     fn said(&self) -> Vec<String> {
-        serde_json::from_value(self.read()["said"].take()).unwrap_or_default()
+        self.list("said")
     }
 
     /// How each turn ended.
     fn ended(&self) -> Vec<String> {
-        serde_json::from_value(self.read()["ended"].take()).unwrap_or_default()
+        self.list("ended")
     }
 
     fn output(&self, id: &str) -> String {
-        self.read()["outputs"][id]
-            .as_str()
+        let read = self.read();
+        let output = read.get("outputs").and_then(|outputs| outputs.get(id));
+        output
+            .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned()
     }
@@ -210,7 +217,13 @@ pub fn calls_33(
 
 /// Prints what a run of the example costs, which `start` starts with these variables, and checks that
 /// it does nothing at rest. `pid` finds its process by one of them.
-pub fn costs(kind: &str, start: &dyn Fn(&[String]), stalls: &Path, pid: &dyn Fn() -> Option<u32>) {
+pub fn costs(
+    host: &Host,
+    kind: &str,
+    start: &dyn Fn(&[String]),
+    stalls: &Path,
+    pid: &dyn Fn() -> Option<u32>,
+) {
     start(&[format!("RIG_FOX_STALLS={}", stalls.display())]);
     let mut told = String::new();
     for _ in 0..300 {
@@ -222,9 +235,9 @@ pub fn costs(kind: &str, start: &dyn Fn(&[String]), stalls: &Path, pid: &dyn Fn(
     }
     let pid = pid().unwrap_or_default();
     thread::sleep(Duration::from_secs(3));
-    let (before, memory) = used(pid);
+    let (before, memory) = used(host, pid);
     thread::sleep(Duration::from_secs(15));
-    let idle = used(pid).0.saturating_sub(before);
+    let idle = used(host, pid).0.saturating_sub(before);
     println!("costs of {kind}: {told}, idle {idle:?} in 15 s, {memory}");
     assert!(!told.is_empty() && !memory.is_empty(), "{kind} did not run");
     assert!(
@@ -234,12 +247,7 @@ pub fn costs(kind: &str, start: &dyn Fn(&[String]), stalls: &Path, pid: &dyn Fn(
 }
 
 /// The processor time a process used so far, and its memory.
-fn used(pid: u32) -> (Duration, String) {
-    let ran = |program: &str, args: &[&str]| {
-        let ran = std::process::Command::new(program).args(args).output();
-        ran.map(|ran| String::from_utf8_lossy(&ran.stdout).into_owned())
-            .unwrap_or_default()
-    };
+fn used(host: &Host, pid: u32) -> (Duration, String) {
     if cfg!(target_os = "linux") {
         let read = |file: &str| fs::read_to_string(format!("/proc/{pid}/{file}"));
         let stat = read("stat").unwrap_or_default();
@@ -257,12 +265,12 @@ fn used(pid: u32) -> (Duration, String) {
         return (Duration::from_millis(ticks * 10), memory.join(", "));
     }
     let pid = pid.to_string();
-    let told = ran("/bin/ps", &["-o", "time=,rss=", "-p", &pid]);
+    let told = run(host, "/bin/ps", &["-o", "time=,rss=", "-p", &pid]);
     let mut told = told.split_whitespace();
     // Minutes, seconds and hundredths.
     let time = told.next().unwrap_or_default().split(':');
     let time = time.fold(0.0, |sum, part| sum * 60.0 + part.parse().unwrap_or(0.0));
-    let footprint = ran("/usr/bin/vmmap", &["-summary", &pid]);
+    let footprint = run(host, "/usr/bin/vmmap", &["-summary", &pid]);
     let footprint = footprint
         .lines()
         .find(|line| line.starts_with("Physical footprint:"));

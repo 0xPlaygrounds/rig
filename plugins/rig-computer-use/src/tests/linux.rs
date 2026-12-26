@@ -530,7 +530,7 @@ fn what_the_fox_costs() {
             });
             running.next()?.file_name().to_str()?.parse().ok()
         };
-        costs(kind, &start, &stalls, &pid);
+        costs(&desktop.desk().host, kind, &start, &stalls, &pid);
         fs::remove_dir_all(&scratch).ok();
     }
 }
