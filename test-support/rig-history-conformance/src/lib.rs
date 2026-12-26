@@ -1569,22 +1569,6 @@ fn payloads(history: &[Message]) -> Vec<(&'static str, Vec<String>)> {
 /// it changes a call's arguments: the request then carries the value the
 /// store holds, never the stale item.
 pub fn h10_persistence<F: HistoryFixture>(fixture: &F) {
-    fn sorted(value: Value) -> Value {
-        match value {
-            Value::Object(fields) => {
-                let mut fields: Vec<_> = fields.into_iter().collect();
-                fields.sort_by(|left, right| left.0.cmp(&right.0));
-                Value::Object(
-                    fields
-                        .into_iter()
-                        .map(|(key, value)| (key, sorted(value)))
-                        .collect(),
-                )
-            }
-            Value::Array(values) => Value::Array(values.into_iter().map(sorted).collect()),
-            value => value,
-        }
-    }
     for mode in MODES {
         let Some(turn) = turn_of(fixture, Shape::Rich, mode) else {
             continue;
@@ -1593,7 +1577,7 @@ pub fn h10_persistence<F: HistoryFixture>(fixture: &F) {
         let stored = serde_json::to_value(Message::Assistant(turn)).expect("a turn serializes");
         for loaded in [
             stored.clone(),
-            sorted(stored.clone()),
+            rig_core::json_utils::canonical(stored.clone()),
             numbers(stored.clone(), Numbers::ThroughF64),
             numbers(stored, Numbers::WholeAsFloat),
         ] {

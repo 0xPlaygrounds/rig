@@ -603,25 +603,8 @@ fn a_store_that_reorders_keys_keeps_the_native() {
         ),
     ))
     .with_native(json!({"type": "function_call", "id": "c1"}));
-    fn sorted(value: serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(fields) => {
-                let mut fields: Vec<_> = fields.into_iter().collect();
-                fields.sort_by(|left, right| left.0.cmp(&right.0));
-                serde_json::Value::Object(
-                    fields
-                        .into_iter()
-                        .map(|(key, value)| (key, sorted(value)))
-                        .collect(),
-                )
-            }
-            serde_json::Value::Array(values) => {
-                serde_json::Value::Array(values.into_iter().map(sorted).collect())
-            }
-            value => value,
-        }
-    }
-    let stored = sorted(serde_json::to_value(&block).expect("serializes"));
+    let mut stored = serde_json::to_value(&block).expect("serializes");
+    stored.sort_all_objects();
     let loaded: AssistantContent = serde_json::from_value(stored).expect("loads");
     assert!(loaded.native_item().is_some(), "{loaded:?}");
 }

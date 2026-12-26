@@ -166,21 +166,9 @@ fn compare_integer_float(integer: i128, float: f64) -> Option<Ordering> {
 
 /// `value` with lexicographically sorted object keys at every depth,
 /// independent of serde_json's `preserve_order` feature. Array order is retained.
-pub fn canonical(value: serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<_> = map.into_iter().collect();
-            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
-            let entries = entries
-                .into_iter()
-                .map(|(key, value)| (key, canonical(value)));
-            serde_json::Value::Object(entries.collect())
-        }
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.into_iter().map(canonical).collect())
-        }
-        other => other,
-    }
+pub fn canonical(mut value: serde_json::Value) -> serde_json::Value {
+    value.sort_all_objects();
+    value
 }
 
 /// Serializes borrowed fields in key order. The wrapper determines how

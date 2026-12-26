@@ -370,8 +370,8 @@ scylla = "1"
 schemars = "1"
 serde = "1.0.181"
 serde_yaml = "0.9"
-# 1.0.54: the `float_roundtrip` feature.
-serde_json = "1.0.54"
+# 1.0.129: `Value::sort_all_objects` for canonical JSON.
+serde_json = "1.0.129"
 safetensors = "0.8"
 sha2 = "0.11.1"
 signal-hook = "0.4.6"
