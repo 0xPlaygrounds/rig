@@ -13,7 +13,7 @@ Two optional plugins that let agents use graphical programs:
 Both take the same actions: `open`, `look`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `focus`, `steps` and
 `close`. Each answers with the screen once it changed and held still, so the agent need not guess how long
 a page takes. A key is down for 50 ms, or `hold_ms`, so that games see it; `hold` keeps keys such as `ctrl` or
-`space` down during a mouse act and always lets go; `steps` does up to five acts in one call, stopping if another
+`space` down during a mouse act and always lets go; `steps` does up to ten acts in one call, stopping if another
 window comes to the front or a place that should be `unchanged` is not; and `look` enlarges a `region`.
 
 ## Your computer

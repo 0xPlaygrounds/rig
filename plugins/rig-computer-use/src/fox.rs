@@ -47,7 +47,7 @@ impl Mood {
         match self {
             Self::Looking => [120.0, 200.0, 255.0, 0.75],
             Self::Acting => [255.0, 150.0, 40.0, 0.95],
-            Self::Thinking => [150.0, 130.0, 255.0, 0.45],
+            Self::Thinking => [150.0, 130.0, 255.0, 0.7],
             Self::Stopped => [255.0, 60.0, 60.0, 0.95],
         }
     }

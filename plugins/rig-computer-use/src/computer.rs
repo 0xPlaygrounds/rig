@@ -33,7 +33,7 @@ const ABOUT: &str = "The user's own computer: their screen, mouse, keyboard, win
     picture of the screen once it settled, and the windows on all workspaces; `focus` goes to one. Look before \
     you type: keys go to the window in front, and the focus may follow the mouse. A click, drag, move or scroll is \
     based on the last picture, so only one of them fits in a reply; keys and text may go together, and `steps` \
-    runs a few acts whose places you can already tell. When they touch the mouse or keyboard your turn ends. You \
+    runs up to ten acts whose places you can already tell. When they touch the mouse or keyboard your turn ends. You \
     have it until your turn ends; `close` gives it back sooner. One agent has it at a time. The small fox in the \
     corner is yours, not something on their screen.";
 
