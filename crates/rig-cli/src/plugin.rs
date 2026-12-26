@@ -54,9 +54,8 @@ pub const USAGE: &str =
                          own choice, which `enable` of the branch brings back.
                          `disable` also takes out a name nothing provides.
                          The agent holds only the plugins on, so the next
-                         start, or /reload, rebuilds it: only the generated
-                         crate compiles again, and a plugin's own crate the
-                         first time it is on.
+                         start, or /reload, rebuilds it. Plugins sharing a
+                         crate rebuild together when its features change.
   rig plugin new <name>  Make a plugin crate in RIG_HOME/plugins/<name> and add
                          it to [[plugins.extra]]; the next start, or /reload,
                          builds it.

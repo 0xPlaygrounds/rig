@@ -65,8 +65,8 @@ A headless run does not pick up a new launcher
 plugin crate changed, and restarts it on the same session.
 
 The agent holds only the plugins that are on, so turning one on or off
-rebuilds it. Only the generated crate compiles again, and a plugin's own
-crate the first time it is on. Turning the terminal view on or off also
+rebuilds it. Plugins sharing a crate rebuild together when its features
+change. Turning the terminal view on or off also
 rebuilds `rig-basics` and what depends on it, since it changes that crate's
 `tui` feature.
 
