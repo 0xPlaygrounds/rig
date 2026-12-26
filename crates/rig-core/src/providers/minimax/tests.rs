@@ -6,7 +6,9 @@ use crate::http_client::multipart::PartContent;
 use crate::providers::minimax::voice_clone::{
     CloneAudio, VoiceClone, VoiceCloneRequest, VoiceClones,
 };
-use crate::providers::openai::wire::{MINIMAX, MINIMAX_CHINA, OPENAI, OpenAIConfig};
+use crate::providers::openai::wire::{
+    Images, MINIMAX, MINIMAX_CHINA, OPENAI, OpenAIConfig, Speech,
+};
 use crate::test_utils::{RecordingHttpClient, json_body};
 use crate::wire::{Body, Mode, Wire};
 
@@ -54,14 +56,13 @@ async fn image_requests_validation_and_decoding() {
     use crate::image_generation::ImageGenerationRequest;
     use crate::providers::minimax::{IMAGE_01, IMAGE_01_LIVE};
 
-    let wire = || minimax().image_generation(IMAGE_01);
+    let wire = || Images::new(minimax(), IMAGE_01);
     let request = || {
         ImageGenerationRequest::new("a lighthouse")
             .width(1024)
             .height(768)
     };
-    let encoded = OpenAIConfig::with_key(&MINIMAX_CHINA, "key")
-        .image_generation(IMAGE_01)
+    let encoded = Images::new(OpenAIConfig::with_key(&MINIMAX_CHINA, "key"), IMAGE_01)
         .encode(request(), Mode::Unary)
         .expect("encodes");
     assert_eq!(
@@ -101,8 +102,7 @@ async fn image_requests_validation_and_decoding() {
             Mode::Unary,
         )
         .expect("in range");
-    let live = minimax()
-        .image_generation(IMAGE_01_LIVE)
+    let live = Images::new(minimax(), IMAGE_01_LIVE)
         .encode(ImageGenerationRequest::new("a lighthouse"), Mode::Unary)
         .expect("live");
     assert!(json_body(&live.request).get("width").is_none());
@@ -144,7 +144,7 @@ async fn a_speech_request_nests_the_voice_and_decodes_hex_audio() {
     use crate::audio_generation::AudioGenerationRequest;
     use crate::providers::minimax::SPEECH_2_8_HD;
 
-    let wire = || minimax().audio_generation(SPEECH_2_8_HD);
+    let wire = || Speech::new(minimax(), SPEECH_2_8_HD);
     let request = || {
         AudioGenerationRequest::new("Hello", "English_Graceful_Lady")
             .speed(1.25)

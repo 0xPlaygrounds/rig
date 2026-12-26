@@ -11,7 +11,8 @@ use crate::model::ModelList;
 use crate::providers::openai::decisions::{Decisions, post_request};
 use crate::providers::openai::responses_api::wire::Responses;
 use crate::providers::openai::wire::{
-    Chat, Embeddings, Images, OpenAIConfig, OpenAiWire, Rerank, Speech, Transcriptions,
+    Chat, Embeddings, Images, Models, OpenAIConfig, OpenAiWire, Rerank, Speech, Transcriptions,
+    Verify,
 };
 
 http_client!(
@@ -54,27 +55,27 @@ impl OpenAI {
 
     /// The embedding model for `model`, `ndims` wide when set.
     pub fn embedding(&self, model: impl Into<String>, ndims: Option<usize>) -> Model<Embeddings> {
-        self.model(self.config.embedding(model, ndims))
+        self.model(Embeddings::new(self.config.clone(), model, ndims))
     }
 
     /// The rerank model for `model`.
     pub fn rerank(&self, model: impl Into<String>) -> Model<Rerank> {
-        self.model(self.config.rerank(model))
+        self.model(Rerank::new(self.config.clone(), model))
     }
 
     /// The transcription model for `model`.
     pub fn transcription(&self, model: impl Into<String>) -> Model<Transcriptions> {
-        self.model(self.config.transcription(model))
+        self.model(Transcriptions::new(self.config.clone(), model))
     }
 
     /// The image-generation model for `model`.
     pub fn image_generation(&self, model: impl Into<String>) -> Model<Images> {
-        self.model(self.config.image_generation(model))
+        self.model(Images::new(self.config.clone(), model))
     }
 
     /// The speech model for `model`.
     pub fn audio_generation(&self, model: impl Into<String>) -> Model<Speech> {
-        self.model(self.config.audio_generation(model))
+        self.model(Speech::new(self.config.clone(), model))
     }
 
     /// The Decisions model for `model`: `POST .../decisions`.
@@ -103,12 +104,12 @@ impl OpenAI {
 
     /// The models this provider serves, every page followed.
     pub async fn list_models(&self) -> Result<ModelList, ProviderError> {
-        self.model(self.config.models()).list().await
+        self.model(Models::new(self.config.clone())).list().await
     }
 
     /// Check that the provider accepts the configured credential. A 401 or
     /// 403 reply is [`ProviderError::InvalidAuthentication`].
     pub async fn verify(&self) -> Result<(), ProviderError> {
-        self.model(self.config.verify()).verify().await
+        self.model(Verify::new(self.config.clone())).verify().await
     }
 }

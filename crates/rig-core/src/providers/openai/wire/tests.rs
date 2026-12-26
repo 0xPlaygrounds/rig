@@ -254,14 +254,12 @@ fn the_chatgpt_session_id_is_the_cache_key() {
 fn a_dialect_without_a_verify_endpoint_refuses_to_invent_one() {
     use crate::wire::{Mode, Wire};
     assert!(
-        OpenAIConfig::with_key(&PERPLEXITY, "k")
-            .verify()
+        Verify::new(OpenAIConfig::with_key(&PERPLEXITY, "k"))
             .encode((), Mode::Unary)
             .is_err()
     );
     assert!(
-        OpenAIConfig::new("k")
-            .verify()
+        Verify::new(OpenAIConfig::new("k"))
             .encode((), Mode::Unary)
             .is_ok()
     );
@@ -516,9 +514,12 @@ fn a_debug_printed_request_hides_the_key_it_sends() {
             bearer.as_str(),
         ),
         (
-            OpenAIConfig::with_key(&copilot::DIALECT, KEY)
-                .embedding(copilot::TEXT_EMBEDDING_3_SMALL, None)
-                .encode(texts(), Mode::Unary),
+            Embeddings::new(
+                OpenAIConfig::with_key(&copilot::DIALECT, KEY),
+                copilot::TEXT_EMBEDDING_3_SMALL,
+                None,
+            )
+            .encode(texts(), Mode::Unary),
             "authorization",
             bearer.as_str(),
         ),

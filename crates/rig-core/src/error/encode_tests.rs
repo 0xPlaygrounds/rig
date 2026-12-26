@@ -11,7 +11,9 @@ use crate::providers::cohere::CohereConfig;
 use crate::providers::gemini::{GeminiConfig, VerifyKey, completion::GenerateContent};
 use crate::providers::ollama::OllamaConfig;
 use crate::providers::openai::OpenAIConfig;
-use crate::providers::openai::wire::{GROQ, LLAMACPP, OPENAI, PERPLEXITY};
+use crate::providers::openai::wire::{
+    Embeddings, GROQ, LLAMACPP, OPENAI, PERPLEXITY, Rerank, Verify,
+};
 use crate::providers::voyageai::VoyageAiConfig;
 use crate::wire::{Mode, Wire};
 
@@ -133,15 +135,14 @@ fn provider_encode_failures_classify_as_request_building() {
         (
             "openai embeddings",
             failure(
-                openai
-                    .embedding("text-embedding-3-small", None)
+                Embeddings::new(openai, "text-embedding-3-small", None)
                     .encode(vec!["a".into()], Mode::Unary),
             ),
             "RequestError: invalid uri character",
         ),
         (
             "openai rerank without the endpoint",
-            failure(perplexity.rerank("m").encode(
+            failure(Rerank::new(perplexity.clone(), "m").encode(
                 crate::operation::RerankRequest {
                     query: "q".into(),
                     documents: vec!["d".into()],
@@ -152,7 +153,7 @@ fn provider_encode_failures_classify_as_request_building() {
         ),
         (
             "openai verify without the endpoint",
-            failure(perplexity.verify().encode((), Mode::Unary)),
+            failure(Verify::new(perplexity).encode((), Mode::Unary)),
             "RequestError: perplexity offers no endpoint that checks a credential without \
              consuming tokens",
         ),

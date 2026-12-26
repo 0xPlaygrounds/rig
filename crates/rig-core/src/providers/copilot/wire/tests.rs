@@ -2,6 +2,7 @@ use super::*;
 use crate::completion::CompletionRequest;
 use crate::message::Message;
 use crate::operation::Completion;
+use crate::providers::openai::wire::Embeddings;
 use crate::test_utils::{RecordingHttpClient, json_body};
 use crate::wire::secret::tests::a_config_reloads_without_its_credential;
 use crate::wire::{Mode, Wire};
@@ -222,7 +223,7 @@ async fn embeddings_wire_folds_reply_and_sends_resolved_width() {
         "Streaming responses arrive incrementally instead of all at once.".to_owned(),
         "Embeddings turn text into numeric vectors for similarity search.".to_owned(),
     ];
-    let wire = copilot().embedding(super::super::TEXT_EMBEDDING_3_SMALL, None);
+    let wire = Embeddings::new(copilot(), super::super::TEXT_EMBEDDING_3_SMALL, None);
     let encoded_small = json_body(
         &wire
             .encode(vec!["one".to_owned()], Mode::Unary)
@@ -234,7 +235,7 @@ async fn embeddings_wire_folds_reply_and_sends_resolved_width() {
         encoded_small["model"],
         serde_json::json!("text-embedding-3-small")
     );
-    let ada = copilot().embedding(super::super::TEXT_EMBEDDING_ADA_002, None);
+    let ada = Embeddings::new(copilot(), super::super::TEXT_EMBEDDING_ADA_002, None);
     assert!(
         json_body(
             &ada.encode(vec!["one".to_owned()], Mode::Unary)
