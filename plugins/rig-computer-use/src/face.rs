@@ -335,6 +335,8 @@ fn come_and_go(
             commands.entity(window).despawn();
         }
         if face.fox.is_some() || face.ours {
+            // An agent that waits for the line goes on.
+            face.close(None);
             let host = face.host.clone();
             *face = Face::new(host);
         }

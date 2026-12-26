@@ -232,7 +232,12 @@ fn watch(log: &Log, wake: Wake) {
             let busy = apart > 0;
             thread::sleep(Duration::from_millis(if busy { apart } else { 100 }));
             if busy {
-                fs::write(&count, frames.load(Ordering::Relaxed).to_string()).ok();
+                // Whole at once: half of it would be read as another number.
+                let new = count.with_extension("new");
+                let now = frames.load(Ordering::Relaxed).to_string();
+                fs::write(&new, now)
+                    .and_then(|()| fs::rename(&new, &count))
+                    .ok();
             }
             if busy || order.exists() {
                 wake.wake();

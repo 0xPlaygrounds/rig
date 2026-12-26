@@ -110,9 +110,11 @@ impl<'a> Child<'a> {
     /// How many frames it does in three seconds while it is `busy`, which asks for ten a second, or
     /// has a `stream` of what is new.
     fn frames(&self, how: &str) -> usize {
+        let file = self.dir.join("frames");
         let count = || {
-            let read = fs::read_to_string(self.dir.join("frames")).unwrap_or_default();
-            read.parse::<usize>().unwrap_or_default()
+            until("a count", || {
+                fs::read_to_string(&file).ok()?.parse::<usize>().ok()
+            })
         };
         self.order(how);
         sleep(Duration::from_millis(500));
@@ -407,7 +409,11 @@ fn types(desktop: &Desktop, note: &Program, rig: &Child) {
     };
     saves();
 
-    // Her key is held as the line opens, and is let go of late.
+    // Her key is held as the line opens, and is let go of late. As on a person's desktop it is the
+    // compositor's own, which hands it to no program.
+    rig.sway(&["bindsym Mod4+space nop"]);
+    rig.presses("super+space");
+    saves();
     let held = chord("super+space").unwrap_or_default();
     let came = rig.after(
         || {
@@ -429,6 +435,8 @@ fn types(desktop: &Desktop, note: &Program, rig: &Child) {
         &["wrote", "focused false"],
     );
     assert!(came.contains("wrote ab c\n"), "{came}");
+    // Nothing of it, nor of the held key, went to the window below.
+    saves();
     // A held key types again and again, and goes up with the focus.
     rig.after(|| rig.click(CORNER), &["focused true"]);
     let a = chord("a").unwrap_or_default();
