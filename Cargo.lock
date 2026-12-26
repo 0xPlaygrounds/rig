@@ -14281,6 +14281,7 @@ dependencies = [
  "objc2-screen-capture-kit",
  "parley",
  "png",
+ "raw-window-handle",
  "rig-core",
  "rig-harness",
  "rig-harness-test-support",
@@ -14294,6 +14295,7 @@ dependencies = [
  "wayland-protocols-misc",
  "wayland-protocols-wlr",
  "wayland-scanner",
+ "winit",
  "xkbcommon-dl",
 ]
 

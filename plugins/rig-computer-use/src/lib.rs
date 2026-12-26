@@ -101,6 +101,8 @@ impl Plugin for FoxPlugin {
             use rig_harness::prelude::AppCliExt as _;
             if app.runs_front(rig_tui::FRONT) {
                 face::add(app, system::Host::own());
+                #[cfg(target_os = "linux")]
+                system::toy::add(app, system::Host::own());
             }
         }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
