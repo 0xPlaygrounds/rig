@@ -164,6 +164,14 @@ exclude = [
     # Only the generated changelogs remain.
     "crates/rig-vad",
     "crates/rig-tungstenite",
+    "crates/rig-helixdb",
+    "crates/rig-milvus",
+    "crates/rig-mongodb",
+    "crates/rig-neo4j",
+    "crates/rig-qdrant",
+    "crates/rig-s3vectors",
+    "crates/rig-scylladb",
+    "crates/rig-vectorize",
     # A prototype built as a user plugin, in a workspace of its own for now.
     "plugins/rig-voice",
     # Data/infra dirs under examples/ that are not Cargo packages.
@@ -444,20 +452,13 @@ rig-bedrock = { path = "crates/rig-bedrock", version = "0.48.0-rc.3", optional =
 rig-candle = { path = "crates/rig-candle", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-fastembed = { path = "crates/rig-fastembed", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-gemini-grpc = { path = "crates/rig-gemini-grpc", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-helixdb = { path = "crates/rig-helixdb", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-lancedb = { path = "crates/rig-lancedb", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-memory = { path = "crates/rig-memory", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-derive = { path = "crates/rig-derive", version = "0.48.0-rc.3", optional = true }
-rig-milvus = { path = "crates/rig-milvus", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-mongodb = { path = "crates/rig-mongodb", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-neo4j = { path = "crates/rig-neo4j", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-postgres = { path = "crates/rig-postgres", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-qdrant = { path = "crates/rig-qdrant", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-s3vectors = { path = "crates/rig-s3vectors", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-scylladb = { path = "crates/rig-scylladb", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-sqlite = { path = "crates/rig-sqlite", version = "0.48.0-rc.3", optional = true, default-features = false }
+rig-stores = { path = "crates/rig-stores", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-surrealdb = { path = "crates/rig-surrealdb", version = "0.48.0-rc.3", optional = true, default-features = false }
-rig-vectorize = { path = "crates/rig-vectorize", version = "0.48.0-rc.3", optional = true, default-features = false }
 rig-vertexai = { path = "crates/rig-vertexai", version = "0.48.0-rc.3", optional = true, default-features = false }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
@@ -520,20 +521,20 @@ fastembed = [
 fastembed-hf-hub = ["dep:rig-fastembed", "rig-fastembed/hf-hub"]
 fastembed-ort-download-binaries = ["dep:rig-fastembed", "rig-fastembed/ort-download-binaries"]
 gemini-grpc = ["dep:rig-gemini-grpc"]
-helixdb = ["dep:rig-helixdb"]
+helixdb = ["dep:rig-stores", "rig-stores/helixdb"]
 lancedb = ["dep:rig-lancedb"]
 # With `sqlite` or `postgres`, also their rig-memory session stores.
 memory = ["dep:rig-memory", "rig-postgres?/memory", "rig-sqlite?/memory"]
-milvus = ["dep:rig-milvus"]
-mongodb = ["dep:rig-mongodb"]
-neo4j = ["dep:rig-neo4j"]
+milvus = ["dep:rig-stores", "rig-stores/milvus"]
+mongodb = ["dep:rig-stores", "rig-stores/mongodb"]
+neo4j = ["dep:rig-stores", "rig-stores/neo4j"]
 postgres = ["dep:rig-postgres"]
-qdrant = ["dep:rig-qdrant"]
-s3vectors = ["dep:rig-s3vectors"]
-scylladb = ["dep:rig-scylladb"]
+qdrant = ["dep:rig-stores", "rig-stores/qdrant"]
+s3vectors = ["dep:rig-stores", "rig-stores/s3vectors"]
+scylladb = ["dep:rig-stores", "rig-stores/scylladb"]
 sqlite = ["dep:rig-sqlite"]
 surrealdb = ["dep:rig-surrealdb"]
-vectorize = ["dep:rig-vectorize"]
+vectorize = ["dep:rig-stores", "rig-stores/vectorize"]
 vertexai = ["dep:rig-vertexai"]
 derive = ["dep:rig-derive", "rig-core/derive", "rig-agent?/derive"]
 pdf = ["rig-core/pdf"]
@@ -559,17 +560,13 @@ rustls = [
   "rig-core/rustls",
   "rig-reqwest?/rustls",
   "rig-fastembed?/hf-hub-rustls-tls",
-  "rig-helixdb?/rustls",
-  "rig-milvus?/rustls",
-  "rig-vectorize?/rustls",
+  "rig-stores?/rustls",
 ]
 native-tls = [
   "rig-core/native-tls",
   "rig-reqwest?/native-tls",
   "rig-fastembed?/hf-hub-native-tls",
-  "rig-helixdb?/native-tls",
-  "rig-milvus?/native-tls",
-  "rig-vectorize?/native-tls",
+  "rig-stores?/native-tls",
 ]
 reqwest-middleware = ["reqwest", "rig-reqwest/reqwest-middleware"]
 reqwest-middleware-rustls = ["reqwest", "rig-reqwest/reqwest-middleware-rustls"]

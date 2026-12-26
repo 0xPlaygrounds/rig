@@ -1,0 +1,187 @@
+[package]
+name = "rig-stores"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+description = "Feature-gated vector store integrations for Rig: HelixDB, Milvus, MongoDB, Neo4j, Qdrant, AWS S3Vectors, ScyllaDB and Cloudflare Vectorize."
+repository = "https://github.com/0xPlaygrounds/rig"
+autoexamples = false
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true
+
+[features]
+default = []
+helixdb = [
+    "dep:reqwest",
+    "reqwest/json",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+]
+milvus = [
+    "dep:reqwest",
+    "reqwest/json",
+    "dep:rig-core",
+    "dep:rig-reqwest",
+    "dep:serde",
+    "dep:serde_json",
+    "serde_json/raw_value",
+]
+mongodb = [
+    "dep:futures",
+    "dep:mongodb",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tracing",
+]
+neo4j = [
+    "dep:futures",
+    "dep:neo4rs",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:tracing",
+]
+qdrant = [
+    "dep:qdrant-client",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:uuid",
+    "uuid/v4",
+]
+s3vectors = [
+    "dep:aws-sdk-s3vectors",
+    "dep:aws-smithy-types",
+    "dep:rig-core",
+    "rig-core/derive",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:uuid",
+    "uuid/v4",
+]
+scylladb = [
+    "dep:chrono",
+    "dep:rig-core",
+    "rig-core/derive",
+    "dep:scylla",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:uuid",
+    "uuid/v4",
+    "uuid/serde",
+]
+vectorize = [
+    "dep:reqwest",
+    "reqwest/json",
+    "reqwest/query",
+    "dep:rig-core",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:thiserror",
+    "dep:tracing",
+    "dep:uuid",
+    "uuid/v4",
+]
+# Weak TLS forwarding for the reqwest-backed stores (`helixdb`, `milvus`,
+# `vectorize`). Never activates `reqwest` when none of those stores is enabled.
+rustls = ["reqwest?/rustls"]
+native-tls = ["reqwest?/native-tls"]
+
+[dependencies]
+# Disable the generated defaults because they include AWS's legacy Hyper 0.14 connector.
+aws-sdk-s3vectors = { version = "1.1.0", default-features = false, features = [
+    "default-https-client",
+    "rt-tokio",
+], optional = true }
+aws-smithy-types = { workspace = true, features = [
+    "serde-deserialize",
+    "serde-serialize",
+], optional = true }
+chrono = { workspace = true, features = ["serde"], optional = true }
+futures = { workspace = true, optional = true }
+mongodb = { workspace = true, optional = true }
+neo4rs = { workspace = true, optional = true }
+qdrant-client = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false, optional = true }
+# The bundled reqwest transport, for `milvus`'s `from_reqwest`. `default-features = false`
+# keeps the TLS choice this crate's own `rustls`/`native-tls` features make.
+rig-reqwest = { path = "../rig-reqwest", version = "0.48.0-rc.3", default-features = false, optional = true }
+scylla = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+aws-config = { workspace = true, features = ["behavior-version-latest"] }
+httpmock = { workspace = true }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.3", features = ["reqwest", "test-utils"] }
+serde_json = { workspace = true }
+term_size = { workspace = true }
+textwrap = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+
+[[example]]
+name = "vector_search_helixdb"
+path = "examples/vector_search_helixdb.rs"
+required-features = ["helixdb", "rig-core/derive"]
+
+[[example]]
+name = "vector_search_milvus"
+path = "examples/vector_search_milvus.rs"
+required-features = ["milvus", "rig-core/derive"]
+
+[[example]]
+name = "vector_search_mongodb"
+path = "examples/vector_search_mongodb.rs"
+required-features = ["mongodb", "rig-core/derive"]
+
+[[example]]
+name = "vector_search_simple"
+path = "examples/vector_search_simple.rs"
+required-features = ["neo4j", "rig-core/derive"]
+
+[[example]]
+name = "vector_search_movies_consume"
+path = "examples/vector_search_movies_consume.rs"
+required-features = ["neo4j"]
+
+[[example]]
+name = "vector_search_movies_add_embeddings"
+path = "examples/vector_search_movies_add_embeddings.rs"
+required-features = ["neo4j"]
+
+[[example]]
+name = "qdrant_vector_search"
+path = "examples/qdrant_vector_search.rs"
+required-features = ["qdrant", "rig-core/derive"]
+
+[[example]]
+name = "s3vectors_vector_search"
+path = "examples/s3vectors_vector_search.rs"
+required-features = ["s3vectors"]
+
+[[example]]
+name = "scylladb_vector_search"
+path = "examples/scylladb_vector_search.rs"
+required-features = ["scylladb"]
+
+[[example]]
+name = "vectorize_vector_search"
+path = "examples/vectorize_vector_search.rs"
+required-features = ["vectorize", "rig-core/derive"]
