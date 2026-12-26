@@ -451,7 +451,8 @@ call that come for a reply that was cut or ended are dropped, a tool result
 for a call that does not wait is `LiveError::UnknownCall`, and a session that
 would have to forget a reply in progress fails instead. Of eight replies that all
 wait for a result, the next one closes the oldest one's calls, as
-`CallClosed::Evicted`.
+`CallClosed::Evicted`. Those that ended as `ReplyStatus::Other` go first, so an
+application may leave their calls without a result.
 The same names differ in reach by provider: GPT Live takes text only with a
 Responses backend, names no tool in its call, and reports no start of
 speech; Gemini Live reports the person only when it interrupts a reply. The

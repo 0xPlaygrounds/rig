@@ -1229,6 +1229,49 @@ fn a_cut_replys_words_are_told_until_its_end_and_a_cut_after_an_end_changes_no_c
     after_a_cut(call);
 }
 
+/// Nothing else may ask for a reply: a result makes the model speak, and an application
+/// may not want that for a reply that failed.
+#[test]
+fn calls_of_replies_that_did_not_complete_make_room_first() {
+    let evicted = |bench: &mut Bench<Realtime>| {
+        let ended = |event| match event {
+            LiveEvent::ToolCallEnded { call, end, .. } => Some((call, end)),
+            _ => None,
+        };
+        let ended: Vec<_> = bench.told().into_iter().filter_map(ended).collect();
+        let why = CallClosed::Evicted;
+        let end = CallEnd::Closed { why, unsent: false };
+        assert!(ended.iter().all(|(_, at)| *at == end), "{ended:?}");
+        ended.into_iter().map(|(call, _)| call).collect::<Vec<_>>()
+    };
+    let later = |bench: &mut Bench<Realtime>, status: &str, many: u64| {
+        for n in 1..=many {
+            bench.feed(&format!("created:r{n} call:r{n}:c{n} done:r{n}:{status}"));
+        }
+    };
+    for status in ["incomplete", "failed"] {
+        let mut bench = ready(false);
+        bench.feed("created:a call:a:kept ok:a");
+        later(&mut bench, status, 9);
+        assert_eq!(evicted(&mut bench), ["c1", "c2"], "{status}");
+        bench.assert_kinds(1, &[]);
+        // One that still has its place takes a result.
+        bench.answer(4, "c3");
+        bench.answer(1, "kept");
+        let refused = |event: &LiveEvent| matches!(event, LiveEvent::Refused { .. });
+        assert_eq!(count(&bench.told(), refused), 0, "{status}");
+        bench.assert_kinds(1, &["conversation.item.create", "response.create"]);
+        bench.feed("created:b ok:b");
+        assert_eq!(bench.count_sent("conversation.item.create"), 2, "{status}");
+    }
+
+    // Among replies that completed, the oldest still goes first.
+    let mut bench = ready(false);
+    bench.feed("created:a call:a:oldest ok:a");
+    later(&mut bench, "completed", 8);
+    assert_eq!(evicted(&mut bench), ["oldest"]);
+}
+
 #[test]
 fn a_sideband_sets_what_its_setup_holds_steers_the_call_and_refuses_what_is_the_calls() {
     let bare = LiveSetup {
