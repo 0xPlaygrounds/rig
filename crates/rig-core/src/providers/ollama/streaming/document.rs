@@ -4,7 +4,7 @@
 use serde_json::{Map, Value};
 
 use super::ChatRecord;
-use crate::wire::document::{Reassemble, keep};
+use crate::wire::document::{Reassemble, keep, object_or_null};
 
 /// The `/api/chat` reply a stream of records adds up to.
 ///
@@ -72,10 +72,6 @@ impl Reassemble<ChatRecord> for ChatResponse {
     }
 
     fn finish(self) -> Value {
-        if self.document.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(self.document)
-        }
+        object_or_null(self.document)
     }
 }

@@ -74,16 +74,18 @@ const MODULES: [(&str, &str); 26] = [
 /// macros (functions only), `provider_extension!` (only provider and section
 /// names), `http_wire!` (associated types), `interactions_replay_common!` (methods
 /// only), rig-gemini-grpc's `rest_messages!` (each message's protobuf
-/// `NAME`) and `tonic::include_proto!` (the generated protobuf types, whose
-/// only strings are service and message names). Any other macro call at item
+/// `NAME`), rig-candle's `body_parts!` (an enum and an array of its variants)
+/// and `tonic::include_proto!` (the generated protobuf types, whose only
+/// strings are service and message names). Any other macro call at item
 /// level in a scanned module fails the guard.
-const KNOWN_MACROS: [&str; 7] = [
+const KNOWN_MACROS: [&str; 8] = [
     "provider_extension",
     "http_wire",
     "openai_vendor",
     "anthropic_vendor",
     "interactions_replay_common",
     "rest_messages",
+    "body_parts",
     "include_proto",
 ];
 

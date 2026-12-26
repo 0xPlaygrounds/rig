@@ -14432,6 +14432,7 @@ dependencies = [
  "fastembed",
  "rig-core",
  "serde",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -14853,6 +14854,7 @@ dependencies = [
  "crossterm",
  "fontique",
  "libc",
+ "percent-encoding",
  "ratatui",
  "rig-core",
  "rig-ecs",

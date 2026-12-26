@@ -33,12 +33,10 @@ fn url_source(url: &str, title: Option<&str>, quoted: Option<&str>) -> Source {
     let mut source = Source::new(SourceLocation::Url {
         url: url.to_owned(),
     });
-    if let Some(title) = title.filter(|title| !title.is_empty()) {
-        source = source.title(title);
-    }
-    if let Some(quoted) = quoted.filter(|quoted| !quoted.is_empty()) {
-        source = source.cited_text(quoted);
-    }
+    source.title = title.filter(|title| !title.is_empty()).map(str::to_owned);
+    source.cited_text = quoted
+        .filter(|quoted| !quoted.is_empty())
+        .map(str::to_owned);
     source
 }
 

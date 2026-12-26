@@ -264,10 +264,7 @@ impl OpenAIConfig {
         body: FinalBody,
         mode: Mode,
     ) -> Result<Encoded, EncodeError> {
-        let framing = match mode {
-            Mode::Streaming => Framing::Sse,
-            Mode::Unary => Framing::Whole,
-        };
+        let framing = mode.framing(Framing::Sse);
         Ok(Encoded::new(builder.body(body.into_body())?, framing)
             .with_request_id_header(self.dialect.request_id_header))
     }

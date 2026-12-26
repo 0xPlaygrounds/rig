@@ -212,10 +212,29 @@ pub struct Keypoint {
     pub confidence: f32,
 }
 
-/// The 17 COCO body keypoints, in the order a model predicts them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BodyPart {
+macro_rules! body_parts {
+    ($($part:ident),+ $(,)?) => {
+        /// The 17 COCO body keypoints, in the order a model predicts them.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum BodyPart {
+            $($part),+
+        }
+
+        impl BodyPart {
+            /// Every keypoint, in prediction order.
+            pub const ALL: [Self; 17] = [$(Self::$part),+];
+
+            fn select(self, keypoints: &[Keypoint; 17]) -> Keypoint {
+                match self {
+                    $(Self::$part => keypoints[const { Self::$part as usize }]),+
+                }
+            }
+        }
+    };
+}
+
+body_parts! {
     Nose,
     LeftEye,
     RightEye,
@@ -236,27 +255,6 @@ pub enum BodyPart {
 }
 
 impl BodyPart {
-    /// Every keypoint, in prediction order.
-    pub const ALL: [Self; 17] = [
-        Self::Nose,
-        Self::LeftEye,
-        Self::RightEye,
-        Self::LeftEar,
-        Self::RightEar,
-        Self::LeftShoulder,
-        Self::RightShoulder,
-        Self::LeftElbow,
-        Self::RightElbow,
-        Self::LeftWrist,
-        Self::RightWrist,
-        Self::LeftHip,
-        Self::RightHip,
-        Self::LeftKnee,
-        Self::RightKnee,
-        Self::LeftAnkle,
-        Self::RightAnkle,
-    ];
-
     /// The limbs that join keypoints, for drawing a skeleton.
     pub const SKELETON: [(Self, Self); 16] = [
         (Self::Nose, Self::LeftEye),
@@ -276,47 +274,6 @@ impl BodyPart {
         (Self::LeftKnee, Self::LeftAnkle),
         (Self::RightKnee, Self::RightAnkle),
     ];
-
-    fn select(self, keypoints: &[Keypoint; 17]) -> Keypoint {
-        let [
-            nose,
-            left_eye,
-            right_eye,
-            left_ear,
-            right_ear,
-            left_shoulder,
-            right_shoulder,
-            left_elbow,
-            right_elbow,
-            left_wrist,
-            right_wrist,
-            left_hip,
-            right_hip,
-            left_knee,
-            right_knee,
-            left_ankle,
-            right_ankle,
-        ] = *keypoints;
-        match self {
-            Self::Nose => nose,
-            Self::LeftEye => left_eye,
-            Self::RightEye => right_eye,
-            Self::LeftEar => left_ear,
-            Self::RightEar => right_ear,
-            Self::LeftShoulder => left_shoulder,
-            Self::RightShoulder => right_shoulder,
-            Self::LeftElbow => left_elbow,
-            Self::RightElbow => right_elbow,
-            Self::LeftWrist => left_wrist,
-            Self::RightWrist => right_wrist,
-            Self::LeftHip => left_hip,
-            Self::RightHip => right_hip,
-            Self::LeftKnee => left_knee,
-            Self::RightKnee => right_knee,
-            Self::LeftAnkle => left_ankle,
-            Self::RightAnkle => right_ankle,
-        }
-    }
 }
 
 /// Every frame's poses, in frame order.

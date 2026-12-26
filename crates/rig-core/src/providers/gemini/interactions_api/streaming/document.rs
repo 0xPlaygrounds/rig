@@ -31,7 +31,7 @@ use serde_json::{Map, Value};
 use super::{Arguments, InteractionsEvent, extends_text};
 use crate::json_utils::Lenient;
 use crate::operation::completion::merge;
-use crate::wire::document::{Reassemble, list};
+use crate::wire::document::{Reassemble, list, object_or_null};
 
 /// The interaction resource a stream of Interactions events adds up to.
 ///
@@ -171,11 +171,7 @@ impl Reassemble<InteractionsEvent> for Interaction {
             self.document
                 .insert("steps".to_owned(), Value::Array(steps));
         }
-        if self.document.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(self.document)
-        }
+        object_or_null(self.document)
     }
 }
 

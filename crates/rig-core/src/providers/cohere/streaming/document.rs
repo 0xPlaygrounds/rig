@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use super::{ChatEvent, PLAN};
 use crate::json_utils::Lenient;
 use crate::providers::internal::chat;
-use crate::wire::document::{Reassemble, keep};
+use crate::wire::document::{Reassemble, keep, object_or_null};
 
 /// The native chat response a stream of events adds up to.
 ///
@@ -138,10 +138,6 @@ impl Reassemble<ChatEvent> for ChatResponse {
         if !self.logprobs.is_empty() {
             document.insert("logprobs".to_owned(), Value::Array(self.logprobs));
         }
-        if document.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(document)
-        }
+        object_or_null(document)
     }
 }

@@ -605,12 +605,8 @@ const RESPONSES_FIELDS: &[&str] = &[
 
 pub(super) fn json_value_kind(value: &Value) -> &'static str {
     match value {
-        Value::Null => "null",
         Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
+        _ => crate::json_utils::json_value_kind(value),
     }
 }
 

@@ -435,9 +435,7 @@ fn annotation_citation(annotation: &Value) -> Option<WireCitation> {
         _ => return None,
     };
     let mut source = Source::new(location);
-    if let Some(title) = title {
-        source = source.title(title);
-    }
+    source.title = title;
     // Proto3 JSON leaves out a zero start.
     let span = annotation.u64("end_index").map(|end| {
         WireSpan::new(
@@ -551,14 +549,11 @@ impl Decoder<Completion> for InteractionsDecoder {
             return Err(ProviderError::from_provider_body(event.to_string()));
         }
         let index = |event: &Value| {
-            event
-                .u64("index")
-                .and_then(|index| usize::try_from(index).ok())
-                .ok_or_else(|| {
-                    ProviderError::Response(format!(
-                        "an Interactions `{event_type}` event names no step index"
-                    ))
-                })
+            chat::wire_index(event).ok_or_else(|| {
+                ProviderError::Response(format!(
+                    "an Interactions `{event_type}` event names no step index"
+                ))
+            })
         };
         let malformed = |field: &str| {
             ProviderError::Response(format!(

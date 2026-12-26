@@ -86,6 +86,18 @@ pub(crate) fn call_item(
     Value::Object(item)
 }
 
+pub(crate) fn wire_index(event: &Value) -> Option<usize> {
+    event.u64("index")?.try_into().ok()
+}
+
+/// Take a string from a consumed reply, treating ill-typed fields as absent.
+pub(crate) fn take_string(value: &mut Value, key: &str) -> Option<String> {
+    match value.get_mut(key)? {
+        Value::String(text) => Some(std::mem::take(text)),
+        _ => None,
+    }
+}
+
 /// Move a reply's blocks into the decoder without cloning their replay items.
 pub(crate) fn take_array(message: &mut Value, key: &str) -> std::vec::IntoIter<Value> {
     match message.get_mut(key) {

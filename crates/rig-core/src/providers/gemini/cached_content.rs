@@ -123,7 +123,7 @@ impl NewCachedContent {
     /// the API returns and what a `generateContent` request must match.
     pub fn new(model: impl AsRef<str>) -> Self {
         Self {
-            model: qualify_model(model.as_ref()),
+            model: format!("models/{}", super::bare_model(model.as_ref())),
             ..Default::default()
         }
     }
@@ -520,15 +520,6 @@ fn expiry_patch(expiry: CacheExpiry) -> Result<(Vec<u8>, &'static str), EncodeEr
         CacheExpiry::ExpireTime(_) => "expireTime",
     };
     Ok((serde_json::to_vec(&expiry)?, field))
-}
-
-/// `models/x` from `x`, idempotently.
-fn qualify_model(model: &str) -> String {
-    if model.starts_with("models/") {
-        model.to_owned()
-    } else {
-        format!("models/{model}")
-    }
 }
 
 /// Build `/v1beta/cachedContents/<id>` from a bare id or prefixed handle.
