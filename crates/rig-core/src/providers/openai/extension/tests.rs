@@ -7,7 +7,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-use crate::completion::{CompletionRequest, OnUnsupported, ProviderOptions, Reasoning};
+use crate::completion::{CompletionRequest, OnUnsupported, ProviderOptions, Reasoning, Supports};
 use crate::providers::openai::completion::{GPT_4_1_MINI, GPT_6_SOL};
 use crate::providers::openai::wire::{OPENAI, OpenAIConfig};
 use crate::test_utils::TraceCapture;

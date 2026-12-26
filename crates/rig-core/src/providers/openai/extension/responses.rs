@@ -4,12 +4,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::{OpenAiResponses, RESPONSE_KEYS as KEYS};
 use crate::completion::{OptionKey, Schema};
-
-/// The keys only OpenAI's Responses route sends.
-#[derive(Clone, Copy, Debug)]
-pub struct OpenAiResponses(());
-const KEYS: Schema<OpenAiResponses> = Schema::new(OpenAiResponses(()));
 
 /// `input` items the caller built and holds, such as the window
 /// `/responses/compact` returns, sent as given ahead of the items the
