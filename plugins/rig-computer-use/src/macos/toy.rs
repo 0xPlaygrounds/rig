@@ -135,7 +135,9 @@ impl Reach {
         let from_top = frame.origin.y + frame.size.height - mouse.y;
         let at = DVec2::new(mouse.x - frame.origin.x, from_top).as_vec2();
         let hears = solid.iter().any(|solid| solid.contains(at));
-        self.window.setIgnoresMouseEvents(!hears);
+        if self.window.ignoresMouseEvents() == hears {
+            self.window.setIgnoresMouseEvents(!hears);
+        }
     }
 }
 

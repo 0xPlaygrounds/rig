@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use objc2_core_foundation::{CFArray, CFDictionary, CFNumber, CFRetained, CFString, CFType};
+use objc2_core_graphics::{CGWindowListCopyWindowInfo, CGWindowListOption};
 use rig_harness::rig_tools::process::Process;
 use rig_harness_test_support::scratch_dir;
 
@@ -97,7 +99,7 @@ impl Panel {
     }
 
     /// Has it end by Ctrl+C.
-    fn is_interrupted(mut self) {
+    fn ends_by_ctrl_c(mut self) {
         let id = self.child.id().to_string();
         run(&Host, "/bin/kill", &["-INT", &id]);
         let ended = until("its end", || self.child.try_wait().ok().flatten());
@@ -107,7 +109,8 @@ impl Panel {
 
     fn cpu(&self) -> String {
         let id = self.child.id().to_string();
-        run(&Host, "/bin/ps", &["-o", "cputime=", "-p", &id])
+        let time = run(&Host, "/bin/ps", &["-o", "cputime=", "-p", &id]);
+        time.trim().to_owned()
     }
 }
 
@@ -134,6 +137,34 @@ fn time_in_the_dock(id: u32) {
         }
     }
     println!("what the system calls the program, and since when: {kinds:?}");
+}
+
+/// For how long the program shows no window in the second from now, and in how many looks.
+fn time_off_the_screen(id: u32) -> (Duration, u32) {
+    let shows = || {
+        let list = CGWindowListCopyWindowInfo(CGWindowListOption::OptionOnScreenOnly, 0)?;
+        // SAFETY: it is documented to hold dictionaries with strings for keys.
+        let list =
+            unsafe { CFRetained::cast_unchecked::<CFArray<CFDictionary<CFString, CFType>>>(list) };
+        let owner = CFString::from_static_str("kCGWindowOwnerPID");
+        Some(list.iter().any(|window| {
+            let owner = window
+                .get(&owner)
+                .and_then(|pid| pid.downcast::<CFNumber>().ok());
+            owner.and_then(|pid| pid.as_i64()) == Some(i64::from(id))
+        }))
+    };
+    let begun = Instant::now();
+    let (mut gone, mut looks, mut last) = (Duration::ZERO, 0, begun);
+    while begun.elapsed() < Duration::from_secs(1) {
+        let there = shows();
+        let now = Instant::now();
+        if there == Some(false) {
+            gone += now - last;
+        }
+        (looks, last) = (looks + 1, now);
+    }
+    (gone, looks)
 }
 
 /// The reports the system wrote of programs that crashed.
@@ -244,6 +275,7 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     let Some(mut panel) = panel else {
         return;
     };
+    let panel_id = panel.child.id();
     let see = |what: &str| until(what, || fox(&camera(&Host)));
     let at = see("the fox");
     keep("30-panel-at-rest.png", &camera(&Host));
@@ -277,7 +309,8 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     still("after a click");
     types("two");
     saves("onetwo");
-    let to = [at[0] - 200, at[1] - 150];
+    // Where `fox` looks for her.
+    let to = [at[0] - 150, at[1] - 150];
     assert_eq!(lock(&input).drag(at, to), Ok(()));
     panel.says("dragged");
     still("after a drag");
@@ -304,10 +337,16 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     let said = panel.says("fox commit");
     assert!(has(&said, "fox commit é"), "{said:?}");
     keep("32-panel-line.png", &camera(&Host));
-    panel.does("close");
-    panel.says("fox focused false");
-    // At once: the keys are back where they were.
-    types("three");
+    let gone = thread::scope(|scope| {
+        let gone = scope.spawn(|| time_off_the_screen(panel_id));
+        thread::sleep(Duration::from_millis(100));
+        panel.does("close");
+        panel.says("fox focused false");
+        // At once: the keys are back where they were.
+        types("three");
+        gone.join().ok()
+    });
+    println!("as the line closes, she is off the screen for {gone:?}");
     saves("onetwothree");
     still("once the line is closed");
     assert_eq!(typed(&panel.rest()), "");
@@ -344,15 +383,21 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     types("four");
     saves("onetwothreefour");
 
-    // A click beside her, within her window, reaches the editor: over its end, on its text.
+    // A click beside her, within her window, reaches the editor.
+    println!("the editor is at {:?}", editor.frame);
     let end = [
-        (editor.frame.origin.x + 200.0) as u32,
-        (editor.frame.origin.y + 60.0) as u32,
+        (editor.frame.origin.x + editor.frame.size.width - 60.0) as u32,
+        (editor.frame.origin.y + editor.frame.size.height - 45.0) as u32,
     ];
+    let beside = [there[0], end[1]];
+    assert!(
+        there[0] - end[0] < 460 && there[0] - end[0] > 40,
+        "{there:?} {end:?}"
+    );
     hover(there);
-    assert_eq!(lock(&input).drag(there, [end[0] + 100, end[1]]), Ok(()));
+    assert_eq!(lock(&input).drag(there, beside), Ok(()));
     panel.says("dragged");
-    see("her over the editor");
+    see("her beside the editor");
     presses("cmd+up");
     hover(end);
     click(end);
@@ -407,7 +452,7 @@ fn the_foxs_window_never_makes_rig_the_active_program() {
     see("her for the last time");
     panel.does("line");
     panel.says("fox focused true");
-    panel.is_interrupted();
+    panel.ends_by_ctrl_c();
     assert_eq!(crashes(), crashed_before, "no crash report was written");
 
     beside_rigs_own(&see, &hover, &click, &types);
