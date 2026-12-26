@@ -1624,18 +1624,15 @@ fn result_parts<'a>(
 }
 
 fn result_string(content: &[ToolResultContent]) -> String {
-    let mut text = String::new();
-    for (index, part) in content.iter().enumerate() {
-        if index != 0 {
+    content
+        .iter()
+        .map(|part| part.to_text(TOOL_IMAGE_OMITTED))
+        .reduce(|mut text, part| {
             text.push('\n');
-        }
-        match part {
-            ToolResultContent::Text(part) => text.push_str(&part.text),
-            ToolResultContent::Json { value } => text.push_str(&value.to_string()),
-            ToolResultContent::Image(_) => text.push_str(TOOL_IMAGE_OMITTED),
-        }
-    }
-    text
+            text.push_str(&part);
+            text
+        })
+        .unwrap_or_default()
 }
 
 /// A tool result as text, for a model without tools.
