@@ -171,17 +171,17 @@ Vector stores are available as separate companion-crates and as feature-gated mo
 rig = { version = "0.47.0", features = ["lancedb", "fastembed"] }
 ```
 
-- MongoDB: [`rig-mongodb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-mongodb)
+- MongoDB: [`rig-stores` (`mongodb`)](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-stores)
 - LanceDB: [`rig-lancedb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-lancedb)
-- Neo4j: [`rig-neo4j`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-neo4j)
-- Qdrant: [`rig-qdrant`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-qdrant)
+- Neo4j: [`rig-stores` (`neo4j`)](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-stores)
+- Qdrant: [`rig-stores` (`qdrant`)](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-stores)
 - SQLite: [`rig-sqlite`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-sqlite)
 - SurrealDB: [`rig-surrealdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-surrealdb)
-- Milvus: [`rig-milvus`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-milvus)
-- ScyllaDB: [`rig-scylladb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-scylladb)
-- AWS S3Vectors: [`rig-s3vectors`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-s3vectors)
-- HelixDB: [`rig-helixdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-helixdb)
-- Cloudflare Vectorize: [`rig-vectorize`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-vectorize)
+- Milvus: [`rig-stores` (`milvus`)](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-stores)
+- ScyllaDB: [`rig-stores` (`scylladb`)](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-stores)
+- AWS S3Vectors: [`rig-stores` (`s3vectors`)](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-stores)
+- HelixDB: [`rig-stores` (`helixdb`)](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-stores)
+- Cloudflare Vectorize: [`rig-stores` (`vectorize`)](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-stores)
 
 The following providers are available as separate companion-crates:
 

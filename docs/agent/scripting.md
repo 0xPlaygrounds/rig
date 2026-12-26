@@ -103,4 +103,4 @@ To drive rig from a script or another agent, over pipes and nothing else:
 | `rig help-agents` | Prints the whole protocol, with a Python driver |
 
 An editor can drive rig over the Agent Client Protocol instead, with the
-optional [`rig-acp`](../../plugins/rig-acp) plugin.
+optional [`rig-acp`](../../plugins/rig-plugins) plugin.
