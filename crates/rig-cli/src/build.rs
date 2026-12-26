@@ -1071,8 +1071,10 @@ fn extra_source(plugins: &config::Plugins, name: &str, line: &str) -> bool {
         .extras_on()
         .filter(|extra| extra.krate == name)
         .any(|extra| match &extra.source {
-            config::Source::Path(path) => fs::canonicalize(path)
-                .is_ok_and(|path| line.ends_with(&format!(" ({})", path.display()))),
+            config::Source::Path(path) => {
+                let matches = |path: PathBuf| line.ends_with(&format!(" ({})", path.display()));
+                matches(project::lexical(path)) || fs::canonicalize(path).is_ok_and(matches)
+            }
             config::Source::Git { url, .. } => {
                 line.contains(&format!(" ({url}#")) || line.contains(&format!(" ({url}?"))
             }
