@@ -14267,6 +14267,7 @@ dependencies = [
  "base64 0.23.1",
  "bevy",
  "bevy_ecs",
+ "bevy_picking",
  "bevy_tasks",
  "block2 0.6.2",
  "dispatch2",

@@ -73,7 +73,6 @@ pub enum Mood {
 }
 
 impl Mood {
-    #[cfg(any(test, target_os = "macos"))]
     pub const ALL: [Self; 5] = [
         Self::Resting,
         Self::Looking,
@@ -108,6 +107,96 @@ impl Mood {
 
 const FUR: [u8; 3] = [226, 112, 58];
 
+/// The colour of the head at `x` and `y`, with `eye` for what is an eye.
+fn colour(x: usize, y: usize, eye: impl Fn(usize, usize) -> [u8; 3]) -> Option<[u8; 3]> {
+    Some(match HEAD.get(y)?.as_bytes().get(x)? {
+        b'K' => [58, 29, 16],
+        b'R' => FUR,
+        b'P' => [255, 176, 150],
+        b'W' => [255, 241, 220],
+        b'n' => [30, 16, 12],
+        b'e' => eye(x, y),
+        _ => return None,
+    })
+}
+
+/// How strong a glow is this far from its middle.
+fn shine([x, y]: [f32; 2]) -> f32 {
+    let away = x.hypot(y) / (SIDE as f32 / 2.0);
+    (1.0 - away).max(0.0).powf(1.4)
+}
+
+/// The size of her head in its own pixels.
+pub const DOTS: [usize; 2] = [16, HEAD.len()];
+
+/// What of her head moves by itself, each as large as the whole head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    /// They go behind the face when they are down.
+    Ears,
+    /// All but the ears, without eyes.
+    Face,
+    Eyes(Mood),
+    /// Her eyes in a blink.
+    Shut,
+}
+
+/// A part of her head as red, green, blue and alpha, one pixel for each of its own.
+pub fn part(part: Part) -> Vec<u8> {
+    let ears = 4;
+    let pixel = |x: usize, y: usize| {
+        let eye = HEAD.get(y)?.as_bytes().get(x)? == &b'e';
+        match part {
+            Part::Ears if y < ears => colour(x, y, |_, _| FUR),
+            Part::Face if y + 1 >= ears => colour(x, y, |_, _| FUR),
+            Part::Eyes(mood) if eye => Some(mood.eye(x, y)),
+            Part::Shut if eye => Some(Mood::Thinking.eye(x, y)),
+            _ => None,
+        }
+    };
+    let [wide, high] = DOTS;
+    let all = (0..high).flat_map(|y| (0..wide).map(move |x| (x, y)));
+    all.flat_map(|(x, y)| pixel(x, y).map_or([0; 4], |[red, green, blue]| [red, green, blue, 255]))
+        .collect()
+}
+
+/// A mood's glow, [`SIDE`] pixels a side, as red, green, blue and alpha.
+///
+/// Bevy multiplies colour by alpha in linear light, and the screen adds it to what is behind as it is
+/// stored. The colours here are such that the two together give the glow as it is meant.
+pub fn glow(mood: Mood) -> Vec<u8> {
+    let [red, green, blue, strength] = mood.glow();
+    let middle = (SIDE - 1) as f32 / 2.0;
+    let all = (0..SIDE).flat_map(|y| (0..SIDE).map(move |x| [x, y]));
+    all.flat_map(|at| {
+        let alpha = shine(at.map(|at| at as f32 - middle)) * strength;
+        let part = |part: f32| {
+            let light = linear(part / 255.0 * alpha) / alpha.max(f32::EPSILON);
+            (stored(light) * 255.0).round() as u8
+        };
+        let alpha = (alpha * 255.0).round() as u8;
+        [part(red), part(green), part(blue), alpha]
+    })
+    .collect()
+}
+
+/// The light of an sRGB value, and the value of a light.
+fn linear(stored: f32) -> f32 {
+    if stored <= 0.04045 {
+        stored / 12.92
+    } else {
+        ((stored + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn stored(linear: f32) -> f32 {
+    if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    }
+}
+
 /// The fox as blue, green, red and alpha, the colours multiplied by it as screens want.
 pub fn picture(mood: Mood) -> Vec<u8> {
     let [red, green, blue, strength] = mood.glow();
@@ -117,24 +206,14 @@ pub fn picture(mood: Mood) -> Vec<u8> {
     for y in 0..SIDE {
         for x in 0..SIDE {
             let dot = |at: usize, from: usize| at.checked_sub(from).map(|at| at / DOT);
-            let part = dot(x, left).zip(dot(y, top)).and_then(|(x, y)| {
-                let kind = HEAD.get(y)?.as_bytes().get(x)?;
-                Some(match kind {
-                    b'K' => [58, 29, 16],
-                    b'R' => FUR,
-                    b'P' => [255, 176, 150],
-                    b'W' => [255, 241, 220],
-                    b'n' => [30, 16, 12],
-                    b'e' => mood.eye(x, y),
-                    _ => return None,
-                })
-            });
+            let part = dot(x, left)
+                .zip(dot(y, top))
+                .and_then(|(x, y)| colour(x, y, |x, y| mood.eye(x, y)));
             if let Some([red, green, blue]) = part {
                 pixels.extend_from_slice(&[blue, green, red, 255]);
                 continue;
             }
-            let away = (x as f32 - middle).hypot(y as f32 - middle) / (SIDE as f32 / 2.0);
-            let alpha = (1.0 - away).max(0.0).powf(1.4) * strength;
+            let alpha = shine([x as f32 - middle, y as f32 - middle]) * strength;
             pixels.extend([blue, green, red, 255.0].map(|part| (part * alpha) as u8));
         }
     }

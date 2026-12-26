@@ -18,19 +18,18 @@ rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", defa
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 base64 = { workspace = true }
+bevy = { workspace = true, features = ["bevy_asset", "bevy_clipboard", "bevy_image", "bevy_input_focus", "bevy_render", "bevy_text", "bevy_ui", "bevy_ui_render", "bevy_window", "keyboard", "mouse"] }
 bevy_ecs = { workspace = true }
 bevy_tasks = { workspace = true }
 libc = { workspace = true }
 png = "0.18"
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
-rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3" }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", features = ["window"] }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-bevy = { workspace = true, features = ["bevy_asset", "bevy_image", "bevy_render", "bevy_ui", "bevy_window"] }
-rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", features = ["window"] }
 # The fox's text: laid out, then drawn.
 parley = "0.11"
 swash = "0.2"
@@ -57,5 +56,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-screen-capture-kit = { version = "0.3.2", default-features = false, features = ["std", "SCShareableContent", "SCStream", "block2", "dispatch2", "objc2-core-foundation", "objc2-core-graphics", "objc2-core-media"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+bevy_picking = { version = "=0.20.1", default-features = false }
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support" }
