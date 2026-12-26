@@ -43,8 +43,8 @@ fn acp_adds_only_the_mcp_core() {
     app.insert_resource(Settings::from_toml(""));
     rig_harness::load::<AcpPlugin>(&mut app, "rig-mcp-client", "");
     assert!(app.is_plugin_added::<AcpPlugin>());
-    assert!(app.is_plugin_added::<crate::McpCorePlugin>());
-    assert!(!app.is_plugin_added::<crate::McpPlugin>());
+    assert!(app.is_plugin_added::<crate::mcp::McpCorePlugin>());
+    assert!(!app.is_plugin_added::<crate::mcp::McpPlugin>());
     assert!(!app.is_plugin_added::<crate::approval::McpApprovalPlugin>());
 }
 

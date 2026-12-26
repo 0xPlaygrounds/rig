@@ -259,7 +259,7 @@ session's effects.jsonl.";
             off rig_basics::telemetry::diagnostics::DiagnosticsPlugin, "rig-basics",
                 "Diagnostics", [], None,
                 "The warnings and errors the agent logs, kept as data for the inspect tool.";
-            off rig_mcp_client::McpPlugin, "rig-mcp-client", "MCP servers", [], None,
+            off rig_mcp_client::mcp::McpPlugin, "rig-mcp-client", "MCP servers", [], None,
                 "MCP servers: those of RIG_HOME/mcp.json and the project's .rig/mcp.json, their \
 tools as <server>__<tool>, and /mcp.";
             // Off: rig trusts a project's MCP servers as it trusts its other files.

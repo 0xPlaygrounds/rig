@@ -82,7 +82,7 @@ fn a_fresh_home_lists_the_defaults_with_what_they_add_and_writes_nothing() {
             tui.starts_with("on ") && tui.contains("The terminal view"),
             "{tui}"
         );
-        let mcp = row("rig_mcp_client::McpPlugin");
+        let mcp = row("rig_mcp_client::mcp::McpPlugin");
         anyhow::ensure!(
             mcp.starts_with("off ") && mcp.contains("MCP servers:"),
             "{mcp}"

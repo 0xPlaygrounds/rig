@@ -1,3 +1,30 @@
+//! MCP servers' tools for the rig agent. The servers of `RIG_HOME/mcp.json`
+//! and `<project>/.rig/mcp.json` (the common `mcpServers` format, stdio or
+//! streamable HTTP), the project's entry replacing the user's of the same
+//! name, and those a client of rig's names for the run ([`AddMcpServer`]),
+//! connect in the background on rig's tokio runtime, each server's tools
+//! registered as `<server>__<tool>` as the server lists them, with its
+//! annotations, and removed when it disconnects; a lost server is connected
+//! again with backoff.
+//!
+//! A server is an entity with an [`McpStatus`]; its tools are entities
+//! [`McpToolOf`] it. A policy plugin keeps a server from running with an
+//! [`McpHold`], as the opt-in [`crate::approval::McpApprovalPlugin`] does until
+//! the user approves a project's server. Each server that starts holds the
+//! run's start ([`Starting`]) until its first attempt connected or failed,
+//! which `connect_timeout_secs` bounds, so `--tools <server>__<tool>` can
+//! name its tools in every front. `/mcp` shows the servers; `/mcp add` and
+//! `/mcp remove` change the files, and `/mcp <verb>` runs a plugin's
+//! `/mcp-<verb>`. The `[mcp]` table of `settings.toml` is [`McpSettings`].
+//! [`McpPlugin`] reads the files; a front that hands rig its client's
+//! servers adds [`McpCorePlugin`], which reads none.
+//!
+//! ```no_run
+//! use rig_harness::prelude::*;
+//!
+//! App::new().add_plugins(rig_mcp_client::mcp::McpPlugin);
+//! ```
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::num::NonZeroU64;
@@ -29,8 +56,8 @@ use rmcp::{ClientHandler, ServiceExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use config::McpFile;
-pub use config::{Scope, ServerSpec};
+use crate::config::{self, McpFile};
+pub use crate::config::{Scope, ServerSpec};
 
 /// How long the first lists of a server wait for a change the server said
 /// before it answered, and how many there are at most.
@@ -1143,7 +1170,7 @@ impl Servers<'_, '_> {
                 format!("{name} ({scope}): does not run; the client's of that name does")
             }));
         } else if lines.is_empty() {
-            return "No MCP servers: rig reads no mcp.json with rig_mcp_client::McpPlugin off."
+            return "No MCP servers: rig reads no mcp.json with rig_mcp_client::mcp::McpPlugin off."
                 .to_owned();
         }
         lines.sort();
@@ -1250,8 +1277,8 @@ fn mcp_command(
     let done = match words.next() {
         None => Ok(servers.list()),
         Some(verb @ ("add" | "remove")) if servers.files.is_none() => Err(format!(
-            "/mcp {verb} changes an mcp.json, which rig reads only with rig_mcp_client::McpPlugin \
-             on: rig plugin enable rig_mcp_client::McpPlugin"
+            "/mcp {verb} changes an mcp.json, which rig reads only with \
+             rig_mcp_client::mcp::McpPlugin on: rig plugin enable rig_mcp_client::mcp::McpPlugin"
         )),
         Some("add") => servers.add(words),
         Some("remove") => servers.remove(words),
@@ -1275,3 +1302,6 @@ fn mcp_command(
         Err(why) => notices.write(Notice::error(agent, why)),
     };
 }
+
+#[cfg(test)]
+mod tests;

@@ -38,7 +38,7 @@ use rig_harness::rig_core::completion::message::{Message as Said, StopReason as 
 
 use super::router::GRACE;
 use super::{Reply, translate};
-use crate::{AddMcpServer, ServerSpec};
+use crate::mcp::{AddMcpServer, ServerSpec};
 
 #[cfg(test)]
 mod tests;

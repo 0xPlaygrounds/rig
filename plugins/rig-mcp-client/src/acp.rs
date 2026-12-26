@@ -24,7 +24,7 @@ use rig_basics::models::FirstPickPlugin;
 use rig_harness::prelude::*;
 use rig_harness::run::RunPlugin;
 
-use crate::McpCorePlugin;
+use crate::mcp::McpCorePlugin;
 
 /// The most bytes of one ACP line, read by the router from the client and
 /// from each session's process, and by a session's process from the

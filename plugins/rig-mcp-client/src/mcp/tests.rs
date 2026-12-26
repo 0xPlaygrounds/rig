@@ -21,6 +21,7 @@ use rig_harness_test_support::{
 use serde_json::{Value, json};
 
 use super::*;
+use crate::approval;
 
 /// Set in the environment of the stub server this test binary runs as.
 const STUB: &str = "RIG_MCP_STUB";
@@ -1233,7 +1234,10 @@ fn a_client_server_is_taken_as_given_and_no_file_is_read_without_the_plugin() {
     mcp(&mut app, agent, "add other /bin/true");
     let refused = &app.world().resource::<Collected<Recalled>>().0;
     let why = refused.last().and_then(|recalled| recalled.why.as_deref());
-    assert!(why.is_some_and(|why| why.starts_with("/mcp add changes an mcp.json")));
+    assert!(why.is_some_and(|why| {
+        why.starts_with("/mcp add changes an mcp.json")
+            && why.contains("rig plugin enable rig_mcp_client::mcp::McpPlugin")
+    }));
     std::fs::remove_dir_all(project).ok();
 }
 

@@ -1,6 +1,6 @@
 # rig-mcp-client
 
-`rig_mcp_client::McpPlugin` gives the rig agent the tools of MCP servers.
+`rig_mcp_client::mcp::McpPlugin` gives the rig agent the tools of MCP servers.
 Each server's tools are offered to the model as `<server>__<tool>`, with the
 server's descriptions, schemas and annotations. They stay in sync with the
 server's list and go away when the server does. A server that is lost is
@@ -15,7 +15,7 @@ are enabled independently.
 It is off by default. Turn it on with:
 
 ```sh
-rig plugin enable rig_mcp_client::McpPlugin
+rig plugin enable rig_mcp_client::mcp::McpPlugin
 ```
 
 or in `/plugins`; the next start or `/reload` builds the agent with it. With it on and
@@ -122,7 +122,7 @@ holds it before it starts. This is all `McpApprovalPlugin` uses:
 
 ```rust
 use rig_harness::prelude::*;
-use rig_mcp_client::{McpHold, McpServer};
+use rig_mcp_client::mcp::{McpHold, McpServer};
 
 fn plugin(app: &mut App) {
     app.add_observer(
@@ -145,7 +145,7 @@ hands rig the MCP servers the client names for the session, in code:
 
 ```rust
 use rig_harness::prelude::*;
-use rig_mcp_client::{AddMcpServer, McpCorePlugin, ServerSpec};
+use rig_mcp_client::mcp::{AddMcpServer, McpCorePlugin, ServerSpec};
 
 fn plugin(app: &mut App) {
     app.ensure_plugin(McpCorePlugin);

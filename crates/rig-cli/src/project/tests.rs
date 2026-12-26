@@ -210,7 +210,7 @@ off = ["rig-mcp-client", "rig-plugins"]"#,
 fn mcp_approval_is_not_a_cargo_feature() {
     let plugins = home_with(
         r#"[plugins]
-enable = ["rig_mcp_client::McpPlugin", "rig_mcp_client::approval::McpApprovalPlugin"]"#,
+enable = ["rig_mcp_client::mcp::McpPlugin", "rig_mcp_client::approval::McpApprovalPlugin"]"#,
     )
     .unwrap_or_default();
     let home = Home::at("/home/rig");

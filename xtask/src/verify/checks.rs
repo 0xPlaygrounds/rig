@@ -115,22 +115,7 @@ fn check(id: &str, steps: Vec<Step>) -> Check {
 }
 pub(super) fn all() -> Vec<Check> {
     let mut checks = vec![
-        check(
-            "fmt",
-            vec![
-                cargo(&["fmt", "--all", "--", "--check"]),
-                // Cargo fmt does not follow include! at the MCP crate root.
-                Step::new(
-                    "rustfmt",
-                    &[
-                        "--edition",
-                        "2024",
-                        "--check",
-                        "plugins/rig-mcp-client/src/mcp.rs",
-                    ],
-                ),
-            ],
-        ),
+        check("fmt", vec![cargo(&["fmt", "--all", "--", "--check"])]),
         check(
             "source-guards",
             vec![

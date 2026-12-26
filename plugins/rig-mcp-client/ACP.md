@@ -84,7 +84,7 @@ to use a new one.
   session opens once each one connected or failed (at most
   `[mcp] connect_timeout_secs`); one that fails is reported and fails
   nothing else. Your own `mcp.json` servers join only when
-  `rig_mcp_client::McpPlugin` is on. An editor's server takes its name over
+  `rig_mcp_client::mcp::McpPlugin` is on. An editor's server takes its name over
   yours and the project's for that session, which `/mcp` and a notice show.
   SSE servers are not supported.
 - **Notices:** what rig tells you (an MCP server that failed, a command's
