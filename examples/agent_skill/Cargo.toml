@@ -1,0 +1,19 @@
+[package]
+name = "agent_skill"
+version.workspace = true
+edition.workspace = true
+publish = false
+description = "A skill that teaches coding agents to write programs with rig, and the check that its snippets compile."
+
+[lints]
+workspace = true
+
+# The doctests of the skill's snippets use these.
+[dev-dependencies]
+rig = { workspace = true, features = ["memory", "rmcp", "test-utils"] }
+axum = { workspace = true }
+futures = { workspace = true }
+rmcp = { workspace = true, features = ["client", "transport-streamable-http-client-reqwest"] }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["full"] }

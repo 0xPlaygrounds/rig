@@ -278,6 +278,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent_skill"
+version = "0.48.0-rc.3"
+dependencies = [
+ "axum",
+ "futures",
+ "rig",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "agent_stream_chat"
 version = "0.48.0-rc.3"
 dependencies = [

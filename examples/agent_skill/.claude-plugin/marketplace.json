@@ -1,0 +1,12 @@
+{
+  "name": "rig-skill-example",
+  "owner": { "name": "Rig contributors" },
+  "description": "An example of a coding-agent skill for the rig crate.",
+  "plugins": [
+    {
+      "name": "building-with-rig",
+      "source": "./",
+      "description": "Teaches coding agents to write programs with the rig crate, version 0.48."
+    }
+  ]
+}
