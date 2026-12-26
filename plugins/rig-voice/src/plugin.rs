@@ -2,7 +2,8 @@
 //! listens as 33, the orchestrator: with its instructions, its tools for
 //! directing agents and its conversation. The microphone always goes to 33,
 //! and so does what is typed or sent to it. `/voice` and a key open and close
-//! the call.
+//! the call. With the provider `pipeline` there is no live model: see
+//! the `pipeline` module.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -19,6 +20,7 @@ use serde_json::Value;
 
 use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
 use crate::trace::{self, Trace};
+use crate::pipeline::{self, Doing, Pipeline, SttSettings, TtsSettings};
 use crate::{multiplexer, orchestrator, roster, tools};
 
 /// Voice control of rig through a live model: `[voice]` in settings.toml.
@@ -29,7 +31,7 @@ pub struct VoicePlugin;
 #[derive(Resource, Deserialize, Clone, Debug, Default)]
 #[serde(default, deny_unknown_fields)]
 pub struct VoiceSettings {
-    /// `openai`, `gemini` or `xai`; `/voice <provider>` changes it for the session.
+    /// `openai`, `gemini`, `xai` or `pipeline`; `/voice <provider>` changes it for the session.
     pub provider: Option<String>,
     /// Each provider's live model, in place of its default.
     pub openai_model: Option<String>,
@@ -68,6 +70,9 @@ pub struct VoiceSettings {
     /// Keep everything the microphone takes in as WAV files in the
     /// session's `voice` directory. Off unless set: it records the room.
     pub record: bool,
+    /// The two services of the provider `pipeline`.
+    pub stt: SttSettings,
+    pub tts: TtsSettings,
 }
 
 /// Whether the microphone is meant to be open, and to whom. Kept with the
@@ -230,8 +235,18 @@ impl Plugin for VoicePlugin {
             let binding = KeyBinding::new(keys, "Voice: open or close the microphone");
             app.add_key_binding(
                 binding,
-                |_: On<KeyPressed>, mut wanted: ResMut<VoiceWanted>| {
-                    wanted.open = !wanted.open;
+                |_: On<KeyPressed>,
+                 mut wanted: ResMut<VoiceWanted>,
+                 settings: Res<VoiceSettings>,
+                 mut pipeline: ResMut<Pipeline>| {
+                    if !pipeline::chosen(&wanted, &settings) {
+                        wanted.open = !wanted.open;
+                        return;
+                    }
+                    if !wanted.open {
+                        wanted.open = true;
+                    }
+                    pipeline.press();
                 },
             );
         }
@@ -241,7 +256,7 @@ impl Plugin for VoicePlugin {
             .add_status_part(&ITEM, "Voice: the microphone")
             .add_command(
                 "voice",
-                "Talk to agent 33: on, off or a provider (openai, gemini, xai)",
+                "Talk to agent 33: on, off or a provider (openai, gemini, xai, pipeline)",
                 voice,
             )
             .add_command(
@@ -276,9 +291,10 @@ fn connect(app: &mut App) {
             AgentPass,
             take_over.in_set(GateSystems::Fallback).ambiguous_with_all(),
         );
+    pipeline::install(app);
 }
 
-/// `/voice [on|off|openai|gemini|xai]`; alone it toggles.
+/// `/voice [on|off|openai|gemini|xai|pipeline]`; alone it toggles.
 fn voice(
     In(args): In<CommandArgs>,
     mut wanted: ResMut<VoiceWanted>,
@@ -288,13 +304,13 @@ fn voice(
         "" => wanted.open = !wanted.open,
         "on" => wanted.open = true,
         "off" => wanted.open = false,
-        name => match Provider::named(name) {
+        name => match Provider::named(name).map(Provider::name).or(pipeline::named(name)) {
             Some(provider) => {
-                wanted.provider = Some(provider.name().to_owned());
+                wanted.provider = Some(provider.to_owned());
                 wanted.open = true;
             }
             None => {
-                let why = "/voice takes on, off, openai, gemini or xai";
+                let why = "/voice takes on, off, openai, gemini, xai or pipeline";
                 notices.write(Notice::error(args.agent, why));
             }
         },
@@ -309,6 +325,7 @@ fn voice_config(
     mut tuning: ResMut<VoiceTuning>,
     mut live: ResMut<Live>,
     mut notices: MessageWriter<Notice>,
+    mut commands: Commands,
 ) {
     let mut next = tuning.clone();
     match next.set(&settings, &args.args) {
@@ -318,12 +335,13 @@ fn voice_config(
     if *tuning != next {
         *tuning = next;
         (live.session, live.phase) = (None, Phase::Off);
+        commands.queue(pipeline::close);
     }
 }
 
 /// The provider's API key: the one `/login <provider>` saved, else the
 /// environment's.
-fn api_key(home: &std::path::Path, provider: Provider) -> Result<String, String> {
+pub(crate) fn api_key(home: &std::path::Path, provider: Provider) -> Result<String, String> {
     let saved = home
         .join("auth/keys")
         .join(format!("{}.json", provider.name()));
@@ -343,10 +361,14 @@ fn reconcile(world: &mut World) {
     let wanted = world.resource::<VoiceWanted>().clone();
     let settings = world.resource::<VoiceSettings>().clone();
     let settings = world.resource::<VoiceTuning>().over(settings);
+    let piped = pipeline::chosen(&wanted, &settings);
+    if !piped || !wanted.open {
+        pipeline::close(world);
+    }
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
     let provider = named.map_or(Ok(Provider::OpenAi), |name| {
         Provider::named(name)
-            .ok_or_else(|| format!("no provider is called `{name}`; use openai, gemini or xai"))
+            .ok_or_else(|| format!("no provider is called `{name}`; use openai, gemini, xai or pipeline"))
     });
     let running = world
         .resource::<Live>()
@@ -361,12 +383,18 @@ fn reconcile(world: &mut World) {
     if !wanted.open || running.is_some() {
         return;
     }
+    let Some(me) = orchestrator::find(world) else {
+        return refuse(world, "agent 33, the orchestrator, is not running");
+    };
+    if piped {
+        if let Err(why) = pipeline::open(world, me, &settings) {
+            refuse(world, &why);
+        }
+        return;
+    }
     let provider = match provider {
         Ok(provider) => provider,
         Err(why) => return refuse(world, &why),
-    };
-    let Some(me) = orchestrator::find(world) else {
-        return refuse(world, "agent 33, the orchestrator, is not running");
     };
     let model = match provider {
         Provider::OpenAi => &settings.openai_model,
@@ -451,11 +479,12 @@ fn reconcile(world: &mut World) {
 /// Leaves the microphone closed and says why.
 fn refuse(world: &mut World, why: &str) {
     world.resource_mut::<VoiceWanted>().open = false;
+    pipeline::close(world);
     report(world, why);
 }
 
 /// Tells the user what went wrong with the call.
-fn report(world: &mut World, why: &str) {
+pub(crate) fn report(world: &mut World, why: &str) {
     let agent = world.resource::<ShownAgent>().0;
     world.write_message(Notice::error(agent, format!("Voice: {why}.")));
 }
@@ -681,12 +710,23 @@ fn tell_changes(world: &mut World) {
     send(world, Down::Note(told));
 }
 
-fn show(live: Res<Live>, wanted: Res<VoiceWanted>, mut status: ResMut<AppStatus>) {
+fn show(
+    live: Res<Live>,
+    pipeline: Res<Pipeline>,
+    wanted: Res<VoiceWanted>,
+    mut status: ResMut<AppStatus>,
+) {
     let provider = live
         .session
         .as_ref()
         .map_or("", |(provider, _)| provider.name());
     let item = match live.phase {
+        Phase::Off if pipeline.is_open() => match pipeline.doing {
+            Doing::Nothing => ITEM.says("voice", Tone::Plain),
+            Doing::Recording => ITEM.says("● rec", Tone::Red),
+            Doing::Transcribing => ITEM.says("transcribing …", Tone::Yellow),
+            Doing::Speaking => ITEM.says("speaking", Tone::Green),
+        },
         Phase::Off if wanted.open => ITEM.says("mic …", Tone::Yellow),
         Phase::Off => ITEM.says("", Tone::Plain),
         Phase::Connecting => ITEM.says(format!("mic … {provider}"), Tone::Yellow),

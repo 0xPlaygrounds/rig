@@ -3,6 +3,7 @@ mod config;
 mod line;
 mod navigate;
 mod ordering;
+mod pipeline;
 mod rename;
 mod settings;
 #[cfg(unix)]
