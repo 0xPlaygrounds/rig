@@ -84,6 +84,12 @@ fn main() -> rig_harness::prelude::AppExit {
                 }
             },
         );
+    // Fails once she is there and this file is, for what a failure leaves of the terminal.
+    if let Some(file) = std::env::var_os("RIG_FOX_FAILS").map(PathBuf::from) {
+        app.add_systems(Update, move || {
+            assert!(!file.exists(), "a failure that was asked for");
+        });
+    }
     // How soon Rig has its first frame, and the longest it keeps from another while it starts, which is
     // what the person feels. For ten seconds only: asking for frames keeps it awake.
     if let Some(file) = std::env::var_os("RIG_FOX_STALLS").map(PathBuf::from) {

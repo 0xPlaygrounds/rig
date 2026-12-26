@@ -525,6 +525,67 @@ fn rig_goes_on_where_the_fox_has_no_place() {
     fs::remove_dir_all(&scratch).ok();
 }
 
+/// However Rig ends with her there, the terminal is as before, and she is gone.
+#[test]
+fn the_terminal_is_given_back_with_the_fox_there() {
+    if !installed() {
+        println!("skipped: needs a virtual desktop's programs");
+        return;
+    }
+    let started = Desktop::start(|| {});
+    assert!(started.is_ok(), "{:?}", started.err());
+    let Ok(desktop) = started else {
+        return;
+    };
+    let host = &desktop.desk().host;
+    let scratch = scratch_dir("given-back");
+    for kind in ["ended", "failed"] {
+        let (written, fails) = (scratch.join(kind), scratch.join(format!("{kind}-now")));
+        let rig = format!(
+            "RIG_HOME={0} RIG_FOX_FAILS={1} RIG_FOX_TOLD={2} {3}",
+            quote(&scratch.join("home").to_string_lossy()),
+            quote(&fails.to_string_lossy()),
+            quote(&scratch.join("told").to_string_lossy()),
+            quote(&example().to_string_lossy()),
+        );
+        let argv = [
+            "foot",
+            "-e",
+            "script",
+            "-qfec",
+            &rig,
+            &written.to_string_lossy(),
+        ];
+        assert_eq!(open(&desktop, &argv.map(str::to_owned)), Ok(None));
+        for _ in 0..100 {
+            if super::agent::fox(&camera(host)).is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        until("the fox", || super::agent::fox(&camera(host)));
+        let wrote = || {
+            let wrote = fs::read(&written).unwrap_or_default();
+            String::from_utf8_lossy(&wrote).into_owned()
+        };
+        assert!(wrote().contains("\u{1b}[?1049h") && !wrote().contains("\u{1b}[?1049l"));
+        if kind == "failed" {
+            assert!(fs::write(&fails, "").is_ok());
+        } else {
+            // Ctrl+D on an empty input, in the terminal, which has the keys.
+            let keys = chord("ctrl+d").unwrap_or_default();
+            assert_eq!(lock(&desktop.desk().input).press(&keys, 50), Ok(()));
+        }
+        until("the terminal to be given back", || {
+            wrote().contains("\u{1b}[?1049l").then_some(())
+        });
+        until("her to go", || {
+            super::agent::fox(&camera(host)).is_none().then_some(())
+        });
+    }
+    fs::remove_dir_all(&scratch).ok();
+}
+
 /// Rig's window and a terminal, with her and without.
 #[test]
 fn what_the_fox_costs() {
