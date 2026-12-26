@@ -42,8 +42,8 @@ pub use interactions_api::{DEEP_RESEARCH_MAX_PREVIEW_04_2026, DEEP_RESEARCH_PREV
 pub use model_listing::*;
 
 use crate::client::env::{self, EnvError};
+use crate::providers::internal::chat::take_string;
 use crate::wire::{Body, Secret};
-use serde_json::Value;
 
 /// Stable descriptor name for both Gemini surfaces, as records and
 /// telemetry spell it.
@@ -121,14 +121,6 @@ impl GeminiConfig {
 
     /// The header that authenticates every request.
     pub(crate) const API_KEY_HEADER: &'static str = "x-goog-api-key";
-}
-
-/// Take a string from a consumed reply, treating ill-typed fields as absent.
-fn take_string(value: &mut Value, key: &str) -> Option<String> {
-    match value.get_mut(key)? {
-        Value::String(text) => Some(std::mem::take(text)),
-        _ => None,
-    }
 }
 
 /// Strip an optional `models/` resource prefix from a Gemini model name.

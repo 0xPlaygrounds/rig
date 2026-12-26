@@ -78,9 +78,7 @@ impl ChatEvent {
 
     /// The part or call the event addresses.
     fn index(&self) -> Result<usize, ProviderError> {
-        self.fields
-            .u64("index")
-            .and_then(|index| usize::try_from(index).ok())
+        chat::wire_index(&self.fields)
             .ok_or_else(|| {
                 ProviderError::Response(format!("Cohere `{}` names no index", self.kind()))
             })

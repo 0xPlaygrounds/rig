@@ -149,6 +149,15 @@ pub enum Mode {
     Streaming,
 }
 
+impl Mode {
+    pub(crate) fn framing(self, streaming: Framing) -> Framing {
+        match self {
+            Self::Unary => Framing::Whole,
+            Self::Streaming => streaming,
+        }
+    }
+}
+
 /// An operation: what goes in, what comes out event by event, what ends a
 /// reply, and how those fold into one response.
 ///

@@ -549,14 +549,11 @@ impl Decoder<Completion> for InteractionsDecoder {
             return Err(ProviderError::from_provider_body(event.to_string()));
         }
         let index = |event: &Value| {
-            event
-                .u64("index")
-                .and_then(|index| usize::try_from(index).ok())
-                .ok_or_else(|| {
-                    ProviderError::Response(format!(
-                        "an Interactions `{event_type}` event names no step index"
-                    ))
-                })
+            chat::wire_index(event).ok_or_else(|| {
+                ProviderError::Response(format!(
+                    "an Interactions `{event_type}` event names no step index"
+                ))
+            })
         };
         let malformed = |field: &str| {
             ProviderError::Response(format!(

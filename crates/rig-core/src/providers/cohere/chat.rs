@@ -325,10 +325,7 @@ impl Wire for NativeChat {
         )?;
         drop(request);
         let request = self.provider.post(CHAT_PATH).body(body.into_body())?;
-        let framing = match mode {
-            Mode::Streaming => Framing::Sse,
-            Mode::Unary => Framing::Whole,
-        };
+        let framing = mode.framing(Framing::Sse);
         Ok(Encoded::new(request, framing).with_request_id_header(Some(REQUEST_ID_HEADER)))
     }
 

@@ -58,12 +58,9 @@ impl MessagesEvent {
 
     /// The content block the event addresses.
     fn index(&self) -> Result<usize, ProviderError> {
-        self.fields
-            .u64("index")
-            .and_then(|index| usize::try_from(index).ok())
-            .ok_or_else(|| {
-                ProviderError::Response(format!("Anthropic `{}` names no block index", self.kind()))
-            })
+        chat::wire_index(&self.fields).ok_or_else(|| {
+            ProviderError::Response(format!("Anthropic `{}` names no block index", self.kind()))
+        })
     }
 
     /// The block or delta under `key`, which must name its `type`.
@@ -538,12 +535,8 @@ impl MessagesDecoder {
         if let Some(usage) = message.get("usage") {
             self.counts.update(usage, true);
         }
-        let mut string = |key: &str| match message.get_mut(key)? {
-            Value::String(text) => Some(std::mem::take(text)),
-            _ => None,
-        };
-        self.message_id = string("id");
-        self.response_model = string("model");
+        self.message_id = chat::take_string(message, "id");
+        self.response_model = chat::take_string(message, "model");
         self.note_container(message);
     }
 
