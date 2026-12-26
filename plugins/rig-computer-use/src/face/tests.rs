@@ -126,3 +126,14 @@ fn a_title_is_told_as_a_name_in_one_line() {
     assert_eq!(long.chars().count(), MOST + 1);
     assert!(long.ends_with('…'));
 }
+
+#[test]
+fn an_answer_shows_without_its_marks() {
+    let answer = "You're looking at a **foot** `terminal`.\n\n- one\n- [two](https://example.org)";
+    let shown = plain(answer);
+    assert!(
+        shown.starts_with("You're looking at a foot terminal. "),
+        "{shown}"
+    );
+    assert!(!shown.contains(['*', '`', '[']), "{shown}");
+}

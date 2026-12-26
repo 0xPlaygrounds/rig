@@ -12,13 +12,15 @@ use rig_tui::ratatui::style::{Color, Style};
 use rig_tui::ratatui::text::{Line, Span};
 use rig_tui::{
     Editor, EditorKeys, InputAction, RatatuiTerminal, SurfaceEvents, TerminalRenderConfig,
-    TuiSurface,
+    TerminalSizing, TuiSurface,
 };
 
 use super::{Body, DARK, EDGE, LIGHT, Life, columns};
 use crate::fox::Beside;
 use crate::toy::{Did, FoxWindow, Shown};
 
+/// Whose cells are [`CELL`](super::CELL) wide.
+const TEXT: f32 = 15.0;
 /// Who is written to.
 const WHO: &str = "33 › ";
 
@@ -39,6 +41,10 @@ pub struct Text {
 /// The grid, in her colours.
 pub fn grid(window: Entity) -> impl Bundle {
     let mut config = TerminalRenderConfig::default();
+    config.sizing = TerminalSizing::FromFont {
+        font_size: TEXT,
+        line_height: 1.0,
+    };
     config.theme.background = DARK;
     config.theme.foreground = LIGHT;
     config.cursor.color = LIGHT.with_alpha(0.6);

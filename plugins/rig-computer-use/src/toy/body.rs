@@ -45,7 +45,7 @@ const PAD: f32 = 12.0;
 /// The widest it can be.
 const WIDEST: f32 = (WINDOW[0] - HEAD_AT[2] as f32) / 2.0 - GAP;
 /// How wide a cell of Rig's text is, but for what makes it whole pixels of the screen.
-const CELL: f32 = 11.0;
+const CELL: f32 = 9.0;
 
 const DARK: Color = Color::srgb_u8(30, 22, 19);
 const EDGE: Color = Color::srgb_u8(226, 112, 58);

@@ -57,7 +57,8 @@ agent has your computer she is its fox, with its number below her if it is not 3
 Drag her where you like: she stays there until Rig ends, and never takes the keys but for the open line. To call
 her, click her, or use a key:
 
-- **Hyprland:** choose one: `bind = SUPER, space, global, rig:33`. Other compositors have no such way yet.
+- **Hyprland:** choose one, `hl.bind("SUPER + space", hl.dsp.global("rig:33"))` in a Lua configuration or
+  `bind = SUPER, space, global, rig:33` in one of the older kind. Other compositors have no such way yet.
 - **macOS:** Control+Option+Command+Space. She needs no permission of her own.
 
 The line has the keys of Rig's own input, your bindings included, and Ctrl+V or Cmd+V pastes. On Linux, dead keys
