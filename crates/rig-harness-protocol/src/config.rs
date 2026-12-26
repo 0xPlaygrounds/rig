@@ -295,11 +295,11 @@ while none does, until it says it is done.";
 [db_sessions] in settings.toml (a password only through a secret, PGPASSWORD or ~/.pgpass). \
 Nothing changes until one is named.";
             off rig_desktop::VirtualDesktopPlugin,
-                "rig-desktop", "rig-desktop", ["linux"], None,
+                "rig-desktop", "Virtual desktop", ["linux"], None,
                 "A virtual desktop for each agent: the virtual_desktop tool, with which it opens \
 and uses GUI programs and browsers apart from your own screen, live beside the terminal in rig \
 --window, and /virtual-desktop, which hides or shows it.";
-            off rig_desktop::ComputerPlugin, "rig-desktop", "rig-desktop", ["linux"], None,
+            off rig_desktop::ComputerPlugin, "rig-desktop", "Your computer", ["linux"], None,
                 "The user's own computer: the computer tool, with which one agent at a time sees \
 their screen and uses their mouse, keyboard, windows and sign-ins, until they touch the mouse or \
 keyboard. A small fox in the corner shows it.";
