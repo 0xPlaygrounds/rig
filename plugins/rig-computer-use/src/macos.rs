@@ -5,6 +5,7 @@ mod element;
 mod eye;
 mod hands;
 mod sign;
+pub mod toy;
 pub mod windows;
 
 use std::path::{Path, PathBuf};
