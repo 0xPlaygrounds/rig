@@ -160,7 +160,10 @@ impl HoldLayout {
             if !meta.is_dir() || meta.uid() != rustix::process::geteuid().as_raw() {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "hold must be a directory owned by the current user",
+                    format!(
+                        "{} must be a directory owned by the current user",
+                        dir.display()
+                    ),
                 )
                 .into());
             }
