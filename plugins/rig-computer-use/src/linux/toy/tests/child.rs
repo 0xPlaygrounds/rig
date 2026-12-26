@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,11 +47,16 @@ static BEFORE_LIBTEST: extern "C" fn() = {
             return;
         };
         let mut app = match &*kind.to_string_lossy() {
-            "window" => rig(),
+            "window" | "alone" | "fifo" => rig(),
             kind => plain(kind == "terminal"),
         };
         let mut last = log.try_clone().ok();
-        app.add_plugins(Stand { log, dir, begun });
+        app.add_plugins(Stand {
+            kind: kind.to_string_lossy().into_owned(),
+            log,
+            dir,
+            begun,
+        });
         let exit = rig_harness::run(app);
         if let Some(log) = &mut last {
             writeln!(log, "ended {exit:?}").ok();
@@ -105,6 +110,7 @@ fn plain(draws: bool) -> App {
 
 /// Stands in for what she looks like and does, and writes all down.
 struct Stand {
+    kind: String,
     log: File,
     dir: PathBuf,
     begun: Instant,
@@ -115,7 +121,8 @@ struct Log {
     file: File,
     dir: PathBuf,
     frames: Arc<AtomicUsize>,
-    busy: Arc<AtomicBool>,
+    /// How many milliseconds apart it is woken, if at all.
+    busy: Arc<AtomicU64>,
 }
 
 impl Log {
@@ -163,7 +170,12 @@ impl Plugin for Stand {
             watch(&log, wake.clone());
         })
         .add_systems(First, obey);
-        if !app.is_plugin_added::<RenderPlugin>() {
+        if self.kind == "fifo" {
+            app.add_systems(PreStartup, |mut window: Single<&mut Window>| {
+                window.present_mode = PresentMode::Fifo;
+            });
+        }
+        if !matches!(self.kind.as_str(), "window" | "terminal") {
             return;
         }
         let resting = Look {
@@ -216,8 +228,9 @@ fn watch(log: &Log, wake: Wake) {
     let (frames, busy) = (log.frames.clone(), log.busy.clone());
     thread::spawn(move || {
         loop {
-            thread::sleep(Duration::from_millis(100));
-            let busy = busy.load(Ordering::Relaxed);
+            let apart = busy.load(Ordering::Relaxed);
+            let busy = apart > 0;
+            thread::sleep(Duration::from_millis(if busy { apart } else { 100 }));
             if busy {
                 fs::write(&count, frames.load(Ordering::Relaxed).to_string()).ok();
             }
@@ -264,7 +277,9 @@ fn obey(
     };
     fs::remove_file(order).ok();
     match what.as_str() {
-        "busy" | "idle" => log.busy.store(what == "busy", Ordering::Relaxed),
+        "idle" => log.busy.store(0, Ordering::Relaxed),
+        "busy" => log.busy.store(100, Ordering::Relaxed),
+        "stream" => log.busy.store(1, Ordering::Relaxed),
         "cost" => {
             let ([all, listens], frames) = (ran(), log.frames.load(Ordering::Relaxed));
             log.say(format!(
