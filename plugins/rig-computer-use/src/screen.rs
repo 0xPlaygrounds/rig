@@ -249,6 +249,28 @@ fn differs(then: &Picture, now: &[u8], size: [u32; 2]) -> bool {
     changed * 200 > looked
 }
 
+/// How long a screen is waited for.
+#[derive(Clone, Copy)]
+pub struct Wait {
+    /// To answer.
+    answer: Duration,
+    /// To hold still.
+    still: Duration,
+}
+
+impl Wait {
+    /// For what a program does at once, such as showing what is typed.
+    pub const SHORT: Self = Self {
+        answer: Duration::from_millis(400),
+        still: Duration::from_millis(120),
+    };
+    /// For what may load something, such as a page: shorter ones caught Wikipedia half drawn.
+    pub const LONG: Self = Self {
+        answer: Duration::from_millis(800),
+        still: Duration::from_millis(200),
+    };
+}
+
 /// What the thread that follows a screen shares.
 #[derive(Default)]
 pub struct Screen {
@@ -295,19 +317,19 @@ impl Screen {
     /// The picture once the screen answered what was done until `done`, begun after picture `since`: it
     /// changed, then held still for a moment. What never holds still, such as a video, is not waited
     /// for long, nor is what does not answer.
-    pub fn settled(&self, since: u64, done: Instant) -> Result<Picture, String> {
-        self.settle(since, done, |_| {})
+    pub fn settled(&self, since: u64, done: Instant, wait: Wait) -> Result<Picture, String> {
+        self.settle(since, done, wait, |_| {})
     }
 
     /// [`settled`](Self::settled), as an agent gets it. It is made while the screen is waited for.
-    pub fn shot(&self, since: u64, done: Instant) -> Result<Arc<Shot>, String> {
+    pub fn shot(&self, since: u64, done: Instant, wait: Wait) -> Result<Arc<Shot>, String> {
         let mut made = lock(&self.shot).clone().map(Ok);
         let mut make = |picture: &Picture| {
             if !matches!(&made, Some(Ok(shot)) if shot.count == picture.count) {
                 made = Some(picture.shot().map(Arc::new));
             }
         };
-        let picture = self.settle(since, done, &mut make)?;
+        let picture = self.settle(since, done, wait, &mut make)?;
         make(&picture);
         let made = made.ok_or("there is no picture")??;
         *lock(&self.shot) = Some(made.clone());
@@ -319,10 +341,9 @@ impl Screen {
         &self,
         since: u64,
         done: Instant,
+        wait: Wait,
         mut meanwhile: impl FnMut(&Picture),
     ) -> Result<Picture, String> {
-        const ANSWER: Duration = Duration::from_millis(400);
-        const STILL: Duration = Duration::from_millis(120);
         const MOST: Duration = Duration::from_millis(2_500);
         let mut given = 0;
         let mut state = lock(&self.state);
@@ -333,10 +354,10 @@ impl Screen {
             let picture = &state.0;
             let answered = picture.count > since;
             let until = match picture.at {
-                Some(at) if answered => (at.max(done) + STILL).min(done + MOST),
+                Some(at) if answered => (at.max(done) + wait.still).min(done + MOST),
                 // The first picture is worth the wait: without it there is nothing to show.
                 _ if picture.count == 0 => done + START,
-                _ => done + ANSWER,
+                _ => done + wait.answer,
             };
             let left = until.saturating_duration_since(Instant::now());
             if left.is_zero() {

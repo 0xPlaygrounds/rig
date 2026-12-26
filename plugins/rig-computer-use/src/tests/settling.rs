@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::screen::Screen;
+use crate::screen::{Screen, Wait};
 
 const SIZE: [u32; 2] = [320, 200];
 
@@ -31,7 +31,7 @@ fn screen(later: &'static [(u64, u8)]) -> (Arc<Screen>, Instant) {
 #[test]
 fn an_agent_gets_what_came_last_before_it_held_still() {
     let (screen, done) = screen(&[(60, 10), (120, 20), (180, 30)]);
-    let shot = screen.shot(1, done);
+    let shot = screen.shot(1, done, Wait::SHORT);
     assert!(shot.is_ok_and(|shot| shot.count == 4 && shot.pixels.first() == Some(&30)));
     assert!(done.elapsed() >= Duration::from_millis(280), "too soon");
 }
@@ -39,9 +39,9 @@ fn an_agent_gets_what_came_last_before_it_held_still() {
 #[test]
 fn what_does_not_answer_is_told_by_its_picture_and_not_made_again() {
     let (screen, _) = screen(&[]);
-    let first = screen.shot(0, Instant::now()).ok();
+    let first = screen.shot(0, Instant::now(), Wait::SHORT).ok();
     let done = Instant::now();
-    let again = screen.shot(1, done).ok();
+    let again = screen.shot(1, done, Wait::SHORT).ok();
     assert!(done.elapsed() >= Duration::from_millis(380), "it may yet");
     let same = first
         .zip(again)
@@ -56,8 +56,16 @@ fn a_moment_that_passed_already_is_not_waited_for_again() {
     let since = Instant::now();
     assert!(
         screen
-            .settled(1, done)
+            .settled(1, done, Wait::SHORT)
             .is_ok_and(|picture| picture.count == 2)
     );
     assert!(since.elapsed() < Duration::from_millis(60));
+}
+
+#[test]
+fn what_may_load_a_page_is_given_longer() {
+    let (short, done) = screen(&[(60, 10), (230, 20)]);
+    let shown = |wait| short.settled(1, done, wait).map(|picture| picture.count);
+    assert_eq!(shown(Wait::SHORT), Ok(2));
+    assert_eq!(shown(Wait::LONG), Ok(3));
 }

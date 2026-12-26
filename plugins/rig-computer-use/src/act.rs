@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use crate::desk::{Desk, Place, open};
 use crate::input::{Button, chord};
-use crate::screen::{Shot, lock, png, rows, shown_size, within_picture};
+use crate::screen::{Shot, Wait, lock, png, rows, shown_size, within_picture};
 
 /// How many steps one call may have.
 const MOST_STEPS: usize = 10;
@@ -151,6 +151,28 @@ impl ActArgs {
     }
 }
 
+impl Step {
+    /// How long its answer is waited for.
+    fn wait(&self) -> Wait {
+        let enters = |keys: &str| {
+            let keys = keys.to_lowercase();
+            keys.contains("return") || keys.contains("enter")
+        };
+        let loads = match self.action {
+            Act::Open | Act::Click => true,
+            Act::Type => self.enters(),
+            Act::Key => self.keys.as_deref().is_some_and(enters),
+            _ => false,
+        };
+        if loads { Wait::LONG } else { Wait::SHORT }
+    }
+
+    /// Whether it types to the end of a line.
+    fn enters(&self) -> bool {
+        self.text.as_deref().is_some_and(|text| text.contains('\n'))
+    }
+}
+
 impl Act {
     /// Whether it goes to a place in the last picture.
     fn points(self) -> bool {
@@ -216,9 +238,11 @@ pub fn answer(
         Act::Look | Act::Open => Instant::now(),
         _ => lock(&desk.input).done,
     };
+    let last = args.steps.as_deref().and_then(<[Step]>::last);
+    let wait = last.map_or_else(|| args.step().wait(), Step::wait);
     let (file, [width, height]) = match args.region.filter(|_| args.action == Act::Look) {
         Some(region) => {
-            let picture = desk.screen.settled(since, done)?;
+            let picture = desk.screen.settled(since, done, wait)?;
             let (pixels, size, times) = picture.closer(region)?;
             note = format!(
                 "; only {region:?} of it, {times} times as large. Places stay those of the whole"
@@ -226,7 +250,7 @@ pub fn answer(
             (png(&pixels, size)?, shown_size(picture.size))
         }
         None => {
-            let shot = desk.screen.shot(since, done)?;
+            let shot = desk.screen.shot(since, done, wait)?;
             if !looks && shot.count == since {
                 note.push_str("; nothing on the screen changed");
             }
@@ -318,12 +342,12 @@ fn follow(desk: &Desk, steps: &[Step], seen: Option<&Seen>) -> Result<(String, u
         // is aimed at, unless a line of it ends.
         let quiet = match step.action {
             Act::Look => true,
-            Act::Type => !step.text.as_deref().unwrap_or_default().contains('\n'),
+            Act::Type => !step.enters(),
             _ => false,
         };
         if !quiet && done + 1 < steps.len() {
             let done = lock(&desk.input).done;
-            desk.screen.settled(since, done)?;
+            desk.screen.settled(since, done, step.wait())?;
         }
         if step.action == Act::Focus {
             front = in_front()?;
