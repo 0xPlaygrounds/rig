@@ -12,7 +12,7 @@ use bevy::prelude::{ComputedNode, MinimalPlugins, UiGlobalTransform};
 use bevy::text::TextPlugin;
 use bevy::time::TimeUpdateStrategy;
 use bevy::ui::UiPlugin;
-use bevy::window::{Ime, PrimaryWindow, WindowResolution};
+use bevy::window::{Ime, PrimaryWindow, WindowEvent, WindowResolution};
 
 use rig_tui::crossterm::event::KeyCode as code;
 use rig_tui::{InputAction, KeyBinding, KeyPress, KeyScope, RatatuiTerminal, TuiSurfacePlugin};
@@ -225,14 +225,15 @@ impl Fox {
             Key::Space => Some(" ".into()),
             _ => None,
         };
-        self.app.world_mut().write_message(KeyboardInput {
+        let input = KeyboardInput {
             key_code: code,
             logical_key: key,
             state,
             text: text.filter(|_| state == ButtonState::Pressed),
             repeat: false,
             window,
-        });
+        };
+        self.app.world_mut().write_message(WindowEvent::from(input));
     }
 
     fn types(&mut self, window: Entity, text: &str) {
