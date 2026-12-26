@@ -7,7 +7,6 @@
 mod layer;
 mod listen;
 
-use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -36,26 +35,20 @@ use self::layer::{Asks, Layers, Probe, Screen, Sheet};
 use self::listen::Told;
 use crate::fox::{Beside, MARGIN, SCALE, SIDE};
 use crate::screen::lock;
-use crate::system::Host;
 use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW};
 
 /// How long until she looks for a place again when the compositor took hers.
 const AGAIN: Duration = Duration::from_secs(1);
 
-/// Where the person's own compositor is, if not where the environment says.
-#[derive(Resource)]
-struct At(Option<PathBuf>);
-
-/// Gives the fox's window its surface on the desktop of `host`. For the plugins' `finish`, once Bevy's
+/// Gives the fox's window its surface on the person's desktop. For the plugins' `finish`, once Bevy's
 /// renderer is there: without one there is no fox.
-pub fn add(app: &mut App, Host(socket): Host) {
+pub fn add(app: &mut App) {
     let Some(render) = app.get_sub_app_mut(RenderApp) else {
         warn!("no fox: nothing here draws windows");
         return;
     };
     render.add_systems(ExtractSchedule, commit);
-    app.insert_resource(At(socket))
-        .init_resource::<Mouse>()
+    app.init_resource::<Mouse>()
         .add_systems(
             PreUpdate,
             hear.before(InputSystems).run_if(resource_exists::<Toy>),
@@ -167,12 +160,12 @@ impl Toy {
 }
 
 /// Connects to the compositor when she is first wanted.
-fn begin(her: Query<(), Added<FoxWindow>>, at: Res<At>, wake: Res<Wake>, mut commands: Commands) {
+fn begin(her: Query<(), Added<FoxWindow>>, wake: Res<Wake>, mut commands: Commands) {
     if her.is_empty() {
         return;
     }
     let (tell, told) = channel();
-    let begun = Layers::connect(at.0.as_deref(), tell).and_then(|(layers, listener, queue)| {
+    let begun = Layers::connect(tell).and_then(|(layers, listener, queue)| {
         let wake = wake.clone();
         thread::Builder::new()
             .name("fox-screen".to_owned())

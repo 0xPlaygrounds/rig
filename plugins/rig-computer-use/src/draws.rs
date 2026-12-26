@@ -60,7 +60,7 @@ fn install(app: &mut App) {
 
 /// The graphics card, for as little memory and power as it goes. Bevy looks for one itself, but ends
 /// Rig where there is none.
-async fn renderer() -> Option<RenderCreation> {
+pub async fn renderer() -> Option<RenderCreation> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends: wgpu::Backends::VULKAN | wgpu::Backends::METAL,
         ..wgpu::InstanceDescriptor::new_without_display_handle()

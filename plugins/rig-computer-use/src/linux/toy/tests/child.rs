@@ -23,7 +23,6 @@ use bevy::input_focus::FocusedInput;
 use bevy::math::{IVec2, Rect, Vec2};
 use bevy::render::RenderPlugin;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
-use bevy::render::settings::{WgpuSettings, WgpuSettingsPriority};
 use bevy::ui::{BackgroundColor, Node, PositionType, UiTargetCamera, px};
 use bevy::window::{
     CompositeAlphaMode, CursorOptions, ExitCondition, PresentMode, PrimaryWindow, Window,
@@ -33,7 +32,6 @@ use rig_harness::harness_protocol::Invocation;
 use rig_harness::prelude::*;
 
 use crate::fox::{Beside, Look, Mood};
-use crate::system::Host;
 use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW};
 
 #[used]
@@ -90,12 +88,11 @@ fn plain(draws: bool) -> App {
             exit_condition: ExitCondition::DontExit,
             ..Default::default()
         };
+        let Some(renderer) = bevy_tasks::block_on(crate::draws::renderer()) else {
+            return app;
+        };
         let render = RenderPlugin {
-            render_creation: WgpuSettings {
-                priority: WgpuSettingsPriority::WebGPU,
-                ..Default::default()
-            }
-            .into(),
+            render_creation: renderer,
             ..Default::default()
         };
         let plugins = DefaultPlugins.set(window).set(render);
@@ -204,7 +201,7 @@ impl Plugin for Stand {
                     }
                 },
             );
-        super::super::add(app, Host::own());
+        super::super::add(app);
     }
 }
 
