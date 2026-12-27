@@ -86,8 +86,9 @@ pub enum SessionError {
         log: String,
         /// The line, from 1.
         line: usize,
-        /// Why.
-        why: String,
+        /// Why: what a record's JSON or its change does not fit.
+        #[source]
+        why: Box<dyn std::error::Error + Send + Sync>,
     },
     /// The log moved on since the conversation saved to it was read: saving
     /// would lose the changes made there.
@@ -100,8 +101,13 @@ pub enum SessionError {
 
 impl SessionError {
     /// Line `line` of the log `log` cannot be read, for `why`.
-    pub(crate) fn record(log: &str, line: usize, why: String) -> Self {
+    pub(crate) fn record(
+        log: &str,
+        line: usize,
+        why: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
         let log = log.to_owned();
+        let why = why.into();
         Self::Record { log, line, why }
     }
 }
@@ -244,8 +250,8 @@ const CHANGES: [&str; 5] = ["push", "splice", "halt", "aside", "reset"];
 
 /// A line's stamp, and whether it is a change of the conversation, read
 /// without the rest of it.
-pub(crate) fn stamp_of(line: &[u8]) -> Result<(Stamp, bool), String> {
-    let head: Head<'_> = serde_json::from_slice(line).map_err(|error| error.to_string())?;
+pub(crate) fn stamp_of(line: &[u8]) -> serde_json::Result<(Stamp, bool)> {
+    let head: Head<'_> = serde_json::from_slice(line)?;
     Ok((head.stamp(), CHANGES.contains(&&*head.kind)))
 }
 
@@ -287,9 +293,9 @@ struct Read<'a> {
 
 impl Read<'_> {
     /// The change the line holds.
-    fn change(self) -> Result<Change, String> {
-        fn given<T>(field: Option<T>, name: &str) -> Result<T, String> {
-            field.ok_or_else(|| format!("missing field `{name}`"))
+    fn change(self) -> serde_json::Result<Change> {
+        fn given<T>(field: Option<T>, name: &'static str) -> serde_json::Result<T> {
+            field.ok_or_else(|| serde::de::Error::missing_field(name))
         }
         Ok(match &*self.kind {
             "push" => Change::Push {
@@ -309,23 +315,24 @@ impl Read<'_> {
             "reset" => Change::Reset {
                 state: given(self.state, "state")?,
             },
-            other => return Err(format!("unknown record type {other:?}")),
+            other => {
+                let why = format!("unknown record type {other:?}");
+                return Err(serde::de::Error::custom(why));
+            }
         })
     }
 }
 
 /// Reads one line.
-pub(crate) fn parse(line: &[u8]) -> Result<(Stamp, Body), String> {
-    let mut read: Read<'_> = serde_json::from_slice(line).map_err(|error| error.to_string())?;
+pub(crate) fn parse(line: &[u8]) -> serde_json::Result<(Stamp, Body)> {
+    let mut read: Read<'_> = serde_json::from_slice(line)?;
     let stamp = Stamp {
         n: read.n,
         seq: read.seq,
         t: read.t,
     };
     let body = match &*read.kind {
-        "header" | "state" | "retired" => {
-            Body::Meta(serde_json::from_slice(line).map_err(|error| error.to_string())?)
-        }
+        "header" | "state" | "retired" => Body::Meta(serde_json::from_slice(line)?),
         _ => {
             let by = read.by.take();
             Body::Change(ChangeRecord {
