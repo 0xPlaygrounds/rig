@@ -493,15 +493,20 @@ impl From<HunkLine> for String {
     }
 }
 
-impl TryFrom<String> for HunkLine {
-    type Error = String;
+/// This line starts with no sign, so it is no [`HunkLine`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a hunk line starts with ' ', '-' or '+': {0:?}")]
+pub struct UnsignedLine(pub String);
 
-    fn try_from(mut line: String) -> Result<Self, Self::Error> {
+impl TryFrom<String> for HunkLine {
+    type Error = UnsignedLine;
+
+    fn try_from(mut line: String) -> Result<Self, UnsignedLine> {
         let make = match line.chars().next() {
             Some(' ') => Self::Same,
             Some('-') => Self::Removed,
             Some('+') => Self::Added,
-            _ => return Err(format!("a hunk line starts with ' ', '-' or '+': {line:?}")),
+            _ => return Err(UnsignedLine(line)),
         };
         line.remove(0);
         Ok(make(line))
