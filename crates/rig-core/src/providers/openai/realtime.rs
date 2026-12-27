@@ -393,7 +393,7 @@ pub struct Realtime<W = LiveSocket> {
     /// Server event ids, including the update that made the session ready.
     updates: VecDeque<String>,
     /// A frame that could not be read was skipped, and no reply began since: it may have
-    /// been the start of one. Whether a request was owed already.
+    /// been the start of one. Whether a request was refused since.
     skipped: Option<bool>,
     /// The provider cancels a reply the person speaks over, by the setup as sent.
     interrupts: bool,
@@ -1288,7 +1288,7 @@ impl<W: LiveWire> Realtime<W> {
         };
         let event = parse_object::<RealtimeFrame<'_>>(&frame);
         if event.is_err() {
-            self.skipped.get_or_insert(self.owes);
+            self.skipped.get_or_insert(false);
         }
         let Some(Some(event)) = readable(&self.options, frame.len(), event, out)? else {
             return Ok(ControlFlow::Continue(()));
@@ -1296,13 +1296,13 @@ impl<W: LiveWire> Realtime<W> {
         let response_id = event.response_id.as_str();
         let of = event.response.0.as_ref().map(|of| of.id.as_str());
         let named = of.unwrap_or(response_id);
-        if let Some(owed) = self.skipped
+        if let Some(refused) = self.skipped
             && event.kind.as_str() != "response.created"
             && !named.is_empty()
             && self.replies.of(named).is_none()
         {
             // It began before this frame: what was refused since then is still owed.
-            let owes = self.owes && !owed;
+            let owes = self.owes && refused;
             self.begins(named, self.text_only, out)?;
             self.owes = owes;
         }
@@ -1431,11 +1431,11 @@ impl<W: LiveWire> Realtime<W> {
                     return Ok(ControlFlow::Continue(()));
                 };
                 self.generating.take_if(|id| id == resp.id.as_str());
-                match self.manual && self.owes {
+                if self.manual && self.owes {
                     // The provider refused to answer them during this one, whenever it began.
-                    true => self.floor.unanswered(now),
-                    false => self.floor.said(),
+                    self.floor.unanswered(now);
                 }
+                self.floor.said();
                 let Some(reply) = self.replies.of(resp.id.as_str()) else {
                     self.answer(out)?;
                     return Ok(ControlFlow::Continue(()));
@@ -1568,6 +1568,7 @@ impl<W: LiveWire> Realtime<W> {
                 if parsed.code.as_deref() == Some("conversation_already_has_active_response") {
                     // It ends later than this error: asked before that, it refuses again.
                     self.owes = true;
+                    self.skipped = self.skipped.map(|_| true);
                     return Ok(ControlFlow::Continue(()));
                 }
                 let command = parsed

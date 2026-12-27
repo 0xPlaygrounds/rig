@@ -1975,6 +1975,22 @@ fn a_reply_whose_start_was_skipped_begins_at_its_next_frame() {
     bench.feed("created:b ok:b");
     bench.assert_kinds(6, &[]);
 
+    // Also where a request was owed already: they spoke on after one that was refused.
+    let mut bench = open_with(Realtime::new(setup()).manual_turns());
+    bench.feed("created:a");
+    bench.media(LiveMedia::EndOfSpeech);
+    bench.feed("busy");
+    bench.media(LiveMedia::Activity(Activity::Started));
+    bench.feed("ok:a");
+    bench.media(LiveMedia::EndOfSpeech);
+    bench.told();
+    skip(&mut bench);
+    bench.media(LiveMedia::EndOfSpeech);
+    bench.feed("busy delta:b:480");
+    bench.assert_kinds(7, &[]);
+    bench.feed("ok:b");
+    bench.assert_kinds(7, &["response.create"]);
+
     // What it refused during an earlier one is answered by this one.
     let mut bench = open();
     bench.feed("created:a call:a:c1 ok:a");
