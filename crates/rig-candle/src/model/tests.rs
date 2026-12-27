@@ -42,9 +42,10 @@ impl Transport<Generation> for Scripted {
         let events = match self.0.lock() {
             Ok(mut events) => std::mem::take(&mut *events),
             Err(_) => {
-                return Opening::failed(ProviderError::Provider(
-                    "the script lock was poisoned".to_owned(),
-                ));
+                return Opening::failed(
+                    rig_core::test_utils::MockError::provider("the script lock was poisoned")
+                        .into(),
+                );
             }
         };
         Opening::ready(Opened::new(futures::stream::iter(
@@ -293,7 +294,7 @@ fn payload(request: CompletionRequest) -> Result<CandleRequest, CandleError> {
     use rig_core::wire::Wire as _;
     scripted()
         .encode(request, Mode::Unary)
-        .map_err(|error| CandleError::InvalidGeneration(error.to_string()))
+        .map_err(|error| CandleFault::InvalidGeneration.caused_by(error))
 }
 
 /// The generation settings `request` asks of a model with `defaults`.
@@ -395,19 +396,19 @@ fn rejects_empty_and_malformed_artifacts() -> Result<(), Box<dyn std::error::Err
     data.config = b"not json".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::Configuration(_))
+        Err(error) if error.fault() == Some(CandleFault::Configuration)
     ));
     let mut data = model_data()?;
     data.tokenizer = b"not json".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::TokenizerLoading(_))
+        Err(error) if error.fault() == Some(CandleFault::TokenizerLoading)
     ));
     let mut data = model_data()?;
     data.weights = b"not safetensors".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
     Ok(())
 }
@@ -783,7 +784,7 @@ fn typed_gguf_and_family_errors_preserve_the_failure_kind()
 
     assert!(matches!(
         CandleModel::from_gguf(model_data()?),
-        Err(CandleError::UnsupportedModelFamily(_))
+        Err(error) if error.fault() == Some(CandleFault::UnsupportedModelFamily)
     ));
     Ok(())
 }
@@ -819,8 +820,10 @@ fn gguf_metadata_shapes_and_tensor_encodings_are_validated_before_loading()
     );
     assert!(matches!(
         validate_gguf_tensors(&content, &config, definition),
-        Err(CandleError::InvalidQuantizedCheckpoint(message))
-            if message.contains("token_embd.weight") && message.contains("expected")
+        Err(error)
+            if error.fault() == Some(CandleFault::InvalidQuantizedCheckpoint)
+                && error.to_string().contains("token_embd.weight")
+                && error.to_string().contains("expected")
     ));
 
     content
@@ -830,8 +833,9 @@ fn gguf_metadata_shapes_and_tensor_encodings_are_validated_before_loading()
         .ggml_dtype = GgmlDType::Q2K;
     assert!(matches!(
         validate_gguf_tensors(&content, &config, definition),
-        Err(CandleError::UnsupportedQuantization(message))
-            if message.contains("token_embd.weight")
+        Err(error)
+            if error.fault() == Some(CandleFault::UnsupportedQuantization)
+                && error.to_string().contains("token_embd.weight")
     ));
     Ok(())
 }
@@ -891,7 +895,7 @@ fn incremental_decoder_waits_for_complete_unicode_bytes()
     assert_eq!(suffix.as_deref(), Some("é"));
     assert!(matches!(
         decode_turn(&tokenizer, &[1, 2], Some("e")),
-        Err(CandleError::TokenizerDecoding(_))
+        Err(error) if error.fault() == Some(CandleFault::TokenizerDecoding)
     ));
     Ok(())
 }
@@ -926,7 +930,7 @@ fn qwen3_4b_configuration_is_exactly_scoped() -> Result<(), CandleError> {
             "attention_bias":false
         }"#,
     )
-    .map_err(|error| CandleError::Configuration(error.to_string()))?;
+    .map_err(|error| CandleFault::Configuration.caused_by(error))?;
     let definition = definition_for(ConversationProtocol::Qwen3, ArtifactFormat::Gguf)?;
     validate_qwen3_config(&config, definition)?;
     let empty = gguf_file::Content {
@@ -937,13 +941,15 @@ fn qwen3_4b_configuration_is_exactly_scoped() -> Result<(), CandleError> {
     };
     assert!(matches!(
         validate_qwen3_gguf_tensors(&empty, &config, definition),
-        Err(CandleError::InvalidQuantizedCheckpoint(reason)) if reason.contains("expected exactly 398")
+        Err(error)
+            if error.fault() == Some(CandleFault::InvalidQuantizedCheckpoint)
+                && error.to_string().contains("expected exactly 398")
     ));
 
     config.model_type = "qwen2".to_string();
     assert!(matches!(
         validate_qwen3_config(&config, definition),
-        Err(CandleError::UnsupportedModelFamily(_))
+        Err(error) if error.fault() == Some(CandleFault::UnsupportedModelFamily)
     ));
     config.model_type = "qwen3".to_string();
     let changes: [fn(&mut Qwen3Config); 4] = [
@@ -1182,7 +1188,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .max_tokens(0)
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
     assert!(matches!(
         CandleModel::builder(ModelData {
@@ -1192,7 +1198,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .temperature(f64::INFINITY)
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
     assert!(matches!(
         CandleModel::builder(ModelData {
@@ -1202,7 +1208,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .top_p(Some(0.0))
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
     assert!(matches!(
         CandleModel::builder(ModelData {
@@ -1212,7 +1218,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .repeat_penalty(0.0)
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
 }
 
@@ -1252,9 +1258,9 @@ fn rejects_unsupported_request_features() -> Result<(), Box<dyn std::error::Erro
         }
         .into(),
     );
-    assert!(
-        matches!(render_prompt(&tools), Err(CandleError::UnsupportedFeature(feature)) if feature.contains("Qwen3"))
-    );
+    assert!(matches!(render_prompt(&tools), Err(error)
+            if error.fault() == Some(CandleFault::UnsupportedFeature)
+                && error.to_string().contains("Qwen3")));
 
     let mut choice = request(vec![Message::user("hello")]);
     choice.tool_choice = Some(ToolChoice::Auto);

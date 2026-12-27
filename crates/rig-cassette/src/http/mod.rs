@@ -55,7 +55,7 @@ pub use clock::{CassetteClock, MAX_PAUSE, clock_sidecar};
 pub use snapshot::request_snapshot;
 use snapshot::{RequestSnapshots, SnapshotMode};
 mod error;
-pub use error::{CassetteError, LinkEntry, LinkFault};
+pub use error::{CassetteError, FileStep, LinkEntry, LinkFault, SessionFile, Unplayable};
 pub mod ledger;
 pub mod link;
 mod proxy;
@@ -1395,7 +1395,7 @@ impl ReplayInteraction {
 
     /// Decode `interaction`, or say why the replay server could not serve it:
     /// a recorded body that does not decode, or a response that is not valid HTTP.
-    fn parse(interaction: CassetteInteraction) -> Result<Self, String> {
+    fn parse(interaction: CassetteInteraction) -> Result<Self, Unplayable> {
         let CassetteInteraction { mut when, mut then } = interaction;
         let decoded = when
             .body
@@ -1403,9 +1403,9 @@ impl ReplayInteraction {
             .filter(|_| when.body_encoding == BodyEncoding::Base64)
             .map(|body| BASE64_STANDARD.decode(body))
             .transpose()
-            .map_err(|error| format!("request body does not decode: {error}"))?;
+            .map_err(Unplayable::RequestBody)?;
         let status = StatusCode::from_u16(then.status)
-            .map_err(|error| format!("response status {}: {error}", then.status))?;
+            .map_err(|error| Unplayable::Status(then.status, error))?;
         then.link.as_ref().map_or(Ok(()), link::Link::check)?;
         let mut headers = axum::http::HeaderMap::new();
         for header in &then.header {
@@ -1414,18 +1414,11 @@ impl ReplayInteraction {
             if is_hop_by_hop_header(&header.name) {
                 continue;
             }
-            let name = HeaderName::from_bytes(header.name.as_bytes()).map_err(|error| {
-                format!("invalid response header name {:?}: {error}", header.name)
-            })?;
-            let value = HeaderValue::from_str(&header.value).map_err(|error| {
-                format!(
-                    "invalid value for response header {:?}: {error}",
-                    header.name
-                )
-            })?;
-            headers
-                .try_append(name, value)
-                .map_err(|error| format!("too many response headers: {error}"))?;
+            let name = HeaderName::from_bytes(header.name.as_bytes())
+                .map_err(|error| Unplayable::HeaderName(header.name.clone(), error))?;
+            let value = HeaderValue::from_str(&header.value)
+                .map_err(|error| Unplayable::HeaderValue(header.name.clone(), error))?;
+            headers.try_append(name, value)?;
         }
         let sse = then.body_encoding == BodyEncoding::Utf8
             && then.link.is_none()
@@ -1433,7 +1426,7 @@ impl ReplayInteraction {
         let body = then
             .body_encoding
             .take(&mut then.body)
-            .map_err(|error| format!("response body does not decode: {error}"))?
+            .map_err(Unplayable::ResponseBody)?
             .unwrap_or_default();
         let withheld = when
             .withheld
@@ -1513,19 +1506,16 @@ async fn load_replay_interactions(
 ) -> Result<Vec<ReplayInteraction>, CassetteError> {
     let contents = tokio::fs::read_to_string(cassette_path)
         .await
-        .map_err(|source| CassetteError::UnreadableFixture {
-            path: cassette_path.to_path_buf(),
-            source,
-        })?;
+        .map_err(|error| SessionFile::Fixture.failed(FileStep::Read, cassette_path, error))?;
     try_parse_cassette_interactions(cassette_path, &contents)?
         .into_iter()
         .enumerate()
         .map(|(index, interaction)| {
-            ReplayInteraction::parse(interaction).map_err(|reason| {
+            ReplayInteraction::parse(interaction).map_err(|source| {
                 CassetteError::InvalidInteraction {
                     path: cassette_path.to_path_buf(),
                     index,
-                    reason,
+                    source,
                 }
             })
         })
@@ -1544,12 +1534,8 @@ fn try_parse_cassette_interactions(
 ) -> Result<Vec<CassetteInteraction>, CassetteError> {
     serde_yaml::Deserializer::from_str(contents)
         .map(|document| {
-            CassetteInteraction::deserialize(document).map_err(|source| {
-                CassetteError::MalformedFixture {
-                    path: cassette_path.to_path_buf(),
-                    source,
-                }
-            })
+            CassetteInteraction::deserialize(document)
+                .map_err(|error| SessionFile::Fixture.failed(FileStep::Parse, cassette_path, error))
         })
         .collect()
 }
@@ -2678,10 +2664,7 @@ async fn write_fixture(cassette_path: &Path, fixture: &str) -> Result<(), Casset
 
     write_cassette_atomically(cassette_path, fixture.as_bytes())
         .await
-        .map_err(|source| CassetteError::WriteFixture {
-            path: cassette_path.to_path_buf(),
-            source,
-        })
+        .map_err(|error| SessionFile::Fixture.failed(FileStep::Write, cassette_path, error))
 }
 
 fn decoded_base64_body_texts(interactions: &[CassetteInteraction]) -> Vec<String> {

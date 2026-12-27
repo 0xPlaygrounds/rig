@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use base64::{Engine, prelude::BASE64_STANDARD};
 use rig_core::completion::{FinishReason, Usage};
-use rig_core::error::ProviderError;
+use rig_core::error::{ProviderError, ResponseError, ResponseFault};
 use rig_core::json_utils::Lenient;
 use rig_core::json_utils::remove_preserving_order;
 use rig_core::message::{
@@ -400,9 +400,11 @@ impl StreamState {
                     BASE64_STANDARD
                         .decode(image_bytes(body).unwrap_or_default())
                         .map_err(|error| {
-                            ProviderError::Response(format!(
-                                "Converse sent an image that is not base64: {error}"
-                            ))
+                            ResponseError::new(
+                                ResponseFault::Malformed,
+                                "Converse sent an image that is not base64",
+                            )
+                            .caused_by(error)
                         })?,
                 );
                 let whole = rest.len() - rest.len() % 3;

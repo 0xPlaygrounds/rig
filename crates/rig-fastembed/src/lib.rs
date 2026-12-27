@@ -40,7 +40,7 @@ pub enum FastembedError {
     UnknownModel(FastembedModel),
     /// The model failed to load, download, or initialize.
     #[error("Failed to initialize FastEmbed model: {0}")]
-    Initialization(String),
+    Initialization(#[source] Arc<fastembed::Error>),
 }
 
 /// The local embedding wire of `model` at `ndims` dimensions, named
@@ -81,7 +81,7 @@ impl Fastembed {
         let embedder = TextEmbedding::try_new(
             InitOptions::new(model.to_owned()).with_show_download_progress(true),
         )
-        .map_err(|err| FastembedError::Initialization(err.to_string()))?;
+        .map_err(|err| FastembedError::Initialization(Arc::new(err)))?;
         Ok(Self {
             embedder: Arc::new(embedder),
         })
@@ -108,7 +108,7 @@ impl Fastembed {
             user_defined_model,
             InitOptionsUserDefined::default(),
         )
-        .map_err(|err| FastembedError::Initialization(err.to_string()))?;
+        .map_err(|err| FastembedError::Initialization(Arc::new(err)))?;
         Ok(Self {
             embedder: Arc::new(embedder),
         })
@@ -128,7 +128,10 @@ impl Transport<Local<Embedding>> for Fastembed {
                             .map(|vector| vector.into_iter().map(f64::from).collect()),
                     )
                 })
-                .map_err(|err| ProviderError::Provider(err.to_string()));
+                .map_err(|err| {
+                    let cause: Box<dyn std::error::Error + Send + Sync> = err.into();
+                    ProviderError::Provider(cause.into())
+                });
             // A failed embed fails the reply, as a transport failure does.
             Ok(Opened::once(embedded.map(Step::End)))
         })

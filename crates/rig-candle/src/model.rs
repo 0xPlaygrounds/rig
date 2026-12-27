@@ -18,7 +18,7 @@ use futures::StreamExt;
 use rig_core::completion::CompletionRequest;
 use rig_core::completion::options::{FinalBody, RawAt, request_params};
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
-use rig_core::error::ProviderError;
+use rig_core::error::{ProviderError, ResponseFault};
 use rig_core::message::AssistantContent;
 #[cfg(test)]
 use rig_core::message::{Message, UserContent};
@@ -236,7 +236,7 @@ impl CandleModelBuilder<'static> {
     pub async fn build_async(self) -> Result<CandleModel, CandleError> {
         tokio::task::spawn_blocking(move || self.build())
             .await
-            .map_err(|error| CandleError::BlockingTaskJoin(error.to_string()))?
+            .map_err(|error| CandleFault::BlockingTaskJoin.caused_by(error))?
     }
 }
 
@@ -530,8 +530,9 @@ fn whole(out: &mut Out<'_, Completion>, content: AssistantContent) -> Result<(),
             )
         }
         _ => {
-            return Err(ProviderError::Response(
-                "local generation produced a block it has no form for".to_owned(),
+            return Err(ProviderError::response(
+                ResponseFault::Mismatch,
+                "local generation produced a block it has no form for",
             ));
         }
     };
@@ -568,9 +569,7 @@ impl Transport<Generation> for CandleModel {
                                 .with_context(|| infer(&loaded, &request, &cancellation))
                         })
                         .await
-                        .unwrap_or_else(|error| {
-                            Err(CandleError::BlockingTaskJoin(error.to_string()))
-                        })
+                        .unwrap_or_else(|error| Err(CandleFault::BlockingTaskJoin.caused_by(error)))
                     };
                     #[cfg(target_family = "wasm")]
                     let result = infer(&loaded, &request, &CancellationSignal);

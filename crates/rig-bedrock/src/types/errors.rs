@@ -1,7 +1,7 @@
 use aws_sdk_bedrockruntime::config::http::HttpResponse;
 use aws_sdk_bedrockruntime::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_bedrockruntime::operation::RequestId;
-use rig_core::error::ProviderError;
+use rig_core::error::{ErrorKind, ErrorReport, ProviderError};
 use rig_core::http_client::StatusCode;
 use rig_core::json_utils::Lenient;
 
@@ -78,7 +78,8 @@ fn reply(
         return if transient == Some(true) {
             ProviderError::Http(rig_core::http_client::Error::transient(fallback).into())
         } else {
-            ProviderError::Provider(fallback)
+            // The SDK's own error stays out: its debug form may hold the request.
+            ProviderError::provider(ErrorReport::new(ErrorKind::Provider, fallback))
         };
     }
     // The exception type decides through the one provider code table; the

@@ -14,7 +14,7 @@ fn a_request_id_attaches_to_provider_responses_only() {
         "the id should stay private: {attached}"
     );
 
-    let untouched = ProviderError::Provider("rig diagnostic".to_string())
+    let untouched = ProviderError::provider(std::io::Error::other("rig diagnostic"))
         .with_provider_request_id(Some("aws-req-1".to_string()));
     assert_eq!(untouched.provider_request_id(), None);
 }

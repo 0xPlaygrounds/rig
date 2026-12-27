@@ -227,6 +227,12 @@ enum SqliteInternalError {
     },
 }
 
+impl From<SqliteInternalError> for VectorStoreError {
+    fn from(error: SqliteInternalError) -> Self {
+        Self::datastore(error)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum SqliteMetadataType {
     Text,
@@ -316,10 +322,10 @@ fn sqlite_metadata_columns(
         .map(|column| {
             let metadata_type =
                 SqliteMetadataType::from_column_type(column.col_type).ok_or_else(|| {
-                    VectorStoreError::datastore(SqliteInternalError::UnsupportedMetadataColumn {
+                    SqliteInternalError::UnsupportedMetadataColumn {
                         column_name: column.name,
                         column_type: column.col_type,
-                    })
+                    }
                 })?;
 
             Ok(SqliteMetadataColumn {
@@ -468,16 +474,10 @@ where
         let id_index = schema
             .iter()
             .position(|column| column.name.eq_ignore_ascii_case("id"))
-            .ok_or_else(|| {
-                VectorStoreError::datastore(SqliteInternalError::MissingIdColumn(
-                    table_name.to_owned(),
-                ))
-            })?;
+            .ok_or_else(|| SqliteInternalError::MissingIdColumn(table_name.to_owned()))?;
         for binding in &bindings {
             if binding.column.indexed && binding.value.is_none() {
-                return Err(VectorStoreError::datastore(
-                    SqliteInternalError::UnboundIndex(binding.column.name),
-                ));
+                return Err(SqliteInternalError::UnboundIndex(binding.column.name).into());
             }
         }
         let metadata_columns = sqlite_metadata_columns(&schema)?;
@@ -534,41 +534,36 @@ where
             .map_err(VectorStoreError::datastore)?;
 
         let schema_sql = embeddings_table_sql.ok_or_else(|| {
-            VectorStoreError::datastore(SqliteInternalError::VectorTableMissingSchema(
-                embeddings_table_name.clone(),
-            ))
+            SqliteInternalError::VectorTableMissingSchema(embeddings_table_name.clone())
         })?;
 
         let normalized = sqlite_normalized_schema(&schema_sql);
         let configured = sqlite_distance_metric_from_schema(&normalized);
         if configured != distance_metric {
-            return Err(VectorStoreError::datastore(
-                SqliteInternalError::DistanceMetricMismatch {
-                    table_name: embeddings_table_name,
-                    requested: distance_metric,
-                    configured,
-                },
-            ));
+            return Err(SqliteInternalError::DistanceMetricMismatch {
+                table_name: embeddings_table_name,
+                requested: distance_metric,
+                configured,
+            }
+            .into());
         }
         let configured = sqlite_embedding_width_from_schema(&schema_sql);
         if configured != Some(ndims) {
-            return Err(VectorStoreError::datastore(
-                SqliteInternalError::DimensionMismatch {
-                    table_name: embeddings_table_name,
-                    requested: ndims,
-                    configured,
-                },
-            ));
+            return Err(SqliteInternalError::DimensionMismatch {
+                table_name: embeddings_table_name,
+                requested: ndims,
+                configured,
+            }
+            .into());
         }
         for column in &metadata_columns {
             if !sqlite_schema_contains_metadata_column(&normalized, column) {
-                return Err(VectorStoreError::datastore(
-                    SqliteInternalError::MetadataSchemaMismatch {
-                        table_name: embeddings_table_name.clone(),
-                        column_name: column.name,
-                        column_type: column.metadata_type,
-                    },
-                ));
+                return Err(SqliteInternalError::MetadataSchemaMismatch {
+                    table_name: embeddings_table_name.clone(),
+                    column_name: column.name,
+                    column_type: column.metadata_type,
+                }
+                .into());
             }
         }
 
@@ -1277,7 +1272,7 @@ fn sqlite_filter_param(value: &serde_json::Value) -> Result<Value, FilterError> 
         }),
         Array(_) | Object(_) => serde_json::to_vec(value)
             .map(Value::Blob)
-            .map_err(|e| FilterError::Serialization(e.to_string())),
+            .map_err(|e| FilterError::Serialization(Arc::new(e))),
     }
 }
 
@@ -1307,7 +1302,7 @@ fn sqlite_document_filter_param(
         SqliteDocumentKeyKind::Sql => sqlite_filter_param(value),
         SqliteDocumentKeyKind::JsonText => serde_json::to_string(value)
             .map(Value::Text)
-            .map_err(|e| FilterError::Serialization(e.to_string())),
+            .map_err(|e| FilterError::Serialization(Arc::new(e))),
     }
 }
 
@@ -1842,9 +1837,7 @@ impl DecodedColumn {
             ValueRef::Text(bytes) => {
                 sqlite_text(index, &self.column, bytes).map(serde_json::Value::String)
             }
-            ValueRef::Blob(bytes) => {
-                serde_json::to_value(bytes).map_err(|e| invalid(e.to_string()))
-            }
+            ValueRef::Blob(bytes) => Ok(bytes.into()),
         }
     }
 }

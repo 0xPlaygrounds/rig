@@ -7,6 +7,8 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::{Rule, Unplayable, broken};
+
 /// The most bytes one media field may decode to.
 pub(crate) const MAX_MEDIA: usize = 1_048_576;
 
@@ -28,10 +30,10 @@ pub(crate) struct Media {
 
 impl Media {
     /// Describe the base64 `field`, or name the rule that refuses it.
-    pub(crate) fn describe(at: &str, field: &str) -> Result<Self, &'static str> {
-        let decoded = STANDARD.decode(field).map_err(|_| "media")?;
+    pub(crate) fn describe(at: &str, field: &str) -> Result<Self, Rule> {
+        let decoded = STANDARD.decode(field).map_err(|_| Rule::Media)?;
         if decoded.len() > MAX_MEDIA {
-            return Err("media too large");
+            return Err(Rule::MediaTooLarge);
         }
         Ok(Self {
             at: at.to_owned(),
@@ -42,14 +44,14 @@ impl Media {
 
     /// Why this descriptor cannot be committed or replayed for `message`: its
     /// field, its ceiling, or no bytes that are not silence, which no recorder writes.
-    pub(crate) fn check(&self, message: &Value) -> Result<(), String> {
+    pub(crate) fn check(&self, message: &Value) -> Result<(), Unplayable> {
         let placed = message.pointer(&self.at) == Some(&Value::String(String::new()));
         match placed && self.bytes <= MAX_MEDIA && (self.zero || self.bytes > 0) {
             true => Ok(()),
-            false => Err(format!(
+            false => Err(broken(format!(
                 "the media descriptor at `{}` has no empty field there, is over {MAX_MEDIA} bytes, or holds none that are not silence",
                 self.at
-            )),
+            ))),
         }
     }
 
@@ -62,19 +64,19 @@ impl Media {
 }
 
 /// `text` with each media field rebuilt from its descriptor, to its length.
-pub(crate) fn rebuild(text: &str, media: &[Media]) -> Result<String, String> {
+pub(crate) fn rebuild(text: &str, media: &[Media]) -> Result<String, Unplayable> {
     if media.is_empty() {
         return Ok(text.to_owned());
     }
-    let mut message: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let mut message: Value = serde_json::from_str(text)?;
     for item in media {
         let field = message.pointer_mut(&item.at);
-        let field = field.ok_or_else(|| format!("no field at `{}`", item.at))?;
+        let field = field.ok_or_else(|| broken(format!("no field at `{}`", item.at)))?;
         *field = Value::String(item.rebuilt());
     }
     let held = |at: &str| Some(STANDARD.decode(message.pointer(at)?.as_str()?).ok()?.len());
     match media.iter().find(|item| held(&item.at) != Some(item.bytes)) {
-        Some(item) => Err(format!("`{}` is rebuilt off its length", item.at)),
+        Some(item) => Err(broken(format!("`{}` is rebuilt off its length", item.at))),
         None => Ok(message.to_string()),
     }
 }

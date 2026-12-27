@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     hash::Hash,
-    sync::{Arc, RwLock},
+    sync::{Arc, PoisonError, RwLock},
 };
 use uuid::Uuid;
 
@@ -199,23 +199,14 @@ impl ScyllaDbVectorStore {
             .await
             .map_err(VectorStoreError::datastore)?;
 
-        let insert_stmt = session
-            .prepare(format!(
-                "INSERT INTO {keyspace}.{table} ({DOCUMENT_COLUMNS}) VALUES (?, ?, ?, ?)"
-            ))
-            .await
-            .map_err(VectorStoreError::datastore)?;
+        let insert =
+            format!("INSERT INTO {keyspace}.{table} ({DOCUMENT_COLUMNS}) VALUES (?, ?, ?, ?)");
+        let insert_stmt = prepare(&session, insert).await?;
 
         let select = format!("SELECT {DOCUMENT_COLUMNS} FROM {keyspace}.{table}");
-        let search_stmt = session
-            .prepare(select.clone())
-            .await
-            .map_err(VectorStoreError::datastore)?;
+        let search_stmt = prepare(&session, select.clone()).await?;
 
-        let get_by_id_stmt = session
-            .prepare(format!("{select} WHERE id = ?"))
-            .await
-            .map_err(VectorStoreError::datastore)?;
+        let get_by_id_stmt = prepare(&session, format!("{select} WHERE id = ?")).await?;
 
         Ok(Self {
             model: model.into(),
@@ -312,17 +303,19 @@ impl ScyllaDbVectorStore {
         {
             return Ok(statement);
         }
-        let statement = self
-            .session
-            .prepare(query.clone())
-            .await
-            .map_err(VectorStoreError::datastore)?;
-        let mut cache = self.cache.write().map_err(|e| {
-            VectorStoreError::DatastoreError(format!("Error writing statement cache: {e}").into())
-        })?;
+        let statement = prepare(&self.session, query.clone()).await?;
+        // A poisoned cache still holds whole statements.
+        let mut cache = self.cache.write().unwrap_or_else(PoisonError::into_inner);
         cache.insert(query, statement.clone());
         Ok(statement)
     }
+}
+
+async fn prepare(session: &Session, query: String) -> Result<PreparedStatement, VectorStoreError> {
+    session
+        .prepare(query)
+        .await
+        .map_err(VectorStoreError::datastore)
 }
 
 impl InsertDocuments for ScyllaDbVectorStore {

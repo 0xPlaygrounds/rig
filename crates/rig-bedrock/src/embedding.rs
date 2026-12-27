@@ -127,11 +127,7 @@ impl Transport<Embeddings> for BedrockRuntime {
             for body in batch.bodies {
                 let reply = crate::client::invoke(client, &batch.model, body)
                     .await
-                    .and_then(|response| {
-                        String::from_utf8(response.body.into_inner())
-                            .map_err(|error| ProviderError::Response(error.to_string()))
-                    })
-                    .and_then(|body| serde_json::from_str(&body).map_err(ProviderError::from));
+                    .and_then(|response| Ok(serde_json::from_slice(response.body.as_ref())?));
                 match reply {
                     Ok(response) if failure.is_none() => replies.push(response),
                     Ok(_) => {}

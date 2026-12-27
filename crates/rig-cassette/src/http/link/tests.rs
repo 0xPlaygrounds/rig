@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::http::{
-    CassetteMode, CassetteRequest, CassetteSpec, ProviderCassette, RecordVia,
+    CassetteMode, CassetteRequest, CassetteSpec, FileStep, ProviderCassette, RecordVia,
     cassette_safety_failures, serialize_cassette_interactions, try_parse_cassette_interactions,
 };
 use futures::{SinkExt, StreamExt};
@@ -1123,7 +1123,13 @@ async fn a_reader_refuses_a_link_it_cannot_play() {
         assert_ne!(changed, yaml, "{known}");
         let parsed = try_parse_cassette_interactions(std::path::Path::new("links.yaml"), &changed);
         assert!(
-            matches!(parsed, Err(CassetteError::MalformedFixture { .. })),
+            matches!(
+                parsed,
+                Err(CassetteError::File {
+                    step: FileStep::Parse,
+                    ..
+                })
+            ),
             "{with_unknown}"
         );
     }

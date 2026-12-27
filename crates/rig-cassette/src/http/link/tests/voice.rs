@@ -43,6 +43,7 @@ fn held(dir: Dir, frame: &Frame) -> std::result::Result<Option<Entry>, &'static 
     let sends = (dir == Up).then_some(&sends);
     let what = capture(&VOICE, (&Mutex::default(), sends), dir, frame);
     what.map(|what| what.map(|what| Entry { dir, us: 0, what }))
+        .map_err(Rule::name)
 }
 
 /// The text, the media and the mark of a text entry.
@@ -495,5 +496,8 @@ fn a_rebuild_that_leaves_a_field_off_its_descriptors_length_is_refused() {
     assert!(media::rebuild(text, &[at(960)]).is_ok());
     // Two descriptors of one place: the field cannot be both lengths.
     let why = media::rebuild(text, &[at(960), at(961)]).expect_err("a length is off");
-    assert!(why.contains("`/audio`") && !why.contains("AQEB"), "{why}");
+    assert!(
+        why.to_string().contains("`/audio`") && !why.to_string().contains("AQEB"),
+        "{why}"
+    );
 }

@@ -37,8 +37,8 @@ use serde_json::Value;
 
 use crate::VertexAi;
 use crate::client::{
-    VertexAiClientError, post_json, regional_origin, validate_https_or_loopback_origin,
-    validate_location, validate_resource_segment,
+    post_json, regional_origin, validate_https_or_loopback_origin, validate_location,
+    validate_resource_segment,
 };
 use crate::types::completion_response::PROVIDER_NAME;
 
@@ -189,14 +189,12 @@ impl PredictEmbedding {
     /// Resolved regional `:predict` endpoint URL, validating `project`,
     /// `location`, `model`, and any custom `base_url`.
     pub fn endpoint_url(&self) -> Result<String, EncodeError> {
-        validate_resource_segment("project", &self.project).map_err(VertexAiClientError::encode)?;
-        validate_location(&self.location).map_err(VertexAiClientError::encode)?;
+        validate_resource_segment("project", &self.project).map_err(EncodeError::request)?;
+        validate_location(&self.location).map_err(EncodeError::request)?;
         let model = rig_core::providers::gemini::bare_model(&self.model);
-        validate_resource_segment("model", model).map_err(VertexAiClientError::encode)?;
+        validate_resource_segment("model", model).map_err(EncodeError::request)?;
         let origin = match self.base_url.as_deref() {
-            Some(raw) => {
-                validate_https_or_loopback_origin(raw).map_err(VertexAiClientError::encode)?
-            }
+            Some(raw) => validate_https_or_loopback_origin(raw).map_err(EncodeError::request)?,
             None => regional_origin(&self.location),
         };
         Ok(format!(
