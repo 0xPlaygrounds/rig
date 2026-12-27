@@ -164,7 +164,15 @@ fn a_mac_is_used_until_someone_touches_it() {
     assert!(fs::write(&third, "").is_ok());
     let file = third.to_string_lossy();
     run(&Host, "/usr/bin/open", &["-a", "TextEdit", &file]);
-    window("third.txt");
+    // It is not always in front as it opens, and what is typed then goes nowhere.
+    until("the editor in front", || {
+        run(&Host, "/usr/bin/open", &["-a", "TextEdit", &file]);
+        let windows = Host.windows().and_then(|mut windows| windows.list());
+        let mut windows = windows.unwrap_or_default().into_iter();
+        windows
+            .any(|window| window.focused && window.title.contains("third.txt"))
+            .then_some(())
+    });
     thread::sleep(Duration::from_secs(2));
     let size = shown_size(camera(&Host).size);
     let person = Person {

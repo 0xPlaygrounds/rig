@@ -100,6 +100,7 @@ struct Panel {
     /// The key that calls her, while she may be, and the one to talk.
     key: Option<HotKey>,
     _talk: HotKey,
+    _ear: Ear,
     /// Rig's own window, if that had the keys as the line opened.
     before: Option<Retained<NSWindow>>,
 }
@@ -196,7 +197,8 @@ fn appear(
     });
     toy.0 = Some(Panel {
         monitors: monitors(&reach),
-        _talk: HotKey::press(&reach, TALK),
+        _talk: HotKey::press(TALK),
+        _ear: Ear::new(&reach),
         reach,
         key: None,
         before: None,
@@ -350,7 +352,7 @@ fn obey(shown: Res<Shown>, solid: Query<&Solid, With<FoxWindow>>, mut toy: NonSe
     }
     panel.reach.aim();
     if shown.0.hears != panel.key.is_some() {
-        panel.key = shown.0.hears.then(|| HotKey::press(&panel.reach, LINE));
+        panel.key = shown.0.hears.then(|| HotKey::press(LINE));
     }
     let line = shown.0.line;
     if line == WRITES.replace(line) {
@@ -432,8 +434,10 @@ fn on_a_screen(frame: NSRect, first: MainThreadMarker) -> bool {
 
 /// Control, Option and Command with a key, wherever the person is. The system tells only of this one,
 /// and asks no permission.
-struct HotKey {
-    key: *mut c_void,
+struct HotKey(*mut c_void);
+
+/// Hears of all her keys: Carbon takes a handler once.
+struct Ear {
     handler: *mut c_void,
     /// What the handler is given.
     _reach: Rc<Reach>,
@@ -495,7 +499,7 @@ const UP: u32 = 6;
 /// What Carbon takes for an event that is left to the next handler.
 const NOT_HANDLED: i32 = -9874;
 
-/// A key went down or up: `reach` is what [`HotKey`] gave.
+/// A key went down or up: `reach` is what [`Ear`] gave.
 extern "C" fn pressed(_: *mut c_void, event: *mut c_void, reach: *mut c_void) -> i32 {
     let mut key = EventHotKeyId {
         signature: 0,
@@ -508,7 +512,7 @@ extern "C" fn pressed(_: *mut c_void, event: *mut c_void, reach: *mut c_void) ->
         let failed = GetEventParameter(event, name, kind, null_mut(), size, null_mut(), to);
         (failed, GetEventKind(event) == UP)
     };
-    // SAFETY: `HotKey` keeps it until this handler is removed, and both are used on the first
+    // SAFETY: `Ear` keeps it until this handler is removed, and both are used on the first
     // thread alone.
     let Some(reach) = (unsafe { reach.cast::<Reach>().as_ref() }).filter(|_| failed == 0) else {
         return NOT_HANDLED;
@@ -525,45 +529,68 @@ extern "C" fn pressed(_: *mut c_void, event: *mut c_void, reach: *mut c_void) ->
     0
 }
 
-impl HotKey {
-    /// Asks for the key. Where another program has it, a click on her still opens the line.
-    fn press(reach: &Rc<Reach>, (id, place): (u32, u32)) -> Self {
+impl Ear {
+    fn new(reach: &Rc<Reach>) -> Self {
         let class = u32::from_be_bytes(*b"keyb");
         let kinds = [DOWN, UP].map(|kind| EventTypeSpec { class, kind });
-        let name = EventHotKeyId {
-            signature: u32::from_be_bytes(*b"RigF"),
-            id,
-        };
         let given = Rc::as_ptr(reach).cast_mut().cast();
-        let (mut key, mut handler) = (null_mut(), null_mut());
-        // SAFETY: as Carbon declares them, with places to write to that outlive the calls, and `given`
+        let mut handler = null_mut();
+        // SAFETY: as Carbon declares it, with a place to write to that outlives the call, and `given`
         // is kept until the handler is removed.
         let failed = unsafe {
             let target = GetApplicationEventTarget();
             InstallEventHandler(target, pressed, 2, kinds.as_ptr(), given, &mut handler)
-                | RegisterEventHotKey(place, 0x1900, name, target, 0, &mut key)
         };
         if failed != 0 {
-            bevy_log::warn!("macOS does not give the fox a key ({failed})");
+            bevy_log::warn!("macOS does not tell the fox of her keys ({failed})");
         }
         Self {
-            key,
             handler,
             _reach: reach.clone(),
         }
     }
 }
 
+impl Drop for Ear {
+    fn drop(&mut self) {
+        if !self.handler.is_null() {
+            // SAFETY: it is what Carbon gave, once.
+            unsafe { RemoveEventHandler(self.handler) };
+        }
+    }
+}
+
+impl HotKey {
+    /// Asks for the key. Where another program has it, a click on her still opens the line.
+    fn press((id, place): (u32, u32)) -> Self {
+        let name = EventHotKeyId {
+            signature: u32::from_be_bytes(*b"RigF"),
+            id,
+        };
+        let mut key = null_mut();
+        // SAFETY: as Carbon declares it, with a place to write to that outlives the call.
+        let failed = unsafe {
+            RegisterEventHotKey(
+                place,
+                0x1900,
+                name,
+                GetApplicationEventTarget(),
+                0,
+                &mut key,
+            )
+        };
+        if failed != 0 {
+            bevy_log::warn!("macOS does not give the fox a key ({failed})");
+        }
+        Self(key)
+    }
+}
+
 impl Drop for HotKey {
     fn drop(&mut self) {
-        // SAFETY: each is what Carbon gave, once, or null when it gave none.
-        unsafe {
-            if !self.key.is_null() {
-                UnregisterEventHotKey(self.key);
-            }
-            if !self.handler.is_null() {
-                RemoveEventHandler(self.handler);
-            }
+        if !self.0.is_null() {
+            // SAFETY: it is what Carbon gave, once.
+            unsafe { UnregisterEventHotKey(self.0) };
         }
     }
 }
