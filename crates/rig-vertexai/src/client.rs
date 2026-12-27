@@ -120,33 +120,38 @@ pub enum VertexAiClientError {
         "construct Vertex ADC credentials inside a Tokio runtime context; the host must retain and drive that runtime"
     )]
     RuntimeRequired,
-    /// Application Default Credentials could not be resolved, or
+    /// Application Default Credentials could not be resolved.
+    #[error("failed to build source credentials")]
+    SourceCredentials(#[source] Arc<build_errors::Error>),
     /// `GOOGLE_CLOUD_SERVICE_ACCOUNT` impersonation could not be set up.
-    #[error("failed to build {kind} credentials")]
-    BuildCredentials {
-        /// `source` or `impersonated`.
-        kind: &'static str,
-        source: Arc<build_errors::Error>,
-    },
+    #[error("failed to build impersonated credentials")]
+    ImpersonatedCredentials(#[source] Arc<build_errors::Error>),
     /// The SDK prediction service could not be built. Shared through `Arc`
     /// because every clone of a client reports the same cached failure.
     #[error("failed to build Vertex AI prediction service")]
     PredictionService(#[source] Arc<client_builder::Error>),
-    /// A host-supplied SDK prediction service carries its own credentials,
-    /// endpoint and transport, so the builder takes none beside it.
     #[error(
-        "{option} cannot be combined with a supplied `PredictionService`; configure it on `PredictionService::builder()` or drop `with_prediction_service()`"
+        "a supplied `PredictionService` already carries its own credentials; drop either `VertexAiBuilder::with_credentials()` or `VertexAiBuilder::with_prediction_service()`"
     )]
-    SuppliedService {
-        /// The builder method that conflicts.
-        option: &'static str,
-    },
+    ConflictingCredentials,
     /// A Claude request needs Google credentials, which a client built on a
     /// supplied prediction service does not hold.
     #[error(
         "Claude requests need Google credentials; build the client without `VertexAiBuilder::with_prediction_service()`"
     )]
     NoCredentials,
+    /// Extra HTTP headers cannot be forwarded through a host-supplied SDK
+    /// prediction service.
+    #[error(
+        "extra headers require the HTTP transport; drop either `VertexAiBuilder::with_headers()` or `VertexAiBuilder::with_prediction_service()`"
+    )]
+    HeadersUnsupportedOnPredictionService,
+    /// HTTP transport overrides (`with_http_client`, `with_base_url`) cannot
+    /// be combined with a host-supplied SDK prediction service.
+    #[error(
+        "HTTP transport options cannot be combined with a supplied `PredictionService`; configure the endpoint on `PredictionService::builder()` or drop `with_prediction_service()`"
+    )]
+    HttpOptionsUnsupportedOnPredictionService,
     /// The credentials produced no request headers.
     #[error("failed to get Google credentials headers")]
     Credentials(#[source] Arc<google_cloud_auth::errors::CredentialsError>),
@@ -246,7 +251,7 @@ impl VertexAiBuilder {
     /// the model resource in the request rather than the connection.
     ///
     /// Combining this with [`Self::with_credentials`] makes [`Self::build`]
-    /// return [`VertexAiClientError::SuppliedService`].
+    /// return [`VertexAiClientError::ConflictingCredentials`].
     ///
     /// ```no_run
     /// # use google_cloud_aiplatform_v1::client::PredictionService;
@@ -284,7 +289,7 @@ impl VertexAiBuilder {
     ///
     /// Combining non-empty extra headers with [`Self::with_prediction_service`]
     /// fails [`Self::build`] with
-    /// [`VertexAiClientError::SuppliedService`].
+    /// [`VertexAiClientError::HeadersUnsupportedOnPredictionService`].
     pub fn with_headers(mut self, headers: HeaderMap) -> Self {
         self.headers.extend(headers);
         self
@@ -324,14 +329,14 @@ impl VertexAiBuilder {
 
         let service = match self.prediction_service {
             Some(prediction_service) => {
-                let conflicts = [
-                    ("with_credentials()", self.credentials.is_some()),
-                    ("with_headers()", !self.headers.is_empty()),
-                    ("with_http_client()", self.http.is_some()),
-                    ("with_base_url()", base_url.is_some()),
-                ];
-                if let Some((option, _)) = conflicts.into_iter().find(|(_, set)| *set) {
-                    return Err(VertexAiClientError::SuppliedService { option });
+                if self.credentials.is_some() {
+                    return Err(VertexAiClientError::ConflictingCredentials);
+                }
+                if !self.headers.is_empty() {
+                    return Err(VertexAiClientError::HeadersUnsupportedOnPredictionService);
+                }
+                if self.http.is_some() || base_url.is_some() {
+                    return Err(VertexAiClientError::HttpOptionsUnsupportedOnPredictionService);
                 }
                 PredictionServiceSource::Supplied(prediction_service)
             }

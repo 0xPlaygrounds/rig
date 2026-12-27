@@ -293,12 +293,7 @@ async fn supplying_both_a_client_and_credentials_is_refused() {
         .with_credentials(credentials.credentials())
         .build()
         .expect_err("the two inputs contradict each other");
-    assert!(matches!(
-        error,
-        VertexAiClientError::SuppliedService {
-            option: "with_credentials()"
-        }
-    ));
+    assert!(matches!(error, VertexAiClientError::ConflictingCredentials));
 }
 
 /// On the deferred path Rig builds the SDK client on the first completion, so

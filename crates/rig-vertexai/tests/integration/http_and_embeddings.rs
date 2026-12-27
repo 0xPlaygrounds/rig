@@ -536,12 +536,10 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
         .with_headers(headers)
         .build()
         .err()
-        .ok_or_else(|| anyhow::anyhow!("expected SuppliedService"))?;
+        .ok_or_else(|| anyhow::anyhow!("expected HeadersUnsupportedOnPredictionService"))?;
     ensure!(matches!(
         err,
-        VertexAiClientError::SuppliedService {
-            option: "with_headers()"
-        }
+        VertexAiClientError::HeadersUnsupportedOnPredictionService
     ));
 
     let err_http = VertexAi::builder()
@@ -551,12 +549,10 @@ async fn vertex_google_tts_and_headers_fail_closed_on_sdk_service() -> Result<()
         .with_base_url("https://proxy.example")
         .build()
         .err()
-        .ok_or_else(|| anyhow::anyhow!("expected SuppliedService"))?;
+        .ok_or_else(|| anyhow::anyhow!("expected HttpOptionsUnsupportedOnPredictionService"))?;
     ensure!(matches!(
         err_http,
-        VertexAiClientError::SuppliedService {
-            option: "with_base_url()"
-        }
+        VertexAiClientError::HttpOptionsUnsupportedOnPredictionService
     ));
 
     Ok(())
