@@ -164,28 +164,11 @@ failure stands. This policy does not switch the main agent.
 `/agents` shows orchestrators and active subagents. It keeps the agent you're
 reading and the path to each visible worker. Use `/agents --all` to browse
 idle or finished workers, or `/agents <id>` to jump directly to one.
-Each row lists the agent's model, state, assigned directory and what it
+Each row lists the agent's number if it has one, model, state (such as whom it
+waits for, or that its last turn failed), assigned directory and what it
 and the agents below it spent. With the Activity plugin it shows open tool
 calls by name. Pick an agent to see its transcript and send it a correction
 or follow-up. Subagents and forks add the Agent picker in `/plugins`.
-
-In the terminal, `/team` opens a read-only overview. The tree shows who
-started whom. Live links show waits and public plugin relations separately.
-The view updates itself and switches to a compact tree when space is tight.
-Esc closes it without stopping work or switching conversations.
-
-For the optional detailed view, use `/team inspect`. Filter by typing,
-press Enter to inspect a participant or follow a link and Right to see
-its evidence.
-Select **Links** to filter all current edges by endpoint or relation.
-A pending request is not necessarily blocking the caller. A wait for a
-message is a link of its own. A parked agent
-may have more than one outstanding request. Follow the links to see held
-work, then choose **Open live conversation** to steer the right worker.
-**History** shows metadata for retained messages, not when they were read.
-It cannot recover a discarded event or prove who saw an answer. A stale
-selection cannot open a replacement worker. Reopen `/team inspect` to discard
-stale rows. Plugin facts are public annotations, not permissions.
 
 In the conversation, Esc stops the shown agent's turn and the turns of
 every subagent below it, even when the shown agent is idle. Stopping

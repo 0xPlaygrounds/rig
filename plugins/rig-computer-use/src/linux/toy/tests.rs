@@ -381,8 +381,8 @@ fn beside_her(desktop: &Desktop, scratch: &Path, rig: &Child) {
     rig.click([CORNER[0], CORNER[1] - 40]);
     sums.holds("++");
     let came = rig.after(|| rig.click(CORNER), &["down", "up", "focused true"]);
-    let [x, y] = crate::toy::WINDOW.map(|side| side / 2.0);
-    assert!(came.contains(&format!("down Left {x},{y}")), "{came}");
+    let [wide, high] = crate::toy::WINDOW.map(|side| side / 2.0);
+    assert!(came.contains(&format!("down Left {wide},{high}")), "{came}");
     sums.holds("++");
     rig.is_at("HEADLESS-1", CORNER, "31-the-line.png");
     // Where the line is now, it is not the window's below any more.
@@ -656,8 +656,8 @@ fn her_window_needs_no_winit() {
     assert_eq!(rig.windows(), [""; 0]);
 
     let came = rig.after(|| rig.click([x, y]), &["focused true"]);
-    let [x, y] = crate::toy::WINDOW.map(|side| side / 2.0);
-    assert!(came.contains(&format!("down Left {x},{y}")), "{came}");
+    let [wide, high] = crate::toy::WINDOW.map(|side| side / 2.0);
+    assert!(came.contains(&format!("down Left {wide},{high}")), "{came}");
     rig.after(
         || {
             rig.types("hi");

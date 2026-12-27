@@ -87,7 +87,7 @@ fn an_agent_stopped_while_it_waits_never_has_her() {
 
 #[test]
 fn an_agent_that_goes_does_not_take_her_from_the_next() {
-    let (mut face, fox) = hers();
+    let (face, fox) = hers();
     let first = fox.clone().take(&|| false).ok();
     if let Some(first) = &first {
         first.show(Mood::Stopped);
