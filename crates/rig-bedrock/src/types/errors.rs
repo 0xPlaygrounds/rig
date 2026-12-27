@@ -1,30 +1,9 @@
 use aws_sdk_bedrockruntime::config::http::HttpResponse;
 use aws_sdk_bedrockruntime::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_bedrockruntime::operation::RequestId;
-use rig_core::error::ProviderError;
+use rig_core::error::{ErrorKind, ErrorReport, ProviderError};
 use rig_core::http_client::StatusCode;
 use rig_core::json_utils::Lenient;
-
-/// A call that failed with neither a provider message nor an HTTP status. The
-/// SDK's own error stays out: its text may name the request.
-#[derive(Debug)]
-struct Unanswered {
-    said: &'static str,
-    /// The exception type, when the SDK read one.
-    code: Option<String>,
-}
-
-impl std::fmt::Display for Unanswered {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.said)?;
-        match &self.code {
-            Some(code) => write!(f, " ({code})"),
-            None => Ok(()),
-        }
-    }
-}
-
-impl std::error::Error for Unanswered {}
 
 /// Rig's diagnostic for a failed call that carried neither a provider
 /// message nor an HTTP status.
@@ -82,21 +61,25 @@ fn raw_body(raw: &HttpResponse) -> Option<String> {
 
 /// The provider's reply when it sent a message or an HTTP status, with the
 /// exception type deciding retryability when no status does. Otherwise a
-/// transport error for a `transient` failure, or [`Unanswered`], which
-/// never poses as a provider body.
+/// transport error for a `transient` failure, or Rig's `fallback`
+/// diagnostic, which never poses as a provider body.
 fn reply(
     message: Option<String>,
     code: Option<String>,
     status: Option<StatusCode>,
     transient: Option<bool>,
-    said: &'static str,
+    fallback: &str,
 ) -> ProviderError {
     if message.is_none() && status.is_none() {
-        let error = Unanswered { said, code };
+        let fallback = match code {
+            Some(code) => format!("{fallback} ({code})"),
+            None => fallback.to_owned(),
+        };
         return if transient == Some(true) {
-            ProviderError::Http(rig_core::http_client::Error::transient(error).into())
+            ProviderError::Http(rig_core::http_client::Error::transient(fallback).into())
         } else {
-            ProviderError::provider(error)
+            // The SDK's own error stays out: its debug form may hold the request.
+            ProviderError::provider(ErrorReport::new(ErrorKind::Provider, fallback))
         };
     }
     // The exception type decides through the one provider code table; the
