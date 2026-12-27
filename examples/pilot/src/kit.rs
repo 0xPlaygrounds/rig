@@ -25,6 +25,8 @@ use rig_harness_test_support::{scratch_dir, scratch_home};
 use rig_tools::process;
 
 mod companions;
+#[cfg(test)]
+mod delivery;
 mod desk;
 mod kernel;
 mod plain;
