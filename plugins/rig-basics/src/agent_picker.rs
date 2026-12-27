@@ -1,5 +1,5 @@
 //! `/agents` lists active work; `/agents --all` includes history. Each agent is under the
-//! agent that spawned it, marked when it is current or a fork, with the
+//! agent that spawned it, with its number if it has one, marked when it is current or a fork, with the
 //! [`AgentColumn`]s other plugins add to its line. Picking one, or
 //! `/agents <id>`, shows it and makes its top-level agent the session's
 //! current one (the harness's `CurrentAgent`), which a resumed session
@@ -34,6 +34,7 @@ use rig_harness::prelude::{
     Activity, AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent,
     WorkDir, main_agent,
 };
+use rig_harness::roster::{ORCHESTRATOR_SEAT, Seats};
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -137,6 +138,7 @@ pub(crate) struct BranchGrouping(pub bool);
 struct Agents<'w, 's> {
     agents: Query<'w, 's, Listed, With<Agent>>,
     grouping: Res<'w, BranchGrouping>,
+    seats: Option<Res<'w, Seats>>,
     main: MainAgentQuery<'w, 's>,
     columns: Query<'w, 's, &'static AgentColumn>,
     spawned: Query<'w, 's, &'static Spawned>,
@@ -172,7 +174,13 @@ impl Agents<'_, '_> {
         let mut roots: Vec<_> = (self.agents.iter())
             .filter(|agent| !self.parents.contains(agent.entity))
             .collect();
-        roots.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+        // In the agent bar's order, where they have numbers.
+        let number = |id| self.seats.as_ref().and_then(|seats| seats.number(id));
+        let place = |id| match number(id) {
+            Some(ORCHESTRATOR_SEAT) => 0,
+            number => number.unwrap_or(usize::MAX),
+        };
+        roots.sort_by(|a, b| (place(a.id), &a.id.0).cmp(&(place(b.id), &b.id.0)));
         let mut branches = std::collections::HashMap::new();
         // Walk up from live work rather than scanning every subtree for every row.
         // Keep the path to the reader and the highlighted row too: finishing a
@@ -234,8 +242,9 @@ impl Agents<'_, '_> {
             let depth = self.parents.iter_ancestors(listed.entity).count();
             let model = listed.model.map_or("no model", |model| model.0.as_str());
             let state = self.state(&listed, working.contains(&listed.entity));
+            let number = number(listed.id).map_or_else(String::new, |n| format!("{n}:"));
             let mut label = format!(
-                "{:indent$}{} {} · {model} · {state}",
+                "{:indent$}{number}{} {} · {model} · {state}",
                 "",
                 listed.name,
                 listed.id.short(),

@@ -1,6 +1,6 @@
 //! The command column: the prefix key lists every command of the agent
 //! multiplexer with its key in the bottom right corner, and the same
-//! corner holds what a command asks next: a name or a choice.
+//! corner holds what a command asks next.
 //!
 //! The levels are a terminal multiplexer's. A tab is a top-level agent,
 //! and the bar shows the tabs. A pane is a sub-agent of the agent on
@@ -66,10 +66,6 @@ pub(crate) enum Does {
     Last,
     /// Goes to the next top-level agent that needs the person.
     Attention,
-    /// Asks which top-level agent to show.
-    ChooseAgent,
-    /// Asks which sub-agent of the agent on screen to show.
-    ChooseSub,
     /// Asks for text, then does something with it.
     Ask(Asks),
     /// Closes the top-level agent on screen.
@@ -134,7 +130,7 @@ const fn action(
 pub(crate) const ACTIONS: &[Action] = &[
     action("prev", "[", "previous agent", Group::Agents, Does::Agent { forward: false }),
     action("next", "]", "next agent", Group::Agents, Does::Agent { forward: true }),
-    action("choose", "T", "choose agent", Group::Agents, Does::ChooseAgent),
+    action("choose", "T", "choose agent", Group::Agents, Does::Command("agents")),
     action("new", "t", "new agent", Group::Agents, Does::Ask(Asks::New)),
     action("rename", "r", "rename", Group::Agents, Does::Ask(Asks::Rename)),
     action("attention", "a", "next that needs you", Group::Agents, Does::Attention),
@@ -143,7 +139,6 @@ pub(crate) const ACTIONS: &[Action] = &[
     action("close", "x", "close agent", Group::Agents, Does::Close),
     action("sub-next", "tab", "next sub-agent", Group::SubAgents, Does::Sub { forward: true }),
     action("sub-prev", "shift+tab", "previous sub-agent", Group::SubAgents, Does::Sub { forward: false }),
-    action("subs", "p", "choose sub-agent", Group::SubAgents, Does::ChooseSub),
     action("ws-prev", "{", "previous workspace", Group::Workspaces, Does::Command("workspace prev")),
     action("ws-next", "}", "next workspace", Group::Workspaces, Does::Command("workspace next")),
     action("ws-list", "w", "list workspaces", Group::Workspaces, Does::Command("workspace")),
@@ -175,12 +170,8 @@ pub(crate) fn unavailable(world: &mut World, action: &Action) -> Option<String> 
         top.map_or(0, |top| multiplexer::tree(world, top).len())
     };
     match action.does {
-        Does::Sub { .. } | Does::ChooseSub if family(world) < 2 => {
-            Some("This agent has no sub-agents.".into())
-        }
-        Does::Agent { .. } | Does::ChooseAgent | Does::Ask(Asks::Send)
-            if multiplexer::roots(world).len() < 2 =>
-        {
+        Does::Sub { .. } if family(world) < 2 => Some("This agent has no sub-agents.".into()),
+        Does::Agent { .. } | Does::Ask(Asks::Send) if multiplexer::roots(world).len() < 2 => {
             Some("There is only one agent: t makes another.".into())
         }
         Does::Close if multiplexer::roots(world).len() < 2 => {
@@ -217,12 +208,6 @@ fn has_command(world: &mut World, line: &str) -> bool {
 pub(crate) enum Mode {
     /// Every action with its key; `selected` counts actions.
     Column { selected: usize },
-    /// A choice among agents, or among an agent's sub-agents.
-    List {
-        title: &'static str,
-        rows: Vec<(String, Entity)>,
-        selected: usize,
-    },
     /// A text being typed.
     Text { asks: Asks, typed: String },
 }
@@ -275,47 +260,6 @@ pub(crate) fn act(world: &mut World, action: &Action) -> Option<Mode> {
         }
         Does::Last => moved(multiplexer::last(world)),
         Does::Attention => moved(multiplexer::attention(world)),
-        Does::ChooseSub => {
-            let top = multiplexer::selected(world)?;
-            let shown = world.resource::<ShownAgent>().0;
-            let agents = multiplexer::tree(world, top);
-            let selected = agents.iter().position(|agent| Some(*agent) == shown);
-            let open = roster::questions(world);
-            let rows = agents
-                .into_iter()
-                .map(|agent| {
-                    let name = multiplexer::tab_name(world, agent);
-                    (
-                        format!("{name} · {}", roster::state(world, agent, &open)),
-                        agent,
-                    )
-                })
-                .collect();
-            return Some(Mode::List {
-                title: "Show a sub-agent",
-                rows,
-                selected: selected.unwrap_or(0),
-            });
-        }
-        Does::ChooseAgent => {
-            let current = multiplexer::selected(world);
-            let open = roster::questions(world);
-            let live = multiplexer::roots(world);
-            let selected = live.iter().position(|(_, agent)| Some(*agent) == current);
-            let rows = live
-                .into_iter()
-                .map(|(number, agent)| {
-                    let name = multiplexer::tab_name(world, agent);
-                    let state = roster::state(world, agent, &open);
-                    (format!("{number}:{name} · {state}"), agent)
-                })
-                .collect();
-            return Some(Mode::List {
-                title: "Show an agent",
-                rows,
-                selected: selected.unwrap_or(0),
-            });
-        }
         Does::Ask(asks) => {
             return Some(Mode::Text {
                 asks,
@@ -470,32 +414,6 @@ pub(crate) fn keys(world: &mut World) {
                 },
             },
         },
-        Mode::List {
-            title,
-            rows,
-            selected,
-        } => match code {
-            KeyCode::Esc | KeyCode::Char('q') => None,
-            KeyCode::Enter => {
-                if let Some((_, agent)) = rows.get(selected) {
-                    multiplexer::show(world, *agent);
-                }
-                None
-            }
-            _ => {
-                let code = match code {
-                    KeyCode::Char('j') => KeyCode::Down,
-                    KeyCode::Char('k') => KeyCode::Up,
-                    other => other,
-                };
-                let selected = step(code, selected, rows.len()).unwrap_or(selected);
-                Some(Mode::List {
-                    title,
-                    rows,
-                    selected,
-                })
-            }
-        },
         Mode::Text { asks, mut typed } => match code {
             KeyCode::Esc => None,
             KeyCode::Enter => {
@@ -580,26 +498,6 @@ pub(crate) fn rows(world: &mut World, mode: &Mode) -> (Vec<(String, Look)>, Opti
                     lines.push((text, Look::Row { selected, dim }));
                 }
             }
-        }
-        Mode::List {
-            title,
-            rows,
-            selected,
-        } => {
-            lines.push(((*title).to_owned(), Look::Heading));
-            for (index, (label, _)) in rows.iter().enumerate() {
-                let selected = index == *selected;
-                if selected {
-                    at = Some(lines.len());
-                }
-                let mark = if selected { "›" } else { " " };
-                let look = Look::Row {
-                    selected,
-                    dim: false,
-                };
-                lines.push((format!("{mark} {label}"), look));
-            }
-            lines.push(("Enter shows · Esc cancels".to_owned(), Look::Hint));
         }
         Mode::Text { asks, typed } => {
             lines.push((asks.title().to_owned(), Look::Heading));

@@ -518,23 +518,21 @@ fn the_corner_asks_for_a_name_and_a_choice_and_closes_at_once() -> Result<(), St
     let named = app.world().get::<Name>(api).map(Name::to_string);
     assert_eq!(named.as_deref(), Some("billing"));
 
-    // W lists the agents; the one on screen is selected, and Enter
-    // shows the one moved to.
+    // T lists the agents as /agents does; the one on screen is selected,
+    // and Enter shows the one moved to.
     prefix(&mut app);
     typed(&mut app, "T");
     let drawn = rows(&mut app);
-    assert_eq!(
-        rows_with(&drawn, "\u{203a} 2:billing").len(),
-        1,
-        "{drawn:?}"
-    );
-    assert_eq!(rows_with(&drawn, "  1:main").len(), 1, "{drawn:?}");
+    for agent in ["1:main ", "2:billing "] {
+        assert_eq!(rows_with(&drawn, agent).len(), 2, "{drawn:?}");
+    }
     key(&mut app, KeyCode::Up, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.update();
     assert_eq!(roster::selected(app.world()), Some(main));
 
-    // Tab and Shift+Tab move between the agent and its sub-agents, and p
-    // lists them: a sub-agent is on screen and the bar still shows agents.
+    // Tab and Shift+Tab move between the agent and its sub-agents: a
+    // sub-agent is on screen and the bar still shows agents.
     let spec = AgentSpec {
         name: "reviewer".into(),
         ..Default::default()
@@ -547,12 +545,6 @@ fn the_corner_asks_for_a_name_and_a_choice_and_closes_at_once() -> Result<(), St
     prefix(&mut app);
     key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
     assert_eq!(app.world().resource::<ShownAgent>().0, Some(main));
-    prefix(&mut app);
-    typed(&mut app, "p");
-    let drawn = rows(&mut app);
-    assert_eq!(rows_with(&drawn, "Show a sub-agent").len(), 1, "{drawn:?}");
-    assert_eq!(rows_with(&drawn, "  reviewer").len(), 1, "{drawn:?}");
-    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
     // x closes the agent on screen, and nothing asks first.
     prefix(&mut app);

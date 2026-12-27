@@ -18,6 +18,7 @@ pub struct MultiplexerPlugin;
 
 impl Plugin for MultiplexerPlugin {
     fn build(&self, app: &mut App) {
+        rig_harness::load::<crate::agent_picker::AgentPickerPlugin>(app, "rig-basics", "");
         roster::install(app);
         install(app);
         app.add_setting::<Keys>("multiplexer");

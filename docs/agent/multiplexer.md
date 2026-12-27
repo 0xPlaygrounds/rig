@@ -8,11 +8,69 @@ The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you
 
 - Press **Ctrl+B**. A list opens in the bottom right corner with every command and its key. Press the key, or move with the arrows and press Enter. Esc closes it. Nothing else needs to be remembered; the hints over an empty input say `Ctrl+B commands`.
 - The bar on the last row is always there and shows only top-level agents, never sub-agents: each as `number:name`, the one on screen highlighted, with `●` for work in its tree, `*` for a turn that finished off screen and `?qN` for an open question. It takes a second row only when one does not hold them.
-- `[` and `]` move between agents and `T` chooses one from a list. `a` goes to the next agent that needs you and Backspace returns to the one shown before.
-- **Tab** and **Shift+Tab** move between the agent on screen and its sub-agents, and `p` chooses one of them.
+- `[` and `]` move between agents and `T` chooses one in `/agents`. `a` goes to the next agent that needs you and Backspace returns to the one shown before.
+- **Tab** and **Shift+Tab** move between the agent on screen and its sub-agents.
 - `t` makes an agent: type its name, and a directory after it if it is not the first agent's. `s` sends work to an agent without moving the view.
 - With [workspaces](../../plugins/rig-workspaces/README.md) loaded, **Ctrl+B w** opens a searchable list of terminals from the local Rig or a held terminal. Type to filter, Enter to switch, or Esc to keep your draft. Use `/workspace` locally for a transcript listing. Without a keyboard menu, `/agent ws-list` also prints the listing. **Ctrl+B W** returns to the local Rig. Press the prefix twice to send it to the held terminal.
 - A command that cannot be done now is dim in the list and says why in the bar. The F-keys of earlier builds still work.
+
+| After Ctrl+B | `/agent` | What it does |
+| --- | --- | --- |
+| `[` `]` | `prev`, `next` | Previous or next agent |
+| `T` | `choose` | `/agents`: choose an agent or a working sub-agent from a list |
+| `t` | `new [dir] [name] [model]` | New agent; asks for a name, then a directory if another, and shows it |
+| `r` | `rename [N] NAME` | Rename the agent on screen; asks for the name |
+| `a` | `attention` | Next agent with an open question, else one that finished unseen |
+| Backspace | `last` | The agent shown before |
+| `s` | `send N TEXT` | Send work to an agent without switching |
+| `x` | `close [N]` | Close the agent on screen and its sub-agents, at once |
+| Tab, Shift+Tab | `sub-next`, `sub-prev` | Next or previous sub-agent of the agent on screen, itself among them |
+| `{` `}` | `ws-prev`, `ws-next` | Previous or next workspace: another rig shown in this one, when `rig-workspaces` is loaded |
+| `w` `W` | `ws-list`, `ws-local` | List the workspaces; back to this rig |
+| `A` `m` `R` | | `/agents --all`, `/model`, `/reload`, when this rig has them |
+
+F6 and F7 (previous and next agent), F8 (attention), Shift+F8 (last),
+Shift+F6 and Shift+F7 (previous and next sub-agent) and F9 (close) still
+work. Rebind any of them, or the prefix, in `settings.toml` using Rig key
+sequences; `""` turns one off. For example:
+
+```toml
+[multiplexer]
+prefix = "ctrl+a"
+next = "f8 n"
+sub_next = "f8 tab"
+notify = false
+```
+
+Each agent keeps its own unsent text, cursor and main transcript position.
+On exit these are written to `tui/positions.json` in the session's plugin
+data, keyed by stable agent ID. Treat unsent drafts as session data. A
+question's answer is not a draft. Creating a second agent makes a logged
+session resumable even before sending the first prompt. Without the multiplexer the default
+terminal keeps its existing shared editor.
+
+## 33, the orchestrator
+
+`OrchestratorPlugin` adds agent 33: a normal agent you type to, first in the bar
+and on screen when a new session starts. It cannot be closed, and no other agent
+gets its number.
+
+33 has every tool the other agents have, plugins' included, and the tools below
+that see and direct every agent and sub-agent, run any slash command, and read
+and work the screen. No other agent is offered those. Nothing asks for approval.
+
+- It is told when work it gave an agent ends, fails or asks a question. A turn
+  you stop yourself does not wake it.
+- It can edit `settings.toml` and your plugins and run `/reload`. It wakes on the
+  new build and carries on, and is told when the build fails or is rolled back.
+  A reload still waits until no agent works. `rig --safe` starts without it.
+- The interrupt key stops the agent on screen: show 33 to stop 33.
+- Each session has its own 33. It starts with the first agent's model:
+
+```toml
+[orchestrator]
+model = "vendor/model"
+```
 
 ## Rename an agent
 
