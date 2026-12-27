@@ -1497,7 +1497,8 @@ fn a_wait_of_zero_seconds_does_not_read() {
         let settings = Settings::from_toml(&format!("[mcp]\n{key} = 0"));
         let read = settings.get::<McpSettings>("mcp");
         assert!(
-            read.as_ref().is_err_and(|why| why.contains("[mcp]")),
+            read.as_ref()
+                .is_err_and(|why| why.to_string().contains("[mcp]")),
             "{key}: {:?}",
             read.err()
         );

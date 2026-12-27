@@ -583,7 +583,7 @@ fn model_picker_reports_unreadable_saved_key_reason() {
         .insert(ModelSpec::new(corp, "big").with_tools(true));
     let reason = "cannot read the saved API key /tmp/key.json: bad json";
     connector.provide(corp, move |_: &ModelSpec, _: &Catalog, _: &Transport| {
-        Err(ConnectError::Provider(reason.to_owned()))
+        Err(ConnectError::Provider(reason.into()))
     });
     let mut app = App::new();
     app.add_plugins((AgentPlugin, ModelsPlugin))
@@ -613,11 +613,8 @@ fn checking_model_does_not_mask_concrete_unusable_reason() {
             spec: &ModelSpec,
             _: &Transport,
         ) -> Option<Result<ErasedHandler, ConnectError>> {
-            (spec.provider == self.checking || spec.provider == self.broken).then(|| {
-                Err(ConnectError::Provider(
-                    "account service unreachable".to_owned(),
-                ))
-            })
+            (spec.provider == self.checking || spec.provider == self.broken)
+                .then(|| Err(ConnectError::Provider("account service unreachable".into())))
         }
 
         fn plan(&self, spec: &ModelSpec) -> Option<&'static str> {

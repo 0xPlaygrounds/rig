@@ -765,7 +765,7 @@ fn take_summary(
                 Some(_) => Some(Some("summary was empty".to_owned())),
                 None => match outcome.completion().map(extract_summary) {
                     Some(Ok(_)) => Some(None), // Reviewer cancelled.
-                    Some(Err(why)) => Some(Some(why.to_owned())),
+                    Some(Err(why)) => Some(Some(why.to_string())),
                     None => Some(Some("no completion reply".to_owned())),
                 },
             }
