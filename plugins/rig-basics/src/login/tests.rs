@@ -1104,7 +1104,7 @@ fn the_sign_in_pages_name_the_app_the_settings_name() {
         });
     let signed_in = bevy_tasks::block_on(auth.sign_in_with_browser(&Backend::default(), |_| {}));
     assert!(
-        matches!(&signed_in, Err(AuthError::Message(why)) if why.contains("access_denied")),
+        matches!(&signed_in, Err(AuthError::SignIn { detail, .. }) if detail.contains("access_denied")),
         "{signed_in:?}"
     );
     let page = page

@@ -143,7 +143,7 @@ fn take(
                     .err()
                     .map_or_else(|| "no completion".to_owned(), ToString::to_string)
             })
-            .and_then(|reply| extract_summary(reply).map_err(str::to_owned))
+            .and_then(|reply| extract_summary(reply).map_err(|why| why.to_string()))
     };
     match result {
         Ok(text) => {

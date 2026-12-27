@@ -385,7 +385,9 @@ mod plugin {
             _transport: &Transport,
         ) -> Result<ErasedHandler, ConnectError> {
             let program = installed(&self.program).ok_or_else(|| {
-                ConnectError::Provider(format!("`{}` is not installed", self.program.display()))
+                ConnectError::Provider(
+                    format!("`{}` is not installed", self.program.display()).into(),
+                )
             })?;
             Ok(ErasedHandler::new(Model {
                 bridge: self.bridge.clone(),
