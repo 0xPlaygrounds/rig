@@ -51,7 +51,7 @@ listed: `run.act_until("it runs", |run| run.file("started").is_some() && !run.pr
 **Transcript.** A failing test prints everything seen from outside, in order. With `PILOT_TRANSCRIPTS=<dir>` every test writes its own to
 `<dir>/<name>.txt`; a judge compares those of two kernels. So give each scenario one test that plays it as written, named by its letter.
 
-**Good to know.** `wait` also ages what the kernel stamps with the machine's clock (`Started::at`, `StreamTiming`, `FirstStreamed`,
+**Good to know.** What the kernel stamps with the machine's clock follows the test's clock instead (`Started::at`, `StreamTiming`, `FirstStreamed`,
 `Backoff`, `WakeAt`), but not the machine's clock itself: a time a plugin takes with `SystemTime::now()` or `Instant::now()`, the times in
 effect records (a call that ran 30 s by the test's clock is recorded as 0 s), and when a conversation's entry was made stay behind. Keep your own times from Bevy's `Time`. One `Run` at a time per test (`drop` the first). A plugin that spawns things while the app runs says so with `ProvidedBy`,
 if other plugins should know whose they are. The kit reminds agents of unfinished calls after 15 s, as rig does; `.reminds_after(60)` changes

@@ -3,11 +3,11 @@
 //! only file that names a kernel type, so porting the kit is rewriting the
 //! two; [`Kernel`]'s methods are all the rest of the kit asks for.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime};
 
 use bevy_ecs::error::{BevyError, ErrorContext};
 use bevy_ecs::schedule::SingleThreadedExecutor;
@@ -81,6 +81,7 @@ pub(super) struct Kernel {
     app: App,
     wakes: Receiver<()>,
     desk: Desk,
+    stamps: Stamps,
     shown: Vec<(Entity, Question)>,
     /// The question that went last.
     gone: Option<(Entity, Question)>,
@@ -223,32 +224,60 @@ fn on_frame(
     }
 }
 
-/// Moves what the kernel stamped with the machine's clock `by` earlier, as
-/// if that much of it passed too: when an effect started, when its reply
-/// streamed, and until when a failed request waits. In place and unseen by
-/// change detection, as time passing changes nothing.
-fn age(world: &mut World, by: Duration) {
-    let mut starts = world.query::<&mut Started>();
-    for mut started in starts.iter_mut(world) {
-        let at = &mut started.bypass_change_detection().at;
-        *at = at.checked_sub(by).unwrap_or(*at);
-    }
-    let mut streams = world.query::<&mut StreamTiming>();
-    for mut timing in streams.iter_mut(world) {
-        let timing = timing.bypass_change_detection();
-        for at in [&mut timing.first, &mut timing.last] {
-            *at = at.checked_sub(by).unwrap_or(*at);
+/// Keeps what is stamped with the machine's clock on the test's clock.
+struct Stamps {
+    last: Instant,
+    /// The deadlines seen so far, as they were left.
+    wakes: HashMap<Entity, SystemTime>,
+    waits: HashMap<Entity, Instant>,
+}
+
+impl Stamps {
+    /// Takes the real time since the last frame out of every stamp, and puts
+    /// `later` in: when an effect started, when its reply streamed, until
+    /// when a failed request waits, and when a plugin is woken. In place and
+    /// unseen by change detection, as time passing changes nothing.
+    fn follow(&mut self, world: &mut World, later: Duration) {
+        let (now, today) = (Instant::now(), SystemTime::now());
+        let real = now - std::mem::replace(&mut self.last, now);
+        // A stamp made since the last frame is as old as this one.
+        let age = |at: &mut SystemTime| {
+            let kept = at.checked_add(real).unwrap_or(*at).min(today);
+            *at = kept.checked_sub(later).unwrap_or(kept);
+        };
+        let mut starts = world.query::<&mut Started>();
+        for mut started in starts.iter_mut(world) {
+            age(&mut started.bypass_change_detection().at);
         }
-    }
-    let mut firsts = world.query::<&mut FirstStreamed>();
-    for mut first in firsts.iter_mut(world) {
-        let at = &mut first.bypass_change_detection().0;
-        *at = at.checked_sub(by).unwrap_or(*at);
-    }
-    let mut waits = world.query::<&mut Backoff>();
-    for mut wait in waits.iter_mut(world) {
-        let until = &mut wait.bypass_change_detection().until;
-        *until = until.checked_sub(by).unwrap_or(*until);
+        let mut streams = world.query::<&mut StreamTiming>();
+        for mut timing in streams.iter_mut(world) {
+            let timing = timing.bypass_change_detection();
+            age(&mut timing.first);
+            age(&mut timing.last);
+        }
+        let mut firsts = world.query::<&mut FirstStreamed>();
+        for mut first in firsts.iter_mut(world) {
+            age(&mut first.bypass_change_detection().0);
+        }
+        // A deadline set since the last frame saw none of that time.
+        let mut wakes = world.query::<(Entity, &mut WakeAt)>();
+        for (entity, mut wake) in wakes.iter_mut(world) {
+            let at = &mut wake.bypass_change_detection().0;
+            if self.wakes.get(&entity) == Some(at) {
+                *at = at.checked_add(real).unwrap_or(*at);
+            }
+            *at = at.checked_sub(later).unwrap_or(*at);
+            self.wakes.insert(entity, *at);
+        }
+        let mut waits = world.query::<(Entity, &mut Backoff)>();
+        for (entity, mut wait) in waits.iter_mut(world) {
+            let until = &mut wait.bypass_change_detection().until;
+            if self.waits.get(&entity) == Some(until) {
+                *until = until.checked_add(real).unwrap_or(*until);
+            }
+            *until = until.checked_sub(later).unwrap_or(*until);
+            self.waits.insert(entity, *until);
+        }
     }
 }
 
@@ -380,6 +409,11 @@ impl Kernel {
             app,
             wakes,
             desk: desk.clone(),
+            stamps: Stamps {
+                last: Instant::now(),
+                wakes: HashMap::new(),
+                waits: HashMap::new(),
+            },
             shown: Vec::new(),
             gone: None,
             ended: None,
@@ -396,11 +430,10 @@ impl Kernel {
         }
         let before = self.desk.seen();
         self.desk.pass(later);
+        self.stamps.follow(self.app.world_mut(), later);
         if self.app.world().contains_resource::<ExitReason>() {
             pools::update_exiting(&mut self.app);
         } else if later > Duration::ZERO {
-            support::pass_wall_clock(self.app.world_mut(), later);
-            age(self.app.world_mut(), later);
             support::advance(&mut self.app, later);
         } else {
             self.app.update();

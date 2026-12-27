@@ -291,10 +291,15 @@ fn the_kernels_stamps_age_with_the_clock() {
         let tell = |In(_): In<NoArgs>,
                     calls: Query<&Started, (With<ToolRequest>, Without<Outcome>)>,
                     waits: Query<&Backoff>,
+                    alarms: Query<Has<Due>, With<WakeAt>>,
                     mut notices: MessageWriter<Notice>| {
             for started in &calls {
                 let ran = started.at.elapsed().unwrap_or_default().as_secs();
                 notices.write(Notice::info(None, format!("runs for {ran} s")));
+            }
+            for due in &alarms {
+                let rings = if due { "rang" } else { "is set" };
+                notices.write(Notice::info(None, format!("the alarm {rings}")));
             }
             for wait in &waits {
                 let left = wait.seconds_left();
@@ -310,23 +315,32 @@ fn the_kernels_stamps_age_with_the_clock() {
         };
         app.add_command("ages", "Tells how old things are.", tell)
             .add_systems(PostUpdate, changed);
+        let alarm = WakeAt::after(Duration::from_secs(31));
+        app.world_mut().spawn(alarm);
     };
+    // The machine's clock goes on by itself, more so under load.
+    let lose_time = || std::thread::sleep(Duration::from_millis(1100));
     let kit = Kit::new("kit-ages").setup(ages).reminds_after(600);
     let mut run = kit.start();
     run.say("go");
     run.reply("own", shell("make"));
     run.wait(30);
+    lose_time();
     run.say("/ages");
     assert_eq!(run.told("runs for 30 s"), 1);
+    assert_eq!(run.told("the alarm is set"), 1);
     assert_eq!(run.told("a start changed"), 1);
     assert_eq!(run.asked("own").len(), 1);
     run.finish("shell", "made");
     // A first retry waits for two seconds, or up to a quarter less.
     run.reply("own", Reply::overloaded());
+    lose_time();
     run.say("/ages");
     assert_eq!(run.told("again in 2 s"), 1);
     run.wait(1);
+    lose_time();
     run.say("/ages");
+    assert_eq!(run.told("the alarm rang"), 1);
     assert_eq!(run.told("again in 1 s"), 1);
 }
 
