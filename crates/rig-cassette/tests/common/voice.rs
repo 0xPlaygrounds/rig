@@ -10,9 +10,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use crate::live_calls::call::{Application, drive};
+use crate::live_calls::call::{Application, asked, drive, follow};
 use crate::live_calls::scenes::{Act, Caller, Clip, FRAME, Step};
 use futures::{FutureExt, SinkExt, StreamExt};
+use rig::calls::{Calls, End};
 use rig::completion::ToolDefinition;
 use rig::http_client::{NoBody, Request};
 use rig::kit::call::{Asked, Fact, Timeline};
@@ -568,6 +569,22 @@ fn said(turned: Result<std::ops::ControlFlow<()>, rig::ProviderError>, step: &st
     turned.unwrap_or_else(|_| panic!("{step}")).is_break()
 }
 
+/// Do what the record of the session that owns the calls says: the attached one, if there is
+/// one, or else the call's own, unless that is `over`.
+fn goes_on<M: LiveMachine, S: LiveMachine>(
+    own: (&mut LinkSession<M>, &mut Timeline, &mut Calls),
+    over: bool,
+    beside: (&mut Option<LinkSession<S>>, &mut Timeline, &mut Calls),
+    now: Duration,
+) {
+    let told = match beside {
+        (Some(side), timeline, calls) => follow(side, timeline, calls, now),
+        _ if over => Ok(()),
+        _ => follow(own.0, own.1, own.2, now),
+    };
+    assert!(told.is_ok(), "a result was refused");
+}
+
 /// The scenario of [`two_turns_a_cut_and_a_tool`] on a peer connection:
 /// `machine` on the data channel of `call`, the microphone on the track
 /// this side sends on, five frames of 20 ms every 100 ms, and each frame
@@ -575,7 +592,8 @@ fn said(turned: Result<std::ops::ControlFlow<()>, rig::ProviderError>, step: &st
 ///
 /// `attached` is a session on a socket attached to the call, opened once
 /// the call is ready with the id its answer came with. Where there is one
-/// it answers the tool call, and the call's own session does not; it is
+/// it answers the tool call, and the call's own session does not; each has a
+/// record of its calls, which says when a result goes. It is
 /// closed first, and the call once it ended. The reply is cut when the
 /// provider reports the person, or, with `cut_at_barge`, when the second
 /// clip starts. A second question that gets no tool call within five
@@ -609,6 +627,8 @@ where
     let mut speaker = LinkSession::new(Speaker::default(), call.subscribe);
     let (mut attach, mut side) = (Some(attach), None::<LinkSession<S>>);
     let (mut beside, mut handed) = (Timeline::default(), 0);
+    let mut calls = Calls::new(control.machine().capabilities().habits);
+    let mut side_calls = Calls::default();
     let (mut next_frame, mut sent) = (None::<Duration>, 0_u64);
     // The scene closed the call, and the call's own session was told so.
     let (mut closing, mut closed) = (false, false);
@@ -697,6 +717,15 @@ where
         for (attached, event) in events.into_iter().chain(placed_now) {
             // One owner answers the tool: the attached session, once there is one.
             let tool = matches!(event, LiveEvent::ToolCall { .. });
+            let record = if attached {
+                &mut side_calls
+            } else {
+                &mut calls
+            };
+            record.hears(now, &event);
+            if attached || side.is_none() {
+                asked(record, now, &event);
+            }
             match (attached, tool && side.is_some()) {
                 (true, owns) => {
                     if owns {
@@ -709,14 +738,32 @@ where
                     if matches!(event, LiveEvent::Ready { .. }) {
                         next_frame = Some(now + FRAME);
                         side = attach.take().and_then(|attach| attach(id.as_deref()));
+                        if let Some(side) = &side {
+                            side_calls = Calls::new(side.machine().capabilities().habits);
+                        }
                     }
                     caller.told(now, event);
                 }
             }
+            // A tool runs before it has a result.
+            let own = (&mut control, &mut caller.timeline, &mut calls);
+            goes_on(own, over[0], (&mut side, &mut beside, &mut side_calls), now);
             while let Some(act) = caller.next(now) {
                 closing |= act == Act::Close;
+                if let Act::Return {
+                    reply,
+                    call,
+                    output,
+                } = act
+                {
+                    let owner = side.as_ref().map_or(&mut calls, |_| &mut side_calls);
+                    let id = owner.made_by(reply, &call).expect("a call on the record");
+                    let ended = owner.ended(now, id, End::Done(output));
+                    assert!(ended.is_ok(), "a result of a call that did not run");
+                    continue;
+                }
                 match (&mut side, &act) {
-                    (Some(side), Act::Return { .. } | Act::Close) => {
+                    (Some(side), Act::Close) => {
                         let command = act.control().expect("a command");
                         ask(side, &mut beside, now, command);
                     }
@@ -731,14 +778,16 @@ where
             }
             next_frame = next_frame.filter(|_| caller.listens());
         }
+        let own = (&mut control, &mut caller.timeline, &mut calls);
+        goes_on(own, over[0], (&mut side, &mut beside, &mut side_calls), now);
     }
-    let mut calls = vec![caller.timeline, beside];
-    calls.retain(|call| !call.0.is_empty());
-    for call in &mut calls {
+    let mut told = vec![caller.timeline, beside];
+    told.retain(|call| !call.0.is_empty());
+    for call in &mut told {
         call.over(clock.now(), None);
     }
     Told {
-        calls,
+        calls: told,
         handed,
         held: held(control.machine()),
     }

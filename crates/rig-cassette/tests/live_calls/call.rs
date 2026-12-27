@@ -530,19 +530,7 @@ where
         while let Some(event) = session.event() {
             let event = event.into_common();
             calls.hears(now, &event);
-            if let LiveEvent::ToolCall {
-                reply, call, name, ..
-            } = &event
-            {
-                let asked = calls::Asked {
-                    reply: *reply,
-                    call: call.clone(),
-                    tool: name.clone(),
-                    args: Value::Null,
-                    quotes: None,
-                };
-                calls.asked(now, asked, Kind::reads());
-            }
+            asked(&mut calls, now, &event);
             if matches!(event, LiveEvent::Ready { .. }) {
                 next_frame = Some(now + FRAME);
             }
@@ -560,7 +548,7 @@ where
             Some(Ok(ControlFlow::Continue(()))) | None => {}
         }
         // A tool runs before it has a result.
-        follow(session, caller, &mut calls, now)?;
+        follow(session, &mut caller.timeline, &mut calls, now)?;
         while let Some(next) = caller.next(now) {
             let (name, command) = match next {
                 Act::Speaks => {
@@ -611,15 +599,32 @@ where
                 let _ends = session.media(now, LiveMedia::EndOfSpeech)?;
             }
         }
-        follow(session, caller, &mut calls, now)?;
+        follow(session, &mut caller.timeline, &mut calls, now)?;
         next_frame = next_frame.filter(|_| caller.listens());
     }
 }
 
+/// Put the tool call that `event` tells of, if it does, on the record.
+pub fn asked<E>(calls: &mut Calls, now: Duration, event: &LiveEvent<E>) {
+    if let LiveEvent::ToolCall {
+        reply, call, name, ..
+    } = event
+    {
+        let asked = calls::Asked {
+            reply: *reply,
+            call: call.clone(),
+            tool: name.clone(),
+            args: Value::Null,
+            quotes: None,
+        };
+        calls.asked(now, asked, Kind::reads());
+    }
+}
+
 /// Do what the record of calls says. The scene gives the results: no tool is run.
-fn follow<M: LiveMachine>(
+pub fn follow<M: LiveMachine>(
     session: &mut LinkSession<M>,
-    caller: &mut Caller,
+    timeline: &mut Timeline,
     calls: &mut Calls,
     now: Duration,
 ) -> Result<()> {
@@ -637,7 +642,7 @@ fn follow<M: LiveMachine>(
                 for ((reply, call), id) in asked.into_iter().zip(ids) {
                     let id = id.context("a result took no command")?;
                     let what = Asked::ToolResult(reply, call);
-                    caller.timeline.asked(now, id, what);
+                    timeline.asked(now, id, what);
                 }
             }
             _ => {}
