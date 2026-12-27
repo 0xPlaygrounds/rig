@@ -165,7 +165,7 @@ pub fn glows(picture: &Picture, mood: Mood) -> bool {
     match mood {
         Mood::Stopped | Mood::Acting => red > blue * 3 / 2,
         Mood::Looking | Mood::Thinking => blue > red * 5 / 4,
-        Mood::Resting => false,
+        Mood::Resting | Mood::Listening => false,
     }
 }
 
