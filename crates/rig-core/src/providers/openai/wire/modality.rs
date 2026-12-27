@@ -12,7 +12,10 @@ use serde_json::{Map, Value, value::RawValue};
 
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::embeddings;
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{
+    EncodeError, ProviderError,
+    ResponseFault::{Malformed, Missing},
+};
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
 use crate::model::{ModelInfo, ModelList};
 use crate::operation::{
@@ -242,7 +245,7 @@ impl OpenAIConfig {
         endpoint: &str,
         fixed: &'static str,
         model: &str,
-    ) -> Result<String, String> {
+    ) -> Result<String, EncodeError> {
         if !self.dialect.quirks.model_is_modality_path {
             return Ok(self.uri(fixed, self.deployment(model)));
         }
@@ -252,9 +255,9 @@ impl OpenAIConfig {
             .as_ref()
             .unwrap_or(&super::SubRoute::HFInference);
         if !route.serves_model_routed_endpoints() {
-            return Err(format!(
+            return Err(EncodeError::request(format!(
                 "{endpoint} endpoint is not supported yet for {route}"
-            ));
+            )));
         }
         Ok(format!(
             "{}/{}/models/{}",
@@ -506,7 +509,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
         out: Out<'_, Embedding>,
     ) -> Result<Flow, ProviderError> {
         if event.usage.is_none() && self.requires_usage {
-            return Err(ProviderError::Response(format!(
+            return Err(Missing.because(format!(
                 "{} embedding response omitted required usage",
                 self.provider
             )));
@@ -518,7 +521,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
         for at in 0..data.len() {
             while let Some(index) = data.get(at).map(|datum| datum.index).filter(|&i| i != at) {
                 if data.get(index).is_none_or(|datum| datum.index == index) {
-                    return Err(ProviderError::Response(format!(
+                    return Err(Malformed.because(format!(
                         "{} embedding response has a missing, repeated or out-of-range index",
                         self.provider
                     )));
@@ -695,10 +698,13 @@ fn form_text(value: Value) -> String {
     }
 }
 
-fn decode_base64(encoded: &str) -> Result<Vec<u8>, ProviderError> {
-    BASE64_STANDARD
-        .decode(encoded)
-        .map_err(|error| ProviderError::Response(error.to_string()))
+/// The bytes of a reply's base64 field.
+pub(crate) fn decode_base64(encoded: &str) -> Result<Vec<u8>, ProviderError> {
+    BASE64_STANDARD.decode(encoded).map_err(|error| {
+        Malformed
+            .found("the reply's data is not base64", error)
+            .into()
+    })
 }
 
 /// A transcription request's `additional_params`, as an object.
@@ -742,14 +748,11 @@ impl Wire for Transcriptions {
     }
 
     fn encode(&self, request: TranscriptionRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
-        let uri = self
-            .provider
-            .modality_uri(
-                "transcription",
-                self.provider.dialect.quirks.transcription_path,
-                &self.model,
-            )
-            .map_err(EncodeError::request)?;
+        let uri = self.provider.modality_uri(
+            "transcription",
+            self.provider.dialect.quirks.transcription_path,
+            &self.model,
+        )?;
         match self.provider.dialect.quirks.transcription_body {
             TranscriptionBody::Multipart => encoded(
                 &self.provider,
@@ -902,14 +905,11 @@ impl Wire for Images {
             body = crate::json_utils::merge(body, additional_params);
         }
 
-        let uri = self
-            .provider
-            .modality_uri(
-                "image generation",
-                self.provider.dialect.quirks.image_generation_path,
-                &self.model,
-            )
-            .map_err(EncodeError::request)?;
+        let uri = self.provider.modality_uri(
+            "image generation",
+            self.provider.dialect.quirks.image_generation_path,
+            &self.model,
+        )?;
         json_post_to(&self.provider, uri, &body)
     }
 
@@ -926,7 +926,7 @@ impl Wire for Images {
                     |text| classify_untyped_line(text.as_bytes()),
                     |reply: ImagesReply| {
                         let Some(encoded) = reply.first_base64() else {
-                            return Err(ProviderError::Response("missing image data".to_owned()));
+                            return Err(Missing.because("missing image data"));
                         };
                         Ok(ImageGenerationResponse::new(decode_base64(encoded)?))
                     },
@@ -998,8 +998,7 @@ impl Decoder<AudioGeneration> for SpeechDecoder {
             }
             // Hyperbolic wraps it, base64-encoded, in a JSON envelope.
             SpeechBody::Hyperbolic => {
-                let reply = serde_json::from_slice::<SpeechReply>(&event)
-                    .map_err(|error| ProviderError::Response(error.to_string()))?;
+                let reply = serde_json::from_slice::<SpeechReply>(&event)?;
                 Ok(out.end(AudioGenerationResponse::new(decode_base64(&reply.audio)?)))
             }
         }

@@ -336,15 +336,14 @@ impl CacheRetention {
         }
     }
 
-    /// Formats a positive whole-second duration compactly (`"5m"`, `"1h"`, `"90s"`).
-    pub(crate) fn format_ttl(duration: Duration) -> Result<String, &'static str> {
+    /// Formats a positive whole-second duration compactly (`"5m"`, `"1h"`, `"90s"`);
+    /// `None` for any other.
+    pub(crate) fn format_ttl(duration: Duration) -> Option<String> {
         if duration.is_zero() || duration.subsec_nanos() != 0 {
-            return Err(
-                "prompt cache retention duration must be a positive whole number of seconds",
-            );
+            return None;
         }
         let secs = duration.as_secs();
-        Ok(if secs.is_multiple_of(3600) {
+        Some(if secs.is_multiple_of(3600) {
             format!("{}h", secs / 3600)
         } else if secs.is_multiple_of(60) {
             format!("{}m", secs / 60)

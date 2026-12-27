@@ -40,12 +40,16 @@ fn a_listing_that_did_not_parse_names_its_provider_and_path() {
     let json = serde_json::from_str::<serde_json::Value>("{").expect_err("malformed");
     for error in [
         ProviderError::Json(json.into()),
-        ProviderError::Response("Invalid JSON".to_owned()),
+        Malformed.because("Invalid JSON"),
     ] {
         let ProviderError::Response(message) = with_route(error, "openai", "/v1/models") else {
             panic!("a listing decode failure reports as a response error");
         };
-        assert!(message.starts_with("provider=openai\npath=/v1/models\nparse_error\n"));
+        assert_eq!(
+            message.detail,
+            "provider=openai\npath=/v1/models\nparse_error"
+        );
+        assert!(std::error::Error::source(&message).is_some());
     }
 }
 
@@ -151,10 +155,18 @@ fn test_parse_error_with_context_includes_parse_error_and_preview() {
 
     match error {
         ProviderError::Response(message) => {
-            assert!(message.contains("provider=Gemini"));
-            assert!(message.contains("path=/v1beta/models?pageSize=1000"));
-            assert!(message.contains("parse_error=EOF while parsing an object"));
-            assert!(message.contains(r#"{"models":[{"displayName":"broken"}]}"#));
+            assert!(message.detail.contains("provider=Gemini"));
+            assert!(message.detail.contains("path=/v1beta/models?pageSize=1000"));
+            assert!(
+                message
+                    .detail
+                    .contains("parse_error=EOF while parsing an object")
+            );
+            assert!(
+                message
+                    .detail
+                    .contains(r#"{"models":[{"displayName":"broken"}]}"#)
+            );
         }
         _ => panic!("Expected a response error"),
     }

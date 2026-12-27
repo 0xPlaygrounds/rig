@@ -21,10 +21,6 @@ use serde_json::json;
 // Two side-effecting tools worth gating behind human approval.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
-#[error("tool failed: {0}")]
-struct ToolError(String);
-
 #[derive(Deserialize)]
 struct SendEmailArgs {
     to: String,
@@ -36,7 +32,7 @@ struct SendEmail;
 
 impl Tool for SendEmail {
     const NAME: &'static str = "send_email";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = SendEmailArgs;
     type Output = String;
 
@@ -81,7 +77,7 @@ struct DeleteFile;
 
 impl Tool for DeleteFile {
     const NAME: &'static str = "delete_file";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = DeleteFileArgs;
     type Output = String;
 

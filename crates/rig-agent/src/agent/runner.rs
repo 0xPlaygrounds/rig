@@ -22,7 +22,6 @@ use tracing_futures::Instrument;
 use super::{AgentBuilder, completion::Agent, hook::HookContext, telemetry::acquire_agent_span};
 use crate::run::{AgentRun, response::PromptResponse, spec::UnhandledInvalidToolCall};
 use rig_core::completion::{ModelRef, ProviderOptions};
-use rig_core::error::ProviderError;
 
 use crate::{
     completion::{Document, Message, PromptError},
@@ -381,9 +380,9 @@ impl std::future::IntoFuture for AgentBuilder<Running> {
 
 /// The error of a run that ended without a final response.
 pub(crate) fn no_final_response() -> PromptError {
-    PromptError::Provider(ProviderError::Response(
-        "agent run ended without producing a final response".to_string(),
-    ))
+    PromptError::Invariant {
+        detail: "agent run ended without producing a final response",
+    }
 }
 
 #[cfg(test)]

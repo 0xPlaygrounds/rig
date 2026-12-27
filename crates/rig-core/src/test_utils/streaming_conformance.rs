@@ -45,20 +45,14 @@ pub enum ConformanceError {
         /// Actionable observation explaining the failure.
         details: String,
     },
-}
-
-impl ConformanceError {
-    fn contract(
-        scenario: &'static str,
-        provider: &'static str,
-        details: impl Into<String>,
-    ) -> Self {
-        Self::Contract {
-            scenario,
-            provider,
-            details: details.into(),
-        }
-    }
+    /// The suite's capability manifest and what it does disagree.
+    #[error("{scenario} {details}")]
+    Manifest {
+        /// The scenario, or the capability name nothing declares.
+        scenario: String,
+        /// How they disagree.
+        details: &'static str,
+    },
 }
 
 /// What a capability-gated scenario did: ran its assertions, or skipped
@@ -124,7 +118,7 @@ impl SuiteCapabilities {
     /// error so a typo in a suite's `manifest:` list fails loudly rather
     /// than silently asserting an empty flag; the macro-expanded test
     /// asserts on it.
-    pub fn from_names(names: &[&str]) -> Result<Self, String> {
+    pub fn from_names(names: &[&str]) -> Result<Self, ConformanceError> {
         let mut caps = Self::default();
         for name in names {
             match *name {
@@ -138,9 +132,10 @@ impl SuiteCapabilities {
                 "refusal" => caps.refusal = true,
                 "interleaved_reasoning" => caps.interleaved_reasoning = true,
                 other => {
-                    return Err(format!(
-                        "unknown capability name in suite manifest: {other}"
-                    ));
+                    return Err(ConformanceError::Manifest {
+                        scenario: other.to_owned(),
+                        details: "is no capability a suite manifest can name",
+                    });
                 }
             }
         }
@@ -195,37 +190,31 @@ pub fn check_gated_outcome(
     scenario: &'static str,
     capability: bool,
     outcome: Result<ScenarioOutcome, ConformanceError>,
-) -> Result<(), String> {
-    match outcome {
-        Err(error) => Err(format!("{scenario} failed: {error}")),
-        Ok(ScenarioOutcome::Ran) => {
-            if capability {
-                Ok(())
-            } else {
-                Err(format!(
-                    "{scenario} ran but the suite disclaims the capability; set the flag to true"
-                ))
-            }
+) -> Result<(), ConformanceError> {
+    let details = match (outcome?, capability) {
+        (ScenarioOutcome::Ran, true) => return Ok(()),
+        (ScenarioOutcome::Ran, false) => {
+            "ran but the suite disclaims the capability; set the flag to true"
         }
-        Ok(ScenarioOutcome::Skipped { reason, .. }) => {
-            if capability {
-                Err(format!(
-                    "{scenario} skipped ({reason}) but the suite declares the capability; \
-                     a declared capability's scenario must run"
-                ))
-            } else {
-                eprintln!("skipped {scenario}: {reason}");
-                Ok(())
+        (ScenarioOutcome::Skipped { reason, .. }, declared) => {
+            eprintln!("skipped {scenario}: {reason}");
+            if !declared {
+                return Ok(());
             }
+            "skipped but the suite declares the capability; a declared capability's scenario must run"
         }
-    }
+    };
+    Err(ConformanceError::Manifest {
+        scenario: scenario.to_owned(),
+        details,
+    })
 }
 
 /// Enforce an always-runnable scenario's result.
 pub fn check_ungated_outcome(
     scenario: &'static str,
     result: Result<(), ConformanceError>,
-) -> Result<(), String> {
+) -> Result<(), ConformanceError> {
     // A run always declares its capability.
     check_gated_outcome(scenario, true, result.map(|()| ScenarioOutcome::Ran))
 }
@@ -712,7 +701,11 @@ impl Checks {
 
     /// This scenario's contract violation, for the `ok_or_else` shape.
     fn fail(&self, details: impl Into<String>) -> ConformanceError {
-        ConformanceError::contract(self.name, self.provider, details)
+        ConformanceError::Contract {
+            scenario: self.name,
+            provider: self.provider,
+            details: details.into(),
+        }
     }
 
     /// Require a contract to hold. `details` names the violation and is
@@ -1427,9 +1420,10 @@ pub mod fixtures {
             .into_iter()
             .map(|chunk| match chunk {
                 Ok(WireInput::Bytes(bytes)) => Ok(Ok(bytes)),
-                Ok(WireInput::Event(_)) => Err(ProviderError::Provider(
-                    "typed-event frame fed to a byte-transport driver".to_string(),
-                )),
+                Ok(WireInput::Event(_)) => Err(crate::test_utils::MockError::provider(
+                    "typed-event frame fed to a byte-transport driver",
+                )
+                .into()),
                 Err(error) => Ok(Err(error)),
             })
             .collect()

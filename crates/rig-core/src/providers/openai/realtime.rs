@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
 use super::{OpenAIConfig, encode_audio_format};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Malformed};
 use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::{
     Activity, Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds,
@@ -769,9 +769,7 @@ impl<W: LiveWire> Realtime<W> {
         let Some(setup) = self.setup.take() else {
             return Ok(());
         };
-        let session = self
-            .session(setup)
-            .map_err(|err| ProviderError::request(err.to_string()))?;
+        let session = self.session(setup).map_err(ProviderError::request)?;
         send(out, object! {"type": "session.update", "session": session})
     }
 
@@ -1447,7 +1445,7 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 let report = match serde_json::from_str::<ResponseDone<'_>>(&frame) {
                     Err(_) if self.terminal_calls => {
-                        return Err(ProviderError::Response("invalid response report".into()));
+                        return Err(Malformed.because("invalid response report"));
                     }
                     done => done.unwrap_or_default().response,
                 };
@@ -1467,9 +1465,8 @@ impl<W: LiveWire> Realtime<W> {
                     && let Some(output) = report.output
                 {
                     let items: InlineList<OptObj<ReportedCall<'_>>> =
-                        serde_json::from_str(output.get()).map_err(|_| {
-                            ProviderError::Response("invalid response output".into())
-                        })?;
+                        serde_json::from_str(output.get())
+                            .map_err(|_| Malformed.because("invalid response output"))?;
                     for item in items.as_slice().iter().filter_map(|item| item.0.as_ref()) {
                         let (call, name) = (item.call_id.as_str(), item.name.as_str());
                         if item.kind.as_str() == "function_call"

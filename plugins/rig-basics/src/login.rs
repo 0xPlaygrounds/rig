@@ -178,7 +178,7 @@ impl SignIn for Session {
         };
         let Session { auth, offered, .. } = self;
         if let Some(why) = offered.refused(spec, auth, &http) {
-            return Some(Err(ConnectError::Provider(why)));
+            return Some(Err(ConnectError::Provider(why.into())));
         }
         let model = SignedInModel::new(spec.clone(), auth.clone(), http.clone());
         let gate = offered::Gate {

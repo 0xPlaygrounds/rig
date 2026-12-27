@@ -6,39 +6,22 @@
 //! let documents = FileLoader::from_bytes(b"hello".to_vec())
 //!     .read().into_iter().collect::<Result<Vec<_>, _>>()?;
 //! assert_eq!(documents, vec!["hello"]);
-//! # Ok::<(), rig_core::loaders::file::FileLoaderError>(())
+//! # Ok::<(), rig_core::loaders::LoaderError>(())
 //! ```
 
-use std::{fs, path::PathBuf, string::FromUtf8Error};
+use std::{fs, path::PathBuf};
 
-use thiserror::Error;
+use super::{LoaderError, Source};
 
-use super::Source;
-
-#[derive(Error, Debug)]
-pub enum FileLoaderError {
-    #[error("IO error: {0}")]
-    IoError(#[from] std::io::Error),
-
-    #[error("Pattern error: {0}")]
-    PatternError(#[from] glob::PatternError),
-
-    #[error("Glob error: {0}")]
-    GlobError(#[from] glob::GlobError),
-
-    #[error("String conversion error: {0}")]
-    StringUtf8Error(#[from] FromUtf8Error),
-}
-
-impl Source<String, FileLoaderError> for PathBuf {
-    fn open(self) -> Result<(impl Into<PathBuf>, String), FileLoaderError> {
+impl Source<String> for PathBuf {
+    fn open(self) -> Result<(impl Into<PathBuf>, String), LoaderError> {
         let doc = fs::read_to_string(&self)?;
         Ok((self, doc))
     }
 }
 
-impl Source<String, FileLoaderError> for Vec<u8> {
-    fn open(self) -> Result<(impl Into<PathBuf>, String), FileLoaderError> {
+impl Source<String> for Vec<u8> {
+    fn open(self) -> Result<(impl Into<PathBuf>, String), LoaderError> {
         Ok(("<memory>", String::from_utf8(self)?))
     }
 }
@@ -50,7 +33,7 @@ pub struct FileLoader<'a, T> {
 }
 
 #[allow(private_bounds)] // `Source` deliberately seals which states expose these methods
-impl<'a, T: Source<String, FileLoaderError> + 'a> FileLoader<'a, T> {
+impl<'a, T: Source<String> + 'a> FileLoader<'a, T> {
     /// Decodes each input as UTF-8 during iteration, yielding I/O or decoding errors.
     ///
     /// ```no_run
@@ -66,7 +49,7 @@ impl<'a, T: Source<String, FileLoaderError> + 'a> FileLoader<'a, T> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn read(self) -> FileLoader<'a, Result<String, FileLoaderError>> {
+    pub fn read(self) -> FileLoader<'a, Result<String, LoaderError>> {
         FileLoader {
             iterator: Box::new(self.iterator.map(Source::load)),
         }
@@ -87,14 +70,14 @@ impl<'a, T: Source<String, FileLoaderError> + 'a> FileLoader<'a, T> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn read_with_path(self) -> FileLoader<'a, Result<(PathBuf, String), FileLoaderError>> {
+    pub fn read_with_path(self) -> FileLoader<'a, Result<(PathBuf, String), LoaderError>> {
         FileLoader {
             iterator: Box::new(self.iterator.map(Source::load_with_path)),
         }
     }
 }
 
-loader_scaffold!(FileLoader, FileLoaderError, dir: files_only);
+loader_scaffold!(FileLoader, dir: files_only);
 loader_from_bytes!(FileLoader);
 
 #[cfg(test)]

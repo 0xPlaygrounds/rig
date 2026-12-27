@@ -10,7 +10,10 @@ use serde_json::value::RawValue;
 
 use crate::completion::Usage;
 use crate::completion::message::ImageDetail;
-use crate::error::ProviderError;
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Malformed, Mismatch},
+};
 use crate::wire::{Call, Fold, Free, Operation, Reply};
 
 /// A batch of independent questions evaluated against one shared input.
@@ -557,7 +560,7 @@ impl DecisionSources {
     pub fn read<'a, T: Deserialize<'a>>(&'a self, index: usize) -> Result<T, ProviderError> {
         self.answer(index)
             .and_then(|bytes| serde_json::from_slice(bytes).ok())
-            .ok_or_else(|| ProviderError::Response("cannot project original answer".into()))
+            .ok_or_else(|| ProviderError::request("cannot project original answer"))
     }
 }
 
@@ -728,7 +731,7 @@ impl DecisionResponse<Vec<Answer>> {
 
 // Only static diagnostics may leave the answer checker. Never include provider values.
 fn invalid_answer(why: &'static str) -> Result<(), ProviderError> {
-    Err(ProviderError::Response(why.into()))
+    Err(Mismatch.because(why))
 }
 
 impl CheckedAnswers {
@@ -744,7 +747,9 @@ impl CheckedAnswers {
             if let Some(name) = name
                 && (name.is_empty() || positions.insert(name, index).is_some())
             {
-                return invalid_answer("requested question IDs must be nonempty and unique");
+                return Err(ProviderError::request(
+                    "requested question IDs must be nonempty and unique",
+                ));
             }
         }
         let all_named = positions.len() == questions.len();
@@ -834,7 +839,7 @@ impl Answer {
                 .iter()
                 .chain(distribution.into_iter().flat_map(BTreeMap::values));
             if !values.all(|p| (0.0..=1.0).contains(p)) {
-                return invalid_answer("probability must be finite and within 0..=1");
+                return Err(Malformed.because("probability must be finite and within 0..=1"));
             }
             Ok(())
         }
@@ -850,7 +855,7 @@ impl Answer {
                 ..
             } => probabilities(*confidence, distribution.as_ref()),
             Self::Score { score, .. } if !score.is_finite() => {
-                invalid_answer("score must be finite")
+                Err(Malformed.because("score must be finite"))
             }
             Self::Score {
                 confidence,

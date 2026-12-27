@@ -25,6 +25,7 @@ use std::collections::HashSet;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::QueryData;
 use bevy_ecs::system::{EntityCommands, SystemParam, SystemState};
+use rig_core::catalog::{NotFound, UnknownReasoning};
 use rig_core::effect::EffectId;
 use rig_memory::{check_new_log_name, same_log_name};
 
@@ -91,9 +92,21 @@ pub enum SpawnRefused {
     /// A tool asked for is not one its origin keeps.
     #[error(transparent)]
     Tool(NotYours),
-    /// The model or effort asked for cannot be used, for the reason given.
-    #[error("{0}")]
-    Model(String),
+    /// The catalog has no such model.
+    #[error("{0}; use vendor/model")]
+    UnknownModel(#[source] NotFound),
+    /// The model asked for cannot call tools.
+    #[error("{0} cannot call tools")]
+    NoToolCalls(String),
+    /// The model does not take the effort asked for.
+    #[error("{model}: {why}")]
+    Effort {
+        /// The model's display name.
+        model: String,
+        /// The efforts it takes.
+        #[source]
+        why: UnknownReasoning,
+    },
 }
 
 /// What a new agent takes from its origin.
@@ -162,8 +175,7 @@ impl Spawner<'_, '_> {
             (model, effort),
             spec.model.as_deref(),
             spec.effort.as_deref(),
-        )
-        .map_err(SpawnRefused::Model)?;
+        )?;
         let all = ToolAccess::all();
         let access = from.map_or(&all, |from| from.access);
         let access = match spec.tools {

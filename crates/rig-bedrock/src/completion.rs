@@ -20,7 +20,7 @@ use rig_core::catalog::{ModelFacts, ModelSpec};
 use rig_core::completion::options::FinalBody;
 use rig_core::completion::{Accepts, CompletionRequest, Media, Pairing, ReplayTarget};
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::{EncodeError, ProviderError, ResponseFault};
 use rig_core::json_utils::Lenient;
 use rig_core::message::{Api, Origin, ToolChoice};
 use rig_core::operation::Completion;
@@ -476,9 +476,8 @@ impl Transport<Converse> for BedrockRuntime {
             // A success's body is never the SDK's to read, so the SDK fails a
             // unary call it could not deserialize; the reply is decoded here.
             let Some(mut body) = capture.reply() else {
-                let failure = failure.unwrap_or_else(|| {
-                    ProviderError::Response("Converse sent no reply".to_owned())
-                });
+                let failure = failure
+                    .unwrap_or_else(|| ResponseFault::Missing.because("Converse sent no reply"));
                 return Ok(Opened::failed(failure));
             };
             if unary {

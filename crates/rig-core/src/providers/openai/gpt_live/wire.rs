@@ -281,18 +281,14 @@ fn validate_summary(summary: &str, field: &'static str) -> Result<(), SetupError
     Ok(())
 }
 
-fn backend_effort(reasoning: &Reasoning) -> Result<&'static str, SetupError> {
-    encode_reasoning_effort(reasoning)
-        .map_err(|msg| SetupError::new("delegation.reasoning", "budget", msg))
-}
+const NO_BUDGET: &str = "Responses backend takes a reasoning effort level, not a token budget";
 
-fn encode_reasoning_effort(reasoning: &Reasoning) -> Result<&'static str, &'static str> {
+/// The effort `reasoning` asks for, `None` for a token budget.
+fn backend_effort(reasoning: &Reasoning) -> Option<&'static str> {
     match reasoning {
-        Reasoning::Off => Ok("none"),
-        Reasoning::Effort(effort) => Ok(effort.as_str()),
-        Reasoning::Budget { .. } => {
-            Err("Responses backend takes a reasoning effort level, not a token budget")
-        }
+        Reasoning::Off => Some("none"),
+        Reasoning::Effort(effort) => Some(effort.as_str()),
+        Reasoning::Budget { .. } => None,
     }
 }
 
@@ -344,7 +340,13 @@ fn encode_responses_backend(backend: &ResponsesBackend) -> Result<Value, SetupEr
         let why = "specific tool_choice names a tool not present in delegation.tools";
         return Err(SetupError::new("delegation.tool_choice", name, why));
     }
-    let effort = backend.reasoning.as_ref().map(backend_effort).transpose()?;
+    let effort = match &backend.reasoning {
+        Some(reasoning) => Some(
+            backend_effort(reasoning)
+                .ok_or_else(|| SetupError::new("delegation.reasoning", "budget", NO_BUDGET))?,
+        ),
+        None => None,
+    };
     if let Some(summary) = &backend.reasoning_summary {
         validate_summary(summary, "delegation.reasoning_summary")?;
     }
@@ -754,9 +756,9 @@ pub(super) fn encode_session_patch(
         ));
     }
     let effort = patch.reasoning.encode(|r| {
-        encode_reasoning_effort(r)
+        backend_effort(r)
             .map(Value::from)
-            .map_err(LiveError::Unsupported)
+            .ok_or(LiveError::Unsupported(NO_BUDGET))
     })?;
     let summary = patch.reasoning_summary.encode(|s| {
         validate_summary(s, "session_update.reasoning_summary")?;

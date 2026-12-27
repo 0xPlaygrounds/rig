@@ -15,7 +15,10 @@ use serde_json::{Map, Value, json};
 
 use super::super::take_string;
 use crate::completion::{FinishReason, Usage, token_sum};
-use crate::error::ProviderError;
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Malformed, Missing},
+};
 use crate::json_utils::Lenient;
 use crate::message::{
     DocumentRange, DocumentSourceKind, Image, ImageMediaType, MimeType, Source, SourceLocation,
@@ -550,13 +553,13 @@ impl Decoder<Completion> for InteractionsDecoder {
         }
         let index = |event: &Value| {
             chat::wire_index(event).ok_or_else(|| {
-                ProviderError::Response(format!(
+                Missing.because(format!(
                     "an Interactions `{event_type}` event names no step index"
                 ))
             })
         };
         let malformed = |field: &str| {
-            ProviderError::Response(format!(
+            Malformed.because(format!(
                 "an Interactions `{event_type}` event carries no `{field}` object"
             ))
         };

@@ -726,7 +726,10 @@ fn remote_failure_after_commit_never_replays_file_append() -> Result<(), Box<dyn
     let second = poll(replica.drain(&remote), 100).ok_or("second drain stalled")?;
     if !matches!(first, Err(SessionError::Io(_)))
         || !matches!(second, Err(SessionError::Io(_)))
-        || !matches!(replica.failure(), Some(crate::ReplicaFailure::Remote(_)))
+        || !matches!(
+            replica.failure(),
+            Some(crate::ReplicaFailure::Remote { .. })
+        )
         || replica.pending() != 2
         || remote.store.read_file("events")? != b"once\n"
         || remote.store.read_file("after").is_ok()

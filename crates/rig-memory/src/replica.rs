@@ -24,8 +24,13 @@ pub enum ReplicaFailure {
     },
     /// A remote operation failed with an error whose remote commit outcome is
     /// unknown.
-    #[error("replica drain failed; remote outcome unknown: {0}")]
-    Remote(String),
+    #[error("replica drain failed; remote outcome unknown: {detail}")]
+    Remote {
+        /// The kind of the store's failure.
+        kind: io::ErrorKind,
+        /// What the store said.
+        detail: String,
+    },
     /// An in-flight [`Replica::drain`] future was dropped before the remote
     /// acknowledged the head operation, leaving its outcome unknown.
     #[error("replica drain cancelled; remote outcome unknown")]
@@ -36,14 +41,22 @@ impl ReplicaFailure {
     fn from_session_error(error: &SessionError) -> Self {
         match error {
             SessionError::Changed { log } => Self::Conflict { log: log.clone() },
-            other => Self::Remote(other.to_string()),
+            other => Self::Remote {
+                kind: match other {
+                    SessionError::Io(error) => error.kind(),
+                    _ => io::ErrorKind::InvalidData,
+                },
+                detail: other.to_string(),
+            },
         }
     }
 
     fn to_session_error(&self) -> SessionError {
         match self {
             Self::Conflict { log } => SessionError::Changed { log: log.clone() },
-            Self::Remote(_) | Self::Cancelled => SessionError::Io(io::Error::other(self.clone())),
+            Self::Remote { .. } | Self::Cancelled => {
+                SessionError::Io(io::Error::other(self.clone()))
+            }
         }
     }
 }

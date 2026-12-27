@@ -16,6 +16,7 @@ use rig_core::completion::{CompletionRequest, FinishReason};
 use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName};
+use rig_core::test_utils::MockError;
 use rig_core::test_utils::streaming_conformance::{
     ProviderWireFixture, WireDriver, event_frame, fixtures::drain,
 };
@@ -33,7 +34,7 @@ impl Transport<Generation> for Scripted {
         let events = match self.0.lock() {
             Ok(mut events) => std::mem::take(&mut *events),
             Err(_) => {
-                return Opening::failed(ProviderError::Provider("script lock poisoned".to_owned()));
+                return Opening::failed(MockError::provider("script lock poisoned").into());
             }
         };
         Opening::ready(Opened::new(futures::stream::iter(
@@ -54,9 +55,9 @@ fn driver() -> WireDriver {
                         .downcast_event::<GenerationEvent>()
                         .cloned()
                         .ok_or_else(|| {
-                            ProviderError::Provider(
-                                "candle conformance frames must be generation events".to_string(),
-                            )
+                            ProviderError::from(MockError::provider(
+                                "candle conformance frames must be generation events",
+                            ))
                         }),
                     Err(error) => Err(ProviderError::Http(error.into())),
                 })

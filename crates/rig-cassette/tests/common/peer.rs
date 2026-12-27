@@ -25,6 +25,7 @@ use futures::future::BoxFuture;
 use futures::{Sink, SinkExt, StreamExt};
 use rig::ProviderError;
 use rig::driver::{Opened, Opening};
+use rig::error::ResponseFault;
 use rig::http_client::{Error, NoBody, Request};
 use rig::link::{Lane, Outgoing, Recv};
 use rig::live::{Answer, LiveChannel, LiveLane};
@@ -267,7 +268,7 @@ impl Sink<Outgoing<Audio>> for Runs {
         // What this side sends is recorded as it is.
         let whole = run(&std::mem::take(&mut self.run), 0);
         let whole =
-            whole.ok_or_else(|| ProviderError::Response("a frame of no G.711 codec".into()))?;
+            whole.ok_or_else(|| ResponseFault::Malformed.because("a frame of no G.711 codec"))?;
         let sent = self.sink.as_mut().start_send(whole);
         sent.map_err(ProviderError::from_transport_error)
     }

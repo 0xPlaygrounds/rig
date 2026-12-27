@@ -10,6 +10,7 @@
 //! assert_eq!(error.report().kind, ErrorKind::ProviderResponse);
 //! ```
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use crate::{
     provider_response::ProviderResponseError,
     tool::{ToolErrorKind, ToolExecutionError},
     vector_store::VectorStoreError,
+    wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
 
 mod rate_limits;
@@ -191,7 +193,8 @@ impl ErrorKind {
 /// assert_eq!(summary.class, FailureClass::Final);
 /// assert!(!summary.to_string().contains("secret"));
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, thiserror::Error)]
+#[error("{} ({class}){}", kind.code(), in_brackets(*http_status))]
 pub struct OperationalError {
     /// Structural layer that failed.
     pub kind: ErrorKind,
@@ -202,17 +205,9 @@ pub struct OperationalError {
     pub http_status: Option<u16>,
 }
 
-impl fmt::Display for OperationalError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({})", self.kind.code(), self.class)?;
-        if let Some(status) = self.http_status {
-            write!(f, " [HTTP {status}]")?;
-        }
-        Ok(())
-    }
+fn in_brackets(http_status: Option<u16>) -> String {
+    http_status.map_or_else(String::new, |status| format!(" [HTTP {status}]"))
 }
-
-impl std::error::Error for OperationalError {}
 
 impl From<&ErrorReport> for OperationalError {
     fn from(report: &ErrorReport) -> Self {
@@ -516,13 +511,16 @@ pub enum ProviderError {
         #[cfg(not(target_family = "wasm"))] Arc<dyn std::error::Error + Send + Sync>,
         #[cfg(target_family = "wasm")] Arc<dyn std::error::Error>,
     ),
-    /// The reply decoded but does not answer the request.
-    Response(String),
-    /// The provider reported a failure without a preserved reply: a Rig
-    /// diagnostic, never classified as retryable. A provider's own error
-    /// payload belongs in [`Self::ProviderResponse`], whose envelope decides
-    /// its code and retry verdict; never put provider JSON here.
-    Provider(String),
+    /// The reply arrived but does not answer the request.
+    Response(ResponseError),
+    /// The provider failed and left no reply to preserve, as an engine that
+    /// runs in this process does. Never classified as retryable. A provider's
+    /// own error payload belongs in [`Self::ProviderResponse`], whose envelope
+    /// decides its code and retry verdict.
+    Provider(
+        #[cfg(not(target_family = "wasm"))] Arc<dyn std::error::Error + Send + Sync>,
+        #[cfg(target_family = "wasm")] Arc<dyn std::error::Error>,
+    ),
     /// The provider's reply, preserved: a non-success status with its body, a
     /// 2xx error envelope, or a non-HTTP transport's error payload.
     ProviderResponse(ProviderResponseError),
@@ -576,6 +574,102 @@ pub enum ProviderError {
     UnsupportedOption(UnsupportedOption),
     /// A link could not do what a session asked of it.
     Link(LinkError),
+}
+
+/// The class of a failure known only by its text, without the prefix
+/// [`ProviderError`]'s `Display` adds: some wordings count only at the start.
+fn class_of_words(text: &str) -> FailureClass {
+    if says_context_overflow(text) {
+        FailureClass::ContextOverflow
+    } else if says_model_unavailable(text, false) {
+        FailureClass::ModelUnavailable
+    } else {
+        FailureClass::Final
+    }
+}
+
+/// What is wrong with a reply that arrived but does not answer the request.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResponseFault {
+    /// A part the request asked for is not there.
+    Missing,
+    /// A part cannot be read, such as an image that is not base64.
+    Malformed,
+    /// It answers something other than what was asked: more or fewer answers,
+    /// or a choice the request did not offer.
+    Mismatch,
+    /// Its events came in an order the protocol does not allow.
+    OutOfOrder,
+    /// It exceeds a bound Rig sets on what it holds.
+    TooMuch,
+    /// The provider or the model declined to answer.
+    Refused,
+}
+
+impl ResponseFault {
+    /// The failure of a reply with this fault, described by `detail`. Use
+    /// [`found`](Self::found) where another error found it.
+    pub fn because(self, detail: impl Into<Cow<'static, str>>) -> ProviderError {
+        self.error(detail).into()
+    }
+
+    /// The same as [`because`](Self::because), as the reply's own error.
+    pub fn error(self, detail: impl Into<Cow<'static, str>>) -> ResponseError {
+        ResponseError {
+            fault: self,
+            detail: detail.into(),
+            cause: None,
+        }
+    }
+
+    /// The error of a reply whose fault `cause` found: `Display` adds `cause`
+    /// after `detail`, and [`source`](std::error::Error::source) returns it.
+    pub fn found<E>(self, detail: impl Into<Cow<'static, str>>, cause: E) -> ResponseError
+    where
+        E: std::error::Error + WasmCompatSend + WasmCompatSync + 'static,
+    {
+        ResponseError {
+            cause: Some(Arc::new(cause)),
+            ..self.error(detail)
+        }
+    }
+}
+
+/// A reply that arrived but does not answer the request, built by a
+/// [`ResponseFault`]: match [`fault`](Self::fault), show `Display`.
+#[derive(Clone, Debug)]
+pub struct ResponseError {
+    /// What is wrong with the reply.
+    pub fault: ResponseFault,
+    /// The same for a person, without the cause.
+    pub detail: Cow<'static, str>,
+    #[cfg(not(target_family = "wasm"))]
+    cause: Option<Arc<dyn std::error::Error + Send + Sync>>,
+    #[cfg(target_family = "wasm")]
+    cause: Option<Arc<dyn std::error::Error>>,
+}
+
+impl fmt::Display for ResponseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)?;
+        match &self.cause {
+            Some(cause) => write!(f, ": {cause}"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for ResponseError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.as_ref().map(|cause| &**cause as _)
+    }
+}
+
+impl From<ResponseError> for ProviderError {
+    fn from(error: ResponseError) -> Self {
+        Self::Response(error)
+    }
 }
 
 /// What a session's link could not do.
@@ -690,8 +784,8 @@ impl fmt::Display for ProviderError {
             Self::Json(error) => write!(f, "JsonError: {error}"),
             Self::Url(error) => write!(f, "UrlError: {error}"),
             Self::Request(error) => write!(f, "RequestError: {error}"),
-            Self::Response(message) => write!(f, "ResponseError: {message}"),
-            Self::Provider(message) => write!(f, "ProviderError: {message}"),
+            Self::Response(error) => write!(f, "ResponseError: {error}"),
+            Self::Provider(error) => write!(f, "ProviderError: {error}"),
             Self::ProviderResponse(_)
             | Self::InvalidAuthentication(_)
             | Self::CacheExpired { .. } => OperationalError::from(self).fmt(f),
@@ -739,7 +833,8 @@ impl std::error::Error for ProviderError {
             Self::Http(error) => Some(&**error),
             Self::Json(error) => Some(&**error),
             Self::Url(error) => Some(error),
-            Self::Request(error) => Some(&**error),
+            Self::Request(error) | Self::Provider(error) => Some(&**error),
+            Self::Response(error) => error.source(),
             _ => None,
         }
     }
@@ -758,6 +853,14 @@ impl ProviderError {
         #[cfg(target_family = "wasm")] reason: impl Into<Box<dyn std::error::Error>>,
     ) -> Self {
         Self::Request(Arc::from(reason.into()))
+    }
+
+    /// A provider that failed with `cause` and left no reply.
+    pub fn provider<E>(cause: E) -> Self
+    where
+        E: std::error::Error + WasmCompatSend + WasmCompatSync + 'static,
+    {
+        Self::Provider(Arc::new(cause))
     }
 
     /// Preserves the status and verbatim body as [`Self::ProviderResponse`],
@@ -834,14 +937,8 @@ impl ProviderError {
             Self::Stalled(_) | Self::TimedOut(_) | Self::Link(LinkError::Stuck { .. }) => {
                 FailureClass::Timeout
             }
-            Self::Provider(message) | Self::Response(message) if says_context_overflow(message) => {
-                FailureClass::ContextOverflow
-            }
-            Self::Provider(message) | Self::Response(message)
-                if says_model_unavailable(message, false) =>
-            {
-                FailureClass::ModelUnavailable
-            }
+            Self::Provider(error) => class_of_words(&error.to_string()),
+            Self::Response(error) => class_of_words(&error.to_string()),
             Self::Request(error) if says_model_unavailable(&error.to_string(), false) => {
                 FailureClass::ModelUnavailable
             }
@@ -972,20 +1069,6 @@ impl From<serde_json::Error> for ProviderError {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl From<Box<dyn std::error::Error + Send + Sync>> for ProviderError {
-    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
-        Self::Request(Arc::from(error))
-    }
-}
-
-#[cfg(target_family = "wasm")]
-impl From<Box<dyn std::error::Error>> for ProviderError {
-    fn from(error: Box<dyn std::error::Error>) -> Self {
-        Self::Request(Arc::from(error))
-    }
-}
-
 impl From<http_client::Error> for ProviderError {
     fn from(error: http_client::Error) -> Self {
         Self::from_transport_error(error)
@@ -1041,20 +1124,6 @@ impl From<http::Error> for EncodeError {
 impl From<serde_json::Error> for EncodeError {
     fn from(error: serde_json::Error) -> Self {
         Self::request(error)
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl From<Box<dyn std::error::Error + Send + Sync>> for EncodeError {
-    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
-        Self(ProviderError::from(error))
-    }
-}
-
-#[cfg(target_family = "wasm")]
-impl From<Box<dyn std::error::Error>> for EncodeError {
-    fn from(error: Box<dyn std::error::Error>) -> Self {
-        Self(ProviderError::from(error))
     }
 }
 

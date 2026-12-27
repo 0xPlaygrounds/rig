@@ -28,9 +28,10 @@ fn fixture_item(value: serde_json::Value) -> Result<Option<serde_json::Value>, P
         serde_json::Value::Null => Ok(None),
         serde_json::Value::Object(map) if map.is_empty() => Ok(None),
         serde_json::Value::Object(map) => Ok(Some(serde_json::Value::Object(map))),
-        other => Err(ProviderError::Provider(format!(
+        other => Err(MockError::provider(format!(
             "mock stream fixture provider item must be a JSON object, got: {other}"
-        ))),
+        ))
+        .into()),
     }
 }
 
@@ -308,11 +309,11 @@ impl MockDecoder {
                 // An empty fixture object is a scripting mistake, not a no-op.
                 let Some(serde_json::Value::Object(fields)) = fixture_item(additional_params)?
                 else {
-                    return Err(ProviderError::Provider(
+                    return Err(MockError::provider(
                         "mock stream fixture `TextAdditionalParams` carries no data — \
-                         drop the event instead"
-                            .to_string(),
-                    ));
+                         drop the event instead",
+                    )
+                    .into());
                 };
                 let index = out.run(Block::Text, "")?;
                 out.edit(index, |item| {
@@ -419,7 +420,7 @@ impl MockDecoder {
                 }
                 return Ok(out.end(finish));
             }
-            MockStreamEvent::Error(error) => return Err(error.into_completion_error()),
+            MockStreamEvent::Error(error) => return Err(error.into()),
         }
         Ok(Flow::More)
     }

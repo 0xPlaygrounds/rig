@@ -34,7 +34,9 @@ macro_rules! __streaming_conformance_scenario {
                 stringify!($name),
                 result,
             );
-            assert!(verdict.is_ok(), "{}", verdict.err().unwrap_or_default());
+            if let Err(error) = verdict {
+                panic!("{error}");
+            }
         }
     };
     (gated $name:ident => $($field:ident)&&+) => {
@@ -52,7 +54,9 @@ macro_rules! __streaming_conformance_scenario {
                 capability,
                 outcome,
             );
-            assert!(verdict.is_ok(), "{}", verdict.err().unwrap_or_default());
+            if let Err(error) = verdict {
+                panic!("{error}");
+            }
         }
     };
 }

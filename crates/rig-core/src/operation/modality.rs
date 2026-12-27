@@ -12,7 +12,10 @@ use std::num::NonZeroUsize;
 
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::embeddings::{EmbeddingResponse, image_document};
-use crate::error::ProviderError;
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Mismatch, Missing},
+};
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
 use crate::provider_response::reported;
 use crate::rerank::RerankResponse;
@@ -181,9 +184,7 @@ impl Buffer<AudioGenerationResponse> for Vec<u8> {
     fn assemble(self, response: &mut AudioGenerationResponse) -> Result<(), ProviderError> {
         if response.audio.is_empty() {
             if self.is_empty() {
-                return Err(ProviderError::Response(
-                    "audio generation returned empty audio".to_owned(),
-                ));
+                return Err(Missing.because("audio generation returned empty audio"));
             }
             response.audio = self;
         }
@@ -234,7 +235,7 @@ impl Buffer<EmbeddingResponse> for Embedded {
             });
         }
         if vectors.len() != self.documents.len() {
-            return Err(ProviderError::Response(format!(
+            return Err(Mismatch.because(format!(
                 "provider returned {} embeddings for {} documents",
                 vectors.len(),
                 self.documents.len()

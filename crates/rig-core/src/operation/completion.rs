@@ -21,7 +21,10 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::completion::{CachePoint, CompletionRequest, CompletionResponse, FinishReason, Usage};
-use crate::error::ProviderError;
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Malformed, OutOfOrder},
+};
 use crate::message::citation;
 use crate::message::{
     Api, AssistantContent, CallId, CallIds, Image, Opaque, Origin, Reasoning, Text, ToolCall,
@@ -491,7 +494,7 @@ fn next_part(next: &mut u32) -> Part {
 }
 
 fn not_open(index: usize) -> ProviderError {
-    ProviderError::Response(format!(
+    OutOfOrder.because(format!(
         "the reply wrote to item {index}, which is not open"
     ))
 }
@@ -646,9 +649,7 @@ impl ReplyFold {
             Entry::Vacant(slot) => slot,
             Entry::Occupied(slot) if block.is_none() => return Ok(slot.into_mut()),
             Entry::Occupied(_) => {
-                return Err(ProviderError::Response(format!(
-                    "the reply opened item {index} twice"
-                )));
+                return Err(OutOfOrder.because(format!("the reply opened item {index} twice")));
             }
         };
         let body = match block {
@@ -713,14 +714,14 @@ impl ReplyFold {
                     data.push_str(fragment.as_ref());
                     return Ok(());
                 }
-                return Err(ProviderError::Response(format!(
+                return Err(Malformed.because(format!(
                     "the reply wrote data to the image item {index}, which holds no base64 data"
                 )));
             }
             Body::Opaque { .. } => {
-                return Err(ProviderError::Response(format!(
-                    "the reply wrote text to the opaque item {index}"
-                )));
+                return Err(
+                    Malformed.because(format!("the reply wrote text to the opaque item {index}"))
+                );
             }
         };
         if !draft.started {
@@ -1551,7 +1552,7 @@ impl<'id> Out<'id, Completion> {
         fold.last_call = Some(index);
         let draft = fold.begin(index, None, serde_json::Value::Null)?;
         let Body::Call(call) = &mut draft.body else {
-            return Err(ProviderError::Response(format!(
+            return Err(Malformed.because(format!(
                 "the reply sent a call fragment for item {index}, which is not a call"
             )));
         };

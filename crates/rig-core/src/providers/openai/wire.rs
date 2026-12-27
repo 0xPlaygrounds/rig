@@ -42,7 +42,7 @@ pub use modality::{
 pub use route::{OpenAiWire, Route};
 
 pub(super) use modality::json_post_to;
-pub(crate) use modality::{encoded, json_post};
+pub(crate) use modality::{decode_base64, encoded, json_post};
 
 /// The id of a nested provider object, and nothing else it holds.
 #[derive(Deserialize)]

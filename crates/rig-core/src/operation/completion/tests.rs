@@ -6,11 +6,12 @@ use super::{
 };
 use crate::completion::{CompletionResponse, Cost, Usage};
 use crate::driver::{Decoded, decode_with};
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault};
 use crate::message::{
     AssistantContent, CallId, Reasoning, Source, SourceLocation, ToolCall, ToolName,
 };
 use crate::streaming::{Item, StreamEvent, StreamRecord, Taken};
+use crate::test_utils::MockError;
 use crate::wire::reply::Disposition;
 use crate::wire::{Out, SpanUnit, WireCitation, WireSpan};
 
@@ -896,7 +897,7 @@ fn a_reply_that_fails_mid_call_never_ends_the_call() {
                 arguments: Some(r#"{"x":"#),
             },
         )?;
-        Err(ProviderError::Response("the connection dropped".to_owned()))
+        Err(ResponseFault::Missing.because("the connection dropped"))
     });
     assert_eq!(shape(&events(&decoded)), ["0:start:add", r#"0:args:{"x":"#]);
     assert!(decoded.outcome.is_err());
@@ -1676,7 +1677,7 @@ fn wire_fold() -> ReplyFold {
 /// wire that states a finish reason too.
 #[test]
 fn a_wire_reply_its_transport_failed_keeps_the_transports_error() {
-    let failure = ProviderError::Provider("connection reset by peer".to_owned());
+    let failure = ProviderError::from(MockError::provider("connection reset by peer"));
     let response = wire_fold().partial(None, reply(), Some(&failure));
     assert_eq!(response.error, Some(failure.to_string()));
     assert_eq!(response.aborted, None);

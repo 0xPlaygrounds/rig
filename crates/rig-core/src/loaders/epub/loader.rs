@@ -6,12 +6,12 @@ use std::marker::PhantomData;
 use std::path::PathBuf;
 
 use super::RawTextProcessor;
-use super::errors::EpubLoaderError;
 use super::text_processors::TextProcessor;
+use crate::loaders::LoaderError;
 
 fn open(
-    path: Result<PathBuf, EpubLoaderError>,
-) -> Result<(PathBuf, EpubDoc<BufReader<File>>), EpubLoaderError> {
+    path: Result<PathBuf, LoaderError>,
+) -> Result<(PathBuf, EpubDoc<BufReader<File>>), LoaderError> {
     let path = path?;
     let doc = EpubDoc::new(&path)?;
     Ok((path, doc))
@@ -35,7 +35,7 @@ impl<'a, T: 'a, P> EpubFileLoader<'a, T, P> {
     }
 }
 
-impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P> {
+impl<'a, P> EpubFileLoader<'a, Result<PathBuf, LoaderError>, P> {
     /// Loads each EPUB during iteration, yielding document-loading errors.
     ///
     /// ```no_run
@@ -52,7 +52,7 @@ impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P> {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn load(self) -> EpubFileLoader<'a, Result<EpubDoc<BufReader<File>>, EpubLoaderError>, P> {
+    pub fn load(self) -> EpubFileLoader<'a, Result<EpubDoc<BufReader<File>>, LoaderError>, P> {
         self.map(|path| open(path).map(|(_, doc)| doc))
     }
 
@@ -74,12 +74,12 @@ impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P> {
     /// ```
     pub fn load_with_path(
         self,
-    ) -> EpubFileLoader<'a, Result<(PathBuf, EpubDoc<BufReader<File>>), EpubLoaderError>, P> {
+    ) -> EpubFileLoader<'a, Result<(PathBuf, EpubDoc<BufReader<File>>), LoaderError>, P> {
         self.map(open)
     }
 }
 
-impl<'a, P> EpubFileLoader<'a, Result<PathBuf, EpubLoaderError>, P>
+impl<'a, P> EpubFileLoader<'a, Result<PathBuf, LoaderError>, P>
 where
     P: TextProcessor,
 {
@@ -99,7 +99,7 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn read(self) -> EpubFileLoader<'a, Result<String, EpubLoaderError>, P> {
+    pub fn read(self) -> EpubFileLoader<'a, Result<String, LoaderError>, P> {
         self.map(|path| chapters::<P>(open(path)?.1).collect())
     }
 
@@ -119,9 +119,7 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn read_with_path(
-        self,
-    ) -> EpubFileLoader<'a, Result<(PathBuf, String), EpubLoaderError>, P> {
+    pub fn read_with_path(self) -> EpubFileLoader<'a, Result<(PathBuf, String), LoaderError>, P> {
         self.map(|input| {
             let (path, doc) = open(input)?;
             Ok((path, chapters::<P>(doc).collect::<Result<_, _>>()?))
@@ -153,7 +151,7 @@ where
     /// # Ok(())
     /// # }
     /// ```
-    pub fn by_chapter(self) -> EpubFileLoader<'a, Result<String, EpubLoaderError>, P> {
+    pub fn by_chapter(self) -> EpubFileLoader<'a, Result<String, LoaderError>, P> {
         EpubFileLoader {
             iterator: Box::new(self.iterator.flat_map(chapters::<P>)),
             _processor: PhantomData,
@@ -183,12 +181,12 @@ impl<'a, P: TextProcessor> EpubFileLoader<'a, (PathBuf, EpubDoc<BufReader<File>>
     /// ```
     pub fn by_chapter(
         self,
-    ) -> EpubFileLoader<'a, (PathBuf, Vec<(usize, Result<String, EpubLoaderError>)>), P> {
+    ) -> EpubFileLoader<'a, (PathBuf, Vec<(usize, Result<String, LoaderError>)>), P> {
         self.map(|(path, doc)| (path, chapters::<P>(doc).enumerate().collect()))
     }
 }
 
-impl<'a, P> EpubFileLoader<'a, (PathBuf, Vec<(usize, Result<String, EpubLoaderError>)>), P>
+impl<'a, P> EpubFileLoader<'a, (PathBuf, Vec<(usize, Result<String, LoaderError>)>), P>
 where
     P: TextProcessor,
 {
@@ -214,13 +212,13 @@ where
     }
 }
 
-loader_scaffold!(EpubFileLoader, EpubLoaderError, dir: all_entries, extra: P);
+loader_scaffold!(EpubFileLoader, dir: all_entries, extra: P);
 
 /// Each chapter's processed text, in reading order. Unavailable chapter text
 /// is skipped rather than yielded as an error.
 fn chapters<P: TextProcessor>(
     epub: EpubDoc<BufReader<File>>,
-) -> impl Iterator<Item = Result<String, EpubLoaderError>> {
+) -> impl Iterator<Item = Result<String, LoaderError>> {
     let mut epub = Some(epub);
     std::iter::from_fn(move || {
         let mut doc = epub.take()?;
@@ -229,9 +227,7 @@ fn chapters<P: TextProcessor>(
         Some(chapter)
     })
     .flatten()
-    .map(|(text, _)| {
-        P::process(&text).map_err(|err| EpubLoaderError::TextProcessorError(Box::new(err)))
-    })
+    .map(|(text, _)| P::process(&text).map_err(|err| LoaderError::Text(Box::new(err))))
 }
 
 #[cfg(test)]

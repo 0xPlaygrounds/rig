@@ -26,7 +26,7 @@ use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
 use rig_core::audio_generation::{AudioEncoding, AudioGenerationRequest, AudioGenerationResponse};
 use rig_core::driver::{Exchange, Opening, Transport};
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::{EncodeError, ResponseFault};
 use rig_core::operation::AudioGeneration;
 use rig_core::wire::{
     Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire, WireFrame,
@@ -241,14 +241,15 @@ impl Wire for GoogleTts {
             let bytes = BASE64_STANDARD
                 .decode(reply.audio_content.trim())
                 .map_err(|err| {
-                    ProviderError::Response(format!(
-                        "invalid base64 audioContent in Google Cloud TTS response: {err}"
-                    ))
+                    ResponseFault::Malformed.found(
+                        "invalid base64 audioContent in Google Cloud TTS response",
+                        err,
+                    )
                 })?;
             if bytes.is_empty() {
-                return Err(ProviderError::Response(
-                    "Google Cloud TTS returned empty audioContent".to_owned(),
-                ));
+                return Err(
+                    ResponseFault::Missing.because("Google Cloud TTS returned empty audioContent")
+                );
             }
             Ok(AudioGenerationResponse::new(bytes))
         }))

@@ -60,7 +60,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::Allow;
-use rig_harness_protocol::{RESERVED_COMMANDS, SessionDir, StartReason};
+use rig_harness_protocol::{RESERVED_COMMANDS, SessionDir, StartReason, UsageError, UsageKind};
 use rig_memory::{SessionError, Store};
 
 use super::launcher::Invoked;
@@ -238,7 +238,7 @@ impl Front {
 #[derive(Resource, Default, Debug)]
 pub struct Cli {
     /// The front of this run, once chosen; why none could be, if so.
-    chosen: Option<Result<Option<Front>, String>>,
+    chosen: Option<Result<Option<Front>, UsageError>>,
 }
 
 impl Cli {
@@ -348,7 +348,7 @@ pub(crate) fn choose(world: &mut World) -> Option<&Front> {
     world.resource::<Cli>().chosen()
 }
 
-fn front_of(world: &World) -> Result<Option<Front>, String> {
+fn front_of(world: &World) -> Result<Option<Front>, UsageError> {
     let fronts = declared::<Front>(world);
     let invoked = world.get_resource::<Invoked>();
     let command = invoked.and_then(Invoked::command).map(|(name, _)| name);
@@ -379,16 +379,16 @@ fn front_of(world: &World) -> Result<Option<Front>, String> {
     }
     match names.len() {
         0 => match command {
-            Some(command) => Err(format!(
+            Some(command) => Err(UsageKind::Unknown.error(format!(
                 "unknown command `{command}`: no plugin of this build adds it"
-            )),
+            ))),
             None => Ok(fallback.cloned()),
         },
         1 => Ok(chosen.cloned()),
-        _ => Err(format!(
+        _ => Err(UsageKind::Conflict.error(format!(
             "{} each choose the front; give one",
             names.join(" and ")
-        )),
+        ))),
     }
 }
 
@@ -516,7 +516,7 @@ pub(crate) fn refusal(app: &mut App) -> Option<String> {
         .get_resource::<Invoked>()
         .is_some_and(Invoked::interactive);
     match world.resource::<Cli>().chosen.as_ref()? {
-        Err(why) => Some(why.clone()),
+        Err(why) => Some(why.to_string()),
         Ok(Some(front)) if front.sessionless && resumed => Some(format!(
             "the front `{}` keeps no session, so it cannot resume one",
             front.name

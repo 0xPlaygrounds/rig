@@ -18,7 +18,7 @@ fn store_failure_keeps_the_backend_box_through_auth() -> anyhow::Result<()> {
     #[cfg(target_family = "wasm")]
     let erased: Box<dyn Error> = cause;
     let error = StoreError::new(erased);
-    anyhow::ensure!(error.downcast_ref::<Failure>().is_some());
+    anyhow::ensure!(error.0.downcast_ref::<Failure>().is_some());
     anyhow::ensure!(!format!("{error:?}").contains("synthetic-secret"));
     let auth = AuthError::from(error);
     anyhow::ensure!(auth.to_string().contains("vault unavailable"));
@@ -28,7 +28,7 @@ fn store_failure_keeps_the_backend_box_through_auth() -> anyhow::Result<()> {
         anyhow::bail!("expected a store failure");
     };
     let cause = error
-        .into_inner()
+        .0
         .downcast::<Failure>()
         .map_err(|_| anyhow::anyhow!("lost the stored failure type"))?;
     anyhow::ensure!(std::ptr::eq(address, cause.as_ref()));
@@ -132,7 +132,7 @@ async fn file_store_unix_permissions_replacement_narrowing_and_symlinks() -> any
     let error = refusal(&store).await?;
     anyhow::ensure!(
         matches!(
-            error.downcast_ref::<super::FileStoreError>(),
+            error.0.downcast_ref::<super::FileStoreError>(),
             Some(super::FileStoreError::NotAFile { path: named }) if *named == path
         ),
         "{error:?}"
@@ -152,7 +152,7 @@ async fn file_store_refuses_files_over_64_kib() -> anyhow::Result<()> {
         let error = refusal(&store).await?;
         anyhow::ensure!(
             matches!(
-                error.downcast_ref::<super::FileStoreError>(),
+                error.0.downcast_ref::<super::FileStoreError>(),
                 Some(super::FileStoreError::TooLarge { path: named, limit: 65_536 }) if *named == path
             ),
             "{error:?}"
@@ -185,7 +185,7 @@ async fn file_store_locks_wait_and_report_busy_when_timeout_expires() -> anyhow:
     let path = dir.path().join("chatgpt.lock");
     anyhow::ensure!(
         matches!(
-            error.downcast_ref::<super::FileStoreError>(),
+            error.0.downcast_ref::<super::FileStoreError>(),
             Some(super::FileStoreError::Busy { path: named, waited }) if *named == path && *waited == wait
         ),
         "{error:?}"
@@ -200,7 +200,7 @@ async fn file_store_locks_wait_and_report_busy_when_timeout_expires() -> anyhow:
     )
     .await;
     anyhow::ensure!(
-        matches!(&refused, Ok(Err(e)) if matches!(e.downcast_ref::<super::FileStoreError>(), Some(super::FileStoreError::Busy { .. }))),
+        matches!(&refused, Ok(Err(e)) if matches!(e.0.downcast_ref::<super::FileStoreError>(), Some(super::FileStoreError::Busy { .. }))),
         "{refused:?}"
     );
     Ok(())

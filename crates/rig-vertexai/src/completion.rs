@@ -85,8 +85,7 @@ impl Wire for GenerateContent {
         _mode: Mode,
     ) -> Result<vertexai::model::GenerateContentRequest, EncodeError> {
         let model = bare_model(&self.model);
-        crate::client::validate_resource_segment("model", model)
-            .map_err(|err| EncodeError::request(err.to_string()))?;
+        crate::client::validate_resource_segment("model", model).map_err(EncodeError::request)?;
         let body = rest::request_body(&request, self, model, None, |body| {
             if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
                 vertex_parts(contents);

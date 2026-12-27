@@ -14,13 +14,13 @@ use serde_json::json;
 
 use super::{Model, Transport};
 use crate::completion::CompletionRequest;
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault};
 use crate::http_client::framing::Framing;
 use crate::message::{CallId, ToolName};
 use crate::operation::{Block, Completion, Finish};
 use crate::streaming::Streamed;
 use crate::test_utils::{
-    MockHttpResponse, MockStreamingClient, PacedStreamingClient, RecordingHttpClient,
+    MockError, MockHttpResponse, MockStreamingClient, PacedStreamingClient, RecordingHttpClient,
     SequencedHttpClient, SilentStreamingClient, TraceCapture,
 };
 use crate::wire::{
@@ -194,7 +194,7 @@ impl Decoder<Completion> for EchoDecoder {
                 if let Some(text) = text {
                     out.run(Block::Text, &text)?;
                 }
-                return Err(ProviderError::Provider(message));
+                return Err(MockError::provider(message).into());
             }
             Frame::Tool {
                 name,
@@ -202,8 +202,7 @@ impl Decoder<Completion> for EchoDecoder {
                 usage,
             } => {
                 out.end_run()?;
-                let name = ToolName::new(name)
-                    .map_err(|error| ProviderError::Response(error.to_string()))?;
+                let name = ToolName::new(name).map_err(ProviderError::request)?;
                 let index = out.fresh_index();
                 out.whole(
                     index,
@@ -608,17 +607,17 @@ fn fed_replies_keep_unknown_items_and_only_the_first_failure() {
         let mut items = std::collections::VecDeque::new();
         items.push_back(Ok(Item::Unknown(json!("first").into())));
         if queued {
-            items.push_back(Err(ProviderError::Provider("first failure".into())));
+            items.push_back(Err(MockError::provider("first failure").into()));
             items.push_back(Ok(Item::Unknown(json!("late").into())));
         }
         let fed = if queued {
-            Err(ProviderError::Provider("later".into()))
+            Err(MockError::provider("later").into())
         } else {
             Ok(()) // Without a provider end, conclusion itself fails.
         };
         let decoded = super::recorded(state, items, fed, "echo");
         let expected = |error: &ProviderError| match error {
-            ProviderError::Provider(message) => queued && message == "first failure",
+            ProviderError::Provider(error) => queued && error.to_string() == "first failure",
             ProviderError::Truncated => !queued,
             _ => false,
         };
@@ -701,7 +700,7 @@ async fn an_item_and_error_in_one_turn_commit_only_a_stream() {
         }
     }
 
-    let class = ProviderError::Provider("cut".into()).failure_class();
+    let class = ProviderError::from(MockError::provider("cut")).failure_class();
     let opens = Arc::new(AtomicUsize::new(0));
     let model = Model::new(Echo::sse_unary(), Mixed(opens.clone())).layer(
         RetryPolicy::new(1)
@@ -715,14 +714,14 @@ async fn an_item_and_error_in_one_turn_commit_only_a_stream() {
         [
             Ok(Item::Event(StreamEvent::Start { .. })),
             Ok(Item::Event(StreamEvent::Text { text, .. })),
-            Err(ProviderError::Provider(message)),
-        ] if text == "first" && message == "cut"
+            Err(ProviderError::Provider(error)),
+        ] if text == "first" && error.to_string() == "cut"
     ));
     let partial = stream.partial();
     assert_eq!(partial.text(), "first");
     assert_eq!(partial.provider_request_id.as_deref(), Some("req-1"));
     assert!(
-        matches!(stream.finish().await, Err(ProviderError::Provider(message)) if message == "cut")
+        matches!(stream.finish().await, Err(ProviderError::Provider(error)) if error.to_string() == "cut")
     );
 
     assert_eq!(opens.load(Ordering::Relaxed), 1);
@@ -743,9 +742,7 @@ impl Transport<Echo> for Broken {
             .0
             .iter()
             .map(|frame| Ok(WireFrame::Text((*frame).to_owned())))
-            .chain([Err(ProviderError::Response(
-                "the connection dropped".to_owned(),
-            ))])
+            .chain([Err(ResponseFault::Missing.because("the connection dropped"))])
             .collect::<Vec<_>>();
         super::Opening::ready(super::Opened::new(futures::stream::iter(frames)))
     }

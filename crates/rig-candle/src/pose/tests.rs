@@ -69,7 +69,7 @@ fn a_frame_must_hold_three_bytes_per_pixel() {
         assert!(
             matches!(
                 ImageFrame::from_rgb8(width, height, vec![0; bytes]),
-                Err(CandleError::InvalidImage(_))
+                Err(error) if error.fault() == Some(CandleFault::InvalidImage)
             ),
             "{width}x{height} with {bytes} bytes"
         );
@@ -79,7 +79,10 @@ fn a_frame_must_hold_three_bytes_per_pixel() {
 #[test]
 fn settings_out_of_range_are_refused_before_loading() {
     let refused = |builder: CandlePoseModelBuilder| {
-        matches!(builder.build(), Err(CandleError::InvalidPoseSetting(_)))
+        matches!(
+            builder.build(),
+            Err(error) if error.fault() == Some(CandleFault::InvalidPoseSetting)
+        )
     };
     assert!(refused(CandlePoseModel::builder(vec![]).input_size(100)));
     assert!(refused(CandlePoseModel::builder(vec![]).input_size(4096)));
@@ -114,7 +117,7 @@ fn a_checkpoint_that_is_not_a_pose_checkpoint_is_refused() {
     ));
     assert!(matches!(
         detect_size(b"not safetensors"),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
 
     let tensor = |shape: &[usize]| Tensor::zeros(shape, DType::F32, &Device::Cpu).expect("zeros");
@@ -135,16 +138,16 @@ fn a_checkpoint_that_is_not_a_pose_checkpoint_is_refused() {
     );
     assert!(matches!(
         detect_size(&checkpoint(24, 51, 1)),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
     // A detection checkpoint has 80 classes; a hand checkpoint 21 keypoints.
     assert!(matches!(
         detect_size(&checkpoint(16, 51, 80)),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
     assert!(matches!(
         detect_size(&checkpoint(16, 63, 1)),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
     let without_head =
         safetensors::serialize([(STEM_TENSOR, tensor(&[16, 3, 3, 3]))], None).expect("serializes");

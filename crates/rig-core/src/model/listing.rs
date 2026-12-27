@@ -7,7 +7,7 @@
 //! assert_eq!(models.len(), 1);
 //! ```
 
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault::Malformed};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -156,19 +156,6 @@ fn format_response_body_preview(body: &[u8]) -> String {
     preview
 }
 
-fn format_response_context(
-    provider: &str,
-    path: &str,
-    details: impl fmt::Display,
-    body: &[u8],
-) -> String {
-    format!(
-        "provider={provider}\npath={path}\n{details}\nbody_bytes={}\nresponse_body_preview:\n{}",
-        body.len(),
-        format_response_body_preview(body)
-    )
-}
-
 /// A listing page that did not parse, with the request context and a bounded
 /// preview of the body.
 pub(crate) fn parse_error(
@@ -177,29 +164,29 @@ pub(crate) fn parse_error(
     details: impl fmt::Display,
     body: &[u8],
 ) -> ProviderError {
-    ProviderError::Response(format_response_context(provider, path, details, body))
+    Malformed.because(format!(
+        "provider={provider}\npath={path}\n{details}\nbody_bytes={}\nresponse_body_preview:\n{}",
+        body.len(),
+        format_response_body_preview(body)
+    ))
 }
 
 /// Adds the provider and request path to a failed listing: a preserved reply
-/// records them as its route, and a decode failure names them in its message.
+/// records them as its route, and a decode failure causes one that names them.
 pub(crate) fn with_route(error: ProviderError, provider: &str, path: &str) -> ProviderError {
     match error {
         ProviderError::ProviderResponse(mut response) => {
             response.route = Some(format!("provider={provider} path={path}").into_boxed_str());
             ProviderError::ProviderResponse(response)
         }
-        ProviderError::Json(error) => parse_error(
-            provider,
-            path,
-            format_args!("parse_error"),
-            error.to_string().as_bytes(),
-        ),
-        ProviderError::Response(message) => parse_error(
-            provider,
-            path,
-            format_args!("parse_error"),
-            message.as_bytes(),
-        ),
+        ProviderError::Json(_) | ProviderError::Response(_) => {
+            let fault = match &error {
+                ProviderError::Response(error) => error.fault,
+                _ => Malformed,
+            };
+            let detail = format!("provider={provider}\npath={path}\nparse_error");
+            fault.found(detail, error).into()
+        }
         other => other,
     }
 }

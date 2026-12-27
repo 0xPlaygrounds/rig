@@ -1375,10 +1375,10 @@ fn client_permissions_store_default_and_voice_identities() {
 #[test]
 fn pre_connect_validation_refuses_bad_setups_without_dialing() {
     use crate::driver::{Exchange, Opening, Transport};
-    use crate::error::ProviderError;
     use crate::http_client::{NoBody, Request};
     use crate::live::{HistoryItem, LiveLane, LiveSocket, VoiceId};
     use crate::session::LinkSession;
+    use crate::test_utils::MockError;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1415,7 +1415,7 @@ fn pre_connect_validation_refuses_bad_setups_without_dialing() {
     impl Transport<LiveSocket> for CountingTransport {
         fn send(&self, _: Request<NoBody>, _: Exchange) -> Opening<String, String, LiveLane> {
             self.0.fetch_add(1, Ordering::SeqCst);
-            Opening::failed(ProviderError::Response("should not dial".into()))
+            Opening::failed(MockError::provider("should not dial").into())
         }
     }
     let dials = Arc::new(AtomicUsize::new(0));

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, ModelStatus, Provide, Transport};
-use rig_core::providers::auth::{FileTokenStore, StoreError, TokenStore};
+use rig_core::providers::auth::{FileTokenStore, TokenStore};
 use rig_core::providers::registry::{ConnectError, ConnectOptions, ProviderId};
 use rig_core::serve::ErasedHandler;
 use rig_ecs::agent::{ActiveTurn, Agent, Notice};
@@ -89,12 +89,12 @@ impl Keys {
         let path = self.path(vendor);
         let unreadable = |why: &dyn std::fmt::Display| {
             let path = path.display();
-            ConnectError::Provider(format!("{UNREADABLE} {path}: {why}"))
+            ConnectError::Provider(format!("{UNREADABLE} {path}: {why}").into())
         };
         let record = match bevy_tasks::block_on(self.store.load(vendor)) {
             Ok(Some(record)) => record,
             Ok(None) => return Ok(None),
-            Err(why) => return Err(unreadable(&why.into_inner())),
+            Err(why) => return Err(unreadable(&why.0)),
         };
         // serde's message may quote the file, which holds the key.
         let saved: Saved = serde_json::from_str(&record).map_err(|why| {
@@ -117,7 +117,7 @@ impl Keys {
         let record = serde_json::to_string(&Saved {
             key: key.to_owned(),
         })?;
-        bevy_tasks::block_on(self.store.save(vendor, &record)).map_err(StoreError::into_inner)
+        bevy_tasks::block_on(self.store.save(vendor, &record)).map_err(|error| error.0)
     }
 
     /// Removes `vendor`'s key; whether there was one.
@@ -126,7 +126,7 @@ impl Keys {
         vendor: &str,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let had = self.path(vendor).is_file();
-        bevy_tasks::block_on(self.store.delete(vendor)).map_err(StoreError::into_inner)?;
+        bevy_tasks::block_on(self.store.delete(vendor)).map_err(|error| error.0)?;
         Ok(had)
     }
 

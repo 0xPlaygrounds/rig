@@ -49,7 +49,7 @@ use serde_json::Value;
 
 use crate::completion::ToolDefinition;
 use crate::driver::{Transport, http_transport};
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault::Missing};
 use crate::http_client::{self, HttpClientExt, MultipartForm, NoBody, Request, RequestBody};
 use crate::link::{Close, Lane, Ordered, Protocol};
 use crate::session::{LinkSession, Machine, Tx};
@@ -189,7 +189,7 @@ impl Offer {
         let answer = (self.read)(&reply.headers, &body)?;
         let blank = "an offer's reply holds no answer";
         if answer.sdp.trim().is_empty() {
-            return Err(ProviderError::Response(blank.into()));
+            return Err(Missing.because(blank));
         }
         Ok(answer)
     }
@@ -888,10 +888,7 @@ pub(crate) fn merged(mut built: Value, extra: Option<Value>) -> Value {
 
 /// Audio out of a base64 field.
 pub(crate) fn decode(field: &str) -> Result<Bytes, ProviderError> {
-    let decoded = STANDARD.decode(field);
-    let decoded =
-        decoded.map_err(|_| ProviderError::Response("live audio that is not base64".into()))?;
-    Ok(decoded.into())
+    Ok(crate::providers::openai::wire::decode_base64(field)?.into())
 }
 
 /// What was `read` of a frame of `bytes`, or `None` once it was told as
@@ -1082,10 +1079,7 @@ pub(crate) fn send<W: LiveWire, E>(
     out: &mut Tx<W, LiveEvent<E>>,
     event: impl Serialize,
 ) -> Result<(), ProviderError> {
-    let frame = serde_json::to_string(&event).map_err(|error| {
-        ProviderError::Response(format!("live event serialization failed: {error}"))
-    })?;
-    out.send(LiveLane::Control, frame)
+    out.send(LiveLane::Control, serde_json::to_string(&event)?)
 }
 
 /// Queue a pre-serialized microphone audio frame on [`LiveLane::Audio`],

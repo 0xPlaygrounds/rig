@@ -406,9 +406,10 @@ fn map_log(
     let mut body = Vec::new();
     let mut changed = 0;
     for (line, _, bytes) in records {
-        let refuse = |why| SessionError::record(name, line, why);
-        let (stamp, record) = parse(bytes).map_err(refuse)?;
-        if map_record(name, stamp, record, with, blobs, &mut body).map_err(refuse)? {
+        let (stamp, record) = parse(bytes).map_err(|why| SessionError::record(name, line, why))?;
+        if map_record(name, stamp, record, with, blobs, &mut body)
+            .map_err(|why| SessionError::record(name, line, why))?
+        {
             changed += 1;
         } else {
             body.extend_from_slice(bytes);
@@ -435,7 +436,7 @@ fn map_record(
     with: &dyn Rewrite,
     blobs: &dyn Store,
     out: &mut Vec<u8>,
-) -> Result<bool, String> {
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
     let place = |by| Place::Record { log, stamp, by };
     match body {
         Body::Meta(mut meta) => {
@@ -455,7 +456,7 @@ fn map_record(
             let by = recorded.by.as_ref();
             let at = place(by);
             if !recorded.change.edit_stored(
-                |message| Ok::<_, String>(with.message(&at, message)),
+                |message| Ok::<_, std::convert::Infallible>(with.message(&at, message)),
                 |facts| Ok(with.facts(&at, facts)),
                 |aside| Ok(with.aside(&at, aside)),
             )? {
@@ -464,19 +465,19 @@ fn map_record(
             // A reset stores the checked value. Reading back drops, for
             // instance, citations whose spans no longer fit edited text.
             if let Change::Reset { state } = &mut recorded.change {
-                *state = serde_json::to_value(&*state)
-                    .and_then(|value| from_value(&value))
-                    .map_err(|failure| failure.to_string())?;
+                *state = serde_json::to_value(&*state).and_then(|value| from_value(&value))?;
             }
             let stored = store_change(&recorded.change, &mut |name, bytes| {
                 put_blob(blobs, &name, &bytes)
             })
-            .map_err(|failure| format!("storing an image failed: {failure}"))?;
+            .map_err(|failure| {
+                let why = format!("storing an image failed: {failure}");
+                io::Error::new(failure.kind(), why)
+            })?;
             let change = stored.as_ref().unwrap_or(&recorded.change);
             write(out, stamp, by, Out::Change(change))
         }
-    }
-    .map_err(|failure| failure.to_string())?;
+    }?;
     Ok(true)
 }
 

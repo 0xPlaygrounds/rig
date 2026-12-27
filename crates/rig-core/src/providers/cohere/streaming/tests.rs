@@ -524,7 +524,7 @@ fn an_index_past_the_reserved_range_fails() {
     ] {
         let error = folded(&frames).expect_err("the index is refused");
         assert!(
-            matches!(&error, ProviderError::Response(m) if m.contains("index")),
+            matches!(&error, ProviderError::Response(m) if m.detail.contains("index")),
             "{frames:?}: {error}"
         );
     }

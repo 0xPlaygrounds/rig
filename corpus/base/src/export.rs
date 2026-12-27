@@ -139,7 +139,7 @@ impl Request {
                 "--thinking" => request.thinking = true,
                 "--session" => {
                     let id = words.next().ok_or("--session needs a session id")?;
-                    request.session = Some(id.parse()?);
+                    request.session = Some(parse_id(id)?);
                 }
                 flag if flag.starts_with("--") => return Err(format!("unknown option `{flag}`")),
                 word => match (Format::parse(word), &request.path) {
@@ -165,9 +165,13 @@ impl Request {
             format,
             path: invoked.flag_value("export-to").map(PathBuf::from),
             thinking: invoked.flag("export-thinking"),
-            session: Some(session.parse()?),
+            session: Some(parse_id(session)?),
         })
     }
+}
+
+fn parse_id(id: &str) -> Result<SessionId, String> {
+    id.parse::<SessionId>().map_err(|error| error.to_string())
 }
 
 /// Where an export reads from: this session, or another under `RIG_HOME`.

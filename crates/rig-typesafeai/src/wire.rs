@@ -1,5 +1,6 @@
 //! TypeSafe's `POST /v1/systemone` wire implementing [`Wire<Op = Decide>`].
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rig_core::client::{EnvError, env};
@@ -8,7 +9,7 @@ use rig_core::decision::{
     validate_question,
 };
 use rig_core::driver::Model;
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::{EncodeError, ProviderError, ResponseFault};
 use rig_core::http_client::{DynHttpClient, HttpClientExt};
 use rig_core::providers::openrouter::extension::ProviderPreferences;
 use rig_core::wire::{
@@ -240,7 +241,7 @@ impl Wire for JevConfig {
 
 /// The wire form of a valid question, and the name it goes under.
 fn convert_question(question: Question) -> Result<(String, types::Question), EncodeError> {
-    validate_question(&question).map_err(|error| EncodeError::request(error.to_string()))?;
+    validate_question(&question).map_err(EncodeError::request)?;
     let id = question.name().map(str::to_owned);
     let id =
         id.ok_or_else(|| EncodeError::request("Jev requires every question to have a name"))?;
@@ -302,6 +303,11 @@ fn convert_question(question: Question) -> Result<(String, types::Question), Enc
     Ok((id, question))
 }
 
+/// A reply whose parts do not make sense, alone or together.
+fn malformed(detail: impl Into<Cow<'static, str>>) -> ProviderError {
+    ResponseFault::Malformed.because(detail)
+}
+
 // Jev rounds weights independently. Use the same rounding decision for mass and mean.
 fn check_mass(probabilities: &BTreeMap<String, f64>) -> Result<(f64, bool), ProviderError> {
     let mut rounded = true;
@@ -317,16 +323,14 @@ fn check_mass(probabilities: &BTreeMap<String, f64>) -> Result<(f64, bool), Prov
         1e-3
     };
     if (total - 1.0).abs() > tolerance {
-        return Err(ProviderError::Response(
-            "probabilities do not sum to one".into(),
-        ));
+        return Err(malformed("probabilities do not sum to one"));
     }
     Ok((total, rounded))
 }
 
 fn scrubbed_jev_json_error(error: serde_json::Error) -> ProviderError {
     let category = rig_core::json_utils::json_error_category(&error);
-    ProviderError::Response(format!(
+    malformed(format!(
         "jev decode error ({category} at line {} column {})",
         error.line(),
         error.column()
@@ -335,7 +339,7 @@ fn scrubbed_jev_json_error(error: serde_json::Error) -> ProviderError {
 
 fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, ProviderError> {
     if id.is_empty() {
-        return Err(ProviderError::Response("empty Jev answer ID".into()));
+        return Err(malformed("empty Jev answer ID"));
     }
     let name = Some(id);
     match answer {
@@ -352,14 +356,12 @@ fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, Provi
         } => {
             check_mass(&probabilities)?;
             let selected = probabilities.get(&choice).copied().ok_or_else(|| {
-                ProviderError::Response("selected choice has no probability".into())
+                ResponseFault::Missing.because("selected choice has no probability")
             })?;
             let mut distribution = BTreeMap::new();
             for (key, p) in probabilities {
                 if p > selected + 1e-6 {
-                    return Err(ProviderError::Response(
-                        "selected choice is not a maximum".into(),
-                    ));
+                    return Err(malformed("selected choice is not a maximum"));
                 }
                 distribution.insert(ChoiceValue::String(key), p);
             }
@@ -378,7 +380,7 @@ fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, Provi
             confidence,
         } => {
             let invalid_levels =
-                || ProviderError::Response("score levels differ from the requested rubric".into());
+                || ResponseFault::Mismatch.because("score levels differ from the requested rubric");
             let count = probabilities.len();
             if count < 2 || legend.len() != count {
                 return Err(invalid_levels());
@@ -387,13 +389,11 @@ fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, Provi
             let mut dist = BTreeMap::new();
             let mut parsed_legend = BTreeMap::new();
             let mut mean = 0.0_f64;
-            for idx in 0..count {
+            for (level, idx) in (0_i64..).zip(0..count) {
                 let key = idx.to_string();
                 let &p = probabilities.get(&key).ok_or_else(invalid_levels)?;
                 let desc = legend.remove(&key).ok_or_else(invalid_levels)?;
                 mean += idx as f64 * p;
-                let level = i64::try_from(idx)
-                    .map_err(|_| ProviderError::Response("score level out of range".into()))?;
                 dist.insert(level, p);
                 parsed_legend.insert(idx, desc);
             }
@@ -406,8 +406,8 @@ fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, Provi
                 0.0
             };
             if (score - mean).abs() > weight_error + 0.005 + 1e-12 {
-                return Err(ProviderError::Response(
-                    "score differs from the probability-weighted mean".into(),
+                return Err(malformed(
+                    "score differs from the probability-weighted mean",
                 ));
             }
             Ok(Answer::Score {

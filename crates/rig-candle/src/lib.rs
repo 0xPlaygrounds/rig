@@ -27,4 +27,4 @@ pub use model::{
     CandleAdapter, CandleFrame, CandleModel, CandleModelBuilder, CandleRequest, Generation,
 };
 pub use profile::{ConversationProtocol, ModelArchitecture, Quantization};
-pub use types::{CandleCompletionResponse, CandleError, FinishReason};
+pub use types::{CandleCompletionResponse, CandleError, CandleFault, FinishReason};

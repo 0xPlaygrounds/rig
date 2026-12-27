@@ -173,7 +173,10 @@ fn the_command_line_is_read_against_the_report() {
             vec!["a".to_owned(), "--b".to_owned()]
         ))
     );
-    let refused = |args: &[&str]| words(args).err().unwrap_or_default();
+    let refused = |args: &[&str]| {
+        let why = words(args).err();
+        why.map(|why| why.to_string()).unwrap_or_default()
+    };
     // A launcher's word says the exact line that runs it: options before
     // it dropped, and only the words it takes.
     for (args, line) in [
@@ -392,17 +395,19 @@ fn a_saved_session_is_found_by_its_id_or_its_own_name() {
 
     assert!(written.iter().all(Result::is_ok) && marked.is_ok());
     assert_eq!(name.ok().flatten().as_deref(), Some("parser"));
-    assert_eq!((by_id, by_name), (Ok(parser.clone()), Ok(parser.clone())));
-    assert_eq!(only_saved, Ok(tests.clone()));
+    assert_eq!(by_id.ok().as_ref(), Some(parser));
+    assert_eq!(by_name.ok().as_ref(), Some(parser));
+    assert_eq!(only_saved.ok().as_ref(), Some(tests));
     assert!(not_saved.is_err() && nobody.is_err());
     assert!(
-        shared
-            .as_ref()
-            .is_err_and(|why| why.contains(tests.as_str()) && why.contains(unsaved.as_str())),
+        shared.as_ref().is_err_and(|why| {
+            let why = why.to_string();
+            why.contains(tests.as_str()) && why.contains(unsaved.as_str())
+        }),
         "{shared:?}"
     );
     assert!(unnamed.0.is_ok() && unnamed.1.is_ok() && unnamed.2.is_ok_and(|name| name.is_none()));
-    assert_eq!(left, Ok(unsaved.clone()));
+    assert_eq!(left.ok().as_ref(), Some(unsaved));
 }
 
 /// A saved session whose name cannot be read may have the wanted name, so
@@ -433,12 +438,13 @@ fn a_name_that_cannot_be_read_refuses_finding_by_name_but_not_by_id() {
     assert!(written.iter().all(Result::is_ok), "{written:?}");
     let read = format!("read {}: ", unreadable.display());
     assert!(
-        by_name
-            .as_ref()
-            .is_err_and(|why| why.starts_with(&read) && why.ends_with("resume it by its id")),
+        by_name.as_ref().is_err_and(|why| {
+            let why = why.to_string();
+            why.starts_with(&read) && why.ends_with("resume it by its id")
+        }),
         "{by_name:?}"
     );
-    assert_eq!(by_id, Ok(wanted.clone()));
+    assert_eq!(by_id.ok().as_ref(), Some(wanted));
 }
 
 /// `-r` goes wherever an option goes, so `rig -m a/b -r fix-login -p hi`
@@ -510,7 +516,7 @@ fn terminal_is_the_launchers_wherever_an_option_goes() {
     assert!(
         refused
             .as_ref()
-            .is_err_and(|why| why.contains("rig_tui::WindowPlugin")),
+            .is_err_and(|why| why.detail.contains("rig_tui::WindowPlugin")),
         "{refused:?}"
     );
     let mut windowed = report.clone();

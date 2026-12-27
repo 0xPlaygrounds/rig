@@ -12,6 +12,7 @@ use rig_core::completion::{
     Reasoning, UnsupportedOption,
 };
 use rig_core::conversation::{Author, Change, Conversation, Entry, MessageId, Spliced, pairing};
+use rig_core::error::{ResponseError, ResponseFault};
 use rig_core::message::{StopReason, UserContent};
 use serde::{Deserialize, Serialize};
 
@@ -468,12 +469,20 @@ pub fn summary_request(
 ///
 /// # Errors
 ///
-/// Returns an error string on provider failure, truncation, tool calls, or empty output.
-pub fn extract_summary(response: &CompletionResponse) -> Result<String, &'static str> {
+/// [`Refused`](ResponseFault::Refused) on provider failure,
+/// [`TooMuch`](ResponseFault::TooMuch) on truncation,
+/// [`Mismatch`](ResponseFault::Mismatch) on tool calls, or
+/// [`Missing`](ResponseFault::Missing) on empty output.
+pub fn extract_summary(response: &CompletionResponse) -> Result<String, ResponseError> {
+    let refuse = |fault: ResponseFault, detail| Err(fault.error(detail));
     match response.stop() {
-        StopReason::Error(_) | StopReason::Aborted(_) => Err("summary call failed or aborted"),
-        StopReason::Length => Err("summary hit the output token limit"),
-        _ if response.tool_calls().next().is_some() => Err("summary attempted a tool call"),
+        StopReason::Error(_) | StopReason::Aborted(_) => {
+            refuse(ResponseFault::Refused, "summary call failed or aborted")
+        }
+        StopReason::Length => refuse(ResponseFault::TooMuch, "summary hit the output token limit"),
+        _ if response.tool_calls().next().is_some() => {
+            refuse(ResponseFault::Mismatch, "summary attempted a tool call")
+        }
         _ => {
             let text = response
                 .choice
@@ -482,7 +491,7 @@ pub fn extract_summary(response: &CompletionResponse) -> Result<String, &'static
                 .collect::<Vec<_>>()
                 .join("\n");
             if text.trim().is_empty() {
-                Err("summary was empty")
+                refuse(ResponseFault::Missing, "summary was empty")
             } else {
                 Ok(text)
             }

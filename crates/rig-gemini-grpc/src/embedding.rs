@@ -15,7 +15,7 @@ pub use rig_core::providers::gemini::embedding::{EMBEDDING_001, EMBEDDING_004};
 
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::embeddings;
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::{EncodeError, ProviderError, ResponseFault};
 use rig_core::operation::Embedding;
 use rig_core::wire::{Capabilities, Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
 
@@ -143,9 +143,9 @@ impl Decoder<Embedding, Vec<proto::EmbedContentResponse>> for EmbeddingsDecoder 
         let vectors = responses
             .into_iter()
             .map(|response| {
-                let embedding = response.embedding.ok_or_else(|| {
-                    ProviderError::Response("No embedding in response".to_owned())
-                })?;
+                let embedding = response
+                    .embedding
+                    .ok_or_else(|| ResponseFault::Missing.because("No embedding in response"))?;
                 Ok(embedding.values.into_iter().map(f64::from).collect())
             })
             .collect::<Result<Vec<_>, ProviderError>>()?;

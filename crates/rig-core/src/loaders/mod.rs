@@ -11,28 +11,65 @@
 
 use std::path::PathBuf;
 
-trait Source<D, E>: Sized {
-    fn open(self) -> Result<(impl Into<PathBuf>, D), E>;
+/// Why a document could not be loaded.
+#[non_exhaustive]
+#[derive(Debug, thiserror::Error)]
+pub enum LoaderError {
+    /// A file or directory could not be read.
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    /// The glob pattern is not one.
+    #[error("Pattern error: {0}")]
+    Pattern(#[from] glob::PatternError),
+    /// A path the glob matched could not be read.
+    #[error("Glob error: {0}")]
+    Glob(#[from] glob::GlobError),
+    /// The document is not UTF-8.
+    #[error("String conversion error: {0}")]
+    Utf8(#[from] std::string::FromUtf8Error),
+    /// The PDF does not parse, or has a page with no readable text.
+    #[cfg(feature = "pdf")]
+    #[error("PDF error: {0}")]
+    Pdf(#[from] lopdf::Error),
+    /// The EPUB does not parse.
+    #[cfg(feature = "epub")]
+    #[error("EPUB error: {0}")]
+    Epub(#[from] ::epub::doc::DocError),
+    /// The [`TextProcessor`] refused a chapter.
+    #[cfg(feature = "epub")]
+    #[error("Text processor error: {0}")]
+    Text(
+        #[cfg(not(target_family = "wasm"))]
+        #[source]
+        Box<dyn std::error::Error + Send + Sync>,
+        #[cfg(target_family = "wasm")]
+        #[source]
+        Box<dyn std::error::Error>,
+    ),
+}
 
-    fn load(self) -> Result<D, E> {
+trait Source<D>: Sized {
+    fn open(self) -> Result<(impl Into<PathBuf>, D), LoaderError>;
+
+    fn load(self) -> Result<D, LoaderError> {
         self.open().map(|(_, doc)| doc)
     }
 
-    fn load_with_path(self) -> Result<(PathBuf, D), E> {
+    fn load_with_path(self) -> Result<(PathBuf, D), LoaderError> {
         let (path, doc) = self.open()?;
         Ok((path.into(), doc))
     }
 }
 
-impl<D, E, T: Source<D, E>> Source<D, E> for Result<T, E> {
-    fn open(self) -> Result<(impl Into<PathBuf>, D), E> {
+impl<D, T: Source<D>> Source<D> for Result<T, LoaderError> {
+    fn open(self) -> Result<(impl Into<PathBuf>, D), LoaderError> {
         self?.open()
     }
 }
 
 #[cfg(any(feature = "pdf", feature = "epub"))]
-fn successful<E>(
-    (path, items): (PathBuf, Vec<(usize, Result<String, E>)>),
+fn successful(
+    (path, items): (PathBuf, Vec<(usize, Result<String, LoaderError>)>),
 ) -> (PathBuf, Vec<(usize, String)>) {
     let items = items
         .into_iter()
@@ -60,19 +97,14 @@ macro_rules! loader_dir_doc {
 /// - `all_entries`: yields every entry's path, surfacing entry errors as items
 ///   (the pdf/epub behavior).
 macro_rules! loader_dir_entries {
-    (files_only, $entries:expr, $Err:ty) => {
+    (files_only, $entries:expr) => {
         $entries.filter_map(|entry| {
             let path = entry.ok()?.path();
             if path.is_file() { Some(Ok(path)) } else { None }
         })
     };
-    (all_entries, $entries:expr, $Err:ty) => {
-        $entries.map(|entry| {
-            Ok(entry
-                .map_err($crate::loaders::file::FileLoaderError::IoError)
-                .map_err(<$Err>::from)?
-                .path())
-        })
+    (all_entries, $entries:expr) => {
+        $entries.map(|entry| Ok(entry.map_err(LoaderError::Io)?.path()))
     };
 }
 
@@ -82,7 +114,7 @@ macro_rules! loader_dir_entries {
 /// loaders carrying an extra type parameter held in a `_processor:
 /// PhantomData<P>` field.
 macro_rules! loader_scaffold {
-    ($Loader:ident, $Err:ty, dir: $dir_kind:ident $(, extra: $P:ident)?) => {
+    ($Loader:ident, dir: $dir_kind:ident $(, extra: $P:ident)?) => {
         impl<'a, T $(, $P)?> IntoIterator for $Loader<'a, T $(, $P)?> {
             type Item = T;
             type IntoIter = Box<dyn Iterator<Item = T> + 'a>;
@@ -92,7 +124,7 @@ macro_rules! loader_scaffold {
             }
         }
 
-        impl<'a, T: 'a $(, $P)?> $Loader<'a, Result<T, $Err> $(, $P)?> {
+        impl<'a, T: 'a $(, $P)?> $Loader<'a, Result<T, LoaderError> $(, $P)?> {
             /// Discards error items and yields unwrapped successful values.
             pub fn ignore_errors(self) -> $Loader<'a, T $(, $P)?> {
                 $Loader {
@@ -102,20 +134,15 @@ macro_rules! loader_scaffold {
             }
         }
 
-        impl<'a $(, $P)?> $Loader<'a, Result<std::path::PathBuf, $Err> $(, $P)?> {
+        impl<'a $(, $P)?> $Loader<'a, Result<std::path::PathBuf, LoaderError> $(, $P)?> {
             /// Creates a loader over glob matches. Invalid patterns fail immediately;
             /// traversal errors are yielded during iteration.
             pub fn with_glob(
                 pattern: &str,
-            ) -> Result<$Loader<'_, Result<std::path::PathBuf, $Err> $(, $P)?>, $Err> {
-                let paths = ::glob::glob(pattern)
-                    .map_err($crate::loaders::file::FileLoaderError::PatternError)
-                    .map_err(<$Err>::from)?;
+            ) -> Result<$Loader<'_, Result<std::path::PathBuf, LoaderError> $(, $P)?>, LoaderError> {
+                let paths = ::glob::glob(pattern)?;
                 Ok($Loader {
-                    iterator: Box::new(paths.map(|path| {
-                        path.map_err($crate::loaders::file::FileLoaderError::GlobError)
-                            .map_err(<$Err>::from)
-                    })),
+                    iterator: Box::new(paths.map(|path| path.map_err(LoaderError::Glob))),
                     $(_processor: std::marker::PhantomData::<$P>,)?
                 })
             }
@@ -123,12 +150,10 @@ macro_rules! loader_scaffold {
             #[doc = loader_dir_doc!($dir_kind)]
             pub fn with_dir(
                 directory: &str,
-            ) -> Result<$Loader<'_, Result<std::path::PathBuf, $Err> $(, $P)?>, $Err> {
-                let entries = std::fs::read_dir(directory)
-                    .map_err($crate::loaders::file::FileLoaderError::IoError)
-                    .map_err(<$Err>::from)?;
+            ) -> Result<$Loader<'_, Result<std::path::PathBuf, LoaderError> $(, $P)?>, LoaderError> {
+                let entries = std::fs::read_dir(directory)?;
                 Ok($Loader {
-                    iterator: Box::new(loader_dir_entries!($dir_kind, entries, $Err)),
+                    iterator: Box::new(loader_dir_entries!($dir_kind, entries)),
                     $(_processor: std::marker::PhantomData::<$P>,)?
                 })
             }

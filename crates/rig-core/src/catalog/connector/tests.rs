@@ -196,7 +196,7 @@ fn status_says_why_a_model_cannot_serve_an_agent() {
                 vendor: "connector-status-corp".to_owned(),
                 tried: vec![Cow::Owned(format!("{}_KEY", "CORP"))],
             }),
-            "down" => Err(ConnectError::Provider("the gateway is down".to_owned())),
+            "down" => Err(ConnectError::Provider("the gateway is down".into())),
             _ => Ok(adapted(spec, Model::text("ok").into())),
         },
     );
@@ -295,7 +295,7 @@ impl SignIn for AccountOffers {
         _: &Transport,
     ) -> Option<Result<ErasedHandler, ConnectError>> {
         Some(if spec.id == "unlisted" {
-            Err(ConnectError::Provider("not offered".to_owned()))
+            Err(ConnectError::Provider("not offered".into()))
         } else {
             Ok(adapted(spec, Model::text("ok").into()))
         })
@@ -381,7 +381,7 @@ fn a_registered_providers_models_are_checked_one_by_one() {
     connector.provide(
         vendor,
         |spec: &ModelSpec, _: &Catalog, _: &Transport| match spec.id.ends_with("down") {
-            true => Err(ConnectError::Provider("its server is down".to_owned())),
+            true => Err(ConnectError::Provider("its server is down".into())),
             false => Ok(adapted(spec, Model::text("ok").into())),
         },
     );

@@ -11,7 +11,10 @@
 use crate::completion;
 use crate::completion::options::FinalBody;
 use crate::driver::{Model, Opened, Opening, Reply};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{
+    EncodeError, ProviderError,
+    ResponseFault::{Missing, Refused},
+};
 use crate::http_client::{self, NoBody};
 use crate::json_utils::Lenient;
 use crate::link::{Downlink, Ordered, Protocol, Sole};
@@ -441,10 +444,25 @@ pub struct ResponsesTurns {
     request_id: Option<String>,
 }
 
+/// A call the session's state does not allow, the
+/// [`source`](std::error::Error::source) of the [`ProviderError::Request`]
+/// that refuses it.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ResponsesSessionMisuse {
+    /// The session was closed, or failed.
+    #[error("The OpenAI websocket session is closed")]
+    Closed,
+    /// A turn was sent before the last one ended.
+    #[error("An OpenAI websocket response is already in flight on this session")]
+    InFlight,
+    /// An event was asked for with no turn in flight.
+    #[error("No OpenAI websocket response is currently in flight on this session")]
+    NoneInFlight,
+}
+
 fn in_flight() -> ProviderError {
-    ProviderError::Provider(
-        "An OpenAI websocket response is already in flight on this session".to_string(),
-    )
+    ProviderError::request(ResponsesSessionMisuse::InFlight)
 }
 
 impl ResponsesTurns {
@@ -625,9 +643,9 @@ impl Machine for ResponsesTurns {
                     .map(|close| close.reason.as_str())
                     .filter(|reason| !reason.is_empty())
                     .unwrap_or("without a close reason");
-                return Err(ProviderError::Provider(format!(
-                    "The OpenAI websocket connection closed {reason}"
-                )));
+                return Err(
+                    Missing.because(format!("The OpenAI websocket connection closed {reason}"))
+                );
             }
             Input::Failed(error) => return Err(error),
             Input::Tick => {
@@ -660,7 +678,7 @@ impl Machine for ResponsesTurns {
 }
 
 fn closed() -> ProviderError {
-    ProviderError::Provider("The OpenAI websocket session is closed".to_string())
+    ProviderError::request(ResponsesSessionMisuse::Closed)
 }
 
 /// Sequential Responses session with automatic response-ID chaining: a
@@ -822,10 +840,7 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
                 return Ok(told);
             }
             if !self.awaited {
-                return Err(ProviderError::Provider(
-                    "No OpenAI websocket response is currently in flight on this session"
-                        .to_string(),
-                ));
+                return Err(ProviderError::request(ResponsesSessionMisuse::NoneInFlight));
             }
             let turn = session.turn(&self.clock).await;
             self.turned(turn)?;
@@ -916,22 +931,17 @@ fn terminal_response_result(response: &Value) -> Result<&Value, ProviderError> {
         // Without an error object, return a local diagnostic instead.
         Some("failed") => match response.get("error").filter(|error| !error.is_null()) {
             Some(_) => Err(ProviderError::from_provider_body(response.to_string())),
-            None => Err(ProviderError::Provider(
-                "OpenAI websocket returned a failed response".to_owned(),
-            )),
+            None => Err(Refused.because("OpenAI websocket returned a failed response")),
         },
-        Some(other) => Err(ProviderError::Provider(format!(
+        Some(other) => Err(Missing.because(format!(
             "OpenAI websocket response ended in state `{other}`"
         ))),
     }
 }
 
 /// Preserve an error event as reserialized provider JSON without an HTTP status.
-/// Fall back to its display text if serialization fails.
 fn provider_error_from_event(error: &ResponsesWebSocketErrorEvent) -> ProviderError {
-    ProviderError::from_provider_body(
-        serde_json::to_string(&error).unwrap_or_else(|_| error.to_string()),
-    )
+    serde_json::to_string(error).map_or_else(ProviderError::from, ProviderError::from_provider_body)
 }
 
 /// A malformed event fails the session. A valid event can still fail just
@@ -970,9 +980,7 @@ fn parse_server_event(
     let event = event?;
     let frame = match &event {
         Event::Error(error) => Err(provider_error_from_event(error)),
-        Event::Done(done) if !done.response.is_object() => Err(ProviderError::Provider(
-            "OpenAI websocket turn ended with response.done before a terminal response body was available".to_owned(),
-        )),
+        Event::Done(done) if !done.response.is_object() => Err(Missing.because("OpenAI websocket turn ended with response.done before a terminal response body was available")),
         Event::Done(done) => terminal_response_result(&done.response).map(done_body),
         Event::Response { response, .. } if event.is_terminal() => {
             terminal_response_result(response).map(|_| frame)

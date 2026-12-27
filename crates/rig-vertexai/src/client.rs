@@ -14,7 +14,7 @@ use crate::google_tts::GoogleTts;
 use futures::StreamExt;
 use rig_core::Model;
 use rig_core::driver::{Exchange, Opening, Transport};
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::{EncodeError, ProviderError, ResponseFault};
 use rig_core::http_client::{DynHttpClient, HeaderMap, HttpClientExt};
 use rig_core::json_utils::remove_preserving_order;
 use rig_core::providers::gemini::streaming::GenerateContentChunk;
@@ -170,12 +170,6 @@ pub enum VertexAiClientError {
     /// `http://`) origin without query parameters.
     #[error("invalid Vertex AI base URL: expected https:// or loopback http:// without query")]
     InvalidBaseUrl,
-}
-
-impl VertexAiClientError {
-    pub(crate) fn encode(self) -> EncodeError {
-        EncodeError::request(self.to_string())
-    }
 }
 
 pub(crate) fn post_json(
@@ -629,9 +623,7 @@ impl VertexAi {
 fn parse_rest_chunk(frame: WireFrame) -> Result<GenerateContentChunk, ProviderError> {
     let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(frame.as_bytes())
         .map_err(|err| {
-            ProviderError::Response(format!(
-                "invalid Vertex AI GenerateContent JSON chunk: {err}"
-            ))
+            ResponseFault::Malformed.found("invalid Vertex AI GenerateContent JSON chunk", err)
         })?;
     Ok(GenerateContentChunk(map))
 }

@@ -19,10 +19,6 @@ use rig::tool::Tool;
 use serde::Deserialize;
 use serde_json::json;
 
-#[derive(Debug, thiserror::Error)]
-#[error("tool failed: {0}")]
-struct ToolError(String);
-
 #[derive(Deserialize)]
 struct SearchArgs {
     query: String,
@@ -32,7 +28,7 @@ struct SearchWeb;
 
 impl Tool for SearchWeb {
     const NAME: &'static str = "search_web";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = SearchArgs;
     type Output = String;
 
@@ -68,7 +64,7 @@ struct TransferFunds;
 
 impl Tool for TransferFunds {
     const NAME: &'static str = "transfer_funds";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = TransferArgs;
     type Output = String;
 

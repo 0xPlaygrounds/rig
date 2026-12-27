@@ -645,7 +645,7 @@ fn parsing_refuses_an_interaction_the_server_could_not_serve() {
     ];
     for (when, then, reason) in cases {
         match ReplayInteraction::parse(CassetteInteraction { when, then }) {
-            Err(error) => assert!(error.contains(reason), "{error}"),
+            Err(error) => assert!(error.to_string().contains(reason), "{error}"),
             Ok(_) => panic!("an interaction with a bad {reason} parsed"),
         }
     }

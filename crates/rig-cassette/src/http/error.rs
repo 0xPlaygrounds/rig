@@ -1,6 +1,10 @@
 //! Why a provider cassette session could not start or finish.
 
+use std::borrow::Cow;
+use std::error::Error;
 use std::path::{Path, PathBuf};
+
+use axum::http;
 
 /// A failure reported by [`ProviderCassette::try_start_at`] or
 /// [`ProviderCassette::try_finish`]. Every variant carries the fixture path of
@@ -34,26 +38,22 @@ pub enum CassetteError {
         /// The fixture path replay looked for.
         path: PathBuf,
     },
-    /// The fixture exists but cannot be read.
-    #[error("provider cassette {} should be readable: {source}", .path.display())]
-    UnreadableFixture {
+    /// A file of the session could not be read, parsed or written.
+    #[error("{kind} {} should {step}: {source}", .kind.at(.path).display())]
+    File {
         /// The fixture path.
         path: PathBuf,
-        /// The read failure.
-        source: std::io::Error,
-    },
-    /// The fixture is not a stream of cassette interactions.
-    #[error("provider cassette {} should deserialize: {source}", .path.display())]
-    MalformedFixture {
-        /// The fixture path.
-        path: PathBuf,
-        /// The YAML error.
-        source: serde_yaml::Error,
+        /// Which of the session's files it is.
+        kind: SessionFile,
+        /// What failed.
+        step: FileStep,
+        /// Why.
+        source: Box<dyn Error + Send + Sync>,
     },
     /// A fixture interaction holds a body or response the replay server
     /// cannot serve.
     #[error(
-        "provider cassette {} interaction {index} cannot be replayed: {reason}",
+        "provider cassette {} interaction {index} cannot be replayed: {source}",
         .path.display()
     )]
     InvalidInteraction {
@@ -62,27 +62,7 @@ pub enum CassetteError {
         /// The interaction's position in the fixture, from zero.
         index: usize,
         /// What is wrong with it.
-        reason: String,
-    },
-    /// The recorded clock readings beside the fixture exist but cannot be read.
-    #[error("clock readings {} should be readable: {source}", .sidecar.display())]
-    UnreadableClock {
-        /// The fixture path.
-        path: PathBuf,
-        /// The readings file.
-        sidecar: PathBuf,
-        /// The read failure.
-        source: std::io::Error,
-    },
-    /// The recorded clock readings beside the fixture do not parse.
-    #[error("clock readings {} should parse: {source}", .sidecar.display())]
-    MalformedClock {
-        /// The fixture path.
-        path: PathBuf,
-        /// The readings file.
-        sidecar: PathBuf,
-        /// The JSON error.
-        source: serde_json::Error,
+        source: Unplayable,
     },
     /// A local replay server or recording proxy could not start: its socket
     /// did not bind, or the proxy's client could not be built.
@@ -108,13 +88,11 @@ pub enum CassetteError {
     #[error(
         "replay read {used} of the {recorded} clock readings in {}: the code under test \
          reads time differently from its recording; re-record the fixture",
-        .sidecar.display()
+        SessionFile::Clock.at(.path).display()
     )]
     UnusedClockReadings {
         /// The fixture path.
         path: PathBuf,
-        /// The readings file.
-        sidecar: PathBuf,
         /// How many readings replay handed out.
         used: usize,
         /// How many readings the recording holds.
@@ -163,14 +141,6 @@ pub enum CassetteError {
         /// One diagnostic per unsafe finding.
         failures: Vec<String>,
     },
-    /// The scrubbed recording could not be written to the fixture path.
-    #[error("provider cassette {} should be written: {source}", .path.display())]
-    WriteFixture {
-        /// The fixture path.
-        path: PathBuf,
-        /// The write failure.
-        source: std::io::Error,
-    },
     /// `RIG_CASSETTE_SNAPSHOTS` holds a value other than `off`, `check` or
     /// `write`.
     #[error(
@@ -197,16 +167,14 @@ pub enum CassetteError {
     /// The request snapshot beside the fixture cannot be read, does not
     /// parse, or does not apply to the fixture's recorded requests.
     #[error(
-        "request snapshot {} cannot be used: {reason}; rewrite it with RIG_CASSETTE_SNAPSHOTS=write",
-        .snapshot.display()
+        "request snapshot {} cannot be used: {source}; rewrite it with RIG_CASSETTE_SNAPSHOTS=write",
+        SessionFile::Snapshot.at(.path).display()
     )]
     InvalidSnapshot {
         /// The fixture path.
         path: PathBuf,
-        /// The snapshot file.
-        snapshot: PathBuf,
         /// What is wrong with it.
-        reason: String,
+        source: Unplayable,
     },
     /// Replay received requests that differ from the fixture's request
     /// snapshot.
@@ -214,26 +182,14 @@ pub enum CassetteError {
         "requests replayed from {} differ from their snapshot {}:\n{}\nif the change is intended, \
          rewrite the snapshot with RIG_CASSETTE_SNAPSHOTS=write and review its diff",
         .path.display(),
-        .snapshot.display(),
+        SessionFile::Snapshot.at(.path).display(),
         .differences.join("\n")
     )]
     SnapshotMismatch {
         /// The fixture path.
         path: PathBuf,
-        /// The snapshot file.
-        snapshot: PathBuf,
         /// One readable difference per differing request, in arrival order.
         differences: Vec<String>,
-    },
-    /// The request snapshot could not be written or removed.
-    #[error("request snapshot {} should be writable: {source}", .snapshot.display())]
-    WriteSnapshot {
-        /// The fixture path.
-        path: PathBuf,
-        /// The snapshot file.
-        snapshot: PathBuf,
-        /// The write failure.
-        source: std::io::Error,
     },
     /// Replay of a link failed.
     #[error("replay of a link of {} failed: {fault}", .path.display())]
@@ -243,16 +199,6 @@ pub enum CassetteError {
         /// How it failed.
         fault: LinkFault,
     },
-    /// The recorded clock readings could not be written beside the fixture.
-    #[error("clock readings {} should be writable: {source}", .sidecar.display())]
-    ClockWrite {
-        /// The fixture path.
-        path: PathBuf,
-        /// The readings file.
-        sidecar: PathBuf,
-        /// The write failure.
-        source: std::io::Error,
-    },
 }
 
 impl CassetteError {
@@ -261,27 +207,117 @@ impl CassetteError {
         match self {
             Self::InvalidBaseUrl { path, .. }
             | Self::MissingFixture { path }
-            | Self::UnreadableFixture { path, .. }
-            | Self::MalformedFixture { path, .. }
             | Self::InvalidInteraction { path, .. }
-            | Self::UnreadableClock { path, .. }
-            | Self::MalformedClock { path, .. }
             | Self::Bind { path, .. }
             | Self::ReplayMismatch { path, .. }
             | Self::UnusedClockReadings { path, .. }
             | Self::EmptyRecording { path }
             | Self::RecordingRefused { path, .. }
             | Self::UnsafeRecording { path, .. }
-            | Self::WriteFixture { path, .. }
-            | Self::ClockWrite { path, .. }
+            | Self::File { path, .. }
             | Self::InvalidSnapshotMode { path, .. }
             | Self::InvalidMatchingMode { path, .. }
             | Self::InvalidSnapshot { path, .. }
             | Self::SnapshotMismatch { path, .. }
-            | Self::WriteSnapshot { path, .. }
             | Self::Link { path, .. } => path,
         }
     }
+}
+
+/// A file of a cassette session.
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum SessionFile {
+    /// The recorded exchanges.
+    #[error("provider cassette")]
+    Fixture,
+    /// The clock readings beside the fixture.
+    #[error("clock readings")]
+    Clock,
+    /// The request snapshot beside the fixture.
+    #[error("request snapshot")]
+    Snapshot,
+}
+
+/// What could not be done with a [`SessionFile`].
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum FileStep {
+    /// Read it.
+    #[error("be readable")]
+    Read,
+    /// Make sense of its content.
+    #[error("deserialize")]
+    Parse,
+    /// Write or remove it.
+    #[error("be writable")]
+    Write,
+}
+
+impl SessionFile {
+    /// Where it is for the fixture at `path`.
+    pub fn at(self, path: &Path) -> PathBuf {
+        match self {
+            Self::Fixture => path.to_path_buf(),
+            Self::Clock => super::clock_sidecar(path),
+            Self::Snapshot => super::request_snapshot(path),
+        }
+    }
+
+    /// The failure of `step` on this file of the fixture at `path`.
+    pub(super) fn failed(
+        self,
+        step: FileStep,
+        path: &Path,
+        source: impl Into<Box<dyn Error + Send + Sync>>,
+    ) -> CassetteError {
+        CassetteError::File {
+            path: path.to_path_buf(),
+            kind: self,
+            step,
+            source: source.into(),
+        }
+    }
+}
+
+/// Why a recorded interaction or its request snapshot cannot be replayed.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum Unplayable {
+    /// The recorded request body is not the base64 it claims to be.
+    #[error("request body does not decode: {0}")]
+    RequestBody(#[source] base64::DecodeError),
+    /// The recorded response body is not the base64 it claims to be.
+    #[error("response body does not decode: {0}")]
+    ResponseBody(#[source] base64::DecodeError),
+    /// The recorded status is not an HTTP status.
+    #[error("response status {0}: {1}")]
+    Status(u16, #[source] http::status::InvalidStatusCode),
+    /// A response header of this name cannot be sent.
+    #[error("invalid response header name {0:?}: {1}")]
+    HeaderName(String, #[source] http::header::InvalidHeaderName),
+    /// The value of the response header of this name cannot be sent.
+    #[error("invalid value for response header {0:?}: {1}")]
+    HeaderValue(String, #[source] http::header::InvalidHeaderValue),
+    /// The response holds more headers than can be sent.
+    #[error("too many response headers: {0}")]
+    HeaderCount(#[from] http::header::MaxSizeReached),
+    /// The tape of a link breaks a rule of tapes.
+    #[error("{detail}")]
+    Link {
+        /// Which rule, and where.
+        detail: Cow<'static, str>,
+    },
+    /// The request snapshot does not apply to the recording.
+    #[error("{detail}")]
+    Snapshot {
+        /// What does not fit, and where.
+        detail: Cow<'static, str>,
+    },
+    /// The request snapshot cannot be read.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// The request snapshot, or a message of a link, is not the JSON it must be.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
 }
 
 /// How replay of a link failed.

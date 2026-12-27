@@ -26,19 +26,18 @@
 //! # }
 //! ```
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::interactions_api::streaming::usage_of;
 use super::interactions_api::{InteractionSpeech, InteractionSpeechConfig, user_input};
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Missing};
 use crate::json_utils::Lenient;
 use crate::operation::AudioGeneration;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
 use crate::providers::internal::{chat, set_fields};
+use crate::providers::openai::wire::decode_base64;
 use crate::wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire, WireFrame};
 
 /// `gemini-3.8-flash-tts`: the most expressive speech model.
@@ -375,14 +374,12 @@ fn speech_of(mut event: Value) -> Result<AudioGenerationResponse, ProviderError>
     let data = last_audio(&event)
         .and_then(|audio| audio.str("data"))
         .ok_or_else(|| {
-            ProviderError::Response(format!(
+            Missing.because(format!(
                 "the Gemini speech interaction ({}) carried no inline audio",
                 event.str("status").unwrap_or("no status")
             ))
         })?;
-    let audio = BASE64_STANDARD.decode(data).map_err(|err| {
-        ProviderError::Response(format!("Gemini audio data was not valid base64: {err}"))
-    })?;
+    let audio = decode_base64(data)?;
     Ok(AudioGenerationResponse {
         model: super::take_string(&mut event, "model"),
         response_id: super::take_string(&mut event, "id"),

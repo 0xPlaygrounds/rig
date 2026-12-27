@@ -40,8 +40,8 @@ fn stamp_of_fast_path_matches_serde_across_shapes() {
 
     let canonical_push = br#"{"seq":12,"n":34,"t":1700000000,"type":"push","entries":[]}"#;
     assert_eq!(
-        stamp_of(canonical_push),
-        Ok((
+        stamp_of(canonical_push).ok(),
+        Some((
             Stamp {
                 seq: 12,
                 n: 34,
@@ -53,22 +53,22 @@ fn stamp_of_fast_path_matches_serde_across_shapes() {
 
     let with_string_by = br#"{"seq":1,"n":2,"t":3,"by":"user","type":"splice","from":0}"#;
     assert_eq!(
-        stamp_of(with_string_by),
-        Ok((Stamp { seq: 1, n: 2, t: 3 }, true))
+        stamp_of(with_string_by).ok(),
+        Some((Stamp { seq: 1, n: 2, t: 3 }, true))
     );
 
     let with_plugin_by =
         br#"{"seq":5,"n":6,"t":7,"by":{"plugin":"compaction"},"type":"state","key":"k"}"#;
     assert_eq!(
-        stamp_of(with_plugin_by),
-        Ok((Stamp { seq: 5, n: 6, t: 7 }, false))
+        stamp_of(with_plugin_by).ok(),
+        Some((Stamp { seq: 5, n: 6, t: 7 }, false))
     );
 
     // Non-canonical key order falls back to serde cleanly.
     let reordered = br#"{"type":"push","t":9,"n":8,"seq":7}"#;
     assert_eq!(
-        stamp_of(reordered),
-        Ok((Stamp { seq: 7, n: 8, t: 9 }, true))
+        stamp_of(reordered).ok(),
+        Some((Stamp { seq: 7, n: 8, t: 9 }, true))
     );
 
     // Truncated JSON is refused via fallback.

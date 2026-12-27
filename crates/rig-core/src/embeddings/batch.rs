@@ -84,7 +84,7 @@ impl<T: Embed> EmbeddingBatch<T> {
         use stream::TryStreamExt;
         let Self { documents, texts } = self;
         if let Some(index) = documents.iter().position(|(_, len)| *len == 0) {
-            return Err(ProviderError::Response(format!(
+            return Err(ProviderError::request(format!(
                 "document {index} produced no text to embed, so it has no \
                      embeddings to return; an empty collection in an `#[embed]` \
                      field embeds nothing"

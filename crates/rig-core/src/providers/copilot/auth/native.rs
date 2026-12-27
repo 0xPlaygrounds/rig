@@ -1,8 +1,8 @@
 use super::{ApiKeyRecord, Authenticator, STORE_KEY, refresh_api_key};
 use crate::http_client::HttpClientExt;
 use crate::providers::auth::{
-    AuthContext, AuthError, DeviceCodePrompt, Held, form, format_oauth_error, load_record,
-    poll_sleep_duration, request, save_record, send_json,
+    AuthContext, AuthError, DeviceCodePrompt, Held, SignInFault, form, format_oauth_error,
+    load_record, poll_sleep_duration, request, save_record, send_json,
 };
 use http::Method;
 use serde::Deserialize;
@@ -83,9 +83,9 @@ impl Authenticator {
         H: HttpClientExt,
     {
         if !self.0.allow_device_flow {
-            return Err(AuthError::Message(
-                "GitHub Copilot sign-in required. Reconnect Copilot in Settings before using this provider."
-                    .into(),
+            return Err(AuthError::sign_in(
+                SignInFault::Required,
+                "GitHub Copilot sign-in required. Reconnect Copilot in Settings before using this provider.",
             ));
         }
         let (token, held) = held
@@ -116,7 +116,10 @@ impl Authenticator {
                 device.expires_in.unwrap_or(DEVICE_CODE_TIMEOUT_SECONDS),
             ))
             .ok_or_else(|| {
-                AuthError::Message("GitHub's device code expiry is out of range".into())
+                AuthError::sign_in(
+                    SignInFault::Malformed,
+                    "GitHub's device code expiry is out of range",
+                )
             })?;
 
         self.0.device_code_handler.show(
@@ -164,8 +167,9 @@ impl Authenticator {
             .await;
         }
 
-        Err(AuthError::Message(
-            "Timed out waiting for GitHub Copilot device authorization".into(),
+        Err(AuthError::sign_in(
+            SignInFault::TimedOut,
+            "Timed out waiting for GitHub Copilot device authorization",
         ))
     }
 }
@@ -182,18 +186,24 @@ fn next_poll_interval_seconds(
     match error {
         Some("authorization_pending") => Ok(current_interval),
         Some("slow_down") => Ok(current_interval.saturating_add(DEVICE_CODE_SLOW_DOWN_SECONDS)),
-        Some("expired_token") => Err(AuthError::Message(
-            "GitHub device authorization expired before it completed".into(),
+        Some("expired_token") => Err(AuthError::sign_in(
+            SignInFault::TimedOut,
+            "GitHub device authorization expired before it completed",
         )),
-        Some("access_denied") => Err(AuthError::Message(
-            "GitHub device authorization was denied".into(),
+        Some("access_denied") => Err(AuthError::sign_in(
+            SignInFault::Refused,
+            "GitHub device authorization was denied",
         )),
-        Some(other) => Err(AuthError::Message(format_oauth_error(
-            format!("GitHub device authorization failed: {other}"),
-            error_description,
-        ))),
-        None => Err(AuthError::Message(
-            "GitHub device authorization failed: unknown error".into(),
+        Some(other) => Err(AuthError::sign_in(
+            SignInFault::Refused,
+            format_oauth_error(
+                format!("GitHub device authorization failed: {other}"),
+                error_description,
+            ),
+        )),
+        None => Err(AuthError::sign_in(
+            SignInFault::Malformed,
+            "GitHub device authorization failed: unknown error",
         )),
     }
 }

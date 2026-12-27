@@ -3,7 +3,6 @@ use std::sync::{Arc, Mutex};
 
 use rig_core::completion::{CompletionRequest, OnUnsupported, ProviderOptions, Reasoning};
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
-use rig_core::error::ProviderError;
 use rig_core::wire::{Mode, Wire};
 use serde_json::{Value, json};
 
@@ -123,9 +122,10 @@ impl Transport<Generation> for Scripted {
         let events = match self.0.lock() {
             Ok(mut events) => std::mem::take(&mut *events),
             Err(_) => {
-                return Opening::failed(ProviderError::Provider(
-                    "the script lock was poisoned".to_owned(),
-                ));
+                return Opening::failed(
+                    rig_core::test_utils::MockError::provider("the script lock was poisoned")
+                        .into(),
+                );
             }
         };
         Opening::ready(Opened::new(futures::stream::iter(

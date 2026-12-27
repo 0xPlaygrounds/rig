@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use candle_core::quantized::GgmlDType;
 use serde::{Deserialize, Serialize};
 
-use crate::CandleError;
+use crate::{CandleError, CandleFault};
 
 pub(crate) const BEGIN_OF_TEXT: &str = "<|begin_of_text|>";
 pub(crate) const START_HEADER: &str = "<|start_header_id|>";
@@ -252,7 +252,7 @@ pub(crate) fn definition_for(
 ) -> Result<&'static ProfileDefinition, CandleError> {
     let definition = protocol.definition();
     if definition.artifact_format != artifact_format {
-        return Err(CandleError::UnsupportedModelFamily(format!(
+        return Err(CandleFault::UnsupportedModelFamily.because(format!(
             "{} requires {:?} artifacts",
             definition.name, definition.artifact_format
         )));

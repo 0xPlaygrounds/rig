@@ -13,7 +13,10 @@ use serde_json::Value;
 
 use crate::completion::Usage;
 use crate::driver::{Model, Transport};
-use crate::error::ProviderError;
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Mismatch, Refused},
+};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::Wire;
 
@@ -127,9 +130,7 @@ where
         let response = self.call(request).await?;
         let (answers, rest) = questions.decode(&response.answers)?;
         if !rest.is_empty() {
-            return Err(ProviderError::Response(
-                "response returned more answers than requested questions".into(),
-            ));
+            return Err(Mismatch.because("response returned more answers than requested questions"));
         }
         Ok(EvaluationResult {
             sources: response.answers.sources,
@@ -259,9 +260,7 @@ impl Question {
         answers: &'a [Answer],
     ) -> Result<(&'a Answer, &'a [Answer]), ProviderError> {
         let (answer, rest) = answers.split_first().ok_or_else(|| {
-            ProviderError::Response(
-                "response returned fewer answers than requested questions".into(),
-            )
+            Mismatch.because("response returned fewer answers than requested questions")
         })?;
         // Direct callers and custom queries can supply a different slice.
         validate_answer(self, answer)?;
@@ -271,13 +270,13 @@ impl Question {
 
 // After take_one validates the kind, only a refusal can lack the typed payload.
 fn refused_error() -> ProviderError {
-    ProviderError::Response("question refused".into())
+    Refused.because("question refused")
 }
 
+// The cause stays out: a serde error can quote the value the provider sent.
 fn decode_choice_value<T: DeserializeOwned>(value: &ChoiceValue) -> Result<T, ProviderError> {
-    serde_json::from_value(value.to_json_value()).map_err(|_| {
-        ProviderError::Response("choice value failed to decode into target type".into())
-    })
+    serde_json::from_value(value.to_json_value())
+        .map_err(|_| ProviderError::request("choice value failed to decode into target type"))
 }
 
 /// A yes/no question whose successful answer is [`PredicateAnswer`].
@@ -459,8 +458,8 @@ impl<T: Serialize + DeserializeOwned + Ord + WasmCompatSend + WasmCompatSync> Qu
         for (label, &p) in distribution.iter().flatten() {
             let key = decode_choice_value(label)?;
             if probabilities.insert(key, p).is_some() {
-                return Err(ProviderError::Response(
-                    "choice distribution contains duplicate alternatives".into(),
+                return Err(ProviderError::request(
+                    "choice distribution contains duplicate alternatives",
                 ));
             }
         }
@@ -609,7 +608,7 @@ impl DynamicScore {
             let label = usize::try_from(index)
                 .ok()
                 .and_then(&label_for)
-                .ok_or_else(|| ProviderError::Response("unknown score level".into()))?;
+                .ok_or_else(|| Mismatch.because("unknown score level"))?;
             probabilities.insert(label, p);
         }
         let output = ScoreAnswer {

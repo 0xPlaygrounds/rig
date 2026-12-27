@@ -251,7 +251,10 @@ pub fn run(
     };
     let (id, replayed) = match wanted.parse().ok().map(read) {
         Some(hit @ (_, Ok(Some(_)))) => hit,
-        exact => match home.find(wanted).or_else(|why| locate(home, wanted, why)) {
+        exact => match home
+            .find(wanted)
+            .or_else(|why| locate(home, wanted, why.to_string()))
+        {
             Ok(id) => read(id),
             Err(why) => match exact {
                 Some(failed @ (_, Err(_))) => failed,

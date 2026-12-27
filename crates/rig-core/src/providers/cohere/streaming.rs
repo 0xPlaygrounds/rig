@@ -17,7 +17,10 @@ use serde_json::{Map, Value, json};
 
 use super::chat::PLAN;
 use crate::completion::{FinishReason, Usage};
-use crate::error::ProviderError;
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Missing, OutOfOrder, TooMuch},
+};
 use crate::json_utils::{Lenient, is_whole_object};
 use crate::message::{Source, SourceLocation};
 use crate::operation::{Block, Completion, Finish};
@@ -56,10 +59,14 @@ fn checked(index: usize) -> Result<usize, ProviderError> {
     if index < CALLS {
         Ok(index)
     } else {
-        Err(ProviderError::Response(format!(
+        Err(TooMuch.because(format!(
             "Cohere stated index {index}, past the {CALLS} parts or calls a reply may hold"
         )))
     }
+}
+
+fn not_open(what: std::fmt::Arguments<'_>) -> ProviderError {
+    OutOfOrder.because(format!("Cohere {what}, which is not open"))
 }
 
 /// One stream event, or the whole reply a unary call answers (`kind` is
@@ -79,9 +86,7 @@ impl ChatEvent {
     /// The part or call the event addresses.
     fn index(&self) -> Result<usize, ProviderError> {
         chat::wire_index(&self.fields)
-            .ok_or_else(|| {
-                ProviderError::Response(format!("Cohere `{}` names no index", self.kind()))
-            })
+            .ok_or_else(|| Missing.because(format!("Cohere `{}` names no index", self.kind())))
             .and_then(checked)
     }
 
@@ -196,15 +201,13 @@ impl ChatDecoder {
             // A late fragment must reach the writer, not reopen the plan.
             _ if index == PLAN_INDEX => PLAN,
             _ if index >= CALLS => {
-                return Err(ProviderError::Response(format!(
-                    "Cohere streamed arguments to call {}, which is not open",
+                return Err(not_open(format_args!(
+                    "streamed arguments to call {}",
                     index - CALLS
                 )));
             }
             _ => {
-                return Err(ProviderError::Response(format!(
-                    "Cohere streamed content to part {index}, which is not open"
-                )));
+                return Err(not_open(format_args!("streamed content to part {index}")));
             }
         };
         let Some(text) = delta.str(key) else {
@@ -282,9 +285,7 @@ impl ChatDecoder {
             .get_mut(&index)
             .filter(|kind| !matches!(kind, Kind::Closed { .. }))
         else {
-            return Err(ProviderError::Response(format!(
-                "Cohere ended block {index}, which is not open"
-            )));
+            return Err(not_open(format_args!("ended block {index}")));
         };
         let text = matches!(kind, Kind::Text);
         let open = std::mem::replace(kind, Kind::Closed { text });

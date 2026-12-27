@@ -91,15 +91,6 @@ struct Entry {
     spec: Arc<ModelSpec>,
 }
 
-/// Why catalog data did not load.
-#[non_exhaustive]
-#[derive(Debug, thiserror::Error)]
-pub enum CatalogError {
-    /// The text is not a JSON object.
-    #[error("not a models.dev-style catalog: {0}")]
-    Json(#[from] serde_json::Error),
-}
-
 /// The models.dev provider keys whose rig vendor name differs. Any other key
 /// is read as a rig vendor name.
 const KEYS: [(&str, &str); 9] = [

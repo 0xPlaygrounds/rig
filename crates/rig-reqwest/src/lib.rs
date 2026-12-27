@@ -184,7 +184,7 @@ use rig_http::wasm_compat::WasmCompatSend;
 use std::sync::Arc;
 
 /// A transport build failure that displays the source chain and retains the
-/// original reqwest error as its source.
+/// original reqwest error, not its `Arc`, as its source.
 #[derive(Debug)]
 struct TransportBuildError(Arc<reqwest::Error>);
 

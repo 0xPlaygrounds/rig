@@ -4,8 +4,10 @@ use quick_xml::Reader;
 use quick_xml::escape::{resolve_xml_entity, unescape_with};
 use quick_xml::events::Event;
 
+use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
+
 pub trait TextProcessor {
-    type Error: Error + 'static;
+    type Error: Error + WasmCompatSend + WasmCompatSync + 'static;
 
     fn process(text: &str) -> Result<String, Self::Error>;
 }
@@ -20,24 +22,12 @@ impl TextProcessor for RawTextProcessor {
     }
 }
 
-#[derive(thiserror::Error, Debug)]
-pub enum XmlProcessingError {
-    #[error("XML parsing error: {0}")]
-    Xml(#[from] quick_xml::Error),
-
-    #[error("Failed to unescape XML entity: {0}")]
-    Encoding(#[from] quick_xml::encoding::EncodingError),
-
-    #[error("Invalid UTF-8 sequence: {0}")]
-    Utf8(#[from] std::string::FromUtf8Error),
-}
-
 /// Strip markup while resolving predefined XML entities and numeric character references.
 /// Unknown references are errors; DTD entity declarations are not expanded.
 pub struct StripXmlProcessor;
 
 impl TextProcessor for StripXmlProcessor {
-    type Error = XmlProcessingError;
+    type Error = quick_xml::Error;
 
     fn process(xml: &str) -> Result<String, Self::Error> {
         let mut reader = Reader::from_str(xml.trim());
@@ -78,7 +68,7 @@ impl TextProcessor for StripXmlProcessor {
             // CDATA stays literal; markup resets text adjacency.
             match event {
                 Event::CData(e) => {
-                    let text = String::from_utf8(e.into_inner().into_owned())?;
+                    let text = e.decode()?;
                     if !text.trim().is_empty() {
                         if last_was_text {
                             result.push(' ');

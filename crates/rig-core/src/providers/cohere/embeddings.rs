@@ -8,7 +8,7 @@
 //! # Ok::<(), serde_json::Error>(())
 //! ```
 
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Mismatch};
 use crate::operation::{Embedding, ImageEmbedding};
 use crate::providers::internal::wire::classify_reply_or_message_envelope;
 use crate::providers::internal::{credential_header, object};
@@ -138,8 +138,8 @@ impl Wire for Embeddings {
     fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
         Reader::free(DocumentDecoder::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
-            |reply: Result<EmbeddingResponse, String>| {
-                let reply = reply.map_err(ProviderError::from_provider_body)?;
+            |reply: Result<EmbeddingResponse, ProviderError>| {
+                let reply = reply?;
                 // Cohere's `/v1/embed` reply names no model.
                 Ok(crate::embeddings::EmbeddingResponse {
                     response_id: Some(reply.id),
@@ -194,11 +194,11 @@ impl Wire for ImageEmbeddings {
     fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
         Reader::free(DocumentDecoder::new(
             |body| classify_reply_or_message_envelope(body, "embeddings"),
-            |reply: Result<ImageEmbeddingResponse, String>| {
-                let reply = reply.map_err(ProviderError::from_provider_body)?;
+            |reply: Result<ImageEmbeddingResponse, ProviderError>| {
+                let reply = reply?;
                 // Each request carries one image, so any other vector count is invalid.
                 if reply.embeddings.values.len() != 1 {
-                    return Err(ProviderError::Response(format!(
+                    return Err(Mismatch.because(format!(
                         "Expected 1 image embedding, got {}",
                         reply.embeddings.values.len()
                     )));

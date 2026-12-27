@@ -8,7 +8,7 @@
 //! use rig_core::providers::auth::loopback::{Loopback, LoopbackHost};
 //! use std::time::{Duration, Instant};
 //!
-//! # async fn sign_in() -> Result<(), rig_core::providers::auth::loopback::LoopbackError> {
+//! # async fn sign_in() -> Result<(), rig_core::providers::auth::AuthError> {
 //! let listener = Loopback::new("Example", LoopbackHost::Localhost, [0], "/callback")
 //!     .listen("state".into(), Instant::now() + Duration::from_secs(300))?;
 //! // Send the user to the provider with `listener.redirect_uri()`, then:
@@ -19,6 +19,7 @@
 //! # }
 //! ```
 
+use super::{AuthError, SignInFault};
 use futures::channel::oneshot;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, TcpListener, TcpStream};
@@ -44,27 +45,6 @@ pub enum LoopbackHost {
     /// `localhost`, listening on IPv4 and, where the system has it, on the
     /// same port on IPv6, since a browser may resolve `localhost` to either.
     Localhost,
-}
-
-/// Why a loopback sign-in ended without a code.
-#[derive(Debug, thiserror::Error)]
-pub enum LoopbackError {
-    /// None of the ports could be bound. Of kind
-    /// [`io::ErrorKind::AddrInUse`] when every port was taken.
-    #[error(transparent)]
-    Bind(io::Error),
-    /// The listener failed after binding.
-    #[error(transparent)]
-    Io(io::Error),
-    /// The deadline passed before the browser came back.
-    #[error("timed out waiting for the sign-in in the browser")]
-    TimedOut,
-    /// The provider refused or failed the sign-in; the message says why.
-    #[error("{0}")]
-    Refused(String),
-    /// The listener's thread ended without an answer.
-    #[error("the sign-in listener stopped unexpectedly")]
-    Stopped,
 }
 
 /// Where a browser sign-in returns: the provider and app its pages name,
@@ -123,13 +103,13 @@ impl Loopback {
     ///
     /// # Errors
     ///
-    /// [`LoopbackError::Bind`] when no port could be bound, of kind
-    /// [`io::ErrorKind::AddrInUse`] when every one was taken, and
-    /// [`LoopbackError::Io`] when the thread cannot start.
-    pub fn listen(&self, state: String, deadline: Instant) -> Result<Listener, LoopbackError> {
+    /// [`AuthError::Io`] when no port could be bound, of kind
+    /// [`io::ErrorKind::AddrInUse`] when every one was taken, or when the
+    /// thread cannot start.
+    pub fn listen(&self, state: String, deadline: Instant) -> Result<Listener, AuthError> {
         let (listeners, port) = self.bind()?;
         for listener in &listeners {
-            listener.set_nonblocking(true).map_err(LoopbackError::Io)?;
+            listener.set_nonblocking(true)?;
         }
         let host = match self.host {
             LoopbackHost::Ipv4 => "127.0.0.1",
@@ -152,8 +132,7 @@ impl Loopback {
         };
         std::thread::Builder::new()
             .name("sign-in-listener".into())
-            .spawn(move || serving.serve(&listeners, sender))
-            .map_err(LoopbackError::Io)?;
+            .spawn(move || serving.serve(&listeners, sender))?;
         Ok(Listener {
             redirect_uri,
             callback,
@@ -162,7 +141,7 @@ impl Loopback {
 
     /// The listeners on the first port of [`Self::ports`] free on every
     /// address the host needs, and that port.
-    fn bind(&self) -> Result<(Vec<TcpListener>, u16), LoopbackError> {
+    fn bind(&self) -> io::Result<(Vec<TcpListener>, u16)> {
         for &port in &self.ports {
             let attempts = if port == 0 { ANY_PORT_ATTEMPTS } else { 1 };
             for _ in 0..attempts {
@@ -172,23 +151,23 @@ impl Loopback {
             }
         }
         let ports: Vec<String> = self.ports.iter().map(u16::to_string).collect();
-        Err(LoopbackError::Bind(io::Error::new(
+        Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!(
                 "the sign-in callback ports {} on the loopback address are in use",
                 ports.join(", ")
             ),
-        )))
+        ))
     }
 
     /// The listeners on `port`, or `None` when it is taken.
-    fn bind_port(&self, port: u16) -> Result<Option<(Vec<TcpListener>, u16)>, LoopbackError> {
+    fn bind_port(&self, port: u16) -> io::Result<Option<(Vec<TcpListener>, u16)>> {
         let ipv4 = match TcpListener::bind((Ipv4Addr::LOCALHOST, port)) {
             Ok(listener) => listener,
             Err(error) if taken(&error) => return Ok(None),
-            Err(error) => return Err(LoopbackError::Bind(error)),
+            Err(error) => return Err(error),
         };
-        let port = ipv4.local_addr().map_err(LoopbackError::Bind)?.port();
+        let port = ipv4.local_addr()?.port();
         if self.host == LoopbackHost::Ipv4 {
             return Ok(Some((vec![ipv4], port)));
         }
@@ -213,7 +192,7 @@ fn taken(error: &io::Error) -> bool {
 /// the code to wait for. Dropping it stops the listener.
 pub struct Listener {
     redirect_uri: String,
-    callback: oneshot::Receiver<Result<Received, LoopbackError>>,
+    callback: oneshot::Receiver<Result<Received, AuthError>>,
 }
 
 impl Listener {
@@ -227,12 +206,16 @@ impl Listener {
     ///
     /// # Errors
     ///
-    /// [`LoopbackError::Refused`] when the provider refused the sign-in,
-    /// [`LoopbackError::TimedOut`] when the deadline passed,
-    /// [`LoopbackError::Io`] when the listener failed, and
-    /// [`LoopbackError::Stopped`] when its thread ended without an answer.
-    pub async fn code(self) -> Result<Received, LoopbackError> {
-        self.callback.await.map_err(|_| LoopbackError::Stopped)?
+    /// [`AuthError::SignIn`] when the provider refused the sign-in, the
+    /// deadline passed or the listener's thread ended without an answer, and
+    /// [`AuthError::Io`] when the listener failed.
+    pub async fn code(self) -> Result<Received, AuthError> {
+        self.callback.await.map_err(|_| {
+            AuthError::sign_in(
+                SignInFault::Stopped,
+                "the sign-in listener stopped unexpectedly",
+            )
+        })?
     }
 }
 
@@ -241,7 +224,8 @@ impl Listener {
 /// dropping this tells it the sign-in was cancelled.
 pub struct Received {
     code: String,
-    outcome: mpsc::Sender<Result<(), String>>,
+    /// The failure to show, or `None` once signed in.
+    outcome: mpsc::Sender<Option<String>>,
 }
 
 impl Received {
@@ -252,12 +236,12 @@ impl Received {
 
     /// Tells the browser the sign-in is done.
     pub fn succeeded(self) {
-        self.outcome.send(Ok(())).ok();
+        self.outcome.send(None).ok();
     }
 
     /// Tells the browser the sign-in failed, for `reason`.
     pub fn failed(self, reason: &str) {
-        self.outcome.send(Err(reason.to_owned())).ok();
+        self.outcome.send(Some(reason.to_owned())).ok();
     }
 }
 
@@ -339,7 +323,7 @@ impl Serving {
     fn serve(
         &self,
         listeners: &[TcpListener],
-        sender: oneshot::Sender<Result<Received, LoopbackError>>,
+        sender: oneshot::Sender<Result<Received, AuthError>>,
     ) {
         let pages = &self.pages;
         let result = 'serve: loop {
@@ -347,7 +331,10 @@ impl Serving {
                 return;
             }
             if Instant::now() >= self.deadline {
-                break Err(LoopbackError::TimedOut);
+                break Err(AuthError::sign_in(
+                    SignInFault::TimedOut,
+                    "timed out waiting for the sign-in in the browser",
+                ));
             }
             let mut incoming = None;
             for listener in listeners {
@@ -361,7 +348,7 @@ impl Serving {
                             error.kind(),
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) => {}
-                    Err(error) => break 'serve Err(LoopbackError::Io(error)),
+                    Err(error) => break 'serve Err(error.into()),
                 }
             }
             let Some(mut stream) = incoming else {
@@ -385,7 +372,7 @@ impl Serving {
                 Callback::NoCode => respond(&mut stream, "400 Bad Request", &pages.no_code()),
                 Callback::Failed(message) => {
                     respond(&mut stream, "200 OK", &pages.failed(&message));
-                    break Err(LoopbackError::Refused(message));
+                    break Err(AuthError::sign_in(SignInFault::Refused, message));
                 }
                 Callback::Code(code) => {
                     let (outcome, wait) = mpsc::channel();
@@ -394,8 +381,8 @@ impl Serving {
                         return;
                     }
                     let body = match wait.recv_timeout(EXCHANGE_WAIT) {
-                        Ok(Ok(())) => pages.signed_in(),
-                        Ok(Err(message)) => pages.failed(&message),
+                        Ok(None) => pages.signed_in(),
+                        Ok(Some(message)) => pages.failed(&message),
                         Err(_) => pages.cancelled(),
                     };
                     respond(&mut stream, "200 OK", &body);

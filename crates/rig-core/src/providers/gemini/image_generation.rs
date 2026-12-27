@@ -23,13 +23,14 @@
 
 use super::ImageSize;
 use super::completion::{generate_content, usage_of};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Missing};
 use crate::image_generation;
 use crate::image_generation::ImageGenerationRequest;
 use crate::json_utils::Lenient;
 use crate::message::{DocumentSourceKind, Image, MimeType};
 use crate::operation::ImageGeneration;
 use crate::providers::internal::object;
+use crate::providers::openai::wire::decode_base64;
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Reader, Wire};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -153,11 +154,8 @@ fn inline_image(part: &Value) -> Result<Option<(&str, Vec<u8>)>, ProviderError> 
     let mime = blob.str("mimeType").unwrap_or_default();
     blob.str("data")
         .filter(|_| mime.starts_with("image/"))
-        .map(|data| BASE64_STANDARD.decode(data).map(|data| (mime, data)))
+        .map(|data| Ok((mime, decode_base64(data)?)))
         .transpose()
-        .map_err(|err| {
-            ProviderError::Response(format!("Gemini image data was not valid base64: {err}"))
-        })
 }
 
 /// The first image in `reply`, with its usage and identity.
@@ -174,9 +172,7 @@ pub fn image_of(reply: &Value) -> Result<image_generation::ImageGenerationRespon
         }
     }
     let image = first.ok_or_else(|| {
-        ProviderError::Response(
-            "Gemini image generation response did not include image data".into(),
-        )
+        Missing.because("Gemini image generation response did not include image data")
     })?;
     Ok(image_generation::ImageGenerationResponse {
         model: reply.str("modelVersion").map(str::to_owned),

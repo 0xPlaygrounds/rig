@@ -246,7 +246,7 @@ fn read_mentions(text: &str, base: &Path, workspace: &dyn Workspace, max_bytes: 
                 UserContent::text(format!("<directory path=\"{label}\">\n{list}</directory>"))
             }),
             Ok(Stat::File { .. }) if is_image_path(&path) && mention.lines.is_none() => {
-                read_image(workspace, &path)
+                read_image(workspace, &path).map_err(|failure| failure.to_string())
             }
             Ok(Stat::File { .. }) => {
                 read_text(workspace, &path, &mention, max_bytes).map(|(block, read)| {
@@ -392,7 +392,7 @@ fn paste_image(
         let saved = rig_tools::clipboard::read_image(&launcher, &images)
             .map_err(|failure| format!("No image pasted: {failure}."))
             .and_then(|saved| saved.ok_or_else(|| "No image in the clipboard.".to_owned()));
-        Ok(saved.and_then(|path| read_image(&Local, &path)))
+        Ok(saved.and_then(|path| read_image(&Local, &path).map_err(|failure| failure.to_string())))
     });
     let pool = IoTaskPool::get_or_init(TaskPool::default);
     commands.spawn((

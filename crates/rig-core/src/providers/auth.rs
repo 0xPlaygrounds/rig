@@ -11,6 +11,7 @@
 
 use crate::http_client::{self, HttpClientExt};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 /// Device authorization details surfaced to a provider callback.
@@ -62,10 +63,35 @@ impl std::fmt::Debug for DeviceCodeHandler {
     }
 }
 
+/// What kept a sign-in from giving a credential.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SignInFault {
+    /// No credential is kept, and none may be asked for here.
+    Required,
+    /// The user did not finish it in time.
+    TimedOut,
+    /// The user or the provider refused it.
+    Refused,
+    /// The provider's answer holds nothing to sign in with.
+    Malformed,
+    /// This target cannot sign in that way.
+    Unsupported,
+    /// The listener for the browser's callback ended without an answer.
+    Stopped,
+}
+
+/// Why there is no credential to send a request with.
 #[derive(Debug, thiserror::Error)]
 pub enum AuthError {
-    #[error("{0}")]
-    Message(String),
+    /// The sign-in gave no credential.
+    #[error("{detail}")]
+    SignIn {
+        /// What kept it from one.
+        fault: SignInFault,
+        /// The same for the user.
+        detail: Cow<'static, str>,
+    },
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
@@ -89,6 +115,13 @@ pub enum AuthError {
     /// A credential store operation failed.
     #[error(transparent)]
     Store(#[from] StoreError),
+}
+
+impl AuthError {
+    pub(crate) fn sign_in(fault: SignInFault, detail: impl Into<Cow<'static, str>>) -> Self {
+        let detail = detail.into();
+        Self::SignIn { fault, detail }
+    }
 }
 
 /// The credential a signed-in request is sent with.

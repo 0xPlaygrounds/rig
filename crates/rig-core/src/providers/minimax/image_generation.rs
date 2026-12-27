@@ -20,11 +20,11 @@
 //! # }
 //! ```
 
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Missing};
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
+use crate::providers::openai::wire::decode_base64;
 
 /// `image-01`: text-to-image, and image-to-image with a `subject_reference`.
 pub const IMAGE_01: &str = "image-01";
@@ -109,15 +109,12 @@ impl ImageGenerationReply {
             .and_then(|data| data.image_base64.into_iter().next())
             .filter(|encoded| !encoded.is_empty())
         else {
-            return Err(ProviderError::Response(
+            return Err(Missing.because(
                 "MiniMax returned no base64 image; it sends one only for \
-                 `response_format: base64`, and none for an image its content filter blocked"
-                    .to_owned(),
+                 `response_format: base64`, and none for an image its content filter blocked",
             ));
         };
-        let image = base64::prelude::BASE64_STANDARD
-            .decode(encoded)
-            .map_err(|error| ProviderError::Response(error.to_string()))?;
+        let image = decode_base64(&encoded)?;
         Ok(ImageGenerationResponse {
             response_id: self.id.filter(|id| !id.is_empty()),
             ..ImageGenerationResponse::new(image)

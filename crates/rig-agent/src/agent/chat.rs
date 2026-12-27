@@ -6,7 +6,7 @@ use futures::StreamExt;
 use rig_core::{
     DynModel,
     completion::{CompletionRequest, CompletionResponse, ToolDefinition, Usage},
-    error::ProviderError,
+    error::ResponseFault,
     message::{Message, StopReason, turn_failure},
     operation::Completion,
     streaming::{Item, StreamEvent},
@@ -175,11 +175,12 @@ async fn drive(
                     .into_iter()
                     .map(|call| match call {
                         PendingToolCall::Execute(call) => Ok::<_, PromptError>(call),
-                        PendingToolCall::Malformed(call) => Err(ProviderError::Response(format!(
-                            "tool `{}` has malformed arguments",
-                            call.name()
-                        ))
-                        .into()),
+                        PendingToolCall::Malformed(call) => Err(PromptError::malformed_call(
+                            call.name(),
+                            call.raw_arguments(),
+                            1,
+                            None,
+                        )),
                     })
                     .collect::<Result<_, _>>()
                     .map(ControlFlow::Continue);
@@ -289,16 +290,15 @@ fn final_text(response: &CompletionResponse) -> Result<String, PromptError> {
         Some(&stop),
         response.finish_reason().as_ref(),
     ) {
-        return Err(ProviderError::Response(reason).into());
+        return Err(PromptError::failed_turn(Some(&stop), reason));
     }
     if stop != StopReason::Stop {
-        return Err(
-            ProviderError::Response(format!("expected a final answer, got {stop:?}")).into(),
-        );
+        let detail = format!("expected a final answer, got {stop:?}");
+        return Err(ResponseFault::Mismatch.because(detail).into());
     }
     let text = response.text();
     if text.trim().is_empty() {
-        return Err(ProviderError::Response("no answer text".into()).into());
+        return Err(ResponseFault::Missing.because("no answer text").into());
     }
     Ok(text)
 }

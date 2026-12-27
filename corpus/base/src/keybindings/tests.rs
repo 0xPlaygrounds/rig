@@ -5,12 +5,12 @@ use super::*;
 
 /// The bindings of `keys` in force, and whether each is the user's.
 fn bound(app: &mut App, keys: &str) -> Vec<(Entity, bool)> {
-    let keys: Result<Keys, String> = keys.parse();
+    let keys = keys.parse::<Keys>().ok();
     let world = app.world_mut();
     let mut bindings = world.query::<(Entity, &KeyBinding, Has<UserKey>)>();
     bindings
         .iter(world)
-        .filter(|(_, binding, _)| Ok(&binding.keys) == keys.as_ref())
+        .filter(|(_, binding, _)| Some(&binding.keys) == keys.as_ref())
         .map(|(entity, _, user)| (entity, user))
         .collect()
 }

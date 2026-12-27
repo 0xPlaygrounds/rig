@@ -30,7 +30,7 @@ use std::sync::OnceLock;
 
 use crate::VertexAi;
 use crate::client::{
-    VertexAiClientError, regional_origin, validate_https_or_loopback_origin, validate_location,
+    regional_origin, validate_https_or_loopback_origin, validate_location,
     validate_resource_segment,
 };
 
@@ -118,13 +118,13 @@ impl Wire for RawPredict {
 
     fn encode(&self, request: CompletionRequest, mode: Mode) -> Result<Encoded, EncodeError> {
         let provider = &self.messages.provider;
-        let base_url = validate_https_or_loopback_origin(&provider.base_url)
-            .map_err(VertexAiClientError::encode)?;
+        let base_url =
+            validate_https_or_loopback_origin(&provider.base_url).map_err(EncodeError::request)?;
         self.messages.encode_with(request, mode, |prepared| {
             let Prepared {
                 model, body, betas, ..
             } = prepared;
-            validate_resource_segment("model", &model).map_err(VertexAiClientError::encode)?;
+            validate_resource_segment("model", &model).map_err(EncodeError::request)?;
             let method = match mode {
                 Mode::Unary => "rawPredict",
                 Mode::Streaming => "streamRawPredict",

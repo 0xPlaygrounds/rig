@@ -18,7 +18,10 @@ use std::time::Duration;
 use bytes::Bytes;
 use serde::Deserialize;
 
-use crate::error::ProviderError;
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Malformed, TooMuch},
+};
 use crate::http_client::{BodyEnd, DynHttpClient, HttpClientExt, RequestBody};
 use crate::providers::auth::AuthContext;
 use crate::providers::chatgpt::signed_in_config;
@@ -77,19 +80,15 @@ pub(crate) async fn account_models_with_limits(
         }
         let body = match read.end {
             BodyEnd::Complete => read.bytes,
-            BodyEnd::Truncated => return Err(ProviderError::Response(why)),
+            BodyEnd::Truncated => return Err(TooMuch.because(why)),
             BodyEnd::Failed(error) => return Err(error.into()),
         };
         let list: ModelList = serde_json::from_slice(&body)?;
         if list.models.len() > 1024 {
-            return Err(ProviderError::Response(
-                "ChatGPT model list contains more than 1024 entries".to_owned(),
-            ));
+            return Err(TooMuch.because("ChatGPT model list contains more than 1024 entries"));
         }
         if list.models.iter().any(|model| model.slug.is_empty()) {
-            return Err(ProviderError::Response(
-                "ChatGPT model list contains an empty slug".to_owned(),
-            ));
+            return Err(Malformed.because("ChatGPT model list contains an empty slug"));
         }
         Ok(list.models.into_iter().map(|model| model.slug).collect())
     })
