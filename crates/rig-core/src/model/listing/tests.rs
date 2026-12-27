@@ -40,7 +40,7 @@ fn a_listing_that_did_not_parse_names_its_provider_and_path() {
     let json = serde_json::from_str::<serde_json::Value>("{").expect_err("malformed");
     for error in [
         ProviderError::Json(json.into()),
-        ProviderError::response(ResponseFault::Malformed, "Invalid JSON"),
+        ProviderError::response(Malformed, "Invalid JSON"),
     ] {
         let ProviderError::Response(message) = with_route(error, "openai", "/v1/models") else {
             panic!("a listing decode failure reports as a response error");
