@@ -6197,6 +6197,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "example_pilot"
+version = "0.0.0"
+dependencies = [
+ "bevy_ecs",
+ "bevy_reflect",
+ "bevy_tasks",
+ "bevy_time",
+ "futures",
+ "rig-core",
+ "rig-ecs",
+ "rig-harness",
+ "rig-harness-test-support",
+ "rig-tools",
+ "schemars 1.2.1",
+ "serde",
+ "serde_json",
+ "similar 3.2.1",
+ "toml",
+]
+
+[[package]]
 name = "example_plugins"
 version = "0.0.0"
 dependencies = [

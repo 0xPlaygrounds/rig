@@ -1,0 +1,31 @@
+[package]
+name = "example_pilot"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+description = "Twenty plugins for the rig agent, one per module, built only on the public API, with the kit that tests them from outside."
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+bevy_ecs = { workspace = true }
+bevy_reflect = { workspace = true }
+bevy_tasks = { workspace = true }
+futures = { workspace = true }
+rig-core = { workspace = true }
+rig-ecs = { path = "../../crates/rig-ecs" }
+rig-harness = { path = "../../crates/rig-harness" }
+rig-tools = { path = "../../crates/rig-tools" }
+schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+similar = { workspace = true }
+toml = { workspace = true }
+
+[dev-dependencies]
+bevy_time = { workspace = true }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }

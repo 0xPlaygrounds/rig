@@ -1,0 +1,258 @@
+//! The kit does what the builders lean on it for, with no plugin but its
+//! own companions.
+
+use rig_harness::prelude::{AppCliExt, Flag};
+
+use super::*;
+
+fn shell(command: &str) -> Reply {
+    Reply::calls("shell", json!({ "command": command }))
+}
+
+#[test]
+fn a_reply_streams_and_a_stop_gives_the_request_up() {
+    let mut run = Kit::new("kit-stream").start();
+    run.say("a plan?");
+    let asked = run.last_asked("own");
+    assert_eq!((asked.agent.as_str(), asked.count("a plan?")), (MAIN, 1));
+    assert_eq!(asked.tools, ["edit", "grep", "read", "shell", "write"]);
+    run.stream("own", "The plan ");
+    run.stream("own", "is");
+    assert_eq!(run.streaming(), "The plan is");
+    assert!(run.sees("The plan is") && run.busy());
+    run.stop();
+    assert!(!run.busy());
+    assert_eq!(run.waiting("own"), 0);
+    run.reply_late("own", Reply::says("too late"));
+    assert!(!run.sees("too late"));
+    run.say("go on");
+    run.reply("own", Reply::says("done").tokens(7, 3));
+    assert_eq!(run.used().get("own"), Some(&(7, 3)));
+    assert_eq!(run.turns().last().map(String::as_str), Some("answered"));
+}
+
+#[test]
+fn a_reply_ends_in_every_way() {
+    let mut run = Kit::new("kit-ends").start();
+    for (reply, how) in [
+        (Reply::refused("no such model"), "failed"),
+        (Reply::too_long(), "failed"),
+        (Reply::says("short").cut(), "answered"),
+        (Reply::says("plain").without_reason(), "answered"),
+    ] {
+        run.say("hello");
+        run.reply("own", reply);
+        let last = run.turns().pop().unwrap_or_default();
+        assert!(last.starts_with(how), "{last}");
+    }
+    // A failed turn gives the text back.
+    run.say("once more");
+    run.reply("own", Reply::overloaded());
+    assert_eq!(run.waiting("own"), 0);
+    run.wait(3);
+    assert_eq!(run.waiting("own"), 1);
+    run.reply("own", Reply::refused("out of credit"));
+    assert_eq!(run.input(), "once more");
+    // A call cut in its middle.
+    run.say("write it");
+    let cut = Reply::says("ok").cut_in_call("write", "{\"path\":\"b.txt\",\"con");
+    run.reply("own", cut);
+    assert_eq!(run.file("b.txt"), None);
+}
+
+#[test]
+fn tools_end_when_the_test_says_and_files_are_real() {
+    let mut run = Kit::new("kit-tools").file("a.txt", "one").start();
+    let write = json!({ "path": "b.txt", "content": "two" });
+    let reply = Reply::calls("read", json!({ "path": "a.txt" })).call("write", write);
+    let query = json!({ "query": "x" });
+    run.will("own", [reply.call("grep", query)]);
+    run.say("go");
+    assert_eq!(run.file("b.txt").as_deref(), Some("two"));
+    assert_eq!(run.asked("own").len(), 1);
+    run.finish("grep", "nothing");
+    let asked = run.last_asked("own");
+    let read = asked
+        .result_of("a.txt")
+        .map(|line| line.text.contains("one"));
+    assert_eq!(read, Some(true));
+    assert_eq!(
+        asked.result_of("grep").map(|it| it.text.as_str()),
+        Some("nothing")
+    );
+    run.reply("own", shell("rm a.txt"));
+    assert!(run.file("a.txt").is_some());
+    run.finish("shell", "");
+    assert_eq!(run.file("a.txt"), None);
+    run.reply("own", shell("make"));
+    run.fail_call("shell", "no rule");
+    let failed = run.last_asked("own").result_of("make").cloned();
+    assert_eq!(failed.map(|line| line.who), Some("failed".to_owned()));
+    run.reply("own", shell("sleep"));
+    run.stop();
+    assert_eq!(run.cancelled("shell"), 1);
+    assert_eq!(run.started("shell").len(), 3);
+}
+
+#[test]
+fn a_question_is_answered_closed_and_stopped() {
+    let kit = Kit::new("kit-asks").file("x", "").file("y", "");
+    let kit = kit.at_once("shell", |_| "ok".to_owned());
+    let mut run = kit.with(Companion::asks("careful", "shell", "rm")).start();
+    run.will("own", [shell("ls"), shell("rm x"), shell("rm y")]);
+    run.say("clean up");
+    assert_eq!(run.started("shell").len(), 1);
+    assert_eq!(run.question().title, "Run rm x?");
+    run.choose("Yes");
+    assert_eq!(run.file("x"), None);
+    assert_eq!(run.question().title, "Run rm y?");
+    run.close_question();
+    assert!(run.last_asked("own").has("said no"));
+    run.reply("own", shell("rm y"));
+    run.stop();
+    assert!(run.questions().is_empty());
+    assert!(run.file("y").is_some());
+}
+
+#[test]
+fn a_command_tells_and_lists() {
+    let mut run = Kit::new("kit-commands")
+        .with(Companion::says("other", "context", "theirs"))
+        .with(Companion::lists(
+            "git",
+            "branch",
+            "Branch",
+            &["main", "dev"],
+        ))
+        .start();
+    run.say("/context");
+    assert_eq!(run.told("theirs"), 1);
+    run.say("/branch");
+    assert_eq!(run.question().choices.len(), 2);
+    run.choose("dev");
+    assert_eq!(run.told("chosen: dev"), 1);
+    run.say("/nothing");
+    assert_eq!(run.input(), "/nothing");
+    assert!(run.asked("own").is_empty() && run.conversation().is_empty());
+}
+
+#[test]
+fn companions_hold_refuse_and_edit() {
+    let mut run = Kit::new("kit-companions")
+        .with(Companion::holds("slow", What::Requests, Until::Millis(300)))
+        .with(Companion::holds(
+            "slower",
+            What::Requests,
+            Until::Millis(500),
+        ))
+        .with(Companion::refuses("strict", "shell", "push").only_for("P"))
+        .with(Companion::adds_section("house", "House rules", "Be brief."))
+        .with(Companion::drops_tool("trim", "grep"))
+        .start();
+    run.say("hi");
+    run.wait_ms(400);
+    assert!(run.asked("own").is_empty());
+    run.wait_ms(100);
+    let asked = run.last_asked("own");
+    let rules = asked.system.iter().find(|it| it.name == "House rules");
+    assert_eq!(rules.map(|it| it.text.as_str()), Some("Be brief."));
+    assert!(!asked.tools.contains(&"grep".to_owned()));
+    run.reply("own", shell("git push"));
+    assert_eq!(run.started("shell").len(), 1);
+    run.add_agent("P");
+    run.say_to("P", "you too");
+    run.wait(1);
+    run.reply_about("own", "you too", shell("git push"));
+    run.wait(1);
+    let refused = run.asked("own").into_iter().rfind(|it| it.agent == "P");
+    assert!(refused.is_some_and(|it| it.has("strict refuses it")));
+    assert_eq!(run.started("shell").len(), 1);
+}
+
+#[test]
+fn a_hold_ends_with_the_turn_or_lets_some_pass() {
+    let mut run = Kit::new("kit-holds")
+        .with(Companion::holds("gate", What::Requests, Until::Never).after(1))
+        .with(Companion::holds("lock", What::Calls("shell"), Until::Never))
+        .start();
+    run.will("own", [Reply::says("one")]);
+    run.say("first");
+    assert_eq!(run.turns(), ["answered"]);
+    run.say("second");
+    run.wait(60);
+    assert_eq!(run.asked("own").len(), 1);
+    run.stop();
+    assert!(!run.busy());
+}
+
+#[test]
+fn a_killed_app_and_one_that_quit_start_again() {
+    let mut run = Kit::new("kit-restart").start();
+    run.will(
+        "own",
+        [shell("one").call("shell", json!({ "command": "two" }))],
+    );
+    run.say("work");
+    run.finish("shell", "did one");
+    run.kill();
+    run.restart();
+    assert_eq!(run.asked("own").len(), 1);
+    let states: Vec<_> = run.started("shell").into_iter().map(|it| it.1).collect();
+    assert_eq!(states, [State::Answered, State::Lost]);
+    assert!(run.sees("did one"));
+    run.say("and now?");
+    run.reply("own", Reply::says("fine"));
+    assert!(run.quit().success);
+    run.restart();
+    assert_eq!(count(&run.conversation(), "fine"), 1);
+    let first = run.session();
+    assert!(run.quit().success);
+    run.new_session(|kit| kit.instructions("Always answer in French."));
+    assert_ne!(run.session(), first);
+    assert!(run.conversation().is_empty());
+    run.say("hello");
+    let asked = run.last_asked("own");
+    let french = asked.system.iter().any(|it| it.text.contains("French"));
+    assert!(french && asked.agent == MAIN);
+}
+
+#[test]
+fn a_run_without_a_person_ends_and_a_bad_option_refuses_it() {
+    let kit = Kit::new("kit-nobody").nobody_there();
+    let mut run = kit.with(Companion::asks("careful", "shell", "rm")).start();
+    run.will("own", [shell("rm x"), Reply::says("I could not")]);
+    run.say("clean up");
+    assert!(run.questions().is_empty() && run.started("shell").is_empty());
+    assert!(run.quit().success);
+
+    drop(run);
+    let kit = Kit::new("kit-option").option("answers", Some("a.toml"));
+    let taken = |app: &mut App| {
+        app.add_flag(Flag::new("answers", "The answers.").value("FILE"));
+    };
+    let mut run = kit.start();
+    let ended = run.ended().unwrap_or(Ended {
+        success: true,
+        why: String::new(),
+    });
+    assert!(!ended.success && ended.why.contains("answers"), "{ended:?}");
+    run.quit();
+    run.restart_with(|kit| kit.setup(taken));
+    assert_eq!(run.ended(), None);
+}
+
+#[test]
+fn the_same_run_has_the_same_transcript() {
+    let story = || {
+        let mut run = Kit::new("kit-same").start();
+        run.will("own", [shell("ls")]);
+        run.say("go");
+        run.wait(20);
+        run.finish("shell", "a b");
+        run.reply("own", Reply::says("done"));
+        run.transcript()
+    };
+    let first = story();
+    assert_eq!(first, story());
+    assert!(first.contains("the user, to main: go") && first.contains("ended, answered"));
+}
