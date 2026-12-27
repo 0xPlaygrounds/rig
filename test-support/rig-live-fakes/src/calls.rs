@@ -62,6 +62,9 @@ pub enum Scene {
     /// The application ends the person's turns itself: a question over an answer, which it
     /// cuts.
     Pressed,
+    /// The same, of an answer that it does not cut. Realtime makes no second reply
+    /// meanwhile, and refuses to.
+    PressedOver,
     /// The same, while a tool runs, whose result comes while they speak.
     PressedAtTool,
     /// The commands the provider refuses, in order, then one question. On Realtime
@@ -102,7 +105,7 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Turn,
         Self::Interruption,
         Self::TwoInterruptions,
@@ -117,6 +120,7 @@ impl Scene {
         Self::Talking,
         Self::Resumes,
         Self::Pressed,
+        Self::PressedOver,
         Self::PressedAtTool,
         Self::Refusals,
         Self::Hangup,
@@ -153,6 +157,7 @@ impl Scene {
             Self::Talking => "talking",
             Self::Resumes => "resumes",
             Self::Pressed => "pressed",
+            Self::PressedOver => "pressed-over",
             Self::PressedAtTool => "pressed-at-tool",
             Self::Refusals => "refusals",
             Self::Hangup => "hangup",
@@ -170,6 +175,15 @@ impl Scene {
             Self::TvReply => "tv-reply",
             Self::TvTool => "tv-tool",
         }
+    }
+
+    /// Whether the application ends the person's turns itself.
+    #[must_use]
+    pub const fn presses(self) -> bool {
+        matches!(
+            self,
+            Self::Pressed | Self::PressedOver | Self::PressedAtTool
+        )
     }
 }
 
@@ -297,35 +311,42 @@ impl Realtime {
                 let again = Self::pressed(Self::truncates(cut, 1), 2, json!("item_a1"));
                 self.answers(again.send(Self::begins(2)), 2, "item_q2")
             }
+            Scene::PressedOver => {
+                let asked = Self::pressed(ready, 1, Value::Null).send(Self::begins(1));
+                let story = self.speaks(asked, 1, "item_q1").hear(true);
+                let over = Self::pressed(self.goes_on(story, 1), 2, json!("item_a1"));
+                let error = json!({"type": "invalid_request_error",
+                    "code": "conversation_already_has_active_response", "param": null,
+                    "message": "Conversation already has an active response in progress: resp_1.",
+                    "event_id": null});
+                // It takes the turn, and writes it down before it refuses to answer.
+                let refused = self
+                    .goes_on(over, 1)
+                    .busy(Duration::from_millis(400))
+                    .send([Self::piece("item_q2"), Self::transcribed("item_q2")])
+                    .send([json!({"type": "error", "error": error})]);
+                let again = self
+                    .goes_on(refused, 1)
+                    .busy(Duration::from_secs(1))
+                    .send(self.said(1, "completed", "item_q1"))
+                    .expect(json!({"type": "response.create"}))
+                    .send([Self::created(2)]);
+                self.answers(again, 2, "item_q2")
+            }
             Scene::PressedAtTool => {
                 let asked = Self::pressed(ready, 1, Value::Null).send(Self::begins(1));
                 let called = Self::calls(asked, &["Paris"]);
                 let again = Self::pressed(called, 2, json!("item_call")).send(Self::begins(2));
-                let given = self
-                    .answers(again, 2, "item_q2")
-                    .expect(json!({"type": "conversation.item.create",
-                        "item": {"type": "function_call_output", "call_id": "call_1"}}))
-                    .expect(json!({"type": "response.create"}))
-                    .send(Self::result("item_a2"))
-                    .send([Self::response(
-                        "response.created",
-                        3,
-                        "in_progress",
-                        &json!([]),
-                    )]);
-                self.answers(given, 3, "item_r")
+                let asked = self.answers(again, 2, "item_q2");
+                self.told(asked, 3, "item_a2")
             }
             Scene::WrittenOver => {
                 let over = self
                     .speaks(Self::asks(ready), 1, "item_q1")
                     // They write, and speak a moment later.
                     .wait(Duration::from_millis(200))
-                    .send([self.says(1)])
-                    .hear(true)
-                    .send([self.says(1)])
-                    .audio(Audio::speech(3).burst())
-                    .send([Self::started(2)])
-                    .send(self.said(1, "cancelled", "item_q1"));
+                    .send([self.says(1)]);
+                let over = self.spoken_over(over, 1);
                 // What it is told before this answer, it would leave out of every later one.
                 let second =
                     Self::heard(over, 2, json!("item_a1")).busy(Duration::from_millis(300));
@@ -338,12 +359,7 @@ impl Realtime {
                         "item": {"type": "message", "role": "user"}}))
                     .expect(json!({"type": "response.create"}))
                     .send(Self::item(item, json!("item_a2")))
-                    .send([Self::response(
-                        "response.created",
-                        3,
-                        "in_progress",
-                        &json!([]),
-                    )]);
+                    .send([Self::created(3)]);
                 self.answers(told, 3, "item_w")
             }
             Scene::Interruption => {
@@ -369,12 +385,7 @@ impl Realtime {
                         "item": {"type": "message", "role": "user"}}))
                     .expect(json!({"type": "response.create"}))
                     .send(Self::item(item, json!("item_a1")))
-                    .send([Self::response(
-                        "response.created",
-                        2,
-                        "in_progress",
-                        &json!([]),
-                    )]);
+                    .send([Self::created(2)]);
                 self.answers(taken, 2, "item_w")
             }
             Scene::Meantime
@@ -399,18 +410,7 @@ impl Realtime {
                     }
                 };
                 let busy = busy.send(self.said(2, "completed", "item_q2"));
-                let answered = busy
-                    .expect(json!({"type": "conversation.item.create",
-                        "item": {"type": "function_call_output", "call_id": "call_1"}}))
-                    .expect(json!({"type": "response.create"}))
-                    .send(Self::result("item_a2"))
-                    .send([Self::response(
-                        "response.created",
-                        3,
-                        "in_progress",
-                        &json!([]),
-                    )]);
-                self.answers(answered, 3, "item_r")
+                self.told(busy, 3, "item_a2")
             }
             Scene::TwoTools => {
                 let called = Self::calls(Self::asks(ready), &["Paris", "London"]);
@@ -425,12 +425,7 @@ impl Realtime {
                     .expect(result("call_1"))
                     .expect(json!({"type": "response.create"}))
                     .send(Self::result("item_r2"))
-                    .send([Self::response(
-                        "response.created",
-                        2,
-                        "in_progress",
-                        &json!([]),
-                    )]);
+                    .send([Self::created(2)]);
                 self.answers(answered, 2, "item_r")
             }
             Scene::Noted => {
@@ -448,18 +443,7 @@ impl Realtime {
             }
             Scene::Tool | Scene::Talking => {
                 let called = Self::calls(Self::asks(ready), &["Paris"]);
-                let answered = called
-                    .expect(json!({"type": "conversation.item.create",
-                        "item": {"type": "function_call_output", "call_id": "call_1"}}))
-                    .expect(json!({"type": "response.create"}))
-                    .send(Self::result("item_call"))
-                    .send([Self::response(
-                        "response.created",
-                        2,
-                        "in_progress",
-                        &json!([]),
-                    )]);
-                self.answers(answered, 2, "item_r")
+                self.told(called, 2, "item_call")
             }
             Scene::Refusals => {
                 let refused = |script: Script, item: Value, code: &str, param: Value, id: Value| {
@@ -492,28 +476,12 @@ impl Realtime {
                     .hear(true)
                     .send([Self::started(2)]);
                 let asked = Self::heard(called, 2, json!("item_call"));
-                let answered = self
-                    .answers(asked, 2, "item_q2")
-                    .expect(json!({"type": "conversation.item.create",
-                        "item": {"type": "function_call_output", "call_id": "call_1"}}))
-                    .expect(json!({"type": "response.create"}))
-                    .send(Self::result("item_a2"))
-                    .send([Self::response(
-                        "response.created",
-                        3,
-                        "in_progress",
-                        &json!([]),
-                    )]);
-                self.answers(answered, 3, "item_r")
+                let asked = self.answers(asked, 2, "item_q2");
+                self.told(asked, 3, "item_a2")
             }
             Scene::UhHuhReply | Scene::BystanderReply => {
-                let cancelled = self
-                    .speaks(Self::asks(ready), 1, "item_q1")
-                    .hear(true)
-                    .send([self.says(1)])
-                    .audio(Audio::speech(3).burst())
-                    .send([Self::started(2)])
-                    .send(self.said(1, "cancelled", "item_q1"));
+                let story = self.speaks(Self::asks(ready), 1, "item_q1");
+                let cancelled = self.spoken_over(story, 1);
                 self.answers(Self::heard(cancelled, 2, json!("item_a1")), 2, "item_q2")
             }
             Scene::UhHuhReplyMarked
@@ -526,17 +494,35 @@ impl Realtime {
         ended.expect_close(json!({}))
     }
 
-    /// The person speaks over the reply of `turn`, which is cancelled, and is truncated to
-    /// what they heard.
-    fn interrupted(&self, script: Script, turn: u32) -> Script {
-        let before = format!("item_q{turn}");
-        let cancelled = script
-            .hear(true)
+    /// The reply of `turn` goes on.
+    fn goes_on(&self, script: Script, turn: u32) -> Script {
+        script
             .send([self.says(turn)])
             .audio(Audio::speech(3).burst())
+    }
+
+    /// The person speaks over the reply of `turn`, which is cancelled.
+    fn spoken_over(&self, script: Script, turn: u32) -> Script {
+        self.goes_on(script.hear(true), turn)
             .send([Self::started(turn + 1)])
-            .send(self.said(turn, "cancelled", &before));
-        Self::truncates(cancelled, turn)
+            .send(self.said(turn, "cancelled", &format!("item_q{turn}")))
+    }
+
+    /// The same, and it is truncated to what they heard.
+    fn interrupted(&self, script: Script, turn: u32) -> Script {
+        Self::truncates(self.spoken_over(script, turn), turn)
+    }
+
+    /// The application gives the result of `call_1`, behind the item `before`, and the reply
+    /// of `turn` tells it.
+    fn told(&self, script: Script, turn: u32, before: &str) -> Script {
+        let given = script
+            .expect(json!({"type": "conversation.item.create",
+                "item": {"type": "function_call_output", "call_id": "call_1"}}))
+            .expect(json!({"type": "response.create"}))
+            .send(Self::result(before))
+            .send([Self::created(turn)]);
+        self.answers(given, turn, "item_r")
     }
 
     fn truncates(script: Script, turn: u32) -> Script {
@@ -588,12 +574,18 @@ impl Realtime {
             ))
     }
 
+    fn limits() -> Value {
+        json!({"type": "rate_limits.updated", "rate_limits": [
+            {"name": "tokens", "limit": 1, "remaining": 1, "reset_seconds": 0}]})
+    }
+
+    fn created(turn: u32) -> Value {
+        Self::response("response.created", turn, "in_progress", &json!([]))
+    }
+
     /// A response to the question of `turn` begins.
     fn begins(turn: u32) -> [Value; 2] {
-        [
-            Self::response("response.created", turn, "in_progress", &json!([])),
-            Self::piece(&format!("item_q{turn}")),
-        ]
+        [Self::created(turn), Self::piece(&format!("item_q{turn}"))]
     }
 
     /// The person stops, `before` being the last item, and a response begins.
@@ -612,10 +604,7 @@ impl Realtime {
                     "content": [{"type": "input_audio", "transcript": null}]}),
                 before,
             ))
-            .send([
-                Self::response("response.created", turn, "in_progress", &json!([])),
-                Self::piece(&item),
-            ])
+            .send([Self::created(turn), Self::piece(&item)])
     }
 
     /// A piece of what the person said.
@@ -655,14 +644,7 @@ impl Realtime {
         let mut item = json!({"id": format!("item_a{turn}"), "type": "message",
             "role": "assistant", "status": status, "content": content});
         if let (true, Some(fields)) = (self.phases, item.as_object_mut()) {
-            // A story that is spoken over was mostly on its way to an answer.
-            let phase = match (self.scene, turn) {
-                (Scene::Interruption | Scene::UhHuhReply | Scene::BystanderReply, 1) => {
-                    "commentary"
-                }
-                _ => "final_answer",
-            };
-            fields.insert("phase".into(), json!(phase));
+            fields.insert("phase".into(), json!("final_answer"));
         }
         item
     }
@@ -698,7 +680,8 @@ impl Realtime {
         let (response, id) = (format!("resp_{turn}"), format!("item_a{turn}"));
         let item = self.message(turn, "in_progress", json!([]));
         let talks = self.scene == Scene::Talking && turn == 2;
-        let has_q = before.starts_with("item_q");
+        // A question it refused to answer was written down then.
+        let has_q = before.starts_with("item_q") && (self.scene, turn) != (Scene::PressedOver, 2);
         script
             .send((self.phases && has_q).then(|| Self::piece(before)))
             .send((self.phases && has_q).then(|| Self::transcribed(before)))
@@ -754,15 +737,13 @@ impl Realtime {
     }
 
     fn answers(&self, script: Script, turn: u32, before: &str) -> Script {
-        let limits = json!([{"name": "tokens", "limit": 1, "remaining": 1, "reset_seconds": 0}]);
         self.speaks(script, turn, before)
             .send(self.said(turn, "completed", before))
-            .send([json!({"type": "rate_limits.updated", "rate_limits": limits})])
+            .send([Self::limits()])
     }
 
     /// The model calls `get_weather` for each of `cities`, as `call_1` and on.
     fn calls(script: Script, cities: &[&str]) -> Script {
-        let limits = json!([{"name": "tokens", "limit": 1, "remaining": 1, "reset_seconds": 0}]);
         let (mut script, mut output) = (script, Vec::new());
         for (index, city) in cities.iter().enumerate() {
             let (id, call) = (Self::call_item(index), format!("call_{}", index + 1));
@@ -802,7 +783,7 @@ impl Realtime {
         }
         script.send([
             Self::response("response.done", 1, "completed", &json!(output)),
-            json!({"type": "rate_limits.updated", "rate_limits": limits}),
+            Self::limits(),
             Self::transcribed("item_q1"),
         ])
     }
@@ -877,6 +858,7 @@ fn gpt_live(scene: Scene) -> Script {
         | Scene::Remembers
         | Scene::Resumes
         | Scene::Pressed
+        | Scene::PressedOver
         | Scene::PressedAtTool => answers(asks(ready, 1_600), 4_200),
         Scene::Talking => {
             // It talks on, and takes the result into what it says.
@@ -1289,9 +1271,11 @@ fn gemini(scene: Scene, newer: bool) -> Script {
         ]));
     let played = match scene {
         // It has no command to refuse.
-        Scene::Turn | Scene::Refusals | Scene::BadModel | Scene::WrittenOver => {
-            answers(asks(ready, false))
-        }
+        Scene::Turn
+        | Scene::Refusals
+        | Scene::BadModel
+        | Scene::WrittenOver
+        | Scene::PressedOver => answers(asks(ready, false)),
         Scene::Pressed => {
             // It writes down nothing of what they say until they are done.
             let over = speaks(ended(pressed(ready)))

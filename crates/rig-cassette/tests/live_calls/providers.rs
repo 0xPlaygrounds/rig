@@ -46,9 +46,7 @@ fn realtime(
 ) -> Result<Subject<Realtime>> {
     Ok(Subject {
         machine: match scene {
-            Scene::Pressed | Scene::PressedAtTool => {
-                Realtime::new(setup(model, scene)?).manual_turns()
-            }
+            scene if scene.presses() => Realtime::new(setup(model, scene)?).manual_turns(),
             _ => Realtime::new(setup(model, scene)?),
         }
         .with_reply_timeout(bound),
@@ -130,7 +128,7 @@ fn gemini(
     bound: Duration,
 ) -> Result<Subject<GeminiLive>> {
     let mut setup = setup(model, scene)?;
-    if matches!(scene, Scene::Pressed | Scene::PressedAtTool) {
+    if scene.presses() {
         setup.extra = Some(json!({"realtimeInputConfig": {
             "automaticActivityDetection": {"disabled": true}}}));
     }
@@ -245,8 +243,12 @@ impl Model {
             (Scene::Resumes, Provider::Realtime { .. } | Provider::GptLive) => {
                 Some("it resumes no session")
             }
-            (Scene::Pressed | Scene::PressedAtTool, Provider::GptLive) => {
-                Some("it hears all the time")
+            (scene, Provider::GptLive) if scene.presses() => Some("it hears all the time"),
+            (Scene::PressedOver, Provider::Gemini25 | Provider::Gemini38) => {
+                Some("it stops for whoever speaks, cut or not")
+            }
+            (Scene::PressedOver, Provider::Realtime { phases: true }) => {
+                Some("its story mostly goes on for longer than a call may last")
             }
             (Scene::Remembers, Provider::Realtime { .. }) => Some("it starts with no history"),
             (Scene::LongSpeech, Provider::Gemini25) => {

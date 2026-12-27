@@ -312,6 +312,10 @@ pub enum LiveControl<C = Infallible> {
     /// sooner. Where the audio is on a track `played` is not sent: a
     /// provider that paces the track cuts its own record. A second cut of a
     /// reply does nothing.
+    ///
+    /// A cut is final, also where the provider had made the whole reply before
+    /// it came: a call that is reported later is not announced. For a sound that
+    /// may be a noise, stop the playback first, and cut once the person speaks.
     Cut {
         /// The reply.
         reply: u64,
@@ -406,7 +410,10 @@ pub enum LiveEvent<E = Infallible> {
         /// Whether this is the whole text rather than a piece.
         done: bool,
     },
-    /// A reply began.
+    /// A reply began. It can begin while the person speaks, where it was asked for
+    /// just before, and the provider need not stop it then. To keep it silent, send
+    /// [`LiveControl::Cut`] with nothing played before any of it is played. What it
+    /// was to say is not asked for again.
     ReplyStarted {
         /// Its number in this session, from 1.
         reply: u64,
@@ -432,6 +439,13 @@ pub enum LiveEvent<E = Infallible> {
     },
     /// The model calls a tool. Answer with [`LiveControl::ToolResult`]. A
     /// call is announced once, and none for a reply that was cut or ended.
+    ///
+    /// The reply is still in progress, and its end can close the call: see
+    /// [`Self::ToolCallEnded`]. On OpenAI Realtime, run a tool that cannot be
+    /// undone only once the reply ended as [`ReplyStatus::Completed`]. Where its
+    /// audio is on a track, that is once the provider stopped playing it. The calls
+    /// of one that ended as [`ReplyStatus::Other`] need no result. Do not wait
+    /// for that end on Gemini Live, where a reply may end only after the result.
     ToolCall {
         /// The reply that made the call: one that began before this event.
         reply: u64,

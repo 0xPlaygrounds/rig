@@ -27,15 +27,26 @@ pub const KNOWN: &[Known] = &[
     },
     Known {
         model: "gpt-realtime-2.1",
-        scenes: &[Scene::Hangup],
-        says: "/item/phase = ",
-        reason: "a story that is just begun is as often commentary as an answer",
+        scenes: &[
+            Scene::Hangup,
+            Scene::Interruption,
+            Scene::UhHuhReply,
+            Scene::BystanderReply,
+        ],
+        says: "/phase = ",
+        reason: "a story is told as an answer or as commentary, and which is more frequent has changed",
     },
     Known {
         model: "gpt-realtime-mini",
         scenes: &[Scene::Hangup],
         says: "only the fake: conversation.item.input_audio_transcription.completed",
         reason: "the call may be over before it has written down the question",
+    },
+    Known {
+        model: "gpt-realtime-mini",
+        scenes: &[Scene::Meantime],
+        says: "response.output_audio.delta after \"falls silent\"",
+        reason: "its answer begins to sound at about the time the result comes, before it or after",
     },
     Known {
         model: "gemini-3.8",
