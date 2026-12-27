@@ -177,7 +177,10 @@ impl TryFrom<State> for Conversation {
 
     fn try_from(state: State) -> Result<Self, ApplyError> {
         if state.meta.len() != state.messages.len() {
-            return Err(ApplyError::NoId);
+            return Err(ApplyError::Uneven {
+                messages: state.messages.len(),
+                ids: state.meta.len(),
+            });
         }
         let messages = state.meta.iter().map(|meta| meta.id.0);
         let asides = state.asides.iter().map(|(id, _)| id.0);
@@ -586,7 +589,15 @@ pub enum ApplyError {
     /// A range is not in the conversation, or holds other ids.
     #[error("splice of {0:?} names entries the conversation does not hold there")]
     Splice(Range<usize>),
-    /// A recorded entry has no id, or a saved state not one id per message.
+    /// A saved state does not hold one id per message.
+    #[error("{messages} messages but {ids} ids")]
+    Uneven {
+        /// How many messages it holds.
+        messages: usize,
+        /// How many ids it holds.
+        ids: usize,
+    },
+    /// A recorded entry has no id.
     #[error("a recorded entry without an id")]
     NoId,
 }
