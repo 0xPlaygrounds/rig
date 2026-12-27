@@ -288,7 +288,10 @@ pub(crate) fn send(
     let id = world.get::<AgentId>(by).ok_or("the sender is gone")?;
     let author = Author::agent(id.0.clone(), None).titled(NAME);
     multiplexer::send_by(world, agent, text, author)?;
-    world.entity_mut(agent).insert(Directed);
+    // It knows how its own turn ends.
+    if agent != by {
+        world.entity_mut(agent).insert(Directed);
+    }
     Ok(())
 }
 

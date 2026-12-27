@@ -163,6 +163,32 @@ fn it_gives_work_and_is_told_how_it_ends() -> Result<(), String> {
 }
 
 #[test]
+fn it_can_write_to_itself() -> Result<(), String> {
+    let order = calls("a", "send_prompt", json!({"agent": 33, "text": "a riddle"}));
+    let (mut app, wakes) = session(
+        &MemoryStore::default(),
+        StartReason::New,
+        vec![order, reply("a fixed point"), reply("never said")],
+        vec![],
+    );
+    let me = boss(app.world_mut())?;
+    app.world_mut()
+        .trigger(Deliver::new(me, "write to yourself", DeliveryMode::Steer));
+    run_until(&mut app, &wakes, |world| {
+        said(world, me).contains("a fixed point") && world.get::<ActiveTurn>(me).is_none()
+    });
+    app.update();
+    let world = app.world_mut();
+    let all = said(world, me);
+    assert!(all.contains("agent orchestrator"), "{all}");
+    assert!(all.contains("a riddle"), "{all}");
+    // The end of its own turn is no news to it.
+    assert!(!all.contains("finished its turn"), "{all}");
+    assert!(world.get::<ActiveTurn>(me).is_none(), "{all}");
+    Ok(())
+}
+
+#[test]
 fn no_other_agent_can_use_its_tools() -> Result<(), String> {
     let (mut app, wakes) = session(&MemoryStore::default(), StartReason::New, vec![], vec![]);
     let main = roster::resolve(app.world_mut(), Some(1))?;
