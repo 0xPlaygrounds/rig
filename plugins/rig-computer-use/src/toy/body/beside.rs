@@ -45,7 +45,7 @@ pub fn grid(window: Entity) -> impl Bundle {
             font_size: TEXT,
             line_height: 1.0,
         },
-        ..TerminalRenderConfig::default()
+        ..rig_tui::render_config()
     };
     config.theme.background = DARK;
     config.theme.foreground = LIGHT;
