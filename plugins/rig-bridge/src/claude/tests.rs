@@ -329,6 +329,32 @@ fn the_id_the_program_saves_the_session_under_is_reported_once() {
 }
 
 #[test]
+fn a_program_that_leaves_fast_mode_off_says_why_once() {
+    let init = json!({ "type": "system", "subtype": "init", "session_id": "s1",
+        "fast_mode_state": "off", "fast_mode_disabled_reason": "extra_usage_disabled" });
+    let saved = Event::Saved("s1".to_owned());
+    let mut reader = Reader {
+        fast: true,
+        ..Reader::default()
+    };
+    let first = read(&mut reader, init.clone());
+    assert!(
+        matches!(first.as_slice(), [Event::Slow(why), last]
+            if why.contains("extra_usage_disabled") && *last == saved),
+        "{first:?}"
+    );
+    assert_eq!(read(&mut reader, init.clone()), Vec::new());
+    // Nobody asked for it.
+    assert_eq!(read(&mut Reader::default(), init), vec![saved.clone()]);
+    let mut on = Reader {
+        fast: true,
+        ..Reader::default()
+    };
+    let init = json!({ "type": "system", "session_id": "s1", "fast_mode_state": "on" });
+    assert_eq!(read(&mut on, init), vec![saved]);
+}
+
+#[test]
 fn a_result_after_a_stop_says_the_turn_was_stopped_and_no_line_stays_held() {
     let mut reader = Reader::default();
     let failed = json!({ "type": "result", "subtype": "error_during_execution", "is_error": true });
@@ -438,7 +464,7 @@ fn initialization_uses_distinct_resolved_ids_not_picker_aliases() {
     use rig_harness::rig_core::completion::Effort;
     let response = json!({"subtype":"success", "response":{"models":[
         {"value":"default", "resolvedModel":"claude-opus-99-1"},
-        {"value":"opus", "resolvedModel":"claude-opus-99-1", "supportedEffortLevels":["high", "high", "future", "max"]},
+        {"value":"opus", "resolvedModel":"claude-opus-99-1", "supportsFastMode":true, "supportedEffortLevels":["high", "high", "future", "max"]},
         {"value":"sonnet"},
         {"value":"claude-test", "resolvedModel":null, "supportsEffort":false, "supportedEffortLevels":["high"]},
         {"resolvedModel":"claude-bad/id"}, {"resolvedModel":"--help"}, {}, null
@@ -452,6 +478,7 @@ fn initialization_uses_distinct_resolved_ids_not_picker_aliases() {
         Some(&[Effort::High, Effort::Max][..])
     );
     assert_eq!(other.reasoning.levels(), Some(&[][..]));
+    assert_eq!((opus.fast, other.fast), (true, false));
     assert!(
         super::models_from_init(&json!({"subtype":"error", "response":response.get("response")}))
             .is_empty()

@@ -79,6 +79,8 @@ pub(crate) struct Listed {
     pub context_window: Option<u32>,
     /// The reasoning efforts the program reports for it.
     pub reasoning: ReasoningSupport,
+    /// Whether the program says it can answer faster, at a higher price.
+    pub fast: bool,
 }
 
 impl Listed {
@@ -90,6 +92,7 @@ impl Listed {
             name: None,
             context_window: None,
             reasoning: ReasoningSupport::Unknown { default: None },
+            fast: false,
         }
     }
 }
@@ -141,6 +144,8 @@ pub(crate) fn blocks(parts: &[Part], image: impl Fn(&str, &str) -> Value) -> Vec
 pub(crate) struct Prompt {
     pub parts: Vec<Part>,
     pub effort: Option<Effort>,
+    /// Whether to answer faster, at a higher price.
+    pub fast: bool,
 }
 
 /// A user message for the turn a harness is answering, sent while a tool
@@ -457,6 +462,8 @@ pub(crate) enum Event {
     Metered { usage: Usage, total: u64 },
     /// Context window metrics reported at runtime by a harness.
     Context(ContextSnapshot),
+    /// Fast mode was asked for and is not on, and why.
+    Slow(String),
     /// A native checkpoint changed the harness's replay history.
     Compacted,
     /// The program's own name for the session it saves, with which a
@@ -493,6 +500,8 @@ pub(crate) struct Launch<'a> {
     pub model: &'a str,
     /// The reasoning effort asked for, if any.
     pub effort: Option<Effort>,
+    /// Whether to answer faster, at a higher price.
+    pub fast: bool,
     /// Lazy loopback MCP server host for harnesses that reach Rig's tools over MCP.
     pub mcp: &'a McpHost,
     /// Rig's tools for this session.
@@ -541,8 +550,8 @@ pub(crate) trait Harness: Send + Sync + 'static {
         true
     }
 
-    /// Whether the running program can apply a different reasoning effort on
-    /// the next prompt without restarting the session.
+    /// Whether the running program can apply a different reasoning effort or
+    /// speed on the next prompt without restarting the session.
     fn changes_effort(&self) -> bool {
         false
     }

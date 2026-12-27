@@ -25,8 +25,8 @@ use std::time::Duration;
 use base64::Engine;
 use rig_harness::prelude::{Notice, Processes};
 use rig_harness::rig_core::completion::{
-    AssistantContent, CompletionRequest, Effort, FinishReason, Message, Reasoning, ToolDefinition,
-    UnsupportedOption, Usage,
+    AssistantContent, CompletionRequest, Effort, FinishReason, Message, Reasoning, ServiceTier,
+    ToolDefinition, UnsupportedOption, Usage,
 };
 use rig_harness::rig_core::conversation::STOPPED;
 use rig_harness::rig_core::effect::{self, EffectKind, FamilyDescriptor, HandlerDescriptor};
@@ -354,6 +354,15 @@ impl Bridge {
         }
     }
 
+    /// Tells the user `note`, and keeps it for `/bridge`.
+    fn warn(&self, vendor: Vendor, model: &str, note: String) {
+        self.signal(BridgeSignal::Notice {
+            notice: Notice::warn(None, format!("rig-bridge ({vendor}/{model}): {note}")),
+            release: None,
+        });
+        self.record_note(vendor, note);
+    }
+
     fn record_note(&self, vendor: Vendor, note: String) {
         lock(&self.stats).entry(vendor).or_default().last_note = Some(note);
     }
@@ -419,6 +428,7 @@ struct Setup {
     program: PathBuf,
     model: String,
     effort: Option<Effort>,
+    fast: bool,
     system: String,
     tools: Arc<[Arc<ToolDefinition>]>,
 }
@@ -426,10 +436,10 @@ struct Setup {
 impl Setup {
     /// Whether a session with this setup can serve `other`: the same in
     /// all but the tools (which a running harness can be given anew) and,
-    /// when `changes_effort` is true, the reasoning effort.
+    /// when `changes_effort` is true, the reasoning effort and speed.
     fn fits(&self, other: &Self, changes_effort: bool) -> bool {
         (&self.program, &self.model, &self.system) == (&other.program, &other.model, &other.system)
-            && (changes_effort || self.effort == other.effort)
+            && (changes_effort || (self.effort, self.fast) == (other.effort, other.fast))
     }
 
     /// The digest of the tools' names, descriptions, and schemas, for the
@@ -457,6 +467,8 @@ pub(crate) struct Model {
     pub model: String,
     /// The model's catalog input limit, when known.
     pub context_limit: Option<u32>,
+    /// Whether the program offers fast mode for the model.
+    pub fast: bool,
 }
 
 impl Serve for Model {
@@ -550,6 +562,7 @@ impl Serve for Model {
         let EffectKind::Completion { request, .. } = kind else {
             return Vec::new();
         };
+        let tier = request.options.service_tier;
         let budgeted = matches!(request.options.reasoning, Some(Reasoning::Budget { .. }));
         [
             ("temperature", request.temperature.is_some()),
@@ -557,6 +570,10 @@ impl Serve for Model {
             ("tool_choice", request.tool_choice.is_some()),
             ("output_schema", request.output_schema.is_some()),
             ("reasoning", budgeted),
+            (
+                "service_tier",
+                tier.is_some_and(|tier| !self.fast || tier != ServiceTier::Priority),
+            ),
         ]
         .into_iter()
         .filter_map(|(option, set)| set.then_some(option))
@@ -565,7 +582,10 @@ impl Serve for Model {
                 option,
                 self.vendor.as_str(),
                 self.model.clone(),
-                "the program takes no such option",
+                match option {
+                    "service_tier" => "the program offers no such speed for this model",
+                    _ => "the program takes no such option",
+                },
             )
         })
         .collect()
@@ -600,6 +620,7 @@ impl Model {
                 Some(Reasoning::Effort(effort)) => Some(effort),
                 _ => None,
             },
+            fast: request.options.service_tier == Some(ServiceTier::Priority),
             system,
             tools: request.tools.iter().cloned().collect(),
         };
@@ -698,14 +719,7 @@ impl Model {
         let (health, cache_note) = session.cache_health.observe(session.prompts, &finish.usage);
         session.cache_health = health;
         if let Some(note) = cache_note {
-            self.bridge.record_note(self.vendor, note.clone());
-            self.bridge.signal(BridgeSignal::Notice {
-                notice: Notice::warn(
-                    None,
-                    format!("rig-bridge ({}/{}): {note}", self.vendor, self.model),
-                ),
-                release: None,
-            });
+            self.bridge.warn(self.vendor, &self.model, note);
         }
         session.seen = history;
         session.last_reply = Replied::Whole(said.unwrap_or_default());
@@ -732,6 +746,7 @@ impl Model {
                 }
                 if is_prompt {
                     session.setup.effort = setup.effort;
+                    session.setup.fast = setup.fast;
                 }
                 // The harness is told of other tools before it goes on, or is
                 // ended when it cannot take them.
@@ -829,6 +844,7 @@ impl Model {
             system: &system,
             model: &setup.model,
             effort: setup.effort,
+            fast: setup.fast,
             mcp: &self.bridge.mcp,
             tools: &setup.tools,
         })?;
@@ -1177,6 +1193,7 @@ impl Session {
                 .send(Prompt {
                     parts: asked,
                     effort: self.setup.effort,
+                    fast: self.setup.fast,
                 })
                 .map_err(|_| "the harness is gone".to_owned())
         } else {
@@ -1230,6 +1247,7 @@ impl Session {
                         self.compacted = true;
                         bridge.record_note(self.vendor, "native compaction changed the session; next request will replay Rig's history".to_owned());
                     }
+                    Some(Event::Slow(why)) => bridge.warn(self.vendor, &self.setup.model, why),
                     Some(Event::Began) => settle = settle.began(Instant::now()),
                     Some(Event::Saved(name)) => self.saved = Some(name),
                     Some(Event::Metered {usage: counted, total}) => {

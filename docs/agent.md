@@ -68,7 +68,7 @@ plugins you have on provide.
 | --- | --- | --- |
 | `/help` | Lists the commands | |
 | `/login`, `/logout` | Sign in, save or remove an API key | [Models](agent/models.md#api-keys) |
-| `/model`, `/effort` | Pick a model and its reasoning setting | [Models](agent/models.md) |
+| `/model`, `/effort`, `/fast` | Pick a model, its reasoning setting and fast mode | [Models](agent/models.md) |
 | `/usage` | Break down tokens and cost | [Terminal view](agent/terminal.md#the-status-line) |
 | `/new`, `/quit`, `/name` | Start, end or name a session | [Sessions](agent/sessions.md) |
 | `/resume` | List earlier sessions and resume one | [Sessions](agent/sessions.md) |

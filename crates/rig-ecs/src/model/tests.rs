@@ -67,6 +67,7 @@ fn each_settings_event_can_be_triggered_by_reflection() {
     let events = [
         TypeId::of::<SetSetting<ReasoningSetting>>(),
         TypeId::of::<SetSetting<CacheSetting>>(),
+        TypeId::of::<SetSetting<FastSetting>>(),
     ];
     for event in events {
         assert!(registry.get_type_data::<ReflectEvent>(event).is_some());

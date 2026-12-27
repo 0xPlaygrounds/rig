@@ -674,10 +674,12 @@ impl Messages {
             .is_some_and(serde_json::Value::is_object);
         let fine_grained = !request.tools.is_empty()
             && self.tool_input_streaming == ToolInputStreaming::BetaHeader;
+        let fast = body.get("speed").and_then(serde_json::Value::as_str) == Some("fast");
         let mut betas = self.provider.betas.clone();
         for (needed, flag) in [
             (binding, THINKING_BINDING_BETA),
             (fine_grained, FINE_GRAINED_TOOL_STREAMING_BETA),
+            (fast, super::extension::FAST_MODE_BETA),
         ] {
             if needed && !betas.iter().any(|beta| beta == flag) {
                 betas.push(flag.to_owned());

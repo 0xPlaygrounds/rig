@@ -16,7 +16,7 @@ use rig_core::streaming::{Part, PartKind, StreamEvent, parse_partial_arguments};
 use rig_memory::Anchor;
 use serde::{Deserialize, Serialize};
 
-use super::model::{CacheSetting, ReasoningSetting};
+use super::model::{CacheSetting, FastSetting, ReasoningSetting};
 use super::session_log::{ReflectSaved, Reset, save_discarded};
 use super::stage::moved;
 use super::turn::{NO_MODEL, Recovery, start_turn};
@@ -56,6 +56,7 @@ use super::turn::{NO_MODEL, Recovery, start_turn};
     Conversation,
     ReasoningSetting,
     CacheSetting,
+    FastSetting,
     LastUsage,
     SystemPrompt,
     ToolAccess

@@ -10,7 +10,7 @@ use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 use rig_core::catalog::{Connector, ModelSpec, UnknownCache, UnknownReasoning};
 use rig_core::completion::{
-    CacheRetention, CompletionRequest, GenerationOptions, Reasoning, UnsupportedOption,
+    CacheRetention, CompletionRequest, GenerationOptions, Reasoning, ServiceTier, UnsupportedOption,
 };
 use rig_core::effect::EffectKind;
 use rig_core::providers::registry::ConnectError;
@@ -214,6 +214,21 @@ pub struct ReasoningSetting(pub Option<Reasoning>);
 #[reflect(opaque, Component, Saved, Default, Clone, Serialize, Deserialize)]
 pub struct CacheSetting(pub Option<CacheRetention>);
 
+/// Whether each request asks for faster, dearer processing
+/// ([`ServiceTier::Priority`]). Off for a new agent, whoever made it. It
+/// never changes in place. Saved with the session.
+#[derive(
+    Component, Reflect, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+#[component(immutable)]
+#[reflect(opaque, Component, Saved, Default, Clone, Serialize, Deserialize)]
+pub struct FastSetting(pub bool);
+
+/// A text that turns fast mode neither on nor off.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("fast mode is `on` or `off`, not `{0}`")]
+pub struct UnknownFast(pub String);
+
 /// Who made a model or reasoning choice, which says whether it outlives
 /// the run.
 #[derive(Reflect, Clone, Copy, Debug, PartialEq, Eq)]
@@ -240,7 +255,7 @@ pub struct SetModel {
 }
 
 /// A setting of an agent sent with each request, which its model may refuse:
-/// [`ReasoningSetting`] or [`CacheSetting`]. The default leaves it to the
+/// [`ReasoningSetting`], [`CacheSetting`] or [`FastSetting`]. The default leaves it to the
 /// provider or the agent, and stays even on a model that refuses it.
 pub trait ModelSetting:
     Component<Mutability = Immutable> + Copy + Default + PartialEq + Debug
@@ -297,6 +312,34 @@ impl ModelSetting for CacheSetting {
 
     fn label(self, spec: &ModelSpec, subagent: bool) -> String {
         spec.cache_label_of(self.0, subagent)
+    }
+}
+
+impl ModelSetting for FastSetting {
+    const LABEL: &'static str = "Fast mode";
+    type Unknown = UnknownFast;
+
+    fn parse(_: &ModelSpec, text: &str) -> Result<Self, UnknownFast> {
+        match text.trim() {
+            "on" => Ok(Self(true)),
+            "off" => Ok(Self(false)),
+            other => Err(UnknownFast(other.to_owned())),
+        }
+    }
+
+    fn refusal(self, connection: &Connection) -> Option<UnsupportedOption> {
+        connection.refuses_tier(self.tier())
+    }
+
+    fn label(self, _: &ModelSpec, _: bool) -> String {
+        (if self.0 { "on" } else { "off" }).to_owned()
+    }
+}
+
+impl FastSetting {
+    /// The tier a request asks for.
+    pub(crate) fn tier(self) -> Option<ServiceTier> {
+        self.0.then_some(ServiceTier::Priority)
     }
 }
 
@@ -515,6 +558,15 @@ impl Connection {
     /// says with nothing sent. `None` when it takes it or `cache` is `None`.
     pub(crate) fn refuses_cache(&self, cache: Option<CacheRetention>) -> Option<UnsupportedOption> {
         self.refusal(GenerationOptions::default().cache(cache?), "cache")
+    }
+
+    /// Why this model cannot take `tier`, as [`Self::refuses_cache`] says of
+    /// a cache retention.
+    pub(crate) fn refuses_tier(&self, tier: Option<ServiceTier>) -> Option<UnsupportedOption> {
+        self.refusal(
+            GenerationOptions::default().service_tier(tier?),
+            "service_tier",
+        )
     }
 }
 

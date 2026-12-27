@@ -114,6 +114,7 @@ pub(crate) fn prompt_with_effort(text: &str, effort: Option<Effort>) -> Prompt {
     Prompt {
         parts: vec![Part::text(text)],
         effort,
+        fast: false,
     }
 }
 

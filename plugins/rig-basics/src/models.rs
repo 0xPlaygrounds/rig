@@ -51,9 +51,9 @@ mod tui;
 
 /// Gives the agent the user talks to the model `--model` names, or no
 /// model when the catalog lists none by that name, else the [`FirstPick`]
-/// when it has none, and adds `/model`, `/effort` and `/cache`, each a picker
+/// when it has none, and adds `/model`, `/effort`, `/cache` and `/fast`, each a picker
 /// without arguments; with the `tui` feature, each agent's status line
-/// shows its model, reasoning and cache retention settings.
+/// shows its model, reasoning and cache retention settings, and fast mode.
 #[derive(Default)]
 pub struct ModelsPlugin;
 
@@ -74,6 +74,11 @@ impl Plugin for ModelsPlugin {
             "cache",
             "Pick the prompt-cache retention, or set it with /cache <default|off|short|long|duration>",
             set::<CacheSetting>,
+        )
+        .add_command(
+            "fast",
+            "Faster answers at a higher price, on a model that offers them: /fast <on|off>",
+            set::<FastSetting>,
         )
         .init_resource::<TypedChoices>()
         .add_systems(First, choose_invoked_model);
@@ -416,7 +421,7 @@ fn model(
     });
 }
 
-/// `/effort <setting>` or `/cache <setting>` sets the agent's setting `S`, as
+/// `/effort`, `/cache` or `/fast` with a setting sets the agent's setting `S`, as
 /// its model reads the text ([`ModelSetting::parse`]); without arguments, a
 /// picker lets the user pick one. Refused without a model.
 fn set<S: pick::PickSetting>(

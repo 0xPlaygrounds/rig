@@ -183,6 +183,18 @@ impl PickSetting for ReasoningSetting {
     }
 }
 
+impl PickSetting for FastSetting {
+    fn picker(spec: &ModelSpec, _: bool) -> Picker {
+        Picker {
+            items: vec![
+                PickItem::new("on: faster, at a higher price", "fast on"),
+                PickItem::new("off", "fast off"),
+            ],
+            ..Picker::new(format!("Fast mode for {}", spec.display_name))
+        }
+    }
+}
+
 impl PickSetting for CacheSetting {
     fn picker(spec: &ModelSpec, subagent: bool) -> Picker {
         let item = |choice| {

@@ -547,6 +547,7 @@ fn extract(
         setting(keys, world.get::<ModelChoice>(agent))?,
         setting(keys, world.get::<ReasoningSetting>(agent))?,
         setting(keys, world.get::<CacheSetting>(agent))?,
+        setting(keys, world.get::<FastSetting>(agent))?,
         setting(keys, world.get::<SystemPrompt>(agent))?,
     ]
     .into_iter()
