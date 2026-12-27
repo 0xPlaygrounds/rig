@@ -24,6 +24,11 @@ fn paused(name: &str) -> Run {
     run
 }
 
+/// Whether one turn ended, as stopped.
+fn stopped_once(run: &mut Run) -> bool {
+    matches!(run.turns().as_slice(), [how] if how.starts_with("stopped"))
+}
+
 #[test]
 fn a_it_goes_on_when_the_user_says_so() {
     let mut run = every_two("p13-a").start();
@@ -82,7 +87,7 @@ fn c_the_users_stop_ends_the_turn() {
     run.stop();
     assert!(run.questions().is_empty());
     assert_eq!(run.asked("own").len(), 2);
-    assert!(run.turns().iter().all(|how| how.starts_with("stopped")));
+    assert!(stopped_once(&mut run));
     run.say("what do you have?");
     let asked = run.last_asked("own");
     assert_eq!(run.asked("own").len(), 3);
@@ -96,7 +101,7 @@ fn c_the_answer_stop_does_the_same() {
     run.choose("Stop");
     assert!(run.questions().is_empty() && !run.busy());
     assert_eq!(run.asked("own").len(), 2);
-    assert!(run.turns().iter().all(|how| how.starts_with("stopped")));
+    assert!(stopped_once(&mut run));
     let conversation = run.conversation();
     assert_eq!(count(&conversation, "first text"), 1);
     assert_eq!(count(&conversation, "second text"), 1);
@@ -130,7 +135,7 @@ fn nobody_there_stops_it_and_says_why() {
     assert!(run.questions().is_empty() && !run.busy());
     assert_eq!(run.asked("own").len(), 2);
     assert_eq!(run.told("nobody is there"), 1);
-    assert!(run.turns().iter().all(|how| how.starts_with("stopped")));
+    assert!(stopped_once(&mut run));
 }
 
 #[test]
