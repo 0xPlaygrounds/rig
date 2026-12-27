@@ -10,7 +10,6 @@ mod menu;
 mod pipeline;
 mod plugin;
 mod roster;
-pub mod script;
 mod sentences;
 mod tools;
 pub mod trace;

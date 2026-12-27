@@ -1,6 +1,7 @@
 //! A setting that cannot be used is refused and named, never replaced by
 //! another one.
 use super::*;
+use rig_harness_test_support::scratch_home;
 use rig_tui::{CommandPrefix, KeyHint, KeyPress};
 
 /// An app with the terminal view, `settings` as `[voice]` and `prefix` as
@@ -50,16 +51,23 @@ fn hints(app: &mut App) -> Vec<&'static str> {
 
 #[test]
 fn an_unknown_provider_opens_nothing_and_is_named() {
-    // A script, so an opened session dials nobody.
-    let script = |provider: Option<&str>| VoiceSettings {
+    // A clip that is not there, so an opened session ends before it dials.
+    let clip = |provider: Option<&str>| VoiceSettings {
         provider: provider.map(str::to_owned),
-        script: Some("missing.jsonl".into()),
+        clip: Some("missing.wav".into()),
         ..VoiceSettings::default()
     };
+    let home = scratch_home("voice-providers");
+    let keys = home.root().join("auth/keys");
+    std::fs::create_dir_all(&keys).expect("a home");
+    for provider in ["openai", "gemini"] {
+        let file = keys.join(format!("{provider}.json"));
+        std::fs::write(file, r#"{"key":"none"}"#).expect("a key");
+    }
     let boss = |app: &mut App| {
         spawn_root(app.world_mut(), ORCHESTRATOR_ID.clone());
     };
-    let (mut app, _) = started(script(Some("gemni")), None);
+    let (mut app, _) = started(clip(Some("gemni")), None);
     app.world_mut().resource_mut::<VoiceWanted>().open = true;
     reconcile(app.world_mut());
     assert!(app.world().resource::<Live>().session.is_none());
@@ -68,7 +76,8 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
     assert!(said.contains("`gemni`"), "{said}");
 
     for (named, provider) in [(None, Provider::OpenAi), (Some("google"), Provider::Gemini)] {
-        let (mut app, _) = started(script(named), None);
+        let (mut app, _) = started(clip(named), None);
+        app.insert_resource(RigHome(home.clone()));
         app.world_mut().resource_mut::<VoiceWanted>().open = true;
         reconcile(app.world_mut());
         // There is nobody to call without 33.

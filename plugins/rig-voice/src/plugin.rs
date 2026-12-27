@@ -62,9 +62,6 @@ pub struct VoiceSettings {
     pub clip: Option<PathBuf>,
     /// Private directory for a spoken test with `examples/caller`, no devices.
     pub wire: Option<PathBuf>,
-    /// A script in the live model's place, for tests: no provider is dialed
-    /// and no key is needed. See the crate's `script` module.
-    pub script: Option<PathBuf>,
     /// Keep the debug trace, `voice/debug.jsonl` in the session's
     /// directory. On unless set to false.
     pub debug: Option<bool>,
@@ -458,11 +455,7 @@ fn reconcile(world: &mut World) {
     let model = model
         .clone()
         .unwrap_or_else(|| provider.default_model().to_owned());
-    let key = match settings.script {
-        Some(_) => Ok(String::new()),
-        None => api_key(&home, provider),
-    };
-    let opened = key.and_then(|key| {
+    let opened = api_key(&home, provider).and_then(|key| {
         let instructions = instructions(world, me, settings.instructions.as_deref());
         let gate = settings.gate.unwrap_or(DEFAULT_GATE);
         let voice = settings
@@ -486,10 +479,9 @@ fn reconcile(world: &mut World) {
             key,
             instructions,
             tools: tools::definitions(),
-            source: match (&settings.script, &settings.wire, &settings.clip) {
-                (Some(script), _, _) => Source::Script(script.clone()),
-                (_, Some(dir), _) => Source::Wire(dir.join("operator.sock")),
-                (_, _, Some(clip)) => Source::Clip(clip.clone()),
+            source: match (&settings.wire, &settings.clip) {
+                (Some(dir), _) => Source::Wire(dir.join("operator.sock")),
+                (_, Some(clip)) => Source::Clip(clip.clone()),
                 _ => Source::Microphone,
             },
             wire_out: settings.wire.as_ref().map(|dir| dir.join("caller.sock")),

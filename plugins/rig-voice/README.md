@@ -316,7 +316,7 @@ terminal keeps its existing shared editor.
 On Unix, two live providers can talk without microphones or speakers. Both
 sessions incur provider charges. Use a **private** test home and a fresh,
 short, absolute directory (mode 0700) for the two sockets. Set `[voice]`
-`wire = "/absolute/dir"` in that home's settings, with no `script` configured.
+`wire = "/absolute/dir"` in that home's settings.
 Start Rig, turn voice on, and wait for `● mic` before starting the caller.
 The caller reads only its provider's key environment variable. For example,
 from the plugin directory:
