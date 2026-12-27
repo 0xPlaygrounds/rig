@@ -77,6 +77,8 @@ pub enum SignInFault {
     Malformed,
     /// This target cannot sign in that way.
     Unsupported,
+    /// The listener for the browser's callback ended without an answer.
+    Stopped,
 }
 
 /// Why there is no credential to send a request with.

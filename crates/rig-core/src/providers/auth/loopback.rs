@@ -206,13 +206,16 @@ impl Listener {
     ///
     /// # Errors
     ///
-    /// [`AuthError::SignIn`] when the provider refused the sign-in or the
-    /// deadline passed, and [`AuthError::Io`] when the listener failed or its
-    /// thread ended without an answer.
+    /// [`AuthError::SignIn`] when the provider refused the sign-in, the
+    /// deadline passed or the listener's thread ended without an answer, and
+    /// [`AuthError::Io`] when the listener failed.
     pub async fn code(self) -> Result<Received, AuthError> {
-        self.callback
-            .await
-            .map_err(|_| io::Error::other("the sign-in listener stopped unexpectedly"))?
+        self.callback.await.map_err(|_| {
+            AuthError::sign_in(
+                SignInFault::Stopped,
+                "the sign-in listener stopped unexpectedly",
+            )
+        })?
     }
 }
 

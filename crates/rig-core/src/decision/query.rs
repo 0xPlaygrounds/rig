@@ -279,6 +279,7 @@ fn refused_error() -> ProviderError {
     ProviderError::response(Refused, "question refused")
 }
 
+// The cause stays out: a serde error can quote the value the provider sent.
 fn decode_choice_value<T: DeserializeOwned>(value: &ChoiceValue) -> Result<T, ProviderError> {
     serde_json::from_value(value.to_json_value())
         .map_err(|_| ProviderError::request("choice value failed to decode into target type"))
