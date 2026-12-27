@@ -194,12 +194,14 @@ fn a_reader_refuses_media_that_does_not_fit_and_an_end_out_of_place() {
         entry(Up, "close"),
         end(Down),
     ];
-    assert_eq!(link(&whole).check(), Ok(()));
+    link(&whole).check().expect("a whole tape");
 
     let refused = |tape: &[Entry], why: &str| {
         let checked = link(tape).check();
         assert!(
-            checked.as_ref().is_err_and(|error| error.contains(why)),
+            checked
+                .as_ref()
+                .is_err_and(|error| error.to_string().contains(why)),
             "{checked:?} / {why}"
         );
     };
@@ -285,7 +287,9 @@ fn a_reader_refuses_media_that_does_not_fit_and_an_end_out_of_place() {
         refused(&[entry(Down, "open"), close], "payload");
     }
     let said = entry(Down, "close:1000:{\"why\": \"done\"}");
-    assert_eq!(link(&[entry(Down, "open"), said]).check(), Ok(()));
+    link(&[entry(Down, "open"), said])
+        .check()
+        .expect("a close reason with no payload");
 
     assert!(HEARD.is(&json!({"ready": {}})) && !HEARD.is(&json!({"type": "ready"})));
 }

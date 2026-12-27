@@ -82,6 +82,12 @@ pub struct ResponsesWebSocketErrorEvent {
     pub error: ResponsesWebSocketErrorPayload,
 }
 
+impl std::fmt::Display for ResponsesWebSocketErrorEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.error.fmt(f)
+    }
+}
+
 /// The event kind for an OpenAI WebSocket protocol error.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ResponsesWebSocketErrorEventKind {
@@ -101,6 +107,17 @@ pub struct ResponsesWebSocketErrorPayload {
     /// Any extra fields supplied by the provider.
     #[serde(flatten, default)]
     pub extra: Map<String, Value>,
+}
+
+impl std::fmt::Display for ResponsesWebSocketErrorPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (&self.code, &self.message) {
+            (Some(code), Some(message)) => write!(f, "{code}: {message}"),
+            (None, Some(message)) => f.write_str(message),
+            (Some(code), None) => f.write_str(code),
+            (None, None) => f.write_str("OpenAI websocket error"),
+        }
+    }
 }
 
 /// The optional `response.done` event emitted by OpenAI WebSocket mode.

@@ -1,6 +1,6 @@
 //! The user's settings for plugins: `RIG_HOME/settings.toml`, one table
 //! per plugin, beside the `[plugins]` table that says which run
-//! ([`config`](crate::harness_protocol::config)). A plugin names its table and a type that reads it, and gets
+//! ([`config`]). A plugin names its table and a type that reads it, and gets
 //! that type as a resource, its `Default` where the user set nothing. A
 //! table that does not read as the type refuses the run, naming the file,
 //! the table and the key, as does a file that is not TOML or cannot be
