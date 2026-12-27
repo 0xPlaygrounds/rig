@@ -2431,7 +2431,6 @@ dependencies = [
  "bevy_material",
  "bevy_math",
  "bevy_mesh",
- "bevy_picking",
  "bevy_platform",
  "bevy_ptr",
  "bevy_reflect",
@@ -3016,7 +3015,6 @@ dependencies = [
  "bevy_input_focus",
  "bevy_log",
  "bevy_math",
- "bevy_picking",
  "bevy_platform",
  "bevy_reflect",
  "bevy_sprite",
@@ -3032,7 +3030,6 @@ dependencies = [
  "taffy",
  "thiserror 2.0.21",
  "tracing",
- "uuid",
 ]
 
 [[package]]
@@ -4334,397 +4331,6 @@ dependencies = [
  "objc2-core-audio",
  "objc2-core-audio-types",
  "objc2-core-foundation",
-]
-
-[[package]]
-name = "corpus-base"
-version = "0.0.0"
-dependencies = [
- "async-channel",
- "base64 0.23.1",
- "bevy",
- "bevy_app",
- "bevy_ecs",
- "bevy_log",
- "bevy_reflect",
- "bevy_tasks",
- "bevy_time",
- "chrono",
- "corpus-ho",
- "corpus-shared",
- "futures",
- "glob",
- "http",
- "libc",
- "opentelemetry 0.32.0",
- "opentelemetry-otlp",
- "opentelemetry_sdk 0.32.1",
- "rig-basics",
- "rig-cassette",
- "rig-core",
- "rig-defaults-test-support",
- "rig-ecs",
- "rig-harness",
- "rig-harness-test-support",
- "rig-http",
- "rig-memory",
- "rig-reqwest",
- "rig-tools",
- "rig-tui",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "serde_yaml",
- "toml",
- "uuid",
-]
-
-[[package]]
-name = "corpus-ct"
-version = "0.0.0"
-dependencies = [
- "async-channel",
- "bevy_ecs",
- "bevy_reflect",
- "bevy_tasks",
- "futures",
- "glob",
- "image",
- "libc",
- "regex",
- "rig-basics",
- "rig-core",
- "rig-defaults-test-support",
- "rig-harness",
- "rig-harness-test-support",
- "rig-tui",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "unicode-width",
-]
-
-[[package]]
-name = "corpus-fh"
-version = "0.0.0"
-dependencies = [
- "argon2",
- "async-channel",
- "bevy_ecs",
- "bevy_reflect",
- "bevy_tasks",
- "chrono",
- "corpus-shared",
- "futures",
- "glob",
- "regex",
- "rig-basics",
- "rig-cassette",
- "rig-core",
- "rig-defaults-test-support",
- "rig-harness",
- "rig-harness-test-support",
- "rig-memory",
- "rig-tools",
- "rig-tui",
- "ring",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "similar 3.2.1",
- "toml",
-]
-
-[[package]]
-name = "corpus-ho"
-version = "0.0.0"
-dependencies = [
- "async-channel",
- "bevy_ecs",
- "bevy_log",
- "bevy_reflect",
- "bevy_tasks",
- "bevy_time",
- "chrono",
- "corpus-shared",
- "futures",
- "futures-timer",
- "glob",
- "regex",
- "rig-basics",
- "rig-core",
- "rig-defaults-test-support",
- "rig-harness",
- "rig-harness-test-support",
- "rig-memory",
- "rig-tools",
- "rig-tui",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "similar 3.2.1",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "corpus-library"
-version = "0.0.0"
-dependencies = [
- "rig-core",
- "rig-harness",
- "rig-harness-protocol",
- "rig-harness-test-support",
- "rig-memory",
- "rig-tools",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "corpus-oc"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "bevy_ecs",
- "bevy_log",
- "bevy_reflect",
- "bevy_tasks",
- "bevy_time",
- "chrono",
- "corpus-shared",
- "flate2",
- "futures",
- "glob",
- "image",
- "quick-xml 0.41.0",
- "regex",
- "reqwest 0.13.5",
- "rig-basics",
- "rig-cassette",
- "rig-core",
- "rig-defaults-test-support",
- "rig-harness",
- "rig-harness-test-support",
- "rig-reqwest",
- "rig-tui",
- "rusqlite",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "similar 3.2.1",
- "tar",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "corpus-rf-01"
-version = "0.0.0"
-dependencies = [
- "futures",
- "rig-agent",
- "rig-core",
- "rig-memory",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "corpus-rf-02"
-version = "0.0.0"
-dependencies = [
- "futures",
- "rig-agent",
- "rig-core",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "corpus-rf-03"
-version = "0.0.0"
-dependencies = [
- "bevy_ecs",
- "bevy_reflect",
- "rig-basics",
- "rig-core",
- "rig-defaults-test-support",
- "rig-harness",
- "rig-harness-test-support",
- "rig-tui",
- "schemars 1.2.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "corpus-rf-04"
-version = "0.0.0"
-dependencies = [
- "bevy_ecs",
- "bevy_reflect",
- "glob",
- "regex",
- "rig-basics",
- "rig-core",
- "rig-defaults-test-support",
- "rig-harness",
- "rig-harness-test-support",
- "schemars 1.2.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "corpus-rf-05"
-version = "0.0.0"
-dependencies = [
- "bevy_ecs",
- "bevy_reflect",
- "rig-basics",
- "rig-core",
- "rig-harness",
- "rig-tui",
- "schemars 1.2.1",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "corpus-rf-06"
-version = "0.0.0"
-dependencies = [
- "base64 0.23.1",
- "futures",
- "prost",
- "rig-agent",
- "rig-core",
- "rig-gemini-grpc",
- "rig-memory",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
- "tonic",
- "tonic-prost",
-]
-
-[[package]]
-name = "corpus-rf-07"
-version = "0.0.0"
-dependencies = [
- "futures",
- "rig-agent",
- "rig-cassette",
- "rig-core",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "corpus-rf-08"
-version = "0.0.0"
-dependencies = [
- "futures",
- "rig-agent",
- "rig-core",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
- "tokio",
-]
-
-[[package]]
-name = "corpus-shared"
-version = "0.0.0"
-dependencies = [
- "bevy_ecs",
- "bevy_log",
- "bevy_reflect",
- "glob",
- "regex",
- "rig-basics",
- "rig-core",
- "rig-defaults-test-support",
- "rig-harness",
- "rig-harness-test-support",
- "rig-tools",
- "rig-tui",
- "serde",
- "serde_json",
- "toml",
-]
-
-[[package]]
-name = "corpus-sn"
-version = "0.0.0"
-dependencies = [
- "bevy_ecs",
- "bevy_reflect",
- "bevy_tasks",
- "chrono",
- "corpus-base",
- "fastrand",
- "futures",
- "glob",
- "html5ever",
- "http",
- "ignore",
- "libc",
- "regex",
- "reqwest 0.13.5",
- "rig-basics",
- "rig-cassette",
- "rig-core",
- "rig-defaults-test-support",
- "rig-harness",
- "rig-harness-test-support",
- "rig-memory",
- "rig-tools",
- "rig-tui",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "serde_yaml",
- "similar 3.2.1",
- "tokio",
- "toml",
-]
-
-[[package]]
-name = "corpus-sp"
-version = "0.0.0"
-dependencies = [
- "bevy_ecs",
- "bevy_log",
- "bevy_reflect",
- "bevy_tasks",
- "chrono",
- "corpus-shared",
- "glob",
- "rig-basics",
- "rig-core",
- "rig-defaults-test-support",
- "rig-harness",
- "rig-harness-test-support",
- "rig-tui",
- "schemars 1.2.1",
- "serde",
- "serde_json",
- "serde_yaml",
- "toml",
- "toml_edit",
 ]
 
 [[package]]
@@ -6588,6 +6194,22 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "example_plugins"
+version = "0.0.0"
+dependencies = [
+ "bevy_ecs",
+ "bevy_reflect",
+ "bevy_tasks",
+ "rig-basics",
+ "rig-core",
+ "rig-defaults-test-support",
+ "rig-harness",
+ "rig-harness-test-support",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

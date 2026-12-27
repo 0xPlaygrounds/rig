@@ -60,7 +60,7 @@ pub fn assert_stages_ordered<M>(plugins: impl Plugins<M>) {
 /// [`assert_stages_ordered`] on `plugins`.
 ///
 /// ```ignore
-/// rig_defaults_test_support::stages_ordered_test!(PinnedNotesPlugin);
+/// rig_defaults_test_support::stages_ordered_test!(ConfirmShellPlugin);
 /// ```
 #[macro_export]
 macro_rules! stages_ordered_test {

@@ -1,0 +1,44 @@
+name: Kernel laws, fresh seeds
+# A search too long for a pull request, over seeds no run had before. A failure is a bug on main, or in a law. It fails this run and
+# blocks no merge; its summary names the seed and the shortest case that breaks
+# the law, and DEVELOPING.md says how to replay it.
+on:
+  schedule:
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      seeds:
+        description: How many seeds
+        default: "200000"
+      from:
+        description: The first seed; without one, the run number times how many
+        default: ""
+permissions:
+  contents: read
+jobs:
+  search:
+    if: github.event_name != 'schedule' || github.repository == '0xPlaygrounds/rig'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          nextest: "true"
+      # `shell: bash` gives pipefail, so a failed test fails the step.
+      - shell: bash
+        env:
+          RIG_LAWS_SEEDS: ${{ inputs.seeds || '200000' }}
+          FROM: ${{ inputs.from }}
+        run: |
+          # Ten digits at most, and none leading with 0, which bash reads as octal.
+          for number in "seeds=$RIG_LAWS_SEEDS" ${FROM:+"from=$FROM"}; do
+            [[ "$number" =~ ^(seeds=[1-9][0-9]{0,9}|from=(0|[1-9][0-9]{0,9}))$ ]] ||
+              { echo "::error::not a number to search with: $number"; exit 1; }
+          done
+          export RIG_LAWS_FROM="${FROM:-$((GITHUB_RUN_NUMBER * RIG_LAWS_SEEDS))}"
+          echo "$RIG_LAWS_SEEDS seeds from $RIG_LAWS_FROM" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo nextest run --locked --profile laws --cargo-profile laws -p rig-ecs --test laws 2>&1 | tee laws.log
+      - if: failure() && hashFiles('laws.log') != ''
+        run: |
+          { echo '```'; sed -n '/IN SHORT/,/^ *$/p' laws.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

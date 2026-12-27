@@ -112,8 +112,6 @@ members = [
     "crates/*",
     # The rig agent's plugin crates, built on rig-harness's public API.
     "plugins/*",
-    # The plugin corpus: plugins written to shape and prove the kernel.
-    "corpus/*",
     "crates/rig-cassette/tests/minimal",
     "examples/*",
     "xtask",
@@ -216,6 +214,15 @@ debug = false
 [profile.release]
 lto = true
 opt-level = "s"
+
+# The search of the kernel laws (rig-ecs's `laws` test): it plays thousands of
+# cases, so it is optimised, and keeps the checks of a dev build.
+[profile.laws]
+inherits = "release"
+lto = "off"
+opt-level = 2
+debug-assertions = true
+overflow-checks = true
 
 
 [workspace.package]

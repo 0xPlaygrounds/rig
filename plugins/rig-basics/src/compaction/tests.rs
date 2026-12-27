@@ -12,7 +12,8 @@ use rig_memory::CompactionSettings;
 use super::*;
 use crate::test_support::{need, notices};
 use rig_harness_test_support::{
-    Ended, MemoryStore, app_on, collect, commit_message, connect, log_ended, reply, run_until,
+    Ended, MemoryStore, app_on, collect, commit_message, connect, first_agent, log_ended, reply,
+    run_until,
 };
 
 mod pending;
@@ -480,4 +481,65 @@ fn reviewer_can_cancel_compaction() {
     compact(&mut app, &wakes, id, "", 1);
     assert!(!entries(app.world(), id).iter().any(holds_summary));
     assert!(notices(&app).iter().any(|n| n.contains("cancelled")));
+}
+
+/// Puts a note right after each summary a compaction spliced in, in the conversation and in the
+/// turn's request already built from it.
+fn note_after_summary(
+    mut changes: MessageReader<ConversationChanged>,
+    mut agents: Query<&mut Conversation>,
+    mut calls: Query<(&mut ModelRequest, &ForAgent), (Added<Admitted>, With<TurnCall>)>,
+) {
+    let by = || Author::plugin("working-set");
+    let note = || Entry::new(Message::user("WORKING_SET")).by(by());
+    for ConversationChanged { agent, change } in changes.read() {
+        let Some(summary) = summary_in(&change.change) else {
+            continue;
+        };
+        let Ok(mut conversation) = agents.get_mut(*agent) else {
+            continue;
+        };
+        let Some(at) = conversation.index_of(summary) else {
+            continue;
+        };
+        let summary = conversation.messages().get(at).cloned();
+        conversation.splice(at + 1..at + 1, [note()], by());
+        for (mut call, _) in calls.iter_mut().filter(|(_, of)| of.0 == *agent) {
+            let Some(history) = &mut call.history else {
+                continue;
+            };
+            let mut sent = history.messages().iter();
+            let at = sent.position(|sent| Some(sent) == summary.as_ref());
+            if let Some(at) = at {
+                history.splice(at + 1..at + 1, [note()], by());
+            }
+        }
+    }
+}
+
+/// A plugin that follows each summary with an entry of its own sees each compaction once: the
+/// entry is in the next request and the saved session once, and a restart adds no other.
+#[test]
+fn a_plugins_entry_after_the_summary_goes_in_once_across_a_restart() {
+    fn noting(app: &mut App) {
+        app.add_systems(AgentPass, note_after_summary.in_set(PrepareSystems::Edit));
+    }
+    let model = Model::from_stream_turns([reply("## Goal\nShip it."), reply("On it.")]);
+    let store = MemoryStore::default();
+    let (mut app, wakes) = start_with(&store, 100, noting);
+    let id = need!(agent(&mut app, &model, 200_000, turns(0, 4)));
+    compact(&mut app, &wakes, id, "", 1);
+    ask(&mut app, &wakes, id, "Go on.", 2);
+    let next = sent(&model).pop().unwrap_or_default();
+    let (summary, note) = (next.find("Ship it."), next.find("WORKING_SET"));
+    assert!(summary.is_some() && summary < note, "{next}");
+    assert_eq!(next.matches("WORKING_SET").count(), 1, "{next}");
+    app.update();
+    drop(app);
+
+    let (mut app, _wakes) = start_with(&store, 100, noting);
+    app.update();
+    let id = need!(first_agent(app.world_mut()));
+    let saved = serde_json::to_string(&entries(app.world(), id)).unwrap_or_default();
+    assert_eq!(saved.matches("WORKING_SET").count(), 1, "{saved}");
 }

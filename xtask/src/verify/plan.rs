@@ -181,7 +181,7 @@ fn builds(id: &str) -> Option<Vec<(String, Option<Features>)>> {
             out
         }
         "derive" => with(&["rig-derive"], &all),
-        "kernel-only" => with(&["rig-ecs"], &default),
+        "kernel-only" | "kernel-laws" => with(&["rig-ecs"], &default),
         "default-check" => with(
             &[
                 "rig",

@@ -17,10 +17,12 @@ change it or delete it as you like.
 2. `rig plugin new <name>` makes a plugin crate in `RIG_HOME/plugins/<name>`,
    with a working, commented slash command, and adds it to
    `[[plugins.extra]]` in `RIG_HOME/settings.toml`.
-3. Copy from working plugins in `corpus/` of that rig checkout (next to its
-   `crates/`), or `https://github.com/0xPlaygrounds/rig/tree/v<version>/corpus`
-   for a crates.io version: one plugin per module, `src/<plugin>.rs`, with its
-   tests in `src/<plugin>/tests.rs`.
+3. Copy from the small plugins in `examples/plugins/` of that rig checkout
+   (next to its `crates/`), or
+   `https://github.com/0xPlaygrounds/rig/tree/v<version>/examples/plugins` for a
+   crates.io version: one plugin per module, `src/<plugin>.rs`, with its tests
+   in `src/<plugin>/tests.rs`. Rig's own plugins, in `plugins/` beside it, use
+   the same API and are larger.
 4. `rig plugin check --build` builds the agent with the plugin, names
    systems that use the same data in no order, and fails on settings a
    start would refuse. `/reload` in the agent, or

@@ -47,11 +47,13 @@ same session; a failed build keeps the running agent. The agent guide's
 
 # Where the examples are
 
-- The [plugin corpus] holds many plugins written against this public API,
-  one per module, each with its tests in `<plugin>/tests.rs`. CI builds,
-  lints and tests every one, so they stay current.
+- The [example plugins] are three small plugins written as yours is, only
+  against this public API: one per module, each with a test in
+  `<plugin>/tests.rs` that runs a whole turn on a scripted model. CI builds,
+  lints and tests them, so they stay current. Start from the nearest one.
 - [`rig-basics`] holds the default plugins: the coding tools, approval,
-  compaction, subagents, sessions, models, `--print`.
+  compaction, subagents, sessions, models, `--print`. They are larger, and
+  use the same API.
 - The optional [`rig-plugins/inspect`] plugin adds an `inspect` tool that lists the
   reflected types of the running agent and what each plugin added.
 
@@ -79,7 +81,7 @@ fn remind(In(args): In<CommandArgs>, mut commands: Commands, mut notices: Messag
 }
 ```
 
-Examples: the scaffold `rig plugin new` writes, [session_goal].
+Examples: the scaffold `rig plugin new` writes, [fast] (`/fast [on|off]`).
 
 # A tool
 
@@ -97,9 +99,8 @@ footprint says what each call reads and writes, so calls on different things
 run side by side; a tool whose annotations say it only reads needs nothing
 more. Blocking work goes in [`blocking`].
 
-Examples: [word_count] (a small per-call tool, with a test that runs a scripted
-model's call), [git_history_tools] and [sql_query_tool] (larger per-call tools),
-[ask_user] (an open tool), [web_fetch] (a tool with a gate of its own).
+Examples: [coding_tools] (rig's own `read`, `edit`, `write` and `shell`, each
+built for its call), [watch] (an open tool whose agent is woken later).
 
 # Effects and stages
 
@@ -158,9 +159,9 @@ themselves: where two meant to be used together edit the same data in one
 phase, the later one depends on the earlier one's crate, orders against its
 set, and tests both in one app.
 
-Examples: [src_only_writes] (the plugin above, with its test),
-[confirm_destructive] (a gate that asks first), [loop_breaker] (a gate that
-counts), [output_truncate] (a reviewer), [few_shot_examples] (a `Prepare` edit).
+Examples: [confirm_shell] (a gate that asks first), [budget] (a gate that also stops
+turns), [check_writes] (a reviewer that holds a result while a command runs,
+then adds to it), [fast] (a `Prepare` edit).
 
 # Asking the user
 
@@ -173,7 +174,8 @@ a tree, shown folded. In a picker of several answered with its ticks, an
 unticked branch switches its items off, and none of their commands runs; an
 item picked by itself runs its command.
 
-Examples: [ask_user], [confirm_destructive], [approval_batching].
+Examples: [confirm_shell] (a question on a hold), [approval] (one question for
+the reasons of several plugins).
 
 # Messages, model requests and turns
 
@@ -187,7 +189,9 @@ request whole, and `request_mut()` edits them; it edits every other field,
 such as `max_tokens`, either way. A turn ends with a [`TurnOutcome`] the kernel
 proposes and a `Review` system may edit, hold or carry on.
 
-Examples: [model_router], [model_fallback], [auto_continue], [check_after_turn].
+Examples: [subagent_fallback] (sends a failed call again, and the rest of its
+turn, on another model), [watch] (a message that wakes an
+idle agent).
 
 # Settings and saved state
 
@@ -197,7 +201,8 @@ Examples: [model_router], [model_fallback], [auto_continue], [check_after_turn].
 across a restart, `/reload` and `/resume`; a resource says
 `#[reflect(Resource, Saved)]`.
 
-Examples: [loop_breaker] (a setting and saved state), [read_before_edit].
+Examples: [check_writes] (a setting), [confirm_shell] (a saved resource),
+[fast] (a saved component).
 
 # Agents and subagents
 
@@ -205,7 +210,8 @@ Every agent is made by the kernel from an [`Origin`] and an [`AgentSpec`], in
 a system through a [`Spawner`]. The `rig_basics::subagents` plugin spawns the
 agents of the model's `task` tool and of plugins' `SpawnSubagent` effects.
 
-Examples: [handoff], [map_reduce], [review_agent].
+Examples: [subagents], whose docs shape every spawned agent with stage systems,
+and [forks] (agents that start from another's conversation).
 
 # The terminal view
 
@@ -260,8 +266,8 @@ The bars before the working agent's status come from
 that draws its own working sign reads its `Pulse` resource to move with
 rig's; the resource exists only while that plugin runs in the terminal view.
 
-Examples: [rich_tool_rendering] (looks), [git_status_item] and [throughput_item]
-(status items), [todo_tracker] (a panel and a key), [keybindings].
+Examples: [fast] (a status item), [team] (a panel), [coding_tool_looks] and
+[fold] (looks), [rewind] (a key that acts on the selected message).
 
 # Turning off or replacing what another plugin added
 
@@ -273,8 +279,8 @@ how another plugin's tool runs is rarely a replacement: a `Prepare` or `Gate`
 system on its calls does it, and a `Review` system changes its results.
 
 Examples: [keep_last_compaction] (replaces the default compaction),
-[submit_result] (a tool that starts off), [shell_rewrite] (edits another tool's
-calls).
+[check_writes] (adds to another tool's results), [redact] (edits every tool's
+calls and results).
 
 # Fronts and commands of your own
 
@@ -282,7 +288,8 @@ A front is how the user drives the agent: the terminal view, `--print`, a
 window. A plugin offers one with `app.add_front(..)`, and
 `Front::new(name).on_command(..)` makes it a `rig <name>` command.
 
-Examples: [usage_report_cli], [export], [window_gui].
+Examples: [replay] (`rig replay`, which starts no session), [print]
+(`--print` and `--json`), [acp] (`rig acp`, which an editor drives).
 
 # Depending on another plugin
 
@@ -350,13 +357,13 @@ fixed steps. Running only `First` skips persistence and Bevy's fixed-step
 signal for retiring buffered messages. Even `app.update()` with virtual time
 frozen can retain those messages. `World::clear_trackers()` is not a substitute.
 
-Examples: [src_only_writes] tests a gate with no model, in its
-[`tests.rs`][src_only_writes tests]; [word_count]'s test runs a scripted
-model's tool call to its end. Corpus tests use the repository's unpublished
-`rig-harness-test-support` crate for scripted models and for running until
-something happens; copy what you need from it.
+Examples: [confirm_shell] tests a gate over whole turns on a scripted model, and
+across a restart, in its [`tests.rs`][confirm_shell tests].
+What the example plugins' tests share is in their [`test_run.rs`], on the
+repository's unpublished `rig-harness-test-support` crate; copy what you need
+from both.
 
-[plugin corpus]: https://github.com/0xPlaygrounds/rig/tree/main/corpus
+[example plugins]: https://github.com/0xPlaygrounds/rig/tree/main/examples/plugins
 [`rig-basics`]: https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics
 [`rig-plugins/inspect`]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/inspect.md
 [plugins page]: https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/plugins.md
@@ -383,35 +390,24 @@ something happens; copy what you need from it.
 [`Spawner`]: crate::prelude::Spawner
 [`Origin`]: crate::prelude::Origin
 [`AgentSpec`]: crate::prelude::AgentSpec
-[confirm_destructive]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/shared/src/confirm_destructive.rs
-[loop_breaker]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/loop_breaker.rs
-[output_truncate]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/output_truncate.rs
-[few_shot_examples]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/shared/src/few_shot_examples.rs
-[git_history_tools]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/ct/src/git_history_tools.rs
-[sql_query_tool]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/oc/src/sql_query_tool.rs
-[ask_user]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/ask_user.rs
-[web_fetch]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/sn/src/web_fetch.rs
-[approval_batching]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/oc/src/approval_batching.rs
-[session_goal]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/session_goal.rs
-[model_router]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/model_router.rs
-[model_fallback]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/model_fallback.rs
-[auto_continue]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/oc/src/auto_continue.rs
-[check_after_turn]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/check_after_turn.rs
-[read_before_edit]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/ho/src/read_before_edit.rs
-[handoff]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/handoff.rs
-[map_reduce]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/map_reduce.rs
-[review_agent]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/review_agent.rs
-[rich_tool_rendering]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/fh/src/rich_tool_rendering.rs
-[git_status_item]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/git_status_item.rs
-[todo_tracker]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/todo_tracker.rs
-[keybindings]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/keybindings.rs
-[usage_report_cli]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/sn/src/usage_report_cli.rs
-[export]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/export.rs
-[window_gui]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/window_gui.rs
-[throughput_item]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/ho/src/throughput_item.rs
-[keep_last_compaction]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/ct/src/keep_last_compaction.rs
-[submit_result]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/ho/src/submit_result.rs
-[shell_rewrite]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/shell_rewrite.rs
-[src_only_writes]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/src_only_writes.rs
-[src_only_writes tests]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/src_only_writes/tests.rs
-[word_count]: https://github.com/0xPlaygrounds/rig/blob/main/corpus/base/src/word_count.rs
+[confirm_shell]: https://github.com/0xPlaygrounds/rig/blob/main/examples/plugins/src/confirm_shell.rs
+[check_writes]: https://github.com/0xPlaygrounds/rig/blob/main/examples/plugins/src/check_writes.rs
+[keep_last_compaction]: https://github.com/0xPlaygrounds/rig/blob/main/examples/plugins/src/keep_last_compaction.rs
+[confirm_shell tests]: https://github.com/0xPlaygrounds/rig/blob/main/examples/plugins/src/confirm_shell/tests.rs
+[team]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/agent_picker/team/overview.rs
+[`test_run.rs`]: https://github.com/0xPlaygrounds/rig/blob/main/examples/plugins/src/test_run.rs
+[fast]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/fast.rs
+[coding_tools]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/coding_tools.rs
+[coding_tool_looks]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/coding_tools/looks.rs
+[budget]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/budget.rs
+[approval]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/approval.rs
+[subagents]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/subagents.rs
+[subagent_fallback]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/subagents/fallback.rs
+[forks]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/sessions/forks.rs
+[rewind]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/sessions/forks/rewind.rs
+[replay]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/sessions/replay.rs
+[print]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/print.rs
+[redact]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-basics/src/redact.rs
+[watch]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/src/watch/mod.rs
+[fold]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-plugins/src/fold/mod.rs
+[acp]: https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-mcp-client/src/acp.rs

@@ -725,3 +725,80 @@ fn leaving_a_ghost_branch_retires_only_the_untouched_unreferenced_fork() {
         assert_eq!(world.get_entity(old).is_err(), old == empty);
     }
 }
+
+/// Holds the call `held` before it starts, as an approval nobody gave.
+fn hold_named(
+    calls: Query<(Entity, &ToolRequest), (ReadyToStart, ToolCalls)>,
+    mut commands: Commands,
+) {
+    for (call, request) in &calls {
+        if request.call.id.to_string() == "held" {
+            commands.spawn(HoldOf(call));
+        }
+    }
+}
+
+/// A rewind to the message sent after a stopped turn forks with that turn
+/// whole: the call that ran answered as it did, and the one a hold kept from
+/// starting answered as stopped.
+#[test]
+fn a_rewind_past_a_stopped_turn_keeps_each_of_its_calls_answered() {
+    use rig_core::message::{Message, UserContent};
+    use rig_harness_test_support::calls;
+
+    let model = Model::from_stream_turns([
+        calls("c1", "note", serde_json::json!({})),
+        calls("held", "note", serde_json::json!({})),
+        reply("ok"),
+    ]);
+    let (mut app, wakes) = on(&MemoryStore::default(), &model);
+    app.add_plugins(ForksPlugin)
+        .add_open_tool(
+            "note",
+            "Note.",
+            ToolOptions::default(),
+            |called: On<ToolCalled<serde_json::Value>>, mut commands: Commands| {
+                let noted = Outcome::from(ToolResult::success("noted".into()));
+                commands.entity(called.call).insert_if_new(noted);
+            },
+        )
+        .add_systems(AgentPass, hold_named.in_set(Stage::Gate));
+    let agent = spawn_root(app.world_mut(), ModelChoice("test/model".into())).id();
+    app.finish();
+    app.update();
+    app.insert_resource(ShownAgent(Some(agent)));
+    let both = Deliver::new(agent, "note it twice", DeliveryMode::Queue);
+    app.world_mut().trigger(both);
+    run_until(&mut app, &wakes, |world| {
+        let holds = world.try_query::<&HoldOf>();
+        holds.is_some_and(|mut holds| holds.iter(world).next().is_some())
+    });
+    app.world_mut().trigger(StopTurn::new(agent));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    ask(&mut app, &wakes, (agent, "go on"), 2);
+    app.update();
+
+    let world = app.world_mut();
+    let conversation = need!(world.get::<Conversation>(agent));
+    let last = conversation.entries().rfind(|entry| entry.is_users_own());
+    let last = need!(last.map(|entry| entry.id));
+    rewind_at(world, agent, last);
+    run_until(&mut app, &wakes, |world| {
+        world.resource::<ShownAgent>().0 != Some(agent)
+    });
+    let fork = need!(shown(&app).and_then(|fork| app.world().get::<Conversation>(fork)));
+    let mut answers = Vec::new();
+    for message in fork.messages() {
+        if let Message::User { content } = &**message {
+            let results = content.iter().filter_map(UserContent::as_tool_result);
+            answers.extend(results.map(|result| format!("{:?}", result.content)));
+        }
+    }
+    let kept = matches!(answers.as_slice(), [noted, stopped]
+        if noted.contains("noted") && !stopped.contains("noted"));
+    assert!(kept, "{answers:?}");
+    // The message, and each call with its answer: nothing sent later.
+    assert_eq!(fork.messages().len(), 5, "{:?}", fork.messages());
+}

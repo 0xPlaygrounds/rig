@@ -153,6 +153,17 @@ is deliberate.
 - On macOS, add your terminal to System Settings > Privacy & Security >
   Developer Tools; otherwise each new test binary is scanned on its first run.
 
+## The kernel laws
+
+`crates/rig-ecs/tests/laws` plays cases drawn from seeds on the kernel and holds
+its laws; a failure prints the seed and the shortest case that breaks the law.
+
+- Replay seed 1234: `RIG_LAWS_FROM=1234 RIG_LAWS_SEEDS=1 cargo nextest run --locked -p rig-ecs --test laws every_law_holds_in_runs`.
+- Search longer: `RIG_LAWS_SEEDS=100000 cargo nextest run --locked --profile laws --cargo-profile laws -p rig-ecs --test laws`.
+- Pin a case: paste the printed shortest case into `pinned()` in `seeded.rs`, with a comment on what broke.
+- `kernel-laws` runs on a PR that changes what rig-ecs is built from, with the
+  number of seeds in `xtask/src/verify/checks.rs`; `kernel-laws.yaml` searches fresh seeds each night and blocks no merge.
+
 ## Prerequisites
 
 The repository toolchain (`rust-toolchain.toml`), nextest (0.9.130 or newer,
@@ -172,7 +183,8 @@ compiling anything; a missing tool is a failed run.
   suites (`stable / services`), the
   cross-crate tripwires (`stable / test guards`), the effect corpus, the
   compile guards, doctests, docs, Clippy, the default-feature type check, the
-  wasm checks, kernel-only rig-ecs, the dependency floors and macOS. Each job
+  wasm checks, kernel-only rig-ecs, the kernel laws, the dependency floors and
+  macOS. Each job
   runs `cargo xtask verify --job <id>`, and is skipped when the plan selects
   none of its checks. `stable / required` fails unless every planned job
   succeeded and every other job was skipped: it is the one context branch

@@ -215,9 +215,14 @@ fn a_file_read_from_another_package_runs_the_readers_own_tests_only() {
 #[test]
 fn the_kernel_alone_runs_its_own_checks() {
     let kernel = planned(&["crates/rig-ecs/src/lib.rs"]);
-    assert!(kernel.contains_key("kernel-only"));
     assert!(!kernel.contains_key("core-all"));
-    assert!(!planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]).contains_key("kernel-only"));
+    let built_from = planned(&["crates/rig-memory/src/lib.rs"]);
+    let store = planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]);
+    for id in ["kernel-only", "kernel-laws"] {
+        assert!(kernel.contains_key(id), "{id}");
+        assert!(built_from.contains_key(id), "{id}");
+        assert!(!store.contains_key(id), "{id}");
+    }
 }
 
 /// The browser build of a wasm example runs when its package changes.

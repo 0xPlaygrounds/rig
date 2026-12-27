@@ -343,7 +343,7 @@ fn resolve(
                 if check.id == "clippy" {
                     let harness: Vec<_> = names
                         .into_iter()
-                        .filter(|name| in_harness(&harness_packages, name))
+                        .filter(|name| harness_packages.contains(name))
                         .collect();
                     if !harness.is_empty() {
                         check
@@ -377,10 +377,6 @@ fn is_broad_clippy(packages: &BTreeMap<String, graph::Features>) -> bool {
         ]
         .iter()
         .any(|name| packages.contains_key(*name))
-}
-
-fn in_harness(packages: &[&str], name: &str) -> bool {
-    packages.contains(&name) || name.starts_with(checks::CORPUS_PACKAGES.trim_end_matches('*'))
 }
 
 /// Enable every module of each selected plugin bundle without enabling
@@ -419,12 +415,10 @@ fn warmed_clippy_steps(
     if selected.is_none_or(|packages| {
         packages
             .keys()
-            .any(|name| in_harness(harness_packages, name))
+            .any(|name| harness_packages.contains(&name.as_str()))
     }) {
-        let mut harness = harness_packages.to_vec();
-        harness.push(checks::CORPUS_PACKAGES);
         for mode in ["--all-targets", "--no-default-features"] {
-            steps.push(harness_clippy(graph, &harness, mode));
+            steps.push(harness_clippy(graph, harness_packages, mode));
         }
     }
     let include_examples = selected.is_none_or(|packages| {
