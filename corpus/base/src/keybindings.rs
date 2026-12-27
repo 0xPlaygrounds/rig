@@ -147,7 +147,7 @@ impl Entry {
     /// Binds `key` in the input to this entry's action, replacing the
     /// bindings in its way if it overrides them.
     fn bind(mut self, app: &mut App, key: &str) -> Result<(), String> {
-        let keys: Keys = key.parse()?;
+        let keys = key.parse::<Keys>().map_err(|why| why.to_string())?;
         let (action, label) = self.action()?;
         let binding = KeyBinding::new(keys, label).in_scope(KeyScope::Input);
 

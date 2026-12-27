@@ -518,7 +518,8 @@ fn apply_profile(
             (parent.as_ref(), before.effort),
             profile.model.as_deref(),
             profile.effort.as_deref(),
-        )?;
+        )
+        .map_err(|why| why.to_string())?;
         switch_model(&mut entity, &models, (model, choice), new_effort)?;
         Ok(profile)
     });

@@ -61,8 +61,8 @@ struct Scripted {
 impl Transport<MockScript> for Scripted {
     fn send(&self, request: CompletionRequest, exchange: Exchange) -> Opening<MockFrame> {
         if exchange.mode == Mode::Streaming {
-            return Opening::failed(ProviderError::Provider(
-                "fixture drives unary completions only".to_string(),
+            return Opening::failed(ProviderError::request(
+                "fixture drives unary completions only",
             ));
         }
         let call = self.calls.fetch_add(1, Ordering::SeqCst);

@@ -24,10 +24,6 @@ use serde_json::{Value, json};
 // One read-only tool and one side-effecting tool worth gating.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
-#[error("tool failed: {0}")]
-struct ToolError(String);
-
 #[derive(Deserialize)]
 struct BalanceArgs {
     account: String,
@@ -37,7 +33,7 @@ struct GetBalance;
 
 impl Tool for GetBalance {
     const NAME: &'static str = "get_balance";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = BalanceArgs;
     type Output = String;
 
@@ -73,7 +69,7 @@ struct TransferFunds;
 
 impl Tool for TransferFunds {
     const NAME: &'static str = "transfer_funds";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = TransferArgs;
     type Output = String;
 

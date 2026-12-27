@@ -308,7 +308,7 @@ impl Provide for Programs {
         let served = self.0.iter().find(|(name, _)| *name == spec.id);
         let Some((_, served)) = served else {
             let why = format!("{} is not in {FILE}", spec.reference());
-            return Err(ConnectError::Provider(why));
+            return Err(ConnectError::Provider(why.into()));
         };
         Ok(ErasedHandler::new(ProgramHandler {
             reference: spec.reference(),
