@@ -14,6 +14,9 @@
 //! is handed out only once the start is saved. A host that keeps nothing calls
 //! [`Calls::saved`] at once.
 //!
+//! [`Host`] is such a host for a live session, ready to use. An application gives it its tools, a
+//! place to save steps and a way to ask somebody. The rest of this page is for a host of one's own.
+//!
 //! ```
 //! use std::time::Duration;
 //! use rig_core::calls::{Act, Approval, Asked, Calls, End, Habits, Kind};
@@ -60,6 +63,7 @@ use serde_json::Value;
 use crate::live::{Activity, CallClosed, CallEnd, LiveEvent, ReplyStatus};
 
 mod decide;
+mod host;
 mod link;
 mod repeat;
 mod step;
@@ -67,6 +71,7 @@ mod step;
 mod tests;
 mod words;
 
+pub use host::{Briefing, Desk, Host, HostError};
 use link::Link;
 pub use step::{Approval, Consent, End, Kind, Step};
 use step::{Phase, Slot};

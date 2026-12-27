@@ -18,5 +18,6 @@ rig = { workspace = true, features = ["websocket", "webrtc", "reqwest", "rustls"
 anyhow = { workspace = true }
 futures = { workspace = true }
 schemars = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["full"] }

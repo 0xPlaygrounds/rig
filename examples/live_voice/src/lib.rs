@@ -13,14 +13,16 @@ pub mod audio;
 pub mod call;
 pub mod wav;
 
-use std::ops::ControlFlow;
+use std::error::Error;
+use std::future::ready;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use futures::future::{Either, select};
-use rig::calls::{Act, Asked, Calls, End, Kind};
+use futures::FutureExt;
+use futures::future::{BoxFuture, Either, select};
+use rig::calls::{Consent, Desk, End, Host, Kind, Permit, Step};
 use rig::completion::ToolDefinition;
 use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
@@ -82,27 +84,31 @@ pub(crate) fn mark(done: bool) -> &'static str {
     if done { " (whole)" } else { "" }
 }
 
-/// Send a control command to a session that goes on.
-fn control<M: LiveMachine>(
-    session: &mut LinkSession<M>,
-    now: Duration,
-    cmd: LiveControl<M::NativeControl>,
-) -> Result<()> {
-    match session.control(now, cmd)? {
-        ControlFlow::Continue(_) => Ok(()),
-        ControlFlow::Break(()) => bail!("the session is over"),
-    }
-}
+/// The weather desk: one tool that only looks, a record that is not kept, and nobody to ask.
+struct Weather(Vec<ToolDefinition>);
 
-/// Send media input to a session that goes on.
-fn media<M: LiveMachine>(
-    session: &mut LinkSession<M>,
-    now: Duration,
-    input: LiveMedia,
-) -> Result<()> {
-    match session.media(now, input)? {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(()) => bail!("the session is over"),
+impl Desk for Weather {
+    fn tools(&self) -> Vec<(ToolDefinition, Kind)> {
+        let tools = self.0.iter().cloned();
+        tools.map(|tool| (tool, Kind::reads())).collect()
+    }
+
+    fn run(&mut self, permit: Permit) -> BoxFuture<'static, End> {
+        println!("tool call: {} {}", permit.tool(), permit.args());
+        let sky = json!({"celsius": 18, "sky": "clear"}).to_string();
+        ready(End::Done(sky)).boxed()
+    }
+
+    fn ask(&mut self, _call: &Step) -> BoxFuture<'static, Consent> {
+        ready(Consent::Unanswered).boxed()
+    }
+
+    fn save(&mut self, _steps: Vec<Step>) -> Result<(), Box<dyn Error + Send + Sync>> {
+        Ok(())
+    }
+
+    fn unconfirmed(&mut self, call: &Step) {
+        println!("nothing shows that the model heard of `{}`", call.tool());
     }
 }
 
@@ -118,125 +124,82 @@ where
     let mut speaker = audio::Sink::open(out, output_rate)?;
 
     let clock = Instant::now();
-    let mut calls = Calls::new(machine.capabilities().habits);
-    let mut session =
+    let session =
         LinkSession::open_validated(machine, &Sockets::new(TungsteniteClient::new()), dial)?;
+    let desk = Weather(setup("")?.tools);
+    let mut host = Host::open(desk, [], clock.now(), |_first| session);
     let mut next_frame = None::<Duration>;
     // Whether the reply in progress has sounded, and when a spoken reply last ended with none after it.
     let (mut spoke, mut quiet_since) = (false, None::<Duration>);
     let deadline = Duration::from_secs(90);
     loop {
-        // Turn the session until the microphone's next frame is due, or the
-        // deadline is: a turn that never ends is bounded too.
-        let turned = {
-            let turn = pin!(session.turn(&clock));
+        // Until the microphone's next frame is due, or the deadline is: a session that says
+        // nothing is bounded too.
+        let event = {
+            let event = pin!(host.event(&clock));
             let tick = clock.wait_until(next_frame.unwrap_or(deadline));
-            // The frame that is due goes first: a turn that is ready too must not hold it back.
-            match select(tick, turn).await {
+            // The frame that is due goes first: an event that is ready too must not hold it back.
+            match select(tick, event).await {
                 Either::Left(((), _)) => None,
-                Either::Right((turned, _)) => Some(turned?),
+                Either::Right((event, _)) => Some(event?),
             }
         };
-        if clock.now() >= deadline {
+        let now = clock.now();
+        if now >= deadline {
             bail!("the session did not end within 90 seconds");
         }
-        let over = turned.is_some_and(|turned| turned.is_break());
-        match turned {
-            Some(_) => {}
-            None => {
-                let audio = microphone.next()?.into_iter().flat_map(i16::to_le_bytes);
-                let audio: Vec<u8> = audio.collect();
-                let now = clock.now();
-                // Nothing more was said for a while after a spoken reply: end the session.
-                if quiet_since.is_some_and(|since| now >= since + LINGER) {
-                    (next_frame, quiet_since) = (None, None);
-                    control(&mut session, now, LiveControl::Close)?;
-                } else {
-                    media(&mut session, now, LiveMedia::Audio(audio.into()))?;
-                    next_frame = next_frame.map(|at| at + Duration::from_millis(100));
-                }
+        let Some(event) = event else {
+            let audio = microphone.next()?.into_iter().flat_map(i16::to_le_bytes);
+            let audio: Vec<u8> = audio.collect();
+            // Nothing more was said for a while after a spoken reply: end the session.
+            if quiet_since.is_some_and(|since| now >= since + LINGER) {
+                (next_frame, quiet_since) = (None, None);
+                host.control(now, LiveControl::Close)?;
+            } else {
+                host.media(now, LiveMedia::Audio(audio.into()))?;
+                next_frame = next_frame.map(|at| at + Duration::from_millis(100));
             }
-        }
-        while let Some(event) = session.event() {
-            let now = clock.now();
-            calls.hears(now, &event);
-            match event {
-                LiveEvent::Ready {
-                    session,
-                    model,
-                    input,
-                    output,
-                } => {
-                    // The microphone and speaker run at the formats asked for: where the
-                    // provider reports others, stop before sending or playing any audio.
-                    if input.is_some_and(|format| format != input_format)
-                        || output.is_some_and(|format| format != output_format)
-                    {
-                        bail!("the provider set up {input:?} in and {output:?} out");
-                    }
-                    println!("ready: {model} {}", session.unwrap_or_default());
-                    next_frame = Some(now);
+            continue;
+        };
+        // The connection is over.
+        let Some(event) = event else { break };
+        match event {
+            LiveEvent::Ready {
+                session,
+                model,
+                input,
+                output,
+            } => {
+                // The microphone and speaker run at the formats asked for: where the
+                // provider reports others, stop before sending or playing any audio.
+                if input.is_some_and(|format| format != input_format)
+                    || output.is_some_and(|format| format != output_format)
+                {
+                    bail!("the provider set up {input:?} in and {output:?} out");
                 }
-                // A piece adds to what was heard; a whole transcript restates it.
-                LiveEvent::Heard { text, done, .. } => println!("heard{}: {text}", mark(done)),
-                // The person speaks over a reply: what the speaker holds of it is not played.
-                LiveEvent::PersonStarted { .. } => speaker.hush()?,
-                LiveEvent::Said {
-                    reply, text, done, ..
-                } => println!("reply {reply}{}: {text}", mark(done)),
-                LiveEvent::ReplyStarted { .. } => (spoke, quiet_since) = (false, None),
-                LiveEvent::Audio(chunk) => {
-                    spoke = true;
-                    speaker.play(&chunk.data)?;
-                }
-                LiveEvent::ToolCall {
-                    reply,
-                    call,
-                    name,
-                    arguments,
-                } => {
-                    println!("tool call {call}: {name} {arguments}");
-                    let asked = Asked {
-                        reply,
-                        call,
-                        tool: name,
-                        args: serde_json::from_str(&arguments).unwrap_or_default(),
-                        quotes: None,
-                    };
-                    calls.asked(now, asked, Kind::reads());
-                    quiet_since = None;
-                }
-                LiveEvent::ReplyEnded { reply, status, .. } => {
-                    println!("reply {reply} ended: {status:?}");
-                    quiet_since = (spoke && status == ReplyStatus::Completed).then_some(now);
-                }
-                LiveEvent::Error(error) => return Err(anyhow!(error)),
-                LiveEvent::Ended(reason) => println!("the provider ended the session: {reason}"),
-                _ => {}
+                println!("ready: {model} {}", session.unwrap_or_default());
+                next_frame = Some(now);
             }
-        }
-        // The record says when a tool may run, and when the model can hear what came of it.
-        let now = clock.now();
-        while let Some(act) = calls.next(now) {
-            match act {
-                Act::Run(permit) => {
-                    let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    calls.ended(now, permit.id(), End::Done(output))?;
-                }
-                Act::Tell(tells) if !over => {
-                    if session.tell(now, tells)?.is_break() {
-                        bail!("the session is over");
-                    }
-                }
-                // This record is not kept, and nobody has to agree to a look at the weather.
-                Act::Save(_) => calls.saved(),
-                Act::Unconfirmed(id) => println!("nothing shows that the model heard of call {id}"),
-                Act::Tell(_) | Act::Ask(_) | Act::Stop(_) => {}
+            // A piece adds to what was heard; a whole transcript restates it.
+            LiveEvent::Heard { text, done, .. } => println!("heard{}: {text}", mark(done)),
+            // The person speaks over a reply: what the speaker holds of it is not played.
+            LiveEvent::PersonStarted { .. } => speaker.hush()?,
+            LiveEvent::Said {
+                reply, text, done, ..
+            } => println!("reply {reply}{}: {text}", mark(done)),
+            LiveEvent::ReplyStarted { .. } => (spoke, quiet_since) = (false, None),
+            LiveEvent::Audio(chunk) => {
+                spoke = true;
+                speaker.play(&chunk.data)?;
             }
-        }
-        // What the last turn told was read before the session is left.
-        if over {
-            break;
+            LiveEvent::ToolCall { .. } => quiet_since = None,
+            LiveEvent::ReplyEnded { reply, status, .. } => {
+                println!("reply {reply} ended: {status:?}");
+                quiet_since = (spoke && status == ReplyStatus::Completed).then_some(now);
+            }
+            LiveEvent::Error(error) => return Err(anyhow!(error)),
+            LiveEvent::Ended(reason) => println!("the provider ended the session: {reason}"),
+            _ => {}
         }
     }
     speaker.finish()
