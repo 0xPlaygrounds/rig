@@ -6,6 +6,7 @@ use rig_core::effect::HandlerDescriptor;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_ecs::effects::Handler;
+use rig_ecs::inbox::Recalled;
 use rig_harness_test_support::{
     Collected, MemoryStore, app_on, collect, connect, first_agent, reply, run_until,
 };
@@ -45,6 +46,7 @@ fn session(store: &MemoryStore) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
     app.add_plugins((AgentPlugin, SessionLogPlugin, CommandPlugin, FastPlugin));
     collect::<Notice>(&mut app);
+    collect::<Recalled>(&mut app);
     app.finish();
     app.update();
     (app, wakes)
@@ -58,6 +60,14 @@ fn command(app: &mut App, agent: Entity, line: &str) -> String {
     said.last()
         .map(|said| said.text.clone())
         .unwrap_or_default()
+}
+
+/// Why the command `line`, which cannot be done, was handed back.
+fn refused(app: &mut App, agent: Entity, line: &str) -> String {
+    command(app, agent, line);
+    let recalled = &app.world().resource::<Collected<Recalled>>().0;
+    let last = recalled.last().and_then(|recalled| recalled.why.clone());
+    last.unwrap_or_default()
 }
 
 fn turn(
@@ -89,8 +99,8 @@ fn the_calls_of_a_fast_agent_alone_ask_for_it_until_its_model_has_none() {
 
     turn(&mut app, &wakes, agent, &model, 1);
     assert_eq!(command(&mut app, agent, "fast"), "Fast mode: on.");
-    let refused = command(&mut app, agent, "fast maybe");
-    assert!(refused.contains("not `maybe`"), "{refused}");
+    let why = refused(&mut app, agent, "fast maybe");
+    assert!(why.contains("not `maybe`"), "{why}");
     turn(&mut app, &wakes, agent, &model, 2);
     turn(&mut app, &wakes, other, &model, 3);
 
@@ -98,8 +108,8 @@ fn the_calls_of_a_fast_agent_alone_ask_for_it_until_its_model_has_none() {
     app.world_mut().entity_mut(agent).insert(slow);
     app.update();
     assert!(!is_fast(&app, agent));
-    let refused = command(&mut app, agent, "fast on");
-    assert!(refused.ends_with("it has none."), "{refused}");
+    let why = refused(&mut app, agent, "fast on");
+    assert!(why.contains("it has none"), "{why}");
     assert!(!is_fast(&app, agent));
     turn(&mut app, &wakes, agent, &model, 4);
 
