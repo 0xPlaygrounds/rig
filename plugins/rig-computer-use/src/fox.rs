@@ -44,17 +44,10 @@ pub struct Look {
     pub hears: bool,
     /// The number of the agent that has the computer, when it is not hers.
     pub number: Option<usize>,
-    pub beside: Beside,
-}
-
-/// What is beside her.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Beside {
-    Nothing,
-    /// The line to type in, which has the keys.
-    Line,
-    /// A line said, cut to fit.
-    Said(String),
+    /// The line to type in is open beside her, and has the keys.
+    pub line: bool,
+    /// What she says beside her, as markdown.
+    pub said: Option<String>,
 }
 
 /// What the agent is doing.

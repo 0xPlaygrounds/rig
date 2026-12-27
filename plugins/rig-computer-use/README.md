@@ -44,15 +44,16 @@ It uses the first monitor, and works on:
 
 ## The fox
 
-`rig plugin enable rig_computer_use::FoxPlugin` keeps a small fox on your desktop for agent 33, the orchestrator that
-`rig_voice::VoicePlugin` adds, while Rig runs, in its own window or in a terminal. Of several Rigs, one has her.
+`rig plugin enable rig_computer_use::FoxPlugin` keeps a small fox on your desktop for agent 33, the orchestrator, while
+Rig runs, in its own window or in a terminal. Of several Rigs, one has her.
 
 In a browser or any other application, call her and one line opens: `33 ›`. Enter sends it to agent 33 as your
 own message, Escape closes it, and your application has the keys again. Agent 33 is also told the application and
 title of the window you were in, so "unsubscribe me from this" is enough. With `ComputerPlugin` it can then use
 that window; it may begin at once, and a later touch of yours stops it as ever.
 
-Its answer shows beside her as one line for a few seconds; the whole is in its conversation. So do its questions,
+While it works she thinks along, her ears twitching. Its answer shows beside her, formatted, and stays until you
+call her again and send or close the line; the end of a very long one is in its conversation. So do its questions,
 and the line answers one that takes text. What you ask agent 33 in Rig itself is answered only there. While an
 agent has your computer she is its fox, with its number below her if it is not 33.
 

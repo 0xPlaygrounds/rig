@@ -1,8 +1,9 @@
+#![allow(clippy::panic_in_result_fn)]
+
 use super::*;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::test_utils::MockStreamEvent;
-use rig_harness::rig_ecs::StartupSystems;
 use rig_harness_test_support::{
     MemoryStore, ToolOutputs, app_on, calls, log_tool_outputs, reply, run_until, scripted_models,
     start_call,
@@ -63,8 +64,7 @@ fn session(
             .after(PrepareSystems::Edit)
             .in_set(Stage::Prepare),
         );
-    roster::install(&mut app);
-    multiplexer::install(&mut app);
+    app.add_plugins(MultiplexerPlugin);
     install(&mut app);
     if start == StartReason::New {
         spawn_root(
@@ -309,8 +309,7 @@ fn without_it_no_agent_is_told_of_it() {
         CurrentAgentPlugin,
         CommandPlugin,
     ));
-    roster::install(&mut app);
-    multiplexer::install(&mut app);
+    app.add_plugins(MultiplexerPlugin);
     install(&mut app);
     spawn_root(app.world_mut(), Name::new("main"));
     app.finish();

@@ -42,7 +42,7 @@ impl Drawn {
         ))
         .add_message::<Did>()
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
-        .insert_resource(Shown(look(Mood::Resting, Beside::Nothing)));
+        .insert_resource(Shown(look(Mood::Resting)));
         while app.plugins_state() == PluginsState::Adding {
             bevy_tasks::tick_global_task_pools_on_main_thread();
         }
@@ -173,13 +173,13 @@ fn she_looks_like_a_fox_in_every_mood() {
             sheet.extend(before_a_desktop(&pixels, width));
         };
         for mood in Mood::ALL {
-            let mut look = look(mood, Beside::Nothing);
+            let mut look = look(mood);
             look.number = (mood == Mood::Acting).then_some(7);
             fox.show(look, 3);
             seen(&mut fox, &format!("{mood:?}"));
         }
-        fox.show(look(Mood::Resting, Beside::Nothing), 3);
-        fox.show(look(Mood::Resting, Beside::Line), 5);
+        fox.show(look(Mood::Resting), 3);
+        fox.show(line(), 5);
         seen(&mut fox, "an empty line");
         for c in "Unsubscribe me from ça, Zoë".chars() {
             let text = c.to_string();
@@ -195,12 +195,15 @@ fn she_looks_like_a_fox_in_every_mood() {
         }
         fox.frames(5);
         seen(&mut fox, "a line");
-        fox.show(look(Mood::Resting, Beside::Said(long.to_owned())), 5);
+        fox.show(said(long), 5);
         seen(&mut fox, "a long answer");
+        let list = "**Three** newsletters:\n\n- `one`, left\n- two, left\n- three: *asks again*";
+        fox.show(said(list), 5);
+        seen(&mut fox, "a list");
         if let Some(mut window) = fox.app.world_mut().get_mut::<Window>(fox.window) {
             window.position = WindowPosition::At(IVec2::new((-400.0 * scale) as i32, 0));
         }
-        fox.show(look(Mood::Resting, Beside::Said("On it. 狐".to_owned())), 5);
+        fox.show(said("On it. 狐"), 5);
         seen(&mut fox, "a short answer at the left of the screen");
 
         let high = sheet.len() / 4 / width.max(1);

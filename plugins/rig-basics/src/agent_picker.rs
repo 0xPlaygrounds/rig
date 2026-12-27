@@ -1,12 +1,10 @@
 //! `/agents` lists active work; `/agents --all` includes history. Each agent is under the
-//! agent that spawned it, marked when it is current or a fork, with the
+//! agent that spawned it, with its number if it has one, marked when it is current or a fork, with the
 //! [`AgentColumn`]s other plugins add to its line. Picking one, or
 //! `/agents <id>`, shows it and makes its top-level agent the session's
 //! current one (the harness's `CurrentAgent`), which a resumed session
 //! shows again. [`AgentPickerPlugin`] is off by default; the plugins that
-//! make more than one agent add it. `/team` shows a live overview in the
-//! terminal. `/team inspect` follows dependencies, retained message metadata
-//! and the [`TeamFact`]s other plugins publish.
+//! make more than one agent add it.
 //!
 //! ```
 //! use rig_basics::agent_picker::{AgentColumn, ColumnOf};
@@ -20,30 +18,27 @@
 
 use std::fmt::Write as _;
 
-use crate::activity::{Activity, ActivityStatus};
 use crate::sessions::forks::tree::family;
 use crate::subagents::Lifecycle;
 use bevy_ecs::query::QueryData;
 use bevy_ecs::system::SystemParam;
-use rig_core::conversation::short_id;
-use rig_ecs::agent::{ActiveTurn, Agent, AgentId, Notice, Spawned, SpawnedBy};
+use rig_core::conversation::{TurnEnd, short_id};
+use rig_ecs::agent::{ActiveTurn, Agent, AgentId, Conversation, Notice, Spawned, SpawnedBy};
 use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::fork::ForkedFrom;
 use rig_ecs::model::ModelChoice;
 use rig_harness::pick::{Highlighted, PickItem, Picker};
 use rig_harness::prelude::{
-    AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, WorkDir,
-    main_agent,
+    Activity, AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent,
+    WorkDir, main_agent,
 };
+use rig_harness::roster::{ORCHESTRATOR_SEAT, Seats};
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 
-mod team;
-pub use team::{Evidence, TeamFact, TeamLabel};
-
-/// `/agents` and `/team`.
+/// `/agents`.
 #[derive(Default)]
 pub struct AgentPickerPlugin;
 
@@ -62,7 +57,6 @@ impl Plugin for AgentPickerPlugin {
         #[cfg(feature = "tui")]
         let relist = relist.before(rig_tui::ChoiceSystems);
         app.add_systems(Update, relist);
-        team::add(app);
     }
 }
 
@@ -128,6 +122,7 @@ struct Listed {
     dir: Option<&'static WorkDir>,
     from: Option<&'static ForkedFrom>,
     columns: Option<&'static AgentColumns>,
+    conversation: Option<&'static Conversation>,
 }
 
 #[derive(Resource, Default)]
@@ -138,6 +133,7 @@ pub(crate) struct BranchGrouping(pub bool);
 struct Agents<'w, 's> {
     agents: Query<'w, 's, Listed, With<Agent>>,
     grouping: Res<'w, BranchGrouping>,
+    seats: Option<Res<'w, Seats>>,
     main: MainAgentQuery<'w, 's>,
     columns: Query<'w, 's, &'static AgentColumn>,
     spawned: Query<'w, 's, &'static Spawned>,
@@ -147,16 +143,11 @@ struct Agents<'w, 's> {
 impl Agents<'_, '_> {
     fn state(&self, agent: &ListedItem<'_, '_>, working: bool) -> String {
         if let Some(activity) = agent.activity.filter(|activity| activity.is_busy()) {
-            if activity.status == ActivityStatus::RunningTools && !activity.tools.is_empty() {
-                let names: Vec<_> = activity
-                    .tools
-                    .iter()
-                    .map(|tool| tool.name.as_str())
-                    .collect();
-                return names.join(", ");
-            }
-            return activity.status.to_string();
+            return activity.to_string();
         }
+        let end = agent
+            .conversation
+            .and_then(|all| all.turns().next_back()?.1.end);
         match agent.lifecycle {
             Some(Lifecycle::WaitingOn(other)) => self.agents.get(*other).map_or_else(
                 |_| "waiting".to_owned(),
@@ -164,6 +155,7 @@ impl Agents<'_, '_> {
             ),
             Some(Lifecycle::Working) => "working".to_owned(),
             _ if working => "working".to_owned(),
+            _ if matches!(end, Some(TurnEnd::Failed { .. })) => "failed".to_owned(),
             Some(Lifecycle::Finished(_)) => "finished".to_owned(),
             None => "idle".to_owned(),
         }
@@ -181,7 +173,13 @@ impl Agents<'_, '_> {
         let mut roots: Vec<_> = (self.agents.iter())
             .filter(|agent| !self.parents.contains(agent.entity))
             .collect();
-        roots.sort_by(|a, b| a.id.0.cmp(&b.id.0));
+        // In the agent bar's order, where they have numbers.
+        let number = |id| self.seats.as_ref().and_then(|seats| seats.number(id));
+        let place = |id| match number(id) {
+            Some(ORCHESTRATOR_SEAT) => 0,
+            number => number.unwrap_or(usize::MAX),
+        };
+        roots.sort_by(|a, b| (place(a.id), &a.id.0).cmp(&(place(b.id), &b.id.0)));
         let mut branches = std::collections::HashMap::new();
         // Walk up from live work rather than scanning every subtree for every row.
         // Keep the path to the reader and the highlighted row too: finishing a
@@ -218,7 +216,9 @@ impl Agents<'_, '_> {
                 }
             }
             roots.retain(|root| {
-                if let Some((owner, count)) = branches.get_mut(family(root.id, root.from))
+                // One in the agent bar is an agent of its own.
+                if number(root.id).is_none()
+                    && let Some((owner, count)) = branches.get_mut(family(root.id, root.from))
                     && *owner != root.entity
                     && !working.contains(&root.entity)
                 {
@@ -243,8 +243,9 @@ impl Agents<'_, '_> {
             let depth = self.parents.iter_ancestors(listed.entity).count();
             let model = listed.model.map_or("no model", |model| model.0.as_str());
             let state = self.state(&listed, working.contains(&listed.entity));
+            let number = number(listed.id).map_or_else(String::new, |n| format!("{n}:"));
             let mut label = format!(
-                "{:indent$}{} {} · {model} · {state}",
+                "{:indent$}{number}{} {} · {model} · {state}",
                 "",
                 listed.name,
                 listed.id.short(),

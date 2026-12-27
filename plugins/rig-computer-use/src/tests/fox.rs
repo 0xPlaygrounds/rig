@@ -189,20 +189,27 @@ pub fn calls_33(
     // The keys are the editor's again, which got none of the line.
     person.types(" go");
     person.has("I go");
-    // It goes by itself.
+    // It stays until she is called and the line closed.
     thread::sleep(Duration::from_secs(5));
-    see("the answer to go", &|seen| {
-        fox(seen).is_some() && !boxed(seen)
-    });
-
-    // Escape sends nothing.
-    match person.key {
+    assert!(boxed(&camera(host)), "the answer stays");
+    let call = || match person.key {
         Some(key) => {
             person.presses(key);
             see("the line, by its key", &boxed);
         }
         None => open(),
-    }
+    };
+    call();
+    // The answer was there already: this is the time the line has.
+    thread::sleep(Duration::from_secs(1));
+    keep("22-called-again.png", &camera(host));
+    person.presses("escape");
+    see("the answer to go", &|seen| {
+        fox(seen).is_some() && !boxed(seen)
+    });
+
+    // Escape sends nothing.
+    call();
     person.types("never mind");
     person.presses("escape");
     see("the line to go", &|seen| {

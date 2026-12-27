@@ -27,12 +27,27 @@ const FRAME: Duration = Duration::from_millis(10);
 /// The width of her screen.
 const SCREEN: u32 = 1920;
 
-fn look(mood: Mood, beside: Beside) -> Look {
+fn look(mood: Mood) -> Look {
     Look {
         mood,
         hears: matches!(mood, Mood::Resting | Mood::Stopped),
         number: None,
-        beside,
+        line: false,
+        said: None,
+    }
+}
+
+fn line() -> Look {
+    Look {
+        line: true,
+        ..look(Mood::Resting)
+    }
+}
+
+fn said(said: impl Into<String>) -> Look {
+    Look {
+        said: Some(said.into()),
+        ..look(Mood::Resting)
     }
 }
 
@@ -115,7 +130,7 @@ impl Fox {
         .add_message::<Ime>()
         .add_message::<Did>()
         .insert_resource(TimeUpdateStrategy::ManualDuration(FRAME))
-        .insert_resource(Shown(look(Mood::Resting, Beside::Nothing)))
+        .insert_resource(Shown(look(Mood::Resting)))
         .init_resource::<Told>()
         .add_systems(
             Update,
@@ -161,7 +176,7 @@ impl Fox {
 
     /// Opens the line, which has the keys a frame later.
     fn open(&mut self) {
-        self.show(look(Mood::Resting, Beside::Line));
+        self.show(line());
         self.focus(true);
     }
 
@@ -292,21 +307,21 @@ fn nobody_calls_her_while_an_agent_works_or_beside_her() {
         solid.map(|solid| solid.0.clone()).unwrap_or_default()
     };
     assert_eq!(solid(&fox), [head()]);
-    fox.goes(Vec2::new(20.0, 28.0));
+    fox.goes(her().center() - Vec2::new(448.0, 0.0));
     fox.button(ButtonState::Pressed);
     fox.button(ButtonState::Released);
-    fox.show(look(Mood::Acting, Beside::Nothing));
+    fox.show(look(Mood::Acting));
     assert!(solid(&fox).is_empty(), "clicks go through her");
     fox.goes(head().center());
     fox.button(ButtonState::Pressed);
     fox.button(ButtonState::Released);
     assert!(fox.told().is_empty());
-    fox.show(look(Mood::Resting, Beside::Line));
+    fox.show(line());
     let both = solid(&fox);
     assert_eq!(both.len(), 2);
     assert!(
         both.iter()
-            .any(|solid| solid.contains(Vec2::new(300.0, 28.0)))
+            .any(|solid| solid.contains(her().center() - Vec2::new(168.0, 0.0)))
     );
 }
 
@@ -327,7 +342,7 @@ fn a_line_is_written_when_the_key_that_ends_it_is_up() {
         fox.key(hers, key, code, ButtonState::Released);
         fox.frames(1);
         assert_eq!(fox.told(), [Did::Wrote(wrote)]);
-        fox.show(look(Mood::Resting, Beside::Nothing));
+        fox.show(look(Mood::Resting));
     }
 }
 
@@ -368,7 +383,7 @@ fn a_line_ends_when_the_keys_go_before_its_last_one_is_up() {
 fn a_line_left_for_another_window_ends_as_with_escape() {
     let mut fox = Fox::new(1.0);
     let hers = fox.window;
-    fox.show(look(Mood::Resting, Beside::Line));
+    fox.show(line());
     fox.frames(5);
     assert!(fox.told().is_empty(), "the keys are still to come");
     fox.focus(true);
@@ -380,8 +395,8 @@ fn a_line_left_for_another_window_ends_as_with_escape() {
     assert_eq!(fox.told(), [Did::Wrote(None)], "once");
 
     // The next one is as new.
-    fox.show(look(Mood::Resting, Beside::Nothing));
-    fox.show(look(Mood::Resting, Beside::Line));
+    fox.show(look(Mood::Resting));
+    fox.show(line());
     fox.frames(5);
     assert!(fox.told().is_empty());
 }
@@ -394,8 +409,8 @@ fn she_is_drawn_only_when_there_is_something_new() {
     // Until after her first blink: her eyes shut, and open.
     assert_eq!(fox.drawn_in(400), 2, "a blink");
     fox.open();
-    fox.show(look(Mood::Resting, Beside::Nothing));
-    fox.show(look(Mood::Resting, Beside::Line));
+    fox.show(look(Mood::Resting));
+    fox.show(line());
     assert!(fox.is_drawn());
     fox.frames(3);
     assert_eq!(fox.drawn_in(100), 0, "an open line");
@@ -403,16 +418,16 @@ fn she_is_drawn_only_when_there_is_something_new() {
     fox.types(hers, "a");
     fox.frames(1);
     assert!(fox.is_drawn(), "typed");
-    fox.show(look(Mood::Resting, Beside::Said("Done.".to_owned())));
+    fox.show(said("Done.".to_owned()));
     assert!(fox.is_drawn());
     fox.frames(3);
     assert_eq!(fox.drawn_in(50), 0, "an answer");
-    fox.show(look(Mood::Acting, Beside::Nothing));
+    fox.show(look(Mood::Acting));
     assert!(fox.is_drawn() && fox.awake());
     fox.frames(3);
     let nods = fox.drawn_in(100);
     assert!((3..=5).contains(&nods), "{nods} in a second");
-    fox.show(look(Mood::Stopped, Beside::Nothing));
+    fox.show(look(Mood::Stopped));
     fox.frames(3);
     assert!(!fox.awake());
 }
@@ -420,7 +435,7 @@ fn she_is_drawn_only_when_there_is_something_new() {
 #[test]
 fn all_of_her_goes_with_her_window() {
     let mut fox = Fox::new(1.0);
-    fox.show(look(Mood::Resting, Beside::Line));
+    fox.show(line());
     fox.app.world_mut().despawn(fox.window);
     fox.frames(2);
     let mut left = fox
@@ -447,7 +462,7 @@ fn the_line_is_where_there_is_room() {
         if let Some(mut window) = fox.app.world_mut().get_mut::<Window>(window) {
             window.position = WindowPosition::At(IVec2::new(x, 0));
         }
-        fox.show(look(Mood::Resting, Beside::Line));
+        fox.show(line());
         let of_line = fox.body(|world, body| {
             let node = world.get::<ComputedNode>(body.board)?;
             let at = world.get::<UiGlobalTransform>(body.board)?.translation;
@@ -462,25 +477,44 @@ fn the_line_is_where_there_is_room() {
 }
 
 #[test]
-fn a_long_answer_is_cut_between_characters() {
-    use beside::cut;
-    assert_eq!(cut("Fertig, Zoë", 11), "Fertig, Zoë");
-    assert_eq!(cut("Fertig, Zoë", 10), "Fertig, Z…");
-    assert_eq!(cut("Fertig, Zoë", 9), "Fertig,…");
-    // Two columns each.
-    assert_eq!(cut("狐狐狐", 5), "狐狐…");
-    assert_eq!(cut("狐狐狐", 4), "狐…");
-    assert_eq!(cut("狐狐狐", 1), "…");
+fn an_answer_is_drawn_whole_as_far_as_there_is_room() {
+    let text = |lines: Vec<rig_tui::ratatui::text::Line>| -> Vec<String> {
+        lines.iter().map(ToString::to_string).collect()
+    };
+    let answer = "**Two** things:\n\n- one\n- two";
+    let all = text(beside::written(answer, 60, 15));
+    assert!(all.concat().contains("Two things:"), "{all:?}");
+    assert!(all.len() >= 4, "{all:?}");
+    let some = text(beside::written(answer, 60, 2));
+    assert_eq!(
+        some,
+        [all.first().cloned().unwrap_or_default(), "…".to_owned()]
+    );
+
+    assert!(rows(1052.0, 1080.0).0, "up from the bottom");
+    assert!(!rows(28.0, 1080.0).0, "down from the top");
+    assert_eq!(rows(28.0, 56.0).1, 1, "a tiny screen");
 
     let mut fox = Fox::new(1.0);
-    for (said, all) in [("狐 says ".repeat(40), false), ("Done.".to_owned(), true)] {
-        fox.show(look(Mood::Resting, Beside::Said(said.clone())));
+    let size = |fox: &mut Fox| {
         let mut grids = fox.app.world_mut().query::<&RatatuiTerminal>();
         let grid = grids.iter(fox.app.world()).next();
-        let wide = grid.map_or(0, |grid| grid.grid().size().width);
-        assert_eq!(wide == said.len() as u16, all);
-        assert!(all || (columns(WIDEST) - 1..=columns(WIDEST)).contains(&wide));
-    }
+        grid.map(|grid| (grid.grid().size().width, grid.grid().size().height))
+    };
+    fox.show(said("Done."));
+    assert_eq!(size(&mut fox), Some((5, 1)));
+    fox.show(said("狐 says ".repeat(400)));
+    let (wide, high) = size(&mut fox).unwrap_or_default();
+    assert!(
+        wide <= columns(WIDEST) && (10..=20).contains(&high),
+        "{wide}x{high}"
+    );
+    // The line is level with her, and the answer stays above it.
+    fox.show(Look {
+        line: true,
+        ..said("Done.")
+    });
+    assert_eq!(size(&mut fox), Some((columns(WIDEST), 2)));
 }
 
 #[test]

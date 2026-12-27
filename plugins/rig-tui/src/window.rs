@@ -253,13 +253,21 @@ pub(crate) fn shipped_font(fonts: &mut Assets<Font>) -> FontFaces {
     }
 }
 
+/// How Rig draws text in a window of its own: xterm's colors, but for its
+/// blue, which is too dark to read on a dark background.
+pub fn render_config() -> TerminalRenderConfig {
+    let mut config = TerminalRenderConfig::default();
+    config.theme.ansi[4] = bevy::color::Color::srgb_u8(100, 140, 255);
+    config
+}
+
 /// Spawns the window's camera, terminal entity, and presentation UI node.
 fn setup_surface(mut commands: Commands, mut fonts: ResMut<Assets<Font>>) {
     let shipped = Shipped(shipped_font(&mut fonts));
     commands.insert_resource(shipped.clone());
     let config = TerminalRenderConfig {
         font: shipped.0,
-        ..Default::default()
+        ..render_config()
     };
     commands.insert_resource(ClearColor(config.theme.background));
     commands.spawn(Camera2d);

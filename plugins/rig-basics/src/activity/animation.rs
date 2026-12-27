@@ -14,8 +14,6 @@
 //! ));
 //! ```
 
-#[cfg(feature = "tui")]
-use super::{Activity, ActivitySystems, works};
 use rig_harness::prelude::*;
 
 /// The bars before the working agent's status and the welcome mark's
@@ -125,7 +123,7 @@ fn pace(
     mut commands: Commands,
 ) {
     let activity = shown.0.and_then(|agent| agents.get(agent).ok());
-    let busy = settings.animate && activity.is_some_and(|activity| works(&activity.status));
+    let busy = settings.animate && activity.is_some_and(|activity| activity.status.works());
     match (busy, awake.iter().next()) {
         (true, None) => {
             commands.spawn((Name::new("activity animation"), Pulsing, KeepAwake(STEP)));

@@ -182,102 +182,8 @@ Looking at a sub-agent selects the top-level agent it belongs to for voice tasks
   number is selected, or the previous one at the end. See the [multiplexer
   model](../../docs/agent/multiplexer.md).
 
-## 33, the orchestrator
-
-`VoicePlugin` adds agent 33: a normal agent you type to, first in the bar and on
-screen when a new session starts. It cannot be closed, and no other agent gets
-its number. The microphone stays closed until you open it.
-
-33 has every tool the other agents have, plugins' included, and the tools below
-that see and direct every agent and sub-agent, run any slash command, and read
-and work the screen. No other agent is offered those. Nothing asks for approval.
-
-- It is told when work it gave an agent ends, fails or asks a question. A turn
-  you stop yourself does not wake it.
-- It can edit `settings.toml` and your plugins and run `/reload`. It wakes on the
-  new build and carries on, and is told when the build fails or is rolled back.
-  A reload still waits until no agent works. `rig --safe` starts without it.
-- The interrupt key stops the agent on screen: show 33 to stop 33.
-- Each session has its own 33. It starts with the first agent's model:
-
-```toml
-[orchestrator]
-model = "vendor/model"
-```
-
-## The agent multiplexer
-
-`VoicePlugin` includes `rig_voice::MultiplexerPlugin`. For keyboard-only use,
-load the latter instead. Use `rig-harness` and `rig-tui` from this branch.
-
-The levels are a terminal multiplexer's. A **tab** is a top-level agent: one
-you talk to, with its own number, name and directory. A **pane** is a
-sub-agent of the agent on screen: it belongs to the agent that started it.
-A **workspace** is a whole rig, held on this machine or another and shown
-in this one by `rig-workspaces`; its keys are `w`, `W`, `{` and `}`.
-
-**Ctrl+B lists every command.** Press it and a list opens in the bottom
-right corner, above the input: each command with its key, grouped under
-Agents, Sub-agents and Session. Press the key, or move with the arrows and
-press Enter. What cannot be done now is dim and says why when chosen. Esc
-closes the list; Ctrl+B again closes it and types a Ctrl+B; any other key
-leaves it open. The input's hints say `Ctrl+B commands`, so this is the one
-key to know. One table in `src/menu.rs` is the list, the words `/agent`
-takes and its help.
-
-| After Ctrl+B | `/agent` | What it does |
-| --- | --- | --- |
-| `[` `]` | `prev`, `next` | Previous or next agent |
-| `T` | `choose` | Choose an agent from a list |
-| `t` | `new [dir] [name] [model]` | New agent; asks for a name, then a directory if another, and shows it |
-| `r` | `rename [N] NAME` | Rename the agent on screen; asks for the name |
-| `a` | `attention` | Next agent with an open question, else one that finished unseen |
-| Backspace | `last` | The agent shown before |
-| `s` | `send N TEXT` | Send work to an agent without switching |
-| `x` | `close [N]` | Close the agent on screen and its sub-agents, at once |
-| Tab, Shift+Tab | `sub-next`, `sub-prev` | Next or previous sub-agent of the agent on screen, itself among them |
-| `p` | `subs` | Choose one of its sub-agents |
-| `{` `}` | `ws-prev`, `ws-next` | Previous or next workspace: another rig shown in this one, when `rig-workspaces` is loaded |
-| `w` `W` | `ws-list`, `ws-local` | List the workspaces; back to this rig |
-| `A` `m` `R` | | `/agents --all`, `/model`, `/reload`, when this rig has them |
-
-`/agent` alone lists the agents, and `/agent 2` shows agent 2. The same
-corner asks for what a command needs: a name to type or an agent to choose.
-
-**The bar is the last row, always, and shows only top-level agents.** Each
-is `number:name`, in number order, with `●` for work anywhere in its tree,
-`*` for a turn that finished while it was off screen and `?qN` for an open
-question of it or any of its sub-agents. The one on screen is highlighted,
-whichever of its sub-agents is shown. Sub-agents are never in the bar. The
-bar takes a second row only when one does not hold the agents, and never a
-third: past two rows it keeps those around the one on screen and marks the
-cut with `‹` and `›`. What the last command said shows at the right until
-the next key.
-
-A background question stays with its agent. Switch there to answer it, or
-answer by voice without switching. When an agent that is not on screen asks
-a question or finishes a turn, the terminal is asked for a desktop
-notification (OSC 9), once each.
-
-F6 and F7 (previous and next agent), F8 (attention), Shift+F8 (last),
-Shift+F6 and Shift+F7 (previous and next sub-agent) and F9 (close) still
-work. Rebind any of them, or the prefix, in `settings.toml` using Rig key
-sequences; `""` turns one off. For example:
-
-```toml
-[multiplexer]
-prefix = "ctrl+a"
-next = "f8 n"
-sub_next = "f8 tab"
-notify = false
-```
-
-Each agent keeps its own unsent text, cursor and main transcript position.
-On exit these are written to `tui/positions.json` in the session's plugin
-data, keyed by stable agent ID. Treat unsent drafts as session data. A
-question's answer is not a draft. Creating a second agent makes a logged
-session resumable even before sending the first prompt. Without the multiplexer the default
-terminal keeps its existing shared editor.
+33 is a normal agent, which `VoicePlugin` adds with the agent bar: see
+[the agent multiplexer](../../docs/agent/multiplexer.md).
 
 ## What the model can do
 
@@ -372,11 +278,6 @@ does not record websockets, so it shows nothing of a live session.
   `LiveMachine<Link = LiveSocket>` machines. It gates the microphone by loudness, closes it while the
   speaker sounds, plays replies, hands tool calls to its holder, and passes
   notes to the model once it is silent.
-- `multiplexer.rs`: the numbered top-level agents: addressing, creation, selection, dispatch and the bar.
-- `menu.rs`: the table of commands, the Ctrl+B list and what it asks next.
-- `roster.rs`: saved numbers, open questions, status and the `/agent` command.
-- `orchestrator.rs`: 33, its tools, and what it is told.
-- `tools.rs`: 33's own tools, on a call or not.
 - `pipeline.rs`: talking with no live model: its thread, the two services and
   what is read aloud; `sentences.rs` cuts an answer into what is said.
 - `plugin.rs`: settings, `/voice`, the key, and what joins a call to 33.

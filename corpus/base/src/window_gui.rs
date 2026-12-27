@@ -23,7 +23,6 @@ mod window;
 
 use std::collections::HashSet;
 
-use rig_basics::activity::{Activity, ActivityPlugin, ActivityStatus, ActivitySystems};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::message::{Message, ToolResult as CallResult};
 
@@ -42,8 +41,8 @@ pub struct WindowGuiPlugin;
 
 impl Plugin for WindowGuiPlugin {
     fn build(&self, app: &mut App) {
-        rig_harness::load::<ActivityPlugin>(app, "rig-basics", "");
-        app.init_resource::<GuiAgents>()
+        app.ensure_plugin(rig_harness::activity::ActivityPlugin)
+            .init_resource::<GuiAgents>()
             .init_resource::<GuiTranscript>()
             .init_resource::<GuiInput>()
             .init_resource::<GuiDialogs>()
