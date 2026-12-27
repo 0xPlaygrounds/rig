@@ -35,7 +35,7 @@ mod mac {
     use bevy::input::ButtonState;
     use bevy::input::keyboard::KeyboardInput;
     use bevy::input::mouse::MouseButtonInput;
-    use bevy::math::{IVec2, Rect, Vec2};
+    use bevy::math::{IVec2, Vec2};
     use bevy::prelude::{
         BackgroundColor, Camera, Camera2d, ClearColorConfig, Color, DefaultPlugins, Node,
         PluginGroup, PositionType, px,
