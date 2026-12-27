@@ -369,10 +369,6 @@ enum Line {
     System {
         #[serde(default)]
         session_id: Option<String>,
-        #[serde(default)]
-        fast_mode_state: Option<String>,
-        #[serde(default)]
-        fast_mode_disabled_reason: Option<String>,
     },
     StreamEvent {
         event: Stream,
@@ -397,6 +393,10 @@ enum Line {
         result: Option<String>,
         #[serde(default)]
         errors: Vec<String>,
+        #[serde(default)]
+        fast_mode_state: Option<String>,
+        #[serde(default)]
+        fast_mode_disabled_reason: Option<String>,
     },
     #[serde(other)]
     Other,
@@ -606,27 +606,12 @@ impl Reader {
                 }
                 Vec::new()
             }
-            Line::System {
-                session_id,
-                fast_mode_state,
-                fast_mode_disabled_reason,
-            } => {
-                let mut events = Vec::new();
-                if let Some(state) = fast_mode_state
-                    && std::mem::take(&mut self.fast)
-                    && state != "on"
-                {
-                    let why = fast_mode_disabled_reason.unwrap_or(state);
-                    events.push(Event::Slow(format!(
-                        "answers at standard speed, since Claude Code has fast mode off ({why}). On a \
-                         subscription it is paid from usage credits: https://claude.ai/settings/usage"
-                    )));
+            Line::System { session_id } => {
+                if session_id.is_none() || session_id == self.session {
+                    return Vec::new();
                 }
-                if session_id.is_some() && session_id != self.session {
-                    self.session.clone_from(&session_id);
-                    events.extend(session_id.map(Event::Saved));
-                }
-                events
+                self.session.clone_from(&session_id);
+                session_id.map(Event::Saved).into_iter().collect()
             }
             Line::CommandLifecycle {
                 command_uuid,
@@ -662,7 +647,21 @@ impl Reader {
                 stop_reason: reason,
                 result,
                 errors,
+                fast_mode_state,
+                fast_mode_disabled_reason,
             } => {
+                let mut events = Vec::new();
+                // Only here: a turn starts out as `on` whatever comes of it.
+                if let Some(state) = fast_mode_state
+                    && std::mem::take(&mut self.fast)
+                    && state != "on"
+                {
+                    let why = fast_mode_disabled_reason.unwrap_or(state);
+                    events.push(Event::Slow(format!(
+                        "answers at standard speed, since Claude Code has fast mode off ({why}). On a \
+                         subscription it is paid from usage credits: https://claude.ai/settings/usage"
+                    )));
+                }
                 self.streamed.clear();
                 self.input = Counted::default();
                 if is_error {
@@ -676,7 +675,8 @@ impl Reader {
                 }
                 let stopping = matches!(std::mem::take(&mut self.stop), StopState::Stopping);
                 if is_error && stopping {
-                    return vec![Event::Stopped];
+                    events.push(Event::Stopped);
+                    return events;
                 }
                 let done = if is_error {
                     let why = result.unwrap_or_else(|| errors.join("; "));
@@ -689,9 +689,10 @@ impl Reader {
                 };
                 if done.is_ok() && !self.held.is_empty() {
                     self.ended = Some(done);
-                    return Vec::new();
+                    return events;
                 }
-                vec![Event::Done(done)]
+                events.push(Event::Done(done));
+                events
             }
         }
     }

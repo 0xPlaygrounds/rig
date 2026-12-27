@@ -330,28 +330,29 @@ fn the_id_the_program_saves_the_session_under_is_reported_once() {
 
 #[test]
 fn a_program_that_leaves_fast_mode_off_says_why_once() {
-    let init = json!({ "type": "system", "subtype": "init", "session_id": "s1",
-        "fast_mode_state": "off", "fast_mode_disabled_reason": "extra_usage_disabled" });
-    let saved = Event::Saved("s1".to_owned());
-    let mut reader = Reader {
+    let fast = || Reader {
         fast: true,
         ..Reader::default()
     };
-    let first = read(&mut reader, init.clone());
+    let result = |state: &str| {
+        json!({ "type": "result", "subtype": "success", "is_error": false, "result": "ok",
+            "fast_mode_state": state, "fast_mode_disabled_reason": "extra_usage_disabled" })
+    };
+    let done = || Event::Done(Ok(FinishReason::Stop));
+    let mut reader = fast();
+    // It says this of every turn that asks for it.
+    let init = json!({ "type": "system", "subtype": "init", "fast_mode_state": "on" });
+    assert_eq!(read(&mut reader, init), Vec::new());
+    let first = read(&mut reader, result("off"));
     assert!(
         matches!(first.as_slice(), [Event::Slow(why), last]
-            if why.contains("extra_usage_disabled") && *last == saved),
+            if why.contains("extra_usage_disabled") && *last == done()),
         "{first:?}"
     );
-    assert_eq!(read(&mut reader, init.clone()), Vec::new());
-    // Nobody asked for it.
-    assert_eq!(read(&mut Reader::default(), init), vec![saved.clone()]);
-    let mut on = Reader {
-        fast: true,
-        ..Reader::default()
-    };
-    let init = json!({ "type": "system", "session_id": "s1", "fast_mode_state": "on" });
-    assert_eq!(read(&mut on, init), vec![saved]);
+    assert_eq!(read(&mut reader, result("off")), vec![done()]);
+    // It is on, or nobody asked for it.
+    assert_eq!(read(&mut fast(), result("on")), vec![done()]);
+    assert_eq!(read(&mut Reader::default(), result("off")), vec![done()]);
 }
 
 #[test]

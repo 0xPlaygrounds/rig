@@ -328,7 +328,9 @@ impl ModelSetting for FastSetting {
     }
 
     fn refusal(self, connection: &Connection) -> Option<UnsupportedOption> {
-        connection.refuses_tier(self.tier())
+        let mut refusal = connection.refuses_tier(self.tier())?;
+        refusal.option = "fast mode".into();
+        Some(refusal)
     }
 
     fn label(self, _: &ModelSpec, _: bool) -> String {

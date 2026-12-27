@@ -583,7 +583,7 @@ impl Serve for Model {
                 self.vendor.as_str(),
                 self.model.clone(),
                 match option {
-                    "service_tier" => "the program offers no such speed for this model",
+                    "service_tier" => "the program offers none for this model",
                     _ => "the program takes no such option",
                 },
             )
