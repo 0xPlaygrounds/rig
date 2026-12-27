@@ -1426,7 +1426,11 @@ impl<W: LiveWire> Realtime<W> {
                     return Ok(ControlFlow::Continue(()));
                 };
                 self.generating.take_if(|id| id == resp.id.as_str());
-                self.floor.said();
+                match self.manual && self.owes {
+                    // The provider refused to answer them during this one, whenever it began.
+                    true => self.floor.unanswered(now),
+                    false => self.floor.said(),
+                }
                 let Some(reply) = self.replies.of(resp.id.as_str()) else {
                     self.answer(out)?;
                     return Ok(ControlFlow::Continue(()));

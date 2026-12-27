@@ -229,6 +229,8 @@ struct RealtimePeer<const PRESSED: bool> {
     refused: bool,
     /// The calls of the latest response the client knows of.
     made: Vec<String>,
+    /// When the client learned that this response ended.
+    done: Duration,
     /// Sound has gone out for the current response.
     sounded: bool,
     /// An un-sounded reply interrupted before audio went out, to answer once quiet.
@@ -405,13 +407,19 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
             "response.function_call_arguments.done" => {
                 self.made.push(text(event, "/call_id").to_owned());
             }
-            "response.done" => self.generates = false,
-            "error" => self.refused |= text(event, "/error/code") == ACTIVE,
+            "response.done" => (self.generates, self.done) = (false, now),
+            "error" if text(event, "/error/code") == ACTIVE => {
+                self.refused = true;
+                // The response in progress is not the answer to them.
+                if PRESSED && *turn == Turn::Free {
+                    *turn = Turn::Asked(now);
+                }
+            }
             _ => {}
         }
     }
 
-    fn sent(&mut self, frame: &Value, _calls: &[Asks]) {
+    fn sent(&mut self, frame: &Value, calls: &[Asks]) {
         // What is told during a reply, or before what the person says is answered, stands
         // before that answer, and real models then leave it out.
         let result = is(frame, "conversation.item.create");
@@ -425,6 +433,17 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
             .any(|call| call == text(frame, "/item/call_id"));
         let asked = matches!(self.common.turn, Turn::Asked(_));
         let again = PRESSED && (create || told) && self.refused && asked;
+        let waits =
+            |call: &Asks| self.made.contains(&call.call) && call.given.is_none() && !call.ended;
+        if PRESSED
+            && create
+            && self.refused
+            && self.common.now < self.done + COUGH
+            && calls.iter().any(waits)
+        {
+            self.common
+                .fault("the answer is asked for before a result that it needs");
+        }
         let swallowed = self.common.turn.swallows(self.common.now) && !again;
         if (result || create) && (self.generates || swallowed) {
             let what = if result {
@@ -1191,8 +1210,14 @@ fn calls_that_once_failed_keep_every_law() {
     let realtime = realtime.map(|ops| (ops, play::<RealtimePeer<false>>(ops)));
     let gemini = gemini.map(|ops| (ops, play::<GeminiPeer>(ops)));
     let gpt_live = gpt_live.map(|ops| (ops, play::<GptLivePeer>(ops)));
+    let pressed: [&[Op]; 1] = [
+        // A reply that was asked for before the person spoke begins once they stopped.
+        &[Write(1), Speak(1, 0), Pass(12), Give(0)],
+    ];
+    let pressed = pressed.map(|ops| (ops, play::<RealtimePeer<true>>(ops)));
     let mut report = String::new();
-    for (ops, why) in realtime.into_iter().chain(gemini).chain(gpt_live) {
+    let calls = realtime.into_iter().chain(pressed);
+    for (ops, why) in calls.chain(gemini).chain(gpt_live) {
         if let Some(why) = why {
             let _ = writeln!(report, "{ops:?}\n  {why}");
         }

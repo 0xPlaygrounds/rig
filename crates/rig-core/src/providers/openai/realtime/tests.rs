@@ -2218,6 +2218,47 @@ fn a_turn_the_provider_refused_to_answer_is_asked_for_again_when_its_reply_ends(
     let _turned = bench.turn();
     bench.assert_kinds(3, &result);
 
+    // Nor where that reply went on for longer than anyone waits for an answer.
+    let mut bench = refused();
+    bench.clock.advance(Duration::from_secs(8));
+    let _turned = bench.turn();
+    bench.feed("call:a:c2 ok:a");
+    bench.assert_kinds(3, &[]);
+    bench.answer(1, "c2");
+    bench.assert_kinds(3, &both);
+
+    // A reply that was asked for before they spoke may begin once they stopped. It is not
+    // the answer to them either.
+    let late = || {
+        let mut bench = ready(true);
+        bench.say("hello");
+        bench.media(LiveMedia::Activity(Activity::Started));
+        bench.media(LiveMedia::Activity(Activity::Ended));
+        bench.media(LiveMedia::EndOfSpeech);
+        bench.feed("created:a busy");
+        let sent = [result, turn].concat();
+        bench.assert_kinds(1, &sent);
+        bench
+    };
+    let mut bench = late();
+    bench.feed("call:a:c1 ok:a");
+    bench.assert_kinds(5, &[]);
+    bench.answer(1, "c1");
+    bench.assert_kinds(5, &result);
+    bench.feed("created:b ok:b");
+    bench.assert_kinds(7, &[]);
+    let mut bench = late();
+    bench.feed("call:a:c1 ok:a");
+    bench.clock.advance(Duration::from_secs(5));
+    let _turned = bench.turn();
+    bench.assert_kinds(5, &again);
+    let mut bench = late();
+    bench.say("and then");
+    bench.feed("ok:a");
+    bench.assert_kinds(5, &again);
+    bench.feed("created:b ok:b");
+    bench.assert_kinds(6, &result);
+
     // They speak on: the end of that turn asks for the answer.
     let mut bench = refused();
     bench.media(LiveMedia::Activity(Activity::Started));

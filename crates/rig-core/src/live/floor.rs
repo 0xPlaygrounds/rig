@@ -49,6 +49,14 @@ impl Floor {
         self.0.take_if(|turn| matches!(turn, Turn::Answered));
     }
 
+    /// What the model said till `now` was not for them: nothing answers yet, unless they
+    /// speak on.
+    pub(crate) fn unanswered(&mut self, now: Duration) {
+        if !matches!(self.0, Some(Turn::Spoken(_))) {
+            self.stopped(now);
+        }
+    }
+
     /// The model called a tool. It heard all that was said to it, and waits for this side,
     /// unless they speak on.
     pub(crate) fn calls(&mut self) {
