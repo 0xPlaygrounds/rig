@@ -321,12 +321,12 @@ fn sqlite_metadata_columns(
         .filter(|column| column.indexed)
         .map(|column| {
             let metadata_type =
-                SqliteMetadataType::from_column_type(column.col_type).ok_or_else(|| {
+                SqliteMetadataType::from_column_type(column.col_type).ok_or(
                     SqliteInternalError::UnsupportedMetadataColumn {
                         column_name: column.name,
                         column_type: column.col_type,
-                    }
-                })?;
+                    },
+                )?;
 
             Ok(SqliteMetadataColumn {
                 name: column.name,

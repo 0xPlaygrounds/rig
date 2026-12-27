@@ -114,9 +114,7 @@ async fn complete(
     use futures::StreamExt;
     let mut stream = model.stream(request)?;
     while let Some(item) = stream.next().await {
-        if let Err(error) = item {
-            return Err(rig_core::error::ProviderError::Relayed(Box::new(error)));
-        }
+        item?;
     }
     stream.finish().await
 }
