@@ -99,6 +99,8 @@ pub enum HelixError {
     /// HelixDB returned a non-200 response.
     #[error("got error from server: {details}")]
     RemoteError {
+        /// HTTP status of the response.
+        status: StatusCode,
         /// Response body or status reason returned by HelixDB.
         details: String,
     },
@@ -131,15 +133,15 @@ impl HelixDB {
 
         match response.status() {
             StatusCode::OK => response.json().await.map_err(Into::into),
-            code => match response.text().await {
-                Ok(details) => Err(HelixError::RemoteError { details }),
-                Err(_) => Err(HelixError::RemoteError {
-                    details: code.canonical_reason().map_or_else(
-                        || format!("unknown error with code: {code}"),
+            status => {
+                let details = response.text().await.unwrap_or_else(|_| {
+                    status.canonical_reason().map_or_else(
+                        || format!("unknown error with code: {status}"),
                         ToString::to_string,
-                    ),
-                }),
-            },
+                    )
+                });
+                Err(HelixError::RemoteError { status, details })
+            }
         }
     }
 }

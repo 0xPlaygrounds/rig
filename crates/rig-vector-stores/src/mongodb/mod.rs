@@ -382,7 +382,9 @@ impl MongoDbSearchFilter {
 impl DynamicSearchFilter for MongoDbSearchFilter {
     /// Fails with [`FilterError::Serialization`] for a value BSON cannot represent.
     fn from_dynamic_filter(filter: Filter<serde_json::Value>) -> Result<Self, FilterError> {
-        filter.try_interpret(|v| to_bson(&v).map_err(|e| FilterError::Serialization(e.to_string())))
+        filter.try_interpret(|v| {
+            to_bson(&v).map_err(|e| FilterError::Serialization(std::sync::Arc::new(e)))
+        })
     }
 }
 
