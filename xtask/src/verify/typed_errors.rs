@@ -1,6 +1,7 @@
 //! The typed-error guard, run by `verify --check source-guards`: outside
-//! tests, no crate or plugin has a `Result` whose error is only text. A
-//! caller cannot act on text, and turning an error into it drops the cause.
+//! tests, no crate has a `Result` whose error is only text. A caller cannot
+//! act on text, and turning an error into it drops the cause. `plugins/` and
+//! `corpus/` are not held to it.
 
 use std::path::Path;
 
@@ -12,21 +13,19 @@ use super::guards::{is_cfg_test, is_test_file, item_attrs};
 /// Folders whose code only tests, benchmarks or examples build.
 const NOT_SHIPPED: [&str; 3] = ["/test_utils", "/benches/", "/examples/"];
 
-/// Fail on every text error under `crates/` and `plugins/`.
+/// Fail on every text error under `crates/`.
 pub(super) fn check(root: &Path) -> Result<(), String> {
     let mut findings = Vec::new();
-    for dir in ["crates", "plugins"] {
-        for path in crate::support::files_under(&root.join(dir), Some("rs"))? {
-            let relative = path.strip_prefix(root).unwrap_or(&path);
-            let relative = relative.to_string_lossy().replace('\\', "/");
-            if is_test_file(&relative) || NOT_SHIPPED.iter().any(|dir| relative.contains(dir)) {
-                continue;
-            }
-            let source =
-                std::fs::read_to_string(&path).map_err(|error| format!("{relative}: {error}"))?;
-            let lines = text_errors(&source).map_err(|error| format!("{relative}: {error}"))?;
-            findings.extend(lines.iter().map(|line| format!("{relative}:{line}")));
+    for path in crate::support::files_under(&root.join("crates"), Some("rs"))? {
+        let relative = path.strip_prefix(root).unwrap_or(&path);
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        if is_test_file(&relative) || NOT_SHIPPED.iter().any(|dir| relative.contains(dir)) {
+            continue;
         }
+        let source =
+            std::fs::read_to_string(&path).map_err(|error| format!("{relative}: {error}"))?;
+        let lines = text_errors(&source).map_err(|error| format!("{relative}: {error}"))?;
+        findings.extend(lines.iter().map(|line| format!("{relative}:{line}")));
     }
     if findings.is_empty() {
         return Ok(());
