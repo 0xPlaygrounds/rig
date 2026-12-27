@@ -1677,6 +1677,11 @@ fn select_safe(
 fn held(run: &RunDir) -> Result<PathBuf, Box<dyn Error>> {
     static HELD: AtomicU32 = AtomicU32::new(0);
     let own = locks::builds(run).join(HELD.fetch_add(1, Ordering::Relaxed).to_string());
+    // For the comparison only: as before.
+    if std::env::var_os("RIG_SLOT_PLAIN").is_some() {
+        fs::create_dir_all(locks::builds(run))?;
+        return Ok(own);
+    }
     fs::create_dir_all(&own)?;
     Ok(own.join("rig"))
 }

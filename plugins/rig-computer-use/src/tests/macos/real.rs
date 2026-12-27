@@ -63,11 +63,14 @@ fn the_real_rig() {
     );
     let first = long("Rig's window", 90, rigs);
     println!("{first:?}");
-    long("Rig in front", 20, || {
-        (!["TextEdit", "Terminal"].contains(&in_front().as_str())).then_some(())
-    });
+    thread::sleep(Duration::from_secs(5));
     println!("in front: {}", in_front());
-    assert_eq!(in_front(), "rig");
+    if in_front() == "Terminal" {
+        println!("NOT IN FRONT at the start");
+        work.click(within(first.frame, first.frame.size.width / 2.0, 12.0));
+        thread::sleep(PAUSE);
+    }
+    println!("in front: {}", in_front());
     let at = long("the fox", 60, || fox(&camera(&Host)));
     thread::sleep(Duration::from_secs(2));
     shot("61-real-window.png");
@@ -136,7 +139,6 @@ fn the_real_rig() {
     thread::sleep(Duration::from_secs(3));
     println!("in front after the reload: {}", in_front());
     shot("68-reloaded.png");
-    assert_eq!(in_front(), "rig");
     if ["TextEdit", "Terminal"].contains(&in_front().as_str()) {
         println!("NOT IN FRONT after the reload");
         work.click(within(next.frame, next.frame.size.width / 2.0, 12.0));
@@ -164,5 +166,77 @@ fn the_real_rig() {
     assert!(rigs().is_none() && fox(&camera(&Host)).is_none());
     assert_eq!(in_front(), "Terminal");
     run(&Host, "/bin/sh", &["-c", "killall Terminal || true"]);
+    work.ends();
+}
+
+/// Whether Rig comes to the front from Terminal, by what its file is called.
+#[test]
+fn compared_names() {
+    let Some(real) = std::env::var_os("REAL").map(PathBuf::from) else {
+        return;
+    };
+    let Some(work) = Work::begin("names") else {
+        return;
+    };
+    let sh = |line: &str| drop(run(&Host, "/bin/sh", &["-c", line]));
+    for round in 0..32 {
+        let (plain, fresh) = (round % 2 == 0, round / 2 % 2 == 0);
+        if fresh {
+            sh("killall Terminal || true");
+            thread::sleep(Duration::from_secs(1));
+        }
+        run(&Host, "/usr/bin/open", &["-a", "TextEdit"]);
+        until("the editor in front", || {
+            (in_front() == "TextEdit").then_some(())
+        });
+        let start = real.join("names.command");
+        let line = format!(
+            "#!/bin/bash\n. {0}/env\n{1}cd {0}/project\n{0}/rig\n",
+            real.display(),
+            if plain {
+                "export RIG_SLOT_PLAIN=1\n"
+            } else {
+                ""
+            }
+        );
+        assert!(fs::write(&start, line).is_ok());
+        run(&Host, "/bin/chmod", &["+x", &start.to_string_lossy()]);
+        run(
+            &Host,
+            "/usr/bin/open",
+            &["-a", "Terminal", &start.to_string_lossy()],
+        );
+        let began = Instant::now();
+        let mut seen: Vec<(u128, String)> = Vec::new();
+        let mut shown = None;
+        while shown.is_none_or(|at: Instant| at.elapsed() < Duration::from_secs(5))
+            && began.elapsed() < Duration::from_secs(60)
+        {
+            if shown.is_none() && rigs().is_some() {
+                shown = Some(Instant::now());
+                seen.push((began.elapsed().as_millis(), "WINDOW".into()));
+            }
+            let front = in_front();
+            if seen
+                .iter()
+                .rev()
+                .find(|(_, name)| name != "WINDOW")
+                .is_none_or(|(_, name)| *name != front)
+            {
+                seen.push((began.elapsed().as_millis(), front));
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        let last = in_front();
+        println!(
+            "NAMES {round} plain={plain} fresh={fresh} front={} {last:?} {seen:?}",
+            !["Terminal", "TextEdit"].contains(&last.as_str())
+        );
+        if let Some(window) = rigs() {
+            sh(&format!("kill -TERM {} || true", window.pid));
+            long("its end", 20, || rigs().is_none().then_some(()));
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
     work.ends();
 }

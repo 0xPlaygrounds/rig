@@ -34,14 +34,15 @@ jobs:
           echo "REAL=$RUNNER_TEMP/real" >>"$GITHUB_ENV"
       - run: bash .github/real/setup.sh
       - run: cargo test --locked -p rig-computer-use --lib --no-run && cargo build --locked -p rig-computer-use --example fox --example panel
-      - timeout-minutes: 8
+      - if: ${{ !cancelled() }}
+        timeout-minutes: 20
+        run: cargo test --locked -p rig-computer-use --lib compared_names -- --nocapture
+      - if: ${{ !cancelled() }}
+        timeout-minutes: 8
         run: cargo test --locked -p rig-computer-use --lib rigs_window_is_used -- --nocapture
       - if: ${{ !cancelled() }}
-        run: bash .github/real/ssh.sh
-        timeout-minutes: 7
-      - if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        run: cargo test --locked -p rig-computer-use --lib tests::macos::real -- --nocapture
+        timeout-minutes: 10
+        run: cargo test --locked -p rig-computer-use --lib the_real_rig -- --nocapture
       - if: ${{ !cancelled() }}
         run: cut -c1-700 "$REAL/requests"; tail -n 40 "$REAL"/home/sessions/*/*.log || true
       - uses: actions/upload-artifact@v6
