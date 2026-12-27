@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 use super::OpenAIConfig;
 use super::gpt_live::{validate_live_segment, webrtc_transport};
 use crate::error::{
-    EncodeError, ProviderError, ResponseError,
+    EncodeError, ProviderError,
     ResponseFault::{Malformed, Missing},
 };
 use crate::http_client::{NoRedirects, Request};
@@ -203,11 +203,11 @@ fn non_empty_str(value: Option<&Value>) -> Option<String> {
 }
 
 fn reply_object(body: &[u8]) -> Result<Map<String, Value>, ProviderError> {
-    let parsed: Value = serde_json::from_slice(body)
-        .map_err(|error| ResponseError::new(Malformed, "invalid_json").caused_by(error))?;
+    let parsed: Value =
+        serde_json::from_slice(body).map_err(|error| Malformed.found("invalid_json", error))?;
     match parsed {
         Value::Object(map) => Ok(map),
-        _ => Err(ProviderError::response(Malformed, "expected_object")),
+        _ => Err(Malformed.because("expected_object")),
     }
 }
 
@@ -232,7 +232,7 @@ pub fn decode_fork_reply(body: &[u8]) -> Result<ForkReply, ProviderError> {
     let map = reply_object(body)?;
     let session_id = non_empty_str(map.get("session").and_then(|s| s.get("id")))
         .or_else(|| non_empty_str(map.get("id")))
-        .ok_or_else(|| ProviderError::response(Missing, "missing_session_id"))?;
+        .ok_or_else(|| Missing.because("missing_session_id"))?;
     let extra = map.into_iter().collect();
     Ok(ForkReply { session_id, extra })
 }

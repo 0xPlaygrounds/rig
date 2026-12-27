@@ -193,10 +193,7 @@ impl Machine for Talk {
             Input::Frame(Sole, text) => out.emit(text)?,
             Input::Closed(None) => return Ok(ControlFlow::Break(())),
             Input::Closed(Some(status)) => {
-                return Err(ProviderError::response(
-                    ResponseFault::Refused,
-                    status.reason,
-                ));
+                return Err(ResponseFault::Refused.because(status.reason));
             }
             Input::Failed(error) => return Err(error),
             Input::Datagram(_) | Input::Lane(..) | Input::Tick => {}
@@ -238,10 +235,7 @@ impl Machine for Mic {
             Input::Lane(lane, LaneEvent::Stopped(_)) => out.reset(lane, 0)?,
             Input::Closed(None) => return Ok(ControlFlow::Break(())),
             Input::Closed(Some(status)) => {
-                return Err(ProviderError::response(
-                    ResponseFault::Refused,
-                    status.reason,
-                ));
+                return Err(ResponseFault::Refused.because(status.reason));
             }
             Input::Failed(error) => return Err(error),
             Input::Opened(_)
@@ -287,10 +281,7 @@ impl Machine for Ear {
             }
             Input::Closed(None) => return Ok(ControlFlow::Break(())),
             Input::Closed(Some(status)) => {
-                return Err(ProviderError::response(
-                    ResponseFault::Refused,
-                    status.reason,
-                ));
+                return Err(ResponseFault::Refused.because(status.reason));
             }
             Input::Failed(error) => return Err(error),
             Input::Opened(_) | Input::Datagram(_) | Input::Lane(..) | Input::Tick => {}
@@ -601,10 +592,7 @@ pub fn close<M: Machine>(
         }
         settle(clock, others);
     }
-    Err(ProviderError::response(
-        ResponseFault::Missing,
-        "the close did not settle",
-    ))
+    Err(ResponseFault::Missing.because("the close did not settle"))
 }
 
 /// The edge's own error inside the session's.

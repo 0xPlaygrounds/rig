@@ -27,7 +27,7 @@ use std::sync::LazyLock;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
 use prost_types::{Struct, Value as ProtoValue, value::Kind};
-use rig_core::error::{ResponseError, ResponseFault};
+use rig_core::error::ResponseFault;
 use serde_json::{Map, Value};
 
 use crate::proto;
@@ -58,8 +58,8 @@ impl From<TranscodeError> for rig_core::error::ProviderError {
         match error {
             // Descriptors are compiled in, so this is no fault of the reply.
             TranscodeError::Descriptor(_) => Self::request(error),
-            error => ResponseError::new(ResponseFault::Malformed, "unreadable Gemini reply")
-                .caused_by(error)
+            error => ResponseFault::Malformed
+                .found("unreadable Gemini reply", error)
                 .into(),
         }
     }

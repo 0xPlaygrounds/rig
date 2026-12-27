@@ -304,10 +304,7 @@ impl CachedContentReply {
             Self::Page(_) => "a listing page",
             Self::Acknowledged => "nothing to read, only a success status",
         };
-        ProviderError::response(
-            Mismatch,
-            format!("the reply carried {carried}, not {wanted}"),
-        )
+        Mismatch.because(format!("the reply carried {carried}, not {wanted}"))
     }
 }
 

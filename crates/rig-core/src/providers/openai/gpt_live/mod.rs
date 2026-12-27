@@ -1575,10 +1575,7 @@ impl<W: LiveWire> GptLive<W> {
             return Ok(round);
         }
         if owner.response_ids.len() >= MAX_PENDING_DECISIONS {
-            return Err(ProviderError::response(
-                TooMuch,
-                "too many backend responses for one delegation",
-            ));
+            return Err(TooMuch.because("too many backend responses for one delegation"));
         }
         if let Some(ResponseEnd::Provisional { round: prior, .. }) =
             self.response_ends.shift_remove(id)
@@ -1639,10 +1636,7 @@ impl<W: LiveWire> GptLive<W> {
             known
         } else if let Some((cmd, target)) = run {
             if response.is_some() && Some(cmd) <= self.lost_terminal_through {
-                return Err(ProviderError::response(
-                    OutOfOrder,
-                    "backend run outlived its response history",
-                ));
+                return Err(OutOfOrder.because("backend run outlived its response history"));
             }
             target
         } else if let Some(name) = delegation {
@@ -1732,10 +1726,7 @@ impl<W: LiveWire> GptLive<W> {
             *end = ResponseEnd::Standalone;
         } else if !self.standalone_responses.iter().any(|r| r == id) {
             if self.standalone_responses.len() >= MAX_PENDING_DECISIONS {
-                return Err(ProviderError::response(
-                    TooMuch,
-                    "too many outstanding standalone backend responses",
-                ));
+                return Err(TooMuch.because("too many outstanding standalone backend responses"));
             }
             self.standalone_responses.push_back(id.to_owned());
         }

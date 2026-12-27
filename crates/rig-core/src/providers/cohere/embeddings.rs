@@ -198,13 +198,10 @@ impl Wire for ImageEmbeddings {
                 let reply = reply?;
                 // Each request carries one image, so any other vector count is invalid.
                 if reply.embeddings.values.len() != 1 {
-                    return Err(ProviderError::response(
-                        Mismatch,
-                        format!(
-                            "Expected 1 image embedding, got {}",
-                            reply.embeddings.values.len()
-                        ),
-                    ));
+                    return Err(Mismatch.because(format!(
+                        "Expected 1 image embedding, got {}",
+                        reply.embeddings.values.len()
+                    )));
                 }
                 // The fold names the input: an image has no text, and its bytes
                 // must never travel back in a response.

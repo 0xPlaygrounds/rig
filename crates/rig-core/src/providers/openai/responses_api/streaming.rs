@@ -889,9 +889,8 @@ fn output_index(frame: &Value) -> Result<Option<usize>, ProviderError> {
     frame
         .u64("output_index")
         .map(|index| {
-            usize::try_from(index).map_err(|_| {
-                ProviderError::response(Malformed, format!("output_index {index} is out of range"))
-            })
+            usize::try_from(index)
+                .map_err(|_| Malformed.because(format!("output_index {index} is out of range")))
         })
         .transpose()
 }

@@ -374,13 +374,10 @@ fn speech_of(mut event: Value) -> Result<AudioGenerationResponse, ProviderError>
     let data = last_audio(&event)
         .and_then(|audio| audio.str("data"))
         .ok_or_else(|| {
-            ProviderError::response(
-                Missing,
-                format!(
-                    "the Gemini speech interaction ({}) carried no inline audio",
-                    event.str("status").unwrap_or("no status")
-                ),
-            )
+            Missing.because(format!(
+                "the Gemini speech interaction ({}) carried no inline audio",
+                event.str("status").unwrap_or("no status")
+            ))
         })?;
     let audio = decode_base64(data)?;
     Ok(AudioGenerationResponse {

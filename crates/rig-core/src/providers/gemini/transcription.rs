@@ -105,15 +105,12 @@ impl Wire for Transcriptions {
 /// text part.
 pub fn transcript_of(reply: &Value) -> Result<transcription::TranscriptionResponse, ProviderError> {
     if reply.arr("candidates").is_empty() {
-        return Err(ProviderError::response(
-            Missing,
-            "No response candidates in response",
-        ));
+        return Err(Missing.because("No response candidates in response"));
     }
     let mut parts = super::completion::visible_parts(reply).filter_map(|part| part.str("text"));
     let mut text = parts
         .next()
-        .ok_or_else(|| ProviderError::response(Missing, "Response content contains no text"))?
+        .ok_or_else(|| Missing.because("Response content contains no text"))?
         .to_owned();
     text.extend(parts);
     Ok(transcription::TranscriptionResponse {

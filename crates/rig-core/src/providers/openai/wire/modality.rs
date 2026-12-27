@@ -13,7 +13,7 @@ use serde_json::{Map, Value, value::RawValue};
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::embeddings;
 use crate::error::{
-    EncodeError, ProviderError, ResponseError,
+    EncodeError, ProviderError,
     ResponseFault::{Malformed, Missing},
 };
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
@@ -509,13 +509,10 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
         out: Out<'_, Embedding>,
     ) -> Result<Flow, ProviderError> {
         if event.usage.is_none() && self.requires_usage {
-            return Err(ProviderError::response(
-                Missing,
-                format!(
-                    "{} embedding response omitted required usage",
-                    self.provider
-                ),
-            ));
+            return Err(Missing.because(format!(
+                "{} embedding response omitted required usage",
+                self.provider
+            )));
         }
         let usage = event.usage.as_ref().map(Into::into).unwrap_or_default();
         // Each swap settles one more position. A destination already settled
@@ -524,13 +521,10 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
         for at in 0..data.len() {
             while let Some(index) = data.get(at).map(|datum| datum.index).filter(|&i| i != at) {
                 if data.get(index).is_none_or(|datum| datum.index == index) {
-                    return Err(ProviderError::response(
-                        Malformed,
-                        format!(
-                            "{} embedding response has a missing, repeated or out-of-range index",
-                            self.provider
-                        ),
-                    ));
+                    return Err(Malformed.because(format!(
+                        "{} embedding response has a missing, repeated or out-of-range index",
+                        self.provider
+                    )));
                 }
                 data.swap(at, index);
             }
@@ -707,8 +701,8 @@ fn form_text(value: Value) -> String {
 /// The bytes of a reply's base64 field.
 pub(crate) fn decode_base64(encoded: &str) -> Result<Vec<u8>, ProviderError> {
     BASE64_STANDARD.decode(encoded).map_err(|error| {
-        ResponseError::new(Malformed, "the reply's data is not base64")
-            .caused_by(error)
+        Malformed
+            .found("the reply's data is not base64", error)
             .into()
     })
 }
@@ -932,7 +926,7 @@ impl Wire for Images {
                     |text| classify_untyped_line(text.as_bytes()),
                     |reply: ImagesReply| {
                         let Some(encoded) = reply.first_base64() else {
-                            return Err(ProviderError::response(Missing, "missing image data"));
+                            return Err(Missing.because("missing image data"));
                         };
                         Ok(ImageGenerationResponse::new(decode_base64(encoded)?))
                     },

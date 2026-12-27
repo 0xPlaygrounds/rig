@@ -6,7 +6,7 @@ use futures::StreamExt;
 use rig_core::{
     DynModel,
     completion::{CompletionRequest, CompletionResponse, ToolDefinition, Usage},
-    error::{ProviderError, ResponseFault},
+    error::ResponseFault,
     message::{Message, StopReason, turn_failure},
     operation::Completion,
     streaming::{Item, StreamEvent},
@@ -294,11 +294,11 @@ fn final_text(response: &CompletionResponse) -> Result<String, PromptError> {
     }
     if stop != StopReason::Stop {
         let detail = format!("expected a final answer, got {stop:?}");
-        return Err(ProviderError::response(ResponseFault::Mismatch, detail).into());
+        return Err(ResponseFault::Mismatch.because(detail).into());
     }
     let text = response.text();
     if text.trim().is_empty() {
-        return Err(ProviderError::response(ResponseFault::Missing, "no answer text").into());
+        return Err(ResponseFault::Missing.because("no answer text").into());
     }
     Ok(text)
 }

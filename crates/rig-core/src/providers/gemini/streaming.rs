@@ -398,7 +398,7 @@ fn is_bare(part: &Map<String, Value>) -> bool {
 }
 
 fn malformed(what: &str) -> ProviderError {
-    ProviderError::response(Malformed, format!("Gemini sent {what}"))
+    Malformed.because(format!("Gemini sent {what}"))
 }
 
 /// Merge a streamed part into the part its block holds so far: the text

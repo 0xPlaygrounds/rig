@@ -476,9 +476,8 @@ impl Transport<Converse> for BedrockRuntime {
             // A success's body is never the SDK's to read, so the SDK fails a
             // unary call it could not deserialize; the reply is decoded here.
             let Some(mut body) = capture.reply() else {
-                let failure = failure.unwrap_or_else(|| {
-                    ProviderError::response(ResponseFault::Missing, "Converse sent no reply")
-                });
+                let failure = failure
+                    .unwrap_or_else(|| ResponseFault::Missing.because("Converse sent no reply"));
                 return Ok(Opened::failed(failure));
             };
             if unary {

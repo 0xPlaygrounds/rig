@@ -16,7 +16,7 @@ where
         self.call(VoiceCloneRequest::Upload(audio))
             .await?
             .file
-            .ok_or_else(|| ProviderError::response(Missing, "MiniMax's upload reply named no file"))
+            .ok_or_else(|| Missing.because("MiniMax's upload reply named no file"))
     }
 
     /// Clone a sample as a new voice.

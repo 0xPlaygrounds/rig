@@ -14,7 +14,7 @@ use crate::google_tts::GoogleTts;
 use futures::StreamExt;
 use rig_core::Model;
 use rig_core::driver::{Exchange, Opening, Transport};
-use rig_core::error::{EncodeError, ProviderError, ResponseError, ResponseFault};
+use rig_core::error::{EncodeError, ProviderError, ResponseFault};
 use rig_core::http_client::{DynHttpClient, HeaderMap, HttpClientExt};
 use rig_core::json_utils::remove_preserving_order;
 use rig_core::providers::gemini::streaming::GenerateContentChunk;
@@ -623,11 +623,7 @@ impl VertexAi {
 fn parse_rest_chunk(frame: WireFrame) -> Result<GenerateContentChunk, ProviderError> {
     let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(frame.as_bytes())
         .map_err(|err| {
-            ResponseError::new(
-                ResponseFault::Malformed,
-                "invalid Vertex AI GenerateContent JSON chunk",
-            )
-            .caused_by(err)
+            ResponseFault::Malformed.found("invalid Vertex AI GenerateContent JSON chunk", err)
         })?;
     Ok(GenerateContentChunk(map))
 }

@@ -130,10 +130,7 @@ where
         let response = self.call(request).await?;
         let (answers, rest) = questions.decode(&response.answers)?;
         if !rest.is_empty() {
-            return Err(ProviderError::response(
-                Mismatch,
-                "response returned more answers than requested questions",
-            ));
+            return Err(Mismatch.because("response returned more answers than requested questions"));
         }
         Ok(EvaluationResult {
             sources: response.answers.sources,
@@ -263,10 +260,7 @@ impl Question {
         answers: &'a [Answer],
     ) -> Result<(&'a Answer, &'a [Answer]), ProviderError> {
         let (answer, rest) = answers.split_first().ok_or_else(|| {
-            ProviderError::response(
-                Mismatch,
-                "response returned fewer answers than requested questions",
-            )
+            Mismatch.because("response returned fewer answers than requested questions")
         })?;
         // Direct callers and custom queries can supply a different slice.
         validate_answer(self, answer)?;
@@ -276,7 +270,7 @@ impl Question {
 
 // After take_one validates the kind, only a refusal can lack the typed payload.
 fn refused_error() -> ProviderError {
-    ProviderError::response(Refused, "question refused")
+    Refused.because("question refused")
 }
 
 // The cause stays out: a serde error can quote the value the provider sent.
@@ -614,7 +608,7 @@ impl DynamicScore {
             let label = usize::try_from(index)
                 .ok()
                 .and_then(&label_for)
-                .ok_or_else(|| ProviderError::response(Mismatch, "unknown score level"))?;
+                .ok_or_else(|| Mismatch.because("unknown score level"))?;
             probabilities.insert(label, p);
         }
         let output = ScoreAnswer {

@@ -143,9 +143,9 @@ impl Decoder<Embedding, Vec<proto::EmbedContentResponse>> for EmbeddingsDecoder 
         let vectors = responses
             .into_iter()
             .map(|response| {
-                let embedding = response.embedding.ok_or_else(|| {
-                    ProviderError::response(ResponseFault::Missing, "No embedding in response")
-                })?;
+                let embedding = response
+                    .embedding
+                    .ok_or_else(|| ResponseFault::Missing.because("No embedding in response"))?;
                 Ok(embedding.values.into_iter().map(f64::from).collect())
             })
             .collect::<Result<Vec<_>, ProviderError>>()?;

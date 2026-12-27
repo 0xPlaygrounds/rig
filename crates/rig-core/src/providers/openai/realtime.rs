@@ -1445,10 +1445,7 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 let report = match serde_json::from_str::<ResponseDone<'_>>(&frame) {
                     Err(_) if self.terminal_calls => {
-                        return Err(ProviderError::response(
-                            Malformed,
-                            "invalid response report",
-                        ));
+                        return Err(Malformed.because("invalid response report"));
                     }
                     done => done.unwrap_or_default().response,
                 };
@@ -1468,9 +1465,8 @@ impl<W: LiveWire> Realtime<W> {
                     && let Some(output) = report.output
                 {
                     let items: InlineList<OptObj<ReportedCall<'_>>> =
-                        serde_json::from_str(output.get()).map_err(|_| {
-                            ProviderError::response(Malformed, "invalid response output")
-                        })?;
+                        serde_json::from_str(output.get())
+                            .map_err(|_| Malformed.because("invalid response output"))?;
                     for item in items.as_slice().iter().filter_map(|item| item.0.as_ref()) {
                         let (call, name) = (item.call_id.as_str(), item.name.as_str());
                         if item.kind.as_str() == "function_call"

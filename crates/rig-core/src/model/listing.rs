@@ -7,7 +7,7 @@
 //! assert_eq!(models.len(), 1);
 //! ```
 
-use crate::error::{ProviderError, ResponseError, ResponseFault::Malformed};
+use crate::error::{ProviderError, ResponseFault::Malformed};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -164,14 +164,11 @@ pub(crate) fn parse_error(
     details: impl fmt::Display,
     body: &[u8],
 ) -> ProviderError {
-    ProviderError::response(
-        Malformed,
-        format!(
-            "provider={provider}\npath={path}\n{details}\nbody_bytes={}\nresponse_body_preview:\n{}",
-            body.len(),
-            format_response_body_preview(body)
-        ),
-    )
+    Malformed.because(format!(
+        "provider={provider}\npath={path}\n{details}\nbody_bytes={}\nresponse_body_preview:\n{}",
+        body.len(),
+        format_response_body_preview(body)
+    ))
 }
 
 /// Adds the provider and request path to a failed listing: a preserved reply
@@ -188,7 +185,7 @@ pub(crate) fn with_route(error: ProviderError, provider: &str, path: &str) -> Pr
                 _ => Malformed,
             };
             let detail = format!("provider={provider}\npath={path}\nparse_error");
-            ResponseError::new(fault, detail).caused_by(error).into()
+            fault.found(detail, error).into()
         }
         other => other,
     }

@@ -184,10 +184,7 @@ impl Buffer<AudioGenerationResponse> for Vec<u8> {
     fn assemble(self, response: &mut AudioGenerationResponse) -> Result<(), ProviderError> {
         if response.audio.is_empty() {
             if self.is_empty() {
-                return Err(ProviderError::response(
-                    Missing,
-                    "audio generation returned empty audio",
-                ));
+                return Err(Missing.because("audio generation returned empty audio"));
             }
             response.audio = self;
         }
@@ -238,14 +235,11 @@ impl Buffer<EmbeddingResponse> for Embedded {
             });
         }
         if vectors.len() != self.documents.len() {
-            return Err(ProviderError::response(
-                Mismatch,
-                format!(
-                    "provider returned {} embeddings for {} documents",
-                    vectors.len(),
-                    self.documents.len()
-                ),
-            ));
+            return Err(Mismatch.because(format!(
+                "provider returned {} embeddings for {} documents",
+                vectors.len(),
+                self.documents.len()
+            )));
         }
         for (vector, document) in vectors.iter_mut().zip(self.documents) {
             vector.document = document;

@@ -296,13 +296,10 @@ impl Fold<PoseEstimation> for PoseFold {
     fn absorb(&mut self, event: &FramePoses) -> Result<(), ProviderError> {
         let next = self.track.frames.len();
         if event.frame != next {
-            return Err(ProviderError::response(
-                ResponseFault::OutOfOrder,
-                format!(
-                    "pose estimation answered frame {} where frame {next} was due",
-                    event.frame
-                ),
-            ));
+            return Err(ResponseFault::OutOfOrder.because(format!(
+                "pose estimation answered frame {} where frame {next} was due",
+                event.frame
+            )));
         }
         self.track.frames.push(event.clone());
         Ok(())
@@ -311,13 +308,10 @@ impl Fold<PoseEstimation> for PoseFold {
     fn finish(self, _end: (), _reply: Reply) -> Result<PoseTrack, ProviderError> {
         let answered = self.track.frames.len();
         if answered != self.expected {
-            return Err(ProviderError::response(
-                ResponseFault::Mismatch,
-                format!(
-                    "pose estimation ended after {answered} of {} frames",
-                    self.expected
-                ),
-            ));
+            return Err(ResponseFault::Mismatch.because(format!(
+                "pose estimation ended after {answered} of {} frames",
+                self.expected
+            )));
         }
         Ok(self.track)
     }
