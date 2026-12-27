@@ -177,11 +177,7 @@ impl TryFrom<State> for Conversation {
 
     fn try_from(state: State) -> Result<Self, ApplyError> {
         if state.meta.len() != state.messages.len() {
-            return Err(mismatch(format!(
-                "{} messages but {} ids",
-                state.messages.len(),
-                state.meta.len()
-            )));
+            return Err(ApplyError::NoId);
         }
         let messages = state.meta.iter().map(|meta| meta.id.0);
         let asides = state.asides.iter().map(|(id, _)| id.0);
@@ -200,10 +196,14 @@ impl TryFrom<State> for Conversation {
     }
 }
 
-fn check_ids(kind: &str, mut ids: impl Iterator<Item = u64>, next: u64) -> Result<(), ApplyError> {
+fn check_ids(
+    kind: &'static str,
+    mut ids: impl Iterator<Item = u64>,
+    next: u64,
+) -> Result<(), ApplyError> {
     let mut seen = HashSet::new();
     if let Some(id) = ids.find(|&id| id >= next || !seen.insert(id)) {
-        return Err(mismatch(format!("{kind} id {id} reused")));
+        return Err(ApplyError::Reused { kind, id });
     }
     Ok(())
 }
@@ -572,13 +572,23 @@ pub struct Spliced {
 /// conversation, such as a splice of a range holding other ids.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ApplyError {
-    /// The change does not match the conversation.
-    #[error("{0}")]
-    Mismatch(String),
-}
-
-fn mismatch(why: String) -> ApplyError {
-    ApplyError::Mismatch(why)
+    /// An id is not new.
+    #[error("{kind} id {id} reused")]
+    Reused {
+        /// `message` or `aside`.
+        kind: &'static str,
+        /// The id.
+        id: u64,
+    },
+    /// An aside to take away is not there.
+    #[error("no aside {0}")]
+    NoAside(u64),
+    /// A range is not in the conversation, or holds other ids.
+    #[error("splice of {0:?} names entries the conversation does not hold there")]
+    Splice(Range<usize>),
+    /// A recorded entry has no id, or a saved state not one id per message.
+    #[error("a recorded entry without an id")]
+    NoId,
 }
 
 /// The first characters of the agent id `id`, enough to tell agents apart.
@@ -1248,7 +1258,7 @@ impl Conversation {
             } => self.place_aside(*id, aside.clone()),
             Change::Aside { id, aside: None } => {
                 let at = self.asides.iter().position(|(known, _)| known == id);
-                let at = at.ok_or_else(|| mismatch(format!("no aside {}", id.0)))?;
+                let at = at.ok_or(ApplyError::NoAside(id.0))?;
                 self.asides.remove(at);
             }
             // Exactly the new value, its next ids too: the live value goes
@@ -1273,23 +1283,21 @@ impl Conversation {
         entries: &[Entry],
         at: u64,
     ) -> Result<(), ApplyError> {
-        let len = self.meta.len();
         let replaced = self
             .meta
             .get(range.clone())
-            .ok_or_else(|| mismatch(format!("splice of {range:?} in {len} entries")))?;
-        if !replaced.iter().map(|meta| &meta.id).eq(removed) {
-            return Err(mismatch(format!("splice of {range:?} names other ids")));
-        }
+            .filter(|held| held.iter().map(|meta| &meta.id).eq(removed))
+            .ok_or_else(|| ApplyError::Splice(range.clone()))?;
         let mut ids = SpliceIds::new(range, replaced, self.next_id);
         for entry in entries {
-            let id = entry
-                .id
-                .ok_or_else(|| mismatch("a recorded entry without an id".to_owned()))?;
+            let id = entry.id.ok_or(ApplyError::NoId)?;
             if id.0 >= ids.next {
                 ids.next = id.0.saturating_add(1);
             } else if !ids.claim(id, self, true) {
-                return Err(mismatch(format!("message id {} reused", id.0)));
+                return Err(ApplyError::Reused {
+                    kind: "message",
+                    id: id.0,
+                });
             }
         }
         self.write_splice(entries, ids, at);

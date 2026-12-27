@@ -3,9 +3,8 @@
 use super::{Authenticator, BrowserSignInPrompt, STORE_KEY, SignInMethod, SignInPrompt, SignedOut};
 use crate::http_client::HttpClientExt;
 use crate::json_utils::Lenient;
-use crate::providers::auth::loopback::LoopbackError;
 use crate::providers::auth::{
-    AuthContext, AuthError, DeviceCodePrompt, form, format_oauth_error, load_record,
+    AuthContext, AuthError, DeviceCodePrompt, SignInFault, form, format_oauth_error, load_record,
     poll_sleep_duration, request, save_record, send_bytes, send_json, token_expired,
 };
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
@@ -69,11 +68,6 @@ struct OAuthTokenResponse {
 struct OAuthErrorResponse {
     error: Option<String>,
     error_description: Option<String>,
-}
-
-enum RefreshTokensError {
-    Reauthenticate,
-    Auth(AuthError),
 }
 
 /// How a browser sign-in opens its page, [`browser_command`] unless the
@@ -161,12 +155,12 @@ impl Authenticator {
         }
 
         if let Some(refresh_token) = record.refresh_token.clone() {
-            match self.refresh_tokens(http, &refresh_token).await {
-                Ok(refreshed) => {
+            match self.refresh_tokens(http, &refresh_token).await? {
+                Some(refreshed) => {
                     save_record(&*self.0.store, STORE_KEY, &refreshed).await?;
                     return Ok(self.remember(refreshed));
                 }
-                Err(RefreshTokensError::Reauthenticate) => {
+                None => {
                     // Another client may have spent this refresh token and
                     // kept what it got.
                     let kept: AuthRecord = load_record(&*self.0.store, STORE_KEY).await?;
@@ -177,14 +171,13 @@ impl Authenticator {
                         return Ok(self.remember(kept));
                     }
                 }
-                Err(RefreshTokensError::Auth(err)) => return Err(err),
             }
         }
 
         if !self.0.allow_device_flow {
-            return Err(AuthError::Message(
-                "ChatGPT sign-in required. Reconnect ChatGPT in Settings before using this provider."
-                    .into(),
+            return Err(AuthError::sign_in(
+                SignInFault::Required,
+                "ChatGPT sign-in required. Reconnect ChatGPT in Settings before using this provider.",
             ));
         }
 
@@ -258,12 +251,10 @@ impl Authenticator {
         F: FnOnce(BrowserSignInPrompt) + WasmCompatSend,
     {
         let state = browser::random_token(2);
-        let listener = browser::loopback(&self.1.app)
-            .listen(
-                state.clone(),
-                std::time::Instant::now() + BROWSER_SIGN_IN_TIMEOUT,
-            )
-            .map_err(listen_error)?;
+        let listener = browser::loopback(&self.1.app).listen(
+            state.clone(),
+            std::time::Instant::now() + BROWSER_SIGN_IN_TIMEOUT,
+        )?;
         let redirect_uri = listener.redirect_uri().to_owned();
         let pkce = browser::Pkce::generate();
         let authorize_url =
@@ -274,7 +265,7 @@ impl Authenticator {
             browser_launched,
         });
 
-        let received = listener.code().await.map_err(listen_error)?;
+        let received = listener.code().await?;
         let exchanged =
             exchange_authorization_code(http, received.code(), &pkce.verifier, &redirect_uri).await;
         match &exchanged {
@@ -309,7 +300,13 @@ impl Authenticator {
         for (token, hint) in tokens {
             let Some(token) = token else { continue };
             let result = revoke(http, token, hint).await;
-            let result = result.map_err(|error| format!("revoking the {hint} failed: {error}"));
+            let result = result.map_err(|error| match error {
+                AuthError::Http(source) => AuthError::Reply {
+                    message: format!("revoking the {hint} failed: {source}"),
+                    source,
+                },
+                error => error,
+            });
             revoked = Some(match revoked {
                 Some(Err(earlier)) => Err(earlier),
                 _ => result,
@@ -371,11 +368,8 @@ impl Authenticator {
             .and_then(Lenient::as_u64_lenient)
             .unwrap_or(DEVICE_CODE_POLL_SLEEP_SECONDS)
             .max(1);
-        let deadline = std::time::Instant::now()
-            .checked_add(std::time::Duration::from_secs(DEVICE_CODE_TIMEOUT_SECONDS))
-            .ok_or_else(|| {
-                AuthError::Message("ChatGPT's device code timeout is out of range".into())
-            })?;
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(DEVICE_CODE_TIMEOUT_SECONDS);
         let code = poll_device_authorization(http, &device, interval, deadline).await?;
 
         exchange_authorization_code(
@@ -387,11 +381,12 @@ impl Authenticator {
         .await
     }
 
+    /// The fresh tokens, or `None` when the provider asks for a new sign-in.
     async fn refresh_tokens<H>(
         &self,
         http: &H,
         refresh_token: &str,
-    ) -> Result<AuthRecord, RefreshTokensError>
+    ) -> Result<Option<AuthRecord>, AuthError>
     where
         H: HttpClientExt,
     {
@@ -411,14 +406,17 @@ impl Authenticator {
 
         let (status, body, reply) = match response {
             Ok(tokens) => {
-                return Ok(build_auth_record(tokens, Some(refresh_token.to_owned())));
+                return Ok(Some(build_auth_record(
+                    tokens,
+                    Some(refresh_token.to_owned()),
+                )));
             }
             Err(AuthError::Http(err)) if err.non_success_status().is_some() => (
                 err.non_success_status().unwrap_or_default(),
                 err.non_success_body().unwrap_or_default().to_owned(),
                 err,
             ),
-            Err(err) => return Err(RefreshTokensError::Auth(err)),
+            Err(err) => return Err(err),
         };
         let oauth_error = serde_json::from_str::<OAuthErrorResponse>(&body).ok();
         if should_reauthenticate_after_refresh(
@@ -427,22 +425,13 @@ impl Authenticator {
                 .as_ref()
                 .and_then(|error| error.error.as_deref()),
         ) {
-            return Err(RefreshTokensError::Reauthenticate);
+            return Ok(None);
         }
 
-        Err(RefreshTokensError::Auth(AuthError::Reply {
+        Err(AuthError::Reply {
             message: format_refresh_error(status, oauth_error.as_ref(), &body),
             source: reply,
-        }))
-    }
-}
-
-/// The listener's failure as this module reports it: a port it could not
-/// bind as [`AuthError::Io`], so [`Authenticator::sign_in`] can fall back.
-fn listen_error(error: LoopbackError) -> AuthError {
-    match error {
-        LoopbackError::Bind(error) | LoopbackError::Io(error) => AuthError::Io(error),
-        other => AuthError::Message(other.to_string()),
+        })
     }
 }
 
@@ -535,8 +524,9 @@ async fn poll_device_authorization<H: HttpClientExt>(
 ) -> Result<DeviceTokenResponse, AuthError> {
     loop {
         if std::time::Instant::now() >= deadline {
-            return Err(AuthError::Message(
-                "Timed out waiting for ChatGPT device authorization".into(),
+            return Err(AuthError::sign_in(
+                SignInFault::TimedOut,
+                "Timed out waiting for ChatGPT device authorization",
             ));
         }
 

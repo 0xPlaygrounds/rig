@@ -1104,6 +1104,6 @@ fn a_list_encoder_that_writes_no_list_fails_push() {
     assert_eq!(options.get::<Fake>(), None);
     assert_eq!(
         failure_of(&options).as_deref(),
-        Some("fake list option `/not_a_list` did not encode to a list")
+        Some("fake option `/not_a_list` did not encode to a list")
     );
 }

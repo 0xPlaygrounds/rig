@@ -14,10 +14,10 @@ use std::sync::{Arc, Mutex};
 pub struct StoreError(
     #[cfg(not(target_family = "wasm"))]
     #[source]
-    Box<dyn Error + Send + Sync>,
+    pub Box<dyn Error + Send + Sync>,
     #[cfg(target_family = "wasm")]
     #[source]
-    Box<dyn Error>,
+    pub Box<dyn Error>,
 );
 
 impl StoreError {
@@ -27,23 +27,6 @@ impl StoreError {
         #[cfg(target_family = "wasm")] error: impl Into<Box<dyn Error>>,
     ) -> Self {
         Self(error.into())
-    }
-
-    /// Borrows the backend error if it has type `E`.
-    pub fn downcast_ref<E: Error + 'static>(&self) -> Option<&E> {
-        self.0.downcast_ref()
-    }
-
-    /// Recovers the original box for owned downcasting or propagation.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn into_inner(self) -> Box<dyn Error + Send + Sync> {
-        self.0
-    }
-
-    /// Recovers the original box for owned downcasting or propagation.
-    #[cfg(target_family = "wasm")]
-    pub fn into_inner(self) -> Box<dyn Error> {
-        self.0
     }
 }
 

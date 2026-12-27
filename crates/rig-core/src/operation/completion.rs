@@ -21,7 +21,10 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use crate::completion::{CachePoint, CompletionRequest, CompletionResponse, FinishReason, Usage};
-use crate::error::{ProviderError, ResponseFault};
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Malformed, OutOfOrder},
+};
 use crate::message::citation;
 use crate::message::{
     Api, AssistantContent, CallId, CallIds, Image, Opaque, Origin, Reasoning, Text, ToolCall,
@@ -492,7 +495,7 @@ fn next_part(next: &mut u32) -> Part {
 
 fn not_open(index: usize) -> ProviderError {
     ProviderError::response(
-        ResponseFault::OutOfOrder,
+        OutOfOrder,
         format!("the reply wrote to item {index}, which is not open"),
     )
 }
@@ -648,7 +651,7 @@ impl ReplyFold {
             Entry::Occupied(slot) if block.is_none() => return Ok(slot.into_mut()),
             Entry::Occupied(_) => {
                 return Err(ProviderError::response(
-                    ResponseFault::OutOfOrder,
+                    OutOfOrder,
                     format!("the reply opened item {index} twice"),
                 ));
             }
@@ -716,7 +719,7 @@ impl ReplyFold {
                     return Ok(());
                 }
                 return Err(ProviderError::response(
-                    ResponseFault::Malformed,
+                    Malformed,
                     format!(
                         "the reply wrote data to the image item {index}, which holds no base64 data"
                     ),
@@ -724,7 +727,7 @@ impl ReplyFold {
             }
             Body::Opaque { .. } => {
                 return Err(ProviderError::response(
-                    ResponseFault::Malformed,
+                    Malformed,
                     format!("the reply wrote text to the opaque item {index}"),
                 ));
             }
@@ -1558,7 +1561,7 @@ impl<'id> Out<'id, Completion> {
         let draft = fold.begin(index, None, serde_json::Value::Null)?;
         let Body::Call(call) = &mut draft.body else {
             return Err(ProviderError::response(
-                ResponseFault::Malformed,
+                Malformed,
                 format!("the reply sent a call fragment for item {index}, which is not a call"),
             ));
         };

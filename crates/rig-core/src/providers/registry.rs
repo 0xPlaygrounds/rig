@@ -967,10 +967,10 @@ pub enum ConnectError {
         /// provider reads at run time.
         tried: Vec<Cow<'static, str>>,
     },
-    /// The provider serving the model failed, in its own words, such as a
+    /// The provider serving the model failed for its own reason, such as a
     /// [`Provide`](crate::catalog::Provide) whose gateway is not configured.
-    #[error("{0}")]
-    Provider(String),
+    #[error(transparent)]
+    Provider(Box<dyn std::error::Error + Send + Sync>),
     /// A variable the dialect reads is set but unusable.
     #[error(transparent)]
     Env(#[from] EnvError),

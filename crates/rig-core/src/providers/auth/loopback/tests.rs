@@ -1,4 +1,5 @@
-use super::{Callback, Loopback, LoopbackError, LoopbackHost, parse_callback};
+use super::{Callback, Loopback, LoopbackHost, parse_callback};
+use crate::providers::auth::{AuthError, SignInFault};
 use std::io::{Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
@@ -129,7 +130,7 @@ async fn listener_ignores_other_requests_and_ends_on_a_refusal() -> anyhow::Resu
     anyhow::ensure!(page.contains("Sign-in failed"), "{page}");
     let ended = listener.code().await;
     anyhow::ensure!(
-        matches!(&ended, Err(LoopbackError::Refused(why)) if why.contains("access_denied")),
+        matches!(&ended, Err(AuthError::SignIn { detail, .. }) if detail.contains("access_denied")),
         "{:?}",
         ended.map(|received| received.code().to_owned())
     );
@@ -142,7 +143,10 @@ async fn a_passed_deadline_ends_the_wait() -> anyhow::Result<()> {
         .listen("s1".into(), Instant::now())?;
     anyhow::ensure!(matches!(
         listener.code().await,
-        Err(LoopbackError::TimedOut)
+        Err(AuthError::SignIn {
+            fault: SignInFault::TimedOut,
+            ..
+        })
     ));
     Ok(())
 }
@@ -174,7 +178,7 @@ fn the_next_port_is_tried_when_one_is_taken_and_all_taken_is_addr_in_use() -> an
     let refused =
         Loopback::new("Example", LoopbackHost::Ipv4, [port], "/cb").listen("s1".into(), deadline());
     anyhow::ensure!(
-        matches!(&refused, Err(LoopbackError::Bind(error)) if error.kind() == std::io::ErrorKind::AddrInUse)
+        matches!(&refused, Err(AuthError::Io(error)) if error.kind() == std::io::ErrorKind::AddrInUse)
     );
     Ok(())
 }
@@ -276,7 +280,13 @@ async fn a_trickling_client_does_not_hold_the_listener_past_its_deadline() -> an
         "listener did not accept the trickling client before the deadline"
     );
     anyhow::ensure!(
-        matches!(result, Err(LoopbackError::TimedOut)),
+        matches!(
+            result,
+            Err(AuthError::SignIn {
+                fault: SignInFault::TimedOut,
+                ..
+            })
+        ),
         "{:?}",
         result.err()
     );

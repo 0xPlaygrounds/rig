@@ -435,7 +435,7 @@ impl<C> Machine for RealtimeTranscription<C> {
             // Control goes before the audio that already waits.
             Input::Opened(_) => self
                 .setup()
-                .map_err(|error| ProviderError::request(error.to_string()))
+                .map_err(ProviderError::request)
                 .and_then(|setup| out.send(LiveLane::Control, setup)),
             Input::Command(command) => self.command(command, out),
             Input::Frame(_, frame) => self.frame(&frame, out),

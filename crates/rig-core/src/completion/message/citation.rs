@@ -27,6 +27,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use super::{Fingerprint, Text};
+use crate::error::ResponseFault;
 use crate::wire::{SpanUnit, WireCitation, WireSpan};
 
 /// A claim in a text and the sources that support it.
@@ -405,7 +406,12 @@ fn resolve_into(text: &str, wire: Vec<WireCitation>, out: &mut Vec<Citation>) ->
             .transpose()
         {
             Ok(span) => out.push(Citation { span, sources }),
-            Err(reason) => dropped.push(reason),
+            Err(ResponseFault::Mismatch) => {
+                dropped.push("the span covers other text than the provider quoted");
+            }
+            Err(_) => {
+                dropped.push("the span is reversed, past the end of the text or splits a character")
+            }
         }
     }
     dropped
@@ -413,7 +419,7 @@ fn resolve_into(text: &str, wire: Vec<WireCitation>, out: &mut Vec<Citation>) ->
 
 /// The byte span `span` names in `text`.
 #[cfg(test)]
-fn resolve(text: &str, span: &WireSpan) -> Result<Span, &'static str> {
+fn resolve(text: &str, span: &WireSpan) -> Result<Span, ResponseFault> {
     let index = if text.is_ascii() {
         SpanIndex::Ascii
     } else {
@@ -422,23 +428,22 @@ fn resolve(text: &str, span: &WireSpan) -> Result<Span, &'static str> {
     resolve_with(text, span, &index)
 }
 
-fn resolve_with(text: &str, span: &WireSpan, index: &SpanIndex) -> Result<Span, &'static str> {
+/// The span `span` names, or whether its offsets fail
+/// ([`ResponseFault::Malformed`]) or the text there is not what the provider
+/// quoted ([`ResponseFault::Mismatch`]).
+fn resolve_with(text: &str, span: &WireSpan, index: &SpanIndex) -> Result<Span, ResponseFault> {
     let wire = |offset: u64| usize::try_from(offset).ok();
-    let (Some(start), Some(end)) = (wire(span.start), wire(span.end)) else {
-        return Err("the span is past the end of the text");
-    };
-    let Some((start, end)) = index.resolve_pair(text, span.unit, start, end) else {
-        return Err("the span is past the end of the text or splits a character");
-    };
-    let Some(covered) = text.get(start..end) else {
-        return Err("the span is reversed, past the end of the text or splits a character");
-    };
+    let (start, end) = wire(span.start)
+        .zip(wire(span.end))
+        .and_then(|(start, end)| index.resolve_pair(text, span.unit, start, end))
+        .ok_or(ResponseFault::Malformed)?;
+    let covered = text.get(start..end).ok_or(ResponseFault::Malformed)?;
     if span
         .quoted
         .as_deref()
         .is_some_and(|quoted| quoted != covered)
     {
-        return Err("the span covers other text than the provider quoted");
+        return Err(ResponseFault::Mismatch);
     }
     Ok(Span { start, end })
 }

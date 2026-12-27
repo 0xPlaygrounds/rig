@@ -14,7 +14,10 @@ use std::sync::Arc;
 use crate::catalog::ModelFacts;
 use crate::completion::options::{BaseInput, RawAt, Rewrite};
 use crate::completion::{CompletionRequest, Cost, FinishReason, Replay, Usage};
-use crate::error::{EncodeError, ProviderError, ResponseFault};
+use crate::error::{
+    EncodeError, ProviderError,
+    ResponseFault::{Malformed, Missing},
+};
 use crate::json_utils::{
     Lenient, ObjectCompleteness, is_whole_object, remove_preserving_order, value_to_json_cow,
 };
@@ -217,13 +220,14 @@ impl Chat {
                 });
                 let mut strict_value = strict_flag(desired);
                 if strict_value == Some(true)
-                    && let Err(reason) =
+                    && let Err(error) =
                         crate::providers::openai::sanitize_tool_schema(&mut parameters, quirks)
                 {
                     tracing::warn!(
                         tool = %tool.name,
-                        "sending the tool without strict mode: its schema holds {reason}, \
-                         which this provider's strict mode cannot express"
+                        %error,
+                        "sending the tool without strict mode: this provider's strict mode \
+                         cannot express its schema"
                     );
                     parameters = tool.parameters.clone();
                     strict_value = None;
@@ -1662,7 +1666,7 @@ impl Decoder<Completion> for ChatDecoder {
             ChatEvent::Whole(frame) => {
                 let Some(mut choice) = self.absorb(frame) else {
                     return Err(ProviderError::response(
-                        ResponseFault::Missing,
+                        Missing,
                         "Response contained no choices",
                     ));
                 };
@@ -1671,7 +1675,7 @@ impl Decoder<Completion> for ChatDecoder {
                     .filter(|message| message.is_object())
                 else {
                     return Err(ProviderError::response(
-                        ResponseFault::Malformed,
+                        Malformed,
                         "Response did not contain a valid message or tool call",
                     ));
                 };

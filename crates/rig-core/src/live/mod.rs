@@ -49,7 +49,7 @@ use serde_json::Value;
 
 use crate::completion::ToolDefinition;
 use crate::driver::{Transport, http_transport};
-use crate::error::{ProviderError, ResponseError, ResponseFault};
+use crate::error::{ProviderError, ResponseFault::Missing};
 use crate::http_client::{self, HttpClientExt, MultipartForm, NoBody, Request, RequestBody};
 use crate::link::{Close, Lane, Ordered, Protocol};
 use crate::session::{LinkSession, Machine, Tx};
@@ -189,7 +189,7 @@ impl Offer {
         let answer = (self.read)(&reply.headers, &body)?;
         let blank = "an offer's reply holds no answer";
         if answer.sdp.trim().is_empty() {
-            return Err(ProviderError::response(ResponseFault::Missing, blank));
+            return Err(ProviderError::response(Missing, blank));
         }
         Ok(answer)
     }
@@ -874,11 +874,7 @@ pub(crate) fn merged(mut built: Value, extra: Option<Value>) -> Value {
 
 /// Audio out of a base64 field.
 pub(crate) fn decode(field: &str) -> Result<Bytes, ProviderError> {
-    let decoded = STANDARD.decode(field).map_err(|error| {
-        ResponseError::new(ResponseFault::Malformed, "live audio that is not base64")
-            .caused_by(error)
-    })?;
-    Ok(decoded.into())
+    Ok(crate::providers::openai::wire::decode_base64(field)?.into())
 }
 
 /// What was `read` of a frame of `bytes`, or `None` once it was told as

@@ -86,7 +86,7 @@ pub(crate) fn sanitize_schema(schema: &mut serde_json::Value) {
 pub(crate) fn sanitize_tool_schema(
     schema: &mut serde_json::Value,
     quirks: &wire::Quirks,
-) -> Result<(), &'static str> {
+) -> Result<(), crate::error::EncodeError> {
     match quirks.strict_schema {
         wire::StrictSchema::OpenAi => {
             sanitize_schema(schema);

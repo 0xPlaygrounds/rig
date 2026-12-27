@@ -7,7 +7,7 @@
 //! assert_eq!(models.len(), 1);
 //! ```
 
-use crate::error::{ProviderError, ResponseError, ResponseFault};
+use crate::error::{ProviderError, ResponseError, ResponseFault::Malformed};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -165,7 +165,7 @@ pub(crate) fn parse_error(
     body: &[u8],
 ) -> ProviderError {
     ProviderError::response(
-        ResponseFault::Malformed,
+        Malformed,
         format!(
             "provider={provider}\npath={path}\n{details}\nbody_bytes={}\nresponse_body_preview:\n{}",
             body.len(),
@@ -185,7 +185,7 @@ pub(crate) fn with_route(error: ProviderError, provider: &str, path: &str) -> Pr
         ProviderError::Json(_) | ProviderError::Response(_) => {
             let fault = match &error {
                 ProviderError::Response(error) => error.fault,
-                _ => ResponseFault::Malformed,
+                _ => Malformed,
             };
             let detail = format!("provider={provider}\npath={path}\nparse_error");
             ResponseError::new(fault, detail).caused_by(error).into()

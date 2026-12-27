@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 
 use super::completion::blocked_prompt_error;
 use super::completion::{map_google_finish_reason, usage_of};
-use crate::error::{ProviderError, ResponseFault};
+use crate::error::{ProviderError, ResponseFault::Malformed};
 use crate::json_utils::Lenient;
 use crate::message::{DocumentSourceKind, Image, ImageMediaType, MimeType, ToolName};
 use crate::operation::{Block, Completion, Finish};
@@ -398,7 +398,7 @@ fn is_bare(part: &Map<String, Value>) -> bool {
 }
 
 fn malformed(what: &str) -> ProviderError {
-    ProviderError::response(ResponseFault::Malformed, format!("Gemini sent {what}"))
+    ProviderError::response(Malformed, format!("Gemini sent {what}"))
 }
 
 /// Merge a streamed part into the part its block holds so far: the text

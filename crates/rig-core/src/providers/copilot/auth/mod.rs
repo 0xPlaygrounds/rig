@@ -1,7 +1,7 @@
 use crate::http_client::HttpClientExt;
 use crate::providers::auth::{
-    AuthContext, AuthError, DeviceCodeHandler, Shell, TokenStore, load_record, request,
-    save_record, send_json, token_expired,
+    AuthContext, AuthError, DeviceCodeHandler, Shell, SignInFault, TokenStore, load_record,
+    request, save_record, send_json, token_expired,
 };
 use http::Method;
 use serde::{Deserialize, Serialize};
@@ -136,8 +136,9 @@ impl Authenticator {
             #[cfg(not(target_family = "wasm"))]
             AuthSource::OAuth => self.auth_context_oauth(http).await,
             #[cfg(target_family = "wasm")]
-            AuthSource::OAuth => Err(AuthError::Message(
-                "GitHub Copilot OAuth is not supported on wasm targets".into(),
+            AuthSource::OAuth => Err(AuthError::sign_in(
+                SignInFault::Unsupported,
+                "GitHub Copilot OAuth is not supported on wasm targets",
             )),
         }
     }
@@ -264,8 +265,9 @@ where
         .as_ref()
         .is_none_or(|token| token.trim().is_empty())
     {
-        return Err(AuthError::Message(
-            "GitHub Copilot API key response did not include a token".into(),
+        return Err(AuthError::sign_in(
+            SignInFault::Malformed,
+            "GitHub Copilot API key response did not include a token",
         ));
     }
 

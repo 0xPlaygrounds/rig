@@ -56,7 +56,10 @@ use serde_json::{Value, json};
 
 use super::OpenAIConfig;
 use super::realtime::{ParsedProviderError, ResponseItem, parse_provider_error, signal};
-use crate::error::{EncodeError, LinkError, ProviderError, ResponseFault};
+use crate::error::{
+    EncodeError, LinkError, ProviderError,
+    ResponseFault::{OutOfOrder, TooMuch},
+};
 use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
@@ -983,7 +986,7 @@ impl<W: LiveWire> GptLive<W> {
                 if let Some(setup) = self.setup.take() {
                     let format = self.input_track.format();
                     let (session, backend) = startup_session::<W>(&setup, &self.config, format)
-                        .map_err(|err| ProviderError::request(err.to_string()))?;
+                        .map_err(ProviderError::request)?;
                     self.backend_history = backend;
                     send(out, object! {"type": "session.start", "session": session})?;
                 }
@@ -1573,7 +1576,7 @@ impl<W: LiveWire> GptLive<W> {
         }
         if owner.response_ids.len() >= MAX_PENDING_DECISIONS {
             return Err(ProviderError::response(
-                ResponseFault::TooMuch,
+                TooMuch,
                 "too many backend responses for one delegation",
             ));
         }
@@ -1637,7 +1640,7 @@ impl<W: LiveWire> GptLive<W> {
         } else if let Some((cmd, target)) = run {
             if response.is_some() && Some(cmd) <= self.lost_terminal_through {
                 return Err(ProviderError::response(
-                    ResponseFault::OutOfOrder,
+                    OutOfOrder,
                     "backend run outlived its response history",
                 ));
             }
@@ -1730,7 +1733,7 @@ impl<W: LiveWire> GptLive<W> {
         } else if !self.standalone_responses.iter().any(|r| r == id) {
             if self.standalone_responses.len() >= MAX_PENDING_DECISIONS {
                 return Err(ProviderError::response(
-                    ResponseFault::TooMuch,
+                    TooMuch,
                     "too many outstanding standalone backend responses",
                 ));
             }
@@ -2374,7 +2377,7 @@ impl<W: LiveWire> GptLive<W> {
                     content: &output,
                 };
                 let frame = serde_json::to_string(&config.command(&wire, event));
-                let frame = frame.map_err(|error| ProviderError::request(error.to_string()))?;
+                let frame = frame.map_err(ProviderError::request)?;
                 self.replies.name(reply, &call)?;
                 self.replies.answer(reply, &call, frame, false)?;
                 PendingKind::Context(ContextChannel::Commentary)

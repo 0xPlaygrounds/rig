@@ -193,7 +193,8 @@ impl ErrorKind {
 /// assert_eq!(summary.class, FailureClass::Final);
 /// assert!(!summary.to_string().contains("secret"));
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, thiserror::Error)]
+#[error("{} ({class}){}", kind.code(), in_brackets(*http_status))]
 pub struct OperationalError {
     /// Structural layer that failed.
     pub kind: ErrorKind,
@@ -204,17 +205,9 @@ pub struct OperationalError {
     pub http_status: Option<u16>,
 }
 
-impl fmt::Display for OperationalError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} ({})", self.kind.code(), self.class)?;
-        if let Some(status) = self.http_status {
-            write!(f, " [HTTP {status}]")?;
-        }
-        Ok(())
-    }
+fn in_brackets(http_status: Option<u16>) -> String {
+    http_status.map_or_else(String::new, |status| format!(" [HTTP {status}]"))
 }
-
-impl std::error::Error for OperationalError {}
 
 impl From<&ErrorReport> for OperationalError {
     fn from(report: &ErrorReport) -> Self {
@@ -1075,20 +1068,6 @@ impl From<serde_json::Error> for ProviderError {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
-impl From<Box<dyn std::error::Error + Send + Sync>> for ProviderError {
-    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
-        Self::Request(Arc::from(error))
-    }
-}
-
-#[cfg(target_family = "wasm")]
-impl From<Box<dyn std::error::Error>> for ProviderError {
-    fn from(error: Box<dyn std::error::Error>) -> Self {
-        Self::Request(Arc::from(error))
-    }
-}
-
 impl From<http_client::Error> for ProviderError {
     fn from(error: http_client::Error) -> Self {
         Self::from_transport_error(error)
@@ -1144,20 +1123,6 @@ impl From<http::Error> for EncodeError {
 impl From<serde_json::Error> for EncodeError {
     fn from(error: serde_json::Error) -> Self {
         Self::request(error)
-    }
-}
-
-#[cfg(not(target_family = "wasm"))]
-impl From<Box<dyn std::error::Error + Send + Sync>> for EncodeError {
-    fn from(error: Box<dyn std::error::Error + Send + Sync>) -> Self {
-        Self(ProviderError::from(error))
-    }
-}
-
-#[cfg(target_family = "wasm")]
-impl From<Box<dyn std::error::Error>> for EncodeError {
-    fn from(error: Box<dyn std::error::Error>) -> Self {
-        Self(ProviderError::from(error))
     }
 }
 

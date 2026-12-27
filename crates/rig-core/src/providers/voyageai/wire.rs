@@ -248,8 +248,8 @@ impl Wire for Rerank {
             |body| {
                 crate::providers::internal::wire::classify_reply_or_message_envelope(body, "data")
             },
-            |reply: Result<RerankApiResponse, String>| {
-                let reply = reply.map_err(ProviderError::from_provider_body)?;
+            |reply: Result<RerankApiResponse, ProviderError>| {
+                let reply = reply?;
                 let usage = input_usage(reply.usage.total_tokens);
                 let results = reply
                     .data

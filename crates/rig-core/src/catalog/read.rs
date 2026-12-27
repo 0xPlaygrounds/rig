@@ -2,15 +2,13 @@
 //! which reports every mistake with its path, and a lenient one for
 //! models.dev's `api.json`, which skips what it cannot use and says so.
 
-use std::fmt;
-
 use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::lookup::{self, closest_name};
+use super::lookup::{self, closest_name, did_you_mean};
 use super::row::{Row, known_fields};
-use super::{Catalog, CatalogError, KEYS, vendor_of};
+use super::{Catalog, KEYS, vendor_of};
 use crate::providers::registry::{Format, ProviderId};
 
 /// The row keys a model the base catalog does not list must set, since an
@@ -20,6 +18,7 @@ const NEW_MODEL_NEEDS: [&str; 3] = ["reasoning", "tool_call", "modalities"];
 
 /// Every mistake [`Catalog::from_overrides`] found, in file order.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the catalog override file has {}", listed(.0))]
 pub struct OverrideErrors(pub Vec<OverrideError>);
 
 impl OverrideErrors {
@@ -28,22 +27,21 @@ impl OverrideErrors {
     }
 }
 
-impl fmt::Display for OverrideErrors {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the catalog override file has ")?;
-        match self.0.as_slice() {
-            [one] => write!(f, "an error: {one}"),
-            errors => {
-                write!(f, "{} errors:", errors.len())?;
-                errors.iter().try_for_each(|error| write!(f, "\n  {error}"))
-            }
-        }
+fn listed(errors: &[OverrideError]) -> String {
+    match errors {
+        [one] => format!("an error: {one}"),
+        errors => errors
+            .iter()
+            .fold(format!("{} errors:", errors.len()), |all, error| {
+                format!("{all}\n  {error}")
+            }),
     }
 }
 
 /// One mistake in an override file.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}{kind}", if path.is_empty() { String::new() } else { format!("`{path}`: ") })]
 pub struct OverrideError {
     /// Where it is: the keys leading to it, joined by `.`
     /// (`antropic`, `anthropic.models.claude-opus-5-5.limits`). Empty for
@@ -55,15 +53,17 @@ pub struct OverrideError {
 
 /// What is wrong at an [`OverrideError`]'s path.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OverrideErrorKind {
     /// A provider key that is neither a rig vendor nor a models.dev key for
     /// one, with the closest that is.
+    #[error("unknown vendor{}", did_you_mean(suggestion.as_slice()))]
     UnknownVendor {
         /// The closest known key, if any is close.
         suggestion: Option<&'static str>,
     },
     /// A key rig does not read at that place, with the closest that it does.
+    #[error("unknown field{}", did_you_mean(suggestion.as_slice()))]
     UnknownField {
         /// The closest known key, if any is close.
         suggestion: Option<&'static str>,
@@ -71,6 +71,11 @@ pub enum OverrideErrorKind {
     /// A model the catalog the file is laid over does not list, whose row
     /// leaves out keys that would otherwise read as "the model does not".
     /// Most often the id is misspelt.
+    #[error(
+        "not a listed model{}; to add it, set `{}`",
+        did_you_mean(suggestion.as_slice()),
+        missing.join("`, `")
+    )]
     NewModel {
         /// The keys the row must set to add the model.
         missing: Vec<&'static str>,
@@ -79,34 +84,8 @@ pub enum OverrideErrorKind {
         suggestion: Option<String>,
     },
     /// A value of the wrong type or form, or text that is not JSON.
+    #[error("{0}")]
     InvalidValue(String),
-}
-
-impl fmt::Display for OverrideError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if !self.path.is_empty() {
-            write!(f, "`{}`: ", self.path)?;
-        }
-        let (issue, suggestion) = match &self.kind {
-            OverrideErrorKind::UnknownVendor { suggestion } => ("unknown vendor", *suggestion),
-            OverrideErrorKind::UnknownField { suggestion } => ("unknown field", *suggestion),
-            OverrideErrorKind::NewModel { suggestion, .. } => {
-                ("not a listed model", suggestion.as_deref())
-            }
-            OverrideErrorKind::InvalidValue(message) => return f.write_str(message),
-        };
-        f.write_str(issue)?;
-        if let Some(close) = suggestion {
-            write!(f, "; did you mean `{close}`?")?;
-        }
-        if let OverrideErrorKind::NewModel { missing, .. } = &self.kind {
-            f.write_str("; to add it, set ")?;
-            if !missing.is_empty() {
-                write!(f, "`{}`", missing.join("`, `"))?;
-            }
-        }
-        Ok(())
-    }
 }
 
 /// A part of a models.dev file [`Catalog::from_models_dev`] did not read.
@@ -253,8 +232,8 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::Json`] when the text is not a JSON object.
-    pub fn from_models_dev(json: &str) -> Result<(Catalog, Vec<Skipped>), CatalogError> {
+    /// When the text is not a JSON object.
+    pub fn from_models_dev(json: &str) -> Result<(Catalog, Vec<Skipped>), serde_json::Error> {
         #[derive(Deserialize)]
         struct Section<'a> {
             #[serde(borrow)]

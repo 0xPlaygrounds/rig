@@ -195,9 +195,8 @@ pub enum FilterError {
     #[error("'{0}' must {1}")]
     Must(String, String),
 
-    // NOTE: Uses String because `serde_json::Error` is not `Clone`.
     #[error("Filter serialization failed: {0}")]
-    Serialization(String),
+    Serialization(#[source] std::sync::Arc<dyn std::error::Error + Send + Sync>),
 }
 
 /// Trait for constructing filter expressions in vector search queries.

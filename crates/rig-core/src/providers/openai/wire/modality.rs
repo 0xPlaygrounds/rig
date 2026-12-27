@@ -12,7 +12,10 @@ use serde_json::{Map, Value, value::RawValue};
 
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
 use crate::embeddings;
-use crate::error::{EncodeError, ProviderError, ResponseError, ResponseFault};
+use crate::error::{
+    EncodeError, ProviderError, ResponseError,
+    ResponseFault::{Malformed, Missing},
+};
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
 use crate::model::{ModelInfo, ModelList};
 use crate::operation::{
@@ -507,7 +510,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
     ) -> Result<Flow, ProviderError> {
         if event.usage.is_none() && self.requires_usage {
             return Err(ProviderError::response(
-                ResponseFault::Missing,
+                Missing,
                 format!(
                     "{} embedding response omitted required usage",
                     self.provider
@@ -522,7 +525,7 @@ impl Decoder<Embedding> for EmbeddingsDecoder {
             while let Some(index) = data.get(at).map(|datum| datum.index).filter(|&i| i != at) {
                 if data.get(index).is_none_or(|datum| datum.index == index) {
                     return Err(ProviderError::response(
-                        ResponseFault::Malformed,
+                        Malformed,
                         format!(
                             "{} embedding response has a missing, repeated or out-of-range index",
                             self.provider
@@ -704,7 +707,7 @@ fn form_text(value: Value) -> String {
 /// The bytes of a reply's base64 field.
 pub(crate) fn decode_base64(encoded: &str) -> Result<Vec<u8>, ProviderError> {
     BASE64_STANDARD.decode(encoded).map_err(|error| {
-        ResponseError::new(ResponseFault::Malformed, "the reply's data is not base64")
+        ResponseError::new(Malformed, "the reply's data is not base64")
             .caused_by(error)
             .into()
     })
@@ -929,10 +932,7 @@ impl Wire for Images {
                     |text| classify_untyped_line(text.as_bytes()),
                     |reply: ImagesReply| {
                         let Some(encoded) = reply.first_base64() else {
-                            return Err(ProviderError::response(
-                                ResponseFault::Missing,
-                                "missing image data",
-                            ));
+                            return Err(ProviderError::response(Missing, "missing image data"));
                         };
                         Ok(ImageGenerationResponse::new(decode_base64(encoded)?))
                     },

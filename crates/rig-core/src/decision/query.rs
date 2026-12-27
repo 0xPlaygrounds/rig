@@ -13,7 +13,10 @@ use serde_json::Value;
 
 use crate::completion::Usage;
 use crate::driver::{Model, Transport};
-use crate::error::{ProviderError, ResponseFault};
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Mismatch, Refused},
+};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::Wire;
 
@@ -128,7 +131,7 @@ where
         let (answers, rest) = questions.decode(&response.answers)?;
         if !rest.is_empty() {
             return Err(ProviderError::response(
-                ResponseFault::Mismatch,
+                Mismatch,
                 "response returned more answers than requested questions",
             ));
         }
@@ -261,7 +264,7 @@ impl Question {
     ) -> Result<(&'a Answer, &'a [Answer]), ProviderError> {
         let (answer, rest) = answers.split_first().ok_or_else(|| {
             ProviderError::response(
-                ResponseFault::Mismatch,
+                Mismatch,
                 "response returned fewer answers than requested questions",
             )
         })?;
@@ -273,7 +276,7 @@ impl Question {
 
 // After take_one validates the kind, only a refusal can lack the typed payload.
 fn refused_error() -> ProviderError {
-    ProviderError::response(ResponseFault::Refused, "question refused")
+    ProviderError::response(Refused, "question refused")
 }
 
 fn decode_choice_value<T: DeserializeOwned>(value: &ChoiceValue) -> Result<T, ProviderError> {
@@ -610,9 +613,7 @@ impl DynamicScore {
             let label = usize::try_from(index)
                 .ok()
                 .and_then(&label_for)
-                .ok_or_else(|| {
-                    ProviderError::response(ResponseFault::Mismatch, "unknown score level")
-                })?;
+                .ok_or_else(|| ProviderError::response(Mismatch, "unknown score level"))?;
             probabilities.insert(label, p);
         }
         let output = ScoreAnswer {

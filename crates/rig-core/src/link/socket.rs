@@ -22,7 +22,7 @@ use futures::{Sink, StreamExt, stream};
 
 use super::{Close, Lane, Ordered, Outgoing, Protocol, Recv};
 use crate::driver::{Exchange, Opened, Opening, Transport};
-use crate::error::{LinkError, ProviderError, ResponseError, ResponseFault};
+use crate::error::{LinkError, ProviderError, ResponseError, ResponseFault::Malformed};
 use crate::http_client::{NoBody, Request};
 use crate::ws_client::{CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 
@@ -151,7 +151,7 @@ pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
                     .map(|text| Recv::Frame(L::MAIN, text))
                     .map_err(|error| {
                         let detail = "a binary message is not UTF-8 text";
-                        ResponseError::new(ResponseFault::Malformed, detail)
+                        ResponseError::new(Malformed, detail)
                             .caused_by(error.utf8_error())
                             .into()
                     }),

@@ -10,7 +10,10 @@ use serde_json::value::RawValue;
 
 use crate::completion::Usage;
 use crate::completion::message::ImageDetail;
-use crate::error::{ProviderError, ResponseFault};
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Malformed, Mismatch},
+};
 use crate::wire::{Call, Fold, Free, Operation, Reply};
 
 /// A batch of independent questions evaluated against one shared input.
@@ -728,7 +731,7 @@ impl DecisionResponse<Vec<Answer>> {
 
 // Only static diagnostics may leave the answer checker. Never include provider values.
 fn invalid_answer(why: &'static str) -> Result<(), ProviderError> {
-    Err(ProviderError::response(ResponseFault::Mismatch, why))
+    Err(ProviderError::response(Mismatch, why))
 }
 
 impl CheckedAnswers {
@@ -837,7 +840,7 @@ impl Answer {
                 .chain(distribution.into_iter().flat_map(BTreeMap::values));
             if !values.all(|p| (0.0..=1.0).contains(p)) {
                 return Err(ProviderError::response(
-                    ResponseFault::Malformed,
+                    Malformed,
                     "probability must be finite and within 0..=1",
                 ));
             }
@@ -854,10 +857,9 @@ impl Answer {
                 distribution,
                 ..
             } => probabilities(*confidence, distribution.as_ref()),
-            Self::Score { score, .. } if !score.is_finite() => Err(ProviderError::response(
-                ResponseFault::Malformed,
-                "score must be finite",
-            )),
+            Self::Score { score, .. } if !score.is_finite() => {
+                Err(ProviderError::response(Malformed, "score must be finite"))
+            }
             Self::Score {
                 confidence,
                 distribution,

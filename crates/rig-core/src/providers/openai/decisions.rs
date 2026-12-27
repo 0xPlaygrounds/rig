@@ -33,7 +33,7 @@ use crate::decision::{
     Answer, AnswerExtra, ChoiceValue, Decide, DecisionInput, DecisionMessage, DecisionPart,
     DecisionRequest, DecisionResponse, Question, ScoreLevel, validate_question,
 };
-use crate::error::{EncodeError, ProviderError, ResponseFault};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Malformed};
 use crate::http_client::{NoRedirects, RequestBody};
 use crate::json_utils::{Lenient, remove_preserving_order};
 use crate::providers::internal::wire::decode_known;
@@ -348,7 +348,7 @@ fn scrubbed_json_error(error: serde_json::Error) -> ProviderError {
 
 fn decode_error(position: impl std::fmt::Display, category: &str) -> ProviderError {
     ProviderError::response(
-        ResponseFault::Malformed,
+        Malformed,
         format!("decisions decode error ({category} at {position})"),
     )
 }

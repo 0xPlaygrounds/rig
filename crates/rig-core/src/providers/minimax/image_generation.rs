@@ -22,7 +22,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::error::{EncodeError, ProviderError, ResponseFault};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Missing};
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
 use crate::providers::openai::wire::decode_base64;
 
@@ -110,7 +110,7 @@ impl ImageGenerationReply {
             .filter(|encoded| !encoded.is_empty())
         else {
             return Err(ProviderError::response(
-                ResponseFault::Missing,
+                Missing,
                 "MiniMax returned no base64 image; it sends one only for \
                  `response_format: base64`, and none for an image its content filter blocked",
             ));

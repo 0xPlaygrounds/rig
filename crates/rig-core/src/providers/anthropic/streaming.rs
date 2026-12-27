@@ -17,7 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use crate::completion::{FinishReason, Usage, token_sum};
-use crate::error::{ProviderError, ResponseFault};
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Malformed, Missing, OutOfOrder},
+};
 use crate::json_utils::Lenient;
 use crate::message::{DocumentRange, Source, SourceLocation};
 use crate::operation::{Block, Completion, Finish};
@@ -60,7 +63,7 @@ impl MessagesEvent {
     fn index(&self) -> Result<usize, ProviderError> {
         chat::wire_index(&self.fields).ok_or_else(|| {
             ProviderError::response(
-                ResponseFault::Missing,
+                Missing,
                 format!("Anthropic `{}` names no block index", self.kind()),
             )
         })
@@ -73,7 +76,7 @@ impl MessagesEvent {
                 Ok((self.index()?, kind, item))
             }
             _ => Err(ProviderError::response(
-                ResponseFault::Malformed,
+                Malformed,
                 format!(
                     "Anthropic `{}` carries no `{key}` with a string `type`",
                     self.kind()
@@ -392,7 +395,7 @@ impl MessagesDecoder {
         // output began is a fallback rig cannot represent (pi's rule).
         if kind == "fallback" && self.opened {
             return Err(ProviderError::response(
-                ResponseFault::OutOfOrder,
+                OutOfOrder,
                 "Anthropic performed an unsupported mid-output model fallback",
             ));
         }
@@ -449,7 +452,7 @@ impl MessagesDecoder {
         let fragment = |key: &str| {
             delta.get(key).and_then(Value::as_str).ok_or_else(|| {
                 ProviderError::response(
-                    ResponseFault::Malformed,
+                    Malformed,
                     format!("Anthropic `{kind}` carries no string `{key}`"),
                 )
             })
@@ -472,7 +475,7 @@ impl MessagesDecoder {
                     Some(Open::Opaque(json)) => json.push_str(fragment),
                     _ => {
                         return Err(ProviderError::response(
-                            ResponseFault::OutOfOrder,
+                            OutOfOrder,
                             format!(
                                 "Anthropic streamed input to content block {index}, which takes none"
                             ),
@@ -621,7 +624,7 @@ impl MessagesDecoder {
                 Value::Object(block) if block.get("type").is_some_and(Value::is_string) => block,
                 _ => {
                     return Err(ProviderError::response(
-                        ResponseFault::Malformed,
+                        Malformed,
                         format!("Anthropic content block {index} has no string `type`"),
                     ));
                 }

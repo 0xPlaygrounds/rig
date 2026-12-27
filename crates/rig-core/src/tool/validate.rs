@@ -52,7 +52,7 @@
 
 use std::{
     cmp::Ordering,
-    fmt::{self, Write as _},
+    fmt::Write as _,
     ops::ControlFlow::{self, Break, Continue},
 };
 
@@ -60,25 +60,16 @@ use serde_json::{Map, Number, Value};
 
 use crate::json_utils::{NotInteger, compare_numbers, whole};
 
-/// Where a value does not fit a schema, and how.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a value does not fit a schema, and how: `at: what`, or `what` alone
+/// for the whole value.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{at}{}{what}", if at.is_empty() { "" } else { ": " })]
 pub struct Problem {
     /// A JSON pointer to the value, such as `/edits/0/old_text`; empty for
     /// the whole value.
     pub at: String,
     /// What is wrong there, such as `expected a string, got a number`.
     pub what: String,
-}
-
-impl fmt::Display for Problem {
-    /// `at: what`, or `what` alone for the whole value.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.at.is_empty() {
-            f.write_str(&self.what)
-        } else {
-            write!(f, "{}: {}", self.at, self.what)
-        }
-    }
 }
 
 pub(super) fn quoted<'a>(mut names: impl Iterator<Item = &'a String>) -> Option<String> {

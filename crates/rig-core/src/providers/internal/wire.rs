@@ -13,6 +13,7 @@ use serde::de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, Visito
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
+use crate::error::ProviderError;
 use crate::wire::WireEvent;
 
 /// Visit an object through either the borrowed discriminator scan or the
@@ -231,13 +232,13 @@ struct MessageEnvelope {
 pub fn classify_reply_or_message_envelope<T: DeserializeOwned>(
     data: &str,
     reply_marker: &str,
-) -> WireEvent<Result<T, String>> {
+) -> WireEvent<Result<T, ProviderError>> {
     classify_or(
         data,
         |data| classify_marker_keyed_frame::<T>(data, &[reply_marker, "message"]).map(Ok),
         |data| {
             classify_marker_keyed_frame::<MessageEnvelope>(data, &["message"])
-                .map(|_| Err(data.to_owned()))
+                .map(|_| Err(ProviderError::from_provider_body(data)))
         },
     )
 }

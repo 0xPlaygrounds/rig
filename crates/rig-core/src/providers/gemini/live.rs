@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
 use super::GeminiConfig;
-use crate::error::{EncodeError, ProviderError, ResponseFault};
+use crate::error::{EncodeError, ProviderError, ResponseFault::TooMuch};
 use crate::http_client::{NoBody, Request};
 use crate::json_utils::Lenient;
 use crate::link::Close;
@@ -547,15 +547,13 @@ impl GeminiLive {
                 "slidingWindow": object! { "targetTokens": c.target_tokens.to_string() },
             }
         });
-        let refused = |err: SetupError| ProviderError::request(err.to_string());
-        let model = format_gemini_model_name(&setup.model).map_err(refused)?;
+        let model = format_gemini_model_name(&setup.model).map_err(ProviderError::request)?;
         let mut instructions = Cow::Borrowed(setup.instructions.as_str());
         // A session that is resumed goes by the instructions it is resumed with.
         if forgets_turns(&model) {
-            let turns = history_turns(&setup.history).map_err(refused)?;
+            let turns = history_turns(&setup.history).map_err(ProviderError::request)?;
             if !turns.is_empty() {
-                let turns = serde_json::to_string(&turns)
-                    .map_err(|error| ProviderError::request(error.to_string()))?;
+                let turns = serde_json::to_string(&turns).map_err(ProviderError::request)?;
                 let _ = write!(
                     instructions.to_mut(),
                     "\n\nThe conversation so far:\n{turns}"
@@ -1097,7 +1095,7 @@ impl GeminiLive {
         let responses = function_responses.into_iter().map(RawValue::from_string);
         let function_responses = responses
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| ProviderError::request(error.to_string()))?;
+            .map_err(ProviderError::request)?;
         send(
             out,
             ClientFrame::ToolResponse(ToolResponse { function_responses }),
@@ -1122,8 +1120,7 @@ impl GeminiLive {
             Input::Opened(_) => {
                 self.last_activity = Some(now);
                 if matches!(self.phase, SetupPhase::Initial(_)) {
-                    self.validate_setup()
-                        .map_err(|err| ProviderError::request(err.to_string()))?;
+                    self.validate_setup().map_err(ProviderError::request)?;
                     self.send_setup(out)?;
                     if let SetupPhase::Initial(recovery) = &mut self.phase {
                         self.phase = SetupPhase::Awaiting(recovery.take());
@@ -1237,8 +1234,8 @@ impl GeminiLive {
                 self.phase = SetupPhase::Accepted;
                 if self.resume.is_none()
                     && !forgets_turns(&self.setup.model)
-                    && let Some(history) = history_frame(&self.setup.history)
-                        .map_err(|err| ProviderError::request(err.to_string()))?
+                    && let Some(history) =
+                        history_frame(&self.setup.history).map_err(ProviderError::request)?
                 {
                     send(out, history)?;
                 }
@@ -1336,7 +1333,7 @@ impl GeminiLive {
                 }
                 if candidates.len() == capacity {
                     return Err(ProviderError::response(
-                        ResponseFault::TooMuch,
+                        TooMuch,
                         "too many tool calls in one reply",
                     ));
                 }
@@ -1528,7 +1525,7 @@ impl GeminiLive {
                 response: ToolOutput::of(&result.output),
                 scheduling: result.scheduling,
             });
-            responses.push(response.map_err(|error| ProviderError::request(error.to_string()))?);
+            responses.push(response.map_err(ProviderError::request)?);
         }
         for (result, response) in results.iter().zip(responses) {
             match &result.call {
