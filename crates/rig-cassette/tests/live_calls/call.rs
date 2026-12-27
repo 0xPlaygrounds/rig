@@ -636,10 +636,7 @@ where
         recorder: recorder.clone(),
         commands,
         marks: !subject.hears_the_person,
-        presses: matches!(
-            scene,
-            Scene::Pressed | Scene::PressedOver | Scene::PressedAtTool
-        ),
+        presses: scene.presses(),
     };
     let mut parts = VecDeque::from([steps(scene, subject.hears_the_person, &refused)]);
     if scene == Scene::Resumes {
