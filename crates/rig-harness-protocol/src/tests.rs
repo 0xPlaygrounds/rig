@@ -395,9 +395,9 @@ fn a_saved_session_is_found_by_its_id_or_its_own_name() {
 
     assert!(written.iter().all(Result::is_ok) && marked.is_ok());
     assert_eq!(name.ok().flatten().as_deref(), Some("parser"));
-    assert_eq!(by_id.ok().as_ref(), Some(&parser));
-    assert_eq!(by_name.ok().as_ref(), Some(&parser));
-    assert_eq!(only_saved.ok().as_ref(), Some(&tests));
+    assert_eq!(by_id.ok().as_ref(), Some(parser));
+    assert_eq!(by_name.ok().as_ref(), Some(parser));
+    assert_eq!(only_saved.ok().as_ref(), Some(tests));
     assert!(not_saved.is_err() && nobody.is_err());
     assert!(
         shared.as_ref().is_err_and(|why| {
@@ -407,7 +407,7 @@ fn a_saved_session_is_found_by_its_id_or_its_own_name() {
         "{shared:?}"
     );
     assert!(unnamed.0.is_ok() && unnamed.1.is_ok() && unnamed.2.is_ok_and(|name| name.is_none()));
-    assert_eq!(left.ok().as_ref(), Some(&unsaved));
+    assert_eq!(left.ok().as_ref(), Some(unsaved));
 }
 
 /// A saved session whose name cannot be read may have the wanted name, so

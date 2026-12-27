@@ -2662,6 +2662,6 @@ fn a_mac_opens_windows_at_its_screen_and_not_over_ssh() {
     if std::env::var_os("SSH_CONNECTION").is_none() {
         assert_eq!(asked, Ok(Window::Asked));
     } else {
-        assert!(asked.is_err_and(|why| why.contains("SSH")));
+        assert!(asked.is_err_and(|why| why.detail.contains("SSH")));
     }
 }

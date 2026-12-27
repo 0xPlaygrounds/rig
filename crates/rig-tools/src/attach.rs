@@ -382,7 +382,7 @@ pub(crate) fn image(workspace: &dyn Workspace, path: &Path) -> Result<Image, NoI
 /// shows them, at most [`MOST_TEXT_BYTES`], with a line saying how
 /// many were left out, between a `<file path="label">` line and `</file>`.
 fn read_file(workspace: &dyn Workspace, path: &Path, label: &str) -> io::Result<UserContent> {
-    let text = workspace.read_text(path)?;
+    let text = workspace.read_text(path).map_err(io::Error::other)?;
     if text.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
