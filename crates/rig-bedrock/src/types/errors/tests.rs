@@ -78,7 +78,7 @@ fn failures_without_a_reply_are_transport_errors_or_rig_prose() {
             "bad input",
         )),
     );
-    assert!(matches!(&unbuilt, ProviderError::Provider(message) if message == UNEXPECTED));
+    assert!(matches!(&unbuilt, ProviderError::Provider(error) if error.to_string() == UNEXPECTED));
     assert_eq!(unbuilt.provider_response_body(), None);
     assert!(!unbuilt.is_retryable());
 }
@@ -111,8 +111,8 @@ fn a_message_less_stream_exception_is_rig_prose() {
     let error = exception("validationException", &serde_json::json!({}));
 
     assert!(
-        matches!(&error, ProviderError::Provider(message)
-            if message == "Bedrock event stream failed (ValidationException)"),
+        matches!(&error, ProviderError::Provider(error)
+            if error.to_string() == "Bedrock event stream failed (ValidationException)"),
         "{error:?}"
     );
     assert_eq!(error.provider_response_body(), None);

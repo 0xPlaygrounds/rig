@@ -14,7 +14,7 @@ use crate::types::text_to_image::TextToImageResponse;
 use aws_sdk_bedrockruntime::operation::RequestId;
 use rig_core::Model;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::{EncodeError, ProviderError, ResponseError, ResponseFault};
 use rig_core::image_generation::ImageGenerationRequest;
 use rig_core::operation::ImageGeneration;
 use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
@@ -152,10 +152,13 @@ impl Decoder<ImageGeneration, Vec<u8>> for ImagesDecoder {
         body: Vec<u8>,
         mut out: Out<'_, ImageGeneration>,
     ) -> Result<Flow, ProviderError> {
-        let body =
-            String::from_utf8(body).map_err(|error| ProviderError::Response(error.to_string()))?;
-        let response = serde_json::from_str::<TextToImageResponse>(&body)
-            .map_err(|error| ProviderError::Response(error.to_string()))?;
+        let response = serde_json::from_slice::<TextToImageResponse>(&body).map_err(|error| {
+            ResponseError::new(
+                ResponseFault::Malformed,
+                "unreadable Bedrock image response",
+            )
+            .caused_by(error)
+        })?;
         out.raw(serde_json::to_value(&response)?);
         Ok(out.end(response.normalize()?))
     }

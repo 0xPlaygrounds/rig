@@ -5,6 +5,27 @@ use rig_core::error::ProviderError;
 use rig_core::http_client::StatusCode;
 use rig_core::json_utils::Lenient;
 
+/// A call that failed with neither a provider message nor an HTTP status. The
+/// SDK's own error stays out: its text may name the request.
+#[derive(Debug)]
+struct Unanswered {
+    said: &'static str,
+    /// The exception type, when the SDK read one.
+    code: Option<String>,
+}
+
+impl std::fmt::Display for Unanswered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.said)?;
+        match &self.code {
+            Some(code) => write!(f, " ({code})"),
+            None => Ok(()),
+        }
+    }
+}
+
+impl std::error::Error for Unanswered {}
+
 /// Rig's diagnostic for a failed call that carried neither a provider
 /// message nor an HTTP status.
 const UNEXPECTED: &str = "An unexpected error occurred. Verify Internet connection or AWS keys";
@@ -61,24 +82,21 @@ fn raw_body(raw: &HttpResponse) -> Option<String> {
 
 /// The provider's reply when it sent a message or an HTTP status, with the
 /// exception type deciding retryability when no status does. Otherwise a
-/// transport error for a `transient` failure, or Rig's `fallback`
-/// diagnostic, which never poses as a provider body.
+/// transport error for a `transient` failure, or [`Unanswered`], which
+/// never poses as a provider body.
 fn reply(
     message: Option<String>,
     code: Option<String>,
     status: Option<StatusCode>,
     transient: Option<bool>,
-    fallback: &str,
+    said: &'static str,
 ) -> ProviderError {
     if message.is_none() && status.is_none() {
-        let fallback = match code {
-            Some(code) => format!("{fallback} ({code})"),
-            None => fallback.to_owned(),
-        };
+        let error = Unanswered { said, code };
         return if transient == Some(true) {
-            ProviderError::Http(rig_core::http_client::Error::transient(fallback).into())
+            ProviderError::Http(rig_core::http_client::Error::transient(error).into())
         } else {
-            ProviderError::Provider(fallback)
+            ProviderError::provider(error)
         };
     }
     // The exception type decides through the one provider code table; the

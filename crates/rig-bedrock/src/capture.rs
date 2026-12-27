@@ -20,7 +20,7 @@ use aws_smithy_types::config_bag::ConfigBag;
 use aws_smithy_types::event_stream::Message;
 use bytes::{Bytes, BytesMut};
 use http_body::Body;
-use rig_core::error::ProviderError;
+use rig_core::error::{ProviderError, ResponseError, ResponseFault};
 use serde_json::Value;
 
 /// An interceptor that sends `body` and takes a successful reply's body
@@ -116,9 +116,12 @@ impl Events {
                 Ok(DecodedFrame::Incomplete) => break,
                 Err(error) => {
                     self.buffer.clear();
-                    events.push(Err(ProviderError::Response(format!(
-                        "Converse sent bytes that are not an event stream: {error}"
-                    ))));
+                    events.push(Err(ResponseError::new(
+                        ResponseFault::Malformed,
+                        "Converse sent bytes that are not an event stream",
+                    )
+                    .caused_by(error)
+                    .into()));
                     break;
                 }
             }
