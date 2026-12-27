@@ -248,7 +248,10 @@ pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attach
                 read
             }
             _ if !is_path_reference(named) => continue,
-            Ok(Stat::Dir | Stat::Other) => Err(io::Error::other("it is not a file")),
+            Ok(Stat::Dir | Stat::Other) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "it is not a file",
+            )),
             Ok(Stat::Missing) => {
                 let missing = format!("{}: no such file", Reference::format(named));
                 attached.not_attached(true, &label, missing);

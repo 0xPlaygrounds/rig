@@ -1080,10 +1080,11 @@ pub fn linked(path: &Path) -> Result<PathBuf, Error> {
         let next = fs::read_link(&at)?;
         at = at.parent().unwrap_or(Path::new("")).join(next);
     }
-    Err(Error::Io(io::Error::other(format!(
+    let what = format!(
         "{}: more than {LINKS} links in a row, or a loop",
         path.display()
-    ))))
+    );
+    Err(io::Error::new(io::ErrorKind::InvalidInput, what).into())
 }
 
 #[cfg(test)]
