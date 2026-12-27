@@ -1,0 +1,45 @@
+name: a terminal goes
+on:
+  push:
+    branches: [tmp/terminal-gone]
+permissions:
+  contents: read
+jobs:
+  gone:
+    name: ${{ matrix.part }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [gone, test-a, test-b]
+    runs-on: macos-26
+    timeout-minutes: 75
+    env:
+      RIG_DESKTOP: required
+      RIG_DESKTOP_SEEN: ${{ github.workspace }}/seen
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - run: cargo test --locked -p rig-tui -p rig-computer-use --no-run
+      - run: |
+          for what in SpellingCorrection Capitalization PeriodSubstitution InlinePrediction; do
+            defaults write -g "NSAutomatic${what}Enabled" -bool false
+          done
+          mkdir -p "$RIG_DESKTOP_SEEN"
+      - if: matrix.part == 'gone'
+        timeout-minutes: 45
+        run: RIG_GONE=1 cargo test --locked -p rig-tui -p rig-computer-use --lib a_terminal_goes -- --nocapture
+      - if: matrix.part != 'gone'
+        timeout-minutes: 45
+        run: |
+          for round in $(seq 14); do
+            ROUND=$round cargo test --locked -p rig-tui -p rig-computer-use --lib a_mac_is_used_until -- --nocapture >"$RIG_DESKTOP_SEEN/test-$round.log" 2>&1 || echo "FAILED round $round"
+            grep -E "^GONE|^SLOW|panicked|waited in vain" -A1 "$RIG_DESKTOP_SEEN/test-$round.log" || true
+            killall -9 fox TextEdit Calculator 2>/dev/null || true
+          done
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ matrix.part }}
+          path: seen

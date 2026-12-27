@@ -29,6 +29,7 @@ use crate::screen::{Wait, lock, shown_size};
 use crate::system::windows::{Info, all};
 use crate::system::{Element, Hands, Host};
 
+mod gone;
 mod panel;
 mod window;
 
@@ -178,7 +179,25 @@ fn a_mac_is_used_until_someone_touches_it() {
     let rig = in_a_terminal(&scratch, &[format!("RIG_FOX_TOLD={}", told.display())], "");
     calls_33(&Host, &person, ("mac", &told), &nudge);
     // Its terminal goes, and she with it.
+    let pid = run(&Host, "/usr/bin/pgrep", &["-x", "fox"]);
+    let round = std::env::var("ROUND").unwrap_or_default();
+    println!(
+        "told before: {}",
+        fs::read_to_string(&told)
+            .unwrap_or_default()
+            .replace(&"x".repeat(100), "")
+    );
     assert!(rig.is_some_and(|mut rig| rig.kill().is_ok()));
+    let took = gone::goes(pid.trim(), &format!("test-{round}"));
+    println!(
+        "GONE after the test {round}: {} ms; {}",
+        took.as_millis(),
+        fs::read_to_string(&told)
+            .unwrap_or_default()
+            .rsplit("\"ends\"")
+            .next()
+            .unwrap_or_default()
+    );
     until("her to go", || fox(&camera(&Host)).is_none().then_some(()));
     run(&Host, "/usr/bin/killall", &["-KILL", "TextEdit"]);
     fs::remove_dir_all(&scratch).ok();
