@@ -427,8 +427,25 @@ pub struct ResponsesTurns {
     request_id: Option<String>,
 }
 
+/// A call the session's state does not allow, the
+/// [`source`](std::error::Error::source) of the [`ProviderError::Request`]
+/// that refuses it.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum ResponsesSessionMisuse {
+    /// The session was closed, or failed.
+    #[error("The OpenAI websocket session is closed")]
+    Closed,
+    /// A turn was sent before the last one ended.
+    #[error("An OpenAI websocket response is already in flight on this session")]
+    InFlight,
+    /// An event was asked for with no turn in flight.
+    #[error("No OpenAI websocket response is currently in flight on this session")]
+    NoneInFlight,
+}
+
 fn in_flight() -> ProviderError {
-    ProviderError::request("An OpenAI websocket response is already in flight on this session")
+    ProviderError::request(ResponsesSessionMisuse::InFlight)
 }
 
 impl ResponsesTurns {
@@ -645,7 +662,7 @@ impl Machine for ResponsesTurns {
 }
 
 fn closed() -> ProviderError {
-    ProviderError::request("The OpenAI websocket session is closed")
+    ProviderError::request(ResponsesSessionMisuse::Closed)
 }
 
 /// Sequential Responses session with automatic response-ID chaining: a
@@ -807,9 +824,7 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
                 return Ok(told);
             }
             if !self.awaited {
-                return Err(ProviderError::request(
-                    "No OpenAI websocket response is currently in flight on this session",
-                ));
+                return Err(ProviderError::request(ResponsesSessionMisuse::NoneInFlight));
             }
             let turn = session.turn(&self.clock).await;
             self.turned(turn)?;
