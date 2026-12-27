@@ -158,7 +158,7 @@ fn brief(
     agents: Query<(Entity, &AgentId), With<Agent>>,
     mut commands: Commands,
 ) {
-    let Some(me) = ORCHESTRATOR_ID.find_in(&agents) else {
+    let Some(me) = ORCHESTRATOR_ID.find_in(agents) else {
         return;
     };
     let mut tell = |agent, text: String| {
