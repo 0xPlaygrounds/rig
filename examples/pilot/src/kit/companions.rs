@@ -114,7 +114,9 @@ impl Companion {
     }
 
     fn is_for(&self, agent: Option<&Name>) -> bool {
+        // The session's first agent has no name of its own.
         let wanted = self.agent.as_deref();
+        let wanted = wanted.map(|name| if name == super::MAIN { "agent" } else { name });
         wanted.is_none_or(|wanted| agent.is_some_and(|name| name.as_str() == wanted))
     }
 }

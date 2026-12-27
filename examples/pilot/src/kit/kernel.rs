@@ -80,6 +80,8 @@ pub(super) struct Kernel {
     wakes: Receiver<()>,
     desk: Desk,
     shown: Vec<(Entity, Question)>,
+    /// The question that went last.
+    gone: Option<(Entity, Question)>,
     pub(super) ended: Option<Ended>,
 }
 
@@ -155,6 +157,7 @@ fn on_frame(
     agents: Query<(&AgentId, &Name)>,
     mut screen: ResMut<Screen>,
 ) {
+    let mut said = BTreeMap::<String, String>::new();
     for StreamDelta {
         effect,
         agent,
@@ -166,12 +169,20 @@ fn on_frame(
             continue;
         };
         let agent = name_of(&screen, &agents, agent);
-        let stream = screen.streams.entry(agent).or_default();
+        let stream = screen.streams.entry(agent.clone()).or_default();
         match event {
             StreamEvent::Start { part, .. } if *part == Part::new(0) => stream.clear(),
-            StreamEvent::Text { text, .. } => stream.push_str(text),
+            StreamEvent::Text { text, .. } => {
+                stream.push_str(text);
+                said.entry(agent).or_default().push_str(text);
+            }
             _ => {}
         }
+    }
+    for (agent, text) in said {
+        screen
+            .desk
+            .log(format!("the user sees {agent} say: {text}"));
     }
     for notice in notices.read() {
         let level = match notice.level {
@@ -333,6 +344,7 @@ impl Kernel {
             wakes,
             desk: desk.clone(),
             shown: Vec::new(),
+            gone: None,
             ended: None,
         };
         kernel.frame(Duration::ZERO);
@@ -391,6 +403,7 @@ impl Kernel {
             if !open.iter().any(|(it, _)| it == at) {
                 let title = &question.title;
                 self.desk.log(format!("the question is gone: {title}"));
+                self.gone = Some((*at, question.clone()));
             }
         }
         self.shown = open;
@@ -534,6 +547,10 @@ impl Kernel {
             open.push((entity, question));
         }
         open
+    }
+
+    pub(super) fn gone(&self) -> Option<(Entity, Question)> {
+        self.gone.clone()
     }
 
     /// Answers a question with the choices at these places and a text, or

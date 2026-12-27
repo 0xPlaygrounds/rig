@@ -5,7 +5,11 @@
 //! Nothing here depends on the machine's clock: every act of a [`Run`] is
 //! followed until the app has nothing left to do, and time passes only in
 //! [`Run::wait`]. A failing test prints the run's transcript.
-#![allow(dead_code, reason = "each plugin's tests use a part of it")]
+#![allow(
+    dead_code,
+    unused_imports,
+    reason = "each plugin's tests use a part of it"
+)]
 
 use std::collections::BTreeMap;
 use std::fmt::Display;
@@ -402,6 +406,28 @@ impl Run {
         self.answer(None, "closes it".to_owned());
     }
 
+    /// The user answers, too late, the question that went last, with all its
+    /// choices ticked, or the first if it takes one.
+    #[track_caller]
+    pub(crate) fn confirm_late(&mut self) {
+        let gone = self.kernel().gone();
+        let Some((entity, question)) = gone else {
+            self.fail("no question went");
+        };
+        let title = question.title;
+        self.kit
+            .desk
+            .log(format!("the user answers {title:?} too late"));
+        let many = if question.several {
+            question.choices.len()
+        } else {
+            1
+        };
+        self.kernel()
+            .pick(entity, Some(((0..many).collect(), None)));
+        self.settle();
+    }
+
     #[track_caller]
     fn answer(&mut self, chosen: Option<(Vec<usize>, Option<String>)>, said: String) {
         let first = self.kernel().questions().into_iter().next();
@@ -684,6 +710,7 @@ impl Run {
     }
 
     fn close(&mut self) {
+        self.tell_conversations();
         if let Some(kernel) = self.kernel.take() {
             kernel.end();
         }
@@ -731,6 +758,19 @@ impl Run {
         self.kit.setup.session.to_string()
     }
 
+    /// Puts every agent's conversation, as it is now, in the transcript.
+    fn tell_conversations(&mut self) {
+        let Some(kernel) = &mut self.kernel else {
+            return;
+        };
+        for agent in kernel.agents() {
+            let lines = kernel.conversation(&agent).into_iter();
+            let lines: String = lines.map(|line| format!("\n  {line}")).collect();
+            let said = format!("the conversation of {agent}, as the app goes:{lines}");
+            self.kit.desk.log(said);
+        }
+    }
+
     /// All that was seen from outside so far, one thing after another.
     pub(crate) fn transcript(&self) -> String {
         self.kit.desk.transcript()
@@ -741,21 +781,15 @@ impl Run {
 /// `$PILOT_TRANSCRIPTS/<name>.txt` when that names a directory.
 impl Drop for Run {
     fn drop(&mut self) {
-        let mut story = self.transcript();
-        if let Some(kernel) = self.kernel.as_mut().filter(|_| !std::thread::panicking()) {
-            for agent in kernel.agents() {
-                story.push_str(&format!("\nIn the end, the conversation of {agent}:"));
-                for line in kernel.conversation(&agent) {
-                    story.push_str(&format!("\n  {line}"));
-                }
-            }
-        }
         if std::thread::panicking() {
-            eprintln!("\nTRANSCRIPT of {}\n{story}\n", self.kit.name);
+            let story = self.transcript();
+            eprintln!("\nTRANSCRIPT of {}\n{story}", self.kit.name);
+            return;
         }
+        self.tell_conversations();
         if let Some(dir) = std::env::var_os("PILOT_TRANSCRIPTS") {
             let file = PathBuf::from(dir).join(format!("{}.txt", self.kit.name));
-            fs::write(file, story + "\n").ok();
+            fs::write(file, self.transcript() + "\n").ok();
         }
     }
 }

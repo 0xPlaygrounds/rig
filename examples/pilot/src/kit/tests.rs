@@ -1,9 +1,9 @@
 //! The kit does what the builders lean on it for, with no plugin but its
 //! own companions.
 
-use rig_harness::prelude::{AppCliExt, Flag};
+use rig_harness::prelude::*;
 
-use super::*;
+use super::{Companion, Ended, Kit, MAIN, Reply, State, Until, What, count, json};
 
 fn shell(command: &str) -> Reply {
     Reply::calls("shell", json!({ "command": command }))
@@ -111,6 +111,7 @@ fn a_question_is_answered_closed_and_stopped() {
     run.reply("own", shell("rm y"));
     run.stop();
     assert!(run.questions().is_empty());
+    run.confirm_late();
     assert!(run.file("y").is_some());
 }
 
@@ -186,6 +187,36 @@ fn a_hold_ends_with_the_turn_or_lets_some_pass() {
 }
 
 #[test]
+fn someone_outside_is_asked_and_answers() {
+    let kit = Kit::new("kit-outside");
+    let tracker = kit.outside("tracker");
+    let ask = move |app: &mut App| {
+        let tracker = tracker.clone();
+        let look = move |In(args): In<CommandArgs>, wake: Res<Wake>, mut commands: Commands| {
+            let pool = bevy_tasks::IoTaskPool::get();
+            let answer = tracker.clone().ask(args.args);
+            commands.spawn(Running::spawn(pool, &wake, answer));
+        };
+        let told = |done: On<Insert<Done<Result<String, String>>>>,
+                    answers: Query<&Done<Result<String, String>>>,
+                    mut notices: MessageWriter<Notice>| {
+            if let Ok(Done(answer)) = answers.get(done.entity) {
+                notices.write(Notice::info(None, format!("{answer:?}")));
+            }
+        };
+        app.add_command("look", "Looks an issue up.", look)
+            .add_observer(told);
+    };
+    let mut run = kit.setup(ask).start();
+    run.say("/look 1");
+    run.say("/look 2");
+    run.finish_about("tracker", "2", Err("not found"));
+    run.finish("tracker", "a bug");
+    assert_eq!(run.told("Err(\"not found\")"), 1);
+    assert_eq!(run.told("Ok(\"a bug\")"), 1);
+}
+
+#[test]
 fn a_killed_app_and_one_that_quit_start_again() {
     let mut run = Kit::new("kit-restart").start();
     run.will(
@@ -249,6 +280,8 @@ fn the_same_run_has_the_same_transcript() {
         run.say("go");
         run.wait(20);
         run.finish("shell", "a b");
+        // The reminder after 15 seconds asked once, and the result again.
+        run.reply("own", Reply::says("waiting"));
         run.reply("own", Reply::says("done"));
         run.transcript()
     };
