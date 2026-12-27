@@ -2,6 +2,7 @@ use super::*;
 use crate::test_utils::harness::usage;
 use rig_core::conversation::Author;
 use rig_core::conversation::pairing::validate;
+use rig_core::error::{ProviderError, ResponseFault};
 use rig_core::json_utils::remove_preserving_order;
 use rig_core::message::ToolChoice;
 use rig_core::message::{StopReason, ToolFunction, ToolResultContent};
@@ -452,8 +453,10 @@ fn a_failed_turn_runs_no_tools_and_ends_the_run() {
     );
     let error = run.next_step().expect_err("the failed turn ends the run");
     assert!(
-        matches!(&error, PromptError::Provider(ProviderError::Response(message))
-            if message.contains("none of its tool calls ran") && message.contains(reason)),
+        matches!(&error, PromptError::Provider(ProviderError::Response(error))
+            if error.fault == ResponseFault::Refused
+                && error.detail.contains("none of its tool calls ran")
+                && error.detail.contains(reason)),
         "{error}"
     );
     let kept = run.messages().last().expect("the failed turn is kept");

@@ -7,10 +7,12 @@
 //! ```
 
 use rig_core::completion::{FinishReason, ResponseIdentity, Usage};
-use rig_core::error::ProviderError;
-use rig_core::message::{AssistantContent, Message};
+use rig_core::error::{ProviderError, ResponseFault};
+use rig_core::message::{AssistantContent, Message, StopReason, ToolName};
 use rig_core::tool::validate::Problem;
 use serde::{Deserialize, Serialize};
+
+use super::policy::arguments_parse_error;
 
 /// One completion call of a run: what was asked and what came back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,6 +244,46 @@ pub enum PromptError {
         /// Canonical history available at failure.
         chat_history: Vec<Message>,
     },
+
+    /// The model called a tool with arguments that are not a JSON object:
+    /// on more consecutive turns than the run retries, or once where nothing
+    /// answers such a call.
+    #[error(
+        "tool `{tool_name}` was called with arguments that are not a JSON object{}: {problem}",
+        past_retries(.turns, .retries)
+    )]
+    MalformedToolCall {
+        /// The tool the model named.
+        tool_name: String,
+        /// What the JSON parser rejects in the arguments.
+        problem: String,
+        /// How many turns in a row called a tool so, this one included.
+        turns: usize,
+        /// The retries the run allowed, all spent; `None` when the call was
+        /// not to be retried.
+        retries: Option<usize>,
+    },
+
+    /// The run's own reader of the answer, such as a custom deserializer,
+    /// refused what the model answered.
+    #[error("structured output rejected")]
+    OutputRejected,
+
+    /// An invariant of the run did not hold: a bug in Rig, or in a driver
+    /// that steps an [`AgentRun`](super::AgentRun) out of order. No model
+    /// caused it, and no retry mends it.
+    #[error("{detail}")]
+    Invariant {
+        /// What did not hold.
+        detail: &'static str,
+    },
+}
+
+/// The part of [`PromptError::MalformedToolCall`]'s text on the retries.
+fn past_retries(turns: &usize, retries: &Option<usize>) -> String {
+    retries.map_or_else(String::new, |retries| {
+        format!(" on {turns} consecutive turns, more than the {retries} retries allowed")
+    })
 }
 
 /// The problems as one line, `; `-separated.
@@ -264,6 +306,33 @@ impl From<ProviderError> for PromptError {
 }
 
 impl PromptError {
+    /// A call of `tool` whose arguments `raw` are not a JSON object.
+    pub(crate) fn malformed_call(
+        tool: &ToolName,
+        raw: &str,
+        turns: usize,
+        retries: Option<usize>,
+    ) -> Self {
+        Self::MalformedToolCall {
+            tool_name: tool.to_string(),
+            problem: arguments_parse_error(raw),
+            turns,
+            retries,
+        }
+    }
+
+    /// The turn failed ([`turn_failure`](rig_core::message::turn_failure))
+    /// for `reason`: the provider ended it so at `stop`, or cut it before an
+    /// answer.
+    pub(crate) fn failed_turn(stop: Option<&StopReason>, reason: String) -> Self {
+        let fault = if stop.is_some_and(StopReason::is_failure) {
+            ResponseFault::Refused
+        } else {
+            ResponseFault::Missing
+        };
+        ProviderError::response(fault, reason).into()
+    }
+
     /// Build a [`PromptError::Cancelled`]. A driver gets the history from
     /// [`AgentRun::cancel_error`](super::AgentRun::cancel_error), or closes
     /// its own with [`repair`](rig_core::conversation::pairing::repair).
@@ -287,7 +356,10 @@ impl From<&PromptError> for rig_core::error::OperationalError {
                 (ErrorKind::Other, FailureClass::Final)
             }
             PromptError::Cancelled { .. } => (ErrorKind::Cancelled, FailureClass::Cancelled),
-            PromptError::OutputSchemaMismatch { .. } => (ErrorKind::Response, FailureClass::Final),
+            PromptError::OutputSchemaMismatch { .. }
+            | PromptError::MalformedToolCall { .. }
+            | PromptError::OutputRejected => (ErrorKind::Response, FailureClass::Final),
+            PromptError::Invariant { .. } => (ErrorKind::Internal, FailureClass::Final),
             PromptError::UnknownToolCall { .. } => (
                 ErrorKind::Tool(ToolErrorKind::NotFound),
                 FailureClass::Final,

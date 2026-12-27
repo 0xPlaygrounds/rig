@@ -17,7 +17,6 @@ use futures::{
 };
 use tracing::{Instrument, span::Id};
 
-use rig_core::error::ProviderError;
 use rig_core::{
     completion::CompletionRequest,
     effect::{Answered, EffectKind, Family, ToolCallRequest},
@@ -340,7 +339,7 @@ pub(super) fn drive_agent(
                                         Some(Err(err)) => break 'attempt Some(err.into()),
                                     };
                                     let items = match assembler.ingest(item) {
-                                        Err(err) => break 'attempt Some(err.into()),
+                                        Err(err) => break 'attempt Some(err),
                                         Ok(ControlFlow::Continue(items)) => items,
                                         Ok(ControlFlow::Break(invalid)) => {
                                             // A rejected end can still be a cut-off proposal. Look only
@@ -449,10 +448,9 @@ pub(super) fn drive_agent(
                         ));
                     }
                     let Some(tool_snapshot) = pending_tool_snapshot.take() else {
-                        fail!(PromptError::Provider(ProviderError::Response(
-                            "agent requested tool execution without a prepared registry snapshot"
-                                .to_string(),
-                        )), break 'outer);
+                        fail!(PromptError::Invariant {
+                            detail: "agent requested tool execution without a prepared registry snapshot",
+                        }, break 'outer);
                     };
                     // Live items are reported only where something forwards them.
                     let (report, mut reports) = streams.then(mpsc::unbounded).unzip();
@@ -488,9 +486,7 @@ pub(super) fn drive_agent(
                     flush_entries!();
                     if let Medium::Unary(Some(reader)) = medium && !reader.accept(&response) {
                         // A custom deserializer can include model content in its error.
-                        fail!(PromptError::Provider(ProviderError::Response(
-                            "structured output rejected".to_owned(),
-                        )), break 'outer);
+                        fail!(PromptError::OutputRejected, break 'outer);
                     }
                     if let Some((store, log, conversation)) = &mut memory {
                         conversation.extend(run.messages().iter().cloned());
