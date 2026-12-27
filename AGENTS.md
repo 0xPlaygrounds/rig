@@ -69,7 +69,10 @@ types do.
 
 ## Error Handling
 
-- Do not use `String` as an error type for new fallible APIs;
+- An error has a type a caller can act on; its text goes in a field or in
+  `Display`. CI refuses a `Result` with a text error in `crates/` and
+  `plugins/` outside tests. Keep the cause as the error's `source`, and keep
+  `ProviderError::Response` for what is wrong with a provider's reply.
 - Workspace clippy lints forbid `unwrap`, `expect`, `todo`, and `unimplemented`.
 - Tests are linted too: `indexing_slicing` and `panic_in_result_fn` apply in test code, so index with `.get(..)`, and do not assert in a test that returns `Result`.
 - Prefer `?` and meaningful error conversions.

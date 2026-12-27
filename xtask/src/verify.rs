@@ -13,6 +13,7 @@ mod preflight;
 mod selection;
 #[cfg(test)]
 mod tests;
+mod typed_errors;
 use crate::support::output;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::Path, process::Command};
