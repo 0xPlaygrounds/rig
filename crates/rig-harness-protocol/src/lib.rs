@@ -51,11 +51,11 @@ pub struct UsageError {
     pub detail: Cow<'static, str>,
 }
 
-impl UsageError {
-    /// Words refused as `kind`, described by `detail`.
-    pub fn new(kind: UsageKind, detail: impl Into<Cow<'static, str>>) -> Self {
-        let detail = detail.into();
-        Self { kind, detail }
+impl UsageKind {
+    /// The words refused so, for the reason `detail`.
+    pub fn error(self, detail: impl Into<Cow<'static, str>>) -> UsageError {
+        let (kind, detail) = (self, detail.into());
+        UsageError { kind, detail }
     }
 }
 
@@ -370,10 +370,9 @@ impl FromStr for SessionId {
         if valid {
             Ok(Self(id.to_owned()))
         } else {
-            Err(UsageError::new(
-                UsageKind::Malformed,
-                format!("`{id}` is not a session id: it must be digits and dashes"),
-            ))
+            Err(UsageKind::Malformed.error(format!(
+                "`{id}` is not a session id: it must be digits and dashes"
+            )))
         }
     }
 }
@@ -429,7 +428,7 @@ impl FromStr for StartReason {
             .find(|reason| reason.as_str() == text)
             .ok_or_else(|| {
                 let detail = format!("`{text}` is not a start reason");
-                UsageError::new(UsageKind::Malformed, detail)
+                UsageKind::Malformed.error(detail)
             })
     }
 }
@@ -1592,14 +1591,10 @@ impl Invocation {
                 Own {
                     resume: Some(_), ..
                 },
-            ) => Err(UsageError::new(
-                UsageKind::Launcher,
-                "`--resume` is the launcher's",
-            )),
-            (_, Own { terminal: true, .. }) => Err(UsageError::new(
-                UsageKind::Launcher,
-                format!("`{TERMINAL_OPTION}` is the launcher's"),
-            )),
+            ) => Err(UsageKind::Launcher.error("`--resume` is the launcher's")),
+            (_, Own { terminal: true, .. }) => {
+                Err(UsageKind::Launcher.error(format!("`{TERMINAL_OPTION}` is the launcher's")))
+            }
             (invocation, _) => Ok(invocation),
         }
     }
@@ -1616,7 +1611,7 @@ impl Invocation {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
         let words = text_words(&args).map_err(|word| {
             let detail = format!("`{}` is not UTF-8", word.to_string_lossy());
-            UsageError::new(UsageKind::Malformed, detail)
+            UsageKind::Malformed.error(detail)
         })?;
         Self::parse(&words)
     }
@@ -1664,8 +1659,7 @@ fn read_args<S: AsRef<str>>(
     args: &[S],
     options: Options<'_>,
 ) -> Result<(Invocation, Own), UsageError> {
-    let unknown =
-        |arg: &str| UsageError::new(UsageKind::Unknown, format!("unknown option `{arg}`"));
+    let unknown = |arg: &str| UsageKind::Unknown.error(format!("unknown option `{arg}`"));
     let mut invocation = Invocation::default();
     let mut own = Own::default();
     let mut prompt = Vec::new();
@@ -1677,17 +1671,15 @@ fn read_args<S: AsRef<str>>(
         match (key, value) {
             ("-p" | "--print", None) => invocation.print = Some(String::new()),
             ("-m", None) | ("--model", _) => {
-                let model = value.or_else(|| args.next()).ok_or(UsageError::new(
-                    UsageKind::Value,
-                    "--model needs a vendor/model",
-                ))?;
+                let model = value
+                    .or_else(|| args.next())
+                    .ok_or(UsageKind::Value.error("--model needs a vendor/model"))?;
                 invocation.model = Some(model.to_owned());
             }
             ("-r", None) | ("--resume", _) => {
-                let session = value.or_else(|| args.next()).ok_or(UsageError::new(
-                    UsageKind::Value,
-                    "--resume needs a session id or name",
-                ))?;
+                let session = value
+                    .or_else(|| args.next())
+                    .ok_or(UsageKind::Value.error("--resume needs a session id or name"))?;
                 own.resume = Some(session.to_owned());
             }
             (TERMINAL_OPTION, None) => own.terminal = true,
@@ -1718,16 +1710,11 @@ fn read_args<S: AsRef<str>>(
                     match (known, takes, value) {
                         (None, _, _) => return Err(report.unknown_option(arg)),
                         (_, Some(what), None) => {
-                            return Err(UsageError::new(
-                                UsageKind::Value,
-                                format!("--{name} needs a value: --{name} {what}"),
-                            ));
+                            return Err(UsageKind::Value
+                                .error(format!("--{name} needs a value: --{name} {what}")));
                         }
                         (_, None, Some(_)) => {
-                            return Err(UsageError::new(
-                                UsageKind::Value,
-                                format!("--{name} takes no value"),
-                            ));
+                            return Err(UsageKind::Value.error(format!("--{name} takes no value")));
                         }
                         _ => {}
                     }
@@ -2031,19 +2018,15 @@ impl AgentDescription {
         if let Some(command) = &invocation.command {
             if RESERVED_COMMANDS.contains(&command.as_str()) {
                 let line = launcher_command_line(command, &invocation.arguments);
-                return Err(UsageError::new(
-                    UsageKind::Launcher,
-                    format!("`{command}` is the launcher's own command; run it as `{line}`"),
-                ));
+                return Err(UsageKind::Launcher.error(format!(
+                    "`{command}` is the launcher's own command; run it as `{line}`"
+                )));
             }
             if self.command(command).is_none() {
-                return Err(UsageError::new(
-                    UsageKind::Unknown,
-                    format!(
-                        "unknown command `{command}`; commands: {}",
-                        self.command_names().join(", ")
-                    ),
-                ));
+                return Err(UsageKind::Unknown.error(format!(
+                    "unknown command `{command}`; commands: {}",
+                    self.command_names().join(", ")
+                )));
             }
         }
         Ok(invocation)
@@ -2125,7 +2108,7 @@ impl AgentDescription {
                  enable rig_tui::WindowPlugin` turns it on (Linux and macOS)",
             );
         }
-        UsageError::new(UsageKind::Unknown, detail)
+        UsageKind::Unknown.error(detail)
     }
 }
 

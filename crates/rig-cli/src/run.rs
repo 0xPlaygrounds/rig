@@ -319,10 +319,9 @@ fn window(
         (invocation.command.as_ref()).map(|command| format!("the command `{command}`"))
     };
     if let Some(other) = other {
-        return Err(UsageError::new(
-            UsageKind::Conflict,
-            format!("{option} opens the view in a window, which {other} does not show; give one"),
-        ));
+        return Err(UsageKind::Conflict.error(format!(
+            "{option} opens the view in a window, which {other} does not show; give one"
+        )));
     }
     if !seat.display {
         let way = if seat.terminal {
@@ -330,13 +329,10 @@ fn window(
         } else {
             "start rig from a terminal, or from a graphical session".to_owned()
         };
-        return Err(UsageError::new(
-            UsageKind::Unavailable,
-            format!(
-                "{option} needs a graphical display, and neither WAYLAND_DISPLAY nor DISPLAY is \
+        return Err(UsageKind::Unavailable.error(format!(
+            "{option} needs a graphical display, and neither WAYLAND_DISPLAY nor DISPLAY is \
                  set; {way}"
-            ),
-        ));
+        )));
     }
     Ok(Window::Asked)
 }
@@ -367,7 +363,7 @@ fn reachable(choice: Window, shows: impl FnOnce() -> bool) -> Result<Window, Usa
         "--window cannot reach the graphical display. Check WAYLAND_DISPLAY, XDG_RUNTIME_DIR and DISPLAY, or run `rig --terminal` on a terminal."
     };
     match choice {
-        Window::Asked => Err(UsageError::new(UsageKind::Unavailable, why)),
+        Window::Asked => Err(UsageKind::Unavailable.error(why)),
         _ => Ok(Window::No),
     }
 }

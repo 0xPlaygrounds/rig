@@ -379,17 +379,16 @@ fn front_of(world: &World) -> Result<Option<Front>, UsageError> {
     }
     match names.len() {
         0 => match command {
-            Some(command) => Err(UsageError::new(
-                UsageKind::Unknown,
-                format!("unknown command `{command}`: no plugin of this build adds it"),
-            )),
+            Some(command) => Err(UsageKind::Unknown.error(format!(
+                "unknown command `{command}`: no plugin of this build adds it"
+            ))),
             None => Ok(fallback.cloned()),
         },
         1 => Ok(chosen.cloned()),
-        _ => Err(UsageError::new(
-            UsageKind::Conflict,
-            format!("{} each choose the front; give one", names.join(" and ")),
-        )),
+        _ => Err(UsageKind::Conflict.error(format!(
+            "{} each choose the front; give one",
+            names.join(" and ")
+        ))),
     }
 }
 
