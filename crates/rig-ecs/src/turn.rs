@@ -37,8 +37,8 @@ use bevy_time::DelayedCommandsExt;
 use futures::StreamExt;
 use rig_core::completion::message::{turn_delivered_no_answer, turn_failure};
 use rig_core::completion::{
-    self, CompletionRequest, CompletionResponse, GenerationOptions, Message, Section,
-    UnsupportedOption, Usage,
+    self, CompletionRequest, CompletionResponse, GenerationOptions, Message, UnsupportedOption,
+    Usage,
 };
 use rig_core::conversation::pairing::close_pending_with;
 use rig_core::conversation::{
@@ -68,7 +68,7 @@ use super::inbox::{
     Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver, keep_on_the_way,
 };
 use super::model::{CacheSetting, Connection, ReasoningSetting};
-use super::prompt::{PromptSection, SectionOf};
+use super::prompt::{self, PromptSection, SectionOf};
 use super::requests::Requests;
 use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_calls};
 use super::retry::{RetryPolicy, Verdict};
@@ -1334,21 +1334,7 @@ fn build(
     parts: &Parts,
 ) -> ModelRequest {
     let offered = offered(parts.tools.iter(), builder.access);
-    // The role, then the sections by order, then tag.
-    let mut sections: Vec<&PromptSection> = parts
-        .sections
-        .iter()
-        .filter(|(_, of)| of.is_none_or(|of| of.0 == agent))
-        .map(|(section, _)| section)
-        .collect();
-    sections.sort_by(|a, b| (a.order, &a.tag).cmp(&(b.order, &b.tag)));
-    let sections = sections
-        .into_iter()
-        .map(|section| Section::new(&section.tag, &section.text));
-    let prompt = completion::SystemPrompt {
-        role: builder.prompt.0.clone(),
-        sections: sections.collect(),
-    };
+    let prompt = prompt::system_prompt(agent, builder.prompt, parts.sections.iter());
     // Leave model-specific defaults (such as default `cache`) unset until
     // `route_calls` / `Adapted::fit` run after `PrepareSystems::Edit`, so
     // plugins that reroute `connection` get the target model's defaults.

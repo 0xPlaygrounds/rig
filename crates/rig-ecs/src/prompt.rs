@@ -12,6 +12,9 @@
 
 use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
+use rig_core::completion::{self, Section};
+
+use super::agent::SystemPrompt;
 
 /// A part of every agent's system prompt, on an entity of its own, or of one
 /// agent's with a [`SectionOf`] that agent. A plugin spawns one and changes its
@@ -62,3 +65,26 @@ pub struct SectionOf(pub Entity);
 #[reflect(Component)]
 #[relationship_target(relationship = SectionOf, linked_spawn)]
 pub struct AgentSections(Vec<Entity>);
+
+/// The system prompt a model call of `agent` is sent: its own, `role`, then
+/// those of all `sections` that are every agent's or its own, by order, then
+/// tag.
+pub fn system_prompt<'a>(
+    agent: Entity,
+    role: &SystemPrompt,
+    sections: impl IntoIterator<Item = (&'a PromptSection, Option<&'a SectionOf>)>,
+) -> completion::SystemPrompt {
+    let mut sections: Vec<&PromptSection> = sections
+        .into_iter()
+        .filter(|(_, of)| of.is_none_or(|of| of.0 == agent))
+        .map(|(section, _)| section)
+        .collect();
+    sections.sort_by(|a, b| (a.order, &a.tag).cmp(&(b.order, &b.tag)));
+    let sections = sections
+        .into_iter()
+        .map(|section| Section::new(&section.tag, &section.text));
+    completion::SystemPrompt {
+        role: role.0.clone(),
+        sections: sections.collect(),
+    }
+}
