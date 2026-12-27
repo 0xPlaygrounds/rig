@@ -273,7 +273,7 @@ async fn evaluate_reply<Q: Query>(
 }
 
 fn scrubbed(error: ProviderError) -> bool {
-    matches!(error, ProviderError::Response(message) if !message.contains("PRIVATE"))
+    matches!(error, ProviderError::Response(error) if !error.to_string().contains("PRIVATE"))
 }
 
 #[test]

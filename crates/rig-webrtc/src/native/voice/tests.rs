@@ -183,6 +183,6 @@ fn a_track_ends_with_the_connection_and_a_status_it_cannot_carry_fails_it() {
     ));
     let status = rig_core::link::Close::new(1011, "gone");
     assert!(
-        matches!(over(Some(status)), Poll::Ready(Err(ProviderError::Response(reason))) if reason == "gone")
+        matches!(over(Some(status)), Poll::Ready(Err(ProviderError::Response(error))) if error.detail == "gone")
     );
 }

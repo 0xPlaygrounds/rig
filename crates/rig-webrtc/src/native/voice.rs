@@ -6,6 +6,7 @@ use std::ops::ControlFlow;
 use std::time::Duration;
 
 use rig_core::ProviderError;
+use rig_core::error::ResponseFault;
 use rig_core::link::{Lane, LaneEvent};
 use rig_core::live::MIC_STALE;
 use rig_core::session::{Input, Machine, Tx};
@@ -21,7 +22,10 @@ fn ended<P: rig_core::link::Protocol, C>(
 ) -> Result<ControlFlow<()>, ProviderError> {
     match input {
         Input::Closed(None) => Ok(ControlFlow::Break(())),
-        Input::Closed(Some(status)) => Err(ProviderError::Response(status.reason)),
+        Input::Closed(Some(status)) => Err(ProviderError::response(
+            ResponseFault::OutOfOrder,
+            status.reason,
+        )),
         Input::Failed(error) => Err(error),
         _ => Ok(ControlFlow::Continue(())),
     }

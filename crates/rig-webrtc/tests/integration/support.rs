@@ -22,6 +22,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use rig_core::ProviderError;
+use rig_core::error::ResponseFault;
 use rig_core::kit::Manual;
 use rig_core::link::{Close, Lane, LaneEvent, Ordered, Protocol, Sole};
 use rig_core::session::{Clock, Input, LinkSession, Machine, Tx};
@@ -191,7 +192,12 @@ impl Machine for Talk {
             Input::Command(Say::Close(status)) => out.close(status),
             Input::Frame(Sole, text) => out.emit(text)?,
             Input::Closed(None) => return Ok(ControlFlow::Break(())),
-            Input::Closed(Some(status)) => return Err(ProviderError::Response(status.reason)),
+            Input::Closed(Some(status)) => {
+                return Err(ProviderError::response(
+                    ResponseFault::OutOfOrder,
+                    status.reason,
+                ));
+            }
             Input::Failed(error) => return Err(error),
             Input::Datagram(_) | Input::Lane(..) | Input::Tick => {}
         }
@@ -231,7 +237,12 @@ impl Machine for Mic {
             Input::Command(Play::Lane(lane)) => self.0 = lane,
             Input::Lane(lane, LaneEvent::Stopped(_)) => out.reset(lane, 0)?,
             Input::Closed(None) => return Ok(ControlFlow::Break(())),
-            Input::Closed(Some(status)) => return Err(ProviderError::Response(status.reason)),
+            Input::Closed(Some(status)) => {
+                return Err(ProviderError::response(
+                    ResponseFault::OutOfOrder,
+                    status.reason,
+                ));
+            }
             Input::Failed(error) => return Err(error),
             Input::Opened(_)
             | Input::Frame(..)
@@ -275,7 +286,12 @@ impl Machine for Ear {
                 }
             }
             Input::Closed(None) => return Ok(ControlFlow::Break(())),
-            Input::Closed(Some(status)) => return Err(ProviderError::Response(status.reason)),
+            Input::Closed(Some(status)) => {
+                return Err(ProviderError::response(
+                    ResponseFault::OutOfOrder,
+                    status.reason,
+                ));
+            }
             Input::Failed(error) => return Err(error),
             Input::Opened(_) | Input::Datagram(_) | Input::Lane(..) | Input::Tick => {}
         }
@@ -585,7 +601,10 @@ pub fn close<M: Machine>(
         }
         settle(clock, others);
     }
-    Err(ProviderError::Response("the close did not settle".into()))
+    Err(ProviderError::response(
+        ResponseFault::Missing,
+        "the close did not settle",
+    ))
 }
 
 /// The edge's own error inside the session's.
