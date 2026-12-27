@@ -558,7 +558,7 @@ fn a_branch_off_then_on_brings_back_each_plugins_own_choice() {
     let mine = format!("# mine\n[plugins]\nenable = [\"{BUDGET}\"]\ndisable = [\"{SKILLS}\"]\n");
     let before = plugins(&file("/home/.rig/settings.toml", &mine)).unwrap_or_default();
     let (changed, off) = turned(&mine, &[("rig-basics", false)]);
-    assert_eq!(changed, Ok(true));
+    assert!(matches!(changed, Ok(true)), "{changed:?}");
     let chosen = plugins(&file("/home/.rig/settings.toml", &off)).unwrap_or_default();
     assert_eq!(chosen.off, ["rig-basics"], "{off}");
     assert!(
@@ -576,7 +576,7 @@ fn a_branch_off_then_on_brings_back_each_plugins_own_choice() {
     assert_eq!(chosen.off_with(BUDGET), Some("rig-basics"));
     assert_eq!(chosen.own, before.own, "each plugin's own choice stays");
     let (changed, back) = turned(&off, &[("rig-basics", true)]);
-    assert_eq!(changed, Ok(true));
+    assert!(matches!(changed, Ok(true)), "{changed:?}");
     assert_eq!(back, mine, "on again, the file is as it was");
 }
 
@@ -609,7 +609,7 @@ fn plugins_of_an_off_branch_stay_off_whatever_their_default() {
 fn nested_branches_each_keep_their_plugins_off() {
     let text = "[plugins]\noff = [\"rig-basics\", \"rig-basics/sessions\"]\n";
     let (changed, crate_on) = turned(text, &[("rig-basics", true)]);
-    assert_eq!(changed, Ok(true));
+    assert!(matches!(changed, Ok(true)), "{changed:?}");
     let chosen = plugins(&file("/h/settings.toml", &crate_on)).unwrap_or_default();
     assert_eq!(chosen.off, ["rig-basics/sessions"], "{crate_on}");
     assert!(chosen.on.iter().any(|plugin| plugin == SKILLS));
