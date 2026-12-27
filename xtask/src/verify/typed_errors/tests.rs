@@ -9,8 +9,9 @@ fn b() -> std::result::Result<
 > { c() }
 struct S { f: Option<Result<(), Cow<'static, str>>> }
 fn d() { e().collect::<Result<Vec<_>, String>>(); }
+impl FromStr for S { type Err = String; }
 ";
-    assert_eq!(text_errors(source).unwrap(), [1, 2, 6, 7]);
+    assert_eq!(text_errors(source).unwrap(), [1, 2, 6, 7, 8]);
 }
 
 #[test]

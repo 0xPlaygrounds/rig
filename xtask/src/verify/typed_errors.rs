@@ -32,12 +32,13 @@ pub(super) fn check(root: &Path) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "a `Result` with a text error; give it a type with a kind, and put the text in a field:\n{}",
+        "an error that is only text; give it a type with a kind, and put the text in a field:\n{}",
         findings.join("\n")
     ))
 }
 
-/// The lines of `source` that name a `Result` with a text error.
+/// The lines of `source` that name a `Result` with a text error, or make text
+/// the `Err` or `Error` of a trait.
 fn text_errors(source: &str) -> syn::Result<Vec<usize>> {
     let mut finder = Finder(Vec::new());
     finder.visit_file(&syn::parse_file(source)?);
@@ -51,6 +52,13 @@ impl<'ast> Visit<'ast> for Finder {
         if !is_cfg_test(item_attrs(item)) {
             visit::visit_item(self, item);
         }
+    }
+
+    fn visit_impl_item_type(&mut self, item: &'ast syn::ImplItemType) {
+        if (item.ident == "Err" || item.ident == "Error") && is_text(&item.ty) {
+            self.0.push(item.span().start().line);
+        }
+        visit::visit_impl_item_type(self, item);
     }
 
     fn visit_path_segment(&mut self, segment: &'ast syn::PathSegment) {
