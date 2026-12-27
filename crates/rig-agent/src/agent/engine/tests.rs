@@ -2502,6 +2502,76 @@ async fn invalid_tool_call_skip_parity_across_run_and_stream() {
     );
 }
 
+/// A unary reply is whole when its calls are judged, so each invalid call is
+/// judged and every call answered. A streamed turn ends at the first call
+/// skipped: the calls after it are neither judged nor kept.
+#[tokio::test]
+async fn a_skip_judges_a_whole_unary_reply_and_ends_a_streamed_one() {
+    let call = |id, name| ScriptedToolCall {
+        id,
+        name,
+        args: json!({"x": 2, "y": 3}),
+    };
+    let turns = [
+        ScriptedTurn::ToolCalls(vec![
+            call("c1", "ghost"),
+            call("c2", "add"),
+            call("c3", "phantom"),
+        ]),
+        ScriptedTurn::Text("acknowledged"),
+    ];
+    let not_run = rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER;
+    let whole = [("c1", "no ghost"), ("c2", not_run), ("c3", "no phantom")];
+    let cut = [("c1", "no ghost")];
+    for (shape, judged, answered) in [
+        (None, &["ghost", "phantom"][..], &whole[..]),
+        (Some(StreamShape::Complete), &["ghost"][..], &cut[..]),
+        (Some(StreamShape::Chunked), &["ghost"][..], &cut[..]),
+    ] {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let skip = FnHook::on_invalid_tool_call(move |_, call: &InvalidToolCallContext| {
+            let name = call.tool_name.clone();
+            let reason = format!("no {name}");
+            seen.lock().expect("asked").push(name);
+            Some(InvalidToolCallAction::skip(reason))
+        });
+        let outcome = run_scenario("do the thing", &turns, shape, skip).await;
+        let streamed = shape.is_some();
+        assert_eq!(outcome.output, "acknowledged", "streamed: {streamed}");
+        assert_eq!(
+            *asked.lock().expect("asked"),
+            judged,
+            "streamed: {streamed}"
+        );
+        assert!(
+            outcome.tool_results.is_empty(),
+            "streamed: {streamed}: no tool runs beside a skipped call"
+        );
+        let mut calls = Vec::new();
+        let mut results = Vec::new();
+        for message in &outcome.messages {
+            if let Message::Assistant(turn) = message {
+                calls.extend(turn.tool_calls().map(|call| call.id.to_string()));
+            }
+            results.extend(message.results().map(|result| {
+                let text = result.content.iter().find_map(|part| match part {
+                    rig_core::message::ToolResultContent::Text(text) => Some(text.text.as_str()),
+                    _ => None,
+                });
+                (result.call.to_string(), text.unwrap_or_default())
+            }));
+        }
+        let ids: Vec<_> = answered.iter().map(|(id, _)| *id).collect();
+        assert_eq!(calls, ids, "streamed: {streamed}: the calls kept");
+        let results: Vec<_> = results
+            .iter()
+            .map(|(id, text)| (id.as_str(), *text))
+            .collect();
+        assert_eq!(results, answered, "streamed: {streamed}");
+    }
+}
+
 // Distinct inert tools stand in for a destructive target and a safe target.
 struct RenameBoundaryTool<const SAFE: bool>(Arc<AtomicU32>);
 
