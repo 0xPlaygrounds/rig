@@ -11,7 +11,6 @@ use std::mem;
 use std::time::SystemTime;
 
 use rig_harness::prelude::*;
-use rig_harness::rig_core::effect::Disposition;
 use rig_harness::rig_ecs::retry::RetryPolicy;
 use rig_harness::rig_ecs::{Persist, WriteLogs};
 
@@ -131,8 +130,8 @@ fn answer(
             ending.stop(agent, cause);
             continue;
         }
-        if let (Err(why), Disposition::Ran) = (&record.outcome, record.disposition) {
-            // The kernel judges only a failure of its own handler.
+        if let (Err(why), Some(_)) = (&record.outcome, record.started_ms) {
+            // The kernel judges, and sends again, only what its handler failed.
             let retries = turn.and_then(|&CallOf(turn)| turns.get(turn).ok());
             let retries = retries.map_or(0, |recovery| recovery.retries);
             let verdict = match policy.verdict(why, retries, SystemTime::now()) {
