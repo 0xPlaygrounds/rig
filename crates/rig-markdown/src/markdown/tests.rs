@@ -81,6 +81,13 @@ fn a_list_item_that_starts_with_code_keeps_its_marker() {
     }
 }
 
+#[test]
+fn an_empty_list_item_shows_its_marker() {
+    assert_eq!(texts("42.", &Plain), ["42. "]);
+    assert_eq!(texts("- a\n-\n- b\n", &Plain), ["• a", "• ", "• b"]);
+    assert_eq!(texts("- - a\n", &Plain).len(), 1);
+}
+
 /// A tab in prose and in inline code is drawn as spacing once wrapped.
 #[test]
 fn a_tab_in_prose_and_inline_code_is_spacing() {

@@ -409,7 +409,14 @@ impl<H: Highlight> Writer<'_, H> {
                 self.lists.pop();
                 self.gap = true;
             }
-            TagEnd::Item => self.flush(),
+            TagEnd::Item => {
+                self.flush();
+                // An empty item, as an answer of `42.` is.
+                if self.item_marker.is_some() {
+                    let prefix = self.prefix();
+                    self.lines.push((Line::from(prefix), Kind::Text));
+                }
+            }
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.styles.pop();
             }
