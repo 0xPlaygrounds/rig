@@ -1392,9 +1392,10 @@ fn after_an_unknown_end_the_model_is_told_to_have_it_checked() {
     }
 }
 
-/// Two equal calls of one breath are both wanted, also where they quote one key.
+/// One key opens one run, also where two equal calls of one breath quote it. The second is told
+/// of the first, and of the key for one more.
 #[test]
-fn equal_repeats_of_one_breath_may_quote_one_key() {
+fn one_key_opens_one_of_two_equal_calls() {
     let two = json!({"toolCall": {"functionCalls": [
         {"id": "c2", "name": "order", "args": {"n": 1, AFTER: "k1"}},
         {"id": "c3", "name": "order", "args": {"n": 1, AFTER: "k1"}}]}});
@@ -1405,8 +1406,12 @@ fn equal_repeats_of_one_breath_may_quote_one_key() {
     desk.read([order("c1"), done()]);
     desk.ends("c1");
     desk.read([two, done()]);
+    assert_eq!(desk.ran(), ["c1", "c2"]);
     desk.ends("c2");
-    assert_eq!(desk.ran(), ["c1", "c2", "c3"]);
+    assert_eq!(desk.ran(), ["c1", "c2"]);
+    let told = desk.texts().concat();
+    assert!(told.contains("Done so far: 2"), "{told}");
+    assert!(told.contains("set to this key: k2"), "{told}");
 }
 
 /// Before the first connection nobody asked for anything that a stop could mean.

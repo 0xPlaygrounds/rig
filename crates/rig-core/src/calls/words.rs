@@ -242,10 +242,10 @@ impl Calls {
             return (Quote::Fresh, latest.map(|latest| latest.id));
         }
         let latest = latest.is_some_and(|latest| latest.id == first.id);
-        // Equal calls of one breath are all wanted, also where they quote one key.
+        // It is refused, once the other is over, with the key of that one.
         let by = first.used_by.and_then(|id| self.steps.get(&id));
         if by.is_some_and(|by| by.is_together_with(step)) {
-            return (Quote::Fresh, None);
+            return (Quote::Taken, None);
         }
         match (
             self.is_spent(first),

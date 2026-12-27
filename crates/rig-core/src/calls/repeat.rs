@@ -34,17 +34,19 @@ pub(super) enum Quote {
     Fresh,
     /// A key that was used.
     Spent,
+    /// A key that another call of the same breath has just used. One key opens one run.
+    Taken,
 }
 
 /// Whether the change is a wish of its own. If not, it waits for the end of the earlier one
 /// and is refused with that.
 pub(super) fn may_run(first: &First, quote: Quote, now: Duration) -> bool {
     let known = |at: Option<Duration>| at.is_some_and(|at| at + BLIND <= now);
-    first.together
+    quote != Quote::Taken && first.together
         || match quote {
             Quote::Fresh => true,
             // That it has heard of the first does not say that it wants another.
-            Quote::Nothing | Quote::Spent => false,
+            Quote::Nothing | Quote::Spent | Quote::Taken => false,
             // Without a key the model can only ask again.
             Quote::Unasked => first.read || known(first.sent) || known(first.refused),
         }
