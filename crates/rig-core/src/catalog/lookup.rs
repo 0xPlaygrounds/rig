@@ -1,6 +1,7 @@
 //! The one rule every catalog lookup follows, what a lookup returns, and the
 //! suggestions a miss carries.
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -42,7 +43,11 @@ impl Resolved<'_> {
 /// whose references are close to it, or else the closest models of its
 /// vendor.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the catalog lists no model `{reference}`{}",
+    did_you_mean(suggestions)
+)]
 pub struct NotFound {
     /// The reference as given.
     pub reference: String,
@@ -51,18 +56,14 @@ pub struct NotFound {
     pub suggestions: Vec<String>,
 }
 
-impl fmt::Display for NotFound {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the catalog lists no model `{}`", self.reference)?;
-        match self.suggestions.as_slice() {
-            [] => Ok(()),
-            [only] => write!(f, "; did you mean `{only}`?"),
-            many => write!(f, "; did you mean one of `{}`?", many.join("`, `")),
-        }
+/// The close `names` to offer after what is not one.
+pub(super) fn did_you_mean<S: Borrow<str> + fmt::Display>(names: &[S]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => format!("; did you mean `{only}`?"),
+        many => format!("; did you mean one of `{}`?", many.join("`, `")),
     }
 }
-
-impl std::error::Error for NotFound {}
 
 /// The most suggestions a [`NotFound`] carries.
 const SUGGESTIONS: usize = 5;

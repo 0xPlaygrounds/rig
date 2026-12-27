@@ -160,7 +160,7 @@ async fn a_reply_of_the_other_shape_names_the_shape_it_carried() {
         .await
         .expect_err("listing page is not one cached content");
     assert!(
-        matches!(&on_get, ProviderError::Response(m) if m.contains("listing page")),
+        matches!(&on_get, ProviderError::Response(m) if m.detail.contains("listing page")),
         "{on_get:?}"
     );
     let on_list = caches
@@ -168,7 +168,7 @@ async fn a_reply_of_the_other_shape_names_the_shape_it_carried() {
         .await
         .expect_err("one cached content is not a listing page");
     assert!(
-        matches!(&on_list, ProviderError::Response(m) if m.contains("not a listing page")),
+        matches!(&on_list, ProviderError::Response(m) if m.detail.contains("not a listing page")),
         "{on_list:?}"
     );
 }

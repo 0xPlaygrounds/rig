@@ -52,7 +52,7 @@ pub enum SignInPrompt {
 }
 
 /// What [`Authenticator::sign_out`] did.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SignedOut {
     /// No sign-in was kept.
     NotSignedIn,
@@ -60,7 +60,7 @@ pub enum SignedOut {
     /// whether the provider revoked its tokens too, or why not.
     Forgotten {
         /// The revocation, or why it failed.
-        revoked: Result<(), String>,
+        revoked: Result<(), AuthError>,
     },
 }
 
@@ -153,8 +153,9 @@ impl Authenticator {
             #[cfg(not(target_family = "wasm"))]
             AuthSource::OAuth => self.auth_context_oauth(http).await,
             #[cfg(target_family = "wasm")]
-            AuthSource::OAuth => Err(AuthError::Message(
-                "ChatGPT OAuth is not supported on wasm targets".into(),
+            AuthSource::OAuth => Err(AuthError::sign_in(
+                crate::providers::auth::SignInFault::Unsupported,
+                "ChatGPT OAuth is not supported on wasm targets",
             )),
         }
     }

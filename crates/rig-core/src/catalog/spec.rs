@@ -1085,7 +1085,7 @@ impl ModelSpec {
             Some(CacheRetention::Short) => "short".to_owned(),
             Some(CacheRetention::Long) => "long".to_owned(),
             Some(CacheRetention::For(duration)) => CacheRetention::format_ttl(duration)
-                .unwrap_or_else(|_| format!("{}s", duration.as_secs())),
+                .unwrap_or_else(|| format!("{}s", duration.as_secs())),
         }
     }
 

@@ -103,31 +103,30 @@ pub struct WebSocket {
 
 /// A base URL that cannot be turned into a websocket URL.
 #[derive(Debug, thiserror::Error)]
-#[error("invalid websocket base URL: {0}")]
-pub struct InvalidWebSocketUrl(String);
+pub enum InvalidWebSocketUrl {
+    /// It does not parse.
+    #[error("invalid websocket base URL: {0}: {1}")]
+    Parse(String, #[source] url::ParseError),
+    /// Its scheme is none of `http`, `https`, `ws` and `wss`.
+    #[error("invalid websocket base URL: unsupported base URL scheme for websocket mode: {0}")]
+    Scheme(String),
+}
 
 /// Appends `path` to a base URL, converting HTTP(S) to WS(S) and retaining
 /// existing WS(S) schemes, query, and fragment. Trims boundary slashes from the
 /// appended path. Returns an error for invalid URLs or unsupported schemes.
 pub fn websocket_url(base_url: &str, path: &str) -> Result<String, Error> {
-    fn invalid(message: impl Into<String>) -> Error {
-        Error::permanent(InvalidWebSocketUrl(message.into()))
-    }
-
-    let mut url =
-        url::Url::parse(base_url).map_err(|error| invalid(format!("{base_url}: {error}")))?;
-
+    let mut url = url::Url::parse(base_url).map_err(|error| {
+        Error::permanent(InvalidWebSocketUrl::Parse(base_url.to_owned(), error))
+    })?;
+    let unsupported =
+        |scheme: &str| Error::permanent(InvalidWebSocketUrl::Scheme(scheme.to_owned()));
     let scheme = match url.scheme() {
         "https" | "wss" => "wss",
         "http" | "ws" => "ws",
-        other => {
-            return Err(invalid(format!(
-                "unsupported base URL scheme for websocket mode: {other}"
-            )));
-        }
+        other => return Err(unsupported(other)),
     };
-    url.set_scheme(scheme)
-        .map_err(|()| invalid(format!("failed to convert {base_url} to a websocket URL")))?;
+    url.set_scheme(scheme).map_err(|()| unsupported(scheme))?;
 
     let path = format!(
         "{}/{}",

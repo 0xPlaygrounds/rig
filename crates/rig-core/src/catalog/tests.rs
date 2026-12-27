@@ -11,7 +11,7 @@ fn options(reasoning: impl Into<Reasoning>) -> GenerationOptions {
 }
 
 /// A models.dev-style file read by the lenient reader.
-fn models_dev(json: &str) -> Result<Catalog, CatalogError> {
+fn models_dev(json: &str) -> Result<Catalog, serde_json::Error> {
     Catalog::from_models_dev(json).map(|(catalog, _)| catalog)
 }
 

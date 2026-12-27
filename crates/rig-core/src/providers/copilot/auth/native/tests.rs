@@ -269,7 +269,7 @@ async fn device_polling_expiry_and_unrepresentable_expiry() {
     )
     .await;
     assert!(
-        matches!(&waited, Ok(Err(AuthError::Message(m))) if m.contains("Timed out")),
+        matches!(&waited, Ok(Err(AuthError::SignIn { detail, .. })) if detail.contains("Timed out")),
         "{waited:?}"
     );
     let result = device_sign_in(
@@ -277,7 +277,7 @@ async fn device_polling_expiry_and_unrepresentable_expiry() {
     )
     .await;
     assert!(
-        matches!(&result, Err(AuthError::Message(m)) if m.contains("expiry")),
+        matches!(&result, Err(AuthError::SignIn { detail, .. }) if detail.contains("expiry")),
         "{result:?}"
     );
 }

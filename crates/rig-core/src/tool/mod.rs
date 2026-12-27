@@ -32,7 +32,7 @@ pub use contextual::{DynamicTool, Tool, ToolEmbedding, ToolLiveness, tool_defini
 pub use decode::decode_args;
 pub use facts::{
     ChangeKind, ContentHash, ExitStatus, FileChange, FileRead, FileState, FilesChanged, FilesRead,
-    Hunk, HunkLine, KeptEnd, Lines, LinesShown, OutputCut, content_hash,
+    Hunk, HunkLine, KeptEnd, Lines, LinesShown, OutputCut, UnsignedLine, content_hash,
 };
 pub use footprint::{Scope, Touches};
 pub use managed::{ManagedToolSink, ManagedToolToken};

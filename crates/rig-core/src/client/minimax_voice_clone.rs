@@ -2,7 +2,7 @@
 //! the driver.
 
 use crate::driver::{Model, Transport};
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault::Missing};
 use crate::providers::minimax::voice_clone::{
     CloneAudio, ClonedVoice, UploadedFile, VoiceClone, VoiceCloneRequest, VoiceClones,
 };
@@ -16,7 +16,7 @@ where
         self.call(VoiceCloneRequest::Upload(audio))
             .await?
             .file
-            .ok_or_else(|| ProviderError::Response("MiniMax's upload reply named no file".into()))
+            .ok_or_else(|| ProviderError::response(Missing, "MiniMax's upload reply named no file"))
     }
 
     /// Clone a sample as a new voice.

@@ -23,6 +23,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Debug;
+use std::ops::ControlFlow::{self, Break, Continue};
 use std::time::Duration;
 
 use crate::live::{
@@ -105,7 +106,7 @@ pub struct Law {
     pub says: &'static str,
     /// Reads one fact at a time: whether it put the law to the test, or why it
     /// breaks the law.
-    reads: fn(&mut Seen, &Fact) -> Result<bool, String>,
+    reads: fn(&mut Seen, &Fact) -> ControlFlow<String, bool>,
 }
 
 impl Timeline {
@@ -151,8 +152,8 @@ impl Law {
         for (index, (at, fact)) in call.0.iter().enumerate() {
             seen.now = *at;
             match (self.reads)(&mut seen, fact) {
-                Ok(tests) => tested |= tests,
-                Err(why) => return Verdict::Broken(index, why),
+                Continue(tests) => tested |= tests,
+                Break(why) => return Verdict::Broken(index, why),
             }
             seen.take(fact);
         }
@@ -496,8 +497,8 @@ pub const LAWS: &[Law] = &[
         id: "ready-first",
         says: "A session is ready once, before it hears, speaks or calls a tool",
         reads: |seen, fact| match fact {
-            Fact::Told(LiveEvent::Ready { .. }) if seen.ready => Err("ready again".into()),
-            Fact::Told(LiveEvent::Ready { .. }) => Ok(true),
+            Fact::Told(LiveEvent::Ready { .. }) if seen.ready => Break("ready again".into()),
+            Fact::Told(LiveEvent::Ready { .. }) => Continue(true),
             Fact::Told(
                 LiveEvent::ReplyStarted { .. }
                 | LiveEvent::Audio(_)
@@ -505,8 +506,8 @@ pub const LAWS: &[Law] = &[
                 | LiveEvent::Heard { .. }
                 | LiveEvent::PersonSaid { .. }
                 | LiveEvent::ToolCall { .. },
-            ) if !seen.ready => Err("before the session was ready".into()),
-            _ => Ok(false),
+            ) if !seen.ready => Break("before the session was ready".into()),
+            _ => Continue(false),
         },
     },
     Law {
@@ -515,20 +516,20 @@ pub const LAWS: &[Law] = &[
         reads: |seen, fact| match fact {
             Fact::Told(LiveEvent::ReplyStarted { reply }) => {
                 match seen.replies.keys().next_back().map_or(1, |last| last + 1) {
-                    next if next == *reply => Ok(true),
-                    next => Err(format!("reply {reply} began where {next} was next")),
+                    next if next == *reply => Continue(true),
+                    next => Break(format!("reply {reply} began where {next} was next")),
                 }
             }
             Fact::Told(LiveEvent::ReplyEnded { reply, .. }) => match seen.replies.get(reply) {
-                Some(true) => Ok(true),
-                Some(false) => Err(format!("reply {reply} ended again")),
-                None => Err(format!("reply {reply} ended and never began")),
+                Some(true) => Continue(true),
+                Some(false) => Break(format!("reply {reply} ended again")),
+                None => Break(format!("reply {reply} ended and never began")),
             },
             Fact::Over(_) => match seen.replies.iter().find(|(_, open)| **open) {
-                Some((reply, _)) => Err(format!("reply {reply} never ended")),
-                None => Ok(false),
+                Some((reply, _)) => Break(format!("reply {reply} never ended")),
+                None => Continue(false),
             },
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
@@ -536,11 +537,11 @@ pub const LAWS: &[Law] = &[
         says: "Every sound is of a reply that began and has not ended",
         reads: |seen, fact| match fact {
             Fact::Told(LiveEvent::Audio(chunk)) => match seen.replies.get(&chunk.reply) {
-                Some(true) => Ok(true),
-                Some(false) => Err(format!("sound of reply {}, which ended", chunk.reply)),
-                None => Err(format!("sound of reply {}, which never began", chunk.reply)),
+                Some(true) => Continue(true),
+                Some(false) => Break(format!("sound of reply {}, which ended", chunk.reply)),
+                None => Break(format!("sound of reply {}, which never began", chunk.reply)),
             },
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
@@ -551,11 +552,11 @@ pub const LAWS: &[Law] = &[
                 let before = seen.sound.get(&chunk.reply).copied().unwrap_or_default();
                 let next = chunk.format.duration(before);
                 match chunk.at == next {
-                    true => Ok(true),
-                    false => Err(format!("sound at {:?} where {next:?} was next", chunk.at)),
+                    true => Continue(true),
+                    false => Break(format!("sound at {:?} where {next:?} was next", chunk.at)),
                 }
             }
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
@@ -563,13 +564,13 @@ pub const LAWS: &[Law] = &[
         says: "A reply that was cut gives no more sound and calls no more tools",
         reads: |seen, fact| match fact {
             Fact::Told(LiveEvent::Audio(chunk)) if seen.cut.contains(&chunk.reply) => {
-                Err(format!("sound of reply {}, which was cut", chunk.reply))
+                Break(format!("sound of reply {}, which was cut", chunk.reply))
             }
             Fact::Told(LiveEvent::ToolCall { reply, .. }) if seen.cut.contains(reply) => {
-                Err(format!("a tool call of reply {reply}, which was cut"))
+                Break(format!("a tool call of reply {reply}, which was cut"))
             }
-            Fact::Asked(_, Asked::Cut(..)) => Ok(true),
-            _ => Ok(false),
+            Fact::Asked(_, Asked::Cut(..)) => Continue(true),
+            _ => Continue(false),
         },
     },
     Law {
@@ -582,11 +583,11 @@ pub const LAWS: &[Law] = &[
             {
                 let heard = playback.heard(seen.now, *reply);
                 match heard.abs_diff(*played) <= FRAME {
-                    true => Ok(true),
-                    false => Err(format!("cut at {played:?}, and {heard:?} was heard")),
+                    true => Continue(true),
+                    false => Break(format!("cut at {played:?}, and {heard:?} was heard")),
                 }
             }
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
@@ -598,11 +599,11 @@ pub const LAWS: &[Law] = &[
                 if seen.playback.is_some() =>
             {
                 match seen.heard_out(*reply) {
-                    true => Err(format!("reply {reply} had been heard to its end")),
-                    false => Ok(true),
+                    true => Break(format!("reply {reply} had been heard to its end")),
+                    false => Continue(true),
                 }
             }
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
@@ -611,10 +612,10 @@ pub const LAWS: &[Law] = &[
             ends within ten seconds",
         reads: |seen, fact| match (seen.owed.or_else(|| seen.broke_off()), &seen.playback) {
             (Some(since), Some(_)) if seen.now.saturating_sub(since) > DEAD_AIR => {
-                Err(format!("silence since {since:?}"))
+                Break(format!("silence since {since:?}"))
             }
-            (Some(_), Some(_)) => Ok(matches!(fact, Fact::Told(LiveEvent::Audio(_)))),
-            _ => Ok(false),
+            (Some(_), Some(_)) => Continue(matches!(fact, Fact::Told(LiveEvent::Audio(_)))),
+            _ => Continue(false),
         },
     },
     Law {
@@ -624,23 +625,25 @@ pub const LAWS: &[Law] = &[
         reads: |seen, fact| match fact {
             Fact::Told(LiveEvent::ReplyStarted { reply }) if seen.playback.is_some() => {
                 match seen.said && seen.asks == 0 {
-                    true => Err(format!("reply {reply} answers nothing new")),
-                    false => Ok(seen.said),
+                    true => Break(format!("reply {reply} answers nothing new")),
+                    false => Continue(seen.said),
                 }
             }
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
         id: "result-goes",
         says: "A tool's result goes once nobody speaks, unless its reply waits for another",
         reads: |seen, fact| match (seen.stuck(), fact) {
-            (Some((_, call)), _) if !seen.ending => Err(format!("the result of {call} never went")),
+            (Some((_, call)), _) if !seen.ending => {
+                Break(format!("the result of {call} never went"))
+            }
             (_, Fact::Told(LiveEvent::ToolCallEnded { reply, call, end })) => {
                 let given = seen.given.contains_key(&(*reply, call.clone()));
-                Ok(given && *end == CallEnd::Queued)
+                Continue(given && *end == CallEnd::Queued)
             }
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
@@ -649,25 +652,25 @@ pub const LAWS: &[Law] = &[
         reads: |seen, fact| match fact {
             Fact::Told(LiveEvent::ToolCall { reply, call, .. }) => {
                 if seen.calls.contains_key(&(*reply, call.clone())) {
-                    return Err(format!("call {call} was announced again"));
+                    return Break(format!("call {call} was announced again"));
                 }
                 match seen.replies.get(reply) {
-                    Some(true) => Ok(true),
-                    _ => Err(format!("call {call} of reply {reply}, which is not open")),
+                    Some(true) => Continue(true),
+                    _ => Break(format!("call {call} of reply {reply}, which is not open")),
                 }
             }
             Fact::Told(LiveEvent::ToolCallEnded { reply, call, .. }) => {
                 match seen.calls.get(&(*reply, call.clone())) {
-                    Some(None) => Ok(true),
-                    Some(Some(_)) => Err(format!("call {call} ended again")),
-                    None => Err(format!("call {call} ended and was never announced")),
+                    Some(None) => Continue(true),
+                    Some(Some(_)) => Break(format!("call {call} ended again")),
+                    None => Break(format!("call {call} ended and was never announced")),
                 }
             }
             Fact::Over(_) => match seen.calls.iter().find(|(_, end)| end.is_none()) {
-                Some(((_, call), _)) => Err(format!("call {call} never ended")),
-                None => Ok(false),
+                Some(((_, call), _)) => Break(format!("call {call} never ended")),
+                None => Continue(false),
             },
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
@@ -675,7 +678,7 @@ pub const LAWS: &[Law] = &[
         says: "A tool call still takes its answer after its reply ended, unless the reply was cut",
         reads: |seen, fact| {
             let Fact::Told(LiveEvent::Refused { command, error }) = fact else {
-                return Ok(matches!(
+                return Continue(matches!(
                     fact,
                     Fact::Told(LiveEvent::ToolCallEnded {
                         end: CallEnd::Queued,
@@ -684,15 +687,15 @@ pub const LAWS: &[Law] = &[
                 ));
             };
             let Some((Asked::ToolResult(reply, call), _)) = seen.commands.get(command) else {
-                return Ok(false);
+                return Continue(false);
             };
             let closed = match seen.calls.get(&(*reply, call.clone())) {
                 Some(Some(CallEnd::Closed { why, .. })) => *why == CallClosed::ReplyEnded,
                 _ => false,
             };
             match closed && !seen.cut.contains(reply) {
-                true => Err(format!("the answer to {call} was refused: {error}")),
-                false => Ok(false),
+                true => Break(format!("the answer to {call} was refused: {error}")),
+                false => Continue(false),
             }
         },
     },
@@ -703,37 +706,37 @@ pub const LAWS: &[Law] = &[
             Fact::Told(
                 LiveEvent::Accepted { command, .. } | LiveEvent::Refused { command, .. },
             ) => match seen.commands.get(command) {
-                Some((_, false)) => Ok(true),
-                Some((asked, true)) => Err(format!("{asked:?} was answered again")),
-                None => Err(format!("{command:?} was never asked")),
+                Some((_, false)) => Continue(true),
+                Some((asked, true)) => Break(format!("{asked:?} was answered again")),
+                None => Break(format!("{command:?} was never asked")),
             },
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
         id: "refusal-is-local",
         says: "A refused command ends no session, unless it was to close it",
         reads: |seen, fact| match (fact, &seen.drained) {
-            (Fact::Told(LiveEvent::Refused { .. }), _) => Ok(true),
+            (Fact::Told(LiveEvent::Refused { .. }), _) => Continue(true),
             // An error that ends the session refuses what still waits, then tells itself.
             (Fact::Over(_) | Fact::Asked(..), Some(error)) => {
-                Err(format!("a refusal ended the session: {error}"))
+                Break(format!("a refusal ended the session: {error}"))
             }
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
     Law {
         id: "one-end",
         says: "A session ends once, for a reason that was told, and says and does nothing after it",
         reads: |seen, fact| match fact {
-            Fact::Over(None) if !seen.ending => Err("the session ended for no reason".into()),
-            Fact::Over(_) => Ok(true),
-            Fact::Told(event) if seen.over => Err(format!("told after the end: {event:?}")),
-            Fact::Told(LiveEvent::Ended(_)) if seen.ended => Err("ended again".into()),
+            Fact::Over(None) if !seen.ending => Break("the session ended for no reason".into()),
+            Fact::Over(_) => Continue(true),
+            Fact::Told(event) if seen.over => Break(format!("told after the end: {event:?}")),
+            Fact::Told(LiveEvent::Ended(_)) if seen.ended => Break("ended again".into()),
             Fact::Told(
                 LiveEvent::ReplyStarted { .. } | LiveEvent::Audio(_) | LiveEvent::ToolCall { .. },
-            ) if seen.ended => Err("the session went on after its end".into()),
-            _ => Ok(false),
+            ) if seen.ended => Break("the session went on after its end".into()),
+            _ => Continue(false),
         },
     },
     Law {
@@ -742,11 +745,11 @@ pub const LAWS: &[Law] = &[
         reads: |seen, fact| match fact {
             Fact::Told(LiveEvent::PersonSaid { why, .. }) => match why {
                 UtteranceClose::Quiet | UtteranceClose::Deadline if !seen.end_marked => {
-                    Err(format!("{why:?}, and no end of speech was marked"))
+                    Break(format!("{why:?}, and no end of speech was marked"))
                 }
-                _ => Ok(true),
+                _ => Continue(true),
             },
-            _ => Ok(false),
+            _ => Continue(false),
         },
     },
 ];

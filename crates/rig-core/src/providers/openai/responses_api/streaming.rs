@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use crate::completion::{FinishReason, Usage};
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault::Malformed};
 use crate::json_utils::Lenient;
 use crate::message::{Source, SourceLocation};
 use crate::operation::completion::AUTO_INDEX;
@@ -890,7 +890,7 @@ fn output_index(frame: &Value) -> Result<Option<usize>, ProviderError> {
         .u64("output_index")
         .map(|index| {
             usize::try_from(index).map_err(|_| {
-                ProviderError::Response(format!("output_index {index} is out of range"))
+                ProviderError::response(Malformed, format!("output_index {index} is out of range"))
             })
         })
         .transpose()

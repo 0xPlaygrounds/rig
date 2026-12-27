@@ -225,8 +225,10 @@ fn openai_cache(model: OpenAiModel<'_>, cache: &CacheRetention, endpoint: Route)
         CacheRetention::Long => Mapping::unsupported("this model has no extended cache retention"),
         CacheRetention::For(duration) if options && endpoint == Responses => {
             match CacheRetention::format_ttl(duration) {
-                Ok(ttl) => Mapping::Send(json!({"prompt_cache_options": {"ttl": ttl}})),
-                Err(reason) => Mapping::unsupported(reason),
+                Some(ttl) => Mapping::Send(json!({"prompt_cache_options": {"ttl": ttl}})),
+                None => Mapping::unsupported(
+                    "prompt cache retention duration must be a positive whole number of seconds",
+                ),
             }
         }
         CacheRetention::For(_) if options => Mapping::unsupported(

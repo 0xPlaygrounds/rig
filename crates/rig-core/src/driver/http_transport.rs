@@ -11,7 +11,7 @@ use std::task::{Poll, ready};
 use futures::StreamExt;
 
 use super::{Exchange, Frames, Opened, Opening, Transport};
-use crate::error::{FailureClass, ProviderError};
+use crate::error::{FailureClass, ProviderError, ResponseFault::TooMuch};
 use crate::http_client::framing::{Framer, Framing};
 use crate::http_client::{self, BodyEnd, HttpClientExt, ResponseBody};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
@@ -241,7 +241,7 @@ fn framed(body: ResponseBody, mut framer: Framer, exchange: HttpExchange) -> Ope
                     Err(size) => {
                         body = None;
                         let detail = format!("the reply sent a frame of {size}");
-                        frames.push_back(Err(ProviderError::Response(detail)));
+                        frames.push_back(Err(ProviderError::response(TooMuch, detail)));
                         break;
                     }
                 }

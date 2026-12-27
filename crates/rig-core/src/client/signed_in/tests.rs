@@ -2,7 +2,7 @@ use super::*;
 use crate::completion::CompletionRequest;
 use crate::effect::EffectId;
 use crate::http_client;
-use crate::providers::auth::{DeviceCodeHandler, MemoryTokenStore, TokenStore};
+use crate::providers::auth::{DeviceCodeHandler, MemoryTokenStore, SignInFault, TokenStore};
 use crate::providers::chatgpt::auth::{AuthSource, Authenticator};
 use crate::test_utils::{MockHttpResponse, SequencedHttpClient};
 use http::StatusCode;
@@ -99,7 +99,7 @@ fn a_failed_sign_in_without_a_reply_keeps_its_class() -> anyhow::Result<()> {
             false,
         ),
         (
-            AuthError::Message("ChatGPT sign-in required.".into()),
+            AuthError::sign_in(SignInFault::Required, "ChatGPT sign-in required."),
             false,
         ),
     ] {

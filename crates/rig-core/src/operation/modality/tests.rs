@@ -16,7 +16,7 @@ fn only_a_positive_width_is_checked_and_the_first_mismatch_precedes_count() {
             }) if provider == "source"));
         } else {
             assert!(matches!(error, Err(ProviderError::Response(message))
-                if message == "provider returned 3 embeddings for 1 documents"));
+                if message.detail == "provider returned 3 embeddings for 1 documents"));
         }
     }
 }

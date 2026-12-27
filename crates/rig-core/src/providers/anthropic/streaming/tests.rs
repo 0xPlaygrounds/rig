@@ -413,7 +413,7 @@ fn malformed_streams_and_classifications() {
         bad_whole.clone(),
     );
     assert!(
-        matches!(&decoded, Err(ProviderError::Response(m)) if m.contains("block 0 has no string `type`")),
+        matches!(&decoded, Err(ProviderError::Response(m)) if m.detail.contains("block 0 has no string `type`")),
         "{decoded:?}"
     );
 

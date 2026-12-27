@@ -503,7 +503,8 @@ where
     ) -> Poll<Result<Recv<D, L>, ProviderError>> {
         let this = self.get_mut();
         // A stream that ended is not polled again, by a later close either.
-        if let Err(what) = this.read.reads() {
+        if this.read == fold::Down::Ended {
+            let what = "a read on a folded link after its close";
             return Poll::Ready(Err(unsupported(L::MAIN, what)));
         }
         this.next(cx)

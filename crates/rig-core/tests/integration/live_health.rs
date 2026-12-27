@@ -14,11 +14,11 @@ use anyhow::{Result, ensure};
 use bytes::Bytes;
 use futures::{Sink, Stream};
 use rig_core::driver::{Exchange, Opening, Transport};
-use rig_core::error::ProviderError;
 use rig_core::link::socket::opened as socket_opened;
 use rig_core::live::{LiveEvent, LiveSetup, LiveSocket};
 use rig_core::providers::openai::gpt_live::GptLive;
 use rig_core::session::{Clock as SessionClock, LinkHealth, LinkSession};
+use rig_core::test_utils::MockError;
 use rig_core::ws_client::{Frame, WebSocket};
 use rig_live_fakes::Clock;
 use serde_json::json;
@@ -95,7 +95,7 @@ impl Transport<LiveSocket> for ScriptedSocketTransport {
         let ws = self.socket.lock().ok().and_then(|mut guard| guard.take());
         match ws {
             Some(ws) => Opening::ready(socket_opened(ws)),
-            None => Opening::failed(ProviderError::Response("socket already taken".into())),
+            None => Opening::failed(MockError::provider("socket already taken").into()),
         }
     }
 }

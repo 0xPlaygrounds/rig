@@ -322,8 +322,9 @@ fn the_huggingface_sub_route_decides_the_model_and_the_routes() {
     assert_eq!(
         routed
             .modality_uri("transcription", "/audio/transcriptions", "whisper")
-            .expect_err("err"),
-        "transcription endpoint is not supported yet for together"
+            .expect_err("err")
+            .to_string(),
+        "RequestError: transcription endpoint is not supported yet for together"
     );
     assert!(
         routed

@@ -254,11 +254,11 @@ pub struct StreamRecord {
 }
 
 /// Why a serialized event sequence is not one the writer could produce.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum SequenceError {
     /// The value is not a list of stream items.
     #[error("not a list of stream items: {0}")]
-    Shape(String),
+    Shape(#[from] serde_json::Error),
     /// An event names a part that has not started, or a start reuses a
     /// position.
     #[error("item {0} names a part that has not started, or starts one twice")]
@@ -294,8 +294,7 @@ impl StreamRecord {
     /// [`Self::parse`] for a stream that stopped early (an error or a
     /// cancellation): parts may still be open at its end.
     pub fn parse_prefix(value: serde_json::Value) -> Result<Self, SequenceError> {
-        let items: Vec<Item<StreamEvent>> = crate::json_utils::from_value(&value)
-            .map_err(|error| SequenceError::Shape(error.to_string()))?;
+        let items: Vec<Item<StreamEvent>> = crate::json_utils::from_value(&value)?;
         Self::from_items(items)
     }
 
@@ -379,9 +378,7 @@ impl StreamRecord {
 /// Read as the item list it is, with no `Value` tree between.
 impl<'de> Deserialize<'de> for StreamRecord {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let items = Vec::<Item<StreamEvent>>::deserialize(deserializer)
-            .map_err(|error| serde::de::Error::custom(SequenceError::Shape(error.to_string())))?;
-        Self::from_items(items).map_err(serde::de::Error::custom)
+        Self::from_items(Vec::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 

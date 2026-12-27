@@ -109,7 +109,10 @@ impl Default for ReplyBoundary {
         }
     }
 }
-use crate::error::ProviderError;
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Malformed, TooMuch},
+};
 
 /// How many replies a session keeps.
 pub(super) const KEPT: usize = 8;
@@ -235,7 +238,7 @@ impl Reply {
 }
 
 fn too_many(what: &str) -> ProviderError {
-    ProviderError::Response(format!("a live session with too many {what}"))
+    ProviderError::response(TooMuch, format!("a live session with too many {what}"))
 }
 
 /// The replies of one session. A reply owns its audio, its cut and its tool
@@ -586,8 +589,9 @@ impl Replies {
             return Ok(None);
         };
         if clash {
-            return Err(ProviderError::Response(
-                "a live session with a backend and a client tool call of one id".to_owned(),
+            return Err(ProviderError::response(
+                Malformed,
+                "a live session with a backend and a client tool call of one id",
             ));
         }
         if made.calls.len() == CALLS {

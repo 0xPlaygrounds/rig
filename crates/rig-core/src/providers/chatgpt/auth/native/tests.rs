@@ -282,7 +282,7 @@ async fn device_sign_in_and_sign_out_flows() -> anyhow::Result<()> {
     let auth = stored(&store);
     let signed_out = auth.sign_out(&http).await?;
     anyhow::ensure!(
-        signed_out == SignedOut::Forgotten { revoked: Ok(()) },
+        matches!(signed_out, SignedOut::Forgotten { revoked: Ok(()) }),
         "{signed_out:?}"
     );
     let sent: Vec<(String, String)> = http
@@ -299,7 +299,10 @@ async fn device_sign_in_and_sign_out_flows() -> anyhow::Result<()> {
         "{sent:?}"
     );
     anyhow::ensure!(store.load(STORE_KEY).await?.is_none());
-    anyhow::ensure!(auth.sign_out(&http).await? == SignedOut::NotSignedIn);
+    anyhow::ensure!(matches!(
+        auth.sign_out(&http).await?,
+        SignedOut::NotSignedIn
+    ));
 
     let store = Arc::new(MemoryTokenStore::default());
     store
@@ -311,7 +314,7 @@ async fn device_sign_in_and_sign_out_flows() -> anyhow::Result<()> {
     )]);
     let signed_out = stored(&store).sign_out(&http).await?;
     anyhow::ensure!(
-        matches!(&signed_out, SignedOut::Forgotten { revoked: Err(why) } if why.contains("refresh_token")),
+        matches!(&signed_out, SignedOut::Forgotten { revoked: Err(why) } if why.to_string().contains("refresh_token")),
         "{signed_out:?}"
     );
     anyhow::ensure!(store.load(STORE_KEY).await?.is_none());
@@ -354,7 +357,7 @@ async fn a_supplied_browser_opener_is_called_with_the_sign_in_page() -> anyhow::
         .sign_in_with_browser(&RecordingHttpClient::new(""), |page| prompted = Some(page))
         .await;
     anyhow::ensure!(
-        matches!(&signed_in, Err(AuthError::Message(why)) if why.contains("access_denied")),
+        matches!(&signed_in, Err(AuthError::SignIn { detail, .. }) if detail.contains("access_denied")),
         "{signed_in:?}"
     );
     let page = prompted.ok_or_else(|| anyhow::anyhow!("no prompt"))?;

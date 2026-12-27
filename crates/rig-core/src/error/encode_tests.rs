@@ -74,7 +74,7 @@ fn every_encode_error_constructor_classifies_as_request_building() {
         ("request", EncodeError::request("no endpoint")),
         ("from json", json.into()),
         ("from http", http.into()),
-        ("from boxed", boxed.into()),
+        ("from boxed", EncodeError::request(boxed)),
         (
             "unsupported option",
             EncodeError::unsupported(crate::completion::UnsupportedOption::new(

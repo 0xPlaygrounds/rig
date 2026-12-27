@@ -220,14 +220,6 @@ pub(crate) enum Down {
 }
 
 impl Down {
-    /// Whether a read may poll the stream. One that ended is never polled.
-    pub(crate) fn reads(self) -> Result<(), &'static str> {
-        match self {
-            Self::Open => Ok(()),
-            Self::Ended => Err("a read on a folded link after its close"),
-        }
-    }
-
     /// The reads available to this poll, or `None` if the close has settled.
     pub(crate) fn drain(self) -> Option<std::ops::Range<u8>> {
         match self {

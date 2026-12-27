@@ -463,6 +463,21 @@ pub(crate) fn read_extra<V>(
     }
 }
 
+/// What is wrong with a provider option's pointer or value.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum OptionFault {
+    /// The pointer names no place in a body.
+    #[error("is not a JSON pointer of 1 to 32 body keys")]
+    Pointer,
+    /// The value nests too deep.
+    #[error("nests deeper than 64 levels")]
+    TooDeep,
+    /// A list key's encoder did not write a list for a list of one item.
+    #[error("did not encode to a list")]
+    NotAList,
+}
+
 /// Why a provider option cannot be stored.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
@@ -479,22 +494,14 @@ pub enum OptionsError {
         source: serde_json::Error,
     },
     /// A key's pointer, or the value set there, is not one a body takes.
-    #[error("{provider} option `{pointer}` {reason}")]
-    InvalidPointer {
+    #[error("{provider} option `{pointer}` {fault}")]
+    Unusable {
         /// The provider key.
-        provider: &'static str,
+        provider: String,
         /// The JSON pointer the value was set at.
         pointer: String,
         /// What is wrong with it.
-        reason: &'static str,
-    },
-    /// A list key's encoder did not write a list for a list of one item.
-    #[error("{provider} list option `{pointer}` did not encode to a list")]
-    NotAList {
-        /// The provider key.
-        provider: &'static str,
-        /// The JSON pointer of the list.
-        pointer: String,
+        fault: OptionFault,
     },
 }
 
@@ -664,14 +671,11 @@ impl ProviderOptions {
                 pointer,
                 source,
             },
-            Ok(value) if append && !value.is_array() => {
-                OptionsError::NotAList { provider, pointer }
-            }
-            Ok(value) => match check_leaf(&pointer, &value) {
-                Err(reason) => OptionsError::InvalidPointer {
-                    provider,
+            Ok(value) => match check_leaf(&pointer, &value, append) {
+                Err(fault) => OptionsError::Unusable {
+                    provider: provider.to_owned(),
                     pointer,
-                    reason,
+                    fault,
                 },
                 Ok(()) => {
                     let leaves = Arc::make_mut(sections)
@@ -818,7 +822,10 @@ fn fits(value: &Value, remaining: usize) -> bool {
     }
 }
 
-fn check_leaf(at: &str, value: &Value) -> Result<(), &'static str> {
+fn check_leaf(at: &str, value: &Value, append: bool) -> Result<(), OptionFault> {
+    if append && !value.is_array() {
+        return Err(OptionFault::NotAList);
+    }
     let depth = at.bytes().filter(|&byte| byte == b'/').count();
     if !at.starts_with('/')
         || depth > MAX_POINTER_DEPTH
@@ -827,10 +834,10 @@ fn check_leaf(at: &str, value: &Value) -> Result<(), &'static str> {
             .skip(1)
             .any(|suffix| !suffix.starts_with(['0', '1']))
     {
-        return Err("is not a JSON pointer of 1 to 32 body keys");
+        return Err(OptionFault::Pointer);
     }
     if !fits(value, MAX_EXPANDED_DEPTH - depth) {
-        return Err("nests deeper than 64 levels");
+        return Err(OptionFault::TooDeep);
     }
     Ok(())
 }
@@ -912,10 +919,12 @@ impl<'de> Deserialize<'de> for ProviderOptions {
         let mut options = BTreeMap::new();
         for (provider, mut sections) in entries {
             for (at, value) in sections.values().flat_map(|leaves| leaves.iter()) {
-                if let Err(reason) = check_leaf(at, value) {
-                    return Err(serde::de::Error::custom(format!(
-                        "{provider} option `{at}` {reason}"
-                    )));
+                if let Err(fault) = check_leaf(at, value, false) {
+                    return Err(serde::de::Error::custom(OptionsError::Unusable {
+                        provider,
+                        pointer: at.clone(),
+                        fault,
+                    }));
                 }
             }
             sections.retain(|_, leaves| !leaves.is_empty());

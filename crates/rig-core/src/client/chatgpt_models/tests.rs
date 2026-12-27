@@ -262,7 +262,7 @@ fn exactly_the_byte_limit_is_accepted_and_crossing_it_stops_polling() {
         LIST_TIMEOUT,
     ));
     assert!(matches!(result, Err(ProviderError::Response(ref why))
-        if why.contains("larger") && why.contains(&format!("{limit}-byte limit"))));
+        if why.detail.contains("larger") && why.detail.contains(&format!("{limit}-byte limit"))));
     assert_eq!(over.polls.load(Ordering::SeqCst), 2);
 }
 
@@ -407,7 +407,9 @@ fn malformed_lists_and_empty_slugs_are_refused() {
     }
     let scripted = Scripted::new([Bytes::from_static(br#"{"models":[{"slug":""}]}"#)]);
     let result = block_on(account_models(&context(), &scripted.client()));
-    assert!(matches!(result, Err(ProviderError::Response(ref why)) if why.contains("empty slug")));
+    assert!(
+        matches!(result, Err(ProviderError::Response(ref why)) if why.detail.contains("empty slug"))
+    );
 }
 
 #[test]
@@ -422,7 +424,7 @@ fn at_most_1024_models_are_accepted() {
             assert_eq!(result.ok().map(|slugs| slugs.len()), Some(count));
         } else {
             assert!(
-                matches!(result, Err(ProviderError::Response(ref why)) if why.contains("1024"))
+                matches!(result, Err(ProviderError::Response(ref why)) if why.detail.contains("1024"))
             );
         }
     }

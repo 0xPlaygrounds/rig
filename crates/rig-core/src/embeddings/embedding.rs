@@ -12,7 +12,7 @@
 //! ```
 
 use crate::completion::Usage;
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault::Missing};
 use serde::{Deserialize, Serialize};
 
 impl<W, T> crate::driver::Model<W, T>
@@ -37,8 +37,9 @@ impl crate::driver::DynModel<crate::operation::Embedding> {
 fn last_embedding(response: EmbeddingResponse) -> Result<Embedding, ProviderError> {
     let mut embeddings = response.embeddings;
     embeddings.pop().ok_or_else(|| {
-        ProviderError::Response(
-            "embedding provider returned an empty response for embed_text".to_string(),
+        ProviderError::response(
+            Missing,
+            "embedding provider returned an empty response for embed_text",
         )
     })
 }

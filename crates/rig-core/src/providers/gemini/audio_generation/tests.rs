@@ -140,7 +140,7 @@ fn a_reply_without_audio_is_an_error() {
     )
     .expect_err("no audio");
     assert!(
-        matches!(&err, ProviderError::Response(message) if message.contains("failed")),
+        matches!(&err, ProviderError::Response(message) if message.detail.contains("failed")),
         "{err:?}"
     );
 }
