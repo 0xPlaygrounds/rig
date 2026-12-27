@@ -25,6 +25,7 @@ use objc2_app_kit::{
 use objc2_core_graphics::{CGDisplayBounds, CGEventSource, CGEventSourceStateID, CGMainDisplayID};
 use objc2_foundation::{NSPoint, NSRect, ns_string};
 use raw_window_handle::RawWindowHandle;
+use rig_basics::orchestrator::TalkKey;
 use rig_harness::prelude::*;
 
 use crate::fox::{MARGIN, SCALE, SIDE};
@@ -63,6 +64,7 @@ extern "C-unwind" fn activates_nothing(window: &AnyObject, _: Sel) -> Bool {
 /// Has the window of [`FoxWindow`] do on macOS what `toy` says.
 pub fn add(app: &mut App) {
     app.init_resource::<Mouse>()
+        .add_message::<TalkKey>()
         .insert_non_send(Toy(None))
         .add_observer(hide)
         .add_systems(Startup, stay_out_of_the_dock)
@@ -95,7 +97,9 @@ struct Panel {
     reach: Rc<Reach>,
     /// Kept for as long as they are to listen.
     monitors: Vec<Retained<AnyObject>>,
+    /// The key that calls her, while she may be, and the one to talk.
     key: Option<HotKey>,
+    _talk: HotKey,
     /// Rig's own window, if that had the keys as the line opened.
     before: Option<Retained<NSWindow>>,
 }
@@ -106,6 +110,7 @@ struct Reach {
     /// As in [`Solid`].
     solid: RefCell<Vec<Rect>>,
     called: Cell<bool>,
+    talk: RefCell<Vec<TalkKey>>,
     wake: EventLoopProxy<WinitUserEvent>,
     woke: Cell<Instant>,
 }
@@ -185,11 +190,13 @@ fn appear(
         window: native,
         solid: RefCell::default(),
         called: Cell::new(false),
+        talk: RefCell::default(),
         wake: (**proxy).clone(),
         woke: Cell::new(Instant::now()),
     });
     toy.0 = Some(Panel {
         monitors: monitors(&reach),
+        _talk: HotKey::press(&reach, TALK),
         reach,
         key: None,
         before: None,
@@ -312,13 +319,17 @@ fn tell(
     windows: Query<&Window, With<FoxWindow>>,
     mut mouse: ResMut<Mouse>,
     mut did: MessageWriter<Did>,
+    mut keys: MessageWriter<TalkKey>,
 ) {
     let there = toy.0.as_ref().zip(windows.single().ok());
     mouse.set_if_neq(Mouse(there.map(|(_, window)| {
         from_top(NSEvent::mouseLocation()).as_vec2() * window.scale_factor()
     })));
-    if there.is_some_and(|(panel, _)| panel.reach.called.take()) {
-        did.write(Did::Called);
+    if let Some((panel, _)) = there {
+        if panel.reach.called.take() {
+            did.write(Did::Called);
+        }
+        keys.write_batch(panel.reach.talk.take());
     }
 }
 
@@ -339,7 +350,7 @@ fn obey(shown: Res<Shown>, solid: Query<&Solid, With<FoxWindow>>, mut toy: NonSe
     }
     panel.reach.aim();
     if shown.0.hears != panel.key.is_some() {
-        panel.key = shown.0.hears.then(|| HotKey::press(&panel.reach));
+        panel.key = shown.0.hears.then(|| HotKey::press(&panel.reach, LINE));
     }
     let line = shown.0.line;
     if line == WRITES.replace(line) {
@@ -419,8 +430,8 @@ fn on_a_screen(frame: NSRect, first: MainThreadMarker) -> bool {
     })
 }
 
-/// Control, Option, Command and Space, wherever the person is. The system tells only of this key, and
-/// asks no permission.
+/// Control, Option and Command with a key, wherever the person is. The system tells only of this one,
+/// and asks no permission.
 struct HotKey {
     key: *mut c_void,
     handler: *mut c_void,
@@ -463,30 +474,65 @@ unsafe extern "C" {
         made: *mut *mut c_void,
     ) -> i32;
     fn UnregisterEventHotKey(key: *mut c_void) -> i32;
+    fn GetEventKind(event: *mut c_void) -> u32;
+    fn GetEventParameter(
+        event: *mut c_void,
+        name: u32,
+        kind: u32,
+        real_kind: *mut u32,
+        size: usize,
+        real_size: *mut usize,
+        to: *mut c_void,
+    ) -> i32;
 }
 
-/// Her key was pressed and is up again: `reach` is what [`HotKey`] gave.
-extern "C" fn pressed(_: *mut c_void, _: *mut c_void, reach: *mut c_void) -> i32 {
+/// The numbers of the keys, and where they are on a US keyboard.
+const LINE: (u32, u32) = (33, 49);
+const TALK: (u32, u32) = (34, 17);
+/// What Carbon calls a key that went down, and one that is up again.
+const DOWN: u32 = 5;
+const UP: u32 = 6;
+/// What Carbon takes for an event that is left to the next handler.
+const NOT_HANDLED: i32 = -9874;
+
+/// A key went down or up: `reach` is what [`HotKey`] gave.
+extern "C" fn pressed(_: *mut c_void, event: *mut c_void, reach: *mut c_void) -> i32 {
+    let mut key = EventHotKeyId {
+        signature: 0,
+        id: 0,
+    };
+    let [name, kind] = [*b"----", *b"hkid"].map(u32::from_be_bytes);
+    // SAFETY: the event is Carbon's, and has as its direct object a key's name, which fits in `key`.
+    let (failed, up) = unsafe {
+        let (size, to) = (size_of::<EventHotKeyId>(), (&raw mut key).cast());
+        let failed = GetEventParameter(event, name, kind, null_mut(), size, null_mut(), to);
+        (failed, GetEventKind(event) == UP)
+    };
     // SAFETY: `HotKey` keeps it until this handler is removed, and both are used on the first
     // thread alone.
-    if let Some(reach) = unsafe { reach.cast::<Reach>().as_ref() } {
-        reach.called.set(true);
-        reach.wake();
+    let Some(reach) = (unsafe { reach.cast::<Reach>().as_ref() }).filter(|_| failed == 0) else {
+        return NOT_HANDLED;
+    };
+    let now = Instant::now();
+    match (key.id, up) {
+        // Up again, for its space not to repeat into the line.
+        (id, true) if id == LINE.0 => reach.called.set(true),
+        (id, true) if id == TALK.0 => reach.talk.borrow_mut().push(TalkKey::Up(now)),
+        (id, false) if id == TALK.0 => reach.talk.borrow_mut().push(TalkKey::Down(now)),
+        _ => return NOT_HANDLED,
     }
+    reach.wake();
     0
 }
 
 impl HotKey {
-    /// Asks for the key. Where another program has it, a click on her still does.
-    fn press(reach: &Rc<Reach>) -> Self {
-        let released = EventTypeSpec {
-            class: u32::from_be_bytes(*b"keyb"),
-            // Up again, for its space not to repeat into the line.
-            kind: 6,
-        };
-        let id = EventHotKeyId {
+    /// Asks for the key. Where another program has it, a click on her still opens the line.
+    fn press(reach: &Rc<Reach>, (id, place): (u32, u32)) -> Self {
+        let class = u32::from_be_bytes(*b"keyb");
+        let kinds = [DOWN, UP].map(|kind| EventTypeSpec { class, kind });
+        let name = EventHotKeyId {
             signature: u32::from_be_bytes(*b"RigF"),
-            id: 33,
+            id,
         };
         let given = Rc::as_ptr(reach).cast_mut().cast();
         let (mut key, mut handler) = (null_mut(), null_mut());
@@ -494,11 +540,11 @@ impl HotKey {
         // is kept until the handler is removed.
         let failed = unsafe {
             let target = GetApplicationEventTarget();
-            InstallEventHandler(target, pressed, 1, &released, given, &mut handler)
-                | RegisterEventHotKey(49, 0x1900, id, target, 0, &mut key)
+            InstallEventHandler(target, pressed, 2, kinds.as_ptr(), given, &mut handler)
+                | RegisterEventHotKey(place, 0x1900, name, target, 0, &mut key)
         };
         if failed != 0 {
-            bevy_log::warn!("macOS does not give the fox her key ({failed})");
+            bevy_log::warn!("macOS does not give the fox a key ({failed})");
         }
         Self {
             key,

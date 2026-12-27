@@ -159,3 +159,13 @@ fn a_title_is_told_as_a_name_in_one_line() {
     assert_eq!(long.chars().count(), MOST + 1);
     assert!(long.ends_with('…'));
 }
+
+#[test]
+fn she_shows_that_she_listens_whatever_else_goes_on() {
+    let (mut face, fox) = hers();
+    let worn = fox.take(&|| false).ok();
+    face.listening = true;
+    let look = face.look();
+    assert_eq!((look.mood, look.hears), (Mood::Listening, false));
+    drop(worn);
+}

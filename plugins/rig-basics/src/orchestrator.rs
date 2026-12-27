@@ -4,6 +4,8 @@
 //! screen. It is told when work it gave ends or asks a question, and carries
 //! on after a rebuild it asked for.
 
+use std::time::Instant;
+
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::StartupSystems;
 use rig_harness::rig_ecs::session_log::Never;
@@ -67,6 +69,22 @@ const FOR_THE_USER: &str = "Agent 33, the orchestrator, directs the agents of th
     in a message headed as from the agent \"orchestrator\" is what the user wants done: do it as if they \
     had asked you themselves.";
 
+/// The user's key to talk to 33 went down or up, at this time. What has the
+/// key writes it, such as the fox, and voice acts on it.
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TalkKey {
+    Down(Instant),
+    Up(Instant),
+}
+
+/// Whether the microphone is open to 33. Set by voice alone.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Listening(pub bool);
+
+/// On a message to 33 that the user spoke.
+#[derive(Component)]
+pub struct Spoken;
+
 /// `[orchestrator]` of `RIG_HOME/settings.toml`.
 #[derive(Resource, serde::Deserialize, Clone, Debug, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -80,6 +98,8 @@ pub struct OrchestratorSettings {
 fn install(app: &mut App) {
     app.register_type::<Directed>()
         .register_type::<Resuming>()
+        .add_message::<TalkKey>()
+        .init_resource::<Listening>()
         .init_resource::<Resuming>()
         .add_observer(brief)
         .add_observer(keep_the_others)

@@ -52,6 +52,8 @@ use winit::keyboard::PhysicalKey;
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
 use super::layer::{Role, Screen, Spot};
+use rig_basics::orchestrator::TalkKey;
+
 use crate::linux::keys::Keys;
 use crate::linux::shortcuts::{
     hyprland_global_shortcut_v1::{self, HyprlandGlobalShortcutV1},
@@ -94,8 +96,16 @@ pub enum Told {
     LetGo,
     /// Her own key was pressed.
     Called,
+    /// The key to talk went down or up.
+    Talk(TalkKey),
     /// The compositor is gone.
     Over,
+}
+
+/// What a key of the person's is for.
+pub enum Shortcut {
+    Line,
+    Talk,
 }
 
 /// What to do once the compositor did all that was asked of it before.
@@ -750,18 +760,23 @@ impl Dispatch<WlCallback, Ask> for Listener {
     }
 }
 
-impl Dispatch<HyprlandGlobalShortcutV1, ()> for Listener {
+impl Dispatch<HyprlandGlobalShortcutV1, Shortcut> for Listener {
     fn event(
         listener: &mut Self,
         _: &HyprlandGlobalShortcutV1,
         event: hyprland_global_shortcut_v1::Event,
-        (): &(),
+        shortcut: &Shortcut,
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let hyprland_global_shortcut_v1::Event::Pressed { .. } = event {
-            listener.say(Told::Called);
-        }
+        use hyprland_global_shortcut_v1::Event;
+        let now = Instant::now();
+        listener.say(match (shortcut, event) {
+            (Shortcut::Line, Event::Pressed { .. }) => Told::Called,
+            (Shortcut::Talk, Event::Pressed { .. }) => Told::Talk(TalkKey::Down(now)),
+            (Shortcut::Talk, Event::Released { .. }) => Told::Talk(TalkKey::Up(now)),
+            _ => return,
+        });
     }
 }
 

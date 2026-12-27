@@ -480,7 +480,7 @@ fn show(
 fn steps(mood: Mood) -> (u64, [[i32; 3]; 4]) {
     let rest = [0; 3];
     match mood {
-        Mood::Resting => (0, [rest; 4]),
+        Mood::Resting | Mood::Listening => (0, [rest; 4]),
         // Her eyes go over the screen.
         Mood::Looking => (450, [[0, 0, -1], rest, [0, 0, 1], rest]),
         // She nods along.

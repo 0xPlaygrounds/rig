@@ -64,6 +64,9 @@ her, click her, or use a key:
   `bind = SUPER, space, global, rig:33` in one of the older kind. Other compositors have no such way yet.
 - **macOS:** Control+Option+Command+Space. She needs no permission of her own.
 
+A second key talks to agent 33, with the [voice plugin](../rig-voice/README.md#the-talk-key): `rig:talk` on Hyprland,
+Control+Option+Command+T on macOS.
+
 The line has the keys of Rig's own input, your bindings included, and Ctrl+V or Cmd+V pastes. On Linux, dead keys
 and Compose work and input methods such as fcitx do not; on macOS they do.
 

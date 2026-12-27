@@ -16,6 +16,7 @@ use bevy::window::{
 };
 use bevy_tasks::futures::check_ready;
 use bevy_tasks::{IoTaskPool, Task};
+use rig_basics::orchestrator::{Listening, Spoken};
 use rig_harness::prelude::*;
 use rig_harness::roster::{ORCHESTRATOR_ID, ORCHESTRATOR_SEAT, Seats};
 
@@ -164,6 +165,8 @@ pub struct Face {
     left: Option<Entity>,
     /// Agent 33 works, or is about to.
     busy: bool,
+    /// The person talks to it.
+    listening: bool,
     /// The last the user said to agent 33 was said here, so its answers are too.
     here: bool,
 }
@@ -184,6 +187,7 @@ impl Face {
             asks: None,
             left: None,
             busy: false,
+            listening: false,
             here: false,
         }
     }
@@ -236,7 +240,10 @@ impl Face {
             false => Mood::Resting,
         };
         Look {
-            mood: worn.unwrap_or(own),
+            mood: match self.listening {
+                true => Mood::Listening,
+                false => worn.unwrap_or(own),
+            },
             hears: hears(mood),
             number: self.number.filter(|_| worn.is_some()),
             line,
@@ -469,18 +476,18 @@ fn hand_on(
     commands.spawn((message, ForAgent(agent), WrittenHere));
 }
 
-/// What the user says to agent 33 elsewhere is answered there.
+/// What the user writes to agent 33 elsewhere is answered there. What they speak has no such place.
 fn said_elsewhere(
     delivered: On<Add<DeliveredIn>>,
-    messages: Query<(&Incoming, &ForAgent), Without<WrittenHere>>,
+    messages: Query<(&Incoming, &ForAgent, Has<Spoken>), Without<WrittenHere>>,
     agents: Query<(Entity, &AgentId), With<Agent>>,
     mut face: ResMut<Face>,
 ) {
-    if let Ok((message, to)) = messages.get(delivered.entity)
+    if let Ok((message, to, spoken)) = messages.get(delivered.entity)
         && message.author.kind == AuthorKind::User
         && orchestrator(&agents) == Some(to.0)
     {
-        face.here = false;
+        face.here = spoken;
         face.said = None;
     }
 }
@@ -542,9 +549,11 @@ fn say_who(
 /// Sets what there is to see of her.
 fn show(
     agents: Query<(&AgentId, &Activity), With<Agent>>,
+    listening: Res<Listening>,
     mut face: ResMut<Face>,
     mut shown: ResMut<Shown>,
 ) {
+    face.listening = listening.0;
     let works =
         |(id, activity): (&AgentId, &Activity)| *id == *ORCHESTRATOR_ID && activity.status.works();
     face.busy = face.sending.is_some() || agents.iter().any(works);

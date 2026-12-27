@@ -1,20 +1,18 @@
 //! The plugin: a call with agent 33. While it is on, a live model speaks and
 //! listens as 33, the orchestrator: with its instructions, its tools for
 //! directing agents and its conversation. The microphone always goes to 33,
-//! and so does what is typed or sent to it. `/voice` and a key open and close
-//! the call. With the provider `pipeline` there is no live model: see
+//! and so does what is typed or sent to it. `/voice` and the talk key, which
+//! the fox has, open and close the call. With the provider `pipeline` there is no live model: see
 //! the `pipeline` module.
 
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::time::Instant;
 
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::prompt::system_prompt;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
-use rig_tui::{
-    AppKeyBindingsExt, AppKeyHintsExt, AppStatus, AppStatusPartsExt, FRONT, KeyBinding, KeyHint,
-    KeyPressed, Keys, Side, StatusItem, StatusSystems, Tone,
-};
+use rig_tui::{AppStatus, AppStatusPartsExt, FRONT, Side, StatusItem, StatusSystems, Tone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -22,7 +20,7 @@ use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
 use crate::pipeline::{self, Doing, Pipeline, SttSettings, TtsSettings};
 use crate::trace::Trace;
 use rig_basics::multiplexer::{self, roster};
-use rig_basics::orchestrator::{self, OrchestratorPlugin, tools};
+use rig_basics::orchestrator::{self, Listening, OrchestratorPlugin, TalkKey, tools};
 
 /// Voice control of rig through a live model: `[voice]` in settings.toml.
 #[derive(Default)]
@@ -43,8 +41,6 @@ pub struct VoiceSettings {
     /// The provider's voice, by name, in place of its default, which is a
     /// female voice on each provider (marin, Kore, Ara).
     pub voice: Option<String>,
-    /// The key that opens and closes the microphone. Default `ctrl+t`.
-    pub key: Option<String>,
     /// Keep listening while a reply plays, for headphones. Off, the
     /// microphone is closed while the speaker sounds.
     pub barge_in: bool,
@@ -228,7 +224,6 @@ struct Live {
 struct Unwritten(Vec<Entry>);
 
 const ITEM: StatusItem = StatusItem::new("voice", Side::Left, 90, 9);
-const DEFAULT_KEY: &str = "ctrl+t";
 
 impl Plugin for VoicePlugin {
     fn build(&self, app: &mut App) {
@@ -243,45 +238,13 @@ impl Plugin for VoicePlugin {
         if !app.runs_front(FRONT) {
             return;
         }
-        let settings = app.world().resource::<VoiceSettings>().clone();
-        let key = settings.key.as_deref().unwrap_or(DEFAULT_KEY);
-        let keys = key.parse::<Keys>();
-        if let Err(why) = &keys {
-            let why = format!("voice.key: {why}; use /voice, or set another key");
-            app.world_mut().write_message(Notice::error(None, why));
-        }
-        if let Ok(keys) = keys {
-            // Said once, when the app starts.
-            let hint = match key {
-                DEFAULT_KEY => "Ctrl+T voice",
-                key => format!("{key} voice").leak(),
-            };
-            app.add_key_hint(KeyHint::new(hint, 4));
-            let binding = KeyBinding::new(keys, "Voice: open or close the microphone");
-            app.add_key_binding(
-                binding,
-                |_: On<KeyPressed>,
-                 mut wanted: ResMut<VoiceWanted>,
-                 settings: Res<VoiceSettings>,
-                 mut pipeline: ResMut<Pipeline>| {
-                    if !pipeline::chosen(&wanted, &settings) {
-                        wanted.open = !wanted.open;
-                        return;
-                    }
-                    if !wanted.open {
-                        wanted.open = true;
-                    }
-                    pipeline.press();
-                },
-            );
-        }
         connect(app);
         app.init_resource::<VoiceTuning>()
             .init_resource::<AppStatus>()
             .add_status_part(&ITEM, "Voice: the microphone")
             .add_command(
                 "voice",
-                "Talk to agent 33: on, off or a provider (openai, gemini, xai, pipeline)",
+                "Talk to agent 33: alone as a tap of the talk key; on, off or a provider (openai, gemini, xai, pipeline)",
                 voice,
             )
             .add_command(
@@ -292,7 +255,10 @@ impl Plugin for VoicePlugin {
             // After what a closing session last said is taken.
             .add_systems(
                 Update,
-                reconcile.after(tell_changes).before(rig_tui::ChoiceSystems),
+                (follow_key, reconcile)
+                    .chain()
+                    .after(tell_changes)
+                    .before(rig_tui::ChoiceSystems),
             )
             .add_systems(PostUpdate, show.in_set(StatusSystems::Show));
     }
@@ -324,14 +290,35 @@ fn connect(app: &mut App) {
     pipeline::install(app);
 }
 
-/// `/voice [on|off|openai|gemini|xai|pipeline]`; alone it toggles.
+/// Does what the talk key says. A call stays open when the key goes up.
+fn follow_key(
+    mut keys: MessageReader<TalkKey>,
+    settings: Res<VoiceSettings>,
+    mut wanted: ResMut<VoiceWanted>,
+    mut pipeline: ResMut<Pipeline>,
+) {
+    for &key in keys.read() {
+        if pipeline::chosen(&wanted, &settings) {
+            wanted.open |= matches!(key, TalkKey::Down(_));
+            pipeline.follow(key);
+        } else if matches!(key, TalkKey::Down(_)) {
+            wanted.open = !wanted.open;
+        }
+    }
+}
+
+/// `/voice [on|off|openai|gemini|xai|pipeline]`; alone it is a tap of the key.
 fn voice(
     In(args): In<CommandArgs>,
     mut wanted: ResMut<VoiceWanted>,
+    mut keys: MessageWriter<TalkKey>,
     mut notices: MessageWriter<Notice>,
 ) {
     match args.args.trim() {
-        "" => wanted.open = !wanted.open,
+        "" => {
+            let now = Instant::now();
+            keys.write_batch([TalkKey::Down(now), TalkKey::Up(now)]);
+        }
         "on" => wanted.open = true,
         "off" => wanted.open = false,
         name => match Provider::named(name)
@@ -777,7 +764,14 @@ fn show(
     pipeline: Res<Pipeline>,
     wanted: Res<VoiceWanted>,
     mut status: ResMut<AppStatus>,
+    mut listening: ResMut<Listening>,
+    wake: Res<Wake>,
 ) {
+    let hears = live.phase == Phase::Listening || pipeline.doing == Doing::Recording;
+    if listening.set_if_neq(Listening(hears)) {
+        // The fox shows it in the next frame.
+        wake.wake();
+    }
     let provider = live
         .session
         .as_ref()
