@@ -44,7 +44,8 @@ fn a_the_call_runs_after_a_yes() {
 | Companions | `asks`, `refuses`, `holds(name, What::.., Until::..)`, `adds_section`, `drops_tool`, `says`, `lists`; `.only_for(agent)`, `.after(n)` lets the first n pass. Order in the kit is the order plugins are added in. |
 
 **In the middle of a command.** Acts wait for what a plugin runs for real, such as a formatter. To stop it half way, let the script write
-`started` and wait for a file that never comes: `run.act_until("it runs", |run| run.file("started").is_some(), |run| run.reply(..))`, then
+`started` and wait for a file that never comes, and wait for both the file and the process, as the script can write before its process is
+listed: `run.act_until("it runs", |run| run.file("started").is_some() && !run.processes().is_empty(), |run| run.reply(..))`, then
 `run.stop()`. A process started through rig-tools that outlives the app fails the test; `run.processes_end()` checks it earlier.
 
 **Transcript.** A failing test prints everything seen from outside, in order. With `PILOT_TRANSCRIPTS=<dir>` every test writes its own to

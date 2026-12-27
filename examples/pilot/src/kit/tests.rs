@@ -361,7 +361,8 @@ fn formatting(name: &str) -> Run {
     run.say("go");
     run.act_until(
         "the formatter runs",
-        |run| run.file("started").is_some(),
+        // The script may write before its process is listed.
+        |run| run.file("started").is_some() && !run.processes().is_empty(),
         |run| run.reply("own", shell("ls")),
     );
     assert_eq!(run.processes().len(), 1);
