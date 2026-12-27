@@ -1,5 +1,5 @@
 //! The system prompt, put together for each model call from two parts:
-//! the agent's own [`SystemPrompt`](super::agent::SystemPrompt) and the
+//! the agent's own [`SystemPrompt`] and the
 //! [`PromptSection`]s, the app's and the agent's own ([`SectionOf`]).
 //! Nothing in it depends on the turn, so it stays the same from call to
 //! call and the provider's prompt cache keeps it. A section whose text
