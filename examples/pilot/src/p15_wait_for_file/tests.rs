@@ -79,6 +79,8 @@ fn c_not_in_time() {
     assert_eq!(who, "result");
     assert!(text.ends_with("line 4\nline 5\nline 6\nline 7\nline 8"));
     assert!(!text.contains("line 3"));
+    // The wait changed nothing.
+    assert_eq!(run.file("server.log").as_ref(), Some(&log));
 }
 
 #[test]
