@@ -21,7 +21,7 @@ use crate::wire::{Body, Capabilities, Descriptor, Encoded, Framing, Mode, Reader
 use serde::{Deserialize, Serialize};
 
 use super::completion::{
-    CacheTtl, FINE_GRAINED_TOOL_STREAMING_BETA, THINKING_BINDING_BETA,
+    CacheTtl, FAST_MODE_BETA, FINE_GRAINED_TOOL_STREAMING_BETA, THINKING_BINDING_BETA,
     default_max_tokens_for_model, document_source, image_source, rejects_forced_tool_choice,
 };
 use super::streaming::MessagesDecoder;
@@ -679,7 +679,7 @@ impl Messages {
         for (needed, flag) in [
             (binding, THINKING_BINDING_BETA),
             (fine_grained, FINE_GRAINED_TOOL_STREAMING_BETA),
-            (fast, super::extension::FAST_MODE_BETA),
+            (fast, FAST_MODE_BETA),
         ] {
             if needed && !betas.iter().any(|beta| beta == flag) {
                 betas.push(flag.to_owned());
