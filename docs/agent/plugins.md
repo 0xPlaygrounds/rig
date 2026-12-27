@@ -320,4 +320,5 @@ Some of `rig-basics`' own optional plugins:
 | Forks | `rig_basics::sessions::forks::ForksPlugin` | [Forks and rewind](sessions.md#forks-and-rewind) |
 | Redaction | `rig_basics::redact::RedactPlugin` | [Redaction](sessions.md#redaction) |
 | Budget | `rig_basics::budget::BudgetPlugin` | [Budget](terminal.md#budget) |
+| Fast mode | `rig_basics::fast::FastPlugin` | [Fast mode](models.md#fast-mode) |
 | Effect log | `rig_basics::telemetry::effect_log::EffectLogPlugin` | [Files](files.md#sign-in-and-sessions) |

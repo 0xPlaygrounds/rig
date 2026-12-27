@@ -104,7 +104,7 @@ hide = ["cost", "cache"]
 ```
 
 The parts rig draws are `session`, `title` (a subagent's name), `model`,
-`reasoning`, `fast`, `cache_retention`, `status` (what the agent is doing),
+`reasoning`, `cache_retention`, `status` (what the agent is doing),
 `subagents`, `others` (other agents at work), `turn` (what the running turn
 spent), `reload`, `copied`, `tokens`, `cache`, `cost`, `budget` and `context`.
 

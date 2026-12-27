@@ -4778,16 +4778,10 @@ fn root_agent_and_subagent_pick_their_default_cache_retention_and_honour_overrid
         assert!(run_until(&mut app, |_| model.request_count() == 2));
     }
 
-    // An explicit CacheSetting overrides the root agent's default. Fast mode is
-    // asked for with it, and never by the subagent above.
+    // An explicit CacheSetting overrides the root agent's default.
     app.world_mut().trigger(SetSetting {
         entity: root,
         setting: CacheSetting(Some(CacheRetention::None)),
-        kind: ChoiceKind::ByUser,
-    });
-    app.world_mut().trigger(SetSetting {
-        entity: root,
-        setting: FastSetting(true),
         kind: ChoiceKind::ByUser,
     });
     app.update();
@@ -4805,16 +4799,6 @@ fn root_agent_and_subagent_pick_their_default_cache_retention_and_honour_overrid
             Some(CacheRetention::Long),
             Some(CacheRetention::Short),
             Some(CacheRetention::None),
-        ]
-    );
-    let tiers = model.requests();
-    let tiers: Vec<_> = tiers.iter().map(|it| it.options.service_tier).collect();
-    assert_eq!(
-        tiers,
-        [
-            None,
-            None,
-            Some(rig_core::completion::ServiceTier::Priority)
         ]
     );
 

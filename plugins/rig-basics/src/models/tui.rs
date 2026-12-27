@@ -1,5 +1,5 @@
 //! The terminal view's part: `/model` and `/cache` completions, and each
-//! agent's model, reasoning, cache retention and fast mode in its status line.
+//! agent's model, reasoning and cache retention settings in its status line.
 
 use rig_harness::prelude::*;
 use rig_tui::{
@@ -16,16 +16,13 @@ const MODEL: StatusItem = StatusItem::new("model", Side::Left, 30, u8::MAX);
 const REASONING: StatusItem = StatusItem::new("reasoning", Side::Left, 40, 12);
 /// Where the prompt-cache retention setting is.
 const CACHE_RETENTION: StatusItem = StatusItem::new("cache_retention", Side::Left, 45, 11);
-/// Where fast mode is, while it is on.
-const FAST: StatusItem = StatusItem::new("fast", Side::Left, 42, 13);
 
 pub(super) fn add(app: &mut App) {
     app.add_systems(PostUpdate, show.in_set(StatusSystems::Show))
         .add_systems(Update, (complete_models, complete_cache))
         .add_status_part(&MODEL, "Model")
         .add_status_part(&REASONING, "Reasoning effort")
-        .add_status_part(&CACHE_RETENTION, "Cache retention")
-        .add_status_part(&FAST, "Fast mode");
+        .add_status_part(&CACHE_RETENTION, "Cache retention");
 }
 
 /// On the entity of `/model`'s completions.
@@ -139,7 +136,6 @@ fn show(
         Option<&ModelLabel>,
         &ReasoningSetting,
         &CacheSetting,
-        &FastSetting,
         Has<SpawnedBy>,
         Option<&Connection>,
         &mut StatusItems,
@@ -150,7 +146,6 @@ fn show(
             Changed<ModelChoice>,
             Changed<ReasoningSetting>,
             Changed<CacheSetting>,
-            Changed<FastSetting>,
             Changed<ModelLabel>,
             Changed<Connection>,
         )>,
@@ -159,7 +154,7 @@ fn show(
     sign_in: Option<Res<super::CanSignIn>>,
 ) {
     for agent in changed.iter().chain(unlabeled.read()) {
-        let Ok((model, label, &effort, &cache, fast, subagent, connection, mut items)) =
+        let Ok((model, label, &effort, &cache, subagent, connection, mut items)) =
             agents.get_mut(agent)
         else {
             continue;
@@ -172,7 +167,6 @@ fn show(
         items.show(MODEL.says(model, Tone::Bold));
         let effort = effort_name(connection, effort);
         items.show(REASONING.says(format!("reasoning {effort}"), Tone::Dim));
-        items.show(FAST.says(if fast.0 { "fast" } else { "" }, Tone::Yellow));
         let cache_text = connection.and_then(|connection| {
             let spec = &connection.spec;
             let resolved = cache.0.or_else(|| spec.agent_cache(subagent))?;

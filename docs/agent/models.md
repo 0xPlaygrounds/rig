@@ -32,10 +32,10 @@ lists, such as `high`, or a budget the model takes, such as
 
 ## Fast mode
 
-`/fast on` asks for faster answers at a higher price, for this agent alone;
-`/fast off` ends it. It is off for every new agent, subagents too, and is not
-kept for new sessions. The status line says `fast` while it is on. A model
-that offers none refuses it.
+`rig plugin enable rig_basics::fast::FastPlugin` adds `/fast`. `/fast on` asks
+for faster answers at a higher price, for this agent alone; `/fast off` ends
+it, and `/fast` changes it. New agents, subagents too, start without it. The
+status line says `fast` while it is on. A model that offers none refuses it.
 
 | Models of | What is asked for |
 | --- | --- |
@@ -45,7 +45,7 @@ that offers none refuses it.
 
 Claude Code changes speed only as it starts, so the next turn starts it again
 and reads the conversation anew. When it leaves fast mode off, a notice says
-why.
+why. Costs are shown at the standard prices.
 
 ## What a new session starts with
 

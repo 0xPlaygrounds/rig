@@ -1154,33 +1154,6 @@ fn cache_command_picks_sets_refuses_and_remembers_retention() {
 }
 
 #[test]
-fn fast_command_picks_sets_and_refuses() {
-    let (mut app, _, _, agent) = on_sonnet("fast", 1);
-    let fast = |app: &App| app.world().get::<FastSetting>(agent).copied();
-    assert_eq!(fast(&app), Some(FastSetting(false)));
-    run(&mut app, agent, "fast");
-    let commands = first_picker(app.world_mut()).map(|picker| {
-        let items = picker.items.iter();
-        items.map(|item| item.command.clone()).collect::<Vec<_>>()
-    });
-    assert_eq!(
-        commands,
-        Some(vec!["fast on".to_owned(), "fast off".to_owned()])
-    );
-    run(&mut app, agent, "fast on");
-    assert_eq!(fast(&app), Some(FastSetting(true)));
-    run(&mut app, agent, "fast maybe");
-    assert_eq!(fast(&app), Some(FastSetting(true)));
-    let refused = recalled(&app);
-    assert!(
-        refused.iter().any(|text| text.contains("not `maybe`")),
-        "{refused:?}"
-    );
-    run(&mut app, agent, "fast off");
-    assert_eq!(fast(&app), Some(FastSetting(false)));
-}
-
-#[test]
 fn a_saved_cache_setting_is_applied_and_invalid_settings_refuse_the_run() {
     use rig_harness::rig_core::completion::CacheRetention;
 

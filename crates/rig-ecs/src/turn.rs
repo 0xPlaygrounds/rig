@@ -67,7 +67,7 @@ use super::agent::{
 use super::inbox::{
     Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver, keep_on_the_way,
 };
-use super::model::{CacheSetting, Connection, FastSetting, ReasoningSetting};
+use super::model::{CacheSetting, Connection, ReasoningSetting};
 use super::prompt::{PromptSection, SectionOf};
 use super::requests::Requests;
 use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_calls};
@@ -1203,7 +1203,6 @@ pub(crate) struct Builder {
     connection: Option<&'static Connection>,
     effort: &'static ReasoningSetting,
     cache_setting: &'static CacheSetting,
-    fast: &'static FastSetting,
     prompt: &'static SystemPrompt,
     access: &'static ToolAccess,
     conversation: &'static mut Conversation,
@@ -1362,9 +1361,6 @@ fn build(
     if let Some(cache) = builder.cache_setting.0 {
         options = options.cache(cache);
     }
-    if let Some(tier) = builder.fast.tier() {
-        options = options.service_tier(tier);
-    }
     let mut request = CompletionRequest::from(Vec::new())
         .tools(offered.map(|def| def.0.clone()))
         .options(options.cache_key(CacheKey::of(builder.cache, builder.id)));
@@ -1413,10 +1409,6 @@ pub(crate) fn route_calls(
             if fitted != Some(effort) {
                 model.request_mut().options.reasoning = fitted;
             }
-        }
-        let tier = model.request.options.service_tier;
-        if rerouted && connection.refuses_tier(tier).is_some() {
-            model.request_mut().options.service_tier = None;
         }
         let default = || {
             connection

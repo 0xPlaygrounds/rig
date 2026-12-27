@@ -5,7 +5,7 @@
 //! path: [`prompt`], [`agents_md`], [`skills`], [`models`], [`login`],
 //! [`sessions`], [`agent_picker`], [`compaction`], [`telemetry`],
 //! [`activity`], [`coding_tools`], [`redact`], [`approval`], [`preview`],
-//! [`reload`], [`print`](mod@print), [`budget`], [`subagents`]
+//! [`reload`], [`print`](mod@print), [`budget`], [`fast`], [`subagents`]
 //! and [`welcome`]. [`session_picker`] is a service only some plugins add,
 //! and [`external_session`] holds the types a plugin shares with an external
 //! session front.
@@ -26,6 +26,7 @@ pub mod budget;
 pub mod coding_tools;
 pub mod compaction;
 pub mod external_session;
+pub mod fast;
 pub mod login;
 pub mod models;
 pub mod preview;
