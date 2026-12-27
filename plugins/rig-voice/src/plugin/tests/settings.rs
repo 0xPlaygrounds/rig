@@ -2,11 +2,11 @@
 //! another one.
 use super::*;
 use rig_harness_test_support::scratch_home;
-use rig_tui::{CommandPrefix, KeyHint, KeyPress};
+use rig_tui::KeyHint;
 
-/// An app with the terminal view, `settings` as `[voice]` and `prefix` as
-/// `multiplexer.prefix`, and every notice its start wrote.
-fn started(settings: VoiceSettings, prefix: Option<&str>) -> (App, String) {
+/// An app with the terminal view and `settings` as `[voice]`, and every
+/// notice its start wrote.
+fn started(settings: VoiceSettings) -> (App, String) {
     let (mut app, _wakes) = app_on(&MemoryStore::default());
     let model = Model::from_stream_turns([reply("ok")]);
     app.insert_resource(scripted_models([("test/model", &model)]))
@@ -26,9 +26,6 @@ fn started(settings: VoiceSettings, prefix: Option<&str>) -> (App, String) {
             VoicePlugin,
         ))
         .insert_resource(settings);
-    let keys = json!({ "prefix": prefix });
-    let keys: crate::multiplexer::Keys = serde_json::from_value(keys).expect("key settings");
-    app.insert_resource(keys);
     app.finish();
     let said = notices(&mut app);
     (app, said)
@@ -67,7 +64,7 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
     let boss = |app: &mut App| {
         spawn_root(app.world_mut(), ORCHESTRATOR_ID.clone());
     };
-    let (mut app, _) = started(clip(Some("gemni")), None);
+    let (mut app, _) = started(clip(Some("gemni")));
     app.world_mut().resource_mut::<VoiceWanted>().open = true;
     reconcile(app.world_mut());
     assert!(app.world().resource::<Live>().session.is_none());
@@ -76,7 +73,7 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
     assert!(said.contains("`gemni`"), "{said}");
 
     for (named, provider) in [(None, Provider::OpenAi), (Some("google"), Provider::Gemini)] {
-        let (mut app, _) = started(clip(named), None);
+        let (mut app, _) = started(clip(named));
         app.insert_resource(RigHome(home.clone()));
         app.world_mut().resource_mut::<VoiceWanted>().open = true;
         reconcile(app.world_mut());
@@ -100,30 +97,19 @@ fn the_hint_names_the_key_that_is_bound_and_a_wrong_key_is_refused() {
         key: key.map(str::to_owned),
         ..VoiceSettings::default()
     };
-    let (mut app, said) = started(key(None), None);
+    let (mut app, said) = started(key(None));
     assert!(hints(&mut app).contains(&"Ctrl+T voice"));
     assert!(!said.contains("voice.key"), "{said}");
 
-    let (mut app, _) = started(key(Some("f5")), None);
+    let (mut app, _) = started(key(Some("f5")));
     let shown = hints(&mut app);
     assert!(shown.contains(&"f5 voice"), "{shown:?}");
     assert!(!shown.contains(&"Ctrl+T voice"), "{shown:?}");
 
-    let (mut app, said) = started(key(Some("bogus")), None);
+    let (mut app, said) = started(key(Some("bogus")));
     assert!(
         said.contains("voice.key") && said.contains("bogus"),
         "{said}"
     );
     assert!(!hints(&mut app).iter().any(|hint| hint.ends_with(" voice")));
-}
-
-#[test]
-fn the_command_prefix_is_one_key_and_a_sequence_is_refused() {
-    let prefix = |app: &App| app.world().resource::<CommandPrefix>().0;
-    let (app, _) = started(VoiceSettings::default(), Some("shift+tab"));
-    assert_eq!(prefix(&app), "shift+tab".parse::<KeyPress>().ok());
-
-    let (app, said) = started(VoiceSettings::default(), Some("ctrl+x ctrl+e"));
-    assert_eq!(prefix(&app), None);
-    assert!(said.contains("multiplexer.prefix"), "{said}");
 }

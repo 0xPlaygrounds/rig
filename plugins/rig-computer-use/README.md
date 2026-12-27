@@ -44,8 +44,8 @@ It uses the first monitor, and works on:
 
 ## The fox
 
-`rig plugin enable rig_computer_use::FoxPlugin` keeps a small fox on your desktop for agent 33, the orchestrator that
-`rig_voice::VoicePlugin` adds, while Rig runs, in its own window or in a terminal. Of several Rigs, one has her.
+`rig plugin enable rig_computer_use::FoxPlugin` keeps a small fox on your desktop for agent 33, the orchestrator, while
+Rig runs, in its own window or in a terminal. Of several Rigs, one has her.
 
 In a browser or any other application, call her and one line opens: `33 ›`. Enter sends it to agent 33 as your
 own message, Escape closes it, and your application has the keys again. Agent 33 is also told the application and

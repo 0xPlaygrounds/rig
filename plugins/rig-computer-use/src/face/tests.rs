@@ -137,18 +137,3 @@ fn an_answer_shows_without_its_marks() {
     );
     assert!(!shown.contains(['*', '`', '[']), "{shown}");
 }
-
-#[test]
-fn a_fox_without_agent_33_says_what_she_needs() {
-    let mut app = App::new();
-    app.add_message::<Notice>().add_systems(Update, say_alone);
-    app.update();
-    let said: Vec<String> = app
-        .world_mut()
-        .resource_mut::<Messages<Notice>>()
-        .drain()
-        .map(|notice| format!("{notice:?}"))
-        .collect();
-    assert_eq!(said.len(), 1);
-    assert!(said.concat().contains("rig_voice::VoicePlugin"), "{said:?}");
-}

@@ -246,6 +246,14 @@ over its top row, and hides it whenever that message is visible on screen.";
                 "Folded tool output in the terminal view: a finished call shows its first and last \
 lines, and Ctrl+O ([fold] key) shows the selected call, or every call, whole. Off, \
 every call is drawn whole.";
+            off rig_basics::multiplexer::MultiplexerPlugin, "rig-basics", "Agent bar", [], None,
+                "Several agents side by side: the bar that numbers them, Ctrl+B for what can be \
+done with them, and /agent.";
+            off rig_basics::orchestrator::OrchestratorPlugin, "rig-basics",
+                "Agent 33", [], None,
+                "Agent 33, the orchestrator: sees and directs every other agent, and runs any \
+command for you; [orchestrator] model in settings.toml is its model. Adds the agent bar. \
+The fox and voice add it.";
             off rig_basics::fast::FastPlugin, "rig-basics", "Fast mode", [], None,
                 "/fast: faster answers at a higher price for one agent, on models that offer \
 them.";
@@ -311,7 +319,7 @@ keyboard. A small fox in the corner shows it.";
                 "rig-computer-use", "The fox", ["linux", "macos"], None,
                 "A small fox on your desktop for agent 33, the orchestrator: click her in any application to \
 write it one line, sent with the window you were in, and its answer shows beside her. Needs \
-agent 33, which rig_voice::VoicePlugin adds, and the terminal view, and draws with the GPU.";
+the terminal view, and draws with the GPU. Adds agent 33.";
         }
     };
 }

@@ -90,14 +90,18 @@ impl Plugin for ComputerPlugin {
 }
 
 /// The fox in the corner, on Linux and macOS: a click or a key opens one line to agent 33, the
-/// orchestrator, and its answer shows beside her. In a run with the terminal view.
+/// orchestrator, which she adds, and its answer shows beside her. In a run with the terminal view.
 #[derive(Default)]
 pub struct FoxPlugin;
 
 impl Plugin for FoxPlugin {
     fn build(&self, app: &mut App) {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        draws::offer(app);
+        {
+            use rig_basics::orchestrator::OrchestratorPlugin;
+            rig_harness::load::<OrchestratorPlugin>(app, "rig-basics", "");
+            draws::offer(app);
+        }
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let _ = app;
     }

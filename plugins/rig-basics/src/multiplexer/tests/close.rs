@@ -1,5 +1,4 @@
 use super::*;
-use crate::multiplexer;
 use rig_harness::rig_ecs::commands::run_chosen;
 
 fn close(world: &mut World, number: usize) -> String {
@@ -27,7 +26,6 @@ fn close_preserves_history_and_never_reassigns_the_address() -> Result<(), Strin
     assert!(result.contains("Closed agent 2"), "{result}");
     assert!(world.get_entity(api).is_err());
     assert_eq!(roster::selected(world), Some(main));
-    assert!(world.resource::<Live>().phase == Phase::Listening);
     assert!(!roster::roster(world).contains("Agent 2 (api)"));
     app.update();
     drop(app);

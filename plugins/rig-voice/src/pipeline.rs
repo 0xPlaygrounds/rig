@@ -28,9 +28,9 @@ use serde::Deserialize;
 
 use crate::audio::{self, Device};
 use crate::engine::Provider;
-use crate::orchestrator;
 use crate::plugin::{VoiceSettings, VoiceWanted, api_key, report};
 use crate::sentences::sentences;
+use rig_basics::orchestrator;
 
 /// Its name among the providers.
 const NAME: &str = "pipeline";
@@ -390,7 +390,7 @@ fn hear(world: &mut World, text: &str) {
 /// Whether `agent` is 33.
 fn is_33(ids: &Query<&AgentId>, agent: Entity) -> bool {
     ids.get(agent)
-        .is_ok_and(|id| *id == *crate::roster::ORCHESTRATOR_ID)
+        .is_ok_and(|id| *id == *rig_basics::multiplexer::roster::ORCHESTRATOR_ID)
 }
 
 /// 33's answers are spoken from a message the user spoke to one they typed.

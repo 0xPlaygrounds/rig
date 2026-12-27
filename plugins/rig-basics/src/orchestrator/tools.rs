@@ -1,6 +1,6 @@
 //! 33's own tools, spoken or typed to: what each is, and what it does in rig.
 
-use crate::roster;
+use crate::multiplexer::{self, roster};
 use rig_harness::pick::Picker;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::ToolDefinition;
@@ -190,7 +190,7 @@ pub fn tail(text: &str, limit: usize) -> String {
 }
 
 /// The writer of user-role text when it did not come from the user.
-pub(super) fn non_user_author(entry: EntryRef<'_>) -> Option<&Author> {
+pub(crate) fn non_user_author(entry: EntryRef<'_>) -> Option<&Author> {
     entry
         .author
         .filter(|author| author.kind != AuthorKind::User)
@@ -321,7 +321,7 @@ pub fn call(world: &mut World, by: Entity, name: &str, arguments: &Value) -> Str
             } else {
                 format!("For {who}: {}", act(world, agent, name, arguments))
             };
-            with_selection(world, crate::multiplexer::root(world, agent), result)
+            with_selection(world, multiplexer::root(world, agent), result)
         }
         _ => {
             let runs = name == "run_command";
@@ -365,7 +365,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
     };
     match name {
         "stop_turn" => {
-            if !crate::multiplexer::busy(world, agent) {
+            if !multiplexer::busy(world, agent) {
                 return "The agent was not working: there was nothing to stop.".to_owned();
             }
             world.trigger(StopTurn::new(agent));

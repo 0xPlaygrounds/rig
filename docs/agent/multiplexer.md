@@ -1,6 +1,6 @@
 # The agent multiplexer
 
-`rig_voice::MultiplexerPlugin` provides the terminal controls. `VoicePlugin` includes it. On a call you speak to agent 33, the orchestrator, whichever agent is on screen; the keyboard goes to the one on screen. Both control the same agents in one ECS world.
+`rig plugin enable rig_basics::multiplexer::MultiplexerPlugin` provides the terminal controls, and `rig_basics::orchestrator::OrchestratorPlugin` adds agent 33, the orchestrator, to them. The fox and voice add both. On a call you speak to agent 33, whichever agent is on screen; the keyboard goes to the one on screen. Both control the same agents in one ECS world.
 
 The levels are a terminal multiplexer's. A **tab** is a top-level agent: one you talk to, with its own number, name and directory. A **pane** is a sub-agent of the agent on screen. A **workspace** is a whole rig, held on this machine by `rig-hold` and shown in this one by `rig-workspaces`; `{` and `}` move between them, `w` lists them and `W` returns to this rig.
 
@@ -65,4 +65,4 @@ Rig session                         Zellij session
 
 Zellij's client routes `CloseTabById` to `ScreenInstruction::CloseTabWithId`; `Screen` updates focus and delegates resource cleanup to `Pty`. Rig deliberately uses one exclusive operation instead: a close names its agent by number, the command and voice tool both call `multiplexer::close`, and that operation rechecks the live target before retirement. No caller should decide that an agent is safe to close from a previously drawn label. No missing number may fall back to the selected agent.
 
-See `plugins/rig-voice/src/{multiplexer,menu,roster,tools}.rs`, `plugins/rig-tui/src/view/positions.rs`, `crates/rig-ecs/src/session_log.rs::Retire`, and `crates/rig-memory/src/session.rs::Session::{read,active_agents}`. Regression cases live in `plugins/rig-voice/src/plugin/tests/close.rs`.
+See `plugins/rig-basics/src/multiplexer.rs`, `plugins/rig-basics/src/multiplexer/{menu,roster}.rs`, `plugins/rig-basics/src/orchestrator/tools.rs`, `plugins/rig-tui/src/view/positions.rs`, `crates/rig-ecs/src/session_log.rs::Retire`, and `crates/rig-memory/src/session.rs::Session::{read,active_agents}`. Regression cases live in `plugins/rig-basics/src/multiplexer/tests/close.rs`.

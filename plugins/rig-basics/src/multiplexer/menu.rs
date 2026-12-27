@@ -21,7 +21,8 @@ use rig_tui::{
     Theme, TuiPanel,
 };
 
-use crate::{multiplexer, roster};
+use super::roster;
+use crate::multiplexer;
 
 /// The heading an action is listed under.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

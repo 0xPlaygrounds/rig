@@ -1,6 +1,5 @@
 use super::*;
-use crate::menu::{self, Menu, Mode};
-use crate::multiplexer::{self, Unseen};
+use crate::multiplexer::menu::{Menu, Mode};
 use rig_harness::rig_ecs::commands::run_chosen;
 use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use rig_tui::ratatui::style::Modifier;
@@ -163,10 +162,8 @@ fn screen(width: u16, height: u16) -> App {
             rig_tui::TuiPlugin,
             rig_tui::status::StatusLinePlugin,
         ))
-        .init_resource::<multiplexer::Keys>();
-    roster::install(&mut app);
-    multiplexer::install(&mut app);
-    multiplexer::install_bar(&mut app);
+        .add_plugins(MultiplexerPlugin);
+    install_bar(&mut app);
     spawn_root(
         app.world_mut(),
         (Name::new("main"), ModelChoice("test/model".into())),
@@ -632,4 +629,34 @@ fn every_action_alone_is_a_word_of_the_command() -> Result<(), String> {
     assert_eq!(multiplexer::roots(world).len(), 1);
     assert_eq!(roster::selected(world), Some(api));
     Ok(())
+}
+
+#[test]
+fn the_command_prefix_is_one_key_and_a_sequence_is_refused() {
+    let started = |prefix: &str| {
+        let (mut app, _) = app_on(&MemoryStore::default());
+        let settings = Settings::from_toml(&format!("[multiplexer]\nprefix = '{prefix}'"));
+        app.insert_resource(settings).add_plugins((
+            AgentPlugin,
+            CommandPlugin,
+            rig_tui::TuiPlugin,
+            MultiplexerPlugin,
+        ));
+        install_bar(&mut app);
+        let world = app.world_mut();
+        let said: Vec<String> = world
+            .resource_mut::<Messages<Notice>>()
+            .drain()
+            .map(|notice| notice.text)
+            .collect();
+        (
+            world.resource::<rig_tui::CommandPrefix>().0,
+            said.join("\n"),
+        )
+    };
+    let (prefix, _) = started("shift+tab");
+    assert!(prefix.is_some() && prefix == "shift+tab".parse().ok());
+    let (prefix, said) = started("ctrl+x ctrl+e");
+    assert_eq!(prefix, None);
+    assert!(said.contains("multiplexer.prefix"), "{said}");
 }

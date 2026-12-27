@@ -6,12 +6,14 @@ use rig_harness::prelude::*;
 use rig_harness::roster::RosterPlugin;
 pub(crate) use rig_harness::roster::{ORCHESTRATOR_ID, ORCHESTRATOR_SEAT, Seats};
 
-use crate::tools::{head, question, tail};
+use crate::orchestrator::tools::{head, question, tail};
 
 /// The last successful voice dispatch, even if that agent has since closed.
 /// Historical label only; never a routing default.
 #[derive(Resource, Reflect)]
 #[reflect(Resource, Saved)]
+// Sessions saved before the roster moved here hold it by this name.
+#[type_path = "rig_voice::roster"]
 pub struct LastSent(pub String);
 
 pub fn install(app: &mut App) {
@@ -176,6 +178,7 @@ pub(crate) fn rename_shown(world: &mut World, name: &str) -> Result<String, Stri
 /// Dispatcher effect IDs start over on reload. Numbers told to a model must not.
 #[derive(Resource, Reflect, Default)]
 #[reflect(Resource, Saved)]
+#[type_path = "rig_voice::roster"]
 struct LastQuestion(u64);
 
 #[derive(Component)]
@@ -312,7 +315,7 @@ pub fn status(world: &mut World, agent: Entity) -> String {
         .map(|(reply, _)| reply.text.clone());
     if let Some(log) = world.get::<Conversation>(agent) {
         let task = log.entries().rev().find_map(|entry| {
-            let sent = crate::tools::non_user_author(entry);
+            let sent = crate::orchestrator::tools::non_user_author(entry);
             if sent.is_some_and(|author| author.from.as_ref() != Some(&ORCHESTRATOR_ID.0)) {
                 return None;
             }
@@ -403,13 +406,13 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
                 .map_err(|_| unknown(world, number))
                 .and_then(|n| send(world, n, text))
         }
-        [word] => match (word.parse::<usize>(), crate::menu::named(word)) {
+        [word] => match (word.parse::<usize>(), super::menu::named(word)) {
             (Ok(number), _) => switch(world, number),
             // An action alone, as its key does it: what it asks next shows
             // in the corner, and what it says in the bar.
             (Err(_), Some(action)) => {
-                let next = crate::menu::act(world, action);
-                match world.get_resource_mut::<crate::menu::Menu>() {
+                let next = super::menu::act(world, action);
+                match world.get_resource_mut::<super::menu::Menu>() {
                     Some(mut menu) => {
                         menu.0 = next;
                         return;
@@ -417,13 +420,13 @@ fn change(In(args): In<CommandArgs>, world: &mut World) {
                     None if next.is_none() => return,
                     None => Err(format!(
                         "Say what /agent {word} acts on: {}.",
-                        crate::menu::usage()
+                        super::menu::usage()
                     )),
                 }
             }
             (Err(_), None) => Err(unknown(world, word)),
         },
-        _ => Err(format!("Use /agent {}.", crate::menu::usage())),
+        _ => Err(format!("Use /agent {}.", super::menu::usage())),
     };
     match result {
         Ok(text) => world.write_message(Notice::info(world.resource::<ShownAgent>().0, text)),

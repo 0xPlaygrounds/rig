@@ -1,5 +1,5 @@
 use super::*;
-use crate::{MultiplexerPlugin, menu::Menu, multiplexer};
+use crate::multiplexer::menu::Menu;
 use rig_harness::{harness_protocol::Home, rig_ecs::commands::run_chosen};
 use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use rig_tui::ratatui::layout::Constraint;
@@ -66,7 +66,7 @@ fn configured(
     }
     app.add_plugins(MultiplexerPlugin);
     if keyboard {
-        multiplexer::install_bar(&mut app);
+        install_bar(&mut app);
     }
     if !workspace_first {
         app.add_plugins(WorkspacesPlugin);

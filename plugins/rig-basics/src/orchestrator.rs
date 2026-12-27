@@ -5,13 +5,35 @@
 //! on after a rebuild it asked for.
 
 use rig_harness::prelude::*;
+use rig_harness::rig_ecs::StartupSystems;
 use rig_harness::rig_ecs::session_log::Never;
 use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness::rig_ecs::turn::BackgroundWork;
 use serde_json::Value;
 
-use crate::roster::ORCHESTRATOR_ID;
-use crate::{multiplexer, roster, tools};
+use crate::multiplexer::roster::{self, ORCHESTRATOR_ID};
+use crate::multiplexer::{self, MultiplexerPlugin};
+
+pub mod tools;
+
+/// Agent 33 in a run with the terminal view, and the [`MultiplexerPlugin`]
+/// that numbers the agents it directs.
+#[derive(Default)]
+pub struct OrchestratorPlugin;
+
+impl Plugin for OrchestratorPlugin {
+    fn build(&self, app: &mut App) {
+        rig_harness::load::<MultiplexerPlugin>(app, "rig-basics", "");
+        app.add_setting::<OrchestratorSettings>("orchestrator");
+        install(app);
+    }
+
+    fn finish(&self, app: &mut App) {
+        if app.runs_front(rig_tui::FRONT) {
+            app.add_systems(Startup, seat.after(StartupSystems::FirstAgent));
+        }
+    }
+}
 
 /// Its name, and the one its decisions and news go by.
 pub const NAME: &str = "orchestrator";
@@ -55,7 +77,7 @@ pub struct OrchestratorSettings {
 }
 
 /// What works for an orchestrator that is there, in any front.
-pub(crate) fn install(app: &mut App) {
+fn install(app: &mut App) {
     app.register_type::<Directed>()
         .register_type::<Resuming>()
         .init_resource::<Resuming>()
@@ -112,17 +134,19 @@ pub(crate) struct Directed;
 /// Whether the orchestrator asked for a rebuild and is to carry on after it.
 #[derive(Resource, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Resource, Saved, Default, Clone, Debug)]
+// As a build that had it in rig-voice saved it, when that one is replaced.
+#[type_path = "rig_voice::orchestrator"]
 struct Resuming(bool);
 
 /// The live orchestrator.
-pub(crate) fn find(world: &mut World) -> Option<Entity> {
+pub fn find(world: &mut World) -> Option<Entity> {
     let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
     ORCHESTRATOR_ID.find_in(agents.iter(world))
 }
 
 /// Makes the orchestrator in a session that has none, and shows it when the
 /// session is new.
-pub(crate) fn seat(world: &mut World) {
+fn seat(world: &mut World) {
     if find(world).is_some() {
         return;
     }
@@ -260,7 +284,7 @@ fn answer_calls(world: &mut World) {
 
 /// Does a call of the orchestrator `me`, typed or spoken to. One that asks
 /// for a rebuild has it carry on after the restart.
-pub(crate) fn call(world: &mut World, me: Entity, name: &str, arguments: &Value) -> String {
+pub fn call(world: &mut World, me: Entity, name: &str, arguments: &Value) -> String {
     let rebuild = (name == "run_command").then(|| rebuilds(arguments));
     let Some(asks) = rebuild.flatten() else {
         return tools::call(world, me, name, arguments);
