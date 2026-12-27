@@ -63,18 +63,21 @@ fn models_from_session_deduplicates_entries_and_parses_reasoning_options() {
                     can_disable: false,
                     default: None,
                 },
+                fast: false,
             },
             Listed {
                 id: "gpt-6.1-terra".to_owned(),
                 name: Some("GPT-6.1 Terra".to_owned()),
                 context_window: None,
                 reasoning: expected_reasoning.clone(),
+                fast: false,
             },
             Listed {
                 id: "grok-4.7".to_owned(),
                 name: Some("grok-4.7".to_owned()),
                 context_window: None,
                 reasoning: expected_reasoning,
+                fast: false,
             },
         ]
     );

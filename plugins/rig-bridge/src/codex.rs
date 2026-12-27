@@ -65,6 +65,9 @@ const DISABLED: &[&str] = &[
     "shell_snapshot",
 ];
 
+/// Codex's id for its Fast tier.
+const FAST_TIER: &str = "priority";
+
 /// Settings that leave out what Codex adds to a conversation by itself.
 /// Each value is TOML.
 const SETTINGS: &[&str] = &[
@@ -131,11 +134,17 @@ impl Codex {
                     "effort",
                     default,
                 );
+                let tiers = model.get("service_tiers").and_then(Value::as_array);
+                let fast = tiers
+                    .into_iter()
+                    .flatten()
+                    .any(|tier| tier.get("id").and_then(Value::as_str) == Some(FAST_TIER));
                 listed.push(Listed {
                     id: id.to_owned(),
                     name: Some(text("display_name").unwrap_or(id).to_owned()),
                     context_window: window.and_then(|tokens| u32::try_from(tokens).ok()),
                     reasoning,
+                    fast,
                 });
             }
         }
@@ -340,6 +349,9 @@ impl TurnCodec for Codec {
             params.insert("summary".into(), "auto".into());
             if let Some(effort) = prompt.effort {
                 params.insert("effort".into(), effort_wire(effort, true).into());
+            }
+            if prompt.fast {
+                params.insert("serviceTierForTurn".into(), FAST_TIER.into());
             }
         }
         params

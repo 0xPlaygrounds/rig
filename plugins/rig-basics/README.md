@@ -14,6 +14,8 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   (`SkillsPlugin`);
 - `models`: `/model`, `/effort` and the model picker (`ModelsPlugin`), and
   the model a new session starts on (`defaults::DefaultsPlugin`);
+- `fast`: `/fast`, faster answers at a higher price for one agent
+  (`FastPlugin`, off by default);
 - `login`: `/login` and `/logout` for the ChatGPT plan's models and the
   providers' API keys (`LoginPlugin`), and `[login] app_name`, the app the
   ChatGPT sign-in pages send the user back to;
@@ -110,7 +112,7 @@ and `rig plugin enable <type>` takes it back out; `/plugins` does the same
 from inside the agent. Each module is an area of the plugin tree:
 `rig plugin disable rig-basics/sessions` turns off every plugin of
 `sessions` in one line (`[plugins] off`), and `enable` brings each back as
-it was. `ApprovalPlugin`, `PreviewPlugin`, `BudgetPlugin`, `SubagentsPlugin`,
+it was. `ApprovalPlugin`, `PreviewPlugin`, `BudgetPlugin`, `FastPlugin`, `SubagentsPlugin`,
 `EffectLogPlugin`, `DiagnosticsPlugin` and `RedactPlugin` are off by
 default. A plugin that needs another adds it when it is missing, as
 `SessionsPlugin` adds `SessionPickerPlugin`, `SubagentsPlugin` adds

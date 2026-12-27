@@ -246,6 +246,9 @@ over its top row, and hides it whenever that message is visible on screen.";
                 "Folded tool output in the terminal view: a finished call shows its first and last \
 lines, and Ctrl+O ([fold] key) shows the selected call, or every call, whole. Off, \
 every call is drawn whole.";
+            off rig_basics::fast::FastPlugin, "rig-basics", "Fast mode", [], None,
+                "/fast: faster answers at a higher price for one agent, on models that offer \
+them.";
             off rig_basics::budget::BudgetPlugin, "rig-basics", "Budget", [], None,
                 "A budget for what the session spends: [budget] usd and tokens in settings.toml, \
 and /budget.";

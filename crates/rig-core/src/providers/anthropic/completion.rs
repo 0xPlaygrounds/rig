@@ -152,6 +152,8 @@ pub(super) const THINKING_BINDING_BETA: &str = "thinking-binding-controls-2026-0
 /// The beta flag that streams tool input as it is written, for a provider
 /// that rejects the per-tool `eager_input_streaming` field.
 pub(super) const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
+/// The `anthropic-beta` flag fast mode needs.
+pub(super) const FAST_MODE_BETA: &str = "fast-mode-2026-02-01";
 
 /// Whether a request to `model` on `wire`, with `thinking` as the caller
 /// sets it, asks Anthropic to drop thinking bound to another context:

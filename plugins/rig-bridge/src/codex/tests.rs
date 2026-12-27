@@ -15,7 +15,7 @@ use super::{
 use crate::harness::{
     ContextSnapshot, Controls, Event, Harness, Listed, Outcome, Part, Prompt, Steer, failure,
 };
-use crate::rpc::{RpcCodec, Wire};
+use crate::rpc::{RpcCodec, TurnCodec, Wire};
 use crate::test_support::{
     drain_events, duplex_jsonrpc_server, jsonrpc_err, jsonrpc_notify, jsonrpc_ok, lock_or_recover,
     prompt_text, prompt_with_effort, reply_for, sent,
@@ -229,6 +229,7 @@ fn the_catalog_lists_the_shown_models_and_gives_none_of_them_tools() {
               { "effort": "low" }, { "effort": "medium" }, { "effort": "high" }, { "effort": "xhigh" }
           ],
           "tool_mode": "code_mode_only", "multi_agent_version": "v2", "supports_search_tool": true,
+          "service_tiers": [{ "id": "priority", "name": "Fast" }],
           "experimental_supported_tools": ["clock"], "apply_patch_tool_type": "freeform", "kept": 1 },
         { "slug": "gpt-hidden", "display_name": "Hidden", "visibility": "hide", "tool_mode": "code_mode_only" },
     ] });
@@ -249,6 +250,7 @@ fn the_catalog_lists_the_shown_models_and_gives_none_of_them_tools() {
                 can_disable: false,
                 default: Some(Effort::Medium),
             },
+            fast: true,
         }]),
     );
     assert_eq!(
@@ -260,6 +262,7 @@ fn the_catalog_lists_the_shown_models_and_gives_none_of_them_tools() {
                 { "effort": "low" }, { "effort": "medium" }, { "effort": "high" }, { "effort": "xhigh" }
             ],
             "tool_mode": "direct", "multi_agent_version": null, "supports_search_tool": false,
+            "service_tiers": [{ "id": "priority", "name": "Fast" }],
             "experimental_supported_tools": [], "apply_patch_tool_type": null, "kept": 1,
         })),
     );
@@ -301,6 +304,18 @@ async fn a_turn_is_answered_with_what_the_model_says_and_each_call_s_count() {
             &Event::Done(Err(failure("The model is not supported."))),
         ],
     );
+}
+
+#[test]
+fn a_fast_prompt_asks_for_the_fast_tier_for_its_turn_alone() {
+    let mut prompt = prompt_text("one");
+    let tier = |prompt: &Prompt| {
+        let params = Codec::command("t1", Some(prompt));
+        params.get("serviceTierForTurn").cloned()
+    };
+    assert_eq!(tier(&prompt), None);
+    prompt.fast = true;
+    assert_eq!(tier(&prompt), Some(json!("priority")));
 }
 
 #[tokio::test]

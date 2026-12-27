@@ -332,6 +332,23 @@ fn a_minimax_model_takes_the_efforts_its_entry_lists() {
 }
 
 #[test]
+fn the_priority_tier_is_fast_mode_where_the_model_has_it() {
+    let fast = || request(opts().service_tier(ServiceTier::Priority));
+    let sent = wire("claude-opus-5-5").encode(fast(), Mode::Unary);
+    let sent = sent.expect("a fast request").request;
+    let betas = sent.headers().get("anthropic-beta");
+    let betas = betas.and_then(|betas| betas.to_str().ok());
+    assert!(betas.is_some_and(|betas| betas.contains("fast-mode-2026-02-01")));
+    let body = unary_ok(&wire("claude-opus-5-5"), fast());
+    assert_eq!(body["speed"], "fast");
+    assert!(body.get("service_tier").is_none());
+    assert_eq!(
+        refused(unary(&wire("claude-sonnet-5-5"), fast())),
+        "service_tier"
+    );
+}
+
+#[test]
 fn the_remaining_options_take_their_documented_cells() {
     let w = wire(CLAUDE_OPUS_4_6);
     let one = |o: GenerationOptions| unary(&w, request(o));

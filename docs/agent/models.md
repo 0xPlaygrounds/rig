@@ -30,6 +30,23 @@ lists, such as `high`, or a budget the model takes, such as
 `/effort 4096 tokens`. On a model that takes a budget and no levels, `low`,
 `medium` and `high` are budgets.
 
+## Fast mode
+
+`rig plugin enable rig_basics::fast::FastPlugin` adds `/fast`. `/fast on` asks
+for faster answers at a higher price, for this agent alone; `/fast off` ends
+it, and `/fast` changes it. New agents, subagents too, start without it. The
+status line says `fast` while it is on. A model that offers none refuses it.
+
+| Models of | What is asked for |
+| --- | --- |
+| OpenAI, ChatGPT, Codex | the `priority` tier, Codex's Fast |
+| Anthropic | `speed: "fast"` |
+| Claude Code | its fast mode, paid from usage credits on a subscription |
+
+Claude Code changes speed only as it starts, so the next turn starts it again
+and reads the conversation anew. When it leaves fast mode off, a notice says
+why. Costs are shown at the standard prices.
+
 ## What a new session starts with
 
 A new session starts with the model and reasoning you last picked with

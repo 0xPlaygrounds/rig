@@ -213,7 +213,7 @@ Model classes (rig constants at `crates/rig-core/src/providers/anthropic/complet
 | `CacheRetention::Long` | top-level `"cache_control":{"type":"ephemeral","ttl":"1h"}`; with `with_prompt_caching()`, the base builder's tool and system markers carry `"ttl":"1h"` too | byte for byte `with_automatic_caching_1h()`. 1 h markers precede 5 min markers (check kept, `crates/rig-core/src/providers/anthropic/completion.rs`) | [AP] |
 | `ServiceTier::Auto` | `"service_tier":"auto"` | | [AS] |
 | `ServiceTier::Default` | `"service_tier":"standard_only"` | | [AS] |
-| `ServiceTier::Priority` | unsupported: no "priority only" value; `auto` uses Priority capacity only under a commitment. Also unsupported by model on A4-A7 and Fable 5.1 | the served tier is `usage.service_tier` | [AS] |
+| `ServiceTier::Priority` | `"speed":"fast"` + beta `fast-mode-2026-02-01`; unsupported on a listed model without a `fast` mode | fast mode, billed at its own prices. There is no "priority only" `service_tier`: `auto` uses Priority capacity only under a commitment | [AS] |
 | `ServiceTier::Flex` | unsupported: no flex tier | Batch is another endpoint | [AS] |
 | `verbosity` | unsupported: no verbosity knob | `effort` changes depth, not verbosity | [AM] |
 | `parallel_tool_calls: true` | omit (the default) | | [AT] |

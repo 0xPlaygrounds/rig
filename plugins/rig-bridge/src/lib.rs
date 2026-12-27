@@ -65,7 +65,7 @@ mod plugin {
     use std::time::Duration;
 
     use rig_harness::prelude::*;
-    use rig_harness::rig_core::catalog::{Catalog, ModelSpec, ReasoningSupport, Transport};
+    use rig_harness::rig_core::catalog::{Catalog, Mode, ModelSpec, ReasoningSupport, Transport};
     use rig_harness::rig_core::completion::Effort;
     use rig_harness::rig_core::providers::anthropic;
     use rig_harness::rig_core::providers::registry::{ConnectError, ProviderId};
@@ -339,6 +339,7 @@ mod plugin {
             name,
             context_window,
             reasoning,
+            fast,
         } = item;
         let reasoning = enrich_reasoning(vendor, &id, reasoning);
         let mut spec = ModelSpec::new(pid, id)
@@ -346,6 +347,11 @@ mod plugin {
             .with_reasoning(reasoning);
         spec.display_name = name.unwrap_or(spec.display_name);
         spec.context_window = context_window;
+        if fast {
+            spec.details
+                .modes
+                .insert("fast".to_owned(), Mode::default());
+        }
         enrich_limits(catalog, vendor, spec)
     }
 
@@ -396,6 +402,7 @@ mod plugin {
                 vendor: self.vendor,
                 model: spec.id.to_string(),
                 context_limit: spec.input_limit(),
+                fast: spec.details.modes.contains_key("fast"),
             }))
         }
     }

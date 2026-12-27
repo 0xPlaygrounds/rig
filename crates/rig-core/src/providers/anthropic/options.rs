@@ -242,10 +242,13 @@ fn anthropic(wire: &Messages, request: &CompletionRequest, option: SetOption<'_>
         SetOption::ServiceTier(tier) => match tier {
             ServiceTier::Auto => Mapping::Send(json!({"service_tier": "auto"})),
             ServiceTier::Default => Mapping::Send(json!({"service_tier": "standard_only"})),
-            ServiceTier::Priority => Mapping::unsupported(
-                "Anthropic has no priority-only tier; `auto` uses Priority capacity under a \
-                 commitment",
-            ),
+            // Its faster, dearer processing is a speed, not a tier.
+            ServiceTier::Priority => match spec() {
+                Some(spec) if !spec.details.modes.contains_key("fast") => {
+                    Mapping::unsupported("this model does not offer fast mode")
+                }
+                _ => Mapping::Send(json!({"speed": "fast"})),
+            },
             ServiceTier::Flex => Mapping::unsupported("Anthropic has no flex tier"),
         },
         SetOption::Verbosity(_) => Mapping::unsupported("Anthropic has no verbosity setting"),

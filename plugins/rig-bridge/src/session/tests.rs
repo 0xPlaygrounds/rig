@@ -372,6 +372,7 @@ fn at(root: &Path, harness: Scripted, limit: usize) -> (Model, Arc<Mutex<Seen>>,
         vendor: Vendor::ClaudeCode,
         model: "model-1".to_owned(),
         context_limit: Some(200_000),
+        fast: false,
     };
     (model, seen, ended)
 }
@@ -1146,6 +1147,7 @@ async fn a_cold_opening_goes_whole_within_the_limit_and_is_refused_as_an_overflo
     let (small, seen, _) = self::model(4);
     let model = Model {
         context_limit: Some(5_000),
+        fast: false,
         ..small
     };
     assert_overflow_refused(&model, &history, &seen).await;
@@ -1164,6 +1166,7 @@ async fn refused_cold(system: &str, history: &[Message], limit: u32) -> bool {
     let (model, seen, _) = model(4);
     let model = Model {
         context_limit: Some(limit),
+        fast: false,
         ..model
     };
     let outcome = reply(&model, asks(system, history))
@@ -1320,6 +1323,7 @@ async fn a_cold_opening_respects_harness_opening_prompt_bytes_cap() {
         vendor: Vendor::Antigravity,
         model: "gemini-4-neon-high".to_owned(),
         context_limit: Some(1_000_000),
+        fast: false,
         ..base
     };
 
@@ -1493,6 +1497,7 @@ where
         vendor,
         model: "model-1".to_owned(),
         context_limit: Some(200_000),
+        fast: false,
     };
     (bridge, model, starts)
 }

@@ -63,11 +63,12 @@ pub(crate) const INHERITED: &[&str] = &[
 ];
 
 /// Use the same sign-in and isolation for discovery and inference.
-fn configure(command: &mut Command, dir: &Path) {
+fn configure(command: &mut Command, dir: &Path, fast: bool) {
     let settings = json!({
         "disableAllHooks": true,
         "autoMemoryEnabled": false,
         "includeGitInstructions": false,
+        "fastMode": fast,
         "claudeMdExcludes": ["**/CLAUDE.md", "**/AGENTS.md", "**/.claude/rules/**"],
     });
     command
@@ -98,7 +99,7 @@ pub(crate) fn discover_models(
         return Vec::new();
     };
     let mut command = processes.launcher().command(program);
-    configure(&mut command, dir.path());
+    configure(&mut command, dir.path(), false);
     command.args([
         "--tools",
         "",
@@ -148,7 +149,8 @@ fn models_from_init(response: &Value) -> Vec<Listed> {
         {
             continue;
         }
-        let levels = by_id.entry(id).or_insert_with(Vec::new);
+        let (levels, fast) = by_id.entry(id).or_insert_with(|| (Vec::new(), false));
+        *fast |= model.get("supportsFastMode").and_then(Value::as_bool) == Some(true);
         if model.get("supportsEffort").and_then(Value::as_bool) != Some(false)
             && let Some(values) = model.get("supportedEffortLevels").and_then(Value::as_array)
         {
@@ -161,8 +163,9 @@ fn models_from_init(response: &Value) -> Vec<Listed> {
     }
     by_id
         .into_iter()
-        .map(|(id, levels)| Listed {
+        .map(|(id, (levels, fast))| Listed {
             reasoning: listed_reasoning(levels, None),
+            fast,
             ..Listed::id(id.to_owned())
         })
         .collect()
@@ -190,7 +193,7 @@ impl Harness for Claude {
         std::fs::write(&system_file, launch.system)
             .and_then(|()| std::fs::write(&mcp_file, servers.to_string()))
             .map_err(|why| format!("could not write the session's files: {why}"))?;
-        configure(&mut command, dir);
+        configure(&mut command, dir, launch.fast);
         command
             .arg("--include-partial-messages")
             .args(["--model", launch.model])
@@ -214,9 +217,13 @@ impl Harness for Claude {
             None => command.args(["--session-id", &uuid::Uuid::new_v4().to_string()]),
         };
         let tools = ToolChannel::mcp(entry, calls, true);
+        let fast = launch.fast;
         spawn_driver(None, command, tools, |ends| async move {
             let mut stdin = ends.stdin;
-            let mut reader = Reader::default();
+            let mut reader = Reader {
+                fast,
+                ..Reader::default()
+            };
             let mut lines = LossyLines::new(ends.stdout);
             let mut controls = ends.controls;
             let mut answering = false;
@@ -350,6 +357,8 @@ struct Reader {
     ended: Option<Result<FinishReason, ErrorReport>>,
     /// The id the program last said it saves the session under.
     session: Option<String>,
+    /// Fast mode was asked for, and whether it is on is not said yet.
+    fast: bool,
     /// Interrupt handshake state for the active turn.
     stop: StopState,
 }
@@ -384,6 +393,10 @@ enum Line {
         result: Option<String>,
         #[serde(default)]
         errors: Vec<String>,
+        #[serde(default)]
+        fast_mode_state: Option<String>,
+        #[serde(default)]
+        fast_mode_disabled_reason: Option<String>,
     },
     #[serde(other)]
     Other,
@@ -634,7 +647,21 @@ impl Reader {
                 stop_reason: reason,
                 result,
                 errors,
+                fast_mode_state,
+                fast_mode_disabled_reason,
             } => {
+                let mut events = Vec::new();
+                // Only here: a turn starts out as `on` whatever comes of it.
+                if let Some(state) = fast_mode_state
+                    && std::mem::take(&mut self.fast)
+                    && state != "on"
+                {
+                    let why = fast_mode_disabled_reason.unwrap_or(state);
+                    events.push(Event::Slow(format!(
+                        "answers at standard speed, since Claude Code has fast mode off ({why}). On a \
+                         subscription it is paid from usage credits: https://claude.ai/settings/usage"
+                    )));
+                }
                 self.streamed.clear();
                 self.input = Counted::default();
                 if is_error {
@@ -648,7 +675,8 @@ impl Reader {
                 }
                 let stopping = matches!(std::mem::take(&mut self.stop), StopState::Stopping);
                 if is_error && stopping {
-                    return vec![Event::Stopped];
+                    events.push(Event::Stopped);
+                    return events;
                 }
                 let done = if is_error {
                     let why = result.unwrap_or_else(|| errors.join("; "));
@@ -661,9 +689,10 @@ impl Reader {
                 };
                 if done.is_ok() && !self.held.is_empty() {
                     self.ended = Some(done);
-                    return Vec::new();
+                    return events;
                 }
-                vec![Event::Done(done)]
+                events.push(Event::Done(done));
+                events
             }
         }
     }
