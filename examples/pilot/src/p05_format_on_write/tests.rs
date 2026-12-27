@@ -9,19 +9,26 @@ awk 'length($0) > 10 { print \"line \" NR \" is too long\"; bad = 1 } END { exit
 /// Empties the file and fails.
 const BROKEN: &str = ": > \"$1\"\necho bad syntax\nexit 1\n";
 
+/// Writes half of the file, says so, and never ends.
+const STUCK: &str = "echo ha > \"$1\"\necho > started
+while [ ! -e never ]; do sleep 0.05; done\n";
+
 const SETTINGS: &str = "
 [format_on_write.txt]
 formatter = 'sh upper.sh'
 linter = 'sh long.sh'
 [format_on_write.x]
 formatter = 'sh broken.sh'
-linter = 'sh long.sh'";
+linter = 'sh long.sh'
+[format_on_write.y]
+formatter = 'sh stuck.sh'";
 
 fn plain(name: &str) -> Kit {
     Kit::new(name)
         .file("upper.sh", UPPER)
         .file("long.sh", LONG)
         .file("broken.sh", BROKEN)
+        .file("stuck.sh", STUCK)
 }
 
 fn kit(name: &str) -> Kit {
@@ -152,4 +159,25 @@ fn other_files_are_left_alone() {
     };
     // Free: the result is the one without the plugin.
     assert_eq!(told(kit("p05-md")), told(plain("p05-md-plain")));
+}
+
+#[test]
+fn a_stop_leaves_the_file_whole() {
+    let mut run = kit("p05-stop").start();
+    run.say("note it");
+    run.act_until(
+        "the formatter wrote half",
+        // A process may say so before it is listed.
+        |run| run.file("started").is_some() && run.processes().len() == 1,
+        |run| run.reply("own", write("a.y", "half and half")),
+    );
+    run.stop();
+    run.processes_end();
+    // Free: that it is the text before formatting.
+    assert_eq!(run.file("a.y").as_deref(), Some("half and half"));
+    assert_eq!(run.asked("own").len(), 1);
+    run.say("go on");
+    let asked = run.last_asked("own");
+    let wrote = asked.result_of("write").map(|it| it.who.as_str());
+    assert_eq!(wrote, Some("result"));
 }
