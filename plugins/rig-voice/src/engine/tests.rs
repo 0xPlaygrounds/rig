@@ -9,6 +9,7 @@ fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
         key: String::new(),
         instructions: String::new(),
         tools: Vec::new(),
+        calls: Vec::new(),
         source: Source::Wire(input.into()),
         wire_out: Some(output.into()),
         speaker: false,

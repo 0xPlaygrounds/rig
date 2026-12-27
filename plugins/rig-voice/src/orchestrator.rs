@@ -226,7 +226,7 @@ fn on_call(called: On<ToolCalled<Value>>, mut commands: Commands) {
     });
 }
 
-/// Does what the calls ask, where voice's are done.
+/// Does what the calls ask, typed or spoken to it.
 fn answer_calls(world: &mut World) {
     // As for a call: the screen the rest of a terminal frame is for stays.
     let typed = world.get_resource::<rig_tui::PendingInput>();
@@ -244,6 +244,7 @@ fn answer_calls(world: &mut World) {
         };
         let result = if me == Some(asked.agent) {
             let said = call(world, asked.agent, &asked.name, &asked.arguments);
+            crate::plugin::acted(world, asking);
             ToolResult::success(said.into())
         } else {
             ToolResult::failed(ToolExecutionError::other(
@@ -259,7 +260,7 @@ fn answer_calls(world: &mut World) {
 
 /// Does a call of the orchestrator `me`, typed or spoken to. One that asks
 /// for a rebuild has it carry on after the restart.
-pub(crate) fn call(world: &mut World, me: Entity, name: &str, arguments: &Value) -> String {
+fn call(world: &mut World, me: Entity, name: &str, arguments: &Value) -> String {
     let rebuild = (name == "run_command").then(|| rebuilds(arguments));
     let Some(asks) = rebuild.flatten() else {
         return tools::call(world, me, name, arguments);

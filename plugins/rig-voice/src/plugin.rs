@@ -5,10 +5,13 @@
 //! the call. With the provider `pipeline` there is no live model: see
 //! the `pipeline` module.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use rig_harness::prelude::*;
+use rig_harness::rig_core::calls::Step;
+use rig_harness::rig_core::message::ToolFunction;
 use rig_harness::rig_ecs::StartupSystems;
 use rig_harness::rig_ecs::prompt::system_prompt;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
@@ -221,6 +224,24 @@ struct Live {
     trace: Trace,
 }
 
+/// The steps of voice's record of calls that a later session has to know of, by id: what may
+/// have changed something or was done, and was not told. Saved, so a crash loses none.
+#[derive(Resource, Reflect, Serialize, Deserialize, Clone, Debug, Default)]
+#[reflect(opaque, Resource, Saved, Default, Clone, Serialize, Deserialize)]
+struct OpenCalls(BTreeMap<u64, Step>);
+
+/// Whether steps were kept in an earlier frame, whose end saved them, and the session waits to
+/// hear that.
+#[derive(Resource, Default)]
+struct Unconfirmed(bool);
+
+/// The session may go on with what follows from the steps it had kept.
+fn confirm_saved(world: &mut World) {
+    if std::mem::take(&mut world.resource_mut::<Unconfirmed>().0) {
+        send(world, Down::Saved);
+    }
+}
+
 /// What was said in a call while 33 worked on a turn, for its conversation
 /// once the turn ends. Saved, so a restart meanwhile loses none of it.
 #[derive(Resource, Reflect, Serialize, Deserialize, Clone, Debug, Default)]
@@ -235,7 +256,8 @@ impl Plugin for VoicePlugin {
         app.add_setting::<VoiceSettings>("voice")
             .register_type::<VoiceWanted>()
             .register_type::<VoiceTuning>()
-            .register_type::<Unwritten>();
+            .register_type::<Unwritten>()
+            .register_type::<OpenCalls>();
         if !app.is_plugin_added::<crate::MultiplexerPlugin>() {
             app.add_plugins(crate::MultiplexerPlugin);
         }
@@ -311,6 +333,10 @@ fn connect(app: &mut App) {
     app.init_resource::<VoiceWanted>()
         .init_resource::<Live>()
         .init_resource::<Unwritten>()
+        .init_resource::<OpenCalls>()
+        .init_resource::<Unconfirmed>()
+        .add_systems(First, confirm_saved)
+        .add_observer(tell_result)
         .add_systems(
             Update,
             (
@@ -479,6 +505,7 @@ fn reconcile(world: &mut World) {
             key,
             instructions,
             tools: tools::definitions(),
+            calls: world.resource::<OpenCalls>().0.values().cloned().collect(),
             source: match (&settings.wire, &settings.clip) {
                 (Some(dir), _) => Source::Wire(dir.join("operator.sock")),
                 (_, Some(clip)) => Source::Clip(clip.clone()),
@@ -707,6 +734,17 @@ fn pump(world: &mut World) {
                 );
                 send(world, Down::Note(told));
             }
+            Up::Save(steps) => {
+                let kept = &mut world.resource_mut::<OpenCalls>().0;
+                for step in steps {
+                    match step.is_open() {
+                        true => kept.insert(step.id(), step),
+                        false => kept.remove(&step.id()),
+                    };
+                }
+                world.resource_mut::<Unconfirmed>().0 = true;
+                world.resource::<Wake>().wake();
+            }
             Up::Usage(_) => {}
             Up::Problem(why) => report(world, &why),
             Up::Call {
@@ -714,31 +752,9 @@ fn pump(world: &mut World) {
                 name,
                 arguments,
             } => {
-                let arguments = serde_json::from_str::<Value>(&arguments).unwrap_or(Value::Null);
-                let given = match arguments.as_object() {
-                    Some(fields) if !fields.is_empty() => format!(" {arguments}"),
-                    _ => String::new(),
-                };
                 tell_changes(world);
                 world.resource_mut::<Live>().owes = false;
-                let began = std::time::Instant::now();
-                let output = match orchestrator::find(world) {
-                    Some(me) => orchestrator::call(world, me, &name, &arguments),
-                    None => "Agent 33 is gone.".to_owned(),
-                };
-                // Results say what is selected.
-                let selected = roster::selected(world);
-                world.resource_mut::<Live>().announced = selected;
-                let line = tools::head(output.lines().next().unwrap_or_default(), 90);
-                let did = tools::head(&format!("{name} → {line}{given}"), 240);
-                keep(world, entry(Author::rig().titled("voice"), &did));
-                let took = u64::try_from(began.elapsed().as_micros()).unwrap_or(u64::MAX);
-                world.resource::<Live>().trace.record(
-                    "tool",
-                    serde_json::json!({"id": id, "name": name, "arguments": arguments, "output": output, "took_us": took}),
-                );
-                send(world, Down::Result { id, output });
-                world.resource::<Wake>().wake();
+                ask(world, id, &name, &arguments);
             }
             // The wish stands, so the next frame opens another, briefed anew.
             Up::Expired => hang_up(world),
@@ -751,6 +767,83 @@ fn pump(world: &mut World) {
             }
         }
     }
+}
+
+/// On a tool call that the live model made: the id its session knows it by.
+#[derive(Component, Clone, Copy)]
+struct Spoken(u64);
+
+/// Has the kernel do the live model's call `id`, as one of 33: with its gates, its approval
+/// and its record of effects.
+fn ask(world: &mut World, id: u64, name: &str, arguments: &str) {
+    let refuse = |why: &str| {
+        let why = why.to_owned();
+        Down::NotRun { id, why }
+    };
+    let Some(me) = orchestrator::find(world) else {
+        return send(world, refuse("Agent 33 is gone."));
+    };
+    let Ok(name) = name.try_into() else {
+        return send(world, refuse("There is no such tool."));
+    };
+    let arguments = serde_json::from_str(arguments).unwrap_or(Value::Null);
+    let call = ToolCall::from_wire(format!("voice-{id}"), ToolFunction::new(name, arguments));
+    world.spawn((ToolRequest { call }, ForAgent(me), Spoken(id)));
+    world.resource::<Wake>().wake();
+}
+
+/// A tool of 33 did what a call asked. What it selected needs no telling: its result says it.
+pub(crate) fn acted(world: &mut World, call: Entity) {
+    if world.get::<Spoken>(call).is_some() {
+        let selected = roster::selected(world);
+        world.resource_mut::<Live>().announced = selected;
+    }
+}
+
+/// Tells the live model what came of its call, and keeps it in 33's conversation.
+fn tell_result(settled: On<Add<Settled>>, spoken: Query<(), With<Spoken>>, mut commands: Commands) {
+    let call = settled.entity;
+    if spoken.contains(call) {
+        commands.queue(move |world: &mut World| told_result(world, call));
+    }
+}
+
+fn told_result(world: &mut World, call: Entity) {
+    let (Some(&Spoken(id)), Some(request), Some(outcome)) = (
+        world.get::<Spoken>(call),
+        world.get::<ToolRequest>(call),
+        world.get::<Outcome>(call),
+    ) else {
+        return;
+    };
+    let result = outcome.tool_result();
+    let parts = result.output().as_content().iter();
+    let output = parts
+        .map(|part| part.to_text(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let function = &request.call.function;
+    let (name, arguments) = (function.name.to_string(), function.arguments.clone());
+    let given = match arguments.is_empty() {
+        true => String::new(),
+        false => format!(" {}", Value::Object(arguments.clone())),
+    };
+    let line = tools::head(output.lines().next().unwrap_or_default(), 90);
+    let did = tools::head(&format!("{name} → {line}{given}"), 240);
+    keep(world, entry(Author::rig().titled("voice"), &did));
+    world.resource::<Live>().trace.record(
+        "tool",
+        serde_json::json!({"id": id, "name": name, "arguments": arguments, "output": output}),
+    );
+    let ran = world.get::<Started>(call).is_some() && !result.is_refused() && !result.is_skipped();
+    send(
+        world,
+        match ran {
+            true => Down::Result { id, output },
+            false => Down::NotRun { id, why: output },
+        },
+    );
+    world.resource::<Wake>().wake();
 }
 
 /// What a note to the model starts with, so it is not taken for speech.

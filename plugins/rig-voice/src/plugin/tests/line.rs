@@ -62,6 +62,9 @@ fn what_is_said_is_kept_in_order_and_survives_a_restart() -> Result<(), String> 
     let (mut app, _, me) = on_call(true, &store)?;
     live(&mut app, Up::Heard("how is the build".into()))?;
     live(&mut app, calls("list_agents", json!({})))?;
+    // A model speaks of a result once it has it.
+    app.update();
+    app.update();
     live(&mut app, Up::Said("all green".into()))?;
     live(&mut app, Up::Heard("thanks".into()))?;
     let before = said(app.world(), me);
@@ -299,5 +302,110 @@ fn the_live_model_is_told_what_33_is_then_how_to_speak() -> Result<(), String> {
         "{text}"
     );
     assert!(!text.contains("You are a tester."), "{text}");
+    Ok(())
+}
+
+/// What a call did, and its model was not told, is known to the next session, also after a
+/// crash. The session goes on only once that is saved.
+#[test]
+fn an_untold_call_outlives_its_session() -> Result<(), String> {
+    use rig_harness::rig_core::calls::{Act, Approval, Asked, Calls, End, Habits, Kind};
+    use std::time::Duration;
+
+    let now = Duration::ZERO;
+    let mut record = Calls::new(Habits::default());
+    let asked = Asked {
+        reply: 1,
+        call: "c1".into(),
+        tool: "new_agent".into(),
+        args: json!({"name": "Ada"}),
+        quotes: None,
+    };
+    let id = record.asked(now, asked, Kind::changes(Approval::NotNeeded));
+    let saves = |record: &mut Calls| match record.next(now) {
+        Some(Act::Save(steps)) => Ok(steps),
+        other => Err(format!("{other:?}")),
+    };
+    let saved = |app: &App| {
+        let downs = app.world().resource::<Line>().1.lock();
+        downs.is_ok_and(|downs| downs.try_iter().any(|down| matches!(down, Down::Saved)))
+    };
+    let store = MemoryStore::default();
+    let (mut app, _, _) = on_call(true, &store)?;
+    live(&mut app, Up::Heard("make an agent".into()))?;
+    live(&mut app, Up::Save(saves(&mut record)?))?;
+    assert!(!saved(&app), "not before the frame is saved");
+    app.update();
+    assert!(saved(&app));
+    drop(app);
+
+    // The program ended while it ran: nobody knows.
+    let (mut app, _, _) = on_call(false, &store)?;
+    let kept = |app: &App| {
+        app.world()
+            .resource::<OpenCalls>()
+            .0
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let mut next = Calls::restored(Habits::default(), kept(&app), now);
+    let facts = next.facts(now).join(" ");
+    assert!(
+        facts.contains("Ada") && facts.contains("unknown"),
+        "{facts}"
+    );
+
+    // Its result came, and the model of the first session is told: nothing is left to say.
+    record.saved();
+    assert!(matches!(record.next(now), Some(Act::Run(_))));
+    assert!(
+        record
+            .ended(now, id, End::Done("Agent 3 is Ada.".into()))
+            .is_ok()
+    );
+    live(&mut app, Up::Save(saves(&mut record)?))?;
+    let mut next = Calls::restored(Habits::default(), kept(&app), now);
+    assert!(next.facts(now).join(" ").contains("Agent 3 is Ada."));
+    live(&mut app, Up::Save(saves(&mut next)?))?;
+    assert!(kept(&app).is_empty());
+    Ok(())
+}
+
+/// A call that is spoken goes through the kernel, with its gates: one that a gate denies is not
+/// run, and the live model is told that.
+#[test]
+fn a_spoken_call_is_gated_as_a_typed_one() -> Result<(), String> {
+    fn deny(mut calls: Query<(&ToolRequest, &mut Decision), ReadyToStart>) {
+        for (request, mut decision) in &mut calls {
+            if request.call.function.name.as_str() == "new_agent" {
+                decision.decide(
+                    Decider::plugin("guard"),
+                    Outcome::refused("Not on this line."),
+                );
+            }
+        }
+    }
+    let (mut app, _, me) = on_call(true, &MemoryStore::default())?;
+    app.add_systems(AgentPass, deny.in_set(Stage::Gate));
+    let agents = |app: &mut App| {
+        let world = app.world_mut();
+        world.query::<&Agent>().iter(world).count()
+    };
+    let before = agents(&mut app);
+    live(&mut app, calls("new_agent", json!({"name": "Ada"})))?;
+    for _ in 0..4 {
+        app.update();
+    }
+    assert_eq!(agents(&mut app), before);
+    let downs = app.world().resource::<Line>().1.lock();
+    let downs: Vec<_> = downs
+        .map(|downs| downs.try_iter().collect())
+        .unwrap_or_default();
+    let refused = |down: &Down| matches!(down, Down::NotRun { id: 1, why } if why.contains("Not on this line"));
+    assert!(downs.iter().any(refused), "{downs:?}");
+    assert!(!downs.iter().any(|down| matches!(down, Down::Result { .. })));
+    // It is kept in the conversation of 33.
+    assert!(said(app.world(), me).contains("new_agent"));
     Ok(())
 }

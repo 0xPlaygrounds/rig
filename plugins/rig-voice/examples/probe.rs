@@ -33,6 +33,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             with your tools, then confirm in a few words."
             .to_owned(),
         tools,
+        calls: Vec::new(),
         source: Source::Clip(clip.into()),
         wire_out: None,
         speaker: std::env::var_os("PROBE_SPEAKER").is_some(),
@@ -52,6 +53,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for event in &session.up {
         println!("{:6.2}s {event:?}", started.elapsed().as_secs_f32());
         match event {
+            // Nothing is kept here.
+            Up::Save(_) => session.send(Down::Saved),
             Up::Call { id, .. } => session.send(Down::Result {
                 id,
                 output: "done".to_owned(),

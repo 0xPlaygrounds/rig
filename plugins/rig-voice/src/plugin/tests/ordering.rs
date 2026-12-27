@@ -58,14 +58,15 @@ fn a_voice_burst_targets_the_screen_at_each_call() -> Result<(), String> {
             })
             .map_err(|error| error.to_string())?;
     }
-    app.update();
-    let results: Vec<_> = answers
-        .try_iter()
-        .filter_map(|event| match event {
+    let mut results = Vec::new();
+    // The kernel gates each, does them in their order in one frame, and settles them after.
+    for _ in 0..4 {
+        app.update();
+        results.extend(answers.try_iter().filter_map(|event| match event {
             Down::Result { id, output } => Some((id, output)),
             _ => None,
-        })
-        .collect();
+        }));
+    }
     assert_eq!(
         results.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
         [7, 8, 9, 10, 11]

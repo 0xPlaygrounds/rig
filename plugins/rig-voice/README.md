@@ -352,8 +352,8 @@ The session's `voice` directory holds:
   with the loudness; `levels` every five seconds (frames, how many were sent,
   peak and mean loudness: what to choose `gate` from); `person_started`,
   `person_stopped`, `reply_started`, `reply_sounded` and `reply_ended` for
-  latency; `heard` and `said`; `call`, `tool` (arguments, the result, how long
-  it took), `result_sent` (each time the model is told what came of a call) and
+  latency; `heard` and `said`; `call`, `tool` (arguments and the result),
+  `result_sent` (each time the model is told what came of a call) and
   `result_unconfirmed` (told twice, and nothing shows that it was heard); `note_sent`; `usage` where the machine reports
   it; `problem`; `session_over`; and `wire_startup`, `wire_sent` and
   `wire_received`, the provider's frames without their audio, which hold its
@@ -372,7 +372,9 @@ does not record websockets, so it shows nothing of a live session.
 - `engine.rs`: one live session on its own thread, generic over rig-core's
   `LiveMachine<Link = LiveSocket>` machines. It gates the microphone by loudness, closes it while the
   speaker sounds, plays replies, hands tool calls to its holder, and passes
-  notes to the model once it is silent.
+  notes to the model once it is silent. Its record of calls
+  (`rig_core::calls`) says when a call may run, one after the other, and when
+  the model can hear what came of it.
 - `multiplexer.rs`: the numbered top-level agents: addressing, creation, selection, dispatch and the bar.
 - `menu.rs`: the table of commands, the Ctrl+B list and what it asks next.
 - `roster.rs`: saved numbers, open questions, status and the `/agent` command.
@@ -380,7 +382,9 @@ does not record websockets, so it shows nothing of a live session.
 - `tools.rs`: 33's own tools, on a call or not.
 - `pipeline.rs`: talking with no live model: its thread, the two services and
   what is read aloud; `sentences.rs` cuts an answer into what is said.
-- `plugin.rs`: settings, `/voice`, the key, and what joins a call to 33.
+- `plugin.rs`: settings, `/voice`, the key, and what joins a call to 33. A
+  spoken tool call is a `ToolRequest` of 33, like one it makes when typed to.
+  What the live model was not told of its calls is saved, for the next session.
 - `trace.rs`: the debug trace.
 - `audio.rs`: the default microphone and speaker through `cpal`.
 - `examples/probe.rs` speaks a clip to one provider and prints what it heard,

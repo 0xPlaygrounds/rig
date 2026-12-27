@@ -10,7 +10,7 @@ use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use futures::future::{Either, select};
-use rig_harness::rig_core::calls::{Act, Approval, Asked, Calls, End, Kind};
+use rig_harness::rig_core::calls::{Act, Approval, Asked, Calls, End, Habits, Kind, Step};
 use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::http_client::{NoBody, Request};
 use rig_harness::rig_core::link::socket::Sockets;
@@ -104,6 +104,8 @@ pub struct Config {
     pub key: String,
     pub instructions: String,
     pub tools: Vec<ToolDefinition>,
+    /// The calls of earlier sessions that their models were not told the end of.
+    pub calls: Vec<Step>,
     pub source: Source,
     /// Play replies on a speaker (ignored on a wire).
     pub speaker: bool,
@@ -146,6 +148,9 @@ pub enum Up {
         name: String,
         arguments: String,
     },
+    /// Keep these steps of the record of calls, each in place of an earlier one of its id,
+    /// then answer [`Down::Saved`]. Nothing that follows from them is done before.
+    Save(Vec<Step>),
     /// Cumulative usage, as the provider reports it.
     Usage(String),
     /// The provider refused something; the session goes on.
@@ -164,6 +169,13 @@ pub enum Down {
         id: u64,
         output: String,
     },
+    /// The call was not run, and why.
+    NotRun {
+        id: u64,
+        why: String,
+    },
+    /// What [`Up::Save`] held is kept.
+    Saved,
     /// Text for the model that the person did not say, such as what they
     /// typed or news of an agent's turn. The model answers it aloud.
     Note(String),
@@ -289,9 +301,16 @@ async fn dial(
     downs: &Receiver<Down>,
     tell: &impl Fn(Up),
 ) -> Result<Over, String> {
+    let mut calls = Calls::restored(Habits::default(), config.calls.clone(), Duration::ZERO);
+    let facts = calls.facts(Duration::ZERO);
+    let mut instructions = config.instructions.clone();
+    if !facts.is_empty() {
+        instructions += "\n\nOf your calls before this session, tell the person if it matters:\n";
+        instructions += &facts.join("\n");
+    }
     let setup = LiveSetup {
         model: config.model.clone(),
-        instructions: config.instructions.clone(),
+        instructions,
         voice: config.voice.clone().map(VoiceId::Named),
         tools: config.tools.clone(),
         extra: session_extra(config.provider, config.turn_detection.as_ref()),
@@ -304,17 +323,17 @@ async fn dial(
             let dial = provider
                 .realtime_socket(&config.model)
                 .map_err(|e| text(&e))?;
-            converse(Realtime::new(setup), dial, config, io, downs, tell).await
+            converse(Realtime::new(setup), dial, calls, config, io, downs, tell).await
         }
         Provider::Gemini => {
             let dial = GeminiConfig::new(config.key.clone()).live_socket();
             let dial = dial.map_err(|e| text(&e))?;
-            converse(GeminiLive::new(setup), dial, config, io, downs, tell).await
+            converse(GeminiLive::new(setup), dial, calls, config, io, downs, tell).await
         }
         Provider::Xai => {
             let provider = OpenAIConfig::with_key(&xai::DIALECT, config.key.clone());
             let dial = xai::live::socket(&provider, &config.model).map_err(|e| text(&e))?;
-            converse(xai::live::new(setup), dial, config, io, downs, tell).await
+            converse(xai::live::new(setup), dial, calls, config, io, downs, tell).await
         }
     }
 }
@@ -629,6 +648,7 @@ impl Burst {
 async fn converse<M>(
     machine: M,
     dial: Request<NoBody>,
+    mut calls: Calls,
     config: &Config,
     io: &mut Io,
     downs: &Receiver<Down>,
@@ -642,7 +662,7 @@ where
         machine.input_format().rate(),
         machine.output_format().rate(),
     );
-    let habits = machine.capabilities().habits;
+    calls.set_habits(machine.capabilities().habits);
     let frame_len = (u64::from(input_rate) * FRAME_MS / 1000) as usize;
     let clock = Instant::now();
     let mut session =
@@ -659,9 +679,6 @@ where
         ((false, false), Levels::default(), Duration::ZERO);
     let mut sounded = true;
     let mut next_frame = None::<Duration>;
-    // What became of each call, by the id the holder knows it by, too. It is not kept: a
-    // session starts anew after a restart.
-    let mut calls = Calls::new(habits);
     // The gate: when it was last loud, and the frames from just before it.
     let (mut loud_at, mut recent) = (None::<Duration>, VecDeque::<Vec<u8>>::new());
     // When the speaker last held something, for the echo that follows it.
@@ -709,6 +726,13 @@ where
                             .ended(now, id, End::Done(output))
                             .map_err(|e| failed(&e))?;
                     }
+                    Ok(Down::NotRun { id, why }) => {
+                        (settled_at, active_at) = (now, now);
+                        calls
+                            .ended(now, id, End::NotRun(why))
+                            .map_err(|e| failed(&e))?;
+                    }
+                    Ok(Down::Saved) => calls.saved(),
                     Ok(Down::Note(note)) => notes.push_back(note),
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
                         if !stopping {
@@ -903,6 +927,7 @@ where
                         reads: crate::tools::reads(&name),
                         // They all work on the one screen.
                         lane: Some("rig".to_owned()),
+                        // The kernel's gates ask, once the call is one of its own.
                         ..Kind::changes(Approval::NotNeeded)
                     };
                     let asked = Asked {
@@ -945,7 +970,7 @@ where
         }
         while let Some(act) = calls.next(now) {
             match act {
-                Act::Save(_) => calls.saved(),
+                Act::Save(steps) => tell(Up::Save(steps)),
                 Act::Run(permit) => tell(Up::Call {
                     id: permit.id(),
                     name: permit.tool().to_owned(),

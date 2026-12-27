@@ -70,6 +70,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map_err(|_| format!("set {}", provider.key_env()))?,
         instructions: instructions(&persona),
         tools: vec![done],
+        calls: Vec::new(),
         source: Source::Wire(dir.join("caller.sock")),
         wire_out: Some(operator),
         speaker: false,
@@ -95,6 +96,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for event in &session.up {
         println!("{} {event:?}", now_ms());
         match event {
+            // Nothing is kept here.
+            Up::Save(_) => session.send(Down::Saved),
             Up::Listening => session.send(Down::Note("Begin now. Speak the first request.".into())),
             Up::Heard(text) => trace.record("heard", json!({"text":text})),
             Up::Said(text) => trace.record("said", json!({"text":text})),
