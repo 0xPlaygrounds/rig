@@ -13,8 +13,6 @@ use rig_harness_test_support::{
 use super::*;
 use crate::test_support::need;
 
-type Scripted = Model<MockScript, MockRuntime>;
-
 /// A model whose route has no fast mode.
 struct Slow(ErasedHandler);
 
@@ -37,7 +35,7 @@ impl Serve for Slow {
     }
 }
 
-fn slow(model: &Scripted) -> Option<Connection> {
+fn slow(model: &Model<MockScript, MockRuntime>) -> Option<Connection> {
     let mut connection = connect(model)?;
     connection.handler = Handler(ErasedHandler::new(Slow(connection.handler.0)));
     Some(connection)
@@ -62,7 +60,13 @@ fn command(app: &mut App, agent: Entity, line: &str) -> String {
         .unwrap_or_default()
 }
 
-fn turn(app: &mut App, wakes: &Receiver<()>, agent: Entity, model: &Scripted, requests: usize) {
+fn turn(
+    app: &mut App,
+    wakes: &Receiver<()>,
+    agent: Entity,
+    model: &Model<MockScript, MockRuntime>,
+    requests: usize,
+) {
     let hello = Deliver::new(agent, "hello", DeliveryMode::Steer);
     app.world_mut().trigger(hello);
     run_until(app, wakes, |world| {

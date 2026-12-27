@@ -9,7 +9,6 @@
 
 use rig_core::completion::{CompletionRequest, GenerationOptions, ServiceTier};
 use rig_core::effect::EffectKind;
-use rig_core::serve::Serve as _;
 use rig_harness::prelude::*;
 
 /// Adds `/fast`; with the `tui` feature the status line says `fast` while it
