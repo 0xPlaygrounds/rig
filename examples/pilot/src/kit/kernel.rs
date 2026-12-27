@@ -71,6 +71,8 @@ struct Screen {
     streams: BTreeMap<String, String>,
     /// How each turn ended, by agent.
     turns: Vec<(String, String)>,
+    /// How many of them the transcript has.
+    turns_told: usize,
     used: BTreeMap<String, (u64, u64)>,
 }
 
@@ -142,8 +144,6 @@ fn on_ended(
         TurnOutcome::Stopped(stop) => format!("stopped: {}", stop.cause()),
     };
     let agent = name_of(&screen, &agents, agent);
-    screen.desk.log(format!("the turn of {agent} ended, {how}"));
-    screen.streams.remove(&agent);
     screen.turns.push((agent, how));
 }
 
@@ -184,6 +184,13 @@ fn on_frame(
             .desk
             .log(format!("the user sees {agent} say: {text}"));
     }
+    // After the last words of its reply.
+    let screen = &mut *screen;
+    for (agent, how) in screen.turns.iter().skip(screen.turns_told) {
+        (screen.desk).log(format!("the turn of {agent} ended, {how}"));
+        screen.streams.remove(agent);
+    }
+    screen.turns_told = screen.turns.len();
     for notice in notices.read() {
         let level = match notice.level {
             NoticeLevel::Info => "",
@@ -301,6 +308,7 @@ impl Kernel {
             input: String::new(),
             streams: BTreeMap::new(),
             turns: Vec::new(),
+            turns_told: 0,
             used: BTreeMap::new(),
         })
         .set_error_handler(say_error)
@@ -367,9 +375,10 @@ impl Kernel {
         } else {
             self.app.update();
         }
+        // Before the handlers run that the frame started.
+        self.look();
         pools::drain();
         self.desk.sweep();
-        self.look();
         if let Some(exit) = self.app.should_exit() {
             let world = self.app.world();
             let refused = world.get_resource::<Refused>().map(|why| why.0.clone());

@@ -217,6 +217,73 @@ fn someone_outside_is_asked_and_answers() {
 }
 
 #[test]
+fn ticks_and_a_note_answer_a_question_of_several() {
+    let ask = |app: &mut App| {
+        let open = |In(args): In<NoArgs>, mut commands: Commands| {
+            let ask = ["a", "b", "c"].iter().fold(Ask::new("Which?"), |ask, id| {
+                ask.with(Choice::new(*id, format!("file {id}")).checked())
+            });
+            let ask = ask.multiple().free_text();
+            commands.spawn((ask, ForAgent(args.agent)));
+        };
+        let told = |answered: On<Add<Outcome>>,
+                    asks: Query<&Outcome, With<Ask>>,
+                    mut notices: MessageWriter<Notice>| {
+            if let Some(answer) = asks.get(answered.entity).ok().and_then(Answer::of) {
+                let note = answer.text.unwrap_or_default();
+                let said = format!("{} ({note})", answer.choices.join("+"));
+                notices.write(Notice::info(None, said));
+            }
+        };
+        app.add_command("which", "Asks.", open).add_observer(told);
+    };
+    let mut run = Kit::new("kit-ticks").setup(ask).start();
+    run.say("/which");
+    assert!(run.question().choices.iter().all(|choice| choice.ticked));
+    run.tick("file b", false);
+    assert!(run.question().says("[ ] file b"));
+    run.confirm("keep it");
+    assert_eq!(run.told("a+c (keep it)"), 1);
+    run.say("/which");
+    run.tick("file a", false);
+    run.tick("file a", true);
+    run.confirm("");
+    assert_eq!(run.told("a+b+c ()"), 1);
+}
+
+#[test]
+fn results_ends_and_reports_are_held_too() {
+    let report = |app: &mut App| {
+        let send = |In(args): In<NoArgs>, mut commands: Commands| {
+            let report = Deliver::new(args.agent, "found it", DeliveryMode::Inform);
+            commands.trigger(report.with_author(Author::plugin("scout")));
+        };
+        app.add_command("report", "Reports.", send);
+    };
+    let checks = Companion::holds("checks", What::Results("shell"), Until::Millis(500));
+    let lingers = Companion::holds("lingers", What::Ends, Until::Millis(500));
+    let keeps = Companion::holds("keeps", What::Reports, Until::Stopped);
+    let kit = Kit::new("kit-more-holds").setup(report);
+    let kit = kit.with(checks).with(lingers).with(keeps.only_for(MAIN));
+    let mut run = kit.start();
+    run.say("go");
+    run.reply("own", shell("ls"));
+    run.finish("shell", "a b");
+    assert_eq!(run.waiting("own"), 0);
+    run.wait_until(2, "the result is let go", |run| run.waiting("own") == 1);
+    run.reply("own", Reply::says("done"));
+    assert!(run.busy());
+    run.wait(1);
+    assert_eq!(run.turns(), ["answered"]);
+    run.say("/report");
+    run.wait(60);
+    assert_eq!(count(&run.conversation(), "found it"), 0);
+    run.stop();
+    assert_eq!(count(&run.conversation(), "found it"), 1);
+    assert_eq!(run.asked("own").len(), 2);
+}
+
+#[test]
 fn a_killed_app_and_one_that_quit_start_again() {
     let mut run = Kit::new("kit-restart").start();
     run.will(
@@ -287,5 +354,11 @@ fn the_same_run_has_the_same_transcript() {
     };
     let first = story();
     assert_eq!(first, story());
-    assert!(first.contains("the user, to main: go") && first.contains("ended, answered"));
+    let places = [
+        "the user, to main: go",
+        "sees main say: done",
+        "ended, answered",
+    ];
+    let places = places.map(|text| first.find(text));
+    assert!(places.iter().all(Option::is_some) && places.is_sorted());
 }

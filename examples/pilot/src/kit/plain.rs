@@ -26,7 +26,9 @@ impl fmt::Display for Line {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.who.as_str() {
             "call" => write!(f, "call {}", self.call),
-            "result" | "failed" => write!(f, "{} of {}: {}", self.who, self.call, self.text),
+            "result" | "failed" => {
+                write!(f, "{} of {}: {}", self.who, self.call, self.text.trim_end())
+            }
             who => write!(f, "{who}: {}", self.text),
         }
     }
