@@ -19,11 +19,11 @@ use std::path::Path;
 use bevy_ecs::system::{In, IntoSystem};
 use bevy_tasks::{IoTaskPool, TaskPool};
 use rig_harness::prelude::{
-    Added, Admitted, AgentPass, App, AppPerCallExt, Attachment, Author, AuthorKind, Commands,
-    Component, Decider, Decision, Effect, Entity, EntityEvent, ForAgent, HoldOf, Incoming, Insert,
-    IntoScheduleConfigs, MessagePart, MessageWriter, Name, Notice, On, Outcome, PerCallShell,
-    Plugin, PrepareSystems, ProjectRoot, ProjectWorkspace, Query, Recalled, Remove, Res, Running,
-    Started, StopReached, SystemSet, ToolOptions, Wake, Without, WorkDir, blocking,
+    Added, Admitted, AgentPass, App, AppPerCallExt, AppToolsExt, Attachment, Author, AuthorKind,
+    Commands, Component, Decider, Decision, Effect, Entity, EntityEvent, ForAgent, HoldOf,
+    Incoming, Insert, IntoScheduleConfigs, MessagePart, MessageWriter, Name, Notice, On, Outcome,
+    PerCallShell, Plugin, PrepareSystems, ProjectRoot, ProjectWorkspace, Query, Recalled, Remove,
+    Res, Running, Started, StopReached, SystemSet, ToolOptions, Wake, Without, WorkDir, blocking,
 };
 #[cfg(feature = "tui")]
 use rig_harness::prelude::{ResMut, Tool};
@@ -102,7 +102,9 @@ pub struct ShellTool;
 impl Plugin for ShellTool {
     fn build(&self, app: &mut App) {
         let shell = PerCallShell::new(Shell::default(), app.world_mut());
-        app.add_tool_per_call(shell, ToolOptions::default());
+        app.add_tool_per_call(shell, ToolOptions::default())
+            // Its command is killed with the call.
+            .stops_at_once(Shell::NAME);
         #[cfg(feature = "tui")]
         add_look(app, Shell::NAME, looks::shell);
     }

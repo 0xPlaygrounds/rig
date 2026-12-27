@@ -320,12 +320,12 @@ pub struct Unsent {
 const INBOX_MARK: &str = "rig.inbox";
 
 /// On a message in its agent's inbox: its `rig.inbox` aside.
-#[derive(Component, Clone, Copy, Debug)]
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct InboxMark(AsideId);
 
 /// Marks `message` kept in the inbox of the agent whose `conversation` it
 /// is, after the last entry.
-fn mark(conversation: &mut Conversation, message: &Incoming) -> InboxMark {
+pub(crate) fn mark(conversation: &mut Conversation, message: &Incoming) -> InboxMark {
     let after = conversation.entries().next_back().map(|entry| entry.id);
     let value = serde_json::to_value(message).unwrap_or_default();
     let aside = Aside::new(INBOX_MARK, Author::rig(), value).after(after);

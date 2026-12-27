@@ -306,7 +306,8 @@ fn fork_now(world: &mut World, from: Entity, point: ForkPoint) -> Result<Entity,
     let measured = world.get::<LastUsage>(from).filter(|_| whole).cloned();
     let key = CacheKey(CacheKey::of(world.get::<CacheKey>(from), &id).to_owned());
     let connection = world.get::<Connection>(from).cloned();
-    let conversation = Conversation(copy.conversation);
+    let mut conversation = Conversation(copy.conversation);
+    super::calls::disown(&mut conversation);
     let empty = conversation.messages().is_empty();
     let mut spawned = world.spawn((Agent::new(), to.clone(), conversation));
     for (component, value) in &saved {

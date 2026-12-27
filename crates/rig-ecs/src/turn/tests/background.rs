@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::{Agent, StopReached};
+use crate::tools::{Keyed, ToolDef};
 use crate::turn::BackgroundResult;
 
 #[test]
@@ -561,4 +562,364 @@ fn a_held_call_left_behind_starts_only_when_released() {
         .despawn_related::<crate::stage::Holds>();
     h.run_until_started(1);
     assert_eq!(h.started_ids(), ["a"]);
+}
+
+/// The report of the first call waits in the inbox while the model, which has not read it,
+/// asks for the same again. That is no wish of its own, and does not run.
+#[test]
+fn a_repeat_the_model_makes_before_it_read_the_report_does_not_run() {
+    let again = |id: &str| {
+        vec![
+            MockStreamEvent::tool_call(id, "step", serde_json::json!({"pay": 10})),
+            MockStreamEvent::final_response_with_default_usage(),
+        ]
+    };
+    let model = Model::from_stream_turns([
+        again("c1"),
+        again("c2"),
+        text_turn("done"),
+        again("c3"),
+        text_turn("done again"),
+    ]);
+    let mut h = need!(TurnHarness::new(&model));
+    h.start_first("pay");
+    h.deliver("and hurry", DeliveryMode::Steer);
+    h.run_until(|world| {
+        let asks = |entity: EntityRef| {
+            let request = entity.get::<ToolRequest>();
+            request.is_some_and(|request| request.call.id.wire() == "c2")
+        };
+        world.iter_entities().any(asks)
+    });
+    h.finish_started(0, "paid once");
+    h.run_until_ended();
+    assert_eq!(h.started_ids(), ["c1"]);
+    let said = h.saved_text("c2");
+    assert!(said.is_some_and(|said| said.contains("did nothing new")));
+    // Once both are read, one more is a wish.
+    h.deliver("pay again", DeliveryMode::Steer);
+    h.run_until_started(2);
+    assert_eq!(h.started_ids(), ["c1", "c3"]);
+}
+
+/// A tool that takes a key: the model is offered it, the tool never sees it, and an equal call
+/// in a later reply runs only with the key of the latest, however surely the first was read.
+#[test]
+fn a_keyed_tool_runs_again_only_for_its_key() {
+    let asks = |id: &str, args: serde_json::Value| {
+        vec![
+            MockStreamEvent::tool_call(id, "step", args),
+            MockStreamEvent::final_response_with_default_usage(),
+        ]
+    };
+    let plain = || serde_json::json!({"pay": 10});
+    let quoting = |key: &str| serde_json::json!({"pay": 10, "rig_after": key});
+    let model = Model::from_stream_turns([
+        asks("c1", plain()),
+        asks("c2", plain()),
+        asks("c3", quoting("k1")),
+        asks("c4", quoting("k1")),
+        text_turn("done"),
+    ]);
+    let mut h = need!(TurnHarness::new(&model));
+    let world = h.app.world_mut();
+    let tools: Vec<Entity> = world
+        .query_filtered::<Entity, With<ToolDef>>()
+        .iter(world)
+        .collect();
+    for tool in tools {
+        let mut tool = world.entity_mut(tool);
+        if let Some(mut def) = tool.get_mut::<ToolDef>() {
+            let schema = serde_json::json!({"type": "object", "additionalProperties": true});
+            Arc::make_mut(&mut def.0).parameters = schema;
+        }
+        tool.insert(Keyed);
+    }
+    h.start_first("pay");
+    h.finish_started(0, "paid once");
+    h.run_until_started(2);
+    assert_eq!(h.started_ids(), ["c1", "c3"]);
+    let said = h.saved_text("c1");
+    assert!(said.is_some_and(|said| said.contains("key: k1")));
+    let seen = h.app.world().get::<ToolRequest>(need!(h.started_entity(1)));
+    let seen = seen.map(|request| serde_json::json!(request.call.function.arguments));
+    assert_eq!(seen, Some(plain()));
+    h.finish_started(1, "paid twice");
+    h.run_until_ended();
+    assert_eq!(h.started_ids(), ["c1", "c3"], "a key counts once");
+    // The conversation keeps what the model quoted, and the request offers it.
+    let kept = serde_json::to_string(
+        &h.app
+            .world()
+            .get::<Conversation>(h.agent)
+            .map(|it| it.messages()),
+    );
+    assert!(kept.is_ok_and(|kept| kept.contains("rig_after")));
+    let offered = model.requests().last().map(|request| {
+        let tools = request.tools.iter();
+        tools
+            .map(|tool| tool.parameters.to_string())
+            .collect::<String>()
+    });
+    assert!(offered.is_some_and(|tools| tools.contains("rig_after")));
+}
+
+/// Nobody knows what became of a call that takes longer than it may. The model is told so and
+/// goes on, and a late end is told too, once.
+#[test]
+fn an_overdue_call_is_unknown_and_its_late_end_is_told() {
+    use crate::limit::TimeLimit;
+    use bevy_time::TimeUpdateStrategy::ManualDuration;
+
+    // In a reply that waits for it, and once it is in the background.
+    for steered in [false, true] {
+        let model = Model::from_stream_turns([
+            step_turn(&["c1"]),
+            text_turn("going on"),
+            text_turn("nobody knows"),
+            text_turn("it was done"),
+        ]);
+        let mut h = need!(TurnHarness::new(&model));
+        let world = h.app.world_mut();
+        let mut tools = world.query_filtered::<Entity, With<ToolDef>>();
+        let tools: Vec<Entity> = tools.iter(world).collect();
+        for tool in tools {
+            let limit = TimeLimit(Duration::from_secs(9));
+            world.entity_mut(tool).insert(limit);
+        }
+        h.app.insert_resource(ManualDuration(Duration::ZERO));
+        h.start_first("start work");
+        if steered {
+            h.deliver("and hurry", DeliveryMode::Steer);
+            h.run_until_ended();
+        }
+        let world = h.app.world_mut();
+        let mut time = world.resource_mut::<bevy_time::Time<bevy_time::Virtual>>();
+        time.set_max_delta(Duration::from_secs(60));
+        h.app
+            .insert_resource(ManualDuration(Duration::from_secs(10)));
+        h.app.update();
+        h.app.insert_resource(ManualDuration(Duration::ZERO));
+        let agent = h.agent;
+        let unknown = |h: &TurnHarness| {
+            let answered = h
+                .saved_text("c1")
+                .is_some_and(|text| text.contains("unknown"));
+            answered || conversation_mentions(h.app.world(), agent, "unknown")
+        };
+        for _ in 0..200 {
+            h.app.update();
+            if unknown(&h) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(unknown(&h), "steered: {steered}");
+        h.finish_started(0, "done after all");
+        h.run_until(|world| conversation_mentions(world, agent, "done after all"));
+        assert_eq!(h.count_user_text("done after all"), 1);
+    }
+}
+
+/// Makes the tool `name` of `h` a keyed one.
+fn key(h: &mut TurnHarness, name: &str) {
+    let world = h.app.world_mut();
+    let mut tools = world.query::<(Entity, &ToolDef)>();
+    let named = |(tool, def): (Entity, &ToolDef)| (def.0.name == *name).then_some(tool);
+    if let Some(tool) = tools.iter(world).find_map(named) {
+        world.entity_mut(tool).insert(Keyed);
+    }
+}
+
+fn asks(id: &str, tool: &str, args: serde_json::Value) -> Vec<MockStreamEvent> {
+    vec![
+        MockStreamEvent::tool_call(id, tool, args),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]
+}
+
+/// What is asked for last lands last, also when the first change outlived its reply. One that
+/// was given up holds nothing back.
+#[test]
+fn a_change_of_a_keyed_tool_waits_for_the_one_left_running() {
+    for overdue in [false, true] {
+        let set = |at: u64| serde_json::json!({ "at": at });
+        let model = Model::from_stream_turns([
+            asks("c1", "step", set(5)),
+            asks("c2", "step", set(6)),
+            text_turn("both are under way"),
+            text_turn("heard of one"),
+            text_turn("heard of the other"),
+        ]);
+        let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
+        key(&mut h, "step");
+        h.start_first("start work");
+        h.run_until_ended();
+        h.app.update();
+        assert_eq!(h.started_ids(), ["c1"]);
+        if overdue {
+            let first = need!(h.started_entity(0));
+            h.app
+                .world_mut()
+                .entity_mut(first)
+                .insert(crate::limit::Overdue);
+        } else {
+            h.finish_started(0, "c1 ok");
+        }
+        h.run_until_started(2);
+        assert_eq!(h.started_ids(), ["c1", "c2"]);
+    }
+}
+
+/// A stop does not undo what a tool did. Its call goes on, and the model reads how it ended
+/// without being woken for it. Only a tool that says so is dropped at once.
+#[test]
+fn a_stopped_change_that_ends_after_all_is_told() {
+    let tools = [(true, true), (true, false), (false, true)];
+    for ((goes_on, keyed), left) in tools.into_iter().flat_map(|it| [(it, false), (it, true)]) {
+        let mut turns = vec![asks("s1", "slow", serde_json::json!({"n": 1}))];
+        turns.extend(left.then(|| text_turn("goes on")));
+        turns.push(text_turn("heard"));
+        let before = turns.len() - 1;
+        let model = Model::from_stream_turns(turns);
+        let (release, released) = async_channel::bounded(1);
+        let mut h = need!(with_patience(&model, left.then_some(Duration::ZERO)));
+        h.app.add_tool(Slow(released));
+        if keyed {
+            key(&mut h, "slow");
+        }
+        if !goes_on {
+            h.app.stops_at_once("slow");
+        }
+        h.deliver("start work", DeliveryMode::Steer);
+        let running = |it: bevy_ecs::world::EntityRef| {
+            it.contains::<ToolRequest>() && it.contains::<crate::tasks::Running>()
+        };
+        h.run_until(|world| world.iter_entities().any(running));
+        if left {
+            h.run_until_ended();
+        }
+        h.stop();
+        h.app.update();
+        assert!(release.try_send(()).is_ok());
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            h.app.update();
+        }
+        assert_eq!(model.request_count(), before, "nobody is woken for it");
+        h.deliver("what now", DeliveryMode::Steer);
+        h.run_until(|_| model.request_count() == before + 1);
+        let world = h.app.world();
+        let told = |text: &str| conversation_mentions(world, h.agent, text);
+        assert_eq!(told("went on after the stop"), goes_on);
+        assert_eq!(told("and finished: payload"), goes_on);
+        assert_eq!(told("(key: k1)"), goes_on && keyed);
+        assert!(!told("before it finished"));
+    }
+}
+
+/// So it is for any tool that the kernel runs, unless its work ends with its call.
+#[test]
+fn a_later_change_waits_for_the_one_of_its_tool_that_was_left_running() {
+    for stops in [false, true] {
+        let model = Model::from_stream_turns([
+            asks("s1", "slow", serde_json::json!({"n": 1})),
+            asks("s2", "slow", serde_json::json!({"n": 2})),
+            text_turn("both are under way"),
+            text_turn("heard of one"),
+            text_turn("heard of the other"),
+        ]);
+        let (release, released) = async_channel::bounded(1);
+        let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
+        h.app.add_tool(Slow(released));
+        if stops {
+            h.app.stops_at_once("slow");
+        }
+        h.deliver("start work", DeliveryMode::Steer);
+        h.run_until_ended();
+        h.app.update();
+        let begun = |world: &World| {
+            let calls = world.iter_entities().filter(|it| it.contains::<Started>());
+            calls.filter(|it| it.contains::<ToolRequest>()).count()
+        };
+        assert_eq!(begun(h.app.world()), if stops { 2 } else { 1 });
+        assert!(release.try_send(()).is_ok());
+        let agent = h.agent;
+        h.run_until(|world| conversation_mentions(world, agent, "payload"));
+        assert!(release.try_send(()).is_ok());
+        h.run_until(|world| {
+            let running = |it: bevy_ecs::world::EntityRef| {
+                it.contains::<ToolRequest>() && it.contains::<crate::tasks::Running>()
+            };
+            !world.iter_entities().any(running)
+        });
+    }
+}
+
+/// A second stop drops what the first let go on, but not a call that must not be done twice by
+/// mistake: its end has to be known.
+#[test]
+fn a_second_stop_drops_only_what_is_not_keyed() {
+    for keyed in [true, false] {
+        let model = Model::from_stream_turns([
+            asks("s1", "slow", serde_json::json!({})),
+            text_turn("heard"),
+        ]);
+        let (release, released) = async_channel::bounded(1);
+        let mut h = need!(with_patience(&model, None));
+        h.app.add_tool(Slow(released));
+        if keyed {
+            key(&mut h, "slow");
+        }
+        h.deliver("start work", DeliveryMode::Steer);
+        let running = |it: bevy_ecs::world::EntityRef| {
+            it.contains::<ToolRequest>() && it.contains::<crate::tasks::Running>()
+        };
+        h.run_until(|world| world.iter_entities().any(running));
+        for _ in 0..2 {
+            h.stop();
+            h.app.update();
+        }
+        assert!(release.try_send(()).is_ok());
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            h.app.update();
+        }
+        h.deliver("what now", DeliveryMode::Steer);
+        h.run_until(|_| model.request_count() == 2);
+        let told = conversation_mentions(h.app.world(), h.agent, "payload");
+        assert_eq!(told, keyed);
+    }
+}
+
+/// Why a repeat did not run waits in the inbox while the key that it names is used. The model
+/// reads how things are, and not how they were.
+#[test]
+fn a_refusal_that_waited_is_told_as_things_are() {
+    let pay = |key: Option<&str>| match key {
+        Some(key) => serde_json::json!({"pay": 10, "rig_after": key}),
+        None => serde_json::json!({"pay": 10}),
+    };
+    let model = Model::from_stream_turns([
+        asks("c1", "step", pay(None)),
+        asks("c2", "step", pay(None)),
+        text_turn("both are under way"),
+        asks("c3", "step", pay(Some("k1"))),
+        text_turn("heard"),
+        text_turn("heard"),
+        text_turn("heard"),
+    ]);
+    let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
+    key(&mut h, "step");
+    h.start_first("pay twice");
+    h.run_until_ended();
+    h.finish_started(0, "paid once");
+    h.run_until_started(2);
+    assert_eq!(h.started_ids(), ["c1", "c3"]);
+    h.finish_started(1, "paid twice");
+    let agent = h.agent;
+    h.run_until(|world| conversation_mentions(world, agent, "did nothing new"));
+    let world = h.app.world();
+    assert!(conversation_mentions(world, agent, "Done so far: 2"));
+    assert!(!conversation_mentions(world, agent, "Done so far: 1"));
 }

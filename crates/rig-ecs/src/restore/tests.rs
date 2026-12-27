@@ -19,7 +19,7 @@ use crate::agent::{
     Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, RunTools,
     StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use crate::inbox::{Deliver, DeliveryMode, Incoming, MessagePart, Recalled, Unsent};
+use crate::inbox::{Deliver, DeliveryMode, Incoming, MessagePart, Recalled, Unsent, mark};
 use crate::model::{Connection, ModelChoice, ReasoningSetting};
 use crate::restore::{CarryOn, Interrupted, Restored};
 use crate::retry::Verdict;
@@ -144,7 +144,7 @@ fn has_settled_aside(store: &MemoryStore) -> bool {
     agents
         .iter()
         .flat_map(|agent| agent.conversation.asides())
-        .any(|(_, aside)| aside.value.get("state") == Some(&Value::from("settled")))
+        .any(|(_, aside)| aside.value.pointer("/more/result").is_some())
 }
 
 fn started_tool_calls(world: &World) -> usize {
@@ -875,7 +875,7 @@ fn restart_after(
     let said = said(&mut app);
     // Every mark goes with the results.
     let marks = aside_kinds(&mut app);
-    assert!(!marks.iter().any(|kind| kind == "rig.call"), "{said}");
+    assert!(!marks.iter().any(|kind| kind == "rig.step"), "{said}");
     (app, said, store)
 }
 
@@ -930,7 +930,7 @@ fn a_restart_stops_what_a_crash_left_and_keeps_what_finished() {
     let saved = rig_memory::Session::read(&store).map(|session| session.agents);
     let marks = saved.map(|agents| {
         let asides = agents.iter().flat_map(|it| it.conversation.asides());
-        asides.filter(|(_, aside)| aside.kind == "rig.call").count()
+        asides.filter(|(_, aside)| aside.kind == "rig.step").count()
     });
     assert_eq!(marks.ok(), Some(0usize));
 }
@@ -1596,7 +1596,7 @@ fn a_writer_linked_in_gate_waits_while_an_earlier_read_is_held() {
     let started = |world: &World| world.get::<Started>(writer).is_some();
     assert!(app.world().get::<Supersedes>(writer).is_some());
     assert!(!started(app.world()));
-    assert!(!aside_kinds(&mut app).iter().any(|kind| kind == "rig.call"));
+    assert!(!aside_kinds(&mut app).iter().any(|kind| kind == "rig.step"));
     app.world_mut().despawn(first);
     assert!(run_until(&mut app, started));
 }
@@ -1812,11 +1812,7 @@ fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl Fn
     let marked: Vec<_> = session
         .iter()
         .flat_map(|s| &s.agents)
-        .flat_map(|agent| super::marks(&agent.conversation))
-        .filter_map(|(_, mark)| match mark {
-            super::CallMark::Started { at: Some(at), call } => Some((at, call)),
-            _ => None,
-        })
+        .flat_map(|agent| crate::calls::begun(&agent.conversation))
         .collect();
     let (mut app, said, _) = restart_after(cut, |app| {
         app.add_tool(Peek)
@@ -2248,4 +2244,31 @@ fn a_saved_resource_removed_after_a_restart_stays_removed_after_the_next() {
     second.update();
     drop(second);
     assert_eq!(compactions_of(&app(&store)), None);
+}
+
+/// The person wrote on just before the crash. Their message waits in the inbox, and is no
+/// reason to leave the restored calls behind: one that had begun does not go on, and one that
+/// had not does not begin.
+#[test]
+fn a_message_in_the_inbox_leaves_no_restored_call_behind() {
+    let store = MemoryStore::default();
+    let model = Model::from_stream_turns([tool_turn(&[("w1", "wait"), ("t1", "touch")])]);
+    let mut app = tools_app(&store, &model, |app| {
+        app.add_tool(Wait);
+    });
+    deliver_go(&mut app);
+    assert!(run_until(&mut app, |world| started_tool_calls(world) > 0));
+    let agent = first_agent(&mut app);
+    let conversation = agent.and_then(|agent| app.world_mut().get_mut::<Conversation>(agent));
+    let message = Incoming::new("and hurry", DeliveryMode::Steer);
+    let kept = conversation.map(|mut conversation| mark(&mut conversation, &message));
+    assert!(kept.is_some());
+    app.update();
+    // A crash: nothing more is written.
+    drop(app);
+    let (app, said, _) = restart_after(store, |_| {});
+    assert!(said.contains(&interrupted()), "{said}");
+    assert!(!said.contains("Not finished yet"), "{said}");
+    assert!(!said.contains("touched"), "{said}");
+    assert_eq!(started_tool_calls(app.world()), 0);
 }

@@ -280,11 +280,12 @@ fn capture_recorded(
         .extend(records.read().map(|recorded| recorded.0.clone()));
 }
 
-/// Builds a scripted turn that calls `step` with `{}` for each id in `ids`.
+/// Builds a scripted turn that calls `step` for each id in `ids`.
 fn step_turn(ids: &[&str]) -> Vec<MockStreamEvent> {
     let mut events: Vec<_> = ids
         .iter()
-        .map(|id| MockStreamEvent::tool_call(*id, "step", serde_json::json!({})))
+        // Each a wish of its own: an equal one would wait for the first.
+        .map(|id| MockStreamEvent::tool_call(*id, "step", serde_json::json!({"for": id})))
         .collect();
     events.push(MockStreamEvent::final_response_with_default_usage());
     events
@@ -920,7 +921,7 @@ fn user_stop_cancels_a_detached_call_without_waking_the_agent() {
     assert!(conversation_mentions(
         h.app.world(),
         h.agent,
-        "was stopped before it finished"
+        "was cut short. It may have done its work"
     ));
 }
 

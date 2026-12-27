@@ -125,3 +125,17 @@ fn a_typed_line_denies_with_its_reason_and_with_nobody_to_ask_it_is_refused_at_o
         Some("Needs the user's approval, and nobody can answer: guard wants it. audit wants it.")
     );
 }
+
+/// The question was taken back before anybody answered: nobody said no.
+#[test]
+fn a_question_that_nobody_answered_is_no_denial() {
+    let (mut app, effect) = start(true);
+    let open = asks(&mut app);
+    let (question, _) = need!(open.first(), "a question");
+    let taken_back = Outcome::refused("taken back");
+    app.world_mut().entity_mut(*question).insert(taken_back);
+    app.update();
+    let why = refusal(&app, effect).unwrap_or_default();
+    assert!(why.contains("nobody answered"), "{why}");
+    assert!(!why.contains("denied"), "{why}");
+}

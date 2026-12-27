@@ -27,10 +27,12 @@
 //! ```
 
 pub mod agent;
+pub mod calls;
 pub mod commands;
 pub mod effects;
 pub mod fork;
 pub mod inbox;
+pub mod limit;
 pub mod model;
 pub mod nudge;
 pub mod prompt;
@@ -76,6 +78,7 @@ pub mod prelude {
         Attachment, Deliver, DeliveredAs, DeliveredIn, DeliveryMode, Incoming, MessagePart,
         MessageRecord, Recalled, Unsent,
     };
+    pub use crate::limit::{Overdue, TimeLimit};
     pub use crate::model::{
         CacheSetting, ChoiceKind, ChoiceTaken, ConnectWording, Connection, ModelChoice,
         ModelRefused, ModelSetting, Models, ReasoningSetting, SetModel, SetSetting,
@@ -98,8 +101,8 @@ pub mod prelude {
     };
     pub use crate::tasks::{DRAIN_GRACE, Done, Draining, PollTasks, Running, Wake};
     pub use crate::tools::{
-        AppToolsExt, CallHandler, DeclaredFootprint, Footprint, InReply, ToolCalled, ToolDef,
-        ToolOptions, ToolRequest, WorldToolsExt,
+        AppToolsExt, CallHandler, DeclaredFootprint, Footprint, Identity, InReply, Keyed,
+        StopsAtOnce, ToolCalled, ToolDef, ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
         Adapted, Backoff, Detached, Exiting, FirstStreamed, ModelRequest, Rebuilt, Recovery,
@@ -300,6 +303,10 @@ impl Plugin for AgentPlugin {
             .add_observer(turn::reach_once_gone)
             .add_observer(inbox::unsent_on_turn_end)
             .add_observer(inbox::unmark)
+            .add_observer(calls::take_quotes)
+            .add_observer(limit::watch)
+            .add_observer(calls::hand_over)
+            .add_observer(calls::keep_promise)
             .add_observer(model::on_set_model)
             .add_observer(model::connect)
             .add_observer(model::restore_window)

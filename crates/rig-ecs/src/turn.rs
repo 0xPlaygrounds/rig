@@ -52,6 +52,7 @@ use rig_core::message::{
 use rig_core::now_ms;
 use rig_core::serve::{Reply, stream_truncated};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
+use rig_core::tool::ToolOutput;
 use rig_core::tool::{
     CancelReason, ToolErrorKind, ToolExecutionError, ToolResult, ToolResultContext, Touches,
     feedback,
@@ -64,13 +65,15 @@ use super::agent::{
     LastUsage, Notice, Partial, Spawned, SpawnedBy, Stop, StopReached, StopScope, StopTurn,
     SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
+use super::calls::{CallRecord, Quoted};
 use super::inbox::{
     Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver, keep_on_the_way,
 };
+use super::limit::Overdue;
 use super::model::{CacheSetting, Connection, ReasoningSetting};
 use super::prompt::{self, PromptSection, SectionOf};
 use super::requests::Requests;
-use super::restore::{CarryOn, Interrupted, KeptFacts, Restored, commit_results, mark_calls};
+use super::restore::{CarryOn, Interrupted, Restored};
 use super::retry::{RetryPolicy, Verdict};
 use super::session_log::{SessionLog, save_conversation};
 #[cfg(doc)]
@@ -80,8 +83,11 @@ use super::stage::{
     ReadyToSettle, ReplyWait, Settled, Started, SupersededBy, Supersedes, Waiting, apply_decision,
     cancel, release, stop_running,
 };
-use super::tasks::{Draining, Leaving, Running, Wake, arrived};
-use super::tools::{Footprint, OriginalCall, ResultFilter, ToolDef, ToolRequest, offered};
+use super::tasks::{Draining, Late, Leaving, Running, Wake, arrived};
+use super::tools::{
+    CallHandler, Footprint, Keyed, OriginalCall, ResultFilter, StopsAtOnce, ToolDef, ToolRequest,
+    offered,
+};
 
 mod background;
 #[cfg(test)]
@@ -611,7 +617,7 @@ pub(crate) fn on_stop_turn(
     let of_reached = |agent: Entity| reached.iter().any(|&(reached, _)| reached == agent);
     for (drain, _) in drains
         .iter()
-        .filter(|(_, d)| d.agent().is_some_and(of_reached))
+        .filter(|(_, d)| d.yields() && d.agent().is_some_and(of_reached))
     {
         stopper.commands.entity(drain).try_despawn();
     }
@@ -843,14 +849,15 @@ impl Stopper<'_, '_> {
             //    save it, and notify views before calls settle.
             let results =
                 tool_results_entry(slots.iter().map(|&(ref original, ref asked, entity)| {
-                    let kept = facts(world.get(entity), world.get(entity));
+                    let kept = world.get(entity).map(Published::kept);
                     let outcome = world.get::<Outcome>(entity).map(Cow::Borrowed);
                     (original, asked, kept, outcome)
                 }));
             let log = world.get_resource::<SessionLog>().cloned();
-            if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
+            let mut agents = world.query::<(&mut Conversation, &mut CallRecord)>();
+            if let Ok((mut conversation, mut record)) = agents.get_mut(world, agent) {
                 if let Some(results) = results {
-                    commit_results(&mut conversation, results);
+                    record.answer(&mut conversation, results);
                 }
                 // The streamed calls are kept never run: an aborted reply
                 // owes no results, and the stop's record names them.
@@ -1043,7 +1050,7 @@ fn reply_results<'a>(
     mut answer: impl FnMut(&ReplySlot<'a>) -> Option<Cow<'a, Outcome>>,
 ) -> Option<Entry> {
     tool_results_entry(slots.into_iter().map(|slot| {
-        let kept = facts(slot.call.published, slot.call.kept);
+        let kept = slot.call.published.map(Published::kept);
         (slot.original, slot.asked, kept, answer(&slot))
     }))
 }
@@ -1135,7 +1142,7 @@ fn stop_for_exit(
 fn log_answered_results(
     turns: Query<(&TurnOf, &Turn, &Calls)>,
     replies: Query<ReplyCall, With<Decision>>,
-    mut agents: Query<&mut Conversation>,
+    mut agents: Query<(&mut Conversation, &mut CallRecord)>,
     filter: Option<Res<ResultFilter>>,
 ) {
     for (&TurnOf(agent), state, calls) in &turns {
@@ -1154,10 +1161,10 @@ fn log_answered_results(
                 .and_then(|filter| (filter.0)(outcome));
             Some(reviewed.map_or(Cow::Borrowed(outcome), Cow::Owned))
         });
-        if let Ok(mut conversation) = agents.get_mut(agent)
+        if let Ok((mut conversation, mut record)) = agents.get_mut(agent)
             && let Some(results) = results
         {
-            commit_results(&mut conversation, results);
+            record.answer(&mut conversation, results);
         }
     }
 }
@@ -1230,6 +1237,7 @@ pub(crate) struct Unbuilt {
 #[derive(SystemParam)]
 pub(crate) struct Parts<'w, 's> {
     tools: Query<'w, 's, &'static ToolDef>,
+    keyed: Query<'w, 's, &'static ToolDef, With<Keyed>>,
     sections: Query<'w, 's, (&'static PromptSection, Option<&'static SectionOf>)>,
 }
 
@@ -1353,6 +1361,11 @@ fn build(
     request
         .tools
         .sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+    for tool in &mut request.tools {
+        if parts.keyed.iter().any(|def| def.0.name == tool.name) {
+            rig_core::calls::offer(&mut Arc::make_mut(tool).parameters);
+        }
+    }
     ModelRequest {
         request: request.into(),
         connection: connection.cloned(),
@@ -1886,7 +1899,7 @@ pub(crate) fn commit_turn_calls(
                     if let Some(why) = failed {
                         let results =
                             close_pending_with(response.tool_calls(), &format!("not run: {why}"));
-                        commit_results(&mut answered.conversation, results);
+                        answered.conversation.push(results);
                     } else {
                         state.reply = Some(effect.id());
                         let reply = (effect.id(), asked);
@@ -2029,15 +2042,18 @@ pub(crate) struct ReplyCall {
     outcome: Option<&'static Outcome>,
     if_stopped: Option<&'static IfStopped>,
     published: Option<&'static Published>,
-    kept: Option<&'static KeptFacts>,
     successor: Option<&'static SupersededBy>,
     footprint: Option<&'static Footprint>,
     interrupted: Option<&'static Interrupted>,
     settled: Has<Settled>,
     started: Has<Started>,
     waiting: Has<Waiting>,
+    overdue: Has<Overdue>,
+    keyed: Has<Quoted>,
+    handled: Has<CallHandler>,
+    stops: Has<StopsAtOnce>,
     agent: Option<&'static ForAgent>,
-    detached: Option<&'static Detached>,
+    pub(crate) detached: Option<&'static Detached>,
     entity: Entity,
 }
 
@@ -2047,13 +2063,6 @@ struct ReplySlot<'a> {
     original: &'a OriginalCall,
     asked: &'a ToolRequest,
     call: ReplyCallItem<'a, 'a>,
-}
-
-/// Freshly published facts take precedence over a restored mark, even when empty.
-fn facts(published: Option<&Published>, kept: Option<&KeptFacts>) -> Option<ToolResultContext> {
-    published
-        .map(Published::kept)
-        .or_else(|| kept.map(|kept| kept.0.clone()))
 }
 
 /// The calls of the reply `reply` among `calls`, in the reply's order:
@@ -2130,6 +2139,15 @@ pub(crate) fn reply_order<'a>(
             }
         }
     }
+    // But a change by a tool that the kernel runs, or that is keyed, also waits for those of the
+    // same tool that earlier replies left behind: what was asked for last has to land last.
+    let mut changes = Vec::new();
+    for (&(agent, _), calls) in &left {
+        for (id, call) in calls.iter().filter(|(_, call)| !call.overdue) {
+            let touches = call.footprint.map_or(&anything, |footprint| &footprint.0);
+            changes.push((agent, *id, &call.request.call.function.name, touches));
+        }
+    }
     let mut sequences: Vec<_> = left
         .into_iter()
         .map(|((agent, _), calls)| (agent, calls, None))
@@ -2155,27 +2173,35 @@ pub(crate) fn reply_order<'a>(
         let mut running = Vec::new();
         let mut queued = Vec::new();
         let mut seen = EntityHashSet::new();
-        for (_, call) in sequence {
-            if !conflicts || call.settled || !seen.insert(call.entity) {
+        for (id, call) in sequence {
+            // Nobody waits for one that was given up.
+            if !conflicts || call.settled || call.overdue || !seen.insert(call.entity) {
                 continue;
             }
             let footprint = call.footprint.map_or(&anything, |footprint| &footprint.0);
             if call.started {
                 running.push(footprint);
             } else {
-                queued.push((call.entity, footprint, call.outcome.is_none(), call.waiting));
+                queued.push((id, call, footprint));
             }
         }
         // A replacement at an earlier position can conflict with work that
         // already started farther down the reply. Running work goes first.
-        for (i, &(entity, footprint, open, waiting)) in queued.iter().enumerate() {
-            let earlier = queued.iter().take(i).map(|(_, touches, ..)| *touches);
-            if open
-                && footprint.must_wait(running.iter().copied().chain(earlier))
-                && order.blocked.insert(entity)
-                && !waiting
+        for (i, (id, call, footprint)) in queued.iter().enumerate() {
+            let earlier = queued.iter().take(i).map(|(.., touches)| *touches);
+            let name = &call.request.call.function.name;
+            let left = changes.iter().filter(|(of, before, tool, _)| {
+                let ordered = call.keyed || call.handled && !call.stops;
+                *of == agent && before < id && *tool == name && ordered
+            });
+            let left = left.map(|(.., touches)| *touches);
+            if call.outcome.is_none()
+                && footprint.must_wait(running.iter().copied().chain(earlier).chain(left))
+                && order.blocked.insert(call.entity)
+                && !call.waiting
             {
-                commands.entity(entity).try_insert((Waiting, ReplyWait));
+                let mut waits = commands.entity(call.entity);
+                waits.try_insert((Waiting, ReplyWait));
             }
         }
     }
@@ -2186,7 +2212,7 @@ pub(crate) fn reply_order<'a>(
 /// receipt naming the original effect id. The call is no longer [`CallOf`]
 /// its old turn but still [`ForAgent`] its agent, and it keeps its place
 /// among its own reply's conflicting calls; a later reply's calls do not
-/// wait for it. Once it settles its result is delivered
+/// wait for it, but for those of the same tool, unless that [`StopsAtOnce`]. Once it settles its result is delivered
 /// to its agent as a message, which starts a turn if the agent is idle,
 /// and this is removed. A stop of its agent that reaches the agents below
 /// it, or the exit, cancels it; its agent then reads that it was stopped
@@ -2200,6 +2226,8 @@ pub struct Detached {
     reply: EffectId,
     first: EffectId,
     others: Vec<EffectId>,
+    // The calls it was asked for as. The record of each keeps the promise.
+    pub(crate) calls: Vec<CallRef>,
     stopped: bool,
 }
 
@@ -2209,12 +2237,20 @@ impl Detached {
         self.agent
     }
 
-    fn new(agent: Entity, reply: EffectId, first: EffectId) -> Self {
+    /// The effects that its receipts name.
+    pub(crate) fn receipts(&self) -> Vec<EffectId> {
+        std::iter::once(self.first)
+            .chain(self.others.iter().copied())
+            .collect()
+    }
+
+    fn new(agent: Entity, reply: EffectId, first: EffectId, at: CallRef) -> Self {
         Self {
             agent,
             reply,
             first,
             others: Vec::new(),
+            calls: vec![at],
             stopped: false,
         }
     }
@@ -2236,6 +2272,7 @@ impl Detached {
             }
             prior.others.push(self.first);
             prior.others.extend(self.others);
+            prior.calls.extend(self.calls);
             prior.stopped |= self.stopped;
         } else {
             winner.insert(self);
@@ -2340,13 +2377,107 @@ fn receipt(effect: EffectId, started: bool) -> Outcome {
 /// On the [`Incoming`] message that answers a background receipt. A stopped
 /// call sends an [`Inform`](DeliveryMode::Inform) instead of waking its agent.
 #[derive(Component, Debug)]
-pub struct BackgroundResult(pub(crate) Entity);
+pub struct BackgroundResult {
+    pub(crate) agent: Entity,
+    pub(crate) calls: Vec<CallRef>,
+}
 
 impl BackgroundResult {
     /// The agent promised this result, independent of edits to the message.
     pub fn agent(&self) -> Entity {
-        self.0
+        self.agent
     }
+
+    /// The calls whose promise it keeps.
+    pub(crate) fn calls(&self) -> &[CallRef] {
+        &self.calls
+    }
+}
+
+/// What `result` gives the model, as parts of a message.
+fn result_parts(result: &ToolResult) -> impl Iterator<Item = MessagePart> + '_ {
+    let content = result.output().as_content().iter();
+    content.map(|part| match part {
+        ToolResultContent::Image(image) => MessagePart::Attachment(Attachment {
+            label: "[image]".into(),
+            content: UserContent::Image(image.clone()),
+        }),
+        part => MessagePart::Text(part.to_text("")),
+    })
+}
+
+/// A stopped call ended after all, with the [`Outcome`] on `drained`: `agent`, told only that
+/// nobody knows, reads how with its next request. Not of one that gave up: that is no news.
+pub(crate) fn tell_late(world: &mut World, agent: Entity, drained: Entity, late: &Late) {
+    let Some(outcome) = world.get::<Outcome>(drained) else {
+        return;
+    };
+    let result = tool_result(outcome).into_owned();
+    if result.is_error_kind(ToolErrorKind::Cancelled) {
+        return;
+    }
+    let mut key = None;
+    let mut agents = world.query::<(&mut Conversation, &mut CallRecord)>();
+    let Ok((mut conversation, mut record)) = agents.get_mut(world, agent) else {
+        return;
+    };
+    for at in &late.asked {
+        record.ended_late(*at, &result);
+        key = record.key(*at);
+    }
+    record.settle(&mut conversation);
+    let how = match result.is_error() {
+        true => "failed",
+        false if result.is_refused() || result.is_skipped() => "did nothing",
+        false => "finished",
+    };
+    let function = &late.call.function;
+    let name = function.name.as_str();
+    let key = key.map_or_else(String::new, |key| format!(" (key: {key})"));
+    let args = function.raw_arguments();
+    let mut text = format!("Your call of `{name}` {args}{key} went on after the stop, and {how}:");
+    // What names the call and what came of it are read as one.
+    let mut parts: Vec<_> = result_parts(&result).collect();
+    if let Some(MessagePart::Text(first)) = parts.first() {
+        text = format!("{text} {first}");
+        parts.remove(0);
+    }
+    let mut message = Incoming::new(text, DeliveryMode::Inform)
+        .with_author(Author::rig().titled(name))
+        .literal();
+    message.parts.extend(parts);
+    let calls = late.asked.clone();
+    world.spawn((message, ForAgent(agent), BackgroundResult { agent, calls }));
+}
+
+/// The message that answers `receipts` of a call of the tool `name`: `how` it ended, why its
+/// result may be out of date, the result, and the key for one more.
+pub(crate) fn report(
+    name: &str,
+    receipts: &[EffectId],
+    how: &str,
+    result: Option<&ToolResult>,
+    caveat: Option<String>,
+    key: Option<String>,
+) -> Incoming {
+    let ids: Vec<_> = receipts.iter().map(|id| format!("`{id}`")).collect();
+    let text = match ids.is_empty() {
+        true => format!("Your call of `{name}` {how}:"),
+        false => format!("Background call {} (`{name}`) {how}:", ids.join(", ")),
+    };
+    let mut message = Incoming::new(text, DeliveryMode::Steer)
+        .with_author(Author::rig().titled(name))
+        .literal();
+    message.parts.extend(caveat.map(MessagePart::Text));
+    if let Some(result) = result {
+        message.parts.extend(result_parts(result));
+    } else {
+        let none = MessagePart::Text("the call had no result".into());
+        message.parts.push(none);
+    }
+    let key = key.map(|key| MessagePart::Text(format!("key: {key}")));
+    message.parts.extend(key);
+    message
 }
 
 /// Resolves replacements before taking any receipt, even when the winner
@@ -2375,50 +2506,56 @@ pub(crate) fn report_detached(
         let outcome = world
             .get::<Outcome>(call)
             .filter(|_| world.get::<SupersededBy>(call).is_none());
-        let result = outcome.map(tool_result);
+        let result = outcome.map(|outcome| tool_result(outcome).into_owned());
         let cancelled = detached.stopped
             || matches!(outcome, Some(Outcome(Err(report))) if report.kind == ErrorKind::Cancelled);
+        let began = world.get::<Started>(call).is_some();
+        // Who stopped it does not know what it did.
         let how = match &result {
-            _ if cancelled => "was stopped before it finished",
             Some(result) if result.is_skipped() => "was skipped",
-            Some(result) if result.is_error() => "failed",
+            Some(result) if result.is_refused() => "was refused",
+            _ if cancelled && began => "was cut short. It may have done its work",
+            _ if cancelled => "did not run",
+            Some(result) if result.is_error_kind(ToolErrorKind::Cancelled) => "was cut short",
+            // It may have done something all the same.
+            Some(result) if result.is_error() => "ended with an error",
             Some(_) => "finished",
             None => "ended",
         };
         let name = request.map_or("tool", |request| request.call.function.name.as_str());
-        let ids = std::iter::once(detached.first)
-            .chain(detached.others)
-            .map(|id| format!("`{id}`"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let text = format!("Background call {ids} (`{name}`) {how}:");
-        let mode = if cancelled {
-            DeliveryMode::Inform
-        } else {
-            DeliveryMode::Steer
-        };
-        let mut message = Incoming::new(text, mode)
-            .with_author(Author::rig().titled(name))
-            .literal();
-        if let Some(result) = result {
-            for part in result.output().as_content() {
-                message.parts.push(match part {
-                    ToolResultContent::Image(image) => MessagePart::Attachment(Attachment {
-                        label: "[image]".into(),
-                        content: UserContent::Image(image.clone()),
-                    }),
-                    part => MessagePart::Text(part.to_text("")),
-                });
+        let name = name.to_owned();
+        let (mut caveat, mut key, mut refused) = (None, None, None);
+        let mut agents = world.query::<(&mut Conversation, &mut CallRecord)>();
+        if let Ok((mut conversation, mut record)) = agents.get_mut(world, detached.agent) {
+            for at in &detached.calls {
+                let ended = || match &result {
+                    Some(result) => (result.clone(), ToolResultContext::default()),
+                    None => (
+                        ToolResult::skipped("The call had no result."),
+                        ToolResultContext::default(),
+                    ),
+                };
+                record.ended(*at, ended, began);
+                caveat = caveat.or(record.caveat(*at));
+                key = record.key(*at);
+                refused = refused.or(record.refusal(*at));
             }
-        } else {
-            message
-                .parts
-                .push(MessagePart::Text("the call had no result".into()));
+            // It is kept until the message is.
+            record.settle(&mut conversation);
+        }
+        let receipts = detached.receipts();
+        let result = refused.or(result);
+        let mut message = report(&name, &receipts, how, result.as_ref(), caveat, key);
+        if cancelled {
+            message.mode = DeliveryMode::Inform;
         }
         world.spawn((
             message,
             ForAgent(detached.agent),
-            BackgroundResult(detached.agent),
+            BackgroundResult {
+                agent: detached.agent,
+                calls: detached.calls,
+            },
         ));
     }
 }
@@ -2468,77 +2605,132 @@ pub(crate) fn reply_calls_if(
         })
 }
 
+/// `outcome` as the model reads it, with the `key` for one more: a field of an object that has
+/// none, else a text of its own.
+fn with_key(outcome: &Outcome, key: &str) -> Outcome {
+    let result = outcome.tool_result();
+    let mut parts = result.output().as_content().to_vec();
+    match parts.as_mut_slice() {
+        [
+            ToolResultContent::Json {
+                value: serde_json::Value::Object(fields),
+            },
+        ] if !fields.contains_key("key") => {
+            fields.insert("key".into(), key.into());
+        }
+        _ => parts.push(ToolResultContent::text(format!("key: {key}"))),
+    }
+    match ToolOutput::content(parts) {
+        Ok(output) => Outcome::from(result.with_output(output)),
+        Err(_) => outcome.clone(),
+    }
+}
+
+/// Tells `record` how those of `calls` ended that settled.
+fn end_settled(calls: &[ReplySlot<'_>], record: &mut CallRecord) {
+    for slot in calls.iter().filter(|slot| slot.call.settled) {
+        let Some(outcome) = slot.call.outcome else {
+            continue;
+        };
+        let kept = || slot.call.published.map(Published::kept).unwrap_or_default();
+        let result = || (outcome.tool_result(), kept());
+        record.ended(slot.original.at, result, slot.call.started);
+    }
+}
+
 /// Once every call of a turn's running reply settled, appends their
 /// results in call order and spawns the turn's next [`TurnCall`], unless
 /// the turn is failed or stopped, in [`Stage::Commit`], after the kernel
-/// settled that pass's effects. Until then, the mark of each call that
-/// settled says its result, for a restart.
+/// settled that pass's effects. Until then, the record keeps the result of
+/// each call that settled, for a restart.
 pub(crate) fn commit_replies(
-    mut turns: Query<(Entity, &TurnOf, &mut Turn, &Calls, Option<&TurnOutcome>)>,
+    mut turns: Query<(
+        Entity,
+        &TurnOf,
+        &mut Turn,
+        &Calls,
+        Option<&TurnOutcome>,
+        Has<Restored>,
+    )>,
     replies: Query<ReplyCall, With<Decision>>,
     decisions: Query<&Decision>,
-    mut agents: Query<&mut Conversation>,
+    mut agents: Query<(&mut Conversation, &mut CallRecord)>,
     inboxes: Inboxes,
     mut commands: Commands,
 ) {
-    for (turn, &TurnOf(agent), mut state, calls, ending) in &mut turns {
+    for (turn, &TurnOf(agent), mut state, calls, ending, restored) in &mut turns {
         let Some(reply) = state.reply else {
             continue;
         };
         let calls: Vec<_> = reply_slots(reply, calls, &replies).collect();
         // Detaching skips or releases nothing, even for held or queued calls.
         // Wait for answers already decided: never trade a result for a receipt.
+        // Nor what a restart brought back: nothing of it runs by itself, and what was cut short
+        // goes on nowhere.
         let leaves = |call: &ReplyCallItem| {
             call.outcome.is_none()
+                && !restored
+                && call.interrupted.is_none()
                 && !decisions.get(call.entity).is_ok_and(Decision::is_decided)
                 && call.agent.is_some_and(|of| of.0 == agent)
         };
         let unfinished = calls.iter().any(|slot| !slot.call.settled);
-        if unfinished
-            && (ending.is_some()
-                || !inboxes.interrupts(agent)
-                || calls
-                    .iter()
-                    .any(|slot| !slot.call.settled && !leaves(&slot.call)))
-        {
-            let settled = calls
-                .iter()
-                .filter(|slot| slot.call.settled)
-                .filter_map(|slot| {
-                    let outcome = slot.call.outcome?;
-                    let answer = move || {
-                        let kept = facts(slot.call.published, slot.call.kept);
-                        (outcome.tool_result(), kept.unwrap_or_default())
-                    };
-                    Some((agent, slot.original, Some(answer)))
-                });
-            mark_calls(&mut agents, settled);
+        // One that is overdue is waited for no longer.
+        let mut waits = calls
+            .iter()
+            .filter(|slot| !slot.call.settled && !(slot.call.overdue && leaves(&slot.call)));
+        let left = match waits.clone().next() {
+            Some(_) => inboxes.interrupts(agent) && waits.all(|slot| leaves(&slot.call)),
+            None => true,
+        };
+        if unfinished && (ending.is_some() || !left) {
+            if let Ok((mut conversation, mut record)) = agents.get_mut(agent) {
+                end_settled(&calls, &mut record);
+                record.settle(&mut conversation);
+            }
             continue;
         }
-        let Ok(mut conversation) = agents.get_mut(agent) else {
+        let Ok((mut conversation, mut record)) = agents.get_mut(agent) else {
             continue;
         };
+        end_settled(&calls, &mut record);
         state.reply = None;
         let results = reply_results(calls, |slot| {
             let call = &slot.call;
             if !call.settled {
-                let (id, entity) = (slot.id, call.entity);
+                let (id, entity, at) = (slot.id, call.entity, slot.original.at);
+                let says = record.says(at).filter(|_| call.overdue);
+                if says.is_none() {
+                    // Saved with the receipt, in one write.
+                    record.promises(at, id);
+                }
                 commands.queue(move |world: &mut World| {
-                    Detached::new(agent, reply, id).attach(world, entity)
+                    Detached::new(agent, reply, id, at).attach(world, entity)
                 });
+                if let Some(says) = says {
+                    let unknown = ToolResult::failed(ToolExecutionError::other(says));
+                    return Some(Cow::Owned(Outcome::from(unknown)));
+                }
                 return Some(Cow::Owned(receipt(id, call.started)));
             }
             // A stop override is not a result of interrupting a still-running batch.
             let stopped = call.if_stopped.filter(|_| !unfinished).map(|s| &s.0);
+            let at = slot.original.at;
+            if let Some(refused) = call.outcome.and_then(|_| record.refusal(at)) {
+                return Some(Cow::Owned(Outcome::from(refused)));
+            }
             Some(match call.outcome.or(stopped) {
-                Some(outcome) => Cow::Borrowed(outcome),
+                Some(outcome) => match record.key(at) {
+                    Some(key) => Cow::Owned(with_key(outcome, &key)),
+                    None => Cow::Borrowed(outcome),
+                },
                 None => Cow::Owned(Outcome::from(ToolResult::failed(
                     ToolExecutionError::other("the call had no result"),
                 ))),
             })
         });
         if let Some(results) = results {
-            commit_results(&mut conversation, results);
+            record.answer(&mut conversation, results);
         }
         if !ending.is_some_and(TurnOutcome::is_stopping) {
             commands.spawn(turn_call(turn, agent));

@@ -39,7 +39,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,6 +57,7 @@ use bevy_reflect::prelude::*;
 use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
 use bevy_time::{Real, Time, Virtual};
 use rig_core::completion::CompletionResponse;
+use rig_core::conversation::CallRef;
 use rig_core::effect::{
     self, Decider, Disposition, EffectId, EffectKind, EffectRecord, Family, HandlerKey, tool_key,
 };
@@ -67,20 +68,21 @@ use rig_core::{millis, now_ms};
 use web_time::SystemTime;
 
 use super::agent::{AgentId, CallOf, Calls, Conversation, Notice, Turn, TurnOf, TurnOutcome};
+use super::calls::{CallRecord, Quoted, record_calls, renew_refusals};
 use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
 use super::inbox::{Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
-use super::restore::{Interrupted, answer_interrupted, mark_calls, stop_restored};
+use super::restore::{Interrupted, answer_interrupted, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
-use super::tasks::{Running, Wake, drain_or_drop, finish};
+use super::tasks::{Late, Running, Wake, drain_or_drop, finish};
 use super::tools::{
-    CallHandler, Footprint, InReply, OriginalCall, Serves, ToolRequest, ToolStarts, complete_calls,
-    compute_footprints, refuse_calls,
+    CallHandler, Footprint, InReply, OriginalCall, Serves, StopsAtOnce, ToolRequest, ToolStarts,
+    complete_calls, compute_footprints, refuse_calls,
 };
 use super::turn::{
-    Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
-    build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
+    Adapted, Detached, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall,
+    back_off, build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
     judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, report_detached,
     route_calls, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
 };
@@ -916,7 +918,9 @@ pub(crate) fn build(app: &mut App) {
                     write_unstreamed.run_if(passed(Stage::Review)),
                     settle,
                     report_detached,
+                    super::limit::report_overdue,
                     commit_replies,
+                    renew_refusals,
                     end_turns.run_if(passed(Stage::Review)),
                     commit_turn_calls,
                 )
@@ -932,6 +936,7 @@ pub(crate) fn build(app: &mut App) {
                 (
                     answer_unprepared,
                     compute_footprints.run_if(moved_since_quiet),
+                    record_calls.run_if(moved_since_quiet),
                     wait_in_order.run_if(moved_since_quiet),
                     |mut passes: ResMut<Passes>| passes.released.clear(),
                 )
@@ -1349,7 +1354,7 @@ fn start(
     effects: Res<Effects>,
     wake: Res<Wake>,
     log: Res<SessionLog>,
-    mut saving: ParamSet<(Drain, Query<&mut Conversation>)>,
+    mut saving: ParamSet<(Drain, Query<(&mut Conversation, &mut CallRecord)>)>,
     mut passes: ResMut<Passes>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -1410,35 +1415,45 @@ fn start(
         passes.moved::<Waiting>(entity);
     }
     ready.sort_unstable_by_key(|item| item.effect.id());
+    // A call begins as each call of a reply that it answers, on the record of that reply's
+    // agent.
+    let mut begins: HashMap<Entity, Vec<(Entity, CallRef)>> = HashMap::new();
+    for item in ready.iter().filter(|item| item.tool.is_some()) {
+        let slots = order.replacements.get(&item.entity).into_iter().flatten();
+        let mut asked: Vec<_> = slots
+            .map(|(agent, original)| (*agent, original.at))
+            .collect();
+        if let Some(left) = replies.get(item.entity).ok().and_then(|call| call.detached) {
+            asked.extend(left.calls.iter().map(|at| (left.agent(), *at)));
+        }
+        if asked.is_empty() {
+            let own = item.agent.zip(item.original);
+            asked.extend(own.map(|(agent, original)| (agent.0, original.at)));
+        }
+        begins.insert(item.entity, asked);
+    }
+    let owners: EntityHashSet = begins.values().flatten().map(|(agent, _)| *agent).collect();
+    let changing = |item: &StartItemItem| changes(item.tool.is_some(), item.footprint);
+    for item in &ready {
+        for (agent, at) in begins.get(&item.entity).into_iter().flatten() {
+            if let Ok((_, mut record)) = saving.p1().get_mut(*agent) {
+                record.starts(*at, changing(item));
+            }
+        }
+    }
+    for agent in &owners {
+        if let Ok((mut conversation, mut record)) = saving.p1().get_mut(*agent) {
+            record.write(&mut conversation);
+        }
+    }
     // Before an effect that may change something starts, the reply and
-    // a mark for each original call this effect answers are written
+    // the start of each call this effect answers are written
     // to the store (not yet synced to disk). When they cannot be, no such
     // effect starts: a restart could not tell that it may have run. An
-    // effect of no reply has no place to mark, but it too waits for that
+    // effect of no reply has no place on a record, but it too waits for that
     // write.
-    let mut changing = ready
-        .iter()
-        .filter(|item| changes(item.tool.is_some(), item.footprint))
-        .peekable();
     let mut unsaved = None;
-    if changing.peek().is_some() {
-        // Keep effect order even when one winner answers several slots.
-        let starts = changing
-            .filter(|item| item.tool.is_some())
-            .flat_map(|item| {
-                let slots = order.replacements.get(&item.entity);
-                let direct = item
-                    .original
-                    .filter(|_| slots.is_none())
-                    .and_then(|original| {
-                        let (&TurnOf(agent), state, ..) = turns.get(item.of?.0).ok()?;
-                        (state.reply.is_some() && state.reply == item.effect.parent)
-                            .then_some((agent, original))
-                    });
-                slots.into_iter().flatten().copied().chain(direct)
-            })
-            .map(|(agent, original)| (agent, original, None));
-        mark_calls::<fn() -> (ToolResult, ToolResultContext)>(&mut saving.p1(), starts);
+    if ready.iter().any(changing) {
         if let Some(agent) = saving.p0().save() {
             passes.moved::<Conversation>(agent);
         }
@@ -1451,7 +1466,31 @@ fn start(
             ErrorReport::new(ErrorKind::Internal, why)
         });
     }
+    // Only now does the record let them run.
+    for agent in &owners {
+        if let Ok((_, mut record)) = saving.p1().get_mut(*agent) {
+            let _begun = record.saved();
+        }
+    }
+    let mut refused = EntityHashSet::new();
+    for (entity, asked) in &begins {
+        let runs = |(agent, at): &(Entity, CallRef)| match saving.p1().get(*agent) {
+            Ok((_, record)) => record.runs(*at),
+            Err(_) => true,
+        };
+        if !asked.iter().all(runs) {
+            refused.insert(*entity);
+        }
+    }
     for item in ready {
+        if refused.contains(&item.entity) {
+            let why = "The record of this call does not let it run.";
+            let why = ErrorReport::new(ErrorKind::Internal, why);
+            commands
+                .entity(item.entity)
+                .try_insert_if_new(Outcome(Err(why)));
+            continue;
+        }
         let (entity, effect) = (item.entity, item.effect);
         let changes = changes(item.tool.is_some(), item.footprint);
         if let Some(unsaved) = unsaved.as_ref().filter(|_| changes) {
@@ -1662,21 +1701,33 @@ fn settle_now(
 
 /// Fires `entity`'s [`CallCancel`] for `reason`, if any, then takes its
 /// running task: dropped at once, which cancels it, unless the cancel
-/// fired and the work holds a cleanup guard, when it drains instead
-/// ([`drain_or_drop`]).
+/// fired and the work holds a cleanup guard, or is a tool's that may have changed something and
+/// does not [`StopsAtOnce`], when it drains instead ([`drain_or_drop`]).
 pub(crate) fn stop_running(world: &mut World, entity: Entity, reason: Option<CancelReason>) {
     let Ok(mut effect) = world.get_entity_mut(entity) else {
         return;
     };
     let running = effect.take::<Running>();
     let agent = effect.get::<ForAgent>().map(|agent| agent.0);
+    let reads = effect
+        .get::<Footprint>()
+        .is_some_and(|it| it.0.reads_only());
+    let left = effect.get::<Detached>().map(|left| left.calls.clone());
+    let own = effect.get::<OriginalCall>().map(|own| vec![own.at]);
+    let call = effect.get::<ToolRequest>().filter(|_| !reads);
+    // What a plugin runs for an open tool is the plugin's.
+    let call =
+        call.filter(|_| effect.contains::<CallHandler>() && !effect.contains::<StopsAtOnce>());
+    let late = call.map(|it| it.call.clone()).zip(left.or(own));
+    let keyed = effect.contains::<Quoted>();
     let scope = reason.and_then(|reason| {
         let scope = effect.get::<CallCancel>()?.0.clone();
         scope.cancel(reason);
         Some(scope)
     });
     if let (Some(running), Some(scope)) = (running, scope) {
-        drain_or_drop(world, agent, running, scope);
+        let late = late.map(|(call, asked)| Late { call, asked, keyed });
+        drain_or_drop(world, agent, running, scope, late);
     }
 }
 

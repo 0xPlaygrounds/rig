@@ -196,9 +196,13 @@ fn answered(
                 commands.entity(effect).insert(Approved);
             }
             answer => {
-                let reason = answer.and_then(|answer| answer.text);
-                let why = match reason.as_deref().map(str::trim) {
+                let reason = answer.as_ref().and_then(|answer| answer.text.as_deref());
+                let why = match reason.map(str::trim) {
                     Some(reason) if !reason.is_empty() => format!("The user denied this: {reason}"),
+                    // The question was taken back, and no one said no.
+                    _ if answer.is_none() => {
+                        "This needs the user's yes, and nobody answered.".into()
+                    }
                     _ => "The user denied this.".to_owned(),
                 };
                 if let Ok(mut decision) = effects.get_mut(effect) {

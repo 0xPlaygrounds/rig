@@ -23,6 +23,8 @@ use bevy_tasks::futures::check_ready;
 use bevy_tasks::{ConditionalSend, ConditionalSendFuture, Task, TaskPool};
 use bevy_time::DelayedCommandsExt;
 use futures::{Stream, StreamExt};
+use rig_core::conversation::CallRef;
+use rig_core::message::ToolCall;
 use rig_core::tool::CancelScope;
 
 use super::stage;
@@ -241,17 +243,38 @@ pub const DRAIN_GRACE: Duration = Duration::from_secs(5);
 /// or the app exits. The exit waits for it at most one second, and only
 /// while it holds its guard; on wasm, where the tasks run on the exiting
 /// thread, it polls it once.
+///
+/// A stopped tool call that may have changed something needs no guard, and without one has no
+/// such limit, unless its tool [`StopsAtOnce`](super::tools::StopsAtOnce): a stop undoes
+/// nothing, so its agent is told how it ended. If its tool is [`Keyed`](super::tools::Keyed),
+/// a later stop does not drop it either.
 #[derive(Component)]
 pub struct Draining {
     agent: Option<Entity>,
     task: Running,
     scope: CancelScope,
+    late: Option<Late>,
+    guarded: bool,
+}
+
+/// What names a stopped call whose end its agent is still to be told.
+pub(crate) struct Late {
+    pub(crate) call: ToolCall,
+    pub(crate) asked: Vec<CallRef>,
+    /// Its tool is [`Keyed`](super::tools::Keyed).
+    pub(crate) keyed: bool,
 }
 
 impl Draining {
     /// The agent the cancelled effect worked for.
     pub fn agent(&self) -> Option<Entity> {
         self.agent
+    }
+
+    /// Whether a later stop drops it. Not the call of a [`Keyed`](super::tools::Keyed) tool:
+    /// how it ended has to be known.
+    pub(crate) fn yields(&self) -> bool {
+        self.guarded || !self.late.as_ref().is_some_and(|late| late.keyed)
     }
 }
 
@@ -298,17 +321,30 @@ impl From<Draining> for Leaving {
 
 /// Drops `task`, whose `scope` was just cancelled, unless its work holds a
 /// cleanup guard: then it drains on a new entity ([`Draining`]) until
-/// [`DRAIN_GRACE`] passed at most.
+/// [`DRAIN_GRACE`] passed at most. Without a guard it drains for as long as it takes, if its end
+/// is told `late`.
 pub(crate) fn drain_or_drop(
     world: &mut World,
     agent: Option<Entity>,
     task: Running,
     scope: CancelScope,
+    late: Option<Late>,
 ) {
-    if !scope.has_active_grace() {
+    let guarded = scope.has_active_grace();
+    if !guarded && late.is_none() {
         return;
     }
-    let drain = world.spawn(Draining { agent, task, scope }).id();
+    let drain = Draining {
+        agent,
+        task,
+        scope,
+        late,
+        guarded,
+    };
+    let drain = world.spawn(drain).id();
+    if !guarded {
+        return;
+    }
     world
         .commands()
         .delayed()
@@ -325,7 +361,22 @@ pub(crate) fn drain_or_drop(
 pub(crate) fn poll_drains(mut drains: Query<(Entity, &mut Draining)>, mut commands: Commands) {
     for (entity, mut drain) in &mut drains {
         let drain = drain.bypass_change_detection();
-        if !drain.scope.has_active_grace() || drain.task.ended() {
+        if drain.late.is_some()
+            && let Some(output) = check_ready(&mut drain.task.task)
+        {
+            let told = drain.agent.zip(drain.late.take());
+            commands.queue(move |world: &mut World| {
+                if let (Some(finish), Ok(drain)) = (output, world.get_entity_mut(entity)) {
+                    finish(drain);
+                }
+                if let Some((agent, late)) = told {
+                    super::turn::tell_late(world, agent, entity, &late);
+                }
+                world.despawn(entity);
+            });
+        } else if drain.guarded && !drain.scope.has_active_grace()
+            || drain.late.is_none() && drain.task.ended()
+        {
             commands.entity(entity).try_despawn();
         }
     }

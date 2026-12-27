@@ -47,219 +47,25 @@ use bevy_log::{info, warn};
 use bevy_reflect::prelude::ReflectDefault;
 use bevy_reflect::serde::TypedReflectDeserializer;
 use bevy_reflect::{Reflect, ReflectFromReflect, TypeRegistration, TypeRegistry};
-use rig_core::conversation::pairing::placed;
-use rig_core::conversation::{Aside, AsideId, Author, CallRef, Entry, StopCause};
+use rig_core::conversation::StopCause;
 use rig_core::effect::Decider;
-use rig_core::message::{CallId, ToolCall};
-use rig_core::tool::{ToolResult, ToolResultContext};
+use rig_core::tool::ToolResult;
 use rig_memory::{SavedAgent, Session};
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use web_time::SystemTime;
 
 use super::agent::{
     Agent, AgentId, Calls, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome,
 };
+use super::calls::{CallRecord, Found};
 use super::effects::Effects;
-use super::inbox::{Unsent, kept};
+use super::inbox::{Unsent, kept, mark};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Admitted, Decision, ForAgent, PendingDecision, Started};
-use super::tools::{OriginalCall, ToolRequest};
-use super::turn::{Stopper, not_finished, turn_call};
-
-/// The kind of the aside that marks a call that may change something from
-/// its start, and any call once it settled, until its reply's results are
-/// in.
-const CALL_MARK: &str = "rig.call";
-
-/// A `rig.call` aside's value. `at` is the call's place in its reply; a
-/// mark saved without one is paired with a call by [`answered_by`].
-///
-/// [`answered_by`]: rig_core::conversation::pairing::answered_by
-#[derive(Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-enum CallMark {
-    /// The call started.
-    Started {
-        call: CallId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        at: Option<CallRef>,
-    },
-    /// The call settled with `result`, having published `facts` (as a
-    /// conversation keeps them), while its reply still ran.
-    Settled {
-        call: CallId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        at: Option<CallRef>,
-        result: ToolResult,
-        #[serde(default, skip_serializing_if = "ToolResultContext::is_empty")]
-        facts: ToolResultContext,
-    },
-}
-
-/// On a restored call that had settled: what it published, as its mark
-/// kept it, for its results' entry.
-#[derive(Component, Clone, Debug)]
-pub(crate) struct KeptFacts(pub(crate) ToolResultContext);
-
-impl CallMark {
-    fn slot(&self) -> (&CallId, Option<CallRef>) {
-        match self {
-            Self::Started { call, at } | Self::Settled { call, at, .. } => (call, *at),
-        }
-    }
-}
-
-/// The `rig.call` marks of `conversation`.
-fn marks(
-    conversation: &rig_core::conversation::Conversation,
-) -> impl Iterator<Item = (AsideId, CallMark)> {
-    conversation
-        .asides()
-        .filter_map(|(id, aside)| Some((id, aside.read(CALL_MARK)?)))
-}
-
-/// Pairs pending calls with marks in reply order and removes marks no
-/// longer owed. An old mark without a position still pairs by call id.
-fn reconcile_marks(
-    conversation: &mut rig_core::conversation::Conversation,
-    pending: &[(CallRef, ToolCall)],
-) -> impl Iterator<Item = Option<CallMark>> + use<> {
-    let mut marks: Vec<_> = marks(conversation).map(Some).collect();
-    let calls: Vec<_> = pending.iter().map(|(at, call)| (*at, &call.id)).collect();
-    let mut items = Vec::with_capacity(marks.len());
-    for (i, (_, mark)) in marks.iter().flatten().enumerate() {
-        let (id, at) = mark.slot();
-        items.push((id, at, i));
-    }
-    let owed = placed(&calls, &items);
-    for (i, (id, _)) in marks.iter().flatten().enumerate() {
-        if !owed.contains(&Some(i)) {
-            conversation.remove_aside(*id);
-        }
-    }
-    // Each position is unique, so the restored entity can take its result and facts.
-    owed.into_iter()
-        .map(move |i| Some(marks.get_mut(i?)?.take()?.1))
-}
-
-/// Position, aside and settlement status of each valid positioned mark.
-fn positions(conversation: &Conversation) -> impl Iterator<Item = (CallRef, AsideId, bool)> {
-    marks(conversation).filter_map(|(id, mark)| {
-        Some((mark.slot().1?, id, matches!(mark, CallMark::Settled { .. })))
-    })
-}
-
-/// Writes starts or lazy settlements in caller order. For a batch, select the
-/// first valid mark per requested position before writing any new ones.
-pub(crate) fn mark_calls<'a, F: Fn() -> (ToolResult, ToolResultContext)>(
-    agents: &mut Query<&mut Conversation>,
-    calls: impl Iterator<Item = (Entity, &'a OriginalCall, Option<F>)> + Clone,
-) {
-    let mut probe = calls.clone();
-    if probe.next().is_none() {
-        return;
-    }
-    let mut selected = HashMap::<Entity, HashMap<CallRef, _>>::new();
-    if probe.next().is_some() {
-        for (agent, call, _) in calls.clone() {
-            selected.entry(agent).or_default().insert(call.at, None);
-        }
-        for (&agent, slots) in &mut selected {
-            let Ok(conversation) = agents.get(agent) else {
-                continue;
-            };
-            let mut missing = slots.len();
-            for (at, id, settled) in positions(conversation) {
-                if let Some(slot) = slots.get_mut(&at).filter(|slot| slot.is_none()) {
-                    *slot = Some((id, settled));
-                    missing -= 1;
-                    if missing == 0 {
-                        break;
-                    }
-                }
-            }
-        }
-    }
-    for (agent, original, answer) in calls {
-        let Ok(conversation) = agents.get_mut(agent) else {
-            continue;
-        };
-        let conversation = conversation.into_inner();
-        // Singles need no index. At saturation an earlier addition can
-        // overwrite the selected aside, so look it up live as well.
-        let had = selected
-            .get_mut(&agent)
-            .and_then(|slots| slots.remove(&original.at))
-            .filter(|had| had.is_none_or(|(id, _)| id.get() != u64::MAX))
-            .unwrap_or_else(|| {
-                positions(conversation)
-                    .find_map(|(at, id, done)| (at == original.at).then_some((id, done)))
-            });
-        if answer.is_some() && matches!(had, Some((_, true))) {
-            continue;
-        }
-        write_mark(conversation, original, answer, had.map(|(id, _)| id));
-    }
-}
-
-fn write_mark(
-    conversation: &mut rig_core::conversation::Conversation,
-    original: &OriginalCall,
-    settled: Option<impl Fn() -> (ToolResult, ToolResultContext)>,
-    had: Option<AsideId>,
-) {
-    let call = original.id.clone();
-    let at = Some(original.at);
-    let mark = match &settled {
-        Some(answer) => {
-            let (result, facts) = answer();
-            CallMark::Settled {
-                call,
-                at,
-                result,
-                facts,
-            }
-        }
-        None => CallMark::Started { call, at },
-    };
-    let value = serde_json::to_value(mark).unwrap_or_default();
-    if let Some(id) = had
-        && settled.is_some()
-    {
-        if let Some(aside) = conversation.aside(id).cloned() {
-            conversation.replace_aside(id, Aside { value, ..aside });
-        }
-        return;
-    }
-    let after = conversation.entries().next_back().map(|entry| entry.id);
-    let aside = Aside::new(CALL_MARK, Author::rig(), value).after(after);
-    if let Some(id) = had {
-        conversation.replace_aside(id, aside);
-    } else {
-        conversation.add_aside(aside);
-    }
-}
-
-/// Pushes `results`, an entry of tool results with what their calls
-/// published, to `conversation`, and removes the marks of the calls no
-/// longer owed a result.
-pub(crate) fn commit_results(
-    conversation: &mut rig_core::conversation::Conversation,
-    results: impl Into<Entry>,
-) {
-    conversation.push(results.into());
-    if conversation
-        .asides()
-        .rev()
-        .any(|(_, aside)| aside.kind == CALL_MARK)
-    {
-        let pending = conversation.pending_calls();
-        let _ = reconcile_marks(conversation, &pending);
-    }
-}
+use super::stage::{Admitted, Decision, ForAgent, PendingDecision, Published, Started};
+use super::tools::ToolRequest;
+use super::turn::{BackgroundResult, Stopper, not_finished, turn_call};
 
 /// On a restored call that had started, or had finished, when the session
 /// stopped: what its mark said. A stop answers it with its result
@@ -696,22 +502,27 @@ pub(crate) fn reconcile(world: &mut World) {
     }
 }
 
-/// Spawns one restored agent's work, as [`reconcile`] says, removes the
-/// marks of calls that have a result, and puts back the messages its inbox
-/// kept. The calls are a reply of a fresh effect id, as the model call
+/// Spawns one restored agent's work, as [`reconcile`] says, reads its record of
+/// calls, and puts back the messages its inbox kept. The calls are a reply of a fresh effect id, as the model call
 /// that asked for them is gone.
 fn carry_on_restored(
     In(agent): In<Entity>,
-    mut agents: Query<&mut Conversation>,
+    mut agents: Query<(&mut Conversation, &mut CallRecord)>,
     effects: Res<Effects>,
     mut commands: Commands,
 ) {
-    let Ok(mut conversation) = agents.get_mut(agent) else {
+    let Ok((mut conversation, mut record)) = agents.get_mut(agent) else {
         return;
     };
+    *record = CallRecord::restored(&mut conversation);
     let pending = conversation.pending_calls();
     let idle = pending.is_empty() && !conversation.awaits_model();
-    let owed = reconcile_marks(&mut conversation, &pending);
+    // What a receipt promised goes into the inbox, in place of its step.
+    let mut reports = Vec::new();
+    for (at, message) in record.promised() {
+        reports.push((mark(&mut conversation, &message), at));
+        record.hand_over(&[at], &mut conversation);
+    }
     if !pending.is_empty() {
         let reply = effects.next_id();
         let state = Turn {
@@ -719,16 +530,17 @@ fn carry_on_restored(
             ..Turn::default()
         };
         let turn = commands.spawn((TurnOf(agent), state, Restored)).id();
-        for ((at, call), mark) in pending.into_iter().zip(owed) {
+        for (at, call) in pending {
             let call = ToolRequest { call }.in_reply(at, reply, turn, agent);
             let mut restored = commands.spawn((call, Restored));
-            if let Some(mark) = mark {
-                match mark {
-                    CallMark::Started { .. } => restored.insert(Interrupted::Started),
-                    CallMark::Settled { result, facts, .. } => restored
-                        .insert(Interrupted::Settled(result))
-                        .insert(KeptFacts(facts)),
-                };
+            match record.found(at) {
+                Some(Found::Cut) => {
+                    restored.insert(Interrupted::Started);
+                }
+                Some(Found::Ended(result, facts)) => {
+                    restored.insert((Interrupted::Settled(result), Published(facts)));
+                }
+                None => {}
             }
         }
     } else if conversation.awaits_model() {
@@ -739,6 +551,10 @@ fn carry_on_restored(
     for (mark, message) in kept(&conversation) {
         let mut message =
             commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));
+        if let Some((_, at)) = reports.iter().find(|(of, _)| *of == mark) {
+            let calls = vec![*at];
+            message.insert(BackgroundResult { agent, calls });
+        }
         if idle {
             message.insert(Unsent { ended: None });
         }

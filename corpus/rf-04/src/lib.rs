@@ -153,7 +153,8 @@ impl Plugin for PolicyPlugin {
             processes,
             command,
         };
-        app.add_tool_per_call(tool, ToolOptions::default());
+        app.add_tool_per_call(tool, ToolOptions::default())
+            .stops_at_once(RunTests::NAME);
     }
 }
 

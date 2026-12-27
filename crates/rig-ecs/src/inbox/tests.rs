@@ -66,7 +66,10 @@ fn only_ordinary_messages_can_be_redirected_by_a_gate() {
     let other = spawn_root(world, ()).id();
     let ordinary = steer(world, owner, "redirect me");
     let result = steer(world, owner, "original receipt");
-    world.entity_mut(result).insert(BackgroundResult(owner));
+    world.entity_mut(result).insert(BackgroundResult {
+        agent: owner,
+        calls: Vec::new(),
+    });
     for id in [ordinary, result] {
         world.entity_mut(id).insert(ForAgent(other));
     }

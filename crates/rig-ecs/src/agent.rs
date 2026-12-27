@@ -54,6 +54,7 @@ use super::turn::{NO_MODEL, Recovery, start_turn};
     AgentId,
     Name = Name::new("agent"),
     Conversation,
+    super::calls::CallRecord,
     ReasoningSetting,
     CacheSetting,
     LastUsage,

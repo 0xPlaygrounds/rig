@@ -47,6 +47,33 @@ use super::turn::fail;
 #[serde(transparent)]
 pub struct ToolDef(pub Arc<ToolDefinition>);
 
+/// On a tool whose calls must not be done twice by mistake: its model may give the optional
+/// argument [`AFTER`](rig_core::calls::AFTER), and an equal call in a later reply runs only
+/// with the key that the answer to the latest one carried. Insert it on the tool's entity.
+/// The kernel adds the argument to what the model is offered, and takes it out of the call
+/// before any plugin or the tool sees that. The conversation keeps it.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Keyed;
+
+/// On a tool whose work ends with its call, such as a command that is killed with it, and on
+/// each of its calls: a stop drops a running call at once, and nothing more is told of it. Set
+/// it with [`AppToolsExt::stops_at_once`].
+///
+/// What any other tool may change stays changed. So a stop asks its running call to end, and
+/// does not drop it: once it ends, its agent reads how, without being woken. A second stop
+/// drops it, unless its tool is [`Keyed`]. And a call that [conflicts](Footprint) with one of the same tool that an earlier
+/// reply left running waits for that, so that what was asked for last lands last. One that never
+/// ends holds back the later ones, unless the tool has a [`TimeLimit`](super::limit::TimeLimit).
+/// Calls that are independent of each other say so with their footprint. All this is about tools
+/// that the kernel runs: an open one is run by its plugin.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct StopsAtOnce;
+
+/// On a tool call: what makes two calls of its tool the same request, where that is not equal
+/// arguments, such as the date of a booking. A plugin inserts it in Prepare.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct Identity(pub String);
+
 /// How a tool's calls run, on the tool's entity.
 #[derive(Component, Clone)]
 pub(crate) enum Serves {
@@ -321,9 +348,22 @@ pub trait AppToolsExt {
     ) -> &mut Self
     where
         A: DeserializeOwned + JsonSchema + Send + Sync + 'static;
+
+    /// Makes the tool `name` one that [`StopsAtOnce`].
+    fn stops_at_once(&mut self, name: &str) -> &mut Self;
 }
 
 impl AppToolsExt for App {
+    fn stops_at_once(&mut self, name: &str) -> &mut Self {
+        let world = self.world_mut();
+        let mut tools = world.query::<(Entity, &ToolDef)>();
+        let mut named = tools.iter(world).filter(|(_, def)| def.0.name == *name);
+        if let Some(tool) = named.next().map(|(tool, _)| tool) {
+            world.entity_mut(tool).insert(StopsAtOnce);
+        }
+        self
+    }
+
     fn add_tool_with<T: Tool + 'static>(&mut self, tool: T, options: ToolOptions) -> &mut Self {
         let definition = tool_definition(&tool);
         let declared = Touches::from_annotations(&definition.annotations);
@@ -449,19 +489,25 @@ pub(crate) fn footprint_of(
 }
 
 /// Completes each tool call about to be admitted with its tool's
-/// [`CallHandler`], and a [`Name`], where it has none of its own.
+/// [`CallHandler`], and a [`Name`], where it has none of its own, and with whether it
+/// [`StopsAtOnce`].
 pub(crate) fn complete_calls(
     calls: Query<(Entity, &ToolRequest), (Without<Admitted>, Without<Settled>)>,
-    tools: Query<(&ToolDef, &Serves)>,
+    tools: Query<(&ToolDef, &Serves, Has<StopsAtOnce>)>,
     mut commands: Commands,
 ) {
     for (entity, ToolRequest { call }) in &calls {
         let name = call.function.name.as_str();
-        let tool = tools.iter().find(|(def, _)| def.0.name.as_str() == name);
+        let tool = tools.iter().find(|(def, ..)| def.0.name.as_str() == name);
         let mut completed = commands.entity(entity);
         completed.try_insert_if_new(Name::new(format!("tool call {name}")));
-        if let Some((_, Serves::Handler(handler))) = tool {
-            completed.try_insert_if_new(CallHandler(handler.clone()));
+        if let Some((_, serves, stops)) = tool {
+            if let Serves::Handler(handler) = serves {
+                completed.try_insert_if_new(CallHandler(handler.clone()));
+            }
+            if stops {
+                completed.try_insert(StopsAtOnce);
+            }
         }
     }
 }
