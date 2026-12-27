@@ -23,7 +23,8 @@ use serde_json::Value;
 
 use crate::completion::{IntoOpt, OptionKey, ProviderExtension, SHARED, Schema};
 
-pub use super::completion::FAST_MODE_BETA;
+/// The `anthropic-beta` flag fast mode needs, which the wire adds.
+pub const FAST_MODE_BETA: &str = super::completion::FAST_MODE_BETA;
 /// The `anthropic-beta` flag task budgets need.
 pub const TASK_BUDGETS_BETA: &str = "task-budgets-2026-03-13";
 /// The `anthropic-beta` flag [`Fallbacks::Default`] needs.
