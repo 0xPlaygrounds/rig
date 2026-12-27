@@ -73,7 +73,7 @@ use super::limit::Overdue;
 use super::model::{CacheSetting, Connection, ReasoningSetting};
 use super::prompt::{self, PromptSection, SectionOf};
 use super::requests::Requests;
-use super::restore::{CarryOn, Interrupted, Restored};
+use super::restore::{CarryOn, Interrupted, KeptFacts, Restored};
 use super::retry::{RetryPolicy, Verdict};
 use super::session_log::{SessionLog, save_conversation};
 #[cfg(doc)]
@@ -848,7 +848,7 @@ impl Stopper<'_, '_> {
             //    save it, and notify views before calls settle.
             let results =
                 tool_results_entry(slots.iter().map(|&(ref original, ref asked, entity)| {
-                    let kept = world.get(entity).map(Published::kept);
+                    let kept = facts(world.get(entity), world.get(entity));
                     let outcome = world.get::<Outcome>(entity).map(Cow::Borrowed);
                     (original, asked, kept, outcome)
                 }));
@@ -1049,7 +1049,7 @@ fn reply_results<'a>(
     mut answer: impl FnMut(&ReplySlot<'a>) -> Option<Cow<'a, Outcome>>,
 ) -> Option<Entry> {
     tool_results_entry(slots.into_iter().map(|slot| {
-        let kept = slot.call.published.map(Published::kept);
+        let kept = facts(slot.call.published, slot.call.kept);
         (slot.original, slot.asked, kept, answer(&slot))
     }))
 }
@@ -2041,6 +2041,7 @@ pub(crate) struct ReplyCall {
     outcome: Option<&'static Outcome>,
     if_stopped: Option<&'static IfStopped>,
     published: Option<&'static Published>,
+    kept: Option<&'static KeptFacts>,
     successor: Option<&'static SupersededBy>,
     footprint: Option<&'static Footprint>,
     interrupted: Option<&'static Interrupted>,
@@ -2060,6 +2061,12 @@ struct ReplySlot<'a> {
     original: &'a OriginalCall,
     asked: &'a ToolRequest,
     call: ReplyCallItem<'a, 'a>,
+}
+
+/// What a call published goes before what it had published before a restart, even when empty.
+fn facts(published: Option<&Published>, kept: Option<&KeptFacts>) -> Option<ToolResultContext> {
+    let kept = || kept.map(|kept| kept.0.clone());
+    published.map(Published::kept).or_else(kept)
 }
 
 /// The calls of the reply `reply` among `calls`, in the reply's order:
@@ -2650,7 +2657,7 @@ fn end_settled(calls: &[ReplySlot<'_>], record: &mut CallRecord) {
         let Some(outcome) = slot.call.outcome else {
             continue;
         };
-        let kept = || slot.call.published.map(Published::kept).unwrap_or_default();
+        let kept = || facts(slot.call.published, slot.call.kept).unwrap_or_default();
         let result = || (outcome.tool_result(), kept());
         record.ended(slot.original.at, result, slot.call.started);
     }

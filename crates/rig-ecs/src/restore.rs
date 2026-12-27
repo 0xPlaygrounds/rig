@@ -49,7 +49,7 @@ use bevy_reflect::serde::TypedReflectDeserializer;
 use bevy_reflect::{Reflect, ReflectFromReflect, TypeRegistration, TypeRegistry};
 use rig_core::conversation::StopCause;
 use rig_core::effect::Decider;
-use rig_core::tool::ToolResult;
+use rig_core::tool::{ToolResult, ToolResultContext};
 use rig_memory::{SavedAgent, Session};
 use serde_json::Value;
 use web_time::SystemTime;
@@ -63,7 +63,7 @@ use super::inbox::{Unsent, kept, mark};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Admitted, Decision, ForAgent, PendingDecision, Published, Started};
+use super::stage::{Admitted, Decision, ForAgent, PendingDecision, Started};
 use super::tools::ToolRequest;
 use super::turn::{BackgroundResult, Stopper, not_finished, turn_call};
 
@@ -102,6 +102,11 @@ pub enum Interrupted {
     /// It settled with this result while its reply still ran.
     Settled(ToolResult),
 }
+
+/// On a restored call that had settled: what it published, for its results' entry. It is not
+/// published again: who counts it did so before the restart.
+#[derive(Component, Clone, Debug)]
+pub(crate) struct KeptFacts(pub(crate) ToolResultContext);
 
 /// On a turn that carries on across a restart, such as one whose model
 /// call waits on a batch for hours, or a [`Restored`] one a plugin decides
@@ -538,7 +543,7 @@ fn carry_on_restored(
                     restored.insert(Interrupted::Started);
                 }
                 Some(Found::Ended(result, facts)) => {
-                    restored.insert((Interrupted::Settled(result), Published(facts)));
+                    restored.insert((Interrupted::Settled(result), KeptFacts(facts)));
                 }
                 None => {}
             }
