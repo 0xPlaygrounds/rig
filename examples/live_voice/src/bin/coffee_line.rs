@@ -254,7 +254,11 @@ async fn main() -> Result<()> {
             Err(error) => return Err(error.into()),
         }
     }
-    host.finish(&clock).await?;
+    // A till that never answers does not hold the program up for ever.
+    let left = Duration::from_secs(60);
+    if let Ok(finished) = tokio::time::timeout(left, host.finish(&clock)).await {
+        finished?;
+    }
     for call in host.calls().unknown() {
         println!(
             "COUNTER: look whether this was done: {} {}",

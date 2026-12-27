@@ -274,3 +274,56 @@ fn work_that_is_under_way_ends_after_the_call() {
     let ended = |step: &Step| matches!(step.end(), Some(End::Done(_)));
     assert!(shop.kept().iter().all(ended));
 }
+
+/// A disk that is full for a while costs time and nothing else. As long as it is, `finish` says
+/// so and does not wait for ever.
+#[test]
+fn a_failed_save_is_tried_again() {
+    let shop = Shop::default();
+    let mut line = Line::open(&shop);
+    shop.with(|seen| seen.full = true);
+    let call = json!({"id": "c1", "name": "menu", "args": {}});
+    let call = json!({"toolCall": {"functionCalls": [call]}});
+    let call = Recv::Frame(LiveLane::Control, call.to_string());
+    line.link.script().inbound.push_back(call);
+    for _ in 0..2 {
+        assert!(
+            line.goes_on()
+                .is_err_and(|why| why.contains("the disk is full"))
+        );
+    }
+    let mut cx = Context::from_waker(Waker::noop());
+    let finished = std::pin::pin!(line.host.finish(&line.clock)).poll(&mut cx);
+    assert!(matches!(finished, Poll::Ready(Err(HostError::Save(_)))));
+    assert_eq!(
+        shop.with(|seen| seen.ran.len()),
+        0,
+        "its start is not saved"
+    );
+    shop.with(|seen| seen.full = false);
+    line.reconnects();
+    assert_eq!(shop.with(|seen| seen.ran.len()), 1);
+    shop.ends(End::Done("Tea.".into()));
+    assert_eq!(line.goes_on(), Ok(false));
+    assert!(line.sent().contains("Tea."), "{}", line.sent());
+}
+
+/// A payment that is over its limit still runs, and `finish` waits for it: its end is kept.
+#[test]
+fn finish_waits_for_what_is_over_its_limit() {
+    let shop = Shop::default();
+    let mut line = Line::open(&shop);
+    line.calls("c1", "pay");
+    let ask = shop.with(|seen| seen.asked.remove(0));
+    assert!(ask.send(Consent::Granted).is_ok());
+    assert_eq!(line.goes_on(), Ok(false));
+    line.pass(21);
+    let mut cx = Context::from_waker(Waker::noop());
+    let finished = std::pin::pin!(line.host.finish(&line.clock)).poll(&mut cx);
+    assert!(finished.is_pending(), "it still runs");
+    shop.ends(End::Done("Paid at last.".into()));
+    let finished = std::pin::pin!(line.host.finish(&line.clock)).poll(&mut cx);
+    assert!(matches!(finished, Poll::Ready(Ok(()))));
+    let ended = |step: &Step| matches!(step.end(), Some(End::Done(_)));
+    assert!(shop.kept().iter().all(ended));
+}

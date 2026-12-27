@@ -39,7 +39,7 @@ pub trait Desk {
     /// [`Host::open`]. Nothing that follows from them happens before this returns.
     ///
     /// # Errors
-    /// They are not kept. The host then does nothing more.
+    /// They are not kept. The host tells that, and tries again before it does anything else.
     fn save(&mut self, steps: Vec<Step>) -> Result<(), Box<dyn Error + Send + Sync>>;
 
     /// The person called off `call`, which runs. It may end sooner. Its end is told either way.
@@ -79,7 +79,8 @@ pub enum HostError {
     /// The connection failed. [`Host::reconnect`] opens another.
     #[error(transparent)]
     Link(#[from] ProviderError),
-    /// The record could not be saved. No more tools run.
+    /// The record could not be saved. Nothing goes on until it is: the next [`Host::event`] or
+    /// [`Host::finish`] tries again. Wait a little before that.
     #[error("the calls could not be saved: {0}")]
     Save(#[source] Box<dyn Error + Send + Sync>),
 }
@@ -96,6 +97,10 @@ pub struct Host<M: LiveMachine, D> {
     calls: Calls,
     desk: D,
     work: FuturesUnordered<WasmBoxedFuture<'static, Came>>,
+    /// How many tools run, those over their limit too.
+    running: usize,
+    /// What could not be saved yet.
+    unsaved: Option<Vec<Step>>,
     over: bool,
 }
 
@@ -116,6 +121,8 @@ impl<M: LiveMachine, D: Desk> Host<M, D> {
             calls,
             desk,
             work: FuturesUnordered::new(),
+            running: 0,
+            unsaved: None,
             over: false,
         }
     }
@@ -167,15 +174,19 @@ impl<M: LiveMachine, D: Desk> Host<M, D> {
     }
 
     /// Wait for the calls that are under way once nobody opens another connection, such as
-    /// after the caller hung up. Then see [`Calls::unknown`].
+    /// after the caller hung up: until every tool has ended, one that is over its limit too, and
+    /// every question was answered. Then see [`Calls::unknown`].
+    ///
+    /// A tool that never ends holds this up for ever. Dropping the future loses nothing, so bound
+    /// it with a clock. Whoever drops the host cuts off what still runs.
     ///
     /// # Errors
-    /// The record could not be saved.
+    /// The record could not be saved. Call it again.
     pub async fn finish(&mut self, clock: &impl Clock) -> Result<(), HostError> {
         self.closes();
         loop {
             self.acts(clock.now())?;
-            if self.calls.is_idle() {
+            if self.calls.is_idle() && self.running == 0 {
                 return Ok(());
             }
             let _over = self.waits(clock).await;
@@ -304,19 +315,30 @@ impl<M: LiveMachine, D: Desk> Host<M, D> {
         match came {
             // It had leave: its permit was used up for it.
             Came::Ended(id, end) => {
+                self.running -= 1;
                 let _known = self.calls.ended(now, id, end);
             }
             Came::Answered(id, consent) => self.calls.verdict(now, id, consent),
         }
     }
 
+    /// Save `steps`, or keep them to try again.
+    fn saves(&mut self, steps: Vec<Step>) -> Result<(), HostError> {
+        if let Err(error) = self.desk.save(steps.clone()) {
+            self.unsaved = Some(steps);
+            return Err(HostError::Save(error));
+        }
+        self.calls.saved();
+        Ok(())
+    }
+
     fn acts(&mut self, now: Duration) -> Result<(), HostError> {
+        if let Some(steps) = self.unsaved.take() {
+            self.saves(steps)?;
+        }
         while let Some(act) = self.calls.next(now) {
             match act {
-                Act::Save(steps) => {
-                    self.desk.save(steps).map_err(HostError::Save)?;
-                    self.calls.saved();
-                }
+                Act::Save(steps) => self.saves(steps)?,
                 Act::Ask(id) => {
                     if let Some(step) = self.calls.step(id) {
                         let answer = self.desk.ask(step);
@@ -326,10 +348,11 @@ impl<M: LiveMachine, D: Desk> Host<M, D> {
                 }
                 Act::Run(permit) if self.kind(permit.tool()).is_none() => {
                     let end = End::NotRun("There is no such tool.".into());
-                    self.came(now, Came::Ended(permit.id(), end));
+                    let _known = self.calls.ended(now, permit.id(), end);
                 }
                 Act::Run(permit) => {
                     let id = permit.id();
+                    self.running += 1;
                     let end = self.desk.run(permit);
                     self.work
                         .push(Box::pin(async move { Came::Ended(id, end.await) }));
