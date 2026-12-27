@@ -18,18 +18,15 @@ use bevy_tasks::futures::check_ready;
 use bevy_tasks::{IoTaskPool, Task};
 use rig_harness::prelude::*;
 use rig_harness::roster::{ORCHESTRATOR_ID, ORCHESTRATOR_SEAT, Seats};
-use rig_tui::Theme;
 
 use crate::computer::{Control, lock_out};
 use crate::desk::Window;
-use crate::fox::{Beside, Look, Mood};
+use crate::fox::{Look, Mood};
 use crate::screen::{folder, lock};
 use crate::system::Host;
 use crate::toy::{Did, FoxWindow, Shown, ToySystems, WINDOW};
 
-/// How long an answer shows, up to a second more: that often Rig has a frame.
-const SHOWN: Duration = Duration::from_secs(12);
-/// How many characters of an answer or a window's title are of use here.
+/// How many characters of a window's title are of use here.
 const MOST: usize = 300;
 /// How long an agent waits for the person to finish their line.
 const WRITING: Duration = Duration::from_secs(20);
@@ -157,8 +154,10 @@ pub struct Face {
     line: Option<(Option<Window>, Option<File>)>,
     /// Written, and sent once the keys are back, or at this time.
     sending: Option<(Wrote, Instant)>,
-    /// What there is to say, and until when once it shows.
-    said: Option<(String, Option<Instant>)>,
+    /// The last thing she said, until the person called her and was done, or went on elsewhere.
+    said: Option<String>,
+    /// Agent 33 works, or is about to.
+    busy: bool,
     /// The last the user said to agent 33 was said here, so its answers are too.
     here: bool,
 }
@@ -175,6 +174,7 @@ impl Face {
             line: None,
             sending: None,
             said: None,
+            busy: false,
             here: false,
         }
     }
@@ -194,7 +194,6 @@ impl Face {
         if hears(asked.mood) {
             asked.writing = true;
             self.line = Some((window, only));
-            self.said = None;
         }
     }
 
@@ -202,6 +201,7 @@ impl Face {
         let (window, only) = self.line.take()?;
         // Before the agent that waits for the line finds it closed.
         drop(only);
+        self.said = None;
         if let Some(fox) = &self.fox {
             lock(&fox.0.asked).writing = false;
             fox.0.changed.notify_all();
@@ -210,25 +210,22 @@ impl Face {
         Some(Wrote { text, window })
     }
 
-    /// What there is to see `now`.
-    fn look(&mut self, now: Instant) -> Look {
+    /// What there is to see.
+    fn look(&self) -> Look {
         let mood = self.fox.as_ref().and_then(|fox| lock(&fox.0.asked).mood);
-        self.said
-            .take_if(|(_, until)| until.is_some_and(|until| until <= now));
-        let beside = match &mut self.said {
-            _ if self.line.is_some() => Beside::Line,
-            Some((text, until)) if mood.is_none() => {
-                until.get_or_insert(now + SHOWN);
-                Beside::Said(text.clone())
-            }
-            _ => Beside::Nothing,
+        let line = self.line.is_some();
+        let worn = mood.filter(|_| !line);
+        let own = match self.busy && !line {
+            true => Mood::Thinking,
+            false => Mood::Resting,
         };
-        let worn = mood.filter(|_| self.line.is_none());
         Look {
-            mood: worn.unwrap_or(Mood::Resting),
+            mood: worn.unwrap_or(own),
             hears: hears(mood),
             number: self.number.filter(|_| worn.is_some()),
-            beside,
+            line,
+            // Nothing in the way of an agent that has the computer.
+            said: self.said.clone().filter(|_| line || mood.is_none()),
         }
     }
 }
@@ -258,17 +255,10 @@ fn one_line(said: &str) -> String {
     cut
 }
 
-/// An answer in one line, without the marks of its markdown.
-fn plain(answer: &str) -> String {
-    let lines = rig_tui::markdown::render(answer, &Theme::default(), None);
-    let lines: Vec<String> = lines.iter().map(ToString::to_string).collect();
-    one_line(&lines.join(" "))
-}
-
 /// What agent 33 is told of how its answer shows, which it does not see.
-const SHOWS: &str = "The first 40 characters or so of your answer show beside the fox on their \
-                     screen, for a few seconds; the rest they read in Rig. So begin with what \
-                     matters most, in plain words.";
+const SHOWS: &str = "Your answer shows beside the fox on their screen, with its markdown, as far as \
+                     some 15 rows of 60 characters go; the rest they read in Rig. So begin with \
+                     what matters most.";
 
 /// What agent 33 is told of the window, whose title anyone may have written.
 fn about(window: Option<&Window>) -> String {
@@ -295,7 +285,8 @@ pub fn add(app: &mut App, host: Host) {
         mood: Mood::Resting,
         hears: true,
         number: None,
-        beside: Beside::Nothing,
+        line: false,
+        said: None,
     };
     app.insert_resource(Face::new(host))
         .insert_resource(Shown(resting))
@@ -474,6 +465,7 @@ fn said_elsewhere(
         && orchestrator(&agents) == Some(to.0)
     {
         face.here = false;
+        face.said = None;
     }
 }
 
@@ -496,7 +488,7 @@ fn say_answer(
         TurnOutcome::Stopped(_) => None,
     };
     if let Some(answer) = answer {
-        face.said = Some((plain(&answer), None));
+        face.said = Some(answer);
     }
 }
 
@@ -508,7 +500,7 @@ fn say_questions(
 ) {
     for (ask, of) in &asks {
         if orchestrator(&agents) == Some(of.0) {
-            face.said = Some((one_line(&ask.title), None));
+            face.said = Some(format!("{}\n\n{}", ask.title, ask.body));
         }
     }
 }
@@ -532,8 +524,15 @@ fn say_who(
 }
 
 /// Sets what there is to see of her.
-fn show(mut face: ResMut<Face>, mut shown: ResMut<Shown>) {
-    let look = face.look(Instant::now());
+fn show(
+    agents: Query<(&AgentId, &Activity), With<Agent>>,
+    mut face: ResMut<Face>,
+    mut shown: ResMut<Shown>,
+) {
+    let works =
+        |(id, activity): (&AgentId, &Activity)| *id == *ORCHESTRATOR_ID && activity.status.works();
+    face.busy = face.sending.is_some() || agents.iter().any(works);
+    let look = face.look();
     if shown.0 != look {
         shown.0 = look;
     }

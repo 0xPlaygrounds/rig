@@ -27,8 +27,8 @@ use bevy::window::{
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::prelude::*;
 
-use crate::fox::{Beside, Look, Mood};
-use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW};
+use crate::fox::{Look, Mood};
+use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW, her as hers};
 
 #[used]
 #[unsafe(link_section = ".init_array")]
@@ -169,7 +169,8 @@ impl Plugin for Stand {
             mood: Mood::Resting,
             hears: true,
             number: None,
-            beside: Beside::Nothing,
+            line: false,
+            said: None,
         };
         app.insert_resource(Shown(resting))
             .add_message::<Did>()
@@ -351,15 +352,15 @@ fn appear(mut commands: Commands, primary: Query<(), With<PrimaryWindow>>) {
     let block = |left: f32, wide: f32| Node {
         position_type: PositionType::Absolute,
         left: px(left),
-        top: px(0.0),
+        top: px(hers().min.y),
         width: px(wide),
-        height: px(high),
+        height: px(hers().height()),
         ..Node::default()
     };
-    let middle = (wide - high) / 2.0;
+    let middle = hers().min.x;
     commands.spawn((
         UiTargetCamera(camera),
-        block(middle, high),
+        block(middle, hers().width()),
         BackgroundColor(Color::srgb_u8(255, 128, 0)),
     ));
     commands.spawn((
@@ -384,7 +385,7 @@ fn hear(
     let Ok((entity, mut window)) = her.single_mut() else {
         return;
     };
-    let open = shown.0.beside == Beside::Line;
+    let open = shown.0.line;
     let WindowPosition::At(base) = window.position else {
         return;
     };
@@ -481,10 +482,7 @@ fn hear(
 /// Opens and closes the line, as `face` does.
 fn answer(mut told: MessageReader<Did>, mut shown: ResMut<Shown>, mut log: ResMut<Log>) {
     for did in told.read() {
-        shown.0.beside = match did {
-            Did::Called => Beside::Line,
-            Did::Wrote(_) => Beside::Nothing,
-        };
+        shown.0.line = *did == Did::Called;
         match did {
             Did::Called => {}
             Did::Wrote(Some(text)) => log.say(format!("wrote {text}")),
@@ -499,11 +497,10 @@ fn draw(
     mut line: Query<&mut bevy::camera::visibility::Visibility, With<LineBox>>,
 ) {
     use bevy::camera::visibility::Visibility;
-    let [wide, high] = WINDOW;
-    let middle = (wide - high) / 2.0;
-    let open = shown.0.beside == Beside::Line;
-    let mut parts = vec![Rect::new(middle, 0.0, middle + high, high)];
-    parts.extend(open.then(|| Rect::new(0.0, 0.0, middle, high)));
+    let her = hers();
+    let open = shown.0.line;
+    let mut parts = vec![her];
+    parts.extend(open.then(|| Rect::new(0.0, her.min.y, her.min.x, her.max.y)));
     for mut solid in &mut solid {
         solid.set_if_neq(Solid(parts.clone()));
     }

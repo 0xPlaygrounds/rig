@@ -27,7 +27,7 @@ use objc2_foundation::{NSPoint, NSRect, ns_string};
 use raw_window_handle::RawWindowHandle;
 use rig_harness::prelude::*;
 
-use crate::fox::{Beside, MARGIN, SCALE, SIDE};
+use crate::fox::{MARGIN, SCALE, SIDE};
 use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems};
 
 /// Above all other windows, the Dock and menus: a screen saver's level.
@@ -261,9 +261,12 @@ fn corner(window: &NSWindow, first: MainThreadMarker) {
         return;
     };
     let (free, size) = (screen.visibleFrame(), window.frame().size);
-    let margin = MARGIN as f64;
-    let right = free.origin.x + free.size.width - margin - (SIDE / SCALE / 2) as f64;
-    let place = NSPoint::new(right - size.width / 2.0, free.origin.y + margin);
+    // Her middle, which is that of her window, from there.
+    let away = (MARGIN + SIDE / SCALE / 2) as f64;
+    let place = NSPoint::new(
+        free.origin.x + free.size.width - away - size.width / 2.0,
+        free.origin.y + away - size.height / 2.0,
+    );
     window.setFrameOrigin(place);
 }
 
@@ -338,7 +341,7 @@ fn obey(shown: Res<Shown>, solid: Query<&Solid, With<FoxWindow>>, mut toy: NonSe
     if shown.0.hears != panel.key.is_some() {
         panel.key = shown.0.hears.then(|| HotKey::press(&panel.reach));
     }
-    let line = shown.0.beside == Beside::Line;
+    let line = shown.0.line;
     if line == WRITES.replace(line) {
         return;
     }

@@ -50,8 +50,8 @@ mod mac {
     use bevy_ecs::prelude::*;
     use rig_harness::prelude::{App, AppExit, Last, PostUpdate, Startup, Update};
 
-    use crate::fox::{Beside, Look, Mood};
-    use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW};
+    use crate::fox::{Look, Mood};
+    use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW, her};
 
     #[derive(Resource)]
     struct Told(Mutex<Receiver<String>>);
@@ -68,7 +68,8 @@ mod mac {
             mood: Mood::Resting,
             hears: true,
             number: None,
-            beside: Beside::Nothing,
+            line: false,
+            said: None,
         };
         let mode = UpdateMode::reactive_low_power(Duration::from_secs(1));
         let mut app = App::new();
@@ -151,21 +152,21 @@ mod mac {
         let place = |left: f32, wide: f32| Node {
             position_type: PositionType::Absolute,
             left: px(left),
-            top: px(0),
+            top: px(her().min.y),
             width: px(wide),
-            height: px(high),
+            height: px(her().height()),
             ..Default::default()
         };
         // Her fur, which the tests look for.
         let fur = BackgroundColor(Color::srgb_u8(226, 112, 58));
         commands.spawn((
-            place((wide - high) / 2.0, high),
+            place(her().min.x, her().width()),
             fur,
             UiTargetCamera(camera),
             Hers,
         ));
         let none = BackgroundColor(Color::NONE);
-        let left = (wide - high) / 2.0 - 4.0;
+        let left = her().min.x - 4.0;
         commands.spawn((
             place(0.0, left),
             none,
@@ -189,8 +190,8 @@ mod mac {
         let Ok(told) = told.0.lock() else { return };
         for line in told.try_iter() {
             match line.as_str() {
-                "line" => shown.0.beside = Beside::Line,
-                "close" => shown.0.beside = Beside::Nothing,
+                "line" => shown.0.line = true,
+                "close" => shown.0.line = false,
                 "deaf" => shown.0.hears = false,
                 "hears" => shown.0.hears = true,
                 "frames" => println!("frames {}", std::mem::take(&mut *frames)),
@@ -211,7 +212,7 @@ mod mac {
             println!("did {line}");
         }
         // As her body does: Bevy takes it only from a window that is there already.
-        let line = shown.0.beside == Beside::Line;
+        let line = shown.0.line;
         for (mut window, hers) in &mut windows {
             if hers && window.ime_enabled != line {
                 window.ime_enabled = line;
@@ -290,11 +291,12 @@ mod mac {
         mut solid: Query<&mut Solid>,
         mut line: Query<&mut BackgroundColor, With<LineBox>>,
     ) {
-        let [wide, high] = WINDOW;
-        let line_open = shown.0.beside == Beside::Line;
-        let left = (wide - high) / 2.0;
-        let from = if line_open { 0.0 } else { left };
-        let now = Solid(vec![Rect::new(from, 0.0, left + high, high)]);
+        let line_open = shown.0.line;
+        let mut taken = her();
+        if line_open {
+            taken.min.x = 0.0;
+        }
+        let now = Solid(vec![taken]);
         for mut solid in &mut solid {
             solid.set_if_neq(now.clone());
         }

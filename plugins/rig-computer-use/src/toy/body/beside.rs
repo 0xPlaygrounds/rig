@@ -1,5 +1,5 @@
-//! What is beside her, in Rig's own terminal look: the line the person types, edited as Rig's input
-//! is, or what she says, cut to fit.
+//! What is beside her, in Rig's own terminal look: what she says, as Rig draws markdown, and the line
+//! the person types, edited as Rig's input is and level with her.
 
 use bevy::color::ColorToPacked;
 use bevy::math::Vec2;
@@ -10,13 +10,13 @@ use rig_tui::crossterm::event::{KeyCode, KeyEventKind};
 use rig_tui::ratatui::layout::Position;
 use rig_tui::ratatui::style::{Color, Style};
 use rig_tui::ratatui::text::{Line, Span};
+use rig_tui::ratatui::widgets::Paragraph;
 use rig_tui::{
     Editor, EditorKeys, InputAction, RatatuiTerminal, SurfaceEvents, TerminalRenderConfig,
-    TerminalSizing, TuiSurface,
+    TerminalSizing, Theme, TuiSurface,
 };
 
 use super::{Body, DARK, EDGE, LIGHT, Life, columns};
-use crate::fox::Beside;
 use crate::toy::{Did, FoxWindow, Shown};
 
 /// Whose cells are [`CELL`](super::CELL) wide.
@@ -34,8 +34,8 @@ pub struct Text {
     ended: bool,
     /// Whether her window had the keys in the last frame.
     focused: bool,
-    /// What is drawn: the text, how wide it is, and where the cursor is.
-    drawn: Option<(Line<'static>, u16, Option<u16>)>,
+    /// What is drawn: the rows, how wide they are, and where the cursor is.
+    drawn: Option<(Vec<Line<'static>>, u16, Option<Position>)>,
 }
 
 /// The grid, in her colours.
@@ -115,7 +115,7 @@ pub fn write(
     text: Single<(&mut Text, &mut Editor, &mut RatatuiTerminal)>,
 ) {
     let (mut text, mut editor, mut terminal) = text.into_inner();
-    let open = shown.0.beside == Beside::Line;
+    let open = shown.0.line;
     if text.open != open {
         editor.clear();
         text.open = open;
@@ -123,35 +123,43 @@ pub fn write(
         text.ended = false;
         window.into_inner().ime_enabled = open;
     }
-    let room = columns(life.room);
-    let light = Style::new().fg(terminal_colour(LIGHT));
-    let now = match &shown.0.beside {
-        Beside::Nothing => return,
-        Beside::Line => {
-            let who = Span::styled(WHO, Style::new().fg(terminal_colour(EDGE)));
-            let wide = who.width() as u16;
-            let (typed, column) = editor.row(room.saturating_sub(wide));
-            let mut line = Line::from(who);
-            line.extend(typed.spans.into_iter().map(|span| span.patch_style(light)));
-            (line, room, Some(wide + column))
-        }
-        Beside::Said(said) => {
-            let line = Line::styled(cut(said, room), light);
-            let wide = (line.width() as u16).max(1);
-            (line, wide, None)
-        }
-    };
+    let (room, mut rows) = (columns(life.room), life.rows);
+    if open {
+        rows = rows.saturating_sub(1);
+    }
+    let said = shown.0.said.as_deref();
+    let mut lines = said.map_or_else(Vec::new, |said| written(said, room, rows));
+    let mut cursor = None;
+    if open {
+        let who = Span::styled(WHO, Style::new().fg(terminal_colour(EDGE)));
+        let wide = who.width() as u16;
+        let (typed, column) = editor.row(room.saturating_sub(wide));
+        let mut line = Line::from(who);
+        line.extend(typed.spans);
+        let at = if life.up { lines.len() } else { 0 };
+        lines.insert(at, line);
+        cursor = Some(Position::new(wide + column, at as u16));
+    }
+    if lines.is_empty() {
+        return;
+    }
+    let widest = lines.iter().map(Line::width).max().unwrap_or_default() as u16;
+    let wide = if open { room } else { widest.max(1) };
+    let now = (lines, wide, cursor);
     if text.drawn.as_ref() == Some(&now) {
         return;
     }
-    let (line, wide, cursor) = &now;
-    if terminal.grid().size().width != *wide {
-        terminal.resize_grid(*wide, 1);
+    let (lines, wide, cursor) = &now;
+    let high = lines.len() as u16;
+    let size = terminal.grid().size();
+    if (size.width, size.height) != (*wide, high) {
+        terminal.resize_grid(*wide, high);
     }
+    let light = Style::new().fg(terminal_colour(LIGHT));
     terminal.draw(|frame| {
-        frame.render_widget(line, frame.area());
-        if let Some(column) = cursor {
-            frame.set_cursor_position(Position::new(*column, 0));
+        frame.render_widget(Paragraph::new(lines.clone()).style(light), frame.area());
+        if let Some(cursor) = cursor {
+            frame.set_cursor_position(*cursor);
         }
     });
     text.drawn = Some(now);
@@ -162,20 +170,17 @@ fn terminal_colour(colour: bevy::color::Color) -> Color {
     Color::Rgb(red, green, blue)
 }
 
-/// `text`, or as much of its beginning as fits in `room` columns with `…` after it.
-pub fn cut(text: &str, room: u16) -> String {
-    let wide = |text: &str| Span::raw(text).width();
-    let room = usize::from(room);
-    if wide(text) <= room {
-        return text.to_owned();
+/// `said` as rows this `wide`, or as many from its beginning as there are, `…` the last.
+pub fn written(said: &str, wide: u16, rows: u16) -> Vec<Line<'static>> {
+    let (wide, rows) = (usize::from(wide), usize::from(rows));
+    let lines = rig_tui::markdown::render(said, &Theme::default(), Some(wide));
+    let lines: Vec<_> = lines.iter().map(|line| line.colored()).collect();
+    let mut lines = rig_tui::wrap::wrap_all(&lines, wide);
+    if lines.len() > rows {
+        lines.truncate(rows.saturating_sub(1));
+        lines.push(Line::raw("…"));
     }
-    let ends: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
-    let fit = ends.partition_point(|end| wide(text.get(..*end).unwrap_or_default()) < room);
-    let end = fit.checked_sub(1).and_then(|last| ends.get(last));
-    let kept = end.and_then(|end| text.get(..*end)).unwrap_or_default();
-    // Nor is half of a joined emoji kept.
-    let kept = kept.trim_end_matches(|c: char| c.is_whitespace() || c == '\u{200d}');
-    format!("{kept}…")
+    lines
 }
 
 /// Has an input method show its choices below the cursor.
@@ -184,13 +189,13 @@ pub fn place(
     text: Single<(&Text, &ComputedNode, &UiGlobalTransform)>,
 ) {
     let (text, node, transform) = *text;
-    let Some((_, columns, Some(cursor))) = &text.drawn else {
+    let Some((rows, columns, Some(cursor))) = &text.drawn else {
         return;
     };
     let mut window = window.into_inner();
     let corner = transform.translation - node.size() / 2.0;
-    let cell = node.size().x / f32::from(*columns);
-    let under = corner + Vec2::new(cell * f32::from(*cursor), node.size().y);
+    let cell = node.size() / Vec2::new(f32::from(*columns), rows.len() as f32);
+    let under = corner + cell * Vec2::new(f32::from(cursor.x), f32::from(cursor.y + 1));
     let at = under / window.scale_factor();
     if text.open && window.ime_position != at {
         window.ime_position = at;
