@@ -1,5 +1,6 @@
 use super::*;
 use crate::agent::{Agent, StopReached};
+use crate::tasks::Draining;
 use crate::tools::{Keyed, ToolDef};
 use crate::turn::BackgroundResult;
 
@@ -771,11 +772,11 @@ fn a_change_of_a_keyed_tool_waits_for_the_one_left_running() {
     }
 }
 
-/// A stop does not undo what a tool did. Its call goes on, and the model reads how it ended
-/// without being woken for it. Only a tool that says so is dropped at once.
+/// A stop does not undo what a tool did. The call of a tool that says so, or is keyed, goes on,
+/// and the model reads how it ended without being woken for it. Any other is dropped at once.
 #[test]
 fn a_stopped_change_that_ends_after_all_is_told() {
-    let tools = [(true, true), (true, false), (false, true)];
+    let tools = [(true, true), (true, false), (false, false)];
     for ((goes_on, keyed), left) in tools.into_iter().flat_map(|it| [(it, false), (it, true)]) {
         let mut turns = vec![asks("s1", "slow", serde_json::json!({"n": 1}))];
         turns.extend(left.then(|| text_turn("goes on")));
@@ -788,8 +789,8 @@ fn a_stopped_change_that_ends_after_all_is_told() {
         if keyed {
             key(&mut h, "slow");
         }
-        if !goes_on {
-            h.app.stops_at_once("slow");
+        if goes_on && !keyed {
+            h.app.finishes_after_stop("slow");
         }
         h.deliver("start work", DeliveryMode::Steer);
         let running = |it: bevy_ecs::world::EntityRef| {
@@ -818,10 +819,10 @@ fn a_stopped_change_that_ends_after_all_is_told() {
     }
 }
 
-/// So it is for any tool that the kernel runs, unless its work ends with its call.
+/// So it is for any tool that finishes after a stop, and for no other.
 #[test]
 fn a_later_change_waits_for_the_one_of_its_tool_that_was_left_running() {
-    for stops in [false, true] {
+    for finishes in [true, false] {
         let model = Model::from_stream_turns([
             asks("s1", "slow", serde_json::json!({"n": 1})),
             asks("s2", "slow", serde_json::json!({"n": 2})),
@@ -832,8 +833,8 @@ fn a_later_change_waits_for_the_one_of_its_tool_that_was_left_running() {
         let (release, released) = async_channel::bounded(1);
         let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
         h.app.add_tool(Slow(released));
-        if stops {
-            h.app.stops_at_once("slow");
+        if finishes {
+            h.app.finishes_after_stop("slow");
         }
         h.deliver("start work", DeliveryMode::Steer);
         h.run_until_ended();
@@ -842,7 +843,7 @@ fn a_later_change_waits_for_the_one_of_its_tool_that_was_left_running() {
             let calls = world.iter_entities().filter(|it| it.contains::<Started>());
             calls.filter(|it| it.contains::<ToolRequest>()).count()
         };
-        assert_eq!(begun(h.app.world()), if stops { 2 } else { 1 });
+        assert_eq!(begun(h.app.world()), if finishes { 1 } else { 2 });
         assert!(release.try_send(()).is_ok());
         let agent = h.agent;
         h.run_until(|world| conversation_mentions(world, agent, "payload"));
@@ -856,39 +857,96 @@ fn a_later_change_waits_for_the_one_of_its_tool_that_was_left_running() {
     }
 }
 
-/// A second stop drops what the first let go on, but not a call that must not be done twice by
-/// mistake: its end has to be known.
+/// A call that finishes after a stop is not lost by one more.
 #[test]
-fn a_second_stop_drops_only_what_is_not_keyed() {
-    for keyed in [true, false] {
+fn a_second_stop_does_not_drop_a_call_that_finishes() {
+    let model = Model::from_stream_turns([
+        asks("s1", "slow", serde_json::json!({})),
+        text_turn("heard"),
+    ]);
+    let (release, released) = async_channel::bounded(1);
+    let mut h = need!(with_patience(&model, None));
+    h.app.add_tool(Slow(released)).finishes_after_stop("slow");
+    h.deliver("start work", DeliveryMode::Steer);
+    h.run_until(|world| world.iter_entities().any(is_running));
+    for _ in 0..3 {
+        h.stop();
+        h.app.update();
+    }
+    assert!(release.try_send(()).is_ok());
+    h.run_until(|world| !world.iter_entities().any(|it| it.contains::<Draining>()));
+    h.deliver("what now", DeliveryMode::Steer);
+    h.run_until(|_| model.request_count() == 2);
+    assert!(conversation_mentions(h.app.world(), h.agent, "payload"));
+}
+
+fn is_running(it: bevy_ecs::world::EntityRef) -> bool {
+    it.contains::<ToolRequest>() && it.contains::<crate::tasks::Running>()
+}
+
+/// Nor does it go on for ever. After the limit of its tool, or a minute where that has none, it
+/// is dropped, and the model reads that nobody knows. Until then a later call of the tool waits:
+/// what was asked for last lands last.
+#[test]
+fn a_stopped_call_has_its_time_and_a_later_one_waits_for_it() {
+    use crate::limit::{FINISH_WITHIN, TimeLimit};
+    use bevy_time::TimeUpdateStrategy::ManualDuration;
+
+    for (limit, over) in [
+        (Some(Duration::from_secs(9)), Duration::from_secs(9)),
+        (None, FINISH_WITHIN),
+    ] {
         let model = Model::from_stream_turns([
-            asks("s1", "slow", serde_json::json!({})),
+            asks("s1", "slow", serde_json::json!({"to": 5})),
+            asks("s2", "slow", serde_json::json!({"to": 6})),
+            text_turn("heard"),
             text_turn("heard"),
         ]);
-        let (release, released) = async_channel::bounded(1);
+        let (_release, released) = async_channel::bounded(1);
         let mut h = need!(with_patience(&model, None));
-        h.app.add_tool(Slow(released));
-        if keyed {
-            key(&mut h, "slow");
+        h.app.add_tool(Slow(released)).finishes_after_stop("slow");
+        let world = h.app.world_mut();
+        let mut tools = world.query::<(Entity, &ToolDef)>();
+        let slow = tools.iter(world).find(|(_, def)| def.0.name == *"slow");
+        let slow = need!(slow.map(|(tool, _)| tool));
+        if let Some(limit) = limit {
+            world.entity_mut(slow).insert(TimeLimit(limit));
         }
-        h.deliver("start work", DeliveryMode::Steer);
-        let running = |it: bevy_ecs::world::EntityRef| {
-            it.contains::<ToolRequest>() && it.contains::<crate::tasks::Running>()
-        };
-        h.run_until(|world| world.iter_entities().any(running));
-        for _ in 0..2 {
-            h.stop();
-            h.app.update();
-        }
-        assert!(release.try_send(()).is_ok());
-        for _ in 0..20 {
-            std::thread::sleep(Duration::from_millis(5));
-            h.app.update();
-        }
-        h.deliver("what now", DeliveryMode::Steer);
+        let mut time = world.resource_mut::<bevy_time::Time<bevy_time::Virtual>>();
+        time.set_max_delta(Duration::from_secs(600));
+        h.app.insert_resource(ManualDuration(Duration::ZERO));
+        h.deliver("set it to 5", DeliveryMode::Steer);
+        h.run_until(|world| world.iter_entities().any(is_running));
+        h.stop();
+        h.app.update();
+        h.deliver("set it to 6", DeliveryMode::Steer);
         h.run_until(|_| model.request_count() == 2);
-        let told = conversation_mentions(h.app.world(), h.agent, "payload");
-        assert_eq!(told, keyed);
+        let asked = |world: &World| {
+            let calls = world
+                .iter_entities()
+                .filter(|it| it.contains::<ToolRequest>());
+            calls.filter(|it| !it.contains::<Settled>()).count() == 1
+        };
+        h.run_until(asked);
+        for _ in 0..5 {
+            h.app.update();
+        }
+        assert!(
+            !h.app.world().iter_entities().any(is_running),
+            "6 waits for 5"
+        );
+        h.app.insert_resource(ManualDuration(over));
+        h.app.update();
+        h.app.insert_resource(ManualDuration(Duration::ZERO));
+        h.run_until(|world| world.iter_entities().any(is_running));
+        let world = h.app.world();
+        assert!(!world.iter_entities().any(|it| it.contains::<Draining>()));
+        let kept = world.iter_entities().any(|it| {
+            let message = it.get::<Incoming>();
+            message.is_some_and(|message| message.joined_text().contains("did not end in time"))
+        });
+        let agent = h.agent;
+        assert!(kept || conversation_mentions(world, agent, "did not end in time"));
     }
 }
 

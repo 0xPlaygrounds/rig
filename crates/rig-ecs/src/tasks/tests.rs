@@ -101,7 +101,6 @@ fn a_drain_another_despawned_this_frame_is_left_gone_quietly() {
             task,
             scope: CancelScope::new(),
             late: None,
-            guarded: true,
         })
         .id();
     // As a stop forcing it does, before `poll_drains` sees its guard gone.

@@ -68,17 +68,18 @@ use rig_core::{millis, now_ms};
 use web_time::SystemTime;
 
 use super::agent::{AgentId, CallOf, Calls, Conversation, Notice, Turn, TurnOf, TurnOutcome};
-use super::calls::{CallRecord, Quoted, record_calls, renew_refusals};
+use super::calls::{CallRecord, record_calls, renew_refusals};
 use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
 use super::inbox::{Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
+use super::limit::Overdue;
 use super::requests::RequestOf;
 use super::restore::{Interrupted, answer_interrupted, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
-use super::tasks::{Late, Running, Wake, drain_or_drop, finish};
+use super::tasks::{Draining, Late, Running, Wake, drain_or_drop, finish};
 use super::tools::{
-    CallHandler, Footprint, InReply, OriginalCall, Serves, StopsAtOnce, ToolRequest, ToolStarts,
-    complete_calls, compute_footprints, refuse_calls,
+    CallHandler, FinishesAfterStop, Footprint, InReply, OriginalCall, Serves, ToolRequest,
+    ToolStarts, complete_calls, compute_footprints, refuse_calls,
 };
 use super::turn::{
     Adapted, Detached, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall,
@@ -459,7 +460,7 @@ pub struct IfStopped(pub Outcome);
 /// effect it is a `ChildOf` settles ([`despawn_open_children`]) or its
 /// failed turn answers it, and for the exit's reason on every effect at
 /// exit. Work that holds a [`CleanupGuard`](rig_core::tool::CleanupGuard)
-/// then runs on as [`Draining`](super::tasks::Draining); other work is
+/// then runs on as [`Draining`]; other work is
 /// dropped at once. The work of an effect that settles answered otherwise,
 /// or superseded, is dropped without a cancel, so its guard grants no
 /// cleanup.
@@ -1332,9 +1333,10 @@ fn answer_unprepared(
 fn start(
     mut ready: Query<StartItem, ReadyToStart>,
     agents: Query<&AgentId>,
-    (turns, replies): (
+    (turns, replies, drains): (
         Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
         Query<ReplyCall, With<Decision>>,
+        Query<&Draining>,
     ),
     (changed, mut removed, waiting): (
         Query<(), Changed<SupersededBy>>,
@@ -1396,7 +1398,8 @@ fn start(
         .iter()
         .filter(|item| item.supersedes && item.tool.is_some() && changes(true, item.footprint))
         .map(|item| item.entity);
-    let mut order = reply_order(&turns, &replies, recheck, replacements, &mut commands);
+    let calls = (&turns, &replies, &drains);
+    let mut order = reply_order(calls, recheck, replacements, &mut commands);
     if recheck || ready.iter().any(|item| item.tool.is_some()) {
         order
             .blocked
@@ -1701,32 +1704,40 @@ fn settle_now(
 
 /// Fires `entity`'s [`CallCancel`] for `reason`, if any, then takes its
 /// running task: dropped at once, which cancels it, unless the cancel
-/// fired and the work holds a cleanup guard, or is a tool's that may have changed something and
-/// does not [`StopsAtOnce`], when it drains instead ([`drain_or_drop`]).
+/// fired and the work holds a cleanup guard, or is a call that [`FinishesAfterStop`], when it
+/// drains instead ([`drain_or_drop`]).
 pub(crate) fn stop_running(world: &mut World, entity: Entity, reason: Option<CancelReason>) {
     let Ok(mut effect) = world.get_entity_mut(entity) else {
         return;
     };
     let running = effect.take::<Running>();
     let agent = effect.get::<ForAgent>().map(|agent| agent.0);
-    let reads = effect
-        .get::<Footprint>()
-        .is_some_and(|it| it.0.reads_only());
+    let touches = effect.get::<Footprint>().map(|it| it.0.clone());
+    let touches = touches.unwrap_or_default();
     let left = effect.get::<Detached>().map(|left| left.calls.clone());
     let own = effect.get::<OriginalCall>().map(|own| vec![own.at]);
-    let call = effect.get::<ToolRequest>().filter(|_| !reads);
-    // What a plugin runs for an open tool is the plugin's.
-    let call =
-        call.filter(|_| effect.contains::<CallHandler>() && !effect.contains::<StopsAtOnce>());
-    let late = call.map(|it| it.call.clone()).zip(left.or(own));
-    let keyed = effect.contains::<Quoted>();
+    // One that ran for longer than it may has had its time.
+    let finishes = effect.contains::<FinishesAfterStop>()
+        && !effect.contains::<Overdue>()
+        && !touches.reads_only();
+    let call = effect.get::<ToolRequest>().filter(|_| finishes);
+    let id = effect.get::<Effect>().map(Effect::id);
+    let late = call
+        .zip(id)
+        .zip(left.or(own))
+        .map(|((call, id), asked)| Late {
+            of: entity,
+            id,
+            touches,
+            call: call.call.clone(),
+            asked,
+        });
     let scope = reason.and_then(|reason| {
         let scope = effect.get::<CallCancel>()?.0.clone();
         scope.cancel(reason);
         Some(scope)
     });
     if let (Some(running), Some(scope)) = (running, scope) {
-        let late = late.map(|(call, asked)| Late { call, asked, keyed });
         drain_or_drop(world, agent, running, scope, late);
     }
 }

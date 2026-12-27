@@ -101,8 +101,8 @@ pub mod prelude {
     };
     pub use crate::tasks::{DRAIN_GRACE, Done, Draining, PollTasks, Running, Wake};
     pub use crate::tools::{
-        AppToolsExt, CallHandler, DeclaredFootprint, Footprint, Identity, InReply, Keyed,
-        StopsAtOnce, ToolCalled, ToolDef, ToolOptions, ToolRequest, WorldToolsExt,
+        AppToolsExt, CallHandler, DeclaredFootprint, FinishesAfterStop, Footprint, Identity,
+        InReply, Keyed, ToolCalled, ToolDef, ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
         Adapted, Backoff, Detached, Exiting, FirstStreamed, ModelRequest, Rebuilt, Recovery,

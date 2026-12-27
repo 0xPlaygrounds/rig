@@ -943,9 +943,6 @@ fn hanging(cleanup: Cleanup) -> Option<(App, Receiver<()>, Entity, Arc<Seen>)> {
     app.insert_resource(TimeUpdateStrategy::ManualDuration(Duration::ZERO));
     let seen = Arc::new(Seen::default());
     app.add_tool(Hang(cleanup, seen.clone()));
-    if cleanup == Cleanup::Not {
-        app.stops_at_once("hang");
-    }
     let model = Model::from_stream_turns(["call-1", "call-2"].map(|id| {
         vec![
             MockStreamEvent::tool_call(id, "hang", serde_json::json!({})),

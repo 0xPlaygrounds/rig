@@ -55,19 +55,23 @@ pub struct ToolDef(pub Arc<ToolDefinition>);
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct Keyed;
 
-/// On a tool whose work ends with its call, such as a command that is killed with it, and on
-/// each of its calls: a stop drops a running call at once, and nothing more is told of it. Set
-/// it with [`AppToolsExt::stops_at_once`].
+/// On a tool whose calls finish after a stop, and on each of its calls. Set it with
+/// [`AppToolsExt::finishes_after_stop`]; a [`Keyed`] tool has it too.
 ///
-/// What any other tool may change stays changed. So a stop asks its running call to end, and
-/// does not drop it: once it ends, its agent reads how, without being woken. A second stop
-/// drops it, unless its tool is [`Keyed`]. And a call that [conflicts](Footprint) with one of the same tool that an earlier
-/// reply left running waits for that, so that what was asked for last lands last. One that never
-/// ends holds back the later ones, unless the tool has a [`TimeLimit`](super::limit::TimeLimit).
-/// Calls that are independent of each other say so with their footprint. All this is about tools
-/// that the kernel runs: an open one is run by its plugin.
+/// A stop asks a running call to end and drops it at once. What it did by then stays done, and
+/// nobody learns whether it was done. That is right for a command that is killed with its call,
+/// and wrong for a payment. A call of such a tool is asked to end too, and goes on until it does.
+/// Its agent reads how with its next request, and is not woken for it. No later stop drops it.
+/// After the [`TimeLimit`](super::limit::TimeLimit) of its tool or, where that has none,
+/// [`FINISH_WITHIN`](super::limit::FINISH_WITHIN) from the stop, it is dropped, and its agent
+/// reads that nobody knows.
+///
+/// A later call that [conflicts](Footprint) with one of the same such tool, left running by an
+/// earlier reply or by a stop, waits for it: what was asked for last lands last. Calls that are
+/// independent of each other say so with their footprint. All this is about tools that the
+/// kernel runs: an open one is run by its plugin.
 #[derive(Component, Clone, Copy, Debug, Default)]
-pub struct StopsAtOnce;
+pub struct FinishesAfterStop;
 
 /// On a tool call: what makes two calls of its tool the same request, where that is not equal
 /// arguments, such as the date of a booking. A plugin inserts it in Prepare.
@@ -349,17 +353,17 @@ pub trait AppToolsExt {
     where
         A: DeserializeOwned + JsonSchema + Send + Sync + 'static;
 
-    /// Makes the tool `name` one that [`StopsAtOnce`].
-    fn stops_at_once(&mut self, name: &str) -> &mut Self;
+    /// Makes the tool `name` one that [`FinishesAfterStop`].
+    fn finishes_after_stop(&mut self, name: &str) -> &mut Self;
 }
 
 impl AppToolsExt for App {
-    fn stops_at_once(&mut self, name: &str) -> &mut Self {
+    fn finishes_after_stop(&mut self, name: &str) -> &mut Self {
         let world = self.world_mut();
         let mut tools = world.query::<(Entity, &ToolDef)>();
         let mut named = tools.iter(world).filter(|(_, def)| def.0.name == *name);
         if let Some(tool) = named.next().map(|(tool, _)| tool) {
-            world.entity_mut(tool).insert(StopsAtOnce);
+            world.entity_mut(tool).insert(FinishesAfterStop);
         }
         self
     }
@@ -490,10 +494,10 @@ pub(crate) fn footprint_of(
 
 /// Completes each tool call about to be admitted with its tool's
 /// [`CallHandler`], and a [`Name`], where it has none of its own, and with whether it
-/// [`StopsAtOnce`].
+/// [`FinishesAfterStop`].
 pub(crate) fn complete_calls(
     calls: Query<(Entity, &ToolRequest), (Without<Admitted>, Without<Settled>)>,
-    tools: Query<(&ToolDef, &Serves, Has<StopsAtOnce>)>,
+    tools: Query<(&ToolDef, &Serves, Has<FinishesAfterStop>, Has<Keyed>)>,
     mut commands: Commands,
 ) {
     for (entity, ToolRequest { call }) in &calls {
@@ -501,12 +505,12 @@ pub(crate) fn complete_calls(
         let tool = tools.iter().find(|(def, ..)| def.0.name.as_str() == name);
         let mut completed = commands.entity(entity);
         completed.try_insert_if_new(Name::new(format!("tool call {name}")));
-        if let Some((_, serves, stops)) = tool {
+        if let Some((_, serves, finishes, keyed)) = tool {
             if let Serves::Handler(handler) = serves {
                 completed.try_insert_if_new(CallHandler(handler.clone()));
             }
-            if stops {
-                completed.try_insert(StopsAtOnce);
+            if finishes || keyed {
+                completed.try_insert(FinishesAfterStop);
             }
         }
     }

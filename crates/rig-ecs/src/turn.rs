@@ -65,7 +65,7 @@ use super::agent::{
     LastUsage, Notice, Partial, Spawned, SpawnedBy, Stop, StopReached, StopScope, StopTurn,
     SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use super::calls::{CallRecord, Quoted};
+use super::calls::CallRecord;
 use super::inbox::{
     Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver, keep_on_the_way,
 };
@@ -85,8 +85,7 @@ use super::stage::{
 };
 use super::tasks::{Draining, Late, Leaving, Running, Wake, arrived};
 use super::tools::{
-    CallHandler, Footprint, Keyed, OriginalCall, ResultFilter, StopsAtOnce, ToolDef, ToolRequest,
-    offered,
+    FinishesAfterStop, Footprint, Keyed, OriginalCall, ResultFilter, ToolDef, ToolRequest, offered,
 };
 
 mod background;
@@ -617,7 +616,7 @@ pub(crate) fn on_stop_turn(
     let of_reached = |agent: Entity| reached.iter().any(|&(reached, _)| reached == agent);
     for (drain, _) in drains
         .iter()
-        .filter(|(_, d)| d.yields() && d.agent().is_some_and(of_reached))
+        .filter(|(_, d)| d.late().is_none() && d.agent().is_some_and(of_reached))
     {
         stopper.commands.entity(drain).try_despawn();
     }
@@ -2049,9 +2048,7 @@ pub(crate) struct ReplyCall {
     started: Has<Started>,
     waiting: Has<Waiting>,
     overdue: Has<Overdue>,
-    keyed: Has<Quoted>,
-    handled: Has<CallHandler>,
-    stops: Has<StopsAtOnce>,
+    finishes: Has<FinishesAfterStop>,
     agent: Option<&'static ForAgent>,
     pub(crate) detached: Option<&'static Detached>,
     entity: Entity,
@@ -2110,8 +2107,11 @@ pub(crate) struct ReplyOrder<'a> {
 /// Resolves the replies needed for this boundary. Each winner contributes its
 /// footprint at its first position per reply, but owes every original a mark.
 pub(crate) fn reply_order<'a>(
-    turns: &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
-    replies: &'a Query<ReplyCall, With<Decision>>,
+    (turns, replies, drains): (
+        &Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
+        &'a Query<ReplyCall, With<Decision>>,
+        &Query<&Draining>,
+    ),
     conflicts: bool,
     replacements: impl Iterator<Item = Entity>,
     commands: &mut Commands,
@@ -2139,9 +2139,14 @@ pub(crate) fn reply_order<'a>(
             }
         }
     }
-    // But a change by a tool that the kernel runs, or that is keyed, also waits for those of the
-    // same tool that earlier replies left behind: what was asked for last has to land last.
+    // But a call of a tool that finishes after a stop also waits for those of the same tool that
+    // earlier replies left behind, or a stop: what was asked for last has to land last.
     let mut changes = Vec::new();
+    for drain in drains {
+        if let Some((agent, late)) = drain.agent().zip(drain.late()) {
+            changes.push((agent, late.id, &late.call.function.name, &late.touches));
+        }
+    }
     for (&(agent, _), calls) in &left {
         for (id, call) in calls.iter().filter(|(_, call)| !call.overdue) {
             let touches = call.footprint.map_or(&anything, |footprint| &footprint.0);
@@ -2191,8 +2196,7 @@ pub(crate) fn reply_order<'a>(
             let earlier = queued.iter().take(i).map(|(.., touches)| *touches);
             let name = &call.request.call.function.name;
             let left = changes.iter().filter(|(of, before, tool, _)| {
-                let ordered = call.keyed || call.handled && !call.stops;
-                *of == agent && before < id && *tool == name && ordered
+                *of == agent && before < id && *tool == name && call.finishes
             });
             let left = left.map(|(.., touches)| *touches);
             if call.outcome.is_none()
@@ -2212,7 +2216,7 @@ pub(crate) fn reply_order<'a>(
 /// receipt naming the original effect id. The call is no longer [`CallOf`]
 /// its old turn but still [`ForAgent`] its agent, and it keeps its place
 /// among its own reply's conflicting calls; a later reply's calls do not
-/// wait for it, but for those of the same tool, unless that [`StopsAtOnce`]. Once it settles its result is delivered
+/// wait for it, but for those of the same tool if it [`FinishesAfterStop`]. Once it settles its result is delivered
 /// to its agent as a message, which starts a turn if the agent is idle,
 /// and this is removed. A stop of its agent that reaches the agents below
 /// it, or the exit, cancels it; its agent then reads that it was stopped
@@ -2416,28 +2420,40 @@ pub(crate) fn tell_late(world: &mut World, agent: Entity, drained: Entity, late:
     if result.is_error_kind(ToolErrorKind::Cancelled) {
         return;
     }
+    let how = match result.is_error() {
+        true => "ended with an error",
+        false if result.is_refused() || result.is_skipped() => "did nothing",
+        false => "finished",
+    };
+    tell_stopped(world, agent, &result, how, late);
+}
+
+/// A stopped call went on for the whole `limit` that it had, and is dropped now.
+pub(crate) fn tell_lost(world: &mut World, agent: Entity, limit: Duration, late: &Late) {
+    let secs = limit.as_secs_f32();
+    let why = format!("It gave no answer in {secs} seconds. It is unknown whether it was done.");
+    let result = ToolResult::failed(ToolExecutionError::new(ToolErrorKind::Timeout, why));
+    tell_stopped(world, agent, &result, "did not end in time", late);
+}
+
+fn tell_stopped(world: &mut World, agent: Entity, result: &ToolResult, how: &str, late: &Late) {
     let mut key = None;
     let mut agents = world.query::<(&mut Conversation, &mut CallRecord)>();
     let Ok((mut conversation, mut record)) = agents.get_mut(world, agent) else {
         return;
     };
     for at in &late.asked {
-        record.ended_late(*at, &result);
+        record.ended_late(*at, result);
         key = record.key(*at);
     }
     record.settle(&mut conversation);
-    let how = match result.is_error() {
-        true => "failed",
-        false if result.is_refused() || result.is_skipped() => "did nothing",
-        false => "finished",
-    };
     let function = &late.call.function;
     let name = function.name.as_str();
     let key = key.map_or_else(String::new, |key| format!(" (key: {key})"));
     let args = function.raw_arguments();
     let mut text = format!("Your call of `{name}` {args}{key} went on after the stop, and {how}:");
     // What names the call and what came of it are read as one.
-    let mut parts: Vec<_> = result_parts(&result).collect();
+    let mut parts: Vec<_> = result_parts(result).collect();
     if let Some(MessagePart::Text(first)) = parts.first() {
         text = format!("{text} {first}");
         parts.remove(0);
@@ -2577,10 +2593,12 @@ pub(crate) struct WaitingCall {
 pub(crate) fn wait_in_order(
     turns: Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
     replies: Query<ReplyCall, With<Decision>>,
+    drains: Query<&Draining>,
     waiting: Query<Entity, WaitingCall>,
     mut commands: Commands,
 ) {
-    let order = reply_order(&turns, &replies, true, std::iter::empty(), &mut commands);
+    let calls = (&turns, &replies, &drains);
+    let order = reply_order(calls, true, std::iter::empty(), &mut commands);
     for entity in &waiting {
         if !order.blocked.contains(&entity) {
             commands.entity(entity).try_remove::<Waiting>();
