@@ -22,6 +22,7 @@ use std::time::{Duration, Instant};
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::prelude::{App, Plugin};
 use rig_harness_test_support::{scratch_dir, scratch_home};
+use rig_tools::process;
 
 mod companions;
 mod desk;
@@ -185,15 +186,24 @@ impl Kit {
         self
     }
 
+    /// The file that lists the process groups the app owns, as the launcher
+    /// has one to end what an agent left.
+    fn groups(&self) -> PathBuf {
+        self.setup.home.root().join("groups")
+    }
+
     /// Starts the app on the session.
     pub(crate) fn start(self) -> Run {
         let pools = pools::take_pools();
+        fs::create_dir_all(self.setup.home.root()).ok();
+        process::record_groups(self.groups(), []);
         let kernel = Kernel::open(&self.setup, &self.desk);
         let mut run = Run {
             kit: self,
             kernel: Some(kernel),
             ended: None,
             ticks: BTreeMap::new(),
+            only_until: None,
             _pools: pools,
         };
         run.settle();
@@ -223,6 +233,8 @@ pub(crate) struct Run {
     /// The places ticked in a question, by its title, once the user changed
     /// any.
     ticks: BTreeMap<String, Vec<usize>>,
+    /// What ends the act under way before the app is at rest.
+    only_until: Option<Rc<dyn Fn(&mut Self) -> bool>>,
     _pools: MutexGuard<'static, ()>,
 }
 
@@ -252,7 +264,7 @@ impl Run {
     fn settle(&mut self) {
         let (mut quiet, mut frames) = (0, 0);
         let mut waits_since = Instant::now();
-        while quiet < QUIET && self.kernel().ended.is_none() {
+        while quiet < QUIET && self.kernel().ended.is_none() && !self.reached() {
             frames += 1;
             self.must(frames < FRAMES, "the app never comes to rest");
             if self.kernel().frame(Duration::ZERO) {
@@ -270,6 +282,65 @@ impl Run {
             }
         }
         self.ended = self.kernel().ended.clone();
+    }
+
+    /// Whether the act under way got as far as it was to.
+    fn reached(&mut self) -> bool {
+        let only_until = self.only_until.clone();
+        only_until.is_some_and(|reached| reached(self))
+    }
+
+    /// Does `act`, but follows the app only until `reached`, rather than
+    /// until it is at rest: to act while a command of a plugin's still runs.
+    /// The next act follows it on. It fails when the app comes to rest
+    /// first, or the command ends.
+    #[track_caller]
+    pub(crate) fn act_until(
+        &mut self,
+        what: &str,
+        reached: impl Fn(&mut Self) -> bool + 'static,
+        act: impl FnOnce(&mut Self),
+    ) {
+        self.only_until = Some(Rc::new(reached));
+        act(self);
+        let reached = self.reached();
+        self.only_until = None;
+        self.must(
+            reached,
+            format!("the app came to rest, and not yet: {what}"),
+        );
+    }
+
+    /// The process groups the app started that still run, by id.
+    pub(crate) fn processes(&self) -> Vec<u32> {
+        let listed = fs::read_to_string(self.kit.groups()).unwrap_or_default();
+        listed
+            .lines()
+            .filter_map(|id| id.trim().parse().ok())
+            .collect()
+    }
+
+    /// The processes that still run once those stopped had time to end; they
+    /// are killed then.
+    fn leftovers(&self) -> Vec<u32> {
+        let since = Instant::now();
+        while !self.processes().is_empty() && since.elapsed() < PATIENCE {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let left = self.processes();
+        left.iter().for_each(|group| process::kill_group_of(*group));
+        left
+    }
+
+    /// Waits, on the machine's clock, until no process of the app runs: one
+    /// that was stopped has a moment to end.
+    #[track_caller]
+    pub(crate) fn processes_end(&mut self) {
+        let left = self.leftovers();
+        self.must(
+            left.is_empty(),
+            format!("processes outlive their work: {left:?}"),
+        );
     }
 
     // The user.
@@ -657,7 +728,7 @@ impl Run {
     #[track_caller]
     pub(crate) fn wait_ms(&mut self, millis: u64) {
         let mut left = Duration::from_millis(millis);
-        while left > Duration::ZERO && self.ended.is_none() {
+        while left > Duration::ZERO && self.ended.is_none() && !self.reached() {
             let step = left.min(STEP);
             left -= step;
             if self.kernel().frame(step) {
@@ -716,6 +787,7 @@ impl Run {
         }
         self.kit.desk.gone(false);
         self.ticks.clear();
+        self.processes_end();
     }
 
     /// Starts the app again on the same session, after a
@@ -788,6 +860,14 @@ impl Drop for Run {
             eprintln!("\nTRANSCRIPT of {}\n{story}", self.kit.name);
         } else {
             self.tell_conversations();
+        }
+        if let Some(kernel) = self.kernel.take() {
+            kernel.end();
+        }
+        let left = self.leftovers();
+        if !failed && !left.is_empty() {
+            eprintln!("\nTRANSCRIPT of {}\n{}", self.kit.name, self.transcript());
+            self.fail(format!("processes outlive the run: {left:?}"));
         }
         let Some(dir) = std::env::var_os("PILOT_TRANSCRIPTS") else {
             return;
