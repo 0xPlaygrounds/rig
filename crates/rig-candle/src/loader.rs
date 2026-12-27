@@ -114,7 +114,7 @@ pub(crate) fn load_model_with_family<'a>(
     let identity: ModelIdentity = serde_json::from_slice(config_bytes)
         .map_err(|error| CandleFault::Configuration.caused_by(error))?;
     let tokenizer = Tokenizer::from_bytes(tokenizer_bytes)
-        .map_err(|error| CandleFault::InvalidTokenizer.caused_by(error))?;
+        .map_err(|error| CandleFault::TokenizerLoading.caused_by(error))?;
     let qwen = &ConversationProtocol::Qwen3.definition().config_identity;
     let is_qwen3 = identity.model_type.as_deref() == Some(qwen.model_type)
         || identity

@@ -236,7 +236,7 @@ impl CandleModelBuilder<'static> {
     pub async fn build_async(self) -> Result<CandleModel, CandleError> {
         tokio::task::spawn_blocking(move || self.build())
             .await
-            .map_err(|error| CandleFault::BlockingTask.caused_by(error))?
+            .map_err(|error| CandleFault::BlockingTaskJoin.caused_by(error))?
     }
 }
 
@@ -569,7 +569,7 @@ impl Transport<Generation> for CandleModel {
                                 .with_context(|| infer(&loaded, &request, &cancellation))
                         })
                         .await
-                        .unwrap_or_else(|error| Err(CandleFault::BlockingTask.caused_by(error)))
+                        .unwrap_or_else(|error| Err(CandleFault::BlockingTaskJoin.caused_by(error)))
                     };
                     #[cfg(target_family = "wasm")]
                     let result = infer(&loaded, &request, &CancellationSignal);

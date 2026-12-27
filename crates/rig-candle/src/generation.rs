@@ -128,9 +128,15 @@ pub(crate) fn effective_output_limit(
     requested_max_tokens: u64,
     context_limit: usize,
 ) -> Result<usize, CandleError> {
-    let remaining = context_limit.saturating_sub(prompt_tokens);
-    if remaining == 0 {
+    if prompt_tokens > context_limit {
         return Err(CandleError::PromptTooLong {
+            prompt_tokens,
+            context_limit,
+        });
+    }
+    let remaining = context_limit - prompt_tokens;
+    if remaining == 0 {
+        return Err(CandleError::NoGenerationCapacity {
             prompt_tokens,
             context_limit,
         });

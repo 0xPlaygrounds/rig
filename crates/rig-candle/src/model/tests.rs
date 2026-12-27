@@ -402,7 +402,7 @@ fn rejects_empty_and_malformed_artifacts() -> Result<(), Box<dyn std::error::Err
     data.tokenizer = b"not json".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(error) if error.fault() == Some(CandleFault::InvalidTokenizer)
+        Err(error) if error.fault() == Some(CandleFault::TokenizerLoading)
     ));
     let mut data = model_data()?;
     data.weights = b"not safetensors".to_vec();
@@ -423,12 +423,13 @@ fn validates_tensor_shapes_dtypes_and_tied_embeddings()
         validate_checkpoint(&checkpoint_custom(true, tensor(&[7, 4]), true)?, &config)
             .err()
             .ok_or("expected shape error")?;
-    assert_eq!(shape_error.fault(), Some(CandleFault::InvalidCheckpoint));
-    assert!(
-        shape_error
-            .to_string()
-            .contains("tensor `model.embed_tokens.weight` has shape [7, 4], expected [8, 4]")
-    );
+    assert!(matches!(
+        shape_error,
+        CandleError::TensorShapeMismatch { tensor, expected, actual }
+            if tensor == "model.embed_tokens.weight"
+                && expected == vec![8, 4]
+                && actual == vec![7, 4]
+    ));
 
     let dtype_error = validate_checkpoint(
         &checkpoint_custom(true, tensor_with_dtype(&[8, 4], Dtype::U8), true)?,
@@ -436,12 +437,11 @@ fn validates_tensor_shapes_dtypes_and_tied_embeddings()
     )
     .err()
     .ok_or("expected dtype error")?;
-    assert_eq!(dtype_error.fault(), Some(CandleFault::InvalidCheckpoint));
-    assert!(
-        dtype_error
-            .to_string()
-            .contains("tensor `model.embed_tokens.weight` uses safetensors dtype `U8`")
-    );
+    assert!(matches!(
+        dtype_error,
+        CandleError::UnsupportedTensorDtype { tensor, dtype }
+            if tensor == "model.embed_tokens.weight" && dtype == "U8"
+    ));
     validate_checkpoint(
         &checkpoint_custom(true, tensor_with_dtype(&[8, 4], Dtype::F16), true)?,
         &config,
@@ -455,9 +455,7 @@ fn validates_tensor_shapes_dtypes_and_tied_embeddings()
             &checkpoint_custom(true, tensor(&[8, 4]), false)?,
             &config
         ),
-        Err(error)
-            if error.fault() == Some(CandleFault::InvalidCheckpoint)
-                && error.to_string().contains("missing expected tensor `lm_head.weight`")
+        Err(CandleError::MissingTensor(name)) if name == "lm_head.weight"
     ));
 
     let tied_config: LlamaConfig =
@@ -478,14 +476,6 @@ fn validates_tensor_shapes_dtypes_and_tied_embeddings()
     Ok(())
 }
 
-/// Whether `error` refuses the tokenizer over `token`, in the given words.
-fn names_token(error: &CandleError, words: &str, token: &str) -> bool {
-    let text = error.to_string();
-    error.fault() == Some(CandleFault::InvalidTokenizer)
-        && text.contains(words)
-        && text.contains(token)
-}
-
 #[test]
 fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -496,8 +486,10 @@ fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
     };
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::ArtifactMismatch { artifact: "tokenizer.json", reason })
-            if reason == "vocabulary size 8 does not match config.vocab_size 9"
+        Err(CandleError::TokenizerVocabularyMismatch {
+            expected: 9,
+            actual: 8
+        })
     ));
 
     let config: LlamaConfig = serde_json::from_slice(&tiny_config())?;
@@ -507,23 +499,23 @@ fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
     let tokenizer = Tokenizer::from_bytes(tiny_tokenizer_with_end_header("<other>", true)?)?;
     assert!(matches!(
         validate_tokenizer(&config, &tokenizer, llama),
-        Err(error) if names_token(&error, "missing", END_HEADER)
+        Err(CandleError::MissingSpecialToken { token: END_HEADER })
     ));
     let tokenizer = Tokenizer::from_bytes(tiny_tokenizer_with_end_header(END_HEADER, false)?)?;
     assert!(matches!(
         validate_tokenizer(&config, &tokenizer, llama),
-        Err(error) if names_token(&error, "must be registered", END_HEADER)
+        Err(CandleError::SpecialTokenNotMarked { token: END_HEADER })
     ));
 
     let tokenizer = Tokenizer::from_bytes(tiny_smollm2_tokenizer(false, true)?)?;
     assert!(matches!(
         validate_tokenizer(&config, &tokenizer, smollm2),
-        Err(error) if names_token(&error, "missing", IM_END)
+        Err(CandleError::MissingSpecialToken { token: IM_END })
     ));
     let tokenizer = Tokenizer::from_bytes(tiny_smollm2_tokenizer(true, false)?)?;
     assert!(matches!(
         validate_tokenizer(&config, &tokenizer, smollm2),
-        Err(error) if names_token(&error, "must be registered", IM_END)
+        Err(CandleError::SpecialTokenNotMarked { token: IM_END })
     ));
 
     let data = ModelData {
@@ -533,8 +525,7 @@ fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
     };
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::ArtifactMismatch { artifact: "bos_token_id", reason })
-            if reason.starts_with("token ID 8 ")
+        Err(CandleError::TokenIdOutOfRange { token, id: 8, .. }) if token == "bos_token_id"
     ));
     let data = ModelData {
         config: config_with("eos_token_id", serde_json::json!([1, 9]))?,
@@ -543,8 +534,7 @@ fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
     };
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::ArtifactMismatch { artifact: "eos_token_id", reason })
-            if reason.starts_with("token ID 9 ")
+        Err(CandleError::TokenIdOutOfRange { token, id: 9, .. }) if token == "eos_token_id"
     ));
     for (field, value) in [("bos_token_id", 7.into()), ("eos_token_id", 3.into())] {
         let data = ModelData {
@@ -686,7 +676,7 @@ fn context_limit_boundaries_clamp_before_narrowing() {
     ));
     assert!(matches!(
         effective_output_limit(8, 1, 8),
-        Err(CandleError::PromptTooLong {
+        Err(CandleError::NoGenerationCapacity {
             prompt_tokens: 8,
             context_limit: 8
         })

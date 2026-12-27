@@ -557,7 +557,7 @@ impl CandlePoseModelBuilder {
     pub async fn build_async(self) -> Result<CandlePoseModel, CandleError> {
         tokio::task::spawn_blocking(move || self.build())
             .await
-            .map_err(|error| CandleFault::BlockingTask.caused_by(error))?
+            .map_err(|error| CandleFault::BlockingTaskJoin.caused_by(error))?
     }
 }
 
@@ -572,12 +572,12 @@ fn detect_size(weights: &[u8]) -> Result<PoseModelSize, CandleError> {
     let tensors = SafeTensors::deserialize(weights)
         .map_err(|error| CandleFault::InvalidCheckpoint.caused_by(error))?;
     let leading = |name: &str| -> Result<usize, CandleError> {
-        let invalid = |detail| CandleFault::InvalidCheckpoint.because(detail);
         let tensor = tensors
             .tensor(name)
-            .map_err(|_| invalid(format!("missing expected tensor `{name}`")))?;
+            .map_err(|_| CandleError::MissingTensor(name.to_owned()))?;
         let leading = tensor.shape().first().copied();
-        leading.ok_or_else(|| invalid(format!("`{name}` is a scalar")))
+        leading
+            .ok_or_else(|| CandleFault::InvalidCheckpoint.because(format!("`{name}` is a scalar")))
     };
     let stem = leading(STEM_TENSOR)?;
     let size = PoseModelSize::from_stem(stem).ok_or_else(|| {

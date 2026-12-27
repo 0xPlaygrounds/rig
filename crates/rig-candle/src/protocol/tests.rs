@@ -186,9 +186,7 @@ fn renderer_rejects_unmatched_and_multimodal_tool_results() {
     )]);
     assert!(matches!(
         render_prompt(&request, ConversationProtocol::Qwen3),
-        Err(error)
-            if error.fault() == Some(CandleFault::MalformedToolCall)
-                && error.to_string().contains("tool result `missing` does not match")
+        Err(CandleError::UnmatchedToolResult { .. })
     ));
 }
 

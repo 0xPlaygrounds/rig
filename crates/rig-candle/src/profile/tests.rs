@@ -74,6 +74,6 @@ fn profiles_reject_unsupported_artifact_combinations_and_empty_stops() {
     ));
     assert!(matches!(
         ValidatedProfile::new(&LLAMA3_PROFILE, 8, 16, HashSet::new()),
-        Err(error) if error.fault() == Some(CandleFault::InvalidTokenizer)
+        Err(CandleError::MissingStopToken)
     ));
 }

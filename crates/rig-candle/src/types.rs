@@ -25,9 +25,9 @@ pub enum CandleFault {
     /// The model configuration cannot be parsed.
     #[error("invalid model configuration")]
     Configuration,
-    /// The tokenizer cannot be loaded, or lacks a token its prompt format needs.
+    /// The tokenizer bytes cannot be loaded.
     #[error("invalid tokenizer")]
-    InvalidTokenizer,
+    TokenizerLoading,
     /// The artifacts belong to no supported model family.
     #[error("unsupported model family")]
     UnsupportedModelFamily,
@@ -54,7 +54,7 @@ pub enum CandleFault {
     Inference,
     /// A native blocking task panicked or was aborted.
     #[error("Candle blocking task failed")]
-    BlockingTask,
+    BlockingTaskJoin,
     /// A generation setting is out of range or unknown.
     #[error("invalid generation setting")]
     InvalidGeneration,
@@ -71,8 +71,8 @@ pub enum CandleFault {
     /// The request uses a feature outside the selected local-model protocol.
     #[error("unsupported Candle request feature")]
     UnsupportedFeature,
-    /// A generated tool call is malformed, or a call and its result in the
-    /// history do not match.
+    /// A tool call is malformed or incomplete, or one in the history has no
+    /// result.
     #[error("malformed Qwen3 tool call")]
     MalformedToolCall,
     /// The tool choice cannot be met, or the generated reply does not meet it.
@@ -142,6 +142,60 @@ pub enum CandleError {
         /// Human-readable mismatch details.
         reason: String,
     },
+    /// The tokenizer vocabulary does not agree with the model configuration.
+    #[error("tokenizer vocabulary size {actual} does not match config.vocab_size {expected}")]
+    TokenizerVocabularyMismatch {
+        /// Vocabulary size required by the model configuration.
+        expected: usize,
+        /// Vocabulary size reported by the tokenizer, including added tokens.
+        actual: usize,
+    },
+    /// A selected prompt-format token is absent from the tokenizer.
+    #[error("tokenizer is missing required prompt-format special token `{token}`")]
+    MissingSpecialToken {
+        /// Required special-token string.
+        token: &'static str,
+    },
+    /// A prompt-format token exists but is not registered as special.
+    #[error("tokenizer token `{token}` must be registered as a special token")]
+    SpecialTokenNotMarked {
+        /// Formatting token that must be treated atomically by the tokenizer.
+        token: &'static str,
+    },
+    /// A configured or tokenizer-provided token ID lies outside the model vocabulary.
+    #[error("token `{token}` has ID {id}, outside vocabulary size {vocab_size}")]
+    TokenIdOutOfRange {
+        /// Configuration field or special-token name.
+        token: String,
+        /// Invalid token ID.
+        id: u32,
+        /// Model vocabulary size.
+        vocab_size: usize,
+    },
+    /// A tensor required by the configured architecture was absent.
+    #[error("checkpoint is missing expected tensor `{0}`")]
+    MissingTensor(String),
+    /// A checkpoint tensor has an incompatible shape.
+    #[error("tensor `{tensor}` has shape {actual:?}, expected {expected:?}")]
+    TensorShapeMismatch {
+        /// Tensor name in the checkpoint.
+        tensor: String,
+        /// Shape required by Candle's implementation.
+        expected: Vec<usize>,
+        /// Shape stored in the checkpoint.
+        actual: Vec<usize>,
+    },
+    /// A checkpoint tensor uses a dtype outside the portable CPU scope.
+    #[error("tensor `{tensor}` uses safetensors dtype `{dtype}`; expected F32, F16, or BF16")]
+    UnsupportedTensorDtype {
+        /// Tensor name in the checkpoint.
+        tensor: String,
+        /// Unsupported safetensors dtype.
+        dtype: String,
+    },
+    /// Neither the configuration nor tokenizer supplied a usable stop token.
+    #[error("unable to determine a valid EOS or model end-of-turn token")]
+    MissingStopToken,
     /// Caller-controlled content contains a delimiter reserved by the selected chat template.
     #[error("{field} contains reserved protocol marker `{marker}`")]
     ReservedProtocolMarker {
@@ -150,12 +204,19 @@ pub enum CandleError {
         /// Structural delimiter that was rejected.
         marker: &'static str,
     },
-    /// The prompt fills or exceeds the context window, leaving no capacity for
-    /// generation.
+    /// The encoded prompt itself exceeds the model context window.
+    #[error("prompt length {prompt_tokens} exceeds the model context limit {context_limit}")]
+    PromptTooLong {
+        /// Number of prompt tokens.
+        prompt_tokens: usize,
+        /// Configured model context limit.
+        context_limit: usize,
+    },
+    /// The prompt fills the context window, leaving no capacity for generation.
     #[error(
         "prompt length {prompt_tokens} leaves no generation capacity in context limit {context_limit}"
     )]
-    PromptTooLong {
+    NoGenerationCapacity {
         /// Number of prompt tokens.
         prompt_tokens: usize,
         /// Configured model context limit.
@@ -177,6 +238,12 @@ pub enum CandleError {
         tool: String,
         /// Validation failure.
         reason: String,
+    },
+    /// A tool result could not be correlated with a preceding assistant call.
+    #[error("tool result `{result_id}` does not match a preceding unresolved tool call")]
+    UnmatchedToolResult {
+        /// Result/call identifier supplied in history.
+        result_id: String,
     },
 }
 

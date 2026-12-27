@@ -7,8 +7,8 @@ use serde::Deserialize;
 use tokenizers::Tokenizer;
 
 use crate::profile::{
-    ArtifactFormat, ConversationProtocol, ProfileDefinition, ValidatedProfile,
-    missing_special_token, validate_token_id, validate_tokenizer_requirements,
+    ArtifactFormat, ConversationProtocol, ProfileDefinition, ValidatedProfile, validate_token_id,
+    validate_tokenizer_requirements,
 };
 use crate::{CandleError, CandleFault};
 
@@ -405,7 +405,7 @@ fn validate_gguf_common(
         let actual = metadata_usize(content, key)?;
         let expected = tokenizer
             .token_to_id(token)
-            .ok_or_else(|| missing_special_token(token))? as usize;
+            .ok_or(CandleError::MissingSpecialToken { token })? as usize;
         if actual != expected {
             return Err(CandleError::ArtifactMismatch {
                 artifact: "model.gguf",
@@ -773,23 +773,24 @@ pub(crate) fn validate_tensor(
     name: &str,
     expected_shape: &[usize],
 ) -> Result<(), CandleError> {
-    let tensor = tensors.tensor(name).map_err(|_| {
-        CandleFault::InvalidCheckpoint.because(format!("missing expected tensor `{name}`"))
-    })?;
+    let tensor = tensors
+        .tensor(name)
+        .map_err(|_| CandleError::MissingTensor(name.to_string()))?;
     if tensor.shape() != expected_shape {
-        return Err(CandleFault::InvalidCheckpoint.because(format!(
-            "tensor `{name}` has shape {:?}, expected {expected_shape:?}",
-            tensor.shape()
-        )));
+        return Err(CandleError::TensorShapeMismatch {
+            tensor: name.to_string(),
+            expected: expected_shape.to_vec(),
+            actual: tensor.shape().to_vec(),
+        });
     }
     if !matches!(
         tensor.dtype(),
         SafeDtype::F32 | SafeDtype::F16 | SafeDtype::BF16
     ) {
-        return Err(CandleFault::InvalidCheckpoint.because(format!(
-            "tensor `{name}` uses safetensors dtype `{:?}`; expected F32, F16, or BF16",
-            tensor.dtype()
-        )));
+        return Err(CandleError::UnsupportedTensorDtype {
+            tensor: name.to_string(),
+            dtype: format!("{:?}", tensor.dtype()),
+        });
     }
     Ok(())
 }

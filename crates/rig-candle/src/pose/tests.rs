@@ -153,9 +153,7 @@ fn a_checkpoint_that_is_not_a_pose_checkpoint_is_refused() {
         safetensors::serialize([(STEM_TENSOR, tensor(&[16, 3, 3, 3]))], None).expect("serializes");
     assert!(matches!(
         detect_size(&without_head),
-        Err(error)
-            if error.fault() == Some(CandleFault::InvalidCheckpoint)
-                && error.to_string().contains(KEYPOINT_TENSOR)
+        Err(CandleError::MissingTensor(name)) if name == KEYPOINT_TENSOR
     ));
 }
 

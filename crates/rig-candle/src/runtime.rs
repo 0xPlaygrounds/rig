@@ -155,7 +155,7 @@ pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 8;
 /// Run `produce` on a blocking worker that holds `permit` until it exits,
 /// delivering its emissions then its terminal item through a bounded
 /// channel. A worker that fails to join delivers
-/// [`BlockingTask`](crate::CandleFault::BlockingTask) as its last item.
+/// [`BlockingTaskJoin`](crate::CandleFault::BlockingTaskJoin) as its last item.
 /// Dropping the returned stream signals cancellation to the worker.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn spawn_stream<T: Send + 'static>(
@@ -182,7 +182,7 @@ pub(crate) fn spawn_stream<T: Send + 'static>(
     });
     tokio::spawn(async move {
         if let Err(error) = task.await {
-            let error = crate::CandleFault::BlockingTask.caused_by(error);
+            let error = crate::CandleFault::BlockingTaskJoin.caused_by(error);
             let _ = sender.send(Err(error.into())).await;
         }
     });

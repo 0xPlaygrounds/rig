@@ -486,10 +486,9 @@ fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
                         }
                         UserContent::ToolResult(result) => {
                             if !unresolved.remove(&result.call) {
-                                return Err(CandleFault::MalformedToolCall.because(format!(
-                                    "tool result `{}` does not match a preceding unresolved tool call",
-                                    result.call
-                                )));
+                                return Err(CandleError::UnmatchedToolResult {
+                                    result_id: result.call.to_string(),
+                                });
                             }
                             if in_results {
                                 rendered.push('\n');
