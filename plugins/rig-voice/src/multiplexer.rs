@@ -521,9 +521,9 @@ pub(crate) fn install_bar(app: &mut App) {
     }
 }
 
-/// Whether `agent` still owns background work, as the kernel reads it.
-pub(crate) fn background(world: &World, agent: Entity) -> bool {
-    BackgroundWork::owned_by(world, agent)
+/// Whether `agent` has a turn or background work, as the kernel knows it now.
+pub(crate) fn works(world: &World, agent: Entity) -> bool {
+    world.get::<ActiveTurn>(agent).is_some() || BackgroundWork::owned_by(world, agent)
 }
 
 /// StopTurn targets the same tree the activity indicator describes. A second
@@ -533,7 +533,7 @@ pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity>
     let mut drains = world.query::<&Draining>();
     agents
         .iter(world)
-        .filter(|&e| world.get::<ActiveTurn>(e).is_some() || background(world, e))
+        .filter(|&agent| works(world, agent))
         .chain(drains.iter(world).filter_map(Draining::agent))
         .filter_map(|agent| root(world, agent))
         .collect()
@@ -542,8 +542,8 @@ pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity>
 /// Whether `agent` or one below it works. A cancelled handler that still
 /// drains counts for a top-level agent.
 pub(crate) fn busy(world: &mut World, agent: Entity) -> bool {
-    let works = |a: &Entity| world.get::<ActiveTurn>(*a).is_some() || background(world, *a);
-    tree(world, agent).iter().any(works) || busy_roots(world).contains(&agent)
+    tree(world, agent).iter().any(|&agent| works(world, agent))
+        || busy_roots(world).contains(&agent)
 }
 
 /// One entry of the bar: a top-level agent.

@@ -553,29 +553,14 @@ fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
     }
 }
 
-/// The agent's model and whether it works, in a line.
-pub fn agent_state(world: &World, agent: Entity) -> String {
-    let model = world
-        .get::<ModelChoice>(agent)
-        .map(|choice| choice.0.as_str());
-    let state = if world.get::<ActiveTurn>(agent).is_some() {
-        "working on a turn"
-    } else if crate::multiplexer::background(world, agent) {
-        "working in the background"
-    } else {
-        "idle"
-    };
-    format!(
-        "The coding agent uses the model {} and is {}.",
-        model.unwrap_or("none"),
-        state
-    )
-}
-
 /// What the person would read on rig's screen, as text.
 fn look(world: &mut World, agent: Entity) -> String {
     rig_tui::refresh_input(world);
-    let mut out = vec![agent_state(world, agent)];
+    let open = roster::questions(world);
+    let model = world.get::<ModelChoice>(agent);
+    let model = model.map_or("none", |choice| choice.0.as_str());
+    let doing = roster::state(world, agent, &open);
+    let mut out = vec![format!("The agent uses the model {model}: {doing}.")];
     let status = world.get_resource::<AppStatus>();
     let status: Vec<String> = status
         .into_iter()
@@ -587,10 +572,7 @@ fn look(world: &mut World, agent: Entity) -> String {
     }
     if let Some(context) = world.get_resource::<InputContext>() {
         let shown = [context.answering(), context.picking()];
-        for q in roster::questions(world)
-            .iter()
-            .filter(|q| shown.contains(&Some(q.entity)))
-        {
+        for q in open.iter().filter(|q| shown.contains(&Some(q.entity))) {
             out.push(q.describe(world));
         }
     }

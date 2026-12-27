@@ -176,11 +176,11 @@ fn close_cannot_cancel_a_tool_that_outlived_its_turn() -> Result<(), String> {
     let other = multiplexer::create(world, "", "api", "test/slow")?;
     multiplexer::send(world, other, "work")?;
     run_until(&mut app, &wakes, |world| {
-        multiplexer::background(world, other) && world.get::<ActiveTurn>(other).is_none()
+        multiplexer::works(world, other) && world.get::<ActiveTurn>(other).is_none()
     });
     let world = app.world_mut();
     assert!(close(world, 2).contains("stop"));
-    assert!(multiplexer::background(world, other));
+    assert!(multiplexer::works(world, other));
     call(world, "stop_turn", &json!({"agent":2}));
     app.update();
     app.update();

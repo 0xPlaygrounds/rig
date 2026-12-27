@@ -11,7 +11,7 @@ use rig_ecs::prelude::{AgentId, MessageId, TurnOf};
 use rig_ecs::session_log::SessionLogPlugin;
 use rig_ecs::spawn::spawn_root;
 use rig_harness::pick::{PickPlugin, Picker};
-use rig_harness::prelude::ShownAgent;
+use rig_harness::prelude::{ActivityStatus, ShownAgent};
 use rig_harness::settings::Settings;
 use rig_harness_test_support::{
     Ended, MemoryStore, app_on, log_ended, press, reply, scripted_models, tui_view,
@@ -65,7 +65,7 @@ fn open_picker_tracks_a_workers_tools_directory_and_report() {
     let mut app = picker_app(false);
     let world = app.world_mut();
     let agent = spawn_root(world, WorkDir("worker-a".into())).id();
-    let tool = crate::activity::ToolActivity {
+    let tool = rig_harness::prelude::ToolActivity {
         name: "shell".into(),
         waiting: false,
         held_by: Vec::new(),

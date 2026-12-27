@@ -1,9 +1,8 @@
 //! A read-only team overlay. The tree is ownership, not the wait graph.
 
 use super::{Lifecycle, Sources};
-use crate::activity::{Activity, ActivityStatus};
 use rig_ecs::prelude::*;
-use rig_harness::prelude::AgentTitle;
+use rig_harness::prelude::{Activity, ActivityStatus, AgentTitle};
 use rig_tui::crossterm::event::{Event, KeyCode, KeyEventKind};
 use rig_tui::ratatui::{
     layout::{Constraint, Rect},
@@ -161,20 +160,9 @@ fn refresh(
         } else if waiting {
             "parked".to_owned()
         } else if active {
-            if let Some(call) = activity.and_then(|a| a.tools.first()) {
-                let prefix = if !call.held_by.is_empty() {
-                    "held · "
-                } else if call.waiting {
-                    "queued · "
-                } else {
-                    ""
-                };
-                format!("{prefix}{}", clean(&call.name))
-            } else {
-                activity
-                    .filter(|a| a.is_busy())
-                    .map_or_else(|| "working".to_owned(), |a| clean(&a.status.to_string()))
-            }
+            activity
+                .filter(|activity| activity.is_busy())
+                .map_or_else(|| "working".to_owned(), |doing| clean(&doing.to_string()))
         } else {
             let end = agent
                 .conversation

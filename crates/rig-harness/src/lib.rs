@@ -38,6 +38,7 @@
 #[doc = include_str!("../PLUGINS.md")]
 pub mod plugin_guide {}
 
+pub mod activity;
 pub mod agent_title;
 pub mod ask;
 pub mod clock;
@@ -112,6 +113,7 @@ pub mod prelude {
 
     pub use bevy_app::OnAppExitSystems;
 
+    pub use crate::activity::{Activity, ActivityStatus, ActivitySystems, ToolActivity};
     pub use crate::agent_title::AgentTitle;
     pub use crate::ask::{Answer, AnswerRefused, Answerer, Answerers, Ask, AskSystems, Choice};
     pub use crate::clock::{Due, KeepAwake, WakeAt};
@@ -180,6 +182,7 @@ impl PluginGroup for RigHarnessPlugins {
             .add(pick::PickPlugin)
             .add(run::RunPlugin)
             .add(progress::ProgressPlugin)
+            .add(activity::ActivityPlugin)
     }
 }
 

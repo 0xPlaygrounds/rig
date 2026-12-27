@@ -16,6 +16,7 @@ pub struct LastSent(pub String);
 
 pub fn install(app: &mut App) {
     app.ensure_plugin(RosterPlugin)
+        .ensure_plugin(rig_harness::activity::ActivityPlugin)
         .register_type::<LastSent>()
         .register_type::<LastQuestion>()
         .init_resource::<LastQuestion>()
@@ -230,19 +231,14 @@ pub fn questions(world: &mut World) -> Vec<Question> {
         .collect()
 }
 
-pub(crate) fn state(world: &World, entity: Entity, open: &[Question]) -> &'static str {
-    if open
-        .iter()
-        .any(|q| q.agent == Some(entity) || q.root == Some(entity))
-    {
-        "waiting on a question"
-    } else if multiplexer::background(world, entity) {
-        "working in the background"
-    } else if world.get::<ActiveTurn>(entity).is_some() {
-        "working"
-    } else {
-        "idle"
+/// What `agent` is doing, or that it or one below it asks something.
+pub(crate) fn state(world: &World, agent: Entity, open: &[Question]) -> String {
+    let asks = |q: &Question| q.agent == Some(agent) || q.root == Some(agent);
+    if open.iter().any(asks) {
+        return "waiting on a question".into();
     }
+    let activity = world.get::<Activity>(agent);
+    activity.map(Activity::to_string).unwrap_or_default()
 }
 
 fn describe(world: &mut World, agent: Entity, open: &[Question]) -> String {

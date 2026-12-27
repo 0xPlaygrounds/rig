@@ -7,6 +7,7 @@
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::Never;
 use rig_harness::rig_ecs::spawn::spawn;
+use rig_harness::rig_ecs::turn::BackgroundWork;
 use serde_json::Value;
 
 use crate::roster::ORCHESTRATOR_ID;
@@ -337,10 +338,10 @@ fn tell_turn_end(
         let who = roster::capital(&roster::who(world, agent));
         let mut text = format!("{who} {what}");
         let open = roster::questions(world);
-        let below = multiplexer::tree(world, agent).into_iter().skip(1);
-        let below: Vec<Entity> = below.collect();
-        let works = |agent: &Entity| roster::state(world, *agent, &open) != "idle";
-        if multiplexer::background(world, agent) || below.iter().any(works) {
+        let mut below = multiplexer::tree(world, agent).into_iter().skip(1);
+        let works =
+            |agent| multiplexer::works(world, agent) || open.iter().any(|q| q.agent == Some(agent));
+        if BackgroundWork::owned_by(world, agent) || below.any(works) {
             text.push_str(
                 "\nWork below it still runs: you are told again when its next turn ends.",
             );

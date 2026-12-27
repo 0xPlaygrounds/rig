@@ -20,7 +20,6 @@
 
 use std::fmt::Write as _;
 
-use crate::activity::{Activity, ActivityStatus};
 use crate::sessions::forks::tree::family;
 use crate::subagents::Lifecycle;
 use bevy_ecs::query::QueryData;
@@ -32,8 +31,8 @@ use rig_ecs::fork::ForkedFrom;
 use rig_ecs::model::ModelChoice;
 use rig_harness::pick::{Highlighted, PickItem, Picker};
 use rig_harness::prelude::{
-    AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent, WorkDir,
-    main_agent,
+    Activity, AppPluginExt, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent,
+    WorkDir, main_agent,
 };
 
 use bevy_app::prelude::*;
@@ -147,15 +146,7 @@ struct Agents<'w, 's> {
 impl Agents<'_, '_> {
     fn state(&self, agent: &ListedItem<'_, '_>, working: bool) -> String {
         if let Some(activity) = agent.activity.filter(|activity| activity.is_busy()) {
-            if activity.status == ActivityStatus::RunningTools && !activity.tools.is_empty() {
-                let names: Vec<_> = activity
-                    .tools
-                    .iter()
-                    .map(|tool| tool.name.as_str())
-                    .collect();
-                return names.join(", ");
-            }
-            return activity.status.to_string();
+            return activity.to_string();
         }
         match agent.lifecycle {
             Some(Lifecycle::WaitingOn(other)) => self.agents.get(*other).map_or_else(

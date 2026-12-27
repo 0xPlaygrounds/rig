@@ -393,8 +393,8 @@ fn stopping_a_background_turn_leaves_selected_work_running() -> Result<(), Strin
     let refused = call(world, "stop_turn", &json!({}));
     assert!(
         refused.contains("An agent number is required.")
-            && refused.contains("Agent 1 (main) [selected] — working")
-            && refused.contains("Agent 2 (api) — working"),
+            && refused.contains("Agent 1 (main) [selected] — thinking")
+            && refused.contains("Agent 2 (api) — thinking"),
         "{refused}"
     );
     app.update();
