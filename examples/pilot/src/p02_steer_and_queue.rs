@@ -8,8 +8,8 @@ use rig_ecs::session_log::Reset;
 use rig_harness::prelude::*;
 use serde::{Deserialize, Serialize};
 
-/// The user's messages that wait outside the running turn, as they were
-/// sent: queued ones, and steering ones that were not sent in time.
+/// The user's messages that wait outside the running turn, in the order they
+/// will be sent: steering ones that were not sent in time, then queued ones.
 #[derive(Component, Reflect, Serialize, Deserialize, Clone, Default)]
 #[reflect(
     opaque,
@@ -65,7 +65,7 @@ fn keep_unsent(
         if let Ok(mut pending) = agents.get_mut(agent)
             && decision.decide(by, outcome)
         {
-            pending.0.push(message.clone());
+            pending.steer(message.clone());
         }
     }
 }
@@ -95,8 +95,9 @@ fn keep_queued(
         if !decision.decide(by, outcome) {
             continue;
         }
-        // One whose turn it was already keeps its place.
-        let at = if next { 0 } else { pending.0.len() };
+        // One whose turn it was already is still the first.
+        let first = pending.next().filter(|_| next);
+        let at = first.unwrap_or(pending.0.len());
         pending.0.insert(at, message.clone());
         if !busy {
             pending.send_next(agent, &mut commands);
@@ -149,6 +150,12 @@ impl Pending {
     fn next(&self) -> Option<usize> {
         let mut messages = self.0.iter();
         messages.position(|message| message.mode == DeliveryMode::Queue)
+    }
+
+    /// Keeps a steering message, before what is queued.
+    fn steer(&mut self, message: Incoming) {
+        let at = self.next().unwrap_or(self.0.len());
+        self.0.insert(at, message);
     }
 
     fn send_next(&mut self, agent: Entity, commands: &mut Commands) {
@@ -228,7 +235,7 @@ fn pending(
             if busy {
                 commands.spawn((message, ForAgent(agent)));
             } else {
-                pending.0.insert(kept_at, message);
+                pending.steer(message);
             }
         }
         _ => {

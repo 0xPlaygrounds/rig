@@ -138,17 +138,21 @@ fn ask(
             }
             continue;
         }
-        let mut body = "The conversation shows what it had done.".to_owned();
-        if let Some(text) = partial(&conversation) {
-            body = format!("{body} Its reply had begun:\n\n{text}");
-        }
-        let question = Ask::new("The app ended in the middle of this turn. Go on with it?")
-            .body(body)
-            .choice(CONTINUE, "Continue")
-            .choice(DISCARD, "Discard")
-            .choice("leave", "Leave");
-        commands.spawn((question, Question, ForAgent(agent), HoldOf(request)));
+        let question = (question(&conversation), Question);
+        commands.spawn((question, ForAgent(agent), HoldOf(request)));
     }
+}
+
+fn question(conversation: &Conversation) -> Ask {
+    let mut body = "The conversation shows what it had done.".to_owned();
+    if let Some(text) = partial(conversation) {
+        body = format!("{body} Its reply had begun:\n\n{text}");
+    }
+    Ask::new("The app ended in the middle of this turn. Go on with it?")
+        .body(body)
+        .choice(CONTINUE, "Continue")
+        .choice(DISCARD, "Discard")
+        .choice("leave", "Leave")
 }
 
 /// Does what the user chose. A question closed without a choice is left.
@@ -213,19 +217,22 @@ fn take_back(conversation: &mut Conversation, turn: &Turn) -> String {
     texts.join("\n\n")
 }
 
-/// Lets go of a request that was left as the user writes again, so the
-/// question is asked again.
+/// Asks again as the user writes. What held the request becomes the question:
+/// let go of here, where messages are accepted, it would start unseen.
 fn ask_again(
     accepted: On<Add<Started>>,
     messages: Query<(&Incoming, &ForAgent)>,
     left: Query<(Entity, &ForAgent), With<Left>>,
+    agents: Query<&Conversation>,
     mut commands: Commands,
 ) {
     if let Ok((message, &ForAgent(agent))) = messages.get(accepted.entity)
         && message.author.kind == AuthorKind::User
+        && let Ok(conversation) = agents.get(agent)
     {
         for (hold, _) in left.iter().filter(|(_, of)| of.0 == agent) {
-            commands.entity(hold).despawn();
+            let question = (question(conversation), Question);
+            commands.entity(hold).remove::<Left>().insert(question);
         }
     }
 }

@@ -93,10 +93,10 @@ fn begin(
     };
     let since = time.elapsed();
     let wait = Wait { args, file, since };
-    look(called.call, &wait, &workspace, &wake, &mut commands);
     // A reminder that the call still runs would only interrupt it.
-    let awake = (Foreground, KeepAwake(EVERY));
-    commands.entity(called.call).insert((wait, awake));
+    let waits = (wait.clone(), Foreground, KeepAwake(EVERY));
+    commands.entity(called.call).insert(waits);
+    look(called.call, &wait, &workspace, &wake, &mut commands);
 }
 
 fn look_again(
