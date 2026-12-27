@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use rig_harness::prelude::*;
-use rig_harness::rig_core::completion;
 use rig_harness::rig_ecs::StartupSystems;
+use rig_harness::rig_ecs::prompt::system_prompt;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_tui::{
     AppKeyBindingsExt, AppKeyHintsExt, AppStatus, AppStatusPartsExt, FRONT, KeyBinding, KeyHint,
@@ -62,9 +62,6 @@ pub struct VoiceSettings {
     pub clip: Option<PathBuf>,
     /// Private directory for a spoken test with `examples/caller`, no devices.
     pub wire: Option<PathBuf>,
-    /// A script in the live model's place, for tests: no provider is dialed
-    /// and no key is needed. See the crate's `script` module.
-    pub script: Option<PathBuf>,
     /// Keep the debug trace, `voice/debug.jsonl` in the session's
     /// directory. On unless set to false.
     pub debug: Option<bool>,
@@ -458,11 +455,7 @@ fn reconcile(world: &mut World) {
     let model = model
         .clone()
         .unwrap_or_else(|| provider.default_model().to_owned());
-    let key = match settings.script {
-        Some(_) => Ok(String::new()),
-        None => api_key(&home, provider),
-    };
-    let opened = key.and_then(|key| {
+    let opened = api_key(&home, provider).and_then(|key| {
         let instructions = instructions(world, me, settings.instructions.as_deref());
         let gate = settings.gate.unwrap_or(DEFAULT_GATE);
         let voice = settings
@@ -486,10 +479,9 @@ fn reconcile(world: &mut World) {
             key,
             instructions,
             tools: tools::definitions(),
-            source: match (&settings.script, &settings.wire, &settings.clip) {
-                (Some(script), _, _) => Source::Script(script.clone()),
-                (_, Some(dir), _) => Source::Wire(dir.join("operator.sock")),
-                (_, _, Some(clip)) => Source::Clip(clip.clone()),
+            source: match (&settings.wire, &settings.clip) {
+                (Some(dir), _) => Source::Wire(dir.join("operator.sock")),
+                (_, Some(clip)) => Source::Clip(clip.clone()),
                 _ => Source::Microphone,
             },
             wire_out: settings.wire.as_ref().map(|dir| dir.join("caller.sock")),
@@ -840,31 +832,13 @@ const MANNERS: &str = "You are on a call with the user: what you hear is them, a
 /// What the live model is told: what 33's own model is, then how to speak,
 /// `more` from the settings and how things stand.
 fn instructions(world: &mut World, me: Entity, more: Option<&str>) -> String {
-    let own = system_prompt(world, me).text();
+    let mut sections = world.query::<(&PromptSection, Option<&SectionOf>)>();
+    let role = world.get::<SystemPrompt>(me).cloned().unwrap_or_default();
+    let own = system_prompt(me, &role, sections.iter(world)).text();
     let briefing = briefing(world, me);
     let parts = [own.as_str(), MANNERS, more.unwrap_or_default(), &briefing];
     let parts = parts.into_iter().filter(|part| !part.is_empty());
     parts.collect::<Vec<_>>().join("\n\n")
-}
-
-/// The system prompt of `agent`, put together as the kernel does for a call
-/// of its model.
-fn system_prompt(world: &mut World, agent: Entity) -> completion::SystemPrompt {
-    let mut sections = world.query::<(&PromptSection, Option<&SectionOf>)>();
-    let mut sections: Vec<_> = sections
-        .iter(world)
-        .filter(|(_, of)| of.is_none_or(|of| of.0 == agent))
-        .map(|(section, _)| section)
-        .collect();
-    sections.sort_by(|a, b| (a.order, &a.tag).cmp(&(b.order, &b.tag)));
-    let sections = sections
-        .into_iter()
-        .map(|section| completion::Section::new(&section.tag, &section.text));
-    let role = world.get::<SystemPrompt>(agent);
-    completion::SystemPrompt {
-        role: role.map(|role| role.0.clone()).unwrap_or_default(),
-        sections: sections.collect(),
-    }
 }
 
 /// How things stand when the call starts: the agents, the selection and the

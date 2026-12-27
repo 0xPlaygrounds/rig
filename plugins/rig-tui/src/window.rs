@@ -4,7 +4,7 @@ use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::time::Instant;
 
-use bevy::app::PluginGroup;
+use bevy::app::{PluginGroup, PluginGroupBuilder};
 use bevy::asset::Assets;
 use bevy::camera::RenderTarget;
 use bevy::color::Alpha;
@@ -20,7 +20,7 @@ use bevy::prelude::{
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::{
     RenderPlugin,
-    settings::{WgpuSettings, WgpuSettingsPriority},
+    settings::{RenderCreation, WgpuSettings, WgpuSettingsPriority},
 };
 use bevy::text::Font;
 use bevy::ui::UiSystems;
@@ -111,18 +111,37 @@ impl Plugin for WindowPlugin {
         }
         app.insert_resource(rig_harness::describe::WindowRunner(install));
     }
+}
 
-    fn finish(&self, app: &mut App) {
-        if !app.world().contains_resource::<Selected>() {
-            return;
-        }
-        if let Some(proxy) = app.world().get_resource::<EventLoopProxyWrapper>() {
-            let proxy = (**proxy).clone();
-            app.insert_resource(Wake::new(move || {
-                proxy.send_event(WinitUserEvent::WakeUp).ok();
-            }));
-        }
+/// Bevy's plugins for windows in Rig, drawn by `render`: its own window `primary`, or none. Closing one
+/// does not end Rig.
+pub fn window_plugins(primary: Option<Window>, render: RenderCreation) -> PluginGroupBuilder {
+    let window = bevy::window::WindowPlugin {
+        primary_window: primary,
+        exit_condition: ExitCondition::DontExit,
+        close_when_requested: false,
+        ..Default::default()
+    };
+    let render = RenderPlugin {
+        render_creation: render,
+        ..Default::default()
+    };
+    let plugins = rig_harness::windowed(DefaultPlugins.set(window).set(render));
+    // On a Mac Rig does not always end while a thread of its own draws: each may wait for the other.
+    #[cfg(target_os = "macos")]
+    let plugins = plugins.disable::<PipelinedRenderingPlugin>();
+    plugins
+}
+
+/// Has winit's loop woken and paced as Rig's own, once [`window_plugins`] are added with winit's.
+pub fn follow_winit(app: &mut App) {
+    if let Some(proxy) = app.world().get_resource::<EventLoopProxyWrapper>() {
+        let proxy = (**proxy).clone();
+        app.insert_resource(Wake::new(move || {
+            proxy.send_event(WinitUserEvent::WakeUp).ok();
+        }));
     }
+    app.add_systems(Last, next_frame.after(bevy_app::OnAppExitSystems));
 }
 
 fn install(app: &mut App) {
@@ -136,46 +155,27 @@ fn install(app: &mut App) {
         );
         return;
     }
-    let window = bevy::window::WindowPlugin {
-        primary_window: Some(Window {
-            title: "rig".into(),
-            // Else a Mac shows it white until the first frame.
-            window_theme: cfg!(target_os = "macos").then_some(WindowTheme::Dark),
-            // A Wayland compositor asks for no pictures of a window out of sight, and waiting to be
-            // asked stops the whole app, its agents too.
-            present_mode: if cfg!(target_os = "linux") {
-                PresentMode::Mailbox
-            } else {
-                PresentMode::default()
-            },
-            ..Default::default()
-        }),
-        // `closed` ends Rig in its own way.
-        exit_condition: ExitCondition::DontExit,
-        close_when_requested: false,
+    let window = Window {
+        title: "rig".into(),
+        // Else a Mac shows it white until the first frame.
+        window_theme: cfg!(target_os = "macos").then_some(WindowTheme::Dark),
+        // A Wayland compositor asks for no pictures of a window out of sight, and waiting to be
+        // asked stops the whole app, its agents too.
+        present_mode: if cfg!(target_os = "linux") {
+            PresentMode::Mailbox
+        } else {
+            PresentMode::default()
+        },
         ..Default::default()
     };
-    let mode = UpdateMode::reactive_low_power(Duration::from_secs(1));
     // The grid needs only WebGPU features. Requesting every advertised
     // Vulkan extension can fail at device creation on software adapters.
-    let render = RenderPlugin {
-        render_creation: WgpuSettings {
-            priority: WgpuSettingsPriority::WebGPU,
-            ..Default::default()
-        }
-        .into(),
+    let render = WgpuSettings {
+        priority: WgpuSettingsPriority::WebGPU,
         ..Default::default()
     };
-    let plugins = rig_harness::windowed(DefaultPlugins.set(window).set(render));
-    // On a Mac Rig does not always end while a thread of its own draws: each may wait for the other.
-    #[cfg(target_os = "macos")]
-    let plugins = plugins.disable::<PipelinedRenderingPlugin>();
     app.insert_resource(Selected)
-        .add_plugins(plugins)
-        .insert_resource(WinitSettings {
-            focused_mode: mode,
-            unfocused_mode: mode,
-        })
+        .add_plugins(window_plugins(Some(window), render.into()))
         .add_systems(Startup, warm_up_highlight)
         .add_systems(Update, (compose, closed))
         .configure_sets(
@@ -189,11 +189,12 @@ fn install(app: &mut App) {
         )
         .add_systems(PreUpdate, read.in_set(WindowSystems::Read))
         .configure_sets(PostUpdate, TuiSystems::Render.before(TerminalSystems::Sync))
-        .add_systems(Last, (copy, next_frame).after(bevy_app::OnAppExitSystems));
+        .add_systems(Last, copy.after(bevy_app::OnAppExitSystems));
     #[cfg(target_os = "linux")]
     app.add_systems(First, pace);
     #[cfg(target_os = "macos")]
     quit::add(app);
+    follow_winit(app);
     add_surface_systems(app);
 }
 

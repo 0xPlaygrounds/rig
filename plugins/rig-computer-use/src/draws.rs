@@ -10,14 +10,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use bevy::app::PanicHandlerPlugin;
-use bevy::prelude::{DefaultPlugins, PluginGroup};
-use bevy::render::RenderPlugin;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::renderer::{
     RenderAdapter, RenderAdapterInfo, RenderDevice, RenderInstance, RenderQueue,
 };
 use bevy::render::settings::RenderCreation;
-use bevy::window::{ExitCondition, WindowPlugin};
 use rig_harness::describe::WindowRunner;
 use rig_harness::harness_protocol::{WINDOW_FLAG, env};
 use rig_harness::prelude::*;
@@ -67,18 +64,8 @@ fn install(app: &mut App) {
         return;
     };
     let waited = begun.elapsed();
-    let window = WindowPlugin {
-        // The terminal is what the person works in, and what ends the run.
-        primary_window: None,
-        exit_condition: ExitCondition::DontExit,
-        close_when_requested: false,
-        ..WindowPlugin::default()
-    };
-    let render = RenderPlugin {
-        render_creation: renderer,
-        ..RenderPlugin::default()
-    };
-    let plugins = rig_harness::windowed(DefaultPlugins.set(window).set(render))
+    // The terminal is what the person works in, so there is no window of Rig's.
+    let plugins = rig_tui::window_plugins(None, renderer)
         // The terminal view's own restores the terminal.
         .disable::<PanicHandlerPlugin>()
         // She is too little to draw for a thread and a world of its own. On a Mac that thread could also
@@ -89,7 +76,7 @@ fn install(app: &mut App) {
     let plugins = plugins.disable::<bevy::winit::WinitPlugin>();
     app.add_plugins((plugins, TuiSurfacePlugin));
     #[cfg(target_os = "macos")]
-    pace::add(app);
+    rig_tui::follow_winit(app);
     let took = begun.elapsed();
     bevy_log::info!("fox: waited {waited:.0?} for the card, ready to draw after {took:.0?}");
 }
@@ -144,31 +131,4 @@ async fn on(instance: &wgpu::Instance, shown: Option<system::Canvas>) -> Option<
         RenderAdapter::new(adapter),
         RenderInstance::new(instance.clone()),
     ))
-}
-
-/// Winit's loop, which macOS needs for a window, woken and paced as Rig's own.
-#[cfg(target_os = "macos")]
-mod pace {
-    use bevy::winit::{EventLoopProxyWrapper, UpdateMode, WinitSettings, WinitUserEvent};
-    use rig_harness::host::runner::NextFrame;
-    use rig_harness::prelude::*;
-
-    pub fn add(app: &mut App) {
-        if let Some(proxy) = app.world().get_resource::<EventLoopProxyWrapper>() {
-            let proxy = (**proxy).clone();
-            app.insert_resource(Wake::new(move || {
-                proxy.send_event(WinitUserEvent::WakeUp).ok();
-            }));
-        }
-        app.add_systems(Last, next_frame.after(OnAppExitSystems));
-    }
-
-    fn next_frame(world: &mut World, mut due: Local<NextFrame>) {
-        let wait = due.after(world).max(Duration::from_millis(16));
-        let mode = UpdateMode::reactive_low_power(wait);
-        world.insert_resource(WinitSettings {
-            focused_mode: mode,
-            unfocused_mode: mode,
-        });
-    }
 }

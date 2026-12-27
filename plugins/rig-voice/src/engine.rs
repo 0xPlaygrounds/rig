@@ -92,9 +92,6 @@ pub enum Source {
     Wire(PathBuf),
     /// A WAV clip played once as a microphone would, then silence: for tests.
     Clip(PathBuf),
-    /// A script in the live model's place, for tests that cost nothing: no
-    /// provider is dialed and no device opened. See [`crate::script`].
-    Script(PathBuf),
 }
 
 /// What a session is opened with.
@@ -229,37 +226,12 @@ fn start(
                 .build();
             let began = Instant::now();
             tell(Up::Connecting);
-            let over = match (&config.source, runtime) {
-                (Source::Script(script), _) => {
-                    // A script's `said` closes the reply, including preceding calls.
-                    let called = std::cell::Cell::new(false);
-                    crate::script::run(script, &config, &downs, &|event| {
-                        let claim = match &event {
-                            Up::Heard(_) => {
-                                called.set(false);
-                                None
-                            }
-                            Up::Call { .. } => {
-                                called.set(true);
-                                None
-                            }
-                            Up::Said(text) if !called.replace(false) && claims_action(text) => {
-                                Some(text.clone())
-                            }
-                            _ => None,
-                        };
-                        tell(event);
-                        if let Some(text) = claim {
-                            tell(Up::ClaimCheck(text));
-                        }
-                    })
-                    .map(|()| Over::Stopped)
-                }
-                (_, Ok(runtime)) => runtime.block_on(async {
+            let over = match runtime {
+                Ok(runtime) => runtime.block_on(async {
                     let mut io = Io::open(&config)?;
                     bounded(deadline, dial(&config, &mut io, &downs, &tell)).await
                 }),
-                (_, Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
             };
             let how = match &over {
                 Ok(Over::Stopped) => "stopped".to_owned(),
@@ -389,7 +361,6 @@ impl Io {
                 let (samples, rate) = audio::read_wav(path)?;
                 clip = Some((samples.into(), rate));
             }
-            Source::Script(_) => {}
         }
         let speaker = (config.speaker && wire.is_none())
             .then(audio::speaker)
