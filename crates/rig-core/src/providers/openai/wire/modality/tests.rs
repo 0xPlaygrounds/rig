@@ -5,7 +5,7 @@ use super::*;
 use crate::error::{ErrorKind, ProviderError};
 use crate::http_client::multipart::PartContent;
 use crate::providers::doubleword::QWEN3_EMBEDDING_8B;
-use crate::providers::mistral::embedding::{CODESTRAL_EMBED, MISTRAL_EMBED};
+use crate::providers::mistral::{CODESTRAL_EMBED, MISTRAL_EMBED};
 use crate::providers::openai::embedding::TEXT_EMBEDDING_ADA_002;
 use crate::providers::openai::wire::{
     AZURE, DOUBLEWORD, Dialect, LLAMACPP, MISTRAL, OPENAI, OpenAIConfig, TOGETHER,
@@ -30,7 +30,7 @@ async fn a_recorded_embedding_reply_zips_onto_the_requests_inputs() {
         "then",
         "embedding_matrix/normalized_response_is_complete.yaml",
     );
-    let wire = OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None);
+    let wire = Embeddings::new(OpenAIConfig::new("sk-test"), "text-embedding-3-small", None);
     let bound = crate::driver::Model::new(wire, RecordingHttpClient::new(reply));
 
     let response = bound
@@ -72,7 +72,7 @@ async fn a_recorded_embedding_reply_zips_onto_the_requests_inputs() {
 async fn a_short_embedding_reply_fails_the_call() {
     let reply = r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.5]}],"usage":{"prompt_tokens":1,"total_tokens":1}}"#;
     let bound = crate::driver::Model::new(
-        OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None),
+        Embeddings::new(OpenAIConfig::new("sk-test"), "text-embedding-3-small", None),
         RecordingHttpClient::new(reply),
     );
     let error = bound
@@ -92,7 +92,7 @@ async fn paired(data: &str) -> Result<Vec<(String, f64)>, ProviderError> {
         r#"{{"object":"list","model":"m","data":{data},"usage":{{"prompt_tokens":2,"total_tokens":2}}}}"#
     );
     let bound = crate::driver::Model::new(
-        OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None),
+        Embeddings::new(OpenAIConfig::new("sk-test"), "text-embedding-3-small", None),
         RecordingHttpClient::new(reply),
     );
     let response = bound.call(vec!["a".to_owned(), "b".to_owned()]).await?;
@@ -153,7 +153,7 @@ fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
     };
     use crate::wire::{Decoder, WireEvent, WireFrame};
 
-    let wire = OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None);
+    let wire = Embeddings::new(OpenAIConfig::new("sk-test"), "text-embedding-3-small", None);
     let fresh_decoder = || EmbeddingsDecoder {
         requires_usage: wire.provider.dialect.quirks.embedding.requires_usage,
         provider: wire.provider.dialect.name,
@@ -297,10 +297,13 @@ fn embedding_decoder_is_stateless_across_classify_and_direct_decode() {
 /// with — and the recorded request is what that looks like.
 #[test]
 fn a_requested_width_matches_the_recorded_request() {
-    let encoded = OpenAIConfig::new("sk-test")
-        .embedding("text-embedding-3-small", Some(512))
-        .encode(documents(), Mode::Unary)
-        .expect("the request encodes");
+    let encoded = Embeddings::new(
+        OpenAIConfig::new("sk-test"),
+        "text-embedding-3-small",
+        Some(512),
+    )
+    .encode(documents(), Mode::Unary)
+    .expect("the request encodes");
     let body = json_body(&encoded.request);
     assert_eq!(
         body,
@@ -314,8 +317,7 @@ fn a_requested_width_matches_the_recorded_request() {
 #[test]
 fn the_dialect_decides_the_width_field() {
     fn width_field(dialect: &Dialect, model: &str) -> Option<String> {
-        let encoded = OpenAIConfig::with_key(dialect, "k")
-            .embedding(model, Some(256))
+        let encoded = Embeddings::new(OpenAIConfig::with_key(dialect, "k"), model, Some(256))
             .encode(documents(), Mode::Unary)
             .expect("the request encodes");
         let body = json_body(&encoded.request);
@@ -346,12 +348,15 @@ fn the_dialect_decides_the_width_field() {
 /// Azure addresses a deployment in the URL and therefore sends no `model`.
 #[test]
 fn azure_sends_no_model_field() {
-    let encoded = OpenAIConfig::with_key(&AZURE, "k")
-        .with_base_url("https://example.openai.azure.com")
-        .with_api_version("2024-10-21")
-        .embedding("my-deployment", None)
-        .encode(documents(), Mode::Unary)
-        .expect("the request encodes");
+    let encoded = Embeddings::new(
+        OpenAIConfig::with_key(&AZURE, "k")
+            .with_base_url("https://example.openai.azure.com")
+            .with_api_version("2024-10-21"),
+        "my-deployment",
+        None,
+    )
+    .encode(documents(), Mode::Unary)
+    .expect("the request encodes");
     let request = &encoded.request;
     assert_eq!(
         request.uri().to_string(),
@@ -367,7 +372,7 @@ fn azure_sends_no_model_field() {
 async fn a_usage_less_reply_fails_a_dialect_that_requires_usage() {
     let reply = r#"{"object":"list","model":"m","data":[{"object":"embedding","index":0,"embedding":[0.5]}]}"#;
     let error = crate::driver::Model::new(
-        OpenAIConfig::new("sk-test").embedding("text-embedding-3-small", None),
+        Embeddings::new(OpenAIConfig::new("sk-test"), "text-embedding-3-small", None),
         RecordingHttpClient::new(reply),
     )
     .call(vec!["one".to_owned()])
@@ -383,8 +388,11 @@ async fn a_usage_less_reply_fails_a_dialect_that_requires_usage() {
 
     // Together does not guarantee it, so the same reply succeeds there.
     let response = crate::driver::Model::new(
-        OpenAIConfig::with_key(&TOGETHER, "k")
-            .embedding("togethercomputer/m2-bert-80M-8k-retrieval", None),
+        Embeddings::new(
+            OpenAIConfig::with_key(&TOGETHER, "k"),
+            "togethercomputer/m2-bert-80M-8k-retrieval",
+            None,
+        ),
         RecordingHttpClient::new(reply),
     )
     .call(vec!["one".to_owned()])
@@ -399,7 +407,7 @@ async fn a_usage_less_reply_fails_a_dialect_that_requires_usage() {
 async fn a_recorded_model_listing_decodes() {
     let reply = recorded("then", "models/list_models_smoke.yaml");
     let models = crate::driver::Model::new(
-        OpenAIConfig::new("sk-test").models(),
+        Models::new(OpenAIConfig::new("sk-test")),
         RecordingHttpClient::new(reply),
     )
     .list()
@@ -417,7 +425,7 @@ async fn a_recorded_model_listing_decodes() {
         0,
     );
     let models = crate::driver::Model::new(
-        OpenAIConfig::with_key(&LLAMACPP, "k").models(),
+        Models::new(OpenAIConfig::with_key(&LLAMACPP, "k")),
         RecordingHttpClient::new(reply),
     )
     .list()
@@ -440,7 +448,7 @@ async fn runtime_windows_are_optional_fallbacks_in_mixed_listings() {
         {"id":"invalid","max_model_len":"auto","meta":{"n_ctx":-1}}
     ]}"#;
     let models = crate::driver::Model::new(
-        OpenAIConfig::new("k").models(),
+        Models::new(OpenAIConfig::new("k")),
         RecordingHttpClient::new(body),
     )
     .list()
@@ -470,8 +478,7 @@ fn a_transcription_request_is_multipart() {
             "timestamp_granularities": ["segment", "word"],
         })),
     };
-    let encoded = OpenAIConfig::new("sk-test")
-        .transcription("whisper-1")
+    let encoded = Transcriptions::new(OpenAIConfig::new("sk-test"), "whisper-1")
         .encode(request, Mode::Unary)
         .expect("the request encodes");
     let http_request = &encoded.request;
@@ -508,15 +515,17 @@ fn a_transcription_request_is_multipart() {
 /// language; `/audio/translations` would answer in English.
 #[test]
 fn azure_transcribes_rather_than_translates() {
-    let encoded = OpenAIConfig::with_key(&AZURE, "k")
-        .with_base_url("https://example.openai.azure.com")
-        .with_api_version("2024-10-21")
-        .transcription("whisper")
-        .encode(
-            crate::transcription::TranscriptionRequest::new(b"RIFF".to_vec()),
-            Mode::Unary,
-        )
-        .expect("the request encodes");
+    let encoded = Transcriptions::new(
+        OpenAIConfig::with_key(&AZURE, "k")
+            .with_base_url("https://example.openai.azure.com")
+            .with_api_version("2024-10-21"),
+        "whisper",
+    )
+    .encode(
+        crate::transcription::TranscriptionRequest::new(b"RIFF".to_vec()),
+        Mode::Unary,
+    )
+    .expect("the request encodes");
     assert_eq!(
         encoded.request.uri().to_string(),
         "https://example.openai.azure.com/openai/deployments/whisper/audio/transcriptions?api-version=2024-10-21"
@@ -601,8 +610,7 @@ async fn dialect_image_bodies_and_replies_match_each_provider() {
         ),
     ];
     for (dialect, model, w, h, uri, present, absent) in body_cases {
-        let encoded = OpenAIConfig::with_key(dialect, "k")
-            .image_generation(model)
+        let encoded = Images::new(OpenAIConfig::with_key(dialect, "k"), model)
             .encode(image_req(w, h), Mode::Unary)
             .expect("encodes");
         assert_eq!(encoded.request.uri().to_string(), uri);
@@ -638,7 +646,7 @@ async fn dialect_image_bodies_and_replies_match_each_provider() {
         (&HUGGINGFACE, "black-forest-labs/FLUX.1-dev", png, png, true),
     ] {
         let response = crate::driver::Model::new(
-            OpenAIConfig::with_key(dialect, "k").image_generation(model),
+            Images::new(OpenAIConfig::with_key(dialect, "k"), model),
             RecordingHttpClient::new(reply),
         )
         .call(image_req(1024, 768))
@@ -653,13 +661,11 @@ async fn dialect_image_bodies_and_replies_match_each_provider() {
         }
     }
 
-    let refused = OpenAIConfig::with_key(&OPENAI, "key")
-        .image_generation("gpt-image-1")
-        .encode(
-            crate::image_generation::ImageGenerationRequest::new("a cat")
-                .image(crate::message::Image::default()),
-            Mode::Unary,
-        );
+    let refused = Images::new(OpenAIConfig::with_key(&OPENAI, "key"), "gpt-image-1").encode(
+        crate::image_generation::ImageGenerationRequest::new("a cat")
+            .image(crate::message::Image::default()),
+        Mode::Unary,
+    );
     assert!(refused.is_err());
 }
 
@@ -717,8 +723,7 @@ async fn dialect_speech_bodies_and_replies_match_each_provider() {
         ),
     ];
     for (dialect, model, voice, uri, present, absent) in body_cases {
-        let encoded = OpenAIConfig::with_key(dialect, "k")
-            .audio_generation(model)
+        let encoded = Speech::new(OpenAIConfig::with_key(dialect, "k"), model)
             .encode(speech_req("hello", voice), Mode::Unary)
             .expect("encodes");
         assert_eq!(encoded.request.uri().to_string(), uri);
@@ -741,7 +746,7 @@ async fn dialect_speech_bodies_and_replies_match_each_provider() {
         (&OPENAI, "tts-1", b"ID3\x04raw-mp3", b"ID3\x04raw-mp3"),
     ] {
         let response = crate::driver::Model::new(
-            OpenAIConfig::with_key(dialect, "k").audio_generation(model),
+            Speech::new(OpenAIConfig::with_key(dialect, "k"), model),
             RecordingHttpClient::new(reply),
         )
         .call(speech_req("hello", "EN-US"))
@@ -760,20 +765,22 @@ fn azure_speech_carries_its_own_api_version() {
         .with_base_url("https://example.openai.azure.com")
         .with_api_version("2024-10-21");
     provider.audio_api_version = Some("2025-04-01-preview".to_owned());
-    let speech = provider
-        .audio_generation("my-tts")
+    let speech = Speech::new(provider, "my-tts")
         .encode(speech_req("hi", "alloy"), Mode::Unary)
         .expect("encodes");
     assert_eq!(
         speech.request.uri().to_string(),
         "https://example.openai.azure.com/openai/deployments/my-tts/audio/speech?api-version=2025-04-01-preview"
     );
-    let embeddings = OpenAIConfig::with_key(&AZURE, "k")
-        .with_base_url("https://example.openai.azure.com")
-        .with_api_version("2024-10-21")
-        .embedding("my-embed", None)
-        .encode(vec!["a".to_owned()], Mode::Unary)
-        .expect("encodes");
+    let embeddings = Embeddings::new(
+        OpenAIConfig::with_key(&AZURE, "k")
+            .with_base_url("https://example.openai.azure.com")
+            .with_api_version("2024-10-21"),
+        "my-embed",
+        None,
+    )
+    .encode(vec!["a".to_owned()], Mode::Unary)
+    .expect("encodes");
     assert!(
         embeddings
             .request
@@ -789,7 +796,7 @@ fn azure_speech_carries_its_own_api_version() {
 async fn a_recorded_rerank_reply_folds_its_ranking() {
     let reply = r#"{"model":"bge-reranker-v2-m3","object":"list","usage":{"prompt_tokens":37,"total_tokens":37},"results":[{"index":2,"relevance_score":0.98},{"index":0,"relevance_score":0.41},{"index":1,"relevance_score":0.02}]}"#;
     let response = crate::driver::Model::new(
-        OpenAIConfig::with_key(&LLAMACPP, "").rerank("bge-reranker-v2-m3"),
+        Rerank::new(OpenAIConfig::with_key(&LLAMACPP, ""), "bge-reranker-v2-m3"),
         RecordingHttpClient::new(reply),
     )
     .call(crate::operation::RerankRequest {
@@ -822,8 +829,7 @@ async fn a_recorded_rerank_reply_folds_its_ranking() {
 
 #[test]
 fn a_rerank_request_is_the_jina_shape() {
-    let encoded = OpenAIConfig::with_key(&LLAMACPP, "")
-        .rerank("bge-reranker-v2-m3")
+    let encoded = Rerank::new(OpenAIConfig::with_key(&LLAMACPP, ""), "bge-reranker-v2-m3")
         .with_top_n(2)
         .encode(
             crate::operation::RerankRequest {
@@ -842,8 +848,7 @@ fn a_rerank_request_is_the_jina_shape() {
         serde_json::json!({"query": "q", "documents": ["a", "b", "c"], "model": "bge-reranker-v2-m3", "top_n": 2})
     );
     assert_eq!(
-        OpenAIConfig::with_key(&LLAMACPP, "")
-            .rerank("r")
+        Rerank::new(OpenAIConfig::with_key(&LLAMACPP, ""), "r")
             .describe()
             .capabilities
             .max_documents,
@@ -862,7 +867,11 @@ fn a_rerank_request_is_the_jina_shape() {
 /// dialect has to carry its own.
 #[test]
 fn a_dialects_width_table_supplies_the_default_and_suppresses_the_field() {
-    let unasked = OpenAIConfig::with_key(&DOUBLEWORD, "k").embedding(QWEN3_EMBEDDING_8B, None);
+    let unasked = Embeddings::new(
+        OpenAIConfig::with_key(&DOUBLEWORD, "k"),
+        QWEN3_EMBEDDING_8B,
+        None,
+    );
     assert_eq!(
         unasked.describe().capabilities.ndims,
         4_096,
@@ -881,10 +890,13 @@ fn a_dialects_width_table_supplies_the_default_and_suppresses_the_field() {
 
     // A width the caller names goes out as asked, the native one included.
     for ndims in [512, 4_096] {
-        let encoded = OpenAIConfig::with_key(&DOUBLEWORD, "k")
-            .embedding(QWEN3_EMBEDDING_8B, Some(ndims))
-            .encode(documents(), Mode::Unary)
-            .expect("a width inside the documented range encodes");
+        let encoded = Embeddings::new(
+            OpenAIConfig::with_key(&DOUBLEWORD, "k"),
+            QWEN3_EMBEDDING_8B,
+            Some(ndims),
+        )
+        .encode(documents(), Mode::Unary)
+        .expect("a width inside the documented range encodes");
         assert_eq!(
             json_body(&encoded.request)["dimensions"],
             serde_json::json!(ndims)
@@ -893,7 +905,7 @@ fn a_dialects_width_table_supplies_the_default_and_suppresses_the_field() {
 
     // Mistral's fixed-width model is the same mechanism with a different
     // table: 1024 reported, and no `output_dimension` on the wire.
-    let mistral = OpenAIConfig::with_key(&MISTRAL, "k").embedding(MISTRAL_EMBED, None);
+    let mistral = Embeddings::new(OpenAIConfig::with_key(&MISTRAL, "k"), MISTRAL_EMBED, None);
     assert_eq!(mistral.describe().capabilities.ndims, 1_024);
     let encoded = mistral
         .encode(documents(), Mode::Unary)
@@ -914,7 +926,7 @@ fn a_dialects_width_table_supplies_the_default_and_suppresses_the_field() {
 #[test]
 fn codestral_embed_reports_the_width_it_returns_unasked() {
     for model in [CODESTRAL_EMBED, "codestral-embed-2505"] {
-        let unasked = OpenAIConfig::with_key(&MISTRAL, "k").embedding(model, None);
+        let unasked = Embeddings::new(OpenAIConfig::with_key(&MISTRAL, "k"), model, None);
         assert_eq!(unasked.describe().capabilities.ndims, 1_536, "{model}");
         let encoded = unasked
             .encode(documents(), Mode::Unary)
@@ -922,8 +934,7 @@ fn codestral_embed_reports_the_width_it_returns_unasked() {
         let body = json_body(&encoded.request);
         assert!(body.get("output_dimension").is_none(), "{body}");
 
-        let encoded = OpenAIConfig::with_key(&MISTRAL, "k")
-            .embedding(model, Some(1_536))
+        let encoded = Embeddings::new(OpenAIConfig::with_key(&MISTRAL, "k"), model, Some(1_536))
             .encode(documents(), Mode::Unary)
             .expect("the native width encodes");
         let body = json_body(&encoded.request);
@@ -939,11 +950,11 @@ fn codestral_embed_reports_the_width_it_returns_unasked() {
 #[test]
 fn an_unhonourable_width_is_refused_before_the_request_is_built() {
     fn refusal(dialect: &Dialect, model: &str, ndims: usize) -> String {
-        let error: ProviderError = OpenAIConfig::with_key(dialect, "k")
-            .embedding(model, Some(ndims))
-            .encode(documents(), Mode::Unary)
-            .expect_err("a width the dialect cannot honour must not reach the wire")
-            .into();
+        let error: ProviderError =
+            Embeddings::new(OpenAIConfig::with_key(dialect, "k"), model, Some(ndims))
+                .encode(documents(), Mode::Unary)
+                .expect_err("a width the dialect cannot honour must not reach the wire")
+                .into();
         assert_eq!(error.kind(), ErrorKind::Request, "{error}");
         error.to_string()
     }
@@ -977,8 +988,11 @@ fn an_unhonourable_width_is_refused_before_the_request_is_built() {
     // rig polices only the range it has a table for. For a model the dialect
     // does not document, the caller's width is the only width there is: it
     // goes out unvalidated and the provider decides.
-    let unknown =
-        OpenAIConfig::with_key(&DOUBLEWORD, "k").embedding("Qwen/Qwen4-Unreleased", Some(8_192));
+    let unknown = Embeddings::new(
+        OpenAIConfig::with_key(&DOUBLEWORD, "k"),
+        "Qwen/Qwen4-Unreleased",
+        Some(8_192),
+    );
     assert_eq!(unknown.describe().capabilities.ndims, 8_192);
     let encoded = unknown
         .encode(documents(), Mode::Unary)

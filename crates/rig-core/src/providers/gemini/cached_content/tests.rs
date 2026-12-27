@@ -217,7 +217,11 @@ fn model_qualification_is_total_and_idempotent() {
         ("models/", "models/"),
         ("tunedModels/x", "models/tunedModels/x"),
     ] {
-        assert_eq!(qualify_model(input), expected, "input {input:?}");
+        assert_eq!(
+            NewCachedContent::new(input).model,
+            expected,
+            "input {input:?}"
+        );
     }
 }
 
@@ -253,14 +257,11 @@ fn emptiness_is_rejected_but_either_payload_alone_suffices() {
 async fn a_non_success_response_is_triaged_rather_than_deserialized() {
     const GONE: &str =
         r#"{"error":{"code":404,"message":"CachedContent not found (or permission denied)."}}"#;
-    let error = caches([MockHttpResponse::ErrorResponse(
-        StatusCode::NOT_FOUND,
-        GONE.into(),
-    )])
-    .0
-    .get("cachedContents/abc123")
-    .await
-    .expect_err("a missing handle should not resolve");
+    let error = caches([MockHttpResponse::error(StatusCode::NOT_FOUND, GONE)])
+        .0
+        .get("cachedContents/abc123")
+        .await
+        .expect_err("a missing handle should not resolve");
     let ProviderError::CacheExpired { name, response } = &error else {
         panic!("expected CacheExpired: {error:?}");
     };

@@ -591,18 +591,18 @@ fn global_or_unusable_manifest_edits_run_every_check_in_full() {
 }
 
 #[test]
-fn test_support_members_select_observers_and_the_fixture_selects_its_guard() {
+fn test_support_members_select_observers_and_a_standalone_crate_selects_its_guard() {
     let plan = planned(&["test-support/rig-test-support/src/lib.rs"]);
     let tests = packages(&plan, "tests");
     assert_eq!(tests.get("rig-test-support"), Some(&Features::All));
     assert!(tests.contains_key("rig-cassette"), "{tests:?}");
     assert!(!tests.contains_key("rig-core"), "{tests:?}");
-    let mut expected = planned(&[]);
-    expected.insert("guard-arbitrary-precision".into(), Scope::Full);
-    assert_eq!(
-        planned(&["test-support/rig-arbitrary-precision/src/lib.rs"]),
-        expected
-    );
+    for (dir, check) in STANDALONE {
+        let mut expected = planned(&[]);
+        expected.insert(check.into(), Scope::Full);
+        assert_eq!(planned(&[&format!("{dir}src/lib.rs")]), expected, "{dir}");
+    }
+    assert!(planned(&["plugins/rig-tui/src/lib.rs"]).contains_key("guard-voice"));
     let fixture_manifest = planned(&["test-support/rig-arbitrary-precision/Cargo.toml"]);
     assert_eq!(
         fixture_manifest.get("dependency-floors"),

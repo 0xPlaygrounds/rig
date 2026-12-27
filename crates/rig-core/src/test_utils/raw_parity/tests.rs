@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
 use super::{comparable, interactions, raw_pair, recorded_reply, scalar};
 use crate::json_utils::remove_preserving_order;
@@ -96,7 +96,8 @@ impl Recorded {
             .fold(self.path.as_str(), |path, suffix| {
                 path.strip_suffix(suffix).unwrap_or(path)
             });
-        Some((endpoint.to_owned(), sorted(&request).to_string()))
+        request.sort_all_objects();
+        Some((endpoint.to_owned(), request.to_string()))
     }
 }
 
@@ -106,24 +107,6 @@ fn interaction(relative: &str) -> (&str, usize) {
     match relative.rsplit_once('#') {
         Some((file, n)) => (file, n.parse().unwrap_or(0)),
         None => (relative, 1),
-    }
-}
-
-/// `value` with every object's keys sorted.
-fn sorted(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
-            entries.sort_by_key(|(key, _)| *key);
-            Value::Object(
-                entries
-                    .into_iter()
-                    .map(|(key, value)| (key.clone(), sorted(value)))
-                    .collect::<Map<String, Value>>(),
-            )
-        }
-        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
-        other => other.clone(),
     }
 }
 

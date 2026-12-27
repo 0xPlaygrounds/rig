@@ -430,7 +430,8 @@ fn recorded_http(headers: &[RecordedHeader], body: Vec<u8>) -> SequencedHttpClie
             header_map.append(name, value);
         }
     }
-    SequencedHttpClient::new([MockHttpResponse::SuccessWithHeaders(
+    SequencedHttpClient::new([MockHttpResponse::new(
+        http::StatusCode::OK,
         body.into(),
         header_map,
     )])

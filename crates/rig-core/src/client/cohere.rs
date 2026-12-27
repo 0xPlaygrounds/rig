@@ -11,25 +11,11 @@ http_client!(
     /// Cohere: its [`CohereConfig`] on a transport. Every model it builds
     /// sends through that transport.
     Cohere,
-    CohereConfig
+    CohereConfig,
+    api_key
 );
 
 impl Cohere {
-    /// Cohere with `api_key` and default settings, on the shared reqwest
-    /// client.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn new(api_key: impl Into<crate::wire::Secret>) -> Self {
-        CohereConfig::new(api_key).client()
-    }
-
-    /// Cohere from `COHERE_API_KEY`, on the shared reqwest client.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn from_env() -> Result<Self, crate::client::env::EnvError> {
-        Ok(CohereConfig::from_env()?.client())
-    }
-
     /// The chat model for `model`, on Cohere's OpenAI Compatibility API. It
     /// sends a request's documents as text in the history.
     pub fn completion(&self, model: impl Into<String>) -> Model<Chat> {

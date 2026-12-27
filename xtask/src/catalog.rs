@@ -154,11 +154,12 @@ const RIG_KEYS: [&str; 14] = [
 /// The row keys a row may pin, in the order `rig.pinned` lists them: the
 /// keys rig-core reads, with `limit` and `cost` by part, as a refresh
 /// replaces those part by part.
-const PINNABLE: [&str; 33] = [
+const PINNABLE: [&str; 34] = [
     "name",
     "description",
     "family",
     "type",
+    "canonical_model_id",
     "reasoning",
     "reasoning_options",
     "tool_call",

@@ -21,11 +21,8 @@ async fn normalized_response_is_complete() {
     with_mistral_cassette(
         "embedding_matrix/normalized_response_is_complete",
         |c| async move {
-            run_embedding_normalized_complete(
-                c.embedding(mistral::embedding::MISTRAL_EMBED, None),
-                &EXPECT,
-            )
-            .await;
+            run_embedding_normalized_complete(c.embedding(mistral::MISTRAL_EMBED, None), &EXPECT)
+                .await;
         },
     )
     .await;
@@ -34,11 +31,7 @@ async fn normalized_response_is_complete() {
 #[tokio::test]
 async fn dimensions_request() {
     with_mistral_cassette("embedding_matrix/dimensions_request", |c| async move {
-        run_embedding_dimensions_request(
-            c.embedding(mistral::embedding::CODESTRAL_EMBED, Some(64)),
-            64,
-        )
-        .await;
+        run_embedding_dimensions_request(c.embedding(mistral::CODESTRAL_EMBED, Some(64)), 64).await;
     })
     .await;
 }

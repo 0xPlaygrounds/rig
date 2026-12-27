@@ -215,7 +215,7 @@ async fn ids_and_duplicate_replacement_follow_input_order() -> anyhow::Result<()
         .map_err(failed)?;
     anyhow::ensure!(visited == [0, 1, 2]);
     let mut rows = Vec::new();
-    for (id, doc, embeddings) in index.iter() {
+    for (id, doc, embeddings) in index.store.iter() {
         anyhow::ensure!(returned(embeddings) == doc.expected());
         rows.push((id.as_str(), doc.doc));
     }

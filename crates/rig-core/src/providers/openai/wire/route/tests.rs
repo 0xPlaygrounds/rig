@@ -7,6 +7,9 @@
 use super::*;
 use crate::completion::ToolDefinition;
 use crate::message::{AssistantContent, Message, ToolResultContent, UserContent};
+use crate::providers::openai::responses_api::{
+    ResponsesToolDefinition, SystemInstructionsPlacement,
+};
 use crate::test_utils::json_body;
 
 /// A turn with a system prompt, a tool and a tool result, so each option
@@ -102,10 +105,12 @@ fn tool() -> ResponsesToolDefinition {
     )
 }
 
-/// The placement [`OpenAiWire::with_system_instructions_as_messages`] is
+/// The placement [`Responses::with_system_instructions_as_messages`] is
 /// sugar for.
 fn as_messages(wire: OpenAiWire) -> OpenAiWire {
-    wire.with_system_instructions_placement(SystemInstructionsPlacement::InputSystemMessages)
+    wire.on_responses(|r| {
+        r.with_system_instructions_placement(SystemInstructionsPlacement::InputSystemMessages)
+    })
 }
 
 #[test]
@@ -129,12 +134,16 @@ fn map_wire_reaches_tool_result_array_content_on_the_chat_route_only() {
 
 #[test]
 fn map_wire_reaches_a_wire_level_tool_on_the_responses_route_only() {
-    only_on(responses(), chat(), |wire| wire.with_tool(tool()));
+    only_on(responses(), chat(), |wire| {
+        wire.on_responses(|r| r.with_tool(tool()))
+    });
 }
 
 #[test]
 fn map_wire_reaches_wire_level_tools_on_the_responses_route_only() {
-    only_on(responses(), chat(), |wire| wire.with_tools([tool()]));
+    only_on(responses(), chat(), |wire| {
+        wire.on_responses(|r| r.with_tools([tool()]))
+    });
 }
 
 #[test]
@@ -145,18 +154,10 @@ fn map_wire_reaches_the_system_instructions_placement_on_the_responses_route_onl
 /// The sugar is the placement, which is what the encoded body shows.
 #[test]
 fn map_wire_reaches_system_instructions_as_messages_on_the_responses_route_only() {
-    only_on(
-        responses(),
-        chat(),
-        OpenAiWire::with_system_instructions_as_messages,
-    );
-    assert_eq!(
-        body(
-            responses(),
-            OpenAiWire::with_system_instructions_as_messages
-        ),
-        body(responses(), as_messages),
-    );
+    let shorthand =
+        |wire: OpenAiWire| wire.on_responses(Responses::with_system_instructions_as_messages);
+    only_on(responses(), chat(), shorthand);
+    assert_eq!(body(responses(), shorthand), body(responses(), as_messages));
 }
 
 /// The document `wire`'s reader rebuilds from one frame.

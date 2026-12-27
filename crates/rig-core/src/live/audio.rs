@@ -157,16 +157,6 @@ impl AudioFormat {
                 .is_some_and(|s| s.unsigned_abs() <= level.0)
         })
     }
-
-    /// OpenAI Live API wire string for this format (`"pcm16"`, `"g711_ulaw"`, `"g711_alaw"`).
-    #[must_use]
-    pub const fn openai_wire_name(self) -> &'static str {
-        match self {
-            Self::Pcm16 { .. } => "pcm16",
-            Self::G711Mu => "g711_ulaw",
-            Self::G711A => "g711_alaw",
-        }
-    }
 }
 
 #[allow(clippy::indexing_slicing)]

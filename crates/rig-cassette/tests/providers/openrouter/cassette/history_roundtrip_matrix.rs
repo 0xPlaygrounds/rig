@@ -7,26 +7,9 @@ use rig_test_support::cassette_models::OpenAiModels;
 
 use super::super::support::{pinned_order, with_openrouter_cassette_result};
 use crate::chat_matrices::{
-    HistoryObservation, HistoryShape as Shape, Surface, Transport, assert_history_cell,
-    build_history_request, run_history_cell,
+    HistoryCell as Cell, HistoryObservation, HistoryShape as Shape, Surface, Transport,
+    assert_history_cell, build_history_request, history_cell as cell, run_history_cell,
 };
-
-#[derive(Clone, Copy, Debug)]
-struct Cell {
-    transport: Transport,
-    model: &'static str,
-    surface: Surface,
-    shape: Shape,
-}
-
-fn cell(transport: Transport, model: &'static str, surface: Surface, shape: Shape) -> Cell {
-    Cell {
-        transport,
-        model,
-        surface,
-        shape,
-    }
-}
 
 async fn run_cell(
     client: OpenAiModels,
@@ -58,7 +41,7 @@ fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<HistoryObserv
 }
 
 crate::matrix::case_matrix! {
-    wrapper: with_openrouter_cassette_result, family: history_roundtrip_matrix_case;
+    wrapper: with_openrouter_cassette_result, family: configured_matrix_case;
     #[tokio::test]
     blocking_gpt_4_1_mini_normalized_single_tool: ("history_roundtrip_matrix/blocking_gpt_4_1_mini_normalized_single_tool", configured, cell(Transport::Blocking, "openai/gpt-4.1-mini", Surface::Normalized, Shape::SingleTool));
     #[tokio::test]

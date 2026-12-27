@@ -162,6 +162,17 @@ pub trait Reassemble<Event>: WasmCompatSend + WasmCompatSync + 'static {
     fn finish(self) -> serde_json::Value;
 }
 
+/// An empty document records no reply.
+pub(crate) fn object_or_null(
+    fields: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Value {
+    if fields.is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::Value::Object(fields)
+    }
+}
+
 /// Keep `value` at `key` of a document being rebuilt: a non-null value
 /// replaces, and `null` only fills an absent field. A value equal to the
 /// one held, as most fields restate in every event, is not copied again.

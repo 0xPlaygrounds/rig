@@ -21,7 +21,6 @@
 //! its Fastembed features is enabled.
 
 use std::sync::Arc;
-use std::{error::Error as StdError, fmt};
 
 pub use fastembed::EmbeddingModel as FastembedModel;
 #[cfg(feature = "hf-hub")]
@@ -34,31 +33,15 @@ use rig_core::operation::Embedding;
 use rig_core::wire::Capabilities;
 
 /// Errors raised while resolving or initializing a Fastembed model.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum FastembedError {
     /// `fastembed` has no metadata for the requested model.
+    #[error("Failed to resolve FastEmbed model metadata for {0:?}")]
     UnknownModel(FastembedModel),
     /// The model failed to load, download, or initialize.
+    #[error("Failed to initialize FastEmbed model: {0}")]
     Initialization(String),
 }
-
-impl fmt::Display for FastembedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FastembedError::UnknownModel(model) => {
-                write!(
-                    f,
-                    "Failed to resolve FastEmbed model metadata for {model:?}"
-                )
-            }
-            FastembedError::Initialization(message) => {
-                write!(f, "Failed to initialize FastEmbed model: {message}")
-            }
-        }
-    }
-}
-
-impl StdError for FastembedError {}
 
 /// The local embedding wire of `model` at `ndims` dimensions, named
 /// `fastembed` and addressing the model by its `fastembed` name. `None`

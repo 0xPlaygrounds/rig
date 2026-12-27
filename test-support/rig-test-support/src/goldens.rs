@@ -250,7 +250,7 @@ impl rig_agent::agent::AgentHook for PatchAddArgs {
                 serde_json::json!({"x": 40, "y": 2}),
             )
         } else {
-            rig_agent::agent::DispatchAction::proceed()
+            rig_agent::agent::DispatchAction::Proceed
         }
     }
 }
@@ -268,7 +268,7 @@ impl rig_agent::agent::AgentHook for DenyAdd {
         if event.tool_name() == Some("add") {
             rig_agent::agent::DispatchAction::skip(DENY_REASON)
         } else {
-            rig_agent::agent::DispatchAction::proceed()
+            rig_agent::agent::DispatchAction::Proceed
         }
     }
 }
@@ -286,7 +286,7 @@ impl rig_agent::agent::AgentHook for ReplaceAddResult {
         if event.tool_name() == Some("add") && event.tool_result().is_some() {
             rig_agent::agent::OutcomeAction::rewrite_tool_result(&event, REPLACED_RESULT)
         } else {
-            rig_agent::agent::OutcomeAction::proceed()
+            rig_agent::agent::OutcomeAction::Proceed
         }
     }
 }
@@ -302,18 +302,18 @@ impl rig_agent::agent::AgentHook for ReplaceAnswer {
         event: rig_agent::agent::OutcomeEvent<'_>,
     ) -> rig_agent::agent::OutcomeAction {
         let Some(response) = event.completion() else {
-            return rig_agent::agent::OutcomeAction::proceed();
+            return rig_agent::agent::OutcomeAction::Proceed;
         };
         if response
             .choice
             .iter()
             .any(|content| matches!(content, rig_core::message::AssistantContent::ToolCall(_)))
         {
-            return rig_agent::agent::OutcomeAction::proceed();
+            return rig_agent::agent::OutcomeAction::Proceed;
         }
         let mut replacement = response.clone();
         replacement.choice = vec![rig_core::message::AssistantContent::text(REPLACED_ANSWER)];
-        rig_agent::agent::OutcomeAction::replace(Ok(rig_core::effect::Answered::Completion(
+        rig_agent::agent::OutcomeAction::Replace(Ok(rig_core::effect::Answered::Completion(
             replacement.into(),
         )))
     }
@@ -696,7 +696,7 @@ impl rig_agent::agent::AgentHook for CancelAddDispatch {
         if event.tool_name() == Some("add") {
             rig_agent::agent::DispatchAction::stop(CANCEL_ADD_DISPATCH)
         } else {
-            rig_agent::agent::DispatchAction::proceed()
+            rig_agent::agent::DispatchAction::Proceed
         }
     }
 }
@@ -713,7 +713,7 @@ impl rig_agent::agent::AgentHook for CancelAddOutcome {
         if event.tool_name() == Some("add") && event.tool_result().is_some() {
             rig_agent::agent::OutcomeAction::stop(CANCEL_ADD_OUTCOME)
         } else {
-            rig_agent::agent::OutcomeAction::proceed()
+            rig_agent::agent::OutcomeAction::Proceed
         }
     }
 }
@@ -735,7 +735,7 @@ impl rig_agent::agent::AgentHook for CancelAnswer {
             {
                 rig_agent::agent::OutcomeAction::stop(CANCEL_ANSWER)
             }
-            _ => rig_agent::agent::OutcomeAction::proceed(),
+            _ => rig_agent::agent::OutcomeAction::Proceed,
         }
     }
 }

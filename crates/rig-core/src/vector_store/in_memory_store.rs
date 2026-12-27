@@ -1,5 +1,5 @@
 //! In-memory vector storage with cosine scoring. A search scores every
-//! document by default; [`InMemoryVectorStore::builder`] opts into scoring
+//! document by default; [`InMemoryVectorStore::index_strategy`] opts into scoring
 //! only approximate candidates ([`IndexStrategy::LSH`]) on large stores.
 //!
 //! ```
@@ -93,9 +93,29 @@ impl<D: Serialize> Default for InMemoryVectorStore<D> {
 }
 
 impl<D: Serialize> InMemoryVectorStore<D> {
-    /// A builder for a store with a chosen [`IndexStrategy`].
-    pub fn builder() -> InMemoryVectorStoreBuilder<D> {
-        InMemoryVectorStoreBuilder::new()
+    /// Sets how searches pick the documents they score, indexing the
+    /// documents already added.
+    /// Defaults to [`IndexStrategy::BruteForce`].
+    ///
+    /// ```
+    /// use rig_core::vector_store::{IndexStrategy, in_memory_store::InMemoryVectorStore};
+    ///
+    /// let store = InMemoryVectorStore::<String>::default()
+    ///     .index_strategy(IndexStrategy::LSH { num_tables: 8, num_hyperplanes: 12 });
+    /// assert!(store.is_empty());
+    /// ```
+    #[must_use]
+    pub fn index_strategy(mut self, index_strategy: IndexStrategy) -> Self {
+        self.index_strategy = index_strategy;
+        self.lsh = None;
+        if matches!(index_strategy, IndexStrategy::LSH { .. }) {
+            for (slot, (key, stored)) in self.embeddings.iter().enumerate() {
+                if let Some(lsh) = index_strategy.prepare(&mut self.lsh, &stored.embeddings) {
+                    stored.index(lsh, key, slot);
+                }
+            }
+        }
+        self
     }
 
     /// Create a new [InMemoryVectorStore] from documents and their corresponding embeddings.
@@ -240,72 +260,6 @@ impl<D: Serialize> InMemoryVectorStore<D> {
     }
 }
 
-/// Builds an [`InMemoryVectorStore`] with a chosen [`IndexStrategy`]
-/// ([`IndexStrategy::BruteForce`] unless set).
-///
-/// ```
-/// use rig_core::vector_store::{IndexStrategy, in_memory_store::InMemoryVectorStore};
-///
-/// let store = InMemoryVectorStore::<String>::builder()
-///     .index_strategy(IndexStrategy::LSH { num_tables: 8, num_hyperplanes: 12 })
-///     .build();
-/// assert!(store.is_empty());
-/// ```
-pub struct InMemoryVectorStoreBuilder<D: Serialize> {
-    store: InMemoryVectorStore<D>,
-}
-
-impl<D: Serialize> Default for InMemoryVectorStoreBuilder<D> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl<D: Serialize> InMemoryVectorStoreBuilder<D> {
-    /// An empty builder.
-    pub fn new() -> Self {
-        Self {
-            store: InMemoryVectorStore::default(),
-        }
-    }
-
-    /// Sets how searches pick the documents they score, indexing the
-    /// documents already added.
-    pub fn index_strategy(mut self, index_strategy: IndexStrategy) -> Self {
-        let store = &mut self.store;
-        store.index_strategy = index_strategy;
-        store.lsh = None;
-        if matches!(index_strategy, IndexStrategy::LSH { .. }) {
-            for (slot, (key, stored)) in store.embeddings.iter().enumerate() {
-                if let Some(lsh) = index_strategy.prepare(&mut store.lsh, &stored.embeddings) {
-                    stored.index(lsh, key, slot);
-                }
-            }
-        }
-        self
-    }
-
-    /// Adds documents as [`InMemoryVectorStore::add_documents`] does.
-    pub fn documents(mut self, documents: impl IntoIterator<Item = (D, Vec<Embedding>)>) -> Self {
-        self.store.add_documents(documents);
-        self
-    }
-
-    /// Adds documents as [`InMemoryVectorStore::add_documents_with_ids`] does.
-    pub fn documents_with_ids(
-        mut self,
-        documents: impl IntoIterator<Item = (impl ToString, D, Vec<Embedding>)>,
-    ) -> Self {
-        self.store.add_documents_with_ids(documents);
-        self
-    }
-
-    /// The store.
-    pub fn build(self) -> InMemoryVectorStore<D> {
-        self.store
-    }
-}
-
 /// A score and document ID define the ranking key; the payload does not.
 struct RankingItem<'a, D: Serialize>(OrderedFloat<f64>, &'a String, &'a D);
 
@@ -441,7 +395,10 @@ impl<'p, 'a, D: Serialize> BatchScorer<'p, 'a, D> {
 
 impl<D: Serialize> InMemoryVectorStore<D> {
     pub fn index(self, model: impl Into<DynModel<EmbeddingOp>>) -> InMemoryVectorIndex<D> {
-        InMemoryVectorIndex::new(model, self)
+        InMemoryVectorIndex {
+            model: model.into(),
+            store: self,
+        }
     }
 
     /// Every document id with its document and embeddings.
@@ -467,27 +424,6 @@ impl<D: Serialize> InMemoryVectorStore<D> {
 pub struct InMemoryVectorIndex<D: Serialize> {
     model: DynModel<EmbeddingOp>,
     pub store: InMemoryVectorStore<D>,
-}
-
-impl<D: Serialize> InMemoryVectorIndex<D> {
-    pub fn new(model: impl Into<DynModel<EmbeddingOp>>, store: InMemoryVectorStore<D>) -> Self {
-        Self {
-            model: model.into(),
-            store,
-        }
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = (&String, &D, &[Embedding])> {
-        self.store.iter()
-    }
-
-    pub fn len(&self) -> usize {
-        self.store.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.store.is_empty()
-    }
 }
 
 impl<D> ProjectedIndex for InMemoryVectorIndex<D>

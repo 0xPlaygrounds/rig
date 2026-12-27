@@ -8,25 +8,9 @@ use rig::providers::openai::extension::{LOGPROBS, chat};
 
 use super::super::support::{OpenAiCassette, with_openai_cassette_result};
 use crate::chat_matrices::{
-    LogprobsObservation, Termination, Top, Transport, assert_logprobs_cell, run_logprobs_cell,
+    LogprobsCell as Cell, LogprobsObservation, Termination, Top, Transport, assert_logprobs_cell,
+    logprobs_cell as cell, run_logprobs_cell,
 };
-
-#[derive(Clone, Copy, Debug)]
-struct Cell {
-    transport: Transport,
-    model: &'static str,
-    termination: Termination,
-    top: Top,
-}
-
-fn cell(transport: Transport, model: &'static str, termination: Termination, top: Top) -> Cell {
-    Cell {
-        transport,
-        model,
-        termination,
-        top,
-    }
-}
 
 async fn run_cell(
     client: OpenAiCassette,
@@ -66,7 +50,7 @@ fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<LogprobsObser
 }
 
 crate::matrix::case_matrix! {
-    wrapper: with_openai_cassette_result, family: streaming_logprobs_matrix_case;
+    wrapper: with_openai_cassette_result, family: configured_matrix_case;
     #[tokio::test]
     blocking_gpt_4_1_mini_stop_top_absent: ("chat_streaming_logprobs_matrix/blocking_gpt_4_1_mini_stop_top_absent", configured, cell(Transport::Blocking, "gpt-4.1-mini", Termination::Stop, Top::Absent));
     #[tokio::test]

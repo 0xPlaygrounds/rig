@@ -287,10 +287,7 @@ impl Wire for Chat {
             .provider
             .request(http::Method::POST, CHAT_PATH)
             .body(body.into_body())?;
-        let framing = match mode {
-            Mode::Unary => Framing::Whole,
-            Mode::Streaming => Framing::Ndjson,
-        };
+        let framing = mode.framing(Framing::Ndjson);
         Ok(Encoded::new(request, framing))
     }
 

@@ -426,7 +426,7 @@ impl rig::agent::AgentHook for RawProbe {
         event: rig::agent::OutcomeEvent<'_>,
     ) -> rig::agent::OutcomeAction {
         let Some(response) = event.completion() else {
-            return rig::agent::OutcomeAction::proceed();
+            return rig::agent::OutcomeAction::Proceed;
         };
         self.completion_responses
             .lock()
@@ -440,7 +440,7 @@ impl rig::agent::AgentHook for RawProbe {
                 identity: response.identity(),
                 raw: response.raw.clone(),
             });
-        rig::agent::OutcomeAction::proceed()
+        rig::agent::OutcomeAction::Proceed
     }
 
     async fn on_model_turn_finished(

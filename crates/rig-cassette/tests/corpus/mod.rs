@@ -1120,7 +1120,8 @@ pub fn build_agent_unchecked(
     }
     if let Some(schema) = program.output_schema {
         builder = builder.output_schema_raw(
-            serde_json::from_value(schema()).expect("the producer's schema is a schema"),
+            serde_json::from_value::<rig_core::schemars::Schema>(schema())
+                .expect("the producer's schema is a schema"),
         );
     }
     if let Some(mode) = program.output_mode {

@@ -1,8 +1,10 @@
 use super::*;
 use crate::completion::ToolDefinition;
+use crate::decision::DecisionPart;
 use crate::live::CallEnd;
 use crate::live::tests::{Bench, audio};
 use crate::live::{Activity, CaptionAdmission, CommandId, LiveError, LiveLane, VoiceId};
+use crate::providers::openai::realtime::MessageRole;
 
 fn setup(tools: bool) -> LiveSetup {
     let name = "lookup".try_into().expect("a name");
@@ -1722,15 +1724,15 @@ fn live_controls_monster_barring_regressions() {
             about: Some("   ".into()),
         }),
         bench.native(GptLiveControl::AddDecisionItem(DecisionItem {
-            role: DecisionItemRole::User,
-            content: vec![DecisionItemPart::Image {
+            role: MessageRole::User,
+            content: vec![DecisionPart::Image {
                 url: " ".into(),
                 detail: None,
             }],
         })),
         bench.native(GptLiveControl::AddDecisionItem(DecisionItem {
-            role: DecisionItemRole::Assistant,
-            content: vec![DecisionItemPart::Image {
+            role: MessageRole::Assistant,
+            content: vec![DecisionPart::Image {
                 url: "https://example.com/a.png".into(),
                 detail: None,
             }],
@@ -2690,7 +2692,7 @@ fn refusals_preserve_pending_receipts_and_answerable_calls() {
             ),
             (
                 Native(AddDecisionItem(DecisionItem {
-                    role: DecisionItemRole::User,
+                    role: MessageRole::User,
                     content: vec![],
                 })),
                 checked_first(invalid(

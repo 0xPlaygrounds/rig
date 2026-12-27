@@ -53,7 +53,9 @@ fn session(store: &MemoryStore, fresh: bool) -> (App, Receiver<()>) {
 fn open(store: &MemoryStore, fresh: bool, seated: bool) -> (App, Receiver<()>) {
     let (mut app, wakes) = app_on(store);
     let model = Model::from_stream_turns([reply("compiled cleanly")]);
-    let boss = Model::from_stream_turns(["typed answer", "typed again", "typed third", "typed last"].map(reply));
+    let boss = Model::from_stream_turns(
+        ["typed answer", "typed again", "typed third", "typed last"].map(reply),
+    );
     app.insert_resource(scripted_models([
         ("test/boss", &boss),
         ("test/model", &model),

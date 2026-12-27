@@ -43,6 +43,9 @@ mod chat_matrices;
 #[path = "common/corpus_matrix.rs"]
 mod corpus_matrix;
 #[cfg(all(feature = "http", feature = "agent"))]
+#[path = "common/document_ordering.rs"]
+mod document_ordering;
+#[cfg(all(feature = "http", feature = "agent"))]
 #[allow(dead_code, reason = "each provider uses part of the shared driver")]
 #[path = "common/image_inputs.rs"]
 mod image_inputs;

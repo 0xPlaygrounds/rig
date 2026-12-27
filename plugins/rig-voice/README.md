@@ -8,7 +8,8 @@ and text to speech](#without-a-live-model) around 33's own model.
 
 **Status: working prototype, in development.** It is not yet a member of the
 rig workspace: it builds as a user plugin, outside the workspace lints and
-lockfile.
+lockfile. CI formats, lints and tests it on its own (`cargo xtask verify
+--check guard-voice`).
 
 ## Use
 

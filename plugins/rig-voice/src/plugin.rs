@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
-use crate::trace::{self, Trace};
 use crate::pipeline::{self, Doing, Pipeline, SttSettings, TtsSettings};
+use crate::trace::Trace;
 use crate::{multiplexer, orchestrator, roster, tools};
 
 /// Voice control of rig through a live model: `[voice]` in settings.toml.
@@ -103,10 +103,19 @@ const DEFAULT_GATE: u32 = 350;
 impl VoiceTuning {
     /// What `/voice-config` can set: each name and what it does.
     const NAMES: [(&str, &str); 4] = [
-        ("echo_cancel", "on or off: cancel the speaker's echo, so you can speak over a reply on loudspeakers"),
-        ("barge_in", "on or off: keep listening while a reply plays, with nothing cancelled (headphones)"),
+        (
+            "echo_cancel",
+            "on or off: cancel the speaker's echo, so you can speak over a reply on loudspeakers",
+        ),
+        (
+            "barge_in",
+            "on or off: keep listening while a reply plays, with nothing cancelled (headphones)",
+        ),
         ("mute", "on or off: do not play the replies"),
-        ("gate", "0 to 32767: how loud the microphone must be to send anything"),
+        (
+            "gate",
+            "0 to 32767: how loud the microphone must be to send anything",
+        ),
     ];
 
     /// `settings` with what was set here in place of its own.
@@ -126,12 +135,18 @@ impl VoiceTuning {
             (switch(now.echo_cancel), self.echo_cancel.is_some()),
             (switch(now.barge_in), self.barge_in.is_some()),
             (switch(now.mute), self.mute.is_some()),
-            (now.gate.unwrap_or(DEFAULT_GATE).to_string(), self.gate.is_some()),
+            (
+                now.gate.unwrap_or(DEFAULT_GATE).to_string(),
+                self.gate.is_some(),
+            ),
         ];
-        let rows = Self::NAMES.iter().zip(rows).map(|((name, what), (value, set))| {
-            let from = if set { "set here" } else { "settings" };
-            format!("{name} = {value} ({from})  {what}")
-        });
+        let rows = Self::NAMES
+            .iter()
+            .zip(rows)
+            .map(|((name, what), (value, set))| {
+                let from = if set { "set here" } else { "settings" };
+                format!("{name} = {value} ({from})  {what}")
+            });
         let how = "/voice-config NAME VALUE sets one for this session; NAME default returns it to the settings.";
         format!("Voice:\n{}\n{how}", rows.collect::<Vec<_>>().join("\n"))
     }
@@ -147,14 +162,19 @@ impl VoiceTuning {
         };
         let value = words.next();
         if let Some(extra) = words.next() {
-            return Err(format!("/voice-config takes a name and one value, not `{extra}` after them"));
+            return Err(format!(
+                "/voice-config takes a name and one value, not `{extra}` after them"
+            ));
         }
         let known = || Self::NAMES.map(|(name, _)| name).join(", ");
         let switch = |value: Option<&str>| match value {
             Some("on" | "true") => Ok(Some(true)),
             Some("off" | "false") => Ok(Some(false)),
             Some("default") => Ok(None),
-            other => Err(format!("{name} takes on, off or default, not `{}`", other.unwrap_or(""))),
+            other => Err(format!(
+                "{name} takes on, off or default, not `{}`",
+                other.unwrap_or("")
+            )),
         };
         match name {
             "echo_cancel" => self.echo_cancel = switch(value)?,
@@ -164,8 +184,15 @@ impl VoiceTuning {
                 self.gate = match value {
                     Some("default") => None,
                     other => {
-                        let loud = other.and_then(|word| word.parse().ok()).filter(|loud| *loud <= 32_767);
-                        let bad = || format!("gate takes 0 to 32767 or default, not `{}`", other.unwrap_or(""));
+                        let loud = other
+                            .and_then(|word| word.parse().ok())
+                            .filter(|loud| *loud <= 32_767);
+                        let bad = || {
+                            format!(
+                                "gate takes 0 to 32767 or default, not `{}`",
+                                other.unwrap_or("")
+                            )
+                        };
                         Some(loud.ok_or_else(bad)?)
                     }
                 }
@@ -318,7 +345,10 @@ fn voice(
         "" => wanted.open = !wanted.open,
         "on" => wanted.open = true,
         "off" => wanted.open = false,
-        name => match Provider::named(name).map(Provider::name).or(pipeline::named(name)) {
+        name => match Provider::named(name)
+            .map(Provider::name)
+            .or(pipeline::named(name))
+        {
             Some(provider) => {
                 wanted.provider = Some(provider.to_owned());
                 wanted.open = true;
@@ -380,8 +410,9 @@ fn reconcile(world: &mut World) {
     }
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
     let provider = named.map_or(Ok(Provider::OpenAi), |name| {
-        Provider::named(name)
-            .ok_or_else(|| format!("no provider is called `{name}`; use openai, gemini, xai or pipeline"))
+        Provider::named(name).ok_or_else(|| {
+            format!("no provider is called `{name}`; use openai, gemini, xai or pipeline")
+        })
     });
     let running = world
         .resource::<Live>()
@@ -423,7 +454,7 @@ fn reconcile(world: &mut World) {
         _ => Trace::default(),
     };
     let record = voice_dir.filter(|_| settings.record);
-    let record = record.map(|dir| dir.join(format!("mic-{}.wav", trace::now_ms())));
+    let record = record.map(|dir| dir.join(format!("mic-{}.wav", rig_harness::rig_core::now_ms())));
     let model = model
         .clone()
         .unwrap_or_else(|| provider.default_model().to_owned());
@@ -510,7 +541,8 @@ fn hang_up(world: &mut World) {
         return;
     }
     if let Some(me) = orchestrator::find(world) {
-        let text = "The call ended before you answered what you were last told above. Answer it now.";
+        let text =
+            "The call ended before you answered what you were last told above. Answer it now.";
         let owed = Deliver::new(me, text, DeliveryMode::Steer);
         world.trigger(owed.with_author(Author::plugin("rig-voice")));
     }
@@ -632,7 +664,10 @@ fn pump(world: &mut World) {
     write_down(world);
     // A terminal backlog still belongs to the screen that received it. Don't
     // switch that screen out from under the remainder of a terminal frame.
-    if world.get_resource::<rig_tui::PendingInput>().is_some_and(|input| !input.0.is_empty()) {
+    if world
+        .get_resource::<rig_tui::PendingInput>()
+        .is_some_and(|input| !input.0.is_empty())
+    {
         world.resource::<Wake>().wake();
         return;
     }
@@ -668,7 +703,10 @@ fn pump(world: &mut World) {
             Up::ClaimCheck(text) => {
                 let selected = roster::selection(world);
                 let live = world.resource::<Live>();
-                live.trace.record("claim_check", serde_json::json!({"said": text, "selected": selected}));
+                live.trace.record(
+                    "claim_check",
+                    serde_json::json!({"said": text, "selected": selected}),
+                );
                 let told = format!(
                     "{FROM_RIG} You said: \"{text}\". You made no tool call in that reply, so \
                      nothing was done. {selected} If the person asked for that action, call the \

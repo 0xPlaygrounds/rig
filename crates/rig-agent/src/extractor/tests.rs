@@ -173,7 +173,7 @@ async fn hook_termination_preserves_billed_usage_at_either_phase() {
                 if event.completion().is_some() && calls.fetch_add(1, Ordering::SeqCst) == 0 {
                     OutcomeAction::stop("stop first billed response")
                 } else {
-                    OutcomeAction::proceed()
+                    OutcomeAction::Proceed
                 }
             }))
         } else {
@@ -196,7 +196,7 @@ async fn hook_termination_preserves_billed_usage_at_either_phase() {
         assert_eq!(response.usage.total_tokens, Some(15), "{case}");
         assert_eq!(response.requests(), 1, "{case}");
         assert_eq!(
-            response.completion_calls().last().map(|call| call.usage),
+            response.completion_calls.last().map(|call| call.usage),
             Some(usage(5)),
             "{case}"
         );

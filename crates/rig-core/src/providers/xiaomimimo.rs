@@ -41,10 +41,4 @@ pub mod extension;
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "xiaomimimo";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::XIAOMIMIMO, "Xiaomi MiMo");
-crate::client::macros::anthropic_vendor!(
-    crate::providers::anthropic::wire::XIAOMIMIMO,
-    "Xiaomi MiMo",
-    anthropic_from_env,
-    anthropic_new
-);
+crate::client::macros::vendor!(@both XIAOMIMIMO, "Xiaomi MiMo");

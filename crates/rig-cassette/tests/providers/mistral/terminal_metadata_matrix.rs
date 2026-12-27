@@ -90,7 +90,7 @@ fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<MetadataObser
 }
 
 crate::matrix::case_matrix! {
-    wrapper: with_mistral_cassette_result, family: terminal_metadata_matrix_case;
+    wrapper: with_mistral_cassette_result, family: configured_matrix_case;
     #[tokio::test]
     blocking_ministral_3b_roomy_plain_one: ("terminal_metadata_matrix/blocking_ministral_3b_roomy_plain_one", configured, cell(Transport::Blocking, "ministral-3b-latest", Limit::Roomy, Shape::PlainOne));
     #[tokio::test]

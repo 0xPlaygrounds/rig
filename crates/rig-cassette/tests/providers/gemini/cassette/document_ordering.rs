@@ -1,31 +1,8 @@
 //! Focused Gemini cassette coverage for request document ordering.
-use rig::completion::{AssistantContent, Document, Message};
 
-use crate::support::assert_contains_any_case_insensitive;
-use rig::completion::CompletionRequest;
-
-const SYSTEM_INSTRUCTION: &str = "Answer with the exact token from the document only.";
-const DOCUMENT_ANSWER: &str = "violet-needle";
-const PROMPT: &str = "According to the document, what is the ordering token?";
-
-fn ordering_document() -> Document {
-    Document {
-        id: "ordering-note".to_string(),
-        text: format!("The ordering token is {DOCUMENT_ANSWER}."),
-        additional_props: Default::default(),
-    }
-}
-
-fn assistant_text(choice: &[AssistantContent]) -> String {
-    choice
-        .iter()
-        .filter_map(|content| match content {
-            AssistantContent::Text(text) => Some(text.text.clone()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("")
-}
+use crate::document_ordering::{
+    PROMPT, SYSTEM_INSTRUCTION, assert_ordering_answer, ordering_request,
+};
 
 #[tokio::test]
 async fn interactions_keeps_documents_after_system_before_history() {
@@ -34,21 +11,11 @@ async fn interactions_keeps_documents_after_system_before_history() {
         |client| async move {
             let response = client
                 .interactions("gemini-3-flash-preview")
-                .call(
-                    CompletionRequest::new(PROMPT)
-                        .message(Message::system(SYSTEM_INSTRUCTION))
-                        .message(Message::assistant("Acknowledged."))
-                        .document(ordering_document())
-                        .temperature(0.0)
-                        .max_tokens(512),
-                )
+                .call(ordering_request().max_tokens(512))
                 .await
                 .expect("Gemini interactions document ordering request should succeed");
 
-            assert_contains_any_case_insensitive(
-                &assistant_text(&response.choice),
-                &[DOCUMENT_ANSWER],
-            );
+            assert_ordering_answer(&response.choice);
         },
     )
     .await;

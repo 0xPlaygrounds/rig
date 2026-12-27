@@ -723,18 +723,6 @@ impl ResponsesToolDefinition {
         }
     }
 
-    /// Creates a strict function tool definition.
-    ///
-    /// The schema is sanitized to OpenAI's strict subset (`additionalProperties: false`
-    /// added and every property forced into `required`).
-    pub fn strict_function(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        parameters: serde_json::Value,
-    ) -> Self {
-        Self::function(name, description, parameters).with_strict()
-    }
-
     /// Apply a three-state [`Strictness`](completion::Strictness) setting to
     /// this function tool. Hosted tools are returned unchanged.
     pub fn with_strictness(mut self, strictness: completion::Strictness) -> Self {

@@ -2,7 +2,10 @@
 
 use futures::StreamExt;
 
-use rig_agent::agent::{HookAction, MultiTurnStreamItem, RequestPatch, RetryRequest};
+use rig_agent::agent::{
+    HookAction, MultiTurnStreamItem, RequestPatch, RetryRequest, TypedPromptResponse,
+};
+use rig_agent::extractor::Extractor;
 
 use rig_agent::completion::{Message, PromptError};
 
@@ -325,6 +328,51 @@ pub async fn assert_completion_smoke(
         .expect("completion should succeed")
         .output();
     assert_nonempty_response(&response);
+}
+
+/// Extracts a person from [`EXTRACTOR_TEXT`] and asserts every field and the
+/// usage with [`assert_person`].
+pub async fn assert_extractor_smoke(extractor: Extractor<SmokePerson>) {
+    let response = extractor
+        .extract(EXTRACTOR_TEXT)
+        .await
+        .expect("extractor request should succeed");
+    assert_person(&response);
+}
+
+/// Assert an extraction holds a first name, a last name, a job and its usage.
+#[track_caller]
+pub fn assert_person(response: &TypedPromptResponse<SmokePerson>) {
+    assert_person_name(response);
+    let job = response
+        .output
+        .job
+        .as_deref()
+        .expect("job should be present");
+    assert_nonempty_response(job);
+}
+
+/// Assert an extraction holds a first name, a last name and its usage. The
+/// job is not checked.
+#[track_caller]
+pub fn assert_person_name(response: &TypedPromptResponse<SmokePerson>) {
+    let first_name = response
+        .output
+        .first_name
+        .as_deref()
+        .expect("first_name should be present");
+    let last_name = response
+        .output
+        .last_name
+        .as_deref()
+        .expect("last_name should be present");
+
+    assert_nonempty_response(first_name);
+    assert_nonempty_response(last_name);
+    assert!(
+        response.usage.total_tokens.is_some_and(|n| n > 0),
+        "usage should be populated"
+    );
 }
 
 /// Assert that a response contains non-whitespace text.
@@ -1591,7 +1639,7 @@ impl rig_agent::agent::AgentHook for IdentityProbe {
                 .expect("response identities")
                 .push(response.identity());
         }
-        rig_agent::agent::OutcomeAction::proceed()
+        rig_agent::agent::OutcomeAction::Proceed
     }
 
     async fn on_model_turn_finished(

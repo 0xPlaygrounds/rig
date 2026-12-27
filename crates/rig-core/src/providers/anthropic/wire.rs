@@ -688,14 +688,8 @@ impl Messages {
             body,
             betas,
         })?;
-        Ok(Encoded::new(
-            request,
-            match mode {
-                Mode::Unary => Framing::Whole,
-                Mode::Streaming => Framing::Sse,
-            },
-        )
-        .with_request_id_header(self.provider.dialect.request_id_header))
+        Ok(Encoded::new(request, mode.framing(Framing::Sse))
+            .with_request_id_header(self.provider.dialect.request_id_header))
     }
 }
 

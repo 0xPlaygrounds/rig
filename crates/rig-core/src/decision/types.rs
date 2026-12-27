@@ -124,13 +124,6 @@ impl DecisionRequest {
         self.safety_identifier = Some(identifier.into());
         self
     }
-
-    /// Attach provider-specific extra fields merged onto the encoded request body.
-    #[must_use]
-    pub fn with_extra(mut self, extra: Value) -> Self {
-        self.extra = Some(extra);
-        self
-    }
 }
 
 /// The content evaluated by a [`Decide`] request.
@@ -177,7 +170,7 @@ impl DecisionMessage {
 }
 
 /// One part of a [`DecisionMessage`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecisionPart {
     /// Plain text.
     Text(String),

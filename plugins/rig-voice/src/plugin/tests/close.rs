@@ -56,7 +56,8 @@ fn replay_without_voice_keeps_closed_numbers_and_skips_children() -> Result<(), 
     create(world, "old", 2)?;
     let api = create(world, "api", 3)?;
     let id = world.get::<AgentId>(api).ok_or("missing id")?.clone();
-    let child = spawn(world, Origin::ChildOf(api), AgentSpec::default()).map_err(|e| e.to_string())?;
+    let child =
+        spawn(world, Origin::ChildOf(api), AgentSpec::default()).map_err(|e| e.to_string())?;
     world
         .get_mut::<Conversation>(child)
         .ok_or("missing child conversation")?
@@ -160,7 +161,10 @@ fn close_cannot_cancel_a_tool_that_outlived_its_turn() -> Result<(), String> {
     use rig_harness_test_support::calls;
     let (mut app, wakes) = session(&MemoryStore::default(), true);
     let model = Model::from_stream_turns([calls("slow", "read", json!({})), reply("waiting")]);
-    NudgePlugin { after: Duration::ZERO }.install(app.world_mut());
+    NudgePlugin {
+        after: Duration::ZERO,
+    }
+    .install(app.world_mut());
     app.insert_resource(scripted_models([("test/slow", &model)]))
         .add_open_tool(
             "read",

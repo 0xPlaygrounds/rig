@@ -9,26 +9,9 @@ use serde_json::json;
 
 use super::super::support::{pinned_order, with_openrouter_cassette_result};
 use crate::chat_matrices::{
-    LogprobsObservation, Termination, Top, Transport, assert_logprobs_cell,
-    assert_openrouter_upstream, run_logprobs_cell,
+    LogprobsCell as Cell, LogprobsObservation, Termination, Top, Transport, assert_logprobs_cell,
+    assert_openrouter_upstream, logprobs_cell as cell, run_logprobs_cell,
 };
-
-#[derive(Clone, Copy, Debug)]
-struct Cell {
-    transport: Transport,
-    model: &'static str,
-    termination: Termination,
-    top: Top,
-}
-
-fn cell(transport: Transport, model: &'static str, termination: Termination, top: Top) -> Cell {
-    Cell {
-        transport,
-        model,
-        termination,
-        top,
-    }
-}
 
 async fn run_cell(
     client: OpenAiModels,
@@ -73,7 +56,7 @@ fn assert_cell(scenario: &str, c: Cell, observed: Arc<Mutex<Option<LogprobsObser
 }
 
 crate::matrix::case_matrix! {
-    wrapper: with_openrouter_cassette_result, family: streaming_logprobs_matrix_case;
+    wrapper: with_openrouter_cassette_result, family: configured_matrix_case;
     #[tokio::test]
     blocking_gpt_4o_mini_length_top_zero: ("streaming_logprobs_matrix/blocking_gpt_4o_mini_length_top_zero", configured, cell(Transport::Blocking, "openai/gpt-4o-mini", Termination::Length, Top::Zero));
     #[tokio::test]

@@ -24,8 +24,7 @@ pub fn definitions() -> Vec<ToolDefinition> {
         ))
     };
     let text = |about: &str| json!({"type": "string", "description": about});
-    let agent =
-        json!({"type": "integer", "description": "Agent number, as in list_agents."});
+    let agent = json!({"type": "integer", "description": "Agent number, as in list_agents."});
     let sub_agent = text("One of that agent's sub-agents instead, by name or id.");
     [
         tool("list_agents", "Show selected agent, last send_prompt recipient, work, sub-agents and questions.", json!({}), &[]),

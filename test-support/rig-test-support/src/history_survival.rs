@@ -324,23 +324,9 @@ fn call_anchor(object: &serde_json::Map<String, Value>, complete: bool) -> Optio
             Value::String(text) => serde_json::from_str(text).unwrap_or(arguments.clone()),
             other => other.clone(),
         })
-        .map(|arguments| canonical(&arguments).to_string())
+        .map(|arguments| rig_core::json_utils::canonical(arguments).to_string())
         .unwrap_or_default();
     Some(format!("{name}{arguments}"))
-}
-
-fn canonical(value: &Value) -> Value {
-    match value {
-        Value::Object(object) => {
-            let sorted: std::collections::BTreeMap<_, _> = object
-                .iter()
-                .map(|(key, value)| (key.clone(), canonical(value)))
-                .collect();
-            Value::Object(sorted.into_iter().collect())
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
-        other => other.clone(),
-    }
 }
 
 /// A Gemini part's owner: a function call, a thought, or answer text. The

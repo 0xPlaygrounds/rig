@@ -1,5 +1,10 @@
 name: Native window and desktop
+# A pull request runs this only when it changes the folders below. The
+# nightly run on main covers what they depend on.
 on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
   pull_request:
     paths:
       - .github/workflows/window.yaml
@@ -13,6 +18,7 @@ permissions:
   contents: read
 jobs:
   wayland:
+    if: github.event_name != 'schedule' || github.repository == '0xPlaygrounds/rig'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -95,6 +101,7 @@ jobs:
   # GitHub's Macs let a job see the screen and use the mouse and keyboard.
   macos:
     name: macOS desktop (${{ matrix.os }})
+    if: github.event_name != 'schedule' || github.repository == '0xPlaygrounds/rig'
     strategy:
       fail-fast: false
       matrix:

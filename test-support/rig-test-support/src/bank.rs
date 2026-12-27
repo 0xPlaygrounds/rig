@@ -128,11 +128,12 @@ impl Entry {
     /// The reply as a transport delivers it: its status, body and headers.
     pub fn response(&self) -> MockHttpResponse {
         let (status, body, headers) = self.parts();
-        if status.is_success() {
-            MockHttpResponse::SuccessWithHeaders(body, headers)
+        let status = if status.is_success() {
+            StatusCode::OK
         } else {
-            MockHttpResponse::ErrorResponseWithHeaders(status, body, headers)
-        }
+            status
+        };
+        MockHttpResponse::new(status, body, headers)
     }
 
     /// The portable class of the reply's ending.

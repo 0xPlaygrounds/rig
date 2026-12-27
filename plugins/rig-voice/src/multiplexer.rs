@@ -676,23 +676,12 @@ fn window(tabs: &[Tab], width: usize) -> (std::ops::Range<usize>, bool, bool) {
     (from..to, from > 0, to < tabs.len())
 }
 
-/// `text` in at most `room` columns, its end cut with a mark.
-fn cut(text: &str, room: usize) -> String {
-    match text.chars().count() <= room {
-        true => text.to_owned(),
-        false => {
-            let kept: String = text.chars().take(room.saturating_sub(1)).collect();
-            format!("{kept}…")
-        }
-    }
-}
-
 /// The last action's word as the right of a row `width` columns wide
 /// shows it, in half the row at most.
 fn word(bar: &Bar, width: usize) -> String {
     let room = (width / 2).saturating_sub(3);
     match &bar.said {
-        Some((said, _)) if width >= 12 => cut(said, room),
+        Some((said, _)) if width >= 12 => rig_harness::rig_tools::shorten(said, room),
         _ => String::new(),
     }
 }
@@ -707,7 +696,7 @@ pub(crate) fn bar_rows(bar: &Bar, width: usize) -> (Vec<Vec<Tab>>, bool, bool) {
     // while it shows.
     let room = match said.is_empty() {
         true => width,
-        false => width.saturating_sub(said.chars().count() + 3),
+        false => width.saturating_sub(Span::raw(said.as_str()).width() + 3),
     };
     let cost = |tab: &Tab| tab.label.chars().count() + 3;
     let wrap = |tabs: &[Tab], room: usize| {
@@ -818,7 +807,7 @@ fn draw_bar(
             Some((_, true)) => base.fg(Color::Red),
             _ => base.fg(Color::Yellow),
         };
-        let taken = u16::try_from(said.chars().count() + 3).unwrap_or(area.width);
+        let taken = u16::try_from(Span::raw(said.as_str()).width() + 3).unwrap_or(area.width);
         let text = vec![Span::styled("│ ", dim), Span::styled(said, style)];
         let x = area.right().saturating_sub(taken);
         let y = area.bottom().saturating_sub(1);

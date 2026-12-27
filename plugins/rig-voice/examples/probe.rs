@@ -10,9 +10,14 @@ use rig_voice::trace as voice_trace;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
-    let provider = args.next().and_then(|name| Provider::named(&name)).ok_or("which provider?")?;
+    let provider = args
+        .next()
+        .and_then(|name| Provider::named(&name))
+        .ok_or("which provider?")?;
     let clip = args.next().ok_or("which clip?")?;
-    let model = args.next().unwrap_or_else(|| provider.default_model().to_owned());
+    let model = args
+        .next()
+        .unwrap_or_else(|| provider.default_model().to_owned());
     let line = serde_json::json!({"type": "object", "properties": {"line": {"type": "string"}}, "required": ["line"]});
     let tools = vec![ToolDefinition::new(
         "run_command".try_into()?,
@@ -47,7 +52,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     for event in &session.up {
         println!("{:6.2}s {event:?}", started.elapsed().as_secs_f32());
         match event {
-            Up::Call { id, .. } => session.send(Down::Result { id, output: "done".to_owned() }),
+            Up::Call { id, .. } => session.send(Down::Result {
+                id,
+                output: "done".to_owned(),
+            }),
             Up::Ended(_) => break,
             _ => {}
         }

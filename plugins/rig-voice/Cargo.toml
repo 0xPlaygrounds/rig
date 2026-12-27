@@ -8,6 +8,10 @@ publish = false
 # workspace lints and lockfile do not cover it. See README.md.
 [workspace]
 
+[lints.clippy]
+# As the rig workspace has it: Bevy queries are long types.
+type_complexity = "allow"
+
 [dependencies]
 rig-harness = "0.48.0-rc.2"
 rig-tui = "0.48.0-rc.2"

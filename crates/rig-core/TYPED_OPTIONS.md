@@ -131,10 +131,9 @@ listed with what covers it.
 - **Guarantee 4.** The guard reads source, not types. A model id held in a
   constant of another type (an `Option<&str>`, an array, a struct) is not
   read, and a `pub use` of an external crate's item is read as no constant.
-  The item-level macros it allows (`openai_vendor!`, `anthropic_vendor!`,
-  `provider_extension!`, `http_wire!`, `interactions_replay_common!`,
-  `rest_messages!`, `tonic::include_proto!`) were read by hand; a change to
-  one that makes it emit a model constant is not seen.
+  The item-level macros it allows (`vendor!`, `provider_extension!`,
+  `http_wire!`, `interactions_replay_common!`, `rest_messages!`,
+  `tonic::include_proto!`) were read by hand; a change to one that makes it emit a model constant is not seen.
 - **Guarantee 5.** The type ensures every known event reaches a reassembler
   of a completion wire. It cannot ensure the reassembler folds each event
   correctly: a wire may name a fold that drops a field, or one that

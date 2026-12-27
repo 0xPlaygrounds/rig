@@ -502,9 +502,8 @@ pub(crate) fn keys(world: &mut World) {
                 None
             }
             _ => {
-                let plain = !modifiers.intersects(
-                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
-                );
+                let plain = !modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
                 match code {
                     KeyCode::Backspace => {
                         typed.pop();
@@ -536,10 +535,7 @@ pub(crate) enum Look {
     Heading,
     /// A row to choose; the selected one is reversed, one that cannot be
     /// done is dim.
-    Row {
-        selected: bool,
-        dim: bool,
-    },
+    Row { selected: bool, dim: bool },
     /// The text being typed.
     Typed,
     /// Help with the keys.

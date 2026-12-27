@@ -149,6 +149,15 @@ pub enum Mode {
     Streaming,
 }
 
+impl Mode {
+    pub(crate) fn framing(self, streaming: Framing) -> Framing {
+        match self {
+            Self::Unary => Framing::Whole,
+            Self::Streaming => streaming,
+        }
+    }
+}
+
 /// An operation: what goes in, what comes out event by event, what ends a
 /// reply, and how those fold into one response.
 ///
@@ -1015,6 +1024,21 @@ where
     ) -> Result<Flow, ProviderError> {
         out.raw(document);
         Ok(out.end(end))
+    }
+}
+
+/// A whole reply that must reach the parser without UTF-8 conversion.
+pub(crate) struct ByteDecoder<T>(pub(crate) fn(Vec<u8>) -> Result<T, ProviderError>);
+
+impl<Op: Operation> Decoder<Op> for ByteDecoder<Op::End> {
+    type Event = Vec<u8>;
+
+    fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
+        WireEvent::Known(frame.into_bytes())
+    }
+
+    fn decode(&mut self, body: Vec<u8>, out: Out<'_, Op>) -> Result<Flow, ProviderError> {
+        Ok(out.end((self.0)(body)?))
     }
 }
 

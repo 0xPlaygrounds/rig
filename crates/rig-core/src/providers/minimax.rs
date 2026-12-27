@@ -112,13 +112,7 @@ pub use voice_clone::voice_cloning;
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "minimax";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::MINIMAX, "MiniMax");
-crate::client::macros::anthropic_vendor!(
-    crate::providers::anthropic::wire::MINIMAX,
-    "MiniMax",
-    anthropic_from_env,
-    anthropic_new
-);
+crate::client::macros::vendor!(@both MINIMAX, "MiniMax");
 
 /// Decode a MiniMax media reply once its `base_resp` status reports success.
 /// MiniMax can answer a failure with HTTP 200, so a nonzero `status_code` is

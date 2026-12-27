@@ -35,9 +35,9 @@ pub use chat::{Chat, ChatDecoder};
 pub use dialects::*;
 pub use modality::{
     AcceptedWidths, DimensionsField, EmbeddingQuirks, Embeddings, EmbeddingsDecoder, ImageBody,
-    ImageDatum, Images, ImagesDecoder, ImagesEvent, ImagesReply, ModelEntry, ModelWidth, Models,
-    ModelsDecoder, ModelsReply, Rerank, RerankQuirks, RerankReply, RerankResultEntry, RerankUsage,
-    Speech, SpeechBody, SpeechDecoder, TranscriptionBody, Transcriptions, Verify, VerifyDecoder,
+    ImageDatum, Images, ImagesReply, ModelEntry, ModelWidth, Models, ModelsDecoder, ModelsReply,
+    Rerank, RerankQuirks, RerankReply, RerankResultEntry, RerankUsage, Speech, SpeechBody,
+    SpeechDecoder, TranscriptionBody, Transcriptions, Verify, VerifyDecoder,
 };
 pub use route::{OpenAiWire, Route};
 

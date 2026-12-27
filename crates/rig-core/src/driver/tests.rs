@@ -20,8 +20,8 @@ use crate::message::{CallId, ToolName};
 use crate::operation::{Block, Completion, Finish};
 use crate::streaming::Streamed;
 use crate::test_utils::{
-    MockHttpResponse, MockStreamingClient, NonSuccessStreamingClient, PacedStreamingClient,
-    RecordingHttpClient, SequencedHttpClient, SilentStreamingClient, TraceCapture,
+    MockHttpResponse, MockStreamingClient, PacedStreamingClient, RecordingHttpClient,
+    SequencedHttpClient, SilentStreamingClient, TraceCapture,
 };
 use crate::wire::{
     Body, Decoder, Descriptor, Encoded, Flow, Mode, Operation, Out, Reader, Wire, WireEvent,
@@ -414,7 +414,7 @@ async fn a_non_success_streaming_response_is_rejected_as_the_streams_only_item()
     let mut headers = http::HeaderMap::new();
     headers.insert("retry-after", http::HeaderValue::from_static("13"));
     headers.insert("request-id", http::HeaderValue::from_static("req_3"));
-    let http = NonSuccessStreamingClient {
+    let http = MockHttpResponse {
         status: http::StatusCode::SERVICE_UNAVAILABLE,
         headers,
         body: Bytes::from_static(b"{\"error\":\"down\"}"),
@@ -1294,8 +1294,11 @@ fn a_streamed_embedding_records_its_response_on_the_span() {
 
     const REPLY: &str = r#"{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#;
     let capture = TraceCapture::default();
-    let wire = crate::providers::openai::wire::OpenAIConfig::new("sk-test")
-        .embedding("text-embedding-3-small", None);
+    let wire = crate::providers::openai::wire::Embeddings::new(
+        crate::providers::openai::wire::OpenAIConfig::new("sk-test"),
+        "text-embedding-3-small",
+        None,
+    );
     let model = Model::new(
         wire,
         SequencedHttpClient::new([MockHttpResponse::success(REPLY)]),
@@ -1494,7 +1497,7 @@ async fn an_unfinished_calls_end_comes_with_the_replys_end() {
 #[tokio::test]
 async fn a_streamed_reply_with_another_2xx_status_is_read() {
     for status in [http::StatusCode::OK, http::StatusCode::ACCEPTED] {
-        let http = NonSuccessStreamingClient {
+        let http = MockHttpResponse {
             status,
             headers: http::HeaderMap::new(),
             body: Bytes::from_static(

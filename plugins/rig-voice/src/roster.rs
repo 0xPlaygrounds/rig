@@ -86,9 +86,15 @@ pub fn sub_agent(world: &World, agent: Entity, wanted: &str) -> Result<Entity, S
         .iter()
         .map(|(_, id, name)| format!("{name} (id {})", id.short()))
         .collect();
-    let all = if all.is_empty() { "none".to_owned() } else { all.join(", ") };
+    let all = if all.is_empty() {
+        "none".to_owned()
+    } else {
+        all.join(", ")
+    };
     let who = who(world, agent);
-    Err(format!("No single sub-agent of {who} is `{wanted}`. Its sub-agents: {all}."))
+    Err(format!(
+        "No single sub-agent of {who} is `{wanted}`. Its sub-agents: {all}."
+    ))
 }
 
 pub fn selection(world: &World) -> String {

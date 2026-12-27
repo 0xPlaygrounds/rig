@@ -3,28 +3,16 @@
 //! it as text.
 
 use rig_core::providers::openai::wire::PERPLEXITY;
-use serde_json::{Value, json};
 
-use super::chat::ChatHistory;
-
-fn rich() -> Value {
-    json!({"role": "assistant", "content": "looking it up"})
-}
-
-fn rich_deltas() -> Vec<Value> {
-    vec![
-        json!({"role": "assistant", "content": "looking "}),
-        json!({"content": "it up"}),
-    ]
-}
+use super::chat::{self, ChatHistory};
 
 pub const FIXTURE: ChatHistory = ChatHistory {
     dialect: &PERPLEXITY,
     model: "sonar-pro",
     other_model: "sonar",
     text_only_model: None,
-    rich,
-    rich_deltas,
+    rich: chat::text_only,
+    rich_deltas: chat::text_only_deltas,
     interleaved: None,
     has_items: false,
 };

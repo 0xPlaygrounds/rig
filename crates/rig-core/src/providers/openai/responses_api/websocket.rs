@@ -208,18 +208,10 @@ impl ResponsesWebSocketSessionBuilder {
         }
     }
 
-    /// Sets the timeout for establishing the websocket connection.
+    /// Sets the connection deadline. `None` waits indefinitely without changing the event deadline.
     #[must_use]
-    pub fn connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = Some(timeout);
-        self
-    }
-
-    /// Waits for the websocket connection with no deadline. The event
-    /// timeout is unchanged.
-    #[must_use]
-    pub fn without_connect_timeout(mut self) -> Self {
-        self.connect_timeout = None;
+    pub fn connect_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.connect_timeout = timeout;
         self
     }
 
@@ -227,17 +219,11 @@ impl ResponsesWebSocketSessionBuilder {
     /// as [`ProviderError::Stalled`], counted from when its create was queued
     /// or its last event was read. A ping does not restart it, and neither
     /// does a trailing `response.done` of the turn before.
+    /// `None` waits indefinitely for events. A create the socket does not
+    /// take is still bounded: see [`ResponsesWebSocketSession::send_with_options`].
     #[must_use]
-    pub fn event_timeout(mut self, timeout: Duration) -> Self {
-        self.event_timeout = Some(timeout);
-        self
-    }
-
-    /// Waits for each websocket event with no deadline. A create the socket
-    /// does not take is still bounded: see [`ResponsesWebSocketSession::send_with_options`].
-    #[must_use]
-    pub fn without_event_timeout(mut self) -> Self {
-        self.event_timeout = None;
+    pub fn event_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.event_timeout = timeout;
         self
     }
 

@@ -2,7 +2,8 @@ use rig_basics::coding_tools::{EditTool, ReadTool, WriteTool};
 use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{
-    Ended, MemoryStore, app_on, calls, connect, log_ended, reply, run_until, scratch_dir,
+    Ended, MemoryStore, app_on, calls, connect, first_agent, log_ended, reply, run_until,
+    scratch_dir,
 };
 use serde_json::json;
 
@@ -25,10 +26,7 @@ fn app(
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next();
+    let agent = first_agent(world);
     let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     if let Some(connection) = connect(model) {
         world.entity_mut(agent).insert(connection);

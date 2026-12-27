@@ -344,11 +344,6 @@ pub enum InvalidToolCallAction {
 }
 
 impl InvalidToolCallAction {
-    /// Creates an action that preserves fail-fast invalid-call handling.
-    pub fn fail() -> Self {
-        Self::Fail
-    }
-
     /// Creates an action that retries the model with corrective feedback.
     pub fn retry(feedback: impl Into<String>) -> Self {
         Self::Retry {

@@ -296,14 +296,6 @@ impl ErrorMatch {
         Self::Code(code.into())
     }
 
-    /// Match a provider error with exact `code` and `param`.
-    pub fn code_and_param(code: impl Into<String>, param: impl Into<String>) -> Self {
-        Self::CodeAndParam {
-            code: code.into(),
-            param: param.into(),
-        }
-    }
-
     /// Match a provider error with exact `code` whose message contains `contains`.
     pub fn code_and_message(code: impl Into<String>, contains: impl Into<String>) -> Self {
         Self::CodeAndMessage {

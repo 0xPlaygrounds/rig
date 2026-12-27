@@ -167,7 +167,7 @@ impl CompletionScope {
             return OutcomeAction::Proceed;
         };
         // Nothing observes the outcome: skip building it.
-        let observed = StepEventKind::for_family(rig_core::effect::EffectFamily::Completion);
+        let observed = StepEventKind::Dispatch(rig_core::effect::EffectFamily::Completion);
         if !runner.config.hooks.observes(observed) {
             return OutcomeAction::Proceed;
         }

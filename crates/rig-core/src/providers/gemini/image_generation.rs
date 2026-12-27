@@ -1,20 +1,20 @@
 //! Image generation through Gemini's `generateContent` endpoint. The
 //! request's width and height pick the aspect ratio, its images are
-//! references the model draws from, and [`ImageOptions`] sets the size and
+//! references the model draws from, and [`ImageConfig`] sets the size and
 //! asks for text beside the images. [`parts_of`] reads every image and text
 //! part of a reply.
 //!
 //! ```no_run
 //! use rig_core::image_generation::ImageGenerationRequest;
 //! use rig_core::providers::gemini::{Gemini, ImageSize};
-//! use rig_core::providers::gemini::image_generation::{GEMINI_3_1_FLASH_IMAGE, ImageOptions};
+//! use rig_core::providers::gemini::image_generation::{GEMINI_3_1_FLASH_IMAGE, ImageConfig};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = Gemini::from_env()?.image_generation(GEMINI_3_1_FLASH_IMAGE);
 //! let request = ImageGenerationRequest::new("A banana in a tuxedo")
 //!     .width(16)
 //!     .height(9)
-//!     .additional_params(ImageOptions::new().image_size(ImageSize::TwoK).params());
+//!     .additional_params(ImageConfig::new().image_size(ImageSize::TwoK).params());
 //! let image = model.call(request).await?.image;
 //! # let _ = image;
 //! # Ok(())
@@ -29,7 +29,7 @@ use crate::image_generation::ImageGenerationRequest;
 use crate::json_utils::Lenient;
 use crate::message::{DocumentSourceKind, Image, MimeType};
 use crate::operation::ImageGeneration;
-use crate::providers::internal::{object, set_fields};
+use crate::providers::internal::object;
 use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Reader, Wire};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
@@ -78,7 +78,7 @@ pub struct ImageConfig {
 }
 
 impl ImageConfig {
-    /// No entry set.
+    /// Use the request's aspect ratio and the model's default size.
     pub fn new() -> Self {
         Self::default()
     }
@@ -94,56 +94,18 @@ impl ImageConfig {
         self.image_size = Some(size);
         self
     }
-}
 
-/// Gemini's image options, sent as the request's `additional_params`
-/// through [`params`](Self::params).
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(transparent)]
-pub struct ImageOptions {
-    config: ImageConfig,
-    #[serde(skip)]
-    text: bool,
-}
-
-impl ImageOptions {
-    /// No option set: the aspect ratio follows the request's width and
-    /// height, the size is the model's default, and the reply is images
-    /// only.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// `imageConfig.aspectRatio`, such as `"21:9"`, in place of the one the
-    /// width and height pick.
-    pub fn aspect_ratio(mut self, ratio: impl Into<String>) -> Self {
-        self.config = self.config.aspect_ratio(ratio);
-        self
-    }
-
-    /// `imageConfig.imageSize`.
-    pub fn image_size(mut self, size: ImageSize) -> Self {
-        self.config = self.config.image_size(size);
-        self
+    /// Image-only `additional_params` merged over the request's generation config.
+    pub fn params(self) -> Value {
+        json!({"generationConfig": {"imageConfig": self}})
     }
 
     /// Ask for text parts beside the images, which [`parts_of`] reads.
-    pub fn with_text(mut self) -> Self {
-        self.text = true;
-        self
-    }
-
-    /// The options as `additional_params`: a `generationConfig` the wire
-    /// merges over its own.
-    pub fn params(self) -> Value {
-        let config = set_fields([
-            ("imageConfig", Some(json!(self))),
-            (
-                "responseModalities",
-                self.text.then(|| json!(["TEXT", "IMAGE"])),
-            ),
-        ]);
-        object! { "generationConfig": config }
+    pub fn params_with_text(self) -> Value {
+        json!({"generationConfig": {
+            "imageConfig": self,
+            "responseModalities": ["TEXT", "IMAGE"]
+        }})
     }
 }
 

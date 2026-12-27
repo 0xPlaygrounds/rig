@@ -1624,7 +1624,6 @@ impl<'id> Out<'id, Completion> {
 
     /// A whole block of an already assembled response, at the next
     /// position, its native kept as given.
-    #[cfg(any(test, feature = "test-utils"))]
     pub(crate) fn content(&mut self, content: AssistantContent) -> Result<(), ProviderError> {
         let State { fold, notes, .. } = &mut *self.state;
         fold.write_content(self.items, notes, content)

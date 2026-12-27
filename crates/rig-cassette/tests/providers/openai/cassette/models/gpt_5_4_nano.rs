@@ -7,7 +7,7 @@ use rig_test_support::cache_cost::CacheRates;
 use rig_test_support::cache_longrun::CacheWire;
 use rig_test_support::model_session::{self, ChatSupport, OpenAiProfile};
 
-use super::super::super::support::with_openai_model_session_cassette;
+use super::super::super::support::with_openai_long_run_cassette;
 
 /// `gpt-5.4-nano` standard prices, USD per 1M tokens: input, cached input; no cache-write charge, so writes are the input price (OpenAI pricing page, 2026-09-29).
 const RATES: CacheRates = CacheRates {
@@ -21,9 +21,8 @@ const OUTPUT_PRICE: f64 = 1.25;
 
 #[tokio::test]
 async fn session() {
-    let session = with_openai_model_session_cassette(
-        "models/gpt_5_4_nano/session",
-        |client, clock| async move {
+    let session =
+        with_openai_long_run_cassette("models/gpt_5_4_nano/session", |client, clock| async move {
             model_session::openai(
                 client.openai,
                 client.chat,
@@ -38,9 +37,8 @@ async fn session() {
                 },
             )
             .await
-        },
-    )
-    .await;
+        })
+        .await;
     // OpenAI's cache misses byte-identical prefixes on this model: a raw
     // probe (no rig code) of five calls sharing a 1,763-token prefix and one
     // `prompt_cache_key`, 2 s and then 8 s apart, read 0 cached tokens on

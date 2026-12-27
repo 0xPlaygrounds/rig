@@ -194,7 +194,8 @@ pub async fn decode(
     provider: &str,
     interaction: &Interaction,
 ) -> Result<CompletionResponse, ErrorKind> {
-    let http = SequencedHttpClient::new([MockHttpResponse::SuccessWithHeaders(
+    let http = SequencedHttpClient::new([MockHttpResponse::new(
+        http::StatusCode::OK,
         interaction.body.clone().into(),
         interaction.headers.clone(),
     )]);

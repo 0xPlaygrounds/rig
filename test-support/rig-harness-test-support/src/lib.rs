@@ -20,7 +20,7 @@ use rig_core::http_client::{
     self, DynHttpClient, Error, HttpClientExt, Method, Request, RequestBody, Response,
     ResponseBody, Uri,
 };
-use rig_core::message::{Message as ChatMessage, ToolFunction, ToolName};
+use rig_core::message::{Message as ChatMessage, ToolFunction, ToolName, UserContent};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::ErasedHandler;
@@ -109,6 +109,28 @@ pub fn app_in(home: &Home, id: &SessionId) -> (App, Receiver<()>) {
 pub fn first_agent(world: &mut World) -> Option<Entity> {
     let mut agents = world.query_filtered::<Entity, With<Agent>>();
     agents.iter(world).next()
+}
+
+/// The text of the last message of the last request `model` got, if it is
+/// the user's.
+pub fn last_user_text(model: &Model<MockScript, MockRuntime>) -> Option<String> {
+    let requests = model.requests();
+    let Some(ChatMessage::User { content }) = requests
+        .last()?
+        .chat_history
+        .last()
+        .map(|message| (**message).clone())
+    else {
+        return None;
+    };
+    let texts: Vec<String> = content
+        .iter()
+        .filter_map(|item| match item {
+            UserContent::Text(text) => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    Some(texts.join("\n"))
 }
 
 /// Adds `message` to the conversation of `agent`, such as an earlier

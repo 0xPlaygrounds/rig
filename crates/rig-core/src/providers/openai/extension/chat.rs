@@ -3,13 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::CHAT;
+use super::{CHAT, OpenAiChat};
 use crate::completion::{MapOptionKey, OptionKey, Schema};
-
-/// The keys only Chat Completions takes
-/// (<https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create>).
-#[derive(Clone, Copy, Debug)]
-pub struct OpenAiChat(pub(super) ());
 
 /// `logit_bias`: bias per token id, from -100 to 100.
 pub const LOGIT_BIAS: MapOptionKey<Schema<OpenAiChat>, u32, i32> = CHAT.map(&["logit_bias"]);

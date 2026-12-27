@@ -29,15 +29,6 @@ impl Ollama {
         OllamaConfig::new().client()
     }
 
-    /// The daemon `OLLAMA_API_BASE_URL` names, with the token
-    /// `OLLAMA_API_KEY` carries, on the shared reqwest client. Both are
-    /// optional.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn from_env() -> Result<Self, crate::client::env::EnvError> {
-        Ok(OllamaConfig::from_env()?.client())
-    }
-
     /// The chat model for `model`, on the daemon's OpenAI-compatible API. It
     /// takes `keep_alive`, and a request's
     /// [`reasoning`](crate::completion::GenerationOptions::reasoning) as

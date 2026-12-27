@@ -119,7 +119,7 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         .with_base_url("https://example.test/v1")
         .connect(DynHttpClient::new(unary_http.clone()))
         .chat("gpt-4o-mini")
-        .with_limits(Limits::max_response_bytes(ONE_MB));
+        .layer(Limits::max_response_bytes(ONE_MB));
     let unary_err = unary_model.call(CompletionRequest::new("big unary")).await;
     ensure!(
         matches!(unary_err, Err(ProviderError::TooLarge { limit }) if limit == ONE_MB),
@@ -159,7 +159,7 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         .with_base_url("https://example.test/v1")
         .connect(DynHttpClient::new(small_http.clone()))
         .chat("gpt-4o-mini")
-        .with_limits(Limits::max_response_bytes(small_limit));
+        .layer(Limits::max_response_bytes(small_limit));
     let small_err = small_model.call(CompletionRequest::new("32k")).await;
     ensure!(matches!(
         small_err,
@@ -172,7 +172,7 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         .with_base_url("https://example.test/v1")
         .connect(DynHttpClient::new(CountingLargeHttp::unary_json(TWO_MB)))
         .chat("gpt-4o-mini")
-        .with_limits(Limits::max_response_bytes(twenty_mb))
+        .layer(Limits::max_response_bytes(twenty_mb))
         .call(CompletionRequest::new("ok 20m"))
         .await?;
     ensure!(ok_20m.text().len() == TWO_MB);
@@ -222,7 +222,7 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         .with_base_url("https://example.test/v1")
         .connect(DynHttpClient::new(exact_http))
         .chat("gpt-4o-mini")
-        .with_limits(Limits::max_response_bytes(exact_len))
+        .layer(Limits::max_response_bytes(exact_len))
         .call(CompletionRequest::new("exact"))
         .await?;
     ensure!(ok_exact.text() == "ok");
@@ -236,7 +236,7 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         .with_base_url("https://example.test/v1")
         .connect(DynHttpClient::new(over_http))
         .chat("gpt-4o-mini")
-        .with_limits(Limits::max_response_bytes(exact_len.saturating_sub(1)))
+        .layer(Limits::max_response_bytes(exact_len.saturating_sub(1)))
         .call(CompletionRequest::new("over by 1"))
         .await;
     ensure!(matches!(
@@ -266,7 +266,7 @@ async fn unary_and_streamed_replies_enforce_max_response_bytes_incrementally() -
         .with_base_url("https://example.test/v1")
         .connect(DynHttpClient::new(BigErrorHttp))
         .chat("gpt-4o-mini")
-        .with_limits(Limits::max_response_bytes(512))
+        .layer(Limits::max_response_bytes(512))
         .call(CompletionRequest::new("big 503"))
         .await;
     ensure!(matches!(

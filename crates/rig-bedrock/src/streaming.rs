@@ -515,9 +515,7 @@ fn citation_of(citation: &Value) -> Option<WireCitation> {
         _ => return None,
     };
     let mut source = Source::new(location);
-    if let Some(title) = citation.str("title") {
-        source = source.title(title);
-    }
+    source.title = citation.str("title").map(str::to_owned);
     let quoted: Vec<&str> = citation
         .arr("sourceContent")
         .iter()

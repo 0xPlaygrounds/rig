@@ -207,13 +207,9 @@ fn chunk_source(chunk: &Value) -> Option<Source> {
         (None, _) => return None,
     };
     let mut source = Source::new(location);
-    if let Some(title) = fields.str("title") {
-        source = source.title(title);
-    }
-    if kind == "retrievedContext"
-        && let Some(text) = fields.str("text")
-    {
-        source = source.cited_text(text);
+    source.title = fields.str("title").map(str::to_owned);
+    if kind == "retrievedContext" {
+        source.cited_text = fields.str("text").map(str::to_owned);
     }
     Some(source)
 }
@@ -231,9 +227,7 @@ pub(super) fn recitations(metadata: &Value) -> impl Iterator<Item = Recitation> 
         let mut source = Source::new(SourceLocation::Url {
             url: citation.str("uri")?.to_owned(),
         });
-        if let Some(title) = citation.str("title") {
-            source = source.title(title);
-        }
+        source.title = citation.str("title").map(str::to_owned);
         Some(source)
     };
     let gemini = metadata

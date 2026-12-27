@@ -137,7 +137,7 @@ impl AgentHook for RecordingHook {
         if event.tool_name().is_some() {
             self.record(Event::ToolDispatch);
         }
-        DispatchAction::proceed()
+        DispatchAction::Proceed
     }
     /// Records `CompletionDispatch` once per completed model call (the slot
     /// the completion-response observation occupies) and `ToolDispatch` once
@@ -152,7 +152,7 @@ impl AgentHook for RecordingHook {
                 .expect("results lock")
                 .push(result.output().render());
         }
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
     async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> HookAction {
         self.record(Event::TextDelta);
@@ -196,7 +196,7 @@ impl AgentHook for FinishLifecycleHook {
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let Some(response) = event.completion() else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         let prompt = self
             .pending_prompt
@@ -215,7 +215,7 @@ impl AgentHook for FinishLifecycleHook {
         if self.stop.load(SeqCst) {
             OutcomeAction::stop("stop at stream EOF")
         } else {
-            OutcomeAction::proceed()
+            OutcomeAction::Proceed
         }
     }
 
@@ -251,7 +251,7 @@ async fn completion_response_hook_and_calls_carry_identity_metadata() {
                 r.provider_request_id.clone(),
             ));
         }
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }))
     .build()
     .prompt(Message::user("prompt"))
@@ -351,7 +351,7 @@ impl AgentHook for TurnIdentityHook {
                 .expect("response identities")
                 .push(response.identity());
         }
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
 }
 
@@ -667,7 +667,7 @@ mod structured_tool_results {
                         .expect("results")
                         .push(result.output().render());
                 }
-                OutcomeAction::proceed()
+                OutcomeAction::Proceed
             })
         }
         fn outcomes(&self) -> Vec<String> {
@@ -768,7 +768,7 @@ mod structured_tool_results {
                     return OutcomeAction::stop("aborting after repeated tool timeouts");
                 }
             }
-            OutcomeAction::proceed()
+            OutcomeAction::Proceed
         }))
         .build()
         .prompt("go")
@@ -795,7 +795,7 @@ mod structured_tool_results {
                 if let Some(error) = event.tool_result().and_then(|r| r.error()) {
                     *status_hook.lock().expect("status") = error.http_status();
                 }
-                OutcomeAction::proceed()
+                OutcomeAction::Proceed
             }),
         )
         .await;
@@ -822,7 +822,7 @@ mod structured_tool_results {
                 if event.tool_name().is_some() {
                     DispatchAction::skip("not executed (denied by policy); do not retry")
                 } else {
-                    DispatchAction::proceed()
+                    DispatchAction::Proceed
                 }
             }),
         )
@@ -853,7 +853,7 @@ mod structured_tool_results {
                         "not allowed",
                     ))
                 } else {
-                    DispatchAction::proceed()
+                    DispatchAction::Proceed
                 }
             }),
         )
@@ -885,7 +885,7 @@ mod structured_tool_results {
                 if event.tool_name().is_some() {
                     DispatchAction::skip("denied after rewrite")
                 } else {
-                    DispatchAction::proceed()
+                    DispatchAction::Proceed
                 }
             });
             let probe = FnHook::on_outcome(move |_, event| {
@@ -893,7 +893,7 @@ mod structured_tool_results {
                     *seen_hook.lock().expect("seen") =
                         (Some(args.to_string()), Some(outcome_label(result)));
                 }
-                OutcomeAction::proceed()
+                OutcomeAction::Proceed
             });
             let mut builder = AgentBuilder::new(one_tool_model(streaming, "add")).tool(MockAddTool);
             builder = if nested {
@@ -962,7 +962,7 @@ mod structured_tool_results {
                             Some(result.output().render()),
                         );
                     }
-                    OutcomeAction::proceed()
+                    OutcomeAction::Proceed
                 }))
                 .build();
             drive_surface(streaming, agent.prompt("go").max_turns(3))
@@ -1190,7 +1190,7 @@ mod span_safety_net {
                 if event.tool_result().is_some() {
                     OutcomeAction::stop("stop after raw result")
                 } else {
-                    OutcomeAction::proceed()
+                    OutcomeAction::Proceed
                 }
             }))
             .build()
@@ -1658,7 +1658,7 @@ async fn duplicate_call_ids_keep_their_own_results_when_settling_out_of_order() 
     .expect("the resumed run completes");
 
     let answers: Vec<String> = response
-        .messages()
+        .messages
         .iter()
         .flat_map(|message| match message {
             Message::User { content } => content.clone(),
@@ -1701,7 +1701,7 @@ async fn a_resumed_call_to_an_unregistered_tool_lists_the_registered_ones() {
         .expect("the resumed run completes");
 
     let texts: Vec<String> = response
-        .messages()
+        .messages
         .iter()
         .flat_map(|message| match message {
             Message::User { content } => content.clone(),
@@ -1784,7 +1784,7 @@ async fn stream_preserves_history_order_under_out_of_order_completion() {
     .await
     .expect("streamed tools must run concurrently, not deadlock on the first call");
 
-    let messages = final_response.messages().to_vec();
+    let messages = final_response.messages;
     // History stays in call order (tc1 then tc2), even though tc2 finished first.
     assert_eq!(
         tool_result_ids(&messages),
@@ -1835,7 +1835,7 @@ async fn stream_emits_tool_results_in_call_order_after_batch_settles_under_concu
         .collect();
     assert_eq!(streamed_result_ids, ["tc1", "tc2"]);
     assert_eq!(
-        tool_result_ids(cap.expect_final().messages()),
+        tool_result_ids(&cap.expect_final().messages),
         ["tc1", "tc2"]
     );
 }
@@ -1866,7 +1866,7 @@ impl AgentHook for OrderedTerminateHook {
                 _ => {}
             }
         }
-        DispatchAction::proceed()
+        DispatchAction::Proceed
     }
 }
 
@@ -1908,7 +1908,7 @@ fn stop_on_x(target: i64) -> impl AgentHook + 'static {
         if x == Some(target) {
             DispatchAction::stop("stop")
         } else {
-            DispatchAction::proceed()
+            DispatchAction::Proceed
         }
     })
 }
@@ -2065,7 +2065,7 @@ async fn stream_hook_skip_surfaces_result_without_execution_commit() {
                 if event.tool_name().is_some() {
                     DispatchAction::skip("blocked by policy")
                 } else {
-                    DispatchAction::proceed()
+                    DispatchAction::Proceed
                 }
             }))
             .build()
@@ -2086,7 +2086,7 @@ async fn stream_hook_skip_surfaces_result_without_execution_commit() {
         "the skip result is still surfaced to the consumer"
     );
     assert!(tool_result_text_in_history(
-        cap.expect_final().messages(),
+        &cap.expect_final().messages,
         "blocked by policy"
     ));
 }
@@ -2188,14 +2188,14 @@ impl AgentHook for TerminateOn {
         if self.0 == TerminatePoint::ToolDispatch && event.tool_name().is_some() {
             DispatchAction::stop("stop here")
         } else {
-            DispatchAction::proceed()
+            DispatchAction::Proceed
         }
     }
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         if self.0 == TerminatePoint::ToolOutcome && event.tool_result().is_some() {
             OutcomeAction::stop("stop here")
         } else {
-            OutcomeAction::proceed()
+            OutcomeAction::Proceed
         }
     }
 }
@@ -2781,7 +2781,7 @@ impl rig_core::driver::Transport<MockScript> for AltTransport {
 
 #[test]
 fn one_hook_instance_attaches_to_distinct_completion_models() {
-    let hook = FnHook::on_dispatch(|_, _| DispatchAction::proceed());
+    let hook = FnHook::on_dispatch(|_, _| DispatchAction::Proceed);
     let _mock_agent = AgentBuilder::new(Model::from_turns([]))
         .add_hook(hook.clone())
         .build();
@@ -3152,7 +3152,7 @@ async fn history_patch_changes_sent_messages_not_transcript_on_both_surfaces() {
             has_sentinel(&probe.requests()[0].chat_history),
             "streaming={streaming}"
         );
-        assert!(!has_sentinel(response.messages()), "streaming={streaming}");
+        assert!(!has_sentinel(&response.messages), "streaming={streaming}");
     }
 }
 
@@ -3163,7 +3163,7 @@ async fn chained_rewrites_compose_across_hooks() {
     let set_arg = |key: &'static str, value: i64| {
         FnHook::on_dispatch(move |_, event| {
             let Some(args) = event.tool_args() else {
-                return DispatchAction::proceed();
+                return DispatchAction::Proceed;
             };
             let mut parsed: serde_json::Value =
                 serde_json::from_str(args).unwrap_or_else(|_| json!({}));
@@ -3179,7 +3179,7 @@ async fn chained_rewrites_compose_across_hooks() {
                     format!("{label}({})", r.output().render()),
                 )
             } else {
-                OutcomeAction::proceed()
+                OutcomeAction::Proceed
             }
         })
     };
@@ -3436,14 +3436,14 @@ fn human_approval_hook(
         let reviewed = reviewed.clone();
         move |_, event| {
             let (Some(tool_name), Some(args)) = (event.tool_name(), event.tool_args()) else {
-                return DispatchAction::proceed();
+                return DispatchAction::Proceed;
             };
             reviewed
                 .lock()
                 .unwrap()
                 .push(format!("{tool_name}({args})"));
             match queue.lock().unwrap().pop_front() {
-                Some(Decision::Approve) => DispatchAction::proceed(),
+                Some(Decision::Approve) => DispatchAction::Proceed,
                 Some(Decision::Deny(reason)) => DispatchAction::skip(reason),
                 Some(Decision::Edit(args)) => DispatchAction::rewrite_tool_args(event.kind, args),
                 Some(Decision::Abort(reason)) => DispatchAction::stop(reason),
@@ -4152,7 +4152,7 @@ impl AgentHook for CompletionPairingHook {
             };
             self.push(CompletionHookEvent::Dispatch(event.id), detail);
         }
-        DispatchAction::proceed()
+        DispatchAction::Proceed
     }
 
     async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
@@ -4176,7 +4176,7 @@ impl AgentHook for CompletionPairingHook {
                 detail,
             );
         }
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
 
     async fn on_text_delta(&self, _: &HookContext, _: TextDelta<'_>) -> HookAction {
@@ -4350,7 +4350,7 @@ async fn denied_completion_has_no_outcome() -> anyhow::Result<()> {
             rig_core::effect::EffectKind::Completion { .. } => DispatchAction::deny(
                 rig_core::error::ErrorReport::new(rig_core::error::ErrorKind::Denied, "no"),
             ),
-            _ => DispatchAction::proceed(),
+            _ => DispatchAction::Proceed,
         }))
         .build()
         .prompt(Message::user("hi"))
@@ -4388,7 +4388,7 @@ async fn unsettled_close_ignores_a_replacement() -> anyhow::Result<()> {
                 "replaced",
             )));
         }
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }))
     .build()
     .prompt("do the thing")
@@ -4668,7 +4668,7 @@ async fn resume_of_a_part_answered_batch_runs_only_the_unanswered_call() {
     assert_eq!(response.output(), "done");
     assert_eq!(calls.load(SeqCst), 1, "only tc2 runs after the handoff");
     let results = response
-        .messages()
+        .messages
         .iter()
         .find_map(|message| match message {
             Message::User { content }

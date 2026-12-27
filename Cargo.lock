@@ -10719,9 +10719,6 @@ version = "0.48.0-rc.3"
 dependencies = [
  "anyhow",
  "rig",
- "serde",
- "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -13635,7 +13632,6 @@ dependencies = [
  "schemars 1.2.1",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -14446,6 +14442,7 @@ dependencies = [
  "fastembed",
  "rig-core",
  "serde",
+ "thiserror 2.0.21",
  "tokio",
 ]
 
@@ -14869,6 +14866,7 @@ dependencies = [
  "libc",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "percent-encoding",
  "ratatui",
  "rig-core",
  "rig-ecs",

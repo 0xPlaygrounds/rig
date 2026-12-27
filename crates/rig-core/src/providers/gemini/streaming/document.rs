@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 
 use super::{GenerateContentChunk, merge_part};
 use crate::json_utils::Lenient;
-use crate::wire::document::{Reassemble, keep, slot};
+use crate::wire::document::{Reassemble, keep, object_or_null, slot};
 
 /// The `generateContent` body a stream of chunks adds up to.
 ///
@@ -197,11 +197,7 @@ impl Reassemble<GenerateContentChunk> for GenerateContentResponse {
     }
 
     fn finish(self) -> Value {
-        if self.document.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(self.document)
-        }
+        object_or_null(self.document)
     }
 }
 

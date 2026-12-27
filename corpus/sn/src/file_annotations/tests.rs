@@ -6,8 +6,8 @@ use rig_core::Model;
 use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness::harness_protocol::{Home, SessionId};
 use rig_harness_test_support::{
-    Ended, ToolOutputs, app_in, calls, connect, log_ended, log_tool_outputs, reply, run_until,
-    scratch_home,
+    Ended, ToolOutputs, app_in, calls, connect, first_agent, log_ended, log_tool_outputs, reply,
+    run_until, scratch_home,
 };
 use serde_json::json;
 
@@ -35,10 +35,7 @@ fn session(
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = world
-        .query_filtered::<Entity, With<Agent>>()
-        .iter(world)
-        .next();
+    let agent = first_agent(world);
     let agent = agent.unwrap_or(Entity::PLACEHOLDER);
     if let Some(connection) = connect(model) {
         world.entity_mut(agent).insert(connection);

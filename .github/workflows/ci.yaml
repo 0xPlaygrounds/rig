@@ -247,12 +247,18 @@ jobs:
       - run: cargo xtask verify --job effect-corpus
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
+      # Every other run replays. These two record from a server the test
+      # starts itself, so they need no key, and overwrite only this checkout.
+      - name: Record from a local server
+        env:
+          RIG_PROVIDER_TEST_MODE: record
+        run: cargo nextest run --locked --features bedrock --no-tests fail -E 'package(rig-cassette) and test(/::openai_compatible_(dual_reasoning_keys|reasoning_content)::/)'
 
   # Builds that start a nested Cargo: facade feature forwarding, rig's data
   # under serde_json's arbitrary_precision, the middleware TLS selectors, the
   # runtime-free agent stepper, the telemetry macro's hygiene and derive's
-  # dependency renames. Each guard keeps its own target directory under
-  # `target/`.
+  # dependency renames; and the voice plugin, a workspace of its own, linted
+  # and tested. Each guard keeps its own target directory under `target/`.
   compile-guards:
     name: stable / compile guards
     needs: plan
@@ -262,6 +268,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust-setup
         with:
+          components: clippy
           nextest: "true"
           protoc: "true"
           alsa: "true"
