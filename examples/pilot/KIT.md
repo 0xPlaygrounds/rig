@@ -43,12 +43,16 @@ fn a_the_call_runs_after_a_yes() {
 | Life | `kill()` or `quit()` (how it ended), then `restart()`, `restart_with(\|kit\| ..)` or `new_session(\|kit\| ..)`; `.option("replay", Some(id))`, `session()`, `ended()` when the app ended itself |
 | Companions | `asks`, `refuses`, `holds(name, What::.., Until::..)`, `adds_section`, `drops_tool`, `says`, `lists`; `.only_for(agent)`, `.after(n)` lets the first n pass. Order in the kit is the order plugins are added in. |
 
+**In the middle of a command.** Acts wait for what a plugin runs for real, such as a formatter. To stop it half way, let the script write
+`started` and wait for a file that never comes: `run.act_until("it runs", |run| run.file("started").is_some(), |run| run.reply(..))`, then
+`run.stop()`. A process started through rig-tools that outlives the app fails the test; `run.processes_end()` checks it earlier.
+
 **Transcript.** A failing test prints everything seen from outside, in order. With `PILOT_TRANSCRIPTS=<dir>` every test writes its own to
 `<dir>/<name>.txt`; a judge compares those of two kernels. So give each scenario one test that plays it as written, named by its letter.
 
 **Good to know.** `wait` also ages what the kernel stamps with the machine's clock (`Started::at`, `StreamTiming`, `FirstStreamed`,
 `Backoff`, `WakeAt`), but not the machine's clock itself: a time a plugin takes with `SystemTime::now()` or `Instant::now()`, the times in
-effect records already written, and when a conversation's entry was made stay behind. Keep your own times from Bevy's `Time`. One `Run` at a time per test (`drop` the first). A plugin that spawns things while the app runs says so with `ProvidedBy`,
+effect records (a call that ran 30 s by the test's clock is recorded as 0 s), and when a conversation's entry was made stay behind. Keep your own times from Bevy's `Time`. One `Run` at a time per test (`drop` the first). A plugin that spawns things while the app runs says so with `ProvidedBy`,
 if other plugins should know whose they are. The kit reminds agents of unfinished calls after 15 s, as rig does; `.reminds_after(60)` changes
 it.
 

@@ -3,7 +3,9 @@
 
 use rig_harness::prelude::*;
 
-use super::{Companion, Ended, Kit, MAIN, Reply, State, Until, What, count, json};
+use rig_tools::{Shell, ShellArgs};
+
+use super::{Companion, Ended, Kit, MAIN, Reply, Run, State, Until, What, count, json};
 
 fn shell(command: &str) -> Reply {
     Reply::calls("shell", json!({ "command": command }))
@@ -306,19 +308,8 @@ fn the_kernels_stamps_age_with_the_clock() {
                 notices.write(Notice::info(None, "a start changed"));
             }
         };
-        let recorded = |mut records: MessageReader<EffectRecorded>,
-                        mut notices: MessageWriter<Notice>| {
-            for EffectRecorded(record) in records.read() {
-                if let (Some(from), Some(to)) = (record.started_ms, record.finished_ms)
-                    && record.kind.name() == "tool_call"
-                {
-                    let took = to.saturating_sub(from) / 1000;
-                    notices.write(Notice::info(None, format!("took {took} s")));
-                }
-            }
-        };
         app.add_command("ages", "Tells how old things are.", tell)
-            .add_systems(PostUpdate, (changed, recorded).chain());
+            .add_systems(PostUpdate, changed);
     };
     let kit = Kit::new("kit-ages").setup(ages).reminds_after(600);
     let mut run = kit.start();
@@ -329,9 +320,7 @@ fn the_kernels_stamps_age_with_the_clock() {
     assert_eq!(run.told("runs for 30 s"), 1);
     assert_eq!(run.told("a start changed"), 1);
     assert_eq!(run.asked("own").len(), 1);
-    run.wait(10);
     run.finish("shell", "made");
-    assert_eq!(run.told("took 40 s"), 1);
     // A first retry waits for two seconds, or up to a quarter less.
     run.reply("own", Reply::overloaded());
     run.say("/ages");
@@ -339,6 +328,73 @@ fn the_kernels_stamps_age_with_the_clock() {
     run.wait(1);
     run.say("/ages");
     assert_eq!(run.told("again in 1 s"), 1);
+}
+
+/// Runs, after each `shell` call, a real command that says it started, then
+/// waits for a file that never comes.
+fn formatter(app: &mut App) {
+    #[derive(Component)]
+    struct Formatted;
+    let format = |calls: Query<Entity, (ReadyToSettle, ToolCalls, Without<Formatted>)>,
+                  (processes, root): (Res<Processes>, Res<ProjectRoot>),
+                  wake: Res<Wake>,
+                  mut commands: Commands| {
+        for call in &calls {
+            let shell = Shell {
+                launcher: processes.launcher().in_dir(&root.0),
+                ..Shell::default()
+            };
+            let line = "echo > started; while [ ! -e never ]; do sleep 0.05; done";
+            let work = async move { shell.run(ShellArgs::new(line)).await.is_ok() };
+            let running = Running::spawn(bevy_tasks::IoTaskPool::get(), &wake, work);
+            commands.entity(call).insert(Formatted);
+            commands.spawn((Name::new("formatting"), HoldOf(call), running));
+        }
+    };
+    app.add_systems(AgentPass, format.in_set(ReviewSystems::Act));
+}
+
+/// A run whose formatter is in the middle.
+fn formatting(name: &str) -> Run {
+    let kit = Kit::new(name).setup(formatter);
+    let mut run = kit.at_once("shell", |_| "ok".to_owned()).start();
+    run.say("go");
+    run.act_until(
+        "the formatter runs",
+        |run| run.file("started").is_some(),
+        |run| run.reply("own", shell("ls")),
+    );
+    assert_eq!(run.processes().len(), 1);
+    run
+}
+
+#[test]
+fn a_stop_in_the_middle_of_a_command_ends_it() {
+    let mut run = formatting("kit-until-stop");
+    run.stop();
+    assert!(!run.busy());
+    run.processes_end();
+    assert_eq!(run.asked("own").len(), 1);
+    run.say("go on");
+    assert!(run.last_asked("own").result_of("ls").is_some());
+}
+
+#[test]
+fn a_kill_in_the_middle_of_a_command_leaves_no_process() {
+    let mut run = formatting("kit-until-kill");
+    run.kill();
+    assert!(run.processes().is_empty());
+}
+
+#[test]
+#[should_panic(expected = "not yet: a file nobody writes")]
+fn an_act_that_never_gets_there_fails() {
+    let mut run = Kit::new("kit-until-never").start();
+    run.act_until(
+        "a file nobody writes",
+        |run| run.file("never").is_some(),
+        |run| run.say("go"),
+    );
 }
 
 #[test]
