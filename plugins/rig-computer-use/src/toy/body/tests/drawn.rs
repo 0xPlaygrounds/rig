@@ -4,18 +4,15 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use bevy::DefaultPlugins;
-use bevy::app::{PluginGroup, PluginsState, TaskPoolPlugin};
+use bevy::app::{PluginsState, TaskPoolPlugin};
 use bevy::asset::Handle;
 use bevy::camera::ImageRenderTarget;
 use bevy::diagnostic::FrameCountPlugin;
-use bevy::render::RenderPlugin;
 use bevy::render::gpu_readback::{Readback, ReadbackComplete};
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::render::render_resource::TextureUsages;
 use bevy::render::settings::{WgpuSettings, WgpuSettingsPriority};
 use bevy::time::TimePlugin;
-use bevy::window::{ExitCondition, WindowPlugin};
 use bevy::winit::WinitPlugin;
 
 use super::*;
@@ -31,24 +28,15 @@ struct Drawn {
 impl Drawn {
     fn new(scale: f32) -> Self {
         let mut app = App::new();
-        let window = WindowPlugin {
-            primary_window: None,
-            exit_condition: ExitCondition::DontExit,
-            ..Default::default()
-        };
-        let render = RenderPlugin {
-            render_creation: WgpuSettings {
-                priority: WgpuSettingsPriority::WebGPU,
-                ..Default::default()
-            }
-            .into(),
+        let render = WgpuSettings {
+            priority: WgpuSettingsPriority::WebGPU,
             ..Default::default()
         };
         app.add_plugins((
             TaskPoolPlugin::default(),
             FrameCountPlugin,
             TimePlugin,
-            rig_harness::windowed(DefaultPlugins.set(window).set(render))
+            rig_tui::window_plugins(None, render.into())
                 .disable::<WinitPlugin>()
                 .disable::<PipelinedRenderingPlugin>(),
         ))

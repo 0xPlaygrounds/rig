@@ -13,19 +13,16 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bevy::DefaultPlugins;
-use bevy::app::PluginGroup;
 use bevy::camera::{Camera, Camera2d, ClearColorConfig, RenderTarget};
 use bevy::color::Color;
 use bevy::input::ButtonState;
 use bevy::input::keyboard::{Key, KeyboardInput};
 use bevy::math::{Rect, Vec2};
-use bevy::render::RenderPlugin;
 use bevy::render::pipelined_rendering::PipelinedRenderingPlugin;
 use bevy::ui::{BackgroundColor, Node, PositionType, UiTargetCamera, px};
 use bevy::window::{
-    CompositeAlphaMode, CursorOptions, ExitCondition, Monitor, OnMonitor, PresentMode,
-    PrimaryWindow, Window, WindowEvent, WindowPosition, WindowRef,
+    CompositeAlphaMode, CursorOptions, Monitor, OnMonitor, PresentMode, PrimaryWindow, Window,
+    WindowEvent, WindowPosition, WindowRef,
 };
 use rig_harness::harness_protocol::Invocation;
 use rig_harness::prelude::*;
@@ -87,23 +84,13 @@ fn plain(draws: bool) -> App {
     let mut app = App::new();
     app.add_plugins(HeadlessPlugins);
     if draws {
-        let window = bevy::window::WindowPlugin {
-            primary_window: None,
-            exit_condition: ExitCondition::DontExit,
-            ..Default::default()
-        };
         let Some(renderer) = bevy_tasks::block_on(crate::draws::renderer()) else {
             return app;
         };
-        let render = RenderPlugin {
-            render_creation: renderer,
-            ..Default::default()
-        };
-        let plugins = DefaultPlugins.set(window).set(render);
-        let plugins = plugins.disable::<bevy::winit::WinitPlugin>();
-        app.add_plugins(rig_harness::windowed(
-            plugins.disable::<PipelinedRenderingPlugin>(),
-        ));
+        let plugins = rig_tui::window_plugins(None, renderer)
+            .disable::<bevy::winit::WinitPlugin>()
+            .disable::<PipelinedRenderingPlugin>();
+        app.add_plugins(plugins);
     }
     app
 }

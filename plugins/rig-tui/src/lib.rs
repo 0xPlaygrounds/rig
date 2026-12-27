@@ -140,6 +140,8 @@ pub use view::{
     CallItem, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan, MarkIn, RowWrap,
     ScrollTo, ShowAgent, TextMark, TranscriptItem, TranscriptView,
 };
+#[cfg(feature = "window")]
+pub use window::{follow_winit, window_plugins};
 
 /// The terminal view's name as a front.
 pub const FRONT: &str = "tui";
