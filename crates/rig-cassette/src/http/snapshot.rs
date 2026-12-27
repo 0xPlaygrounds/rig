@@ -30,8 +30,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value, json};
 
 use super::{
-    CassetteError, MultipartPart, Scrubber, canonical_json, multipart_boundary,
-    parse_multipart_parts, temporary_cassette_path,
+    CassetteError, FileStep, MultipartPart, Scrubber, SessionFile, Unplayable, canonical_json,
+    multipart_boundary, parse_multipart_parts, temporary_cassette_path,
 };
 
 const SNAPSHOT_ENV: &str = "RIG_CASSETTE_SNAPSHOTS";
@@ -70,8 +70,10 @@ impl SnapshotMode {
             "" | "off" => Ok(Self::Off),
             "check" => Ok(Self::Check),
             "write" => Ok(Self::Write),
-            _ => Err(CassetteError::InvalidSnapshotMode {
+            _ => Err(CassetteError::InvalidSetting {
                 path: cassette_path.to_path_buf(),
+                name: SNAPSHOT_ENV,
+                expected: "off, check or write",
                 value,
             }),
         }
@@ -151,24 +153,24 @@ impl RequestSnapshots {
             SnapshotMode::Off => return Ok(None),
             SnapshotMode::Write => SnapshotState::Write(BTreeMap::new()),
             SnapshotMode::Check => {
-                let invalid = |reason: String| CassetteError::InvalidSnapshot {
+                let invalid = |source: Unplayable| CassetteError::InvalidSnapshot {
                     path: cassette_path.to_path_buf(),
-                    snapshot: snapshot_path.clone(),
-                    reason,
+                    source,
                 };
+                let wrong = |detail: String| invalid(unfit(detail));
                 let file = match std::fs::read_to_string(&snapshot_path) {
                     Ok(text) => serde_json::from_str::<SnapshotFile>(&text)
-                        .map_err(|error| invalid(error.to_string()))?,
+                        .map_err(|error| invalid(error.into()))?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         SnapshotFile::default()
                     }
-                    Err(error) => return Err(invalid(error.to_string())),
+                    Err(error) => return Err(invalid(error.into())),
                 };
                 let mut seen = BTreeSet::new();
                 let count = recorded.len();
                 for entry in file.interactions {
                     if !seen.insert(entry.index) {
-                        return Err(invalid(format!(
+                        return Err(wrong(format!(
                             "interaction {} is listed twice",
                             entry.index
                         )));
@@ -176,13 +178,13 @@ impl RequestSnapshots {
                     let slot = Arc::make_mut(&mut recorded)
                         .get_mut(entry.index)
                         .ok_or_else(|| {
-                            invalid(format!(
+                            wrong(format!(
                                 "interaction {} is not in the fixture's {count} interaction(s)",
                                 entry.index
                             ))
                         })?;
                     *slot = apply(slot.take(), &entry.changes).map_err(|reason| {
-                        invalid(format!(
+                        wrong(format!(
                             "interaction {} does not apply to the recording: {reason}",
                             entry.index
                         ))
@@ -231,7 +233,6 @@ impl RequestSnapshots {
             SnapshotState::Check(differences) if !differences.is_empty() => {
                 Err(CassetteError::SnapshotMismatch {
                     path: self.cassette_path.clone(),
-                    snapshot: self.snapshot_path.clone(),
                     differences: differences.clone(),
                 })
             }
@@ -241,10 +242,8 @@ impl RequestSnapshots {
     }
 
     fn write(&self, interactions: Vec<&InteractionChanges>) -> Result<(), CassetteError> {
-        let failed = |source| CassetteError::WriteSnapshot {
-            path: self.cassette_path.clone(),
-            snapshot: self.snapshot_path.clone(),
-            source,
+        let failed = |error: std::io::Error| {
+            SessionFile::Snapshot.failed(FileStep::Write, &self.cassette_path, error)
         };
         if interactions.is_empty() {
             return match std::fs::remove_file(&self.snapshot_path) {
@@ -407,37 +406,44 @@ fn diff_into(
     1
 }
 
+/// A snapshot that does not apply to its recording.
+fn unfit(detail: impl Into<std::borrow::Cow<'static, str>>) -> Unplayable {
+    Unplayable::Snapshot {
+        detail: detail.into(),
+    }
+}
+
 /// `recorded` with `changes` applied in order. Each change must find what it
 /// says was recorded, so a snapshot taken against an older recording fails
 /// with the pointer that no longer fits.
-pub(super) fn apply(mut value: Value, changes: &[Change]) -> Result<Value, String> {
+pub(super) fn apply(mut value: Value, changes: &[Change]) -> Result<Value, Unplayable> {
     for change in changes {
         apply_change(&mut value, change)
-            .map_err(|reason| format!("{}: {reason}", display_path(&change.path)))?;
+            .map_err(|why| unfit(format!("{}: {why}", display_path(&change.path))))?;
     }
     Ok(value)
 }
 
-fn apply_change(value: &mut Value, change: &Change) -> Result<(), &'static str> {
+fn apply_change(value: &mut Value, change: &Change) -> Result<(), Unplayable> {
     match (change.splice, &change.recorded, &change.sent) {
         (Some(at), Some(Value::Array(removed)), Some(Value::Array(inserted))) => {
             let Some(Value::Array(items)) = value.pointer_mut(&change.path) else {
-                return Err("the recording holds no array here");
+                return Err(unfit("the recording holds no array here"));
             };
             let end = at + removed.len();
             if items.get(at..end) != Some(removed.as_slice()) {
-                return Err("the recording holds other items here");
+                return Err(unfit("the recording holds other items here"));
             }
             items.splice(at..end, inserted.iter().cloned());
             Ok(())
         }
-        (Some(_), _, _) => Err("a splice needs recorded and sent arrays"),
+        (Some(_), _, _) => Err(unfit("a splice needs recorded and sent arrays")),
         (None, Some(recorded), Some(sent)) => {
             let slot = value
                 .pointer_mut(&change.path)
-                .ok_or("the recording holds no value here")?;
+                .ok_or_else(|| unfit("the recording holds no value here"))?;
             if slot != recorded {
-                return Err("the recording holds another value here");
+                return Err(unfit("the recording holds another value here"));
             }
             *slot = sent.clone();
             Ok(())
@@ -446,27 +452,27 @@ fn apply_change(value: &mut Value, change: &Change) -> Result<(), &'static str> 
             let (parent, token) = change
                 .path
                 .rsplit_once('/')
-                .ok_or("only an object key can be added or removed")?;
+                .ok_or_else(|| unfit("only an object key can be added or removed"))?;
             let Some(Value::Object(map)) = value.pointer_mut(parent) else {
-                return Err("the recording holds no object here");
+                return Err(unfit("the recording holds no object here"));
             };
             let key = unescape_token(token);
             match (recorded, sent) {
                 (None, Some(sent)) => {
                     if map.contains_key(&key) {
-                        return Err("the recording already holds this key");
+                        return Err(unfit("the recording already holds this key"));
                     }
                     map.insert(key, sent.clone());
                     Ok(())
                 }
                 (Some(recorded), None) => {
                     if map.get(&key) != Some(recorded) {
-                        return Err("the recording holds another value here");
+                        return Err(unfit("the recording holds another value here"));
                     }
                     remove_preserving_order(map, &key);
                     Ok(())
                 }
-                _ => Err("a change needs a recorded or a sent value"),
+                _ => Err(unfit("a change needs a recorded or a sent value")),
             }
         }
     }

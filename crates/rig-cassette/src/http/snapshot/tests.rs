@@ -39,7 +39,7 @@ fn the_mode_is_off_unless_set() {
     assert_eq!(mode(Some("write")).ok(), Some(SnapshotMode::Write));
     let error = mode(Some("rewrite")).expect_err("not a mode");
     assert!(
-        matches!(&error, CassetteError::InvalidSnapshotMode { value, .. } if value == "rewrite"),
+        matches!(&error, CassetteError::InvalidSetting { value, .. } if value == "rewrite"),
         "{error}"
     );
     assert_eq!(error.path(), path);
@@ -107,7 +107,7 @@ fn a_null_value_survives_the_file() {
 fn a_change_that_no_longer_fits_the_recording_is_refused() {
     let changes = diff(&json!({ "a": 1 }), &json!({ "a": 2 }));
     let error = apply(json!({ "a": 3 }), &changes).expect_err("stale change");
-    assert!(error.starts_with("/a: "), "{error}");
+    assert!(error.to_string().starts_with("/a: "), "{error}");
     let added = diff(&json!({}), &json!({ "a": 2 }));
     assert!(apply(json!({ "a": 2 }), &added).is_err());
     let spliced = diff(&json!(["a", "b"]), &json!(["a"]));
@@ -494,7 +494,14 @@ async fn a_snapshot_that_cannot_be_removed_fails_the_write() {
     post(&cassette, "application/json", br#"{"input":1}"#.to_vec()).await;
     let error = cassette.try_finish().await.expect_err("removal fails");
     assert!(
-        matches!(error, CassetteError::WriteSnapshot { .. }),
+        matches!(
+            error,
+            CassetteError::File {
+                kind: SessionFile::Snapshot,
+                step: FileStep::Write,
+                ..
+            }
+        ),
         "{error}"
     );
     assert_eq!(error.path(), scratch.fixture());

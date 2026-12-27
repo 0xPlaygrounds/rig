@@ -89,8 +89,10 @@ impl BodyMatching {
         match value.to_ascii_lowercase().as_str() {
             "" | "exact" => Ok(Self::Exact),
             "shape" => Ok(Self::Shape),
-            _ => Err(CassetteError::InvalidMatchingMode {
+            _ => Err(CassetteError::InvalidSetting {
                 path: cassette_path.to_path_buf(),
+                name: MATCHING_ENV,
+                expected: "exact or shape",
                 value,
             }),
         }

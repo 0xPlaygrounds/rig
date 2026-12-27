@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use super::{CassetteError, CassetteMode};
+use super::{CassetteError, CassetteMode, FileStep, SessionFile};
 
 /// The longest pause [`super::ProviderCassette::pause`] accepts.
 pub const MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(60);
@@ -68,28 +68,20 @@ impl CassetteClock {
     /// recorded readings; a fixture recorded without a clock replays none.
     pub(crate) fn start(mode: CassetteMode, cassette_path: &Path) -> Result<Self, CassetteError> {
         let sidecar = clock_sidecar(cassette_path);
-        let path = cassette_path.to_path_buf();
+        let failed = |step, error: Box<dyn std::error::Error + Send + Sync>| {
+            SessionFile::Clock.failed(step, cassette_path, error)
+        };
         let mode = match mode {
             CassetteMode::Record => ClockMode::Record(Mutex::new(Vec::new())),
             CassetteMode::Replay => {
                 let readings = match std::fs::read_to_string(&sidecar) {
                     Ok(text) => {
                         serde_json::from_str::<Readings>(&text)
-                            .map_err(|source| CassetteError::MalformedClock {
-                                path,
-                                sidecar: sidecar.clone(),
-                                source,
-                            })?
+                            .map_err(|error| failed(FileStep::Parse, error.into()))?
                             .readings
                     }
-                    Err(source) if source.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-                    Err(source) => {
-                        return Err(CassetteError::UnreadableClock {
-                            path,
-                            sidecar,
-                            source,
-                        });
-                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(error) => return Err(failed(FileStep::Read, error.into())),
                 };
                 ClockMode::Replay {
                     readings,
@@ -159,10 +151,8 @@ impl CassetteClock {
                     let text = serde_json::to_string_pretty(&Readings { readings })?;
                     tokio::fs::write(&self.state.sidecar, text + "\n").await
                 };
-                write.await.map_err(|source| CassetteError::ClockWrite {
-                    path: cassette_path.to_path_buf(),
-                    sidecar: self.state.sidecar.clone(),
-                    source,
+                write.await.map_err(|error: std::io::Error| {
+                    SessionFile::Clock.failed(FileStep::Write, cassette_path, error)
                 })
             }
             ClockMode::Replay { readings, next } => {
@@ -170,7 +160,6 @@ impl CassetteClock {
                 if used < readings.len() {
                     return Err(CassetteError::UnusedClockReadings {
                         path: cassette_path.to_path_buf(),
-                        sidecar: self.state.sidecar.clone(),
                         used,
                         recorded: readings.len(),
                     });
