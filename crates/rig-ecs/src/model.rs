@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use super::agent::{ActiveTurn, Agent, Notice, SpawnedBy};
 use super::effects::Handler;
 use super::session_log::ReflectSaved;
+use super::spawn::SpawnRefused;
 
 /// The models agents can use and how each is reached: rig's built-in
 /// catalog by default. A plugin adds a sign-in with
@@ -143,16 +144,21 @@ impl ModelChoice {
         parent: (Option<&ModelChoice>, ReasoningSetting),
         model: Option<&str>,
         effort: Option<&str>,
-    ) -> Result<(Option<ModelChoice>, ReasoningSetting), String> {
+    ) -> Result<(Option<ModelChoice>, ReasoningSetting), SpawnRefused> {
         fn asked(text: Option<&str>) -> Option<&str> {
             text.map(str::trim).filter(|text| !text.is_empty())
         }
-        let resolve = |text: &str| models.catalog().resolve(text).map(|found| found.spec);
+        let resolve = |text: &str| {
+            let found = models.catalog().resolve(text);
+            found
+                .map(|found| found.spec)
+                .map_err(SpawnRefused::UnknownModel)
+        };
         let model = match asked(model) {
             Some(asked) => {
-                let spec = resolve(asked).map_err(|why| format!("{why}; use vendor/model"))?;
+                let spec = resolve(asked)?;
                 if !spec.tools {
-                    return Err(format!("{asked} cannot call tools"));
+                    return Err(SpawnRefused::NoToolCalls(asked.to_owned()));
                 }
                 Some(ModelChoice(spec.reference()))
             }
@@ -160,9 +166,12 @@ impl ModelChoice {
         };
         let effort = match (asked(effort), &model) {
             (Some(text), Some(model)) => {
-                let spec = resolve(&model.0).map_err(|why| why.to_string())?;
+                let spec = resolve(&model.0)?;
                 let parsed = spec.reasoning.parse(text);
-                ReasoningSetting(parsed.map_err(|why| format!("{}: {why}", spec.display_name))?)
+                ReasoningSetting(parsed.map_err(|why| SpawnRefused::Effort {
+                    model: spec.display_name.to_string(),
+                    why,
+                })?)
             }
             _ if model.is_some() && model.as_ref() == parent.0 => parent.1,
             _ => ReasoningSetting::default(),

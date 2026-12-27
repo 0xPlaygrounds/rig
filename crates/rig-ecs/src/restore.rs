@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bevy_ecs::prelude::*;
 use bevy_ecs::reflect::{AppTypeRegistry, ReflectComponent};
+use bevy_ecs::world::error::EntityMutableFetchError;
 use bevy_log::{info, warn};
 use bevy_reflect::prelude::ReflectDefault;
 use bevy_reflect::serde::TypedReflectDeserializer;
@@ -477,14 +478,14 @@ fn populate_world<'a>(
             info!("kept saved {what} `{key}` unread: no plugin saves it in this build");
             None
         }
-        Unread::Failed(failure) => Some(Notice::error(
+        failure => Some(Notice::error(
             None,
             format!("Skipped saved {what} `{key}`: {failure}; its next save replaces it."),
         )),
     };
     for (key, value) in saved {
         let restored = read_saved(&keys, &registry, key, value).and_then(|(component, value)| {
-            let mut resource = resource_entity(world, component).map_err(Unread::Failed)?;
+            let mut resource = resource_entity(world, component)?;
             component.insert(&mut resource, value.as_partial_reflect(), &registry);
             Ok(())
         });
@@ -534,6 +535,27 @@ pub struct SavedKeys {
     listed: BTreeSet<String>,
 }
 
+/// Why [`SavedKeys::add`] recorded nothing.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SavedKeyTaken {
+    /// Another type has the key.
+    #[error("the saved key `{key}` is taken by `{by}`")]
+    Key {
+        /// The key asked for.
+        key: String,
+        /// The path of the type that has it.
+        by: String,
+    },
+    /// The type has another key.
+    #[error("`{path}` is saved under `{key}` already")]
+    Type {
+        /// The type's path.
+        path: String,
+        /// The key it has.
+        key: String,
+    },
+}
+
 impl SavedKeys {
     /// Saves the type of path `path` under `key`; again for the same pair
     /// it does nothing.
@@ -542,14 +564,16 @@ impl SavedKeys {
     ///
     /// Recording nothing, when another type has `key` or the type has
     /// another key.
-    pub fn add(&mut self, path: &str, key: &str) -> Result<(), String> {
+    pub fn add(&mut self, path: &str, key: &str) -> Result<(), SavedKeyTaken> {
         match (self.paths.get(key), self.keys.get(path)) {
-            (Some(taken), _) if taken != path => {
-                Err(format!("the saved key `{key}` is taken by `{taken}`"))
-            }
-            (_, Some(other)) if other != key => {
-                Err(format!("`{path}` is saved under `{other}` already"))
-            }
+            (Some(taken), _) if taken != path => Err(SavedKeyTaken::Key {
+                key: key.to_owned(),
+                by: taken.clone(),
+            }),
+            (_, Some(other)) if other != key => Err(SavedKeyTaken::Type {
+                path: path.to_owned(),
+                key: other.clone(),
+            }),
             _ => {
                 self.keys.insert(path.to_owned(), key.to_owned());
                 self.paths.insert(key.to_owned(), path.to_owned());
@@ -598,22 +622,32 @@ fn read_saved<'r>(
 ) -> Result<(&'r ReflectComponent, Box<dyn Reflect>), Unread> {
     let (registration, component) = saved_type(Some(keys), key, registry)?;
     let seed = TypedReflectDeserializer::new(registration, registry);
-    let reflected = rig_core::json_utils::from_value_seed(seed, saved)
-        .map_err(|failure| Unread::Failed(format!("its saved value no longer fits: {failure}")))?;
+    let reflected = rig_core::json_utils::from_value_seed(seed, saved).map_err(Unread::Json)?;
     let value = registration
         .data::<ReflectFromReflect>()
         .and_then(|from| from.from_reflect(&*reflected))
-        .ok_or_else(|| Unread::Failed("its saved value no longer fits".to_owned()))?;
+        .ok_or(Unread::Unfit)?;
     Ok((component, value))
 }
 
 /// Why a saved value is not restored.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum Unread {
     /// No plugin of this build saves its type, such as one turned off.
+    #[error("no plugin saves it in this build")]
     Unsaved,
-    /// It does not load as its type, with why.
-    Failed(String),
+    /// It does not deserialize as its type.
+    #[error("its saved value no longer fits: {0}")]
+    Json(#[source] serde_json::Error),
+    /// Its type cannot be made from what it deserialized to.
+    #[error("its saved value no longer fits")]
+    Unfit,
+    /// Its type is saved, but does not reflect `Component`.
+    #[error("it is not a reflected component")]
+    NotComponent,
+    /// The entity of its resource cannot be changed.
+    #[error(transparent)]
+    Entity(#[from] EntityMutableFetchError),
 }
 
 /// Resolves a stable key or type path to a saved component.
@@ -628,9 +662,7 @@ pub(crate) fn saved_type<'r>(
         .filter(|registration| registration.data::<ReflectSaved>().is_some())
         .ok_or(Unread::Unsaved)?;
     let component = registration.data::<ReflectComponent>();
-    let component =
-        component.ok_or_else(|| Unread::Failed("it is not a reflected component".to_owned()))?;
-    Ok((registration, component))
+    Ok((registration, component.ok_or(Unread::NotComponent)?))
 }
 
 /// The entity of the resource `component` reflects: the one its plugin
@@ -638,15 +670,13 @@ pub(crate) fn saved_type<'r>(
 pub(crate) fn resource_entity<'w>(
     world: &'w mut World,
     component: &ReflectComponent,
-) -> Result<EntityWorldMut<'w>, String> {
+) -> Result<EntityWorldMut<'w>, EntityMutableFetchError> {
     let id = component.register_component(world);
     let entity = match world.resource_entities().get(id) {
         Some(entity) => entity,
         None => world.spawn_empty().id(),
     };
-    world
-        .get_entity_mut(entity)
-        .map_err(|failure| failure.to_string())
+    world.get_entity_mut(entity)
 }
 
 /// Spawns what the restored agents left half done, parents before the
