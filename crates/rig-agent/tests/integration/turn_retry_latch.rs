@@ -8,6 +8,8 @@
 //!    does NOT retry; caller sees the forwarded delta once.
 //! 4. Provider fails on stream open before any text is forwarded -> retries
 //!    and succeeds.
+//! 5. Provider fails after a unary answer a hook rejected -> retries, as that
+//!    answer never reached the caller.
 
 use std::{
     collections::VecDeque,
@@ -23,7 +25,9 @@ use futures::StreamExt;
 use http::{Request, Response, StatusCode};
 use rig_agent::{
     AgentBuilder,
-    agent::MultiTurnStreamItem,
+    agent::{
+        AgentHook, HookAction, HookContext, ModelTurnFinished, MultiTurnStreamItem, RetryRequest,
+    },
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_core::{
@@ -233,6 +237,45 @@ async fn run_2_does_not_retry_after_tool_body_ran() -> Result<()> {
     ensure!(
         http.call_count() == 2,
         "second turn must not retry after tool execution (got {} HTTP calls)",
+        http.call_count()
+    );
+    Ok(())
+}
+
+/// Rejects the first turn's answer and asks the model again.
+struct RejectFirstAnswer;
+
+impl AgentHook for RejectFirstAnswer {
+    async fn on_model_turn_finished(
+        &self,
+        _ctx: &HookContext,
+        event: ModelTurnFinished<'_>,
+    ) -> HookAction<RetryRequest> {
+        if event.turn == 1 {
+            HookAction::Apply(RetryRequest::Repeat)
+        } else {
+            HookAction::Continue
+        }
+    }
+}
+
+#[tokio::test]
+async fn run_retries_a_failure_after_a_unary_answer_the_caller_never_got() -> Result<()> {
+    let http = ScriptedHttp::new([
+        HttpAction::Json(StatusCode::OK, chat_text("rejected")),
+        server_error(),
+        HttpAction::Json(StatusCode::OK, chat_text("recovered")),
+    ]);
+    let agent = AgentBuilder::new(model_over(&http))
+        .add_hook(RejectFirstAnswer)
+        .turn_retry(zero_backoff_retry(1))
+        .build();
+
+    let response = agent.prompt("hello").max_turns(2).run().await?;
+    ensure!(response.output() == "recovered");
+    ensure!(
+        http.call_count() == 3,
+        "a unary answer commits no effect, so the failed second turn is retried (got {} HTTP calls)",
         http.call_count()
     );
     Ok(())
