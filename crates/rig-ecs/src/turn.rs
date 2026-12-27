@@ -2472,11 +2472,13 @@ pub(crate) fn reply_calls_if(
 /// results in call order and spawns the turn's next [`TurnCall`], unless
 /// the turn is failed or stopped, in [`Stage::Commit`], after the kernel
 /// settled that pass's effects. Until then, the mark of each call that
-/// settled says its result, for a restart.
+/// settled says its result, for a restart. No message detaches the calls of
+/// a [`Restored`] turn, which would run on without it if the kernel stops it.
 pub(crate) fn commit_replies(
     mut turns: Query<(Entity, &TurnOf, &mut Turn, &Calls, Option<&TurnOutcome>)>,
     replies: Query<ReplyCall, With<Decision>>,
     decisions: Query<&Decision>,
+    restored: Query<(), With<Restored>>,
     mut agents: Query<&mut Conversation>,
     inboxes: Inboxes,
     mut commands: Commands,
@@ -2496,6 +2498,7 @@ pub(crate) fn commit_replies(
         let unfinished = calls.iter().any(|slot| !slot.call.settled);
         if unfinished
             && (ending.is_some()
+                || restored.contains(turn)
                 || !inboxes.interrupts(agent)
                 || calls
                     .iter()

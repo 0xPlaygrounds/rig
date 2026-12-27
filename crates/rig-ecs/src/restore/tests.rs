@@ -800,22 +800,38 @@ test_tool!(
     }
 );
 
+fn fail(turn: Single<Entity, (With<TurnOf>, Without<TurnOutcome>)>, mut commands: Commands) {
+    let failure = TurnFailure::final_failure("boom");
+    commands.entity(*turn).insert(TurnOutcome::Failed(failure));
+}
+
+fn answer(mut end: Single<&mut TurnOutcome, With<TurnOf>>) {
+    **end = TurnOutcome::Answered(Message::assistant("so"));
+}
+
+/// Also when a plugin fails its turn, then edits that end to an answer.
 #[test]
 fn a_read_a_crash_cut_short_is_answered_as_one_that_only_read() {
-    let store = MemoryStore::default();
-    let model = Model::from_stream_turns([tool_turn(&[("p1", "peek")])]);
-    let mut app = tools_app(&store, &model, |app| {
-        app.add_tool(Peek);
-    });
-    deliver_go(&mut app);
-    assert!(run_until(&mut app, |world| started_tool_calls(world) > 0));
-    // A crash: nothing more is written, and a read's start is not marked.
-    drop(app);
-    let (_, said, _) = restart_after(store, |app| {
-        app.add_tool(Peek);
-    });
     let cut = "Stopped: the session restarted. It only read; run it again if you still need it.";
-    assert!(said.contains(cut), "{said}");
+    for edited in [false, true] {
+        let store = MemoryStore::default();
+        let model = Model::from_stream_turns([tool_turn(&[("p1", "peek")])]);
+        let mut app = tools_app(&store, &model, |app| {
+            app.add_tool(Peek);
+        });
+        deliver_go(&mut app);
+        assert!(run_until(&mut app, |world| started_tool_calls(world) > 0));
+        // A crash: nothing more is written, and a read's start is not marked.
+        drop(app);
+        let (_, said, _) = restart_after(store, |app| {
+            app.add_tool(Peek);
+            if edited {
+                app.add_systems(AgentPass, fail.in_set(Stage::Gate));
+                app.add_systems(AgentPass, answer.in_set(Stage::Review));
+            }
+        });
+        assert!(said.contains(cut), "edited: {edited}, {said}");
+    }
 }
 
 /// A session whose agent's model asked to `first` (`touch` or `look`),
@@ -933,6 +949,32 @@ fn a_restart_stops_what_a_crash_left_and_keeps_what_finished() {
         asides.filter(|(_, aside)| aside.kind == "rig.call").count()
     });
     assert_eq!(marks.ok(), Some(0usize));
+}
+
+/// Also when a plugin replaced its call before the first pass, with one that
+/// is not [`Restored`].
+#[test]
+fn a_restart_stops_a_call_put_in_place_of_a_restored_one() {
+    let (app, said, _) = restart_after_crash(|app| {
+        app.add_observer(
+            |added: On<Add<Restored>>,
+             calls: Query<(&ToolRequest, &Effect, &CallOf, &ForAgent)>,
+             mut commands: Commands| {
+                if let Ok((request, effect, &CallOf(turn), &ForAgent(agent))) =
+                    calls.get(added.entity)
+                {
+                    let effect = Effect::with_parent_id(effect.parent);
+                    let next = (request.clone(), effect, CallOf(turn), ForAgent(agent));
+                    let mut next = commands.spawn(next);
+                    next.add_related::<SupersededBy>(&[added.entity]);
+                }
+            },
+        );
+    });
+    let ended = &app.world().resource::<Ended>().0;
+    let stopped = matches!(ended.as_slice(),
+        [TurnOutcome::Stopped(stop)] if *stop.cause() == StopCause::Restarted);
+    assert!(stopped && !said.contains("done"), "{ended:?} {said}");
 }
 
 /// Refuses a restored `wait` that a crash interrupted.
