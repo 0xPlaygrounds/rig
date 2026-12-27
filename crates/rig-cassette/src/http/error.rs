@@ -233,7 +233,7 @@ pub enum FileStep {
     #[error("be readable")]
     Read,
     /// Make sense of its content.
-    #[error("parse")]
+    #[error("deserialize")]
     Parse,
     /// Write or remove it.
     #[error("be writable")]
