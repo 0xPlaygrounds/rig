@@ -63,15 +63,18 @@ pub enum Mood {
     Thinking,
     /// The person has it back.
     Stopped,
+    /// The person talks to agent 33.
+    Listening,
 }
 
 impl Mood {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Resting,
         Self::Looking,
         Self::Acting,
         Self::Thinking,
         Self::Stopped,
+        Self::Listening,
     ];
 
     /// Its glow: red, green, blue and strength.
@@ -82,6 +85,7 @@ impl Mood {
             Self::Acting => [255.0, 150.0, 40.0, 0.95],
             Self::Thinking => [150.0, 130.0, 255.0, 0.7],
             Self::Stopped => [255.0, 60.0, 60.0, 0.95],
+            Self::Listening => [70.0, 230.0, 120.0, 0.95],
         }
     }
 
@@ -90,7 +94,9 @@ impl Mood {
         const DARK: [u8; 3] = [30, 16, 12];
         match self {
             Self::Thinking if y == 6 => FUR,
-            Self::Resting | Self::Looking | Self::Stopped if y == 6 && (x == 4 || x == 10) => {
+            Self::Resting | Self::Looking | Self::Stopped | Self::Listening
+                if y == 6 && (x == 4 || x == 10) =>
+            {
                 [255; 3]
             }
             _ => DARK,
@@ -135,16 +141,17 @@ pub enum Part {
 }
 
 impl Part {
-    const ALL: [Self; 8] = {
-        let [a, b, c, d, e] = Mood::ALL;
-        let [a, b, c, d, e] = [
+    const ALL: [Self; 9] = {
+        let [a, b, c, d, e, f] = Mood::ALL;
+        let [a, b, c, d, e, f] = [
             Self::Eyes(a),
             Self::Eyes(b),
             Self::Eyes(c),
             Self::Eyes(d),
             Self::Eyes(e),
+            Self::Eyes(f),
         ];
-        [Self::Ears, Self::Face, Self::Shut, a, b, c, d, e]
+        [Self::Ears, Self::Face, Self::Shut, a, b, c, d, e, f]
     };
 
     /// Which it is from the top of [`parts`].

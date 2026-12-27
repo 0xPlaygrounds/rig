@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 use std::future::pending;
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Instant;
 
 use futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use futures::future::LocalBoxFuture;
@@ -30,7 +31,7 @@ use crate::audio::{self, Device};
 use crate::engine::Provider;
 use crate::plugin::{VoiceSettings, VoiceWanted, api_key, report};
 use crate::sentences::sentences;
-use rig_basics::orchestrator;
+use rig_basics::orchestrator::{self, Spoken, TalkKey};
 
 /// Its name among the providers.
 const NAME: &str = "pipeline";
@@ -71,6 +72,8 @@ pub struct TtsSettings {
 const RATE: u32 = 24_000;
 /// 10 ms at [`RATE`], in bytes: whole samples at the rates speakers have.
 const BLOCK: usize = 480;
+/// How long the key is down, at least, for letting go of it to end what it began.
+const HOLD: Duration = Duration::from_millis(400);
 /// How often the microphone is read and the speaker asked if it is done.
 const POLL: Duration = Duration::from_millis(50);
 /// What the speaker's own buffer may still hold once its queue is empty.
@@ -144,6 +147,8 @@ pub(crate) struct Pipeline {
     pub(crate) doing: Doing,
     /// Whether the key was last pressed to record.
     recording: bool,
+    /// When it went down for that, until it is up.
+    since: Option<Instant>,
     /// How often it was, which tells a late failure from one of now.
     records: u32,
     mute: bool,
@@ -165,7 +170,23 @@ impl Pipeline {
         self.line.is_some()
     }
 
-    /// The voice key: starts to record, or ends it and sends what was said.
+    /// Follows the key: held, it records until it is up; tapped, until it is tapped again.
+    pub(crate) fn follow(&mut self, key: TalkKey) {
+        match key {
+            TalkKey::Down(at) => {
+                self.press();
+                self.since = self.recording.then_some(at);
+            }
+            TalkKey::Up(at) => {
+                let held = self.since.take().map(|since| at.duration_since(since));
+                if self.recording && held.is_some_and(|held| held >= HOLD) {
+                    self.press();
+                }
+            }
+        }
+    }
+
+    /// Starts to record, or ends it and sends what was said.
     pub(crate) fn press(&mut self) {
         self.recording = !self.recording;
         if self.recording {
@@ -175,6 +196,11 @@ impl Pipeline {
         } else {
             self.send(Down::Transcribe);
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn records_now(&self) -> bool {
+        self.recording
     }
 
     fn hush(&mut self) {
@@ -190,10 +216,6 @@ impl Pipeline {
         }
     }
 }
-
-/// On a message that was spoken.
-#[derive(Component)]
-struct Spoken;
 
 pub(crate) fn install(app: &mut App) {
     app.init_resource::<Pipeline>()

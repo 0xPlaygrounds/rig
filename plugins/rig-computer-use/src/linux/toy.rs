@@ -26,6 +26,7 @@ use bevy::window::{
     RawHandleWrapper, SystemCursorIcon, Window, WindowCreated, WindowEvent, WindowFocused,
     WindowPosition, WindowResized, WindowScaleFactorChanged, WindowWrapper,
 };
+use rig_basics::orchestrator::TalkKey;
 use rig_harness::prelude::*;
 use wayland_client::protocol::{wl_keyboard::WlKeyboard, wl_surface::WlSurface};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
@@ -50,6 +51,7 @@ pub fn add(app: &mut App) {
     };
     render.add_systems(ExtractSchedule, commit);
     app.init_resource::<Mouse>()
+        .add_message::<TalkKey>()
         .add_systems(
             PreUpdate,
             hear.before(InputSystems).run_if(resource_exists::<Toy>),
@@ -284,6 +286,10 @@ fn hear(world: &mut World) {
                     world.write_message(Did::Called);
                     continue;
                 }
+                Told::Talk(key) => {
+                    world.write_message(key);
+                    continue;
+                }
                 Told::LetGo => {
                     if !line(world.get_resource::<Shown>()) {
                         toy.unlisten();
@@ -421,7 +427,12 @@ fn hear_one(world: &mut World, toy: &mut Toy, window: Entity, told: Told) {
                 say(world, WindowFocused { window, focused });
             }
         }
-        Told::Screens(_) | Told::CanType(_) | Told::Reads(_) | Told::Called | Told::LetGo => {}
+        Told::Screens(_)
+        | Told::CanType(_)
+        | Told::Reads(_)
+        | Told::Called
+        | Told::Talk(_)
+        | Told::LetGo => {}
     }
 }
 

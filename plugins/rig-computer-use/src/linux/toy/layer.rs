@@ -25,7 +25,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
 };
 
-use super::listen::{Ask, Listener, Told};
+use super::listen::{Ask, Listener, Shortcut, Told};
 use crate::linux::connect;
 use crate::linux::shortcuts::hyprland_global_shortcuts_manager_v1::HyprlandGlobalShortcutsManagerV1;
 use crate::screen::{lock, text};
@@ -179,8 +179,13 @@ impl Layers {
         // Hyprland's: other desktops have no keys for programs.
         let shortcuts = globals.bind::<HyprlandGlobalShortcutsManagerV1, _, _>(&handle, 1..=1, ());
         if let Ok(shortcuts) = shortcuts {
-            let [id, app, about] = ["33", "rig", "Write a line to agent 33"].map(str::to_owned);
-            shortcuts.register_shortcut(id, app, about, String::new(), &handle, ());
+            for (id, about, what) in [
+                ("33", "Write a line to agent 33", Shortcut::Line),
+                ("talk", "Talk to agent 33", Shortcut::Talk),
+            ] {
+                let [id, app, about] = [id, "rig", about].map(str::to_owned);
+                shortcuts.register_shortcut(id, app, about, String::new(), &handle, what);
+            }
         }
         // The graphics driver keeps to the display until its last surface goes, which Bevy may drop
         // after everything here. So the connection stays open until the process ends.

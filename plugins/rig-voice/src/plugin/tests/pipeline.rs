@@ -433,3 +433,20 @@ fn unusable_settings_are_refused_by_name() {
         assert_eq!(talk.told(), 0, "{name}");
     }
 }
+
+#[test]
+fn a_held_key_sends_when_it_is_up_and_a_tap_records_until_the_next() {
+    let now = Instant::now();
+    let later = |ms| now + Duration::from_millis(ms);
+    let mut pipeline = Pipeline::default();
+    let mut after = |key| {
+        pipeline.follow(key);
+        pipeline.records_now()
+    };
+    assert!(after(TalkKey::Down(now)));
+    assert!(!after(TalkKey::Up(later(1_500))), "held");
+    assert!(after(TalkKey::Down(later(2_000))));
+    assert!(after(TalkKey::Up(later(2_100))), "tapped");
+    assert!(!after(TalkKey::Down(later(9_000))));
+    assert!(!after(TalkKey::Up(later(9_900))), "this press ended it");
+}

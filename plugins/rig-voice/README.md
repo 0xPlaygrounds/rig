@@ -22,7 +22,7 @@ rsync -rlc --delete --exclude target --exclude Cargo.lock plugins/rig-voice/ ~/.
 rig plugin add rig_voice::VoicePlugin --path ~/.rig/plugins/rig-voice --crate rig-voice
 ```
 
-`/reload`, then Ctrl+T opens and closes the microphone; the status line shows
+`/reload`, then the talk key opens and closes the microphone; the status line shows
 `● mic <provider>`. `/voice [on|off|openai|gemini|xai|pipeline]` does the same and
 chooses the provider. The key is read from
 `RIG_HOME/auth/keys/<provider>.json` (`/login <provider>`), else
@@ -30,7 +30,7 @@ chooses the provider. The key is read from
 
 `[voice]` in `settings.toml`: `provider`, `openai_model`, `gemini_model`,
 `xai_model`, `voice` (each provider speaks in a female voice unless one is
-named: marin, Kore, Ara), `key`, `barge_in` (keep listening while a reply plays:
+named: marin, Kore, Ara), `barge_in` (keep listening while a reply plays:
 headphones), `echo_cancel` (the same on loudspeakers, below), `gate` (how loud the microphone must be to send, default 350),
 `instructions`, `mute`, `debug`, `record`, and `clip` (a WAV
 file in the microphone's place, for tests).
@@ -57,6 +57,17 @@ After interrupted replies or several utterances in a row, 33 gets one
 quiet-time note listing the requests and tools already called (`recovered` in
 the debug trace).
 
+## The talk key
+
+It works in any application, and is the fox's: turn on `rig_computer_use::FoxPlugin`.
+She glows green while the microphone is open.
+
+- **Hyprland:** choose one, `hl.bind("SUPER + D", hl.dsp.global("rig:talk"))` in a
+  Lua configuration or `bind = SUPER, D, global, rig:talk` in one of the older kind.
+- **macOS:** Control+Option+Command+T, by its place on a US keyboard.
+
+Elsewhere `/voice` alone does what a tap of the key does.
+
 ## Without a live model
 
 `/voice pipeline`, or `provider = "pipeline"` under `[voice]`, talks to 33's own
@@ -64,7 +75,8 @@ model instead, so 33 has all its tools. Your speech is transcribed and sent to
 33 as your message, and its answer is read aloud a sentence at a time while it
 streams.
 
-- **Ctrl+T starts recording; Ctrl+T again ends it and sends it.** Starting to
+- **Hold the talk key while you speak and let go to send. Or tap it, speak, and
+  tap it again to send.** Starting to
   record stops what is being spoken. The microphone is open only in between, for
   at most 5 minutes. `/voice off` drops a recording.
 - The status line shows `● rec`, `transcribing …` and `speaking`, or `voice` when
@@ -121,7 +133,7 @@ voice = "af_heart"
 ```
 
 Any server with OpenAI's audio endpoints works. Of the other `[voice]`
-settings, only `key` and `mute` apply.
+settings, only `mute` applies.
 
 ## A call is a conversation with 33
 
@@ -296,7 +308,6 @@ does not record websockets, so it shows nothing of a live session.
   session ends is answered by 33's own model, in writing.
 - What a provider allows for the length of the instructions is not checked: a
   long `AGENTS.md` may be refused.
-- The toggle key does nothing while a list or question is open.
 - The pipeline has not been tried with a real service, microphone or speaker.
   It has no voice activity detection, so you cannot speak over an answer without
   the key, and a transcriber may make words up from silence.

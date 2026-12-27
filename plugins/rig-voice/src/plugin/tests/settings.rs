@@ -2,7 +2,6 @@
 //! another one.
 use super::*;
 use rig_harness_test_support::scratch_home;
-use rig_tui::KeyHint;
 
 /// An app with the terminal view and `settings` as `[voice]`, and every
 /// notice its start wrote.
@@ -38,12 +37,6 @@ fn notices(app: &mut App) -> String {
         .map(|notice| format!("{notice:?}"))
         .collect();
     said.join("\n")
-}
-
-fn hints(app: &mut App) -> Vec<&'static str> {
-    let world = app.world_mut();
-    let mut hints = world.query::<&KeyHint>();
-    hints.iter(world).map(|hint| hint.text).collect()
 }
 
 #[test]
@@ -89,27 +82,4 @@ fn an_unknown_provider_opens_nothing_and_is_named() {
         let opened = live.session.as_ref().map(|(provider, _)| *provider);
         assert!(opened == Some(provider), "{named:?}");
     }
-}
-
-#[test]
-fn the_hint_names_the_key_that_is_bound_and_a_wrong_key_is_refused() {
-    let key = |key: Option<&str>| VoiceSettings {
-        key: key.map(str::to_owned),
-        ..VoiceSettings::default()
-    };
-    let (mut app, said) = started(key(None));
-    assert!(hints(&mut app).contains(&"Ctrl+T voice"));
-    assert!(!said.contains("voice.key"), "{said}");
-
-    let (mut app, _) = started(key(Some("f5")));
-    let shown = hints(&mut app);
-    assert!(shown.contains(&"f5 voice"), "{shown:?}");
-    assert!(!shown.contains(&"Ctrl+T voice"), "{shown:?}");
-
-    let (mut app, said) = started(key(Some("bogus")));
-    assert!(
-        said.contains("voice.key") && said.contains("bogus"),
-        "{said}"
-    );
-    assert!(!hints(&mut app).iter().any(|hint| hint.ends_with(" voice")));
 }
