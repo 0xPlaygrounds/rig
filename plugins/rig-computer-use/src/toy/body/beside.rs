@@ -34,6 +34,8 @@ pub struct Text {
     ended: bool,
     /// Whether her window had the keys in the last frame.
     focused: bool,
+    /// What she says as rows, and what of it, how wide and how many they were made for.
+    written: (Option<String>, u16, u16, Vec<Line<'static>>),
     /// What is drawn: the rows, how wide they are, and where the cursor is.
     drawn: Option<(Vec<Line<'static>>, u16, Option<Position>)>,
 }
@@ -127,8 +129,12 @@ pub fn write(
     if open {
         rows = rows.saturating_sub(1);
     }
-    let said = shown.0.said.as_deref();
-    let mut lines = said.map_or_else(Vec::new, |said| written(said, room, rows));
+    let said = &shown.0.said;
+    if (&text.written.0, text.written.1, text.written.2) != (said, room, rows) {
+        let lines = said.as_deref().map(|said| written(said, room, rows));
+        text.written = (said.clone(), room, rows, lines.unwrap_or_default());
+    }
+    let mut lines = text.written.3.clone();
     let mut cursor = None;
     if open {
         let who = Span::styled(WHO, Style::new().fg(terminal_colour(EDGE)));

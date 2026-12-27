@@ -294,6 +294,29 @@ fn place(window: &Window) -> Option<Vec2> {
     }
 }
 
+/// The screen she is on. Of a window that is on two, macOS names the one with more of it, which need
+/// not be hers.
+fn screen<'a>(
+    window: &Window,
+    on: Option<&OnMonitor>,
+    screens: &'a Query<&Monitor>,
+) -> Option<&'a Monitor> {
+    let named = on.and_then(|on| screens.get(on.0).ok());
+    let Some(at) = place(window).filter(|_| AMONG_ALL) else {
+        return named;
+    };
+    let at = at + head().center();
+    let has = |screen: &&Monitor| {
+        let size = Vec2::new(screen.physical_width as f32, screen.physical_height as f32);
+        let (corner, scale) = (
+            screen.physical_position.as_vec2(),
+            screen.scale_factor as f32,
+        );
+        Rect::from_corners(corner / scale, (corner + size) / scale).contains(at)
+    };
+    screens.iter().find(has).or(named)
+}
+
 /// Where her head's middle is on her screen, and among all, in logical pixels.
 fn middle(window: &Window, screen: &Monitor) -> Option<[Vec2; 2]> {
     let at = place(window)? + head().center();
@@ -398,7 +421,7 @@ fn show(
     let (hers, window, on, solid) = *window;
     let (body, mut life) = body.into_inner();
     let look = &shown.0;
-    let screen = on.and_then(|on| screens.get(on.0).ok());
+    let screen = self::screen(window, on, &screens);
     let on_screen = screen.and_then(|screen| {
         let [here, _] = middle(window, screen)?;
         let size = Vec2::new(screen.physical_width as f32, screen.physical_height as f32);
@@ -502,7 +525,7 @@ fn move_about(
     // Until when she stays as she is now.
     let mut next = (every > 0).then_some(Duration::from_millis(every));
 
-    let screen = on.and_then(|on| screens.get(on.0).ok());
+    let screen = self::screen(window, on, &screens);
     if mood != Mood::Looking
         && let Some([_, middle]) = screen.and_then(|screen| self::middle(window, screen))
         && let Some(mouse) = mouse.0

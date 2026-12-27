@@ -216,7 +216,9 @@ impl Agents<'_, '_> {
                 }
             }
             roots.retain(|root| {
-                if let Some((owner, count)) = branches.get_mut(family(root.id, root.from))
+                // One in the agent bar is an agent of its own.
+                if number(root.id).is_none()
+                    && let Some((owner, count)) = branches.get_mut(family(root.id, root.from))
                     && *owner != root.entity
                     && !working.contains(&root.entity)
                 {

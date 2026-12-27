@@ -240,8 +240,12 @@ pub(crate) fn state(world: &World, agent: Entity, open: &[Question]) -> String {
     if open.iter().any(asks) {
         return "waiting on a question".into();
     }
-    let activity = world.get::<Activity>(agent);
-    activity.map(Activity::to_string).unwrap_or_default()
+    match world.get::<Activity>(agent) {
+        Some(activity) if activity.is_busy() => activity.to_string(),
+        // Such as a result on its way to it.
+        _ if multiplexer::works(world, agent) => "working in the background".into(),
+        _ => "idle".into(),
+    }
 }
 
 fn describe(world: &mut World, agent: Entity, open: &[Question]) -> String {

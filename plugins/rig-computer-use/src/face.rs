@@ -154,8 +154,14 @@ pub struct Face {
     line: Option<(Option<Window>, Option<File>)>,
     /// Written, and sent once the keys are back, or at this time.
     sending: Option<(Wrote, Instant)>,
-    /// The last thing she said, until the person called her and was done, or went on elsewhere.
+    /// Her last answer, until the person called her and was done, or went on elsewhere.
     said: Option<String>,
+    /// It was there as the line opened, so it goes as that closes.
+    read: bool,
+    /// What agent 33 asks the user now, which comes before an answer.
+    asks: Option<(Entity, String)>,
+    /// The question that the person closed the line on: it waits in Rig.
+    left: Option<Entity>,
     /// Agent 33 works, or is about to.
     busy: bool,
     /// The last the user said to agent 33 was said here, so its answers are too.
@@ -174,6 +180,9 @@ impl Face {
             line: None,
             sending: None,
             said: None,
+            read: false,
+            asks: None,
+            left: None,
             busy: false,
             here: false,
         }
@@ -194,6 +203,7 @@ impl Face {
         if hears(asked.mood) {
             asked.writing = true;
             self.line = Some((window, only));
+            self.read = self.said.is_some();
         }
     }
 
@@ -201,7 +211,8 @@ impl Face {
         let (window, only) = self.line.take()?;
         // Before the agent that waits for the line finds it closed.
         drop(only);
-        self.said = None;
+        self.said.take_if(|_| self.read);
+        self.left = self.asks.as_ref().map(|(ask, _)| *ask).or(self.left);
         if let Some(fox) = &self.fox {
             lock(&fox.0.asked).writing = false;
             fox.0.changed.notify_all();
@@ -215,6 +226,11 @@ impl Face {
         let mood = self.fox.as_ref().and_then(|fox| lock(&fox.0.asked).mood);
         let line = self.line.is_some();
         let worn = mood.filter(|_| !line);
+        let asks = self
+            .asks
+            .as_ref()
+            .filter(|(ask, _)| Some(*ask) != self.left);
+        let said = asks.map(|(_, asks)| asks).or(self.said.as_ref());
         let own = match self.busy && !line {
             true => Mood::Thinking,
             false => Mood::Resting,
@@ -225,7 +241,7 @@ impl Face {
             number: self.number.filter(|_| worn.is_some()),
             line,
             // Nothing in the way of an agent that has the computer.
-            said: self.said.clone().filter(|_| line || mood.is_none()),
+            said: said.cloned().filter(|_| line || mood.is_none()),
         }
     }
 }
@@ -489,20 +505,20 @@ fn say_answer(
     };
     if let Some(answer) = answer {
         face.said = Some(answer);
+        face.read = false;
     }
 }
 
-/// Shows what agent 33 asks the user, wherever they last wrote to it.
+/// Shows what agent 33 asks the user, wherever they last wrote to it, until it is answered.
 fn say_questions(
-    asks: Query<(&Ask, &ForAgent), Added<Ask>>,
+    asks: Query<(Entity, &Ask, &ForAgent, &Decision), Without<Outcome>>,
     agents: Query<(Entity, &AgentId), With<Agent>>,
     mut face: ResMut<Face>,
 ) {
-    for (ask, of) in &asks {
-        if orchestrator(&agents) == Some(of.0) {
-            face.said = Some(format!("{}\n\n{}", ask.title, ask.body));
-        }
-    }
+    let me = orchestrator(&agents);
+    let mut open = asks.iter().filter(|(_, _, of, _)| Some(of.0) == me);
+    let open = open.find(|(.., decision)| !decision.is_decided());
+    face.asks = open.map(|(id, ask, ..)| (id, format!("{}\n\n{}", ask.title, ask.body)));
 }
 
 /// Shows the number of another agent that has the computer, or of the one it works for.

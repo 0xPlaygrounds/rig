@@ -112,6 +112,31 @@ fn an_answer_stays_until_she_was_called_and_the_line_closed() {
 }
 
 #[test]
+fn an_answer_that_comes_while_the_line_is_open_stays() {
+    let (mut face, _) = hers();
+    face.open(None, None);
+    face.said = Some("done".to_owned());
+    face.close(None);
+    assert_eq!(face.look().said.as_deref(), Some("done"));
+}
+
+#[test]
+fn a_question_shows_before_an_answer_until_it_is_answered_or_left() {
+    let (mut face, _) = hers();
+    let said = |face: &Face| face.look().said;
+    face.said = Some("done".to_owned());
+    let ask = Entity::from_raw_u32(7);
+    face.asks = ask.map(|ask| (ask, "Deploy?".to_owned()));
+    assert_eq!(said(&face).as_deref(), Some("Deploy?"));
+    face.asks = None;
+    assert_eq!(said(&face).as_deref(), Some("done"));
+    face.asks = ask.map(|ask| (ask, "Deploy?".to_owned()));
+    face.open(None, None);
+    face.close(None);
+    assert_eq!(said(&face), None, "it waits in Rig");
+}
+
+#[test]
 fn she_looks_busy_while_agent_33_works() {
     let (mut face, _) = hers();
     face.busy = true;
