@@ -186,7 +186,9 @@ fn renderer_rejects_unmatched_and_multimodal_tool_results() {
     )]);
     assert!(matches!(
         render_prompt(&request, ConversationProtocol::Qwen3),
-        Err(CandleError::UnmatchedToolResult { .. })
+        Err(error)
+            if error.fault() == Some(CandleFault::MalformedToolCall)
+                && error.to_string().contains("tool result `missing` does not match")
     ));
 }
 
@@ -228,7 +230,9 @@ fn qwen_protocol_rejects_wrong_delimiters_definitions_and_native_schema() {
     );
     assert!(matches!(
         render_prompt(&native_schema, ConversationProtocol::Qwen3),
-        Err(CandleError::UnsupportedFeature(feature)) if feature.contains("constrained decoding")
+        Err(error)
+            if error.fault() == Some(CandleFault::UnsupportedFeature)
+                && error.to_string().contains("constrained decoding")
     ));
 
     let dangling_call = request(vec![Message::from(ToolCall::new(
@@ -240,7 +244,9 @@ fn qwen_protocol_rejects_wrong_delimiters_definitions_and_native_schema() {
     ))]);
     assert!(matches!(
         render_prompt(&dangling_call, ConversationProtocol::Qwen3),
-        Err(CandleError::MalformedToolCall(reason)) if reason.contains("no correlated")
+        Err(error)
+            if error.fault() == Some(CandleFault::MalformedToolCall)
+                && error.to_string().contains("no correlated")
     ));
 }
 

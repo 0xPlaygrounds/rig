@@ -49,13 +49,12 @@ impl TestControl {
     pub(crate) fn enter_generation(&self) -> Result<(), CandleError> {
         self.entered.store(true, Ordering::Release);
         self.entered_notification.notify_waiters();
-        let mut blocked = self
-            .gate
-            .lock()
-            .map_err(|_| CandleError::Inference("test generation gate was poisoned".to_string()))?;
+        let mut blocked = self.gate.lock().map_err(|_| {
+            crate::CandleFault::Inference.because("test generation gate was poisoned")
+        })?;
         while *blocked {
             blocked = self.gate_changed.wait(blocked).map_err(|_| {
-                CandleError::Inference("test generation gate was poisoned".to_string())
+                crate::CandleFault::Inference.because("test generation gate was poisoned")
             })?;
         }
         if self.panic_after_gate.load(Ordering::Acquire) {
@@ -75,10 +74,9 @@ impl TestControl {
     }
 
     pub(crate) fn release(&self) -> Result<(), CandleError> {
-        let mut blocked = self
-            .gate
-            .lock()
-            .map_err(|_| CandleError::Inference("test generation gate was poisoned".to_string()))?;
+        let mut blocked = self.gate.lock().map_err(|_| {
+            crate::CandleFault::Inference.because("test generation gate was poisoned")
+        })?;
         *blocked = false;
         self.gate_changed.notify_all();
         Ok(())
@@ -156,8 +154,8 @@ pub(crate) const STREAM_CHANNEL_CAPACITY: usize = 8;
 
 /// Run `produce` on a blocking worker that holds `permit` until it exits,
 /// delivering its emissions then its terminal item through a bounded
-/// channel. A worker that fails to join delivers [`CandleError::BlockingTaskJoin`]
-/// as its last item.
+/// channel. A worker that fails to join delivers
+/// [`BlockingTask`](crate::CandleFault::BlockingTask) as its last item.
 /// Dropping the returned stream signals cancellation to the worker.
 #[cfg(not(target_family = "wasm"))]
 pub(crate) fn spawn_stream<T: Send + 'static>(
@@ -177,14 +175,14 @@ pub(crate) fn spawn_stream<T: Send + 'static>(
         let result = produce(&signal, &|item| {
             producer
                 .blocking_send(Ok(item))
-                .map_err(|_| CandleError::StreamingChannelClosed)
+                .map_err(|_| CandleError::Cancelled)
         });
         let _ = producer.blocking_send(result.map_err(ProviderError::from));
         drop(permit);
     });
     tokio::spawn(async move {
         if let Err(error) = task.await {
-            let error = CandleError::BlockingTaskJoin(error.to_string());
+            let error = crate::CandleFault::BlockingTask.caused_by(error);
             let _ = sender.send(Err(error.into())).await;
         }
     });
@@ -195,6 +193,12 @@ pub(crate) fn spawn_stream<T: Send + 'static>(
         receiver.poll_recv(cx)
     })
 }
+
+/// The most requests a [`ConcurrencyGate`] admits at once.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) const MAX_CONCURRENT_REQUESTS: usize = tokio::sync::Semaphore::MAX_PERMITS;
+#[cfg(target_family = "wasm")]
+pub(crate) const MAX_CONCURRENT_REQUESTS: usize = usize::MAX;
 
 /// Validated admission gate shared by completion and pose models.
 /// Native builds enforce the limit through a Tokio semaphore; WASM builds
@@ -211,20 +215,15 @@ impl ConcurrencyGate {
     pub(crate) const DEFAULT_LIMIT: usize = 1;
 
     pub(crate) fn new(limit: usize) -> Result<Self, CandleError> {
-        if limit == 0 {
+        if !(1..=MAX_CONCURRENT_REQUESTS).contains(&limit) {
             return Err(CandleError::InvalidConcurrencyLimit);
         }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            if limit > tokio::sync::Semaphore::MAX_PERMITS {
-                return Err(CandleError::InvalidConcurrencyLimit);
-            }
-            Ok(Self {
-                semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
-            })
-        }
-        #[cfg(target_family = "wasm")]
-        Ok(Self { _private: () })
+        Ok(Self {
+            #[cfg(not(target_family = "wasm"))]
+            semaphore: Arc::new(tokio::sync::Semaphore::new(limit)),
+            #[cfg(target_family = "wasm")]
+            _private: (),
+        })
     }
 
     pub(crate) fn check_open(&self) -> Result<(), CandleError> {

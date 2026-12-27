@@ -10,7 +10,7 @@ use rig_core::completion::CompletionRequest;
 use rig_core::completion::options::FinalBody;
 use serde::Deserialize;
 
-use crate::CandleError;
+use crate::{CandleError, CandleFault};
 
 /// Sampling and length defaults used when a completion request does not override them.
 #[derive(Debug, Clone, PartialEq)]
@@ -66,7 +66,7 @@ pub(crate) fn effective_generation(
 ) -> Result<GenerationConfig, CandleError> {
     let overrides = params
         .deserialize::<RequestGenerationOverrides>()
-        .map_err(|error| CandleError::InvalidGeneration(error.to_string()))?;
+        .map_err(|error| CandleFault::InvalidGeneration.caused_by(error))?;
     // Missing keys inherit the defaults. Explicit null disables the cutoff.
     let generation = GenerationConfig {
         max_tokens: request.max_tokens.unwrap_or(defaults.max_tokens),
@@ -98,33 +98,27 @@ pub(crate) fn validate_generation(
     vocab_size: Option<usize>,
 ) -> Result<(), CandleError> {
     if generation.max_tokens == 0 {
-        return Err(CandleError::InvalidGeneration(
-            "max_tokens must be greater than zero".to_string(),
-        ));
+        return Err(CandleFault::InvalidGeneration.because("max_tokens must be greater than zero"));
     }
     if !generation.temperature.is_finite() || generation.temperature < 0.0 {
-        return Err(CandleError::InvalidGeneration(
-            "temperature must be finite and non-negative".to_string(),
-        ));
+        return Err(
+            CandleFault::InvalidGeneration.because("temperature must be finite and non-negative")
+        );
     }
     if let Some(top_k) = generation.top_k
         && (top_k == 0 || vocab_size.is_some_and(|size| top_k > size))
     {
-        return Err(CandleError::InvalidGeneration(
-            "top_k must be greater than zero and no larger than the vocabulary".to_string(),
-        ));
+        return Err(CandleFault::InvalidGeneration
+            .because("top_k must be greater than zero and no larger than the vocabulary"));
     }
     if let Some(top_p) = generation.top_p
         && !valid_top_p(top_p)
     {
-        return Err(CandleError::InvalidGeneration(
-            "top_p must be finite and in (0, 1]".to_string(),
-        ));
+        return Err(CandleFault::InvalidGeneration.because("top_p must be finite and in (0, 1]"));
     }
     if !generation.repeat_penalty.is_finite() || generation.repeat_penalty <= 0.0 {
-        return Err(CandleError::InvalidGeneration(
-            "repeat_penalty must be finite and greater than zero".to_string(),
-        ));
+        return Err(CandleFault::InvalidGeneration
+            .because("repeat_penalty must be finite and greater than zero"));
     }
     Ok(())
 }
@@ -134,15 +128,9 @@ pub(crate) fn effective_output_limit(
     requested_max_tokens: u64,
     context_limit: usize,
 ) -> Result<usize, CandleError> {
-    if prompt_tokens > context_limit {
-        return Err(CandleError::PromptTooLong {
-            prompt_tokens,
-            context_limit,
-        });
-    }
-    let remaining = context_limit - prompt_tokens;
+    let remaining = context_limit.saturating_sub(prompt_tokens);
     if remaining == 0 {
-        return Err(CandleError::NoGenerationCapacity {
+        return Err(CandleError::PromptTooLong {
             prompt_tokens,
             context_limit,
         });
@@ -185,14 +173,13 @@ pub(crate) fn decode_turn(
 ) -> Result<(String, Option<String>), CandleError> {
     let text = tokenizer
         .decode(generated, true)
-        .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?;
+        .map_err(|error| CandleFault::TokenizerDecoding.caused_by(error))?;
     let Some(prefix) = delivered else {
         return Ok((text, None));
     };
     let suffix = text.strip_prefix(prefix).ok_or_else(|| {
-        CandleError::TokenizerDecoding(
-            "incremental decoding did not match complete decoding".to_string(),
-        )
+        CandleFault::TokenizerDecoding
+            .because("incremental decoding did not match complete decoding")
     })?;
     let suffix = (!suffix.is_empty()).then(|| suffix.to_string());
     Ok((text, suffix))
@@ -273,13 +260,11 @@ impl Sampler {
             self.logits = logits
                 .to_dtype(DType::F32)
                 .and_then(|tensor| tensor.to_vec1::<f32>())
-                .map_err(|error| CandleError::Inference(error.to_string()))?;
+                .map_err(|error| CandleFault::Inference.caused_by(error))?;
         }
 
         if self.logits.is_empty() {
-            return Err(CandleError::Inference(
-                "model produced empty logits".to_string(),
-            ));
+            return Err(CandleFault::Inference.because("model produced empty logits"));
         }
 
         if apply_penalty {
@@ -360,9 +345,7 @@ fn probabilities(logits: &[f32]) -> impl Iterator<Item = (f32, u32)> + '_ {
 fn argmax(logits: &[f32]) -> Result<u32, CandleError> {
     let mut iter = logits.iter().enumerate();
     let Some((mut best_idx, &first)) = iter.next() else {
-        return Err(CandleError::Inference(
-            "model produced empty logits".to_string(),
-        ));
+        return Err(CandleFault::Inference.because("model produced empty logits"));
     };
     let mut best_val = first;
     for (idx, &val) in iter {
@@ -372,16 +355,14 @@ fn argmax(logits: &[f32]) -> Result<u32, CandleError> {
         }
     }
     u32::try_from(best_idx)
-        .map_err(|_| CandleError::Inference("sampled token id overflowed u32".to_string()))
+        .map_err(|_| CandleFault::Inference.because("sampled token id overflowed u32"))
 }
 
 /// Converts `logits` into normalized probabilities in place and returns their sum.
 fn softmax_in_place(logits: &mut [f32], temperature: f64) -> Result<f32, CandleError> {
     let max_logit = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
     if !max_logit.is_finite() {
-        return Err(CandleError::Inference(
-            "model produced non-finite logits".to_string(),
-        ));
+        return Err(CandleFault::Inference.because("model produced non-finite logits"));
     }
     let inv_temp = (1.0 / temperature) as f32;
     let mut sum = 0.0_f32;
@@ -392,9 +373,7 @@ fn softmax_in_place(logits: &mut [f32], temperature: f64) -> Result<f32, CandleE
         sum += prob;
     }
     if !(sum > 0.0 && sum.is_finite()) {
-        return Err(CandleError::Inference(
-            "softmax produced non-positive probability sum".to_string(),
-        ));
+        return Err(CandleFault::Inference.because("softmax produced non-positive probability sum"));
     }
     let inv_sum = 1.0 / sum;
     let mut norm_sum = 0.0_f32;
@@ -460,7 +439,7 @@ impl<'a, T: Clone> Lease<'a, T> {
 
     fn model(&mut self, family: &str) -> Result<&mut T, CandleError> {
         self.model.as_mut().ok_or_else(|| {
-            CandleError::Inference(format!("quantized {family} weights unavailable"))
+            CandleFault::Inference.because(format!("quantized {family} weights unavailable"))
         })
     }
 }
@@ -485,7 +464,7 @@ impl SessionWeights<'_> {
             Self::QuantizedQwen3(lease) => lease.model("Qwen3")?.forward(input, position),
         }
         .and_then(|tensor| tensor.squeeze(0))
-        .map_err(|error| CandleError::Inference(error.to_string()))
+        .map_err(|error| CandleFault::Inference.caused_by(error))
     }
 }
 
@@ -500,9 +479,7 @@ fn prepare_generation(
     let CandleRequest { request, params } = payload;
     // Hosted tools have no local form.
     if params.get("tools").is_some() {
-        return Err(CandleError::UnsupportedFeature(
-            "provider-native hosted tools".to_string(),
-        ));
+        return Err(CandleFault::UnsupportedFeature.because("provider-native hosted tools"));
     }
     let prompt = crate::protocol::render_prompt(request, loaded.profile.definition.protocol)?;
     let generation = effective_generation(
@@ -514,12 +491,12 @@ fn prepare_generation(
     let encoding = loaded
         .tokenizer
         .encode(prompt, false)
-        .map_err(|error| CandleError::TokenizerEncoding(error.to_string()))?;
+        .map_err(|error| CandleFault::TokenizerEncoding.caused_by(error))?;
     let prompt_ids = encoding.get_ids();
     if prompt_ids.is_empty() {
-        return Err(CandleError::TokenizerEncoding(
-            "the rendered prompt produced no tokens".to_string(),
-        ));
+        return Err(
+            CandleFault::TokenizerEncoding.because("the rendered prompt produced no tokens")
+        );
     }
     let max_tokens = effective_output_limit(
         prompt_ids.len(),
@@ -547,7 +524,7 @@ fn generate(
     let device = loaded.runtime.device();
     let input = Tensor::new(prompt_ids, device)
         .and_then(|tensor| tensor.unsqueeze(0))
-        .map_err(|error| CandleError::Inference(error.to_string()))?;
+        .map_err(|error| CandleFault::Inference.caused_by(error))?;
     let mut weights = match &loaded.model {
         LoadedWeights::Safetensors { model, base_cache } => {
             SessionWeights::Safetensors(model, base_cache.clone())
@@ -596,7 +573,7 @@ fn generate(
         let fragment = if let Some((stream, delivered)) = &mut decoder {
             let fragment = stream
                 .step(token)
-                .map_err(|error| CandleError::TokenizerDecoding(error.to_string()))?;
+                .map_err(|error| CandleFault::TokenizerDecoding.caused_by(error))?;
             if let Some(text) = &fragment {
                 delivered.push_str(text);
             }
@@ -610,7 +587,7 @@ fn generate(
         }
         check_cancellation(cancellation)?;
         let next = Tensor::from_slice(&[token], (1, 1), device)
-            .map_err(|error| CandleError::Inference(error.to_string()))?;
+            .map_err(|error| CandleFault::Inference.caused_by(error))?;
         logits = weights.forward(&next, prompt_tokens + generated_tokens - 1)?;
         deliver(fragment)?;
     };
@@ -720,9 +697,8 @@ fn emit_parsed_items(
                 emit(GenerationEvent::Reasoning(reasoning))?;
             }
             _ => {
-                return Err(CandleError::Inference(
-                    "text-only Qwen output parser produced non-text content".to_string(),
-                ));
+                return Err(CandleFault::Inference
+                    .because("text-only Qwen output parser produced non-text content"));
             }
         }
     }

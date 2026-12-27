@@ -42,9 +42,10 @@ impl Transport<Generation> for Scripted {
         let events = match self.0.lock() {
             Ok(mut events) => std::mem::take(&mut *events),
             Err(_) => {
-                return Opening::failed(ProviderError::Provider(
-                    "the script lock was poisoned".to_owned(),
-                ));
+                return Opening::failed(
+                    rig_core::test_utils::MockError::provider("the script lock was poisoned")
+                        .into(),
+                );
             }
         };
         Opening::ready(Opened::new(futures::stream::iter(
@@ -293,7 +294,7 @@ fn payload(request: CompletionRequest) -> Result<CandleRequest, CandleError> {
     use rig_core::wire::Wire as _;
     scripted()
         .encode(request, Mode::Unary)
-        .map_err(|error| CandleError::InvalidGeneration(error.to_string()))
+        .map_err(|error| CandleFault::InvalidGeneration.caused_by(error))
 }
 
 /// The generation settings `request` asks of a model with `defaults`.
@@ -395,19 +396,19 @@ fn rejects_empty_and_malformed_artifacts() -> Result<(), Box<dyn std::error::Err
     data.config = b"not json".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::Configuration(_))
+        Err(error) if error.fault() == Some(CandleFault::Configuration)
     ));
     let mut data = model_data()?;
     data.tokenizer = b"not json".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::TokenizerLoading(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidTokenizer)
     ));
     let mut data = model_data()?;
     data.weights = b"not safetensors".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
     Ok(())
 }
@@ -422,13 +423,12 @@ fn validates_tensor_shapes_dtypes_and_tied_embeddings()
         validate_checkpoint(&checkpoint_custom(true, tensor(&[7, 4]), true)?, &config)
             .err()
             .ok_or("expected shape error")?;
-    assert!(matches!(
-        shape_error,
-        CandleError::TensorShapeMismatch { tensor, expected, actual }
-            if tensor == "model.embed_tokens.weight"
-                && expected == vec![8, 4]
-                && actual == vec![7, 4]
-    ));
+    assert_eq!(shape_error.fault(), Some(CandleFault::InvalidCheckpoint));
+    assert!(
+        shape_error
+            .to_string()
+            .contains("tensor `model.embed_tokens.weight` has shape [7, 4], expected [8, 4]")
+    );
 
     let dtype_error = validate_checkpoint(
         &checkpoint_custom(true, tensor_with_dtype(&[8, 4], Dtype::U8), true)?,
@@ -436,11 +436,12 @@ fn validates_tensor_shapes_dtypes_and_tied_embeddings()
     )
     .err()
     .ok_or("expected dtype error")?;
-    assert!(matches!(
-        dtype_error,
-        CandleError::UnsupportedTensorDtype { tensor, dtype }
-            if tensor == "model.embed_tokens.weight" && dtype == "U8"
-    ));
+    assert_eq!(dtype_error.fault(), Some(CandleFault::InvalidCheckpoint));
+    assert!(
+        dtype_error
+            .to_string()
+            .contains("tensor `model.embed_tokens.weight` uses safetensors dtype `U8`")
+    );
     validate_checkpoint(
         &checkpoint_custom(true, tensor_with_dtype(&[8, 4], Dtype::F16), true)?,
         &config,
@@ -454,7 +455,9 @@ fn validates_tensor_shapes_dtypes_and_tied_embeddings()
             &checkpoint_custom(true, tensor(&[8, 4]), false)?,
             &config
         ),
-        Err(CandleError::MissingTensor(name)) if name == "lm_head.weight"
+        Err(error)
+            if error.fault() == Some(CandleFault::InvalidCheckpoint)
+                && error.to_string().contains("missing expected tensor `lm_head.weight`")
     ));
 
     let tied_config: LlamaConfig =
@@ -475,6 +478,14 @@ fn validates_tensor_shapes_dtypes_and_tied_embeddings()
     Ok(())
 }
 
+/// Whether `error` refuses the tokenizer over `token`, in the given words.
+fn names_token(error: &CandleError, words: &str, token: &str) -> bool {
+    let text = error.to_string();
+    error.fault() == Some(CandleFault::InvalidTokenizer)
+        && text.contains(words)
+        && text.contains(token)
+}
+
 #[test]
 fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -485,10 +496,8 @@ fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
     };
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::TokenizerVocabularyMismatch {
-            expected: 9,
-            actual: 8
-        })
+        Err(CandleError::ArtifactMismatch { artifact: "tokenizer.json", reason })
+            if reason == "vocabulary size 8 does not match config.vocab_size 9"
     ));
 
     let config: LlamaConfig = serde_json::from_slice(&tiny_config())?;
@@ -498,23 +507,23 @@ fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
     let tokenizer = Tokenizer::from_bytes(tiny_tokenizer_with_end_header("<other>", true)?)?;
     assert!(matches!(
         validate_tokenizer(&config, &tokenizer, llama),
-        Err(CandleError::MissingSpecialToken { token: END_HEADER })
+        Err(error) if names_token(&error, "missing", END_HEADER)
     ));
     let tokenizer = Tokenizer::from_bytes(tiny_tokenizer_with_end_header(END_HEADER, false)?)?;
     assert!(matches!(
         validate_tokenizer(&config, &tokenizer, llama),
-        Err(CandleError::SpecialTokenNotMarked { token: END_HEADER })
+        Err(error) if names_token(&error, "must be registered", END_HEADER)
     ));
 
     let tokenizer = Tokenizer::from_bytes(tiny_smollm2_tokenizer(false, true)?)?;
     assert!(matches!(
         validate_tokenizer(&config, &tokenizer, smollm2),
-        Err(CandleError::MissingSpecialToken { token: IM_END })
+        Err(error) if names_token(&error, "missing", IM_END)
     ));
     let tokenizer = Tokenizer::from_bytes(tiny_smollm2_tokenizer(true, false)?)?;
     assert!(matches!(
         validate_tokenizer(&config, &tokenizer, smollm2),
-        Err(CandleError::SpecialTokenNotMarked { token: IM_END })
+        Err(error) if names_token(&error, "must be registered", IM_END)
     ));
 
     let data = ModelData {
@@ -524,7 +533,8 @@ fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
     };
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::TokenIdOutOfRange { token, id: 8, .. }) if token == "bos_token_id"
+        Err(CandleError::ArtifactMismatch { artifact: "bos_token_id", reason })
+            if reason.starts_with("token ID 8 ")
     ));
     let data = ModelData {
         config: config_with("eos_token_id", serde_json::json!([1, 9]))?,
@@ -533,7 +543,8 @@ fn validates_tokenizer_vocabulary_special_tokens_and_configured_ids()
     };
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::TokenIdOutOfRange { token, id: 9, .. }) if token == "eos_token_id"
+        Err(CandleError::ArtifactMismatch { artifact: "eos_token_id", reason })
+            if reason.starts_with("token ID 9 ")
     ));
     for (field, value) in [("bos_token_id", 7.into()), ("eos_token_id", 3.into())] {
         let data = ModelData {
@@ -675,7 +686,7 @@ fn context_limit_boundaries_clamp_before_narrowing() {
     ));
     assert!(matches!(
         effective_output_limit(8, 1, 8),
-        Err(CandleError::NoGenerationCapacity {
+        Err(CandleError::PromptTooLong {
             prompt_tokens: 8,
             context_limit: 8
         })
@@ -783,7 +794,7 @@ fn typed_gguf_and_family_errors_preserve_the_failure_kind()
 
     assert!(matches!(
         CandleModel::from_gguf(model_data()?),
-        Err(CandleError::UnsupportedModelFamily(_))
+        Err(error) if error.fault() == Some(CandleFault::UnsupportedModelFamily)
     ));
     Ok(())
 }
@@ -819,8 +830,10 @@ fn gguf_metadata_shapes_and_tensor_encodings_are_validated_before_loading()
     );
     assert!(matches!(
         validate_gguf_tensors(&content, &config, definition),
-        Err(CandleError::InvalidQuantizedCheckpoint(message))
-            if message.contains("token_embd.weight") && message.contains("expected")
+        Err(error)
+            if error.fault() == Some(CandleFault::InvalidQuantizedCheckpoint)
+                && error.to_string().contains("token_embd.weight")
+                && error.to_string().contains("expected")
     ));
 
     content
@@ -830,8 +843,9 @@ fn gguf_metadata_shapes_and_tensor_encodings_are_validated_before_loading()
         .ggml_dtype = GgmlDType::Q2K;
     assert!(matches!(
         validate_gguf_tensors(&content, &config, definition),
-        Err(CandleError::UnsupportedQuantization(message))
-            if message.contains("token_embd.weight")
+        Err(error)
+            if error.fault() == Some(CandleFault::UnsupportedQuantization)
+                && error.to_string().contains("token_embd.weight")
     ));
     Ok(())
 }
@@ -891,7 +905,7 @@ fn incremental_decoder_waits_for_complete_unicode_bytes()
     assert_eq!(suffix.as_deref(), Some("é"));
     assert!(matches!(
         decode_turn(&tokenizer, &[1, 2], Some("e")),
-        Err(CandleError::TokenizerDecoding(_))
+        Err(error) if error.fault() == Some(CandleFault::TokenizerDecoding)
     ));
     Ok(())
 }
@@ -926,7 +940,7 @@ fn qwen3_4b_configuration_is_exactly_scoped() -> Result<(), CandleError> {
             "attention_bias":false
         }"#,
     )
-    .map_err(|error| CandleError::Configuration(error.to_string()))?;
+    .map_err(|error| CandleFault::Configuration.caused_by(error))?;
     let definition = definition_for(ConversationProtocol::Qwen3, ArtifactFormat::Gguf)?;
     validate_qwen3_config(&config, definition)?;
     let empty = gguf_file::Content {
@@ -937,13 +951,15 @@ fn qwen3_4b_configuration_is_exactly_scoped() -> Result<(), CandleError> {
     };
     assert!(matches!(
         validate_qwen3_gguf_tensors(&empty, &config, definition),
-        Err(CandleError::InvalidQuantizedCheckpoint(reason)) if reason.contains("expected exactly 398")
+        Err(error)
+            if error.fault() == Some(CandleFault::InvalidQuantizedCheckpoint)
+                && error.to_string().contains("expected exactly 398")
     ));
 
     config.model_type = "qwen2".to_string();
     assert!(matches!(
         validate_qwen3_config(&config, definition),
-        Err(CandleError::UnsupportedModelFamily(_))
+        Err(error) if error.fault() == Some(CandleFault::UnsupportedModelFamily)
     ));
     config.model_type = "qwen3".to_string();
     let changes: [fn(&mut Qwen3Config); 4] = [
@@ -1182,7 +1198,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .max_tokens(0)
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
     assert!(matches!(
         CandleModel::builder(ModelData {
@@ -1192,7 +1208,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .temperature(f64::INFINITY)
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
     assert!(matches!(
         CandleModel::builder(ModelData {
@@ -1202,7 +1218,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .top_p(Some(0.0))
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
     assert!(matches!(
         CandleModel::builder(ModelData {
@@ -1212,7 +1228,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .repeat_penalty(0.0)
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
 }
 
@@ -1252,9 +1268,9 @@ fn rejects_unsupported_request_features() -> Result<(), Box<dyn std::error::Erro
         }
         .into(),
     );
-    assert!(
-        matches!(render_prompt(&tools), Err(CandleError::UnsupportedFeature(feature)) if feature.contains("Qwen3"))
-    );
+    assert!(matches!(render_prompt(&tools), Err(error)
+            if error.fault() == Some(CandleFault::UnsupportedFeature)
+                && error.to_string().contains("Qwen3")));
 
     let mut choice = request(vec![Message::user("hello")]);
     choice.tool_choice = Some(ToolChoice::Auto);

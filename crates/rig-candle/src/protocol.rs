@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::profile::{
     BEGIN_OF_TEXT, END_OF_TURN, IM_END, IM_START, SMOLLM2_DEFAULT_SYSTEM_PROMPT, START_HEADER,
 };
-use crate::{CandleError, ConversationProtocol};
+use crate::{CandleError, CandleFault, ConversationProtocol};
 
 const TOOL_CALL_START: &str = "<tool_call>";
 const TOOL_CALL_END: &str = "</tool_call>";
@@ -47,22 +47,19 @@ pub(crate) fn render_prompt(
     protocol: ConversationProtocol,
 ) -> Result<String, CandleError> {
     if request.output_schema.is_some() {
-        return Err(CandleError::UnsupportedFeature(
-            "direct output_schema requires constrained decoding; use Rig's tool output mode"
-                .to_string(),
+        return Err(CandleFault::UnsupportedFeature.because(
+            "direct output_schema requires constrained decoding; use Rig's tool output mode",
         ));
     }
     validate_protocol_inputs(request, protocol)?;
     if !protocol.accepts_tools() {
         if !request.tools.is_empty() {
-            return Err(CandleError::UnsupportedFeature(
-                "tools require the Qwen3 conversation protocol".to_string(),
-            ));
+            return Err(CandleFault::UnsupportedFeature
+                .because("tools require the Qwen3 conversation protocol"));
         }
         if request.tool_choice.is_some() {
-            return Err(CandleError::UnsupportedFeature(
-                "tool_choice requires the Qwen3 conversation protocol".to_string(),
-            ));
+            return Err(CandleFault::UnsupportedFeature
+                .because("tool_choice requires the Qwen3 conversation protocol"));
         }
     }
     let messages = &request.chat_history;
@@ -137,15 +134,7 @@ fn validate_protocol_inputs(
     };
     for tool in &request.tools {
         check(&tool.description, "tool description")?;
-        check(
-            &serde_json::to_string(&tool.parameters).map_err(|error| {
-                CandleError::InvalidToolDefinition {
-                    tool: tool.name.to_string(),
-                    reason: format!("parameters cannot be serialized: {error}"),
-                }
-            })?,
-            "tool schema",
-        )?;
+        check(&tool.parameters.to_string(), "tool schema")?;
     }
     for message in request.chat_history.iter() {
         match &**message {
@@ -165,11 +154,7 @@ fn validate_protocol_inputs(
                             check(&call.function.name, "historical tool name")?;
                             check(
                                 &serde_json::to_string(&call.function.arguments).map_err(
-                                    |error| {
-                                        CandleError::MalformedToolCall(format!(
-                                            "historical arguments cannot be serialized: {error}"
-                                        ))
-                                    },
+                                    |error| CandleFault::MalformedToolCall.caused_by(error),
                                 )?,
                                 "historical tool arguments",
                             )?;
@@ -190,14 +175,9 @@ fn validate_protocol_inputs(
                                     ToolResultContent::Text(text) => {
                                         check(&text.text, "tool result")?;
                                     }
-                                    ToolResultContent::Json { value } => check(
-                                        &serde_json::to_string(value).map_err(|_| {
-                                            CandleError::UnsupportedPromptContent(
-                                                "unserializable JSON tool result",
-                                            )
-                                        })?,
-                                        "JSON tool result",
-                                    )?,
+                                    ToolResultContent::Json { value } => {
+                                        check(&value.to_string(), "JSON tool result")?;
+                                    }
                                     ToolResultContent::Image(_) => {}
                                 }
                             }
@@ -247,27 +227,25 @@ fn selected_tools(
         ToolChoice::None | ToolChoice::Auto => None,
         ToolChoice::Required => {
             if request.tools.is_empty() {
-                return Err(CandleError::ToolChoiceViolation(
-                    "required tool choice was requested without any tools".to_string(),
-                ));
+                return Err(CandleFault::ToolChoiceViolation
+                    .because("required tool choice was requested without any tools"));
             }
             None
         }
         ToolChoice::Specific { function_names } => {
             if function_names.is_empty() {
-                return Err(CandleError::ToolChoiceViolation(
-                    "specific tool choice must contain at least one function name".to_string(),
-                ));
+                return Err(CandleFault::ToolChoiceViolation
+                    .because("specific tool choice must contain at least one function name"));
             }
             let mut requested = HashSet::new();
             for name in function_names {
                 if !requested.insert(name.as_str()) {
-                    return Err(CandleError::ToolChoiceViolation(format!(
+                    return Err(CandleFault::ToolChoiceViolation.because(format!(
                         "specific tool choice contains duplicate function `{name}`"
                     )));
                 }
                 if !request.tools.iter().any(|tool| tool.name == *name) {
-                    return Err(CandleError::ToolChoiceViolation(format!(
+                    return Err(CandleFault::ToolChoiceViolation.because(format!(
                         "specific tool `{name}` is not present in the request"
                     )));
                 }
@@ -322,7 +300,7 @@ fn validate_tool_definition(tool: &ToolDefinition) -> Result<(), CandleError> {
 }
 
 fn unsupported_user_content(item: &UserContent) -> CandleError {
-    CandleError::UnsupportedPromptContent(match item {
+    CandleFault::UnsupportedPromptContent.because(match item {
         UserContent::Text(_) => "text content",
         UserContent::ToolResult(_) => "tool results",
         UserContent::Image(_) => "image content",
@@ -333,7 +311,7 @@ fn unsupported_user_content(item: &UserContent) -> CandleError {
 }
 
 fn unsupported_assistant_content(item: &AssistantContent, image: &'static str) -> CandleError {
-    CandleError::UnsupportedPromptContent(match item {
+    CandleFault::UnsupportedPromptContent.because(match item {
         AssistantContent::ToolCall(_) => "tool calls",
         AssistantContent::Reasoning(_) => "structured reasoning",
         AssistantContent::Image(_) => image,
@@ -416,12 +394,10 @@ fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
                     parameters: &tool.parameters,
                 },
             };
-            rendered.push_str(&serde_json::to_string(&definition).map_err(|error| {
-                CandleError::InvalidToolDefinition {
-                    tool: tool.name.to_string(),
-                    reason: format!("definition cannot be serialized: {error}"),
-                }
-            })?);
+            rendered.push_str(
+                &serde_json::to_string(&definition)
+                    .map_err(|error| CandleFault::UnsupportedFeature.caused_by(error))?,
+            );
         }
         rendered.push_str(QWEN_TOOLS_SUFFIX);
         if requires_call(request) {
@@ -462,7 +438,7 @@ fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
                         }
                         AssistantContent::ToolCall(call) => {
                             if !unresolved.insert(&call.id) {
-                                return Err(CandleError::MalformedToolCall(format!(
+                                return Err(CandleFault::MalformedToolCall.because(format!(
                                     "duplicate historical tool-call ID `{}`",
                                     call.id
                                 )));
@@ -477,11 +453,7 @@ fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
                             rendered.push_str(TOOL_CALL_START);
                             rendered.push('\n');
                             rendered.push_str(&serde_json::to_string(&envelope).map_err(
-                                |error| {
-                                    CandleError::MalformedToolCall(format!(
-                                        "historical tool call cannot be serialized: {error}"
-                                    ))
-                                },
+                                |error| CandleFault::MalformedToolCall.caused_by(error),
                             )?);
                             rendered.push('\n');
                             rendered.push_str(TOOL_CALL_END);
@@ -514,9 +486,10 @@ fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
                         }
                         UserContent::ToolResult(result) => {
                             if !unresolved.remove(&result.call) {
-                                return Err(CandleError::UnmatchedToolResult {
-                                    result_id: result.call.to_string(),
-                                });
+                                return Err(CandleFault::MalformedToolCall.because(format!(
+                                    "tool result `{}` does not match a preceding unresolved tool call",
+                                    result.call
+                                )));
                             }
                             if in_results {
                                 rendered.push('\n');
@@ -533,7 +506,7 @@ fn render_qwen3(request: &CompletionRequest) -> Result<String, CandleError> {
         }
     }
     if let Some(call_id) = unresolved.iter().next() {
-        return Err(CandleError::MalformedToolCall(format!(
+        return Err(CandleFault::MalformedToolCall.because(format!(
             "historical tool call `{call_id}` has no correlated tool result"
         )));
     }
@@ -555,17 +528,9 @@ fn write_tool_response(
         }
         match item {
             ToolResultContent::Text(value) => rendered.push_str(&value.text),
-            ToolResultContent::Json { value } => {
-                rendered.push_str(&serde_json::to_string(value).map_err(|error| {
-                    CandleError::UnsupportedPromptContent(if error.is_io() {
-                        "unserializable JSON tool result"
-                    } else {
-                        "invalid JSON tool result"
-                    })
-                })?);
-            }
+            ToolResultContent::Json { value } => rendered.push_str(&value.to_string()),
             ToolResultContent::Image(_) => {
-                return Err(CandleError::UnsupportedPromptContent("image tool results"));
+                return Err(CandleFault::UnsupportedPromptContent.because("image tool results"));
             }
         }
     }
@@ -584,7 +549,7 @@ fn parse_qwen3_assistant(
 
     if let Some(thinking) = remaining.strip_prefix(THINK_START) {
         let (reasoning, rest) = thinking.split_once(THINK_END).ok_or_else(|| {
-            CandleError::MalformedToolCall("unterminated `<think>` reasoning block".to_string())
+            CandleFault::MalformedToolCall.because("unterminated `<think>` reasoning block")
         })?;
         let reasoning = reasoning.trim();
         if !reasoning.is_empty() {
@@ -592,61 +557,57 @@ fn parse_qwen3_assistant(
         }
         remaining = rest.trim_start();
     } else if remaining.contains(THINK_END) {
-        return Err(CandleError::MalformedToolCall(
-            "encountered `</think>` without a leading `<think>` block".to_string(),
-        ));
+        return Err(CandleFault::MalformedToolCall
+            .because("encountered `</think>` without a leading `<think>` block"));
     }
     if remaining.contains("<tool-call") || remaining.contains("</tool-call") {
-        return Err(CandleError::MalformedToolCall(
-            "encountered unsupported `<tool-call>` delimiter; expected `<tool_call>`".to_string(),
-        ));
+        return Err(CandleFault::MalformedToolCall
+            .because("encountered unsupported `<tool-call>` delimiter; expected `<tool_call>`"));
     }
     if remaining.contains(THINK_START) || remaining.contains(THINK_END) {
-        return Err(CandleError::MalformedToolCall(
-            "reasoning blocks are only valid once at the beginning of a Qwen3 turn".to_string(),
-        ));
+        return Err(CandleFault::MalformedToolCall
+            .because("reasoning blocks are only valid once at the beginning of a Qwen3 turn"));
     }
 
     let mut seen_ids = HashSet::new();
     let mut tool_calls = 0usize;
     while let Some((before, after_start)) = remaining.split_once(TOOL_CALL_START) {
         if before.contains(TOOL_CALL_END) {
-            return Err(CandleError::MalformedToolCall(
-                "encountered `</tool_call>` before `<tool_call>`".to_string(),
-            ));
+            return Err(CandleFault::MalformedToolCall
+                .because("encountered `</tool_call>` before `<tool_call>`"));
         }
         push_text(&mut items, before)?;
         let (body, rest) = after_start.split_once(TOOL_CALL_END).ok_or_else(|| {
-            CandleError::MalformedToolCall("unterminated `<tool_call>` block".to_string())
+            CandleFault::MalformedToolCall.because("unterminated `<tool_call>` block")
         })?;
         let body = body.trim();
         if body.contains(TOOL_CALL_START) {
-            return Err(CandleError::MalformedToolCall(
-                "nested `<tool_call>` blocks are invalid".to_string(),
-            ));
+            return Err(
+                CandleFault::MalformedToolCall.because("nested `<tool_call>` blocks are invalid")
+            );
         }
-        let envelope: QwenToolCallEnvelope = serde_json::from_str(body).map_err(|error| {
-            CandleError::MalformedToolCall(format!("invalid JSON envelope: {error}"))
-        })?;
+        let envelope: QwenToolCallEnvelope =
+            serde_json::from_str(body).map_err(|error| CandleError::Failed {
+                fault: CandleFault::MalformedToolCall,
+                detail: format!("invalid JSON envelope: {error}").into(),
+                cause: Some(Arc::new(error.into())),
+            })?;
         if envelope.name.is_empty() {
-            return Err(CandleError::MalformedToolCall(
-                "tool name must not be empty".to_string(),
-            ));
+            return Err(CandleFault::MalformedToolCall.because("tool name must not be empty"));
         }
         if !envelope.arguments.is_object() {
-            return Err(CandleError::MalformedToolCall(
-                "tool arguments must be a JSON object".to_string(),
-            ));
+            return Err(
+                CandleFault::MalformedToolCall.because("tool arguments must be a JSON object")
+            );
         }
         if let Some(id) = &envelope.id
             && (id.is_empty() || !seen_ids.insert(id.clone()))
         {
-            return Err(CandleError::MalformedToolCall(format!(
-                "duplicate or empty tool-call ID `{id}`"
-            )));
+            return Err(CandleFault::MalformedToolCall
+                .because(format!("duplicate or empty tool-call ID `{id}`")));
         }
         let name = ToolName::new(envelope.name)
-            .map_err(|error| CandleError::MalformedToolCall(error.to_string()))?;
+            .map_err(|error| CandleFault::MalformedToolCall.caused_by(error))?;
         // Rig issues an id for an id-less envelope.
         items.push(AssistantContent::ToolCall(ToolCall::from_wire(
             envelope.id.unwrap_or_default(),
@@ -656,16 +617,14 @@ fn parse_qwen3_assistant(
         remaining = rest.trim_start();
     }
     if remaining.contains(TOOL_CALL_END) {
-        return Err(CandleError::MalformedToolCall(
-            "encountered `</tool_call>` without `<tool_call>`".to_string(),
-        ));
+        return Err(CandleFault::MalformedToolCall
+            .because("encountered `</tool_call>` without `<tool_call>`"));
     }
     push_text(&mut items, remaining)?;
 
     if requires_call(request) && tool_calls == 0 {
-        return Err(CandleError::ToolChoiceViolation(
-            "the model returned no tool call for a required/specific choice".to_string(),
-        ));
+        return Err(CandleFault::ToolChoiceViolation
+            .because("the model returned no tool call for a required/specific choice"));
     }
     // Duplicate visible text only after validation. Each separator belongs to
     // the emitted block as well as the final response.
@@ -694,7 +653,7 @@ fn push_text(items: &mut Vec<AssistantContent>, text: &str) -> Result<(), Candle
         TOOL_RESPONSE_END,
     ] {
         if text.contains(marker) {
-            return Err(CandleError::MalformedToolCall(format!(
+            return Err(CandleFault::MalformedToolCall.because(format!(
                 "generated visible text contains reserved protocol marker `{marker}`"
             )));
         }

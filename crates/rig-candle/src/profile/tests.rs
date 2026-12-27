@@ -62,18 +62,18 @@ fn supported_profiles_centralize_backend_format_and_context() -> Result<(), Cand
 fn profiles_reject_unsupported_artifact_combinations_and_empty_stops() {
     assert!(matches!(
         definition_for(ConversationProtocol::SmolLm2, ArtifactFormat::Safetensors),
-        Err(CandleError::UnsupportedModelFamily(_))
+        Err(error) if error.fault() == Some(CandleFault::UnsupportedModelFamily)
     ));
     assert!(matches!(
         definition_for(ConversationProtocol::Qwen3, ArtifactFormat::Safetensors),
-        Err(CandleError::UnsupportedModelFamily(_))
+        Err(error) if error.fault() == Some(CandleFault::UnsupportedModelFamily)
     ));
     assert!(matches!(
         definition_for(ConversationProtocol::Llama3, ArtifactFormat::Gguf),
-        Err(CandleError::UnsupportedModelFamily(_))
+        Err(error) if error.fault() == Some(CandleFault::UnsupportedModelFamily)
     ));
     assert!(matches!(
         ValidatedProfile::new(&LLAMA3_PROFILE, 8, 16, HashSet::new()),
-        Err(CandleError::MissingStopToken)
+        Err(error) if error.fault() == Some(CandleFault::InvalidTokenizer)
     ));
 }

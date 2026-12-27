@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use candle_core::quantized::GgmlDType;
 use serde::{Deserialize, Serialize};
 
-use crate::CandleError;
+use crate::{CandleError, CandleFault};
 
 pub(crate) const BEGIN_OF_TEXT: &str = "<|begin_of_text|>";
 pub(crate) const START_HEADER: &str = "<|start_header_id|>";
@@ -213,7 +213,8 @@ impl ValidatedProfile {
         stop_tokens: HashSet<u32>,
     ) -> Result<Self, CandleError> {
         if stop_tokens.is_empty() {
-            return Err(CandleError::MissingStopToken);
+            return Err(CandleFault::InvalidTokenizer
+                .because("unable to determine a valid EOS or model end-of-turn token"));
         }
         let context_limit = definition
             .context_limit_cap
@@ -252,7 +253,7 @@ pub(crate) fn definition_for(
 ) -> Result<&'static ProfileDefinition, CandleError> {
     let definition = protocol.definition();
     if definition.artifact_format != artifact_format {
-        return Err(CandleError::UnsupportedModelFamily(format!(
+        return Err(CandleFault::UnsupportedModelFamily.because(format!(
             "{} requires {:?} artifacts",
             definition.name, definition.artifact_format
         )));
@@ -260,16 +261,21 @@ pub(crate) fn definition_for(
     Ok(definition)
 }
 
+pub(crate) fn missing_special_token(token: &str) -> CandleError {
+    CandleFault::InvalidTokenizer.because(format!(
+        "missing required prompt-format special token `{token}`"
+    ))
+}
+
 pub(crate) fn validate_token_id(
-    token: &str,
+    token: &'static str,
     id: u32,
     vocab_size: usize,
 ) -> Result<(), CandleError> {
     if (id as usize) >= vocab_size {
-        return Err(CandleError::TokenIdOutOfRange {
-            token: token.to_string(),
-            id,
-            vocab_size,
+        return Err(CandleError::ArtifactMismatch {
+            artifact: token,
+            reason: format!("token ID {id} is outside vocabulary size {vocab_size}"),
         });
     }
     Ok(())
@@ -297,21 +303,25 @@ pub(crate) fn validate_tokenizer_requirements(
         TokenizerVocabulary::Exact(_) if actual_vocabulary <= vocab_size => {}
         TokenizerVocabulary::ModelCapacity if actual_vocabulary == vocab_size => {}
         _ => {
-            return Err(CandleError::TokenizerVocabularyMismatch {
-                expected: vocab_size,
-                actual: actual_vocabulary,
+            return Err(CandleError::ArtifactMismatch {
+                artifact: "tokenizer.json",
+                reason: format!(
+                    "vocabulary size {actual_vocabulary} does not match config.vocab_size {vocab_size}"
+                ),
             });
         }
     }
     let token_id = |token: &'static str| {
         tokenizer
             .token_to_id(token)
-            .ok_or(CandleError::MissingSpecialToken { token })
+            .ok_or_else(|| missing_special_token(token))
     };
     for &token in definition.tokenizer_tokens {
         validate_token_id(token, token_id(token)?, vocab_size)?;
         if !tokenizer.get_added_vocabulary().is_special_token(token) {
-            return Err(CandleError::SpecialTokenNotMarked { token });
+            return Err(CandleFault::InvalidTokenizer.because(format!(
+                "token `{token}` must be registered as a special token"
+            )));
         }
     }
     let start_id = token_id(definition.start_token)?;

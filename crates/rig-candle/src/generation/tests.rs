@@ -12,7 +12,7 @@ fn parsed_missing_ids_keep_their_identity_and_provenance_through_stream_emission
     let mut emitted = Vec::new();
     emit_parsed_items(parsed.items, |event| {
         let GenerationEvent::ToolCall(call) = event else {
-            return Err(CandleError::Inference("expected only tool calls".into()));
+            return Err(CandleFault::Inference.because("expected only tool calls"));
         };
         emitted.push(rig_core::message::AssistantContent::ToolCall(call));
         Ok(())

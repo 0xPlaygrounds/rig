@@ -27,16 +27,16 @@ use candle_nn::VarBuilder;
 use candle_transformers::object_detection::{Bbox, non_maximum_suppression};
 use rig_core::Model;
 use rig_core::driver::{Exchange, Local, Opened, Opening, Step, Transport};
-use rig_core::error::ProviderError;
+use rig_core::error::{ProviderError, ResponseFault};
 use rig_core::wire::{Call, Fold, Free, Operation, Reply};
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
 
-use crate::CandleError;
 #[cfg(not(target_family = "wasm"))]
 use crate::runtime::spawn_stream;
 use crate::runtime::{CancellationSignal, ConcurrencyGate, RuntimeDevice, check_cancellation};
 use crate::types::PROVIDER_NAME;
+use crate::{CandleError, CandleFault};
 use network::{Multiples, YoloV8Pose};
 
 /// Estimating the poses of the people in a sequence of frames.
@@ -109,13 +109,13 @@ impl ImageFrame {
     /// exactly three bytes per pixel.
     pub fn from_rgb8(width: u32, height: u32, pixels: Vec<u8>) -> Result<Self, CandleError> {
         if width == 0 || height == 0 || width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE {
-            return Err(CandleError::InvalidImage(format!(
+            return Err(CandleFault::InvalidImage.because(format!(
                 "a {width}x{height} frame is outside 1..={MAX_FRAME_SIDE} pixels per side"
             )));
         }
         let expected = u64::from(width) * u64::from(height) * 3;
         if pixels.len() as u64 != expected {
-            return Err(CandleError::InvalidImage(format!(
+            return Err(CandleFault::InvalidImage.because(format!(
                 "a {width}x{height} RGB frame holds {expected} bytes, not {}",
                 pixels.len()
             )));
@@ -296,10 +296,13 @@ impl Fold<PoseEstimation> for PoseFold {
     fn absorb(&mut self, event: &FramePoses) -> Result<(), ProviderError> {
         let next = self.track.frames.len();
         if event.frame != next {
-            return Err(ProviderError::Response(format!(
-                "pose estimation answered frame {} where frame {next} was due",
-                event.frame
-            )));
+            return Err(ProviderError::response(
+                ResponseFault::OutOfOrder,
+                format!(
+                    "pose estimation answered frame {} where frame {next} was due",
+                    event.frame
+                ),
+            ));
         }
         self.track.frames.push(event.clone());
         Ok(())
@@ -308,10 +311,13 @@ impl Fold<PoseEstimation> for PoseFold {
     fn finish(self, _end: (), _reply: Reply) -> Result<PoseTrack, ProviderError> {
         let answered = self.track.frames.len();
         if answered != self.expected {
-            return Err(ProviderError::Response(format!(
-                "pose estimation ended after {answered} of {} frames",
-                self.expected
-            )));
+            return Err(ProviderError::response(
+                ResponseFault::Mismatch,
+                format!(
+                    "pose estimation ended after {answered} of {} frames",
+                    self.expected
+                ),
+            ));
         }
         Ok(self.track)
     }
@@ -405,7 +411,7 @@ impl PoseSettings {
             || self.input_size > 2048
             || !self.input_size.is_multiple_of(STRIDE)
         {
-            return Err(CandleError::InvalidPoseSetting(format!(
+            return Err(CandleFault::InvalidPoseSetting.because(format!(
                 "input_size {} must be a multiple of {STRIDE} from {STRIDE} to 2048",
                 self.input_size
             )));
@@ -415,9 +421,8 @@ impl PoseSettings {
             ("iou_threshold", self.iou_threshold),
         ] {
             if !(0.0..=1.0).contains(&value) {
-                return Err(CandleError::InvalidPoseSetting(format!(
-                    "{name} {value} must be from 0 to 1"
-                )));
+                return Err(CandleFault::InvalidPoseSetting
+                    .because(format!("{name} {value} must be from 0 to 1")));
             }
         }
         Ok(())
@@ -532,9 +537,9 @@ impl CandlePoseModelBuilder {
         let size = detect_size(&self.weights)?;
         let runtime = RuntimeDevice::cpu();
         let vb = VarBuilder::from_slice_safetensors(&self.weights, DType::F32, runtime.device())
-            .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
+            .map_err(|error| CandleFault::InvalidCheckpoint.caused_by(error))?;
         let network = YoloV8Pose::load(vb, size.multiples())
-            .map_err(|error| CandleError::ModelLoading(error.to_string()))?;
+            .map_err(|error| CandleFault::ModelLoading.caused_by(error))?;
         Ok(CandlePoseModel {
             state: Arc::new(LoadedPose {
                 network,
@@ -552,7 +557,7 @@ impl CandlePoseModelBuilder {
     pub async fn build_async(self) -> Result<CandlePoseModel, CandleError> {
         tokio::task::spawn_blocking(move || self.build())
             .await
-            .map_err(|error| CandleError::BlockingTaskJoin(error.to_string()))?
+            .map_err(|error| CandleFault::BlockingTask.caused_by(error))?
     }
 }
 
@@ -565,27 +570,25 @@ fn detect_size(weights: &[u8]) -> Result<PoseModelSize, CandleError> {
         });
     }
     let tensors = SafeTensors::deserialize(weights)
-        .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
+        .map_err(|error| CandleFault::InvalidCheckpoint.caused_by(error))?;
     let leading = |name: &str| -> Result<usize, CandleError> {
+        let invalid = |detail| CandleFault::InvalidCheckpoint.because(detail);
         let tensor = tensors
             .tensor(name)
-            .map_err(|_| CandleError::MissingTensor(name.to_owned()))?;
-        tensor
-            .shape()
-            .first()
-            .copied()
-            .ok_or_else(|| CandleError::InvalidCheckpoint(format!("`{name}` is a scalar")))
+            .map_err(|_| invalid(format!("missing expected tensor `{name}`")))?;
+        let leading = tensor.shape().first().copied();
+        leading.ok_or_else(|| invalid(format!("`{name}` is a scalar")))
     };
     let stem = leading(STEM_TENSOR)?;
     let size = PoseModelSize::from_stem(stem).ok_or_else(|| {
-        CandleError::InvalidCheckpoint(format!(
+        CandleFault::InvalidCheckpoint.because(format!(
             "`{STEM_TENSOR}` has {stem} channels, which no YOLOv8 size has"
         ))
     })?;
     let keypoints = leading(KEYPOINT_TENSOR)?;
     let classes = leading(CLASS_TENSOR)?;
     if keypoints != KEYPOINT_VALUES || classes != 1 {
-        return Err(CandleError::InvalidCheckpoint(format!(
+        return Err(CandleFault::InvalidCheckpoint.because(format!(
             "a YOLOv8 pose checkpoint predicts one class and {KEYPOINT_VALUES} keypoint values; \
              this one predicts {classes} and {keypoints}"
         )));
@@ -599,7 +602,9 @@ impl Transport<Local<PoseEstimation>> for CandlePoseModel {
     fn send(&self, request: PoseRequest, _exchange: Exchange) -> Opening<Step<PoseEstimation>> {
         if request.frames.is_empty() {
             return Opening::failed(
-                CandleError::InvalidImage("a pose request needs at least one frame".into()).into(),
+                CandleFault::InvalidImage
+                    .because("a pose request needs at least one frame")
+                    .into(),
             );
         }
         if let Err(error) = self.state.concurrency.check_open() {
@@ -650,7 +655,7 @@ impl LoadedPose {
             let started = web_time::Instant::now();
             let people = self
                 .estimate(&image)
-                .map_err(|error| CandleError::Inference(error.to_string()))?;
+                .map_err(|error| CandleFault::Inference.caused_by(error))?;
             emit(Step::Event(FramePoses {
                 frame,
                 frames,

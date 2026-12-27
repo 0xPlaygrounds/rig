@@ -6,11 +6,11 @@ use safetensors::{Dtype as SafeDtype, SafeTensors};
 use serde::Deserialize;
 use tokenizers::Tokenizer;
 
-use crate::CandleError;
 use crate::profile::{
-    ArtifactFormat, ConversationProtocol, ProfileDefinition, ValidatedProfile, validate_token_id,
-    validate_tokenizer_requirements,
+    ArtifactFormat, ConversationProtocol, ProfileDefinition, ValidatedProfile,
+    missing_special_token, validate_token_id, validate_tokenizer_requirements,
 };
+use crate::{CandleError, CandleFault};
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Qwen3Config {
@@ -179,7 +179,7 @@ pub(crate) fn validate_llama_profile(
             .any(|name| name == expected.architecture)
     };
     if !model_matches || !architecture_matches {
-        return Err(CandleError::UnsupportedModelFamily(format!(
+        return Err(CandleFault::UnsupportedModelFamily.because(format!(
             "{} requires model_type `{}` and architecture `{}`",
             definition.name, expected.model_type, expected.architecture
         )));
@@ -226,9 +226,8 @@ pub(crate) fn validate_qwen3_config(
             .iter()
             .any(|architecture| architecture == definition.config_identity.architecture)
     {
-        return Err(CandleError::UnsupportedModelFamily(
-            "configuration must declare Qwen3ForCausalLM with model_type `qwen3`".to_string(),
-        ));
+        return Err(CandleFault::UnsupportedModelFamily
+            .because("configuration must declare Qwen3ForCausalLM with model_type `qwen3`"));
     }
     validate_dimensions(
         definition,
@@ -291,12 +290,10 @@ pub(crate) fn detect_model_family(
     match (llama3, smollm2) {
         (true, false) => Ok(ConversationProtocol::Llama3),
         (false, true) => Ok(ConversationProtocol::SmolLm2),
-        (true, true) => Err(CandleError::UnsupportedModelFamily(
-            "tokenizer ambiguously contains both Llama 3 and SmolLM2 control tokens".to_string(),
-        )),
-        (false, false) => Err(CandleError::UnsupportedModelFamily(
-            "tokenizer contains neither the Llama 3 nor SmolLM2 control-token set".to_string(),
-        )),
+        (true, true) => Err(CandleFault::UnsupportedModelFamily
+            .because("tokenizer ambiguously contains both Llama 3 and SmolLM2 control tokens")),
+        (false, false) => Err(CandleFault::UnsupportedModelFamily
+            .because("tokenizer contains neither the Llama 3 nor SmolLM2 control-token set")),
     }
 }
 
@@ -408,7 +405,7 @@ fn validate_gguf_common(
         let actual = metadata_usize(content, key)?;
         let expected = tokenizer
             .token_to_id(token)
-            .ok_or(CandleError::MissingSpecialToken { token })? as usize;
+            .ok_or_else(|| missing_special_token(token))? as usize;
         if actual != expected {
             return Err(CandleError::ArtifactMismatch {
                 artifact: "model.gguf",
@@ -472,7 +469,7 @@ pub(crate) fn gguf_requirements(
     definition: &ProfileDefinition,
 ) -> Result<&crate::profile::GgufRequirements, CandleError> {
     definition.gguf.as_ref().ok_or_else(|| {
-        CandleError::UnsupportedModelFamily(format!(
+        CandleFault::UnsupportedModelFamily.because(format!(
             "{} does not support GGUF artifacts",
             definition.name
         ))
@@ -488,7 +485,7 @@ pub(crate) fn validate_gguf_tokenizer_vocabulary(
     let tokens = match metadata(content, "tokenizer.ggml.tokens")? {
         gguf_file::Value::Array(tokens) => tokens,
         value => {
-            return Err(CandleError::InvalidQuantizedCheckpoint(format!(
+            return Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
                 "metadata `tokenizer.ggml.tokens` must be an array, found {value:?}"
             )));
         }
@@ -506,15 +503,14 @@ pub(crate) fn validate_gguf_tokenizer_vocabulary(
         let gguf_token = match value {
             gguf_file::Value::String(token) => token,
             value => {
-                return Err(CandleError::InvalidQuantizedCheckpoint(format!(
+                return Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
                     "tokenizer.ggml.tokens[{id}] must be a string, found {value:?}"
                 )));
             }
         };
         let id = u32::try_from(id).map_err(|_| {
-            CandleError::InvalidQuantizedCheckpoint(
-                "GGUF tokenizer index does not fit in u32".to_string(),
-            )
+            CandleFault::InvalidQuantizedCheckpoint
+                .because("GGUF tokenizer index does not fit in u32")
         })?;
         let matches = tokenizer.id_to_token(id).map_or_else(
             || allow_padding && *gguf_token == format!("[PAD{id}]"),
@@ -541,10 +537,9 @@ fn metadata<'a>(
     content: &'a gguf_file::Content,
     key: &str,
 ) -> Result<&'a gguf_file::Value, CandleError> {
-    content
-        .metadata
-        .get(key)
-        .ok_or_else(|| CandleError::InvalidQuantizedCheckpoint(format!("missing `{key}` metadata")))
+    content.metadata.get(key).ok_or_else(|| {
+        CandleFault::InvalidQuantizedCheckpoint.because(format!("missing `{key}` metadata"))
+    })
 }
 
 pub(crate) fn metadata_usize(
@@ -554,11 +549,10 @@ pub(crate) fn metadata_usize(
     match metadata(content, key)? {
         gguf_file::Value::U32(value) => Ok(*value as usize),
         gguf_file::Value::U64(value) => usize::try_from(*value).map_err(|_| {
-            CandleError::InvalidQuantizedCheckpoint(format!(
-                "metadata `{key}` does not fit in usize"
-            ))
+            CandleFault::InvalidQuantizedCheckpoint
+                .because(format!("metadata `{key}` does not fit in usize"))
         }),
-        value => Err(CandleError::InvalidQuantizedCheckpoint(format!(
+        value => Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
             "metadata `{key}` must be an unsigned integer, found {value:?}"
         ))),
     }
@@ -568,7 +562,7 @@ pub(crate) fn metadata_f64(content: &gguf_file::Content, key: &str) -> Result<f6
     match metadata(content, key)? {
         gguf_file::Value::F32(value) => Ok(f64::from(*value)),
         gguf_file::Value::F64(value) => Ok(*value),
-        value => Err(CandleError::InvalidQuantizedCheckpoint(format!(
+        value => Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
             "metadata `{key}` must be floating point, found {value:?}"
         ))),
     }
@@ -641,7 +635,7 @@ fn reject_disallowed_dtypes(
             .allowed_tensor_dtypes
             .contains(&tensor.ggml_dtype)
         {
-            return Err(CandleError::UnsupportedQuantization(format!(
+            return Err(CandleFault::UnsupportedQuantization.because(format!(
                 "{prefix}tensor `{name}` uses unsupported {:?}{suffix}",
                 tensor.ggml_dtype
             )));
@@ -662,9 +656,8 @@ pub(crate) fn validate_gguf_tensors(
         .values()
         .any(|tensor| tensor.ggml_dtype == GgmlDType::Q4K)
     {
-        return Err(CandleError::UnsupportedQuantization(
-            "checkpoint contains no Q4_K tensors; rig-candle supports the Q4_K_M tensor mix"
-                .to_string(),
+        return Err(CandleFault::UnsupportedQuantization.because(
+            "checkpoint contains no Q4_K tensors; rig-candle supports the Q4_K_M tensor mix",
         ));
     }
     validate_llama_tensors(
@@ -721,12 +714,11 @@ pub(crate) fn validate_qwen3_gguf_tensors(
         .checked_mul(layers.len())
         .and_then(|count| count.checked_add(global.len()))
         .ok_or_else(|| {
-            CandleError::InvalidQuantizedCheckpoint(
-                "Qwen3 expected tensor count overflowed usize".to_string(),
-            )
+            CandleFault::InvalidQuantizedCheckpoint
+                .because("Qwen3 expected tensor count overflowed usize")
         })?;
     if content.tensor_infos.len() != expected_count {
-        return Err(CandleError::InvalidQuantizedCheckpoint(format!(
+        return Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
             "Qwen3-4B Q4_K_M contains {} tensors, expected exactly {expected_count}",
             content.tensor_infos.len()
         )));
@@ -734,7 +726,7 @@ pub(crate) fn validate_qwen3_gguf_tensors(
     let check = |name: &str, shape: &[usize], allowed: &[GgmlDType]| {
         let dtype = validate_gguf_tensor(content, name, shape)?;
         if !allowed.contains(&dtype) {
-            return Err(CandleError::UnsupportedQuantization(format!(
+            return Err(CandleFault::UnsupportedQuantization.because(format!(
                 "tensor `{name}` uses {dtype:?}, expected one of {allowed:?}"
             )));
         }
@@ -757,10 +749,10 @@ fn validate_gguf_tensor(
     expected: &[usize],
 ) -> Result<GgmlDType, CandleError> {
     let tensor = content.tensor_infos.get(name).ok_or_else(|| {
-        CandleError::InvalidQuantizedCheckpoint(format!("missing expected tensor `{name}`"))
+        CandleFault::InvalidQuantizedCheckpoint.because(format!("missing expected tensor `{name}`"))
     })?;
     if tensor.shape.dims() != expected {
-        return Err(CandleError::InvalidQuantizedCheckpoint(format!(
+        return Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
             "tensor `{name}` has shape {:?}, expected {expected:?}",
             tensor.shape.dims()
         )));
@@ -770,7 +762,7 @@ fn validate_gguf_tensor(
 
 pub(crate) fn validate_checkpoint(weights: &[u8], config: &Config) -> Result<(), CandleError> {
     let tensors = SafeTensors::deserialize(weights)
-        .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
+        .map_err(|error| CandleFault::InvalidCheckpoint.caused_by(error))?;
     validate_llama_tensors(config, ArtifactFormat::Safetensors, false, |name, shape| {
         validate_tensor(&tensors, name, shape)
     })
@@ -781,24 +773,23 @@ pub(crate) fn validate_tensor(
     name: &str,
     expected_shape: &[usize],
 ) -> Result<(), CandleError> {
-    let tensor = tensors
-        .tensor(name)
-        .map_err(|_| CandleError::MissingTensor(name.to_string()))?;
+    let tensor = tensors.tensor(name).map_err(|_| {
+        CandleFault::InvalidCheckpoint.because(format!("missing expected tensor `{name}`"))
+    })?;
     if tensor.shape() != expected_shape {
-        return Err(CandleError::TensorShapeMismatch {
-            tensor: name.to_string(),
-            expected: expected_shape.to_vec(),
-            actual: tensor.shape().to_vec(),
-        });
+        return Err(CandleFault::InvalidCheckpoint.because(format!(
+            "tensor `{name}` has shape {:?}, expected {expected_shape:?}",
+            tensor.shape()
+        )));
     }
     if !matches!(
         tensor.dtype(),
         SafeDtype::F32 | SafeDtype::F16 | SafeDtype::BF16
     ) {
-        return Err(CandleError::UnsupportedTensorDtype {
-            tensor: name.to_string(),
-            dtype: format!("{:?}", tensor.dtype()),
-        });
+        return Err(CandleFault::InvalidCheckpoint.because(format!(
+            "tensor `{name}` uses safetensors dtype `{:?}`; expected F32, F16, or BF16",
+            tensor.dtype()
+        )));
     }
     Ok(())
 }
