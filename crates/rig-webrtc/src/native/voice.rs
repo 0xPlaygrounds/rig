@@ -23,7 +23,7 @@ fn ended<P: rig_core::link::Protocol, C>(
     match input {
         Input::Closed(None) => Ok(ControlFlow::Break(())),
         Input::Closed(Some(status)) => Err(ProviderError::response(
-            ResponseFault::OutOfOrder,
+            ResponseFault::Refused,
             status.reason,
         )),
         Input::Failed(error) => Err(error),

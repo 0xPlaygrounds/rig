@@ -194,7 +194,7 @@ impl Machine for Talk {
             Input::Closed(None) => return Ok(ControlFlow::Break(())),
             Input::Closed(Some(status)) => {
                 return Err(ProviderError::response(
-                    ResponseFault::OutOfOrder,
+                    ResponseFault::Refused,
                     status.reason,
                 ));
             }
@@ -239,7 +239,7 @@ impl Machine for Mic {
             Input::Closed(None) => return Ok(ControlFlow::Break(())),
             Input::Closed(Some(status)) => {
                 return Err(ProviderError::response(
-                    ResponseFault::OutOfOrder,
+                    ResponseFault::Refused,
                     status.reason,
                 ));
             }
@@ -288,7 +288,7 @@ impl Machine for Ear {
             Input::Closed(None) => return Ok(ControlFlow::Break(())),
             Input::Closed(Some(status)) => {
                 return Err(ProviderError::response(
-                    ResponseFault::OutOfOrder,
+                    ResponseFault::Refused,
                     status.reason,
                 ));
             }
