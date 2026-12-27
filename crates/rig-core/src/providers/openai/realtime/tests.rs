@@ -1919,13 +1919,14 @@ fn identical_words_need_different_playback_and_usage_belongs_to_one_reply() {
 /// reply. No recording holds such a frame.
 #[test]
 fn a_reply_whose_start_was_skipped_begins_at_its_next_frame() {
-    let open = || {
+    let open_with = |machine: Realtime| {
         let options = LiveOptions {
             skip_unreadable: true,
             ..LiveOptions::default()
         };
-        open_ready(Realtime::new(setup()).with_options(options))
+        open_ready(machine.with_options(options))
     };
+    let open = || open_with(Realtime::new(setup()));
     let skip = |bench: &mut Bench<Realtime>| {
         let frame = r#"{"type":"response.created","response":"#.to_owned();
         let frame = crate::link::Recv::Frame(LiveLane::Control, frame);
@@ -1961,6 +1962,29 @@ fn a_reply_whose_start_was_skipped_begins_at_its_next_frame() {
     bench.assert_kinds(3, &[]);
     bench.feed("ok:a");
     bench.assert_kinds(3, &next);
+
+    // What the provider refused during it is asked for once it has ended.
+    let mut bench = open_with(Realtime::new(setup()).manual_turns());
+    bench.say("hello");
+    bench.media(LiveMedia::EndOfSpeech);
+    skip(&mut bench);
+    bench.feed("busy delta:a:480");
+    bench.assert_kinds(5, &[]);
+    bench.feed("ok:a");
+    bench.assert_kinds(5, &["response.create"]);
+    bench.feed("created:b ok:b");
+    bench.assert_kinds(6, &[]);
+
+    // What it refused during an earlier one is answered by this one.
+    let mut bench = open();
+    bench.feed("created:a call:a:c1 ok:a");
+    bench.answer(1, "c1");
+    bench.feed("created:b busy speech cancel:b");
+    bench.read([json!({"type": "input_audio_buffer.speech_stopped"})]);
+    bench.told();
+    skip(&mut bench);
+    bench.feed("delta:c:480 ok:c");
+    bench.assert_kinds(1, &next);
 
     // A skipped frame brings back no reply that is known.
     let mut bench = open();
