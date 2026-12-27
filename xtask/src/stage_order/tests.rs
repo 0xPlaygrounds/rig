@@ -5,7 +5,7 @@ fn parse(source: &str) -> syn::File {
 }
 
 #[test]
-fn a_crate_with_stage_systems_must_check_their_order_in_a_test() {
+fn a_plugin_with_stage_systems_checks_their_order_only_in_a_test() {
     let shipped = parse(
         "fn build(app: &mut App) {
             app.add_systems(Update, tick)
@@ -32,13 +32,42 @@ fn a_crate_with_stage_systems_must_check_their_order_in_a_test() {
         fn f() { let _ = \"assert_stages_ordered(Plan)\"; g(assert_stages_ordered); }",
     );
 
-    assert!(unchecked([(&shipped, false)]));
-    assert!(unchecked([(&shipped, false), (&mentioned, true)]));
-    // Called only in shipped code, it is no test.
-    assert!(unchecked([(&shipped, false), (&checked, false)]));
-    assert!(!unchecked([(&shipped, false), (&checked, true)]));
-    assert!(!unchecked([(&shipped, false), (&replacing, true)]));
-    assert!(!unchecked([(&shipped, false), (&generated, true)]));
+    assert_eq!(tests_its_stages([(&shipped, false)]), Some(false));
+    // Only named, or called in shipped code alone, it is no test.
+    for other in [(&mentioned, true), (&checked, false)] {
+        assert_eq!(tests_its_stages([(&shipped, false), other]), Some(false));
+    }
+    for test in [&checked, &replacing, &generated] {
+        let tested = tests_its_stages([(&shipped, false), (test, true)]);
+        assert_eq!(tested, Some(true));
+    }
     // Stage systems added only in tests, or none at all.
-    assert!(!unchecked([(&elsewhere, false), (&shipped, true)]));
+    let in_tests = tests_its_stages([(&elsewhere, false), (&shipped, true)]);
+    assert_eq!(in_tests, None);
+}
+
+#[test]
+fn a_listed_plugin_is_checked_with_every_other_listed_one() {
+    assert!(listed("rig_basics::compaction::"));
+    assert!(listed("rig_linear::devlog::"));
+    assert!(!listed("plugins::confirm_shell::"));
+    assert!(!listed(LEFT_OUT));
+}
+
+/// A module is one plugin whether its file is `<plugin>.rs` or
+/// `<plugin>/mod.rs`, with the files in its folder.
+#[test]
+fn a_crates_modules_are_found_with_their_files() {
+    let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let files = |krate: &str, module: &str| {
+        let modules = modules_of(&workspace, krate).expect("the crate is read");
+        let name = format!("{krate}/src/{module}");
+        let mut found = modules.into_iter().filter(|it| it.name == name);
+        let files = found.next().map(|it| it.files.len());
+        assert!(found.next().is_none(), "{name} is one module");
+        files
+    };
+    assert_eq!(files(EXAMPLES, "confirm_shell"), Some(2));
+    assert!(files("plugins/rig-linear", "devlog").is_some_and(|files| files > 1));
+    assert_eq!(files("plugins/rig-basics", "lib"), None);
 }

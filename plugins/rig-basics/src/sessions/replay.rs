@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 /// The command that users invoke.
 pub const COMMAND: &str = "replay";
 
-/// Distinct internal front ID so it never collides with `corpus/base`'s `"replay"` front.
+/// The front's name, apart from the command's, so another plugin's `replay` front is no clash.
 const FRONT: &str = "sessions-replay";
 
 /// What `rig help` shows after the command.

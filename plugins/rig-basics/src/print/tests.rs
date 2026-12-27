@@ -3000,21 +3000,39 @@ fn no_choice_answers_a_question_of_several() {
     assert_eq!(at(&replied, "ok"), &json!(true), "{replied}");
 }
 
+/// How each question was answered, kept as it settles: its entity is gone a
+/// frame later.
+#[derive(Resource, Default)]
+struct AsAnswered(Vec<Option<Answer>>);
+
 /// A second answer to a question already answered is refused, not
-/// acknowledged as if it counted.
+/// acknowledged as if it counted, whether it comes in the frame of the first
+/// or once the question settled.
 #[test]
 fn an_answer_to_a_question_already_answered_is_refused() {
-    let model = Model::from_stream_turns([reply("ok")]);
-    let mut run = JsonTestRun::new(&model);
-    let ask = run.app.world_mut().spawn(Ask::yes_no("Run?")).id();
-    for (id, choice) in [("first", "yes"), ("second", "no")] {
-        run.send(json!({ "v": VERSION, "type": "answer", "id": id, "ask": ask.to_bits(), "choices": [choice] }));
+    for apart in [false, true] {
+        let model = Model::from_stream_turns([reply("ok")]);
+        let mut run = JsonTestRun::new(&model);
+        run.app.init_resource::<AsAnswered>().add_observer(
+            |settled: On<Add<Settled>>,
+             asks: Query<&Outcome, With<Ask>>,
+             mut kept: ResMut<AsAnswered>| {
+                kept.0.extend(asks.get(settled.entity).ok().map(Answer::of));
+            },
+        );
+        let ask = run.app.world_mut().spawn(Ask::yes_no("Run?")).id();
+        for (id, choice) in [("first", "yes"), ("second", "no")] {
+            run.send(json!({ "v": VERSION, "type": "answer", "id": id, "ask": ask.to_bits(), "choices": [choice] }));
+            if apart {
+                run.reply_to(id);
+            }
+        }
+        let replies = ["first", "second"].map(|id| run.reply_to(id));
+        let oks = replies.each_ref().map(|reply| at(reply, "ok").clone());
+        assert_eq!(oks, [json!(true), json!(false)], "{replies:?}");
+        let kept = &run.app.world().resource::<AsAnswered>().0;
+        assert_eq!(kept, &[Some(Answer::choice("yes"))], "apart: {apart}");
     }
-    let replies = ["first", "second"].map(|id| run.reply_to(id));
-    let oks = replies.each_ref().map(|reply| at(reply, "ok").clone());
-    assert_eq!(oks, [json!(true), json!(false)], "{replies:?}");
-    let outcome = run.app.world().get::<Outcome>(ask).and_then(Answer::of);
-    assert_eq!(outcome, Some(Answer::choice("yes")));
 }
 
 /// `rig -p --json /new` and `/resume <id>` end on a session switch the

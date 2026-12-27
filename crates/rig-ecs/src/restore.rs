@@ -57,15 +57,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use web_time::SystemTime;
 
-use super::agent::{
-    Agent, AgentId, Calls, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome,
-};
+use super::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome};
 use super::effects::Effects;
 use super::inbox::{Unsent, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Admitted, Decision, ForAgent, PendingDecision, Started};
+use super::stage::{Decision, ForAgent, PendingDecision, Started};
 use super::tools::{OriginalCall, ToolRequest};
 use super::turn::{Stopper, not_finished, turn_call};
 
@@ -309,8 +307,9 @@ pub enum Interrupted {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CarryOn;
 
-/// Decides each [`Restored`] turn in the pass its restored work is
-/// admitted, once every gate had its say, before
+/// Decides each [`Restored`] turn that has not failed or stopped, also one a
+/// plugin proposes an answer for, whatever took the place of its calls, once
+/// every gate had its say, before
 /// [`GateSystems::After`](super::stage::GateSystems::After), so no one is
 /// asked to approve its calls: one a plugin lets [`CarryOn`] goes on as an
 /// ordinary turn, both taken off it; any other is stopped as the user's
@@ -320,14 +319,13 @@ pub struct CarryOn;
 /// the session kept, if it settled, and is otherwise answered as not run
 /// or cut short.
 pub(crate) fn stop_restored(
-    turns: Query<(Entity, &TurnOf, &Calls, Has<CarryOn>), (With<Restored>, Without<TurnOutcome>)>,
-    admitted: Query<(), (With<Restored>, Added<Admitted>)>,
+    turns: Query<(Entity, &TurnOf, Has<CarryOn>, Option<&TurnOutcome>), With<Restored>>,
     mut stopper: Stopper,
     mut commands: Commands,
 ) {
     let mut stopping = Vec::new();
-    for (turn, &TurnOf(agent), calls, carried) in &turns {
-        if !calls.iter().any(|call| admitted.contains(call)) {
+    for (turn, &TurnOf(agent), carried, ending) in &turns {
+        if ending.is_some_and(TurnOutcome::is_stopping) {
             continue;
         }
         match carried {

@@ -13,6 +13,8 @@ its module (`kernel_only::...`), so select one with
 and rig-http's `off_runtime_ownership` each stay in their own binary: they
 assert the calling thread has no Tokio runtime.
 So does `check_allocation`: it installs a counting allocator for its process.
+rig-ecs's `laws` sets up its process's task pools without threads (see
+[the kernel laws](../DEVELOPING.md#the-kernel-laws)).
 Tests that start a nested Cargo build are `#[ignore]`d and run only by their
 `guard-*` check (`cargo xtask verify --check guard-facade-features`).
 
@@ -33,6 +35,10 @@ Provider suites have two owners:
   changing one, or when a provider changes, compare them with the real
   providers, which costs money and which no test run or CI job does by itself. See
   [the README of `live_calls`](../crates/rig-cassette/tests/live_calls/README.md).
+- The example plugins (`examples/plugins`) are tested as another crate's plugins
+  are: each drives a whole turn on a scripted model, through public API alone. A
+  change they do not compile with breaks plugin authors, so it needs migration
+  notes.
 - `test-support/service-tests/integrations.rs` runs the vector-store suites from `tests/integrations/` as the unpublished `rig-service-tests` package. The `service-tests` check runs it beside the vector-store crates' own unit tests; the main `tests` run compiles no store. The facade's `integrations` suite (`tests/integration/integrations.rs`) retains the root Bedrock integrations.
 
 Cassette suites require a checkout of this repository: `rig-cassette` excludes

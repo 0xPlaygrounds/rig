@@ -1802,3 +1802,79 @@ fn the_plugin_marks_that_agents_have_subagents() {
             .contains_resource::<rig_ecs::spawn::Subagents>()
     );
 }
+
+/// Each `StopReached`: the agent, why, and whether its turn was still on.
+#[derive(Resource, Default)]
+struct StopsReached(Vec<(Entity, StopCause, bool)>);
+
+/// A plugin that stops its helpers once a stop reaches their agent, as one
+/// that runs a debate does. The user's stop reaches the helpers by itself, so
+/// each is stopped twice at once: it ends once, as the user's, keeping what
+/// streamed once. A stop of the agent's turn alone reaches none of them.
+#[test]
+fn a_users_stop_ends_each_helper_once_though_their_plugin_stops_them_too() {
+    let mut session = Session::held();
+    let parent = session.parent;
+    let helpers = ["pro", "con"].map(|name| {
+        let helping = SpawnSubagent::helper(name).brief("Tabs or spaces?");
+        let world = session.app.world_mut();
+        let request = world.spawn((helping, ForAgent(parent))).id();
+        session.passes(|world| world.get::<Settled>(request).is_some());
+        let helper = session.app.world().get::<SpawnedAgent>(request);
+        helper.map_or(Entity::PLACEHOLDER, |helper| helper.0)
+    });
+    let running = |world: &World| {
+        let on = helpers.map(|helper| world.get::<ActiveTurn>(helper).is_some());
+        on.into_iter().filter(|on| *on).count()
+    };
+    session.until(|world| running(world) == 2);
+    session
+        .app
+        .init_resource::<StopsReached>()
+        .add_observer(move |reached: On<StopReached>, mut commands: Commands| {
+            if reached.event_target() == parent {
+                for helper in helpers {
+                    commands.trigger(StopTurn::plugin(helper, "debate", "the debate stopped"));
+                }
+            }
+        })
+        .add_observer(
+            |reached: On<StopReached>,
+             turns: Query<(), With<ActiveTurn>>,
+             mut stops: ResMut<StopsReached>| {
+                let agent = reached.event_target();
+                let on = turns.contains(agent);
+                stops.0.push((agent, reached.cause().clone(), on));
+            },
+        );
+
+    let alone = StopTurn::plugin_alone(parent, "compaction", "compacted");
+    session.app.world_mut().trigger(alone);
+    session.advance();
+    assert_eq!(running(session.app.world()), 2);
+
+    let world = session.app.world_mut();
+    let mut streaming = world.query_filtered::<&mut Partial, With<TurnCall>>();
+    for mut partial in streaming.iter_mut(world) {
+        partial.text = "half".to_owned();
+    }
+    world.trigger(StopTurn::new(parent));
+    session.advance();
+    let world = session.app.world();
+    assert_eq!(running(world), 0);
+    let stops = &world.resource::<StopsReached>().0;
+    assert!(stops.iter().all(|(_, _, on)| !on), "{stops:?}");
+    for helper in helpers {
+        let conversation = world.get::<Conversation>(helper);
+        let messages = conversation.map(|it| it.messages()).unwrap_or_default();
+        let aborted = messages.iter().filter(|message| {
+            matches!(&***message, Message::Assistant(reply)
+                if matches!(reply.stop, Some(message::StopReason::Aborted(_))))
+        });
+        assert_eq!(aborted.count(), 1, "what streamed is kept once");
+        let halted = conversation.and_then(|it| it.halted());
+        assert_eq!(halted, Some(Halt::Stopped));
+        let first = stops.iter().find(|(agent, ..)| *agent == helper);
+        assert_eq!(first.map(|(_, cause, _)| cause), Some(&StopCause::User));
+    }
+}

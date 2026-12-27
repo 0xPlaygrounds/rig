@@ -42,7 +42,7 @@ fn bench(package: &str, name: &str, features: Option<&str>) -> Step {
     args.extend(["--bench", name]);
     cargo(&args)
 }
-/// The rig agent's non-plugin packages, none of them a default member.
+/// The rig agent's packages outside `plugins/`, none of them a default member.
 pub(crate) const HARNESS_PACKAGES: &[&str] = &[
     "rig-ecs",
     "rig-tools",
@@ -52,14 +52,8 @@ pub(crate) const HARNESS_PACKAGES: &[&str] = &[
     "rig-cli",
     "rig-harness-test-support",
     "rig-defaults-test-support",
+    "example_plugins",
 ];
-/// The plugin corpus (`corpus/*`), as one cargo package glob: plugins
-/// written against the harness's public API to shape and prove the kernel,
-/// one per module of a few `publish = false` packages named
-/// `corpus-<directory>`, so their tests link a few binaries, not one each.
-/// None is a default member. CI builds, lints and tests them alongside
-/// the harness packages and workspace plugins.
-pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
 /// The packages whose optional features must each build alone
 /// (`guard-each-feature`), and for each the sets of features that must also
 /// build together, such as `sqlite,memory`. A crate that merges several
@@ -83,6 +77,10 @@ pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
         ],
     ),
 ];
+/// How many seeds `kernel-laws` draws cases from, for about a minute of tests
+/// on CI's four cores. The nightly search
+/// (`.github/workflows/kernel-laws.yaml`) has a number of its own.
+const LAWS_SEEDS: &str = "10000";
 /// The voice plugin's manifest: a workspace of its own, built as a plugin
 /// copied out of the checkout is, so no workspace command reaches it.
 const VOICE: &str = "plugins/rig-voice/Cargo.toml";
@@ -750,6 +748,31 @@ pub(super) fn all() -> Vec<Check> {
             ]),
         ],
     ));
+    // The kernel's laws over many more seeds than `tests` plays, optimised.
+    // nextest gives each test a process, and so task pools, of its own. A
+    // failure is the same on every run, so there are no retries.
+    checks.push(check(
+        "kernel-laws",
+        vec![
+            cargo(&[
+                "nextest",
+                "run",
+                "--locked",
+                "--cargo-profile",
+                "laws",
+                "--package",
+                "rig-ecs",
+                "--test",
+                "laws",
+                "--no-fail-fast",
+                "--retries",
+                "0",
+                "--no-tests",
+                "fail",
+            ])
+            .env("RIG_LAWS_SEEDS", LAWS_SEEDS),
+        ],
+    ));
     for (package, message) in [
         ("rig-rmcp", "the `rmcp` feature is native-only"),
         ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
@@ -777,6 +800,7 @@ pub(crate) fn job(id: &str) -> &'static str {
         "effect-corpus" => "effect-corpus",
         "default-check" => "check-default",
         "kernel-only" => "kernel-only",
+        "kernel-laws" => "kernel-laws",
         "dependency-floors" => "floors",
         "process-tests" | "holder-process-tests" => "macos",
         "guard-each-feature" => "features",

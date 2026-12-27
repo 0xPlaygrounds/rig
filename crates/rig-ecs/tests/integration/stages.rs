@@ -59,7 +59,7 @@ use rig_core::message::{Message, StopReason, ToolFunction, ToolName};
 use rig_core::operation::{Completion, Finish};
 use rig_core::providers::registry::ProviderId;
 use rig_core::serve::adapters::{ModelAdapter, ToolAdapter};
-use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
+use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve, stream_truncated};
 use rig_core::streaming::{Item, Part, PartKind, Relayed, StreamEvent};
 use rig_core::test_utils::{MockError, MockRuntime, MockScript, MockStreamEvent};
 use rig_core::tool::{
@@ -68,11 +68,12 @@ use rig_core::tool::{
 use rig_ecs::effects::Handler;
 use rig_ecs::prelude::*;
 use rig_ecs::retry::RetryPolicy;
+use rig_memory::MemoryStore;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{
     DEADLINE, Ended, FnServe, Written, a_turn_ended, answer, answered_text, assert_ended,
-    assert_ended_n, connection, connection_for, connection_with, ended, first_agent,
+    assert_ended_n, connection, connection_for, connection_with, ended, first_agent, kernel_app,
     messages as conversation, mock_response, model_records, need, need_ok, notices, overloaded,
     records, reply, run_until, set_handler, stage_app, stalling_stream_handler, steer, test_tool,
     tick, tool_record,
@@ -5400,4 +5401,323 @@ fn prepare_edit_reroute_drops_wire_refused_reasoning() {
         None,
         "PrepareSystems::Edit reroute must drop wire-refused reasoning"
     );
+}
+
+/// Stops the turn when it sees the call `b`, as one that breaks loops does.
+fn stop_at_b(
+    calls: Query<(&ToolRequest, &ForAgent), (ReadyToStart, ToolCalls)>,
+    mut commands: Commands,
+) {
+    for (request, &ForAgent(agent)) in &calls {
+        if request.call.id.to_string() == "b" {
+            commands.trigger(StopTurn::plugin_alone(agent, "loop-breaker", "looping"));
+        }
+    }
+}
+
+/// A gate that stops the turn over one call of a reply: what ran keeps its
+/// result, that call and the ones after it never run, the model is not asked
+/// again, and a restart finds nothing to carry on.
+#[test]
+fn a_gate_that_stops_the_turn_over_a_call_starts_nothing_more_across_a_restart() {
+    let store = MemoryStore::default();
+    let (mut app, _wakes) = kernel_app(&store);
+    app.add_systems(AgentPass, stop_at_b.in_set(Stage::Gate));
+    app.update();
+    let model = Model::from_stream_turns([
+        reply(&[("touch", "a"), ("touch", "b"), ("look", "c")]),
+        answer("never"),
+    ]);
+    let agent = agent_on(&mut app, &model);
+    assert_ended(&mut app);
+    tick(&mut app, 3);
+    let ended_as = ended(&app);
+    assert!(
+        matches!(ended_as.as_slice(), [TurnOutcome::Stopped(stop)]
+            if matches!(stop.cause(), StopCause::Plugin { why, .. } if why == "looping")),
+        "{ended_as:?}"
+    );
+    assert_eq!(model.request_count(), 1);
+    let said = conversation(&app, agent);
+    let results: Vec<_> = (0..said.len())
+        .flat_map(|at| results_at(&said, at))
+        .collect();
+    assert!(
+        matches!(results.as_slice(), [(false, a), (_, b), (_, c)]
+            if a.contains("touched") && !b.contains("touched") && !c.contains("seen")),
+        "{results:?}"
+    );
+    let ran = records(&app).into_iter().filter(|record| {
+        matches!(record.kind, EffectKind::ToolCall { .. }) && record.started_ms.is_some()
+    });
+    assert_eq!(ran.count(), 1, "only the first call ran");
+    drop(app);
+
+    let (mut app, _wakes) = kernel_app(&store);
+    app.update();
+    let model = Model::from_stream_turns([answer("never")]);
+    let agent = connected(&mut app, &model);
+    tick(&mut app, 5);
+    assert!(!has::<ActiveTurn>(&app, agent));
+    assert_eq!((ended(&app).len(), model.request_count()), (0, 0));
+    assert_eq!(conversation(&app, agent), said);
+}
+
+/// Answers with its arguments; changes nothing.
+struct Echo;
+test_tool!(Echo, name = "echo", desc = "Echoes.", call(self, _, args) => Ok(args.to_string()));
+
+/// On a call [`hold_each`] held: once is enough.
+#[derive(Component)]
+struct HeldOnce;
+
+/// Holds each tool call about to start, on a hold of its own.
+fn hold_each(
+    calls: Query<Entity, (ReadyToStart, ToolCalls, Without<HeldOnce>)>,
+    mut commands: Commands,
+) {
+    for call in &calls {
+        commands.entity(call).insert(HeldOnce);
+        commands.spawn(HoldOf(call));
+    }
+}
+
+/// The call `id`, with every hold on it released.
+fn let_go(app: &mut App, id: &str) -> Entity {
+    let world = app.world_mut();
+    let call = call_named(world, id).unwrap_or(Entity::PLACEHOLDER);
+    let holds: Vec<Entity> = world
+        .get::<Holds>(call)
+        .map(|holds| holds.iter().collect())
+        .unwrap_or_default();
+    assert!(!holds.is_empty(), "{id} is held");
+    for hold in holds {
+        world.despawn(hold);
+    }
+    call
+}
+
+/// Three calls of one reply, each on holds of its own, as a plugin that runs
+/// a script before and after each call has them: one is refused, one starts
+/// with other arguments and one has its result extended. They are released
+/// in another order than they were made, and their results go back at once,
+/// in the reply's order.
+#[test]
+fn calls_of_one_reply_held_apart_are_changed_apart_and_answer_in_order() {
+    let mut app = app();
+    let read_only = ToolOptions {
+        footprint: Some(Touches::Reads(Scope::Anything)),
+    };
+    app.init_resource::<Reviewing>()
+        .add_tool_with(Echo, read_only)
+        .add_systems(
+            AgentPass,
+            (
+                hold_each.in_set(Stage::Gate),
+                hold_results.in_set(Stage::Review),
+            ),
+        );
+    let echo =
+        |id: &str| MockStreamEvent::tool_call(id, "echo", serde_json::json!({ "say": "before" }));
+    let model = Model::from_stream_turns([
+        vec![
+            echo("refused"),
+            echo("changed"),
+            echo("extended"),
+            MockStreamEvent::final_response_with_default_usage(),
+        ],
+        answer("done"),
+    ]);
+    let agent = agent_on(&mut app, &model);
+    let held = |world: &mut World| {
+        let mut held = world.query_filtered::<(), (With<HeldOnce>, With<Holds>)>();
+        held.iter(world).count() == 3
+    };
+    assert!(run_until(&mut app, held), "{:?}", notices(&app));
+    let answered = |app: &mut App, count: usize| {
+        run_until(app, |world| world.resource::<Reviewing>().0.len() == count)
+    };
+
+    let extended = let_go(&mut app, "extended");
+    assert!(answered(&mut app, 1), "it ran beside the held ones");
+    if let Some(mut outcome) = app.world_mut().get_mut::<Outcome>(extended) {
+        let text = format!("{} and more", outcome.tool_result().output().render());
+        *outcome = Outcome::from(ToolResult::success(text.into()));
+    }
+    let refused = let_go(&mut app, "refused");
+    if let Some(mut decision) = app.world_mut().get_mut::<Decision>(refused) {
+        decision.decide(Decider::plugin("test"), Outcome::refused("not this one"));
+    }
+    assert!(answered(&mut app, 2));
+    let changed = let_go(&mut app, "changed");
+    if let Some(mut request) = app.world_mut().get_mut::<ToolRequest>(changed) {
+        let arguments = &mut request.call.function.arguments;
+        arguments.insert("say".to_owned(), "after".into());
+    }
+    assert!(answered(&mut app, 3));
+
+    // Every result is held apart too: none goes back before the last.
+    for id in ["changed", "refused"] {
+        let_go(&mut app, id);
+        tick(&mut app, 2);
+        assert_eq!(conversation(&app, agent).len(), 2, "{id}");
+    }
+    let_go(&mut app, "extended");
+    assert_messages(&mut app, agent, 4);
+    let results = results_at(&conversation(&app, agent), 2);
+    assert!(
+        matches!(results.as_slice(), [(true, refused), (false, changed), (false, extended)]
+            if refused.contains("not this one")
+                && changed.contains("after") && !changed.contains("before")
+                && extended.contains("before") && extended.contains("and more")),
+        "{results:?}"
+    );
+    assert_eq!(model.request_count(), 2);
+}
+
+/// On a turn a plugin started: the model its calls go to.
+#[derive(Component)]
+struct RetryOn(Connection);
+
+/// Sends the calls of a turn with [`RetryOn`] to its model.
+fn retry_on(
+    mut calls: Query<(&mut ModelRequest, &CallOf), (Added<Admitted>, With<TurnCall>)>,
+    turns: Query<&RetryOn>,
+) {
+    for (mut call, &CallOf(turn)) in &mut calls {
+        if let Ok(RetryOn(connection)) = turns.get(turn) {
+            call.connection = Some(connection.clone());
+        }
+    }
+}
+
+/// A plugin takes the last answer out and starts a turn of its own that asks
+/// another model the same message. The agent keeps its own model, which the
+/// next turn goes to.
+#[test]
+fn a_turn_a_plugin_starts_on_another_model_answers_anew_and_leaves_the_agents_model() {
+    let mut app = app();
+    app.add_systems(AgentPass, retry_on.in_set(PrepareSystems::Edit));
+    let own = Model::from_stream_turns([answer("first"), answer("third")]);
+    let other = Model::from_stream_turns([answer("second")]);
+    let agent = agent_on(&mut app, &own);
+    assert_ended_n(&mut app, 1);
+    let to = need!(connection(&other), "the scripted model connects");
+    let world = app.world_mut();
+    if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
+        conversation.splice(1.., [], Author::plugin("retry"));
+    }
+    let turn = world.spawn((TurnOf(agent), RetryOn(to))).id();
+    world.spawn((TurnCall, CallOf(turn), ForAgent(agent)));
+    assert_ended_n(&mut app, 2);
+    let said = conversation(&app, agent);
+    assert!(
+        matches!(said.as_slice(), [Message::User { .. }, reply]
+            if reply.final_answer().as_deref() == Some("second")),
+        "{said:?}"
+    );
+    let asked = other.requests();
+    let asked: Vec<usize> = asked.iter().map(|it| it.chat_history.len()).collect();
+    assert_eq!(asked, [1], "the message, without the answer taken out");
+
+    steer(&mut app, agent, "and now?");
+    assert_ended_n(&mut app, 3);
+    assert_eq!((own.request_count(), other.request_count()), (2, 1));
+    let last = conversation(&app, agent)
+        .last()
+        .and_then(Message::final_answer);
+    assert_eq!(last.as_deref(), Some("third"));
+}
+
+/// A write a replay answers from its record in `FromRecord`: a gate that
+/// would refuse it now sees it decided, and the tool never runs.
+#[test]
+fn a_call_answered_from_a_record_is_not_judged_by_a_gate_again() {
+    let mut app = app();
+    let replay = |mut calls: Query<&mut Decision, (ReadyToStart, ToolCalls)>| {
+        for mut decision in &mut calls {
+            let answer = ToolResult::success("recorded".into());
+            decision.decide(Decider::plugin("replay"), answer);
+        }
+    };
+    app.init_resource::<Gated>()
+        .add_systems(AgentPass, gate.in_set(Stage::Gate))
+        .add_systems(AgentPass, replay.in_set(GateSystems::FromRecord));
+    let model = Model::from_stream_turns([reply(&[("touch", "refused")]), answer("done")]);
+    let agent = agent_on(&mut app, &model);
+    assert_messages(&mut app, agent, 4);
+    assert_eq!(app.world().resource::<Gated>().seen.len(), 1);
+    let results = results_at(&conversation(&app, agent), 2);
+    let kept = matches!(results.as_slice(), [(false, said)] if said.contains("recorded"));
+    assert!(kept, "{results:?}");
+    let call = need!(tool_record(&app, "touch"));
+    assert_eq!(call.started_ms, None, "the tool never ran");
+}
+
+/// A plugin starts a call as a streaming reply finishes asking for it, and
+/// the stream then fails: the reply is asked for again without a trace of
+/// the call or its result.
+#[test]
+fn a_call_started_before_its_reply_failed_is_not_in_the_retry() {
+    use futures::{StreamExt as _, stream};
+
+    let mut app = app();
+    let start_early = |mut deltas: MessageReader<StreamDelta>,
+                       replies: Query<(&CallOf, &ForAgent)>,
+                       mut commands: Commands| {
+        for delta in deltas.read() {
+            if let StreamEvent::End { content, .. } = &delta.event
+                && let Some(call) = content.as_tool_call().cloned()
+                && let Ok((of, agent)) = replies.get(delta.effect)
+            {
+                commands.spawn((ToolRequest { call }, CallOf(of.0), ForAgent(agent.0)));
+            }
+        }
+    };
+    app.insert_resource(RetryPolicy {
+        first_backoff: Duration::ZERO,
+        ..RetryPolicy::DEFAULT
+    })
+    .add_systems(PostUpdate, start_early);
+    let agent = agent_on(&mut app, &Model::from_stream_turns([answer("unused")]));
+    // The first reply asks for `look`, and fails once `failing` is closed.
+    let (failing, failed) = async_channel::bounded::<()>(1);
+    let look = need_ok!(ToolName::new("look"));
+    let look = AssistantContent::tool_call("l", look, serde_json::json!({}));
+    let serve = move |_: EffectKind, _: Dispatch| {
+        if failed.is_closed() {
+            let said = mock_response(vec![AssistantContent::text("ok")]);
+            return Reply::Stream(Box::pin(stream::iter([Ok(Relayed::Done(said))])));
+        }
+        let (part, content) = (Part::new(0), look.clone());
+        let asked = Relayed::Item(Item::Event(StreamEvent::End { part, content }));
+        let failed = failed.clone();
+        let fail = async move {
+            failed.recv().await.ok();
+            Err(stream_truncated())
+        };
+        let reply = stream::iter([Ok(asked)]).chain(stream::once(fail));
+        Reply::Stream(Box::pin(reply))
+    };
+    let handler = Handler(ErasedHandler::new(FnServe::new("fails-once", serve)));
+    set_handler(&mut app, agent, handler);
+    let looked = |world: &mut World| {
+        let mut calls =
+            world.query_filtered::<(), (With<ToolRequest>, With<Started>, With<Settled>)>();
+        calls.iter(world).next().is_some()
+    };
+    assert!(run_until(&mut app, looked), "it ran before the reply ended");
+    failing.close();
+    assert_ended(&mut app);
+    assert_answered(&app, "ok");
+    // Every call and every result names its tool, and nothing else said here
+    // has that word: none is in either request or in the conversation.
+    let mut heard = format!("{:?}", conversation(&app, agent));
+    for record in model_records(&app) {
+        if let EffectKind::Completion { request, .. } = &record.kind {
+            heard += &format!("\n{:?}", request.chat_history);
+        }
+    }
+    assert_eq!(heard.lines().count(), 3, "{heard}");
+    assert!(!heard.contains("look"), "{heard}");
 }

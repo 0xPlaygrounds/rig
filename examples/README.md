@@ -47,6 +47,7 @@ Most examples expect provider API keys in the environment (e.g. `OPENAI_API_KEY`
 | `custom_vector_store` | Example: Implementing a custom vector store backend |
 | `debate` | See source. |
 | `enum_dispatch` (bin of `agent`) | See source. |
+| [`example_plugins`](plugins/src/lib.rs) | Three small plugins for the rig agent, one per module, each with a test that runs whole turns on a scripted model: a gate that asks the user, a tool's result held and extended, and a replaced default. A library: `cargo test -p example_plugins`. |
 | `extractor` | Demonstrates typed extraction and extraction with usage metadata. |
 | `force_tool_first_turn` | Demonstrates a per-turn `RequestPatch` footgun and its fix: forcing `tool_choice = Required` on *every* turn loops until `max_turns`, so an `AgentHook` gates the patch on `ctx.turn() == 1` to force the tool only up front. |
 | `frozen_api` | Checks public API usage with eight Cargo examples. Run one with `cargo run -p frozen_api --example p5_local_operation`. |

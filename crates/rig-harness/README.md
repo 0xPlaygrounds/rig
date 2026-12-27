@@ -47,8 +47,10 @@ terminal view (status line items, pickers, transcript render systems) does so
 behind a default `tui` cargo feature, so it also builds without `rig-tui`.
 
 [`PLUGINS.md`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md) explains the basics of a plugin and points at a
-working example of each idea in the plugin corpus.
-[`keep_last_compaction`](https://github.com/0xPlaygrounds/rig/blob/main/corpus/ct/src/keep_last_compaction.rs) replaces
+working example of each idea.
+[`examples/plugins`](https://github.com/0xPlaygrounds/rig/tree/main/examples/plugins)
+holds small ones to start from.
+[`keep_last_compaction`](https://github.com/0xPlaygrounds/rig/blob/main/examples/plugins/src/keep_last_compaction.rs) replaces
 a default plugin, the compaction, on public API alone. A plugin's tests run a
 small app frame by frame, and `stage_conflicts` checks that its stage systems
 are ordered against those of the plugins it is used with

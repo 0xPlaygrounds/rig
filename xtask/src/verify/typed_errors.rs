@@ -1,7 +1,7 @@
 //! The typed-error guard, run by `verify --check source-guards`: outside
 //! tests, no crate has a `Result` whose error is only text. A caller cannot
-//! act on text, and turning an error into it drops the cause. `plugins/` and
-//! `corpus/` are not held to it.
+//! act on text, and turning an error into it drops the cause. `plugins/` is
+//! not held to it.
 
 use std::path::Path;
 
