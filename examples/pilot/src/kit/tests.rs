@@ -284,6 +284,64 @@ fn results_ends_and_reports_are_held_too() {
 }
 
 #[test]
+fn the_kernels_stamps_age_with_the_clock() {
+    let ages = |app: &mut App| {
+        let tell = |In(_): In<NoArgs>,
+                    calls: Query<&Started, (With<ToolRequest>, Without<Outcome>)>,
+                    waits: Query<&Backoff>,
+                    mut notices: MessageWriter<Notice>| {
+            for started in &calls {
+                let ran = started.at.elapsed().unwrap_or_default().as_secs();
+                notices.write(Notice::info(None, format!("runs for {ran} s")));
+            }
+            for wait in &waits {
+                let left = wait.seconds_left();
+                notices.write(Notice::info(None, format!("again in {left} s")));
+            }
+        };
+        // What the clock alone must not set off.
+        let changed = |starts: Query<(), (Changed<Started>, With<ToolRequest>)>,
+                       mut notices: MessageWriter<Notice>| {
+            for () in &starts {
+                notices.write(Notice::info(None, "a start changed"));
+            }
+        };
+        let recorded = |mut records: MessageReader<EffectRecorded>,
+                        mut notices: MessageWriter<Notice>| {
+            for EffectRecorded(record) in records.read() {
+                if let (Some(from), Some(to)) = (record.started_ms, record.finished_ms)
+                    && record.kind.name() == "tool_call"
+                {
+                    let took = to.saturating_sub(from) / 1000;
+                    notices.write(Notice::info(None, format!("took {took} s")));
+                }
+            }
+        };
+        app.add_command("ages", "Tells how old things are.", tell)
+            .add_systems(PostUpdate, (changed, recorded).chain());
+    };
+    let kit = Kit::new("kit-ages").setup(ages).reminds_after(600);
+    let mut run = kit.start();
+    run.say("go");
+    run.reply("own", shell("make"));
+    run.wait(30);
+    run.say("/ages");
+    assert_eq!(run.told("runs for 30 s"), 1);
+    assert_eq!(run.told("a start changed"), 1);
+    assert_eq!(run.asked("own").len(), 1);
+    run.wait(10);
+    run.finish("shell", "made");
+    assert_eq!(run.told("took 40 s"), 1);
+    // A first retry waits for two seconds, or up to a quarter less.
+    run.reply("own", Reply::overloaded());
+    run.say("/ages");
+    assert_eq!(run.told("again in 2 s"), 1);
+    run.wait(1);
+    run.say("/ages");
+    assert_eq!(run.told("again in 1 s"), 1);
+}
+
+#[test]
 fn a_killed_app_and_one_that_quit_start_again() {
     let mut run = Kit::new("kit-restart").start();
     run.will(

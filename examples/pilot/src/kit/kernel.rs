@@ -223,6 +223,35 @@ fn on_frame(
     }
 }
 
+/// Moves what the kernel stamped with the machine's clock `by` earlier, as
+/// if that much of it passed too: when an effect started, when its reply
+/// streamed, and until when a failed request waits. In place and unseen by
+/// change detection, as time passing changes nothing.
+fn age(world: &mut World, by: Duration) {
+    let mut starts = world.query::<&mut Started>();
+    for mut started in starts.iter_mut(world) {
+        let at = &mut started.bypass_change_detection().at;
+        *at = at.checked_sub(by).unwrap_or(*at);
+    }
+    let mut streams = world.query::<&mut StreamTiming>();
+    for mut timing in streams.iter_mut(world) {
+        let timing = timing.bypass_change_detection();
+        for at in [&mut timing.first, &mut timing.last] {
+            *at = at.checked_sub(by).unwrap_or(*at);
+        }
+    }
+    let mut firsts = world.query::<&mut FirstStreamed>();
+    for mut first in firsts.iter_mut(world) {
+        let at = &mut first.bypass_change_detection().0;
+        *at = at.checked_sub(by).unwrap_or(*at);
+    }
+    let mut waits = world.query::<&mut Backoff>();
+    for mut wait in waits.iter_mut(world) {
+        let until = &mut wait.bypass_change_detection().until;
+        *until = until.checked_sub(by).unwrap_or(*until);
+    }
+}
+
 /// The scripted models, and no other: nothing reaches a network.
 fn models(setup: &Setup, desk: &Desk) -> Models {
     let mut connector = Connector::new(Catalog::default());
@@ -371,6 +400,7 @@ impl Kernel {
             pools::update_exiting(&mut self.app);
         } else if later > Duration::ZERO {
             support::pass_wall_clock(self.app.world_mut(), later);
+            age(self.app.world_mut(), later);
             support::advance(&mut self.app, later);
         } else {
             self.app.update();
