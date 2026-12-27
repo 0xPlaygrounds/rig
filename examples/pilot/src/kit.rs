@@ -778,18 +778,29 @@ impl Run {
 }
 
 /// The whole transcript: shown when the test fails, and written to
-/// `$PILOT_TRANSCRIPTS/<name>.txt` when that names a directory.
+/// `$PILOT_TRANSCRIPTS/<name>.txt` when that names a directory. One that
+/// cannot be written fails the test: it would pass for a silent plugin.
 impl Drop for Run {
     fn drop(&mut self) {
-        if std::thread::panicking() {
+        let failed = std::thread::panicking();
+        if failed {
             let story = self.transcript();
             eprintln!("\nTRANSCRIPT of {}\n{story}", self.kit.name);
-            return;
+        } else {
+            self.tell_conversations();
         }
-        self.tell_conversations();
-        if let Some(dir) = std::env::var_os("PILOT_TRANSCRIPTS") {
-            let file = PathBuf::from(dir).join(format!("{}.txt", self.kit.name));
-            fs::write(file, self.transcript() + "\n").ok();
+        let Some(dir) = std::env::var_os("PILOT_TRANSCRIPTS") else {
+            return;
+        };
+        let file = PathBuf::from(dir).join(format!("{}.txt", self.kit.name));
+        if let Err(why) = fs::write(&file, self.transcript() + "\n") {
+            let why = format!("no transcript in {}: {why}", file.display());
+            // A second panic would hide the first.
+            if failed {
+                eprintln!("{why}");
+            } else {
+                self.fail(why);
+            }
         }
     }
 }
