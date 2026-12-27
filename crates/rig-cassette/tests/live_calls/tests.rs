@@ -14,6 +14,7 @@ use anyhow::{Result, ensure};
 use futures::future::{try_join, try_join_all};
 use rig_core::kit::call::Fact;
 use rig_live_fakes::calls::{Moment, Scene};
+use serde_json::{Value, json};
 
 /// How long this side may take to notice a socket that is gone.
 const SOON: Duration = Duration::from_secs(1);
@@ -176,6 +177,30 @@ fn an_order_is_a_rule_for_one_thing_or_after_many_calls() -> Result<()> {
         };
         ensure!(reordered(few) == one, "{second} in few calls");
         ensure!(reordered(&real), "{second} in many calls");
+    }
+    Ok(())
+}
+
+/// A turn that ends while a reply is still made is refused, and nobody but Rig asks for its
+/// answer: when that reply ends, not once nobody has answered for a while.
+#[tokio::test]
+async fn a_refused_turn_is_asked_for_again_when_the_reply_in_the_way_ends() -> Result<()> {
+    let scene = Scene::PressedOver;
+    let models = MODELS.iter().filter(|model| model.skips(scene).is_none());
+    let calls = models.map(|model| model.faked(scene, |script| script));
+    let calls = try_join_all(calls).await?;
+    ensure!(!calls.is_empty(), "no model plays it");
+    for call in calls {
+        let is = |event: &Value, kind: &str| event.get("type") == Some(&json!(kind));
+        let mut trace = call.trace.iter();
+        let done = trace
+            .find(|(_, entry)| matches!(entry, Entry::Got(event) if is(event, "response.done")));
+        let asked = trace
+            .find(|(_, entry)| matches!(entry, Entry::Sent(event) if is(event, "response.create")));
+        let waited = done
+            .zip(asked)
+            .map(|((done, _), (asked, _))| *asked - *done);
+        ensure!(waited.is_some_and(|waited| waited < SOON), "{waited:?}");
     }
     Ok(())
 }

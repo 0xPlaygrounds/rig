@@ -132,6 +132,10 @@ fn steps(scene: Scene, once_heard: bool, refused: &[&'static str]) -> Vec<Step> 
             let cut = vec![Step::Cut { once_heard: false }];
             vec![settled, story(), came(), sum(), cut, told]
         }
+        Scene::PressedOver => {
+            let told = vec![Step::Told(&["12", "twelve"]), Step::Close];
+            vec![settled, story(), came(), sum(), told]
+        }
         Scene::PressedAtTool => {
             let wait = |ms| Step::Pause(Duration::from_millis(ms));
             let called = vec![Step::Called { again: None }, wait(1_000)];
@@ -632,7 +636,10 @@ where
         recorder: recorder.clone(),
         commands,
         marks: !subject.hears_the_person,
-        presses: matches!(scene, Scene::Pressed | Scene::PressedAtTool),
+        presses: matches!(
+            scene,
+            Scene::Pressed | Scene::PressedOver | Scene::PressedAtTool
+        ),
     };
     let mut parts = VecDeque::from([steps(scene, subject.hears_the_person, &refused)]);
     if scene == Scene::Resumes {

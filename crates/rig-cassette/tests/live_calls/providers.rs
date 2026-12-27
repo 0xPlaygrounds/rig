@@ -46,7 +46,7 @@ fn realtime(
 ) -> Result<Subject<Realtime>> {
     Ok(Subject {
         machine: match scene {
-            Scene::Pressed | Scene::PressedAtTool => {
+            Scene::Pressed | Scene::PressedOver | Scene::PressedAtTool => {
                 Realtime::new(setup(model, scene)?).manual_turns()
             }
             _ => Realtime::new(setup(model, scene)?),
@@ -245,8 +245,14 @@ impl Model {
             (Scene::Resumes, Provider::Realtime { .. } | Provider::GptLive) => {
                 Some("it resumes no session")
             }
-            (Scene::Pressed | Scene::PressedAtTool, Provider::GptLive) => {
+            (Scene::Pressed | Scene::PressedOver | Scene::PressedAtTool, Provider::GptLive) => {
                 Some("it hears all the time")
+            }
+            (Scene::PressedOver, Provider::Gemini25 | Provider::Gemini38) => {
+                Some("it stops for whoever speaks, cut or not")
+            }
+            (Scene::PressedOver, Provider::Realtime { phases: true }) => {
+                Some("its story mostly goes on for longer than a call may last")
             }
             (Scene::Remembers, Provider::Realtime { .. }) => Some("it starts with no history"),
             (Scene::LongSpeech, Provider::Gemini25) => {

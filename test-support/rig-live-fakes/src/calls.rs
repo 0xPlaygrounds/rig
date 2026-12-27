@@ -62,6 +62,9 @@ pub enum Scene {
     /// The application ends the person's turns itself: a question over an answer, which it
     /// cuts.
     Pressed,
+    /// The same, of an answer that it does not cut. Realtime makes no second reply
+    /// meanwhile, and refuses to.
+    PressedOver,
     /// The same, while a tool runs, whose result comes while they speak.
     PressedAtTool,
     /// The commands the provider refuses, in order, then one question. On Realtime
@@ -102,7 +105,7 @@ pub enum Scene {
 
 impl Scene {
     /// Every scene.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Turn,
         Self::Interruption,
         Self::TwoInterruptions,
@@ -117,6 +120,7 @@ impl Scene {
         Self::Talking,
         Self::Resumes,
         Self::Pressed,
+        Self::PressedOver,
         Self::PressedAtTool,
         Self::Refusals,
         Self::Hangup,
@@ -153,6 +157,7 @@ impl Scene {
             Self::Talking => "talking",
             Self::Resumes => "resumes",
             Self::Pressed => "pressed",
+            Self::PressedOver => "pressed-over",
             Self::PressedAtTool => "pressed-at-tool",
             Self::Refusals => "refusals",
             Self::Hangup => "hangup",
@@ -296,6 +301,39 @@ impl Realtime {
                     .send(self.said(1, "client_cancelled", "item_q1"));
                 let again = Self::pressed(Self::truncates(cut, 1), 2, json!("item_a1"));
                 self.answers(again.send(Self::begins(2)), 2, "item_q2")
+            }
+            Scene::PressedOver => {
+                let asked = Self::pressed(ready, 1, Value::Null).send(Self::begins(1));
+                let over = self
+                    .speaks(asked, 1, "item_q1")
+                    .hear(true)
+                    .send([self.says(1)])
+                    .audio(Audio::speech(3).burst());
+                let error = json!({"type": "invalid_request_error",
+                    "code": "conversation_already_has_active_response", "param": null,
+                    "message": "Conversation already has an active response in progress: resp_1.",
+                    "event_id": null});
+                // It takes the turn, and writes it down before it refuses to answer.
+                let refused = Self::pressed(over, 2, json!("item_a1"))
+                    .send([self.says(1)])
+                    .audio(Audio::speech(3).burst())
+                    .busy(Duration::from_millis(400))
+                    .send([Self::piece("item_q2"), Self::transcribed("item_q2")])
+                    .send([json!({"type": "error", "error": error})])
+                    .send([self.says(1)])
+                    .audio(Audio::speech(3).burst())
+                    .busy(Duration::from_secs(1))
+                    .send(self.said(1, "completed", "item_q1"));
+                let again =
+                    refused
+                        .expect(json!({"type": "response.create"}))
+                        .send([Self::response(
+                            "response.created",
+                            2,
+                            "in_progress",
+                            &json!([]),
+                        )]);
+                self.answers(again, 2, "item_q2")
             }
             Scene::PressedAtTool => {
                 let asked = Self::pressed(ready, 1, Value::Null).send(Self::begins(1));
@@ -655,14 +693,7 @@ impl Realtime {
         let mut item = json!({"id": format!("item_a{turn}"), "type": "message",
             "role": "assistant", "status": status, "content": content});
         if let (true, Some(fields)) = (self.phases, item.as_object_mut()) {
-            // A story that is spoken over was mostly on its way to an answer.
-            let phase = match (self.scene, turn) {
-                (Scene::Interruption | Scene::UhHuhReply | Scene::BystanderReply, 1) => {
-                    "commentary"
-                }
-                _ => "final_answer",
-            };
-            fields.insert("phase".into(), json!(phase));
+            fields.insert("phase".into(), json!("final_answer"));
         }
         item
     }
@@ -698,7 +729,8 @@ impl Realtime {
         let (response, id) = (format!("resp_{turn}"), format!("item_a{turn}"));
         let item = self.message(turn, "in_progress", json!([]));
         let talks = self.scene == Scene::Talking && turn == 2;
-        let has_q = before.starts_with("item_q");
+        // A question it refused to answer was written down then.
+        let has_q = before.starts_with("item_q") && (self.scene, turn) != (Scene::PressedOver, 2);
         script
             .send((self.phases && has_q).then(|| Self::piece(before)))
             .send((self.phases && has_q).then(|| Self::transcribed(before)))
@@ -877,6 +909,7 @@ fn gpt_live(scene: Scene) -> Script {
         | Scene::Remembers
         | Scene::Resumes
         | Scene::Pressed
+        | Scene::PressedOver
         | Scene::PressedAtTool => answers(asks(ready, 1_600), 4_200),
         Scene::Talking => {
             // It talks on, and takes the result into what it says.
@@ -1289,9 +1322,11 @@ fn gemini(scene: Scene, newer: bool) -> Script {
         ]));
     let played = match scene {
         // It has no command to refuse.
-        Scene::Turn | Scene::Refusals | Scene::BadModel | Scene::WrittenOver => {
-            answers(asks(ready, false))
-        }
+        Scene::Turn
+        | Scene::Refusals
+        | Scene::BadModel
+        | Scene::WrittenOver
+        | Scene::PressedOver => answers(asks(ready, false)),
         Scene::Pressed => {
             // It writes down nothing of what they say until they are done.
             let over = speaks(ended(pressed(ready)))
