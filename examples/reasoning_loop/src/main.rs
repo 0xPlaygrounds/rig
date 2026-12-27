@@ -37,7 +37,7 @@ impl ReasoningAgent {
             .await
             .map_err(|e| {
                 tracing::error!("Extraction error: {:?}", e);
-                ProviderError::Provider("".into())
+                ProviderError::provider(e)
             })?
             .output;
         if extracted.steps.is_empty() {

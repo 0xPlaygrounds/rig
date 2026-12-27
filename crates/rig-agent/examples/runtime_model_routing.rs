@@ -71,8 +71,7 @@ fn local(
 
 /// Calls the search tool.
 fn fast_research(_request: &CompletionRequest) -> Result<AssistantContent, ProviderError> {
-    let search = rig_core::message::ToolName::new("search")
-        .map_err(|error| ProviderError::Provider(error.to_string()))?;
+    let search = rig_core::message::ToolName::new("search").map_err(ProviderError::provider)?;
     Ok(AssistantContent::ToolCall(ToolCall::from_wire(
         "search-1",
         ToolFunction::new(

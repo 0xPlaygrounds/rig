@@ -37,7 +37,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use rig_core::completion::{CompletionResponse, FinishReason, ToolDefinition};
-use rig_core::error::ProviderError;
 
 use rig_core::conversation::Aside;
 use rig_core::message::{
@@ -1070,10 +1069,11 @@ impl AgentRun {
                     .last()
                     .and_then(|call| call.finish_reason.as_ref());
                 if let Some(message) = turn_failure(&turn.items, turn.head.stop.as_ref(), finish) {
+                    let error = PromptError::failed_turn(turn.head.stop.as_ref(), message);
                     if has_tool_calls {
                         self.history.commit(assistant_turn(turn.head, turn.items));
                     }
-                    return Err(ProviderError::Response(message).into());
+                    return Err(error);
                 }
 
                 if let Some((position, tool_call, output_tool_calls)) = turn.submission() {
@@ -1218,13 +1218,12 @@ impl AgentRun {
         else {
             return Ok(());
         };
-        let error = policy::arguments_parse_error(raw);
-        Err(ProviderError::Response(format!(
-            "tool `{}` was called with arguments that are not a JSON object on {} consecutive \
-             turns, more than the {} retries allowed: {error}",
-            tool_call.function.name, self.malformed_tool_call_retries, limit,
+        Err(PromptError::malformed_call(
+            &tool_call.function.name,
+            raw,
+            self.malformed_tool_call_retries,
+            Some(limit),
         ))
-        .into())
     }
 
     /// The invalid-call context for a malformed pending call, for the driver
@@ -1708,11 +1707,7 @@ fn malformed_answer(
         Some(InvalidToolCallAction::Skip { reason }) => reason,
         Some(InvalidToolCallAction::Stop { reason }) => return Err(Ok(reason)),
         Some(InvalidToolCallAction::Fail | InvalidToolCallAction::Repair { .. }) => {
-            return Err(Err(ProviderError::Response(format!(
-                "tool `{name}` was called with arguments that are not a JSON object: {}",
-                policy::arguments_parse_error(raw)
-            ))
-            .into()));
+            return Err(Err(PromptError::malformed_call(name, raw, 1, None)));
         }
     };
     Ok(tool_result_message(

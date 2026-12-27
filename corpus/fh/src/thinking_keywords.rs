@@ -84,15 +84,15 @@ impl ThinkConfig {
                     .collect();
             }
             Ok(_) => {}
-            Err(why) => config.problems.push(why),
+            Err(why) => config.problems.push(why.to_string()),
         }
         match file.get::<BTreeMap<String, u32>>("budgets") {
             Ok(budgets) => config.budgets.extend(budgets),
-            Err(why) => config.problems.push(why),
+            Err(why) => config.problems.push(why.to_string()),
         }
         match file.get::<bool>("inherit") {
             Ok(inherit) => config.inherit = inherit,
-            Err(why) => config.problems.push(why),
+            Err(why) => config.problems.push(why.to_string()),
         }
         config
     }

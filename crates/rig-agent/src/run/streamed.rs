@@ -21,7 +21,6 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use rig_core::completion::{CompletionResponse, Message};
-use rig_core::error::ProviderError;
 use rig_core::message::{AssistantContent, AssistantMessage, ToolCall, ToolName};
 use rig_core::streaming::{Item, Part, PartKind, StreamEvent};
 
@@ -323,11 +322,11 @@ impl StreamedTurnAssembler {
     pub fn ingest(
         &mut self,
         item: Item<StreamEvent>,
-    ) -> Result<ControlFlow<StreamedInvalidToolCall, Forwarded<'_>>, ProviderError> {
+    ) -> Result<ControlFlow<StreamedInvalidToolCall, Forwarded<'_>>, PromptError> {
         if self.pending_invalid.is_some() {
-            return Err(ProviderError::Response(
-                "streamed turn ingested while an invalid tool call awaits resolution".to_string(),
-            ));
+            return Err(PromptError::Invariant {
+                detail: "streamed turn ingested while an invalid tool call awaits resolution",
+            });
         }
         match item {
             Item::Unknown(ref payload) => {

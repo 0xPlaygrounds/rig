@@ -78,15 +78,13 @@ impl AsRef<OsStr> for AbsPath {
 #[derive(Debug)]
 pub struct LaunchError {
     what: &'static str,
-    why: String,
+    why: Box<dyn std::error::Error + Send + Sync>,
 }
 
 impl LaunchError {
-    fn new(what: &'static str, why: impl fmt::Display) -> Self {
-        Self {
-            what,
-            why: why.to_string(),
-        }
+    fn new(what: &'static str, why: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        let why = why.into();
+        Self { what, why }
     }
 }
 
@@ -96,7 +94,11 @@ impl fmt::Display for LaunchError {
     }
 }
 
-impl std::error::Error for LaunchError {}
+impl std::error::Error for LaunchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.why)
+    }
+}
 
 /// The state a launcher hands on: to its agent, and across a re-exec to
 /// the launcher that replaces it. Each field is one variable of [`env`](mod@crate::env).
@@ -128,7 +130,7 @@ impl Carry {
             name: &'static str,
         ) -> Result<Option<T>, LaunchError>
         where
-            T::Err: fmt::Display,
+            T::Err: std::error::Error + Send + Sync + 'static,
         {
             let Some(value) = vars.get(OsStr::new(name)).filter(|v| !v.is_empty()) else {
                 return Ok(None);

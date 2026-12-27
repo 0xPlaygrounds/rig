@@ -545,7 +545,8 @@ printf 'rig-describe 1\\ncommand\\tstats\\t-\\theadless\\tsession\\tCount\\n' > 
     assert!(first.command("stats").is_some(), "{first:?}");
     assert_eq!((first.clone(), described.as_str()), (again, "described\n"));
     assert_eq!(old.current.description, AgentDescription::default());
-    let unknown = first.invocation(&["statz"]).err().unwrap_or_default();
+    let unknown = first.invocation(&["statz"]).err();
+    let unknown = unknown.map(|why| why.to_string()).unwrap_or_default();
     assert!(
         unknown.ends_with("commands: build, update, plugin, help, help-agents, stats"),
         "{unknown}"
@@ -2514,7 +2515,7 @@ fn shown(
     report: &AgentDescription,
     args: &[&str],
     (terminal, display): (bool, bool),
-) -> std::result::Result<Window, String> {
+) -> std::result::Result<Window, UsageError> {
     let seat = Seat {
         terminal,
         display,
@@ -2572,7 +2573,9 @@ fn an_asked_window_needs_a_display_and_nothing_that_shows_no_view() {
         for seat in [(true, true), (false, true), (false, false)] {
             let refused = shown(&with, args, seat);
             assert!(
-                refused.as_ref().is_err_and(|why| why.contains(other)),
+                refused
+                    .as_ref()
+                    .is_err_and(|why| why.detail.contains(other)),
                 "{args:?} {seat:?}: {refused:?}"
             );
         }
@@ -2582,12 +2585,12 @@ fn an_asked_window_needs_a_display_and_nothing_that_shows_no_view() {
         assert!(
             refused
                 .as_ref()
-                .is_err_and(|why| why.contains("WAYLAND_DISPLAY")),
+                .is_err_and(|why| why.detail.contains("WAYLAND_DISPLAY")),
             "{refused:?}"
         );
         // Only a launcher on a terminal can be told to stay in it.
         assert_eq!(
-            refused.is_err_and(|why| why.contains("rig --terminal")),
+            refused.is_err_and(|why| why.detail.contains("rig --terminal")),
             terminal
         );
     }
@@ -2636,7 +2639,7 @@ fn an_unreachable_display_keeps_a_bare_run_on_the_terminal() {
     }
     assert_eq!(reachable(Window::Chosen, || false), Ok(Window::No));
     assert_eq!(reachable(Window::No, || false), Ok(Window::No));
-    assert!(reachable(Window::Asked, || false).is_err_and(|why| why.contains("--terminal")));
+    assert!(reachable(Window::Asked, || false).is_err_and(|why| why.detail.contains("--terminal")));
 }
 
 #[cfg(target_os = "linux")]

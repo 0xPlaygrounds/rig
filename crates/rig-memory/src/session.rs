@@ -137,7 +137,7 @@ pub(crate) fn read_header(name: &str, first: &[u8]) -> Result<(Stamp, Header), S
         return Err(SessionError::Format { log, found });
     }
     if !header.lineage.is_log() {
-        let why = "a header without the log's lineage".to_owned();
+        let why = "a header without the log's lineage";
         return Err(SessionError::record(name, 1, why));
     }
     Ok((started, header))
@@ -266,9 +266,10 @@ impl Fold<'_> {
         blob: Option<&dyn Fn(&str) -> io::Result<Vec<u8>>>,
     ) -> Result<(), SessionError> {
         let agent = &mut log.agent;
-        let refuse = |why| SessionError::record(&agent.id, line, why);
         let record = match body {
-            Body::Meta(Meta::Header(_)) => return Err(refuse("a second header".to_owned())),
+            Body::Meta(Meta::Header(_)) => {
+                return Err(SessionError::record(&agent.id, line, "a second header"));
+            }
             Body::Meta(Meta::Retired) => LogRecord::Retired,
             Body::Meta(Meta::State { key, value }) => LogRecord::Saved {
                 key,
@@ -305,7 +306,7 @@ impl Fold<'_> {
                 agent
                     .conversation
                     .apply(&recorded)
-                    .map_err(|error| refuse(error.to_string()))?;
+                    .map_err(|why| SessionError::record(&agent.id, line, why))?;
             }
         }
         Ok(())

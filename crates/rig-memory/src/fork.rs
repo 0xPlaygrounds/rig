@@ -69,15 +69,14 @@ pub(crate) fn prefix<'a>(
         if matches!(point, ForkPoint::Checkpoint { seq: target, .. } if seq == target) {
             break;
         }
-        let refuse = |why| SessionError::record(name, line, why);
-        let (at, body) = parse(bytes).map_err(refuse)?;
+        let (at, body) = parse(bytes).map_err(|why| SessionError::record(name, line, why))?;
         if matches!(body, Body::Meta(Meta::Retired)) {
             first_retirement.get_or_insert(end);
         }
         if let Body::Change(change) = body {
             conversation
                 .apply(&change)
-                .map_err(|error| refuse(error.to_string()))?;
+                .map_err(|why| SessionError::record(name, line, why))?;
         }
         match point {
             ForkPoint::Checkpoint { seq: target, .. } => {

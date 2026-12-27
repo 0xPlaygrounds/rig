@@ -48,7 +48,7 @@ use rig_harness_protocol::launch::{AbsPath, Agent, Carry, Launch, Purpose};
 use rig_harness_protocol::{
     AgentDescription, DescribedSecret, Home, Invocation, REFUSED_EXIT_CODE, RunDir,
     SIGNAL_EXIT_CODE, SessionDir, SessionId, SessionLock, Stamp, StartReason, TERMINAL_OPTION,
-    WINDOW_FLAG, secret_variable,
+    UsageError, UsageKind, WINDOW_FLAG, secret_variable,
 };
 
 use super::build::{self, BuildFailure, BuildOutput, FailedAt, Staging};
@@ -158,7 +158,7 @@ pub fn run(
             asked = report.resume(args);
             let start = match start_of(home, asked.as_deref()) {
                 Ok(start) => start,
-                Err(why) => return Ok(refused(&why)),
+                Err(why) => return Ok(refused(why)),
             };
             let (claimed, notice) = claim(home, start, here)?;
             if !safe && failure.is_none() {
@@ -182,7 +182,7 @@ pub fn run(
     if resume != asked {
         let start = match start_of(home, resume.as_deref()) {
             Ok(start) => start,
-            Err(why) => return Ok(refused(&why)),
+            Err(why) => return Ok(refused(why)),
         };
         let _lock = locks::hold_build_lock(home, output)?;
         (claimed, notice) = claim(home, start, launch.here.as_deref())?;
@@ -220,7 +220,7 @@ pub fn run(
         Ok(window) => window,
         Err(why) => {
             drop(claimed);
-            return Ok(refused(&why));
+            return Ok(refused(why));
         }
     };
     if window == Window::Chosen {
@@ -299,7 +299,7 @@ fn window(
     report: &AgentDescription,
     invocation: &Invocation,
     seat: Seat,
-) -> Result<Window, String> {
+) -> Result<Window, UsageError> {
     let option = format!("--{WINDOW_FLAG}");
     if !invocation.has_flag(WINDOW_FLAG) {
         let bare = invocation.print.is_none()
@@ -319,9 +319,9 @@ fn window(
         (invocation.command.as_ref()).map(|command| format!("the command `{command}`"))
     };
     if let Some(other) = other {
-        return Err(format!(
+        return Err(UsageKind::Conflict.error(format!(
             "{option} opens the view in a window, which {other} does not show; give one"
-        ));
+        )));
     }
     if !seat.display {
         let way = if seat.terminal {
@@ -329,10 +329,10 @@ fn window(
         } else {
             "start rig from a terminal, or from a graphical session".to_owned()
         };
-        return Err(format!(
+        return Err(UsageKind::Unavailable.error(format!(
             "{option} needs a graphical display, and neither WAYLAND_DISPLAY nor DISPLAY is \
-             set; {way}"
-        ));
+                 set; {way}"
+        )));
     }
     Ok(Window::Asked)
 }
@@ -352,7 +352,7 @@ fn build_args(invocation: &Invocation, report: &AgentDescription, terminal: bool
 /// Asks whether the desktop `shows` windows only for a run that would open
 /// one. A stale desktop environment must not take a bare terminal run down
 /// with winit.
-fn reachable(choice: Window, shows: impl FnOnce() -> bool) -> Result<Window, String> {
+fn reachable(choice: Window, shows: impl FnOnce() -> bool) -> Result<Window, UsageError> {
     if choice == Window::No || shows() {
         return Ok(choice);
     }
@@ -363,7 +363,7 @@ fn reachable(choice: Window, shows: impl FnOnce() -> bool) -> Result<Window, Str
         "--window cannot reach the graphical display. Check WAYLAND_DISPLAY, XDG_RUNTIME_DIR and DISPLAY, or run `rig --terminal` on a terminal."
     };
     match choice {
-        Window::Asked => Err(why.into()),
+        Window::Asked => Err(UsageKind::Unavailable.error(why)),
         _ => Ok(Window::No),
     }
 }
@@ -446,14 +446,14 @@ fn build_output(headless: bool) -> BuildOutput {
 
 /// The session `--resume` names, by id or name ([`Home::find`]), or a new
 /// one without it.
-fn start_of(home: &Home, resume: Option<&str>) -> std::result::Result<Start, String> {
+fn start_of(home: &Home, resume: Option<&str>) -> std::io::Result<Start> {
     resume.map_or(Ok(Start::New), |session| {
         home.find(session).map(Start::Resume)
     })
 }
 
 /// Says why the command line is refused, and returns its exit code.
-pub fn refused(why: &str) -> ExitCode {
+pub fn refused(why: impl std::fmt::Display) -> ExitCode {
     eprintln!("rig: {why}\nRun `rig help` for usage.");
     ExitCode::from(REFUSED_EXIT_CODE)
 }
@@ -1054,7 +1054,7 @@ fn resume_command(home: &Home, session: &SessionId, refused: bool, safe: bool) -
         !name.starts_with('-')
             && !name.chars().any(|c| c.is_control() || is_format(c))
             && name.parse::<SessionId>().is_err()
-            && home.find(name).as_ref() == Ok(session)
+            && home.find(name).is_ok_and(|found| found == *session)
     });
     let rig = if safe { "rig --safe" } else { "rig" };
     Some(match name {

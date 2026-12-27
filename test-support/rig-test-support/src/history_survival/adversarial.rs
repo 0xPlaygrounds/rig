@@ -115,7 +115,7 @@ async fn complete(
     let mut stream = model.stream(request)?;
     while let Some(item) = stream.next().await {
         if let Err(error) = item {
-            return Err(rig_core::error::ProviderError::Response(error.to_string()));
+            return Err(rig_core::error::ProviderError::Relayed(Box::new(error)));
         }
     }
     stream.finish().await

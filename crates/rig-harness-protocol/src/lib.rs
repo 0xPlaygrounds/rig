@@ -13,6 +13,7 @@ pub mod fake_agent;
 pub mod fs;
 pub mod launch;
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 #[cfg(unix)]
@@ -21,6 +22,50 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// What is wrong with words a run is started with.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UsageKind {
+    /// An option or a command that nobody here takes.
+    Unknown,
+    /// An option without the value it needs, or with one it does not take.
+    Value,
+    /// An option or a command that the launcher takes, not the agent.
+    Launcher,
+    /// A word that does not read, such as one that is no session id.
+    Malformed,
+    /// Words that do not go together.
+    Conflict,
+    /// Something this machine or this build cannot do.
+    Unavailable,
+}
+
+/// Why the words a run is started with, on the command line or in the
+/// environment, are refused: match [`kind`](Self::kind), show `Display`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageError {
+    /// What is wrong with them.
+    pub kind: UsageKind,
+    /// The same for a person.
+    pub detail: Cow<'static, str>,
+}
+
+impl UsageKind {
+    /// The words refused so, for the reason `detail`.
+    pub fn error(self, detail: impl Into<Cow<'static, str>>) -> UsageError {
+        let (kind, detail) = (self, detail.into());
+        UsageError { kind, detail }
+    }
+}
+
+impl fmt::Display for UsageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for UsageError {}
 
 /// The exit code of an agent that asks its launcher to restart it or run
 /// another session, which its [`end::AgentEnd`] record says.
@@ -305,7 +350,7 @@ impl SessionId {
     }
 
     /// The id in [`env::SESSION`], or `None` when it is unset or empty.
-    pub fn from_env() -> Result<Option<Self>, String> {
+    pub fn from_env() -> Result<Option<Self>, UsageError> {
         let id = std::env::var_os(env::SESSION).filter(|id| !id.is_empty());
         id.map(|id| id.to_string_lossy().parse()).transpose()
     }
@@ -317,7 +362,7 @@ impl SessionId {
 }
 
 impl FromStr for SessionId {
-    type Err = String;
+    type Err = UsageError;
 
     fn from_str(id: &str) -> Result<Self, Self::Err> {
         let valid = id.starts_with(|c: char| c.is_ascii_digit())
@@ -325,9 +370,9 @@ impl FromStr for SessionId {
         if valid {
             Ok(Self(id.to_owned()))
         } else {
-            Err(format!(
+            Err(UsageKind::Malformed.error(format!(
                 "`{id}` is not a session id: it must be digits and dashes"
-            ))
+            )))
         }
     }
 }
@@ -375,13 +420,16 @@ impl StartReason {
 }
 
 impl FromStr for StartReason {
-    type Err = String;
+    type Err = UsageError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         [Self::New, Self::Resumed, Self::Reloaded, Self::Restarted]
             .into_iter()
             .find(|reason| reason.as_str() == text)
-            .ok_or_else(|| format!("`{text}` is not a start reason"))
+            .ok_or_else(|| {
+                let detail = format!("`{text}` is not a start reason");
+                UsageKind::Malformed.error(detail)
+            })
     }
 }
 
@@ -620,10 +668,14 @@ impl Home {
     ///
     /// # Errors
     ///
-    /// When no saved session has that id or name, or several have that
-    /// name: the error lists their ids. When a saved session's name cannot
-    /// be read, naming its file and saying to resume by id.
-    pub fn find(&self, name_or_id: &str) -> Result<SessionId, String> {
+    /// [`NotFound`](std::io::ErrorKind::NotFound) when no saved session has
+    /// that id or name, [`InvalidInput`](std::io::ErrorKind::InvalidInput)
+    /// when several have that name: the error lists their ids. When a saved
+    /// session's name cannot be read, that failure's kind, naming its file
+    /// and saying to resume by id.
+    pub fn find(&self, name_or_id: &str) -> std::io::Result<SessionId> {
+        use std::io::{Error, ErrorKind};
+
         let wanted = name_or_id.trim();
         if let Ok(id) = wanted.parse::<SessionId>()
             && self.session(&id).is_saved()
@@ -634,9 +686,10 @@ impl Home {
         for (id, dir) in self.saved_sessions() {
             // The name that cannot be read may be `wanted`, so no match is sure.
             let name = dir.name().map_err(|failure| {
-                format!(
+                let detail = format!(
                     "{failure}; that session may be named `{wanted}` too, so resume it by its id"
-                )
+                );
+                Error::new(failure.kind(), detail)
             })?;
             if name.as_deref() == Some(wanted) {
                 named.push(id);
@@ -645,15 +698,21 @@ impl Home {
         named.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         match named.as_slice() {
             [id] => Ok(id.clone()),
-            [] => Err(format!("`{wanted}` names no saved session")),
-            several => Err(format!(
-                "`{wanted}` names {} saved sessions: {}; resume one by its id",
-                several.len(),
-                several
-                    .iter()
-                    .map(SessionId::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            [] => Err(Error::new(
+                ErrorKind::NotFound,
+                format!("`{wanted}` names no saved session"),
+            )),
+            several => Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "`{wanted}` names {} saved sessions: {}; resume one by its id",
+                    several.len(),
+                    several
+                        .iter()
+                        .map(SessionId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             )),
         }
     }
@@ -1525,16 +1584,16 @@ impl Invocation {
     /// program name: a plugin option's value comes after `=`. Without
     /// `--print`, the first other word is a command, and every word after
     /// it is the command's.
-    pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, String> {
+    pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, UsageError> {
         match read_args(args, Options::Canonical)? {
             (
                 _,
                 Own {
                     resume: Some(_), ..
                 },
-            ) => Err("`--resume` is the launcher's".to_owned()),
+            ) => Err(UsageKind::Launcher.error("`--resume` is the launcher's")),
             (_, Own { terminal: true, .. }) => {
-                Err(format!("`{TERMINAL_OPTION}` is the launcher's"))
+                Err(UsageKind::Launcher.error(format!("`{TERMINAL_OPTION}` is the launcher's")))
             }
             (invocation, _) => Ok(invocation),
         }
@@ -1548,10 +1607,12 @@ impl Invocation {
     }
 
     /// The agent's own arguments, from the process's.
-    pub fn from_env() -> Result<Self, String> {
+    pub fn from_env() -> Result<Self, UsageError> {
         let args: Vec<OsString> = std::env::args_os().skip(1).collect();
-        let words = text_words(&args)
-            .map_err(|word| format!("`{}` is not UTF-8", word.to_string_lossy()))?;
+        let words = text_words(&args).map_err(|word| {
+            let detail = format!("`{}` is not UTF-8", word.to_string_lossy());
+            UsageKind::Malformed.error(detail)
+        })?;
         Self::parse(&words)
     }
 
@@ -1594,7 +1655,11 @@ enum Options<'a> {
     Resume(&'a AgentDescription),
 }
 
-fn read_args<S: AsRef<str>>(args: &[S], options: Options<'_>) -> Result<(Invocation, Own), String> {
+fn read_args<S: AsRef<str>>(
+    args: &[S],
+    options: Options<'_>,
+) -> Result<(Invocation, Own), UsageError> {
+    let unknown = |arg: &str| UsageKind::Unknown.error(format!("unknown option `{arg}`"));
     let mut invocation = Invocation::default();
     let mut own = Own::default();
     let mut prompt = Vec::new();
@@ -1608,13 +1673,13 @@ fn read_args<S: AsRef<str>>(args: &[S], options: Options<'_>) -> Result<(Invocat
             ("-m", None) | ("--model", _) => {
                 let model = value
                     .or_else(|| args.next())
-                    .ok_or("--model needs a vendor/model")?;
+                    .ok_or(UsageKind::Value.error("--model needs a vendor/model"))?;
                 invocation.model = Some(model.to_owned());
             }
             ("-r", None) | ("--resume", _) => {
                 let session = value
                     .or_else(|| args.next())
-                    .ok_or("--resume needs a session id or name")?;
+                    .ok_or(UsageKind::Value.error("--resume needs a session id or name"))?;
                 own.resume = Some(session.to_owned());
             }
             (TERMINAL_OPTION, None) => own.terminal = true,
@@ -1624,7 +1689,7 @@ fn read_args<S: AsRef<str>>(args: &[S], options: Options<'_>) -> Result<(Invocat
                 if !is_name(name) {
                     return Err(match options {
                         Options::Validate(report) => report.unknown_option(arg),
-                        _ => format!("unknown option `{arg}`"),
+                        _ => unknown(arg),
                     });
                 }
                 if let Options::Validate(report) | Options::Resume(report) = options {
@@ -1645,9 +1710,12 @@ fn read_args<S: AsRef<str>>(args: &[S], options: Options<'_>) -> Result<(Invocat
                     match (known, takes, value) {
                         (None, _, _) => return Err(report.unknown_option(arg)),
                         (_, Some(what), None) => {
-                            return Err(format!("--{name} needs a value: --{name} {what}"));
+                            return Err(UsageKind::Value
+                                .error(format!("--{name} needs a value: --{name} {what}")));
                         }
-                        (_, None, Some(_)) => return Err(format!("--{name} takes no value")),
+                        (_, None, Some(_)) => {
+                            return Err(UsageKind::Value.error(format!("--{name} takes no value")));
+                        }
                         _ => {}
                     }
                 }
@@ -1656,7 +1724,7 @@ fn read_args<S: AsRef<str>>(args: &[S], options: Options<'_>) -> Result<(Invocat
                     .push((name.to_owned(), value.map(str::to_owned)));
             }
             _ if arg.starts_with('-') && arg.len() > 1 => {
-                return Err(format!("unknown option `{arg}`"));
+                return Err(unknown(arg));
             }
             _ if invocation.print.is_some() => prompt.push(arg),
             _ => {
@@ -1945,20 +2013,20 @@ impl AgentDescription {
     /// one (`--name VALUE`); without `-p`, the first other word is a
     /// command, and every later word is its argument. An option or command
     /// no plugin adds, and a launcher's word as a command, are refused.
-    pub fn invocation<S: AsRef<str>>(&self, args: &[S]) -> Result<Invocation, String> {
+    pub fn invocation<S: AsRef<str>>(&self, args: &[S]) -> Result<Invocation, UsageError> {
         let (invocation, _) = read_args(args, Options::Validate(self))?;
         if let Some(command) = &invocation.command {
             if RESERVED_COMMANDS.contains(&command.as_str()) {
                 let line = launcher_command_line(command, &invocation.arguments);
-                return Err(format!(
+                return Err(UsageKind::Launcher.error(format!(
                     "`{command}` is the launcher's own command; run it as `{line}`"
-                ));
+                )));
             }
             if self.command(command).is_none() {
-                return Err(format!(
+                return Err(UsageKind::Unknown.error(format!(
                     "unknown command `{command}`; commands: {}",
                     self.command_names().join(", ")
-                ));
+                )));
             }
         }
         Ok(invocation)
@@ -2027,20 +2095,20 @@ impl AgentDescription {
     }
 
     /// Why `flag` is refused, with the options there are.
-    fn unknown_option(&self, flag: &str) -> String {
+    fn unknown_option(&self, flag: &str) -> UsageError {
         let options: Vec<String> = ["-p", "-m"]
             .into_iter()
             .map(str::to_owned)
             .chain(self.flags.iter().map(DescribedFlag::option))
             .collect();
-        let unknown = format!("unknown option {flag}; options: {}", options.join(", "));
+        let mut detail = format!("unknown option {flag}; options: {}", options.join(", "));
         if flag.strip_prefix("--") == Some(WINDOW_FLAG) {
-            return format!(
-                "{unknown}\n--{WINDOW_FLAG} needs the window view, which this build is \
-                 without: `rig plugin enable rig_tui::WindowPlugin` turns it on (Linux and macOS)"
+            detail.push_str(
+                "\n--window needs the window view, which this build is without: `rig plugin \
+                 enable rig_tui::WindowPlugin` turns it on (Linux and macOS)",
             );
         }
-        unknown
+        UsageKind::Unknown.error(detail)
     }
 }
 

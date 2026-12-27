@@ -24,7 +24,7 @@ use rig_agent::{
 use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::operation::Finish;
-use rig_core::test_utils::{MockFrame, MockScript, MockStreamEvent};
+use rig_core::test_utils::{MockError, MockFrame, MockScript, MockStreamEvent};
 use rig_core::wasm_compat::WasmBoxedStream;
 use rig_core::wire::{Capabilities, Mode};
 use rig_core::{
@@ -181,7 +181,7 @@ fn completion_from_script(
     script.record(request);
     let turn = script.next_turn();
     if let Turn::Error(message) = &turn {
-        return Err(ProviderError::Provider(message.clone()));
+        return Err(MockError::provider(message.clone()).into());
     }
     Ok({
         let mut response = CompletionResponse::new(
@@ -202,7 +202,7 @@ fn stream_from_script(
     script.record(request);
     let turn = script.next_turn();
     if let Turn::Error(message) = &turn {
-        return Err(ProviderError::Provider(message.clone()));
+        return Err(MockError::provider(message.clone()).into());
     }
     let mut events = Vec::new();
     match &turn {
@@ -228,7 +228,7 @@ fn stream_from_script(
             events.push(MockStreamEvent::tool_call_end(id.clone()));
         }
         // Handled by the early return above.
-        Turn::Error(_) => return Err(ProviderError::Provider("unreachable".to_owned())),
+        Turn::Error(_) => return Err(MockError::provider("unreachable").into()),
     }
     events.push(MockStreamEvent::FinalResponse(Finish {
         usage: turn.usage(),

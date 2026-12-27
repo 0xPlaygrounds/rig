@@ -24,8 +24,8 @@ fn byte_chunks(
         .into_iter()
         .map(|chunk| match chunk {
             Ok(frame) => frame.as_bytes().cloned().map(Ok).ok_or_else(|| {
-                rig_core::error::ProviderError::Provider(
-                    "typed-event frame fed to a byte-transport driver".to_string(),
+                rig_core::error::ProviderError::request(
+                    "typed-event frame fed to a byte-transport driver",
                 )
             }),
             Err(error) => Ok(Err(error)),

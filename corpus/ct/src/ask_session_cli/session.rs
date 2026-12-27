@@ -73,7 +73,7 @@ pub fn find(
             .ancestors()
             .find(|dir| dir.join("logs").is_dir())
             .map(SessionDir::at)
-            .ok_or(why)
+            .ok_or_else(|| why.to_string())
     })
 }
 

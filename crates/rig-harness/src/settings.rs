@@ -44,7 +44,7 @@ use bevy_ecs::prelude::*;
 use bevy_log::warn;
 use rig_core::catalog::closest_name;
 use rig_ecs::agent::Notice;
-use rig_harness_protocol::config::SettingsFile;
+use rig_harness_protocol::config::{self, SettingsFile};
 use serde::de::DeserializeOwned;
 
 use crate::describe::described_settings;
@@ -109,19 +109,20 @@ impl Settings {
     /// The settings `text` of `file` holds; a text that is not TOML holds
     /// none and says why, at its line and column.
     fn parse(file: String, text: &str) -> Self {
-        let read = SettingsFile::parse(PathBuf::from(&file), text)
-            .map_err(|failure| failure.to_string())
-            .and_then(|_| {
-                (text.parse::<toml::Table>())
-                    .map_err(|failure| format!("{file}: not TOML: {}", failure.message()))
-            });
+        let read = SettingsFile::parse(PathBuf::from(&file), text).and_then(|read| {
+            (text.parse::<toml::Table>()).map_err(|failure| config::Error::NotToml {
+                path: read.path,
+                at: None,
+                message: failure.message().to_owned(),
+            })
+        });
         match read {
             Ok(tables) => Self {
                 tables,
                 ..Self::empty(file)
             },
             Err(problem) => Self {
-                problems: vec![problem],
+                problems: vec![problem.to_string()],
                 ..Self::empty(file)
             },
         }
@@ -131,7 +132,7 @@ impl Settings {
     /// reason when it does not read as `T`. A key `T` does not have, such
     /// as one a later rig removed, says to delete it, and from which table
     /// when the file has that table: a nested one is `[section.inner]`.
-    pub fn get<T: DeserializeOwned + Default>(&self, section: &str) -> Result<T, String> {
+    pub fn get<T: DeserializeOwned + Default>(&self, section: &str) -> Result<T, config::Error> {
         let Some(table) = self.tables.get(section) else {
             return Ok(T::default());
         };
@@ -155,12 +156,11 @@ impl Settings {
                             format!("; delete `{key}`")
                         }
                     });
-                format!(
-                    "{} [{section}]: {}{}",
-                    self.file,
-                    text.trim_end(),
-                    unknown.unwrap_or_default()
-                )
+                config::Error::Table {
+                    path: PathBuf::from(&self.file),
+                    table: section.to_owned(),
+                    problem: format!("{}{}", text.trim_end(), unknown.unwrap_or_default()),
+                }
             })
     }
 
@@ -267,7 +267,7 @@ impl AppSettingsExt for App {
         settings.read.insert(section.to_owned());
         let value = settings.get::<T>(section).unwrap_or_else(|problem| {
             warn!("{problem}");
-            settings.problems.push(problem);
+            settings.problems.push(problem.to_string());
             T::default()
         });
         self.insert_resource(value)

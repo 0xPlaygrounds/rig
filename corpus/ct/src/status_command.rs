@@ -261,7 +261,7 @@ fn reload_settings(
                 }
             }
             Err(why) => {
-                notices.write(Notice::warn(None, why));
+                notices.write(Notice::warn(None, why.to_string()));
             }
         }
     }

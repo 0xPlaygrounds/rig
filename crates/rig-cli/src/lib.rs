@@ -138,7 +138,7 @@ pub fn main() -> ExitCode {
     let args = match text_words(&words) {
         Ok(words) => words,
         Err(word) => {
-            return run::refused(&format!("`{}` is not UTF-8", word.to_string_lossy()));
+            return run::refused(format_args!("`{}` is not UTF-8", word.to_string_lossy()));
         }
     };
     let home = launch.home();

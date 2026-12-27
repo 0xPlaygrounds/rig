@@ -159,7 +159,7 @@ fn a_delete_holds_the_session_lock_as_a_rewrite_does() {
     drop(lock);
     let refused = format!(
         "Could not delete session {id}: {}.",
-        rewrite.err().unwrap_or_default()
+        rewrite.err().map(|why| why.to_string()).unwrap_or_default()
     );
     assert_eq!(app.world().resource::<Seen>().notices, [refused]);
     if let Ok(mut seen) = seen.lock() {
@@ -867,11 +867,14 @@ fn a_rewrite_of_a_stopped_session_reaches_its_scratch_files() {
     let lock = File::create(stopped.launcher_lock()).ok();
     assert!(lock.as_ref().is_some_and(|lock| lock.try_lock().is_ok()));
     let elsewhere = rewrite_stopped(&stores, &session, &stopped, by(), &redact());
-    assert_eq!(elsewhere.err().as_deref(), Some("another rig runs it"));
+    assert_eq!(
+        elsewhere.err().map(|why| why.to_string()).as_deref(),
+        Some("another rig runs it")
+    );
     assert_eq!(secret_in(stopped.path()).len(), 4, "nothing was changed");
     drop(lock);
     let done = rewrite_stopped(&stores, &session, &stopped, by(), &redact());
-    assert_eq!(done.map(|done| done.logs.len()), Ok(1));
+    assert_eq!(done.ok().map(|done| done.logs.len()), Some(1));
     assert_eq!(secret_in(stopped.path()), Vec::<PathBuf>::new());
     assert_eq!(
         stopped.name().ok().flatten().as_deref(),

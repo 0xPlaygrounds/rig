@@ -3,7 +3,7 @@
 use super::ExecutionArgs;
 use crate::agent::MultiTurnStreamItem;
 use crate::run::{CommittedItem, project};
-use rig_core::message::{Message, ToolCall, ToolFunction};
+use rig_core::message::{CallId, Message, ToolCall, ToolFunction};
 use std::sync::Arc;
 
 /// Only this module can announce a commit.
@@ -22,12 +22,22 @@ pub(crate) struct Executions {
     pub(super) ran: Vec<(usize, Arc<ToolCall>, ExecutionArgs)>,
 }
 
+/// Where a batch does not line up with its committed results.
+#[derive(Debug, thiserror::Error)]
+pub(super) enum Misaligned {
+    /// The result of a call that has no slot, or that did not run there.
+    #[error("{0}")]
+    Result(CallId),
+    #[error("a slot with no result")]
+    Slot,
+}
+
 /// Check both surfaces before exposing the first event. Only a stream
 /// pulls events, consuming a proposal when it reports its execution.
 pub(super) fn committed_stream_items(
     committed: &[Arc<Message>],
     Executions { slots, ran }: Executions,
-) -> Result<impl Iterator<Item = ProjectedItem> + '_, String> {
+) -> Result<impl Iterator<Item = ProjectedItem> + '_, Misaligned> {
     use MultiTurnStreamItem::{ToolCall, ToolExecutionCommitted, ToolResult};
     if slots != 0 || !ran.is_empty() {
         let mut executions = ran.iter().peekable();
@@ -38,12 +48,12 @@ pub(super) fn committed_stream_items(
                     .next_if(|(i, ..)| *i == n)
                     .is_some_and(|(_, call, _)| call.id != result.call)
             {
-                return Err(result.call.to_string());
+                return Err(Misaligned::Result(result.call.clone()));
             }
             n += 1;
         }
         if n != slots || executions.next().is_some() {
-            return Err("a slot with no result".to_owned());
+            return Err(Misaligned::Slot);
         }
     }
     let mut executions = ran.into_iter().peekable();

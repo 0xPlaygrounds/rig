@@ -217,10 +217,8 @@ pub fn scripted_models<'a>(
         connector.provide(id, move |spec: &ModelSpec, _: &Catalog, _: &Transport| {
             let model = models.iter().find(|(name, _)| *name == spec.id);
             let Some((_, model)) = model else {
-                return Err(ConnectError::Provider(format!(
-                    "{} is not scripted",
-                    spec.id
-                )));
+                let why = format!("{} is not scripted", spec.id);
+                return Err(ConnectError::Provider(why.into()));
             };
             let model = ModelAdapter::<Completion>::new(spec.reference(), model.clone());
             Ok(ErasedHandler::new(model))
@@ -526,7 +524,7 @@ pub fn press(app: &mut App, keys: &str) {
     use rig_tui::crossterm::event::{Event, KeyEvent};
     use rig_tui::{KeyInput, Keys, PendingInput};
 
-    let parsed: Result<Keys, String> = keys.parse();
+    let parsed = keys.parse::<Keys>();
     assert!(parsed.is_ok(), "{keys}: {parsed:?}");
     let mut events = app.world_mut().resource_mut::<PendingInput>();
     for press in parsed.iter().flat_map(Keys::presses) {

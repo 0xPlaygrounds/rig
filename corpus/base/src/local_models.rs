@@ -434,12 +434,12 @@ fn serve(
     catalog: &Catalog,
     transport: &Transport,
 ) -> Result<ErasedHandler, ConnectError> {
-    let model = servers
-        .of(spec)
-        .ok_or_else(|| ConnectError::Provider(format!("no local server lists {}", spec.id)))?;
+    let model = servers.of(spec).ok_or_else(|| {
+        ConnectError::Provider(format!("no local server lists {}", spec.id).into())
+    })?;
     let endpoint = &model.endpoint;
     if !model.available {
-        return Err(ConnectError::Provider(endpoint.down()));
+        return Err(ConnectError::Provider(endpoint.down().into()));
     }
     let served = format!("{}/{}", endpoint.server.dialect(), spec.id);
     let options = ConnectOptions::new()

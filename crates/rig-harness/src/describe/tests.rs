@@ -112,13 +112,14 @@ fn two_plugins_with_one_command_or_a_launcher_word_fail_the_build() {
         load::<OtherStats>(app, "corpus-b", "path b");
     });
     assert_eq!(
-        report(clash.world_mut()),
+        report(clash.world_mut()).map_err(|why| why.to_string()),
         Err("plugins `corpus-a` and `corpus-b` both add the command `stats`".to_owned())
     );
     let mut reserved = built(|app| {
         app.add_plugins(Help);
     });
-    let refused = report(reserved.world_mut()).err().unwrap_or_default();
+    let refused = report(reserved.world_mut()).err();
+    let refused = refused.map(|why| why.to_string()).unwrap_or_default();
     assert!(
         refused.contains("a plugin added in main.rs")
             && refused.contains("`help` is the launcher's"),
