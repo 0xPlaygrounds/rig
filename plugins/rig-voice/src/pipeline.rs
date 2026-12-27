@@ -390,7 +390,7 @@ fn hear(world: &mut World, text: &str) {
 /// Whether `agent` is 33.
 fn is_33(ids: &Query<&AgentId>, agent: Entity) -> bool {
     ids.get(agent)
-        .is_ok_and(|id| *id == *rig_basics::multiplexer::roster::ORCHESTRATOR_ID)
+        .is_ok_and(|id| *id == *rig_harness::roster::ORCHESTRATOR_ID)
 }
 
 /// 33's answers are spoken from a message the user spoke to one they typed.

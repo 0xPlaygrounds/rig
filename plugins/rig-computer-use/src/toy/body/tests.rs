@@ -491,8 +491,8 @@ fn an_answer_is_drawn_whole_as_far_as_there_is_room() {
         [all.first().cloned().unwrap_or_default(), "…".to_owned()]
     );
 
-    assert_eq!(rows(1052.0, 1080.0).0, true, "up from the bottom");
-    assert_eq!(rows(28.0, 1080.0).0, false, "down from the top");
+    assert!(rows(1052.0, 1080.0).0, "up from the bottom");
+    assert!(!rows(28.0, 1080.0).0, "down from the top");
     assert_eq!(rows(28.0, 56.0).1, 1, "a tiny screen");
 
     let mut fox = Fox::new(1.0);

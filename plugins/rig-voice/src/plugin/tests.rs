@@ -6,10 +6,10 @@ mod settings;
 
 use super::*;
 use rig_basics::multiplexer::MultiplexerPlugin;
-use rig_basics::multiplexer::roster::ORCHESTRATOR_ID;
 use rig_basics::orchestrator::OrchestratorPlugin;
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
+use rig_harness::roster::ORCHESTRATOR_ID;
 use rig_harness_test_support::{MemoryStore, app_on, reply, run_until, scripted_models};
 use serde_json::json;
 use std::sync::mpsc::{Receiver, Sender};

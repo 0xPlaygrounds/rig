@@ -7,6 +7,7 @@ mod rename;
 mod workspace;
 
 use super::*;
+use crate::multiplexer;
 use crate::orchestrator::tools;
 use rig_harness::ask::AskPlugin;
 use rig_harness::pick::Picker;
