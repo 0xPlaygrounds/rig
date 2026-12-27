@@ -8,11 +8,11 @@ fn main() -> rig_harness::prelude::AppExit {
     use std::sync::mpsc::channel;
     use std::time::Instant;
 
+    use rig_basics::orchestrator;
     use rig_computer_use::{COMPUTER_TOOL, ComputerPlugin, FoxPlugin};
     use rig_core::Model;
     use rig_harness::prelude::*;
-    use rig_harness::rig_ecs::spawn::spawn;
-    use rig_harness::roster::{ORCHESTRATOR_ID, RosterPlugin};
+    use rig_harness::roster::ORCHESTRATOR_ID;
     use rig_harness_test_support::{
         Ended, ToolOutputs, calls, connect, first_agent, hold_turn_calls, log_ended,
         log_tool_outputs, reply,
@@ -31,12 +31,7 @@ fn main() -> rig_harness::prelude::AppExit {
         reply("Never said."),
     ]);
     let mut app = App::new();
-    app.add_plugins((
-        HeadlessPlugins,
-        RigHarnessPlugins,
-        RosterPlugin,
-        rig_tui::TuiPlugin,
-    ));
+    app.add_plugins((HeadlessPlugins, RigHarnessPlugins, rig_tui::TuiPlugin));
     app.add_plugins(rig_tui::WindowPlugin);
     // Its first agent never has an answer, and each agent keeps its draft, as with agent 33's voice.
     let holds = std::env::var_os("RIG_FOX_HOLDS").is_some();
@@ -64,12 +59,10 @@ fn main() -> rig_harness::prelude::AppExit {
             {
                 world.entity_mut(agent).insert(model);
             }
-            let spec = AgentSpec {
-                name: "orchestrator".into(),
-                id: Some(ORCHESTRATOR_ID.clone()),
-                ..Default::default()
-            };
-            if let (Ok(agent), Some(model)) = (spawn(world, Origin::Root, spec), connect(&model)) {
+            // The person's own work is on Rig's screen.
+            let first = first_agent(world);
+            world.insert_resource(ShownAgent(first));
+            if let (Some(agent), Some(model)) = (orchestrator::find(world), connect(&model)) {
                 world.entity_mut(agent).insert(model);
             }
         })

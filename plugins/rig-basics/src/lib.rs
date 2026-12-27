@@ -5,8 +5,8 @@
 //! path: [`prompt`], [`agents_md`], [`skills`], [`models`], [`login`],
 //! [`sessions`], [`agent_picker`], [`compaction`], [`telemetry`],
 //! [`activity`], [`coding_tools`], [`redact`], [`approval`], [`preview`],
-//! [`reload`], [`print`](mod@print), [`budget`], [`fast`], [`subagents`]
-//! and [`welcome`]. [`session_picker`] is a service only some plugins add,
+//! [`reload`], [`print`](mod@print), [`budget`], [`fast`], [`subagents`],
+//! [`multiplexer`], [`orchestrator`] and [`welcome`]. [`session_picker`] is a service only some plugins add,
 //! and [`external_session`] holds the types a plugin shares with an external
 //! session front.
 
@@ -29,6 +29,10 @@ pub mod external_session;
 pub mod fast;
 pub mod login;
 pub mod models;
+#[cfg(feature = "tui")]
+pub mod multiplexer;
+#[cfg(feature = "tui")]
+pub mod orchestrator;
 pub mod preview;
 pub mod print;
 pub mod prompt;

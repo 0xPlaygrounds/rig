@@ -1,5 +1,4 @@
 use super::*;
-use crate::multiplexer;
 use rig_harness::rig_ecs::commands::run_chosen;
 
 fn rename(world: &mut World, number: usize, name: &str) -> String {

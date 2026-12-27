@@ -9,7 +9,6 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use rig_harness::prelude::*;
-use rig_harness::rig_ecs::StartupSystems;
 use rig_harness::rig_ecs::prompt::system_prompt;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_tui::{
@@ -22,7 +21,8 @@ use serde_json::Value;
 use crate::engine::{self, Config, Down, Handle, Provider, Source, Up};
 use crate::pipeline::{self, Doing, Pipeline, SttSettings, TtsSettings};
 use crate::trace::Trace;
-use crate::{multiplexer, orchestrator, roster, tools};
+use rig_basics::multiplexer::{self, roster};
+use rig_basics::orchestrator::{self, OrchestratorPlugin, tools};
 
 /// Voice control of rig through a live model: `[voice]` in settings.toml.
 #[derive(Default)]
@@ -236,21 +236,13 @@ impl Plugin for VoicePlugin {
             .register_type::<VoiceWanted>()
             .register_type::<VoiceTuning>()
             .register_type::<Unwritten>();
-        if !app.is_plugin_added::<crate::MultiplexerPlugin>() {
-            app.add_plugins(crate::MultiplexerPlugin);
-        }
-        app.add_setting::<orchestrator::OrchestratorSettings>("orchestrator");
-        orchestrator::install(app);
+        rig_harness::load::<OrchestratorPlugin>(app, "rig-basics", "");
     }
 
     fn finish(&self, app: &mut App) {
         if !app.runs_front(FRONT) {
             return;
         }
-        app.add_systems(
-            Startup,
-            orchestrator::seat.after(StartupSystems::FirstAgent),
-        );
         let settings = app.world().resource::<VoiceSettings>().clone();
         let key = settings.key.as_deref().unwrap_or(DEFAULT_KEY);
         let keys = key.parse::<Keys>();

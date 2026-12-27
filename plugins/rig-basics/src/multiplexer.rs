@@ -1,21 +1,25 @@
 //! The agent multiplexer: numbered top-level agents, the bar that shows
 //! them and the keys that move between them. A sub-agent belongs to the
-//! agent that started it and is never in the bar. No microphone or model
-//! connection is required.
-use crate::roster::{ORCHESTRATOR_SEAT, Seats};
+//! agent that started it and is never in the bar.
+
+pub(crate) mod menu;
+pub mod roster;
+
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::session_log::SessionLog;
 use rig_harness::rig_ecs::spawn::spawn;
 use rig_harness::rig_ecs::turn::BackgroundWork;
 use rig_tui::{AgentPositions, Editor, MainEditor, ShowAgent};
+use roster::{ORCHESTRATOR_SEAT, Seats};
 
-/// Install the agent multiplexer independently of voice.
+/// The bar, the list of commands and their keys, and `/agent`.
 #[derive(Default)]
 pub struct MultiplexerPlugin;
 
 impl Plugin for MultiplexerPlugin {
     fn build(&self, app: &mut App) {
-        crate::roster::install(app);
+        rig_harness::load::<crate::agent_picker::AgentPickerPlugin>(app, "rig-basics", "");
+        roster::install(app);
         install(app);
         app.add_setting::<Keys>("multiplexer");
     }
@@ -111,15 +115,15 @@ pub fn create(
 
 /// Initial components and saved resources alone don't start an unused log.
 /// Record creation even on empty roots, without a model message.
-pub(crate) fn keep_unused(world: &mut World) {
+pub fn keep_unused(world: &mut World) {
     for (_, entity) in roots(world) {
         if let Some(mut log) = world.get_mut::<Conversation>(entity)
             && log.messages().is_empty()
             && !log.asides().any(|(_, aside)| aside.saved)
         {
             log.add_aside(Aside::new(
-                "voice.orchestrator",
-                Author::plugin("rig-voice"),
+                "multiplexer.kept",
+                Author::plugin("multiplexer"),
                 serde_json::Value::Null,
             ));
         }
@@ -248,7 +252,7 @@ pub fn attention(world: &mut World) -> Result<Entity, String> {
     let at = live.iter().position(|(_, agent)| Some(*agent) == current);
     let after = at.map_or(0, |at| at + 1);
     let order: Vec<_> = live.iter().cycle().skip(after).take(live.len()).collect();
-    let open = crate::roster::questions(world);
+    let open = roster::questions(world);
     let asking = |agent: &Entity| open.iter().any(|q| q.root == Some(*agent));
     let needs = order
         .iter()
@@ -311,9 +315,9 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
     }
     let live = roots(world);
     let at = live.iter().position(|(n, _)| *n == number);
-    let at = at.ok_or_else(|| crate::roster::unknown(world, number))?;
+    let at = at.ok_or_else(|| roster::unknown(world, number))?;
     let agent = live.get(at).map(|(_, agent)| *agent);
-    let agent = agent.ok_or_else(|| crate::roster::unknown(world, number))?;
+    let agent = agent.ok_or_else(|| roster::unknown(world, number))?;
     let left = at.checked_sub(1).and_then(|at| live.get(at));
     let Some(&(next, _)) = live.get(at + 1).or(left) else {
         return Err(
@@ -326,7 +330,7 @@ pub fn close(world: &mut World, number: usize) -> Result<(), String> {
             "Cannot close agent {number}: history is not being saved: {why}"
         ));
     }
-    if crate::roster::questions(world)
+    if roster::questions(world)
         .iter()
         .any(|q| q.root == Some(agent))
     {
@@ -393,7 +397,7 @@ pub(crate) fn send_by(
     if text.trim().is_empty() {
         return Err("no text was given");
     }
-    if crate::roster::questions(world).iter().any(|q| {
+    if roster::questions(world).iter().any(|q| {
         q.agent == Some(agent)
             && world
                 .get::<Ask>(q.entity)
@@ -501,18 +505,18 @@ pub(crate) fn install_bar(app: &mut App) {
     }
     app.init_resource::<rig_tui::AgentPositions>()
         .init_resource::<Bar>()
-        .init_resource::<crate::menu::Menu>()
-        .init_resource::<crate::menu::Said>()
+        .init_resource::<menu::Menu>()
+        .init_resource::<menu::Said>()
         .insert_resource(rig_tui::CommandPrefix(parsed))
         .add_systems(
             rig_tui::TuiKeys,
-            crate::menu::keys.in_set(rig_tui::InputSystems::Filter),
+            menu::keys.in_set(rig_tui::InputSystems::Filter),
         )
         .add_systems(
             PostUpdate,
             (
-                (show_bar, crate::menu::place).in_set(TuiSystems::Prepare),
-                (draw_bar, crate::menu::draw).in_set(TuiSystems::Draw),
+                (show_bar, menu::place).in_set(TuiSystems::Prepare),
+                (draw_bar, menu::draw).in_set(TuiSystems::Draw),
             ),
         );
     if keys.notify != Some(false) {
@@ -521,9 +525,9 @@ pub(crate) fn install_bar(app: &mut App) {
     }
 }
 
-/// Whether `agent` still owns background work, as the kernel reads it.
-pub(crate) fn background(world: &World, agent: Entity) -> bool {
-    BackgroundWork::owned_by(world, agent)
+/// Whether `agent` has a turn or background work, as the kernel knows it now.
+pub(crate) fn works(world: &World, agent: Entity) -> bool {
+    world.get::<ActiveTurn>(agent).is_some() || BackgroundWork::owned_by(world, agent)
 }
 
 /// StopTurn targets the same tree the activity indicator describes. A second
@@ -533,7 +537,7 @@ pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity>
     let mut drains = world.query::<&Draining>();
     agents
         .iter(world)
-        .filter(|&e| world.get::<ActiveTurn>(e).is_some() || background(world, e))
+        .filter(|&agent| works(world, agent))
         .chain(drains.iter(world).filter_map(Draining::agent))
         .filter_map(|agent| root(world, agent))
         .collect()
@@ -542,8 +546,8 @@ pub(crate) fn busy_roots(world: &mut World) -> std::collections::HashSet<Entity>
 /// Whether `agent` or one below it works. A cancelled handler that still
 /// drains counts for a top-level agent.
 pub(crate) fn busy(world: &mut World, agent: Entity) -> bool {
-    let works = |a: &Entity| world.get::<ActiveTurn>(*a).is_some() || background(world, *a);
-    tree(world, agent).iter().any(works) || busy_roots(world).contains(&agent)
+    tree(world, agent).iter().any(|&agent| works(world, agent))
+        || busy_roots(world).contains(&agent)
 }
 
 /// One entry of the bar: a top-level agent.
@@ -595,7 +599,7 @@ pub(crate) fn number(world: &World, agent: Entity) -> Option<usize> {
 /// tree, the one on screen current whichever of its agents is shown.
 pub(crate) fn bar_now(world: &mut World) -> Bar {
     let current = selected(world);
-    let open = crate::roster::questions(world);
+    let open = roster::questions(world);
     let busy = busy_roots(world);
     let mut tabs = Vec::new();
     for (number, entity) in roots(world) {
@@ -626,7 +630,7 @@ pub(crate) fn bar_now(world: &mut World) -> Bar {
             .next()
             .map_or(0, |canvas| canvas.area().width);
     }
-    let said = world.get_resource::<crate::menu::Said>();
+    let said = world.get_resource::<menu::Said>();
     Bar {
         tabs,
         said: said.and_then(|said| said.0.clone()),
@@ -832,7 +836,7 @@ fn notification(text: &str) -> TerminalWrite {
 /// turn of an agent that is not on screen.
 fn notify(world: &mut World) {
     let current = selected(world);
-    let open = crate::roster::questions(world);
+    let open = roster::questions(world);
     let mut unseen = world.query_filtered::<Entity, (With<Unseen>, With<Agent>)>();
     let finished: Vec<Entity> = unseen.iter(world).collect();
     let mut told = Vec::new();
@@ -851,7 +855,7 @@ fn notify(world: &mut World) {
         for agent in finished {
             if !notified.finished.contains(&agent) {
                 notified.finished.push(agent);
-                let who = crate::roster::label(world, agent).unwrap_or_default();
+                let who = roster::label(world, agent).unwrap_or_default();
                 told.push(format!("Rig: {who} finished."));
             }
         }

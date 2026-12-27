@@ -1,5 +1,4 @@
 use super::*;
-use crate::multiplexer;
 use rig_harness::rig_ecs::commands::run_chosen;
 
 fn close(world: &mut World, number: usize) -> String {
@@ -27,7 +26,6 @@ fn close_preserves_history_and_never_reassigns_the_address() -> Result<(), Strin
     assert!(result.contains("Closed agent 2"), "{result}");
     assert!(world.get_entity(api).is_err());
     assert_eq!(roster::selected(world), Some(main));
-    assert!(world.resource::<Live>().phase == Phase::Listening);
     assert!(!roster::roster(world).contains("Agent 2 (api)"));
     app.update();
     drop(app);
@@ -176,11 +174,11 @@ fn close_cannot_cancel_a_tool_that_outlived_its_turn() -> Result<(), String> {
     let other = multiplexer::create(world, "", "api", "test/slow")?;
     multiplexer::send(world, other, "work")?;
     run_until(&mut app, &wakes, |world| {
-        multiplexer::background(world, other) && world.get::<ActiveTurn>(other).is_none()
+        multiplexer::works(world, other) && world.get::<ActiveTurn>(other).is_none()
     });
     let world = app.world_mut();
     assert!(close(world, 2).contains("stop"));
-    assert!(multiplexer::background(world, other));
+    assert!(multiplexer::works(world, other));
     call(world, "stop_turn", &json!({"agent":2}));
     app.update();
     app.update();

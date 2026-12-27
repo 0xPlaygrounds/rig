@@ -31,12 +31,13 @@ use bevy::window::{
 use bevy_ecs::prelude::*;
 use rig_harness::prelude::*;
 
-use super::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW};
-use crate::fox::{Beside, DOTS, HEAD_AT, Mood, Part, SIDE, glows, parts};
+use super::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW, her};
+use crate::fox::{DOTS, HEAD_AT, Mood, Part, SIDE, glows, parts};
 use frame::Seen;
 
-/// The box beside her: from the window's top, and how high it is.
-const BOX: [f32; 2] = [12.0, 32.0];
+/// How high the box beside her is with one row, level with her, and what each more adds.
+const BOX: f32 = 32.0;
+const ROW: f32 = 21.0;
 /// Between it and her head.
 const GAP: f32 = 4.0;
 /// Its edge, as wide as one of her own pixels, and from its end to its text, the edge included.
@@ -85,8 +86,11 @@ struct Life {
     shut: Duration,
     dropped: Option<Duration>,
     held: Option<Held>,
-    /// How wide what is beside her can be, in logical pixels.
+    /// How wide what is beside her can be, in logical pixels, how many rows it has at most, and
+    /// whether it grows up from her.
     room: f32,
+    rows: u16,
+    up: bool,
 }
 
 /// A press on her, in logical pixels, which stay the same on a screen of another scale.
@@ -211,8 +215,8 @@ fn appear(
     );
     let number = commands.spawn(number).id();
     let middle = Node {
-        width: px(WINDOW[1]),
-        height: px(WINDOW[1]),
+        width: px(her().width()),
+        height: px(her().height()),
         ..Default::default()
     };
     let middle = commands
@@ -224,11 +228,10 @@ fn appear(
     let board = Node {
         position_type: PositionType::Absolute,
         display: Display::None,
-        top: px(BOX[0]),
-        height: px(BOX[1]),
-        padding: UiRect::axes(px(PAD - RIM), px(0)),
+        min_height: px(BOX),
+        padding: UiRect::axes(px(PAD - RIM), px(4)),
         border: UiRect::all(px(RIM)),
-        border_radius: BorderRadius::MAX,
+        border_radius: BorderRadius::all(px(BOX / 2.0)),
         align_items: AlignItems::Center,
         ..Default::default()
     };
@@ -246,6 +249,8 @@ fn appear(
         dropped: None,
         held: None,
         room: WIDEST,
+        rows: 1,
+        up: true,
     };
     let body = Body {
         camera,
@@ -258,6 +263,7 @@ fn appear(
     };
     let all = Node {
         justify_content: JustifyContent::Center,
+        align_items: AlignItems::Center,
         ..whole
     };
     commands
@@ -276,7 +282,7 @@ fn leave(_: On<Remove<FoxWindow>>, bodies: Query<(Entity, &Body)>, mut commands:
 /// Her head in her window, in logical pixels.
 fn head() -> Rect {
     let [left, top, wide, high] = HEAD_AT.map(|side| side as f32);
-    let from = Vec2::new((WINDOW[0] - WINDOW[1]) / 2.0 + left, top);
+    let from = her().min + Vec2::new(left, top);
     Rect::from_corners(from, from + Vec2::new(wide, high))
 }
 
@@ -286,6 +292,29 @@ fn place(window: &Window) -> Option<Vec2> {
         WindowPosition::At(at) => Some(at.as_vec2() / window.scale_factor()),
         _ => None,
     }
+}
+
+/// The screen she is on. Of a window that is on two, macOS names the one with more of it, which need
+/// not be hers.
+fn screen<'a>(
+    window: &Window,
+    on: Option<&OnMonitor>,
+    screens: &'a Query<&Monitor>,
+) -> Option<&'a Monitor> {
+    let named = on.and_then(|on| screens.get(on.0).ok());
+    let Some(at) = place(window).filter(|_| AMONG_ALL) else {
+        return named;
+    };
+    let at = at + head().center();
+    let has = |screen: &&Monitor| {
+        let size = Vec2::new(screen.physical_width as f32, screen.physical_height as f32);
+        let (corner, scale) = (
+            screen.physical_position.as_vec2(),
+            screen.scale_factor as f32,
+        );
+        Rect::from_corners(corner / scale, (corner + size) / scale).contains(at)
+    };
+    screens.iter().find(has).or(named)
 }
 
 /// Where her head's middle is on her screen, and among all, in logical pixels.
@@ -370,6 +399,14 @@ fn side(middle: f32, wide: f32) -> (bool, f32) {
     (right > left, left.max(right))
 }
 
+/// Whether the box grows up from her, and how many rows it has room for, with her middle here on a
+/// screen this `high`.
+fn rows(middle: f32, high: f32) -> (bool, u16) {
+    let [up, down] = [middle, high - middle].map(|room| room.clamp(0.0, WINDOW[1] / 2.0));
+    let more = (up.max(down) - BOX / 2.0).max(0.0) / ROW;
+    (up >= down, 1 + more as u16)
+}
+
 /// Puts what is [`Shown`] beside her where there is room for it, and says where her window takes the
 /// mouse.
 fn show(
@@ -384,18 +421,27 @@ fn show(
     let (hers, window, on, solid) = *window;
     let (body, mut life) = body.into_inner();
     let look = &shown.0;
-    let screen = on.and_then(|on| screens.get(on.0).ok());
+    let screen = self::screen(window, on, &screens);
     let on_screen = screen.and_then(|screen| {
         let [here, _] = middle(window, screen)?;
-        Some((here.x, screen.physical_width as f32 / window.scale_factor()))
+        let size = Vec2::new(screen.physical_width as f32, screen.physical_height as f32);
+        Some((here, size / window.scale_factor()))
     });
-    let (right, room) = on_screen.map_or((false, WIDEST), |(middle, wide)| side(middle, wide));
+    let (here, size) = on_screen.unwrap_or((Vec2::MAX, Vec2::MAX));
+    let (right, room) = side(here.x, size.x);
+    (life.up, life.rows) = rows(here.y, size.y);
     life.room = room;
     if let Ok(mut node) = nodes.get_mut(body.board) {
         let mut new = node.clone();
-        new.display = match look.beside {
-            Beside::Nothing => Display::None,
-            _ => Display::Flex,
+        new.display = match look.line || look.said.is_some() {
+            true => Display::Flex,
+            false => Display::None,
+        };
+        let level = px((WINDOW[1] - BOX) / 2.0);
+        (new.top, new.bottom) = if life.up {
+            (Val::Auto, level)
+        } else {
+            (level, Val::Auto)
         };
         let there = px(head().max.x + GAP);
         (new.left, new.right) = if right {
@@ -414,14 +460,15 @@ fn show(
     if look.hears {
         now.push(head());
     }
-    if look.beside == Beside::Line {
+    if look.line {
         let wide = f32::from(columns(room)) * CELL + 2.0 * PAD;
         let left = if right {
             head().max.x + GAP
         } else {
             head().min.x - GAP - wide
         };
-        now.push(Rect::new(left, BOX[0], left + wide, BOX[0] + BOX[1]));
+        let top = her().center().y - BOX / 2.0;
+        now.push(Rect::new(left, top, left + wide, top + BOX));
     }
     if solid.is_none_or(|solid| solid.0 != now) {
         commands.entity(hers).insert(Solid(now));
@@ -478,7 +525,7 @@ fn move_about(
     // Until when she stays as she is now.
     let mut next = (every > 0).then_some(Duration::from_millis(every));
 
-    let screen = on.and_then(|on| screens.get(on.0).ok());
+    let screen = self::screen(window, on, &screens);
     if mood != Mood::Looking
         && let Some([_, middle]) = screen.and_then(|screen| self::middle(window, screen))
         && let Some(mouse) = mouse.0
@@ -517,7 +564,7 @@ fn move_about(
         .round()
         .max(1.0);
     let size = Vec2::from(DOTS.map(|dots| dots as f32)) * dot;
-    let corner = ((Vec2::splat(WINDOW[1]) * scale - size) / 2.0).round();
+    let corner = ((her().size() * scale - size) / 2.0).round();
     for (part, at, size) in [
         (body.head, corner + head.as_vec2() * dot, Some(size)),
         (body.ears, Vec2::new(0.0, ears as f32 * dot), None),

@@ -24,6 +24,7 @@ bevy_log = { workspace = true }
 bevy_tasks = { workspace = true }
 libc = { workspace = true }
 png = "0.18"
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.3" }
 rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
 rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", features = ["window"] }
 schemars = { workspace = true }

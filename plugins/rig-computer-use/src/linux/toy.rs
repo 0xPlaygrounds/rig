@@ -34,7 +34,7 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
 
 use self::layer::{Asks, Layers, Probe, Screen, Sheet};
 use self::listen::Told;
-use crate::fox::{Beside, MARGIN, SCALE, SIDE};
+use crate::fox::{MARGIN, SCALE, SIDE};
 use crate::screen::lock;
 use crate::toy::{Did, FoxWindow, Mouse, Shown, Solid, ToySystems, WINDOW};
 
@@ -143,14 +143,12 @@ impl Toy {
         let (free, place) = (free.as_dvec2(), *place);
         // Bars are taken to be at the top and the left: the compositor does not say.
         let origin = screen.at.as_dvec2() + screen.size.as_dvec2() - free;
-        let [wide, high] = WINDOW.map(f64::from);
-        let side = (SIDE / SCALE) as f64;
-        // Her window is wider than she is.
-        let most = free - DVec2::new((wide + side) / 2.0, high);
+        let window = Vec2::from(WINDOW).as_dvec2();
+        // She is at the middle of a larger window.
+        let side = DVec2::splat((SIDE / SCALE) as f64);
+        let most = free - (window + side) / 2.0;
         let place = match place {
-            Some(place) => (place - origin)
-                .min(most)
-                .max(DVec2::new((side - wide) / 2.0, 0.0)),
+            Some(place) => (place - origin).min(most).max((side - window) / 2.0),
             None => most - MARGIN as f64,
         };
         let sheet = self.layers.sheet(screen, origin, place);
@@ -562,7 +560,7 @@ fn screens_are(world: &mut World, toy: &mut Toy, screens: Vec<Screen>, her: Opti
 }
 
 fn line(shown: Option<&Shown>) -> bool {
-    shown.is_some_and(|shown| shown.0.beside == Beside::Line)
+    shown.is_some_and(|shown| shown.0.line)
 }
 
 /// Sees that she has a surface on the screen she was dropped on, the keyboard while the line is open,

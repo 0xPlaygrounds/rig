@@ -1,6 +1,6 @@
 //! 33's own tools, spoken or typed to: what each is, and what it does in rig.
 
-use crate::roster;
+use crate::multiplexer::{self, roster};
 use rig_harness::pick::Picker;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::completion::ToolDefinition;
@@ -190,7 +190,7 @@ pub fn tail(text: &str, limit: usize) -> String {
 }
 
 /// The writer of user-role text when it did not come from the user.
-pub(super) fn non_user_author(entry: EntryRef<'_>) -> Option<&Author> {
+pub(crate) fn non_user_author(entry: EntryRef<'_>) -> Option<&Author> {
     entry
         .author
         .filter(|author| author.kind != AuthorKind::User)
@@ -321,7 +321,7 @@ pub fn call(world: &mut World, by: Entity, name: &str, arguments: &Value) -> Str
             } else {
                 format!("For {who}: {}", act(world, agent, name, arguments))
             };
-            with_selection(world, crate::multiplexer::root(world, agent), result)
+            with_selection(world, multiplexer::root(world, agent), result)
         }
         _ => {
             let runs = name == "run_command";
@@ -365,7 +365,7 @@ fn act(world: &mut World, agent: Entity, name: &str, arguments: &Value) -> Strin
     };
     match name {
         "stop_turn" => {
-            if !crate::multiplexer::busy(world, agent) {
+            if !multiplexer::busy(world, agent) {
                 return "The agent was not working: there was nothing to stop.".to_owned();
             }
             world.trigger(StopTurn::new(agent));
@@ -553,29 +553,14 @@ fn decide(world: &mut World, entity: Entity, arguments: &Value) -> String {
     }
 }
 
-/// The agent's model and whether it works, in a line.
-pub fn agent_state(world: &World, agent: Entity) -> String {
-    let model = world
-        .get::<ModelChoice>(agent)
-        .map(|choice| choice.0.as_str());
-    let state = if world.get::<ActiveTurn>(agent).is_some() {
-        "working on a turn"
-    } else if crate::multiplexer::background(world, agent) {
-        "working in the background"
-    } else {
-        "idle"
-    };
-    format!(
-        "The coding agent uses the model {} and is {}.",
-        model.unwrap_or("none"),
-        state
-    )
-}
-
 /// What the person would read on rig's screen, as text.
 fn look(world: &mut World, agent: Entity) -> String {
     rig_tui::refresh_input(world);
-    let mut out = vec![agent_state(world, agent)];
+    let open = roster::questions(world);
+    let model = world.get::<ModelChoice>(agent);
+    let model = model.map_or("none", |choice| choice.0.as_str());
+    let doing = roster::state(world, agent, &open);
+    let mut out = vec![format!("The agent uses the model {model}: {doing}.")];
     let status = world.get_resource::<AppStatus>();
     let status: Vec<String> = status
         .into_iter()
@@ -587,10 +572,7 @@ fn look(world: &mut World, agent: Entity) -> String {
     }
     if let Some(context) = world.get_resource::<InputContext>() {
         let shown = [context.answering(), context.picking()];
-        for q in roster::questions(world)
-            .iter()
-            .filter(|q| shown.contains(&Some(q.entity)))
-        {
+        for q in open.iter().filter(|q| shown.contains(&Some(q.entity))) {
             out.push(q.describe(world));
         }
     }

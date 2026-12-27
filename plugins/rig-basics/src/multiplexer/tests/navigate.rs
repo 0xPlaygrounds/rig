@@ -1,6 +1,5 @@
 use super::*;
-use crate::menu::{self, Menu, Mode};
-use crate::multiplexer::{self, Unseen};
+use crate::multiplexer::menu::{Menu, Mode};
 use rig_harness::rig_ecs::commands::run_chosen;
 use rig_tui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use rig_tui::ratatui::style::Modifier;
@@ -163,10 +162,8 @@ fn screen(width: u16, height: u16) -> App {
             rig_tui::TuiPlugin,
             rig_tui::status::StatusLinePlugin,
         ))
-        .init_resource::<multiplexer::Keys>();
-    roster::install(&mut app);
-    multiplexer::install(&mut app);
-    multiplexer::install_bar(&mut app);
+        .add_plugins(MultiplexerPlugin);
+    install_bar(&mut app);
     spawn_root(
         app.world_mut(),
         (Name::new("main"), ModelChoice("test/model".into())),
@@ -521,23 +518,21 @@ fn the_corner_asks_for_a_name_and_a_choice_and_closes_at_once() -> Result<(), St
     let named = app.world().get::<Name>(api).map(Name::to_string);
     assert_eq!(named.as_deref(), Some("billing"));
 
-    // W lists the agents; the one on screen is selected, and Enter
-    // shows the one moved to.
+    // T lists the agents as /agents does; the one on screen is selected,
+    // and Enter shows the one moved to.
     prefix(&mut app);
     typed(&mut app, "T");
     let drawn = rows(&mut app);
-    assert_eq!(
-        rows_with(&drawn, "\u{203a} 2:billing").len(),
-        1,
-        "{drawn:?}"
-    );
-    assert_eq!(rows_with(&drawn, "  1:main").len(), 1, "{drawn:?}");
+    for agent in ["1:main ", "2:billing "] {
+        assert_eq!(rows_with(&drawn, agent).len(), 2, "{drawn:?}");
+    }
     key(&mut app, KeyCode::Up, KeyModifiers::NONE);
     key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+    app.update();
     assert_eq!(roster::selected(app.world()), Some(main));
 
-    // Tab and Shift+Tab move between the agent and its sub-agents, and p
-    // lists them: a sub-agent is on screen and the bar still shows agents.
+    // Tab and Shift+Tab move between the agent and its sub-agents: a
+    // sub-agent is on screen and the bar still shows agents.
     let spec = AgentSpec {
         name: "reviewer".into(),
         ..Default::default()
@@ -550,12 +545,6 @@ fn the_corner_asks_for_a_name_and_a_choice_and_closes_at_once() -> Result<(), St
     prefix(&mut app);
     key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
     assert_eq!(app.world().resource::<ShownAgent>().0, Some(main));
-    prefix(&mut app);
-    typed(&mut app, "p");
-    let drawn = rows(&mut app);
-    assert_eq!(rows_with(&drawn, "Show a sub-agent").len(), 1, "{drawn:?}");
-    assert_eq!(rows_with(&drawn, "  reviewer").len(), 1, "{drawn:?}");
-    key(&mut app, KeyCode::Esc, KeyModifiers::NONE);
 
     // x closes the agent on screen, and nothing asks first.
     prefix(&mut app);
@@ -632,4 +621,34 @@ fn every_action_alone_is_a_word_of_the_command() -> Result<(), String> {
     assert_eq!(multiplexer::roots(world).len(), 1);
     assert_eq!(roster::selected(world), Some(api));
     Ok(())
+}
+
+#[test]
+fn the_command_prefix_is_one_key_and_a_sequence_is_refused() {
+    let started = |prefix: &str| {
+        let (mut app, _) = app_on(&MemoryStore::default());
+        let settings = Settings::from_toml(&format!("[multiplexer]\nprefix = '{prefix}'"));
+        app.insert_resource(settings).add_plugins((
+            AgentPlugin,
+            CommandPlugin,
+            rig_tui::TuiPlugin,
+            MultiplexerPlugin,
+        ));
+        install_bar(&mut app);
+        let world = app.world_mut();
+        let said: Vec<String> = world
+            .resource_mut::<Messages<Notice>>()
+            .drain()
+            .map(|notice| notice.text)
+            .collect();
+        (
+            world.resource::<rig_tui::CommandPrefix>().0,
+            said.join("\n"),
+        )
+    };
+    let (prefix, _) = started("shift+tab");
+    assert!(prefix.is_some() && prefix == "shift+tab".parse().ok());
+    let (prefix, said) = started("ctrl+x ctrl+e");
+    assert_eq!(prefix, None);
+    assert!(said.contains("multiplexer.prefix"), "{said}");
 }
