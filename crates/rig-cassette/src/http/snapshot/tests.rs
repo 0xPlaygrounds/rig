@@ -39,7 +39,7 @@ fn the_mode_is_off_unless_set() {
     assert_eq!(mode(Some("write")).ok(), Some(SnapshotMode::Write));
     let error = mode(Some("rewrite")).expect_err("not a mode");
     assert!(
-        matches!(&error, CassetteError::InvalidSetting { value, .. } if value == "rewrite"),
+        matches!(&error, CassetteError::InvalidSnapshotMode { value, .. } if value == "rewrite"),
         "{error}"
     );
     assert_eq!(error.path(), path);

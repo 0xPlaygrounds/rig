@@ -11,7 +11,7 @@ fn the_matching_mode_reads_exact_and_shape_and_refuses_anything_else() {
     assert_eq!(mode(Some("SHAPE")).ok(), Some(BodyMatching::Shape));
     let refused = mode(Some("fuzzy"));
     assert!(
-        matches!(&refused, Err(CassetteError::InvalidSetting { value, .. }) if value == "fuzzy"),
+        matches!(&refused, Err(CassetteError::InvalidMatchingMode { value, .. }) if value == "fuzzy"),
         "{refused:?}"
     );
     assert_eq!(refused.err().as_ref().map(CassetteError::path), Some(path));

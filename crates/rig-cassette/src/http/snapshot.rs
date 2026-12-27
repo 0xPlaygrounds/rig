@@ -70,10 +70,8 @@ impl SnapshotMode {
             "" | "off" => Ok(Self::Off),
             "check" => Ok(Self::Check),
             "write" => Ok(Self::Write),
-            _ => Err(CassetteError::InvalidSetting {
+            _ => Err(CassetteError::InvalidSnapshotMode {
                 path: cassette_path.to_path_buf(),
-                name: SNAPSHOT_ENV,
-                expected: "off, check or write",
                 value,
             }),
         }

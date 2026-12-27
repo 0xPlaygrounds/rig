@@ -50,18 +50,6 @@ pub enum CassetteError {
         /// Why.
         source: Box<dyn Error + Send + Sync>,
     },
-    /// An environment variable of the engine holds a value it does not know.
-    #[error("{name} must be {expected}; got {value:?} (replaying {})", .path.display())]
-    InvalidSetting {
-        /// The fixture path.
-        path: PathBuf,
-        /// The variable, `RIG_CASSETTE_SNAPSHOTS` or `RIG_CASSETTE_MATCHING`.
-        name: &'static str,
-        /// The values it may hold.
-        expected: &'static str,
-        /// The value as set.
-        value: String,
-    },
     /// A fixture interaction holds a body or response the replay server
     /// cannot serve.
     #[error(
@@ -153,6 +141,29 @@ pub enum CassetteError {
         /// One diagnostic per unsafe finding.
         failures: Vec<String>,
     },
+    /// `RIG_CASSETTE_SNAPSHOTS` holds a value other than `off`, `check` or
+    /// `write`.
+    #[error(
+        "RIG_CASSETTE_SNAPSHOTS must be off, check or write; got {value:?} (replaying {})",
+        .path.display()
+    )]
+    InvalidSnapshotMode {
+        /// The fixture path.
+        path: PathBuf,
+        /// The value as set.
+        value: String,
+    },
+    /// `RIG_CASSETTE_MATCHING` holds a value other than `exact` or `shape`.
+    #[error(
+        "RIG_CASSETTE_MATCHING must be exact or shape; got {value:?} (replaying {})",
+        .path.display()
+    )]
+    InvalidMatchingMode {
+        /// The fixture path.
+        path: PathBuf,
+        /// The value as set.
+        value: String,
+    },
     /// The request snapshot beside the fixture cannot be read, does not
     /// parse, or does not apply to the fixture's recorded requests.
     #[error(
@@ -204,7 +215,8 @@ impl CassetteError {
             | Self::RecordingRefused { path, .. }
             | Self::UnsafeRecording { path, .. }
             | Self::File { path, .. }
-            | Self::InvalidSetting { path, .. }
+            | Self::InvalidSnapshotMode { path, .. }
+            | Self::InvalidMatchingMode { path, .. }
             | Self::InvalidSnapshot { path, .. }
             | Self::SnapshotMismatch { path, .. }
             | Self::Link { path, .. } => path,
