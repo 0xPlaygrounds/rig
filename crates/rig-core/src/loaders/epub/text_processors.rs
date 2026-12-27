@@ -4,8 +4,10 @@ use quick_xml::Reader;
 use quick_xml::escape::{resolve_xml_entity, unescape_with};
 use quick_xml::events::Event;
 
+use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
+
 pub trait TextProcessor {
-    type Error: Error + 'static;
+    type Error: Error + WasmCompatSend + WasmCompatSync + 'static;
 
     fn process(text: &str) -> Result<String, Self::Error>;
 }

@@ -38,7 +38,14 @@ pub enum LoaderError {
     /// The [`TextProcessor`] refused a chapter.
     #[cfg(feature = "epub")]
     #[error("Text processor error: {0}")]
-    Text(#[source] Box<dyn std::error::Error>),
+    Text(
+        #[cfg(not(target_family = "wasm"))]
+        #[source]
+        Box<dyn std::error::Error + Send + Sync>,
+        #[cfg(target_family = "wasm")]
+        #[source]
+        Box<dyn std::error::Error>,
+    ),
 }
 
 trait Source<D>: Sized {
