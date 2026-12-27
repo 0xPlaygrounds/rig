@@ -184,10 +184,19 @@ use rig_http::wasm_compat::WasmCompatSend;
 use std::sync::Arc;
 
 /// A transport build failure that displays the source chain and retains the
-/// original reqwest error as its source.
-#[derive(Debug, thiserror::Error)]
-#[error("could not build the bundled reqwest transport: {}", Chain(&**.0))]
-struct TransportBuildError(#[source] Arc<reqwest::Error>);
+/// original reqwest error, not its `Arc`, as its source.
+#[derive(Debug)]
+struct TransportBuildError(Arc<reqwest::Error>);
+
+impl std::fmt::Display for TransportBuildError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "could not build the bundled reqwest transport: {}",
+            Chain(&*self.0)
+        )
+    }
+}
 
 /// An error followed by each of its sources, separated by `: `.
 struct Chain<'a>(&'a (dyn std::error::Error + 'static));
@@ -197,6 +206,12 @@ impl std::fmt::Display for Chain<'_> {
         write!(f, "{}", self.0)?;
         std::iter::successors(self.0.source(), |cause| cause.source())
             .try_for_each(|cause| write!(f, ": {cause}"))
+    }
+}
+
+impl std::error::Error for TransportBuildError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.0)
     }
 }
 
