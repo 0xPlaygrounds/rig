@@ -266,11 +266,12 @@ fn obey(
     mut commands: Commands,
 ) {
     log.frames.fetch_add(1, Ordering::Relaxed);
-    let order = log.dir.join("order");
-    let Ok(what) = fs::read_to_string(&order) else {
+    // Taken before it is read: the next one, which may come at any time, must not go with it.
+    let taken = log.dir.join("order.taken");
+    if fs::rename(log.dir.join("order"), &taken).is_err() {
         return;
-    };
-    fs::remove_file(order).ok();
+    }
+    let what = fs::read_to_string(taken).unwrap_or_default();
     match what.as_str() {
         "idle" => log.busy.store(0, Ordering::Relaxed),
         "busy" => log.busy.store(100, Ordering::Relaxed),
