@@ -248,7 +248,7 @@ pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attach
                 read
             }
             _ if !is_path_reference(named) => continue,
-            Ok(Stat::Dir | Stat::Other) => Err("it is not a file".to_owned()),
+            Ok(Stat::Dir | Stat::Other) => Err(io::Error::other("it is not a file")),
             Ok(Stat::Missing) => {
                 let missing = format!("{}: no such file", Reference::format(named));
                 attached.not_attached(true, &label, missing);
@@ -295,10 +295,14 @@ pub fn is_path_reference(reference: &str) -> bool {
 }
 
 /// The image at `path` in `workspace` as message content, its type told
-/// by its first bytes; why not, for a file that cannot be read, is not a
-/// PNG, JPEG, GIF or WebP image, or is larger than a provider takes.
-pub fn read_image(workspace: &dyn Workspace, path: &Path) -> Result<UserContent, String> {
-    let image = image(workspace, path).map_err(|failure| failure.to_string())?;
+/// by its first bytes.
+///
+/// # Errors
+///
+/// When the file cannot be read, or, as [`io::ErrorKind::InvalidData`], is
+/// not a PNG, JPEG, GIF or WebP image or is larger than a provider takes.
+pub fn read_image(workspace: &dyn Workspace, path: &Path) -> io::Result<UserContent> {
+    let image = image(workspace, path)?;
     Ok(UserContent::image_base64(
         image.base64(),
         Some(image.media_type),
@@ -347,6 +351,17 @@ impl fmt::Display for NoImage {
     }
 }
 
+impl std::error::Error for NoImage {}
+
+impl From<NoImage> for io::Error {
+    fn from(why: NoImage) -> Self {
+        match why {
+            NoImage::Read(failure) => failure,
+            why => Self::new(io::ErrorKind::InvalidData, why),
+        }
+    }
+}
+
 /// The image at `path` in `workspace`, whose first bytes tell its type.
 pub(crate) fn image(workspace: &dyn Workspace, path: &Path) -> Result<Image, NoImage> {
     let contents = workspace.read(path, MOST_BYTES).map_err(NoImage::Read)?;
@@ -363,12 +378,13 @@ pub(crate) fn image(workspace: &dyn Workspace, path: &Path) -> Result<Image, NoI
 /// The text file at `path` as message content: its lines the way `read`
 /// shows them, at most [`MOST_TEXT_BYTES`], with a line saying how
 /// many were left out, between a `<file path="label">` line and `</file>`.
-fn read_file(workspace: &dyn Workspace, path: &Path, label: &str) -> Result<UserContent, String> {
-    let text = workspace
-        .read_text(path)
-        .map_err(|failure| failure.to_string())?;
+fn read_file(workspace: &dyn Workspace, path: &Path, label: &str) -> io::Result<UserContent> {
+    let text = workspace.read_text(path)?;
     if text.contains('\0') {
-        return Err("it is not a text file".to_owned());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it is not a text file",
+        ));
     }
     let lines = show_lines(&text, 1, MAX_LINES, MOST_TEXT_BYTES);
     Ok(UserContent::text(format!(

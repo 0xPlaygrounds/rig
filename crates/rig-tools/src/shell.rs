@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -569,7 +569,7 @@ struct Kept {
     spill: Option<Spill>,
     /// The file it goes to, from the first cut on, and its path; or why
     /// it is in none, once making or writing the file failed.
-    spilled: Option<Result<(PathBuf, File), String>>,
+    spilled: Option<io::Result<(PathBuf, File)>>,
     /// Where each line is reported as it comes.
     live: Option<Live>,
     /// What each line goes through first.
@@ -633,7 +633,7 @@ impl Kept {
             && let Err(error) = file.write_all(line.as_bytes())
         {
             let why = format!("writing {} failed: {error}", path.display());
-            self.spilled = Some(Err(why));
+            self.spilled = Some(Err(io::Error::new(error.kind(), why)));
         }
         // A filter or a long escape sequence may leave a tiny visible line
         // backed by a large allocation. Only keep the displayed bytes.
@@ -726,7 +726,10 @@ impl Kept {
                 .try_for_each(|line| file.write_all(line.text.as_bytes()))
                 .map(|()| (path, file))
         });
-        self.spilled = Some(spilled.map_err(|error| format!("making its file failed: {error}")));
+        self.spilled = Some(spilled.map_err(|error| {
+            let why = format!("making its file failed: {error}");
+            io::Error::new(error.kind(), why)
+        }));
     }
 
     /// The file that has the whole output, quoted for `sh`, when a command
