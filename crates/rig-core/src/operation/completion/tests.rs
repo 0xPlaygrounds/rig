@@ -897,10 +897,7 @@ fn a_reply_that_fails_mid_call_never_ends_the_call() {
                 arguments: Some(r#"{"x":"#),
             },
         )?;
-        Err(ProviderError::response(
-            ResponseFault::Missing,
-            "the connection dropped",
-        ))
+        Err(ResponseFault::Missing.because("the connection dropped"))
     });
     assert_eq!(shape(&events(&decoded)), ["0:start:add", r#"0:args:{"x":"#]);
     assert!(decoded.outcome.is_err());

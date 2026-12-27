@@ -530,10 +530,8 @@ fn whole(out: &mut Out<'_, Completion>, content: AssistantContent) -> Result<(),
             )
         }
         _ => {
-            return Err(ProviderError::response(
-                ResponseFault::Mismatch,
-                "local generation produced a block it has no form for",
-            ));
+            return Err(ResponseFault::Mismatch
+                .because("local generation produced a block it has no form for"));
         }
     };
     let index = out.fresh_index();

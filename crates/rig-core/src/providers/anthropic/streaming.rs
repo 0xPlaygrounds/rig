@@ -62,10 +62,7 @@ impl MessagesEvent {
     /// The content block the event addresses.
     fn index(&self) -> Result<usize, ProviderError> {
         chat::wire_index(&self.fields).ok_or_else(|| {
-            ProviderError::response(
-                Missing,
-                format!("Anthropic `{}` names no block index", self.kind()),
-            )
+            Missing.because(format!("Anthropic `{}` names no block index", self.kind()))
         })
     }
 
@@ -75,13 +72,10 @@ impl MessagesEvent {
             Some(Value::Object(item)) if let Some(Value::String(kind)) = item.get("type") => {
                 Ok((self.index()?, kind, item))
             }
-            _ => Err(ProviderError::response(
-                Malformed,
-                format!(
-                    "Anthropic `{}` carries no `{key}` with a string `type`",
-                    self.kind()
-                ),
-            )),
+            _ => Err(Malformed.because(format!(
+                "Anthropic `{}` carries no `{key}` with a string `type`",
+                self.kind()
+            ))),
         }
     }
 }
@@ -394,10 +388,9 @@ impl MessagesDecoder {
         // A leading `fallback` names the model that took over; one after
         // output began is a fallback rig cannot represent (pi's rule).
         if kind == "fallback" && self.opened {
-            return Err(ProviderError::response(
-                OutOfOrder,
-                "Anthropic performed an unsupported mid-output model fallback",
-            ));
+            return Err(
+                OutOfOrder.because("Anthropic performed an unsupported mid-output model fallback")
+            );
         }
         self.opened |= kind != "fallback";
         let opened = match kind {
@@ -451,10 +444,7 @@ impl MessagesDecoder {
         // The fragment a block is built from must be text.
         let fragment = |key: &str| {
             delta.get(key).and_then(Value::as_str).ok_or_else(|| {
-                ProviderError::response(
-                    Malformed,
-                    format!("Anthropic `{kind}` carries no string `{key}`"),
-                )
+                Malformed.because(format!("Anthropic `{kind}` carries no string `{key}`"))
             })
         };
         if !self.replays.started.contains_key(&index)
@@ -474,12 +464,9 @@ impl MessagesDecoder {
                     }
                     Some(Open::Opaque(json)) => json.push_str(fragment),
                     _ => {
-                        return Err(ProviderError::response(
-                            OutOfOrder,
-                            format!(
-                                "Anthropic streamed input to content block {index}, which takes none"
-                            ),
-                        ));
+                        return Err(OutOfOrder.because(format!(
+                            "Anthropic streamed input to content block {index}, which takes none"
+                        )));
                     }
                 }
                 return Ok(());
@@ -623,10 +610,9 @@ impl MessagesDecoder {
             let block = match block {
                 Value::Object(block) if block.get("type").is_some_and(Value::is_string) => block,
                 _ => {
-                    return Err(ProviderError::response(
-                        Malformed,
-                        format!("Anthropic content block {index} has no string `type`"),
-                    ));
+                    return Err(Malformed.because(format!(
+                        "Anthropic content block {index} has no string `type`"
+                    )));
                 }
             };
             self.start(index, block, true, &mut out)?;

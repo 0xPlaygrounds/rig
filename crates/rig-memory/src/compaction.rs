@@ -474,7 +474,7 @@ pub fn summary_request(
 /// [`Mismatch`](ResponseFault::Mismatch) on tool calls, or
 /// [`Missing`](ResponseFault::Missing) on empty output.
 pub fn extract_summary(response: &CompletionResponse) -> Result<String, ResponseError> {
-    let refuse = |fault, detail| Err(ResponseError::new(fault, detail));
+    let refuse = |fault: ResponseFault, detail| Err(fault.error(detail));
     match response.stop() {
         StopReason::Error(_) | StopReason::Aborted(_) => {
             refuse(ResponseFault::Refused, "summary call failed or aborted")

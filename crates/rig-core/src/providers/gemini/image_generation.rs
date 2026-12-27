@@ -172,10 +172,7 @@ pub fn image_of(reply: &Value) -> Result<image_generation::ImageGenerationRespon
         }
     }
     let image = first.ok_or_else(|| {
-        ProviderError::response(
-            Missing,
-            "Gemini image generation response did not include image data",
-        )
+        Missing.because("Gemini image generation response did not include image data")
     })?;
     Ok(image_generation::ImageGenerationResponse {
         model: reply.str("modelVersion").map(str::to_owned),

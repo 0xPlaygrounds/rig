@@ -241,7 +241,7 @@ fn framed(body: ResponseBody, mut framer: Framer, exchange: HttpExchange) -> Ope
                     Err(size) => {
                         body = None;
                         let detail = format!("the reply sent a frame of {size}");
-                        frames.push_back(Err(ProviderError::response(TooMuch, detail)));
+                        frames.push_back(Err(TooMuch.because(detail)));
                         break;
                     }
                 }

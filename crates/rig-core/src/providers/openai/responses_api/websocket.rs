@@ -626,10 +626,9 @@ impl Machine for ResponsesTurns {
                     .map(|close| close.reason.as_str())
                     .filter(|reason| !reason.is_empty())
                     .unwrap_or("without a close reason");
-                return Err(ProviderError::response(
-                    Missing,
-                    format!("The OpenAI websocket connection closed {reason}"),
-                ));
+                return Err(
+                    Missing.because(format!("The OpenAI websocket connection closed {reason}"))
+                );
             }
             Input::Failed(error) => return Err(error),
             Input::Tick => {
@@ -915,15 +914,11 @@ fn terminal_response_result(response: &Value) -> Result<&Value, ProviderError> {
         // Without an error object, return a local diagnostic instead.
         Some("failed") => match response.get("error").filter(|error| !error.is_null()) {
             Some(_) => Err(ProviderError::from_provider_body(response.to_string())),
-            None => Err(ProviderError::response(
-                Refused,
-                "OpenAI websocket returned a failed response",
-            )),
+            None => Err(Refused.because("OpenAI websocket returned a failed response")),
         },
-        Some(other) => Err(ProviderError::response(
-            Missing,
-            format!("OpenAI websocket response ended in state `{other}`"),
-        )),
+        Some(other) => Err(Missing.because(format!(
+            "OpenAI websocket response ended in state `{other}`"
+        ))),
     }
 }
 
@@ -968,10 +963,7 @@ fn parse_server_event(
     let event = event?;
     let frame = match &event {
         Event::Error(error) => Err(provider_error_from_event(error)),
-        Event::Done(done) if !done.response.is_object() => Err(ProviderError::response(
-            Missing,
-            "OpenAI websocket turn ended with response.done before a terminal response body was available",
-        )),
+        Event::Done(done) if !done.response.is_object() => Err(Missing.because("OpenAI websocket turn ended with response.done before a terminal response body was available")),
         Event::Done(done) => terminal_response_result(&done.response).map(done_body),
         Event::Response { response, .. } if event.is_terminal() => {
             terminal_response_result(response).map(|_| frame)

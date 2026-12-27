@@ -1,6 +1,6 @@
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
-use rig_core::error::{ProviderError, ResponseError, ResponseFault};
+use rig_core::error::{ProviderError, ResponseFault};
 use rig_core::image_generation;
 use serde::{Deserialize, Serialize};
 
@@ -16,24 +16,20 @@ impl TextToImageResponse {
     /// provider, request id and `raw` afterwards.
     pub fn normalize(self) -> Result<image_generation::ImageGenerationResponse, ProviderError> {
         if let Some(error) = self.error {
-            return Err(ProviderError::response(ResponseFault::Refused, error));
+            return Err(ResponseFault::Refused.because(error));
         }
 
         if let Some(images) = self.images {
             let image = images.first().ok_or_else(|| {
-                ProviderError::response(ResponseFault::Missing, "Bedrock image response was empty")
+                ResponseFault::Missing.because("Bedrock image response was empty")
             })?;
             let data = BASE64_STANDARD.decode(image).map_err(|err| {
-                ResponseError::new(ResponseFault::Malformed, "Bedrock image is not base64")
-                    .caused_by(err)
+                ResponseFault::Malformed.found("Bedrock image is not base64", err)
             })?;
 
             return Ok(image_generation::ImageGenerationResponse::new(data));
         }
 
-        Err(ProviderError::response(
-            ResponseFault::Malformed,
-            "Malformed response from model",
-        ))
+        Err(ResponseFault::Malformed.because("Malformed response from model"))
     }
 }

@@ -189,7 +189,7 @@ impl Offer {
         let answer = (self.read)(&reply.headers, &body)?;
         let blank = "an offer's reply holds no answer";
         if answer.sdp.trim().is_empty() {
-            return Err(ProviderError::response(Missing, blank));
+            return Err(Missing.because(blank));
         }
         Ok(answer)
     }

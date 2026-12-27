@@ -1665,19 +1665,15 @@ impl Decoder<Completion> for ChatDecoder {
             }
             ChatEvent::Whole(frame) => {
                 let Some(mut choice) = self.absorb(frame) else {
-                    return Err(ProviderError::response(
-                        Missing,
-                        "Response contained no choices",
-                    ));
+                    return Err(Missing.because("Response contained no choices"));
                 };
                 let Some(message) = choice
                     .get_mut("message")
                     .filter(|message| message.is_object())
                 else {
-                    return Err(ProviderError::response(
-                        Malformed,
-                        "Response did not contain a valid message or tool call",
-                    ));
+                    return Err(
+                        Malformed.because("Response did not contain a valid message or tool call")
+                    );
                 };
                 self.delta(message, true, &mut out)?;
                 self.end(out)

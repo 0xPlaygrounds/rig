@@ -109,8 +109,7 @@ impl ImageGenerationReply {
             .and_then(|data| data.image_base64.into_iter().next())
             .filter(|encoded| !encoded.is_empty())
         else {
-            return Err(ProviderError::response(
-                Missing,
+            return Err(Missing.because(
                 "MiniMax returned no base64 image; it sends one only for \
                  `response_format: base64`, and none for an image its content filter blocked",
             ));

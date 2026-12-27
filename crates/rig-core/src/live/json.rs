@@ -16,14 +16,11 @@ pub(crate) fn parse_object<'a, T: Deserialize<'a>>(
 ) -> Result<Option<T>, ProviderError> {
     let err = |error: serde_json::Error| {
         let category = json_error_category(&error);
-        ProviderError::response(
-            Malformed,
-            format!(
-                "a live event that is not JSON ({category} at line {} column {})",
-                error.line(),
-                error.column()
-            ),
-        )
+        Malformed.because(format!(
+            "a live event that is not JSON ({category} at line {} column {})",
+            error.line(),
+            error.column()
+        ))
     };
     if frame.trim_start().as_bytes().first() == Some(&b'{') {
         serde_json::from_str::<T>(frame).map(Some).map_err(err)

@@ -305,7 +305,7 @@ fn convert_question(question: Question) -> Result<(String, types::Question), Enc
 
 /// A reply whose parts do not make sense, alone or together.
 fn malformed(detail: impl Into<Cow<'static, str>>) -> ProviderError {
-    ProviderError::response(ResponseFault::Malformed, detail)
+    ResponseFault::Malformed.because(detail)
 }
 
 // Jev rounds weights independently. Use the same rounding decision for mass and mean.
@@ -356,10 +356,7 @@ fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, Provi
         } => {
             check_mass(&probabilities)?;
             let selected = probabilities.get(&choice).copied().ok_or_else(|| {
-                ProviderError::response(
-                    ResponseFault::Missing,
-                    "selected choice has no probability",
-                )
+                ResponseFault::Missing.because("selected choice has no probability")
             })?;
             let mut distribution = BTreeMap::new();
             for (key, p) in probabilities {
@@ -382,12 +379,8 @@ fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, Provi
             mut legend,
             confidence,
         } => {
-            let invalid_levels = || {
-                ProviderError::response(
-                    ResponseFault::Mismatch,
-                    "score levels differ from the requested rubric",
-                )
-            };
+            let invalid_levels =
+                || ResponseFault::Mismatch.because("score levels differ from the requested rubric");
             let count = probabilities.len();
             if count < 2 || legend.len() != count {
                 return Err(invalid_levels());

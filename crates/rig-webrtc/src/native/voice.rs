@@ -22,10 +22,7 @@ fn ended<P: rig_core::link::Protocol, C>(
 ) -> Result<ControlFlow<()>, ProviderError> {
     match input {
         Input::Closed(None) => Ok(ControlFlow::Break(())),
-        Input::Closed(Some(status)) => Err(ProviderError::response(
-            ResponseFault::Refused,
-            status.reason,
-        )),
+        Input::Closed(Some(status)) => Err(ResponseFault::Refused.because(status.reason)),
         Input::Failed(error) => Err(error),
         _ => Ok(ControlFlow::Continue(())),
     }

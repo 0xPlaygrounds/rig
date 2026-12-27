@@ -731,7 +731,7 @@ impl DecisionResponse<Vec<Answer>> {
 
 // Only static diagnostics may leave the answer checker. Never include provider values.
 fn invalid_answer(why: &'static str) -> Result<(), ProviderError> {
-    Err(ProviderError::response(Mismatch, why))
+    Err(Mismatch.because(why))
 }
 
 impl CheckedAnswers {
@@ -839,10 +839,7 @@ impl Answer {
                 .iter()
                 .chain(distribution.into_iter().flat_map(BTreeMap::values));
             if !values.all(|p| (0.0..=1.0).contains(p)) {
-                return Err(ProviderError::response(
-                    Malformed,
-                    "probability must be finite and within 0..=1",
-                ));
+                return Err(Malformed.because("probability must be finite and within 0..=1"));
             }
             Ok(())
         }
@@ -858,7 +855,7 @@ impl Answer {
                 ..
             } => probabilities(*confidence, distribution.as_ref()),
             Self::Score { score, .. } if !score.is_finite() => {
-                Err(ProviderError::response(Malformed, "score must be finite"))
+                Err(Malformed.because("score must be finite"))
             }
             Self::Score {
                 confidence,

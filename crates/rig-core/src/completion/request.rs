@@ -974,7 +974,7 @@ pub(crate) fn token_sum(counts: impl IntoIterator<Item = u64>) -> Result<u64, Pr
     counts
         .into_iter()
         .try_fold(0_u64, u64::checked_add)
-        .ok_or_else(|| ProviderError::response(Malformed, "the reply's token counts overflow"))
+        .ok_or_else(|| Malformed.because("the reply's token counts overflow"))
 }
 
 impl Add for Usage {

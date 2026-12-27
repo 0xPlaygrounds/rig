@@ -553,17 +553,15 @@ impl Decoder<Completion> for InteractionsDecoder {
         }
         let index = |event: &Value| {
             chat::wire_index(event).ok_or_else(|| {
-                ProviderError::response(
-                    Missing,
-                    format!("an Interactions `{event_type}` event names no step index"),
-                )
+                Missing.because(format!(
+                    "an Interactions `{event_type}` event names no step index"
+                ))
             })
         };
         let malformed = |field: &str| {
-            ProviderError::response(
-                Malformed,
-                format!("an Interactions `{event_type}` event carries no `{field}` object"),
-            )
+            Malformed.because(format!(
+                "an Interactions `{event_type}` event carries no `{field}` object"
+            ))
         };
         match event_type.as_str() {
             "step.start" => match event.get_mut("step").map(Value::take) {

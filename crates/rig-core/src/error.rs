@@ -607,8 +607,37 @@ pub enum ResponseFault {
     Refused,
 }
 
-/// A reply that arrived but does not answer the request: match
-/// [`fault`](Self::fault), show `Display`.
+impl ResponseFault {
+    /// The failure of a reply with this fault, described by `detail`. Use
+    /// [`found`](Self::found) where another error found it.
+    pub fn because(self, detail: impl Into<Cow<'static, str>>) -> ProviderError {
+        self.error(detail).into()
+    }
+
+    /// The same as [`because`](Self::because), as the reply's own error.
+    pub fn error(self, detail: impl Into<Cow<'static, str>>) -> ResponseError {
+        ResponseError {
+            fault: self,
+            detail: detail.into(),
+            cause: None,
+        }
+    }
+
+    /// The error of a reply whose fault `cause` found: `Display` adds `cause`
+    /// after `detail`, and [`source`](std::error::Error::source) returns it.
+    pub fn found<E>(self, detail: impl Into<Cow<'static, str>>, cause: E) -> ResponseError
+    where
+        E: std::error::Error + WasmCompatSend + WasmCompatSync + 'static,
+    {
+        ResponseError {
+            cause: Some(Arc::new(cause)),
+            ..self.error(detail)
+        }
+    }
+}
+
+/// A reply that arrived but does not answer the request, built by a
+/// [`ResponseFault`]: match [`fault`](Self::fault), show `Display`.
 #[derive(Clone, Debug)]
 pub struct ResponseError {
     /// What is wrong with the reply.
@@ -619,28 +648,6 @@ pub struct ResponseError {
     cause: Option<Arc<dyn std::error::Error + Send + Sync>>,
     #[cfg(target_family = "wasm")]
     cause: Option<Arc<dyn std::error::Error>>,
-}
-
-impl ResponseError {
-    /// A reply with `fault`, described by `detail`.
-    pub fn new(fault: ResponseFault, detail: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            fault,
-            detail: detail.into(),
-            cause: None,
-        }
-    }
-
-    /// The same, found by `cause`, which `Display` adds and
-    /// [`source`](std::error::Error::source) returns.
-    #[must_use]
-    pub fn caused_by<E>(mut self, cause: E) -> Self
-    where
-        E: std::error::Error + WasmCompatSend + WasmCompatSync + 'static,
-    {
-        self.cause = Some(Arc::new(cause));
-        self
-    }
 }
 
 impl fmt::Display for ResponseError {
@@ -854,12 +861,6 @@ impl ProviderError {
         E: std::error::Error + WasmCompatSend + WasmCompatSync + 'static,
     {
         Self::Provider(Arc::new(cause))
-    }
-
-    /// A reply with `fault`, described by `detail`. To keep the cause, build
-    /// a [`ResponseError`].
-    pub fn response(fault: ResponseFault, detail: impl Into<Cow<'static, str>>) -> Self {
-        Self::Response(ResponseError::new(fault, detail))
     }
 
     /// Preserves the status and verbatim body as [`Self::ProviderResponse`],

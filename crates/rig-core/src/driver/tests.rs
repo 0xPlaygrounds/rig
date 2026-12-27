@@ -742,10 +742,7 @@ impl Transport<Echo> for Broken {
             .0
             .iter()
             .map(|frame| Ok(WireFrame::Text((*frame).to_owned())))
-            .chain([Err(ProviderError::response(
-                ResponseFault::Missing,
-                "the connection dropped",
-            ))])
+            .chain([Err(ResponseFault::Missing.because("the connection dropped"))])
             .collect::<Vec<_>>();
         super::Opening::ready(super::Opened::new(futures::stream::iter(frames)))
     }

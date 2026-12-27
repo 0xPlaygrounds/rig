@@ -37,10 +37,7 @@ impl crate::driver::DynModel<crate::operation::Embedding> {
 fn last_embedding(response: EmbeddingResponse) -> Result<Embedding, ProviderError> {
     let mut embeddings = response.embeddings;
     embeddings.pop().ok_or_else(|| {
-        ProviderError::response(
-            Missing,
-            "embedding provider returned an empty response for embed_text",
-        )
+        Missing.because("embedding provider returned an empty response for embed_text")
     })
 }
 

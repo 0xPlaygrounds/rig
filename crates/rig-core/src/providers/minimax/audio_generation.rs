@@ -65,10 +65,8 @@ impl SpeechReply {
     pub fn into_response(self) -> Result<AudioGenerationResponse, ProviderError> {
         let encoded = self.data.map(|data| data.audio).unwrap_or_default();
         let Some(audio) = decode_hex(&encoded).filter(|audio| !audio.is_empty()) else {
-            return Err(ProviderError::response(
-                Missing,
-                "MiniMax returned no hex audio; rig decodes only `output_format: hex`",
-            ));
+            return Err(Missing
+                .because("MiniMax returned no hex audio; rig decodes only `output_format: hex`"));
         };
         Ok(AudioGenerationResponse {
             response_id: self.trace_id.filter(|id| !id.is_empty()),

@@ -330,7 +330,7 @@ impl PromptError {
         } else {
             ResponseFault::Missing
         };
-        ProviderError::response(fault, reason).into()
+        fault.because(reason).into()
     }
 
     /// Build a [`PromptError::Cancelled`]. A driver gets the history from

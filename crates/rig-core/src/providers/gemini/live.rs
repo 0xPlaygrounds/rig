@@ -1332,10 +1332,7 @@ impl GeminiLive {
                     continue;
                 }
                 if candidates.len() == capacity {
-                    return Err(ProviderError::response(
-                        TooMuch,
-                        "too many tool calls in one reply",
-                    ));
+                    return Err(TooMuch.because("too many tool calls in one reply"));
                 }
                 candidates.push((id, name, call.args.map_or("", RawValue::get)));
             }

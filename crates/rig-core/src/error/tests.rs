@@ -470,7 +470,7 @@ fn reports_match_the_replaced_error_enums() {
         ),
         (
             "*::ResponseError",
-            ProviderError::response(ResponseFault::Malformed, "bad shape"),
+            ResponseFault::Malformed.because("bad shape"),
             r#"{"code":null,"http_status":null,"kind":"response","message":"ResponseError: bad shape","refusal":false,"retryable":false,"source_chain":[]}"#,
         ),
         (
@@ -811,7 +811,7 @@ fn a_provider_error_and_its_report_agree_on_the_class() {
             FailureClass::ContextOverflow,
         ),
         (
-            ProviderError::response(ResponseFault::Malformed, "prompt is too long"),
+            ResponseFault::Malformed.because("prompt is too long"),
             FailureClass::ContextOverflow,
         ),
         (

@@ -59,17 +59,14 @@ fn checked(index: usize) -> Result<usize, ProviderError> {
     if index < CALLS {
         Ok(index)
     } else {
-        Err(ProviderError::response(
-            TooMuch,
-            format!(
-                "Cohere stated index {index}, past the {CALLS} parts or calls a reply may hold"
-            ),
-        ))
+        Err(TooMuch.because(format!(
+            "Cohere stated index {index}, past the {CALLS} parts or calls a reply may hold"
+        )))
     }
 }
 
 fn not_open(what: std::fmt::Arguments<'_>) -> ProviderError {
-    ProviderError::response(OutOfOrder, format!("Cohere {what}, which is not open"))
+    OutOfOrder.because(format!("Cohere {what}, which is not open"))
 }
 
 /// One stream event, or the whole reply a unary call answers (`kind` is
@@ -89,9 +86,7 @@ impl ChatEvent {
     /// The part or call the event addresses.
     fn index(&self) -> Result<usize, ProviderError> {
         chat::wire_index(&self.fields)
-            .ok_or_else(|| {
-                ProviderError::response(Missing, format!("Cohere `{}` names no index", self.kind()))
-            })
+            .ok_or_else(|| Missing.because(format!("Cohere `{}` names no index", self.kind())))
             .and_then(checked)
     }
 

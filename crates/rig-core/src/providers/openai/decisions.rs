@@ -347,10 +347,7 @@ fn scrubbed_json_error(error: serde_json::Error) -> ProviderError {
 }
 
 fn decode_error(position: impl std::fmt::Display, category: &str) -> ProviderError {
-    ProviderError::response(
-        Malformed,
-        format!("decisions decode error ({category} at {position})"),
-    )
+    Malformed.because(format!("decisions decode error ({category} at {position})"))
 }
 
 #[derive(Deserialize)]
