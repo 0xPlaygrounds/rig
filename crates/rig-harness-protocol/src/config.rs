@@ -21,8 +21,8 @@
 //! ```
 
 use std::collections::HashMap;
-use std::fmt;
 use std::path::{Path, PathBuf};
+use std::{fmt, io};
 
 use crate::fs;
 
@@ -399,11 +399,11 @@ impl fmt::Display for Source {
 
 /// Why the settings could not be read, chosen from or written. Each names
 /// what it is about, so its text is what the user is told.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum Error {
     /// A file that could not be read or written: which, at which step, and
     /// why, as [`crate::fs`] says.
-    Io(String),
+    Io(io::Error),
     /// A file that is not TOML, at the line and column of its first error.
     NotToml {
         /// The file.
@@ -433,17 +433,10 @@ pub enum Error {
     },
 }
 
-impl Error {
-    /// A failure of [`crate::fs`], which names its file and step.
-    fn io(failure: std::io::Error) -> Self {
-        Self::Io(failure.to_string())
-    }
-}
-
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(message) => f.write_str(message),
+            Self::Io(failure) => failure.fmt(f),
             Self::NotToml { path, at, message } => {
                 write!(f, "{}: not TOML", path.display())?;
                 if let Some((line, column)) = at {
@@ -471,7 +464,22 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+/// [`Error::Io`] shows its failure as its own text, so its source is that
+/// failure's.
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(failure) => failure.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(failure: io::Error) -> Self {
+        Self::Io(failure)
+    }
+}
 
 /// A settings file as read: where it is and what it holds, empty when it
 /// does not exist.
@@ -491,7 +499,7 @@ impl SettingsFile {
     /// When it cannot be read or is not TOML, naming the file, and the line
     /// and column of the first error.
     pub fn read(path: &Path) -> Result<Self, Error> {
-        match fs::optional(fs::read_to_string(path)).map_err(Error::io)? {
+        match fs::optional(fs::read_to_string(path))? {
             Some(text) => Self::parse(path.to_path_buf(), &text),
             None => Ok(Self {
                 path: path.to_path_buf(),
@@ -525,6 +533,15 @@ impl SettingsFile {
                 let message = failure.message().trim_end().to_owned();
                 Err(Error::NotToml { path, at, message })
             }
+        }
+    }
+
+    /// Its `[table]` does not read, for `problem`.
+    pub fn problem(&self, table: &str, problem: impl Into<String>) -> Error {
+        Error::Table {
+            path: self.path.clone(),
+            table: table.to_owned(),
+            problem: problem.into(),
         }
     }
 
@@ -607,13 +624,8 @@ fn is_branch(branch: &str, extras: &[Extra]) -> bool {
 /// is not rig's or an extra, a branch that holds none, one named both on
 /// and off, or turning on a plugin that does not build on this target.
 pub fn plugins(home: &SettingsFile) -> Result<Plugins, Error> {
-    let invalid = |problem| Error::Table {
-        path: home.path.clone(),
-        table: "plugins".to_owned(),
-        problem,
-    };
     let mut chosen = Plugins::default();
-    let choices = choices(home, &mut chosen).map_err(invalid)?;
+    let choices = choices(home, &mut chosen)?;
     for (krate, name, builtin) in catalog(&chosen.extra) {
         let default = builtin.is_none_or(|it| it.on);
         if !choices.get(name).copied().unwrap_or(default) {
@@ -643,52 +655,61 @@ pub fn chosen(home: &crate::Home) -> Result<Plugins, Error> {
 fn choices<'a>(
     file: &'a SettingsFile,
     chosen: &mut Plugins,
-) -> Result<HashMap<&'a str, bool>, String> {
+) -> Result<HashMap<&'a str, bool>, Error> {
+    let invalid = |problem: String| file.problem("plugins", problem);
     let Some(item) = file.document.get("plugins") else {
         return Ok(HashMap::new());
     };
-    let table = item.as_table_like().ok_or("not a table")?;
+    let table = item
+        .as_table_like()
+        .ok_or_else(|| invalid("not a table".into()))?;
     let mut enable = Vec::new();
     let mut disable = Vec::new();
     for (key, value) in table.iter() {
         match key {
-            "enable" => enable = names(key, value)?,
-            "disable" => disable = names(key, value)?,
-            "off" => chosen.off = names(key, value)?.into_iter().map(str::to_owned).collect(),
+            "enable" => enable = names(file, key, value)?,
+            "disable" => disable = names(file, key, value)?,
+            "off" => {
+                let branches = names(file, key, value)?;
+                chosen.off = branches.into_iter().map(str::to_owned).collect();
+            }
             "extra" => {
-                let tables = value
-                    .as_array_of_tables()
-                    .ok_or("`extra` is not a list of [[plugins.extra]] tables")?;
+                let tables = value.as_array_of_tables().ok_or_else(|| {
+                    invalid("`extra` is not a list of [[plugins.extra]] tables".into())
+                })?;
                 for (index, table) in tables.iter().enumerate() {
-                    let extra = self::extra(table, file.directory())
-                        .map_err(|why| format!("[[plugins.extra]] {}: {why}", index + 1))?;
+                    let extra = extra(table, file.directory(), |why| {
+                        invalid(format!("[[plugins.extra]] {}: {why}", index + 1))
+                    })?;
                     if chosen
                         .extra
                         .iter()
                         .any(|other| other.plugin == extra.plugin)
                     {
-                        return Err(format!("`{}` is listed twice", extra.plugin));
+                        return Err(invalid(format!("`{}` is listed twice", extra.plugin)));
                     }
                     if (chosen.extra.iter())
                         .any(|other| other.krate == extra.krate && other.source != extra.source)
                     {
-                        return Err(format!(
+                        return Err(invalid(format!(
                             "`{}` is listed before with another source",
                             extra.krate
-                        ));
+                        )));
                     }
                     chosen.extra.push(extra);
                 }
             }
             other => {
-                return Err(format!(
+                return Err(invalid(format!(
                     "unknown key `{other}`; it takes `enable`, `disable`, `off` and `extra`"
-                ));
+                )));
             }
         }
     }
     if let Some(both) = (enable.iter()).find(|plugin| disable.contains(plugin)) {
-        return Err(format!("`{both}` is in both `enable` and `disable`"));
+        return Err(invalid(format!(
+            "`{both}` is in both `enable` and `disable`"
+        )));
     }
     let mut choices = HashMap::new();
     for (list, plugins) in [("enable", enable), ("disable", disable)] {
@@ -702,7 +723,7 @@ fn choices<'a>(
                 format!(
                     "`{plugin}` in `{list}` is a branch, and branches go in [plugins] off: {fix}"
                 )
-            } else if list == "enable" && extra_path(plugin).is_ok() {
+            } else if list == "enable" && not_extra(plugin).is_none() {
                 format!(
                     "unknown plugin `{plugin}` in `{list}`: {fix}, or `rig plugin add {plugin}` \
                      with its crate's source adds it"
@@ -710,32 +731,33 @@ fn choices<'a>(
             } else {
                 format!("unknown plugin `{plugin}` in `{list}`: {fix}")
             };
-            return Err(problem);
+            return Err(invalid(problem));
         }
     }
     for branch in &chosen.off {
         if !is_branch(branch, &chosen.extra) {
-            return Err(format!(
+            return Err(invalid(format!(
                 "unknown branch `{branch}` in `off`, which holds no plugin: \
                  `rig plugin disable {branch}` takes it out"
-            ));
+            )));
         }
     }
     Ok(choices)
 }
 
-/// The plugin names of the list `key`.
-fn names<'a>(key: &str, item: &'a Item) -> Result<Vec<&'a str>, String> {
+/// The plugin names of the list `key` of `file`.
+fn names<'a>(file: &SettingsFile, key: &str, item: &'a Item) -> Result<Vec<&'a str>, Error> {
+    let invalid = |problem| file.problem("plugins", problem);
     let list = item
         .as_array()
-        .ok_or_else(|| format!("`{key}` is not a list of plugin names"))?;
+        .ok_or_else(|| invalid(format!("`{key}` is not a list of plugin names")))?;
     list.iter()
         .map(|value| {
             value.as_str().ok_or_else(|| {
-                format!(
+                invalid(format!(
                     "`{key}` holds `{}`, not a plugin name",
                     value.to_string().trim()
-                )
+                ))
             })
         })
         .collect()
@@ -744,49 +766,56 @@ fn names<'a>(key: &str, item: &'a Item) -> Result<Vec<&'a str>, String> {
 /// The keys an extra plugin's table takes.
 const EXTRA_KEYS: [&str; 7] = ["plugin", "crate", "path", "git", "branch", "rev", "version"];
 
-/// One `[[plugins.extra]]` table; a relative `path` is relative to `base`.
-fn extra(table: &dyn TableLike, base: &Path) -> Result<Extra, String> {
-    let text = |key: &str| -> Result<Option<String>, String> {
+/// One `[[plugins.extra]]` table, refused with `invalid`; a relative `path`
+/// is relative to `base`.
+fn extra(
+    table: &dyn TableLike,
+    base: &Path,
+    invalid: impl Fn(&str) -> Error,
+) -> Result<Extra, Error> {
+    let text = |key: &str| {
         table
             .get(key)
             .map(|item| {
                 item.as_str()
                     .map(str::to_owned)
-                    .ok_or_else(|| format!("`{key}` is not a string"))
+                    .ok_or_else(|| invalid(&format!("`{key}` is not a string")))
             })
             .transpose()
     };
-    let plugin = text("plugin")?.ok_or("`plugin` (the type path) is missing")?;
-    extra_path(&plugin)?;
-    if built_in(&plugin).is_some() {
-        return Err(format!(
-            "`{plugin}` is one of rig's own plugins; name it in `enable` instead"
-        ));
+    let plugin = text("plugin")?.ok_or_else(|| invalid("`plugin` (the type path) is missing"))?;
+    if let Some(why) = not_extra(&plugin) {
+        return Err(invalid(&why));
     }
-    let krate = text("crate")?.ok_or("`crate` (the package name) is missing")?;
+    if built_in(&plugin).is_some() {
+        return Err(invalid(&format!(
+            "`{plugin}` is one of rig's own plugins; name it in `enable` instead"
+        )));
+    }
+    let krate = text("crate")?.ok_or_else(|| invalid("`crate` (the package name) is missing"))?;
     if krate.is_empty()
         || !(krate.chars()).all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
     {
-        return Err(format!("`{krate}` is not a crate name"));
+        return Err(invalid(&format!("`{krate}` is not a crate name")));
     }
     if ["rig-harness", "rig-harness-agent", "bevy"].contains(&krate.as_str()) {
-        return Err(format!("`{krate}` is part of the agent itself"));
+        return Err(invalid(&format!("`{krate}` is part of the agent itself")));
     }
     let (branch, rev) = (text("branch")?, text("rev")?);
     let source = match (text("path")?, text("git")?, text("version")?) {
         (None, Some(url), None) => Source::Git { url, branch, rev },
         _ if branch.is_some() || rev.is_some() => {
-            return Err("`branch` and `rev` only go with `git`".to_owned());
+            return Err(invalid("`branch` and `rev` only go with `git`"));
         }
         (Some(path), None, None) => {
             let path = base.join(path);
             Source::Path(std::path::absolute(&path).unwrap_or(path))
         }
         (None, None, Some(version)) => Source::Version(version),
-        _ => return Err("set one of `path`, `git` and `version`".to_owned()),
+        _ => return Err(invalid("set one of `path`, `git` and `version`")),
     };
     if let Some((key, _)) = table.iter().find(|(key, _)| !EXTRA_KEYS.contains(key)) {
-        return Err(format!("unknown key `{key}`"));
+        return Err(invalid(&format!("unknown key `{key}`")));
     }
     Ok(Extra {
         plugin,
@@ -795,18 +824,18 @@ fn extra(table: &dyn TableLike, base: &Path) -> Result<Extra, String> {
     })
 }
 
-/// Checks that `plugin` can name an extra: a type path with its crate.
-fn extra_path(plugin: &str) -> Result<(), String> {
+/// Why `plugin` cannot name an extra, which takes a type path with its
+/// crate; `None` when it can.
+fn not_extra(plugin: &str) -> Option<String> {
     if !is_type_path(plugin) {
-        return Err(format!("`{plugin}` is not a Rust type path"));
+        return Some(format!("`{plugin}` is not a Rust type path"));
     }
-    if !plugin.contains("::") {
-        return Err(format!(
+    (!plugin.contains("::")).then(|| {
+        format!(
             "`{plugin}` names no crate: write the crate-qualified type path, such as \
              `{plugin}::MyPlugin`"
-        ));
-    }
-    Ok(())
+        )
+    })
 }
 
 /// Whether `text` is a Rust type path, such as `my_plugin::MyPlugin`.
@@ -1010,22 +1039,24 @@ pub fn edit<T, E: From<Error>>(
     let (directory, name) = match (target.parent(), target.file_name()) {
         (Some(directory), Some(name)) => (directory, name.to_string_lossy()),
         _ => {
-            return Err(Error::Io(format!("{}: not a file's path", path.display())).into());
+            let what = format!("{}: not a file's path", path.display());
+            return Err(Error::Io(io::Error::new(io::ErrorKind::InvalidInput, what)).into());
         }
     };
     // Only the home's own folder is made; a link's folder is the user's.
     if target == path {
-        fs::create_dir_all(directory).map_err(Error::io)?;
+        fs::create_dir_all(directory).map_err(Error::Io)?;
     }
     let lock_path = directory.join(format!(".{name}.lock"));
-    let lock = crate::lock_file(&lock_path, true).map_err(Error::io)?;
+    let lock = crate::lock_file(&lock_path, true).map_err(Error::Io)?;
     lock.lock()
-        .map_err(|failure| Error::Io(format!("lock {}: {failure}", lock_path.display())))?;
+        .map_err(fs::named("lock", &lock_path))
+        .map_err(Error::Io)?;
     let mut file = SettingsFile::read(&target)?;
     file.path = path.to_path_buf();
     let (changed, value) = change(&mut file)?;
     if changed {
-        fs::replace(&target, file.document.to_string().as_bytes()).map_err(Error::io)?;
+        fs::replace(&target, file.document.to_string().as_bytes()).map_err(Error::Io)?;
     }
     Ok((changed, value))
 }
@@ -1046,13 +1077,13 @@ pub fn linked(path: &Path) -> Result<PathBuf, Error> {
         if !fs::symlink_metadata(&at).is_ok_and(|meta| meta.file_type().is_symlink()) {
             return Ok(at);
         }
-        let next = fs::read_link(&at).map_err(Error::io)?;
+        let next = fs::read_link(&at)?;
         at = at.parent().unwrap_or(Path::new("")).join(next);
     }
-    Err(Error::Io(format!(
+    Err(Error::Io(io::Error::other(format!(
         "{}: more than {LINKS} links in a row, or a loop",
         path.display()
-    )))
+    ))))
 }
 
 #[cfg(test)]
