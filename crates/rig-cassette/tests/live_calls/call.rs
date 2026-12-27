@@ -10,6 +10,7 @@ use std::time::Duration;
 use super::scenes::{Act, Caller, Clip, FRAME, Step};
 use anyhow::{Context, Result, bail};
 use futures::future::{Either, select};
+use rig_core::calls::{self, Calls, End, Kind};
 use rig_core::http_client::{NoBody, Request};
 use rig_core::kit::call::{Asked, Fact, Timeline, Verdict};
 use rig_core::link::socket::Sockets;
@@ -484,6 +485,8 @@ where
 {
     let mut next_frame = None::<Duration>;
     let mut marks = None::<Activity>;
+    // It says when a result goes to the model.
+    let mut calls = Calls::new(session.machine().capabilities().habits);
     loop {
         app.at(clock.now());
         // Turn the session until the microphone's next frame is due, or the end is: a turn
@@ -526,6 +529,20 @@ where
         // What the last turn told is read before the session is left.
         while let Some(event) = session.event() {
             let event = event.into_common();
+            calls.hears(now, &event);
+            if let LiveEvent::ToolCall {
+                reply, call, name, ..
+            } = &event
+            {
+                let asked = calls::Asked {
+                    reply: *reply,
+                    call: call.clone(),
+                    tool: name.clone(),
+                    args: Value::Null,
+                    quotes: None,
+                };
+                calls.asked(now, asked, Kind::reads());
+            }
             if matches!(event, LiveEvent::Ready { .. }) {
                 next_frame = Some(now + FRAME);
             }
@@ -542,6 +559,8 @@ where
             }
             Some(Ok(ControlFlow::Continue(()))) | None => {}
         }
+        // A tool runs before it has a result.
+        follow(session, caller, &mut calls, now)?;
         while let Some(next) = caller.next(now) {
             let (name, command) = match next {
                 Act::Speaks => {
@@ -562,7 +581,17 @@ where
                 }
                 Act::Ask(name) => (name, app.command(name)),
                 Act::Cut { .. } => ("cuts", next.control()),
-                Act::Return { .. } => ("answers the call", next.control()),
+                Act::Return {
+                    reply,
+                    call,
+                    output,
+                } => {
+                    app.did("answers the call");
+                    if let Some(id) = calls.made_by(reply, &call) {
+                        calls.ended(now, id, End::Done(output))?;
+                    }
+                    continue;
+                }
                 Act::Write(_) => ("writes", next.control()),
                 Act::Close => ("closes", next.control()),
             };
@@ -576,13 +605,45 @@ where
         }
         if let Some(mark) = marks.take().filter(|_| app.marks() || app.presses()) {
             caller.timeline.marked(now, mark);
+            calls.marked(now, mark);
             let _ends = session.media(now, LiveMedia::Activity(mark))?;
             if app.presses() && mark == Activity::Ended {
                 let _ends = session.media(now, LiveMedia::EndOfSpeech)?;
             }
         }
+        follow(session, caller, &mut calls, now)?;
         next_frame = next_frame.filter(|_| caller.listens());
     }
+}
+
+/// Do what the record of calls says. The scene gives the results: no tool is run.
+fn follow<M: LiveMachine>(
+    session: &mut LinkSession<M>,
+    caller: &mut Caller,
+    calls: &mut Calls,
+    now: Duration,
+) -> Result<()> {
+    while let Some(act) = calls.next(now) {
+        match act {
+            calls::Act::Save(_) => calls.saved(),
+            calls::Act::Tell(tells) => {
+                let asked: Vec<_> = tells.iter().filter_map(|tell| tell.call.clone()).collect();
+                let ControlFlow::Continue(ids) = session.tell(now, tells)? else {
+                    bail!("the session was over before it was told");
+                };
+                // One command may take several results.
+                let last = ids.last().copied();
+                let ids = ids.into_iter().map(Some).chain(std::iter::repeat(last));
+                for ((reply, call), id) in asked.into_iter().zip(ids) {
+                    let id = id.context("a result took no command")?;
+                    let what = Asked::ToolResult(reply, call);
+                    caller.timeline.asked(now, id, what);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The application of the check: it keeps a trace.

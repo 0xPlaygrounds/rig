@@ -218,11 +218,7 @@ async fn grok_voice_round_trips_audio_tool_call_language_hint_and_scrubs_observe
                     answered_tool = true;
                     let _ = session.control(
                         clock.now(),
-                        LiveControl::ToolResult {
-                            reply: *reply,
-                            call: call.clone(),
-                            output: "{\"temp_f\":76}".into(),
-                        },
+                        LiveControl::unrecorded_result(*reply, call.clone(), "{\"temp_f\":76}"),
                     )?;
                 }
                 LiveEvent::ReplyEnded {

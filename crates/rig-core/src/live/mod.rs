@@ -47,6 +47,7 @@ use bytes::Bytes;
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::calls::Tell;
 use crate::completion::ToolDefinition;
 use crate::driver::{Transport, http_transport};
 use crate::error::{ProviderError, ResponseFault::Missing};
@@ -322,9 +323,17 @@ pub enum LiveControl<C = Infallible> {
         /// How much of its audio the person heard.
         played: Duration,
     },
-    /// The result of a tool call that waits for one. The machine sends it
-    /// when the provider can take it: at once, or once the reply that made
-    /// the call has ended.
+    /// The result of a tool call that waits for one. The machine sends it at once, whether the
+    /// model can hear it or not: one that comes while the person speaks, or waits for an
+    /// answer, is mostly lost. So a program cannot make this. It tells its
+    /// [`Calls`](crate::calls::Calls) what a tool answered, and hands what the record has to
+    /// tell to [`LinkSession::tell`].
+    ///
+    /// ```compile_fail
+    /// let result: rig_core::live::LiveControl = rig_core::live::LiveControl::ToolResult {
+    ///     reply: 1, call: "c1".into(), output: "done".into() };
+    /// ```
+    #[non_exhaustive]
     ToolResult {
         /// The reply from the original [`LiveEvent::ToolCall`], even after it ends.
         reply: u64,
@@ -337,6 +346,22 @@ pub enum LiveControl<C = Infallible> {
     Native(C),
     /// End the session in order.
     Close,
+}
+
+#[cfg(any(test, feature = "test-utils", feature = "kit"))]
+impl<C> LiveControl<C> {
+    /// A [`Self::ToolResult`] that no record of calls decided on, to test a wire with.
+    pub fn unrecorded_result(
+        reply: u64,
+        call: impl Into<String>,
+        output: impl Into<String>,
+    ) -> Self {
+        Self::ToolResult {
+            reply,
+            call: call.into(),
+            output: output.into(),
+        }
+    }
 }
 
 /// What an app asks of a live session: either unnumbered media or a
@@ -394,6 +419,9 @@ pub enum LiveEvent<E = Infallible> {
     PersonStarted {
         /// The provider's id of the item the speech becomes, where it names one.
         item: Option<String>,
+        /// Whether the provider will also report when they stop. Gemini Live may tell only
+        /// that it stopped a reply for them.
+        stop_follows: bool,
     },
     /// The provider heard the person stop.
     PersonStopped,
@@ -470,6 +498,14 @@ pub enum LiveEvent<E = Infallible> {
         call: String,
         /// Whether the result entered the local send queue or the call closed.
         end: CallEnd,
+    },
+    /// The provider took a call back after its result was sent, and drops the result: its
+    /// model does not know what the call did.
+    ToolResultDropped {
+        /// The reply that made the call.
+        reply: u64,
+        /// The call's id.
+        call: String,
     },
     /// A reply ended. Told once for each [`Self::ReplyStarted`], also where the
     /// session ends first. Dropping a session tells nothing.
@@ -559,7 +595,9 @@ impl<E> LiveEvent<E> {
                 input,
                 output,
             },
-            Self::PersonStarted { item } => LiveEvent::PersonStarted { item },
+            Self::PersonStarted { item, stop_follows } => {
+                LiveEvent::PersonStarted { item, stop_follows }
+            }
             Self::PersonStopped => LiveEvent::PersonStopped,
             Self::Heard {
                 item,
@@ -598,6 +636,7 @@ impl<E> LiveEvent<E> {
                 name,
                 arguments,
             },
+            Self::ToolResultDropped { reply, call } => LiveEvent::ToolResultDropped { reply, call },
             Self::ToolCallEnded { reply, call, end } => {
                 LiveEvent::ToolCallEnded { reply, call, end }
             }
@@ -735,6 +774,20 @@ pub trait LiveMachine:
     /// Capabilities declared by this machine.
     fn capabilities(&self) -> LiveCapabilities;
 
+    /// What to ask of this machine to tell the model `tells`, in their order. By default the
+    /// answers one by one, and what no call waits for as text.
+    fn tells(&self, tells: Vec<Tell>) -> Vec<LiveControl<Self::NativeControl>> {
+        let control = |tell: Tell| match tell.call {
+            Some((reply, call)) => LiveControl::ToolResult {
+                reply,
+                call,
+                output: tell.text,
+            },
+            None => LiveControl::Text(tell.text),
+        };
+        tells.into_iter().map(control).collect()
+    }
+
     /// The format of the microphone audio this session takes. A machine whose
     /// audio travels outside its events returns the format it was set up with.
     fn input_format(&self) -> AudioFormat;
@@ -809,6 +862,26 @@ impl<M: LiveMachine> LinkSession<M> {
         self.control(now, LiveControl::Native(control))
     }
 
+    /// Tell the model what an [`Act::Tell`](crate::calls::Act::Tell) holds. Returns the
+    /// commands it took.
+    ///
+    /// # Errors
+    /// The session failed.
+    pub fn tell(
+        &mut self,
+        now: Duration,
+        tells: Vec<Tell>,
+    ) -> Result<ControlFlow<(), Vec<CommandId>>, ProviderError> {
+        let mut ids = Vec::new();
+        for control in self.machine.tells(tells) {
+            match self.control(now, control)? {
+                ControlFlow::Continue(id) => ids.push(id),
+                ControlFlow::Break(()) => return Ok(ControlFlow::Break(())),
+            }
+        }
+        Ok(ControlFlow::Continue(ids))
+    }
+
     /// Step the live machine with high-frequency media input (no [`CommandId`]).
     pub fn media(
         &mut self,
@@ -869,7 +942,7 @@ pub(crate) use json::{InlineList, OptBool, OptObj, OptStr, OptU64, parse_object}
 use observer::LiveTap;
 #[cfg(test)]
 use replies::{CALLS, KEPT};
-pub(crate) use replies::{Caller, Replies, Reply, contains_token};
+pub(crate) use replies::{Caller, Replies, contains_token};
 pub(crate) use setup::{
     extra_overrides, valid_voice_id, validate_extra_object, validate_named_voice, validate_tools,
 };

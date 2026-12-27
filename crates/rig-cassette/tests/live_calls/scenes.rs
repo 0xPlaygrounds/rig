@@ -157,23 +157,17 @@ pub enum Act {
 }
 
 impl Act {
-    /// The command to send, unless it is none or one only the owner knows.
+    /// The command to send, unless it is none or one only the owner knows. A result goes
+    /// when the record of calls says so.
     #[must_use]
     pub fn control<C>(self) -> Option<LiveControl<C>> {
         match self {
             Self::Cut { reply, played } => Some(LiveControl::Cut { reply, played }),
-            Self::Return {
-                reply,
-                call,
-                output,
-            } => Some(LiveControl::ToolResult {
-                reply,
-                call,
-                output,
-            }),
             Self::Write(text) => Some(LiveControl::Text(text.to_owned())),
             Self::Close => Some(LiveControl::Close),
-            Self::Speaks | Self::Noise { .. } | Self::Ask(_) | Self::Lose => None,
+            Self::Speaks | Self::Noise { .. } | Self::Return { .. } | Self::Ask(_) | Self::Lose => {
+                None
+            }
         }
     }
 }

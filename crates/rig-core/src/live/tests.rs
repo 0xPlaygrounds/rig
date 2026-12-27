@@ -153,6 +153,13 @@ where
         self.control(LiveControl::Native(control))
     }
 
+    /// Tell the model `tells`, as [`LinkSession::tell`] does.
+    pub(crate) fn tell(&mut self, tells: Vec<crate::calls::Tell>) {
+        for control in self.session.machine().tells(tells) {
+            self.control(control);
+        }
+    }
+
     /// Turn until nothing is queued for the link.
     pub(crate) fn drain(&mut self) {
         let queued =
@@ -310,24 +317,16 @@ fn cut(
     })
 }
 
-/// Send the next result, or fail to: its call and whether it was the last.
-fn due(
+/// Send the result of the call `id` of `reply`, which waits for one.
+fn answer(
     replies: &mut Replies,
     out: &mut Tx<LiveSocket, LiveEvent>,
-    works: bool,
-) -> Result<Option<(String, bool)>, String> {
-    let next = replies.due(replies::Reply::has_ended).into_iter().next();
-    let Some((reply, call, _)) = next else {
-        return Ok(None);
-    };
-    if !works {
-        return Err(ProviderError::Truncated.to_string());
-    }
-    replies
-        .queued(&call, out)
-        .map_err(|error| error.to_string())?;
-    let last = !replies.has_waiting_calls(reply);
-    Ok(Some((call, last)))
+    reply: u64,
+    id: &str,
+) -> Result<(), LiveError> {
+    let _name = replies.name(reply, id)?;
+    replies.queued(id, out).expect("queue");
+    Ok(())
 }
 
 /// Whether the call `id` of `reply` is announced, as that reply's, or `None` for too many.
@@ -468,42 +467,26 @@ fn audio_is_placed_in_its_own_reply_and_a_cut_reply_is_held_back() {
 fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     let mut out = Tx::<LiveSocket, LiveEvent>::default();
     let mut replies = Replies::new(AudioFormat::PCM_24K);
-    let answer =
-        |replies: &mut Replies, reply, id: &str| replies.answer(reply, id, "sunny".into(), false);
     let unknown = |id: &str| Err(LiveError::UnknownCall(id.to_owned()));
     let first = replies.start(None).expect("room");
-    assert_eq!(
-        answer(&mut replies, first, "x"),
-        unknown("x"),
-        "nobody made it"
-    );
+    let given = answer(&mut replies, &mut out, first, "x");
+    assert_eq!(given, unknown("x"), "nobody made it");
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(true));
     // A call is announced once, whichever reply names it again.
     let second = replies.start(None).expect("room");
     assert_eq!(call(&mut replies, first, "x", "weather"), Some(false));
     assert_eq!(call(&mut replies, second, "x", "weather"), Some(false));
-    assert_eq!(answer(&mut replies, second, "x"), unknown("x"));
-    assert_eq!(answer(&mut replies, first, "y"), unknown("y"));
-    assert_eq!(answer(&mut replies, first, "x"), Ok(()));
-    assert_eq!(
-        answer(&mut replies, first, "x"),
-        unknown("x"),
-        "answered once"
-    );
-    // Its result waits for its own reply's end, not another's.
+    assert_eq!(answer(&mut replies, &mut out, second, "x"), unknown("x"));
+    assert_eq!(answer(&mut replies, &mut out, first, "y"), unknown("y"));
+    assert!(replies.has_waiting_calls(first));
+    assert_eq!(answer(&mut replies, &mut out, first, "x"), Ok(()));
+    assert!(!replies.has_waiting_calls(first));
+    let again = answer(&mut replies, &mut out, first, "x");
+    assert_eq!(again, unknown("x"), "answered once");
     assert_eq!(end(&mut replies, second), Some(ReplyStatus::Completed));
-    assert_eq!(due(&mut replies, &mut out, true), Ok(None));
     assert_eq!(end(&mut replies, first), Some(ReplyStatus::Completed));
-    // A send that fails leaves the result due.
-    assert!(due(&mut replies, &mut out, false).is_err());
-    let sent = due(&mut replies, &mut out, true);
-    assert_eq!(sent, Ok(Some(("x".to_owned(), true))));
-    assert_eq!(due(&mut replies, &mut out, true), Ok(None), "sent once");
-    assert_eq!(
-        call(&mut replies, first, "late", ""),
-        Some(false),
-        "it ended"
-    );
+    let late = call(&mut replies, first, "late", "");
+    assert_eq!(late, Some(false), "it ended");
 
     // A cut, and an end that retires, leave no call waiting; so does taking one back.
     let third = replies.start(None).expect("room");
@@ -513,27 +496,30 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     replies
         .cancel("c3", CallClosed::Withdrawn, &mut out)
         .expect("withdraw");
-    assert_eq!(answer(&mut replies, third, "c1"), Ok(()));
+    assert_eq!(answer(&mut replies, &mut out, third, "c1"), Ok(()));
+    // What was sent is dropped once, what was not is not.
+    for id in ["c1", "c1", "c3"] {
+        replies.withdraw(id, &mut out).expect("withdraw");
+    }
     let now = Duration::ZERO;
-    assert_eq!(
-        cut(&mut replies, third, now, &mut out),
-        Ok(Some(Vec::new()))
-    );
+    let position = cut(&mut replies, third, now, &mut out);
+    assert_eq!(position, Ok(Some(Vec::new())));
     assert_eq!(cut(&mut replies, third, now, &mut out), Ok(None));
     let events: Vec<_> = std::iter::from_fn(|| out.take()).collect();
-    assert!(matches!(events.as_slice(), [
+    assert!(
+        matches!(events.as_slice(), [
         LiveEvent::ToolCallEnded { reply: 1, call: a, end: CallEnd::Queued },
-        LiveEvent::ToolCallEnded { reply: 3, call: b, end: CallEnd::Closed { why: CallClosed::Withdrawn, unsent: false } },
-        LiveEvent::ToolCallEnded { reply: 3, call: c, end: CallEnd::Closed { why: CallClosed::Cut, unsent: true } },
-        LiveEvent::ToolCallEnded { reply: 3, call: d, end: CallEnd::Closed { why: CallClosed::Cut, unsent: false } },
-    ] if a == "x" && b == "c3" && c == "c1" && d == "c2"));
-    assert_eq!(answer(&mut replies, third, "c2"), unknown("c2"));
-    assert_eq!(answer(&mut replies, third, "c3"), unknown("c3"));
-    assert_eq!(
-        call(&mut replies, third, "c4", ""),
-        Some(false),
-        "it was cut"
+        LiveEvent::ToolCallEnded { reply: 3, call: b, end: CallEnd::Closed { why: CallClosed::Withdrawn } },
+        LiveEvent::ToolCallEnded { reply: 3, call: c, end: CallEnd::Queued },
+        LiveEvent::ToolResultDropped { reply: 3, call: d },
+        LiveEvent::ToolCallEnded { reply: 3, call: e, end: CallEnd::Closed { why: CallClosed::Cut } },
+    ] if a == "x" && b == "c3" && c == "c1" && d == "c1" && e == "c2"),
+        "{events:?}"
     );
+    assert_eq!(answer(&mut replies, &mut out, third, "c2"), unknown("c2"));
+    assert_eq!(answer(&mut replies, &mut out, third, "c3"), unknown("c3"));
+    let late = call(&mut replies, third, "c4", "");
+    assert_eq!(late, Some(false), "it was cut");
 
     // Eight replies are kept: the oldest that ended with no call waiting makes room.
     let open: Vec<_> = (0..KEPT - 3).map(|_| replies.start(None).ok()).collect();
@@ -548,8 +534,6 @@ fn a_reply_owns_its_calls_and_nothing_it_keeps_is_dropped_in_silence() {
     );
     assert_eq!(replies.start(None).ok(), Some(10), "the second made room");
     assert_eq!(end(&mut replies, third), Some(ReplyStatus::Cut));
-    let kept_back = due(&mut replies, &mut out, true);
-    assert_eq!(kept_back, Ok(None), "a cut reply's result is not sent");
     assert_eq!(replies.start(None).ok(), Some(11), "the third did");
     assert!(replies.start(None).is_err(), "the rest are open or wait");
     assert_eq!(

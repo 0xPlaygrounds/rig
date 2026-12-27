@@ -390,13 +390,19 @@ Answer `LiveEvent::ToolCall { reply, call, .. }` with
 A mismatched pair is refused with `LiveError::UnknownCall`.
 Track the pair until `LiveEvent::ToolCallEnded`, not
 `ReplyEnded`. `CallEnd::Queued` means the outgoing queue took the result,
-not that the provider accepted it. `CallEnd::Closed { why, unsent }` means
-the machine stopped waiting without queueing it. `unsent` identifies a
-result held for the reply's end. Drain events even on the final turn or an
+not that the provider accepted it. `CallEnd::Closed { why }` means the
+machine stopped waiting for one. Drain events even on the final turn or an
 error. Dropping the session cannot deliver events. If you need the machine
 back, `session.into_machine_and_events()` returns it with the unread events
 in order. `into_machine()` discards them. An identifiable terminal decision
 may already be in the replay window even if you have not yet read it.
+
+A result that comes while the person speaks is often lost, and a model that
+was not told of its change makes it again. `calls::Calls` keeps what became of
+each call and says when a tool may run and when the model can hear of it.
+Hand it every event and call, carry out each `calls::Act`, and pass its
+`Act::Tell` to `LinkSession::tell`. A machine sends a result as it is given and holds
+none back.
 
 ```rust,no_run
 use rig_core::link::socket::Sockets;

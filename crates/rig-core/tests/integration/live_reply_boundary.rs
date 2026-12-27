@@ -123,11 +123,7 @@ async fn run_boundary_script(
         for (reply, call) in pending_calls {
             let _ = session.control(
                 sclock.now(),
-                LiveControl::ToolResult {
-                    reply,
-                    call,
-                    output: "done".into(),
-                },
+                LiveControl::unrecorded_result(reply, call, "done"),
             )?;
             while let Some(ev) = session.event() {
                 events.push(ev);

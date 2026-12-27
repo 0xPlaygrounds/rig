@@ -112,11 +112,7 @@ where
             match event {
                 LiveEvent::ToolCall { reply, .. } => {
                     let (call_id, output) = ("nobody_asked".to_owned(), "{}".to_owned());
-                    let result = LiveControl::ToolResult {
-                        reply,
-                        call: call_id,
-                        output,
-                    };
+                    let result = LiveControl::unrecorded_result(reply, call_id, output);
                     ask(&mut session, &mut call, now, result)?;
                     ask(
                         &mut session,

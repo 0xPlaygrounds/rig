@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use rig::ProviderError;
+use rig::calls::{Act, Asked, Calls, End, Kind};
 use rig::live::{
     Answer, CommandId, LiveChannel, LiveControl, LiveEvent, LiveInput, LiveLane, LiveMachine,
     LiveMedia, ReplyStatus,
@@ -108,6 +109,7 @@ where
     let mut mic = LinkSession::new(Microphone, connection.publish.opening());
     let mut speaker = LinkSession::new(Speaker::default(), connection.subscribe.opening());
     let (mut attach, mut sideband) = (Some(attach), None::<LinkSession<S>>);
+    let mut calls = Calls::new(control_session.machine().capabilities().habits);
 
     let (mut next_frame, mut sent) = (None::<Duration>, 0_u64);
     // Whether the reply in progress has sounded, and when a spoken reply last ended with none after it.
@@ -203,6 +205,10 @@ where
             .map(|event| (false, event.into_common()));
         for (attached, event) in events.chain(placed) {
             let who = if attached { "sideband " } else { "" };
+            let owns = attached == sideband.is_some();
+            if owns {
+                calls.hears(now, &event);
+            }
             match event {
                 // A call's track has its own codec: no echo of a format is read here.
                 LiveEvent::Ready { session, model, .. } if attached => {
@@ -245,32 +251,16 @@ where
                     arguments,
                 } => {
                     println!("{who}tool call {call}: {name} {arguments}");
-                    let output = json!({"celsius": 18, "sky": "clear"}).to_string();
                     // One owner answers: the attached socket when there is one.
-                    match (&mut sideband, attached) {
-                        (Some(side), true) => {
-                            control(
-                                side,
-                                now,
-                                LiveControl::ToolResult {
-                                    reply,
-                                    call,
-                                    output,
-                                },
-                            )?;
-                        }
-                        (None, false) => {
-                            control(
-                                &mut control_session,
-                                now,
-                                LiveControl::ToolResult {
-                                    reply,
-                                    call,
-                                    output,
-                                },
-                            )?;
-                        }
-                        _ => {}
+                    if owns {
+                        let asked = Asked {
+                            reply,
+                            call,
+                            tool: name,
+                            args: serde_json::from_str(&arguments).unwrap_or_default(),
+                            quotes: None,
+                        };
+                        calls.asked(now, asked, Kind::reads());
                     }
                     quiet_since = None;
                 }
@@ -281,6 +271,28 @@ where
                 LiveEvent::Error(error) => return Err(anyhow!("{who}{error}")),
                 LiveEvent::Ended(reason) => println!("the provider ended the session: {reason}"),
                 _ => {}
+            }
+        }
+        // The record says when a tool may run, and when the model can hear what came of it.
+        while let Some(act) = calls.next(now) {
+            match act {
+                Act::Run(permit) => {
+                    let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                    calls.ended(now, permit.id(), End::Done(output))?;
+                }
+                Act::Tell(tells) if !ended => {
+                    let over = match &mut sideband {
+                        Some(side) => side.tell(now, tells)?.is_break(),
+                        None => control_session.tell(now, tells)?.is_break(),
+                    };
+                    if over {
+                        bail!("the session is over");
+                    }
+                }
+                // This record is not kept, and nobody has to agree to a look at the weather.
+                Act::Save(_) => calls.saved(),
+                Act::Unconfirmed(id) => println!("nothing shows that the model heard of call {id}"),
+                Act::Tell(_) | Act::Ask(_) | Act::Stop(_) => {}
             }
         }
         if ended && !attached {

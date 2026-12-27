@@ -239,11 +239,11 @@ async fn responses_backend_tool_round_routes_via_response_item_create_without_de
     // Send ToolResult + RunBackend.
     let ControlFlow::Continue(tool_cmd) = session.control(
         clock.now(),
-        LiveControl::ToolResult {
-            reply: call_reply(&events, "fc_save_1")?,
-            call: "fc_save_1".into(),
-            output: "{\"saved\":true}".into(),
-        },
+        LiveControl::unrecorded_result(
+            call_reply(&events, "fc_save_1")?,
+            "fc_save_1",
+            "{\"saved\":true}",
+        ),
     )?
     else {
         anyhow::bail!("session closed early");
@@ -669,11 +669,7 @@ async fn responses_backend_handles_failure_missing_delegation_id_concurrency_ded
     // Answer fc_a -> duplicate replay + resumed completion with NO delegation_id must release reply 1!
     let _ = session.control(
         clock.now(),
-        LiveControl::ToolResult {
-            reply: call_reply(&events, "fc_a")?,
-            call: "fc_a".into(),
-            output: "ok".into(),
-        },
+        LiveControl::unrecorded_result(call_reply(&events, "fc_a")?, "fc_a", "ok"),
     )?;
     let mut reply1_ended = false;
     while !reply1_ended {
@@ -729,11 +725,7 @@ async fn responses_backend_handles_failure_missing_delegation_id_concurrency_ded
     // Late ToolResult for failed delegation C's `fc_c` must be refused, never routed!
     let ControlFlow::Continue(late_cmd) = session.control(
         clock.now(),
-        LiveControl::ToolResult {
-            reply: call_reply(&events, "fc_c")?,
-            call: "fc_c".into(),
-            output: "too late".into(),
-        },
+        LiveControl::unrecorded_result(call_reply(&events, "fc_c")?, "fc_c", "too late"),
     )?
     else {
         anyhow::bail!("session closed");

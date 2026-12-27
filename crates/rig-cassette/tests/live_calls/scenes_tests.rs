@@ -92,7 +92,13 @@ fn a_cut_says_what_was_played_and_not_what_came() {
         let cut = |played| Some(Act::Cut { reply: 1, played });
         if once_heard {
             assert_eq!(caller.next(ms(1_300)), None);
-            caller.told(ms(1_760), LiveEvent::PersonStarted { item: None });
+            caller.told(
+                ms(1_760),
+                LiveEvent::PersonStarted {
+                    item: None,
+                    stop_follows: true,
+                },
+            );
             assert_eq!(caller.next(ms(1_760)), cut(ms(700)), "in whole frames");
         } else {
             assert_eq!(caller.next(ms(1_300)), cut(ms(300)));
@@ -337,7 +343,6 @@ fn return_late_skips_withdrawn_call_and_keeps_earlier_answer_words() {
             call: "c".into(),
             end: rig_core::live::CallEnd::Closed {
                 why: rig_core::live::CallClosed::Withdrawn,
-                unsent: false,
             },
         },
     );

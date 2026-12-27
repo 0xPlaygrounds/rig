@@ -155,7 +155,6 @@ fn each_law_catches_its_mistake() {
     let last = good().len();
     let failed = CallEnd::Closed {
         why: CallClosed::MachineFailed,
-        unsent: false,
     };
     let fatal = LiveEvent::Refused {
         command: id(3),
@@ -213,8 +212,7 @@ fn each_law_catches_its_mistake() {
         ("call-ends-once", "a call is forgotten", without(answered)),
         ("answer-is-awaited", "the end of a reply closes its call", {
             let why = CallClosed::ReplyEnded;
-            let unsent = false;
-            let mut facts = swap(answered, Told(call_ended(CallEnd::Closed { why, unsent })));
+            let mut facts = swap(answered, Told(call_ended(CallEnd::Closed { why })));
             facts.insert(
                 answered + 1,
                 Told(LiveEvent::Refused {
@@ -363,7 +361,13 @@ fn a_result_that_waits_for_something_is_not_stuck() {
     // A provider that detects a pause mid-utterance and answers early does not break answers-once.
     let split = vec![
         (1_000, Fact::Person(Person::Speaks)),
-        (1_100, Told(LiveEvent::PersonStarted { item: None })),
+        (
+            1_100,
+            Told(LiveEvent::PersonStarted {
+                item: None,
+                stop_follows: true,
+            }),
+        ),
         (5_000, Told(LiveEvent::PersonStopped)),
         (5_100, Told(LiveEvent::ReplyStarted { reply: 2 })),
         (5_200, Told(self::ended(2, ReplyStatus::Cut))),

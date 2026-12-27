@@ -70,7 +70,6 @@ impl Machine for Custom {
                     call: "owed".to_owned(),
                     end: CallEnd::Closed {
                         why: CallClosed::Session(error),
-                        unsent: false,
                     },
                 })?;
                 return closed(close, out);
@@ -176,7 +175,6 @@ fn live_custom_provider_shares_admission_and_close_rules() {
                 code,
                 reason: reason.to_owned(),
             }),
-            unsent: false,
         },
     };
     let abnormal = Close::new(1011, "overloaded");

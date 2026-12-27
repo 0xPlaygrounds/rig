@@ -44,6 +44,7 @@
 extern crate self as rig;
 
 pub mod audio_generation;
+pub mod calls;
 pub mod catalog;
 pub mod client;
 pub mod completion;

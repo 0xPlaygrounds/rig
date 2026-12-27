@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
 use futures::future::{Either, select};
+use rig::calls::{Act, Asked, Calls, End, Kind};
 use rig::completion::ToolDefinition;
 use rig::http_client::{NoBody, Request};
 use rig::link::socket::Sockets;
@@ -117,6 +118,7 @@ where
     let mut speaker = audio::Sink::open(out, output_rate)?;
 
     let clock = Instant::now();
+    let mut calls = Calls::new(machine.capabilities().habits);
     let mut session =
         LinkSession::open_validated(machine, &Sockets::new(TungsteniteClient::new()), dial)?;
     let mut next_frame = None::<Duration>;
@@ -157,6 +159,7 @@ where
         }
         while let Some(event) = session.event() {
             let now = clock.now();
+            calls.hears(now, &event);
             match event {
                 LiveEvent::Ready {
                     session,
@@ -193,13 +196,14 @@ where
                     arguments,
                 } => {
                     println!("tool call {call}: {name} {arguments}");
-                    let output = json!({"celsius": 18, "sky": "clear"}).to_string();
-                    let result = LiveControl::ToolResult {
+                    let asked = Asked {
                         reply,
                         call,
-                        output,
+                        tool: name,
+                        args: serde_json::from_str(&arguments).unwrap_or_default(),
+                        quotes: None,
                     };
-                    control(&mut session, now, result)?;
+                    calls.asked(now, asked, Kind::reads());
                     quiet_since = None;
                 }
                 LiveEvent::ReplyEnded { reply, status, .. } => {
@@ -209,6 +213,25 @@ where
                 LiveEvent::Error(error) => return Err(anyhow!(error)),
                 LiveEvent::Ended(reason) => println!("the provider ended the session: {reason}"),
                 _ => {}
+            }
+        }
+        // The record says when a tool may run, and when the model can hear what came of it.
+        let now = clock.now();
+        while let Some(act) = calls.next(now) {
+            match act {
+                Act::Run(permit) => {
+                    let output = json!({"celsius": 18, "sky": "clear"}).to_string();
+                    calls.ended(now, permit.id(), End::Done(output))?;
+                }
+                Act::Tell(tells) if !over => {
+                    if session.tell(now, tells)?.is_break() {
+                        bail!("the session is over");
+                    }
+                }
+                // This record is not kept, and nobody has to agree to a look at the weather.
+                Act::Save(_) => calls.saved(),
+                Act::Unconfirmed(id) => println!("nothing shows that the model heard of call {id}"),
+                Act::Tell(_) | Act::Ask(_) | Act::Stop(_) => {}
             }
         }
         // What the last turn told was read before the session is left.

@@ -3,13 +3,14 @@
 //! the model's tool calls to whoever holds the [`Handle`]. Nothing here knows
 //! what the tools do.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use futures::future::{Either, select};
+use rig_harness::rig_core::calls::{Act, Approval, Asked, Calls, End, Kind};
 use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::http_client::{NoBody, Request};
 use rig_harness::rig_core::link::socket::Sockets;
@@ -519,7 +520,7 @@ impl Burst {
     fn observe<E>(&mut self, event: &LiveEvent<E>) {
         match event {
             // Reserve the spoken order even if transcriptions finish out of order.
-            LiveEvent::PersonStarted { item: Some(id) } => {
+            LiveEvent::PersonStarted { item: Some(id), .. } => {
                 self.utterances.push((Some(id.clone()), String::new()));
             }
             LiveEvent::Heard {
@@ -641,6 +642,7 @@ where
         machine.input_format().rate(),
         machine.output_format().rate(),
     );
+    let habits = machine.capabilities().habits;
     let frame_len = (u64::from(input_rate) * FRAME_MS / 1000) as usize;
     let clock = Instant::now();
     let mut session =
@@ -657,8 +659,9 @@ where
         ((false, false), Levels::default(), Duration::ZERO);
     let mut sounded = true;
     let mut next_frame = None::<Duration>;
-    // The calls that wait for a result, by the id the holder knows them by.
-    let (mut calls, mut next_call) = (HashMap::<u64, (u64, String)>::new(), 0_u64);
+    // What became of each call, by the id the holder knows it by, too. It is not kept: a
+    // session starts anew after a restart.
+    let mut calls = Calls::new(habits);
     // The gate: when it was last loud, and the frames from just before it.
     let (mut loud_at, mut recent) = (None::<Duration>, VecDeque::<Vec<u8>>::new());
     // When the speaker last held something, for the echo that follows it.
@@ -701,23 +704,10 @@ where
             loop {
                 match downs.try_recv() {
                     Ok(Down::Result { id, output }) => {
-                        if let Some((reply, call)) = calls.remove(&id) {
-                            settled_at = now;
-                            trace.record("result_sent", json!({"id": id}));
-                            let result = LiveControl::ToolResult {
-                                reply,
-                                call,
-                                output,
-                            };
-                            if session
-                                .control(now, result)
-                                .map_err(|e| failed(&e))?
-                                .is_break()
-                            {
-                                over.get_or_insert(Over::Provider("the session closed".to_owned()));
-                            }
-                            active_at = now;
-                        }
+                        (settled_at, active_at) = (now, now);
+                        calls
+                            .ended(now, id, End::Done(output))
+                            .map_err(|e| failed(&e))?;
                     }
                     Ok(Down::Note(note)) => notes.push_back(note),
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
@@ -778,7 +768,7 @@ where
                 trace.record("levels", std::mem::take(&mut levels).json());
             }
             let quiet = !replying
-                && calls.is_empty()
+                && calls.is_idle()
                 && !speaking
                 && !open
                 && now >= settled_at + NOTE_AFTER;
@@ -841,6 +831,7 @@ where
             if config.recover_bursts {
                 burst.observe(&event);
             }
+            calls.hears(now, &event);
             match event {
                 LiveEvent::Ready { .. } => {
                     let took = u64::try_from(now.as_millis()).unwrap_or(u64::MAX);
@@ -908,14 +899,21 @@ where
                 } => {
                     flush(&mut heard, Up::Heard);
                     active_at = now;
-                    next_call += 1;
-                    trace.record("call", json!({"id": next_call, "name": name.to_string()}));
-                    calls.insert(next_call, (reply, call));
-                    tell(Up::Call {
-                        id: next_call,
-                        name: name.to_string(),
-                        arguments: arguments.to_string(),
-                    });
+                    let kind = Kind {
+                        reads: crate::tools::reads(&name),
+                        // They all work on the one screen.
+                        lane: Some("rig".to_owned()),
+                        ..Kind::changes(Approval::NotNeeded)
+                    };
+                    let asked = Asked {
+                        reply,
+                        call,
+                        tool: name.clone(),
+                        args: serde_json::from_str(&arguments).unwrap_or_default(),
+                        quotes: None,
+                    };
+                    let id = calls.asked(now, asked, kind);
+                    trace.record("call", json!({"id": id, "name": name}));
                 }
                 LiveEvent::Usage { usage, .. } => {
                     trace.record(
@@ -943,6 +941,28 @@ where
                     over.get_or_insert(Over::Provider(reason));
                 }
                 _ => {}
+            }
+        }
+        while let Some(act) = calls.next(now) {
+            match act {
+                Act::Save(_) => calls.saved(),
+                Act::Run(permit) => tell(Up::Call {
+                    id: permit.id(),
+                    name: permit.tool().to_owned(),
+                    arguments: permit.args().to_string(),
+                }),
+                Act::Tell(_) if stopping || ended => {}
+                Act::Tell(tells) => {
+                    let ids: Vec<_> = tells.iter().map(|tell| tell.id).collect();
+                    trace.record("result_sent", json!({"ids": ids}));
+                    let told = session.tell(now, tells).map_err(|e| failed(&e))?;
+                    if told.is_break() {
+                        over.get_or_insert(Over::Provider("the session closed".to_owned()));
+                    }
+                }
+                Act::Unconfirmed(id) => trace.record("result_unconfirmed", json!({"id": id})),
+                // No tool of a call asks first, and none can be stopped.
+                Act::Ask(_) | Act::Stop(_) => {}
             }
         }
         if ended {

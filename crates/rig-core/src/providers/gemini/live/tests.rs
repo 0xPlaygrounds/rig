@@ -247,7 +247,10 @@ fn a_model_turn_is_one_reply_and_audio_after_its_end_is_the_next_replys() {
     assert_eq!(
         bench.told(),
         [
-            LiveEvent::PersonStarted { item: None },
+            LiveEvent::PersonStarted {
+                item: None,
+                stop_follows: false
+            },
             ended(2, ReplyStatus::Cut, ReplyEndReason::Cut)
         ]
     );
@@ -483,7 +486,7 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
     };
     let reconnected = GeminiLive::new(initial.clone())
         .with_setup_recovery(fallback.clone())
-        .for_reconnect();
+        .for_reconnect(&[]);
     assert_eq!(reconnected.active_setup().instructions, "initial");
     assert!(reconnected.phase.pending_recovery().is_some());
 
@@ -501,7 +504,7 @@ fn setup_recovery_close_promotion_validation_and_fatal_call_draining() {
             "invalid setup",
         ))));
     let _ = bench.turn();
-    let after_1007 = bench.session.machine().for_reconnect();
+    let after_1007 = bench.session.machine().for_reconnect(&[]);
     assert_eq!(after_1007.active_setup().instructions, "fallback");
     assert!(
         after_1007.configured_resume().is_none() && after_1007.phase.pending_recovery().is_none()
@@ -589,7 +592,7 @@ fn a_silent_timeout_ends_an_outstanding_call_with_the_session_verdict() {
     assert!(matches!(
         bench.told().as_slice(),
         [
-            LiveEvent::ToolCallEnded { call, end: CallEnd::Closed { why: CallClosed::Session(LiveError::Closed { code: 1006, reason }), unsent: false }, .. },
+            LiveEvent::ToolCallEnded { call, end: CallEnd::Closed { why: CallClosed::Session(LiveError::Closed { code: 1006, reason }) }, .. },
             LiveEvent::ReplyEnded { reply: 1, status: ReplyStatus::Cut, why: ReplyEndReason::Session },
         ]
             if call == "a" && reason == "silent timeout"
@@ -764,21 +767,30 @@ fn non_resumable_progress_blocks_both_old_handles_until_a_fresh_checkpoint() {
         json!({"sessionResumptionUpdate":{"newHandle":"first","resumable":true}}),
     ]);
     assert_eq!(
-        peer.session.machine().for_reconnect().configured_resume(),
+        peer.session
+            .machine()
+            .for_reconnect(&[])
+            .configured_resume(),
         Some("first")
     );
     peer.read([json!({"sessionResumptionUpdate":{"newHandle":"stale","resumable":false}})]);
     let machine = peer.session.machine();
     assert_eq!(machine.resumption_handle(), None);
-    assert_eq!(machine.for_reconnect().configured_resume(), None);
+    assert_eq!(machine.for_reconnect(&[]).configured_resume(), None);
     peer.read([json!({"sessionResumptionUpdate":{"resumable":true}})]);
     assert_eq!(
-        peer.session.machine().for_reconnect().configured_resume(),
+        peer.session
+            .machine()
+            .for_reconnect(&[])
+            .configured_resume(),
         None
     );
     peer.read([json!({"sessionResumptionUpdate":{"newHandle":"next","resumable":true}})]);
     assert_eq!(
-        peer.session.machine().for_reconnect().configured_resume(),
+        peer.session
+            .machine()
+            .for_reconnect(&[])
+            .configured_resume(),
         Some("next")
     );
     // The real provider leaves the false field out.
@@ -944,7 +956,6 @@ fn a_kept_call_is_answered_after_its_turn_unless_the_provider_withdraws_it() {
         });
         let withdrawn = CallEnd::Closed {
             why: CallClosed::Withdrawn,
-            unsent: false,
         };
         assert_eq!(
             ends.collect::<Vec<_>>(),
@@ -955,7 +966,7 @@ fn a_kept_call_is_answered_after_its_turn_unless_the_provider_withdraws_it() {
     }
     // So it is on a reconnected machine.
     let kept = GeminiLive::new(setup());
-    let mut bench = Bench::open(kept.for_reconnect());
+    let mut bench = Bench::open(kept.for_reconnect(&[]));
     let turn = [tool_call_msg("c1"), content(json!({"turnComplete": true}))];
     bench.read([json!({"setupComplete": {}})].into_iter().chain(turn));
     bench.control(result(1, "c1"));
@@ -972,7 +983,6 @@ fn calls_nobody_answers_never_end_the_session() {
     }
     let evicted = CallEnd::Closed {
         why: CallClosed::Evicted,
-        unsent: false,
     };
     let told = bench.told();
     let closed = told.iter().filter_map(|event| match event {
@@ -997,7 +1007,7 @@ fn a_reconnected_machine_keeps_every_choice_and_no_call() {
         .invalidate_on_gap();
     let bare = json!({"toolCall": {"functionCalls": [{"name": "bare"}]}});
     let done = content(json!({"generationComplete": true}));
-    let mut bench = Bench::open(machine.for_reconnect().for_reconnect());
+    let mut bench = Bench::open(machine.for_reconnect(&[]).for_reconnect(&[]));
     let silent = Duration::from_secs(9);
     assert_eq!(Machine::deadline(bench.session.machine()), Some(silent));
     let sent = bench.sent();
@@ -1023,7 +1033,7 @@ fn a_reconnected_machine_keeps_every_choice_and_no_call() {
         event,
         LiveEvent::Native(GeminiLiveEvent::GenerationComplete)
     )));
-    let again = bench.session.machine().for_reconnect();
+    let again = bench.session.machine().for_reconnect(&[]);
     let mut bench = Bench::open(again);
     bench.read([json!({"setupComplete": {}})]);
     bench.control(result(1, "unnamed-1"));
@@ -1235,236 +1245,6 @@ fn turn_events_report_how_a_turn_ended_even_when_it_said_nothing() {
     );
 }
 
-/// A result that comes between a question and its answer is taken for part of the
-/// question, and never told.
-#[test]
-fn a_result_waits_for_the_answer_to_what_the_person_asked_meanwhile() {
-    let voice = |kind: &str| json!({"voiceActivity": {"type": kind, "audioOffset": "1s"}});
-    let (starts, stops) = (|| voice("ACTIVITY_START"), || voice("ACTIVITY_END"));
-    let done = || content(json!({"turnComplete": true}));
-    let says = || content(json!({"outputTranscription": {"text": "Paris."}}));
-    let results = |bench: &Bench<GeminiLive>| {
-        let sent = bench.sent();
-        let of = |frame: &&Value| frame.get("toolResponse").is_some();
-        sent.iter().filter(of).count()
-    };
-    let called = || {
-        let mut bench = ready();
-        bench.read([starts(), stops(), tool_call_msg("c1"), done()]);
-        bench
-    };
-    let pass = |bench: &mut Bench<GeminiLive>, time: Duration| {
-        bench.clock.advance(time);
-        let _turned = bench.turn();
-    };
-    let second = Duration::from_secs(1);
-
-    let mut bench = called();
-    bench.control(result(1, "c1"));
-    assert_eq!(results(&bench), 1, "nobody asked anything");
-
-    // Given while they speak, before the answer, and during it.
-    for given in 0..3 {
-        let mut bench = called();
-        for (at, event) in [starts(), stops(), says()].into_iter().enumerate() {
-            bench.read([event]);
-            if at == given {
-                bench.control(result(1, "c1"));
-                let again = bench.control(result(1, "c1"));
-                let told = bench.told();
-                let error = LiveError::UnknownCall("c1".into());
-                let refused = LiveEvent::Refused {
-                    command: again,
-                    error,
-                };
-                assert!(told.contains(&refused), "it is taken once: {told:?}");
-            }
-            assert_eq!(results(&bench), 0, "{given} {at}");
-        }
-        bench.read([done()]);
-        assert_eq!(results(&bench), 1, "{given}");
-        let told = bench.told();
-        let queued = |event: &LiveEvent<GeminiLiveEvent>| {
-            let end = CallEnd::Queued;
-            matches!(event, LiveEvent::ToolCallEnded { end: at, .. } if *at == end)
-        };
-        assert_eq!(told.iter().filter(|event| queued(event)).count(), 1);
-    }
-
-    // The end of the reply they speak over does not answer them.
-    let mut bench = called();
-    bench.read([
-        says(),
-        starts(),
-        content(json!({"interrupted": true})),
-        done(),
-    ]);
-    bench.control(result(1, "c1"));
-    assert_eq!(results(&bench), 0);
-
-    // A cough gets no answer.
-    let mut bench = called();
-    bench.read([starts(), stops()]);
-    bench.control(result(1, "c1"));
-    pass(&mut bench, second * 4);
-    assert_eq!(results(&bench), 0);
-    pass(&mut bench, second);
-    assert_eq!(results(&bench), 1);
-
-    // A model that calls a tool waits for this side.
-    let mut bench = called();
-    bench.read([starts(), stops()]);
-    bench.control(result(1, "c1"));
-    bench.read([tool_call_msg("c2")]);
-    assert_eq!(results(&bench), 1);
-    bench.control(result(2, "c2"));
-    assert_eq!(results(&bench), 2);
-
-    // One the provider withdraws meanwhile is not sent.
-    let mut bench = called();
-    bench.read([starts(), stops()]);
-    bench.control(result(1, "c1"));
-    bench.read([
-        json!({"toolCallCancellation": {"ids": ["c1"]}}),
-        says(),
-        done(),
-    ]);
-    assert_eq!(results(&bench), 0);
-
-    // A call that crosses the start of speech frees nobody. No recording holds one.
-    let speaks = || {
-        let mut bench = ready();
-        bench.read([starts(), tool_call_msg("c1"), done()]);
-        bench.control(result(1, "c1"));
-        assert_eq!(results(&bench), 0);
-        bench
-    };
-    let mut bench = speaks();
-    bench.read([stops(), says()]);
-    assert_eq!(results(&bench), 0);
-    bench.read([done()]);
-    assert_eq!(results(&bench), 1);
-    let mut bench = called();
-    bench.read([starts()]);
-    bench.control(result(1, "c1"));
-    bench.read([tool_call_msg("c2")]);
-    assert_eq!(results(&bench), 0, "nor the result of an earlier one");
-
-    // A stop that is never told holds it no longer than any other.
-    let mut bench = speaks();
-    pass(&mut bench, second * 119);
-    assert_eq!(results(&bench), 0);
-    pass(&mut bench, second);
-    assert_eq!(results(&bench), 1);
-}
-
-/// A model that is told one of two results speaks of both.
-#[test]
-fn the_results_of_one_replys_calls_go_together_once_each_is_given() {
-    let results = |bench: &Bench<GeminiLive>| {
-        let sent = bench.sent().into_iter();
-        let of = |frame: Value| {
-            let of = frame
-                .pointer("/toolResponse/functionResponses")?
-                .as_array()?
-                .clone();
-            Some(
-                of.iter()
-                    .map(|result| text(result, "/id").to_owned())
-                    .collect(),
-            )
-        };
-        sent.filter_map(of).collect::<Vec<Vec<String>>>()
-    };
-    let called = || {
-        let mut bench = ready();
-        bench.read([tool_call_msg("c1"), tool_call_msg("c2")]);
-        bench
-    };
-    let mut bench = called();
-    bench.control(result(1, "c2"));
-    assert!(results(&bench).is_empty());
-    bench.control(result(1, "c1"));
-    assert_eq!(results(&bench), [["c1", "c2"]], "in the order of the calls");
-
-    // One that is withdrawn is not waited for, nor one of another reply.
-    let mut bench = called();
-    bench.control(result(1, "c2"));
-    bench.read([json!({"toolCallCancellation": {"ids": ["c1"]}})]);
-    assert_eq!(results(&bench), [["c2"]]);
-    let mut bench = ready();
-    bench.read([tool_call_msg("c1"), content(json!({"turnComplete": true}))]);
-    bench.read([tool_call_msg("c2")]);
-    bench.control(result(2, "c2"));
-    assert_eq!(results(&bench), [["c2"]]);
-
-    // An app that sends a batch itself says what goes together.
-    let mut bench = called();
-    let result = GeminiToolResult {
-        call: GeminiCall::Waiting {
-            reply: 1,
-            call: "c2".into(),
-        },
-        output: "{}".into(),
-        scheduling: None,
-    };
-    let batch = GeminiLiveControl::ToolResults(vec![result]);
-    bench.control(LiveControl::Native(batch.clone()));
-    assert_eq!(results(&bench), [["c2"]]);
-
-    // Also where it has to wait for the person.
-    let voice = |kind: &str| json!({"voiceActivity": {"type": kind}});
-    let done = || content(json!({"turnComplete": true}));
-    let mut bench = called();
-    bench.read([done(), voice("ACTIVITY_START")]);
-    bench.control(LiveControl::Native(batch));
-    assert!(results(&bench).is_empty());
-    let says = content(json!({"outputTranscription": {"text": "Paris."}}));
-    bench.read([voice("ACTIVITY_END"), says, done()]);
-    assert_eq!(results(&bench), [["c2"]]);
-
-    // A reply whose calls all have their results does not wait for another reply's.
-    let mut bench = called();
-    bench.control(self::result(1, "c1"));
-    bench.read([done(), tool_call_msg("c3")]);
-    bench.control(self::result(2, "c3"));
-    assert_eq!(results(&bench), [["c3"]]);
-    bench.control(self::result(1, "c2"));
-    assert_eq!(results(&bench), [vec!["c3"], vec!["c1", "c2"]]);
-}
-
-/// Speech longer than 30 seconds still holds a waiting tool result until the
-/// person stops and is answered, while a never-ended turn still releases it.
-#[test]
-fn long_speech_holds_tool_result_past_thirty_seconds() {
-    let voice = |kind: &str| json!({"voiceActivity": {"type": kind}});
-    let done = || content(json!({"turnComplete": true}));
-    let says = || content(json!({"outputTranscription": {"text": "Twelve."}}));
-    let results = |bench: &Bench<GeminiLive>| {
-        bench
-            .sent()
-            .iter()
-            .filter(|frame| frame.get("toolResponse").is_some())
-            .count()
-    };
-    let mut bench = ready();
-    bench.read([tool_call_msg("c1"), done(), voice("ACTIVITY_START")]);
-    bench.control(result(1, "c1"));
-    bench.clock.advance(Duration::from_secs(45));
-    let _turned = bench.turn();
-    assert_eq!(results(&bench), 0, "still speaking at 45s");
-    bench.read([voice("ACTIVITY_END"), says(), done()]);
-    assert_eq!(results(&bench), 1);
-
-    // If the end is never told, the result still goes after the bound.
-    let mut bench = ready();
-    bench.read([tool_call_msg("c1"), done(), voice("ACTIVITY_START")]);
-    bench.control(result(1, "c1"));
-    bench.clock.advance(Duration::from_secs(120));
-    let _turned = bench.turn();
-    assert_eq!(results(&bench), 1);
-}
-
 /// `voiceActivity` tells the application when the provider hears speech, even
 /// when no reply is being interrupted, without duplicating `interrupted`.
 #[test]
@@ -1476,11 +1256,10 @@ fn voice_activity_emits_person_started_and_stopped() {
     bench.read([tool_call_msg("c1"), done()]);
     let _ = bench.told();
     bench.read([voice("ACTIVITY_START")]);
-    assert!(
-        bench
-            .told()
-            .contains(&LiveEvent::PersonStarted { item: None })
-    );
+    assert!(bench.told().contains(&LiveEvent::PersonStarted {
+        item: None,
+        stop_follows: true
+    }));
     bench.read([voice("ACTIVITY_END")]);
     assert!(bench.told().contains(&LiveEvent::PersonStopped));
 
@@ -1500,4 +1279,25 @@ fn voice_activity_emits_person_started_and_stopped() {
         .filter(|event| matches!(event, LiveEvent::PersonStarted { .. }))
         .count();
     assert_eq!(dup, 0);
+}
+
+/// What the model has to know of its calls goes with every reconnect, resumed or not, and
+/// takes the place of what it was told at the one before.
+#[test]
+fn a_reconnect_tells_the_model_of_its_calls() {
+    for resumed in [true, false] {
+        let mut machine = GeminiLive::new(setup());
+        if resumed {
+            machine = machine.with_resume("handle");
+        }
+        let first = machine.for_reconnect(&["The first was done.".into()]);
+        let bench = Bench::open(first.for_reconnect(&["Both were done.".into()]));
+        let sent = bench.sent();
+        let told = sent
+            .first()
+            .map(|frame| text(frame, "/setup/systemInstruction/parts/0/text"));
+        let told = told.unwrap_or_default();
+        assert!(told.ends_with("so far:\nBoth were done."), "{told}");
+        assert!(!told.contains("The first"), "{told}");
+    }
 }

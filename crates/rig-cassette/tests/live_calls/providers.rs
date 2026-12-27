@@ -137,7 +137,7 @@ fn gemini(
             .with_silent_timeout(bound)
             .with_resumption(scene == Scene::Resumes),
         dial: config.live_socket()?,
-        resumes: Some(GeminiLive::for_reconnect),
+        resumes: Some(|machine: &GeminiLive| machine.for_reconnect(&[])),
         hears_the_person: true,
         note: LiveControl::Native(GeminiLiveControl::Append(vec![HistoryItem::Person(
             NOTE.into(),

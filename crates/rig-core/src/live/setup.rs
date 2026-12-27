@@ -7,6 +7,7 @@ use crate::completion::ToolDefinition;
 use crate::json_utils::json_value_kind;
 
 use super::{AudioFormat, AudioRoute, LiveWire};
+use crate::calls::Habits;
 
 /// Speaker voice identity for a live session.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -224,6 +225,8 @@ pub struct LiveCapabilities {
     /// The reply audio formats this machine on its wire can be configured
     /// with, on the same terms.
     pub output_formats: Vec<AudioFormat>,
+    /// What the wire shows of what the model has read, for the record of its calls.
+    pub habits: Habits,
     /// Protocol limits for application-side pre-flight checks.
     pub limits: LiveLimits,
 }

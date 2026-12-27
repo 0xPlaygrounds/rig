@@ -3,20 +3,20 @@
 use std::time::Duration;
 
 /// How long the model may take to answer the person once they stopped. A cough gets
-/// no answer.
+/// no answer. A guess.
 const UNANSWERED: Duration = Duration::from_secs(5);
 
-/// How long they may speak, in case their stop is never told.
+/// How long they may speak, in case their stop is never told. A guess.
 const UNSTOPPED: Duration = Duration::from_secs(120);
 
 /// What the person said that the model has not answered yet.
 ///
 /// A tool's result given meanwhile is heard over the person, or taken for a part of
 /// what they said and never told: it waits until the floor is free.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Floor(Option<Turn>);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Turn {
     /// The person speaks. It is taken to be over at this time.
     Spoken(Duration),

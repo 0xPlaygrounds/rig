@@ -432,7 +432,10 @@ async fn observer_structural_audio_filter_scrubbed_startup_failures_and_open_pha
                     // Emit an older event, send spaced Gemini startup, then on first frame
                     // pop the old event AND emit Ready (leaving queue len unchanged!) + Decision note.
                     out.send(LiveLane::Control, " { \"setup\": {} } ".into())?;
-                    out.emit(LiveEvent::PersonStarted { item: None })?;
+                    out.emit(LiveEvent::PersonStarted {
+                        item: None,
+                        stop_follows: true,
+                    })?;
                 }
                 Input::Frame(_, frame) if frame.contains("TRIGGER_READY") => {
                     let _ = out.take();

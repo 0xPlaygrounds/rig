@@ -234,7 +234,11 @@ async fn setup_recovery_sends_one_replacement_retains_it_on_reconnect_and_never_
     ensure!(s1.machine().active_setup().instructions == "Recovered fallback setup.");
 
     // Session 2: reconnect keeps recovered setup
-    let mut s2 = LinkSession::open(s1.machine().for_reconnect(), &sockets, cfg.live_socket()?);
+    let mut s2 = LinkSession::open(
+        s1.machine().for_reconnect(&[]),
+        &sockets,
+        cfg.live_socket()?,
+    );
     let mut s2_ready = false;
     while matches!(s2.turn(&clock).await?, ControlFlow::Continue(())) {
         while let Some(ev) = s2.event() {
@@ -824,18 +828,14 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
         "expected only valid deduplicated calls, got {announced:?}"
     );
 
-    // Answer c_answer and cancel c_cancel, then close the transport: the answer waited
-    // for c_wait, and was never sent.
+    // Answer c_answer and cancel c_cancel, then close the transport: the answer went out
+    // as it came, since what goes together is for the application to say.
     let cmd = m.next_command_id();
     let _ = m.step(
         Duration::ZERO,
         Input::Command(LiveInput::Control(
             cmd,
-            LiveControl::ToolResult {
-                reply: 1,
-                call: "c_answer".into(),
-                output: "{}".into(),
-            },
+            LiveControl::unrecorded_result(1, "c_answer", "{}"),
         )),
         &mut tx,
     )?;
@@ -854,7 +854,7 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
         })
         .collect();
     ensure!(
-        matches!(settled.as_slice(), [(1, call, CallEnd::Closed { why: CallClosed::Withdrawn, unsent: false })] if call == "c_cancel"),
+        matches!(settled.as_slice(), [(1, sent, CallEnd::Queued), (1, call, CallEnd::Closed { why: CallClosed::Withdrawn })] if sent == "c_answer" && call == "c_cancel"),
         "{settled:?}"
     );
     let _ = m.step(Duration::ZERO, Input::Closed(None), &mut tx)?;
@@ -862,22 +862,16 @@ fn gemini_batch_rejects_malformed_preflights_overflow_and_drains_unsettled_on_tr
     while let Some(ev) = tx.take() {
         if let LiveEvent::ToolCallEnded {
             call,
-            end:
-                CallEnd::Closed {
-                    why: CallClosed::Session(_),
-                    unsent,
-                },
+            end: CallEnd::Closed {
+                why: CallClosed::Session(_),
+            },
             ..
         } = ev
         {
-            failed.push((call, unsent));
+            failed.push(call);
         }
     }
-    let expected = [("c_answer".to_owned(), true), ("c_wait".to_owned(), false)];
-    ensure!(
-        failed == expected,
-        "the held answer is told unsent: {failed:?}"
-    );
+    ensure!(failed == ["c_wait"], "{failed:?}");
 
     // 2. Oversized 33-call batch is rejected BEFORE opening a reply or mutating Replies.
     let mut overflow = GeminiLive::new(base_setup());

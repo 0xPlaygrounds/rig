@@ -13,8 +13,8 @@ use super::{Author, MessageId, ParseIdError, parse_id};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Aside {
     /// What it is, chosen by its author: `"note"` (a transcript
-    /// [`Note`](super::Note)), `"rig.call"` (the host's call-in-flight
-    /// record), a plugin's own kind.
+    /// [`Note`](super::Note)), `"rig.step"` (the host's record of a
+    /// call), a plugin's own kind.
     pub kind: String,
     /// The entry it follows; `None` before the first. While an edit took
     /// that entry out it follows [`start_of`](super::Conversation::start_of)

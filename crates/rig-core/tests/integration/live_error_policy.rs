@@ -233,7 +233,7 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
-                }),unsent:false}, ..
+                })}, ..
             } if call == "dlg_open_1" && c == "something_new"
         )
     });
@@ -246,7 +246,7 @@ async fn default_gpt_live_policy_survives_four_classes_and_ends_on_unknown() -> 
                     code: Some(c),
                     class: ErrorClass::EndsSession,
                     ..
-                }),unsent:false}, ..
+                })}, ..
             } if call == "dlg_open_2" && c == "something_new"
         )
     });
@@ -436,11 +436,9 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         if let LiveEvent::ToolCallEnded {
             reply: 1,
             call,
-            end:
-                CallEnd::Closed {
-                    why: CallClosed::Withdrawn,
-                    unsent: false,
-                },
+            end: CallEnd::Closed {
+                why: CallClosed::Withdrawn,
+            },
         } = &ev
         {
             ensure!(
@@ -467,11 +465,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Duration::ZERO,
         Input::Command(LiveInput::Control(
             cid,
-            LiveControl::ToolResult {
-                reply: 1,
-                call: "dlg_1".into(),
-                output: "ok".into(),
-            },
+            LiveControl::unrecorded_result(1, "dlg_1", "ok"),
         )),
         &mut tx,
     )?;
@@ -481,8 +475,8 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         "dlg_1 must remain answerable after dlg_10 failed"
     );
 
-    // 2. Realtime with strict policy and two unsettled calls (one Waiting, one
-    // Given awaiting reply end) emits ToolCallEnded for BOTH before Error.
+    // 2. Realtime with strict policy and two unsettled calls emits ToolCallEnded for
+    // BOTH before Error.
     let mut rt = Realtime::<LiveSocket>::new(setup()).with_options(LiveOptions {
         error_policy: ErrorPolicy::strict(),
         ..LiveOptions::default()
@@ -516,7 +510,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Duration::ZERO,
         Input::Frame(
             LiveLane::Control,
-            r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c_given","name":"f","arguments":"{}"}"#.into(),
+            r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c_first","name":"f","arguments":"{}"}"#.into(),
         ),
         &mut rtx,
     )?;
@@ -526,20 +520,6 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
             LiveLane::Control,
             r#"{"type":"response.function_call_arguments.done","response_id":"r1","call_id":"c_wait","name":"f","arguments":"{}"}"#.into(),
         ),
-        &mut rtx,
-    )?;
-    // Supply c_given while response r1 is still open -> stays Owed::Given.
-    let rc = rt.next_command_id();
-    let _ = rt.step(
-        Duration::ZERO,
-        Input::Command(LiveInput::Control(
-            rc,
-            LiveControl::ToolResult {
-                reply: 1,
-                call: "c_given".into(),
-                output: "ans".into(),
-            },
-        )),
         &mut rtx,
     )?;
     while rtx.take().is_some() {}
@@ -555,18 +535,18 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
     while let Some(ev) = rtx.take() {
         rt_events.push(ev);
     }
-    let pos_given = rt_events
+    let pos_first = rt_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), unsent: true}, ..} if call == "c_given"));
+        .position(|ev| matches!(ev, LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_)}, ..} if call == "c_first"));
     let pos_wait = rt_events
         .iter()
-        .position(|ev| matches!(ev, LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_), unsent: false}, ..} if call == "c_wait"));
+        .position(|ev| matches!(ev, LiveEvent::ToolCallEnded {call, end: CallEnd::Closed {why: CallClosed::Session(_)}, ..} if call == "c_wait"));
     let pos_err = rt_events
         .iter()
         .position(|ev| matches!(ev, LiveEvent::Error(LiveError::Provider { .. })));
     ensure!(
-        matches!((pos_given, pos_wait, pos_err), (Some(g), Some(w), Some(e)) if g < e && w < e),
-        "Realtime must fail both Given and Waiting calls before fatal Error: {rt_events:?}"
+        matches!((pos_first, pos_wait, pos_err), (Some(g), Some(w), Some(e)) if g < e && w < e),
+        "Realtime must fail both waiting calls before fatal Error: {rt_events:?}"
     );
 
     // 3. Realtime transport close drains ONLY unsettled calls (not settled/cancelled),
@@ -593,11 +573,7 @@ fn decision_failed_matches_exact_delegation_id_and_realtime_fails_unsettled_call
         Duration::ZERO,
         Input::Command(LiveInput::Control(
             done_cmd,
-            LiveControl::ToolResult {
-                reply: 1,
-                call: "c_done".into(),
-                output: "ok".into(),
-            },
+            LiveControl::unrecorded_result(1, "c_done", "ok"),
         )),
         &mut c_tx,
     )?;

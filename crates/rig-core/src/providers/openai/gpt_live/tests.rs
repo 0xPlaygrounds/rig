@@ -352,8 +352,7 @@ fn a_delegation_belongs_to_a_reply_that_began_and_never_to_one_that_was_cut() {
                 reply: 2,
                 call: "d2".into(),
                 end: CallEnd::Closed {
-                    why: CallClosed::Cut,
-                    unsent: false
+                    why: CallClosed::Cut
                 }
             },
             LiveEvent::NotTruncated { reply: 2 },
@@ -2965,7 +2964,7 @@ fn assert_response_failure(bench: &mut Bench<GptLive>, event: impl std::fmt::Dis
 
 fn withdrawn(id: &str) -> (u64, String, CallEnd) {
     let why = CallClosed::Withdrawn;
-    (1, id.to_owned(), CallEnd::Closed { why, unsent: false })
+    (1, id.to_owned(), CallEnd::Closed { why })
 }
 
 #[test]
@@ -3300,7 +3299,6 @@ fn late_binding_changes_withdrawal_order_but_not_session_drain_order() {
                     code: 1000,
                     reason: String::new(),
                 }),
-                unsent: false,
             },
         )
     };
@@ -3639,7 +3637,6 @@ fn cut_call(bench: &mut Bench<GptLive>, backend: bool) {
             call: "x".into(),
             end: CallEnd::Closed {
                 why: CallClosed::Cut,
-                unsent: false,
             },
         });
     }
@@ -3895,7 +3892,7 @@ fn backend_calls_that_outlive_their_cuts_do_not_pin_the_kept_replies() {
             .collect();
         let mut ended = Vec::new();
         for (reply, call, end) in ends {
-            let CallEnd::Closed { why, unsent: false } = &end else {
+            let CallEnd::Closed { why } = &end else {
                 panic!("reply {reply}, {call}, withdrawn={withdrawn}: {end:?}");
             };
             assert!(
@@ -3957,10 +3954,7 @@ fn a_detached_backend_id_cannot_be_reused_by_a_client_after_settlement() {
                 Some(CallClosed::Evicted) => {}
                 _ => bench.read([backend_failure("a")]),
             }
-            let end = why.map_or(CallEnd::Queued, |why| CallEnd::Closed {
-                why,
-                unsent: false,
-            });
+            let end = why.map_or(CallEnd::Queued, |why| CallEnd::Closed { why });
             assert!(call_ends(&bench.told()).contains(&(1, "x".into(), end)));
             bench.read([client_call("x")]);
             assert!(bench.told().is_empty());
@@ -4106,7 +4100,6 @@ fn a_backend_and_a_client_call_of_one_id_fail_the_session_in_either_order() {
         );
         let closed = CallEnd::Closed {
             why: CallClosed::MachineFailed,
-            unsent: false,
         };
         assert_eq!(
             call_ends(&events),
@@ -5224,88 +5217,18 @@ fn a_provider_that_answers_sound_with_nothing_ends_the_session() {
     lives(&mut bench, limit * 99);
 }
 
-/// The provider drops a result that comes while the person speaks. The app that marks
-/// their speech has it wait for the answer to them.
+/// Text would be taken for the person's words, and is refused without a backend.
 #[test]
-fn a_result_waits_for_the_answer_where_the_app_marks_speech() {
-    let delegated =
-        || json!({"type":"session.delegation.created","delegation":{"id":"d1","target":"client"}});
-    let frames = |byte: u8, count: usize| {
-        (0..count).map(move |_| {
-            let sound = encode(&[byte; 4_800]);
-            json!({"type":"session.output_audio.delta","delta":sound})
-        })
-    };
-    let given = |bench: &Bench<GptLive>| {
-        let sent = bench.sent();
-        let of = |frame: &&Value| text(frame, "/type") == "session.commentary.append";
-        sent.iter().filter(of).count()
-    };
-    let pass = |bench: &mut Bench<GptLive>, time: u64| {
-        bench.clock.advance(Duration::from_secs(time));
-        let _turned = bench.turn();
-    };
-    let called = |marks: &[Activity]| {
-        let mut bench = ready();
-        bench.read([delegated()]);
-        for activity in marks {
-            mark(&mut bench, *activity);
-        }
-        bench.control(tool_result(1, "d1", "18"));
-        bench
-    };
-    assert_eq!(given(&called(&[])), 1, "nobody marks anything");
-    let mut bench = called(&[Activity::Started]);
-    let told = bench.told();
-    let ended = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::ToolCallEnded { .. });
-    assert!(!told.iter().any(ended), "{told:?}");
-    assert_unknown_result(&mut bench, 1, "d1", "19");
-    // What it still says over them answers nothing.
-    bench.read(frames(1, 2).chain(frames(0, 6)));
-    assert_eq!(given(&bench), 0);
-    mark(&mut bench, Activity::Ended);
-    // It breathes, and then it answers.
-    bench.read(frames(1, 1).chain(frames(0, 9)));
-    assert_eq!(given(&bench), 0, "a breath is no answer");
-    bench.read([json!({"type":"session.output_transcript.delta","delta":"Paris"})]);
-    bench.read(
-        frames(1, 2)
-            .chain(frames(0, 3))
-            .chain(frames(1, 2))
-            .chain(frames(0, 4)),
-    );
-    assert_eq!(given(&bench), 0, "it has not paused for long");
-    bench.read(frames(0, 1));
-    assert_eq!(given(&bench), 1);
-    let told = bench.told();
-    assert_eq!(told.iter().filter(|event| ended(event)).count(), 1);
-    pass(&mut bench, 60);
-    let late = |event: &LiveEvent<GptLiveEvent>| matches!(event, LiveEvent::Refused { .. });
-    assert!(!bench.told().iter().any(late), "its receipt is in no hurry");
-
-    // Nobody spoke since the call: it goes at once, whatever the model goes on to say.
+fn a_note_is_told_as_commentary_on_nothing() {
     let mut bench = ready();
-    mark(&mut bench, Activity::Started);
-    mark(&mut bench, Activity::Ended);
-    bench.read([delegated()]);
-    bench.read(frames(1, 9));
-    bench.control(tool_result(1, "d1", "18"));
-    assert_eq!(given(&bench), 1);
-
-    // Nothing answers a cough, and a detector that died vouches for nothing.
-    let mut bench = called(&[Activity::Started, Activity::Ended]);
-    pass(&mut bench, 4);
-    assert_eq!(given(&bench), 0);
-    pass(&mut bench, 1);
-    assert_eq!(given(&bench), 1);
-    let mut bench = called(&[Activity::Started]);
-    mark(&mut bench, Activity::Stopped);
-    assert_eq!(given(&bench), 1);
-
-    // Speech longer than 30 seconds still holds a result; a lost stop still releases it.
-    let mut bench = called(&[Activity::Started]);
-    pass(&mut bench, 45);
-    assert_eq!(given(&bench), 0);
-    pass(&mut bench, 75);
-    assert_eq!(given(&bench), 1);
+    bench.tell(vec![crate::calls::Tell {
+        id: 1,
+        call: None,
+        tool: "order".into(),
+        text: "It was done.".into(),
+    }]);
+    let sent = bench.sent().pop().unwrap_or_default();
+    assert_eq!(text(&sent, "/type"), "session.commentary.append");
+    assert_eq!(text(&sent, "/content"), "It was done.");
+    assert_eq!(sent.get("delegation_id"), Some(&Value::Null));
 }

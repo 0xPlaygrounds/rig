@@ -111,6 +111,14 @@ pub fn definitions() -> Vec<ToolDefinition> {
     .collect()
 }
 
+/// Whether the tool `name` only reads.
+pub fn reads(name: &str) -> bool {
+    matches!(
+        name,
+        "list_agents" | "agent_status" | "list_commands" | "read_conversation" | "look"
+    )
+}
+
 /// `text`, its start kept, in at most `limit` characters.
 pub fn head(text: &str, limit: usize) -> String {
     match text.char_indices().nth(limit) {

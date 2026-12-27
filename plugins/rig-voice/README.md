@@ -353,7 +353,8 @@ The session's `voice` directory holds:
   peak and mean loudness: what to choose `gate` from); `person_started`,
   `person_stopped`, `reply_started`, `reply_sounded` and `reply_ended` for
   latency; `heard` and `said`; `call`, `tool` (arguments, the result, how long
-  it took) and `result_sent`; `note_sent`; `usage` where the machine reports
+  it took), `result_sent` (each time the model is told what came of a call) and
+  `result_unconfirmed` (told twice, and nothing shows that it was heard); `note_sent`; `usage` where the machine reports
   it; `problem`; `session_over`; and `wire_startup`, `wire_sent` and
   `wire_received`, the provider's frames without their audio, which hold its
   own usage counts. It holds what was said and the session's briefing: treat

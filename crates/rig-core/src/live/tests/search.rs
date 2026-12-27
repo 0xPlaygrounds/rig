@@ -6,9 +6,10 @@
 //! A failure names its seed and the shortest call that still fails.
 
 use super::*;
+use crate::calls::{Act, Asked as Called, Calls, End, Kind};
 use crate::kit::call::{Person, Playback};
 use crate::kit::{draws, sequences};
-use crate::providers::gemini::live::{GeminiCall, GeminiLive, GeminiLiveControl, GeminiToolResult};
+use crate::providers::gemini::live::GeminiLive;
 use crate::providers::openai::{gpt_live::GptLive, realtime::Realtime};
 use serde_json::json;
 use std::fmt::Write as _;
@@ -37,8 +38,6 @@ enum Op {
     Write(u8),
     /// The application gives one of the results that wait.
     Give(u8),
-    /// The same, as a batch of its own where the provider has them.
-    Batch(u8),
     /// The application cuts the reply that is heard.
     Cut,
     /// The provider takes back a call, where it does so.
@@ -67,7 +66,7 @@ fn ops(seed: u64) -> Vec<Op> {
             4 => Op::Cough(byte(2) == 0),
             5 | 6 => Op::Write(byte(3)),
             7..=9 => Op::Give(byte(8)),
-            10 => Op::Batch(byte(8)),
+            10 => Op::Give(byte(8)),
             11 => Op::Cut,
             12 => Op::Withdraw(byte(8)),
             _ => Op::Pass(1 + byte(40)),
@@ -85,9 +84,20 @@ fn ops(seed: u64) -> Vec<Op> {
 struct Asks {
     reply: u64,
     call: String,
-    /// Whether the application gave its result, and whether as a batch.
-    given: Option<bool>,
+    /// Whether the application gave its result.
+    given: bool,
     ended: bool,
+    /// Its result was in a frame that went out.
+    went: bool,
+    /// Its id in the record.
+    step: u64,
+}
+
+impl Asks {
+    /// What its tool answers, unlike that of any other.
+    fn result(&self) -> String {
+        format!("<{} is done>", self.call)
+    }
 }
 
 /// The person's turn, as the session was told of it.
@@ -177,6 +187,8 @@ trait Peer: Default {
     const TEXT: bool = true;
     /// The application ends the person's turns.
     const PRESSED: bool = false;
+    /// The record decides when a result goes. If not, a planted fault: it goes as it comes.
+    const RECORDS: bool = true;
 
     fn machine() -> Self::Machine;
     fn common(&mut self) -> &mut Common;
@@ -192,9 +204,6 @@ trait Peer: Default {
     /// The client sends `frame`, knowing what it has read.
     fn sent(&mut self, frame: &Value, calls: &[Asks]);
     fn withdraws(&mut self, _call: &str) {}
-    fn batch(_reply: u64, _call: &str) -> Option<<Self::Machine as LiveMachine>::NativeControl> {
-        None
-    }
 }
 
 fn setup(model: &str) -> LiveSetup {
@@ -433,8 +442,7 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
             .any(|call| call == text(frame, "/item/call_id"));
         let asked = matches!(self.common.turn, Turn::Asked(_));
         let again = PRESSED && (create || told) && self.refused && asked;
-        let waits =
-            |call: &Asks| self.made.contains(&call.call) && call.given.is_none() && !call.ended;
+        let waits = |call: &Asks| self.made.contains(&call.call) && !call.given && !call.ended;
         if PRESSED
             && create
             && self.refused
@@ -458,12 +466,12 @@ impl<const PRESSED: bool> Peer for RealtimePeer<PRESSED> {
 }
 
 #[derive(Default)]
-struct GeminiPeer {
+struct GeminiPeer<const PLANT: bool> {
     common: Common,
     sounded: bool,
 }
 
-impl GeminiPeer {
+impl<const PLANT: bool> GeminiPeer<PLANT> {
     fn content(&mut self, content: Value) {
         self.common.says.push(json!({"serverContent": content}));
     }
@@ -482,8 +490,9 @@ impl GeminiPeer {
     }
 }
 
-impl Peer for GeminiPeer {
+impl<const PLANT: bool> Peer for GeminiPeer<PLANT> {
     type Machine = GeminiLive;
+    const RECORDS: bool = !PLANT;
 
     fn machine() -> GeminiLive {
         GeminiLive::new(setup("gemini-4-live"))
@@ -580,17 +589,15 @@ impl Peer for GeminiPeer {
         let sent: Vec<usize> = results
             .filter_map(|result| of(text(result, "/id")))
             .collect();
-        let batch = |at: &usize| calls.get(*at).is_some_and(|call| call.given == Some(true));
-        if !sent.is_sorted() && !sent.iter().any(batch) {
+        if !sent.is_sorted() {
             self.common
                 .fault("results in another order than their calls");
         }
-        for at in sent.iter().filter(|at| !batch(at)) {
+        for at in &sent {
             let Some(result) = calls.get(*at) else {
                 continue;
             };
-            let waits =
-                |other: &Asks| other.reply == result.reply && other.given.is_none() && !other.ended;
+            let waits = |other: &Asks| other.reply == result.reply && !other.given && !other.ended;
             if calls.iter().any(waits) {
                 self.common
                     .fault("one result of a reply while another waits");
@@ -602,18 +609,6 @@ impl Peer for GeminiPeer {
         self.common
             .says
             .push(json!({"toolCallCancellation": {"ids": [call]}}));
-    }
-
-    fn batch(reply: u64, call: &str) -> Option<GeminiLiveControl> {
-        let result = GeminiToolResult {
-            call: GeminiCall::Waiting {
-                reply,
-                call: call.to_owned(),
-            },
-            output: "{}".into(),
-            scheduling: None,
-        };
-        Some(GeminiLiveControl::ToolResults(vec![result]))
     }
 }
 
@@ -759,6 +754,9 @@ struct World<P: Peer> {
     writes: u8,
     over: bool,
     faults: Vec<String>,
+    record: Calls,
+    /// A planted fault: what is told of every third call is lost on its way to the machine.
+    loses: bool,
 }
 
 impl<P: Peer> World<P>
@@ -778,6 +776,8 @@ where
             writes: 0,
             over: false,
             faults: Vec::new(),
+            record: Calls::new(P::machine().capabilities().habits),
+            loses: false,
         };
         world.bench.read(P::opens());
         world.bench.link.script().sent.clear();
@@ -798,6 +798,7 @@ where
     fn collect(&mut self) {
         let now = self.now();
         for event in self.bench.told() {
+            self.record.hears(now, &event);
             match event {
                 LiveEvent::ReplyStarted { reply } => self.replies.push((reply, Duration::ZERO)),
                 LiveEvent::Audio(chunk) => {
@@ -809,12 +810,25 @@ where
                         *came += length;
                     }
                 }
-                LiveEvent::ToolCall { reply, call, .. } => self.calls.push(Asks {
-                    reply,
-                    call,
-                    given: None,
-                    ended: false,
-                }),
+                LiveEvent::ToolCall {
+                    reply, call, name, ..
+                } => {
+                    let called = Called {
+                        reply,
+                        call: call.clone(),
+                        tool: name,
+                        args: json!({}),
+                        quotes: None,
+                    };
+                    self.calls.push(Asks {
+                        reply,
+                        call,
+                        given: false,
+                        ended: false,
+                        went: false,
+                        step: self.record.asked(now, called, Kind::reads()),
+                    });
+                }
                 LiveEvent::ToolCallEnded { reply, call, .. } => {
                     let ended = |of: &&mut Asks| of.reply == reply && of.call == call;
                     if let Some(call) = self.calls.iter_mut().find(ended) {
@@ -831,8 +845,23 @@ where
                 _ => {}
             }
         }
+        while let Some(act) = self.record.next(now) {
+            match act {
+                Act::Save(_) => self.record.saved(),
+                Act::Tell(mut tells) if P::RECORDS && !self.over => {
+                    tells.retain(|tell| !self.loses || tell.id % 3 != 0);
+                    self.bench.tell(tells);
+                    return self.collect();
+                }
+                _ => {}
+            }
+        }
         let sent = std::mem::take(&mut self.bench.link.script().sent);
         for (_, frame) in sent {
+            let holds = |call: &Asks| call.given && frame.contains(&call.result());
+            for call in &mut self.calls {
+                call.went |= holds(call);
+            }
             let frame: Value = serde_json::from_str(&frame).expect("JSON");
             self.peer.sent(&frame, &self.calls);
             self.up.push_back((now + TICK, frame, self.writes));
@@ -892,6 +921,7 @@ where
             } else {
                 Activity::Ended
             };
+            self.record.marked(now, mark);
             self.bench.media(LiveMedia::Activity(mark));
             if let Some(calls) = asked.filter(|_| P::PRESSED && person) {
                 self.writes = calls;
@@ -909,7 +939,9 @@ where
         }
         let now = self.now();
         let pick = |calls: &[Asks], at: u8| {
-            let waits = |call: &&Asks| call.given.is_none() && !call.ended;
+            // What the record gave a receipt for, or the provider took back, still ends.
+            let open = |call: &Asks| P::RECORDS || !call.ended;
+            let waits = |call: &&Asks| !call.given && open(call);
             let many = calls.iter().filter(waits).count();
             let mut of = calls.iter().filter(waits);
             of.nth(usize::from(at) % many.max(1))
@@ -931,22 +963,28 @@ where
                 self.collect();
                 self.writes = 0;
             }
-            Op::Give(at) | Op::Batch(at) => {
+            Op::Give(at) => {
                 let Some((reply, call)) = pick(&self.calls, at) else {
                     return;
                 };
-                let batch = matches!(op, Op::Batch(_)).then(|| P::batch(reply, &call));
-                let batch = batch.flatten();
-                if let Some(of) = self.calls.iter_mut().find(|of| of.call == call) {
-                    of.given = Some(batch.is_some());
+                if P::RECORDS {
+                    if let Some(of) = self.calls.iter_mut().find(|of| of.call == call) {
+                        of.given = true;
+                        let done = End::Done(of.result());
+                        let known = self.record.ended(now, of.step, done);
+                        assert_eq!(known, Ok(()));
+                    }
+                    return self.collect();
                 }
-                self.bench.control(match batch {
-                    Some(batch) => LiveControl::Native(batch),
-                    None => LiveControl::ToolResult {
-                        reply,
-                        call,
-                        output: "{}".into(),
-                    },
+                let mut output = String::new();
+                if let Some(of) = self.calls.iter_mut().find(|of| of.call == call) {
+                    of.given = true;
+                    output = of.result();
+                }
+                self.bench.control(LiveControl::ToolResult {
+                    reply,
+                    call,
+                    output,
                 });
                 self.collect();
             }
@@ -1006,10 +1044,7 @@ where
             let idle = self.up.is_empty()
                 && self.speech.is_none()
                 && self.peer.common().answer.is_none()
-                && self
-                    .calls
-                    .iter()
-                    .all(|call| call.given.is_none() || call.ended);
+                && self.calls.iter().all(|call| !call.given || call.ended);
             quiet = if idle { quiet + 1 } else { 0 };
             // Longer than anyone waits in silence.
             if quiet == 110 {
@@ -1017,18 +1052,17 @@ where
             }
         }
         // Results of one reply are answered together: one that is never given holds them.
-        let open = |call: &Asks| call.given.is_none() && !call.ended;
+        let open = |call: &Asks| !call.given && !call.ended;
         if self.calls.iter().any(open) {
             let result = |what: &str| ["a result", "function_call_output"].contains(&what);
             self.peer.common().asked.retain(|(what, _)| !result(what));
         }
         if !self.over {
             for call in &self.calls {
-                let waits = |other: &Asks| {
-                    other.reply == call.reply && other.given.is_none() && !other.ended
-                };
-                let held = call.given == Some(false) && self.calls.iter().any(waits);
-                if call.given.is_some() && !call.ended && !held {
+                let waits =
+                    |other: &Asks| other.reply == call.reply && !other.given && !other.ended;
+                let held = call.given && self.calls.iter().any(waits);
+                if call.given && !call.went && !held {
                     self.faults
                         .push(format!("the result of {} never went", call.call));
                 }
@@ -1162,7 +1196,7 @@ fn realtime_with_manual_turns_keeps_every_law_in_calls_nobody_thought_of() {
 
 #[test]
 fn gemini_keeps_every_law_in_calls_nobody_thought_of() {
-    search::<GeminiPeer>();
+    search::<GeminiPeer<false>>();
 }
 
 #[test]
@@ -1170,10 +1204,50 @@ fn gpt_live_keeps_every_law_in_calls_nobody_thought_of() {
     search::<GptLivePeer>();
 }
 
+/// The search still sees the faults that the record is there for.
+#[test]
+fn a_result_that_goes_as_it_comes_is_caught() {
+    let faults = (0..60).filter_map(|seed| play::<GeminiPeer<true>>(&ops(seed)));
+    let faults = faults.collect::<Vec<_>>().join("\n");
+    for fault in [
+        "a result inside a question, which is never told",
+        "one result of a reply while another waits",
+    ] {
+        assert!(faults.contains(fault), "{fault}");
+    }
+}
+
+/// And so is a result that never reaches the wire, whatever the record believes.
+#[test]
+fn a_result_that_is_lost_on_its_way_is_caught() {
+    fn faults<P: Peer>() -> String
+    where
+        <P::Machine as LiveMachine>::NativeEvent: Clone + std::fmt::Debug,
+        <P::Machine as LiveMachine>::NativeControl: std::fmt::Debug,
+    {
+        let faults = (0..100).filter_map(|seed| {
+            let mut world = World::<P>::new();
+            world.loses = true;
+            ops(seed).iter().for_each(|op| world.does(*op));
+            world.ends()
+        });
+        faults.collect::<Vec<_>>().join("\n")
+    }
+    let peers = [
+        ("Realtime", faults::<RealtimePeer<false>>()),
+        ("Realtime, pressed", faults::<RealtimePeer<true>>()),
+        ("Gemini", faults::<GeminiPeer<false>>()),
+        ("GPT Live", faults::<GptLivePeer>()),
+    ];
+    for (peer, faults) in peers {
+        assert!(faults.contains("never went"), "{peer}: {faults}");
+    }
+}
+
 /// Calls that once went wrong, the shortest of each.
 #[test]
 fn calls_that_once_failed_keep_every_law() {
-    use Op::{Batch, Cough, Cut, Give, Pass, Speak, Write};
+    use Op::{Cough, Cut, Give, Pass, Speak, Write};
     let realtime: [&[Op]; 5] = [
         // A cut that comes as the next reply begins is not that one's.
         &[Speak(1, 0), Pass(11), Cut, Speak(1, 0)],
@@ -1197,7 +1271,7 @@ fn calls_that_once_failed_keep_every_law() {
             Give(1),
         ],
         // The app sends one of two results on its own while the person speaks.
-        &[Speak(1, 2), Pass(12), Speak(9, 0), Pass(2), Batch(0)],
+        &[Speak(1, 2), Pass(12), Speak(9, 0), Pass(2), Give(0)],
         // Speech longer than 30 seconds while a tool result waits.
         &[Speak(3, 1), Pass(12), Speak(350, 0), Pass(50), Give(0)],
         // A noise the provider takes for speech and answers while a tool waits.
@@ -1208,7 +1282,7 @@ fn calls_that_once_failed_keep_every_law() {
         &[Speak(3, 1), Pass(12), Speak(350, 0), Pass(50), Give(0)],
     ];
     let realtime = realtime.map(|ops| (ops, play::<RealtimePeer<false>>(ops)));
-    let gemini = gemini.map(|ops| (ops, play::<GeminiPeer>(ops)));
+    let gemini = gemini.map(|ops| (ops, play::<GeminiPeer<false>>(ops)));
     let gpt_live = gpt_live.map(|ops| (ops, play::<GptLivePeer>(ops)));
     let pressed: [&[Op]; 1] = [
         // A reply that was asked for before the person spoke begins once they stopped.
@@ -1232,7 +1306,7 @@ fn tools_that_never_end_do_not_end_the_call() {
     let ops = [Op::Speak(3, 1), Op::Pass(25)].repeat(12);
     let ended = [
         ("Realtime", play::<RealtimePeer<false>>(&ops)),
-        ("Gemini", play::<GeminiPeer>(&ops)),
+        ("Gemini", play::<GeminiPeer<false>>(&ops)),
         ("GPT Live", play::<GptLivePeer>(&ops)),
     ];
     for (who, why) in ended {
