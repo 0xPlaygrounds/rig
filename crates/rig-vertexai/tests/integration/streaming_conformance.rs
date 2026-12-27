@@ -9,6 +9,7 @@ use google_cloud_aiplatform_v1 as vertexai;
 use google_cloud_gax::streaming::ResponseStream;
 use rig_core::completion::{CompletionRequest, FinishReason};
 use rig_core::error::ProviderError;
+use rig_core::test_utils::MockError;
 use rig_core::test_utils::streaming_conformance::{
     InterleavedReasoningFixture, ProviderWireFixture, WireDriver, WireInput, event_frame,
     fixtures::drain,
@@ -50,9 +51,9 @@ fn driver() -> WireDriver {
                         let response = frame
                             .downcast_event::<vertexai::model::GenerateContentResponse>()
                             .ok_or_else(|| {
-                                ProviderError::Provider(
-                                    "vertexai conformance frames must be SDK responses".to_owned(),
-                                )
+                                ProviderError::from(MockError::provider(
+                                    "vertexai conformance frames must be SDK responses",
+                                ))
                             })?;
                         items.push(Ok(response.clone()));
                     }
@@ -67,9 +68,9 @@ fn driver() -> WireDriver {
             let (tx, rx) = tokio::sync::mpsc::channel(items.len().max(1));
             for item in items {
                 if tx.send(item).await.is_err() {
-                    return Err(ProviderError::Provider(
-                        "conformance channel closed prematurely".to_owned(),
-                    ));
+                    return Err(
+                        MockError::provider("conformance channel closed prematurely").into(),
+                    );
                 }
             }
             drop(tx);
