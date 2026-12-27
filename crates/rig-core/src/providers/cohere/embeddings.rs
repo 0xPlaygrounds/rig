@@ -8,7 +8,7 @@
 //! # Ok::<(), serde_json::Error>(())
 //! ```
 
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault};
 use crate::operation::{Embedding, ImageEmbedding};
 use crate::providers::internal::wire::classify_reply_or_message_envelope;
 use crate::providers::internal::{credential_header, object};
@@ -198,10 +198,13 @@ impl Wire for ImageEmbeddings {
                 let reply = reply.map_err(ProviderError::from_provider_body)?;
                 // Each request carries one image, so any other vector count is invalid.
                 if reply.embeddings.values.len() != 1 {
-                    return Err(ProviderError::Response(format!(
-                        "Expected 1 image embedding, got {}",
-                        reply.embeddings.values.len()
-                    )));
+                    return Err(ProviderError::response(
+                        ResponseFault::Mismatch,
+                        format!(
+                            "Expected 1 image embedding, got {}",
+                            reply.embeddings.values.len()
+                        ),
+                    ));
                 }
                 // The fold names the input: an image has no text, and its bytes
                 // must never travel back in a response.

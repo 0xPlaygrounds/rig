@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::catalog::ModelFacts;
 use crate::completion::options::{BaseInput, RawAt, Rewrite};
 use crate::completion::{CompletionRequest, Cost, FinishReason, Replay, Usage};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault};
 use crate::json_utils::{
     Lenient, ObjectCompleteness, is_whole_object, remove_preserving_order, value_to_json_cow,
 };
@@ -1661,16 +1661,18 @@ impl Decoder<Completion> for ChatDecoder {
             }
             ChatEvent::Whole(frame) => {
                 let Some(mut choice) = self.absorb(frame) else {
-                    return Err(ProviderError::Response(
-                        "Response contained no choices".to_owned(),
+                    return Err(ProviderError::response(
+                        ResponseFault::Missing,
+                        "Response contained no choices",
                     ));
                 };
                 let Some(message) = choice
                     .get_mut("message")
                     .filter(|message| message.is_object())
                 else {
-                    return Err(ProviderError::Response(
-                        "Response did not contain a valid message or tool call".to_owned(),
+                    return Err(ProviderError::response(
+                        ResponseFault::Malformed,
+                        "Response did not contain a valid message or tool call",
                     ));
                 };
                 self.delta(message, true, &mut out)?;

@@ -14,7 +14,7 @@ use super::message::{
 };
 use super::options::{CacheMode, GenerationOptions};
 use super::provider_options::{ExtraKey, KeyTarget, ProviderOptions, read_extra};
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault};
 use crate::json_utils::remove_preserving_order;
 use crate::message::ToolChoice;
 use crate::{
@@ -974,7 +974,12 @@ pub(crate) fn token_sum(counts: impl IntoIterator<Item = u64>) -> Result<u64, Pr
     counts
         .into_iter()
         .try_fold(0_u64, u64::checked_add)
-        .ok_or_else(|| ProviderError::Response("the reply's token counts overflow".to_owned()))
+        .ok_or_else(|| {
+            ProviderError::response(
+                ResponseFault::Malformed,
+                "the reply's token counts overflow",
+            )
+        })
 }
 
 impl Add for Usage {

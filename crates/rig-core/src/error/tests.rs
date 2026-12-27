@@ -4,6 +4,7 @@ use super::*;
 use crate::{
     http_client::{self, Error as H},
     provider_response::ProviderResponseError,
+    test_utils::MockError,
 };
 
 /// A non-success reply as a transport reports it, routed like a `?` would.
@@ -375,7 +376,7 @@ fn a_provider_response_travels_with_the_report() {
         Some(StatusCode::SERVICE_UNAVAILABLE)
     );
     assert_eq!(http.provider_response_body(), Some("body"));
-    let plain = ErrorReport::from(&ProviderError::Provider("oops".to_owned()));
+    let plain = ErrorReport::from(&ProviderError::from(MockError::provider("oops")));
     assert!(plain.provider_response.is_none());
     assert_eq!(plain.provider_response_body(), None);
 }
@@ -469,13 +470,13 @@ fn reports_match_the_replaced_error_enums() {
         ),
         (
             "*::ResponseError",
-            ProviderError::Response("bad shape".into()),
+            ProviderError::response(ResponseFault::Malformed, "bad shape"),
             r#"{"code":null,"http_status":null,"kind":"response","message":"ResponseError: bad shape","refusal":false,"retryable":false,"source_chain":[]}"#,
         ),
         (
             "*::ProviderError",
-            ProviderError::Provider("provider said no".into()),
-            r#"{"code":null,"http_status":null,"kind":"provider","message":"ProviderError: provider said no","refusal":false,"retryable":false,"source_chain":[]}"#,
+            MockError::provider("provider said no").into(),
+            r#"{"code":null,"http_status":null,"kind":"provider","message":"ProviderError: provider said no","refusal":false,"retryable":false,"source_chain":["provider said no"]}"#,
         ),
         (
             "*::from_http_response(429)+id+headers",
@@ -806,11 +807,11 @@ fn a_provider_error_and_its_report_agree_on_the_class() {
             FailureClass::Overloaded,
         ),
         (
-            ProviderError::Provider("prompt is too long".to_owned()),
+            MockError::provider("prompt is too long").into(),
             FailureClass::ContextOverflow,
         ),
         (
-            ProviderError::Response("prompt is too long".to_owned()),
+            ProviderError::response(ResponseFault::Malformed, "prompt is too long"),
             FailureClass::ContextOverflow,
         ),
         (

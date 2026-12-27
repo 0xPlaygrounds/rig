@@ -23,7 +23,7 @@
 
 use super::ImageSize;
 use super::completion::{generate_content, usage_of};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseError, ResponseFault};
 use crate::image_generation;
 use crate::image_generation::ImageGenerationRequest;
 use crate::json_utils::Lenient;
@@ -156,7 +156,12 @@ fn inline_image(part: &Value) -> Result<Option<(&str, Vec<u8>)>, ProviderError> 
         .map(|data| BASE64_STANDARD.decode(data).map(|data| (mime, data)))
         .transpose()
         .map_err(|err| {
-            ProviderError::Response(format!("Gemini image data was not valid base64: {err}"))
+            ResponseError::new(
+                ResponseFault::Malformed,
+                "Gemini image data was not valid base64",
+            )
+            .caused_by(err)
+            .into()
         })
 }
 
@@ -174,8 +179,9 @@ pub fn image_of(reply: &Value) -> Result<image_generation::ImageGenerationRespon
         }
     }
     let image = first.ok_or_else(|| {
-        ProviderError::Response(
-            "Gemini image generation response did not include image data".into(),
+        ProviderError::response(
+            ResponseFault::Missing,
+            "Gemini image generation response did not include image data",
         )
     })?;
     Ok(image_generation::ImageGenerationResponse {

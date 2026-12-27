@@ -15,9 +15,9 @@ fn parse_models_page_reports_missing_model_id_when_name_is_omitted() {
 
     match error {
         ProviderError::Response(message) => {
-            assert!(message.contains("provider=Gemini"));
-            assert!(message.contains("path=/v1beta/models?pageSize=1000"));
-            assert!(message.contains(
+            assert!(message.detail.contains("provider=Gemini"));
+            assert!(message.detail.contains("path=/v1beta/models?pageSize=1000"));
+            assert!(message.detail.contains(
                 "parse_error=model entry missing usable `baseModelId` and `name` values"
             ));
         }
@@ -41,12 +41,12 @@ fn parse_models_page_returns_parse_error_when_entry_has_no_usable_id() {
 
     match error {
         ProviderError::Response(message) => {
-            assert!(message.contains("provider=Gemini"));
-            assert!(message.contains("path=/v1beta/models?pageSize=1000"));
-            assert!(message.contains(
+            assert!(message.detail.contains("provider=Gemini"));
+            assert!(message.detail.contains("path=/v1beta/models?pageSize=1000"));
+            assert!(message.detail.contains(
                 "parse_error=model entry missing usable `baseModelId` and `name` values"
             ));
-            assert!(message.contains(r#""name": "models/""#));
+            assert!(message.detail.contains(r#""name": "models/""#));
         }
         _ => panic!("expected a response error"),
     }

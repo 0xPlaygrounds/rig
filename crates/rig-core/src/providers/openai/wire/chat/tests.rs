@@ -913,7 +913,7 @@ fn a_whole_reply_without_a_choice_or_its_message_fails() {
         let decoded =
             crate::test_utils::history::decode(&wire(), crate::wire::Mode::Unary, [whole]);
         assert!(
-            matches!(&decoded, Err(ProviderError::Response(message)) if message.contains(says)),
+            matches!(&decoded, Err(ProviderError::Response(message)) if message.detail.contains(says)),
             "{decoded:?}"
         );
     }

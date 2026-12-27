@@ -26,8 +26,7 @@ use serde_json::json;
 
 use super::completion::{CACHE_PREFIX, content, text_part};
 
-use crate::error::EncodeError;
-use crate::error::ProviderError;
+use crate::error::{EncodeError, ProviderError, ResponseFault};
 use crate::json_utils::Lenient;
 use crate::operation::Whole;
 use crate::providers::internal::wire::{classify_or, classify_untyped_line};
@@ -305,7 +304,10 @@ impl CachedContentReply {
             Self::Page(_) => "a listing page",
             Self::Acknowledged => "nothing to read, only a success status",
         };
-        ProviderError::Response(format!("the reply carried {carried}, not {wanted}"))
+        ProviderError::response(
+            ResponseFault::Mismatch,
+            format!("the reply carried {carried}, not {wanted}"),
+        )
     }
 }
 

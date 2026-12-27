@@ -23,7 +23,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::audio_generation::AudioGenerationResponse;
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault};
 
 /// `speech-2.8-hd`
 pub const SPEECH_2_8_HD: &str = "speech-2.8-hd";
@@ -65,8 +65,9 @@ impl SpeechReply {
     pub fn into_response(self) -> Result<AudioGenerationResponse, ProviderError> {
         let encoded = self.data.map(|data| data.audio).unwrap_or_default();
         let Some(audio) = decode_hex(&encoded).filter(|audio| !audio.is_empty()) else {
-            return Err(ProviderError::Response(
-                "MiniMax returned no hex audio; rig decodes only `output_format: hex`".to_owned(),
+            return Err(ProviderError::response(
+                ResponseFault::Missing,
+                "MiniMax returned no hex audio; rig decodes only `output_format: hex`",
             ));
         };
         Ok(AudioGenerationResponse {

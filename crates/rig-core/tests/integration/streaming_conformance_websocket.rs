@@ -24,7 +24,7 @@ use rig_core::providers::openai::responses_api::websocket::ResponsesWebSocketEve
 use rig_core::test_utils::streaming_conformance::{
     self as conformance, fixtures::openai_responses,
 };
-use rig_core::test_utils::{RecordingHttpClient, SequencedStreamingHttpClient};
+use rig_core::test_utils::{MockError, RecordingHttpClient, SequencedStreamingHttpClient};
 
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -39,13 +39,11 @@ fn ws_script(
         match chunk {
             Ok(frame) => {
                 let bytes = frame.as_bytes().cloned().ok_or_else(|| {
-                    ProviderError::Provider(
-                        "typed-event frame fed to the websocket driver".to_string(),
-                    )
+                    ProviderError::from(MockError::provider(
+                        "typed-event frame fed to the websocket driver",
+                    ))
                 })?;
-                let text = std::str::from_utf8(&bytes).map_err(|error| {
-                    ProviderError::Provider(format!("non-UTF-8 fixture frame: {error}"))
-                })?;
+                let text = std::str::from_utf8(&bytes).map_err(ProviderError::provider)?;
                 messages.extend(
                     text.lines()
                         .filter_map(|line| line.strip_prefix("data:").map(str::trim))
@@ -129,12 +127,10 @@ fn driver() -> conformance::WireDriver {
     conformance::WireDriver::new("openai-responses-websocket", |chunks| {
         Box::pin(async move {
             let (messages, abort) = ws_script(chunks)?;
-            let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|error| {
-                ProviderError::Provider(format!("listener bind failed: {error}"))
-            })?;
-            let address = listener.local_addr().map_err(|error| {
-                ProviderError::Provider(format!("listener address failed: {error}"))
-            })?;
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .map_err(ProviderError::provider)?;
+            let address = listener.local_addr().map_err(ProviderError::provider)?;
             spawn_server(listener, messages, abort);
 
             // The HTTP transport is never used: a websocket session only

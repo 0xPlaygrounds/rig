@@ -87,7 +87,9 @@ fn funnel_preserves_status_and_body() {
     assert_eq!(err.provider_response_body(), Some("not json"));
     assert!(err.provider_response_json().is_err());
     // A rig diagnostic is not a provider's reply.
-    let err = ProviderError::Provider("internal diagnostic".to_string());
+    let err = ProviderError::from(crate::test_utils::MockError::provider(
+        "internal diagnostic",
+    ));
     assert_eq!(err.provider_response_body(), None);
     assert_eq!(err.provider_response_status(), None);
     assert_eq!(err.provider_response_json().expect("no body"), None);
@@ -231,8 +233,9 @@ fn stamping_never_overwrites_an_earlier_id_and_is_a_no_op_without_a_slot() {
         .with_provider_request_id(Some("second".to_string()));
     assert_eq!(error.provider_request_id(), Some("first"));
 
-    let error = crate::error::ProviderError::Provider("rig diagnostic".to_string())
-        .with_provider_request_id(Some("req_abc".to_string()));
+    let error =
+        crate::error::ProviderError::from(crate::test_utils::MockError::provider("rig diagnostic"))
+            .with_provider_request_id(Some("req_abc".to_string()));
     assert!(matches!(error, crate::error::ProviderError::Provider(_)));
     assert_eq!(error.provider_request_id(), None);
 }
@@ -293,8 +296,9 @@ fn attaching_headers_never_overwrites_an_earlier_capture() {
 /// has no response to annotate either.
 #[test]
 fn attaching_headers_to_a_slotless_variant_is_a_no_op() {
-    let error = crate::error::ProviderError::Provider("rig diagnostic".to_string())
-        .with_response_headers(Some(retry_after_headers()));
+    let error =
+        crate::error::ProviderError::from(crate::test_utils::MockError::provider("rig diagnostic"))
+            .with_response_headers(Some(retry_after_headers()));
     assert!(matches!(error, crate::error::ProviderError::Provider(_)));
     assert!(error.provider_response_headers().is_none());
     assert_eq!(error.to_string(), "ProviderError: rig diagnostic");

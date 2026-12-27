@@ -167,7 +167,7 @@ fn driver_and_report_choose_the_same_delay() {
     for error in [
         message,
         ProviderError::Relayed(Box::new(relay)),
-        ProviderError::Response("try again in 6m0s".into()),
+        ProviderError::response(crate::error::ResponseFault::Malformed, "try again in 6m0s"),
         ProviderError::from_http_response(http::StatusCode::TOO_MANY_REQUESTS, "try again in 3s"),
     ] {
         let report = error.report();

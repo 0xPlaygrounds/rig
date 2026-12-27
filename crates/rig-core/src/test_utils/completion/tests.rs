@@ -76,8 +76,8 @@ async fn missing_completion_turn_returns_provider_error() {
 
     assert!(matches!(
         err,
-        ProviderError::Provider(message)
-            if message.contains("no scripted completion turn")
+        ProviderError::Provider(error)
+            if error.to_string().contains("no scripted completion turn")
     ));
 }
 

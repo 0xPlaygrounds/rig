@@ -60,7 +60,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
 use super::{OpenAIConfig, encode_audio_format};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault};
 use crate::http_client::{MultipartForm, NoBody, Request};
 use crate::live::{
     Activity, Answer, AudioFormat, AudioRoute, CallClosed, Caller, CommandId, CommandIds,
@@ -1447,7 +1447,10 @@ impl<W: LiveWire> Realtime<W> {
                 };
                 let report = match serde_json::from_str::<ResponseDone<'_>>(&frame) {
                     Err(_) if self.terminal_calls => {
-                        return Err(ProviderError::Response("invalid response report".into()));
+                        return Err(ProviderError::response(
+                            ResponseFault::Malformed,
+                            "invalid response report",
+                        ));
                     }
                     done => done.unwrap_or_default().response,
                 };
@@ -1468,7 +1471,10 @@ impl<W: LiveWire> Realtime<W> {
                 {
                     let items: InlineList<OptObj<ReportedCall<'_>>> =
                         serde_json::from_str(output.get()).map_err(|_| {
-                            ProviderError::Response("invalid response output".into())
+                            ProviderError::response(
+                                ResponseFault::Malformed,
+                                "invalid response output",
+                            )
                         })?;
                     for item in items.as_slice().iter().filter_map(|item| item.0.as_ref()) {
                         let (call, name) = (item.call_id.as_str(), item.name.as_str());

@@ -1427,9 +1427,10 @@ pub mod fixtures {
             .into_iter()
             .map(|chunk| match chunk {
                 Ok(WireInput::Bytes(bytes)) => Ok(Ok(bytes)),
-                Ok(WireInput::Event(_)) => Err(ProviderError::Provider(
-                    "typed-event frame fed to a byte-transport driver".to_string(),
-                )),
+                Ok(WireInput::Event(_)) => Err(crate::test_utils::MockError::provider(
+                    "typed-event frame fed to a byte-transport driver",
+                )
+                .into()),
                 Err(error) => Ok(Err(error)),
             })
             .collect()

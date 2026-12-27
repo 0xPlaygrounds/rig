@@ -56,7 +56,7 @@ use serde_json::{Value, json};
 
 use super::OpenAIConfig;
 use super::realtime::{ParsedProviderError, ResponseItem, parse_provider_error, signal};
-use crate::error::{EncodeError, LinkError, ProviderError};
+use crate::error::{EncodeError, LinkError, ProviderError, ResponseFault};
 use crate::http_client::{NoBody, Request};
 #[cfg(test)]
 use crate::live::encode;
@@ -1572,8 +1572,9 @@ impl<W: LiveWire> GptLive<W> {
             return Ok(round);
         }
         if owner.response_ids.len() >= MAX_PENDING_DECISIONS {
-            return Err(ProviderError::Response(
-                "too many backend responses for one delegation".into(),
+            return Err(ProviderError::response(
+                ResponseFault::TooMuch,
+                "too many backend responses for one delegation",
             ));
         }
         if let Some(ResponseEnd::Provisional { round: prior, .. }) =
@@ -1635,8 +1636,9 @@ impl<W: LiveWire> GptLive<W> {
             known
         } else if let Some((cmd, target)) = run {
             if response.is_some() && Some(cmd) <= self.lost_terminal_through {
-                return Err(ProviderError::Response(
-                    "backend run outlived its response history".into(),
+                return Err(ProviderError::response(
+                    ResponseFault::OutOfOrder,
+                    "backend run outlived its response history",
                 ));
             }
             target
@@ -1727,8 +1729,9 @@ impl<W: LiveWire> GptLive<W> {
             *end = ResponseEnd::Standalone;
         } else if !self.standalone_responses.iter().any(|r| r == id) {
             if self.standalone_responses.len() >= MAX_PENDING_DECISIONS {
-                return Err(ProviderError::Response(
-                    "too many outstanding standalone backend responses".into(),
+                return Err(ProviderError::response(
+                    ResponseFault::TooMuch,
+                    "too many outstanding standalone backend responses",
                 ));
             }
             self.standalone_responses.push_back(id.to_owned());

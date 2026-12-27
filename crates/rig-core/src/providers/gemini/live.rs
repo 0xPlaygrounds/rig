@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
 
 use super::GeminiConfig;
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault};
 use crate::http_client::{NoBody, Request};
 use crate::json_utils::Lenient;
 use crate::link::Close;
@@ -1335,8 +1335,9 @@ impl GeminiLive {
                     continue;
                 }
                 if candidates.len() == capacity {
-                    return Err(ProviderError::Response(
-                        "too many tool calls in one reply".to_owned(),
+                    return Err(ProviderError::response(
+                        ResponseFault::TooMuch,
+                        "too many tool calls in one reply",
                     ));
                 }
                 candidates.push((id, name, call.args.map_or("", RawValue::get)));

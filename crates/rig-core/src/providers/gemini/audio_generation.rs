@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use super::interactions_api::streaming::usage_of;
 use super::interactions_api::{InteractionSpeech, InteractionSpeechConfig, user_input};
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseError, ResponseFault};
 use crate::json_utils::Lenient;
 use crate::operation::AudioGeneration;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
@@ -375,13 +375,20 @@ fn speech_of(mut event: Value) -> Result<AudioGenerationResponse, ProviderError>
     let data = last_audio(&event)
         .and_then(|audio| audio.str("data"))
         .ok_or_else(|| {
-            ProviderError::Response(format!(
-                "the Gemini speech interaction ({}) carried no inline audio",
-                event.str("status").unwrap_or("no status")
-            ))
+            ProviderError::response(
+                ResponseFault::Missing,
+                format!(
+                    "the Gemini speech interaction ({}) carried no inline audio",
+                    event.str("status").unwrap_or("no status")
+                ),
+            )
         })?;
     let audio = BASE64_STANDARD.decode(data).map_err(|err| {
-        ProviderError::Response(format!("Gemini audio data was not valid base64: {err}"))
+        ResponseError::new(
+            ResponseFault::Malformed,
+            "Gemini audio data was not valid base64",
+        )
+        .caused_by(err)
     })?;
     Ok(AudioGenerationResponse {
         model: super::take_string(&mut event, "model"),

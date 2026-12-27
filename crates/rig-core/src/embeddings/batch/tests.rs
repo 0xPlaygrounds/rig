@@ -5,7 +5,7 @@ use crate::vector_store::{VectorSearchRequest, VectorStoreIndex};
 
 use super::EmbeddingBatch;
 use crate::driver::{Exchange, Local, Model, Opened, Opening, Step, Transport};
-use crate::test_utils::MockEmbeddings;
+use crate::test_utils::{MockEmbeddings, MockError};
 use crate::wire::Capabilities;
 
 /// The mock embedding wire at a chosen batch size.
@@ -73,7 +73,7 @@ async fn batch_rejects_a_document_that_embeds_no_text() {
         .expect_err("a document with no texts has no embeddings");
 
     assert!(
-        matches!(error, ProviderError::Response(_)),
+        matches!(error, ProviderError::Request(_)),
         "unexpected error variant: {error:?}"
     );
     assert!(
@@ -141,10 +141,13 @@ impl Transport<Local<crate::operation::Embedding>> for OneAtATimeReversedLatency
             .and_then(|text| text.rsplit_once('t'))
             .and_then(|(_, n)| n.parse::<u64>().ok())
         else {
-            return Opening::failed(ProviderError::Provider(format!(
-                "could not read a text position out of {documents:?}; \
+            return Opening::failed(
+                MockError::provider(format!(
+                    "could not read a text position out of {documents:?}; \
                  this mock cannot invert completion order without it"
-            )));
+                ))
+                .into(),
+            );
         };
         let delay = 60u64.saturating_sub(position * 10);
         Opening::new(async move {

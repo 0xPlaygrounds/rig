@@ -22,7 +22,7 @@ use futures::{Sink, StreamExt, stream};
 
 use super::{Close, Lane, Ordered, Outgoing, Protocol, Recv};
 use crate::driver::{Exchange, Opened, Opening, Transport};
-use crate::error::{LinkError, ProviderError};
+use crate::error::{LinkError, ProviderError, ResponseError, ResponseFault};
 use crate::http_client::{NoBody, Request};
 use crate::ws_client::{CloseFrame, ConnectOptions, Frame, WebSocket, WebSocketClientExt};
 
@@ -149,7 +149,12 @@ pub fn opened<L: Lane>(socket: WebSocket) -> Opened<String, String, L> {
                 Some(Ok(Frame::Text(text))) => Ok(Recv::Frame(L::MAIN, text)),
                 Some(Ok(Frame::Binary(bytes))) => String::from_utf8(bytes.into())
                     .map(|text| Recv::Frame(L::MAIN, text))
-                    .map_err(|error| ProviderError::Response(error.to_string())),
+                    .map_err(|error| {
+                        let detail = "a binary message is not UTF-8 text";
+                        ResponseError::new(ResponseFault::Malformed, detail)
+                            .caused_by(error.utf8_error())
+                            .into()
+                    }),
                 Some(Ok(Frame::Pong(bytes))) => Ok(Recv::Pong(bytes)),
                 Some(Ok(Frame::Close(status))) => {
                     read.peer.store(true, Relaxed);

@@ -101,8 +101,8 @@ impl StreamWriter {
     ) -> Result<(), SinkClosed> {
         let Ok(name) = ToolName::new(name) else {
             return self
-                .error(ErrorReport::from(&ProviderError::Response(
-                    "a tool call needs a name".to_owned(),
+                .error(ErrorReport::from(&ProviderError::request(
+                    "a tool call needs a name",
                 )))
                 .await;
         };

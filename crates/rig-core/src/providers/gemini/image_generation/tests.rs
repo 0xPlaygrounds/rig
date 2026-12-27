@@ -243,7 +243,7 @@ fn a_blocked_prompt_reply_decodes_to_a_response_error() {
     .expect_err("a blocked prompt carries no image");
 
     assert!(
-        matches!(&err, ProviderError::Response(message) if message.contains("did not include image data")),
+        matches!(&err, ProviderError::Response(message) if message.detail.contains("did not include image data")),
         "{err:?}"
     );
 }

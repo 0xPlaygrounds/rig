@@ -11,7 +11,7 @@
 use crate::completion;
 use crate::completion::options::FinalBody;
 use crate::driver::{Model, Opened, Opening, Reply};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault};
 use crate::http_client::{self, NoBody};
 use crate::json_utils::Lenient;
 use crate::link::{Downlink, Ordered, Protocol, Sole};
@@ -442,9 +442,7 @@ pub struct ResponsesTurns {
 }
 
 fn in_flight() -> ProviderError {
-    ProviderError::Provider(
-        "An OpenAI websocket response is already in flight on this session".to_string(),
-    )
+    ProviderError::request("An OpenAI websocket response is already in flight on this session")
 }
 
 impl ResponsesTurns {
@@ -625,9 +623,10 @@ impl Machine for ResponsesTurns {
                     .map(|close| close.reason.as_str())
                     .filter(|reason| !reason.is_empty())
                     .unwrap_or("without a close reason");
-                return Err(ProviderError::Provider(format!(
-                    "The OpenAI websocket connection closed {reason}"
-                )));
+                return Err(ProviderError::response(
+                    ResponseFault::Missing,
+                    format!("The OpenAI websocket connection closed {reason}"),
+                ));
             }
             Input::Failed(error) => return Err(error),
             Input::Tick => {
@@ -660,7 +659,7 @@ impl Machine for ResponsesTurns {
 }
 
 fn closed() -> ProviderError {
-    ProviderError::Provider("The OpenAI websocket session is closed".to_string())
+    ProviderError::request("The OpenAI websocket session is closed")
 }
 
 /// Sequential Responses session with automatic response-ID chaining: a
@@ -822,9 +821,8 @@ impl<C: Clock> ResponsesWebSocketSession<C> {
                 return Ok(told);
             }
             if !self.awaited {
-                return Err(ProviderError::Provider(
-                    "No OpenAI websocket response is currently in flight on this session"
-                        .to_string(),
+                return Err(ProviderError::request(
+                    "No OpenAI websocket response is currently in flight on this session",
                 ));
             }
             let turn = session.turn(&self.clock).await;
@@ -916,13 +914,15 @@ fn terminal_response_result(response: &Value) -> Result<&Value, ProviderError> {
         // Without an error object, return a local diagnostic instead.
         Some("failed") => match response.get("error").filter(|error| !error.is_null()) {
             Some(_) => Err(ProviderError::from_provider_body(response.to_string())),
-            None => Err(ProviderError::Provider(
-                "OpenAI websocket returned a failed response".to_owned(),
+            None => Err(ProviderError::response(
+                ResponseFault::Refused,
+                "OpenAI websocket returned a failed response",
             )),
         },
-        Some(other) => Err(ProviderError::Provider(format!(
-            "OpenAI websocket response ended in state `{other}`"
-        ))),
+        Some(other) => Err(ProviderError::response(
+            ResponseFault::Missing,
+            format!("OpenAI websocket response ended in state `{other}`"),
+        )),
     }
 }
 
@@ -970,8 +970,9 @@ fn parse_server_event(
     let event = event?;
     let frame = match &event {
         Event::Error(error) => Err(provider_error_from_event(error)),
-        Event::Done(done) if !done.response.is_object() => Err(ProviderError::Provider(
-            "OpenAI websocket turn ended with response.done before a terminal response body was available".to_owned(),
+        Event::Done(done) if !done.response.is_object() => Err(ProviderError::response(
+            ResponseFault::Missing,
+            "OpenAI websocket turn ended with response.done before a terminal response body was available",
         )),
         Event::Done(done) => terminal_response_result(&done.response).map(done_body),
         Event::Response { response, .. } if event.is_terminal() => {

@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 
 use super::chat::PLAN;
 use crate::completion::{FinishReason, Usage};
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault};
 use crate::json_utils::{Lenient, is_whole_object};
 use crate::message::{Source, SourceLocation};
 use crate::operation::{Block, Completion, Finish};
@@ -56,9 +56,12 @@ fn checked(index: usize) -> Result<usize, ProviderError> {
     if index < CALLS {
         Ok(index)
     } else {
-        Err(ProviderError::Response(format!(
-            "Cohere stated index {index}, past the {CALLS} parts or calls a reply may hold"
-        )))
+        Err(ProviderError::response(
+            ResponseFault::TooMuch,
+            format!(
+                "Cohere stated index {index}, past the {CALLS} parts or calls a reply may hold"
+            ),
+        ))
     }
 }
 
@@ -80,7 +83,10 @@ impl ChatEvent {
     fn index(&self) -> Result<usize, ProviderError> {
         chat::wire_index(&self.fields)
             .ok_or_else(|| {
-                ProviderError::Response(format!("Cohere `{}` names no index", self.kind()))
+                ProviderError::response(
+                    ResponseFault::Missing,
+                    format!("Cohere `{}` names no index", self.kind()),
+                )
             })
             .and_then(checked)
     }
@@ -196,15 +202,19 @@ impl ChatDecoder {
             // A late fragment must reach the writer, not reopen the plan.
             _ if index == PLAN_INDEX => PLAN,
             _ if index >= CALLS => {
-                return Err(ProviderError::Response(format!(
-                    "Cohere streamed arguments to call {}, which is not open",
-                    index - CALLS
-                )));
+                return Err(ProviderError::response(
+                    ResponseFault::OutOfOrder,
+                    format!(
+                        "Cohere streamed arguments to call {}, which is not open",
+                        index - CALLS
+                    ),
+                ));
             }
             _ => {
-                return Err(ProviderError::Response(format!(
-                    "Cohere streamed content to part {index}, which is not open"
-                )));
+                return Err(ProviderError::response(
+                    ResponseFault::OutOfOrder,
+                    format!("Cohere streamed content to part {index}, which is not open"),
+                ));
             }
         };
         let Some(text) = delta.str(key) else {
@@ -282,9 +292,10 @@ impl ChatDecoder {
             .get_mut(&index)
             .filter(|kind| !matches!(kind, Kind::Closed { .. }))
         else {
-            return Err(ProviderError::Response(format!(
-                "Cohere ended block {index}, which is not open"
-            )));
+            return Err(ProviderError::response(
+                ResponseFault::OutOfOrder,
+                format!("Cohere ended block {index}, which is not open"),
+            ));
         };
         let text = matches!(kind, Kind::Text);
         let open = std::mem::replace(kind, Kind::Closed { text });
