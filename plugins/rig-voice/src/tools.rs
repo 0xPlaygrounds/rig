@@ -300,9 +300,6 @@ pub fn call(world: &mut World, by: Entity, name: &str, arguments: &Value) -> Str
                 },
                 None => agent,
             };
-            if by == agent && matches!(name, "send_prompt" | "stop_turn") {
-                return "That agent is you.".into();
-            }
             let who = roster::who(world, agent);
             let result = if name == "send_prompt" {
                 let prompt = arguments
