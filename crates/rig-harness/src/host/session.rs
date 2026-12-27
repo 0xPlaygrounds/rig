@@ -528,20 +528,20 @@ fn relist(stores: &StoreOpener, store: &dyn Store, session: &Session) {
 /// delete of it:
 /// refused for the running session (`running`), a session that is not
 /// there and one another rig runs.
-fn hold_stopped(running: &SessionDir, dir: &SessionDir) -> Result<SessionLock, String> {
+fn hold_stopped(running: &SessionDir, dir: &SessionDir) -> io::Result<SessionLock> {
+    use io::{Error, ErrorKind};
+    let missing = || Error::new(ErrorKind::NotFound, "there is no such session");
     if dir.path() == running.path() {
-        return Err("it is this session".to_owned());
+        return Err(Error::new(ErrorKind::InvalidInput, "it is this session"));
     }
     if !dir.path().is_dir() {
-        return Err("there is no such session".to_owned());
+        return Err(missing());
     }
     match dir.hold_existing() {
         Ok(Some(lock)) => Ok(lock),
-        Ok(None) => Err("another rig runs it".to_owned()),
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => {
-            Err("there is no such session".to_owned())
-        }
-        Err(failure) => Err(failure.to_string()),
+        Ok(None) => Err(Error::new(ErrorKind::ResourceBusy, "another rig runs it")),
+        Err(failure) if failure.kind() == ErrorKind::NotFound => Err(missing()),
+        Err(failure) => Err(failure),
     }
 }
 
@@ -561,7 +561,7 @@ fn hold_stopped(running: &SessionDir, dir: &SessionDir) -> Result<SessionLock, S
 /// fn redact(
 ///     other: SessionId,
 ///     (home, stores, paths): (Res<RigHome>, Res<StoreOpener>, Res<SessionPaths>),
-/// ) -> Result<(), String> {
+/// ) -> Result<(), rig_harness::rig_memory::SessionError> {
 ///     let redact = Strings(|text: &mut String| {
 ///         let hit = text.contains("sk-123");
 ///         if hit {
@@ -576,24 +576,29 @@ fn hold_stopped(running: &SessionDir, dir: &SessionDir) -> Result<SessionLock, S
 ///
 /// # Errors
 ///
-/// When `dir` is the running session or another rig runs it, when its
-/// store does not open or its session cannot be read (nothing written), or
-/// when a write fails.
+/// When `dir` is the running session
+/// ([`InvalidInput`](io::ErrorKind::InvalidInput)) or another rig runs it
+/// ([`ResourceBusy`](io::ErrorKind::ResourceBusy)), when its store does not
+/// open or its session cannot be read (nothing written), or when a write
+/// fails.
 pub fn rewrite_stopped(
     stores: &StoreOpener,
     running: &SessionDir,
     dir: &SessionDir,
     by: Author,
     with: &dyn Rewrite,
-) -> Result<Rewritten, String> {
+) -> Result<Rewritten, SessionError> {
     let _held = hold_stopped(running, dir)?;
-    let store = stores.open(dir).map_err(|failure| failure.to_string())?;
-    let rewritten = rewrite(&*store, by, with).map_err(|failure| failure.to_string())?;
+    let store = stores.open(dir)?;
+    let rewritten = rewrite(&*store, by, with)?;
     let scratch = DirFiles::new(dir.path());
     map_spill(&scratch, with)
         .and_then(|()| map_name(dir, with))
         .and_then(|_| rewrite_file(&scratch, LOG, with))
-        .map_err(|failure| format!("rewriting its scratch files failed: {failure}"))?;
+        .map_err(|failure| {
+            let why = format!("rewriting its scratch files failed: {failure}");
+            io::Error::new(failure.kind(), why)
+        })?;
     match Session::read(&*store) {
         Ok(session) => relist(stores, &*store, &session),
         Err(failure) => warn!("could not read a rewritten session to list it: {failure}"),
@@ -654,12 +659,12 @@ fn delete_session(
 ) {
     let home = RigHome::resolve(home.as_deref());
     let session = home.session(&delete.0);
-    let done = hold_stopped(&paths, &session).and_then(|lock| {
-        lock.dir()
-            .mark_deleting()
-            .map_err(|failure| failure.to_string())?;
-        finish_delete(lock, &stores).map_err(|failure| failure.to_string())
-    });
+    let done = hold_stopped(&paths, &session)
+        .map_err(SessionError::from)
+        .and_then(|lock| {
+            lock.dir().mark_deleting()?;
+            finish_delete(lock, &stores)
+        });
     match done {
         Ok(()) => {
             deleted.write(SessionDeleted(delete.0.clone()));

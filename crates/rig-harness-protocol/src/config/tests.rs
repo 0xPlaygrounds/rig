@@ -27,7 +27,7 @@ fn defaults() -> Vec<String> {
 #[test]
 fn a_home_without_plugins_runs_the_built_in_defaults() {
     let chosen = plugins(&file("/home/.rig/settings.toml", "[tui]\n"));
-    assert_eq!(chosen.map(|chosen| chosen.on), Ok(defaults()));
+    assert_eq!(chosen.ok().map(|chosen| chosen.on), Some(defaults()));
 }
 
 #[test]
@@ -207,7 +207,7 @@ fn an_edit_replaces_a_symlinked_file_where_it_points() {
     let edited = edit(&home.join("settings.toml"), |file| {
         Ok::<_, Error>((set_on(&mut file.document, BUDGET, true, false), ()))
     });
-    assert_eq!(edited, Ok((true, ())));
+    assert!(matches!(edited, Ok((true, ()))), "{edited:?}");
     let written = std::fs::read_to_string(home.join("settings.toml")).unwrap_or_default();
     assert!(
         written.starts_with("# mine\n") && written.contains(BUDGET),
@@ -284,7 +284,7 @@ fn a_private_settings_file_is_never_staged_readable() {
         (watcher.join().ok().flatten(), edits)
     });
     assert!(
-        edits.iter().all(|edit| *edit == Ok((true, ()))),
+        edits.iter().all(|edit| matches!(edit, Ok((true, ())))),
         "{edits:?}"
     );
     assert_eq!(open, None, "staged readable by others");
@@ -302,7 +302,7 @@ fn a_private_settings_file_is_never_staged_readable() {
             .iter()
             .all(|staged| symlink(&outside, staged).is_ok())
     );
-    assert_eq!(set_key(&path, -1), Ok((true, ())));
+    assert!(matches!(set_key(&path, -1), Ok((true, ()))));
     assert_eq!(std::fs::read_to_string(&outside).ok().as_deref(), Some(""));
     assert_eq!(mode(&path).ok(), Some(0o600));
     let left = staged
@@ -316,7 +316,7 @@ fn a_private_settings_file_is_never_staged_readable() {
     );
 
     let fresh = dir.join("fresh.toml");
-    assert_eq!(set_key(&fresh, 1), Ok((true, ())));
+    assert!(matches!(set_key(&fresh, 1), Ok((true, ()))));
     assert_eq!(mode(&fresh).ok(), Some(0o600));
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -352,7 +352,7 @@ fn an_edit_keeps_the_files_group() {
     });
     let gid = std::fs::metadata(&path).map(|meta| meta.gid()).ok();
     std::fs::remove_dir_all(&dir).ok();
-    assert_eq!(edited, Ok((true, ())));
+    assert!(matches!(edited, Ok((true, ()))), "{edited:?}");
     assert_eq!(gid, Some(other));
 }
 
@@ -390,7 +390,7 @@ fn an_edit_makes_a_dangling_link_target_and_keeps_the_link() {
         let edited = edit(&path, |file| {
             Ok::<_, Error>((set_on(&mut file.document, BUDGET, true, false), ()))
         });
-        assert_eq!(edited, Ok((true, ())), "{kind}");
+        assert!(matches!(edited, Ok((true, ()))), "{kind}: {edited:?}");
         assert!(std::fs::read_link(&path).is_ok(), "{kind}: still a link");
         let written = std::fs::read_to_string(&target).unwrap_or_default();
         assert!(written.contains(BUDGET), "{kind}: {written}");
@@ -465,7 +465,7 @@ fn turning_several_plugins_writes_all_of_them_or_nothing() {
         let changes = [(BUDGET, true), ("rig_basics::welcome::WelcomePlugin", true)];
         turn(file, &changes).map(|changed| (changed, ()))
     });
-    assert_eq!(turned, Ok((true, ())));
+    assert!(matches!(turned, Ok((true, ()))), "{turned:?}");
     let chosen = SettingsFile::read(&path).and_then(|file| plugins(&file));
     let on = chosen.map(|chosen| chosen.on).unwrap_or_default();
     assert!(

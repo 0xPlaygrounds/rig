@@ -85,11 +85,38 @@ pub fn run(mut app: App) -> AppExit {
     }
 }
 
+/// Why a build cannot be run ([`report`]).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BuildRefused {
+    /// The launcher cannot take a plugin's command, such as `build`.
+    #[error("{plugin}: {why}")]
+    Command {
+        /// The plugin, as an error names it.
+        plugin: String,
+        /// What is wrong with the command.
+        why: String,
+    },
+    /// Two plugins add one command.
+    #[error("plugins {} both add the command `{command}`", .plugins.join(" and "))]
+    SameCommand {
+        /// The plugins, as an error names them.
+        plugins: [String; 2],
+        /// The command.
+        command: &'static str,
+    },
+    /// A start would refuse the user's settings.
+    #[error("{problems}")]
+    Settings {
+        /// What is wrong with them, on one line.
+        problems: String,
+    },
+}
+
 /// What the plugins of the built app `world` add to the command line, and
 /// their [`stage_conflicts`](crate::stage_conflicts), or why the build
 /// cannot be run: two plugins adding one command, a command the launcher
 /// cannot take, such as `build`, or settings a start would refuse.
-pub fn report(world: &mut World) -> Result<AgentDescription, String> {
+pub fn report(world: &mut World) -> Result<AgentDescription, BuildRefused> {
     let fronts = declared::<Front>(world);
     let mut described = AgentDescription::default();
     let mut owners = std::collections::HashMap::new();
@@ -98,15 +125,14 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
             continue;
         };
         if let Some(why) = command_refusal(command) {
-            return Err(format!("{}: {why}", plugin_of(world, *entity)));
+            let plugin = plugin_of(world, *entity);
+            return Err(BuildRefused::Command { plugin, why });
         }
         if let Some(other) = owners.insert(command.name, *entity) {
-            return Err(format!(
-                "plugins {} and {} both add the command `{}`",
-                plugin_of(world, other),
-                plugin_of(world, *entity),
-                command.name
-            ));
+            return Err(BuildRefused::SameCommand {
+                plugins: [other, *entity].map(|entity| plugin_of(world, entity)),
+                command: command.name,
+            });
         }
         described.commands.push(DescribedCommand {
             name: command.name.to_owned(),
@@ -131,8 +157,8 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
         })
         .collect();
     described.conflicts = crate::load::stage_conflicts(world);
-    if let Some(refusal) = world.get_resource::<Settings>().and_then(Settings::refusal) {
-        return Err(refusal);
+    if let Some(problems) = world.get_resource::<Settings>().and_then(Settings::refusal) {
+        return Err(BuildRefused::Settings { problems });
     }
     Ok(described)
 }
