@@ -74,6 +74,15 @@ fn each_settings_event_can_be_triggered_by_reflection() {
     }
 }
 
+#[test]
+fn a_session_keeps_fast_mode_only_while_it_is_on() {
+    let kept = |on| serde_json::to_value(FastSetting(on)).ok();
+    assert_eq!(kept(false), Some(serde_json::Value::Null));
+    assert_eq!(kept(true), Some(serde_json::json!(true)));
+    let read = serde_json::from_value::<FastSetting>(serde_json::json!(true)).ok();
+    assert_eq!(read, Some(FastSetting(true)));
+}
+
 /// A model's handler whose route refuses every reasoning setting.
 struct RefusesReasoning(ErasedHandler);
 

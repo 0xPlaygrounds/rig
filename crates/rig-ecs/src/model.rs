@@ -222,7 +222,12 @@ pub struct CacheSetting(pub Option<CacheRetention>);
 )]
 #[component(immutable)]
 #[reflect(opaque, Component, Saved, Default, Clone, Serialize, Deserialize)]
-pub struct FastSetting(pub bool);
+pub struct FastSetting(#[serde(serialize_with = "true_or_null")] pub bool);
+
+/// Off is the default, and like every other setting's not kept in a session.
+fn true_or_null<S: serde::Serializer>(on: &bool, serializer: S) -> Result<S::Ok, S::Error> {
+    on.then_some(true).serialize(serializer)
+}
 
 /// A text that turns fast mode neither on nor off.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
