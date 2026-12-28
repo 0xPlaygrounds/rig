@@ -1527,6 +1527,163 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
     }
 }
 
+/// Holds each message of an agent, once in an app, as a review nobody made yet.
+fn hold_reports(
+    messages: Query<(Entity, &Incoming), ReadyToStart>,
+    mut held: Local<HashSet<Entity>>,
+    mut commands: Commands,
+) {
+    for (message, incoming) in &messages {
+        if incoming.author.from.is_some() && held.insert(message) {
+            commands.spawn(HoldOf(message));
+        }
+    }
+}
+
+/// A report a gate holds as the app quits is held again after the restart,
+/// told once when it is let go, and asks no model for anything before.
+#[test]
+fn a_report_held_at_exit_is_judged_again_and_told_once() {
+    let store = MemoryStore::default();
+    let start = |model: &Model<MockScript, MockRuntime>| {
+        Session::with(&store, Some(model), |app| {
+            app.init_resource::<AnswerInPlace>()
+                .add_systems(AgentPass, hold_or_answer.in_set(Stage::Gate))
+                .add_systems(AgentPass, hold_reports.in_set(Stage::Gate));
+        })
+    };
+    let mut session = start(&silent_model());
+    session.commit_user("Find a name.");
+    let child = session.task("ta");
+    let from = session.app.world().get::<AgentId>(child).cloned();
+    let from = from.unwrap_or_default();
+    session.advance();
+    // The brief is a message of an agent too.
+    session.release::<Incoming>(child);
+    session.advance();
+    session.answer(child);
+    let parent = session.parent;
+    let reports = |session: &mut Session, parent| {
+        let held = reports_held(session.app.world_mut(), parent, &from, "ta");
+        (held, session.awaiting_len(parent))
+    };
+    assert_eq!(reports(&mut session, parent), (1, 1), "held, and owed");
+    session.quit();
+    drop(session);
+
+    let model = Model::from_stream_turns([reply("Noted.")]);
+    let mut session = Session::with(&store, None, |app| {
+        app.add_systems(AgentPass, hold_reports.in_set(Stage::Gate));
+    });
+    let parent = session.parent;
+    session.answer_by(parent, &model);
+    session.advance();
+    let world = session.app.world_mut();
+    let mut holds = world.query::<&HoldOf>();
+    assert_eq!(holds.iter(world).count(), 1, "the gate sees it again");
+    assert_eq!(reports(&mut session, parent), (1, 1), "still owed");
+    assert_eq!(model.request_count(), 0);
+    session.release::<Incoming>(parent);
+    session.until(|world| model.request_count() > 0 && world.get::<ActiveTurn>(parent).is_none());
+    session.advance();
+    assert_eq!(
+        reports(&mut session, parent),
+        (1, 0),
+        "told once, and settled"
+    );
+    assert_eq!(model.request_count(), 1);
+}
+
+/// A report on its way to a subagent that waits for it, held as the app
+/// crashes or quits: once it is let go or taken over after the restart, the
+/// subagent goes on, and each report reaches the parent once.
+#[test]
+fn a_report_held_across_a_restart_leaves_no_subagent_waiting() {
+    for (stopped, crash) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("stopped: {stopped}, crash: {crash}");
+        let store = MemoryStore::default();
+        let mut session = Session::scripted_on(&store);
+        session.commit_user("Find a name.");
+        let (b, a) = (session.task("tb"), session.task("ta"));
+        let said = session.msg(a, b, "m1", "Hi.");
+        assert!(said.contains("in the background"), "{said}");
+        session.answer(a);
+        let on_b = |world: &World, a, b| matches!(world.get::<Lifecycle>(a), Some(Lifecycle::WaitingOn(on)) if *on == b);
+        assert!(on_b(session.app.world(), a, b), "{case}");
+        session
+            .app
+            .add_systems(AgentPass, hold_reports.in_set(Stage::Gate));
+        if stopped {
+            session.app.world_mut().trigger(StopTurn::new(b));
+            session.advance();
+        } else {
+            session.answer(b);
+        }
+        let id = |session: &Session, agent| {
+            let id = session.app.world().get::<AgentId>(agent).cloned();
+            id.unwrap_or_default()
+        };
+        let ids = [id(&session, a), id(&session, b)];
+        if !crash {
+            session.quit();
+        }
+        drop(session);
+
+        let mut session = Session::with(&store, None, |app| {
+            app.init_resource::<AnswerInPlace>().add_systems(
+                AgentPass,
+                (hold_or_answer, hold_reports).in_set(Stage::Gate),
+            );
+        });
+        session.advance();
+        let parent = session.parent;
+        let world = session.app.world_mut();
+        let mut agents = world.query::<(Entity, &AgentId)>();
+        let found = ids.each_ref().map(|id| {
+            let mut agents = agents.iter(world);
+            agents
+                .find(|(_, known)| *known == id)
+                .map(|(agent, _)| agent)
+        });
+        let [Some(a), Some(_)] = found else {
+            assert!(found.iter().all(Option::is_some), "{case} {found:?}");
+            return;
+        };
+        if !stopped {
+            // A gate that takes the answer: none will come.
+            let mut held =
+                world.query_filtered::<(&ForAgent, &Incoming, &mut Decision), Without<Outcome>>();
+            let mut taken = 0;
+            for (to, message, mut decision) in held.iter_mut(world) {
+                if to.0 == a && message.author.from.is_some() {
+                    decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
+                    taken += 1;
+                }
+            }
+            assert_eq!(taken, 1, "{case}");
+        }
+        for _ in 0..3 {
+            session.release::<Incoming>(a);
+            session.advance();
+        }
+        let step = session.app.world().get::<Lifecycle>(a);
+        assert!(
+            !matches!(step, Some(Lifecycle::WaitingOn(_))),
+            "{case} {step:?}"
+        );
+        assert_eq!(session.awaiting_len(a), 0, "{case}");
+        for _ in 0..3 {
+            session.release::<Incoming>(parent);
+            session.advance();
+        }
+        let world = session.app.world_mut();
+        let told = [(&ids[0], "ta"), (&ids[1], "tb")]
+            .map(|(from, request)| reports_held(world, parent, from, request));
+        assert_eq!(told, [1, 1], "{case}");
+        assert_eq!(session.awaiting_len(parent), 0, "{case}");
+    }
+}
+
 #[test]
 fn a_restored_subagent_turn_a_plugin_stops_reports_as_a_note() {
     let store = MemoryStore::default();

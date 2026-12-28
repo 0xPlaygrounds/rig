@@ -1820,3 +1820,190 @@ fn streamed_arguments_that_are_a_json_string_are_redacted_as_it_reads() {
         );
     }
 }
+
+/// What [`judge`] does, and the messages of plugins it was offered.
+#[derive(Resource, Default)]
+struct Judge {
+    refuse: bool,
+    offered: Vec<String>,
+}
+
+/// A gate that holds each message a plugin sent once, or refuses it.
+fn judge(
+    mut messages: Query<(Entity, &Incoming, &mut Decision), (IncomingMessages, ReadyToStart)>,
+    mut judge: ResMut<Judge>,
+    mut known: Local<std::collections::HashSet<Entity>>,
+    mut commands: Commands,
+) {
+    for (message, incoming, mut decision) in &mut messages {
+        let watched = matches!(incoming.author.kind, AuthorKind::Plugin(_));
+        if !watched || !known.insert(message) {
+            continue;
+        }
+        judge.offered.push(format!("{:?}", incoming.parts));
+        if judge.refuse {
+            decision.decide(Decider::plugin("judge"), Outcome::custom("refused"));
+        } else {
+            commands.spawn(HoldOf(message));
+        }
+    }
+}
+
+/// The session in `store` with the plugin behind [`judge`], and its agent.
+fn judged(store: &MemoryStore, refuse: bool) -> Option<(App, Entity)> {
+    let (mut app, _) = app_on(store);
+    app.add_plugins((AgentPlugin, SessionLogPlugin, RedactPlugin))
+        .insert_resource(Judge {
+            refuse,
+            ..Judge::default()
+        })
+        .add_systems(AgentPass, judge.in_set(Stage::Gate));
+    app.finish();
+    app.update();
+    let agent = rig_harness_test_support::first_agent(app.world_mut())?;
+    Some((app, agent))
+}
+
+/// Every byte in the logs of `store`.
+fn logged(store: &MemoryStore) -> String {
+    let logs = store.logs().unwrap_or_default();
+    let logs = logs.iter().filter_map(|log| store.read_log(log).ok());
+    String::from_utf8_lossy(&logs.flatten().collect::<Vec<u8>>()).into_owned()
+}
+
+fn messages_of(app: &App, agent: Entity) -> String {
+    let conversation = app.world().get::<Conversation>(agent);
+    format!("{:?}", conversation.map(|it| it.messages().to_vec()))
+}
+
+/// A message no one approved is redacted before it is kept for a restart,
+/// each time it is, so no version of it in a log holds a secret.
+#[test]
+fn a_held_message_is_kept_redacted_and_comes_back_so() {
+    let raw = ["hunter2hunter2", "attached12345678", "abcdefgh12345678"];
+    let store = MemoryStore::default();
+    let (mut app, agent) = need!(judged(&store, false));
+    let mut held = Incoming::new("watch-G DB_PASSWORD=hunter2hunter2", DeliveryMode::Steer)
+        .with_author(Author::plugin("watch"));
+    held.parts.push(MessagePart::Attachment(Attachment {
+        label: "notes".to_owned(),
+        content: UserContent::text("file-G TOKEN=attached12345678"),
+    }));
+    let held = app.world_mut().spawn((held, ForAgent(agent))).id();
+    app.update();
+    let first = logged(&store);
+    app.add_systems(
+        AgentPass,
+        (move |mut messages: Query<&mut Incoming>, mut done: Local<bool>| {
+            if !std::mem::replace(&mut *done, true)
+                && let Ok(mut message) = messages.get_mut(held)
+            {
+                let text = "edit-G GITHUB_TOKEN=abcdefgh12345678".to_owned();
+                message.parts.push(MessagePart::Text(text));
+            }
+        })
+        .in_set(Stage::Gate),
+    );
+    // Gate runs again only once something moved.
+    let note = Deliver::new(agent, "note-G", DeliveryMode::Inform);
+    app.world_mut().trigger(note);
+    app.update();
+    app.update();
+    let second = logged(&store);
+    drop(app);
+    for (log, labels) in [
+        (&first, &["watch-G", "file-G"][..]),
+        (&second, &["watch-G", "file-G", "edit-G"][..]),
+    ] {
+        assert!(labels.iter().all(|label| log.contains(label)), "{log}");
+        assert!(log.contains("‹SECRET_"), "{log}");
+        assert!(!raw.iter().any(|raw| log.contains(raw)), "{log}");
+    }
+
+    let model = Model::from_stream_turns([reply("done")]);
+    let (mut app, agent) = need!(judged(&store, false));
+    let connection = need!(rig_harness_test_support::connect(&model));
+    app.world_mut().entity_mut(agent).insert(connection);
+    app.update();
+    assert_eq!(model.request_count(), 0, "no one approved it");
+    let mut holds = app.world_mut().query_filtered::<Entity, With<HoldOf>>();
+    let holds: Vec<Entity> = holds.iter(app.world()).collect();
+    assert_eq!(holds.len(), 1);
+    for hold in holds {
+        app.world_mut().despawn(hold);
+    }
+    for _ in 0..200 {
+        app.update();
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        if app.world().get::<ActiveTurn>(agent).is_none() && model.request_count() > 0 {
+            break;
+        }
+    }
+    let offered = &app.world().resource::<Judge>().offered;
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    assert_eq!(model.request_count(), 1);
+    let sent = format!("{:?}", model.requests());
+    for read in [&offered.concat(), &sent] {
+        let labels = ["watch-G", "file-G", "edit-G", "‹SECRET_"];
+        assert!(labels.iter().all(|label| read.contains(label)), "{read}");
+        assert!(!raw.iter().any(|raw| read.contains(raw)), "{read}");
+    }
+    assert!(!raw.iter().any(|raw| logged(&store).contains(raw)));
+}
+
+/// What the exit itself sends is redacted before it is kept too, and what
+/// a plugin sent is judged after the restart, not let through by the exit.
+#[test]
+fn what_is_sent_as_the_app_quits_is_kept_redacted_and_judged_later() {
+    let store = MemoryStore::default();
+    let (mut app, agent) = need!(judged(&store, false));
+    let hold = rig_harness_test_support::hold_turn_calls;
+    app.add_systems(AgentPass, hold.in_set(Stage::Gate));
+    let begin = Deliver::new(agent, "begin-H", DeliveryMode::Steer);
+    app.world_mut().trigger(begin);
+    app.update();
+    assert!(app.world().get::<ActiveTurn>(agent).is_some());
+    let watch = || Author::plugin("watch");
+    let held = Incoming::new("held-H", DeliveryMode::AfterCalls).with_author(watch());
+    app.world_mut().spawn((held, ForAgent(agent)));
+    app.update();
+    app.update();
+    app.add_observer(
+        move |settled: On<Add<Settled>>,
+              turns: Query<(), With<TurnOutcome>>,
+              mut commands: Commands| {
+            if turns.contains(settled.entity) {
+                let report = "report-H TOKEN=lateexit123456";
+                let report = Incoming::new(report, DeliveryMode::Inform).with_author(watch());
+                commands.spawn((report, ForAgent(agent)));
+            }
+        },
+    )
+    .add_systems(
+        PostUpdate,
+        move |mut commands: Commands, mut exits: MessageWriter<AppExit>| {
+            let draft = "draft-H DB_PASSWORD=earlyexit123456";
+            commands.trigger(Deliver::new(agent, draft, DeliveryMode::Steer));
+            exits.write(AppExit::Success);
+        },
+    );
+    app.update();
+    drop(app);
+    let raw = ["earlyexit123456", "lateexit123456"];
+    let log = logged(&store);
+    assert!(!raw.iter().any(|raw| log.contains(raw)), "{log}");
+
+    let (mut app, agent) = need!(judged(&store, true));
+    app.update();
+    app.update();
+    let offered = &app.world().resource::<Judge>().offered;
+    let count = |text: &str| offered.iter().filter(|it| it.contains(text)).count();
+    assert_eq!(count("held-H"), 1, "{offered:?}");
+    assert!(count("report-H") <= 1 && !offered.concat().contains("lateexit"));
+    let said = messages_of(&app, agent);
+    assert!(said.contains("begin-H"), "{said}");
+    for text in ["held-H", "report-H", "draft-H"] {
+        assert!(!said.contains(text), "{said}");
+    }
+    assert!(!raw.iter().any(|raw| logged(&store).contains(raw)));
+}
