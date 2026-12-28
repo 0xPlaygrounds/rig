@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use rig_core::completion::CompletionRequest;
+use rig_core::conversation::Conversation;
 use rig_core::message::Message;
 
 use super::LAWS;
@@ -84,13 +85,30 @@ fn a_law_goes_off_on_a_run_that_breaks_it() {
         facts,
         ..Timeline::default()
     };
+    let again = spawned(TWO, Kind::Message, "m1;");
+    let back = Fact::Started {
+        id: TWO,
+        turn: None,
+        restored: true,
+        against: Vec::new(),
+    };
     let said = Fact::Said {
         word: "m1;".to_owned(),
         to: "main".to_owned(),
         mode: Mode::Steer,
     };
     let message = spawned(ONE, Kind::Message, "m1;");
+    let held = || vec![said.clone(), message.clone(), Fact::Frame { epoch: 1 }];
+    // It was held as the app crashed, and is nowhere afterwards.
+    let lost = [held(), vec![Fact::Gone { exit: false }]].concat();
+    // Or it comes back started, and into the conversation.
+    let mut unasked = facts([lost.clone(), vec![again, back]].concat());
+    let mut log = Conversation::new();
+    log.push(Message::user("m1;"));
+    unasked.agents = vec![("main".to_owned(), log)];
     let broken = [
+        ("no message is lost", facts(lost)),
+        ("a restart lets no message", unasked),
         (
             "an effect runs once",
             facts(vec![started(), settled(""), ran()]),

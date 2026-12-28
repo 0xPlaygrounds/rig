@@ -253,6 +253,8 @@ impl Deed {
         Self::Answer,
         Self::Hold(1),
         Self::Hold(3),
+        // Longer than most of a case, so the app ends while it lasts.
+        Self::Hold(40),
         Self::Ask,
         Self::Reroute,
         Self::Again,
