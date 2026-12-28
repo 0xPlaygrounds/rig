@@ -1,0 +1,18 @@
+diff --git a/crates/rig-ecs/src/turn.rs b/crates/rig-ecs/src/turn.rs
+index 38864dc1a..53e40dfb6 100644
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -2392,12 +2392,7 @@ pub(crate) fn report_detached(
+             .collect::<Vec<_>>()
+             .join(", ");
+         let text = format!("Background call {ids} (`{name}`) {how}:");
+-        let mode = if cancelled {
+-            DeliveryMode::Inform
+-        } else {
+-            DeliveryMode::AfterCalls
+-        };
+-        let mut message = Incoming::new(text, mode)
++        let mut message = Incoming::new(text, DeliveryMode::AfterCalls)
+             .with_author(Author::rig().titled(name))
+             .literal();
+         if let Some(result) = result {

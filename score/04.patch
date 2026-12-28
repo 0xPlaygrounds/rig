@@ -1,0 +1,24 @@
+diff --git a/crates/rig-ecs/src/inbox.rs b/crates/rig-ecs/src/inbox.rs
+index 94cfb5a10..58066d17a 100644
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -532,6 +532,7 @@ pub(crate) fn carry_on_accepted(
+ #[derive(SystemParam)]
+ pub(crate) struct Inboxes<'w, 's> {
+     work: Query<'w, 's, &'static AgentWork>,
++    reports: Query<'w, 's, (), With<BackgroundResult>>,
+     accepted: Query<
+         'w,
+         's,
+@@ -590,8 +591,9 @@ impl Inboxes<'_, '_> {
+ 
+     /// Whether a message leaves the calls of `agent`'s reply behind.
+     pub(crate) fn interrupts(&self, agent: Entity) -> bool {
+-        self.pending(agent)
+-            .any(|(_, _, message)| message.mode == DeliveryMode::Steer)
++        self.pending(agent).any(|(entity, _, message)| {
++            message.mode == DeliveryMode::Steer && !self.reports.contains(entity)
++        })
+     }
+ 
+     /// What joins the turn carries it on before anything queued. Inform

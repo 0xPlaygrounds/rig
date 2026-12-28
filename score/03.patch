@@ -1,0 +1,15 @@
+diff --git a/crates/rig-ecs/src/inbox.rs b/crates/rig-ecs/src/inbox.rs
+index 94cfb5a10..b76f71701 100644
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -606,8 +606,9 @@ impl Inboxes<'_, '_> {
+         if !joins && !has(|mode| mode == DeliveryMode::Queue) {
+             return None;
+         }
++        let steer = has(|mode| mode == DeliveryMode::Steer);
+         Some(waiting.into_iter().filter_map(move |(entity, _, message)| {
+-            (!joins || message.mode != DeliveryMode::Queue).then_some((entity, message))
++            (!steer || message.mode != DeliveryMode::Queue).then_some((entity, message))
+         }))
+     }
+ }

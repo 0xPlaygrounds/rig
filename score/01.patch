@@ -1,0 +1,14 @@
+diff --git a/crates/rig-ecs/src/inbox.rs b/crates/rig-ecs/src/inbox.rs
+index 94cfb5a10..9469c1db7 100644
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -466,7 +466,8 @@ pub(crate) fn accept(
+         // An `Inform` message alone cannot start a turn.
+         let joins = starting.get(&agent).copied();
+         let turn = joins.or_else(|| {
+-            (message.mode != DeliveryMode::Inform).then(|| commands.spawn(TurnOf(agent)).id())
++            matches!(message.mode, DeliveryMode::Steer | DeliveryMode::Queue)
++                .then(|| commands.spawn(TurnOf(agent)).id())
+         });
+         commands.entity(entity).try_insert(Started { at });
+         deliver(
