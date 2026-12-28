@@ -7,6 +7,7 @@ use super::*;
 use crate::agent::ActiveTurn;
 use crate::fork::{AgentForked, ForkAgent};
 use crate::inbox::Attachment;
+use crate::session_log::Retire;
 use crate::spawn::spawn_root;
 use crate::stage::IncomingMessages;
 use crate::test_support::find_agent;
@@ -574,4 +575,72 @@ fn a_waiting_message_has_one_copy_in_the_log() {
     let id = held.first().map(|(id, _)| *id).unwrap_or_default();
     let accepted = (id, "rig.inbox".to_owned());
     assert_eq!(copies.get(1..), Some(&[accepted][..]), "{copies:?}");
+}
+
+/// Stops the turn of an agent as it accepts the message `once`, in the same
+/// pass, and holds what the turn left until [`release`].
+fn stop_and_keep(app: &mut App) {
+    app.add_observer(
+        |started: On<Add<Started>>,
+         messages: Query<(&Incoming, &ForAgent)>,
+         mut commands: Commands| {
+            if let Ok((message, &ForAgent(agent))) = messages.get(started.entity)
+                && message.text() == "once"
+            {
+                commands.trigger(StopTurn::new(agent));
+            }
+        },
+    )
+    .add_systems(
+        AgentPass,
+        (|left: Query<Entity, Added<Unsent>>, mut commands: Commands| {
+            for message in &left {
+                commands.spawn(HoldOf(message));
+            }
+        })
+        .in_set(Stage::Gate),
+    );
+}
+
+/// A message is accepted from the moment it is: one whose turn ends in that
+/// very frame, and that a plugin keeps until another turn runs, goes into
+/// that turn and not back to the input.
+#[test]
+fn a_message_accepted_as_its_turn_ends_goes_into_the_next_turn() {
+    let store = MemoryStore::default();
+    let mut app = start(&store, &answers(0), &[Rule::Hold("once")]);
+    let agent = need!(first_agent(&mut app));
+    stall(&mut app, agent, "begin");
+    let queued = ("once", DeliveryMode::Queue);
+    let message = send(&mut app, agent, queued, Author::user());
+    settle(&mut app);
+    stop_and_keep(&mut app);
+    release(&mut app);
+    let world = app.world();
+    assert!(world.get::<ActiveTurn>(agent).is_none(), "it ended");
+    assert!(world.get::<Unsent>(message).is_some() && world.get::<Holds>(message).is_some());
+    stall(&mut app, agent, "next");
+    release(&mut app);
+    settle(&mut app);
+    assert!(recalled(&app).is_empty(), "{:?}", recalled(&app));
+    let world = app.world();
+    assert!(world.get::<Unsent>(message).is_none() && world.get::<Outcome>(message).is_none());
+    let kinds: Vec<_> = copies(&store, "once").into_iter().map(|it| it.1).collect();
+    assert_eq!(kinds, ["rig.inbox.held", "rig.inbox"]);
+}
+
+/// What waits for an agent goes with it when it is retired.
+#[test]
+fn a_message_held_for_a_retired_agent_does_not_come_back() {
+    let store = MemoryStore::default();
+    let mut app = start(&store, &answers(0), &[Rule::Hold("gone")]);
+    let agent = spawn_root(app.world_mut(), ()).id();
+    say_pair(&mut app, agent, "history");
+    send(&mut app, agent, ("gone", DeliveryMode::Steer), watch());
+    settle(&mut app);
+    assert_eq!(copies(&store, "gone").len(), 1);
+    app.world_mut().trigger(Retire { entity: agent });
+    settle(&mut app);
+    drop(app);
+    assert_quiet(&store, "gone");
 }
