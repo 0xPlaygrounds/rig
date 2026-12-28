@@ -100,8 +100,8 @@ all of this.
 - Memory is the proportional set size of the process tree. With software
   drawing it includes what would be on the GPU.
 - The typing test of the last 60 items ended at the 58th letter of each run:
-  Servo's text box did not break a word wider than itself. The interface has a
-  rule for it since, as well as a steady order of agents, neither of which is
-  in these numbers.
+  Servo's text box did not break a word wider than itself. Since then the
+  interface breaks such words and grows its box, and lists agents in a steady
+  order. Neither is in these numbers.
 - One machine, one day, scripted words at an even pace. Not measured: input
   methods, high-DPI screens, Wayland, macOS, screen readers, hours of use.

@@ -121,7 +121,7 @@ impl Agents<'_, '_> {
                 (order, agent)
             })
             .collect();
-        agents.sort_by(|a, b| a.0.cmp(&b.0));
+        agents.sort_by_key(|(order, _)| *order);
         agents.into_iter().map(|(_, agent)| agent).collect()
     }
 

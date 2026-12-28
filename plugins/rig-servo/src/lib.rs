@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 use bevy_ecs::prelude::Resource;
 use rig_harness::prelude::*;
+use rig_harness::roster::RosterPlugin;
 use serde::Deserialize;
 
 /// The Servo window's name as a front, and its option.
@@ -48,6 +49,11 @@ impl Plugin for ServoPlugin {
     fn build(&self, app: &mut App) {
         app.add_setting::<ServoSettings>("servo")
             .add_front(Front::new(FRONT).on_flag(FRONT, "Show Rig in a window drawn by Servo"));
+        let ours = |run: &Invoked| run.args.has_flag(FRONT);
+        if app.world().get_resource().is_some_and(ours) {
+            // The numbers the page lists the agents by, kept with the session.
+            app.ensure_plugin(RosterPlugin);
+        }
     }
 
     fn finish(&self, app: &mut App) {

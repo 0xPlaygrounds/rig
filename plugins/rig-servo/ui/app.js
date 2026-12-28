@@ -36,7 +36,7 @@ function follow(change) {
 // --- what Rig says
 
 const hear = {
-  hello({ draft }) { input.value = draft },
+  hello({ draft }) { input.value = draft; fit() },
   agents(message) {
     ({ shown, agents } = message)
     $('agents').replaceChildren(...agents.map(({ id, name, status, busy, parent, model }, i) => {
@@ -72,13 +72,22 @@ const hear = {
 const show = i => { if (agents[i]) rig.send({ t: 'show', agent: agents[i].id }) }
 const stop = () => { if (shown) rig.send({ t: 'stop', agent: shown }) }
 
-input.oninput = () => rig.send({ t: 'draft', text: input.value })
+/** Keeps what is typed in sight: Servo breaks no word in a text box by itself. */
+function fit() {
+  const { value } = input
+  input.classList.toggle('long', /\S{50}/.test(value))
+  input.style.height = ''
+  if (value.length > 100 || value.includes('\n')) input.style.height = `${Math.min(input.scrollHeight + 2, innerHeight * .4)}px`
+}
+
+input.oninput = () => { fit(); rig.send({ t: 'draft', text: input.value }) }
 input.onkeydown = event => {
   if (event.key !== 'Enter' || event.shiftKey || event.isComposing) return
   event.preventDefault()
   const text = input.value
   if (!text.trim() || !shown) return
   input.value = ''
+  fit()
   rig.send({ t: 'prompt', agent: shown, text })
   rig.send({ t: 'draft', text: '' })
   log.scrollTop = log.scrollHeight
