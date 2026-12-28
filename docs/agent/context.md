@@ -229,7 +229,8 @@ A result goes back to the original agent and can start a new turn. A worker
 that ends a turn while it still owes a result has not finished its task.
 Stopping an agent also stops its background work; a cancellation note alone
 does not wake it. `/reload` and `/update` wait for outstanding results as
-well as turns. Switching sessions is refused while results are pending,
+well as turns, unless given `now`, which cuts background calls off and wakes
+their agents after the restart. Switching sessions is refused while results are pending,
 as is forking or rewinding affected agents. Quitting cancels background
 calls; a receipt is not a crash-durable job.
 

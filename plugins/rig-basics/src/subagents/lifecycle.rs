@@ -11,6 +11,7 @@ use super::{
     AwaitedBy, Awaiting, Awaits, Environment, Lifecycle, ORIGIN, Peers, Report, ReportBody,
     Subtask, answered,
 };
+use crate::reload::now::{self, CutOff};
 use rig_ecs::StopTurnsOnExit;
 use rig_ecs::turn::{BackgroundResult, BackgroundWork};
 use rig_harness::prelude::*;
@@ -71,11 +72,12 @@ pub(super) fn add(app: &mut App) {
     .add_observer(step_on_turn_end)
     .add_observer(report_when_finished)
     .add_observer(settle_report)
-    .add_systems(PostStartup, report_after_restore)
+    .add_systems(PostStartup, report_after_restore.before(now::wake))
     .add_systems(
         Last,
         stop_background_workers
             .in_set(OnAppExitSystems)
+            .after(now::leave)
             .before(StopTurnsOnExit)
             .run_if(on_message::<AppExit>),
     );
@@ -409,8 +411,9 @@ fn background_ended(
 
 /// Emit idle workers' stop notes before the kernel snapshots the inboxes.
 /// Acceptance of its cancellation messages would be too late to save them.
+/// One that is [`CutOff`] goes on after the restart.
 fn stop_background_workers(
-    workers: Query<(Entity, &Lifecycle), (With<Subtask>, Without<ActiveTurn>)>,
+    workers: Query<(Entity, &Lifecycle), (With<Subtask>, Without<ActiveTurn>, Without<CutOff>)>,
     background: BackgroundWork,
     mut commands: Commands,
 ) {
@@ -599,7 +602,7 @@ fn settle_report(
 fn report_after_restore(
     agents: Query<(Entity, &AgentId), With<Conversation>>,
     mut ledgers: Query<(&Conversation, &mut Awaiting)>,
-    idle: Query<(Entity, &Conversation), (With<Subtask>, Without<ActiveTurn>)>,
+    idle: Query<(Entity, &Conversation), (With<Subtask>, Without<ActiveTurn>, Without<CutOff>)>,
     mut commands: Commands,
 ) {
     let ids: std::collections::HashMap<_, _> =

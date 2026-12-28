@@ -15,6 +15,8 @@
 //! that fails to start. A run nobody sits at (`--print`) waits for a reload
 //! too.
 //!
+//! `/reload now` and `/update now` wait for nothing: see the `now` module.
+//!
 //! [`UpdatePlugin`](update::UpdatePlugin) adds `/update`, which reinstalls
 //! rig and restarts the same way. [`PluginsPlugin`](plugins::PluginsPlugin)
 //! adds `/plugins`, which turns plugins on and off in `settings.toml` and
@@ -24,6 +26,7 @@ use rig_harness::harness_protocol;
 use rig_harness::prelude::*;
 
 mod hold;
+pub(crate) mod now;
 pub mod plugins;
 mod rebuild;
 #[cfg(feature = "tui")]
@@ -39,7 +42,7 @@ impl Plugin for ReloadPlugin {
         app.add_command(
             "reload",
             "Rebuild what changed and restart with the plugins settings.toml turns on once no \
-             turn or background call runs; `/reload cancel` cancels",
+             turn or background call runs; `/reload now` waits for none, `/reload cancel` cancels",
             (|In(args): In<CommandArgs>| (args, Rebuild::Build)).pipe(queue),
         );
         app.ensure_plugin(RebuildPlugin);
@@ -62,6 +65,7 @@ impl Plugin for RebuildPlugin {
             app.insert_resource(LauncherFile::new(launcher.into(), started));
         }
         hold::add(app);
+        now::add(app);
         rebuild::add(app);
         #[cfg(feature = "tui")]
         status::add(app);
@@ -183,11 +187,13 @@ impl LiveWork<'_, '_> {
     }
 }
 
-/// Queues `rebuild` for `/reload` or `/update`, or cancels on `cancel`.
+/// Queues `rebuild` for `/reload` or `/update`, or cancels on `cancel`. On
+/// `now` it waits for no work, and neither does one asked for before.
 fn queue(
     In((args, rebuild)): In<(CommandArgs, Rebuild)>,
     work: LiveWork,
-    mut status: ResMut<ReloadStatus>,
+    (mut status, mut now): (ResMut<ReloadStatus>, ResMut<now::Now>),
+    wake: Res<Wake>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -195,13 +201,26 @@ fn queue(
         commands.trigger(CancelReload);
         return;
     }
+    let at_once = args.args == "now";
+    if at_once && !matches!(*status, ReloadStatus::Idle | ReloadStatus::Failed) {
+        now.0 = true;
+        wake.wake();
+        let notice = "Restarting once the build is ready, whatever still runs.";
+        notices.write(Notice::info(None, notice));
+        return;
+    }
     let asked = status.ask(args.agent, rebuild);
+    now.0 = at_once && asked.is_ok();
     if asked.is_ok() {
         hold::keep_run(&mut commands);
     }
     let notice = match (asked, rebuild) {
         // The build starts this frame, with its own notice.
         (Ok(()), _) if work.is_empty() => return,
+        (Ok(()), _) if at_once => {
+            "Building beside the running work, then restarting at once: every agent carries on after \
+             it, and a tool that still runs then is cut off. /reload cancel cancels it."
+        }
         (Ok(()), Rebuild::Build) => {
             "Work is running: the agent rebuilds and restarts once turns and background calls finish. \
              /reload cancel cancels it."

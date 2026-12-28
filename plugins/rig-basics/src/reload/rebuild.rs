@@ -13,6 +13,7 @@ use rig_harness::host::launcher::Invoked;
 use rig_harness::prelude::*;
 use rig_tools::process::{Process, STOP_GRACE};
 
+use crate::reload::now::Now;
 use crate::reload::{LauncherFile, Rebuild, ReloadStatus};
 
 /// Lines of a failed build in the note to the model, from its first error.
@@ -172,10 +173,10 @@ fn forward(stderr: ChildStderr, lines: Sender<String>, wake: Wake) {
     wake.wake();
 }
 
-/// Starts the queued reload's build once turns and background calls have finished.
+/// Starts the queued reload's build once turns and background calls have finished, or at once.
 fn start_queued_reload(
     mut status: ResMut<ReloadStatus>,
-    work: super::LiveWork,
+    (work, now): (super::LiveWork, Res<Now>),
     wake: Res<Wake>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -183,7 +184,7 @@ fn start_queued_reload(
     let ReloadStatus::Queued { agent, rebuild } = *status else {
         return;
     };
-    if !work.is_empty() {
+    if !now.0 && !work.is_empty() {
         return;
     }
     *status = ReloadStatus::Idle;
@@ -328,15 +329,21 @@ fn drain_reload(
     launcher::inform_build_failure(&mut commands, build.agent, text);
 }
 
-/// Exits to reload once the build is ready and turns and background calls have finished, at most once.
+/// Exits to reload once the build is ready and turns and background calls have finished, or are not
+/// waited for, at most once.
 fn finish_reload(
     status: Res<ReloadStatus>,
-    work: super::LiveWork,
+    (work, mut now): (super::LiveWork, ResMut<Now>),
     mut exiting: Local<bool>,
     reason: Option<Res<ExitReason>>,
     mut commands: Commands,
 ) {
-    if !*exiting && reason.is_none() && *status == ReloadStatus::Ready && work.is_empty() {
+    if now.0 && matches!(*status, ReloadStatus::Idle | ReloadStatus::Failed) {
+        // It was for the reload that is over.
+        now.0 = false;
+    }
+    let ready = *status == ReloadStatus::Ready && (now.0 || work.is_empty());
+    if !*exiting && reason.is_none() && ready {
         *exiting = true;
         commands.trigger(Exit(ExitReason::Reload));
     }
