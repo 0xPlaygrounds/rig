@@ -76,6 +76,11 @@ pub(crate) const LAWS: &[Law] = &[
         messages_are_kept,
     ),
     law(
+        "a restart lets no message past a gate",
+        "restore.rs, Restored: \"is new work to Gate\"; inbox.rs, Unsent",
+        restarts_ask_again,
+    ),
+    law(
         "messages go in the order they were sent",
         "inbox.rs, module: \"the kernel accepts what is left, in the order it was sent\"",
         messages_keep_their_order,
@@ -509,17 +514,16 @@ fn messages_are_kept(run: &Timeline) -> Result<usize, String> {
             .iter()
             .any(|fact| matches!(fact, Fact::Decided { id, won: true, .. } if ids.contains(id)));
         let taken = taken || ids.iter().any(|id| refused.contains(id));
-        // An agent has it once it started; before, a crash may lose it.
+        // It is kept from the end of the frame it was sent in.
         let accepted = run
             .facts
             .iter()
             .any(|fact| matches!(fact, Fact::Started { id, .. } if ids.contains(id)));
-        let crashes = run.facts.iter().skip(at);
-        let crashed = crashes
-            .filter(|fact| matches!(fact, Fact::Gone { exit: false }))
-            .count();
+        let mut later = run.facts.iter().skip(at);
+        let ended = later.find(|fact| matches!(fact, Fact::Frame { .. } | Fact::Gone { .. }));
+        let cut = matches!(ended, Some(Fact::Gone { exit: false }));
         let times = times(to, word);
-        let right = match (taken, !accepted && crashed > 0) {
+        let right = match (taken, cut) {
             (true, _) => times == 0,
             (false, true) => times <= 1,
             (false, false) => times == 1,
@@ -531,6 +535,36 @@ fn messages_are_kept(run: &Timeline) -> Result<usize, String> {
             ));
         }
         judged += 1;
+    }
+    Ok(judged)
+}
+
+fn restarts_ask_again(run: &Timeline) -> Result<usize, String> {
+    let kept = kept(run, 'm');
+    let mut judged = 0;
+    for fact in &run.facts {
+        let Fact::Said { word, .. } = fact else {
+            continue;
+        };
+        let ids: Vec<Id> = carriers(run, word).collect();
+        let (mut admitted, mut accepted) = (BTreeSet::new(), false);
+        for fact in &run.facts {
+            match fact {
+                Fact::Admitted { id, .. } if ids.contains(id) => {
+                    admitted.insert(*id);
+                }
+                // A restart started it, not a pass: its agent had it before,
+                // or it goes back to who sent it.
+                Fact::Started { id, .. } if ids.contains(id) && !admitted.contains(id) => {
+                    if !accepted && kept.contains_key(word) {
+                        return Err(format!("{word} came back as {id:?}, and no gate saw it"));
+                    }
+                    judged += 1;
+                }
+                Fact::Started { id, .. } if ids.contains(id) => accepted = true,
+                _ => {}
+            }
+        }
     }
     Ok(judged)
 }
