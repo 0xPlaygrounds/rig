@@ -86,17 +86,7 @@ impl Effects {
         let rec = recorder.clone();
         let work_published = published.clone();
         let work = async move {
-            if let EffectKind::Custom { kind: wanted, .. } = &kind
-                && !handler.serves_custom(wanted)
-            {
-                let report = ErrorReport::new(
-                    ErrorKind::HandlerUnavailable,
-                    format!(
-                        "handler `{}` does not serve the custom kind `{wanted}`",
-                        handler.key()
-                    ),
-                )
-                .with_retryable(false);
+            if let Some(report) = handler.refuses(&kind) {
                 rec.resolve(id, Err(report.clone()));
                 return Err(report);
             }

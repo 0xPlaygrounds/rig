@@ -181,6 +181,23 @@ async fn unary(
 }
 
 #[tokio::test]
+async fn a_patch_to_another_custom_kind_is_never_a_dispatch() {
+    let (handler, served) = echo();
+    let mut policy = Policy::observing("wrong", &Arc::default());
+    policy.before = Box::new(|_| {
+        BeforeServe::Patch(EffectKind::Custom {
+            kind: "another".into(),
+            payload: json!(1),
+        })
+    });
+    let (outcome, tap) = unary(&handler.layered(policy), custom(json!(1))).await;
+    let report = outcome.expect_err("internal");
+    assert!(report.message.contains("`another`"), "{}", report.message);
+    assert_eq!(served.load(Ordering::SeqCst), 0, "no dispatch");
+    assert_eq!(tap.discarded.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn a_patch_of_another_family_is_internal_and_never_a_dispatch() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (handler, served) = echo();

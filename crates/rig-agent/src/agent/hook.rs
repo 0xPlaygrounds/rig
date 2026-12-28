@@ -509,39 +509,29 @@ fn prepared_policy<'a>(
 impl DispatchAction {
     /// Invalid patches are denials before any later hook sees them.
     fn checked(self, ctx: &HookContext, current: &EffectKind) -> Self {
-        use EffectKind::{Completion, ToolCall};
+        use EffectKind::Completion;
 
         let Self::Patch(next) = &self else {
             return self;
         };
-        match (current, next) {
-            (ToolCall { name: a, .. }, ToolCall { name: b, .. }) if a != b => {
-                Self::deny(ErrorReport::new(
-                    ErrorKind::Other,
-                    "a dispatch patch cannot change the tool target",
-                ))
-            }
-            (Completion { request: a, .. }, Completion { request: b, .. }) => {
-                let output = crate::lock(&ctx.output_tool).clone();
-                if prepared_policy(a, output.as_deref()) == prepared_policy(b, output.as_deref()) {
-                    return self;
-                }
-                Self::deny(ErrorReport::new(
+        if let Some(why) = current.refuses_patch(next) {
+            let kind = match current.family() == next.family() {
+                true => ErrorKind::Other,
+                false => ErrorKind::Internal,
+            };
+            return Self::deny(ErrorReport::new(kind, why));
+        }
+        if let (Completion { request: a, .. }, Completion { request: b, .. }) = (current, next) {
+            let output = crate::lock(&ctx.output_tool).clone();
+            if prepared_policy(a, output.as_deref()) != prepared_policy(b, output.as_deref()) {
+                return Self::deny(ErrorReport::new(
                     ErrorKind::Other,
                     "a completion dispatch patch cannot change the tool choice, the tools or the \
                      output schema; change the tools in on_completion_call with a RequestPatch",
-                ))
+                ));
             }
-            _ if current.family() != next.family() => Self::deny(ErrorReport::new(
-                ErrorKind::Internal,
-                format!(
-                    "a hook patched a {} dispatch into a `{}` effect",
-                    current.name(),
-                    next.name()
-                ),
-            )),
-            _ => self,
         }
+        self
     }
 
     /// Deny with a report.

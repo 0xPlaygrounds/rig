@@ -8,13 +8,13 @@
 //!
 //! let paths = |path: &str| Scope::Paths(vec![PathBuf::from(path)]);
 //! let edit = Touches::Writes(paths("/work/src/a.rs"));
-//! assert!(!edit.conflicts_with(&Touches::Reads(paths("/work/src/b.rs"))));
-//! assert!(edit.conflicts_with(&Touches::Reads(paths("/work/src"))));
-//! assert!(edit.conflicts_with(&Touches::Independent));
-//! assert!(!Touches::Reads(Scope::Anything).conflicts_with(&Touches::Independent));
+//! assert!(!edit.must_wait([&Touches::Reads(paths("/work/src/b.rs"))]));
+//! assert!(edit.must_wait([&Touches::Reads(paths("/work/src"))]));
+//! assert!(edit.must_wait([&Touches::Independent]));
+//! assert!(!Touches::Reads(Scope::Anything).must_wait([&Touches::Independent]));
 //! // A call that touches no file waits for no writer.
 //! let nothing = Touches::Reads(Scope::Paths(Vec::new()));
-//! assert!(!nothing.conflicts_with(&Touches::Writes(Scope::Anything)));
+//! assert!(!nothing.must_wait([&Touches::Writes(Scope::Anything)]));
 //! ```
 
 use std::path::{Component, PathBuf};
@@ -126,7 +126,7 @@ impl Touches {
     /// Whether a call touching `self` must not run beside one touching
     /// `other`: one of them writes what the other reads or writes.
     /// [`Independent`](Self::Independent) counts as `Reads(Anything)` here.
-    pub fn conflicts_with(&self, other: &Touches) -> bool {
+    fn conflicts_with(&self, other: &Touches) -> bool {
         let (ours, we_write) = self.parts();
         let (theirs, they_write) = other.parts();
         (we_write || they_write) && ours.overlaps(theirs)
