@@ -388,17 +388,20 @@ impl Book {
         )?;
         let mut bytes = copy.into_prefix();
         let mut next_n = self.next_n.max(folded.next_n);
-        for (seq, (key, value)) in (folded.next_seq..).zip(values) {
-            let meta = Meta::State {
-                key,
-                value: Some(value),
-            };
+        let left: Vec<_> = crate::fork::leave_inbox(&folded.agent.conversation).collect();
+        let values = values.into_iter().map(|(key, value)| Meta::State {
+            key,
+            value: Some(value),
+        });
+        let values: Vec<_> = values.collect();
+        let added = left.iter().map(Out::Change);
+        for (seq, record) in (folded.next_seq..).zip(added.chain(values.iter().map(Out::Meta))) {
             let stamp = Stamp {
                 n: next_n,
                 seq,
                 t: now_ms(),
             };
-            write(&mut bytes, stamp, None, Out::Meta(&meta)).map_err(io::Error::from)?;
+            write(&mut bytes, stamp, None, record).map_err(io::Error::from)?;
             next_n += 1;
         }
         let mut copy = LogLines::split(bytes);

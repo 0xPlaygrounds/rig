@@ -7,7 +7,7 @@
 
 use std::io;
 
-use rig_core::conversation::{Conversation, Lineage, MessageId};
+use rig_core::conversation::{Change, Conversation, Lineage, MessageId};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +15,17 @@ use crate::blobs::{load_images_with, messages_mut, put_blob, read_blob};
 use crate::format::{Body, Header, LogLines, Meta, Out, parse, write};
 use crate::session::{log_lines, read_header};
 use crate::{SessionError, Stamp, Store};
+
+/// How the kind of an aside starts that keeps a message for its agent until
+/// the agent is given it.
+pub const INBOX: &str = "rig.inbox";
+
+/// What takes the messages kept for the source's agent out of `copy`, a
+/// fork of it: they are the source's to deliver.
+pub(crate) fn leave_inbox(copy: &Conversation) -> impl Iterator<Item = Change> {
+    let kept = copy.asides().filter(|(_, it)| it.kind.starts_with(INBOX));
+    kept.map(|(id, _)| Change::Aside { id, aside: None })
+}
 
 /// Whether `conversation` is at a turn boundary: no turn runs, no tool
 /// call waits for its result, and the model owes no answer.
@@ -161,11 +172,14 @@ pub fn extract(
     let mut bytes = Vec::new();
     write(&mut bytes, stamp, None, Out::Meta(&header)).map_err(io::Error::from)?;
     let mut blobs = BTreeSet::new();
+    let mut copy = Conversation::new();
     for (line, _, record) in crate::format::records(records) {
         let (at, body) = parse(record).map_err(|why| SessionError::record(from, line + 1, why))?;
         let Body::Change(mut record) = body else {
             continue;
         };
+        copy.apply(&record.change)
+            .map_err(|why| SessionError::record(from, line + 1, why))?;
         stamp = Stamp {
             seq: stamp.seq + 1,
             ..at
@@ -188,6 +202,11 @@ pub fn extract(
             })
         })?;
         written.map_err(io::Error::from)?;
+    }
+    for change in leave_inbox(&copy) {
+        stamp.seq += 1;
+        stamp.n += 1;
+        write(&mut bytes, stamp, None, Out::Change(&change)).map_err(io::Error::from)?;
     }
     for (key, value) in settings.into_iter().filter(|(_, value)| !value.is_null()) {
         stamp.seq += 1;
