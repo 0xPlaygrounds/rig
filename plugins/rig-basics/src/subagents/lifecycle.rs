@@ -71,6 +71,7 @@ pub(super) fn add(app: &mut App) {
     .add_observer(step_on_turn_end)
     .add_observer(report_when_finished)
     .add_observer(settle_report)
+    .add_observer(know_restored_report)
     .add_systems(PostStartup, report_after_restore)
     .add_systems(
         Last,
@@ -591,6 +592,22 @@ fn settle_report(
         && matches!(asker.lifecycle, None | Some(Lifecycle::WaitingOn(_)))
     {
         agents.park(to, settled);
+    }
+}
+
+/// A message a restart brings back to be judged has lost its [`Report`]
+/// mark; the ledger of the agent it goes to still says what it is.
+fn know_restored_report(
+    restored: On<Add<Restored>>,
+    messages: Query<(&Incoming, &ForAgent), Without<Started>>,
+    ledgers: Query<&Awaiting>,
+    mut commands: Commands,
+) {
+    if let Ok((message, &ForAgent(to))) = messages.get(restored.entity)
+        && let Ok(open) = ledgers.get(to)
+        && open.through(&message.author).is_some()
+    {
+        commands.entity(restored.entity).insert(Report);
     }
 }
 

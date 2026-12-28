@@ -22,8 +22,8 @@ use rig_harness::prelude::{
     Added, Admitted, AgentPass, App, AppPerCallExt, Attachment, Author, AuthorKind, Commands,
     Component, Decider, Decision, Effect, Entity, EntityEvent, ForAgent, HoldOf, Incoming, Insert,
     IntoScheduleConfigs, MessagePart, MessageWriter, Name, Notice, On, Outcome, PerCallShell,
-    Plugin, PrepareSystems, ProjectRoot, ProjectWorkspace, Query, Recalled, Remove, Res, Running,
-    Started, StopReached, SystemSet, ToolOptions, Wake, Without, WorkDir, blocking,
+    Plugin, PrepareSystems, ProjectRoot, ProjectWorkspace, Query, Recalled, Remove, Res, Restored,
+    Running, StopReached, SystemSet, ToolOptions, Wake, Without, WorkDir, blocking,
 };
 #[cfg(feature = "tui")]
 use rig_harness::prelude::{ResMut, Tool};
@@ -184,13 +184,13 @@ impl From<Result<Attached, ToolExecutionError>> for ReadFiles {
 /// the main thread under a hold on the message ([`Workspace::host_for`]).
 /// While a message to an agent is held, a later one is held behind it, so
 /// it does not pass it. A
-/// message a restart put back in the inbox ([`Started`]) has them already.
+/// message a restart brought back ([`Restored`]) has them already.
 ///
 /// [`Workspace::host_for`]: rig_tools::workspace::Workspace::host_for
 fn attach(
     mut typed: Query<
         (Entity, &Effect, &mut Incoming, &ForAgent),
-        (Added<Admitted>, Without<Started>),
+        (Added<Admitted>, Without<Restored>),
     >,
     reading: Query<&Reading>,
     dirs: Query<&WorkDir>,
