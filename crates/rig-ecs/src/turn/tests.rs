@@ -31,7 +31,7 @@ use crate::stage::{
     ReadyToStart, Settled, Stage, Started, SupersededBy, Supersedes, ToolCalls,
 };
 use crate::tasks::Wake;
-use crate::test_support::{Ended, log_ended, model_connection, need, run_until_wake};
+use crate::test_support::{Ended, assert_sent_in_order, log_ended, model_connection, need, run_until_wake};
 use crate::tools::{AppToolsExt, InReply, ResultFilter, ToolCalled, ToolOptions, ToolRequest};
 
 /// A world the kernel's delta writers run in.
