@@ -115,3 +115,90 @@ fn a_law_goes_off_on_a_run_that_breaks_it() {
         assert!(matches!(verdict, Some(Err(_))), "`{name}`: {verdict:?}");
     }
 }
+
+/// Temporary: a receipt that no steer in its request accounts for.
+#[test]
+fn receipts_need_a_steer_that_came_with_them() {
+    use rig_core::message::{
+        AssistantContent, ToolCall, ToolFunction, ToolName, ToolResultContent,
+    };
+
+    let steer = |recalled: bool| {
+        let said = Fact::Said {
+            word: "m1;".to_owned(),
+            to: "main".to_owned(),
+            mode: Mode::Steer,
+        };
+        let message = Fact::Spawned {
+            id: ONE,
+            kind: Kind::Message,
+            agent: "main".to_owned(),
+            text: "m1;".to_owned(),
+            call: None,
+            restored: false,
+        };
+        let mut run = sent(vec![said, message, started()], "so");
+        let Some(first) = run.requests.first().cloned() else {
+            return run;
+        };
+        let back = Fact::Recalled {
+            agent: "main".to_owned(),
+            text: "m1;".to_owned(),
+        };
+        // Either the user got it back, or it went with the next request.
+        let mut later = (*first).clone();
+        let Ok(name) = ToolName::new("look") else {
+            return run;
+        };
+        let call = ToolCall::from_wire(
+            "c",
+            ToolFunction::new(name, serde_json::json!({"n": "c1;"})),
+        );
+        let receipt = ToolResultContent::text("Not finished yet. It goes on.");
+        let result = Message::tool_results(vec![call.result(vec![receipt])]);
+        later
+            .chat_history
+            .push(Arc::new(AssistantContent::ToolCall(call).into()));
+        later.chat_history.push(Arc::new(result));
+        if recalled {
+            run.facts.insert(3, back);
+        } else {
+            later.chat_history.push(Arc::new(Message::user("m1;")));
+            // It was accepted after the first request was built.
+            let sent = run.facts.remove(run.facts.len() - 1);
+            let at = run
+                .facts
+                .iter()
+                .position(|it| matches!(it, Fact::Started { .. }));
+            run.facts.insert(at.unwrap_or(0), sent);
+        }
+        let three = Id(1, 3);
+        run.facts.push(Fact::Spawned {
+            id: three,
+            kind: Kind::Model,
+            agent: "main".to_owned(),
+            text: String::new(),
+            call: None,
+            restored: false,
+        });
+        let mut again = run
+            .facts
+            .iter()
+            .find(|it| matches!(it, Fact::Sent { .. }))
+            .cloned();
+        if let Some(Fact::Sent { id, nth, .. }) = &mut again {
+            (*id, *nth) = (three, 1);
+        }
+        run.facts.extend(again);
+        run.requests.push(Arc::new(later));
+        run
+    };
+    let law = LAWS
+        .iter()
+        .find(|law| law.name.starts_with("what is written to an agent"));
+    let judge = |run: &Timeline| law.map(|law| (law.judge)(run));
+    let (wrong, right) = (judge(&steer(true)), judge(&steer(false)));
+    eprintln!("PROBE recalled before: {wrong:?}\nPROBE came with it: {right:?}");
+    let caught = matches!(&wrong, Some(Err(why)) if why.contains("unsteered"));
+    assert!(caught && matches!(right, Some(Ok(_))));
+}
