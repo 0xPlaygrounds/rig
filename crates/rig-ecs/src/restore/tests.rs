@@ -48,6 +48,8 @@ use rig_core::tool::{ExitStatus, Scope, ToolErrorKind, ToolExecutionError, Touch
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+mod waiting;
+
 fn say(app: &mut App, agent: Entity, message: Message) {
     push_message(app.world_mut(), agent, message);
 }
@@ -1392,10 +1394,13 @@ fn a_session_saved_before_after_calls_opens_with_its_messages_in_the_same_order(
                 commands.entity(turn).insert(CarryOn);
             }
         };
+        // They were accepted, so no gate is asked about them again.
+        waiting::gate(app, &[waiting::Rule::Refuse("legacy-")]);
         app.add_tool(Wait)
             .add_systems(AgentPass, carry_on.in_set(Stage::Gate));
     });
     assert_ended(&mut app);
+    assert!(waiting::offered(&app, "legacy-").is_empty());
     let requests = model.requests();
     assert_eq!(requests.len(), 3);
     let first = need!(requests.first());
