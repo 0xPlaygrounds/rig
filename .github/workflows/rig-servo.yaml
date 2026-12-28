@@ -1,0 +1,100 @@
+# The experimental Servo window (plugins/rig-servo). Servo is not part of the
+# gate: it takes half an hour to build, so its build and the shell built on it
+# are kept as artifacts named by what went into them, not in the repository's
+# scarce Actions cache.
+name: rig-servo
+
+on:
+  push:
+    branches: [exp/rig-servo]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: rig-servo-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  SHELL_DIR: plugins/rig-servo/shell
+  GH_TOKEN: ${{ github.token }}
+
+jobs:
+  shell:
+    name: Servo shell
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: rustfmt, clippy
+      - name: Name the builds by what goes into them
+        id: name
+        run: |
+          deps=$(cat rust-toolchain.toml "$SHELL_DIR"/Cargo.* | sha256sum | cut -c1-16)
+          shell=$(cat rust-toolchain.toml "$SHELL_DIR"/Cargo.* "$SHELL_DIR"/src/* plugins/rig-servo/src/wire.rs | sha256sum | cut -c1-16)
+          echo "deps=servo-deps-$deps" >> "$GITHUB_OUTPUT"
+          echo "shell=servo-shell-$shell" >> "$GITHUB_OUTPUT"
+      - run: cargo fmt --manifest-path "$SHELL_DIR/Cargo.toml" -- --check
+      - name: Fetch what an earlier run built
+        id: fetch
+        run: |
+          fetch() {
+            local id
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$1" --jq '[.artifacts[] | select(.expired | not)][0].id // empty')
+            [ -n "$id" ] || return 1
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > artifact.zip
+            unzip -q artifact.zip && rm artifact.zip
+          }
+          if fetch "${{ steps.name.outputs.shell }}"; then
+            echo "shell=true" >> "$GITHUB_OUTPUT"
+          elif fetch "${{ steps.name.outputs.deps }}"; then
+            tar --zstd -xf deps.tar.zst && rm deps.tar.zst
+            echo "deps=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Install what Servo needs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake gperf libdbus-1-dev libegl1-mesa-dev libfreetype6-dev libgl1-mesa-dri \
+            libgles2-mesa-dev libglib2.0-dev libharfbuzz-dev liblzma-dev libudev-dev libunwind-dev \
+            libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-0 \
+            libxmu-dev llvm-dev m4 xorg-dev xvfb fonts-dejavu-core
+      - name: Build Servo
+        if: steps.fetch.outputs.shell != 'true' && steps.fetch.outputs.deps != 'true'
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          mkdir -p stub/src && cp "$SHELL_DIR"/Cargo.* stub/ && echo 'fn main() {}' > stub/src/main.rs
+          /usr/bin/time -v cargo build --release --locked --manifest-path stub/Cargo.toml --target-dir target/servo
+          rm -rf stub target/servo/release/{incremental,rig-servo-shell*} target/servo/release/{deps,.fingerprint}/rig[-_]servo[-_]shell*
+          du -sh target/servo
+          tar --zstd -cf deps.tar.zst target/servo
+          ls -lh deps.tar.zst
+      - name: Keep Servo
+        if: steps.fetch.outputs.shell != 'true' && steps.fetch.outputs.deps != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.name.outputs.deps }}
+          path: deps.tar.zst
+          compression-level: 0
+          retention-days: 14
+      - name: Build the shell
+        if: steps.fetch.outputs.shell != 'true'
+        run: |
+          rm -f deps.tar.zst
+          cargo build --release --locked --manifest-path "$SHELL_DIR/Cargo.toml" --target-dir target/servo
+          cp target/servo/release/rig-servo-shell .
+          ls -l rig-servo-shell
+      - name: Rehearse the interface it ships with
+        run: |
+          chmod +x rig-servo-shell
+          time timeout 60 ./rig-servo-shell --rehearse plugins/rig-servo/ui
+      - uses: actions/upload-artifact@v4
+        if: steps.fetch.outputs.shell != 'true'
+        with:
+          name: ${{ steps.name.outputs.shell }}
+          path: rig-servo-shell
+          retention-days: 14
