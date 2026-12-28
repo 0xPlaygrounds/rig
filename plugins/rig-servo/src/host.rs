@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use bevy_ecs::prelude::*;
@@ -13,7 +14,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use rig_harness::harness_protocol::end::FailCode;
 use rig_harness::host::pipes::{Stream, Writer};
 use rig_harness::prelude::*;
-use rig_harness::rig_tools::process::Process;
+use rig_harness::rig_tools::process::{Group, Process};
 
 use crate::ServoSettings;
 use crate::versions::{Candidate, Versions};
@@ -106,12 +107,14 @@ struct Page {
 struct Shell {
     number: u64,
     writer: Writer,
-    process: Process,
+    group: Group,
+    /// Ended as it is dropped. The lock only lets a resource hold it.
+    _process: Mutex<Process>,
 }
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        self.process.group().kill();
+        self.group.kill();
         // Its pipe is gone, so this only ends the writer's thread.
         self.writer.finish();
     }
@@ -237,7 +240,8 @@ impl Host {
         self.shell = Some(Shell {
             number,
             writer,
-            process,
+            group: process.group(),
+            _process: Mutex::new(process),
         });
         self.show();
         Ok(())
