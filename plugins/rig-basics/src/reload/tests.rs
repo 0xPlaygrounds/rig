@@ -217,6 +217,7 @@ fn an_agent_whose_tool_a_reload_cut_off_is_told_and_carries_on() {
         });
         let world = app.world_mut();
         world.resource_mut::<now::Now>().0 = true;
+        world.insert_resource(ReloadStatus::Ready);
         world.insert_resource(ExitReason::Reload);
         world.write_message(AppExit::Success);
         app.update();

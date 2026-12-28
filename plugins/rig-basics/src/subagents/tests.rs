@@ -1683,6 +1683,7 @@ fn a_subagent_carries_on_after_a_reload_that_did_not_wait() {
     session.until(|world| world.get::<ActiveTurn>(child).is_some());
     let world = session.app.world_mut();
     world.resource_mut::<crate::reload::now::Now>().0 = true;
+    world.insert_resource(crate::reload::ReloadStatus::Ready);
     world.insert_resource(ExitReason::Reload);
     session.quit();
     drop(session);
