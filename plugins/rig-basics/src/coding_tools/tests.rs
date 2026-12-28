@@ -995,3 +995,22 @@ fn a_held_messages_file_comes_back_as_it_was_read() {
     assert_eq!(second.matches("different-I").count(), 1, "{second}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A message a stop hands back is what the user typed, without the note to
+/// the model that a file it names is not there.
+#[test]
+fn a_message_handed_back_has_no_note_of_a_missing_file() {
+    let dir = test_dir("attach-missing");
+    let (mut app, _wakes, agent) = attaching(None, &dir, "");
+    let hold = rig_harness_test_support::hold_turn_calls;
+    app.add_systems(AgentPass, hold.in_set(Stage::Gate));
+    steer(&mut app, agent, "begin");
+    assert!(app.world().get::<ActiveTurn>(agent).is_some());
+    let message = steer(&mut app, agent, "look at @gone/x.rs");
+    assert!(app.world().get::<Started>(message).is_some(), "accepted");
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.update();
+    app.update();
+    assert_eq!(recalled_texts(&app), ["look at @gone/x.rs"]);
+    std::fs::remove_dir_all(&dir).ok();
+}
