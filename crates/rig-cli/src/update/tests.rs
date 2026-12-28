@@ -276,6 +276,11 @@ fn a_channel_moves_the_checkout_but_loses_nothing_of_it() {
         get(&launch, source, channel, &from).map(|(_, version)| version)
     };
 
+    // A first fetch that fails leaves an empty checkout, which the next fills.
+    let nowhere = dir.join("nowhere");
+    let source = RigSource::Local(checkout.clone());
+    let failed = get(&launch, source, Channel::Main, &nowhere.to_string_lossy());
+    assert!(failed.is_err() && checkout.join(".git").exists());
     assert_eq!(channel(Channel::Main).ok(), Some(None));
     assert_eq!(run(&checkout, &["rev-parse", "HEAD"]), newest);
     assert_eq!(channel(Channel::Rc).ok(), Some(None));
