@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use rig_core::completion::Message;
-use rig_core::conversation::{Conversation, MessageId};
+use rig_core::conversation::{Aside, Author, Conversation, MessageId};
 
 use crate::{MemoryStore, Session, Writer, apply_summary, as_of, history, load, summarized_in_log};
 
@@ -248,4 +248,43 @@ fn r1_a_fork_of_an_unlogged_empty_agent_uses_a_real_source_header() {
     }
     let checked = check();
     assert!(matches!(checked, Ok(true)), "{checked:?}");
+}
+
+/// A message that waits for its agent is the source's to deliver: no fork
+/// has it, in the same session or in one of its own, and other asides stay.
+#[test]
+fn a_fork_leaves_the_messages_that_wait_for_the_source_to_it() {
+    let (store, writer) = writer();
+    let mut main = Conversation::new();
+    say(&writer, "main", &mut main, &[Message::user("one?")]);
+    for kind in ["rig.inbox", "rig.inbox.held", "note"] {
+        let value = serde_json::json!(format!("waits in {kind}"));
+        main.add_aside(Aside::new(kind, Author::rig(), value));
+    }
+    say(&writer, "main", &mut main, &[Message::assistant("one.")]);
+    let gone = main.add_aside(Aside::new("rig.inbox", Author::rig(), "read".into()));
+    main.remove_aside(gone);
+    writer.save("main", &mut main);
+    let kinds = |conversation: &Conversation| {
+        let asides = conversation.asides();
+        asides
+            .map(|(_, aside)| aside.kind.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let copy = writer.fork_log("main", "copy", None).expect("forked");
+    assert_eq!(copy.conversation.messages(), main.messages());
+    assert_eq!(kinds(&copy.conversation), ["note"]);
+    writer.flush().expect("flushed");
+    assert_eq!(kinds(&load(&*store, "copy").expect("read")), ["note"]);
+    assert_eq!(kinds(&load(&*store, "main").expect("read")).len(), 3);
+    let again = writer.fork_log("copy", "again", None).expect("forked");
+    assert_eq!(kinds(&again.conversation), ["note"]);
+
+    let other = MemoryStore::default();
+    let settings = std::collections::BTreeMap::new();
+    super::extract(&*store, &other, ("main", "own"), None, settings).expect("extracted");
+    let own = load(&other, "own").expect("read");
+    assert_eq!(own.messages(), main.messages());
+    assert_eq!(kinds(&own), ["note"]);
 }
