@@ -13,14 +13,16 @@ use crate::test_utils::harness::{
     history_contains_text, history_contains_tool_call, usage,
 };
 use crate::test_utils::{
-    CapturedSpan, Counted, MockAddTool, MockContextProbeTool, MockRuntime, MockScript,
-    MockStreamEvent, MockSubtractTool, SessionId, TraceCapture, drive_to_final_response,
-    mock_final,
+    CapturedSpan, Counted, MOCK_API, MOCK_MODEL, MOCK_PROVIDER, MockAddTool, MockContextProbeTool,
+    MockRuntime, MockScript, MockStreamEvent, MockSubtractTool, SessionId, TraceCapture,
+    drive_to_final_response, mock_final,
 };
 use crate::tool::ToolContext;
 use futures::{StreamExt, TryStreamExt};
 use rig_core::Model;
-use rig_core::message::{AssistantContent, Message, ToolChoice, ToolResultContent, UserContent};
+use rig_core::message::{
+    AssistantContent, Message, Origin, ToolChoice, ToolResultContent, UserContent,
+};
 use rig_core::operation::Finish;
 use rig_core::providers::anthropic;
 use rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER;
@@ -340,11 +342,6 @@ fn streaming_tool_then_text_model() -> Model<MockScript, MockRuntime> {
     ])
 }
 
-/// The record a streamed mock turn scripted with
-/// `MockStreamEvent::final_response(usage)` leaves on `completion_calls`:
-/// index, usage, and the mock's terminal record serialized onto `raw` —
-/// the terminal is always captured, so an expected call without it never
-/// matches.
 fn streamed_call(call_index: usize, usage: Usage) -> CompletionCall {
     let terminal = mock_final(usage);
     CompletionCall::new(
@@ -352,6 +349,7 @@ fn streamed_call(call_index: usize, usage: Usage) -> CompletionCall {
         usage,
         serde_json::to_value(&terminal).expect("mock terminal serializes"),
     )
+    .with_origin(Origin::new(MOCK_API, MOCK_PROVIDER, MOCK_MODEL))
 }
 
 #[tokio::test]
@@ -820,17 +818,14 @@ async fn streaming_rejected_message_telemetry_does_not_record_output() {
 
 #[test]
 fn completion_calls_stream_item_serializes_and_deserializes_expected_shape() {
-    let item: MultiTurnStreamItem = MultiTurnStreamItem::CompletionCall(CompletionCall::new(
-        2,
-        usage(3, 4),
-        serde_json::json!({"id": "resp_2"}),
-    ));
-
-    let value = serde_json::to_value(&item).expect("serialize completion call event");
-
-    assert_eq!(
-        value,
-        serde_json::json!({
+    let origin = Origin::new("test.api", "test-provider", "requested-model");
+    for origin in [None, Some(origin)] {
+        let expected_call =
+            CompletionCall::new(2, usage(3, 4), serde_json::json!({"id": "resp_2"}))
+                .with_origin(origin.clone());
+        let item: MultiTurnStreamItem = MultiTurnStreamItem::CompletionCall(expected_call.clone());
+        let value = serde_json::to_value(&item).expect("serialize completion call event");
+        let mut expected = serde_json::json!({
             "type": "completionCall",
             "call_index": 2,
             "usage": {
@@ -839,17 +834,18 @@ fn completion_calls_stream_item_serializes_and_deserializes_expected_shape() {
                 "total_tokens": 7,
             },
             "raw": {"id": "resp_2"}
-        })
-    );
+        });
+        if let Some(origin) = origin {
+            expected["origin"] = serde_json::json!(origin);
+        }
+        assert_eq!(value, expected);
 
-    let item: MultiTurnStreamItem =
-        serde_json::from_value(value).expect("deserialize completion call event");
-    match item {
-        MultiTurnStreamItem::CompletionCall(call) => assert_eq!(
-            call,
-            CompletionCall::new(2, usage(3, 4), serde_json::json!({"id": "resp_2"}))
-        ),
-        other => panic!("expected completion call event, got {other:?}"),
+        let item: MultiTurnStreamItem =
+            serde_json::from_value(value).expect("deserialize completion call event");
+        match item {
+            MultiTurnStreamItem::CompletionCall(call) => assert_eq!(call, expected_call),
+            other => panic!("expected completion call event, got {other:?}"),
+        }
     }
 
     let item: MultiTurnStreamItem = MultiTurnStreamItem::CompletionCall(CompletionCall::new(
@@ -1858,14 +1854,24 @@ async fn stream_prompt_reasoning_delta_stop_prevents_emit_and_later_hook_dispatc
 
 #[tokio::test]
 async fn stream_prompt_reasoning_delta_hook_observes_retried_turns_as_provisional() {
+    let terminals = [
+        ("reported-first", "resp_rejected"),
+        ("reported-second", "resp_accepted"),
+    ]
+    .map(|(model, response_id)| Finish {
+        model: Some(model.to_string()),
+        response_id: Some(response_id.to_string()),
+        ..mock_final(Usage::new().total_tokens(1))
+    });
+    let [first_terminal, second_terminal] = terminals.clone();
     let model = Model::from_stream_turns([
         [
             MockStreamEvent::reasoning_delta("rejected"),
-            MockStreamEvent::final_response_with_total_tokens(1),
+            MockStreamEvent::FinalResponse(first_terminal),
         ],
         [
             MockStreamEvent::reasoning_delta("accepted"),
-            MockStreamEvent::final_response_with_total_tokens(1),
+            MockStreamEvent::FinalResponse(second_terminal),
         ],
     ]);
     let (observed, recorder) = reasoning_delta_recorder(false);
@@ -1909,6 +1915,20 @@ async fn stream_prompt_reasoning_delta_hook_observes_retried_turns_as_provisiona
         (obs[1].1.as_str(), obs[1].2.as_str()),
         ("accepted", "accepted")
     );
+    assert_eq!(cap.completion_calls.len(), terminals.len());
+    for (index, (call, terminal)) in cap.completion_calls.iter().zip(terminals).enumerate() {
+        assert_eq!(call.call_index, index);
+        assert_eq!(
+            call.origin,
+            Some(Origin {
+                response_model: terminal.model,
+                response_id: terminal.response_id,
+                ..Origin::new(MOCK_API, MOCK_PROVIDER, MOCK_MODEL)
+            })
+        );
+    }
+    let expected = cap.completion_calls.clone();
+    assert_eq!(cap.expect_final().completion_calls, expected);
 }
 
 #[tokio::test]

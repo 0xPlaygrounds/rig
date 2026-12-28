@@ -17,12 +17,15 @@ use crate::{
         PanicOnUnknownToolHook, RepairDefaultApiHook, RetryDefaultApiHook, history_contains_text,
         history_contains_tool_call, usage,
     },
-    test_utils::{MockAddTool, MockContextProbeTool, MockSubtractTool, MockTurn, SessionId},
+    test_utils::{
+        MOCK_API, MOCK_MODEL, MOCK_PROVIDER, MockAddTool, MockContextProbeTool, MockSubtractTool,
+        MockTurn, SessionId,
+    },
     tool::ToolContext,
 };
 use rig_core::Model;
 use rig_core::error::ProviderError;
-use rig_core::message::{ToolChoice, UserContent};
+use rig_core::message::{Origin, ToolChoice, UserContent};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -345,9 +348,10 @@ async fn typed_prompt_response_preserves_completion_calls() {
         }
     );
     assert_eq!(response.usage, call_usage);
+    let origin = Origin::new(MOCK_API, MOCK_PROVIDER, MOCK_MODEL);
     assert_eq!(
         response.completion_calls.as_slice(),
-        &[CompletionCall::new(0, call_usage, raw)]
+        &[CompletionCall::new(0, call_usage, raw).with_origin(origin)]
     );
     assert_eq!(
         response.messages.len(),
@@ -615,11 +619,12 @@ async fn prompt_request_stops_cleanly_on_empty_terminal_turn() {
 
     assert!(response.output().is_empty());
     assert_eq!(response.usage, usage(2, 2));
+    let origin = Origin::new(MOCK_API, MOCK_PROVIDER, MOCK_MODEL);
     assert_eq!(
         response.completion_calls.as_slice(),
         &[
-            CompletionCall::new(0, call_usage, first_raw),
-            CompletionCall::new(1, call_usage, second_raw)
+            CompletionCall::new(0, call_usage, first_raw).with_origin(origin.clone()),
+            CompletionCall::new(1, call_usage, second_raw).with_origin(origin)
         ]
     );
     let history = response.messages;

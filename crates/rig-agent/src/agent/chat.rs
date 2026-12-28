@@ -253,6 +253,7 @@ impl<T> ChatReply<T> {
                 usage: response.usage,
                 identity: response.identity(),
                 finish_reason: response.finish_reason(),
+                origin: Some(response.origin),
                 raw: response.raw,
             }],
         }

@@ -40,7 +40,7 @@ use rig_core::completion::{CompletionResponse, FinishReason, ToolDefinition};
 
 use rig_core::conversation::Aside;
 use rig_core::message::{
-    AssistantContent, AssistantMessage, CallId, StopReason, ToolCall, ToolName, UserContent,
+    AssistantContent, AssistantMessage, CallId, Origin, StopReason, ToolCall, ToolName, UserContent,
 };
 use rig_core::tool::feedback::{
     invalid_arguments_feedback, invalid_call_feedback, not_executed, output_limit_feedback,
@@ -1143,7 +1143,13 @@ impl AgentRun {
             ));
         }
 
-        self.record_completion(turn.usage, turn.identity, turn.finish_reason, turn.raw);
+        self.record_completion(
+            turn.head.origin.clone(),
+            turn.usage,
+            turn.identity,
+            turn.finish_reason,
+            turn.raw,
+        );
         let cut_off = cut_positions(&turn.choice, &turn.cut_off_ids);
         let turn = TurnState::new(turn.head, turn.choice, turn.policy, cut_off);
         Ok(self.advance_resolution(turn, 0, None, false))
@@ -1152,6 +1158,7 @@ impl AgentRun {
     /// Bill the attempt once, returning the same entry for a streamed receipt.
     fn record_completion(
         &mut self,
+        origin: Option<Origin>,
         usage: Usage,
         identity: ResponseIdentity,
         finish_reason: Option<FinishReason>,
@@ -1162,6 +1169,7 @@ impl AgentRun {
         self.completion_call_index += 1;
         self.completion_calls.push_mut(CompletionCall {
             call_index,
+            origin,
             usage,
             identity,
             finish_reason,
@@ -1539,8 +1547,48 @@ impl AgentRun {
     /// its streamed rollback before the next model step. Other states and
     /// duplicate records return a cancellation error. Abandoned streams must
     /// still be drained for usage.
+    ///
+    /// Origin remains unset; use [`Self::record_streamed_completion_response`]
+    /// when the driver has the folded response.
     pub fn record_streamed_completion_call(
         &mut self,
+        usage: Usage,
+        identity: ResponseIdentity,
+        finish_reason: Option<FinishReason>,
+        raw: serde_json::Value,
+    ) -> Result<CompletionCall, PromptError> {
+        self.record_streamed_call(None, usage, identity, finish_reason, raw)
+    }
+
+    /// Record a streamed attempt's terminal response, including its origin.
+    /// Only pass a response from a stream that ended successfully. The same
+    /// once-per-attempt rules as [`Self::record_streamed_completion_call`] apply.
+    pub fn record_streamed_completion_response(
+        &mut self,
+        response: &CompletionResponse,
+    ) -> Result<CompletionCall, PromptError> {
+        self.record_streamed_response_with_raw(response, response.raw.clone())
+    }
+
+    /// [`Self::record_streamed_completion_response`] with `raw` supplied by
+    /// the caller, which may have moved it out of `response`.
+    pub(crate) fn record_streamed_response_with_raw(
+        &mut self,
+        response: &CompletionResponse,
+        raw: serde_json::Value,
+    ) -> Result<CompletionCall, PromptError> {
+        self.record_streamed_call(
+            Some(response.origin.clone()),
+            response.usage,
+            response.identity(),
+            response.finish_reason(),
+            raw,
+        )
+    }
+
+    fn record_streamed_call(
+        &mut self,
+        origin: Option<Origin>,
         usage: Usage,
         identity: ResponseIdentity,
         finish_reason: Option<FinishReason>,
@@ -1558,7 +1606,7 @@ impl AgentRun {
         }
 
         Ok(self
-            .record_completion(usage, identity, finish_reason, raw)
+            .record_completion(origin, usage, identity, finish_reason, raw)
             .clone())
     }
 
