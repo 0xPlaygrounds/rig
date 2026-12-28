@@ -118,7 +118,7 @@ pub struct StreamGate {
 
 /// Persisted count of excluded assistant blocks. Each clone warns once on drop
 /// when nonzero, including cancellation and error paths. A separate drop guard
-/// leaves the assembler's fields movable.
+/// leaves the gate's fields movable.
 #[derive(Default, Clone, Serialize, Deserialize)]
 #[serde(transparent)]
 struct ExclusionCount(usize);
@@ -157,8 +157,8 @@ impl StreamGate {
     }
 
     /// Take one item, and return what may be shown now: the item, nothing
-    /// for a call the turn does not allow or has not named yet, or a whole
-    /// call whose name came with its end.
+    /// for a call the turn does not allow, or a whole call that settled on
+    /// an allowed name at its end.
     pub fn ingest(&mut self, item: Item<StreamEvent>) -> Forwarded<'_> {
         match item {
             Item::Unknown(ref payload) => {

@@ -2577,6 +2577,43 @@ async fn a_skip_answers_every_call_of_a_reply_streamed_or_not() {
     }
 }
 
+/// The answer in a reply still ends the run when a hook skips another call of
+/// that reply, streamed or not.
+#[tokio::test]
+async fn a_skip_leaves_the_answer_of_its_reply_standing() {
+    let turn = ScriptedTurn::ToolCalls(vec![
+        ScriptedToolCall {
+            id: "c1",
+            name: "ghost",
+            args: json!({}),
+        },
+        ScriptedToolCall {
+            id: "c2",
+            name: "final_result",
+            args: json!({"answer": 5}),
+        },
+    ]);
+    for streaming in [false, true] {
+        let model = if streaming {
+            Model::from_stream_turns([turn.as_stream_events(StreamShape::Complete)])
+        } else {
+            Model::from_turns([turn.as_blocking_turn()])
+        };
+        let recorded = model.clone();
+        let agent = AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .output_schema_raw(schemars::json_schema!({"type": "object"}))
+            .output_mode(OutputMode::Tool)
+            .add_hook(skip_invalid("no ghost"))
+            .build();
+        let resp = drive_surface(streaming, agent.prompt("go").max_turns(3))
+            .await
+            .expect("the reply holds the answer");
+        assert_eq!(resp.output(), r#"{"answer":5}"#, "streaming: {streaming}");
+        assert_eq!(recorded.request_count(), 1, "streaming: {streaming}");
+    }
+}
+
 // Distinct inert tools stand in for a destructive target and a safe target.
 struct RenameBoundaryTool<const SAFE: bool>(Arc<AtomicU32>);
 

@@ -1017,8 +1017,7 @@ impl AgentRun {
     /// keeps a repeatable step and the two original protocol logs.
     pub(crate) fn advance(&mut self, settlement: Settlement) -> Result<AgentRunStep, PromptError> {
         match &self.state {
-            // Re-issuing a pending attempt consumes no turn; the interrupted
-            // attempt stays recorded and billed if it was.
+            // Re-issuing a pending attempt consumes no turn.
             RunState::PreparingRequest | RunState::AwaitingModel => {
                 let fresh = matches!(self.state, RunState::PreparingRequest);
                 self.state = RunState::Failed;

@@ -155,13 +155,14 @@ fn a_held_call_the_turn_left_out_is_never_shown() {
     assert!(released(gate, &[peer]).is_empty());
 }
 
-/// A call whose name comes only with its end is shown whole once named.
+/// A call that opens under a name the turn does not allow, and settles on an
+/// allowed one at its end, is shown whole then, under that name.
 #[test]
-fn a_call_named_at_its_end_is_shown_whole() {
+fn a_call_that_settles_on_an_allowed_name_is_shown_whole() {
     let add = tool_call("c1", "add");
     let mut events = call(0, &add);
     if let Some(start) = events.first_mut() {
-        start["value"]["name"] = serde_json::Value::Null;
+        start["value"]["name"] = json!("typo");
     }
     let mut gate = StreamGate::new(add_policy());
     let shown = through(&mut gate, &items([events]));
