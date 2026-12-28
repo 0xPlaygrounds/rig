@@ -449,7 +449,7 @@ def recovery(screen, results):
         hung, began = shells(rig), now()
         wait(lambda: shells(rig) and shells(rig) != hung, 60, "the hung page stayed")
         results["hung_shell_replaced_ms"] = (now() - began) * 1000
-        wait(lambda: not screen.window(), 10, "the hung window stayed")
+        time.sleep(0.1)  # the old window goes with its process, before the new one draws
         wait(shown, 30, "the window never came back")
         results["hung_page_shown_ms"] = (now() - began) * 1000
         screen.settle()

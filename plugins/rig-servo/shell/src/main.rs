@@ -257,6 +257,10 @@ impl Open {
                     due: Some(Instant::now() + PATIENCE),
                     fault: None,
                 });
+                // With nothing in the window, there is nothing to keep there.
+                if let (None, Some(next)) = (&self.shown, &self.next) {
+                    next.page.view.show();
+                }
             }
             ToShell::Page { version, messages } => {
                 let pages = [&mut self.shown, &mut self.next].into_iter().flatten();
@@ -382,6 +386,19 @@ impl Open {
         }
     }
 
+    /// Paints the pages that are not hidden, which any page of the window does.
+    fn paint(&mut self) {
+        let Some(any) = self.shown.as_ref().or(self.next.as_ref()) else {
+            return;
+        };
+        any.page.view.paint();
+        self.window.pre_present_notify();
+        self.context.present();
+        // A frame that is ready within a frame's time of this one is held
+        // back, and nothing says when that is over.
+        self.again = Some(Instant::now() + FRAME);
+    }
+
     fn input(&mut self, event: WindowEvent) {
         // Kept without a page too: the next one starts from them.
         match &event {
@@ -391,24 +408,16 @@ impl Open {
             }
             _ => {}
         }
+        if let WindowEvent::RedrawRequested = event {
+            return self.paint();
+        }
         let Some(view) = self.shown.as_ref().map(|shown| &shown.page.view) else {
-            if let WindowEvent::RedrawRequested = event {
-                self.context.present();
-            }
             return;
         };
         let send = |event| {
             view.notify_input_event(event);
         };
         match event {
-            WindowEvent::RedrawRequested => {
-                view.paint();
-                self.window.pre_present_notify();
-                self.context.present();
-                // A frame that is ready within a frame's time of this one is
-                // held back, and nothing says when that is over.
-                self.again = Some(Instant::now() + FRAME);
-            }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => view.resize(size),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 view.set_hidpi_scale_factor(Scale::new(scale_factor as f32));
