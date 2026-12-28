@@ -16,6 +16,65 @@ fn messages_path(config: AnthropicConfig) -> String {
 }
 
 #[test]
+fn a_wire_thinking_display_defaults_active_thinking_but_a_request_can_override_it() {
+    use crate::completion::{Effort, Reasoning};
+    use crate::test_utils::json_body;
+    use serde_json::json;
+
+    let sonnet = "claude-sonnet-4-6";
+    for display in [
+        ThinkingDisplay::Summarized,
+        ThinkingDisplay::Omitted,
+        ThinkingDisplay::Updates,
+    ] {
+        for mode in [Mode::Unary, Mode::Streaming] {
+            for (model, request, expected) in [
+                (
+                    sonnet,
+                    CompletionRequest::new("hello").reasoning(Effort::High),
+                    Some(json!({"type": "adaptive", "display": display})),
+                ),
+                (
+                    sonnet,
+                    CompletionRequest::new("hello")
+                        .reasoning(Effort::High)
+                        .additional_params(json!({"thinking": {"display": "summarized"}})),
+                    Some(json!({"type": "adaptive", "display": "summarized"})),
+                ),
+                (
+                    sonnet,
+                    CompletionRequest::new("hello").additional_params(
+                        json!({"thinking": {"type": "enabled", "budget_tokens": 1024}}),
+                    ),
+                    Some(json!({"type": "enabled", "budget_tokens": 1024, "display": display})),
+                ),
+                (
+                    sonnet,
+                    CompletionRequest::new("hello").reasoning(Reasoning::Off),
+                    Some(json!({"type": "disabled"})),
+                ),
+                (
+                    "claude-sonnet-5-5",
+                    CompletionRequest::new("hello").reasoning(Reasoning::Off),
+                    Some(json!({"type": "between_tools"})),
+                ),
+                (sonnet, CompletionRequest::new("hello"), None),
+            ] {
+                let encoded = AnthropicConfig::new("sk-test")
+                    .completion(model)
+                    .with_thinking_display(display)
+                    .encode(request, mode)
+                    .unwrap_or_else(|error| panic!("{error}"));
+                assert_eq!(
+                    json_body(&encoded.request).get("thinking"),
+                    expected.as_ref()
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn binding_beta_follows_the_final_request_field() {
     use serde_json::json;
 
@@ -65,12 +124,23 @@ fn serialization_dialects_defaults_and_paths() {
     let provider =
         AnthropicConfig::new("sk-live-do-not-leak").with_beta("prompt-caching-2024-07-31");
     a_config_reloads_without_its_credential(&provider, "sk-live-do-not-leak", |p| &p.api_key);
-    let wire = provider.completion("claude-haiku-4-5");
+
+    let saved = serde_json::to_value(provider.completion("claude-haiku-4-5"))
+        .unwrap_or_else(|error| panic!("{error}"));
+    assert!(saved.get("thinking_display").is_none());
+    let restored: Messages =
+        serde_json::from_value(saved).unwrap_or_else(|error| panic!("{error}"));
+    assert_eq!(restored.thinking_display, None);
+
+    let wire = provider
+        .completion("claude-haiku-4-5")
+        .with_thinking_display(ThinkingDisplay::Omitted);
     let json = serde_json::to_string(&wire).expect("the wire serializes");
     assert!(!json.contains("sk-live-do-not-leak"));
     let restored: Messages = serde_json::from_str(&json).expect("the wire round-trips");
     assert_eq!(restored.model, "claude-haiku-4-5");
     assert_eq!(restored.provider.dialect, ANTHROPIC);
+    assert_eq!(restored.thinking_display, Some(ThinkingDisplay::Omitted));
     assert!(restored.provider.api_key.is_empty());
 
     for dialect in [ANTHROPIC, ZAI, MINIMAX, MOONSHOT, XIAOMIMIMO] {
