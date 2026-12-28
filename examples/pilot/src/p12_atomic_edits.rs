@@ -55,9 +55,7 @@ struct Grouped;
 struct Blamed(String);
 
 /// What a group's run left: each call's answer, or why nothing was kept.
-struct Ran(Result<Vec<Answered>, String>);
-
-type Answered = (Entity, Outcome, Option<Published>);
+struct Ran(Result<Vec<(Entity, Outcome, Option<Published>)>, String>);
 
 /// Makes all file changes of a reply, or none.
 #[derive(Default)]

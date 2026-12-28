@@ -61,16 +61,8 @@ impl Plugin for SessionReplayPlugin {
     }
 }
 
-/// Matches a call that nothing answered or started yet, held or not.
-type Unanswered = (
-    With<Admitted>,
-    Without<Started>,
-    Without<Outcome>,
-    Without<Settled>,
-    Without<SupersededBy>,
-);
-
-/// Answers each call from the record, before any gate sees it. A call that is
+/// Answers each call from the record that nothing answered or started yet,
+/// held or not, before any gate sees it. A call that is
 /// not the turn's own is refused, as nothing may run.
 fn answer(
     mut requests: Query<
@@ -82,7 +74,16 @@ fn answer(
             (Option<&CallOf>, Has<TurnCall>, Option<&ForAgent>),
             &mut Decision,
         ),
-        (Unanswered, ModelCalls),
+        (
+            (
+                With<Admitted>,
+                Without<Started>,
+                Without<Outcome>,
+                Without<Settled>,
+                Without<SupersededBy>,
+            ),
+            ModelCalls,
+        ),
     >,
     mut calls: Query<
         (
@@ -92,7 +93,16 @@ fn answer(
             &ForAgent,
             &mut Decision,
         ),
-        (Unanswered, ToolCalls),
+        (
+            (
+                With<Admitted>,
+                Without<Started>,
+                Without<Outcome>,
+                Without<Settled>,
+                Without<SupersededBy>,
+            ),
+            ToolCalls,
+        ),
     >,
     turns: Query<&Recovery>,
     policy: Res<RetryPolicy>,
