@@ -9,11 +9,11 @@
 //! At Start the kernel accepts what is left, in the order it was sent: an
 //! idle agent takes a message into its conversation and starts a turn with
 //! it, unless it is a [`DeliveryMode::Inform`]; a busy agent keeps it until
-//! the turn's next call ([`DeliveryMode::Steer`]) or its end
-//! ([`DeliveryMode::Queue`]). A user's `/` line ([`Incoming::command`]) is
-//! text to the kernel: an app that has slash commands, such as
-//! rig-harness, takes it over in Gate and runs it.
-//! A message delivered into a turn gets [`DeliveredIn`] that turn. An
+//! the turn's next call, which only a [`DeliveryMode::Steer`] brings before
+//! the running tool calls are done, or its end ([`DeliveryMode::Queue`]).
+//! A user's `/` line ([`Incoming::command`]) is text to the kernel: an app
+//! that has slash commands, such as rig-harness, takes it over in Gate and
+//! runs it. A message delivered into a turn gets [`DeliveredIn`] that turn. An
 //! agent's inbox is the messages it accepted that are not answered yet.
 //!
 //! What a turn ends without sending is [`Unsent`]: a plugin keeps it or
@@ -51,14 +51,19 @@ use super::tasks::Wake;
 use super::turn::{BackgroundResult, Detached, Exiting, take_outcome, turn_call};
 
 /// When a message goes to the agent's model, and whether it asks for an
-/// answer. An idle agent starts a turn with a [`Steer`](Self::Steer) or
-/// [`Queue`](Self::Queue) message either way.
+/// answer. An idle agent starts a turn with any but an
+/// [`Inform`](Self::Inform) message.
 #[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {
-    /// With the running turn's next model call.
+    /// With the running turn's next model call, at once: tool calls that
+    /// still run go on in the background.
     #[default]
     Steer,
+    /// With the running turn's next model call, which waits for the tool
+    /// calls that still run: for what an agent should hear of soon, such as
+    /// a result, but need not leave its work for.
+    AfterCalls,
     /// Once the running turn would end, as its next step: everything
     /// queued meanwhile goes in that one step.
     Queue,
@@ -68,6 +73,14 @@ pub enum DeliveryMode {
     /// the next turn.
     #[serde(rename = "note")]
     Inform,
+}
+
+impl DeliveryMode {
+    /// Whether it goes with the running turn's next model call and asks for
+    /// one: a [`Steer`](Self::Steer) or [`AfterCalls`](Self::AfterCalls).
+    pub fn joins_turn(self) -> bool {
+        matches!(self, Self::Steer | Self::AfterCalls)
+    }
 }
 
 /// Content read by a message's sender, such as an image file the user
@@ -480,7 +493,7 @@ pub(crate) fn accept(
 }
 
 /// Carries on each turn proposed [`TurnOutcome::Answered`] whose agent
-/// accepted a Steer or Queue message this pass, in [`Stage::Start`]: the
+/// accepted any but an Inform message this pass, in [`Stage::Start`]: the
 /// outcome is taken off, what carries the turn on goes into the
 /// conversation, and the model is called again.
 pub(crate) fn carry_on_accepted(
@@ -519,7 +532,6 @@ pub(crate) fn carry_on_accepted(
 #[derive(SystemParam)]
 pub(crate) struct Inboxes<'w, 's> {
     work: Query<'w, 's, &'static AgentWork>,
-    reports: Query<'w, 's, (), With<BackgroundResult>>,
     accepted: Query<
         'w,
         's,
@@ -564,7 +576,7 @@ impl Inboxes<'_, '_> {
         waiting
     }
 
-    /// Whether a Steer or Queue message to `agent` is on its way: spawned,
+    /// Whether any but an Inform message to `agent` is on its way: spawned,
     /// not accepted, not decided.
     pub(crate) fn coming(&self, agent: Entity) -> bool {
         let work = self.work.relationship_sources::<AgentWork>(agent);
@@ -576,28 +588,26 @@ impl Inboxes<'_, '_> {
             })
     }
 
-    /// A report wakes its agent but must not produce another receipt by
-    /// interrupting the next reply's calls.
+    /// Whether a message leaves the calls of `agent`'s reply behind.
     pub(crate) fn interrupts(&self, agent: Entity) -> bool {
-        self.pending(agent).any(|(entity, _, message)| {
-            message.mode == DeliveryMode::Steer && !self.reports.contains(entity)
-        })
+        self.pending(agent)
+            .any(|(_, _, message)| message.mode == DeliveryMode::Steer)
     }
 
-    /// A steer carries the turn on before anything queued. Inform messages
-    /// accompany either but never carry a turn on alone.
+    /// What joins the turn carries it on before anything queued. Inform
+    /// messages accompany either but never carry a turn on alone.
     pub(crate) fn carry_on(
         &self,
         agent: Entity,
     ) -> Option<impl Iterator<Item = (Entity, &Incoming)>> {
         let waiting = self.of(agent);
-        let has = |mode| waiting.iter().any(|(_, _, message)| message.mode == mode);
-        let steer = has(DeliveryMode::Steer);
-        if !steer && !has(DeliveryMode::Queue) {
+        let has = |is: fn(DeliveryMode) -> bool| waiting.iter().any(|(.., it)| is(it.mode));
+        let joins = has(DeliveryMode::joins_turn);
+        if !joins && !has(|mode| mode == DeliveryMode::Queue) {
             return None;
         }
         Some(waiting.into_iter().filter_map(move |(entity, _, message)| {
-            (!steer || message.mode != DeliveryMode::Queue).then_some((entity, message))
+            (!joins || message.mode != DeliveryMode::Queue).then_some((entity, message))
         }))
     }
 }

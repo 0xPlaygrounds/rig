@@ -225,6 +225,27 @@ pub(super) fn messages_reach_the_model(run: &Timeline) -> Result<usize, String> 
             return Err(format!("{:?} answered {word} unread", later.id));
         }
         let earlier = sent.iter().take(nth).rev().find(|it| it.turn == later.turn);
+        // Only a steer leaves the calls of a reply behind, and goes with
+        // the request that says so.
+        let receipts = |it: &Sent<'_>| {
+            let results = it.messages().flat_map(Message::results).map(said);
+            results.filter(|text| text.contains(RECEIPT)).count()
+        };
+        if let Some(earlier) = earlier
+            && receipts(later) > receipts(earlier)
+        {
+            let read = earlier.words('m');
+            let steered = run.has(|fact| match fact {
+                Fact::Said { word, mode, .. } => {
+                    *mode == Mode::Steer && has.contains(word) && !read.contains(word)
+                }
+                _ => false,
+            });
+            if !steered {
+                return Err(format!("{:?} left calls behind, unsteered", later.id));
+            }
+            judged += 1;
+        }
         // Whether a call since then was answered by a plugin, in words.
         let answered = |earlier: &Sent<'_>| {
             let mut since = run.facts.iter().take(later.built).skip(earlier.built);
