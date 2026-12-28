@@ -22,12 +22,13 @@ use crate::wire::{Action, FromShell, Level, Message, ToShell};
 
 /// What the shell needs of the environment to find the screen, the fonts
 /// and the graphics driver. Everything else, keys too, stays here.
-const PASSED: [&str; 12] = [
+const PASSED: [&str; 13] = [
     "DBUS_SESSION_BUS_ADDRESS",
     "DISPLAY",
     "HOME",
     "LANG",
     "PATH",
+    "RIG_SERVO_TRACE",
     "RUST_LOG",
     "TMPDIR",
     "WAYLAND_DISPLAY",

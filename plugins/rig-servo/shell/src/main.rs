@@ -64,10 +64,23 @@ fn main() -> ExitCode {
 /// Tells the plugin `what`. It is gone when nobody reads it, and stdin ends
 /// then too.
 fn say(what: &FromShell) {
+    trace("say", what);
     if let Ok(mut line) = serde_json::to_vec(what) {
         line.push(b'\n');
         let mut out = std::io::stdout().lock();
         out.write_all(&line).and_then(|()| out.flush()).ok();
+    }
+}
+
+/// For the benchmark: when what was said, with `RIG_SERVO_TRACE` set.
+fn trace(way: &str, what: &impl std::fmt::Debug) {
+    if std::env::var_os("RIG_SERVO_TRACE").is_some() {
+        let now = std::time::SystemTime::now();
+        let at = now
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let what: String = format!("{what:?}").chars().take(120).collect();
+        eprintln!("trace {:.4} {way} {what}", at.as_secs_f64());
     }
 }
 
@@ -229,6 +242,7 @@ impl Open {
     }
 
     fn told(&mut self, told: ToShell) {
+        trace("told", &told);
         match told {
             ToShell::Show { version, dir } => {
                 let scale = self.window.scale_factor() as f32;
@@ -324,6 +338,9 @@ impl Open {
                     shown.due = None;
                     shown.page.view.show();
                     shown.page.view.set_focused(true);
+                    let mouse = MouseMoveEvent::new(self.mouse.into());
+                    let mouse = InputEvent::MouseMove(mouse);
+                    shown.page.view.notify_input_event(mouse);
                 }
                 self.window.request_redraw();
                 say(&FromShell::Shown { version });
@@ -360,6 +377,14 @@ impl Open {
     }
 
     fn input(&mut self, event: WindowEvent) {
+        // Kept without a page too: the next one starts from them.
+        match &event {
+            WindowEvent::ModifiersChanged(held) => self.held = held.state(),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.mouse = DevicePoint::new(position.x as f32, position.y as f32);
+            }
+            _ => {}
+        }
         let Some(view) = self.shown.as_ref().map(|shown| &shown.page.view) else {
             if let WindowEvent::RedrawRequested = event {
                 self.context.present();
@@ -380,13 +405,11 @@ impl Open {
                 view.set_hidpi_scale_factor(Scale::new(scale_factor as f32));
             }
             WindowEvent::Focused(focused) => view.set_focused(focused),
-            WindowEvent::ModifiersChanged(held) => self.held = held.state(),
             WindowEvent::KeyboardInput { event, .. } => {
                 send(InputEvent::Keyboard(keys::event(&event, self.held)));
             }
             WindowEvent::Ime(ime) => compose(ime, send),
-            WindowEvent::CursorMoved { position, .. } => {
-                self.mouse = DevicePoint::new(position.x as f32, position.y as f32);
+            WindowEvent::CursorMoved { .. } => {
                 send(InputEvent::MouseMove(MouseMoveEvent::new(
                     self.mouse.into(),
                 )));

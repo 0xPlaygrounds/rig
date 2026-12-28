@@ -88,6 +88,13 @@ class Screen:
             xtest.fake_input(self.display, kind, code)
         self.display.flush()
 
+    def chord(self, *names):
+        codes = [self.display.keysym_to_keycode(XK.string_to_keysym(name)) for name in names]
+        for kind, order in ((X.KeyPress, codes), (X.KeyRelease, codes[::-1])):
+            for code in order:
+                xtest.fake_input(self.display, kind, code)
+        self.display.flush()
+
     def type(self, text):
         for letter in text:
             self.key({" ": "space"}.get(letter, letter))
@@ -185,6 +192,8 @@ class Rig:
             subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches", shell=True, check=True, stdout=subprocess.DEVNULL)
         self.log = open(OUT / "logs" / f"{Rig.count}-{front}.txt", "w")
         self.blank = screen.shot()
+        self.log.write(f"trace {time.time():.4f} start\n")
+        self.log.flush()
         self.began = now()
         self.process = subprocess.Popen([AGENT, f"--{front}", "-m", "llamacpp/LLaMA_CPP"], env=environment(self.home, screen.name),
                                         cwd=self.home / "project", stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, start_new_session=True)
@@ -206,8 +215,7 @@ class Rig:
                 frames.append((quiet, last))
             time.sleep(0.002)
         final = frames[-1][1]
-        near = WIDTH * HEIGHT // 100
-        complete = next(at for at, frame in frames if numpy.count_nonzero(frame != final) <= near)
+        complete = next(at for at, frame in frames if numpy.count_nonzero(frame != final) <= 2 * LETTER)
         return {"mapped": mapped - self.began, "first_pixels": frames[0][0] - self.began, "complete": complete - self.began}
 
     def stop(self):
@@ -234,10 +242,10 @@ def environment(home, screen=None):
     kept = {name: os.environ[name] for name in ("PATH", "LANG", "USER") if name in os.environ}
     return {**kept, "HOME": str(home / "user"), "RIG_HOME": str(home / "rig"), "RIG_SESSION": SESSION,
             "LLAMACPP_API_BASE_URL": "http://127.0.0.1:8087/v1", "XDG_RUNTIME_DIR": str(home / "runtime"),
-            "FAKE_API_KEY": "secret-of-the-bench", "RUST_BACKTRACE": "1", **({"DISPLAY": screen} if screen else {})}
+            "FAKE_API_KEY": "secret-of-the-bench", "RUST_BACKTRACE": "1", "RIG_SERVO_AGENTS": "2", "RIG_SERVO_TRACE": "1", **({"DISPLAY": screen} if screen else {})}
 
 
-def record(name, prompts, agents=1):
+def record(name, prompts):
     """Makes a session with real turns of the real agent, answered by the scripted model."""
     home = WORK / name
     for part in ("user", "rig/servo", "project"):
@@ -247,7 +255,7 @@ def record(name, prompts, agents=1):
     (home / "rig/servo/rig-servo-shell").symlink_to(SHELL)
     for prompt in prompts:
         done = subprocess.run([AGENT, "-m", "llamacpp/LLaMA_CPP", "-p", prompt], cwd=home / "project", stdin=subprocess.DEVNULL,
-                              env={**environment(home), "RIG_SERVO_AGENTS": str(agents)}, capture_output=True, text=True, timeout=600)
+                              env=environment(home), capture_output=True, text=True, timeout=600)
         if done.returncode:
             sys.exit(f"could not record {name}: {done.stdout}\n{done.stderr}")
     sessions = home / "rig/sessions" / SESSION
@@ -344,6 +352,15 @@ def resting(screen, rig, seconds):
     return {"cpu_percent": 100 * (cpu(rig.process.pid) - used) / (now() - began), "updates": len(times), "memory_mib": memory(rig.process.pid)}
 
 
+def switching(screen):
+    """From one agent to the other and back. Alt and a digit do it in the Servo window; the native one has no key for it by default."""
+    times = []
+    for n in range(20):
+        times.append(answered(screen, lambda: screen.chord("Alt_L", "21"[n % 2]), threshold=2000))
+        screen.settle(0.3)
+    return times
+
+
 # --- editing the interface while it runs, which only the Servo window can do
 
 BROKEN = {
@@ -378,8 +395,8 @@ def shells(rig):
     return found
 
 
-def recovery(screen):
-    results = {"rejected": {}, "accepted_ms": [], "killed_ms": [], "secrets_in_shell": None}
+def recovery(screen, results):
+    results |= {"rejected": {}, "accepted_ms": [], "killed_ms": [], "secrets_in_shell": None}
     with Rig(screen, "servo", "long") as rig:
         rig.start()
         ui, report = rig.home / "rig/servo/ui", rig.home / "rig/servo/last-rehearsal.txt"
@@ -417,13 +434,13 @@ def recovery(screen):
         # Passes its rehearsal, and hangs on what only this conversation says.
         app = (ui / "app.js").read_text()
         report.unlink(missing_ok=True)
-        (ui / "app.js").write_text(app.replace("hear[message.t]?.(message)", "{ if (JSON.stringify(message).includes('hang-now')) while (true) {} ; hear[message.t]?.(message) }"))
+        (ui / "app.js").write_text(app.replace("hear[message.t]?.(message)", "{ if (JSON.stringify(message).includes('hangnow')) while (true) {} ; hear[message.t]?.(message) }"))
         wait(lambda: report.exists() and "passed" in report.read_text(), 60, "the trap did not pass")
         time.sleep(1)
         ends = lambda: [it for it in model_log()[before:] if it["event"] in ("end", "cut")]
         results["stream"] = wait(ends, 150, "the stream never ended") and ends()[0]["event"]
         screen.settle()
-        screen.type("hang-now")
+        screen.type("hangnow")
         screen.key("Return")
         results["hung_page_replaced_ms"] = wait(lambda: "failed in the window" in report.read_text(), 60, "the hung page stayed")
         results["hung_page_shown_ms"] = results["hung_page_replaced_ms"] + wait(shown, 30, "the window never came back")
@@ -462,6 +479,7 @@ def report(results):
     row("scrolling, gap between paints, ms", lambda front: [ms for it in results["scrolling"] if it["front"] == front for ms in it["gap_ms"]])
     for part in ("updates_per_second", "catch_up_ms", "cpu_percent"):
         row(f"scrolling, {part}", lambda front: [it[part] for it in results["scrolling"] if it["front"] == front])
+    lines.append(f"| switching agents, long session, ms | not a default key | {summary([ms for times in results['switching'] for ms in times])} |")
     for session in ("short", "long"):
         row(f"idle, {session} session, processor %", lambda front: [it["cpu_percent"] for it in results["idle"] if (it["front"], it["session"]) == (front, session)])
         row(f"idle, {session} session, MiB", lambda front: [it["memory_mib"]["total"] for it in results["idle"] if (it["front"], it["session"]) == (front, session)])
@@ -481,8 +499,8 @@ def main():
         "machine": {"cpu": next((line.split(":")[1].strip() for line in lines if line.startswith("model name")), "?"), "cores": os.cpu_count(),
                     "memory_kib": int(pathlib.Path("/proc/meminfo").read_text().split()[1]), "system": platform.platform(),
                     "screen": f"Xvfb {WIDTH}x{HEIGHT}, software OpenGL (llvmpipe) and Vulkan (lavapipe)", "agent_bytes": AGENT.stat().st_size, "shell_bytes": SHELL.stat().st_size},
-        "sessions": {"short": record("short", ["hello"], agents=2), "long": record("long", ["record 25"] * (4 if QUICK else 20), agents=2)},
-        "startup": [], "typing": [], "streaming": [], "scrolling": [], "idle": [],
+        "sessions": {"short": record("short", ["hello"]), "long": record("long", ["record 25"] * (4 if QUICK else 20))},
+        "startup": [], "typing": [], "streaming": [], "scrolling": [], "idle": [], "switching": [],
     }
 
     def save():
@@ -525,9 +543,11 @@ def main():
                     screen.settle()
                     results["scrolling"].append({"front": front, **scrolling(screen, rig)})
                     picture(screen, f"{front}-scrolled")
+                    if front == "servo":
+                        results["switching"].append(switching(screen))
             save()
         print("streaming and scrolling done", flush=True)
-        results["recovery"] = recovery(screen)
+        recovery(screen, results.setdefault("recovery", {}))
     except Exception as error:
         problems.append(repr(error))
         picture(screen, "failed")

@@ -21,6 +21,8 @@ env:
   CARGO_TERM_COLOR: always
   SHELL_DIR: plugins/rig-servo/shell
   GH_TOKEN: ${{ github.token }}
+  # Empty for the repetitions the report gives; `--quick` while working on it.
+  BENCH: --quick
 
 jobs:
   shell:
@@ -155,7 +157,7 @@ jobs:
           chmod +x rig-agent rig-servo-shell
       - name: Measure
         run: |
-          /usr/bin/python3 plugins/rig-servo/bench/bench.py rig-agent rig-servo-shell results
+          /usr/bin/python3 plugins/rig-servo/bench/bench.py rig-agent rig-servo-shell results $BENCH
           cat results/summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
