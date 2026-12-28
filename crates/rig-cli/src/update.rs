@@ -133,19 +133,18 @@ fn get(
         wanted.rsplit('/').next().unwrap_or_default(),
         checkout.display()
     );
+    // Kept under a name, so the next move finds that it loses nothing.
+    let from = format!("+{wanted}:{kept}");
+    let mut fetch = vec!["fetch", "--quiet", "--no-tags", repository, &from];
     if checkout.join(".git").exists() {
         movable(launch, &checkout)?;
     } else {
         fs::create_dir_all(&checkout)?;
         git(launch, &checkout, &["init", "--quiet"])?;
+        // Nobody asked for the history of a checkout made here.
+        fetch.insert(1, "--depth=1");
     }
-    // Kept under a name, so the next move finds that it loses nothing.
-    let from = format!("+{wanted}:{kept}");
-    git(
-        launch,
-        &checkout,
-        &["fetch", "--quiet", "--no-tags", repository, &from],
-    )?;
+    git(launch, &checkout, &fetch)?;
     git(
         launch,
         &checkout,
