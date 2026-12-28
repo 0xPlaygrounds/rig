@@ -4968,6 +4968,41 @@ fn answers_whole() -> Handler {
     )))
 }
 
+/// Two cut-off calls that share an id are each answered with their own
+/// arguments.
+#[test]
+fn cut_off_calls_that_share_an_id_are_answered_with_their_own_arguments() {
+    let mut app = app();
+    let model = Model::from_stream_turns([answer("done")]);
+    let agent = agent_on(&mut app, &model);
+    let called = std::sync::atomic::AtomicBool::new(false);
+    let cut_twice = FnServe::new("cut-twice", move |_, _| {
+        let id = rig_core::message::CallId::from_wire("same");
+        let calls = [r#"{"a": 1"#, r#"{"b": 2"#].into_iter().filter_map(|raw| {
+            let function = ToolFunction::parse(ToolName::new("add").ok()?, raw);
+            let call = rig_core::message::ToolCall::new(id.clone(), function);
+            Some(AssistantContent::ToolCall(call))
+        });
+        let reply = match called.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            false => Arc::new(
+                Arc::unwrap_or_clone(mock_response(calls.collect()))
+                    .with_finish_reason(FinishReason::Length)
+                    .with_unfinished_calls([id.clone()]),
+            ),
+            true => mock_response(vec![AssistantContent::text("done")]),
+        };
+        Reply::Outcome(Ok(rig_core::effect::Answered::Completion(reply)))
+    });
+    set_handler(&mut app, agent, Handler(ErasedHandler::new(cut_twice)));
+    assert_ended(&mut app);
+    let results = results_at(&conversation(&app, agent), 2);
+    assert_eq!(results.len(), 2, "{results:?}");
+    for ((failed, said), own) in results.iter().zip(["a\\\": 1", "b\\\": 2"]) {
+        assert!(*failed && said.contains("output limit"), "{said}");
+        assert!(said.contains(own), "{said}");
+    }
+}
+
 /// Answers the first turn call in Gate with [`malformed_reply`], as a
 /// plugin standing in for the model does: nothing streams.
 fn answer_malformed_in_place(
