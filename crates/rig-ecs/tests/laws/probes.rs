@@ -182,8 +182,8 @@ fn on_started(added: On<Add<Started>>, effects: Query<Seen>, names: Names) {
     let turn = names.turn(&effect);
     let over = turn.as_ref().and_then(|(_, outcome)| *outcome);
     let over = matches!(over, Some(TurnOutcome::Failed(_) | TurnOutcome::Stopped(_)));
-    // A message kept over an exit or a restart is marked, not started.
-    let marked = effect.message.is_some() && (effect.restored || names.sim.with(|sim| sim.leaving));
+    // A message its agent had before a restart is marked, not started.
+    let marked = effect.message.is_some() && effect.restored && effect.admitted.is_none();
     let against = [
         (effect.held, "held"),
         (effect.decision.is_decided(), "decided"),
