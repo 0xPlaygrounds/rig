@@ -117,13 +117,15 @@ class Screen:
         return since
 
     def watch(self, seconds=None, until=None, act=None):
-        """When the screen changed, for `seconds` or until `until()`. Calls `act(time)` between looks."""
+        """When more than a caret changed, for `seconds` or until `until()`. Calls `act(time)` between looks."""
         last, times, began = self.shot(), [], now()
         while (now() - began < seconds) if seconds else not until():
             if act:
                 act(now() - began)
-            if self.changed(last) > 0:
-                times.append(now())
+            if self.changed(last) > LETTER:
+                # A look may fall into the middle of a repaint, which is one.
+                if not times or now() - times[-1] > 0.004:
+                    times.append(now())
                 last = self.shot()
             time.sleep(0.001)
         return times
@@ -216,7 +218,9 @@ class Rig:
             time.sleep(0.002)
         final = frames[-1][1]
         complete = next(at for at, frame in frames if numpy.count_nonzero(frame != final) <= 2 * LETTER)
-        return {"mapped": mapped - self.began, "first_pixels": frames[0][0] - self.began, "complete": complete - self.began}
+        rows, columns = numpy.nonzero(frames[-2][1] != final) if len(frames) > 1 else ([], [])
+        last = [int(it) for it in (columns.min(), rows.min(), columns.max(), rows.max())] if len(rows) else None
+        return {"frames": [round(at - self.began, 3) for at, _ in frames], "last_change": last, "mapped": mapped - self.began, "first_pixels": frames[0][0] - self.began, "complete": complete - self.began}
 
     def stop(self):
         try:
@@ -442,8 +446,12 @@ def recovery(screen, results):
         screen.settle()
         screen.type("hangnow")
         screen.key("Return")
-        results["hung_page_replaced_ms"] = wait(lambda: "failed in the window" in report.read_text(), 60, "the hung page stayed")
-        results["hung_page_shown_ms"] = results["hung_page_replaced_ms"] + wait(shown, 30, "the window never came back")
+        hung, began = shells(rig), now()
+        wait(lambda: shells(rig) and shells(rig) != hung, 60, "the hung page stayed")
+        results["hung_shell_replaced_ms"] = (now() - began) * 1000
+        wait(lambda: not screen.window(), 10, "the hung window stayed")
+        wait(shown, 30, "the window never came back")
+        results["hung_page_shown_ms"] = (now() - began) * 1000
         screen.settle()
         picture(screen, "servo-recovered")
         screen.focus()

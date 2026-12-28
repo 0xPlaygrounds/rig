@@ -39,6 +39,8 @@ use wire::{FromShell, ToShell};
 
 /// How long a page has to get ready, and to take what it is told.
 const PATIENCE: Duration = Duration::from_secs(10);
+/// A little over the time Servo leaves between two frames.
+const FRAME: Duration = Duration::from_millis(20);
 /// How far a notch of the wheel goes, as in Servo's own browser.
 const NOTCH: f32 = 76.0;
 
@@ -152,6 +154,8 @@ struct Open {
     shown: Option<Watched>,
     /// The page that takes the window once it works.
     next: Option<Watched>,
+    /// When to ask Servo again whether there is more to paint.
+    again: Option<Instant>,
     held: ModifiersState,
     mouse: DevicePoint,
 }
@@ -206,8 +210,9 @@ impl ApplicationHandler<Wake> for Shell {
             return;
         };
         open.turn();
-        let due = [&open.shown, &open.next].into_iter().flatten();
-        events.set_control_flow(match due.filter_map(|page| page.due).min() {
+        let pages = [&open.shown, &open.next].into_iter().flatten();
+        let due = pages.filter_map(|page| page.due).chain(open.again);
+        events.set_control_flow(match due.min() {
             Some(due) => ControlFlow::WaitUntil(due),
             None => ControlFlow::Wait,
         });
@@ -236,6 +241,7 @@ impl Open {
             window,
             shown: None,
             next: None,
+            again: None,
             held: ModifiersState::empty(),
             mouse: DevicePoint::zero(),
         })
@@ -276,6 +282,7 @@ impl Open {
             }
         }
         let now = Instant::now();
+        self.again = self.again.filter(|again| *again > now);
         let late = |page: &Option<Watched>| {
             let page = page.as_ref()?;
             page.due
@@ -342,7 +349,6 @@ impl Open {
                     let mouse = InputEvent::MouseMove(mouse);
                     shown.page.view.notify_input_event(mouse);
                 }
-                self.window.request_redraw();
                 say(&FromShell::Shown { version });
                 say(&FromShell::Took { version });
             }
@@ -399,6 +405,9 @@ impl Open {
                 view.paint();
                 self.window.pre_present_notify();
                 self.context.present();
+                // A frame that is ready within a frame's time of this one is
+                // held back, and nothing says when that is over.
+                self.again = Some(Instant::now() + FRAME);
             }
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => view.resize(size),
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
