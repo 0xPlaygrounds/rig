@@ -1667,6 +1667,43 @@ fn a_restored_subagent_whose_work_a_plugin_carries_on_is_not_stopped() {
     }
 }
 
+/// `/reload now` exits in the middle of the parent's and the subagent's
+/// turns: both go on after it, once.
+#[test]
+fn a_subagent_carries_on_after_a_reload_that_did_not_wait() {
+    let store = MemoryStore::default();
+    let with_reload = |app: &mut App| {
+        app.add_plugins(crate::reload::ReloadPlugin)
+            .add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+    };
+    let model = silent_model();
+    let mut session = Session::with(&store, Some(&model), with_reload);
+    session.commit_user("Go.");
+    let child = session.task("ta");
+    session.until(|world| world.get::<ActiveTurn>(child).is_some());
+    let world = session.app.world_mut();
+    world.resource_mut::<crate::reload::now::Now>().0 = true;
+    world.insert_resource(crate::reload::ReloadStatus::Ready);
+    world.insert_resource(ExitReason::Reload);
+    session.quit();
+    drop(session);
+
+    for carried in [true, false] {
+        let mut session = Session::with(&store, None, with_reload);
+        session.passes(|_| false);
+        let reports = session.to(session.parent);
+        let stopped = reports
+            .iter()
+            .any(|(request, _, text)| *request == "ta" && text.starts_with("Stopped:"));
+        assert_eq!(stopped, !carried, "{reports:?}");
+        let child = session.last_child(session.parent);
+        let works = session.app.world().get::<ActiveTurn>(child).is_some();
+        assert_eq!(works, carried);
+        // Saved, then dropped as a crash does: the next start stops it.
+        session.app.update();
+    }
+}
+
 /// A peer whose parent has neither `message` nor `wait` gets neither, and
 /// is not told to use them, also once its session is resumed, when its
 /// saved access comes after its other components.

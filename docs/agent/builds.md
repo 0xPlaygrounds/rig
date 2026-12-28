@@ -70,6 +70,12 @@ change. Turning the terminal view on or off also
 rebuilds `rig-basics` and what depends on it, since it changes that crate's
 `tui` feature.
 
+- `/reload now` waits for nothing. The build runs beside the work, then the
+  restart comes at once, also for a reload that already waits. Agents and
+  subagents carry on where they were: a reply that was being written is
+  written again, results are kept, and a tool that still ran is cut off,
+  which its agent is told. It is not run again by itself. `/update now` does
+  the same.
 - Typed while a turn runs, it waits until no turn runs. `/reload cancel`
   drops it.
 - A turn started during the build delays the restart until it ends.
