@@ -259,8 +259,7 @@ fn base(
         &request.chat_history,
         takes_mid_conversation_system(&wire.facts, model),
     );
-    let instructions = wire.provider.instructions.as_deref();
-    let instructions = instructions.filter(|instructions| !instructions.trim().is_empty());
+    let instructions = wire.instructions();
     if let Some(instructions) = instructions {
         system.insert(0, text(instructions));
     }

@@ -1686,6 +1686,44 @@ fn thinking_without_a_binding_replays_another_contexts_turn_as_text() {
     );
 }
 
+/// Thinking is bound to the config's instructions as to the request's own
+/// system prompt: a turn made under others replays as text.
+#[test]
+fn changed_config_instructions_replay_bound_thinking_as_text() {
+    use crate::wire::{Mode, Operation, Wire};
+
+    let wire = |instructions: &str| {
+        AnthropicConfig::new("test-key")
+            .with_instructions(instructions)
+            .completion(CLAUDE_SONNET_5_5)
+    };
+    let turn = folded_turn(
+        &wire("Be brief."),
+        &hello_request(),
+        json!({"model": CLAUDE_SONNET_5_5, "stop_reason": "end_turn", "content": [
+            {"type": "thinking", "thinking": "plan", "signature": "sig"},
+            {"type": "text", "text": "done"}]}),
+    );
+    for (instructions, replayed) in [("Be brief.", "thinking"), ("Be thorough.", "text")] {
+        let wire = wire(instructions);
+        let history = vec![
+            message::Message::user("go"),
+            message::Message::Assistant(turn.clone()),
+            message::Message::user("next"),
+        ];
+        let mut request = completion_request_with_history(history, None);
+        request.additional_params = Some(json!({"thinking": {"type": "between_tools"}}));
+        let request = crate::operation::Completion::prepare(request, &wire.describe())
+            .expect("the request prepares");
+        let encoded = wire.encode(request, Mode::Unary).expect("encodes");
+        let body = json_body(&encoded.request);
+        assert_eq!(
+            body["messages"][1]["content"][0]["type"], replayed,
+            "{body}"
+        );
+    }
+}
+
 /// A stopped reply goes back to the same model as the text it had sent: its
 /// signed thinking, its call and the call's result stay out.
 #[test]

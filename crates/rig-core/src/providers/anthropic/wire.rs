@@ -883,6 +883,11 @@ impl crate::completion::ReplayTarget for Messages {
             && super::completion::binds_context(&self.facts, model)
     }
 
+    fn instructions(&self) -> Option<&str> {
+        let instructions = self.provider.instructions.as_deref();
+        instructions.filter(|instructions| !instructions.trim().is_empty())
+    }
+
     /// A request in adaptive thinking asks Anthropic to drop a block bound
     /// to another context (`drop_block`), so its turns replay verbatim.
     /// The thinking read is what the body sends: the mapped `reasoning`,
