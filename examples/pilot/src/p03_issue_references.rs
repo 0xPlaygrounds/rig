@@ -26,18 +26,16 @@ pub struct Issue {
     pub body: String,
 }
 
-/// The issue, or why it could not be loaded.
-type Answer = Result<Issue, String>;
-
-/// Where issues come from.
+/// Where issues come from: a number gives the issue, or why it could not be
+/// loaded.
 #[derive(Resource, Clone)]
-pub struct Tracker(Arc<dyn Fn(u64) -> BoxFuture<'static, Answer> + Send + Sync>);
+pub struct Tracker(Arc<dyn Fn(u64) -> BoxFuture<'static, Result<Issue, String>> + Send + Sync>);
 
 impl Tracker {
     /// The tracker that answers a number as `look_up` does.
     pub fn new<F>(look_up: impl Fn(u64) -> F + Send + Sync + 'static) -> Self
     where
-        F: Future<Output = Answer> + Send + 'static,
+        F: Future<Output = Result<Issue, String>> + Send + 'static,
     {
         Self(Arc::new(move |number| look_up(number).boxed()))
     }
@@ -92,7 +90,7 @@ impl Lookups<'_, '_> {
         let lookup = self.commands.spawn((name, Lookup(number), task)).id();
         let give_up = move |world: &mut World| {
             if let Ok(mut lookup) = world.get_entity_mut(lookup) {
-                lookup.insert(Done::<Answer>(Err("timed out".to_owned())));
+                lookup.insert(Done::<Result<Issue, String>>(Err("timed out".to_owned())));
             }
         };
         self.commands.delayed().duration(PATIENCE).queue(give_up);
@@ -134,8 +132,8 @@ fn take_along(
 
 /// Keeps what a lookup found and gives it to the messages that wait for it.
 fn loaded(
-    done: On<Insert<Done<Answer>>>,
-    lookups: Query<(&Lookup, &Done<Answer>)>,
+    done: On<Insert<Done<Result<Issue, String>>>>,
+    lookups: Query<(&Lookup, &Done<Result<Issue, String>>)>,
     mut messages: Query<(Entity, &mut Waiting, &mut Incoming)>,
     mut issues: ResMut<Issues>,
     mut notices: MessageWriter<Notice>,

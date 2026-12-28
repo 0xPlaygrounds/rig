@@ -29,13 +29,10 @@ impl Plugin for SendToBackgroundPlugin {
     }
 }
 
-/// The calls an agent's turn waits for: a call in the background is no longer
-/// one of a turn's.
-type Unfinished = (ToolCalls, With<CallOf>, Without<Outcome>, Without<Detached>);
-
 fn background(
     In(args): In<CommandArgs>,
-    unfinished: Query<&ForAgent, Unfinished>,
+    // A call in the background is no longer one its turn waits for.
+    unfinished: Query<&ForAgent, (ToolCalls, With<CallOf>, Without<Outcome>, Without<Detached>)>,
     detached: Query<(&Detached, &ToolRequest, Option<&Started>), Without<Outcome>>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
@@ -81,7 +78,10 @@ fn line(ToolRequest { call }: &ToolRequest, started: Option<&Started>) -> String
 
 fn wait(
     In(args): In<NoArgs>,
-    unfinished: Query<(Entity, &ForAgent), Unfinished>,
+    unfinished: Query<
+        (Entity, &ForAgent),
+        (ToolCalls, With<CallOf>, Without<Outcome>, Without<Detached>),
+    >,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
