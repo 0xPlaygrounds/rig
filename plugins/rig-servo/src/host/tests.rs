@@ -187,7 +187,7 @@ fn a_version_that_fails_in_the_window_is_taken_back() -> std::io::Result<()> {
     run.until(|host| !host.rehearsing);
     std::fs::write(&page, "// better")?;
     run.until(|host| host.shown.is_some_and(|version| version > 0));
-    let host = &mut *run.app.world_mut().resource_mut::<Host>();
+    let host = run.app.world_mut().resource_mut::<Host>();
     let (number, version) = (host.started, host.versions.current());
     let failed = FromShell::Failed {
         version,

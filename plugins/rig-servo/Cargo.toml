@@ -28,7 +28,6 @@ serde_json = "1"
 crossbeam-channel = "0.5"
 
 [dev-dependencies]
-bevy_app = { version = "0.20", default-features = false }
 rig-core = { version = "0.48.0-rc.2", features = ["test-utils"] }
 rig-defaults-test-support = { path = "../../test-support/rig-defaults-test-support" }
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }

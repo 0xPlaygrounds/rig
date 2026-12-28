@@ -22,7 +22,7 @@ fn only_what_changed_is_told() {
         said(&out)
     };
     assert_eq!(tell(vec![text("a"), text("b")]), [(0, 2)]);
-    assert_eq!(tell(vec![text("a"), text("b")]), []);
+    assert!(tell(vec![text("a"), text("b")]).is_empty());
     assert_eq!(tell(vec![text("a"), text("b"), text("c")]), [(2, 1)]);
     assert_eq!(tell(vec![text("a"), text("x"), text("c")]), [(1, 2)]);
     assert_eq!(tell(vec![text("a")]), [(1, 0)]);
@@ -60,7 +60,7 @@ fn a_tool_call_holds_its_result() {
         ..
     }) = done.last()
     else {
-        assert_eq!(done, []);
+        assert!(done.is_empty(), "no result: {done:?}");
         return;
     };
     assert!(output.len() < OUTPUT + 40 && output.ends_with("20000 more bytes"));

@@ -162,7 +162,7 @@ impl Agents<'_, '_> {
                 Some((thought, partial.text.get(told.text..)?))
             })
             .flatten();
-        let (thought, text) = rest.unwrap_or((&partial.reasoning, &partial.text));
+        let (thought, text) = rest.unwrap_or((partial.reasoning.as_str(), partial.text.as_str()));
         out.push(Message::Live {
             fresh: rest.is_none(),
             thought: thought.to_owned(),

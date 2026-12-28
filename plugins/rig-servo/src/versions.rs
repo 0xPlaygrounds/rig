@@ -20,9 +20,6 @@ const KEPT: usize = 5;
 /// The most an interface may hold.
 const LARGEST: u64 = 8 * 1024 * 1024;
 
-/// An interface's files by their names in its directory.
-type Files = BTreeMap<PathBuf, Vec<u8>>;
-
 pub(crate) struct Versions {
     /// The directory the user edits.
     pub(crate) ui: PathBuf,
@@ -37,7 +34,7 @@ pub(crate) struct Versions {
 impl Versions {
     /// The versions in `home`, for the interface in `ui`.
     pub(crate) fn open(home: &Path, ui: PathBuf) -> io::Result<Self> {
-        let shipped: Files = SHIPPED
+        let shipped: BTreeMap<_, _> = SHIPPED
             .iter()
             .map(|(name, text)| (PathBuf::from(name), text.as_bytes().to_vec()))
             .collect();
@@ -132,10 +129,10 @@ impl Candidate {
     }
 }
 
-/// The files under `dir`. Links are left out, so nothing outside it is
+/// The files under `dir` by their names there. Links are left out, so nothing outside it is
 /// copied, and so are hidden files, such as an editor's.
-fn read(dir: &Path) -> io::Result<Files> {
-    let mut files = Files::new();
+fn read(dir: &Path) -> io::Result<BTreeMap<PathBuf, Vec<u8>>> {
+    let mut files = BTreeMap::new();
     let mut left = LARGEST;
     let mut dirs = vec![PathBuf::new()];
     while let Some(within) = dirs.pop() {
@@ -160,7 +157,7 @@ fn read(dir: &Path) -> io::Result<Files> {
     Ok(files)
 }
 
-fn write(dir: &Path, files: &Files) -> io::Result<()> {
+fn write(dir: &Path, files: &BTreeMap<PathBuf, Vec<u8>>) -> io::Result<()> {
     fs::create_dir_all(dir)?;
     for (name, bytes) in files {
         let path = dir.join(name);
