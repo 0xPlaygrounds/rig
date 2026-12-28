@@ -19,7 +19,15 @@ the command before running it:
 - `--force` replaces a `rig` that another crate, such as an older
   `rig-cli`, installed.
 - From a checkout, it rebuilds the checkout as it is. `git pull` first is
-  yours.
+  yours, or say which version to get:
+  - `rig update main` gets the repository's `main`.
+  - `rig update rc` gets the newest release, candidates among them. From
+    `main` that is a step back, and plugins newer than it do not build.
+
+  The checkout is moved to it (`git checkout --detach`), and left alone when
+  it has uncommitted changes or commits no branch has. A rig from crates.io
+  gets `main` in a checkout of its own, `RIG_HOME/source`, and is updated
+  from there afterwards; `cargo install --force rig` goes back.
 - cargo runs in the checkout, or for crates.io in the install root, not in
   the directory rig was started in. So a `rust-toolchain.toml` there
   pinning an older Rust does not apply.
@@ -30,7 +38,7 @@ the command before running it:
 
 ### In the agent
 
-`/update` runs `rig update`, showing its lines and cargo's latest one, and
+`/update`, `/update main` and `/update rc` run `rig update`, showing its lines and cargo's latest one, and
 then restarts. The launcher, whose own file was replaced, starts the new
 one on the same session.
 

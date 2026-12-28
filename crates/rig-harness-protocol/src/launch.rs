@@ -213,6 +213,8 @@ pub enum Purpose<'a> {
     /// `cargo install` of a new launcher, in `dir`, whose toolchain rustup
     /// picks: a checkout's own, or the install root's.
     Install(&'a Path),
+    /// git, in `dir`, which asks nobody for a password.
+    Git(&'a Path),
     /// The launcher at this launcher's path, as `cargo install` just put
     /// it there, building the agent: it gets the home, the source and the
     /// session, so a `/update`'s build stages for that session.
@@ -450,6 +452,11 @@ impl Launch {
             Purpose::Install(dir) => {
                 let mut command = self.bare("cargo");
                 command.current_dir(dir);
+                command
+            }
+            Purpose::Git(dir) => {
+                let mut command = self.bare("git");
+                command.current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
                 command
             }
             Purpose::Rebuild => {

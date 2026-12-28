@@ -109,15 +109,31 @@ pub enum Rebuild {
     #[default]
     Build,
     /// `rig update`: rig reinstalled, then the agent built with it.
-    Update,
+    Update(Channel),
+}
+
+/// Which rig an update installs.
+#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[reflect(Clone, Debug, Default, PartialEq)]
+pub enum Channel {
+    /// Where rig came from: crates.io's latest release, or the checkout as
+    /// it is.
+    #[default]
+    Installed,
+    /// The repository's `main`.
+    Main,
+    /// The newest release, candidates among them.
+    Rc,
 }
 
 impl Rebuild {
-    /// The launcher's command for it.
+    /// The launcher's command for it, in words.
     fn command(self) -> &'static str {
         match self {
             Rebuild::Build => "build",
-            Rebuild::Update => "update",
+            Rebuild::Update(Channel::Installed) => "update",
+            Rebuild::Update(Channel::Main) => "update main",
+            Rebuild::Update(Channel::Rc) => "update rc",
         }
     }
 }
@@ -133,11 +149,11 @@ impl ReloadStatus {
             }
             ReloadStatus::Idle | ReloadStatus::Failed => Err(match rebuild {
                 Rebuild::Build => "/reload needs the rig launcher: start the agent with `rig`.",
-                Rebuild::Update => "/update needs the rig launcher: start the agent with `rig`.",
+                Rebuild::Update(_) => "/update needs the rig launcher: start the agent with `rig`.",
             }),
             ReloadStatus::Queued { rebuild, .. } => Err(match rebuild {
                 Rebuild::Build => "A reload is already queued; /reload cancel cancels it.",
-                Rebuild::Update => "An update is already queued; /update cancel cancels it.",
+                Rebuild::Update(_) => "An update is already queued; /update cancel cancels it.",
             }),
             ReloadStatus::Building { .. } => Err("A rebuild is already running; Esc cancels it."),
             ReloadStatus::Ready => {
@@ -202,6 +218,14 @@ fn queue(
         return;
     }
     let at_once = args.args == "now";
+    if !at_once && !args.args.is_empty() {
+        let why = format!(
+            "There is no `{}` here: say `now`, `cancel` or nothing.",
+            args.args
+        );
+        notices.write(Notice::error(args.agent, why));
+        return;
+    }
     if at_once && !matches!(*status, ReloadStatus::Idle | ReloadStatus::Failed) {
         now.0 = true;
         wake.wake();
@@ -225,7 +249,7 @@ fn queue(
             "Work is running: the agent rebuilds and restarts once turns and background calls finish. \
              /reload cancel cancels it."
         }
-        (Ok(()), Rebuild::Update) => {
+        (Ok(()), Rebuild::Update(_)) => {
             "Work is running: rig updates and restarts once turns and background calls finish. \
              /update cancel cancels it."
         }
@@ -261,7 +285,7 @@ fn on_cancel_reload(
     let notice = match *status {
         ReloadStatus::Queued { rebuild, .. } => match rebuild {
             Rebuild::Build => "Queued reload cancelled.",
-            Rebuild::Update => "Queued update cancelled.",
+            Rebuild::Update(_) => "Queued update cancelled.",
         },
         ReloadStatus::Building { .. } => {
             *status = ReloadStatus::Idle;
