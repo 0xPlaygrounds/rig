@@ -912,11 +912,10 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
     /// completion's outcome fires after the run validated an accepted turn,
     /// where a replacement applies. Every other attempt closes observe-only
     /// and a replacement is ignored. It is `Err` when no whole answer arrived:
-    /// the provider call failed, a hook stopped the run mid-reply
-    /// (`Cancelled`), or the run failed a streamed reply before it ended. It
-    /// is `Ok` with the provider's response when the answer arrived and the
-    /// run rejected, retried, recovered, abandoned or failed it, so an `Ok`
-    /// completion outcome is not proof that the turn was accepted.
+    /// the provider call failed, or a hook stopped the run mid-reply
+    /// (`Cancelled`). It is `Ok` with the provider's response when the answer
+    /// arrived and the run rejected, retried, recovered or failed it, so an
+    /// `Ok` completion outcome is not proof that the turn was accepted.
     fn on_outcome(
         &self,
         _ctx: &HookContext,

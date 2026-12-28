@@ -1161,13 +1161,15 @@ async fn assert_mixed_invalid_turn_recovery(is_delta: bool, is_retry: bool) {
     };
     let cap = drain_stream(run.stream()).await;
     if is_delta {
-        assert!(!cap.ended_parts.iter().any(|(_, c)| matches!(c, AssistantContent::ToolCall(tc) if tc.function.name == "default_api")));
+        // A skipped call is shown, as its answer is. A retried reply is not kept.
+        let shown = cap.ended_parts.iter().any(|(_, c)| matches!(c, AssistantContent::ToolCall(tc) if tc.function.name == "default_api"));
+        assert_eq!(shown, !is_retry);
         assert!(
             delta_log
                 .lock()
                 .expect("deltas")
                 .iter()
-                .all(|(_, n, _)| n == "add")
+                .all(|(_, n, _)| n == "add" || shown)
         );
     }
     if is_retry {
@@ -1519,7 +1521,7 @@ async fn disallowed_specific_tool_call_fails_before_streaming_second_request() {
     let cap = drain_stream(
         agent
             .prompt("use the allowed tool")
-            .add_hook(PanicOnUnknownToolHook::streaming())
+            .add_hook(PanicOnUnknownToolHook)
             .max_turns(3)
             .stream(),
     )
@@ -2406,7 +2408,7 @@ async fn unknown_tool_call_name_delta_fails_before_streaming_delta_hook_or_emit(
     let (arguments, error) = forwarded_arguments(
         agent
             .prompt("stream a bad tool call")
-            .add_hook(PanicOnUnknownToolHook::streaming())
+            .add_hook(PanicOnUnknownToolHook)
             .max_turns(3)
             .stream(),
     )
@@ -2449,7 +2451,7 @@ async fn tool_call_args_delta_before_unknown_name_fails_before_hook_or_emit() {
     let (arguments, error) = forwarded_arguments(
         agent
             .prompt("stream a bad tool call")
-            .add_hook(PanicOnUnknownToolHook::streaming())
+            .add_hook(PanicOnUnknownToolHook)
             .max_turns(3)
             .stream(),
     )
