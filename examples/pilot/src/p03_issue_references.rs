@@ -99,7 +99,7 @@ impl Lookups<'_, '_> {
 
 /// Adds the issues a new message names, or keeps it back until they are there.
 fn take_along(
-    mut messages: Query<(Entity, &mut Incoming), (Added<Admitted>, Without<Started>)>,
+    mut messages: Query<(Entity, &mut Incoming), (Added<Admitted>, Without<Restored>)>,
     running: Query<&Lookup>,
     issues: Res<Issues>,
     mut lookups: Lookups,

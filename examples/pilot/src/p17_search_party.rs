@@ -63,14 +63,11 @@ struct Searcher {
     name: String,
     /// Whether its last word is still to come.
     working: bool,
-    /// What it said that its agent has not taken in yet. The kernel saves a
-    /// message only from then on, and another plugin may hold it before.
-    unread: Vec<String>,
 }
 
-/// On a message to an agent: the searcher that said this.
+/// On a message to an agent: a searcher said this.
 #[derive(Component)]
-struct FromSearcher(Entity, String);
+struct FromSearcher;
 
 /// Adds the tools of a search party.
 #[derive(Default)]
@@ -111,7 +108,6 @@ impl Plugin for SearchPartyPlugin {
             )
             .add_systems(Startup, interrupted.before(StartupSystems::Reconcile))
             .add_systems(AgentPass, hide_report.in_set(PrepareSystems::Edit))
-            .add_observer(taken_in)
             .add_observer(ended)
             .add_observer(stopped);
     }
@@ -163,13 +159,10 @@ impl Party<'_, '_> {
 
     /// Tells the agent of `searcher` something under the searcher's name.
     fn tell(&mut self, searcher: Entity, text: impl Into<String>, mode: DeliveryMode) {
-        if let Ok((_, mut state, parent, id)) = self.searchers.get_mut(searcher) {
-            let text = text.into();
-            state.unread.push(text.clone());
-            let message = Incoming::new(text.as_str(), mode).with_author(author(id, &state));
+        if let Ok((_, state, parent, id)) = self.searchers.get(searcher) {
+            let message = Incoming::new(text, mode).with_author(author(id, state));
             let to = ForAgent(parent.parent());
-            let from = FromSearcher(searcher, text);
-            self.commands.spawn((message, to, from));
+            self.commands.spawn((message, to, FromSearcher));
         }
     }
 }
@@ -225,12 +218,7 @@ fn send(
         let working = true;
         taken.push(name.clone());
         sent.push(name.clone());
-        let unread = Vec::new();
-        searcher.insert(Searcher {
-            name,
-            working,
-            unread,
-        });
+        searcher.insert(Searcher { name, working });
         let ask = format!("{question}\n\nLook in: {place}");
         let ask = Deliver::new(searcher.id(), ask, DeliveryMode::Steer);
         let author = Author::agent(called.agent_id.0.as_str(), None);
@@ -303,20 +291,6 @@ fn hide_report(
     }
 }
 
-/// Forgets what the agent has taken in, or another plugin took over.
-fn taken_in(
-    message: On<Add<(Started, Settled)>>,
-    messages: Query<&FromSearcher>,
-    mut searchers: Query<&mut Searcher>,
-) {
-    if let Ok(FromSearcher(searcher, text)) = messages.get(message.entity)
-        && let Ok(mut searcher) = searchers.get_mut(*searcher)
-        && let Some(at) = searcher.unread.iter().position(|it| it == text)
-    {
-        searcher.unread.remove(at);
-    }
-}
-
 /// Tells the agent how a searcher's work ended, unless a call it left
 /// running still owes it a result, which starts another turn.
 fn ended(
@@ -384,21 +358,18 @@ fn stopped(
     }
 }
 
-/// Tells each agent what it had not read, and which of its searchers a
-/// restart interrupted.
+/// Tells each agent which of its searchers a restart interrupted.
 fn interrupted(mut party: Party) {
     let mut said = Vec::new();
     for (entity, mut searcher, ..) in &mut party.searchers {
         let name = Name::new(searcher.name.clone());
         party.commands.entity(entity).insert(name);
-        let unread = std::mem::take(&mut searcher.unread);
-        said.extend(unread.into_iter().map(|text| (entity, text)));
         if std::mem::replace(&mut searcher.working, false) {
-            let text = "Interrupted by a restart. `redirect` lets it go on.";
-            said.push((entity, text.to_owned()));
+            said.push(entity);
         }
     }
-    for (searcher, text) in said {
+    for searcher in said {
+        let text = "Interrupted by a restart. `redirect` lets it go on.";
         party.tell(searcher, text, DeliveryMode::Inform);
     }
 }
