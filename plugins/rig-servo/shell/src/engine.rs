@@ -13,7 +13,7 @@ use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HeaderV
 use http::{HeaderMap, StatusCode};
 use serde_json::Value;
 use servo::{
-    EventLoopWaker, JSValue, JavaScriptEvaluationError, NavigationRequest, Preferences,
+    EventLoopWaker, JSValue, JavaScriptEvaluationError, LoadStatus, NavigationRequest, Preferences,
     RenderingContext, Servo, ServoBuilder, ServoDelegate, WebResourceLoad, WebResourceResponse,
     WebView, WebViewBuilder, WebViewDelegate,
 };
@@ -165,7 +165,12 @@ impl Delegate {
 }
 
 impl WebViewDelegate for Delegate {
+    fn notify_load_status_changed(&self, _: WebView, status: LoadStatus) {
+        crate::trace("load", &status);
+    }
+
     fn notify_new_frame_ready(&self, _: WebView) {
+        crate::trace("frame", &self.version);
         self.shared.painted.set(true);
     }
 
@@ -182,6 +187,7 @@ impl WebViewDelegate for Delegate {
 
     fn load_web_resource(&self, _: WebView, load: WebResourceLoad) {
         let url = load.request().url.clone().into_url();
+        crate::trace("file", &url.path());
         match self.own(&url) {
             Some("rig") => {
                 let said = load.request().headers.get("x-rig").and_then(read);

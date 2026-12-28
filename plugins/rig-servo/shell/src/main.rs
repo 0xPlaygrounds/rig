@@ -391,6 +391,7 @@ impl Open {
         let Some(any) = self.shown.as_ref().or(self.next.as_ref()) else {
             return;
         };
+        trace("paint", &any.page.version);
         any.page.view.paint();
         self.window.pre_present_notify();
         self.context.present();
