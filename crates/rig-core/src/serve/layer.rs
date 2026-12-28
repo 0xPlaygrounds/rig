@@ -149,28 +149,9 @@ impl<I: Intercept> Around for Arc<I> {
                 return Reply::Outcome(Err(report));
             }
             BeforeServe::Patch(patched) => {
-                let mut invalid = |message| {
+                if let Some(why) = kind.refuses_patch(&patched) {
                     dispatch.discard();
-                    Reply::Outcome(Err(internal(self.as_ref(), message)))
-                };
-                if patched.family() != kind.family() {
-                    return invalid(format!(
-                        "patched a {} effect into a {} effect; a layer never changes the family",
-                        kind.family(),
-                        patched.family()
-                    ));
-                }
-                if let (
-                    EffectKind::ToolCall { name: original, .. },
-                    EffectKind::ToolCall {
-                        name: replacement, ..
-                    },
-                ) = (&kind, &patched)
-                    && original != replacement
-                {
-                    return invalid(format!(
-                        "patched tool target `{original}` into `{replacement}`; a layer never changes the bound tool"
-                    ));
+                    return Reply::Outcome(Err(internal(self.as_ref(), why)));
                 }
                 dispatch.patched(&patched);
                 patched

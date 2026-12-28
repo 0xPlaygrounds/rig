@@ -1999,11 +1999,11 @@ fn spawn_reply(
     (reply, asked): (EffectId, MessageId),
     response: &CompletionResponse,
 ) {
-    let cut_off: Vec<_> = response.cut_off_calls().collect();
+    let cut_off: HashSet<_> = response.cut_off_calls().map(|cut| &cut.id).collect();
     for (index, call) in (0..).zip(response.tool_calls().cloned()) {
-        let refused = cut_off.iter().find(|cut| cut.id == call.id).map(|cut| {
-            let name = cut.function.name.as_str();
-            let why = feedback::output_limit_feedback(name, &cut.function.raw_arguments());
+        let refused = cut_off.contains(&call.id).then(|| {
+            let name = call.function.name.as_str();
+            let why = feedback::output_limit_feedback(name, &call.function.raw_arguments());
             Outcome(Err(ErrorReport::new(
                 ErrorKind::Tool(ToolErrorKind::InvalidArgs),
                 why,

@@ -1442,14 +1442,7 @@ impl AgentRun {
                     if ticket.matches(tool_call) =>
                 {
                     any_executed |= !result.is_skipped();
-                    // Success and skip both yield owned blocks, but only success clears the error bit.
-                    let is_error = !result.is_success();
-                    let output = result
-                        .into_result()
-                        .unwrap_or_else(|e| e.model_output().clone());
-                    let mut answer = tool_call.result(output.into_content());
-                    answer.is_error = is_error;
-                    Ok(UserContent::ToolResult(answer))
+                    Ok(UserContent::ToolResult(tool_call.answer(&result)))
                 }
                 (Some(ToolSlot::Malformed(tool_call)), AnswerKind::Malformed(action))
                     if ticket.matches(tool_call) =>

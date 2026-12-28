@@ -300,7 +300,7 @@ pub struct ErasedHandler {
 
 impl ErasedHandler {
     /// Erase `handler`. Caches its key, request checking and history policy.
-    /// [`Self::serves_custom`] reads its descriptor lazily, once if needed.
+    /// [`Self::refuses`] reads its descriptor lazily, once if needed.
     pub fn new<H: Serve + 'static>(handler: H) -> Self {
         let any: &dyn std::any::Any = &handler;
         let erased = (any.downcast_ref::<Self>())
@@ -335,12 +335,22 @@ impl ErasedHandler {
         }
     }
 
-    /// Whether this handler is sent a custom effect of `kind`: when its
-    /// descriptor advertises that kind, or when it
-    /// [checks requests](Serve::checks_requests) itself. A dispatcher
-    /// refuses any other custom effect as
-    /// [`ErrorKind::HandlerUnavailable`] without running the handler.
-    pub fn serves_custom(&self, kind: &str) -> bool {
+    /// Why this handler is not sent `kind`, for its dispatcher to answer
+    /// without running it: `kind` is a custom effect other than the one its
+    /// descriptor advertises, and it does not
+    /// [check requests](Serve::checks_requests) itself.
+    pub fn refuses(&self, kind: &EffectKind) -> Option<ErrorReport> {
+        let EffectKind::Custom { kind: wanted, .. } = kind else {
+            return None;
+        };
+        (!self.serves_custom(wanted)).then(|| {
+            let key = self.key();
+            let why = format!("handler `{key}` does not serve the custom kind `{wanted}`");
+            ErrorReport::new(ErrorKind::HandlerUnavailable, why).with_retryable(false)
+        })
+    }
+
+    fn serves_custom(&self, kind: &str) -> bool {
         if self.inner.checks_requests {
             return true;
         }

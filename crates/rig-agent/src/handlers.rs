@@ -155,30 +155,9 @@ impl Table {
         self.handlers.values().map(|(_, d)| (**d).clone()).collect()
     }
 
-    /// Recheck the registered kind at dispatch: a replacement may serve a
-    /// different custom kind under the same key.
-    fn lookup(&self, key: &HandlerKey, kind: &EffectKind) -> Result<ErasedHandler, ErrorReport> {
-        let (handler, descriptor) = self
-            .handlers
-            .get(key)
-            .ok_or_else(|| handler_unavailable(key))?;
-        if let EffectKind::Custom { kind: wanted, .. } = kind
-            && !handler.checks_requests()
-        {
-            let served = match &descriptor.family {
-                FamilyDescriptor::Custom { kind } if **kind == **wanted => {
-                    return Ok(handler.clone());
-                }
-                FamilyDescriptor::Custom { kind } => format!("the custom kind `{kind}`"),
-                other => format!("the {} family", other.family()),
-            };
-            return Err(ErrorReport::new(
-                ErrorKind::HandlerUnavailable,
-                format!("handler `{key}` serves {served}, not the custom kind `{wanted}`"),
-            )
-            .with_retryable(false));
-        }
-        Ok(handler.clone())
+    fn lookup(&self, key: &HandlerKey) -> Result<ErasedHandler, ErrorReport> {
+        let found = self.handlers.get(key).map(|(handler, _)| handler.clone());
+        found.ok_or_else(|| handler_unavailable(key))
     }
 }
 
@@ -344,10 +323,14 @@ impl Handlers {
         let table = self.read();
         let handler = match beside.handler {
             Some(pinned) => pinned,
-            None => table.lookup(key, kind)?,
+            None => table.lookup(key)?,
         };
         let recorder = table.recorder.clone();
         drop(table);
+        // A replacement may serve another custom kind under the same key.
+        if let Some(report) = handler.refuses(kind) {
+            return Err(report);
+        }
         let mut dispatch = Dispatch::new(id, kind.streams());
         #[cfg(not(target_family = "wasm"))]
         {
