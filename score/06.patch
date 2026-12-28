@@ -1,0 +1,17 @@
+diff --git a/crates/rig-ecs/src/inbox.rs b/crates/rig-ecs/src/inbox.rs
+index 94cfb5a10..7f7b7c643 100644
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -340,7 +340,11 @@ pub(crate) struct InboxMark(AsideId);
+ /// is, after the last entry.
+ fn mark(conversation: &mut Conversation, message: &Incoming) -> InboxMark {
+     let after = conversation.entries().next_back().map(|entry| entry.id);
+-    let value = serde_json::to_value(message).unwrap_or_default();
++    let mut saved = message.clone();
++    if saved.mode == DeliveryMode::AfterCalls {
++        saved.mode = DeliveryMode::Steer;
++    }
++    let value = serde_json::to_value(saved).unwrap_or_default();
+     let aside = Aside::new(INBOX_MARK, Author::rig(), value).after(after);
+     InboxMark(conversation.add_aside(aside))
+ }

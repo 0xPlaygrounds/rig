@@ -1,0 +1,16 @@
+diff --git a/crates/rig-ecs/src/turn.rs b/crates/rig-ecs/src/turn.rs
+index 38864dc1a..113a33585 100644
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -1303,8 +1303,9 @@ pub(crate) fn build_requests(
+                 .of(agent)
+                 .into_iter()
+                 .filter_map(|(entity, _, message)| {
+-                    (message.mode != DeliveryMode::Queue && delivered.insert(entity))
+-                        .then_some((entity, message))
++                    (matches!(message.mode, DeliveryMode::Steer | DeliveryMode::Inform)
++                        && delivered.insert(entity))
++                    .then_some((entity, message))
+                 });
+             let conversation = &mut *builder.conversation;
+             let into = (turn, &mut commands);
