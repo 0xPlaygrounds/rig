@@ -22,7 +22,7 @@ env:
   SHELL_DIR: plugins/rig-servo/shell
   GH_TOKEN: ${{ github.token }}
   # Empty for the repetitions the report gives; `--quick` while working on it.
-  BENCH: ""
+  BENCH: --quick
 
 jobs:
   shell:

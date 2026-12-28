@@ -105,10 +105,10 @@ impl Agents<'_, '_> {
                 let root = std::iter::successors(Some(entity), |at| {
                     self.agents.get(*at).ok()?.4.map(SpawnedBy::parent)
                 });
-                let root = root.last().and_then(|root| self.id(root));
-                let seat = root
-                    .as_ref()
-                    .and_then(|root| self.seats.as_ref()?.number(&AgentId(root.clone())));
+                let root = root.last().unwrap_or(entity);
+                let seat = self
+                    .id(root)
+                    .and_then(|root| self.seats.as_ref()?.number(&AgentId(root)));
                 let agent = wire::Agent {
                     id: id.0.clone(),
                     name: name.as_str().to_owned(),

@@ -175,6 +175,29 @@ fn only_an_interface_that_passes_is_shown() -> std::io::Result<()> {
 }
 
 #[test]
+fn one_crash_at_the_start_does_not_cost_the_edit() -> std::io::Result<()> {
+    let mut run = Run::new("crash")?;
+    let page = run
+        .app
+        .world()
+        .resource::<Host>()
+        .versions
+        .ui
+        .join("app.js");
+    run.until(|host| !host.rehearsing);
+    std::fs::write(&page, "// better")?;
+    run.until(|host| host.shown.is_some_and(|version| version > 0));
+    let version = run.app.world().resource::<Host>().shown;
+    std::fs::write(run.file(".crash"), "")?;
+    if let Some(shell) = &run.app.world().resource::<Host>().shell {
+        shell.group.kill();
+    }
+    run.until(|host| host.started == 3 && host.shown.is_some());
+    assert_eq!(run.app.world().resource::<Host>().shown, version);
+    Ok(())
+}
+
+#[test]
 fn a_version_that_fails_in_the_window_is_taken_back() -> std::io::Result<()> {
     let mut run = Run::new("back")?;
     let page = run

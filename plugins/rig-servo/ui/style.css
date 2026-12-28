@@ -36,6 +36,6 @@ a { color: var(--accent); }
 #notices p { margin: 0 0 4px; white-space: pre-wrap; }
 #notices .error { color: var(--bad); }
 #composer { display: flex; gap: 8px; padding: 8px max(16px, calc(50% - 400px)) 12px; }
-#input { flex: 1; height: 72px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); resize: none; }
+#input { flex: 1; height: 72px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--raised); resize: none; white-space: pre-wrap; overflow-wrap: break-word; }
 #input:focus { outline: 1px solid var(--accent); }
 #stop { border: 1px solid var(--line); border-radius: 8px; background: none; }

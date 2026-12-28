@@ -466,6 +466,9 @@ def recovery(screen, results):
         picture(screen, "servo-recovered")
         screen.focus()
         results["types_again_ms"] = answered(screen, lambda: screen.key("w"))
+        # Neither a word longer than the box nor more lines than it shows may go out of sight.
+        results["long_draft_seen"] = sum(answered(screen, lambda: screen.key("w"), limit=1) is not None for _ in range(300))
+        picture(screen, "servo-long-draft")
     return results
 
 
@@ -553,10 +556,10 @@ def main():
                         results["typing"].append({"front": front, "session": session, "ms": typing(screen)})
                         if (front, session) == ("servo", "long"):
                             # The same conversation, with all but its end left out of the layout.
-                            report = rig.home / "rig/servo/last-rehearsal.txt"
+                            verdict = rig.home / "rig/servo/last-rehearsal.txt"
                             with open(rig.home / "rig/servo/ui/style.css", "a") as style:
                                 style.write("\n#log > :nth-last-child(n + 60) { display: none }\n")
-                            wait(lambda: report.exists() and "passed" in report.read_text(), 60, "the shorter page did not pass")
+                            wait(lambda: verdict.exists() and "passed" in verdict.read_text(), 60, "the shorter page did not pass")
                             time.sleep(1.5)
                             results["typing"].append({"front": front, "session": "tail", "ms": typing(screen)})
             for front in fronts():
