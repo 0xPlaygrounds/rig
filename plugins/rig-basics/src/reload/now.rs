@@ -16,7 +16,7 @@ pub(crate) struct Now(pub(crate) bool);
 /// Whether the turns the last exit left are to go on.
 #[derive(Resource, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Resource, Saved, Default, Clone, Debug)]
-struct Leaving(bool);
+pub(crate) struct Leaving(bool);
 
 /// On an idle agent whose background calls the restart cut off, until it
 /// is woken after it.

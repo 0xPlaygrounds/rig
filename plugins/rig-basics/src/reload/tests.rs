@@ -173,7 +173,7 @@ fn app_with_a_slow_tool(
 }
 
 fn the_agent(world: &World) -> Option<Entity> {
-    let mut agents = world.try_query_filtered::<Entity, With<Agent>>()?;
+    let agents = world.try_query_filtered::<Entity, With<Agent>>()?;
     agents.iter_manual(world).next()
 }
 
