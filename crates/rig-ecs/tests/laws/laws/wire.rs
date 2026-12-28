@@ -225,7 +225,8 @@ pub(super) fn messages_reach_the_model(run: &Timeline) -> Result<usize, String> 
             return Err(format!("{:?} answered {word} unread", later.id));
         }
         let earlier = sent.iter().take(nth).rev().find(|it| it.turn == later.turn);
-        // Only a steer leaves the calls of a reply behind.
+        // Only a steer leaves the calls of a reply behind, and goes with
+        // the request that says so.
         let receipts = |it: &Sent<'_>| {
             let results = it.messages().flat_map(Message::results).map(said);
             results.filter(|text| text.contains(RECEIPT)).count()
@@ -235,14 +236,8 @@ pub(super) fn messages_reach_the_model(run: &Timeline) -> Result<usize, String> 
         {
             let read = earlier.words('m');
             let steered = run.has(|fact| match fact {
-                Fact::Said { word, to, mode } => {
-                    *mode == Mode::Steer
-                        && to == later.agent
-                        && !read.contains(word)
-                        && super::carriers(run, word).any(|id| {
-                            let mut before = run.facts.iter().take(later.built);
-                            before.any(|it| matches!(it, Fact::Started { id: of, .. } if *of == id))
-                        })
+                Fact::Said { word, mode, .. } => {
+                    *mode == Mode::Steer && has.contains(word) && !read.contains(word)
                 }
                 _ => false,
             });
