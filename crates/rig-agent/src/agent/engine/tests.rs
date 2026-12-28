@@ -2497,8 +2497,6 @@ async fn invalid_tool_call_skip_parity_across_run_and_stream() {
         blocking.shared_events.contains(&Event::InvalidToolCall),
         "the hook must observe the invalid tool call"
     );
-    // A streamed turn cut short at its invalid call replays canonically;
-    // the parity is in the content.
     let blocking_messages = canonical_history(&blocking.messages);
     assert_eq!(
         serde_json::to_value(&blocking_messages).expect("serialize blocking"),
@@ -2511,11 +2509,10 @@ async fn invalid_tool_call_skip_parity_across_run_and_stream() {
     );
 }
 
-/// A unary reply is whole when its calls are judged, so each invalid call is
-/// judged and every call answered. A streamed turn ends at the first call
-/// skipped: the calls after it are neither judged nor kept.
+/// A reply is whole when its calls are judged, streamed or not: each invalid
+/// call is judged, every call kept and answered, and none runs.
 #[tokio::test]
-async fn a_skip_judges_a_whole_unary_reply_and_ends_a_streamed_one() {
+async fn a_skip_answers_every_call_of_a_reply_streamed_or_not() {
     let call = |id, name| ScriptedToolCall {
         id,
         name,
@@ -2530,12 +2527,11 @@ async fn a_skip_judges_a_whole_unary_reply_and_ends_a_streamed_one() {
         ScriptedTurn::Text("acknowledged"),
     ];
     let not_run = rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER;
-    let whole = [("c1", "no ghost"), ("c2", not_run), ("c3", "no phantom")];
-    let cut = [("c1", "no ghost")];
-    for (shape, judged, answered) in [
-        (None, &["ghost", "phantom"][..], &whole[..]),
-        (Some(StreamShape::Complete), &["ghost"][..], &cut[..]),
-        (Some(StreamShape::Chunked), &["ghost"][..], &cut[..]),
+    let answered = [("c1", "no ghost"), ("c2", not_run), ("c3", "no phantom")];
+    for shape in [
+        None,
+        Some(StreamShape::Complete),
+        Some(StreamShape::Chunked),
     ] {
         let asked = Arc::new(Mutex::new(Vec::new()));
         let seen = asked.clone();
@@ -2550,7 +2546,7 @@ async fn a_skip_judges_a_whole_unary_reply_and_ends_a_streamed_one() {
         assert_eq!(outcome.output, "acknowledged", "streamed: {streamed}");
         assert_eq!(
             *asked.lock().expect("asked"),
-            judged,
+            ["ghost", "phantom"],
             "streamed: {streamed}"
         );
         assert!(
@@ -4480,11 +4476,10 @@ async fn unsettled_close_ignores_a_replacement() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A streamed turn abandoned for an invalid tool call (the hook skips the
-/// call) still finished its reply, so its dispatch closes with one `Ok`
-/// outcome carrying that reply.
+/// A streamed turn whose invalid tool call a hook skips finished its reply,
+/// so its dispatch closes with one `Ok` outcome carrying that reply.
 #[tokio::test]
-async fn streamed_abandoned_turn_closes_its_completion_dispatch() -> anyhow::Result<()> {
+async fn streamed_skipped_turn_closes_its_completion_dispatch() -> anyhow::Result<()> {
     let hook = CompletionPairingHook::default();
     let stream = AgentBuilder::new(invalid_call_model(true, "done"))
         .tool(MockAddTool)
@@ -4501,7 +4496,7 @@ async fn streamed_abandoned_turn_closes_its_completion_dispatch() -> anyhow::Res
 
 #[tokio::test]
 async fn unknown_tool_under_fail_policy_closes_its_completion_dispatch() -> anyhow::Result<()> {
-    for (streaming, expected) in [(false, [false]), (true, [true])] {
+    for streaming in [false, true] {
         let hook = CompletionPairingHook::default();
         let model = if streaming {
             Model::from_stream_turns([vec![
@@ -4523,7 +4518,7 @@ async fn unknown_tool_under_fail_policy_closes_its_completion_dispatch() -> anyh
         anyhow::ensure!(res.is_err(), "streaming={streaming}: unknown tool fails");
         let outcomes = hook.paired_outcomes()?;
         anyhow::ensure!(
-            outcomes == expected,
+            outcomes == [false],
             "streaming={streaming}: got {outcomes:?}"
         );
     }

@@ -964,6 +964,5 @@ async fn a_streamed_invalid_call_sharing_an_id_is_resolved_alone() {
     let (ran, results) =
         run_streamed(invalid_first(), InvalidToolCallAction::skip("skipped")).await;
     assert!(ran.is_empty(), "a skip runs no call of the turn: {ran:?}");
-    // A streamed skip abandons the turn at the invalid call, before its peer.
-    assert_eq!(results, strings(&["skipped"]));
+    assert_eq!(results, strings(&["skipped", NOT_EXECUTED]));
 }

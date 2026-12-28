@@ -155,7 +155,7 @@ It does not replay earlier deltas. Read the response's `content` for the
 structured answer and `messages` for the committed conversation.
 
 `rig_agent::run` provides request preparation, output policy, `RequestPatch`,
-invalid-call decisions and streamed-turn assembly. `ModelExt::drive` uses
+invalid-call decisions and what a streamed reply may show. `ModelExt::drive` uses
 `prepare_request`, which keeps the host's forced tool choices. A configured
 agent can instead relax a forced output-tool choice for a model that rejects
 it. Dispatch hooks can also change what is sent.
@@ -173,15 +173,13 @@ be incomplete. No cut-off call gets an execution ticket. On an otherwise
 successful output-limit turn, completed siblings can still run. Use
 `ModelTurn::new` only for hand-built turns with no cut-off calls.
 
-A hand-written streaming driver passes owned items to `StreamedTurnAssembler::ingest`.
-On `ControlFlow::Continue(items)`, iterate the `(item, tool_name)` pairs before
-the next input. On `Break(invalid)`, check whether the provider ended the reply
-with this call in `cut_off_calls()`. In that case use `keep_pending_cut_off()`
-and never execute the incomplete call. Otherwise resolve it on the same
-assembler with `AgentRun::resolve_streamed_invalid_tool_call`. Forward items
-from a repair or cut-off through the same observer path. `Forwarded` and
-`StreamedResolution` borrow the assembler. Persist the assembler, not those
-transient values. Its checkpoint can include held argument fragments.
+A hand-written streaming driver shows a reply through `StreamGate`: forward what
+`ingest` returns for each item, which holds back a call the turn does not allow.
+Once the stream ends, pass its finished response to `AgentRun::model_response`
+and resolve invalid calls as for a unary reply. When the turn is accepted,
+forward `gate.release(content)` with `AgentRun::accepted_content`: the held calls
+the turn kept, under their repaired names. The gate can be persisted. Its
+checkpoint can include held argument fragments.
 
 ## Runtime model routing
 

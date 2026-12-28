@@ -260,11 +260,6 @@ async fn the_hook_sees_the_reason_and_the_raw_arguments() {
         );
         assert_eq!(context.available_tools, ["add"]);
         assert_eq!(context.allowed_tools, ["add"]);
-        assert_eq!(
-            context.is_streaming,
-            matches!(surface, Surface::Streamed),
-            "{surface:?}"
-        );
         assert!(
             context.chat_history.iter().any(|message| matches!(
                 message,

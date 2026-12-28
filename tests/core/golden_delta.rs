@@ -206,8 +206,8 @@ async fn delta_repair_effect_log_is_the_golden_fixture() {
     crate::goldens::golden_effects("mock_delta_repair", &log);
 }
 
-/// An unknown name delta skipped with a reason: the turn is abandoned,
-/// the reason is in the transcript, the next turn answers.
+/// An unknown name delta skipped with a reason: the reason is in the
+/// transcript, the next turn answers.
 #[tokio::test]
 async fn delta_skip_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
