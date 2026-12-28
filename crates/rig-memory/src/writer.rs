@@ -9,7 +9,7 @@ use rig_core::conversation::{Author, Change, ChangeRecord, Conversation, Lineage
 use serde_json::Value;
 
 use crate::blobs::{put_blob, read_blob, store_change};
-use crate::fork::ForkPoint;
+use crate::fork::{ForkPoint, end_copy};
 use crate::format::{Header, LogLines, Meta, Out, SESSION, write};
 use crate::session::{Fold, Folded, log_lines, read_all, session_of};
 use crate::store::now;
@@ -387,20 +387,12 @@ impl Book {
             &folded.agent.conversation,
         )?;
         let mut bytes = copy.into_prefix();
-        let mut next_n = self.next_n.max(folded.next_n);
-        for (seq, (key, value)) in (folded.next_seq..).zip(values) {
-            let meta = Meta::State {
-                key,
-                value: Some(value),
-            };
-            let stamp = Stamp {
-                n: next_n,
-                seq,
-                t: now_ms(),
-            };
-            write(&mut bytes, stamp, None, Out::Meta(&meta)).map_err(io::Error::from)?;
-            next_n += 1;
-        }
+        let next = Stamp {
+            n: self.next_n.max(folded.next_n),
+            seq: folded.next_seq,
+            t: now_ms(),
+        };
+        let next_n = end_copy(&mut bytes, next, &folded.agent.conversation, values)?;
         let mut copy = LogLines::split(bytes);
         let folded = Fold::Whole
             .lines(to, &mut copy, Some(&read))?

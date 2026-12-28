@@ -7,7 +7,7 @@
 
 use std::io;
 
-use rig_core::conversation::{Conversation, Lineage, MessageId};
+use rig_core::conversation::{Change, Conversation, Lineage, MessageId};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +15,41 @@ use crate::blobs::{load_images_with, messages_mut, put_blob, read_blob};
 use crate::format::{Body, Header, LogLines, Meta, Out, parse, write};
 use crate::session::{log_lines, read_header};
 use crate::{SessionError, Stamp, Store};
+
+/// The kind of the aside that keeps a message its agent accepted until the
+/// agent is given it, its value the message.
+pub const INBOX: &str = "rig.inbox";
+
+/// As [`INBOX`], of a message its agent did not accept yet: a restart brings
+/// it back to be judged.
+pub const INBOX_HELD: &str = "rig.inbox.held";
+
+/// Ends `bytes`, a fork's log that holds `copy` so far, from the stamp
+/// `next` on: takes out the messages kept for the source's agent, which are
+/// the source's to deliver, and saves the fork's own `values`. The next free
+/// number of a record.
+pub(crate) fn end_copy(
+    bytes: &mut Vec<u8>,
+    mut next: Stamp,
+    copy: &Conversation,
+    values: BTreeMap<String, serde_json::Value>,
+) -> io::Result<u64> {
+    let mut add = |record: Out<'_>| -> io::Result<()> {
+        write(bytes, next, None, record)?;
+        next.seq += 1;
+        next.n += 1;
+        Ok(())
+    };
+    let waits = |kind: &str| [INBOX, INBOX_HELD].contains(&kind);
+    for (id, _) in copy.asides().filter(|(_, it)| waits(&it.kind)) {
+        add(Out::Change(&Change::Aside { id, aside: None }))?;
+    }
+    for (key, value) in values {
+        let value = Some(value);
+        add(Out::Meta(&Meta::State { key, value }))?;
+    }
+    Ok(next.n)
+}
 
 /// Whether `conversation` is at a turn boundary: no turn runs, no tool
 /// call waits for its result, and the model owes no answer.
@@ -161,11 +196,14 @@ pub fn extract(
     let mut bytes = Vec::new();
     write(&mut bytes, stamp, None, Out::Meta(&header)).map_err(io::Error::from)?;
     let mut blobs = BTreeSet::new();
+    let mut copy = Conversation::new();
     for (line, _, record) in crate::format::records(records) {
         let (at, body) = parse(record).map_err(|why| SessionError::record(from, line + 1, why))?;
         let Body::Change(mut record) = body else {
             continue;
         };
+        copy.apply(&record)
+            .map_err(|why| SessionError::record(from, line + 1, why))?;
         stamp = Stamp {
             seq: stamp.seq + 1,
             ..at
@@ -189,20 +227,10 @@ pub fn extract(
         })?;
         written.map_err(io::Error::from)?;
     }
-    for (key, value) in settings.into_iter().filter(|(_, value)| !value.is_null()) {
-        stamp.seq += 1;
-        stamp.n += 1;
-        write(
-            &mut bytes,
-            stamp,
-            None,
-            Out::Meta(&Meta::State {
-                key,
-                value: Some(value),
-            }),
-        )
-        .map_err(io::Error::from)?;
-    }
+    stamp.seq += 1;
+    stamp.n += 1;
+    let settings = settings.into_iter().filter(|(_, value)| !value.is_null());
+    end_copy(&mut bytes, stamp, &copy, settings.collect())?;
     crate::writer::refused(to, destination.replace_log(to, 0, &bytes))
 }
 
