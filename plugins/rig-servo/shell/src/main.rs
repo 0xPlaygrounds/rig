@@ -393,6 +393,16 @@ impl Open {
         };
         trace("paint", &any.page.version);
         any.page.view.paint();
+        if std::env::var_os("RIG_SERVO_TRACE").is_some() {
+            use servo::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
+            let all = DeviceIntRect::from_origin_and_size(
+                DeviceIntPoint::zero(),
+                DeviceIntSize::new(1280, 720),
+            );
+            let picture = self.context.read_to_image(all);
+            let light = picture.map(|picture| picture.pixels().filter(|it| it.0[0] > 150).count());
+            trace("light pixels", &light);
+        }
         self.window.pre_present_notify();
         self.context.present();
         // A frame that is ready within a frame's time of this one is held

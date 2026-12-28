@@ -66,6 +66,9 @@ impl Engine {
             .preferences(preferences)
             .event_loop_waker(waker)
             .build();
+        if std::env::var_os("RUST_LOG").is_some() {
+            servo.setup_logging();
+        }
         servo.set_delegate(Rc::new(NoLoads));
         Self {
             servo,

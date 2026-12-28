@@ -197,7 +197,10 @@ class Rig:
         self.log.write(f"trace {time.time():.4f} start\n")
         self.log.flush()
         self.began = now()
-        self.process = subprocess.Popen([AGENT, f"--{front}", "-m", "llamacpp/LLaMA_CPP"], env=environment(self.home, screen.name),
+        env = environment(self.home, screen.name)
+        if Rig.count in (3, 4):
+            env["RUST_LOG"] = "paint=debug,script=debug,servo=debug,servo_constellation=debug"
+        self.process = subprocess.Popen([AGENT, f"--{front}", "-m", "llamacpp/LLaMA_CPP"], env=env,
                                         cwd=self.home / "project", stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, start_new_session=True)
 
     def start(self):
