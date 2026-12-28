@@ -140,7 +140,7 @@ fn agents_go_on_when_the_shell_ends() -> std::io::Result<()> {
     run.told("first answer");
     let mut host = run.app.world_mut().resource_mut::<Host>();
     if let Some(shell) = &mut host.shell {
-        shell.child.kill()?;
+        shell.process.group().kill();
     }
     run.until(|host| host.started == 2 && host.shown.is_some());
     // The new window has the draft and the conversation.

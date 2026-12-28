@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use bevy_ecs::prelude::*;
@@ -13,6 +13,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use rig_harness::harness_protocol::end::FailCode;
 use rig_harness::host::pipes::{Stream, Writer};
 use rig_harness::prelude::*;
+use rig_harness::rig_tools::process::Process;
 
 use crate::ServoSettings;
 use crate::versions::{Candidate, Versions};
@@ -104,13 +105,12 @@ struct Page {
 struct Shell {
     number: u64,
     writer: Writer,
-    child: Child,
+    process: Process,
 }
 
 impl Drop for Shell {
     fn drop(&mut self) {
-        self.child.kill().ok();
-        self.child.wait().ok();
+        self.process.group().kill();
         // Its pipe is gone, so this only ends the writer's thread.
         self.writer.finish();
     }
@@ -200,14 +200,18 @@ impl Host {
         self.page = None;
         self.started += 1;
         let number = self.started;
-        let mut child = command(&self.program)
+        let mut command = command(&self.program);
+        command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-        let (Some(stdin), Some(stdout), Some(stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
+            .stderr(Stdio::piped());
+        let mut process = Process::start_with_stdio(command)?;
+        let pipes = (
+            process.take_stdin(),
+            process.take_stdout(),
+            process.take_stderr(),
+        );
+        let (Some(stdin), Some(stdout), Some(stderr)) = pipes else {
             return Err(std::io::Error::other("it has no pipes"));
         };
         let (sender, wake) = (self.sender.clone(), self.wake.clone());
@@ -232,7 +236,7 @@ impl Host {
         self.shell = Some(Shell {
             number,
             writer,
-            child,
+            process,
         });
         self.show();
         Ok(())
@@ -355,40 +359,42 @@ fn said(stdout: impl Read) -> impl Iterator<Item = FromShell> {
 
 /// Rehearses the interface in `dir` in a shell of its own.
 fn rehearsal(program: &Path, dir: &Path) -> Verdict {
-    let spawned = command(program)
+    let mut command = command(program);
+    command
         .arg("--rehearse")
         .arg(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
+        .stderr(Stdio::null());
+    let mut process = match Process::start_with_stdio(command) {
+        Ok(process) => process,
         Err(error) => return Verdict::Failed(format!("the rehearsal did not start: {error}")),
     };
-    let stdout = child.stdout.take();
-    let (done, ended) = crossbeam_channel::bounded::<()>(0);
-    let guard = std::thread::spawn(move || {
-        // `done` says nothing: it is dropped once the shell said how it went.
-        let late = ended.recv_timeout(REHEARSAL) == Err(RecvTimeoutError::Timeout);
-        child.kill().ok();
-        child.wait().ok();
-        late
+    let stdout = process.take_stdout();
+    let (sender, result) = crossbeam_channel::bounded(1);
+    let reader = std::thread::spawn(move || {
+        let said = stdout
+            .into_iter()
+            .flat_map(said)
+            .find_map(|said| match said {
+                FromShell::Rehearsed { why } => Some(why),
+                _ => None,
+            });
+        if let Some(why) = said {
+            sender.send(why).ok();
+        }
     });
-    let result = stdout
-        .into_iter()
-        .flat_map(said)
-        .find_map(|said| match said {
-            FromShell::Rehearsed { why } => Some(why),
-            _ => None,
-        });
-    drop(done);
-    let late = guard.join().unwrap_or(false);
+    let result = result.recv_timeout(REHEARSAL);
+    // Dropping it kills it, which ends the reader.
+    drop(process);
+    reader.join().ok();
     match result {
-        Some(None) => Verdict::Passed,
-        Some(Some(why)) => Verdict::Failed(why),
-        None if late => Verdict::Failed("It never finished, so a script may not end".to_owned()),
-        None => Verdict::Failed("Servo crashed on it".to_owned()),
+        Ok(None) => Verdict::Passed,
+        Ok(Some(why)) => Verdict::Failed(why),
+        Err(RecvTimeoutError::Timeout) => {
+            Verdict::Failed("It never finished, so a script may not end".to_owned())
+        }
+        Err(RecvTimeoutError::Disconnected) => Verdict::Failed("Servo crashed on it".to_owned()),
     }
 }
 
