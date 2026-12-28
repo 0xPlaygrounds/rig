@@ -6,7 +6,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use futures::StreamExt;
 use rig_core::completion::{CompletionRequest, FinishReason, Usage};
 use rig_core::message::{Message, ToolResultContent, UserContent};
 use rig_core::operation::Finish;

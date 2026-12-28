@@ -331,8 +331,8 @@ fn typed_namespaces_survive_pending_tool_checkpoints_and_completed_turn_reuse() 
                     .cloned()
                     .map(AssistantContent::ToolCall)
                     .collect::<Vec<_>>();
-                let turn = ModelTurn::from_response(response(choice), add_policy());
-                run.model_response(turn).unwrap();
+                run.model_response(ModelTurn::from_response(response(choice), add_policy()))
+                    .unwrap();
                 if after_call_tools {
                     run.next_step().unwrap();
                 }
