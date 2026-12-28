@@ -32,7 +32,7 @@ use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_reflect::prelude::*;
 use rig_core::completion::Message;
-use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt};
+use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt, is_attachment_text};
 use rig_core::effect::{EffectKind, HandlerKey};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::UserContent;
@@ -757,7 +757,9 @@ pub(crate) fn settle_unsent(
             commands
                 .entity(entity)
                 .try_insert_if_new(Outcome::custom("recalled"));
-            let text = message.joined_text().trim().to_owned();
+            // Not the notes to the model about the files it names.
+            let own = texts(&message.parts).filter(|text| !is_attachment_text(text));
+            let text = own.collect::<Vec<_>>().join("\n").trim().to_owned();
             typed.entry(agent).or_default().push(text);
         } else {
             deliver(
