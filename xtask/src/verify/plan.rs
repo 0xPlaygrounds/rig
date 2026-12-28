@@ -69,12 +69,13 @@ pub(crate) const STORES: [&str; 7] = [
 ];
 
 /// The crates outside the workspace, each with the check that builds it.
-const STANDALONE: [(&str, &str); 2] = [
+const STANDALONE: [(&str, &str); 3] = [
     (
         "test-support/rig-arbitrary-precision/",
         "guard-arbitrary-precision",
     ),
     ("plugins/rig-voice/", "guard-voice"),
+    ("plugins/rig-servo/", "guard-servo"),
 ];
 
 /// Only a change confined to one store module can narrow the merged
@@ -214,6 +215,15 @@ fn builds(id: &str) -> Option<Vec<(String, Option<Features>)>> {
                 "rig-tui",
                 "rig-http",
                 "rig-workspaces",
+                "rig-harness-test-support",
+            ],
+            &default,
+        ),
+        "guard-servo" => with(
+            &[
+                "rig-harness",
+                "rig-tui",
+                "rig-defaults-test-support",
                 "rig-harness-test-support",
             ],
             &default,

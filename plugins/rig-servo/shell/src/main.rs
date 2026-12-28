@@ -205,7 +205,7 @@ impl Open {
     fn new(events: &ActiveEventLoop, waker: &Waker) -> Result<Self, Box<dyn Error>> {
         let look = Window::default_attributes()
             .with_title("rig")
-            .with_inner_size(LogicalSize::new(1000, 700));
+            .with_inner_size(LogicalSize::new(1280, 720));
         let window = events.create_window(look)?;
         window.set_ime_allowed(true);
         let context = WindowRenderingContext::new(

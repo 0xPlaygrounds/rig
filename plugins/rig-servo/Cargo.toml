@@ -1,0 +1,56 @@
+[package]
+name = "rig-servo"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "An experimental window for the rig agent whose interface is local HTML, CSS and JavaScript, drawn by Servo."
+
+# Its own workspace, as rig-voice is: an experiment built as a user plugin.
+# Servo itself is only in shell/, a program this plugin starts.
+[workspace]
+exclude = ["shell"]
+
+[lints.clippy]
+# As the rig workspace has them. Bevy queries are long types.
+type_complexity = "allow"
+too_many_arguments = "allow"
+expect_used = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+todo = "forbid"
+unwrap_used = "deny"
+
+[dependencies]
+rig-harness = "0.48.0-rc.2"
+bevy_ecs = { version = "0.20", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+crossbeam-channel = "0.5"
+
+[dev-dependencies]
+bevy_app = { version = "0.20", default-features = false }
+rig-core = { version = "0.48.0-rc.2", features = ["test-utils"] }
+rig-defaults-test-support = { path = "../../test-support/rig-defaults-test-support" }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+rig-tui = { version = "0.48.0-rc.2", features = ["window"] }
+
+# Built on its own, this crate takes rig from this checkout. The agent
+# project patches these itself.
+[patch.crates-io]
+rig-basics = { path = "../../plugins/rig-basics" }
+rig-core = { path = "../../crates/rig-core" }
+rig-derive = { path = "../../crates/rig-derive" }
+rig-ecs = { path = "../../crates/rig-ecs" }
+rig-harness = { path = "../../crates/rig-harness" }
+rig-harness-protocol = { path = "../../crates/rig-harness-protocol" }
+rig-http = { path = "../../crates/rig-http" }
+rig-markdown = { path = "../../crates/rig-markdown" }
+rig-memory = { path = "../../crates/rig-memory" }
+rig-reqwest = { path = "../../crates/rig-reqwest" }
+rig-tools = { path = "../../crates/rig-tools" }
+rig-tui = { path = "../../plugins/rig-tui" }
+
+# The agent's own profile, so what is measured is what is run.
+[profile.release]
+lto = true
+opt-level = "s"

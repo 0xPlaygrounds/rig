@@ -5,8 +5,9 @@
 name: rig-servo
 
 on:
-  push:
-    branches: [exp/rig-servo]
+  pull_request:
+    paths: [plugins/rig-servo/**, .github/workflows/rig-servo.yaml]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -26,6 +27,8 @@ jobs:
     name: Servo shell
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    outputs:
+      artifact: ${{ steps.name.outputs.shell }}
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust-setup
@@ -98,3 +101,64 @@ jobs:
           name: ${{ steps.name.outputs.shell }}
           path: rig-servo-shell
           retention-days: 14
+
+  agent:
+    name: Agent with both windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - name: Fetch the agent an earlier run built
+        id: fetch
+        run: |
+          name=servo-agent-$(git ls-files -s Cargo.lock Cargo.toml rust-toolchain.toml crates plugins test-support \
+            | grep -vE 'plugins/rig-servo/(bench|shell|README)|\.md$' | sha256sum | cut -c1-16)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select(.expired | not)][0].id // empty')
+          [ -n "$id" ] && echo "found=true" >> "$GITHUB_OUTPUT" || true
+      - uses: ./.github/actions/rust-setup
+        if: steps.fetch.outputs.found != 'true'
+        with:
+          alsa: "true"
+      - name: Build it as the launcher would
+        if: steps.fetch.outputs.found != 'true'
+        run: |
+          cp Cargo.lock plugins/rig-servo/
+          cargo build --release --example agent --manifest-path plugins/rig-servo/Cargo.toml --target-dir target/agent
+          cp target/agent/release/examples/agent rig-agent && ls -l rig-agent
+      - uses: actions/upload-artifact@v4
+        if: steps.fetch.outputs.found != 'true'
+        with:
+          name: ${{ steps.fetch.outputs.name }}
+          path: rig-agent
+          retention-days: 14
+    outputs:
+      artifact: ${{ steps.fetch.outputs.name }}
+
+  bench:
+    name: Both windows, measured
+    needs: [shell, agent]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb libegl1 libgl1-mesa-dri mesa-vulkan-drivers \
+            libvulkan1 libwayland-client0 libxkbcommon-x11-0 libxcursor1 libxi6 libxrandr2 libasound2t64 fonts-dejavu-core \
+            python3-xlib python3-numpy python3-pil
+          for name in "${{ needs.shell.outputs.artifact }}" "${{ needs.agent.outputs.artifact }}"; do
+            id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" --jq '[.artifacts[] | select(.expired | not)][0].id')
+            gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > artifact.zip
+            unzip -qo artifact.zip && rm artifact.zip
+          done
+          chmod +x rig-agent rig-servo-shell
+      - name: Measure
+        run: |
+          /usr/bin/python3 plugins/rig-servo/bench/bench.py rig-agent rig-servo-shell results
+          cat results/summary.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: servo-bench-results
+          path: results
