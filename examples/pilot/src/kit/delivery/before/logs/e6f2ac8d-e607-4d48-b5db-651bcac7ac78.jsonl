@@ -1,0 +1,8 @@
+{"seq":0,"n":0,"t":1798415916078,"type":"header","format":"rig-session/4","log":"e6f2ac8d-e607-4d48-b5db-651bcac7ac78","lineage":5165806157764728218}
+{"seq":1,"n":1,"t":1798415916084,"type":"state","key":"rig_ecs::agent::ToolAccess","value":"All"}
+{"seq":2,"n":4,"t":1798415916084,"type":"state","key":"rig::model","value":"kit/own"}
+{"seq":3,"n":5,"t":1798415916104,"type":"push","entries":[{"message":{"role":"user","content":[{"type":"text","text":"legacy-start"}]},"id":0}]}
+{"seq":4,"n":6,"t":1798415916105,"by":{"kind":"rig"},"type":"aside","id":0,"aside":{"kind":"rig.turn","after":0,"author":{"kind":"rig"},"value":{"index":0,"start":0}}}
+{"seq":5,"n":7,"t":1798415916120,"by":{"kind":"rig"},"type":"aside","id":1,"aside":{"kind":"rig.inbox","after":0,"author":{"kind":"rig"},"value":{"author":{"kind":"user"},"literal":false,"mode":"queue","parts":[{"text":"legacy-later"}]}}}
+{"seq":6,"n":8,"t":1798415916133,"by":{"kind":"rig"},"type":"aside","id":2,"aside":{"kind":"rig.inbox","after":0,"author":{"kind":"rig"},"value":{"author":{"kind":{"plugin":"fixture"}},"literal":false,"mode":"note","parts":[{"text":"legacy-info"}]}}}
+{"seq":7,"n":9,"t":1798415916143,"by":{"kind":"rig"},"type":"aside","id":3,"aside":{"kind":"rig.inbox","after":0,"author":{"kind":"rig"},"value":{"author":{"kind":"user"},"literal":false,"mode":"steer","parts":[{"text":"legacy-now"}]}}}
