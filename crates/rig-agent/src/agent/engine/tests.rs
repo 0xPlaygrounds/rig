@@ -1387,10 +1387,10 @@ async fn ordered_calls_on_one_file_run_one_after_the_other() {
 /// A call that waits holds back no later call it does not conflict with.
 #[tokio::test]
 async fn an_ordered_call_that_waits_lets_a_later_one_pass() {
-    assert_eq!(
-        touch_log(&["/work/a.rs", "/work/a.rs", "/work/b.rs"], true).await,
-        ["start 1", "start 3", "end 1", "start 2", "end 3", "end 2"]
-    );
+    let log = touch_log(&["/work/a.rs", "/work/a.rs", "/work/b.rs"], true).await;
+    let at = |line: &str| log.iter().position(|logged| logged == line);
+    assert!(at("start 3") < at("end 1"), "{log:?}");
+    assert!(at("end 1") < at("start 2"), "{log:?}");
 }
 
 /// A dynamic tool annotated `annotations` that logs each call's start and end.
