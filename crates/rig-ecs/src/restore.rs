@@ -735,9 +735,13 @@ fn carry_on_restored(
     }
     let at = SystemTime::now();
     for (mark, message) in kept(&conversation) {
-        let mut message =
-            commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));
-        if idle {
+        let users = message.author == Author::user();
+        let mut message = commands.spawn((message, ForAgent(agent), Restored, mark));
+        // EXPERIMENT: every message of others is judged and accepted anew.
+        if users {
+            message.insert(Started { at });
+        }
+        if users && idle {
             message.insert(Unsent { ended: None });
         }
     }

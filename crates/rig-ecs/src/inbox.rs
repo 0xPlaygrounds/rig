@@ -41,6 +41,7 @@ use web_time::SystemTime;
 
 use super::agent::{ActiveTurn, Agent, Conversation, EffectParent, Notice, TurnOf, TurnOutcome};
 use super::model::Connection;
+use super::restore::Restored;
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
@@ -434,7 +435,16 @@ pub(crate) fn keep_recipient(
 /// it, unless it is an `Inform` message, which is kept for the next turn; and
 /// keeps it, [`Started`], for a busy agent.
 pub(crate) fn accept(
-    ready: Query<(Entity, &Effect, &Incoming, Option<&ForAgent>), ReadyToStart>,
+    ready: Query<
+        (
+            Entity,
+            &Effect,
+            &Incoming,
+            Option<&ForAgent>,
+            (Has<Restored>, Has<InboxMark>),
+        ),
+        ReadyToStart,
+    >,
     mut agents: Query<(&mut Conversation, Option<&Connection>, Has<ActiveTurn>), With<Agent>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -444,7 +454,7 @@ pub(crate) fn accept(
     let at = SystemTime::now();
     // The agents whose turn starts with this pass's messages, and the turn.
     let mut starting = HashMap::new();
-    for (entity, effect, message, agent) in ready {
+    for (entity, effect, message, agent, (restored, marked)) in ready {
         let Some((agent, (mut conversation, connection, busy))) =
             agent.and_then(|&ForAgent(id)| Some((id, agents.get_mut(id).ok()?)))
         else {
@@ -459,14 +469,18 @@ pub(crate) fn accept(
             continue;
         }
         if busy {
-            let mark = mark(&mut conversation, message);
-            commands.entity(entity).try_insert((Started { at }, mark));
+            if !marked {
+                let mark = mark(&mut conversation, message);
+                commands.entity(entity).try_insert(mark);
+            }
+            commands.entity(entity).try_insert(Started { at });
             continue;
         }
-        // An `Inform` message alone cannot start a turn.
+        // An `Inform` or a restored message alone cannot start a turn.
         let joins = starting.get(&agent).copied();
         let turn = joins.or_else(|| {
-            (message.mode != DeliveryMode::Inform).then(|| commands.spawn(TurnOf(agent)).id())
+            (message.mode != DeliveryMode::Inform && !restored)
+                .then(|| commands.spawn(TurnOf(agent)).id())
         });
         commands.entity(entity).try_insert(Started { at });
         deliver(
@@ -639,16 +653,20 @@ pub(crate) fn unsent_on_turn_end(
 pub(crate) fn keep_on_the_way(
     messages: Query<
         (Entity, &Incoming, &ForAgent),
-        (Without<Started>, Without<Outcome>, Without<SupersededBy>),
+        (
+            Without<Started>,
+            Without<Outcome>,
+            Without<SupersededBy>,
+            Without<InboxMark>,
+        ),
     >,
     mut agents: Query<&mut Conversation>,
     mut commands: Commands,
 ) {
-    let at = SystemTime::now();
     for (entity, message, &ForAgent(agent)) in &messages {
         if let Ok(mut conversation) = agents.get_mut(agent) {
             let mark = mark(&mut conversation, message);
-            commands.entity(entity).try_insert((Started { at }, mark));
+            commands.entity(entity).try_insert(mark);
         }
     }
 }
