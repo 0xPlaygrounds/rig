@@ -1527,6 +1527,72 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
     }
 }
 
+/// Holds each message of an agent, once in an app, as a review nobody made yet.
+fn hold_reports(
+    messages: Query<(Entity, &Incoming), ReadyToStart>,
+    mut held: Local<HashSet<Entity>>,
+    mut commands: Commands,
+) {
+    for (message, incoming) in &messages {
+        if incoming.author.from.is_some() && held.insert(message) {
+            commands.spawn(HoldOf(message));
+        }
+    }
+}
+
+/// A report a gate holds as the app quits is held again after the restart,
+/// told once when it is let go, and asks no model for anything.
+#[test]
+fn a_report_held_at_exit_is_judged_again_and_told_once() {
+    let store = MemoryStore::default();
+    let start = |model: &Model<MockScript, MockRuntime>| {
+        Session::with(&store, Some(model), |app| {
+            app.init_resource::<AnswerInPlace>()
+                .add_systems(AgentPass, hold_or_answer.in_set(Stage::Gate))
+                .add_systems(AgentPass, hold_reports.in_set(Stage::Gate));
+        })
+    };
+    let mut session = start(&silent_model());
+    session.commit_user("Find a name.");
+    let child = session.task("ta");
+    let from = session.app.world().get::<AgentId>(child).cloned();
+    let from = from.unwrap_or_default();
+    session.advance();
+    // The brief is a message of an agent too.
+    session.release::<Incoming>(child);
+    session.advance();
+    session.answer(child);
+    let parent = session.parent;
+    let reports = |session: &mut Session, parent| {
+        let held = reports_held(session.app.world_mut(), parent, &from, "ta");
+        (held, session.awaiting_len(parent))
+    };
+    assert_eq!(reports(&mut session, parent), (1, 1), "held, and owed");
+    session.quit();
+    drop(session);
+
+    let unused = silent_model();
+    let mut session = Session::with(&store, None, |app| {
+        app.add_systems(AgentPass, hold_reports.in_set(Stage::Gate));
+    });
+    let parent = session.parent;
+    session.answer_by(parent, &unused);
+    session.advance();
+    let world = session.app.world_mut();
+    let mut holds = world.query::<&HoldOf>();
+    assert_eq!(holds.iter(world).count(), 1, "the gate sees it again");
+    assert_eq!(reports(&mut session, parent), (1, 1), "still owed");
+    session.release::<Incoming>(parent);
+    session.advance();
+    assert_eq!(
+        reports(&mut session, parent),
+        (1, 0),
+        "told once, and settled"
+    );
+    assert!(session.app.world().get::<ActiveTurn>(parent).is_none());
+    assert_eq!(unused.request_count(), 0);
+}
+
 #[test]
 fn a_restored_subagent_turn_a_plugin_stops_reports_as_a_note() {
     let store = MemoryStore::default();
