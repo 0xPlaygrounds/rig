@@ -921,3 +921,80 @@ fn the_model_is_told_which_files_were_not_attached_and_why() {
     assert_eq!(typed.as_deref(), Some(text));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The files of a message that waited come back as they were read: it is
+/// not read again after a restart, whatever the file says by then.
+#[test]
+fn a_held_messages_file_comes_back_as_it_was_read() {
+    let dir = test_dir("attach-held");
+    let store = MemoryStore::default();
+    std::fs::write(dir.join("card.txt"), "original-I").ok();
+    let start = |hold: bool| {
+        let (mut app, wakes) = app_on(&store);
+        app.insert_resource(ProjectRoot(dir.clone()))
+            .init_resource::<Labels>()
+            .add_plugins((AgentPlugin, SessionLogPlugin, AttachPlugin))
+            .add_systems(
+                AgentPass,
+                (
+                    read_labels
+                        .in_set(PrepareSystems::Compose)
+                        .after(AttachSystems),
+                    (|new: Query<Entity, (Added<Admitted>, IncomingMessages)>,
+                      mut commands: Commands| {
+                        for message in &new {
+                            commands.spawn(HoldOf(message));
+                        }
+                    })
+                    .in_set(Stage::Gate)
+                    .run_if(move || hold),
+                ),
+            );
+        app.finish();
+        app.update();
+        let agent = rig_harness_test_support::first_agent(app.world_mut());
+        (app, wakes, agent.unwrap_or(Entity::PLACEHOLDER))
+    };
+    let (mut app, _, agent) = start(true);
+    let skill = Incoming::new("read-I @card.txt", DeliveryMode::AfterCalls)
+        .with_author(Author::user().titled("skill"));
+    app.world_mut().spawn((skill, ForAgent(agent)));
+    app.update();
+    app.update();
+    assert_eq!(app.world().resource::<Labels>().0, ["card.txt"]);
+    drop(app);
+
+    std::fs::write(dir.join("card.txt"), "different-I").ok();
+    let model = Model::from_stream_turns([reply("read"), reply("read")]);
+    let (mut app, wakes, agent) = start(false);
+    let entries = |app: &App| {
+        let conversation = app.world().get::<Conversation>(agent);
+        format!("{:?}", conversation.map(|it| it.messages().to_vec()))
+    };
+    app.update();
+    assert_eq!(app.world().resource::<Labels>().0, ["card.txt"]);
+    assert_eq!(entries(&app).matches("original-I").count(), 1);
+    assert!(app.world().get::<ActiveTurn>(agent).is_none());
+    if let Some(connection) = connect(&model) {
+        app.world_mut().entity_mut(agent).insert(connection);
+    }
+    let mut ask = |text: &str, count: usize| {
+        steer(&mut app, agent, text);
+        run_until(&mut app, &wakes, |world| {
+            model.request_count() == count && world.get::<ActiveTurn>(agent).is_none()
+        });
+        let requests = model.requests();
+        format!("{:?}", requests.last().map(|it| it.chat_history.clone()))
+    };
+    let first = ask("probe-I", 1);
+    let places = ["original-I", "read-I", "probe-I"].map(|text| first.find(text));
+    assert!(
+        places.is_sorted() && places.iter().all(Option::is_some),
+        "{first}"
+    );
+    assert_eq!(first.matches("original-I").count(), 1, "{first}");
+    assert!(!first.contains("different-I"), "{first}");
+    let second = ask("again @card.txt", 2);
+    assert_eq!(second.matches("different-I").count(), 1, "{second}");
+    std::fs::remove_dir_all(&dir).ok();
+}
