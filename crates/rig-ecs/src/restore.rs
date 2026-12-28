@@ -365,9 +365,11 @@ pub(crate) struct RestoredAgents(Vec<(usize, Entity)>);
 /// turn, the turn's calls left without a result and its model calls, and
 /// the messages in its inbox. Gate sees each call as it sees new work; then
 /// the kernel stops the turn unless a plugin opted in with [`CarryOn`], and
-/// takes this off a turn that goes on. A message is accepted already
-/// ([`Started`]): it goes with the agent's next model call, not a restored
-/// one, or, to an idle agent, is [`Unsent`].
+/// takes this off a turn that goes on. A message its agent had accepted is
+/// [`Started`]: it goes with the agent's next model call, not a restored
+/// one, or, to an idle agent, is [`Unsent`]. So is one of the user's that
+/// was not accepted, which goes back to the input. Any other is new work to
+/// Gate.
 #[derive(Component, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Component, Default)]
 pub struct Restored;
@@ -734,10 +736,15 @@ fn carry_on_restored(
         commands.spawn((turn_call(turn, agent), Restored));
     }
     let at = SystemTime::now();
-    for (mark, message) in kept(&conversation) {
-        let mut message =
-            commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));
-        if idle {
+    for (mark, accepted, message) in kept(agent, &conversation) {
+        let users = message.author == Author::user();
+        let back = (message, ForAgent(agent), Restored, mark);
+        if !accepted && !users {
+            commands.spawn(back);
+            continue;
+        }
+        let mut message = commands.spawn((back, Started { at }));
+        if idle || !accepted {
             message.insert(Unsent { ended: None });
         }
     }

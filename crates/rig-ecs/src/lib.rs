@@ -167,6 +167,12 @@ pub(crate) fn single_threaded(schedule: &mut Schedule) {
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct StopTurnsOnExit;
 
+/// In `Last`, after [`StopTurnsOnExit`], each frame: the messages no one
+/// answered yet are kept for a restart as they are now. What edits one in
+/// `Last` goes `.before(SaveInbox)`.
+#[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SaveInbox;
+
 /// The kernel's `Startup` steps, in order: [`StartupSystems::FirstAgent`]
 /// spawns the first agent when the restored session has none, then
 /// [`StartupSystems::Reconcile`] spawns what the restored agents left half
@@ -289,6 +295,7 @@ impl Plugin for AgentPlugin {
                     turn::stop_turns_on_exit
                         .in_set(StopTurnsOnExit)
                         .run_if(on_message::<AppExit>),
+                    inbox::save_inbox.in_set(SaveInbox).after(StopTurnsOnExit),
                 ),
             )
             .add_observer(session_log::retire)
