@@ -11,9 +11,9 @@
 //! it, unless it is a [`DeliveryMode::Inform`]; a busy agent keeps it until
 //! the turn's next call, which only a [`DeliveryMode::Steer`] brings before
 //! the running tool calls are done, or its end ([`DeliveryMode::Queue`]).
-//! A user's `/` line ([`Incoming::command`]) is text to the kernel: an app that has slash commands, such as
-//! rig-harness, takes it over in Gate and runs it.
-//! A message delivered into a turn gets [`DeliveredIn`] that turn. An
+//! A user's `/` line ([`Incoming::command`]) is text to the kernel: an app
+//! that has slash commands, such as rig-harness, takes it over in Gate and
+//! runs it. A message delivered into a turn gets [`DeliveredIn`] that turn. An
 //! agent's inbox is the messages it accepted that are not answered yet.
 //!
 //! What a turn ends without sending is [`Unsent`]: a plugin keeps it or

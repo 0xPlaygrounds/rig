@@ -56,10 +56,11 @@ const MESSAGE_DESCRIPTION: &str = "Send `text` to an agent you can reach, by its
 
 const WAIT_DESCRIPTION: &str = "Wait, without ending your turn, until the agent `agent` sends \
     you a message. Any incoming steering message (from another agent, a plugin, or the user) also \
-    releases the wait so nothing blocks behind it. If `agent` owes you no report, its turn ending \
-    also releases you. Do not wait for a report you already read. An idle agent with nothing to \
-    send and a wait that would create a cycle are refused. Use a full id if a short id is \
-    ambiguous.";
+    releases the wait so nothing blocks behind it, and so does one that waits for your calls, such \
+    as the late result of a background call; your other calls then run on undisturbed. If `agent` \
+    owes you no report, its turn ending also releases you. Do not wait for a report you already \
+    read. An idle agent with nothing to send and a wait that would create a cycle are refused. \
+    Use a full id if a short id is ambiguous.";
 
 /// What every subagent is told about its role, in a prompt section of its
 /// own after its parent's own system prompt.

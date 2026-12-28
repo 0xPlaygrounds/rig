@@ -167,8 +167,8 @@ sends the request once more.
 ### Messages sent while a summary is written
 
 - A message sent while `/compact` writes its summary goes on once it ends,
-  as after any reply: a steering one first, queued ones after, in the order
-  they were sent, attachments and all.
+  as after any reply: steering ones and late results first, queued ones
+  after, in the order they were sent, attachments and all.
 - Stopping the turn with Esc cancels a summary being written, and with it
   the turn. A message waiting behind it comes back to the input as its text
   only, without its attachments.

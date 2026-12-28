@@ -245,7 +245,7 @@ impl Agents<'_, '_> {
         found
     }
 
-    /// If an accepted steering message already waits in `to`'s inbox, the text
+    /// If an accepted message that joins the turn already waits in `to`'s inbox, the text
     /// that ends a `wait` on `awaited` at once.
     pub(super) fn pending_steer(&self, to: Entity, awaited: &AgentId) -> Option<String> {
         let work = self.work.relationship_sources::<AgentWork>(to);
@@ -256,7 +256,8 @@ impl Agents<'_, '_> {
             .map(|(message, ..)| wait_woken_by(&message.author, awaited))
     }
 
-    /// End every open `wait` of `to` when an accepted steering message arrives.
+    /// End every open `wait` of `to` when an accepted message arrives that
+    /// joins its turn.
     fn release_steering_waits(&mut self, to: Entity, author: &Author) {
         let work = self.work.relationship_sources::<AgentWork>(to);
         let open: Vec<(Entity, Entity)> = work

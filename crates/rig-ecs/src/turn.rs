@@ -1240,8 +1240,8 @@ pub(crate) struct Parts<'w, 's> {
 /// with its reasoning setting. A call spawned with an explicit [`Connection`]
 /// uses it (and the temporary component is removed); else a [`Rebuilt`] call
 /// goes to the connection the request of the one call it supersedes named;
-/// any other goes to its agent's. A turn's call first delivers the steering
-/// and Inform messages its agent accepted meanwhile, unless it is
+/// any other goes to its agent's. A turn's call first delivers what its
+/// agent accepted meanwhile, but for what is queued, unless it is
 /// [`Restored`]. A call the kernel cannot build is answered with why.
 pub(crate) fn build_requests(
     mut unbuilt: Query<
