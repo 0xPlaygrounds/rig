@@ -39,8 +39,6 @@ use wire::{FromShell, ToShell};
 
 /// How long a page has to get ready, and to take what it is told.
 const PATIENCE: Duration = Duration::from_secs(10);
-/// A little over the time Servo leaves between two frames.
-const FRAME: Duration = Duration::from_millis(20);
 /// How far a notch of the wheel goes, as in Servo's own browser.
 const NOTCH: f32 = 76.0;
 
@@ -66,23 +64,10 @@ fn main() -> ExitCode {
 /// Tells the plugin `what`. It is gone when nobody reads it, and stdin ends
 /// then too.
 fn say(what: &FromShell) {
-    trace("say", what);
     if let Ok(mut line) = serde_json::to_vec(what) {
         line.push(b'\n');
         let mut out = std::io::stdout().lock();
         out.write_all(&line).and_then(|()| out.flush()).ok();
-    }
-}
-
-/// For the benchmark: when what was said, with `RIG_SERVO_TRACE` set.
-fn trace(way: &str, what: &impl std::fmt::Debug) {
-    if std::env::var_os("RIG_SERVO_TRACE").is_some() {
-        let now = std::time::SystemTime::now();
-        let at = now
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default();
-        let what: String = format!("{what:?}").chars().take(120).collect();
-        eprintln!("trace {:.4} {way} {what}", at.as_secs_f64());
     }
 }
 
@@ -154,8 +139,6 @@ struct Open {
     shown: Option<Watched>,
     /// The page that takes the window once it works.
     next: Option<Watched>,
-    /// When to ask Servo again whether there is more to paint.
-    again: Option<Instant>,
     held: ModifiersState,
     mouse: DevicePoint,
 }
@@ -211,8 +194,7 @@ impl ApplicationHandler<Wake> for Shell {
         };
         open.turn();
         let pages = [&open.shown, &open.next].into_iter().flatten();
-        let due = pages.filter_map(|page| page.due).chain(open.again);
-        events.set_control_flow(match due.min() {
+        events.set_control_flow(match pages.filter_map(|page| page.due).min() {
             Some(due) => ControlFlow::WaitUntil(due),
             None => ControlFlow::Wait,
         });
@@ -241,14 +223,12 @@ impl Open {
             window,
             shown: None,
             next: None,
-            again: None,
             held: ModifiersState::empty(),
             mouse: DevicePoint::zero(),
         })
     }
 
     fn told(&mut self, told: ToShell) {
-        trace("told", &told);
         match told {
             ToShell::Show { version, dir } => {
                 let scale = self.window.scale_factor() as f32;
@@ -286,7 +266,6 @@ impl Open {
             }
         }
         let now = Instant::now();
-        self.again = self.again.filter(|again| *again > now);
         let late = |page: &Option<Watched>| {
             let page = page.as_ref()?;
             page.due
@@ -391,23 +370,9 @@ impl Open {
         let Some(any) = self.shown.as_ref().or(self.next.as_ref()) else {
             return;
         };
-        trace("paint", &any.page.version);
         any.page.view.paint();
-        if std::env::var_os("RIG_SERVO_TRACE").is_some() {
-            use servo::{DeviceIntPoint, DeviceIntRect, DeviceIntSize};
-            let all = DeviceIntRect::from_origin_and_size(
-                DeviceIntPoint::zero(),
-                DeviceIntSize::new(1280, 720),
-            );
-            let picture = self.context.read_to_image(all);
-            let light = picture.map(|picture| picture.pixels().filter(|it| it.0[0] > 150).count());
-            trace("light pixels", &light);
-        }
         self.window.pre_present_notify();
         self.context.present();
-        // A frame that is ready within a frame's time of this one is held
-        // back, and nothing says when that is over.
-        self.again = Some(Instant::now() + FRAME);
     }
 
     fn input(&mut self, event: WindowEvent) {

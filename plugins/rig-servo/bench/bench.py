@@ -194,12 +194,10 @@ class Rig:
             subprocess.run("sync; echo 3 | sudo tee /proc/sys/vm/drop_caches", shell=True, check=True, stdout=subprocess.DEVNULL)
         self.log = open(OUT / "logs" / f"{Rig.count}-{front}.txt", "w")
         self.blank = screen.shot()
-        self.log.write(f"trace {time.time():.4f} start\n")
-        self.log.flush()
         self.began = now()
-        env = environment(self.home, screen.name)
-        if Rig.count in (3, 4):
-            env["RUST_LOG"] = "paint=debug,script=debug,servo=debug,servo_constellation=debug"
+        # What the graphics driver compiled is kept in the user's home, so a
+        # warm start has the home of earlier runs and a cold one an empty one.
+        env = environment(self.home, screen.name, None if cold else WORK / "users" / front)
         self.process = subprocess.Popen([AGENT, f"--{front}", "-m", "llamacpp/LLaMA_CPP"], env=env,
                                         cwd=self.home / "project", stdin=subprocess.DEVNULL, stdout=self.log, stderr=self.log, start_new_session=True)
 
@@ -245,11 +243,11 @@ class Rig:
         self.stop()
 
 
-def environment(home, screen=None):
+def environment(home, screen=None, user=None):
     kept = {name: os.environ[name] for name in ("PATH", "LANG", "USER") if name in os.environ}
-    return {**kept, "HOME": str(home / "user"), "RIG_HOME": str(home / "rig"), "RIG_SESSION": SESSION,
+    return {**kept, "HOME": str(user or home / "user"), "RIG_HOME": str(home / "rig"), "RIG_SESSION": SESSION,
             "LLAMACPP_API_BASE_URL": "http://127.0.0.1:8087/v1", "XDG_RUNTIME_DIR": str(home / "runtime"),
-            "FAKE_API_KEY": "secret-of-the-bench", "RUST_BACKTRACE": "1", "RIG_SERVO_AGENTS": "2", "RIG_SERVO_TRACE": "1", **({"DISPLAY": screen} if screen else {})}
+            "FAKE_API_KEY": "secret-of-the-bench", "RUST_BACKTRACE": "1", "RIG_SERVO_AGENTS": "2", **({"DISPLAY": screen} if screen else {})}
 
 
 def record(name, prompts):
@@ -359,6 +357,14 @@ def resting(screen, rig, seconds):
     return {"cpu_percent": 100 * (cpu(rig.process.pid) - used) / (now() - began), "updates": len(times), "memory_mib": memory(rig.process.pid)}
 
 
+def typing(screen):
+    times = []
+    for n in range(40):
+        times.append(answered(screen, lambda: screen.key("wm"[n % 2])))
+        time.sleep(random.uniform(0.1, 0.2))
+    return times
+
+
 def switching(screen):
     """From one agent to the other and back. Alt and a digit do it in the Servo window; the native one has no key for it by default."""
     times = []
@@ -438,6 +444,7 @@ def recovery(screen, results):
             wait(lambda: not screen.window(), 10, "the window stayed")
             results["killed_ms"].append(wait(shown, 30, "the window never came back"))
             screen.focus()
+            time.sleep(1)
         # Passes its rehearsal, and hangs on what only this conversation says.
         app = (ui / "app.js").read_text()
         report.unlink(missing_ok=True)
@@ -481,7 +488,7 @@ def report(results):
         for session in ("short", "long"):
             for part in ("mapped", "complete"):
                 row(f"{start} start, {session} session, {part}, ms", lambda front: [it[part] * 1000 for it in results["startup"] if (it["front"], it["start"], it["session"]) == (front, start, session)])
-    for session in ("short", "long"):
+    for session in ("short", "medium", "long", "tail"):
         row(f"key to paint, {session} session, ms", lambda front: [ms for it in results["typing"] if (it["front"], it["session"]) == (front, session) for ms in it["ms"]])
     for part in ("enter_to_model_ms", "end_to_last_paint_ms", "updates_per_second", "longest_gap_ms", "cpu_percent"):
         row(f"streaming, {part}", lambda front: [it.get(part) for it in results["streaming"] if it["front"] == front])
@@ -500,7 +507,8 @@ def report(results):
 def main():
     shutil.rmtree(OUT, ignore_errors=True)
     (OUT / "logs").mkdir(parents=True)
-    WORK.mkdir()
+    for front in FRONTS:
+        (WORK / "users" / front).mkdir(parents=True)
     random.seed(1)
     model = subprocess.Popen([sys.executable, HERE / "model.py", "8087", WORK / "model.jsonl"])
     time.sleep(0.5)
@@ -510,7 +518,7 @@ def main():
         "machine": {"cpu": next((line.split(":")[1].strip() for line in lines if line.startswith("model name")), "?"), "cores": os.cpu_count(),
                     "memory_kib": int(pathlib.Path("/proc/meminfo").read_text().split()[1]), "system": platform.platform(),
                     "screen": f"Xvfb {WIDTH}x{HEIGHT}, software OpenGL (llvmpipe) and Vulkan (lavapipe)", "agent_bytes": AGENT.stat().st_size, "shell_bytes": SHELL.stat().st_size},
-        "sessions": {"short": record("short", ["hello"]), "long": record("long", ["record 25"] * (4 if QUICK else 20))},
+        "sessions": {"short": record("short", ["hello"]), "medium": record("medium", ["record 25"] * 4), "long": record("long", ["record 25"] * (4 if QUICK else 20))},
         "startup": [], "typing": [], "streaming": [], "scrolling": [], "idle": [], "switching": [],
     }
 
@@ -522,6 +530,10 @@ def main():
 
     problems = []
     try:
+        for front in FRONTS:
+            for session in ("short", "long"):
+                with Rig(screen, front, session) as rig:
+                    rig.start()
         for n in range(2 if QUICK else 10):
             for session in ("short", "long"):
                 for start in ("cold", "warm"):
@@ -538,11 +550,19 @@ def main():
                     with Rig(screen, front, session) as rig:
                         rig.start()
                         results["idle"].append({"front": front, "session": session, **resting(screen, rig, 5 if QUICK else 20)})
-                        times = []
-                        for n in range(40):
-                            times.append(answered(screen, lambda: screen.key("wm"[n % 2])))
-                            time.sleep(random.uniform(0.1, 0.2))
-                        results["typing"].append({"front": front, "session": session, "ms": times})
+                        results["typing"].append({"front": front, "session": session, "ms": typing(screen)})
+                        if (front, session) == ("servo", "long"):
+                            # The same conversation, with all but its end left out of the layout.
+                            report = rig.home / "rig/servo/last-rehearsal.txt"
+                            with open(rig.home / "rig/servo/ui/style.css", "a") as style:
+                                style.write("\n#log > :nth-last-child(n + 60) { display: none }\n")
+                            wait(lambda: report.exists() and "passed" in report.read_text(), 60, "the shorter page did not pass")
+                            time.sleep(1.5)
+                            results["typing"].append({"front": front, "session": "tail", "ms": typing(screen)})
+            for front in fronts():
+                with Rig(screen, front, "medium") as rig:
+                    rig.start()
+                    results["typing"].append({"front": front, "session": "medium", "ms": typing(screen)})
             save()
         print("idle and typing done", flush=True)
         for _ in range(1 if QUICK else 5):

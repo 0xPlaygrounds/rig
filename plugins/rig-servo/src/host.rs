@@ -23,14 +23,12 @@ use crate::wire::{Action, FromShell, Level, Message, ToShell};
 
 /// What the shell needs of the environment to find the screen, the fonts
 /// and the graphics driver. Everything else, keys too, stays here.
-const PASSED: [&str; 13] = [
+const PASSED: [&str; 11] = [
     "DBUS_SESSION_BUS_ADDRESS",
     "DISPLAY",
     "HOME",
     "LANG",
     "PATH",
-    "RIG_SERVO_TRACE",
-    "RUST_LOG",
     "TMPDIR",
     "WAYLAND_DISPLAY",
     "XAUTHORITY",
@@ -76,6 +74,8 @@ pub(crate) struct Host {
     shell: Option<Shell>,
     /// How many shells were started.
     started: u64,
+    /// Whether the last shell ended before it showed anything.
+    unshown: bool,
     /// When shells ended by themselves.
     ends: VecDeque<Instant>,
     /// The version in the window.
@@ -154,6 +154,7 @@ pub(crate) fn install(app: &mut App) {
         versions,
         shell: None,
         started: 0,
+        unshown: false,
         ends: VecDeque::new(),
         shown: None,
         page: None,
@@ -463,7 +464,10 @@ impl Host {
                     page.waiting = false;
                 }
             }
-            FromShell::Shown { version } => self.shown = Some(version),
+            FromShell::Shown { version } => {
+                self.shown = Some(version);
+                self.unshown = false;
+            }
             FromShell::Failed {
                 version,
                 why,
@@ -535,8 +539,8 @@ impl Host {
                 self.ends.len()
             )));
         }
-        if self.shown.is_none() {
-            // It never got this far, so the version may be why.
+        // Once may be chance. Twice, the version may be why.
+        if self.shown.is_none() && std::mem::replace(&mut self.unshown, true) {
             self.versions.reject(self.versions.current());
         }
         self.notice(
