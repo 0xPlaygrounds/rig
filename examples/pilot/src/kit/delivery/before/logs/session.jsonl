@@ -1,0 +1,2 @@
+{"seq":0,"n":2,"t":1798415916084,"type":"header","format":"rig-session/4","log":"session","lineage":7959422566954902503}
+{"seq":1,"n":3,"t":1798415916084,"type":"state","key":"rig::current_agent","value":"e6f2ac8d-e607-4d48-b5db-651bcac7ac78"}

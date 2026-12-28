@@ -87,6 +87,24 @@ fn a_a_find_on_the_way() {
 }
 
 #[test]
+fn a_find_leaves_the_agents_own_call_alone() {
+    let mut run = searching(kit("p17-a-calls"));
+    run.say("and the cache?");
+    run.reply("own", Reply::calls("grep", json!({ "query": "cache" })));
+    let requests = run.asked("own").len();
+    run.reply_about("helper", "Look in: src", report("retry in net.rs"));
+    run.reply_about("helper", "Look in: docs", Reply::says("nothing"));
+    assert_eq!(run.asked("own").len(), requests);
+    run.finish("grep", "cache.rs");
+    let asked = run.last_asked("own");
+    assert_eq!(run.asked("own").len(), requests + 1);
+    let result = asked.result_of("grep").map(|line| line.text.as_str());
+    assert_eq!(result, Some("cache.rs"));
+    assert_eq!(said_by(&asked, "src", "retry in net.rs"), 1);
+    assert_eq!(said_by(&asked, "docs", "Done. nothing"), 1);
+}
+
+#[test]
 fn b_called_off() {
     let mut run = searching(kit("p17-b"));
     run.reply_about("helper", "Look in: docs", report("see faq.md"));

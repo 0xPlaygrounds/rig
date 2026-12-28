@@ -217,8 +217,9 @@ A model that calls a tool it does not have three times in a turn fails the
 turn. `[tools] max_unavailable_calls` changes that.
 
 A reply waits for its tool calls until a steering message comes: yours,
-another agent's, a watch firing, a late result, or the nudge Rig posts when a
-call has been unfinished for 15 seconds (`[tools] patience_secs`). The model
+another agent's, a watch firing, or the nudge Rig posts when a call has been
+unfinished for 15 seconds (`[tools] patience_secs`). The late result of a call
+left behind does not hurry it: it goes with the next model call. The model
 then gets a receipt for each unfinished call and can continue. A call left behind goes
 on as it was: one that waits for another call of its reply still runs after
 it, and one held for approval stays held. A `wait` is not nudged. Steering lets the reply's unfinished calls continue in the

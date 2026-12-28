@@ -50,6 +50,7 @@ impl Step {
     /// Everything the person or the world does that is not pacing.
     pub(crate) const PERSON: &[Self] = &[
         Self::Say(Mode::Steer),
+        Self::Say(Mode::AfterCalls),
         Self::Say(Mode::Queue),
         Self::Say(Mode::Inform),
         Self::Stop,
@@ -65,6 +66,7 @@ impl Step {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Mode {
     Steer,
+    AfterCalls,
     Queue,
     Inform,
 }
@@ -262,6 +264,7 @@ impl Deed {
         Self::Stop(Stop::Alone),
         Self::Stop(Stop::Done),
         Self::Say(Mode::Steer),
+        Self::Say(Mode::AfterCalls),
         Self::Say(Mode::Queue),
         Self::Say(Mode::Inform),
         Self::Compact,

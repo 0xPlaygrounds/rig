@@ -249,6 +249,7 @@ fn pending(
 fn line(at: usize, message: &Incoming) -> String {
     let kind = match message.mode {
         DeliveryMode::Steer => "steering",
+        DeliveryMode::AfterCalls => "after its calls",
         DeliveryMode::Queue => "queued",
         DeliveryMode::Inform => "a note",
     };

@@ -308,7 +308,7 @@ fn coalesced_receipts_follow_a_chain_even_when_the_winner_settled() {
             assert_eq!(matching.len(), 1, "{reports:?}");
             let (agent, text, mode) = need!(matching.first());
             assert_eq!(*agent, h.agent);
-            assert_eq!(*mode, DeliveryMode::Steer);
+            assert_eq!(*mode, DeliveryMode::AfterCalls);
             assert!(text.contains("payload"));
         }
         assert!(h.app.world().get_entity(winner).is_err());
@@ -365,7 +365,7 @@ fn only_a_full_stop_silences_a_held_result_without_losing_it() {
     world.flush();
     assert_eq!(
         need!(world.get::<Incoming>(message)).mode,
-        DeliveryMode::Steer
+        DeliveryMode::AfterCalls
     );
     world.trigger(StopTurn::new(h.agent));
     world.flush();

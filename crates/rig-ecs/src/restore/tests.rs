@@ -1292,6 +1292,68 @@ fn a_call_a_crash_interrupted_waits_while_a_plugin_holds_it() {
     );
 }
 
+/// The report of a background call that waited as the app crashed, in a turn
+/// a plugin carries on: it goes with the turn's next model call, and leaves
+/// no call of the reply behind.
+#[test]
+fn a_restored_report_leaves_the_calls_of_a_turn_that_carries_on_alone() {
+    use crate::tools::{ToolCalled, ToolOptions};
+    use rig_core::tool::ToolResult;
+
+    let slow = |app: &mut App| {
+        let never = |_: On<ToolCalled<Value>>| {};
+        app.add_tool(Wait)
+            .add_open_tool("slow", "Slow.", ToolOptions::default(), never);
+    };
+    let store = MemoryStore::default();
+    let model =
+        Model::from_stream_turns([tool_turn(&[("s1", "slow")]), tool_turn(&[("w1", "wait")])]);
+    let mut app = tools_app(&store, &model, slow);
+    deliver_go(&mut app);
+    assert!(run_until(&mut app, |world| started_tool_calls(world) == 1));
+    // It goes on in the background, and reports while `wait` runs.
+    deliver_text(&mut app, "do not wait for it");
+    assert!(run_until(&mut app, |world| started_tool_calls(world) == 2));
+    let world = app.world_mut();
+    let mut calls = world.query::<(&ToolRequest, &mut Decision)>();
+    for (request, mut decision) in calls.iter_mut(world) {
+        if request.call.function.name.as_str() == "slow" {
+            let result = ToolResult::success("done at last".into());
+            decision.decide(Decider::plugin("test"), result);
+        }
+    }
+    for _ in 0..3 {
+        app.update();
+    }
+    // A crash: nothing more is written.
+    drop(app);
+
+    let model = done_model();
+    let mut app = tools_app(&store, &model, |app| {
+        slow(app);
+        app.init_resource::<Asking>()
+            .add_systems(AgentPass, ask.in_set(Stage::Gate));
+    });
+    for _ in 0..5 {
+        app.update();
+    }
+    let left = said(&mut app).matches("Not finished yet").count();
+    assert_eq!(
+        (left, model.request_count()),
+        (1, 0),
+        "only `slow` was left"
+    );
+    let holds = std::mem::take(&mut app.world_mut().resource_mut::<Asking>().0);
+    assert_eq!(holds.len(), 1);
+    for hold in holds {
+        app.world_mut().despawn(hold);
+    }
+    assert_ended(&mut app);
+    let said = said(&mut app);
+    assert!(said.contains(&interrupted()), "{said}");
+    assert_eq!(said.matches("done at last").count(), 1, "{said}");
+}
+
 /// The error kind of each interrupted call's answer, as it was answered.
 #[derive(Resource, Default)]
 struct InterruptedKinds(Vec<Option<ToolErrorKind>>);

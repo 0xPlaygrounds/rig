@@ -252,7 +252,7 @@ impl Agents<'_, '_> {
         self.inboxes
             .iter_many(work)
             .flatten()
-            .find(|(message, _, accepted, _)| *accepted && message.mode == DeliveryMode::Steer)
+            .find(|(message, _, accepted, _)| *accepted && message.mode.joins_turn())
             .map(|(message, ..)| wait_woken_by(&message.author, awaited))
     }
 
@@ -557,7 +557,8 @@ fn settle_report(
     let mode = message.mode;
     let author = message.author.clone();
     let taken = matches!(end, Some(WaitEnd::Taken(_)));
-    let delivered_steer = matches!(end, Some(WaitEnd::Delivered(_))) && mode == DeliveryMode::Steer;
+    // A `wait` would keep back a message that comes after the calls too.
+    let delivered_steer = matches!(end, Some(WaitEnd::Delivered(_))) && mode.joins_turn();
     if delivered_steer && !agents.awaited_by.is_empty() {
         agents.release_steering_waits(to, &author);
     }

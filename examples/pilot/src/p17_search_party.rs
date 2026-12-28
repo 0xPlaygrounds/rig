@@ -1,6 +1,6 @@
 //! Search party: `search_party` sends a searcher to each of several places.
 //! They work on beyond the turn, and what each `report`s reaches the agent
-//! at once. `redirect` gives one new instructions, `call_off` ends one. The
+//! with its next request, without leaving a call it runs behind. `redirect` gives one new instructions, `call_off` ends one. The
 //! user's stop ends them all, and after a restart none goes on by itself.
 //! `[search_party] model` is their model, else they have the agent's.
 
@@ -246,7 +246,11 @@ fn report(called: On<ToolCalled<Report>>, mut party: Party) {
         true => Ok("Reported. Go on.".to_owned()),
         false => Err("Only a searcher reports.".to_owned()),
     };
-    party.tell(called.agent, called.args.text.as_str(), DeliveryMode::Steer);
+    party.tell(
+        called.agent,
+        called.args.text.as_str(),
+        DeliveryMode::AfterCalls,
+    );
     party.answer(called.call, result);
 }
 
@@ -346,7 +350,7 @@ fn ended(
     if !party_of.any(|(_, searcher, ..)| searcher.working) {
         text.push_str("\n\nNo searcher is working any more.");
     }
-    party.tell(agent, text, DeliveryMode::Steer);
+    party.tell(agent, text, DeliveryMode::AfterCalls);
 }
 
 /// Has a stopped agent read what its searchers said without waking it, and

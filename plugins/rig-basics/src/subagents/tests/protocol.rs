@@ -504,23 +504,25 @@ fn accepted_steer_in_inbox_answers_wait_immediately() {
         "expected idle refusal: {refused}"
     );
 
-    // A plugin Steer message (author.from == None) also wakes wait cleanly.
-    let (mut plugin_session, [px]) = Session::with_tasks(["arm-px"]);
-    let px_short = plugin_session.short(px);
-    let (w_plugin, out_plugin) = plugin_session.wait_outcome(plugin_session.parent, px);
-    let p_parent = plugin_session.parent;
-    plugin_session.app.world_mut().trigger(
-        Deliver::new(p_parent, "watch fired", DeliveryMode::Steer)
-            .with_author(Author::plugin("watch")),
-    );
-    plugin_session.advance();
-    assert!(plugin_session.app.world().get::<Awaits>(w_plugin).is_none());
-    let plugin_text = outcome_of(&out_plugin).unwrap_or_default();
-    assert!(
-        plugin_text.contains("A message arrived")
-            && plugin_text.contains(&format!("while you waited on `{px_short}`")),
-        "unexpected plugin steer wait output: {plugin_text}"
-    );
+    // A plugin's message (author.from == None) also wakes wait cleanly, one
+    // that comes after the calls too, as the wait would keep it back.
+    for mode in [DeliveryMode::Steer, DeliveryMode::AfterCalls] {
+        let (mut plugin_session, [px]) = Session::with_tasks(["arm-px"]);
+        let px_short = plugin_session.short(px);
+        let (w_plugin, out_plugin) = plugin_session.wait_outcome(plugin_session.parent, px);
+        let p_parent = plugin_session.parent;
+        plugin_session.app.world_mut().trigger(
+            Deliver::new(p_parent, "watch fired", mode).with_author(Author::plugin("watch")),
+        );
+        plugin_session.advance();
+        assert!(plugin_session.app.world().get::<Awaits>(w_plugin).is_none());
+        let plugin_text = outcome_of(&out_plugin).unwrap_or_default();
+        assert!(
+            plugin_text.contains("A message arrived")
+                && plugin_text.contains(&format!("while you waited on `{px_short}`")),
+            "unexpected plugin {mode:?} wait output: {plugin_text}"
+        );
+    }
 }
 
 #[test]
