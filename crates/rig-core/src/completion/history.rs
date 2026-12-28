@@ -6,7 +6,7 @@
 //! ```
 //! use rig_core::completion::CompletionRequest;
 //! use rig_core::completion::history::{Accepts, ReplayTarget, adapt};
-//! use rig_core::completion::options::{Mapping, OptionFields, OptionMap};
+//! use rig_core::completion::options::{Mapping, SetOption};
 //! use rig_core::message::{Api, Message};
 //!
 //! #[derive(Debug)]
@@ -25,32 +25,18 @@
 //!     fn accepts(&self, _model: &str) -> Accepts {
 //!         Accepts::ALL
 //!     }
-//!     fn map_options(&self, _request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
-//!         let OptionFields {
-//!             reasoning,
-//!             cache,
-//!             service_tier,
-//!             verbosity,
-//!             parallel_tool_calls,
-//!             top_p,
-//!             seed,
-//!             stop,
-//!             cache_key,
-//!         } = fields;
-//!         let none = |set: bool| match set {
-//!             true => Mapping::unsupported("the example takes no options"),
-//!             false => Mapping::Nothing,
-//!         };
-//!         OptionMap {
-//!             reasoning: none(reasoning.is_some()),
-//!             cache: none(cache.is_some()),
-//!             service_tier: none(service_tier.is_some()),
-//!             verbosity: none(verbosity.is_some()),
-//!             parallel_tool_calls: none(parallel_tool_calls.is_some()),
-//!             top_p: none(top_p.is_some()),
-//!             seed: none(seed.is_some()),
-//!             stop: none(!stop.is_empty()),
-//!             cache_key: Mapping::unrouted(cache_key),
+//!     fn map_option(&self, _request: &CompletionRequest, option: SetOption<'_>) -> Mapping {
+//!         match option {
+//!             SetOption::Reasoning(_)
+//!             | SetOption::Cache(_)
+//!             | SetOption::CacheMode(_)
+//!             | SetOption::ServiceTier(_)
+//!             | SetOption::Verbosity(_)
+//!             | SetOption::ParallelToolCalls(_)
+//!             | SetOption::Seed(_)
+//!             | SetOption::Stop(_) => Mapping::unsupported("the example has no such field"),
+//!             SetOption::TopP(top_p) => Mapping::Send(serde_json::json!({ "top_p": top_p })),
+//!             SetOption::CacheKey(_) => Mapping::unrouted(),
 //!         }
 //!     }
 //! }
@@ -65,12 +51,12 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::prelude::{BASE64_STANDARD, BASE64_STANDARD_NO_PAD};
+use indexmap::IndexSet;
 
-use crate::conversation::pairing::is_result;
 use crate::message::{
-    Api, AssistantContent, AssistantMessage, CallId, DocumentData, DocumentMediaType,
-    DocumentSourceKind, ImageMediaType, Message, Origin, StopReason, Text, ToolResult,
-    ToolResultContent, UserContent,
+    Api, AssistantContent, AssistantMessage, Audio, CallId, DocumentContent, DocumentData,
+    DocumentSourceKind, ImageMediaType, Message, Origin, StopReason, ToolResult, ToolResultContent,
+    UserContent, Video,
 };
 use crate::tool::feedback;
 use crate::wasm_compat::WasmCompatSync;
@@ -188,20 +174,35 @@ pub trait ReplayTarget: std::fmt::Debug + WasmCompatSync {
     /// [`adapt`] downgrades everything else, so the encoder never sees it.
     fn accepts(&self, model: &str) -> Accepts;
 
-    /// How this wire answers each option of `request`, whose resolved model
-    /// and typed fields an answer may depend on. No default: every
-    /// completion wire writes one, destructuring `fields` with no `..`, so a
-    /// new option fails to compile until the wire answers for it. An unset
-    /// option answers `Mapping::Nothing`, so wrap each answer in
-    /// `Mapping::of` (`Mapping::of_stop` for `stop`), as in
-    /// `seed: Mapping::of(seed, |_| Mapping::unsupported("no such field"))`;
-    /// any other answer for an unset option fails every request.
-    /// `Completion::prepare` reports each refusal before the wire encodes.
-    fn map_options(
+    /// How this wire answers `option`, which `request` sets. The answer may
+    /// depend on the request's resolved model and typed fields, its other
+    /// `options` included. No default: every completion wire matches
+    /// `option` with no catch-all arm, so a new option fails to compile
+    /// until the wire answers for it. `Completion::prepare` reports each
+    /// refusal before the wire encodes.
+    fn map_option(
         &self,
         request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap;
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping;
+
+    /// The fields of `fields` this wire cannot send for `request`, each a
+    /// top-level body key with the reason. `fields` is the provider options
+    /// the wire reads: its provider's `"*"` section merged with the section
+    /// of its API. Each one set is reported through the request's
+    /// [`OnUnsupported`](crate::completion::OnUnsupported) policy under the
+    /// name `"<provider>.<section>.<field>"`; a key `fields` does not set is
+    /// ignored. It must not call
+    /// [`options::param`](crate::completion::options::param), which reads
+    /// it. By default every field is sent.
+    fn refused_fields(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        let _ = (request, fields);
+        Vec::new()
+    }
 
     /// The model facts this wire encodes with: the spec it was connected
     /// to and the catalog that answers for other models. `None`, the
@@ -301,15 +302,6 @@ pub trait ReplayTarget: std::fmt::Debug + WasmCompatSync {
     fn drops_unbound_items(&self, request: &crate::completion::CompletionRequest) -> bool {
         let _ = request;
         false
-    }
-
-    /// The target `request` is sent to, for a wire that picks its API per
-    /// request. Preparing the request and folding its reply both read the
-    /// target this names, so a turn records the API it was made on. `None`,
-    /// the default, is this target.
-    fn route(&self, request: &crate::completion::CompletionRequest) -> Option<&dyn ReplayTarget> {
-        let _ = request;
-        None
     }
 
     /// Whether the encoder sends a request's documents itself. Otherwise
@@ -424,49 +416,45 @@ impl AssistantContent {
         target: &dyn ReplayTarget,
         ids: &crate::providers::internal::wire_ids::WireIds,
     ) -> Replay<'_> {
-        if let Some(item) = self.native_item() {
-            return match (self, target.call_id_slot()) {
+        match self.native() {
+            None => Replay::Rebuild,
+            Some((item, false)) => {
+                let identity = target.identity(item);
+                if identity.is_empty() {
+                    Replay::Rebuild
+                } else {
+                    Replay::Identity(identity)
+                }
+            }
+            Some((item, true)) => match (self, target.call_id_slot()) {
                 (AssistantContent::ToolCall(call), Some(slot)) => {
                     let mut item = item.clone();
                     if let Some(id) = ids.of(&call.id) {
                         set_pointer(&mut item, slot, serde_json::Value::String(id.to_owned()));
                     }
-                    Replay::Item(std::borrow::Cow::Owned(item))
+                    Replay::Item(Cow::Owned(item))
                 }
-                _ => Replay::Item(std::borrow::Cow::Borrowed(item)),
-            };
-        }
-        let identity = self
-            .stale_item()
-            .map(|item| target.identity(item))
-            .unwrap_or_default();
-        if identity.is_empty() {
-            Replay::Rebuild
-        } else {
-            Replay::Identity(identity)
+                _ => Replay::Item(Cow::Borrowed(item)),
+            },
         }
     }
 }
 
 /// Set the value at `pointer` in `item`, creating objects on the way.
-fn set_pointer(item: &mut serde_json::Value, pointer: &str, value: serde_json::Value) {
-    let mut at = item;
-    let mut keys = pointer.split('/').skip(1).peekable();
-    while let Some(key) = keys.next() {
-        if !at.is_object() {
-            *at = serde_json::Value::Object(serde_json::Map::new());
+fn set_pointer(mut item: &mut serde_json::Value, pointer: &str, value: serde_json::Value) {
+    let Some((_, path)) = pointer.split_once('/') else {
+        return;
+    };
+    for segment in path.split('/') {
+        if !item.is_object() {
+            *item = serde_json::Value::Object(serde_json::Map::new());
         }
-        let serde_json::Value::Object(fields) = at else {
+        let serde_json::Value::Object(fields) = item else {
             return;
         };
-        if keys.peek().is_none() {
-            fields.insert(key.to_owned(), value);
-            return;
-        }
-        at = fields
-            .entry(key.to_owned())
-            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+        item = fields.entry(segment).or_insert(serde_json::Value::Null);
     }
+    *item = value;
 }
 
 /// `history` shaped for `target`.
@@ -511,28 +499,52 @@ pub fn adapt(history: &[Message], target: &dyn ReplayTarget) -> Vec<Message> {
 /// equal ones) is adapted from that turn on.
 #[derive(Debug, Default)]
 pub(crate) struct Memo {
-    shape: Option<Shape>,
+    shape: Option<Shape<'static>>,
     given: Vec<Arc<Message>>,
-    shaped: Vec<Option<Arc<Message>>>,
+    shaped: Vec<Arc<Message>>,
     taken: HashSet<String>,
 }
 
 /// What adapting reads besides the messages.
 #[derive(Debug, PartialEq)]
-struct Shape {
+struct Shape<'a> {
     api: Api,
-    provider: String,
-    model: String,
+    provider: Cow<'a, str>,
+    model: Cow<'a, str>,
     context: Option<crate::message::Fingerprint>,
     accepts: Accepts,
+    /// Listed video input, which a wire's `encodes` may read.
+    video: bool,
     from_user: bool,
+}
+
+impl Shape<'_> {
+    fn owns(&self, turn: &AssistantMessage) -> bool {
+        let Some(origin) = &turn.origin else {
+            return false;
+        };
+        origin.same_model(&self.api, &self.provider, &self.model)
+            && self
+                .context
+                .is_none_or(|context| origin.context == Some(context))
+    }
+
+    fn into_owned(self) -> Shape<'static> {
+        Shape {
+            api: self.api,
+            provider: Cow::Owned(self.provider.into_owned()),
+            model: Cow::Owned(self.model.into_owned()),
+            context: self.context,
+            accepts: self.accepts,
+            video: self.video,
+            from_user: self.from_user,
+        }
+    }
 }
 
 /// What `adapt` reads of the request a history is sent with.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Request<'a> {
-    /// The model it names in place of the wire's own.
-    pub(crate) model: Option<&'a str>,
+pub(crate) struct Request {
     /// Whether it continues a conversation the provider stores.
     pub(crate) stored: bool,
     /// Whether it carries tools ([`ReplayTarget::declares_tools`]): a
@@ -547,10 +559,9 @@ pub(crate) struct Request<'a> {
     pub(crate) foreign_reasoning: bool,
 }
 
-impl Default for Request<'_> {
+impl Default for Request {
     fn default() -> Self {
         Self {
-            model: None,
             stored: false,
             tools: true,
             context: None,
@@ -569,8 +580,12 @@ pub(crate) fn context_of(
     target: &dyn ReplayTarget,
     model: &str,
 ) -> crate::message::Fingerprint {
-    let mut tools: Vec<_> = request.tools.iter().collect();
-    tools.sort_by(|left, right| left.name.cmp(&right.name));
+    let mut tools: Vec<_> = request
+        .tools
+        .iter()
+        .map(|tool| CanonicalTool(tool))
+        .collect();
+    tools.sort_by(|left, right| left.0.name.cmp(&right.0.name));
     let raw = raw_tools(request);
     let folds = target.later_system(model) == LaterSystem::Leading;
     let mut system: Vec<&str> = request
@@ -588,14 +603,36 @@ pub(crate) fn context_of(
         joined = system.join("\n\n");
         system = vec![joined.as_str()];
     }
-    let mut fields = vec![serde_json::json!("context"), serde_json::json!(tools)];
-    fields.push(serde_json::json!(system));
-    if !raw.is_empty() {
-        fields.push(serde_json::json!(raw));
+    if raw.is_empty() {
+        crate::message::Fingerprint::of_canonical(&("context", tools, &system))
+    } else {
+        crate::message::Fingerprint::of_canonical(&(
+            "context",
+            tools,
+            &system,
+            crate::message::Canonical(raw),
+        ))
     }
-    // Hashed as built: `Fingerprint::of` would copy it first.
-    let fields = crate::message::Canonical(&serde_json::Value::Array(fields));
-    crate::message::Fingerprint::of_canonical(&fields)
+}
+
+struct CanonicalTool<'a>(&'a crate::completion::ToolDefinition);
+
+impl serde::Serialize for CanonicalTool<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap as _;
+        // `annotations` and `provenance` stay with the host and are never sent
+        // to the model. Explicit `strict` changes wire schemas so it enters the
+        // fingerprint only when set (preserving existing hashes for `None`).
+        let len = 3 + usize::from(self.0.strict.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
+        map.serialize_entry("description", &self.0.description)?;
+        map.serialize_entry("name", &self.0.name)?;
+        map.serialize_entry("parameters", &crate::message::Canonical(&self.0.parameters))?;
+        if let Some(strict) = self.0.strict {
+            map.serialize_entry("strict", &strict)?;
+        }
+        map.end()
+    }
 }
 
 /// Whether `request` declares tools in `tools` or in the `tools` of its
@@ -618,30 +655,25 @@ pub(crate) fn raw_tools(request: &crate::completion::CompletionRequest) -> &[ser
 pub(crate) fn adapt_for(
     history: Vec<Arc<Message>>,
     target: &dyn ReplayTarget,
-    request: &Request<'_>,
+    request: &Request,
     memo: &mut Memo,
 ) -> Vec<Arc<Message>> {
-    let model = request.model.unwrap_or(target.model());
+    let model = target.model();
     let stored = request.stored;
-    let same = Same {
-        api: target.api(),
-        provider: target.provider(),
-        model,
-        context: request.context.filter(|_| target.binds_context(model)),
-    };
     let mut accepts = target.accepts(model);
     accepts.tools &= request.tools;
     accepts.foreign_reasoning &= request.foreign_reasoning;
     let starts_with_user = target.starts_with_user() && !stored;
-    let shape = Shape {
-        api: same.api.clone(),
-        provider: same.provider.to_owned(),
-        model: model.to_owned(),
-        context: same.context,
+    let same = Shape {
+        api: target.api(),
+        provider: Cow::Borrowed(target.provider()),
+        model: Cow::Borrowed(model),
+        context: request.context.filter(|_| target.binds_context(model)),
         accepts,
+        video: (target.facts()).is_some_and(|facts| facts.reads_video(target.provider(), model)),
         from_user: starts_with_user,
     };
-    let resumed = memo.shape.as_ref() == Some(&shape)
+    let resumed = memo.shape.as_ref() == Some(&same)
         && history.get(..memo.given.len()).is_some_and(|given| {
             given
                 .iter()
@@ -660,22 +692,21 @@ pub(crate) fn adapt_for(
     let mut ids = Renamed {
         to: Vec::new(),
         before: &memo.taken,
-        taken: HashSet::new(),
+        taken: IndexSet::new(),
     };
-    let mut claimed = Vec::new();
-    let mut kept = 0;
+    let mut checkpoint = None;
     let form = Form {
         target,
-        model,
-        accepts,
+        shape: &same,
+        hosted: &hosted,
     };
     // A message adapting leaves as it is goes on as the same `Arc`.
-    let mut shaped: Vec<Option<Arc<Message>>> = Vec::with_capacity(history.len());
-    shaped.extend(memo.shaped.iter().cloned());
+    let prefix = memo.shaped.len();
+    let mut shaped = Vec::with_capacity(history.len().saturating_sub(prefix));
+    let mut assistant_buf: Vec<Option<Cow<'_, AssistantContent>>> = Vec::new();
     for (at, message) in history.iter().enumerate().skip(from) {
-        if Some(at) == last_turn {
-            claimed = ids.taken.iter().map(|id| id.to_string()).collect();
-            kept = shaped.len();
+        if Some(at) == last_turn && !open {
+            checkpoint = Some((at, shaped.len(), ids.taken.len()));
         }
         match &**message {
             Message::System { content } => {
@@ -684,67 +715,63 @@ pub(crate) fn adapt_for(
                 }
             }
             Message::User { content } => {
-                shaped.extend(
-                    user(message, content, &mut ids, &form)
-                        .into_iter()
-                        .map(Some),
-                );
+                user(message, content, &mut ids, &form, &mut shaped);
             }
             Message::Assistant(turn) if matches!(turn.stop, Some(StopReason::Aborted(_))) => {
                 shaped.push(stopped(turn, &results_after(&history, at)));
             }
             // A failed turn is skipped, with the results answering it.
-            Message::Assistant(turn)
-                if turn.stop.as_ref().is_some_and(|stop| stop.is_failure()) =>
-            {
+            Message::Assistant(turn) if turn.stop.as_ref().is_some_and(StopReason::is_failure) => {
                 shaped.push(None);
             }
             Message::Assistant(turn) => {
                 // A use can still be running only in the last turn, and only
                 // while nothing new follows it or the turn awaits a client call.
                 let last = Some(at) == last_turn
-                    && (turn
-                        .content
-                        .iter()
-                        .any(|block| matches!(block, AssistantContent::ToolCall(_)))
+                    && (turn.tool_calls().next().is_some()
                         || history
                             .get(at + 1..)
                             .into_iter()
                             .flatten()
                             .all(|message| matches!(&**message, Message::System { .. })));
-                let here: HashSet<usize> = hosted
-                    .iter()
-                    .filter(|(message, _)| *message == at)
-                    .map(|(_, block)| *block)
-                    .collect();
                 shaped.push(assistant(
-                    message, turn, &form, &same, &mut ids, &here, last,
+                    message,
+                    turn,
+                    &form,
+                    &mut ids,
+                    at,
+                    last,
+                    &mut assistant_buf,
                 ));
             }
         }
     }
-    let (before, tail) = shaped.split_at(memo.shaped.len().min(shaped.len()));
-    let last = before.last().and_then(Option::as_deref);
-    if settled(tail, last, starts_with_user, accepts.tools) {
-        drop(ids);
+    drop(assistant_buf);
+    let last = memo.shaped.last().map(Arc::as_ref);
+    if settled(&shaped, last, starts_with_user, accepts.tools) {
         // The next history adapts from the last turn on unless a hosted use
         // before it may yet pair.
-        match last_turn.filter(|_| !open) {
-            Some(upto) => {
-                let given = history.get(memo.given.len()..=upto).unwrap_or_default();
-                memo.given.extend(given.iter().cloned());
-                let shaped = shaped.get(memo.shaped.len()..kept).unwrap_or_default();
-                memo.shaped.extend(shaped.iter().cloned());
-                memo.taken.extend(claimed);
-                memo.shape = Some(shape);
-            }
-            None => *memo = Memo::default(),
+        if let Some((upto, _, claimed)) = checkpoint {
+            let given = history.get(memo.given.len()..=upto).unwrap_or_default();
+            memo.given.extend(given.iter().cloned());
+            memo.taken
+                .extend(ids.taken.into_iter().take(claimed).map(Cow::into_owned));
+            memo.shape.get_or_insert_with(|| same.into_owned());
         }
-        let settled: Vec<Arc<Message>> = shaped.into_iter().flatten().collect();
+        let mut settled = history;
+        settled.clear();
+        settled.extend(memo.shaped.iter().cloned());
+        settled.extend(shaped.into_iter().flatten());
+        if let Some((_, kept, _)) = checkpoint {
+            memo.shaped
+                .extend(settled.iter().skip(prefix).take(kept).cloned());
+        } else {
+            *memo = Memo::default();
+        }
         #[cfg(test)]
         {
             let shaped = settled.iter().map(|message| Some(Message::clone(message)));
-            let rebuilt = reshaped(shaped.collect(), target, model, stored, accepts.tools);
+            let rebuilt = reshaped(shaped, target, model, stored, accepts.tools);
             let settled: Vec<&Message> = settled.iter().map(Arc::as_ref).collect();
             assert_eq!(
                 settled,
@@ -755,11 +782,14 @@ pub(crate) fn adapt_for(
         return settled;
     }
     drop(ids);
-    *memo = Memo::default();
-    let shaped = shaped
+    drop(history);
+    let prefix = std::mem::take(memo).shaped;
+    let shaped = prefix
         .into_iter()
+        .map(Some)
+        .chain(shaped)
         .map(|message| message.map(Arc::unwrap_or_clone));
-    let shaped = reshaped(shaped.collect(), target, model, stored, accepts.tools);
+    let shaped = reshaped(shaped, target, model, stored, accepts.tools);
     shaped.into_iter().map(Arc::new).collect()
 }
 
@@ -795,20 +825,21 @@ fn settled<'a>(
                 }
             }
             (Message::User { content }, _) => {
-                let results = content.iter().take_while(|part| is_result(part)).count();
-                let answered = content.iter().take(results).all(|part| match part {
-                    UserContent::ToolResult(result) => {
-                        let at = waiting.iter().position(|id| **id == result.call);
-                        at.map(|at| waiting.remove(at)).is_some()
+                let mut text_seen = false;
+                for part in content {
+                    let UserContent::ToolResult(result) = part else {
+                        text_seen = true;
+                        continue;
+                    };
+                    let Some(at) = waiting.iter().position(|id| **id == result.call) else {
+                        return false;
+                    };
+                    if text_seen {
+                        return false;
                     }
-                    _ => false,
-                });
-                if content.is_empty()
-                    || (!tools && results > 0)
-                    || !answered
-                    || !waiting.is_empty()
-                    || content.iter().skip(results).any(is_result)
-                {
+                    waiting.swap_remove(at);
+                }
+                if content.is_empty() || !waiting.is_empty() {
                     return false;
                 }
             }
@@ -821,7 +852,7 @@ fn settled<'a>(
 /// `shaped`, adapted message by message, paired and put in the roles
 /// `target` takes.
 fn reshaped(
-    shaped: Vec<Option<Message>>,
+    shaped: impl Iterator<Item = Option<Message>>,
     target: &dyn ReplayTarget,
     model: &str,
     stored: bool,
@@ -834,23 +865,81 @@ fn reshaped(
         stored,
         answers: tools,
     };
-    let shaped = merge_users(crate::conversation::pairing::pair(shaped, pairing).messages);
-    let shaped = if tools { shaped } else { tools_as_text(shaped) };
-    let shaped = match target.later_system(model) {
-        LaterSystem::InPlace => shaped,
-        LaterSystem::Leading => leading_system(shaped),
-        LaterSystem::UserText => system_as_user_text(shaped),
-    };
-    let shaped = if target.starts_with_user() && !stored {
-        from_first_user(shaped)
-    } else {
-        shaped
-    };
-    if target.alternates_roles() {
-        alternated(shaped)
-    } else {
-        shaped
+    let mut shaped = pairing.project(shaped).messages;
+    let later = target.later_system(model);
+    let mut lead = 0;
+    let mut leading = true;
+    let mut moved = String::new();
+    shaped.retain_mut(|message| {
+        match message {
+            Message::System { content } => {
+                if leading {
+                    lead += 1;
+                } else if later == LaterSystem::Leading {
+                    if !moved.is_empty() {
+                        moved.push_str("\n\n");
+                    }
+                    moved.push_str(content);
+                    return false;
+                } else if later == LaterSystem::UserText {
+                    *message = Message::user(std::mem::take(content));
+                }
+                return true;
+            }
+            Message::User { content } if !tools => {
+                for part in content {
+                    if let UserContent::ToolResult(result) = part {
+                        *part = UserContent::text(result_text(result));
+                    }
+                }
+            }
+            Message::Assistant(turn) if !tools => {
+                for block in &mut turn.content {
+                    if let AssistantContent::ToolCall(call) = block {
+                        let args =
+                            serde_json::Value::Object(std::mem::take(&mut call.function.arguments));
+                        *block = AssistantContent::text(format!(
+                            "[called tool {} with {}]",
+                            call.function.name,
+                            crate::json_utils::to_canonical_string(&args)
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+        leading = false;
+        true
+    });
+    // Moving or converting a system message can join user turns. Empty
+    // messages must stay separate for boundary validation.
+    shaped.dedup_by(|later, first| match (later, first) {
+        (Message::User { content }, Message::User { content: previous })
+            if !content.is_empty() && !previous.is_empty() =>
+        {
+            previous.append(content);
+            true
+        }
+        _ => false,
+    });
+    if !moved.is_empty() {
+        let mut prompt = String::new();
+        for message in shaped.drain(..lead) {
+            if let Message::System { content } = message {
+                prompt.push_str(&content);
+                prompt.push_str("\n\n");
+            }
+        }
+        prompt.push_str(&moved);
+        shaped.insert(0, Message::system(prompt));
     }
+    if target.starts_with_user() && !stored {
+        shaped = from_first_user(shaped);
+    }
+    if target.alternates_roles() {
+        shaped = alternated(shaped);
+    }
+    shaped
 }
 
 /// `points`, which name `written` (a request's history before its
@@ -866,55 +955,70 @@ pub(crate) fn cache_points(
     documents: Option<&Message>,
     adapted: &[Arc<Message>],
     target: &dyn ReplayTarget,
-    request: &Request<'_>,
+    request: &Request,
 ) -> Vec<crate::completion::CachePoint> {
     use crate::completion::CachePoint;
-    let prefix_of = |turns: usize, items: Option<usize>| -> Option<Vec<Arc<Message>>> {
-        let mut prefix = Vec::new();
-        let mut counted = 0;
-        for message in written {
-            if counted == turns {
-                break;
-            }
-            let mut message = Arc::clone(message);
-            if !matches!(*message, Message::System { .. }) {
-                counted += 1;
-            }
-            // Only the message the point cuts inside is copied.
-            if let Some(items) = items.filter(|_| counted == turns) {
-                match Arc::make_mut(&mut message) {
-                    Message::User { content } => content.truncate(items),
-                    Message::Assistant(turn) => turn.content.truncate(items),
-                    Message::System { .. } => {}
-                }
-            }
-            prefix.push(message);
+    let mut unchanged = documents.is_none() && written.len() == adapted.len();
+    let mut positions = Vec::new();
+    for (at, message) in written.iter().enumerate() {
+        if unchanged {
+            unchanged = adapted
+                .get(at)
+                .is_some_and(|sent| Arc::ptr_eq(message, sent))
+                && !matches!(&**message, Message::Assistant(turn) if turn.content.iter().any(|block| matches!(block, AssistantContent::Opaque(_))));
         }
-        (counted == turns).then_some(prefix)
-    };
-    points
-        .iter()
-        .filter_map(|point| {
-            let prefix = match *point {
-                CachePoint::Tools | CachePoint::System | CachePoint::Messages(0) => {
-                    return Some(*point);
-                }
-                CachePoint::Messages(turns) => prefix_of(turns, None),
-                CachePoint::Within { message, items } => message
-                    .checked_add(1)
-                    .and_then(|turns| prefix_of(turns, Some(items))),
-            };
-            let mut prefix = prefix?;
-            if let Some(documents) = documents {
-                crate::completion::request::insert_after_leading_system(
-                    &mut prefix,
-                    documents.clone(),
-                );
+        if !matches!(&**message, Message::System { .. }) {
+            positions.push(at);
+        }
+    }
+    let mut resolved = vec![None; points.len()];
+    let mut deferred = Vec::new();
+    for (out, &point) in resolved.iter_mut().zip(points) {
+        let (index, items) = match point {
+            CachePoint::Tools
+            | CachePoint::System
+            | CachePoint::SystemPrefix(_)
+            | CachePoint::Messages(0) => {
+                *out = Some(point);
+                continue;
             }
-            let prefix = adapt_for(prefix, target, request, &mut Memo::default());
-            Some(shared_prefix(adapted, &prefix))
-        })
-        .collect()
+            CachePoint::Messages(turns) => (turns - 1, None),
+            CachePoint::Within { message, items } => (message, Some(items)),
+        };
+        let Some(&end) = positions.get(index) else {
+            continue;
+        };
+        if unchanged
+            && items.is_none()
+            && !matches!(written.get(end).map(Arc::as_ref), Some(Message::Assistant(turn)) if turn.tool_calls().next().is_some())
+        {
+            *out = Some(point);
+        } else {
+            deferred.push((end, items, out));
+        }
+    }
+
+    // Share one memo across growing prefixes. Only copy a message cut inside.
+    deferred.sort_unstable_by_key(|&(end, items, _)| (end, items));
+    let mut prefix_memo = Memo::default();
+    for (end, items, out) in deferred {
+        let mut prefix = written.get(..=end).unwrap_or_default().to_vec();
+        if let Some(items) = items
+            && let Some(last) = prefix.last_mut()
+        {
+            match Arc::make_mut(last) {
+                Message::User { content } => content.truncate(items),
+                Message::Assistant(turn) => turn.content.truncate(items),
+                Message::System { .. } => {}
+            }
+        }
+        if let Some(documents) = documents {
+            crate::completion::request::insert_after_leading_system(&mut prefix, documents.clone());
+        }
+        let prefix = adapt_for(prefix, target, request, &mut prefix_memo);
+        *out = Some(shared_prefix(adapted, &prefix));
+    }
+    resolved.into_iter().flatten().collect()
 }
 
 /// Where `prefix` stops being the start of `history`, both adapted, as a
@@ -924,11 +1028,10 @@ fn shared_prefix(
     prefix: &[Arc<Message>],
 ) -> crate::completion::CachePoint {
     use crate::completion::CachePoint;
-    fn turns(history: &[Arc<Message>]) -> impl Iterator<Item = &Message> {
+    fn turns(history: &[Arc<Message>]) -> impl Iterator<Item = &Arc<Message>> {
         history
             .iter()
-            .map(Arc::as_ref)
-            .filter(|message| !matches!(message, Message::System { .. }))
+            .filter(|message| !matches!(&***message, Message::System { .. }))
     }
     fn lead<T: PartialEq>(whole: &[T], part: &[T]) -> (usize, usize, usize) {
         let shared = whole
@@ -939,8 +1042,12 @@ fn shared_prefix(
         (shared, whole.len(), part.len())
     }
     let mut message = 0;
-    for (whole, part) in turns(history).zip(turns(prefix)) {
-        let (shared, whole, part) = match (whole, part) {
+    for (whole_arc, part_arc) in turns(history).zip(turns(prefix)) {
+        if Arc::ptr_eq(whole_arc, part_arc) {
+            message += 1;
+            continue;
+        }
+        let (shared, whole, part) = match (&**whole_arc, &**part_arc) {
             (Message::User { content: whole }, Message::User { content: part }) => {
                 lead(whole, part)
             }
@@ -965,42 +1072,6 @@ fn shared_prefix(
     CachePoint::Messages(message)
 }
 
-/// `history` with its calls and results as text, for a request that
-/// declares no tools. Keys are sorted, so the text is the same however the
-/// provider ordered the arguments.
-fn tools_as_text(history: Vec<Message>) -> Vec<Message> {
-    let history = history
-        .into_iter()
-        .map(|message| match message {
-            Message::Assistant(mut turn) => {
-                for block in &mut turn.content {
-                    if let AssistantContent::ToolCall(call) = block {
-                        *block = AssistantContent::Text(Text::new(format!(
-                            "[called tool {} with {}]",
-                            call.function.name,
-                            crate::json_utils::to_canonical_string(
-                                &call.function.arguments_value()
-                            )
-                        )));
-                    }
-                }
-                Message::Assistant(turn)
-            }
-            Message::User { content } => Message::User {
-                content: content
-                    .into_iter()
-                    .map(|part| match part {
-                        UserContent::ToolResult(result) => UserContent::text(result_text(&result)),
-                        part => part,
-                    })
-                    .collect(),
-            },
-            message => message,
-        })
-        .collect();
-    merge_users(history)
-}
-
 /// `history` from its first user message, after the leading system
 /// messages: an assistant turn before it goes, with the results answering
 /// it, until a user message leads.
@@ -1009,46 +1080,22 @@ fn from_first_user(mut history: Vec<Message>) -> Vec<Message> {
         .iter()
         .take_while(|message| matches!(message, Message::System { .. }))
         .count();
-    while let Some(Message::Assistant(turn)) = history.get(lead) {
-        let calls: HashSet<CallId> = turn.tool_calls().map(|call| call.id.clone()).collect();
-        history.remove(lead);
-        if let Some(Message::User { content }) = history.get_mut(lead) {
+    let mut end = lead;
+    while let Some([Message::Assistant(turn), tail @ ..]) = history.get_mut(end..) {
+        end += 1;
+        if let Some(Message::User { content }) = tail.first_mut() {
+            let calls: HashSet<_> = turn.tool_calls().map(|call| &call.id).collect();
             content.retain(|part| {
                 !matches!(part, UserContent::ToolResult(result) if calls.contains(&result.call))
             });
-            if content.is_empty() {
-                history.remove(lead);
+            if !content.is_empty() {
+                break;
             }
+            end += 1;
         }
     }
+    history.drain(lead..end);
     history
-}
-
-/// Whether `history` has a system message after its first user or
-/// assistant message.
-fn has_later_system(history: &[Message]) -> bool {
-    history
-        .iter()
-        .skip_while(|message| matches!(message, Message::System { .. }))
-        .any(|message| matches!(message, Message::System { .. }))
-}
-
-/// `history` with every later system message as user text where it stands.
-fn system_as_user_text(history: Vec<Message>) -> Vec<Message> {
-    let mut leading = true;
-    let history = history
-        .into_iter()
-        .map(|message| match message {
-            Message::System { content } if !leading => Message::User {
-                content: vec![UserContent::text(content)],
-            },
-            message => {
-                leading &= matches!(message, Message::System { .. });
-                message
-            }
-        })
-        .collect();
-    merge_users(history)
 }
 
 /// `history` with no two user or assistant messages of one role in a row:
@@ -1056,13 +1103,10 @@ fn system_as_user_text(history: Vec<Message>) -> Vec<Message> {
 /// messages move after them.
 fn alternated(history: Vec<Message>) -> Vec<Message> {
     let mut alternated: Vec<Message> = Vec::with_capacity(history.len());
-    let mut held: Vec<Message> = Vec::new();
+    let mut previous = None;
     for message in history {
-        let started = alternated
-            .iter()
-            .any(|message| !matches!(message, Message::System { .. }));
-        match (message, alternated.last_mut()) {
-            (message @ Message::System { .. }, _) if started => held.push(message),
+        match (message, previous.and_then(|at| alternated.get_mut(at))) {
+            (message @ Message::System { .. }, _) => alternated.push(message),
             (Message::User { content }, Some(Message::User { content: previous })) => {
                 previous.extend(content);
             }
@@ -1074,38 +1118,12 @@ fn alternated(history: Vec<Message>) -> Vec<Message> {
                 previous.content.extend(turn.content);
             }
             (message, _) => {
-                alternated.append(&mut held);
+                previous = Some(alternated.len());
                 alternated.push(message);
             }
         }
     }
-    alternated.append(&mut held);
     alternated
-}
-
-/// `history` with its system messages joined into one leading message, when
-/// any comes after the conversation begins.
-fn leading_system(history: Vec<Message>) -> Vec<Message> {
-    if !has_later_system(&history) {
-        return history;
-    }
-    let (system, rest): (Vec<Message>, Vec<Message>) = history
-        .into_iter()
-        .partition(|message| matches!(message, Message::System { .. }));
-    let prompt: Vec<String> = system
-        .into_iter()
-        .filter_map(|message| match message {
-            Message::System { content } => Some(content),
-            Message::User { .. } | Message::Assistant(_) => None,
-        })
-        .collect();
-    let mut history = Vec::with_capacity(rest.len() + 1);
-    if !prompt.is_empty() {
-        history.push(Message::system(prompt.join("\n\n")));
-    }
-    // Moving a system message out may leave two user messages adjacent.
-    history.extend(merge_users(rest));
-    history
 }
 
 /// Call ids as the target sends them. Every provider id in the adapted
@@ -1113,61 +1131,56 @@ fn leading_system(history: Vec<Message>) -> Vec<Message> {
 /// counter. The renames of the latest turn map its results, in call order,
 /// so two calls that shared an id are answered by the results that followed
 /// them in turn.
-struct Renamed<'a> {
+struct Renamed<'a, 'b> {
     /// For the latest turn: each call's source id and the id it took, in
     /// call order.
-    to: Vec<(Cow<'a, CallId>, Cow<'a, CallId>)>,
+    to: Vec<(&'a CallId, Option<CallId>)>,
     /// The ids an earlier adaption of the same messages claimed ([`Memo`]).
-    before: &'a HashSet<String>,
-    taken: HashSet<Cow<'a, str>>,
+    before: &'b HashSet<String>,
+    /// In claim order so the memo can stop just before the last turn.
+    taken: IndexSet<Cow<'a, str>>,
 }
 
-impl<'a> Renamed<'a> {
-    /// A new turn begins: its results answer only its own calls.
-    fn turn(&mut self) {
-        self.to.clear();
-    }
-
-    /// The id the call `source` takes, wanting `wanted`: `wanted`, or, when
+impl<'a> Renamed<'a, '_> {
+    /// The replacement if the id changes. Claim `wanted`, or, when
     /// an earlier call took it, the same id with its tail replaced by a
     /// counter until it is free. A counter of lowercase alphanumerics keeps
     /// the id's length and is legal on every wire. An id rig issued stays
     /// as it is: [`WireIds`] spells it.
     ///
     /// [`WireIds`]: crate::providers::internal::wire_ids::WireIds
-    fn claim(&mut self, source: Cow<'a, CallId>, wanted: Cow<'a, str>) -> Cow<'a, CallId> {
-        let id = match &*source {
-            CallId::Local(_) => source.clone(),
-            CallId::Provider(_) => {
-                let mut id = wanted.clone();
-                let mut attempt: u64 = 1;
-                while self.before.contains(id.as_ref()) || self.taken.contains(&id) {
-                    id = Cow::Owned(with_counter(&wanted, attempt));
-                    attempt += 1;
+    fn claim(&mut self, source: &'a CallId, wanted: Cow<'a, str>) -> Option<CallId> {
+        let renamed = source.provider().and_then(|provider| {
+            let mut counter: Option<String> = None;
+            let mut attempt = 1;
+            loop {
+                let candidate = counter.as_deref().unwrap_or(&wanted);
+                if !self.before.contains(candidate) && !self.taken.contains(candidate) {
+                    break;
                 }
-                self.taken.insert(id.clone());
-                if id == source.wire() {
-                    source.clone()
-                } else {
-                    Cow::Owned(CallId::from_wire(id))
-                }
+                counter = Some(with_counter(&wanted, attempt));
+                attempt += 1;
             }
-        };
-        self.to.push((source, id.clone()));
-        id
+            let id = counter.map_or(wanted, Cow::Owned);
+            let replacement = (id != provider.as_str()).then(|| CallId::from_wire(id.as_ref()));
+            self.taken.insert(id);
+            replacement
+        });
+        self.to.push((source, renamed.clone()));
+        renamed
     }
 
-    /// The id a result for `source` answers: the next call of the latest
+    /// The replacement a result needs: the next call of the latest
     /// turn that had it, the last one once each was answered.
-    fn answer(&mut self, source: &CallId) -> Option<Cow<'a, CallId>> {
+    fn answer(&mut self, source: &CallId) -> Option<CallId> {
         let mut calls = (self.to.iter().enumerate())
-            .filter(|(_, (from, _))| from.as_ref() == source)
+            .filter(|(_, (from, _))| *from == source)
             .map(|(at, _)| at);
         let first = calls.next()?;
         if calls.next().is_some() {
-            Some(self.to.remove(first).1)
+            self.to.remove(first).1
         } else {
-            self.to.get(first).map(|(_, id)| id.clone())
+            self.to.get(first)?.1.clone()
         }
     }
 }
@@ -1185,171 +1198,109 @@ fn with_counter(id: &str, attempt: u64) -> String {
     id.chars().take(keep).chain(digits).collect()
 }
 
-/// The model a history is sent to, as a turn's origin is compared with it.
-struct Same<'a> {
-    api: Api,
-    provider: &'a str,
-    model: &'a str,
-    /// The request's context, when the target binds items to it.
-    context: Option<crate::message::Fingerprint>,
-}
-
-impl Same<'_> {
-    /// Whether `origin` is this model, made under this context where the
-    /// target binds items to it.
-    fn is(&self, origin: &Origin) -> bool {
-        origin.same_model(&self.api, self.provider, self.model)
-            && self
-                .context
-                .is_none_or(|context| origin.context == Some(context))
-    }
-}
-
-/// The turn `message`, holding `turn`, shaped for `form` and the target
-/// named by `same`: `message` itself when nothing in it changes, nothing
-/// when no block it sends alone is left.
+/// Keep `message` itself when nothing changes, nothing when no block it
+/// sends alone is left. Calls always claim ids in original block order.
 fn assistant<'a>(
     message: &Arc<Message>,
     turn: &'a AssistantMessage,
     form: &Form<'_>,
-    same_model: &Same<'_>,
-    ids: &mut Renamed<'a>,
-    hosted: &HashSet<usize>,
+    ids: &mut Renamed<'a, '_>,
+    at: usize,
     last: bool,
+    slots: &mut Vec<Option<Cow<'a, AssistantContent>>>,
 ) -> Option<Arc<Message>> {
-    let Form {
-        target,
-        model,
-        accepts,
-    } = *form;
-    let same = turn
-        .origin
-        .as_ref()
-        .is_some_and(|origin| same_model.is(origin));
-    ids.turn();
-    let content: Vec<Option<Cow<'a, AssistantContent>>> = turn
-        .content
-        .iter()
-        .map(|block| {
-            let block = if same {
-                match block {
-                    AssistantContent::ToolCall(call) => {
-                        let id = ids.claim(Cow::Borrowed(&call.id), call.id.wire());
-                        if *id == call.id {
-                            Cow::Borrowed(block)
-                        } else {
-                            // A rename is rig's, not an edit: replay spells
-                            // the new id into the item's slot, so the item
-                            // stays.
-                            let keep =
-                                block.native_item().is_some() && target.call_id_slot().is_some();
-                            let id = id.into_owned();
-                            let renamed = crate::message::ToolCall { id, ..call.clone() };
-                            let mut renamed = AssistantContent::ToolCall(renamed);
-                            if keep
-                                && let Some(native) = renamed.native_slot().and_then(Option::take)
-                            {
-                                let blob_slot = native.blob_slot;
-                                renamed = renamed.with_native(native.item);
-                                if let Some(Some(native)) = renamed.native_slot() {
-                                    native.blob_slot = blob_slot;
-                                }
-                            } else if let Some(Some(native)) = renamed.native_slot() {
-                                native.edited = true;
-                            }
-                            Cow::Owned(renamed)
-                        }
-                    }
-                    // The capability holds for the model's own turns too: an
-                    // image it made but does not read back is left out.
-                    AssistantContent::Image(_) if !accepts.assistant_images => return None,
-                    block => Cow::Borrowed(block),
-                }
-            } else {
-                Cow::Owned(match block.canonical() {
-                    AssistantContent::Reasoning(reasoning) => {
-                        if reasoning.redacted || reasoning.text.trim().is_empty() {
-                            return None;
-                        }
-                        if accepts.foreign_reasoning {
-                            AssistantContent::Reasoning(reasoning)
-                        } else {
-                            AssistantContent::Text(Text::new(reasoning.text))
-                        }
-                    }
-                    AssistantContent::Opaque(_) => return None,
-                    AssistantContent::Image(_) if !accepts.assistant_images => {
-                        AssistantContent::Text(Text::new(IMAGE_OMITTED))
-                    }
-                    AssistantContent::ToolCall(mut call) => {
-                        let normalized = target.normalize_tool_call_id(
-                            &call.id.wire(),
-                            model,
-                            turn.origin.as_ref(),
-                        );
-                        let source = Cow::Owned(call.id);
-                        call.id = ids.claim(source, Cow::Owned(normalized)).into_owned();
-                        AssistantContent::ToolCall(call)
-                    }
-                    block => block,
-                })
-            };
-            // Keys sorted, so the text is the same however the provider
-            // ordered the arguments.
-            let block = match &*block {
-                AssistantContent::Opaque(opaque)
-                    if !accepts.tools
-                        && target.hosted_needs_tools()
-                        && target.hosted_pair(&opaque.item).is_some() =>
-                {
-                    return None;
-                }
-                _ => block,
-            };
-            (!block.is_blank()).then_some(block)
-        })
-        .collect();
-    let content: Vec<Cow<'a, AssistantContent>> = if same {
-        paired(content, target, accepts.tools, hosted, last)
+    let target = form.target;
+    let accepts = form.shape.accepts;
+    let same = form.shape.owns(turn);
+    ids.to.clear();
+    let blank = if same {
+        AssistantContent::is_blank
     } else {
-        content.into_iter().flatten().collect()
+        AssistantContent::canonical_blank
     };
-    let content: Vec<Cow<'a, AssistantContent>> = content
-        .into_iter()
-        .map(|block| match &*block {
-            AssistantContent::Image(image) if image.native.is_none() => {
-                if sendable_as_is(image) && form.sends(image, Place::Assistant) {
-                    return block;
+    let mut adapt = |block: &'a AssistantContent| {
+        if blank(block) {
+            return None;
+        }
+        match block {
+            AssistantContent::ToolCall(call) => {
+                let mut wanted = call.id.wire();
+                if !same {
+                    let normalized = target.normalize_tool_call_id(
+                        &wanted,
+                        &form.shape.model,
+                        turn.origin.as_ref(),
+                    );
+                    if normalized != wanted {
+                        wanted = Cow::Owned(normalized);
+                    }
                 }
-                let image = sendable_image(image.clone());
-                Cow::Owned(
-                    if matches!(image.data, DocumentSourceKind::Unknown)
-                        || !target.encodes(model, Media::Image(&image, Place::Assistant))
-                    {
-                        AssistantContent::Text(Text::new(IMAGE_UNSENDABLE))
+                if let Some(id) = ids.claim(&call.id, wanted) {
+                    let call = if same {
+                        call.renamed(id, target.call_id_slot().is_some())
                     } else {
-                        AssistantContent::Image(image)
-                    },
-                )
+                        crate::message::ToolCall::new(id, call.function.clone())
+                    };
+                    return Some(Cow::Owned(AssistantContent::ToolCall(call)));
+                }
             }
-            _ => block,
+            AssistantContent::Reasoning(reasoning) if !same && !accepts.foreign_reasoning => {
+                return Some(Cow::Owned(AssistantContent::text(reasoning.text.clone())));
+            }
+            AssistantContent::Image(_) if !accepts.assistant_images => {
+                return (!same).then(|| Cow::Owned(AssistantContent::text(IMAGE_OMITTED)));
+            }
+            AssistantContent::Opaque(opaque)
+                if !accepts.tools
+                    && target.hosted_needs_tools()
+                    && target.hosted_pair(&opaque.item).is_some() =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        // Even stale items carry provider identity, so strip them too.
+        Some(if !same && block.provider_item().is_some() {
+            Cow::Owned(block.canonical())
+        } else {
+            Cow::Borrowed(block)
         })
-        .collect();
+    };
+    // Only native turns need a backwards pass over the original item slots.
+    if same {
+        slots.extend(turn.content.iter().map(&mut adapt));
+        filter_paired(slots, form, at, last);
+    }
+    let mut slots = slots.drain(..);
+    let content = rewrite(&turn.content, |block, _| {
+        let mut adapted = if same {
+            slots.next().flatten()?
+        } else {
+            adapt(block)?
+        };
+        if let AssistantContent::Image(image) = &*adapted
+            && image.native.is_none()
+        {
+            let image = normalized_image(image);
+            if !form.sends(&image, Place::Assistant) {
+                adapted = Cow::Owned(AssistantContent::text(IMAGE_UNSENDABLE));
+            } else if let Cow::Owned(image) = image {
+                adapted = Cow::Owned(AssistantContent::Image(image));
+            }
+        }
+        Some(adapted)
+    });
     if !turn.content.is_empty() && !content.iter().any(|block| target.sends_alone(block)) {
         return None;
     }
-    if content.len() == turn.content.len()
-        && content
-            .iter()
-            .all(|block| matches!(block, Cow::Borrowed(_)))
-    {
-        return Some(message.clone());
-    }
-    Some(Arc::new(Message::Assistant(AssistantMessage {
-        content: content.into_iter().map(Cow::into_owned).collect(),
-        origin: turn.origin.clone(),
-        stop: turn.stop.clone(),
-    })))
+    Some(match content {
+        Cow::Borrowed(_) => message.clone(),
+        Cow::Owned(content) => Arc::new(Message::Assistant(AssistantMessage {
+            content,
+            origin: turn.origin.clone(),
+            stop: turn.stop.clone(),
+        })),
+    })
 }
 
 /// The stopped turn `turn` as the text it had sent, shaped as a reply from
@@ -1361,9 +1312,8 @@ fn stopped(turn: &AssistantMessage, answered: &HashSet<&CallId>) -> Option<Arc<M
     let text = turn
         .content
         .iter()
-        .filter(|block| matches!(block, AssistantContent::Text(_)))
-        .map(AssistantContent::canonical)
-        .filter(|block| !block.is_blank());
+        .filter(|block| block.as_text().is_some() && !block.canonical_blank())
+        .map(AssistantContent::canonical);
     let notes = turn
         .tool_calls()
         .filter(|call| !answered.contains(&call.id))
@@ -1377,16 +1327,9 @@ fn stopped(turn: &AssistantMessage, answered: &HashSet<&CallId>) -> Option<Arc<M
 /// last message again, so a turn's look changes only while it is last.
 fn results_after(history: &[Arc<Message>], at: usize) -> HashSet<&CallId> {
     let next = history.get(at.saturating_add(1)).map(|message| &**message);
-    let content = match next {
-        Some(Message::User { content }) => content.as_slice(),
-        _ => &[],
-    };
-    content
-        .iter()
-        .filter_map(|item| match item {
-            UserContent::ToolResult(result) => Some(&result.call),
-            _ => None,
-        })
+    next.into_iter()
+        .flat_map(Message::results)
+        .map(|result| &result.call)
         .collect()
 }
 
@@ -1402,7 +1345,7 @@ fn hosted_pairs(
     from: usize,
     boundary: Option<usize>,
     target: &dyn ReplayTarget,
-    same: &Same<'_>,
+    same: &Shape<'_>,
 ) -> (HashSet<(usize, usize)>, bool) {
     let mut open: HashMap<String, (usize, usize)> = HashMap::new();
     let mut paired = HashSet::new();
@@ -1414,9 +1357,7 @@ fn hosted_pairs(
         let Message::Assistant(turn) = &**message else {
             continue;
         };
-        if turn.stop.as_ref().is_some_and(|stop| stop.is_failure())
-            || !turn.origin.as_ref().is_some_and(|origin| same.is(origin))
-        {
+        if turn.stop.as_ref().is_some_and(StopReason::is_failure) || !same.owns(turn) {
             continue;
         }
         for (index, block) in turn.content.iter().enumerate() {
@@ -1443,416 +1384,332 @@ fn hosted_pairs(
     (paired, open_at_boundary)
 }
 
-/// A same-model turn's kept blocks (`None` where `adapt` dropped one), with
-/// every block whose partner is gone dropped too: an item that needs the one
-/// after it ([`ReplayTarget::needs_next`]), edited or not, when that one is
-/// dropped or only rebuilt, and a hosted use or result whose block position
-/// is not in `hosted` ([`ReplayTarget::hosted_pair`]). In the `last` turn,
-/// one that ends the history or awaits a client call, a use followed only by
-/// calls and opaque items is still running and stays.
-fn paired<'a>(
-    mut content: Vec<Option<Cow<'a, AssistantContent>>>,
-    target: &dyn ReplayTarget,
-    tools: bool,
-    hosted: &HashSet<usize>,
+/// Drop blocks in `content` whose hosted or `needs_next` partner is missing,
+/// mutating `content` in place without allocating intermediate vectors.
+fn filter_paired<'a>(
+    content: &mut [Option<Cow<'a, AssistantContent>>],
+    form: &Form<'_>,
+    message_at: usize,
     last: bool,
-) -> Vec<Cow<'a, AssistantContent>> {
-    let pair = |block: &AssistantContent| match block {
-        AssistantContent::Opaque(opaque) if opaque.replay => target.hosted_pair(&opaque.item),
-        _ => None,
-    };
-    for at in 0..content.len() {
-        let Some((side, _)) = content.get(at).and_then(Option::as_deref).and_then(pair) else {
+) {
+    fn item_of<'a>(
+        target: &dyn ReplayTarget,
+        block: &'a AssistantContent,
+    ) -> Option<&'a serde_json::Value> {
+        match block {
+            AssistantContent::Opaque(opaque) => Some(&opaque.item),
+            block => block
+                .native()
+                .filter(|(item, current)| *current || !target.identity(item).is_empty())
+                .map(|(item, _)| item),
+        }
+    }
+    let target = form.target;
+    // Blank blocks (including non-replaying opaque items) are already gaps.
+    // Only the immediate successor can satisfy a dependency.
+    let mut next_replays = false;
+    let mut can_run = last;
+    for (block_at, slot) in content.iter_mut().enumerate().rev() {
+        // A use may still be running only before a suffix of calls and
+        // opaque items. Count the suffix before dropping dependencies.
+        match slot.as_deref() {
+            Some(AssistantContent::Opaque(opaque)) => {
+                if !form.hosted.contains(&(message_at, block_at))
+                    && let Some((side, _)) = target.hosted_pair(&opaque.item)
+                    && !(can_run && side == Pairing::Use)
+                {
+                    *slot = None;
+                }
+            }
+            Some(AssistantContent::ToolCall(_)) | None => {}
+            _ => can_run = false,
+        }
+        let Some(item) = slot.as_deref().and_then(|block| item_of(target, block)) else {
+            next_replays = false;
             continue;
         };
-        let running = last
-            && side == Pairing::Use
-            && content
-                .get(at + 1..)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .all(|block| {
-                    matches!(
-                        **block,
-                        AssistantContent::ToolCall(_) | AssistantContent::Opaque(_)
-                    )
-                });
-        if !hosted.contains(&at)
-            && !running
-            && let Some(slot) = content.get_mut(at)
-        {
+        if target.needs_next(item) && !next_replays {
             *slot = None;
+        } else {
+            next_replays = form.shape.accepts.tools
+                || !matches!(slot.as_deref(), Some(AssistantContent::ToolCall(_)));
         }
     }
-    // The item each block goes back as, read once: its item while current,
-    // or a rebuild that keeps the item's identity (an edited block rebuilt
-    // under it needs its partner as much as the item itself); whether it
-    // goes back as one, and whether that item needs the block after it.
-    let (kept, needs): (Vec<bool>, Vec<bool>) = content
-        .iter()
-        .map(|block| {
-            let item = block.as_deref().and_then(|block| match block {
-                AssistantContent::Opaque(opaque) => opaque.replay.then_some(&opaque.item),
-                block => block
-                    .native()
-                    .filter(|(item, current)| *current || !target.identity(item).is_empty())
-                    .map(|(item, _)| item),
-            });
-            (
-                item.is_some(),
-                item.is_some_and(|item| target.needs_next(item)),
-            )
-        })
-        .unzip();
-    for at in (0..content.len()).rev() {
-        // The partner must go back as the item the provider issued: its item,
-        // or a rebuild that keeps its identity, never a block with neither.
-        // A request without tools gets a call as text.
-        let next_gone = content
-            .get(at + 1)
-            .and_then(Option::as_deref)
-            .is_none_or(|next| {
-                !kept.get(at + 1).copied().unwrap_or_default()
-                    || (!tools && matches!(next, AssistantContent::ToolCall(_)))
-            });
-        if needs.get(at).copied().unwrap_or_default()
-            && next_gone
-            && let Some(slot) = content.get_mut(at)
-        {
-            *slot = None;
-        }
-    }
-    content.into_iter().flatten().collect()
 }
 
-/// The target a user message is shaped for.
+/// The target and replay boundaries for this history.
 struct Form<'a> {
     target: &'a dyn ReplayTarget,
-    model: &'a str,
-    accepts: Accepts,
+    shape: &'a Shape<'a>,
+    hosted: &'a HashSet<(usize, usize)>,
 }
 
 impl Form<'_> {
     /// Whether an image the model reads at `place` can be sent there.
     fn sends(&self, image: &crate::message::Image, place: Place) -> bool {
         let reads = match place {
-            Place::User => self.accepts.user_images,
-            Place::ToolResult => self.accepts.tool_result_images,
-            Place::Assistant => self.accepts.assistant_images,
+            Place::User => self.shape.accepts.user_images,
+            Place::ToolResult => self.shape.accepts.tool_result_images,
+            Place::Assistant => self.shape.accepts.assistant_images,
         };
         reads
             && !matches!(image.data, DocumentSourceKind::Unknown)
-            && self.target.encodes(self.model, Media::Image(image, place))
+            && self
+                .target
+                .encodes(&self.shape.model, Media::Image(image, place))
     }
 }
 
-/// The user message `message`, holding `content`, shaped for `form`: one
-/// message, or two when tool-result images move to a message of their own,
-/// or `message` itself when nothing in it changes.
+/// Borrow an unchanged sequence. Copy its prefix only at the first edit.
+/// The second argument is the last emitted part, for adjacent placeholders.
+fn rewrite<'a, T: Clone>(
+    input: &'a [T],
+    mut edit: impl FnMut(&'a T, Option<&T>) -> Option<Cow<'a, T>>,
+) -> Cow<'a, [T]> {
+    let mut out: Cow<'a, [T]> = Cow::Borrowed(&[]);
+    for (at, part) in input.iter().enumerate() {
+        let next = edit(part, out.last());
+        if matches!(out, Cow::Borrowed(_)) {
+            if matches!(next, Some(Cow::Borrowed(_))) {
+                out = Cow::Borrowed(input.get(..=at).unwrap_or_default());
+                continue;
+            }
+            let mut edited = Vec::with_capacity(input.len());
+            edited.extend_from_slice(&out);
+            out = Cow::Owned(edited);
+        }
+        if let Some(next) = next {
+            out.to_mut().push(next.into_owned());
+        }
+    }
+    out
+}
+
+/// Keep the original message unless a part changes. Images moved out of
+/// tool results follow the message, after all its results.
 fn user<'a>(
     message: &Arc<Message>,
     content: &'a [UserContent],
-    ids: &mut Renamed<'a>,
+    ids: &mut Renamed<'a, '_>,
     form: &Form<'_>,
-) -> Vec<Arc<Message>> {
-    let mut shaped: Vec<Cow<'_, UserContent>> = Vec::with_capacity(content.len());
+    out: &mut Vec<Option<Arc<Message>>>,
+) {
     let mut attached = Vec::new();
-    for part in content {
-        let placeholder = match part {
-            UserContent::Image(image)
-                if sendable_as_is(image) && form.sends(image, Place::User) =>
-            {
-                shaped.push(Cow::Borrowed(part));
-                continue;
+    let encodes = |media: Media<'_>| form.target.encodes(&form.shape.model, media);
+    let content = rewrite(content, |part, previous| {
+        let part = encoded_part(part).map_or(Cow::Borrowed(part), Cow::Owned);
+        let placeholder = match &*part {
+            UserContent::Text(text) => {
+                return (!text.text.trim().is_empty()).then_some(part);
             }
+            UserContent::Image(_) if !form.shape.accepts.user_images => IMAGE_OMITTED,
             UserContent::Image(image) => {
-                let image = sendable_image(image.clone());
+                let image = normalized_image(image);
                 if form.sends(&image, Place::User) {
-                    shaped.push(Cow::Owned(UserContent::Image(image)));
-                    continue;
+                    return Some(match image {
+                        Cow::Borrowed(_) => part,
+                        Cow::Owned(image) => Cow::Owned(UserContent::Image(image)),
+                    });
                 }
-                if form.accepts.user_images {
-                    IMAGE_UNSENDABLE
-                } else {
-                    IMAGE_OMITTED
-                }
+                IMAGE_UNSENDABLE
             }
             UserContent::Audio(audio) => {
-                let mut audio = audio.clone();
-                audio.data = sendable(audio.data);
                 if !matches!(audio.data, DocumentSourceKind::Unknown)
-                    && form.target.encodes(form.model, Media::Audio(&audio))
+                    && encodes(Media::Audio(audio))
                 {
-                    shaped.push(Cow::Owned(UserContent::Audio(audio)));
-                    continue;
+                    return Some(part);
                 }
                 AUDIO_UNSENDABLE
             }
             UserContent::Video(video) => {
-                let mut video = video.clone();
-                video.data = sendable(video.data);
                 if !matches!(video.data, DocumentSourceKind::Unknown)
-                    && form.target.encodes(form.model, Media::Video(&video))
+                    && encodes(Media::Video(video))
                 {
-                    shaped.push(Cow::Owned(UserContent::Video(video)));
-                    continue;
+                    return Some(part);
                 }
                 VIDEO_UNSENDABLE
             }
             UserContent::Document(document) => {
-                let mut document = document.clone();
-                if let DocumentData::File(source) = document.data {
-                    document.data = DocumentData::File(sendable(source));
-                }
-                if document.data != DocumentData::File(DocumentSourceKind::Unknown)
-                    && form.target.encodes(form.model, Media::Document(&document))
+                if !matches!(
+                    document.data,
+                    DocumentData::File(DocumentSourceKind::Unknown)
+                ) && encodes(Media::Document(document))
                 {
-                    shaped.push(Cow::Owned(UserContent::Document(document)));
-                    continue;
+                    return Some(part);
                 }
-                // Base64 of a media type other than PDF that decodes as
-                // UTF-8 is text the wire can still read.
-                let text = match document.data {
-                    DocumentData::Text(text) => Some(text),
-                    DocumentData::File(DocumentSourceKind::Base64(data))
-                        if !matches!(document.media_type, None | Some(DocumentMediaType::PDF)) =>
-                    {
-                        BASE64_STANDARD
-                            .decode(data.as_bytes())
-                            .ok()
-                            .and_then(|bytes| String::from_utf8(bytes).ok())
-                    }
-                    DocumentData::File(_) => None,
-                };
-                if let Some(text) = text {
-                    shaped.push(Cow::Owned(UserContent::text(text)));
-                    continue;
+                if let Some(text) = document.text() {
+                    return Some(Cow::Owned(UserContent::text(text)));
                 }
                 DOCUMENT_UNSENDABLE
             }
             UserContent::ToolResult(result) => {
-                let answer = ids.answer(&result.call);
-                let parts = form.accepts.tool_result_images || form.target.result_parts(form.model);
-                if answer.as_ref().is_none_or(|id| **id == result.call)
-                    && result_as_is(result, form, parts)
-                {
-                    shaped.push(Cow::Borrowed(part));
-                    continue;
+                let renamed = ids.answer(&result.call);
+                let content = result_parts(result, form, &mut attached);
+                if renamed.is_none() && matches!(content, Cow::Borrowed(_)) {
+                    return Some(part);
                 }
-                let mut result = result.clone();
-                if let Some(id) = answer {
-                    result.call = id.into_owned();
-                }
-                result.content = result_images(result.content, form, &mut attached);
-                result.content = result_text_parts(result.content, parts, result.is_error);
-                shaped.push(Cow::Owned(UserContent::ToolResult(result)));
-                continue;
-            }
-            // Blank text says nothing, and several providers reject it.
-            UserContent::Text(text) if text.text.trim().is_empty() => continue,
-            UserContent::Text(_) => {
-                shaped.push(Cow::Borrowed(part));
-                continue;
+                return Some(Cow::Owned(UserContent::ToolResult(ToolResult {
+                    call: renamed.unwrap_or_else(|| result.call.clone()),
+                    content: content.into_owned(),
+                    name: result.name.clone(),
+                    is_error: result.is_error,
+                })));
             }
         };
-        let repeated = matches!(
-            shaped.last().map(|part| &**part),
-            Some(UserContent::Text(text)) if text.text == placeholder
-        );
-        if !repeated {
-            shaped.push(Cow::Owned(UserContent::text(placeholder)));
-        }
-    }
-    let unchanged =
-        shaped.len() == content.len() && shaped.iter().all(|part| matches!(part, Cow::Borrowed(_)));
-    if !shaped.is_empty() && unchanged && attached.is_empty() {
-        return vec![message.clone()];
-    }
-    let mut messages = Vec::new();
-    if !shaped.is_empty() {
-        let content = shaped.into_iter().map(Cow::into_owned).collect();
-        messages.push(Arc::new(Message::User { content }));
+        (previous.and_then(UserContent::as_text) != Some(placeholder))
+            .then(|| Cow::Owned(UserContent::text(placeholder)))
+    });
+    if !content.is_empty() {
+        out.push(Some(match content {
+            Cow::Borrowed(_) => message.clone(),
+            Cow::Owned(content) => Arc::new(Message::User { content }),
+        }));
     }
     if !attached.is_empty() {
-        let mut content = vec![UserContent::text(TOOL_IMAGES_HEADING)];
-        content.extend(attached.into_iter().map(UserContent::Image));
-        messages.push(Arc::new(Message::User { content }));
+        out.push(Some(Arc::new(Message::User { content: attached })));
     }
-    messages
-}
-
-/// Whether `result` is sent as it is: every image in it is sent in the
-/// result as it is ([`result_images`]), and its text needs no placeholder
-/// or joining ([`result_text_parts`]).
-fn result_as_is(result: &ToolResult, form: &Form<'_>, parts: bool) -> bool {
-    let images = result.content.iter().all(|part| match part {
-        ToolResultContent::Image(image) => {
-            sendable_as_is(image) && form.sends(image, Place::ToolResult)
-        }
-        ToolResultContent::Text(_) | ToolResultContent::Json { .. } => true,
-    });
-    images && !says_nothing(&result.content) && (parts || texts(&result.content) < 2)
 }
 
 /// What replaces an empty tool result: models answer a call whose result
 /// says nothing better than one with no content.
 pub const NO_TOOL_OUTPUT: &str = "(no tool output)";
 
-/// `content` of a result that has nothing to say, said plainly, and joined
-/// into one text unless the model reads several `parts`: Gemini 2 rejects a
-/// result of several parts.
-fn result_text_parts(
-    content: Vec<ToolResultContent>,
-    parts: bool,
-    is_error: bool,
-) -> Vec<ToolResultContent> {
-    if says_nothing(&content) {
-        let text = if is_error {
+fn result_parts<'a>(
+    result: &'a ToolResult,
+    form: &Form<'_>,
+    attached: &mut Vec<UserContent>,
+) -> Cow<'a, [ToolResultContent]> {
+    let content = rewrite(&result.content, |part, previous| {
+        let ToolResultContent::Image(image) = part else {
+            return Some(Cow::Borrowed(part));
+        };
+        let image = normalized_image(image);
+        if form.sends(&image, Place::ToolResult) {
+            return Some(match image {
+                Cow::Borrowed(_) => Cow::Borrowed(part),
+                Cow::Owned(image) => Cow::Owned(ToolResultContent::Image(image)),
+            });
+        }
+        let placeholder = if form.sends(&image, Place::User) {
+            if attached.is_empty() {
+                attached.push(UserContent::text(TOOL_IMAGES_HEADING));
+            }
+            attached.push(UserContent::Image(image.into_owned()));
+            TOOL_IMAGE_ATTACHED
+        } else {
+            TOOL_IMAGE_OMITTED
+        };
+        (previous.and_then(ToolResultContent::as_text) != Some(placeholder))
+            .then(|| Cow::Owned(ToolResultContent::text(placeholder)))
+    });
+    let text = if content
+        .iter()
+        .all(|part| part.as_text().is_some_and(|text| text.trim().is_empty()))
+    {
+        if result.is_error {
             format!("[tool error] {NO_TOOL_OUTPUT}")
         } else {
             NO_TOOL_OUTPUT.to_owned()
-        };
-        return vec![ToolResultContent::text(text)];
-    }
-    if parts || texts(&content) < 2 {
-        return content;
-    }
-    let mut joined: Vec<String> = Vec::new();
-    let mut images = Vec::new();
-    for part in content {
-        match part {
-            ToolResultContent::Text(text) => joined.push(text.text),
-            ToolResultContent::Json { value } => joined.push(value.to_string()),
-            image @ ToolResultContent::Image(_) => images.push(image),
         }
-    }
-    std::iter::once(ToolResultContent::text(joined.join("\n")))
-        .chain(images)
-        .collect()
+    } else if content.len() > 1
+        && !form.shape.accepts.tool_result_images
+        && !form.target.result_parts(&form.shape.model)
+    {
+        // Every image has already become text for a single-part target.
+        result_string(&content)
+    } else {
+        return content;
+    };
+    Cow::Owned(vec![ToolResultContent::text(text)])
 }
 
-/// Whether a result's `content` is only blank text, or nothing.
-fn says_nothing(content: &[ToolResultContent]) -> bool {
-    content.iter().all(|part| match part {
-        ToolResultContent::Text(text) => text.text.trim().is_empty(),
-        ToolResultContent::Json { .. } | ToolResultContent::Image(_) => false,
-    })
-}
-
-/// How many parts of a result's `content` are text or JSON.
-fn texts(content: &[ToolResultContent]) -> usize {
+fn result_string(content: &[ToolResultContent]) -> String {
     content
         .iter()
-        .filter(|part| !matches!(part, ToolResultContent::Image(_)))
-        .count()
+        .map(|part| part.to_text(TOOL_IMAGE_OMITTED))
+        .reduce(|mut text, part| {
+            text.push('\n');
+            text.push_str(&part);
+            text
+        })
+        .unwrap_or_default()
 }
 
 /// A tool result as text, for a model without tools.
 fn result_text(result: &ToolResult) -> String {
-    let text: Vec<String> = result
-        .content
-        .iter()
-        .map(|part| match part {
-            ToolResultContent::Text(text) => text.text.clone(),
-            ToolResultContent::Json { value } => value.to_string(),
-            ToolResultContent::Image(_) => TOOL_IMAGE_OMITTED.to_owned(),
-        })
-        .collect();
     let kind = if result.is_error { "error" } else { "result" };
-    format!("[tool {} {kind}] {}", result.name, text.join("\n"))
+    format!(
+        "[tool {} {kind}] {}",
+        result.name,
+        result_string(&result.content)
+    )
 }
 
-/// `content` with each image the result cannot carry replaced: it becomes
-/// [`TOOL_IMAGE_ATTACHED`] and moves to `attached` when it can go in a user
-/// message, else [`TOOL_IMAGE_OMITTED`].
-fn result_images(
-    content: Vec<ToolResultContent>,
-    form: &Form<'_>,
-    attached: &mut Vec<crate::message::Image>,
-) -> Vec<ToolResultContent> {
-    let mut shaped: Vec<ToolResultContent> = Vec::with_capacity(content.len());
-    for part in content {
-        match part {
-            ToolResultContent::Image(image) => {
-                let image = sendable_image(image);
-                if form.sends(&image, Place::ToolResult) {
-                    shaped.push(ToolResultContent::Image(image));
-                    continue;
-                }
-                let placeholder = if form.sends(&image, Place::User) {
-                    attached.push(image);
-                    TOOL_IMAGE_ATTACHED
-                } else {
-                    TOOL_IMAGE_OMITTED
-                };
-                if shaped.last().and_then(ToolResultContent::as_text) != Some(placeholder) {
-                    shaped.push(ToolResultContent::text(placeholder));
-                }
-            }
-            part => shaped.push(part),
+/// Convert only raw payloads. A normalized message can keep its original Arc.
+fn encoded_part(part: &UserContent) -> Option<UserContent> {
+    let inline = |source: &DocumentSourceKind| match source {
+        DocumentSourceKind::Raw(bytes) => {
+            Some(DocumentSourceKind::Base64(BASE64_STANDARD.encode(bytes)))
         }
-    }
-    shaped
+        _ => None,
+    };
+    Some(match part {
+        UserContent::Audio(audio) => UserContent::Audio(Audio {
+            data: inline(&audio.data)?,
+            media_type: audio.media_type.clone(),
+        }),
+        UserContent::Video(video) => UserContent::Video(Video {
+            data: inline(&video.data)?,
+            media_type: video.media_type.clone(),
+            additional_params: video.additional_params.clone(),
+        }),
+        UserContent::Document(document) => {
+            let DocumentData::File(data) = &document.data else {
+                return None;
+            };
+            UserContent::Document(DocumentContent {
+                data: inline(data)?.into(),
+                media_type: document.media_type.clone(),
+                additional_params: document.additional_params.clone(),
+            })
+        }
+        _ => return None,
+    })
 }
 
-/// `source` with raw bytes given as base64, which every wire that takes
-/// inline data reads.
-fn sendable(source: DocumentSourceKind) -> DocumentSourceKind {
-    match source {
-        DocumentSourceKind::Raw(bytes) => DocumentSourceKind::Base64(BASE64_STANDARD.encode(bytes)),
-        source => source,
+/// Encode raw bytes and infer missing inline image types only once.
+fn normalized_image(image: &crate::message::Image) -> Cow<'_, crate::message::Image> {
+    if let DocumentSourceKind::Raw(bytes) = &image.data {
+        return Cow::Owned(crate::message::Image {
+            data: DocumentSourceKind::Base64(BASE64_STANDARD.encode(bytes)),
+            media_type: image
+                .media_type
+                .clone()
+                .or_else(|| ImageMediaType::sniff(bytes)),
+            detail: image.detail.clone(),
+            native: image.native.clone(),
+        });
     }
-}
-
-/// Whether [`sendable_image`] leaves `image` as it is: no raw bytes to
-/// encode, and no media type its bytes would name.
-fn sendable_as_is(image: &crate::message::Image) -> bool {
-    match &image.data {
-        DocumentSourceKind::Raw(_) => false,
-        DocumentSourceKind::Base64(data) => image.media_type.is_some() || sniffed(data).is_none(),
-        _ => true,
-    }
-}
-
-/// `image` with raw bytes as base64, and, when it is inline data without a
-/// media type, the type its bytes name.
-fn sendable_image(mut image: crate::message::Image) -> crate::message::Image {
-    image.data = sendable(image.data);
+    let mut image = Cow::Borrowed(image);
     if image.media_type.is_none()
         && let DocumentSourceKind::Base64(data) = &image.data
+        && let Some(kind) = sniffed(data)
     {
-        image.media_type = sniffed(data);
+        image.to_mut().media_type = Some(kind);
     }
     image
 }
 
 /// The image type the base64 `data` starts with.
 fn sniffed(data: &str) -> Option<ImageMediaType> {
-    let head: String = data.chars().take(24).collect();
-    let bytes = BASE64_STANDARD
-        .decode(head.as_bytes())
-        .or_else(|_| BASE64_STANDARD_NO_PAD.decode(head.as_bytes()))
+    let data = data.as_bytes();
+    let head = data.get(..24).unwrap_or(data);
+    let mut bytes = [0; 18];
+    let len = BASE64_STANDARD
+        .decode_slice(head, &mut bytes)
+        .or_else(|_| BASE64_STANDARD_NO_PAD.decode_slice(head, &mut bytes))
         .ok()?;
-    ImageMediaType::sniff(&bytes)
-}
-
-/// `history` with each run of adjacent user messages made one: a wire that
-/// requires alternating roles would otherwise reject it. An empty user
-/// message stays on its own, for the request boundary to reject.
-fn merge_users(history: Vec<Message>) -> Vec<Message> {
-    let mut merged: Vec<Message> = Vec::with_capacity(history.len());
-    for message in history {
-        match (merged.last_mut(), message) {
-            (Some(Message::User { content: previous }), Message::User { content })
-                if !previous.is_empty() && !content.is_empty() =>
-            {
-                previous.extend(content);
-            }
-            (_, message) => merged.push(message),
-        }
-    }
-    merged
+    ImageMediaType::sniff(bytes.get(..len)?)
 }
 
 #[cfg(test)]

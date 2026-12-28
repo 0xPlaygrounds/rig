@@ -38,9 +38,8 @@ use rig_harness::main_agent::ShownAgent;
 use super::keys::{InputAction, KeyBinding, KeyPress, KeyScope};
 use super::panel::{PanelCanvas, Placement, TuiPanel};
 use super::render::{Showing, decorate, lay_out_rendered};
-use super::renderers::{RenderKey, RenderRequest, Renderers};
 use super::theme::Theme;
-use super::transcript::{Below, Part, Replaced, Scroll, Transcript};
+use super::transcript::{Below, Replaced, Scroll, Transcript};
 use super::view::{DrawnTranscript, TranscriptView};
 
 /// A transcript in a panel: `source`'s conversation, drawn as the default
@@ -94,26 +93,35 @@ pub enum TranscriptSource {
     Value(Conversation),
 }
 
+impl TranscriptSource {
+    pub(crate) fn agent(&self, shown: Option<Entity>) -> Option<Entity> {
+        match self {
+            Self::Shown => shown,
+            Self::Agent(agent) => Some(*agent),
+            Self::Value(_) => None,
+        }
+    }
+}
+
 /// Marks the transcript pane the keys scroll and select in while
 /// no other pane has the [`KeyFocus`](crate::KeyFocus): the default
 /// screen's. An app that builds its own screen marks its own.
-#[derive(Component, Clone, Copy, Debug, Default)]
-pub struct MainPane;
-
-/// The main transcript pane's view: what is selected and lit,
-/// and where it is. A system with it is skipped when there is no such
-/// pane, as in an app without the default screen.
+/// A system requiring a single such pane is skipped if none exists.
 ///
 /// ```no_run
 /// use rig_harness::prelude::*;
-/// use rig_tui::{MainTranscript, TranscriptItem};
+/// use rig_tui::{MainPane, TranscriptItem, TranscriptView};
 ///
-/// fn select_first(mut view: MainTranscript, conversations: Query<&Conversation>) {
+/// fn select_first(
+///     mut view: Single<&mut TranscriptView, With<MainPane>>,
+///     conversations: Query<&Conversation>,
+/// ) {
 ///     let first = conversations.iter().find_map(|conversation| conversation.id(0));
 ///     view.selected = first.map(TranscriptItem::Message);
 /// }
 /// ```
-pub type MainTranscript<'w, 's> = Single<'w, 's, &'static mut TranscriptView, With<MainPane>>;
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct MainPane;
 
 /// Binds the transcript's keys in a pane's own scope
 /// ([`KeyScope::Panel`]), on entities it owns: Up and Down scroll a row,
@@ -124,77 +132,68 @@ pub type MainTranscript<'w, 's> = Single<'w, 's, &'static mut TranscriptView, Wi
 #[component(on_add = bind_pane_keys)]
 pub struct PaneKeys;
 
+/// Draws every transcript pane into its canvas, in
+/// [`TuiSystems::Draw`](crate::TuiSystems::Draw).
+#[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DrawPanes;
+
 /// A pane's rows and scroll, laid out in `Layout` and drawn in `Draw`.
 #[derive(Component, Default)]
 pub(crate) struct PaneState {
     /// Its messages' rows, kept between frames.
     pub(crate) transcript: Transcript,
-    pub(crate) revision: u64,
-    pub(crate) width: u16,
-    pub(crate) theme: Option<Theme>,
-    pub(crate) source: Option<Entity>,
-    /// The outputs of its items outside any message.
-    pub(crate) rendered: std::collections::HashMap<RenderKey, RenderRequest>,
+    /// Layout invalidation key: `(revision, width, theme, source)`.
+    pub(crate) key: (u64, u16, Option<Theme>, Option<Entity>),
+    /// Whether its conversation changed since its rows were last brought
+    /// up to date, also while it had no room to be laid out in.
+    pub(crate) conversation_dirty: bool,
     /// Where it is scrolled.
     pub(crate) scroll: Scroll,
-    /// The parts laid out last, whose items, top to bottom, the selection
-    /// moves through.
-    pub(crate) parts: Vec<Part>,
     /// The rows to draw this frame, and what is below them.
     pub(crate) rows: Vec<Line<'static>>,
+    /// The off-screen user message for the sticky prompt bar.
+    pub(crate) prompt: Option<std::sync::Arc<rig_core::completion::Message>>,
+    /// The rows of the whole transcript on screen this frame.
+    pub(crate) on_screen: std::ops::Range<usize>,
     pub(crate) below: Below,
     /// Where its rows go, inside its border.
     pub(crate) area: Rect,
 }
 
 impl PaneState {
-    /// Rows a page key moves: the text rows of the pane scrolled up but
-    /// one, so a line of text stays on screen, also on the first PageUp
-    /// from the bottom; at least one.
+    /// Rows a page key moves: half the text rows of the pane scrolled up,
+    /// at least one.
     pub(crate) fn page(&self) -> usize {
         let rows = Below::More.text_rows(usize::from(self.area.height));
-        rows.saturating_sub(1).max(1)
+        (rows / 2).max(1)
     }
 }
 
 /// Binds [`PaneKeys`]' keys in the pane's scope.
 fn bind_pane_keys(mut world: DeferredWorld, context: HookContext) {
     let pane = context.entity;
-    let alt = KeyModifiers::ALT;
+    use InputAction::{PageDown, PageUp, ScrollDown, ScrollUp, SelectDown, SelectUp};
     let keys = [
+        (KeyCode::Up, KeyModifiers::NONE, ScrollUp, "Scroll up"),
+        (KeyCode::Down, KeyModifiers::NONE, ScrollDown, "Scroll down"),
+        (KeyCode::PageUp, KeyModifiers::NONE, PageUp, "Page up"),
+        (KeyCode::PageDown, KeyModifiers::NONE, PageDown, "Page down"),
         (
-            KeyPress::key(KeyCode::Up),
-            InputAction::ScrollUp,
-            "Scroll up",
-        ),
-        (
-            KeyPress::key(KeyCode::Down),
-            InputAction::ScrollDown,
-            "Scroll down",
-        ),
-        (
-            KeyPress::key(KeyCode::PageUp),
-            InputAction::PageUp,
-            "Page up",
-        ),
-        (
-            KeyPress::key(KeyCode::PageDown),
-            InputAction::PageDown,
-            "Page down",
-        ),
-        (
-            KeyPress::new(KeyCode::Up, alt),
-            InputAction::SelectUp,
+            KeyCode::Up,
+            KeyModifiers::ALT,
+            SelectUp,
             "Select the item above",
         ),
         (
-            KeyPress::new(KeyCode::Down, alt),
-            InputAction::SelectDown,
+            KeyCode::Down,
+            KeyModifiers::ALT,
+            SelectDown,
             "Select the item below",
         ),
     ];
     let mut commands = world.commands();
-    for (press, action, label) in keys {
+    for (code, modifiers, action, label) in keys {
+        let press = KeyPress::new(code, modifiers);
         let binding = KeyBinding::new(press, label).in_scope(KeyScope::Panel(pane));
         let name = Name::new(format!("key:{}", binding.keys));
         commands.spawn((name, binding, action, ChildOf(pane)));
@@ -210,25 +209,38 @@ fn bind_pane_keys(mut world: DeferredWorld, context: HookContext) {
 pub(crate) fn lay_out_panes(
     world: &mut World,
     changes: &mut bevy_ecs::system::SystemState<(
-        Query<Entity, Or<(Changed<AgentConversation>, Changed<Replaced>)>>,
-        Query<Entity, Changed<TranscriptPane>>,
+        Query<(), Or<(Changed<AgentConversation>, Changed<Replaced>)>>,
+        Query<(Entity, Ref<TranscriptPane>, &mut PaneState)>,
     )>,
 ) {
-    let Ok((agents, panes)) = changes.get(world) else {
-        return;
-    };
-    let changed_agents: std::collections::HashSet<Entity> = agents.iter().collect();
-    let changed_panes: std::collections::HashSet<Entity> = panes.iter().collect();
-    let entities: Vec<Entity> = world
-        .query_filtered::<Entity, With<TranscriptPane>>()
-        .iter(world)
-        .collect();
     let revision = world
         .get_resource::<crate::RenderRevision>()
         .copied()
         .unwrap_or_default()
         .0;
     let shown_agent = world.get_resource::<ShownAgent>().and_then(|shown| shown.0);
+    let Ok((changed, mut panes)) = changes.get_mut(world) else {
+        return;
+    };
+    let mut entities = Vec::with_capacity(panes.iter().len());
+    // This run is the only one to see these changes, so every pane notes
+    // them before any is passed over, for want of room or of a theme: those
+    // of the agent it shows, and of the one its rows are kept from, which
+    // may be shown again before it has room.
+    for (entity, pane, mut stored) in &mut panes {
+        entities.push(entity);
+        let state = stored.bypass_change_detection();
+        if pane.is_changed() {
+            state.transcript.clear();
+            state.conversation_dirty = true;
+        } else if !state.conversation_dirty {
+            let current = pane.source.agent(shown_agent);
+            state.conversation_dirty = current
+                .into_iter()
+                .chain(state.key.3)
+                .any(|agent| changed.contains(agent));
+        }
+    }
     let Some(theme) = world.get_resource::<Theme>().copied() else {
         return;
     };
@@ -236,6 +248,7 @@ pub(crate) fn lay_out_panes(
         let Some(pane) = world.get::<TranscriptPane>(entity).cloned() else {
             continue;
         };
+        let agent = pane.source.agent(shown_agent);
         let Some(canvas) = world.get::<PanelCanvas>(entity) else {
             continue;
         };
@@ -243,82 +256,63 @@ pub(crate) fn lay_out_panes(
         if area.is_empty() {
             continue;
         }
-        let Some(mut view) = world.get::<TranscriptView>(entity).cloned() else {
+        let Some(view) = world.get::<TranscriptView>(entity).cloned() else {
             continue;
         };
         let Some(mut stored) = world.get_mut::<PaneState>(entity) else {
             continue;
         };
         let mut state = std::mem::take(stored.bypass_change_detection());
-        let agent = match &pane.source {
-            TranscriptSource::Shown => shown_agent,
-            TranscriptSource::Agent(agent) => Some(*agent),
-            TranscriptSource::Value(_) => None,
-        };
-        if state.revision != revision
-            || state.width != area.width
-            || state.theme != Some(theme)
-            || state.source != agent
-            || changed_panes.contains(&entity)
-        {
+        let key = (revision, area.width, Some(theme), agent);
+        if state.key != key {
             state.transcript.clear();
-            state.revision = revision;
-            state.width = area.width;
-            state.theme = Some(theme);
-            state.source = agent;
-            state.rendered.clear();
+            state.key = key;
         }
         let showing = match (&pane.source, agent) {
             (TranscriptSource::Value(conversation), _) => {
-                Showing::Value(conversation, entity, changed_panes.contains(&entity))
+                Showing::Value(conversation, state.conversation_dirty)
             }
-            (_, Some(agent)) => Showing::Agent(agent, changed_agents.contains(&agent)),
+            (_, Some(agent)) => Showing::Agent(agent, state.conversation_dirty),
             (_, None) => Showing::Nothing,
         };
-        let cached = std::mem::take(&mut state.rendered);
-        let mut renderers = Renderers::new((Some(entity), agent, area.width), cached);
-        let parts = lay_out_rendered(
+        // Only a layout that read its sources brought the rows up to date.
+        let complete = lay_out_rendered(
             world,
-            (&mut state.transcript, &mut renderers),
-            (&view, &showing, area.width),
-        )
-        .unwrap_or_default();
-        state.rendered = renderers.cached.into_inner();
+            &mut state.transcript,
+            Some(entity),
+            &view,
+            &showing,
+            area.width,
+        );
+        state.conversation_dirty &= !complete;
         let visible = state.transcript.visible(
-            &parts,
             (area.width, usize::from(area.height)),
             &mut state.scroll,
             &view.highlights,
         );
+        let on_screen = visible.first..visible.first + visible.rows.len();
         // Copying every row as text costs the whole transcript, so only a
         // pane whose rows a plugin reads gets them.
         let drawn = world.get::<DrawnTranscript>(entity).is_some().then(|| {
-            let on_screen = visible.first..visible.first + visible.rows.len();
             state
                 .transcript
-                .laid_out(agent, &parts, &view.highlights, on_screen)
+                .laid_out(agent, &view.highlights, on_screen.clone())
                 .at(area)
         });
         let selected = view
             .selected
             .as_ref()
-            .and_then(|item| state.transcript.rows_of(&parts, item));
+            .and_then(|item| state.transcript.rows_of(item));
         state.rows = decorate(visible.rows, visible.first, selected, &theme);
+        state.prompt = visible.prompt;
+        state.on_screen = on_screen;
         state.below = visible.below;
-        state.parts = parts;
         state.area = area;
-        view.set_top(visible.top);
-        view.set_width(area.width);
         if let Some(mut stored) = world.get_mut::<PaneState>(entity) {
             *stored.bypass_change_detection() = state;
         }
-        if let Some(mut old) = world.get_mut::<TranscriptView>(entity) {
-            if old.top() != view.top() {
-                old.set_top(view.top().cloned());
-            }
-            if old.width() != Some(area.width) {
-                old.set_width(area.width);
-            }
+        if let Some(view) = world.get_mut::<TranscriptView>(entity) {
+            TranscriptView::place(view, visible.top, area.width);
         }
         if let Some((mut old, drawn)) = world.get_mut::<DrawnTranscript>(entity).zip(drawn) {
             old.set_if_neq(drawn);
@@ -363,29 +357,27 @@ pub(crate) fn draw_panes(
             buffer.set_style(area, row.style);
             row.render(area, buffer);
         }
-        draw_below(buffer, state.below, state.area, &theme);
+        let text = match state.below {
+            Below::Nothing => continue,
+            Below::More => " ↓ more below (PgDn) ",
+            Below::New => " ↓ new output (PgDn) ",
+        };
+        let width = u16::try_from(Span::from(text).width()).unwrap_or(u16::MAX);
+        // A pane of one row keeps it for text.
+        if state.area.height >= 2 && state.area.width >= width {
+            let marker = Rect::new(
+                state.area.right() - width,
+                state.area.bottom() - 1,
+                width,
+                1,
+            );
+            Clear.render(marker, buffer);
+            Line::from(text)
+                .bold()
+                .style(theme.selection())
+                .render(marker, buffer);
+        }
     }
-}
-
-/// A marker at the bottom right of a pane scrolled up: what is below and
-/// how to get there.
-fn draw_below(buffer: &mut ratatui::buffer::Buffer, below: Below, area: Rect, theme: &Theme) {
-    let text = match below {
-        Below::Nothing => return,
-        Below::More => " ↓ more below (PgDn) ",
-        Below::New => " ↓ new output (PgDn) ",
-    };
-    let width = u16::try_from(Span::from(text).width()).unwrap_or(u16::MAX);
-    // A pane of one row keeps it for text.
-    if area.height < 2 || area.width < width {
-        return;
-    }
-    let marker = Rect::new(area.right() - width, area.bottom() - 1, width, 1);
-    Clear.render(marker, buffer);
-    Line::from(text)
-        .bold()
-        .style(theme.selection())
-        .render(marker, buffer);
 }
 
 #[cfg(test)]

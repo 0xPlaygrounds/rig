@@ -2,12 +2,12 @@ use rig_core::providers::openai;
 use rig_core::vector_store::request::VectorSearchRequest;
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     providers::openai::OpenAI,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
 use rig_sqlite::{
-    Column, ColumnValue, SqliteDistanceMetric, SqliteVectorStore, SqliteVectorStoreTable,
+    Binding, Column, SqliteDistanceMetric, SqliteVectorStore, SqliteVectorStoreTable,
 };
 use rusqlite::ffi::{sqlite3, sqlite3_api_routines, sqlite3_auto_extension};
 use serde::{Deserialize, Serialize};
@@ -27,27 +27,13 @@ impl SqliteVectorStoreTable for Document {
         "documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("content", "TEXT"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("content", Box::new(self.content.clone())),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("content", "TEXT").bind(|row: &Self| row.content.clone()),
         ]
     }
 }
-
-type SqliteExtensionFn =
-    unsafe extern "C" fn(*mut sqlite3, *mut *mut c_char, *const sqlite3_api_routines) -> i32;
 
 #[tokio::main]
 async fn main() -> Result<(), anyhow::Error> {
@@ -64,9 +50,14 @@ async fn main() -> Result<(), anyhow::Error> {
     // Initialize the `sqlite-vec`extension
     // See: https://alexgarcia.xyz/sqlite-vec/rust.html
     unsafe {
-        sqlite3_auto_extension(Some(std::mem::transmute::<*const (), SqliteExtensionFn>(
-            sqlite3_vec_init as *const (),
-        )));
+        sqlite3_auto_extension(Some(std::mem::transmute::<
+            *const (),
+            unsafe extern "C" fn(
+                *mut sqlite3,
+                *mut *mut c_char,
+                *const sqlite3_api_routines,
+            ) -> i32,
+        >(sqlite3_vec_init as *const ())));
     }
 
     // Initialize SQLite connection
@@ -92,10 +83,7 @@ async fn main() -> Result<(), anyhow::Error> {
         },
     ];
 
-    let embeddings = EmbeddingsBuilder::new(model.clone())
-        .documents(documents)?
-        .build()
-        .await?;
+    let embeddings = EmbeddingBatch::new(documents)?.embed(model.clone()).await?;
 
     // Initialize SQLite vector store
     let vector_store: SqliteVectorStore<Document> = SqliteVectorStore::with_distance_metric(
@@ -113,22 +101,12 @@ async fn main() -> Result<(), anyhow::Error> {
 
     let query = "What is a linglingdong?";
     let samples = 1;
-    let req = VectorSearchRequest::builder()
-        .samples(samples)
-        .query(query)
-        .build();
+    let req = VectorSearchRequest::new(query, samples);
 
-    // Query the index
-    let results = index
-        .top_n::<Document>(req.clone())
-        .await?
-        .into_iter()
-        .collect::<Vec<_>>();
-
+    let results = index.top_n::<Document>(req.clone()).await?;
     println!("Results: {results:?}");
 
-    let id_results = index.top_n_ids(req).await?.into_iter().collect::<Vec<_>>();
-
+    let id_results = index.top_n_ids(req).await?;
     println!("ID results: {id_results:?}");
 
     Ok(())

@@ -3,12 +3,12 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rig_core::message::{ImageMediaType, ToolResultContent};
 use rig_core::tool::{
-    ContentHash, FileRead, FilesRead, KeptEnd, LinesShown, OutputCut, Scope, Tool, ToolContext,
-    ToolExecutionError, ToolOutput, Touches, args_schema, content_hash,
+    ContentHash, FileRead, FilesRead, LinesShown, Scope, Tool, ToolContext, ToolExecutionError,
+    ToolOutput, Touches, args_schema, content_hash,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -16,7 +16,7 @@ use serde::Deserialize;
 use crate::attach::{self, NoImage, is_image_path};
 use crate::workspace::{Endings, Root, text_error};
 use crate::{
-    CHUNK_BYTES, CUT_MARK, MAX_BYTES, MAX_FILE_BYTES, MAX_LINE_CHARS, MAX_LINES, blocking, excerpt,
+    CHUNK_BYTES, MAX_BYTES, MAX_FILE_BYTES, MAX_LINE_CHARS, MAX_LINES, blocking, excerpt,
     line_bytes, shell_path,
 };
 
@@ -24,7 +24,7 @@ use crate::{
 /// image as a line saying what it is and the image. Publishes the file it
 /// read ([`FilesRead`]), by its [resolved](Root::resolve) path, with the hash
 /// of the bytes it read and, for a text file, the lines it showed, and,
-/// when lines after those were left out, [`OutputCut`].
+/// when lines after those were left out, [`OutputCut`](rig_core::tool::OutputCut).
 #[derive(Clone, Debug, Default)]
 pub struct Read {
     /// Where the files are, and the directory a relative path is taken from.
@@ -41,7 +41,7 @@ const SEEN_TEXT_BYTES: usize = 8 * 1024 * 1024;
 /// it or [`Edit`](crate::Edit) or [`Write`](crate::Write) last left it, by
 /// resolved path; shared by its clones. With it, an edit whose `old_text`
 /// is not found says whether the file changed since, and so needs reading
-/// again.
+/// again, and a write replaces only a file it holds as it is now.
 ///
 /// It also keeps the whole text of the files last seen whole, up to 8 MB
 /// of them, so an edit starts from it and only writes, if the file still
@@ -50,7 +50,7 @@ const SEEN_TEXT_BYTES: usize = 8 * 1024 * 1024;
 pub struct Seen(Arc<Mutex<Files>>);
 
 /// What a [`Seen`] holds.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Files {
     hashes: HashMap<PathBuf, ContentHash>,
     /// The texts kept, oldest first, each with its hash.
@@ -62,29 +62,40 @@ struct Files {
 impl Files {
     /// Drops the text kept of `path`, if one is.
     fn drop_text(&mut self, path: &Path) {
-        let Self { texts, bytes, .. } = self;
-        texts.retain(|(kept, _, text)| {
-            let same = kept == path;
-            if same {
-                *bytes -= text.len();
-            }
-            !same
-        });
+        if let Some(index) = self.texts.iter().position(|(kept, ..)| kept == path)
+            && let Some((_, _, text)) = self.texts.remove(index)
+        {
+            self.bytes -= text.len();
+        }
     }
 }
 
 impl Seen {
+    fn files(&self) -> MutexGuard<'_, Files> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A `Seen` holding what this one holds now, whose notes from then on
+    /// are its own: for a call whose writes do not reach the files, such
+    /// as one run on an overlay to preview it.
+    pub fn fork(&self) -> Self {
+        Self(Arc::new(Mutex::new(self.files().clone())))
+    }
+
     /// Notes that the file `path` held the text with `hash`.
     pub fn saw(&self, path: &Path, hash: ContentHash) {
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.hashes.insert(path.to_path_buf(), hash);
+        self.files().hashes.insert(path.to_path_buf(), hash);
     }
 
     /// Notes that the file `path` held `text`, all of it: its hash, and the
     /// text itself, which a text seen longer ago may make room for.
     pub fn saw_whole(&self, path: &Path, text: &str) {
-        let hash = content_hash(text.as_bytes());
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        self.remember(path, content_hash(text.as_bytes()), text);
+    }
+
+    /// `hash` must be the verified hash of the whole `text`.
+    pub(crate) fn remember(&self, path: &Path, hash: ContentHash, text: &str) {
+        let mut seen = self.files();
         seen.hashes.insert(path.to_path_buf(), hash.clone());
         seen.drop_text(path);
         let Files { texts, bytes, .. } = &mut *seen;
@@ -103,21 +114,20 @@ impl Seen {
     /// Forgets what `path` held, as after a write of it that may or may
     /// not have happened, so the next edit starts from the file itself.
     pub fn forget(&self, path: &Path) {
-        let mut seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut seen = self.files();
         seen.hashes.remove(path);
         seen.drop_text(path);
     }
 
     /// The hash of the text `path` last held when it was seen, if it was.
     pub fn hash(&self, path: &Path) -> Option<ContentHash> {
-        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        seen.hashes.get(path).cloned()
+        self.files().hashes.get(path).cloned()
     }
 
     /// The whole text `path` held when it was last seen, and its hash, if
     /// it was seen whole then and the text is still kept.
     pub fn text(&self, path: &Path) -> Option<(ContentHash, Arc<str>)> {
-        let seen = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let seen = self.files();
         let last = seen.hashes.get(path)?;
         seen.texts
             .iter()
@@ -166,22 +176,8 @@ impl ReadArgs {
     /// assert_eq!(shown, "two\n[1 more lines; read on with offset 3]\n");
     /// ```
     pub fn show(&self, text: &str) -> String {
-        self.shown(text).0
-    }
-
-    /// [`Self::show`], and which lines it shows: what [`Read`] publishes
-    /// in its [`FileRead`], for code that shows a file as `read` would and
-    /// records what it showed.
-    ///
-    /// ```
-    /// use rig_tools::ReadArgs;
-    ///
-    /// let (_, lines) = ReadArgs::new("a.txt").lines(2, 1).shown("one\ntwo\nthree\n");
-    /// assert_eq!((lines.first, lines.count, lines.total), (2, 1, 3));
-    /// ```
-    pub fn shown(&self, text: &str) -> (String, LinesShown) {
         let (first, limit) = self.span();
-        lines_from(text, first, limit, MAX_BYTES)
+        show_lines(text, first, limit, MAX_BYTES)
     }
 
     /// The first line this read shows, from 1, and how many lines at most.
@@ -199,14 +195,10 @@ impl Tool for Read {
 
     fn description(&self) -> String {
         format!(
-            "Read a regular text file of at most {} MB, or a PNG, JPEG, GIF or WebP image of at \
-             most {} KB, which comes back as the image. Returns a text file's lines as they are, \
-             at most {MAX_LINES} lines or {} KB (lines too long for that are cut shorter, and a \
-             note says so and how to read on), then the offset to read on from if it stopped \
-             early; use offset (from 1) and limit for part of a file, and `rg -n` in `shell` to \
-             find a line. Use `read` to look at a file, not `cat`, `head` or `sed` in `shell` \
-             (but for the command a cut line's note gives), and read several files at once by \
-             calling `read` several times in one reply.",
+            "Read a text file (up to {} MB) or a PNG, JPEG, GIF, or WebP image (up to {} KB). \
+             Returns at most {MAX_LINES} lines or {} KB; use `offset` (from 1) and `limit` for \
+             a range, and `rg -n` in `shell` to locate lines. Prefer `read` over `cat`, `head`, \
+             or `sed`, and batch independent `read` calls in one turn.",
             MAX_FILE_BYTES / (1024 * 1024),
             attach::MOST_BYTES / 1024,
             MAX_BYTES / 1024
@@ -218,9 +210,7 @@ impl Tool for Read {
     }
 
     fn annotations(&self) -> rig_core::completion::ToolAnnotations {
-        rig_core::completion::ToolAnnotations::default()
-            .with_read_only(true)
-            .with_open_world(false)
+        crate::reading()
     }
 
     fn footprint(&self, args: &ReadArgs) -> Touches {
@@ -237,11 +227,10 @@ impl Tool for Read {
                 "offset counts lines from 1; give 1 or more, or leave it out",
             ));
         }
-        let path = self.root.place(&args.path)?;
+        let (workspace, path) = self.root.plan(&args.path)?;
         let shown = path.to_string_lossy().into_owned();
         // The name asked counts too, for a link named as an image.
         let image = is_image_path(&path) || is_image_path(Path::new(&args.path));
-        let workspace = self.root.workspace.clone();
         let seen = self.seen.clone();
         let (output, read) = blocking(move || {
             if image {
@@ -276,15 +265,13 @@ impl Tool for Read {
             let excerpt = workspace
                 .excerpt(&path, first, limit)
                 .map_err(|error| text_error(&shown, error))?;
-            let asked = excerpt.text.lines().take(limit).collect();
-            let endings = excerpt.endings;
             let (output, lines) = show(
-                asked,
+                excerpt.text.lines().take(limit).collect(),
                 first,
                 excerpt.total,
                 MAX_BYTES,
                 Some(&shown),
-                endings,
+                excerpt.endings,
             );
             let hash = excerpt.hash;
             // A read that got the whole file leaves its text for an edit.
@@ -294,32 +281,19 @@ impl Tool for Read {
                 .or((first == 1 && excerpt.total <= limit).then_some(excerpt.text.as_str()))
                 .filter(|whole| content_hash(whole.as_bytes()) == hash);
             match whole {
-                Some(whole) => seen.saw_whole(&path, whole),
+                Some(whole) => seen.remember(&path, hash.clone(), whole),
                 None => seen.saw(&path, hash.clone()),
             }
             let read = FileRead::new(shown, hash).with_lines(lines);
             Ok::<_, ToolExecutionError>((ToolOutput::text(output), read))
         })
         .await?;
-        let cut = read.lines.and_then(cut_of);
-        context.insert_result(FilesRead(vec![read]))?;
-        if let Some(cut) = cut {
-            context.insert_result(cut)?;
-        }
-        Ok(output)
+        let cut = read.lines.and_then(|lines| {
+            let from_first = lines.total.checked_sub(lines.first.saturating_sub(1))?;
+            crate::prefix_cut(lines.count, from_first)
+        });
+        crate::publish(context, output, FilesRead(vec![read]), cut)
     }
-}
-
-/// How a read that showed `lines` was cut: from its first line on, the
-/// lines after those it showed, which its last line names.
-fn cut_of(lines: LinesShown) -> Option<OutputCut> {
-    let from_first = lines.total.checked_sub(lines.first.saturating_sub(1))?;
-    (lines.count < from_first).then_some(OutputCut {
-        kept: KeptEnd::Start,
-        kept_lines: lines.count,
-        total_lines: from_first,
-        spill: None,
-    })
 }
 
 /// `text`'s lines from line `first` (counted from 1) as [`Read`] shows
@@ -331,21 +305,16 @@ fn cut_of(lines: LinesShown) -> Option<OutputCut> {
 /// that lets the asked lines fit `max_bytes`, as in a file of long lines,
 /// but never below 100 characters.
 pub fn show_lines(text: &str, first: usize, limit: usize, max_bytes: usize) -> String {
-    lines_from(text, first, limit, max_bytes).0
+    let first = first.max(1);
+    let asked = text.lines().skip(first - 1).take(limit).collect();
+    let endings = Some(Endings::of(text));
+    show(asked, first, text.lines().count(), max_bytes, None, endings).0
 }
 
 /// The narrowest a line is cut to so that more lines fit.
 const MIN_LINE_CHARS: usize = 100;
 
-/// [`show_lines`], and which lines it shows.
-fn lines_from(text: &str, first: usize, limit: usize, max_bytes: usize) -> (String, LinesShown) {
-    let first = first.max(1);
-    let asked = text.lines().skip(first - 1).take(limit).collect();
-    let endings = Some(Endings::of(text));
-    show(asked, first, text.lines().count(), max_bytes, None, endings)
-}
-
-/// [`lines_from`] given the lines `asked`, from line `first` (from 1) of
+/// [`show_lines`] given the lines `asked`, from line `first` (from 1) of
 /// a file of `total` lines. With the file's `path`, the note on the lines
 /// cut says how to read on in the first of them; with its line `endings`,
 /// a last line says when they are not LF.
@@ -359,60 +328,53 @@ fn show(
 ) -> (String, LinesShown) {
     let width = width(&asked, max_bytes);
     let mut out = String::new();
-    let mut shown = 0;
+    let mut lines = LinesShown {
+        first,
+        count: 0,
+        total,
+    };
     let mut cut = 0;
     // The first line cut, its number, and the bytes shown of it.
     let mut first_cut = None;
-    for (at, line) in asked.iter().enumerate() {
-        let kept = excerpt(line, None, width).kept();
-        let clipped = kept.len() < line.len();
-        let mark = if clipped { CUT_MARK.len() } else { 0 };
+    for line in &asked {
+        let part = excerpt(line, None, width);
         // The first line always shows, so a read always makes progress.
-        if shown > 0 && out.len() + kept.len() + mark + 1 > max_bytes {
+        if lines.count > 0 && out.len() + part.shown_len() + 1 > max_bytes {
             break;
         }
-        out.push_str(kept);
-        if clipped {
-            out.push_str(CUT_MARK);
+        out.push_str(part.kept());
+        if part.is_cut() {
+            out.push_str(crate::CUT_MARK);
             cut += 1;
-            first_cut = first_cut.or(Some((first + at, kept.len(), line.len())));
+            first_cut.get_or_insert((first + lines.count, part.kept().len(), line.len()));
         }
         out.push('\n');
-        shown += 1;
+        lines.count += 1;
     }
-    let last = first - 1 + shown;
+    let last = first - 1 + lines.count;
+    let kb = max_bytes / 1024;
     if cut > 0 {
-        let _ = write!(
-            out,
-            "[{cut} {} cut at {width} characters{}",
-            if cut == 1 { "line was" } else { "lines were" },
-            if width < MAX_LINE_CHARS {
-                format!(
-                    " to fit {} KB; a smaller limit shows more of each",
-                    max_bytes / 1024
-                )
-            } else {
-                String::new()
-            }
-        );
+        let subject = if cut == 1 { "line was" } else { "lines were" };
+        let _ = write!(out, "[{cut} {subject} cut at {width} characters");
+        if width < MAX_LINE_CHARS {
+            let _ = write!(out, " to fit {kb} KB; a smaller limit shows more of each");
+        }
         if let (Some(path), Some((number, kept, bytes))) = (path.and_then(shell_path), first_cut) {
             out.push_str(&read_on(&path, cut, number, kept, bytes));
         }
         out.push_str("]\n");
     }
     if last < total {
-        let full = shown < asked.len();
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "[{} more lines; read on with offset {}{}]",
+            "[{} more lines; read on with offset {}",
             total - last,
-            last + 1,
-            if full {
-                format!(", as this read reached its {} KB", max_bytes / 1024)
-            } else {
-                String::new()
-            }
+            last + 1
         );
+        if lines.count < asked.len() {
+            let _ = write!(out, ", as this read reached its {kb} KB");
+        }
+        out.push_str("]\n");
     }
     match endings {
         Some(Endings::Crlf) => out.push_str("[CRLF line endings; edit keeps them]\n"),
@@ -424,18 +386,12 @@ fn show(
     if total == 0 {
         out.push_str("[empty file]\n");
     } else if first > total {
-        out.push_str(&format!(
-            "[offset {first} is past the end: the file has {total} lines]\n"
-        ));
+        let _ = writeln!(
+            out,
+            "[offset {first} is past the end: the file has {total} lines]"
+        );
     }
-    (
-        out,
-        LinesShown {
-            first,
-            count: shown,
-            total,
-        },
-    )
+    (out, lines)
 }
 
 /// What an image of `media_type` is called.
@@ -486,15 +442,7 @@ fn width(asked: &[&str], max_bytes: usize) -> usize {
     let size = |width: usize| -> usize {
         asked
             .iter()
-            .map(|line| {
-                let kept = excerpt(line, None, width).kept();
-                let mark = if kept.len() < line.len() {
-                    CUT_MARK.len()
-                } else {
-                    0
-                };
-                kept.len() + mark + 1
-            })
+            .map(|line| excerpt(line, None, width).shown_len() + 1)
             .sum()
     };
     if size(MAX_LINE_CHARS) <= max_bytes {

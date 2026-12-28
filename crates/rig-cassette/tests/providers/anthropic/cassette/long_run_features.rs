@@ -111,7 +111,7 @@ fn dynamic_agent(
         .tool(OrderHistory)
         .tool(ShippingLog)
         .max_tokens(800)
-        .default_max_turns(4)
+        .max_turns(4)
         .add_hook(schedule)
         .build()
 }

@@ -14,10 +14,11 @@
 use rig_cassette::agent::AgentReplayExt;
 use std::time::Duration;
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::{EffectFamily, EffectKind, HandlerKey};
 use rig::handlers::Handlers;
-use rig::test_utils::{MockCompletionModel, MockTurn};
+use rig::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig::tool::RegisteredTool;
 use rig::tool::server::ToolServer;
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder};
@@ -35,8 +36,8 @@ const QUESTION: &str = "What is the capital of France?";
 /// The model's script: a call to `lookup`, then the answer (a mock answers
 /// turns in order, so a nested completion — none here — would take the
 /// second turn).
-fn script() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn script() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::tool_call("call-1", "lookup", json!({"q": QUESTION})),
         MockTurn::text("Paris"),
     ])
@@ -101,7 +102,7 @@ async fn over_host(host: Host) -> EffectLog {
     handlers.record_to(recorder.clone());
     let server = ToolServer::new()
         .owner("golden")
-        .registered_tool(
+        .tool(
             RegisteredTool::from_handler(Lookup {
                 nesting: host.nesting,
                 model_key: model_key.clone(),

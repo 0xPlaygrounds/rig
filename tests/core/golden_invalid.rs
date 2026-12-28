@@ -8,12 +8,13 @@
 //! rig-cassette with nothing behind the keys, both interpreters.
 
 use futures::StreamExt;
+use rig::Model;
 use rig::agent::{AgentBuilder, MultiTurnStreamItem};
 use rig::completion::PromptError;
 use rig::effect::EffectFamily;
 use rig::message::{AssistantContent, ToolCall, ToolChoice, ToolFunction};
 use rig::run::UnhandledInvalidToolCall;
-use rig::test_utils::{MockCompletionModel, MockStreamEvent, MockTurn};
+use rig::test_utils::{MockStreamEvent, MockTurn};
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;
 
@@ -66,7 +67,7 @@ async fn streamed_output(agent: &rig::agent::Agent, max_turns: usize) -> String 
 #[tokio::test]
 async fn invalid_streamed_retry_once_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(vec![MockStreamEvent::tool_call(
             "call-1",
             "multiply",
@@ -112,7 +113,7 @@ async fn invalid_streamed_retry_once_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_streamed_retry_twice_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(vec![MockStreamEvent::tool_call(
             "call-1",
             "multiply",
@@ -164,7 +165,7 @@ async fn invalid_streamed_retry_twice_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_ignore_unary_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("call-1", "multiply", args()),
         MockTurn::text(ANSWER),
     ]))
@@ -193,7 +194,7 @@ async fn invalid_ignore_unary_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_ignore_streamed_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(vec![MockStreamEvent::tool_call(
             "call-1",
             "multiply",
@@ -233,7 +234,7 @@ async fn invalid_ignore_streamed_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_mixed_ignore_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         two_calls_turn(),
         MockTurn::text(ANSWER),
     ]))
@@ -265,7 +266,7 @@ async fn invalid_mixed_ignore_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_mixed_ignore_streamed_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(vec![
             MockStreamEvent::tool_call("call-1", "multiply", args()),
             MockStreamEvent::tool_call("call-2", "add", args()),
@@ -307,7 +308,7 @@ async fn invalid_mixed_ignore_streamed_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_mixed_fail_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([two_calls_turn()]))
+    let agent = AgentBuilder::new(Model::from_turns([two_calls_turn()]))
         .name("golden")
         .preamble(PREAMBLE)
         .tool(Add)
@@ -334,7 +335,7 @@ async fn invalid_mixed_fail_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_repair_to_add_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("call-1", "multiply", args()),
         MockTurn::text(ANSWER),
     ]))
@@ -371,7 +372,7 @@ async fn invalid_repair_to_add_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_skip_under_auto_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("call-1", "multiply", args()),
         MockTurn::text(ANSWER),
     ]))
@@ -401,7 +402,7 @@ async fn invalid_skip_under_auto_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_skip_under_none_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::tool_call(
+    let agent = AgentBuilder::new(Model::from_turns([MockTurn::tool_call(
         "call-1",
         "multiply",
         args(),
@@ -433,7 +434,7 @@ async fn invalid_skip_under_none_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_retry_under_required_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("call-1", "multiply", args()),
         MockTurn::tool_call("call-2", "add", args()),
         MockTurn::tool_call("call-3", "add", args()),
@@ -471,7 +472,7 @@ async fn invalid_retry_under_required_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_streamed_repair_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(vec![MockStreamEvent::tool_call(
             "call-1",
             "multiply",
@@ -502,7 +503,7 @@ async fn invalid_streamed_repair_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn invalid_streamed_skip_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::keeping_stream_events();
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         stream_turn(vec![MockStreamEvent::tool_call(
             "call-1",
             "multiply",

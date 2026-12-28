@@ -11,8 +11,8 @@ use std::collections::BTreeSet;
 use rig_core::message::{Message, ToolCall, ToolChoice, ToolName};
 use serde::{Deserialize, Serialize};
 
-use super::prepare::PrepareError;
 use super::response::PromptError;
+use rig_core::error::ProviderError;
 
 /// Why a model-emitted tool call cannot be dispatched as written.
 ///
@@ -104,8 +104,9 @@ pub struct TurnPolicy {
     /// Whether provider-hosted tools are advertised too.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     hosted: bool,
+    /// Only a restricted choice or a synthetic output needs a separate index.
     #[serde(skip_serializing)]
-    allowed: BTreeSet<String>,
+    allowed: Option<BTreeSet<String>>,
 }
 
 #[derive(Deserialize)]
@@ -118,7 +119,7 @@ struct TurnPolicyRepr {
 }
 
 impl TryFrom<TurnPolicyRepr> for TurnPolicy {
-    type Error = PrepareError;
+    type Error = ProviderError;
 
     fn try_from(repr: TurnPolicyRepr) -> Result<Self, Self::Error> {
         Self::resolve(
@@ -136,14 +137,14 @@ impl TurnPolicy {
     /// output mode, the synthetic `output_tool`, under `tool_choice`.
     ///
     /// # Errors
-    /// [`PrepareError::Request`] when the choice cannot be honored: `Required`
+    /// [`ProviderError::Request`] when the choice cannot be honored: `Required`
     /// with no advertised tool, an empty `Specific`, or a `Specific` naming a
     /// tool that is not advertised.
     pub fn new(
         executable: BTreeSet<String>,
         tool_choice: Option<ToolChoice>,
         output_tool: Option<String>,
-    ) -> Result<Self, PrepareError> {
+    ) -> Result<Self, ProviderError> {
         Self::resolve(executable, tool_choice, output_tool, None, false)
     }
 
@@ -157,7 +158,7 @@ impl TurnPolicy {
         output_tool: Option<String>,
         pre_filter: Option<&BTreeSet<String>>,
         hosted: bool,
-    ) -> Result<Self, PrepareError> {
+    ) -> Result<Self, ProviderError> {
         let output = output_tool.as_deref();
         let hint = |active_tools_caused: bool| {
             if active_tools_caused {
@@ -170,17 +171,17 @@ impl TurnPolicy {
 
         let mut allowed = match &tool_choice {
             Some(ToolChoice::Required) if executable.is_empty() && output.is_none() && !hosted => {
-                return Err(PrepareError::Request(format!(
+                return Err(ProviderError::request(format!(
                     "ToolChoice::Required forces the model to call a tool, but no tools are \
                      advertised this turn.{}",
                     hint(pre_filter.is_some_and(|pf| !pf.is_empty()))
                 )));
             }
-            None | Some(ToolChoice::Auto | ToolChoice::Required) => executable.clone(),
-            Some(ToolChoice::None) => BTreeSet::new(),
+            None | Some(ToolChoice::Auto | ToolChoice::Required) => None,
+            Some(ToolChoice::None) => Some(BTreeSet::new()),
             Some(ToolChoice::Specific { function_names }) => {
                 if function_names.is_empty() {
-                    return Err(PrepareError::Request(
+                    return Err(ProviderError::request(
                         "ToolChoice::Specific requires at least one function name".to_string(),
                     ));
                 }
@@ -196,19 +197,21 @@ impl TurnPolicy {
                         .chain(output)
                         .collect();
                     // Attribute missing names to filtering only if they existed before it.
-                    return Err(PrepareError::Request(format!(
+                    return Err(ProviderError::request(format!(
                         "ToolChoice::Specific requested tool names not advertised this turn: \
                          {missing:?}. Advertised: {advertised:?}.{}",
                         hint(pre_filter.is_some_and(|pf| missing.iter().any(|n| pf.contains(*n))))
                     )));
                 }
-                function_names.iter().map(ToString::to_string).collect()
+                Some(function_names.iter().map(ToString::to_string).collect())
             }
         };
         // The output tool is allowed, so its call is not invalid, though it
         // never executes.
         if let Some(name) = &output_tool {
-            allowed.insert(name.clone());
+            allowed
+                .get_or_insert_with(|| executable.clone())
+                .insert(name.clone());
         }
 
         Ok(Self {
@@ -223,12 +226,6 @@ impl TurnPolicy {
     /// Names of the real, dispatchable tools advertised this turn.
     pub fn executable(&self) -> &BTreeSet<String> {
         &self.executable
-    }
-
-    /// Names the model may call without it being an invalid tool call: the
-    /// executable tools narrowed by the tool choice, plus the output tool.
-    pub fn allowed(&self) -> &BTreeSet<String> {
-        &self.allowed
     }
 
     /// The turn's effective tool choice (patch over spec).
@@ -248,9 +245,13 @@ impl TurnPolicy {
         matches!(self.tool_choice, Some(ToolChoice::None))
     }
 
+    fn allowed(&self) -> &BTreeSet<String> {
+        self.allowed.as_ref().unwrap_or(&self.executable)
+    }
+
     /// Whether a call to `name` is allowed this turn.
     pub fn allows(&self, name: &str) -> bool {
-        self.allowed.contains(name)
+        self.allowed().contains(name)
     }
 
     /// The run's error for a call to `tool_name` this turn does not allow.
@@ -262,7 +263,7 @@ impl TurnPolicy {
         PromptError::UnknownToolCall {
             tool_name,
             available_tools: self.executable.iter().cloned().collect(),
-            allowed_tools: self.allowed.iter().cloned().collect(),
+            allowed_tools: self.allowed().iter().cloned().collect(),
             chat_history,
         }
     }
@@ -292,7 +293,7 @@ impl TurnPolicy {
             tool_call_id: Some(call.id.clone()),
             args,
             available_tools: self.executable.iter().cloned().collect(),
-            allowed_tools: self.allowed.iter().cloned().collect(),
+            allowed_tools: self.allowed().iter().cloned().collect(),
             tool_choice: self.tool_choice.clone(),
             chat_history,
             is_streaming,
@@ -343,11 +344,6 @@ pub enum InvalidToolCallAction {
 }
 
 impl InvalidToolCallAction {
-    /// Creates an action that preserves fail-fast invalid-call handling.
-    pub fn fail() -> Self {
-        Self::Fail
-    }
-
     /// Creates an action that retries the model with corrective feedback.
     pub fn retry(feedback: impl Into<String>) -> Self {
         Self::Retry {

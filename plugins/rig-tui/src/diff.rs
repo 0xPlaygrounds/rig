@@ -4,12 +4,10 @@
 //! and added ones on green ([`Theme`]), and the words a changed line
 //! changed on a stronger shade of each.
 
-use std::collections::HashMap;
-use std::ops::Range;
-
-use ratatui::style::{Style, Stylize};
+use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use rig_core::tool::FileChange;
+use rig_markdown::code::untabbed;
 use similar::{ChangeTag, TextDiff};
 
 use crate::highlight::{Code, Language};
@@ -39,11 +37,7 @@ pub fn unified_lines(text: &str, theme: &Theme) -> Option<Vec<LookLine>> {
     if !text.lines().any(|line| header(line).is_some()) {
         return None;
     }
-    let lines = classify(text);
-    let files = lines.iter().filter(|(kind, _)| *kind == Kind::File);
-    let mut paths = files.filter_map(|(_, line)| line.get(4..)).map(str::trim);
-    let path = paths.rfind(|path| *path != "/dev/null");
-    Some(draw(&lines, path, theme))
+    Some(draw(classify(text), None, theme))
 }
 
 /// `change`'s hunks drawn as [`unified_lines`] draws them, in the colors
@@ -51,67 +45,82 @@ pub fn unified_lines(text: &str, theme: &Theme) -> Option<Vec<LookLine>> {
 pub fn change_lines(change: &FileChange, theme: &Theme) -> Vec<LookLine> {
     let mut lines = classify(&change.unified());
     lines.retain(|(kind, _)| *kind != Kind::File);
-    draw(&lines, Some(change.path.as_str()), theme)
+    draw(lines, Some(change.path.as_str()), theme)
 }
 
 /// The classified `lines` of a diff of the file at `path`, each drawn.
-fn draw(lines: &[(Kind, String)], path: Option<&str>, theme: &Theme) -> Vec<LookLine> {
+fn draw(lines: Vec<(Kind, String)>, path: Option<&str>, theme: &Theme) -> Vec<LookLine> {
     let width = lines
         .iter()
         .map(|(kind, _)| match kind {
             Kind::Same(old, new) => (*old).max(*new),
             Kind::Removed(at) | Kind::Added(at) => *at,
-            _ => 0,
+            Kind::Other | Kind::File | Kind::Hunk => 0,
         })
         .max()
         .unwrap_or_default()
         .to_string()
         .len();
-    let mut words = changed_words(lines);
-    let mut code = path
-        .map(|path| highlighted(lines, path))
-        .unwrap_or_default();
-    let drawn = lines.iter().enumerate().map(|(at, (kind, text))| {
-        let number = |at: Option<usize>| at.map_or(" ".repeat(width), |at| format!("{at:>width$}"));
-        let gutter =
-            |old, new, sign| Span::from(format!("    {} {} {sign} ", number(old), number(new)));
-        let spans = vec![Span::from(text.clone())];
-        let mut marked =
-            |shade| overlay(spans.clone(), &words.remove(&at).unwrap_or_default(), shade);
-        let (line, gutter) = match *kind {
-            Kind::Other => (Line::from(format!("    {text}")).dim(), None),
-            Kind::File => (Line::from(format!("    {text}")).bold(), None),
-            Kind::Hunk => (Line::from(format!("    {text}")).dim(), None),
-            Kind::Same(old, new) => {
-                let gutter = gutter(Some(old), Some(new), ' ').dim();
-                (
-                    Line::from([vec![gutter.clone()], spans.clone()].concat()),
-                    Some(gutter),
-                )
-            }
-            Kind::Removed(old) => {
-                let shade = theme.changed_word(theme.removed_word);
-                let gutter = gutter(Some(old), None, '-').red();
-                let line = Line::from([vec![gutter.clone()], marked(shade)].concat());
-                (line.bg(theme.removed), Some(gutter))
-            }
-            Kind::Added(new) => {
-                let shade = theme.changed_word(theme.added_word);
-                let gutter = gutter(None, Some(new), '+').green();
-                let line = Line::from([vec![gutter.clone()], marked(shade)].concat());
-                (line.bg(theme.added), Some(gutter))
-            }
-        };
-        let code = gutter
-            .zip(code.remove(&at))
-            .map(|(gutter, (code, index))| CodeLine {
-                code,
-                index,
-                at: gutter.content.len(),
-            });
-        LookLine { line, code }
+    let mut drawn: Vec<_> = lines
+        .iter()
+        .map(|(kind, text)| {
+            let number = |at: Option<usize>| {
+                at.map_or_else(|| " ".repeat(width), |at| format!("{at:>width$}"))
+            };
+            let gutter =
+                |old, new, sign| Span::from(format!("    {} {} {sign} ", number(old), number(new)));
+            let line = match *kind {
+                Kind::Other | Kind::Hunk => Line::from(format!("    {text}")).dim(),
+                Kind::File => Line::from(format!("    {text}")).bold(),
+                Kind::Same(old, new) => Line::from(gutter(Some(old), Some(new), ' ').dim()),
+                Kind::Removed(n) => Line::from(gutter(Some(n), None, '-').red()).bg(theme.removed),
+                Kind::Added(n) => Line::from(gutter(None, Some(n), '+').green()).bg(theme.added),
+            };
+            LookLine::from(line)
+        })
+        .collect();
+    let path = path.or_else(|| {
+        let files = lines.iter().filter(|(kind, _)| *kind == Kind::File);
+        let mut paths = files.filter_map(|(_, line)| line.get(4..)).map(str::trim);
+        paths.rfind(|path| *path != "/dev/null")
     });
-    drawn.collect()
+    if let Some(path) = path {
+        highlight(&lines, path, &mut drawn);
+    }
+    // A run of removals pairs in order with the additions immediately after it.
+    let mut removed = 0..0;
+    for (at, (kind, text)) in lines.iter().enumerate() {
+        match kind {
+            Kind::Removed(_) => {
+                if removed.end != at {
+                    removed.start = at;
+                }
+                removed.end = at + 1;
+            }
+            Kind::Added(_) => {
+                if let Some(old) = removed.next() {
+                    let (before, after) = drawn.split_at_mut(at);
+                    if let (Some((_, was)), Some(left), Some(right)) =
+                        (lines.get(old), before.get_mut(old), after.first_mut())
+                    {
+                        changed_words((was, text), (&mut left.line, &mut right.line), theme);
+                    }
+                }
+            }
+            _ => removed = 0..0,
+        }
+    }
+    for ((kind, text), look) in lines.into_iter().zip(&mut drawn) {
+        let plain = match kind {
+            Kind::Same(..) => true,
+            Kind::Added(_) | Kind::Removed(_) => look.line.spans.len() == 1 && !text.is_empty(),
+            _ => false,
+        };
+        if plain {
+            look.line.push_span(Span::from(text));
+        }
+    }
+    drawn
 }
 
 /// Each line of the diff `text` with what it is, tabs made spaces and
@@ -126,7 +135,6 @@ fn classify(text: &str) -> Vec<(Kind, String)> {
     let raws: Vec<&str> = text.lines().collect();
     let mut in_blanks = false;
     let lines = raws.iter().enumerate().map(|(at, raw)| {
-        let line = raw.replace('\t', "    ");
         let rest = raws.get(at + 1..).unwrap_or_default();
         // A blank line after one that fit fits while both sides have lines
         // left: [`fits`] looked past the whole run at its first.
@@ -138,6 +146,7 @@ fn classify(text: &str) -> Vec<(Kind, String)> {
         in_blanks = fit && raw.is_empty();
         if !fit {
             (old_left, new_left) = (0, 0);
+            let line = untabbed(raw);
             return match header(&line) {
                 Some(((old_start, old_count), (new_start, new_count))) => {
                     (old, new) = (old_start, new_start);
@@ -161,9 +170,9 @@ fn classify(text: &str) -> Vec<(Kind, String)> {
                 (old_left, new_left) = (old_left - 1, new_left - 1);
                 Kind::Same(step(&mut old), step(&mut new))
             }
-            _ => return (Kind::Other, line),
+            _ => return (Kind::Other, untabbed(raw)),
         };
-        (kind, line.get(1..).unwrap_or_default().to_owned())
+        (kind, untabbed(raw.get(1..).unwrap_or_default()))
     });
     lines.collect()
 }
@@ -207,133 +216,76 @@ fn header(line: &str) -> Option<((usize, usize), (usize, usize))> {
     Some((range(old)?, range(new)?))
 }
 
-/// Each code line's code and its place in it, by the line's index: the
-/// hunk's old side (same and removed lines) and its new side (same and
-/// added) each a code in `path`'s language. Empty when the language has
-/// no grammar.
-fn highlighted(lines: &[(Kind, String)], path: &str) -> HashMap<usize, (Code, usize)> {
-    let mut spans = HashMap::new();
-    let hunks = lines
-        .iter()
-        .enumerate()
-        .collect::<Vec<_>>()
-        .chunk_by(|_, (_, (kind, _))| *kind != Kind::Hunk)
-        .map(<[_]>::to_vec)
-        .collect::<Vec<_>>();
-    let old = |kind: &Kind| matches!(kind, Kind::Same(..) | Kind::Removed(_));
-    let new = |kind: &Kind| matches!(kind, Kind::Same(..) | Kind::Added(_));
-    for hunk in &hunks {
-        for side in [&old as &dyn Fn(&Kind) -> bool, &new] {
-            let side: Vec<(usize, &String)> = hunk
-                .iter()
-                .filter(|(_, (kind, _))| side(kind))
-                .map(|(at, (_, text))| (*at, text))
-                .collect();
-            let code: Vec<&str> = side.iter().map(|(_, text)| text.as_str()).collect();
-            let code = Code::new(&code.join("\n"), Language::File(path));
+/// Give each gutter its code in the hunk's old or new file. Unchanged
+/// lines contribute to both grammars but keep the old side's colors.
+fn highlight(lines: &[(Kind, String)], path: &str, mut drawn: &mut [LookLine]) {
+    for hunk in lines.chunk_by(|_, (kind, _)| *kind != Kind::Hunk) {
+        let (rows, rest) = drawn.split_at_mut(hunk.len());
+        drawn = rest;
+        for old in [true, false] {
+            let side = hunk.iter().enumerate().filter(|(_, (kind, _))| match kind {
+                Kind::Same(..) => true,
+                Kind::Removed(_) => old,
+                Kind::Added(_) => !old,
+                _ => false,
+            });
+            let text: Vec<_> = side.clone().map(|(_, (_, text))| text.as_str()).collect();
+            if text.is_empty() {
+                continue;
+            }
+            let code = Code::new(&text.join("\n"), Language::File(path));
             if !code.has_grammar() {
-                return spans;
+                return;
             }
-            for (index, (at, _)) in side.iter().enumerate() {
-                spans.entry(*at).or_insert_with(|| (code.clone(), index));
-            }
-        }
-    }
-    spans
-}
-
-/// The bytes of each removed line followed by an added one, and of that
-/// added line, that changed between them, by the line's index. Removed
-/// and added lines pair up in order; a pair with too little in common is
-/// left unmarked.
-fn changed_words(lines: &[(Kind, String)]) -> HashMap<usize, Vec<Range<usize>>> {
-    let mut words = HashMap::new();
-    let removed = |at: &usize| matches!(lines.get(*at), Some((Kind::Removed(_), _)));
-    let added = |at: &usize| matches!(lines.get(*at), Some((Kind::Added(_), _)));
-    let mut at = 0;
-    while at < lines.len() {
-        if !removed(&at) {
-            at += 1;
-            continue;
-        }
-        let removed_end = (at..lines.len())
-            .find(|at| !removed(at))
-            .unwrap_or(lines.len());
-        let added_end = (removed_end..lines.len())
-            .find(|at| !added(at))
-            .unwrap_or(lines.len());
-        for (old, new) in (at..removed_end).zip(removed_end..added_end) {
-            let (Some((_, before)), Some((_, after))) = (lines.get(old), lines.get(new)) else {
-                continue;
-            };
-            let diff = TextDiff::from_words(before.as_str(), after.as_str());
-            if diff.ratio() < 0.3 {
-                continue;
-            }
-            let (mut was, mut is) = (Vec::new(), Vec::new());
-            let (mut was_at, mut is_at) = (0, 0);
-            for change in diff.iter_all_changes() {
-                let length = change.value().len();
-                match change.tag() {
-                    ChangeTag::Equal => {
-                        was_at += length;
-                        is_at += length;
-                    }
-                    ChangeTag::Delete => {
-                        was.push(was_at..was_at + length);
-                        was_at += length;
-                    }
-                    ChangeTag::Insert => {
-                        is.push(is_at..is_at + length);
-                        is_at += length;
-                    }
+            for (index, (at, _)) in side.enumerate() {
+                if let Some(row) = rows.get_mut(at)
+                    && row.code.is_none()
+                {
+                    row.code = Some(CodeLine {
+                        code: code.clone(),
+                        index,
+                        at: row.line.spans.iter().map(|span| span.content.len()).sum(),
+                    });
                 }
             }
-            words.insert(old, was);
-            words.insert(new, is);
         }
-        at = added_end.max(at + 1);
     }
-    words
 }
 
-/// `spans` with `shade` laid over the bytes `ranges` of their joined
-/// text, each span split where a range starts or ends inside it.
-fn overlay(spans: Vec<Span<'static>>, ranges: &[Range<usize>], shade: Style) -> Vec<Span<'static>> {
-    if ranges.is_empty() {
-        return spans;
+/// Append the words of a paired removal and addition directly after their
+/// gutters. Leave pairs with too little in common for the plain fallback.
+fn changed_words(
+    (before, after): (&str, &str),
+    (old, new): (&mut Line<'static>, &mut Line<'static>),
+    theme: &Theme,
+) {
+    let diff = TextDiff::from_words(before, after);
+    if diff.ratio() < 0.3 {
+        return;
     }
-    let mut laid = Vec::new();
-    let mut start = 0;
-    for span in spans {
-        let text = span.content.as_ref();
-        let end = start + text.len();
-        let mut cuts = vec![0, text.len()];
-        let inside = ranges.iter().flat_map(|range| [range.start, range.end]);
-        cuts.extend(
-            inside
-                .filter(|at| start < *at && *at < end)
-                .map(|at| at - start),
-        );
-        cuts.sort_unstable();
-        cuts.dedup();
-        for pair in cuts.windows(2) {
-            let [from, to] = pair else { continue };
-            let Some(piece) = text.get(*from..*to) else {
-                continue;
-            };
-            let at = start + from;
-            let marked = ranges.iter().any(|range| range.contains(&at));
-            let style = if marked {
-                span.style.patch(shade)
-            } else {
-                span.style
-            };
-            laid.push(Span::styled(piece.to_owned(), style));
+    let mut was = String::new();
+    let mut is = String::new();
+    let flush = |line: &mut Line<'static>, plain: &mut String| {
+        if !plain.is_empty() {
+            line.push_span(Span::from(std::mem::take(plain)));
         }
-        start = end;
+    };
+    for change in diff.iter_all_changes() {
+        let word = change.value();
+        let (line, plain, tint) = match change.tag() {
+            ChangeTag::Equal => {
+                was.push_str(word);
+                is.push_str(word);
+                continue;
+            }
+            ChangeTag::Delete => (&mut *old, &mut was, theme.removed_word),
+            ChangeTag::Insert => (&mut *new, &mut is, theme.added_word),
+        };
+        flush(line, plain);
+        line.push_span(Span::styled(word.to_owned(), theme.changed_word(tint)));
     }
-    laid
+    flush(old, &mut was);
+    flush(new, &mut is);
 }
 
 #[cfg(test)]

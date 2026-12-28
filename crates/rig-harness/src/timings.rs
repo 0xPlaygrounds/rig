@@ -12,22 +12,22 @@
 //! ```
 //! use rig_harness::prelude::*;
 //!
-//! /// The plugins whose systems took longest, slowest first.
+//! /// The system runs of the last frame, slowest first.
 //! fn slowest(timings: PluginTimings, names: Query<&Name>) -> Vec<String> {
-//!     let mut totals: Vec<_> = timings.totals().into_iter().collect();
-//!     totals.sort_by_key(|(_, timing)| std::cmp::Reverse(timing.total));
+//!     let mut runs = timings.last_frame();
+//!     runs.sort_by_key(|run| std::cmp::Reverse(run.took));
 //!     let mut lines = Vec::new();
-//!     for ((plugin, schedule), timing) in totals {
-//!         let plugin = plugin.and_then(|plugin| names.get(plugin).ok());
+//!     for run in runs {
+//!         let plugin = run.plugin.and_then(|plugin| names.get(plugin).ok());
 //!         let plugin = plugin.map_or("rig", Name::as_str);
-//!         let schedule = schedule.unwrap_or_default();
-//!         lines.push(format!("{plugin} in {schedule}: {:?}", timing.total));
+//!         let schedule = run.schedule.unwrap_or_default();
+//!         lines.push(format!("{plugin} in {schedule}: {:?}", run.took));
 //!     }
 //!     lines
 //! }
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fmt::Debug;
 use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -51,43 +51,22 @@ const SYSTEM: &str = "system";
 const SCHEDULE: &str = "schedule";
 
 /// How long each system ran, by the system's name, such as
-/// `rig_tui::input::read_input`, and the schedule it ran in: totals so far,
-/// and each run of the last whole frame. Clones share the timings; the log
-/// fills them from other threads as systems run.
+/// `rig_tui::input::read_input`, and the schedule it ran in: each run of the
+/// last whole frame. Clones share the timings; the log fills them from other
+/// threads as systems run.
 #[derive(Resource, Clone, Default)]
 pub struct SystemTimings(Arc<Mutex<Timings>>);
 
 /// What [`SystemTimings`] holds.
 #[derive(Default)]
 struct Timings {
-    /// Per system and schedule.
-    totals: BTreeMap<(String, Option<String>), Timing>,
     /// The runs of this frame so far, in order.
-    frame: Vec<(String, Option<String>, Duration)>,
+    frame: Vec<(Arc<String>, Option<Arc<str>>, Duration)>,
     /// The runs of the last whole frame, in order.
-    last: Vec<(String, Option<String>, Duration)>,
+    last: Vec<(Arc<String>, Option<Arc<str>>, Duration)>,
     /// The labels of the schedules running now, the innermost last: they
     /// run one at a time, nested only inside exclusive systems.
-    schedules: Vec<String>,
-}
-
-/// How often a system, or the systems of a plugin, ran and for how long.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Timing {
-    /// How many runs.
-    pub runs: u64,
-    /// Their time together.
-    pub total: Duration,
-    /// The longest run.
-    pub max: Duration,
-}
-
-impl Timing {
-    fn add(&mut self, took: Duration) {
-        self.runs += 1;
-        self.total += took;
-        self.max = self.max.max(took);
-    }
+    schedules: Vec<Arc<str>>,
 }
 
 impl SystemTimings {
@@ -95,32 +74,17 @@ impl SystemTimings {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Each system's timing so far, by its name and its schedule's label.
-    pub fn systems(&self) -> BTreeMap<(String, Option<String>), Timing> {
-        self.lock().totals.clone()
-    }
-
-    /// Forgets every timing, such as to measure from now on.
-    pub fn clear(&self) {
-        let mut timings = self.lock();
-        timings.totals.clear();
-        timings.frame.clear();
-        timings.last.clear();
-    }
-
     /// Ends the frame: its runs become the last whole frame's.
     fn next_frame(&self) {
-        let mut timings = self.lock();
-        let frame = mem::take(&mut timings.frame);
-        timings.last = frame;
+        let timings = &mut *self.lock();
+        mem::swap(&mut timings.last, &mut timings.frame);
+        timings.frame.clear();
     }
 
-    fn record(&self, system: &str, took: Duration) {
+    fn record(&self, system: &Arc<String>, took: Duration) {
         let mut timings = self.lock();
         let schedule = timings.schedules.last().cloned();
-        let key = (system.to_owned(), schedule.clone());
-        timings.totals.entry(key).or_default().add(took);
-        timings.frame.push((system.to_owned(), schedule, took));
+        timings.frame.push((system.clone(), schedule, took));
     }
 }
 
@@ -153,50 +117,28 @@ pub struct SystemRun {
 }
 
 impl PluginTimings<'_, '_> {
-    /// The timings so far per plugin and schedule.
-    pub fn totals(&self) -> BTreeMap<(Option<Entity>, Option<String>), Timing> {
-        let plugin = self.plugin_of();
-        let mut totals = BTreeMap::<_, Timing>::new();
-        for ((system, schedule), timing) in self.timings.lock().totals.iter() {
-            let total = totals.entry((plugin(system, schedule), schedule.clone()));
-            let total = total.or_default();
-            total.runs += timing.runs;
-            total.total += timing.total;
-            total.max = total.max.max(timing.max);
-        }
-        totals
-    }
-
     /// Each system run of the last whole frame, in order.
     pub fn last_frame(&self) -> Vec<SystemRun> {
-        let plugin = self.plugin_of();
-        let last = self.timings.lock().last.clone();
-        let runs = last.into_iter().map(|(system, schedule, took)| SystemRun {
-            plugin: plugin(&system, &schedule),
-            system,
-            schedule,
-            took,
-        });
-        runs.collect()
-    }
-
-    /// The plugin a run of a system in a schedule is charged to.
-    fn plugin_of(&self) -> impl Fn(&str, &Option<String>) -> Option<Entity> + '_ {
-        let mut observers = HashMap::<String, Option<Entity>>::new();
+        let mut observers = HashMap::new();
         for (observer, &ProvidedBy(plugin)) in &self.observers {
-            let by = observers.entry(observer.system_name().to_string());
-            let by = by.or_insert(Some(plugin));
-            if *by != Some(plugin) {
-                *by = None;
-            }
+            crate::load::record_owner(&mut observers, observer.system_name().to_string(), plugin);
         }
-        move |system, schedule| {
-            let added = schedule.as_ref().and_then(|schedule| {
-                let systems = self.systems.as_ref()?;
-                systems.plugin(system, schedule)
-            });
-            added.or_else(|| observers.get(system).copied().flatten())
-        }
+        let timings = self.timings.lock();
+        timings
+            .last
+            .iter()
+            .map(|(system, schedule, took)| {
+                let added = schedule
+                    .as_ref()
+                    .and_then(|label| self.systems.as_ref()?.plugin(system, label));
+                SystemRun {
+                    plugin: added.or_else(|| observers.get(system.as_str()).copied().flatten()),
+                    system: system.as_str().to_owned(),
+                    schedule: schedule.as_deref().map(str::to_owned),
+                    took: *took,
+                }
+            })
+            .collect()
     }
 }
 
@@ -204,14 +146,12 @@ impl PluginTimings<'_, '_> {
 /// it into its [`SystemTimings`].
 pub(crate) struct TimeSystems(pub(crate) SystemTimings);
 
-/// A system span's name, and when it was entered while it runs.
-struct Running {
-    system: String,
-    since: Option<Instant>,
+/// Bevy re-enters the same spans. Share their names until a reader
+/// asks for the last frame's owned runs.
+enum Timed {
+    System(Arc<String>, Option<Instant>),
+    Schedule(Arc<str>),
 }
-
-/// A schedule span's label.
-struct Scheduled(String);
 
 /// Reads the `name` field of a system or schedule span.
 #[derive(Default)]
@@ -242,40 +182,34 @@ impl<S: Subscriber + for<'a> LookupSpan<'a>> Layer<S> for TimeSystems {
         let Some(span) = context.span(id) else {
             return;
         };
-        let mut extensions = span.extensions_mut();
-        if kind == SYSTEM {
-            extensions.insert(Running {
-                system: name.0,
-                since: None,
-            });
+        span.extensions_mut().insert(if kind == SYSTEM {
+            Timed::System(Arc::new(name.0), None)
         } else {
-            extensions.insert(Scheduled(name.0));
-        }
+            Timed::Schedule(name.0.into())
+        });
     }
 
     fn on_enter(&self, id: &Id, context: Context<'_, S>) {
-        let Some(span) = context.span(id) else {
-            return;
-        };
-        let mut extensions = span.extensions_mut();
-        if let Some(running) = extensions.get_mut::<Running>() {
-            running.since = Some(Instant::now());
-        } else if let Some(Scheduled(label)) = extensions.get_mut::<Scheduled>() {
-            self.0.lock().schedules.push(label.clone());
+        let Some(span) = context.span(id) else { return };
+        match span.extensions_mut().get_mut::<Timed>() {
+            Some(Timed::System(_, since)) => *since = Some(Instant::now()),
+            Some(Timed::Schedule(label)) => self.0.lock().schedules.push(label.clone()),
+            None => {}
         }
     }
 
     fn on_exit(&self, id: &Id, context: Context<'_, S>) {
-        let Some(span) = context.span(id) else {
-            return;
-        };
-        let mut extensions = span.extensions_mut();
-        if let Some(running) = extensions.get_mut::<Running>()
-            && let Some(since) = running.since.take()
-        {
-            self.0.record(&running.system, since.elapsed());
-        } else if extensions.get_mut::<Scheduled>().is_some() {
-            self.0.lock().schedules.pop();
+        let Some(span) = context.span(id) else { return };
+        match span.extensions_mut().get_mut::<Timed>() {
+            Some(Timed::System(system, since)) => {
+                if let Some(start) = since.take() {
+                    self.0.record(system, start.elapsed());
+                }
+            }
+            Some(Timed::Schedule(_)) => {
+                self.0.lock().schedules.pop();
+            }
+            None => {}
         }
     }
 }

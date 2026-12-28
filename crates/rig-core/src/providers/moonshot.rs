@@ -54,13 +54,7 @@ pub mod extension;
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "moonshot";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::MOONSHOT, "Moonshot");
-crate::client::macros::anthropic_vendor!(
-    crate::providers::anthropic::wire::MOONSHOT,
-    "Moonshot",
-    anthropic_from_env,
-    anthropic_new
-);
+crate::client::macros::vendor!(@both MOONSHOT, "Moonshot");
 
 #[cfg(test)]
 mod tests;

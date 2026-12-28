@@ -57,6 +57,35 @@ pub(crate) fn attempt_root(root: &Path) -> PathBuf {
         .join("cassette-attempts")
 }
 
+/// `cargo nextest run` over the cassette package in `root` with the features
+/// every cassette run builds, then `args`.
+fn nextest(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("cargo");
+    command.current_dir(root).args([
+        "nextest",
+        "run",
+        "--locked",
+        "-p",
+        "rig-cassette",
+        "--features",
+        "http,agent,bedrock",
+    ]);
+    command.args(args);
+    command
+}
+
+/// A replay of `suites`, every suite when empty, with no retries that runs
+/// to the end.
+fn replay(root: &Path, suites: &[String]) -> Command {
+    let mut command = nextest(root, &["--retries", "0", "--no-fail-fast"]);
+    command.env("RIG_PROVIDER_TEST_MODE", "replay");
+    if !suites.is_empty() {
+        let filter = crate::support::suite_filter(suites);
+        command.args(["--test", "integration", "-E", &filter]);
+    }
+    command
+}
+
 pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<(), String> {
     let (command, rest) = args
         .split_first()

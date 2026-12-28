@@ -13,7 +13,8 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use rig_agent::AgentBuilder;
-use rig_core::test_utils::{MockCompletionModel, MockTurn};
+use rig_core::Model;
+use rig_core::test_utils::MockTurn;
 use rig_memory::{AsyncStore, DirStore, Files, LogWriteError, MemoryStore, Store};
 
 /// A store behind a network: every call is a round trip, here a yield to
@@ -22,6 +23,26 @@ use rig_memory::{AsyncStore, DirStore, Files, LogWriteError, MemoryStore, Store}
 struct Remote(MemoryStore);
 
 impl AsyncStore for Remote {
+    async fn logs_async(&self) -> io::Result<Vec<String>> {
+        tokio::task::yield_now().await;
+        self.0.logs()
+    }
+
+    async fn files_async(&self) -> io::Result<Vec<String>> {
+        tokio::task::yield_now().await;
+        self.0.files()
+    }
+
+    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        tokio::task::yield_now().await;
+        self.0.append_file(name, bytes)
+    }
+
+    async fn remove_file_async(&self, name: &str) -> io::Result<()> {
+        tokio::task::yield_now().await;
+        self.0.remove_file(name)
+    }
+
     async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
         tokio::task::yield_now().await;
         self.0.read_log(name)
@@ -63,7 +84,7 @@ impl AsyncStore for Remote {
 /// Two turns with one agent, then one with a new agent over `store`, a
 /// clone of it as a restarted program would open.
 async fn chat<S: AsyncStore + Clone + Send + Sync + 'static>(store: S) -> Result<()> {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::text("Nice to meet you, Alice."),
         MockTurn::text("You are Alice."),
     ]);
@@ -76,7 +97,7 @@ async fn chat<S: AsyncStore + Clone + Send + Sync + 'static>(store: S) -> Result
         println!("  user: {prompt}\n  agent: {response}");
     }
 
-    let model = MockCompletionModel::text("Welcome back, Alice.");
+    let model = Model::text("Welcome back, Alice.");
     let reloaded = AgentBuilder::new(model.clone())
         .memory(store)
         .conversation("alice")

@@ -34,6 +34,8 @@ mod cassette {
     mod embedding_matrix;
     mod error_identity_edge;
     mod gpt_5_6_reasoning;
+    mod gpt_live_webrtc;
+    mod gpt_live_websocket;
     mod history_survival_matrix_responses;
     mod image_input_matrix;
     mod image_params_matrix;
@@ -50,6 +52,9 @@ mod cassette {
     mod raw_capture_matrix;
     mod raw_completion_parity_matrix;
     mod raw_stream_capture_matrix;
+    mod realtime_sideband;
+    mod realtime_webrtc;
+    mod realtime_websocket;
     mod reasoning_roundtrip;
     mod reasoning_tool_roundtrip;
     mod refusal_matrix;
@@ -61,6 +66,7 @@ mod cassette {
     mod responses_input_item;
     mod responses_tool_args;
     mod responses_tool_choice;
+    mod responses_websocket;
     mod stateful_chain_matrix;
     mod stateless_replay_matrix;
     mod stream_faults;

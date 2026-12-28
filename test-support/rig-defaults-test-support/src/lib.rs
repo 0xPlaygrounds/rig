@@ -15,14 +15,17 @@ pub use rig_harness as __rig_harness;
 /// lists as `on`, from its entries.
 macro_rules! on_by_default {
     (@keep [$($kept:tt)*]) => { &[$($kept)*] };
-    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, [$($os:literal),*],
-        $essential:expr, $about:literal; $($more:tt)*) => {
+    (@keep [$($kept:tt)*] on $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
+        [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         on_by_default!(@keep [$($kept)* (
             concat!(stringify!($first) $(, "::", stringify!($rest))*),
-            |app: &mut App| rig_harness::load::<$first $(:: $rest)*>(app, $krate, ""),
+            |app: &mut App| {
+                rig_harness::load::<$first $(:: $rest)*>(app, $krate, "");
+                assert!(app.is_plugin_added::<$first $(:: $rest)*>());
+            },
         ),] $($more)*)
     };
-    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $krate:literal,
+    (@keep [$($kept:tt)*] off $first:ident $(:: $rest:ident)*, $krate:literal, $name:literal,
         [$($os:literal),*], $essential:expr, $about:literal; $($more:tt)*) => {
         on_by_default!(@keep [$($kept)*] $($more)*)
     };
@@ -57,7 +60,7 @@ pub fn assert_stages_ordered<M>(plugins: impl Plugins<M>) {
 /// [`assert_stages_ordered`] on `plugins`.
 ///
 /// ```ignore
-/// rig_defaults_test_support::stages_ordered_test!(PinnedNotesPlugin);
+/// rig_defaults_test_support::stages_ordered_test!(ConfirmShellPlugin);
 /// ```
 #[macro_export]
 macro_rules! stages_ordered_test {

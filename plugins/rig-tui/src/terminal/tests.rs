@@ -5,7 +5,7 @@ use bevy_app::prelude::*;
 use ratatui::{TerminalOptions, Viewport};
 
 use super::*;
-use crate::tests::{scratch, view_app};
+use crate::tests::{need, need_ok, scratch, view_app};
 
 #[cfg(unix)]
 #[test]
@@ -100,9 +100,7 @@ fn tui_on(path: &PathBuf) -> Option<Tui> {
 fn a_terminal_write_sent_on_the_way_out_is_written() {
     let (mut app, _) = view_app();
     let path = scratch("exit-write").join("screen");
-    let tui = tui_on(&path);
-    assert!(tui.is_some());
-    let Some(tui) = tui else { return };
+    let tui = need!(tui_on(&path));
     app.insert_resource(tui).add_systems(
         Last,
         (|mut writes: MessageWriter<TerminalWrite>| {
@@ -195,9 +193,7 @@ impl ratatui::backend::Backend for Probe {
 /// the frame drawn before.
 #[test]
 fn taking_the_screen_asks_nothing_and_the_next_frame_is_whole() {
-    let terminal = Terminal::new(Probe::default());
-    assert!(terminal.is_ok());
-    let Ok(mut terminal) = terminal else { return };
+    let mut terminal = need_ok!(Terminal::new(Probe::default()));
     let frame = |terminal: &mut Terminal<Probe>| {
         let drawn = terminal.draw(|frame| {
             frame.render_widget(ratatui::widgets::Paragraph::new("rig"), frame.area());
@@ -221,9 +217,7 @@ fn taking_the_screen_asks_nothing_and_the_next_frame_is_whole() {
 #[cfg(not(windows))]
 #[test]
 fn taking_the_screen_asks_for_the_mouse_but_not_its_motion() {
-    let terminal = Terminal::new(Probe::default());
-    assert!(terminal.is_ok());
-    let Ok(mut terminal) = terminal else { return };
+    let mut terminal = need_ok!(Terminal::new(Probe::default()));
     assert!(take_screen(&mut terminal, false).is_ok());
     let written = String::from_utf8_lossy(&terminal.backend().written).into_owned();
     assert!(written.contains("\x1b[?1002h"), "{written:?}");

@@ -16,16 +16,14 @@ use std::task::{Context, Poll, Waker};
 
 use rig_core::wasm_compat::WasmCompatSend;
 
-use crate::SessionError;
-
-/// Why a log write wrote nothing.
+/// Why a log write failed.
 #[derive(Debug, thiserror::Error)]
 pub enum LogWriteError {
     /// The log is not the `len` bytes the writer read: another writer
     /// changed it. Nothing was written.
     #[error("the log changed since it was read")]
     Changed,
-    /// The store failed.
+    /// The store failed. Some or all of the bytes may have been written.
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -92,6 +90,17 @@ pub trait Store: Files {
     /// stopped session.
     fn append_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError>;
 
+    /// Whether an I/O error just returned by this store's [`Self::append_log`]
+    /// certifies that no bytes were appended and a later conditional append
+    /// is safe. [`crate::Writer`] may then queue more records and retry at
+    /// the same length. The default stops logging. An error kind alone is
+    /// not proof, nor is a later read outside the write's critical section.
+    /// A wrapper writing to multiple stores must not forward one store's
+    /// guarantee if another wrote any bytes or its outcome is unknown.
+    fn retryable_append(&self, _error: &io::Error) -> bool {
+        false
+    }
+
     /// Replaces the log `name` with `bytes`, under the condition
     /// [`Self::append_log`] has, atomically and durably: a reader, and a
     /// crash or power loss, leave the old log or the new, never a part of
@@ -104,109 +113,84 @@ pub trait Store: Files {
     fn destroy(&self) -> io::Result<()>;
 }
 
-/// A session's storage reached asynchronously: the part of [`Store`] that
-/// [`load_async`](crate::load_async) and [`save_async`](crate::save_async)
-/// use, for a store behind a network or a JavaScript promise. Every
-/// [`Store`] is one, its calls done when made: a local store pays no thread
-/// hop and no allocation for it. A type that implements [`Store`] gets this
-/// from it and cannot have its own (the two impls would overlap): wrap it
-/// in a type of your own instead.
-///
-/// Each method keeps [`Store`]'s contract. A name is checked by
-/// [`check_name`] (a log name is one part) and may come from a log's
-/// content, so a store refuses one that does not pass. The two log writes
-/// check the log's length and write in one step, such as a conditional
-/// `UPDATE … WHERE octet_length(bytes) = $len` or one IndexedDB
-/// `readwrite` transaction, never a read followed by a write. An append
-/// adds its bytes whole, or at worst leaves a cut last line, which the next
-/// save sets aside: [`save_async`](crate::save_async) writes one turn with
-/// one append, so a cancelled or failed save never stores part of one.
-/// [`io::ErrorKind::NotFound`] means there is no such log or file.
-///
-/// Its futures are `Send` natively, and on browser wasm neither they nor
-/// the store need be. A holder that shares the store, such as an agent,
-/// asks for `WasmCompatSend + WasmCompatSync` itself. An async store that
-/// is shared is `Clone` over an inner `Arc`: `Arc<S>` is an `AsyncStore`
-/// only when `S` is a [`Store`].
-pub trait AsyncStore {
-    /// The whole log `name`.
-    fn read_log_async(
-        &self,
-        name: &str,
-    ) -> impl Future<Output = io::Result<Vec<u8>>> + WasmCompatSend;
+/// Declares [`AsyncStore`] and its eager [`Store`] adapter from one list of
+/// method signatures.
+macro_rules! async_store {
+    (
+        $(#[$trait_meta:meta])*
+        pub trait AsyncStore {
+            $(
+                $(#[$meta:meta])*
+                fn $async:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $sync:ident;
+            )*
+        }
+    ) => {
+        $(#[$trait_meta])*
+        pub trait AsyncStore {
+            $(
+                $(#[$meta])*
+                fn $async(&self, $($arg: $ty),*) -> impl Future<Output = $ret> + WasmCompatSend;
+            )*
+        }
 
-    /// Appends `bytes` to the log `name` if it is `len` bytes long now
-    /// ([`Store::append_log`]).
-    fn append_log_async(
-        &self,
-        name: &str,
-        len: u64,
-        bytes: &[u8],
-    ) -> impl Future<Output = Result<(), LogWriteError>> + WasmCompatSend;
-
-    /// Replaces the log `name` with `bytes` if it is `len` bytes long now,
-    /// atomically and durably ([`Store::replace_log`]).
-    fn replace_log_async(
-        &self,
-        name: &str,
-        len: u64,
-        bytes: &[u8],
-    ) -> impl Future<Output = Result<(), LogWriteError>> + WasmCompatSend;
-
-    /// The file `name`.
-    fn read_file_async(
-        &self,
-        name: &str,
-    ) -> impl Future<Output = io::Result<Vec<u8>>> + WasmCompatSend;
-
-    /// Replaces the file `name` with `bytes`, atomically.
-    fn write_file_async(
-        &self,
-        name: &str,
-        bytes: &[u8],
-    ) -> impl Future<Output = io::Result<()>> + WasmCompatSend;
+        /// A local store's calls, done when made.
+        impl<S: Store + ?Sized> AsyncStore for S {
+            $(
+                fn $async(&self, $($arg: $ty),*) -> impl Future<Output = $ret> + WasmCompatSend {
+                    ready(self.$sync($($arg),*))
+                }
+            )*
+        }
+    };
 }
 
-/// A local store's calls, done when made.
-impl<S: Store + ?Sized> AsyncStore for S {
-    fn read_log_async(
-        &self,
-        name: &str,
-    ) -> impl Future<Output = io::Result<Vec<u8>>> + WasmCompatSend {
-        ready(self.read_log(name))
-    }
-
-    fn append_log_async(
-        &self,
-        name: &str,
-        len: u64,
-        bytes: &[u8],
-    ) -> impl Future<Output = Result<(), LogWriteError>> + WasmCompatSend {
-        ready(self.append_log(name, len, bytes))
-    }
-
-    fn replace_log_async(
-        &self,
-        name: &str,
-        len: u64,
-        bytes: &[u8],
-    ) -> impl Future<Output = Result<(), LogWriteError>> + WasmCompatSend {
-        ready(self.replace_log(name, len, bytes))
-    }
-
-    fn read_file_async(
-        &self,
-        name: &str,
-    ) -> impl Future<Output = io::Result<Vec<u8>>> + WasmCompatSend {
-        ready(self.read_file(name))
-    }
-
-    fn write_file_async(
-        &self,
-        name: &str,
-        bytes: &[u8],
-    ) -> impl Future<Output = io::Result<()>> + WasmCompatSend {
-        ready(self.write_file(name, bytes))
+async_store! {
+    /// A session's storage reached asynchronously: the part of [`Store`] that
+    /// [`load_async`](crate::load_async) and [`save_async`](crate::save_async)
+    /// use, for a store behind a network or a JavaScript promise. Every
+    /// [`Store`] is one, its calls done when made: a local store pays no thread
+    /// hop and no allocation for it. A type that implements [`Store`] gets this
+    /// from it and cannot have its own (the two impls would overlap): wrap it
+    /// in a type of your own instead.
+    ///
+    /// Each method keeps [`Store`]'s contract. A name is checked by
+    /// [`check_name`] (a log name is one part) and may come from a log's
+    /// content, so a store refuses one that does not pass. The two log writes
+    /// check the log's length and write in one step, such as a conditional
+    /// `UPDATE … WHERE octet_length(bytes) = $len` or one IndexedDB
+    /// `readwrite` transaction, never a read followed by a write. A failed or
+    /// cancelled append may leave complete records and a cut last line. The
+    /// next save sets the cut line aside, not the complete records.
+    /// [`io::ErrorKind::NotFound`] means there is no such log or file.
+    ///
+    /// Its futures are `Send` natively, and on browser wasm neither they nor
+    /// the store need be. A holder that shares the store, such as an agent,
+    /// asks for `WasmCompatSend + WasmCompatSync` itself. An async store that
+    /// is shared is `Clone` over an inner `Arc`: `Arc<S>` is an `AsyncStore`
+    /// only when `S` is a [`Store`].
+    pub trait AsyncStore {
+        /// The names of the logs, in no particular order.
+        fn logs_async() -> io::Result<Vec<String>> => logs;
+        /// The names of the files, in no particular order.
+        fn files_async() -> io::Result<Vec<String>> => files;
+        /// Adds `bytes` to the file `name`, creating the file if absent.
+        fn append_file_async(name: &str, bytes: &[u8]) -> io::Result<()> => append_file;
+        /// Removes the file `name`, succeeding also when it is absent.
+        fn remove_file_async(name: &str) -> io::Result<()> => remove_file;
+        /// The whole log `name`.
+        fn read_log_async(name: &str) -> io::Result<Vec<u8>> => read_log;
+        /// Appends `bytes` to the log `name` if it is `len` bytes long now
+        /// ([`Store::append_log`]).
+        fn append_log_async(name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError>
+            => append_log;
+        /// Replaces the log `name` with `bytes` if it is `len` bytes long now,
+        /// atomically and durably ([`Store::replace_log`]).
+        fn replace_log_async(name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError>
+            => replace_log;
+        /// The file `name`.
+        fn read_file_async(name: &str) -> io::Result<Vec<u8>> => read_file;
+        /// Replaces the file `name` with `bytes`, atomically.
+        fn write_file_async(name: &str, bytes: &[u8]) -> io::Result<()> => write_file;
     }
 }
 
@@ -249,6 +233,10 @@ macro_rules! forward {
                 (**self).append_log(name, len, bytes)
             }
 
+            fn retryable_append(&self, error: &io::Error) -> bool {
+                (**self).retryable_append(error)
+            }
+
             fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
                 (**self).replace_log(name, len, bytes)
             }
@@ -265,9 +253,7 @@ forward!(Arc, Box);
 /// The output of `work`, polled once. A [`Store`]'s calls through
 /// [`AsyncStore`] are done when made, so its saves finish on the first
 /// poll: the synchronous API runs the one asynchronous implementation.
-pub(crate) fn now<T>(
-    work: impl Future<Output = Result<T, SessionError>>,
-) -> Result<T, SessionError> {
+pub(crate) fn now<T, E: From<io::Error>>(work: impl Future<Output = Result<T, E>>) -> Result<T, E> {
     match pin!(work).poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(output) => output,
         Poll::Pending => Err(io::Error::other("a local store's call did not finish").into()),
@@ -317,6 +303,32 @@ pub fn check_log_name(name: &str) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
     }
     Ok(())
+}
+
+/// What a database store writes before each name of the session `id`, so
+/// many sessions share its tables. No name a store takes holds a backslash,
+/// so none falls in another session's keys.
+///
+/// ```
+/// use rig_memory::session_prefix;
+///
+/// assert_eq!(session_prefix("s1").unwrap(), r"\s1/");
+/// assert!(session_prefix("a/b").is_err());
+/// assert!(session_prefix("s\0").is_err());
+/// ```
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidInput`] when `id` is not a log name
+/// ([`check_log_name`]) or contains NUL.
+pub fn session_prefix(id: impl Into<String>) -> io::Result<String> {
+    let id = id.into();
+    check_log_name(&id)?;
+    if id.contains('\0') {
+        let why = format!("NUL in session ID {id:?}");
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, why));
+    }
+    Ok(format!("\\{id}/"))
 }
 
 /// The longest name, in bytes, [`check_new_log_name`] allows: with its
@@ -379,7 +391,40 @@ struct Memory {
     files: BTreeMap<String, Vec<u8>>,
 }
 
+impl Memory {
+    /// A failed length check must not even create an empty log.
+    fn log(&mut self, name: &str, len: u64) -> Result<&mut Vec<u8>, LogWriteError> {
+        check_log_name(name)?;
+        if self.logs.get(name).map_or(0, Vec::len) as u64 != len {
+            return Err(LogWriteError::Changed);
+        }
+        Ok(self.logs.entry(name.to_owned()).or_default())
+    }
+}
+
 impl MemoryStore {
+    /// Check all listed items before decoding, even files outside the projection.
+    pub(crate) async fn hydrate(
+        remote: &(impl AsyncStore + ?Sized),
+        keep: impl Fn(&str) -> bool,
+    ) -> io::Result<Self> {
+        let mut memory = Memory::default();
+        for name in remote.logs_async().await? {
+            let bytes = remote.read_log_async(&name).await?;
+            *memory.log(&name, 0)? = bytes.into_boxed_slice().into_vec();
+        }
+        for name in remote.files_async().await? {
+            let bytes = remote.read_file_async(&name).await?;
+            check_name(&name)?;
+            if keep(&name) {
+                memory
+                    .files
+                    .insert(name, bytes.into_boxed_slice().into_vec());
+            }
+        }
+        Ok(Self(Arc::new(Mutex::new(memory))))
+    }
+
     fn memory(&self) -> MutexGuard<'_, Memory> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -431,23 +476,14 @@ impl Store for MemoryStore {
     }
 
     fn append_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
-        check_log_name(name)?;
-        let mut memory = self.memory();
-        if memory.logs.get(name).map_or(0, Vec::len) as u64 != len {
-            return Err(LogWriteError::Changed);
-        }
-        let log = memory.logs.entry(name.to_owned()).or_default();
-        log.extend_from_slice(bytes);
+        self.memory().log(name, len)?.extend_from_slice(bytes);
         Ok(())
     }
 
     fn replace_log(&self, name: &str, len: u64, bytes: &[u8]) -> Result<(), LogWriteError> {
-        check_log_name(name)?;
         let mut memory = self.memory();
-        if memory.logs.get(name).map_or(0, Vec::len) as u64 != len {
-            return Err(LogWriteError::Changed);
-        }
-        memory.logs.insert(name.to_owned(), bytes.to_vec());
+        let log = memory.log(name, len)?;
+        *log = bytes.to_vec();
         Ok(())
     }
 
@@ -487,3 +523,6 @@ impl Files for PluginFiles {
         Ok(within.collect())
     }
 }
+
+#[cfg(test)]
+mod tests;

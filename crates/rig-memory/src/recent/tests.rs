@@ -5,7 +5,7 @@ use rig_core::message::{
 };
 
 use super::{LastMessages, TokenBudget, view};
-use crate::{HeuristicTokenCounter, TokenCounter};
+use crate::message_estimate;
 
 fn call(id: &str) -> Message {
     let function = ToolFunction::new(ToolName::new("t").expect("a name"), serde_json::json!({}));
@@ -49,10 +49,9 @@ fn a_view_never_keeps_a_result_without_its_call() {
     // A rule that keeps the call keeps the result.
     assert_eq!(view(&history, &LastMessages(5)), &history[1..]);
     // A budget cuts the same way.
-    let counter = HeuristicTokenCounter::default();
     let newest: usize = history[2..]
         .iter()
-        .map(|message| counter.count(message))
+        .map(|message| message_estimate(message))
         .sum();
     let budget = TokenBudget::new(newest);
     assert_eq!(view(&history, &budget), &history[4..]);

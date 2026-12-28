@@ -193,195 +193,159 @@ fn the_mode_decides_whether_the_body_asks_for_a_stream() {
     );
 }
 
-/// `[DONE]` before any finish reason fails the turn, as pi's
-/// `openai-completions` throws: the provider never said the turn ended.
-#[tokio::test]
-async fn the_done_sentinel_without_a_finish_fails() {
-    const BODY: &str = concat!(
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",",
-        "\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
-        "data: [DONE]\n\n",
-    );
-    let bound = crate::driver::Model::new(
-        wire(),
-        MockStreamingClient {
-            sse_bytes: Bytes::from_static(BODY.as_bytes()),
-        },
-    );
-    let mut response = bound.stream(prompt("hi")).expect("the stream opens");
-    while response.next().await.is_some() {}
-    let error = response
-        .finish()
-        .await
-        .expect_err("a stream the provider never finished has no response");
-    assert!(matches!(error, ProviderError::Truncated), "{error:?}");
+async fn drain_stream(
+    wire: Chat,
+    sse_bytes: Bytes,
+) -> (
+    Vec<ProviderError>,
+    Result<crate::completion::CompletionResponse, ProviderError>,
+) {
+    let mut response = crate::driver::Model::new(wire, MockStreamingClient { sse_bytes })
+        .stream(prompt("hi"))
+        .expect("the stream opens");
+    let mut errors = Vec::new();
+    while let Some(item) = response.next().await {
+        if let Err(error) = item {
+            errors.push(error);
+        }
+    }
+    (errors, response.finish().await)
 }
 
-/// Drive `body` through a gateway whose quirks end a `[DONE]` stream that
-/// names no finish reason.
-async fn lenient_stream(
-    body: &'static str,
-) -> Result<crate::completion::CompletionResponse, ProviderError> {
+fn lenient_chat() -> Chat {
     use crate::providers::openai::wire::{Dialect, Quirks};
-
-    // Built at run time: the quirk is a `const fn` callers use in constants.
     let dialect = Dialect::gateway("acme", "https://api.acme.test/v1", "ACME_API_KEY")
         .with_quirks(Quirks::openai().done_without_finish_reason());
-    let bound = crate::driver::Model::new(
-        OpenAIConfig::new("k").with_dialect(&dialect).chat("m"),
-        MockStreamingClient {
-            sse_bytes: Bytes::from_static(body.as_bytes()),
-        },
-    );
-    let mut response = bound.stream(prompt("hi")).expect("the stream opens");
-    while response.next().await.is_some() {}
-    response.finish().await
+    OpenAIConfig::new("k").with_dialect(&dialect).chat("m")
 }
 
-/// With the quirk, `[DONE]` ends a text turn that named no reason as a
-/// stop, as pi's `compat.supportsFinishReason: false` does.
+const HI_CHUNK: &str = "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n";
+
 #[tokio::test]
-async fn the_done_quirk_ends_a_text_turn_as_a_stop() {
-    const BODY: &str = concat!(
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",",
-        "\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"complete answer\"},",
-        "\"finish_reason\":null}]}\n\n",
+async fn the_done_sentinel_without_a_finish_fails() {
+    let (_, res) = drain_stream(wire(), Bytes::from(format!("{HI_CHUNK}data: [DONE]\n\n"))).await;
+    assert!(matches!(res, Err(ProviderError::Truncated)));
+}
+
+/// A stream may go on after its finish reason, so where a server always sends
+/// `[DONE]` a dialect can ask for it: a stream that stops before is cut.
+#[tokio::test]
+async fn a_dialect_can_require_the_done_sentinel() {
+    use crate::providers::openai::wire::{Dialect, Quirks};
+    const FINISH: &str = "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    const USAGE: &str = "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n";
+    let strict = || {
+        let dialect = Dialect::gateway("acme", "https://api.acme.test/v1", "ACME_API_KEY")
+            .with_quirks(Quirks::openai().requiring_done());
+        OpenAIConfig::new("k").with_dialect(&dialect).chat("m")
+    };
+    for (sent, ends) in [
+        (format!("{HI_CHUNK}{FINISH}"), false),
+        (format!("{HI_CHUNK}{FINISH}{USAGE}"), false),
+        (format!("{HI_CHUNK}{FINISH}{USAGE}data: [DONE]\n\n"), true),
+    ] {
+        let (_, lenient) = drain_stream(wire(), Bytes::from(sent.clone())).await;
+        assert_eq!(lenient.expect("ends at its reason").text(), "hi");
+        match drain_stream(strict(), Bytes::from(sent)).await.1 {
+            Ok(reply) => assert!(ends && reply.usage.total_tokens == Some(7), "{reply:?}"),
+            Err(error) => assert!(!ends && matches!(error, ProviderError::Truncated)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn done_sentinel_and_lenient_quirk_stream_behavior() {
+    const TEXT_DONE: &str = concat!(
+        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"complete answer\"},\"finish_reason\":null}]}\n\n",
         "data: [DONE]\n\n",
     );
-    let response = lenient_stream(BODY)
-        .await
-        .expect("the quirk ends the turn at the sentinel");
-    assert_eq!(response.finish_reason(), Some(FinishReason::Stop));
+    const CALL_DONE: &str = concat!(
+        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\"\"}}]}}]}\n\n",
+        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\":\\\"README.md\\\"}\"}}]}}]}\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    let (_, text_res) =
+        drain_stream(lenient_chat(), Bytes::from_static(TEXT_DONE.as_bytes())).await;
+    let text_res = text_res.expect("text completes");
+    assert_eq!(text_res.finish_reason(), Some(FinishReason::Stop));
     assert_eq!(
-        canonical(&response.choice),
+        canonical(&text_res.choice),
         vec![AssistantContent::text("complete answer")]
     );
-}
 
-/// With the quirk, a turn holding a tool call ends as a tool call, and the
-/// call is delivered whole.
-#[tokio::test]
-async fn the_done_quirk_ends_a_tool_call_turn_as_tool_calls() {
-    const BODY: &str = concat!(
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",",
-        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
-        "\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\"\"}}]}}]}\n\n",
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",\"model\":\"m\",",
-        "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,",
-        "\"function\":{\"arguments\":\":\\\"README.md\\\"}\"}}]}}]}\n\n",
-        "data: [DONE]\n\n",
-    );
-    let response = lenient_stream(BODY)
-        .await
-        .expect("the quirk ends the turn at the sentinel");
-    assert_eq!(response.finish_reason(), Some(FinishReason::ToolCalls));
-    let [AssistantContent::ToolCall(call)] = response.choice.as_slice() else {
-        panic!("the turn is one tool call: {:?}", response.choice);
+    let (_, call_res) =
+        drain_stream(lenient_chat(), Bytes::from_static(CALL_DONE.as_bytes())).await;
+    let call_res = call_res.expect("tool call completes");
+    assert_eq!(call_res.finish_reason(), Some(FinishReason::ToolCalls));
+    let [AssistantContent::ToolCall(call)] = call_res.choice.as_slice() else {
+        panic!("expected one tool call: {:?}", call_res.choice);
     };
-    assert_eq!(call.function.name, "read");
     assert_eq!(
-        call.function.arguments_value(),
-        serde_json::json!({"path": "README.md"})
+        (call.function.name.as_str(), call.function.arguments_value()),
+        ("read", serde_json::json!({"path": "README.md"}))
     );
-}
 
-/// The quirk never turns an empty stream into an answer: `[DONE]` with no
-/// chunk before it, or only frames the wire does not model, is truncated.
-#[tokio::test]
-async fn the_done_quirk_still_fails_a_stream_with_no_chunk() {
-    for body in ["data: [DONE]\n\n", "data: \"noise\"\n\ndata: [DONE]\n\n"] {
-        let error = lenient_stream(body)
-            .await
-            .expect_err("a stream with no chunk has no response");
+    for body in [
+        "data: [DONE]\n\n",
+        "data: \"noise\"\n\ndata: [DONE]\n\n",
+        HI_CHUNK,
+    ] {
+        let (_, err) = drain_stream(lenient_chat(), Bytes::from_static(body.as_bytes())).await;
         assert!(
-            matches!(error, ProviderError::Truncated),
-            "{body}: {error:?}"
+            matches!(err, Err(ProviderError::Truncated)),
+            "{body}: {err:?}"
         );
     }
 }
 
-/// The quirk reads only the sentinel: a stream that stops without `[DONE]`
-/// or a finish reason was still cut short.
 #[tokio::test]
-async fn the_done_quirk_does_not_end_a_stream_without_the_sentinel() {
-    const BODY: &str = concat!(
-        "data: {\"object\":\"chat.completion.chunk\",\"id\":\"chatcmpl-1\",",
-        "\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n",
-    );
-    let error = lenient_stream(BODY)
-        .await
-        .expect_err("a stream cut before the sentinel has no response");
-    assert!(matches!(error, ProviderError::Truncated), "{error:?}");
-}
-
-/// The wire's in-band error envelope arrives with a 200 status, so only the
-/// decoder can see it: it must fail the turn rather than read as a chunk.
-#[tokio::test]
-async fn an_in_band_error_envelope_fails_the_turn() {
-    const BODY: &str =
+async fn in_band_error_envelopes_fail_log_on_take_and_classify_status_codes() {
+    const RATE_LIMITED: &str =
         "data: {\"error\":{\"message\":\"rate limited\"},\"choices\":[]}\n\ndata: [DONE]\n\n";
-    let bound = crate::driver::Model::new(
-        wire(),
-        MockStreamingClient {
-            sse_bytes: Bytes::from_static(BODY.as_bytes()),
-        },
-    );
-    let mut response = bound.stream(prompt("hi")).expect("the stream opens");
-    let mut errors = Vec::new();
-    while let Some(item) = response.next().await {
-        if let Err(error) = item {
-            errors.push(error.to_string());
-        }
-    }
-    assert_eq!(errors.len(), 1, "one terminal failure: {errors:?}");
+    let (errors, finish) = drain_stream(wire(), Bytes::from_static(RATE_LIMITED.as_bytes())).await;
+    assert_eq!(errors.len(), 1);
     assert!(
-        errors[0].contains("rate limited"),
-        "the provider's message survives: {errors:?}"
+        !errors[0].to_string().contains("rate limited")
+            && errors[0]
+                .provider_response_body()
+                .is_some_and(|body| body.contains("rate limited"))
     );
-    // A failed turn has nothing to fold.
-    assert!(response.finish().await.is_err());
-}
+    assert!(finish.is_err());
 
-/// An in-band envelope whose numeric `code` is an HTTP status (OpenRouter
-/// and other compatible gateways send `{"error":{"code":429}}` on a 200
-/// stream) gets the verdict and code that status gets, as Gemini's stream
-/// already does.
-///
-/// Not a cassette test: a gateway rate limit or upstream failure is a
-/// transient condition that cannot be recorded on demand, and the defect
-/// is the verdict the envelope gets, which a hand-written frame pins
-/// exactly.
-#[tokio::test]
-async fn an_in_band_envelope_with_a_status_code_is_classified_by_it() -> anyhow::Result<()> {
+    let capture = crate::test_utils::TraceCapture::default();
+    let _logged = tracing::subscriber::set_default(capture.subscriber());
+    let envelope = serde_json::json!({"error": {"message": "rate limited"}, "choices": []});
+    assert!(matches!(
+        ChatDecoder::new(wire().provider.dialect.quirks).classify(frame(&envelope)),
+        WireEvent::Known(ChatEvent::Failure(_))
+    ));
+    assert!(capture.warnings().is_empty());
+    let (errors, _) = drain_stream(
+        wire(),
+        Bytes::from_static(b"data: {\"error\":{\"message\":\"rate limited\"},\"choices\":[]}\n\n"),
+    )
+    .await;
+    let warnings = capture.warnings();
+    assert_eq!((errors.len(), warnings.len()), (1, 1), "{warnings:?}");
+    assert!(
+        warnings
+            .iter()
+            .all(|w| w.contains("provider_response (final)") && !w.contains("rate limited"))
+    );
+
     for code in [429_u16, 502] {
         let body = format!(
             "data: {{\"error\":{{\"code\":{code},\"message\":\"upstream\"}}}}\n\ndata: [DONE]\n\n"
         );
-        let bound = crate::driver::Model::new(
-            wire(),
-            MockStreamingClient {
-                sse_bytes: Bytes::from(body),
-            },
-        );
-        let mut response = bound.stream(prompt("hi"))?;
-        let mut errors = Vec::new();
-        while let Some(item) = response.next().await {
-            if let Err(error) = item {
-                errors.push(error);
-            }
-        }
-        anyhow::ensure!(errors.len() == 1, "one terminal failure: {errors:?}");
+        let (errors, _) = drain_stream(wire(), Bytes::from(body)).await;
+        assert_eq!(errors.len(), 1);
         let report = errors[0].report();
-        anyhow::ensure!(
-            report.retryable,
-            "code {code} must be retryable: {report:?}"
-        );
-        anyhow::ensure!(
-            report.code.as_deref() == Some(code.to_string().as_str()),
-            "code {code} must be reported: {report:?}"
+        assert!(
+            report.retryable && report.code.as_deref() == Some(code.to_string().as_str()),
+            "{report:?}"
         );
     }
-    Ok(())
 }
 
 /// OpenRouter takes no provider file id, so the adapter leaves a placeholder
@@ -792,6 +756,17 @@ fn foreign_call_ids_are_normalized_the_way_pi_does() {
         ),
         "call_abcdefghijklmnopqrstuvwxyz_7gi8bx11"
     );
+    let normalize = |id: &str| openai.normalize_tool_call_id(id, openai.model(), None);
+    assert_eq!(normalize("|"), "");
+    assert_eq!(normalize("café|"), "caf_");
+    assert_eq!(normalize("|π|i"), "___i");
+    let prefix = "a".repeat(38);
+    assert_eq!(normalize(&format!("{prefix}|π")), format!("{prefix}__"));
+    let long = format!("{prefix}|πx");
+    let hashed = normalize(&long);
+    assert_eq!(hashed.len(), 40);
+    assert!(hashed.starts_with(&"a".repeat(31)));
+    assert_ne!(hashed, normalize(&format!("{prefix}|πy")));
     // Any other dialect keeps the id.
     let deepseek = OpenAIConfig::new("k")
         .with_dialect(&super::super::DEEPSEEK)
@@ -938,7 +913,7 @@ fn a_whole_reply_without_a_choice_or_its_message_fails() {
         let decoded =
             crate::test_utils::history::decode(&wire(), crate::wire::Mode::Unary, [whole]);
         assert!(
-            matches!(&decoded, Err(ProviderError::Response(message)) if message.contains(says)),
+            matches!(&decoded, Err(ProviderError::Response(message)) if message.detail.contains(says)),
             "{decoded:?}"
         );
     }
@@ -976,5 +951,70 @@ fn chat_forces_one_named_tool_at_most() {
     let choice = crate::message::ToolChoice::Specific {
         function_names: names.to_vec(),
     };
-    assert!(tool_choice_value(choice).is_err());
+    assert!(Route::Chat.tool_choice(&choice).is_err());
+}
+
+/// Mistral's Voxtral models report audio beside `prompt_tokens`, so the
+/// input count is the sum; a text turn's detail block is unaffected. The
+/// numbers are a live Voxtral turn's, quoted verbatim.
+#[test]
+fn usage_counts_audio_tokens_reported_beside_the_prompt_as_input() {
+    let voxtral = normalized_usage(
+        &serde_json::json!({
+            "prompt_audio_seconds": 0,
+            "prompt_tokens": 6,
+            "completion_tokens": 2,
+            "total_tokens": 383,
+            "prompt_tokens_details": {"cached_tokens": 0, "audio_tokens": 375}
+        }),
+        &Quirks::openai(),
+    );
+    assert_eq!(voxtral.input_tokens, Some(381));
+    assert_eq!(voxtral.output_tokens, Some(2));
+    assert_eq!(voxtral.total_tokens, Some(381 + 2));
+
+    let text = normalized_usage(
+        &serde_json::json!({
+            "prompt_tokens": 19,
+            "completion_tokens": 2,
+            "total_tokens": 21,
+            "prompt_tokens_details": {"cached_tokens": 0}
+        }),
+        &Quirks::openai(),
+    );
+    assert_eq!(text.input_tokens, Some(19));
+}
+
+#[test]
+fn only_an_error_envelope_overrides_corrupt_chat_discriminators() {
+    let decoder = ChatDecoder::new(wire().provider.dialect.quirks);
+    let classify = |data: &str| decoder.classify(WireFrame::Text(data.to_owned()));
+    for data in [
+        r#"{ "error":"oops" }"#,
+        r#"{ "error":"oops", "choices":[] }"#,
+        r#"{ "error":"oops", "choices":null, "choices":[] }"#,
+    ] {
+        assert!(
+            matches!(classify(data), WireEvent::Known(ChatEvent::Failure(error))
+            if error.provider_response_body() == Some(data))
+        );
+    }
+    let populated = r#"{"error":"metadata","choices":null,"choices":[{}]}"#;
+    assert!(matches!(classify(populated), WireEvent::Corrupt(_)));
+}
+
+/// A padded `[DONE]` sentinel still classifies as `Done` rather than
+/// failing the completed reply as corrupt JSON.
+#[test]
+fn padded_done_sentinel_classifies_as_done() {
+    let decoder = ChatDecoder::default();
+    for frame in ["[DONE] ", " [DONE]", " [DONE] "] {
+        assert!(
+            matches!(
+                decoder.classify(crate::wire::WireFrame::Text(frame.into())),
+                crate::wire::WireEvent::Known(ChatEvent::Done)
+            ),
+            "expected Done for {frame:?}"
+        );
+    }
 }

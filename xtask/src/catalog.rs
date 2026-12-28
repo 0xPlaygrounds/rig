@@ -52,8 +52,8 @@ pub(crate) const USAGE: &str = "\
 /// The generated catalog, relative to the workspace root.
 const OUTPUT: &str = "crates/rig-core/src/catalog/models.json";
 /// When the models.dev data behind [`OUTPUT`] was read, relative to the
-/// workspace root: one RFC 3339 UTC time, which rig-core reads at compile
-/// time as `Catalog::generated_at`.
+/// workspace root: one RFC 3339 UTC time, which rig-core reads as
+/// `Catalog::generated_at`.
 const GENERATED_AT: &str = "crates/rig-core/src/catalog/generated_at";
 /// The reviewed facts, relative to the workspace root.
 const REVIEW: &str = "xtask/src/catalog/review.json";
@@ -154,11 +154,12 @@ const RIG_KEYS: [&str; 14] = [
 /// The row keys a row may pin, in the order `rig.pinned` lists them: the
 /// keys rig-core reads, with `limit` and `cost` by part, as a refresh
 /// replaces those part by part.
-const PINNABLE: [&str; 31] = [
+const PINNABLE: [&str; 34] = [
     "name",
     "description",
     "family",
     "type",
+    "canonical_model_id",
     "reasoning",
     "reasoning_options",
     "tool_call",
@@ -176,7 +177,9 @@ const PINNABLE: [&str; 31] = [
     "cost.cache_write",
     "cost.reasoning",
     "cost.input_audio",
+    "cost.cache_read_audio",
     "cost.output_audio",
+    "cost.session_per_minute",
     "cost.tiers",
     "cost.context_over_200k",
     "knowledge",
@@ -242,7 +245,16 @@ const REASONING_GATEWAYS: [(&str, &[&str]); 1] = [("openrouter", &["openai/", "x
 const GATEWAY_EFFORTS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
 
 /// The catalog: vendor, then model id, then the row.
-type Rows = BTreeMap<String, BTreeMap<String, Map<String, Value>>>;
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Rows {
+    vendors: BTreeMap<String, BTreeMap<String, Map<String, Value>>>,
+}
+
+impl Rows {
+    fn row(&self, vendor: &str, id: &str) -> Option<&Map<String, Value>> {
+        self.vendors.get(vendor)?.get(id)
+    }
+}
 
 /// Run `catalog <args>` from `root`.
 pub(crate) fn run(root: &Path, args: Vec<String>) -> Result<(), String> {
@@ -435,12 +447,12 @@ pub(crate) fn generate(models_dev: &Value, review: &Value) -> Result<Rows, Strin
     serve(&mut rows);
     translate_reasoning(&mut rows);
     for (origin, mirror) in MIRRORS {
-        if let Some(models) = rows.get(origin).cloned() {
-            rows.insert(mirror.to_owned(), models);
+        if let Some(models) = rows.vendors.get(origin).cloned() {
+            rows.vendors.insert(mirror.to_owned(), models);
         }
     }
     apply(&mut rows, &review)?;
-    rows.retain(|_, models| !models.is_empty());
+    rows.vendors.retain(|_, models| !models.is_empty());
     pin(&mut rows, &review);
     Ok(rows)
 }
@@ -448,7 +460,7 @@ pub(crate) fn generate(models_dev: &Value, review: &Value) -> Result<Rows, Strin
 /// The rows of the models.dev providers rig serves, under rig's vendor
 /// names, before the review.
 fn models_dev_rows(models_dev: &Value) -> Result<Rows, String> {
-    let mut rows = Rows::new();
+    let mut rows = Rows::default();
     let providers = models_dev.as_object().ok_or("models.dev: not an object")?;
     for (key, vendor) in KEYS {
         let Some(models) = providers
@@ -458,7 +470,7 @@ fn models_dev_rows(models_dev: &Value) -> Result<Rows, String> {
         else {
             continue;
         };
-        let section = rows.entry(vendor.to_owned()).or_default();
+        let section = rows.vendors.entry(vendor.to_owned()).or_default();
         for (id, row) in models {
             let npm = row.pointer("/provider/npm").and_then(Value::as_str);
             let elsewhere = OWN_APIS
@@ -495,10 +507,10 @@ fn pin(rows: &mut Rows, review: &Rows) {
             })
             .collect()
     };
-    for (vendor, models) in review {
+    for (vendor, models) in &review.vendors {
         for (id, reviewed) in models {
             let named = match reviewed.contains_key("from") {
-                true => rows.get(vendor).and_then(|models| models.get(id)),
+                true => rows.row(vendor, id),
                 false => Some(reviewed),
             };
             for key in named.map(paths).into_iter().flatten() {
@@ -507,7 +519,9 @@ fn pin(rows: &mut Rows, review: &Rows) {
         }
     }
     for (origin, vendor, keys) in SERVERS {
-        let (Some(origin_rows), Some(models)) = (rows.get(origin), rows.get(vendor)) else {
+        let (Some(origin_rows), Some(models)) =
+            (rows.vendors.get(origin), rows.vendors.get(vendor))
+        else {
             continue;
         };
         let prefix = format!("{origin}/");
@@ -526,7 +540,7 @@ fn pin(rows: &mut Rows, review: &Rows) {
         }
     }
     for (vendor, _) in REASONING_GATEWAYS {
-        for (id, row) in rows.get(vendor).into_iter().flatten() {
+        for (id, row) in rows.vendors.get(vendor).into_iter().flatten() {
             let lists_options = row
                 .get("reasoning_options")
                 .and_then(Value::as_array)
@@ -536,7 +550,7 @@ fn pin(rows: &mut Rows, review: &Rows) {
             }
         }
     }
-    for (vendor, models) in rows.iter_mut() {
+    for (vendor, models) in &mut rows.vendors {
         for (id, row) in models.iter_mut() {
             let keys = pins
                 .remove(&(vendor.clone(), id.clone()))
@@ -569,13 +583,13 @@ fn pin(rows: &mut Rows, review: &Rows) {
 /// The rows of a models.dev-shaped document: provider keys, each with a
 /// `models` object.
 fn read_rows(document: &Value) -> Result<Rows, String> {
-    let mut rows = Rows::new();
+    let mut rows = Rows::default();
     for (vendor, provider) in document.as_object().ok_or("not an object")? {
         let models = provider
             .get("models")
             .and_then(Value::as_object)
             .ok_or_else(|| format!("{vendor}: no `models` object"))?;
-        let section = rows.entry(vendor.clone()).or_default();
+        let section = rows.vendors.entry(vendor.clone()).or_default();
         for (id, row) in models {
             let row = row
                 .as_object()
@@ -590,18 +604,17 @@ fn read_rows(document: &Value) -> Result<Rows, String> {
 /// copies with `from` a row that copies another: sync lays copies once in
 /// review order, and the guard looks one copy back.
 fn validate_review(review: &Rows) -> Result<(), String> {
-    for (vendor, models) in review {
+    for (vendor, models) in &review.vendors {
         for (id, row) in models {
-            let from = row.get("from").and_then(Value::as_str);
-            let copied = from
-                .and_then(|from| from.split_once('/'))
-                .and_then(|(from_vendor, from_id)| review.get(from_vendor)?.get(from_id));
-            if let (Some(from), Some(copied)) = (from, copied)
-                && let Some(origin) = copied.get("from").and_then(Value::as_str)
+            let from = copies(row).map_err(|error| format!("{REVIEW}: {vendor}/{id}: {error}"))?;
+            if let Some((from_vendor, from_id)) = from
+                && let Some(origin) = review
+                    .row(from_vendor, from_id)
+                    .and_then(|row| row.get("from")?.as_str())
             {
                 return Err(format!(
-                    "{REVIEW}: {vendor}/{id}: `from` names {from}, which copies {origin}; name \
-                     that one"
+                    "{REVIEW}: {vendor}/{id}: `from` names {from_vendor}/{from_id}, which copies \
+                     {origin}; name that one"
                 ));
             }
             for key in row.keys() {
@@ -633,11 +646,13 @@ fn validate_review(review: &Rows) -> Result<(), String> {
 /// from another with `from`, or carries the facts itself.
 fn gone_from_models_dev(rows: &Rows, review: &Rows) -> Result<(), String> {
     let listed_vendor = |vendor: &str| KEYS.iter().any(|(_, ours)| *ours == vendor);
-    for (vendor, models) in review.iter().filter(|(vendor, _)| listed_vendor(vendor)) {
+    for (vendor, models) in review
+        .vendors
+        .iter()
+        .filter(|(vendor, _)| listed_vendor(vendor))
+    {
         for (id, reviewed) in models {
-            let listed = rows
-                .get(vendor)
-                .is_some_and(|models| models.contains_key(id));
+            let listed = rows.row(vendor, id).is_some();
             if !listed && !reviewed.contains_key("from") && !reviewed.contains_key("name") {
                 return Err(format!(
                     "{REVIEW}: {vendor}/{id}: models.dev no longer lists it; give the review its \
@@ -654,7 +669,7 @@ fn gone_from_models_dev(rows: &Rows, review: &Rows) -> Result<(), String> {
 /// `from` row starts from a reviewed one.
 fn apply(rows: &mut Rows, review: &Rows) -> Result<(), String> {
     let reviewed_rows = |copies: bool| {
-        review.iter().flat_map(move |(vendor, models)| {
+        review.vendors.iter().flat_map(move |(vendor, models)| {
             models
                 .iter()
                 .filter(move |(_, row)| row.contains_key("from") == copies)
@@ -662,37 +677,34 @@ fn apply(rows: &mut Rows, review: &Rows) -> Result<(), String> {
         })
     };
     for (vendor, id, reviewed) in reviewed_rows(false).chain(reviewed_rows(true)) {
-        {
-            let base = match reviewed.get("from").and_then(Value::as_str) {
-                Some(from) => {
-                    let (from_vendor, from_id) = from
-                        .split_once('/')
-                        .ok_or_else(|| format!("{vendor}/{id}: `from` is not vendor/id"))?;
-                    rows.get(from_vendor)
-                        .and_then(|models| models.get(from_id))
-                        .cloned()
-                        .ok_or_else(|| format!("{vendor}/{id}: no row {from} to start from"))?
-                }
-                None => rows
-                    .get(vendor)
-                    .and_then(|models| models.get(id))
-                    .cloned()
-                    .unwrap_or_default(),
-            };
-            let mut row = Value::Object(base);
-            let mut over = reviewed.clone();
-            for key in REVIEW_KEYS {
-                over.retain(|candidate, _| candidate != key);
+        let mut row = match copies(reviewed).map_err(|error| format!("{vendor}/{id}: {error}"))? {
+            Some((from_vendor, from_id)) => {
+                rows.row(from_vendor, from_id).cloned().ok_or_else(|| {
+                    format!("{vendor}/{id}: no row {from_vendor}/{from_id} to start from")
+                })?
             }
-            merge(&mut row, Value::Object(over));
-            if let Value::Object(row) = row {
-                rows.entry(vendor.clone())
-                    .or_default()
-                    .insert(id.clone(), row);
-            }
-        }
+            None => rows.row(vendor, id).cloned().unwrap_or_default(),
+        };
+        let mut over = reviewed.clone();
+        over.retain(|key, _| !REVIEW_KEYS.contains(&key.as_str()));
+        merge(&mut row, over);
+        rows.vendors
+            .entry(vendor.clone())
+            .or_default()
+            .insert(id.clone(), row);
     }
     Ok(())
+}
+
+/// The row a reviewed row copies with `from`, as `(vendor, id)`.
+fn copies(row: &Map<String, Value>) -> Result<Option<(&str, &str)>, String> {
+    row.get("from")
+        .map(|from| {
+            from.as_str()
+                .and_then(|from| from.split_once('/'))
+                .ok_or_else(|| format!("`from` is not \"vendor/id\": {from}"))
+        })
+        .transpose()
 }
 
 /// Give each row of a [`SERVERS`] vendor whose `canonical_model_id` is
@@ -701,10 +713,10 @@ fn apply(rows: &mut Rows, review: &Rows) -> Result<(), String> {
 /// the longest listed id it extends with `-20` and a year.
 fn serve(rows: &mut Rows) {
     for (origin, vendor, keys) in SERVERS {
-        let Some(origin_rows) = rows.get(origin).cloned() else {
+        let Some(origin_rows) = rows.vendors.get(origin).cloned() else {
             continue;
         };
-        let Some(models) = rows.get_mut(vendor) else {
+        let Some(models) = rows.vendors.get_mut(vendor) else {
             continue;
         };
         let prefix = format!("{origin}/");
@@ -749,7 +761,7 @@ fn serve(rows: &mut Rows) {
 /// off stays as listed. A row that lists no options stays unknown.
 fn translate_reasoning(rows: &mut Rows) {
     for (vendor, effort_only) in REASONING_GATEWAYS {
-        let Some(models) = rows.get_mut(vendor) else {
+        let Some(models) = rows.vendors.get_mut(vendor) else {
             continue;
         };
         for (id, row) in models.iter_mut() {
@@ -854,6 +866,7 @@ const RATE_KEYS: &[&str] = &[
     "cache_write",
     "reasoning",
     "input_audio",
+    "cache_read_audio",
     "output_audio",
 ];
 
@@ -873,7 +886,9 @@ fn nested_keys(at: &str) -> Option<&'static [&'static str]> {
             "cache_write",
             "reasoning",
             "input_audio",
+            "cache_read_audio",
             "output_audio",
+            "session_per_minute",
             "tiers",
             "context_over_200k",
         ]),
@@ -885,6 +900,7 @@ fn nested_keys(at: &str) -> Option<&'static [&'static str]> {
             "cache_write",
             "reasoning",
             "input_audio",
+            "cache_read_audio",
             "output_audio",
             "tier",
         ]),
@@ -903,7 +919,7 @@ fn nested_keys(at: &str) -> Option<&'static [&'static str]> {
 /// ones by their path.
 fn unread_keys(rows: &Rows) -> Vec<String> {
     let mut unread = Vec::new();
-    for row in rows.values().flat_map(BTreeMap::values) {
+    for row in rows.vendors.values().flat_map(BTreeMap::values) {
         for (key, value) in row {
             match ROW_KEYS.contains(&key.as_str()) {
                 true => unread_below(value, key, &mut unread),
@@ -943,19 +959,14 @@ fn unread_below(value: &Value, at: &str, unread: &mut Vec<String>) {
 
 /// Deep-merge `over` into `base`: objects key by key, anything else
 /// replaces.
-fn merge(base: &mut Value, over: Value) {
-    match (base, over) {
-        (Value::Object(base), Value::Object(over)) => {
-            for (key, value) in over {
-                match base.get_mut(&key) {
-                    Some(slot) => merge(slot, value),
-                    None => {
-                        base.insert(key, value);
-                    }
-                }
+fn merge(base: &mut Map<String, Value>, over: Map<String, Value>) {
+    for (key, value) in over {
+        match (base.get_mut(&key), value) {
+            (Some(Value::Object(slot)), Value::Object(value)) => merge(slot, value),
+            (_, value) => {
+                base.insert(key, value);
             }
         }
-        (base, over) => *base = over,
     }
 }
 
@@ -963,9 +974,9 @@ fn merge(base: &mut Value, over: Value) {
 fn missing_facts(catalog: &Rows, review: &Value) -> Result<Vec<String>, String> {
     let review = read_rows(review)?;
     let mut missing = Vec::new();
-    for (vendor, models) in &review {
+    for (vendor, models) in &review.vendors {
         for (id, reviewed) in models {
-            let row = catalog.get(vendor).and_then(|models| models.get(id));
+            let row = catalog.row(vendor, id);
             for (key, value) in reviewed {
                 if REVIEW_KEYS.contains(&key.as_str()) {
                     continue;
@@ -996,7 +1007,7 @@ fn contains(held: &Value, wanted: &Value) -> bool {
 /// line, every key in a fixed order.
 pub(crate) fn render(rows: &Rows) -> String {
     let mut out = String::from("{\n");
-    let mut vendors = rows.iter().peekable();
+    let mut vendors = rows.vendors.iter().peekable();
     while let Some((vendor, models)) = vendors.next() {
         out.push_str(&format!("{}: {{\"models\": {{\n", quote(vendor)));
         let mut entries = models.iter().peekable();

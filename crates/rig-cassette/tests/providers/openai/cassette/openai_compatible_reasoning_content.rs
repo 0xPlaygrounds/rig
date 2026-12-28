@@ -2,10 +2,6 @@
 //!
 //! This covers providers that return non-streaming reasoning items with a
 //! `content` array containing `reasoning_text`, as llama.cpp does.
-use rig_test_support::cassette_models::OpenAiModels;
-use std::future::Future;
-use std::net::SocketAddr;
-use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -13,18 +9,14 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::{Json, Router, routing::post};
-use futures::FutureExt;
 use rig::completion::Message;
-use rig::providers::openai::OpenAIConfig;
+use rig::providers::openai::Route;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 
 use rig::completion::Effort;
 
-use super::super::support::stateless;
-use crate::cassettes::{self, ProviderCassette};
+use super::super::support::{stateless, with_openai_local_server_cassette};
+use crate::cassettes;
 use crate::reasoning::{self, WeatherTool};
 
 const SCENARIO: &str = "openai_compatible/reasoning_content_tool_roundtrip";
@@ -33,8 +25,16 @@ const REASONING_TEXT: &str =
 
 #[tokio::test]
 async fn nonstreaming_reasoning_content_tool_roundtrip() {
-    with_local_reasoning_content_cassette(
+    let state = Arc::new(LocalState {
+        request_count: AtomicUsize::new(0),
+    });
+    let server = Router::new()
+        .route("/v1/responses", post(local_responses_api))
+        .with_state(state);
+    with_openai_local_server_cassette(
         "openai_compatible/reasoning_content_tool_roundtrip",
+        Route::Responses,
+        server,
         |client| async move {
             let call_count = Arc::new(AtomicUsize::new(0));
             let agent = rig::AgentBuilder::new(client.completion("llama-cpp-reasoning-model"))
@@ -42,7 +42,7 @@ async fn nonstreaming_reasoning_content_tool_roundtrip() {
                 .tool(WeatherTool::new(call_count.clone()))
                 .reasoning(Effort::Medium)
                 .provider_options(stateless())
-                .default_max_turns(2)
+                .max_turns(2)
                 .build();
 
             let result = agent
@@ -57,82 +57,6 @@ async fn nonstreaming_reasoning_content_tool_roundtrip() {
     .await;
 
     assert_cassette_preserves_reasoning_content(SCENARIO);
-}
-
-async fn with_local_reasoning_content_cassette<F, Fut>(scenario: &'static str, test_body: F)
-where
-    F: FnOnce(OpenAiModels) -> Fut,
-    Fut: Future<Output = ()>,
-{
-    let server = LocalReasoningContentServer::start().await;
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "openai",
-        scenario,
-        &server.base_url(),
-    )
-    .await;
-    let client =
-        OpenAIConfig::new("dummy-openai-compatible-key").with_base_url(cassette.base_url());
-
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test(result).await;
-}
-
-struct LocalReasoningContentServer {
-    addr: SocketAddr,
-    shutdown: Option<oneshot::Sender<()>>,
-    task: JoinHandle<()>,
-}
-
-impl LocalReasoningContentServer {
-    async fn start() -> Self {
-        let state = Arc::new(LocalState {
-            request_count: AtomicUsize::new(0),
-        });
-        let app = Router::new()
-            .route("/v1/responses", post(local_responses_api))
-            .with_state(state);
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("local OpenAI-compatible server should bind");
-        let addr = listener
-            .local_addr()
-            .expect("local OpenAI-compatible server address should be available");
-        let (shutdown_tx, shutdown_rx) = oneshot::channel();
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = shutdown_rx.await;
-                })
-                .await
-                .expect("local OpenAI-compatible server should run");
-        });
-
-        Self {
-            addr,
-            shutdown: Some(shutdown_tx),
-            task,
-        }
-    }
-
-    fn base_url(&self) -> String {
-        format!("http://{}/v1", self.addr)
-    }
-}
-
-impl Drop for LocalReasoningContentServer {
-    fn drop(&mut self) {
-        if let Some(shutdown) = self.shutdown.take() {
-            let _ = shutdown.send(());
-        }
-        self.task.abort();
-    }
 }
 
 struct LocalState {

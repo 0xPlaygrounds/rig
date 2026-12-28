@@ -57,7 +57,7 @@ async fn top_n_ids_returns_the_same_distance_as_top_n() -> anyhow::Result<()> {
         OriginEmbedding,
     );
     let index = LanceDbVectorIndex::new(table, model, "id", SearchParams::default()).await?;
-    let request = || VectorSearchRequest::builder().query("q").samples(1).build();
+    let request = || VectorSearchRequest::new("q", 1);
 
     let documents = index.top_n::<Value>(request()).await?;
     let ids = index.top_n_ids(request()).await?;
@@ -127,7 +127,7 @@ async fn inserted_documents_are_found_by_search() -> anyhow::Result<()> {
             ])
             .await?;
 
-        let request = || VectorSearchRequest::builder().query("q").samples(3).build();
+        let request = || VectorSearchRequest::new("q", 3);
         let found = index.top_n::<Value>(request()).await?;
         let found_ids = found.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
         anyhow::ensure!(
@@ -142,6 +142,17 @@ async fn inserted_documents_are_found_by_search() -> anyhow::Result<()> {
         let ids = index.top_n_ids(request()).await?;
         let ids = ids.iter().map(|r| r.id.as_str()).collect::<Vec<_>>();
         anyhow::ensure!(ids == found_ids, "top_n_ids found {ids:?}");
+
+        let among = |ids: Vec<Value>| {
+            let request = VectorSearchRequest::new("q", 3);
+            request.with_filter(LanceDBFilter::in_values("id", ids))
+        };
+        let far = index.top_n_ids(among(vec![json!("far")])).await?;
+        anyhow::ensure!(far.len() == 1, "`far` alone matched {far:?}");
+        let none = index.top_n_ids(among(Vec::new())).await?;
+        anyhow::ensure!(none.is_empty(), "no ids matched {none:?}");
+        let none = index.top_n::<Value>(among(Vec::new())).await?;
+        anyhow::ensure!(none.is_empty(), "no ids matched {none:?}");
     }
     Ok(())
 }
@@ -239,5 +250,34 @@ async fn insert_refuses_documents_the_table_cannot_hold() -> anyhow::Result<()> 
     index
         .insert_documents(vec![(json!({"id": "b"}), vec![embedding(&[1e20, 0.0])])])
         .await?;
+    Ok(())
+}
+
+/// The list predicates render their values alike, or fail as a whole, and
+/// membership in no values is false.
+#[test]
+fn list_predicates_share_one_rendering_of_their_values() -> anyhow::Result<()> {
+    use crate::LanceDBFilter as F;
+    let values = || vec![serde_json::json!("it's"), serde_json::json!(2)];
+    let any = F::array_has_any("k", values()).into_inner()?;
+    anyhow::ensure!(any == "array_has_any(k, ARRAY['it''s',2])", "{any}");
+    let all = F::array_has_all("k", values()).into_inner()?;
+    anyhow::ensure!(all == "array_has_all(k, ARRAY['it''s',2])", "{all}");
+    let one_of = F::in_values("k", values()).into_inner()?;
+    anyhow::ensure!(one_of == "k IN ('it''s',2)", "{one_of}");
+    anyhow::ensure!(F::in_values("k", Vec::new()).into_inner()? == "FALSE");
+    let unescapable = vec![serde_json::json!(1), serde_json::json!({})];
+    anyhow::ensure!(F::array_has_all("k", unescapable).into_inner().is_err());
+    Ok(())
+}
+
+#[test]
+fn escaped_predicates_keep_nested_spacing_and_propagate_errors() -> anyhow::Result<()> {
+    use crate::LanceDBFilter as F;
+    let condition = F::like("name", "a'b%").and(F::eq("pair", json!([1, "x'y"])));
+    anyhow::ensure!(condition.into_inner()? == "(name LIKE 'a''b%') AND (pair = (1, 'x''y'))");
+    let unsupported = F::lt("key", json!([1, {}]));
+    let fallback = F::ilike("name", "x");
+    anyhow::ensure!(fallback.or(unsupported).into_inner().is_err());
     Ok(())
 }

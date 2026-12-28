@@ -49,12 +49,23 @@ pub(crate) fn described_settings() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Installs a window runner after every plugin has declared its front and
+/// before [`run`] hands the app to Bevy. Skipped during plugin inspection.
+#[derive(Resource)]
+pub struct WindowRunner(pub fn(&mut App));
+
 /// Runs the app, or, when the launcher asks ([`env::DESCRIBE`]), builds it,
 /// writes its [`report`] to the file the launcher named and exits without
 /// running a frame: with code 2 and the reason on stderr when the report
 /// fails. The generated `main.rs` ends with it in place of `app.run()`.
+/// Since the launcher learns the build's commands, options and secrets
+/// this way, a plugin's `build` only declares: its work goes in `finish`
+/// or in systems.
 pub fn run(mut app: App) -> AppExit {
     let Some(path) = describing() else {
+        if let Some(WindowRunner(install)) = app.world_mut().remove_resource::<WindowRunner>() {
+            install(&mut app);
+        }
         return app.run();
     };
     app.insert_resource(Describing);
@@ -74,33 +85,54 @@ pub fn run(mut app: App) -> AppExit {
     }
 }
 
+/// Why a build cannot be run ([`report`]).
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BuildRefused {
+    /// The launcher cannot take a plugin's command, such as `build`.
+    #[error("{plugin}: {why}")]
+    Command {
+        /// The plugin, as an error names it.
+        plugin: String,
+        /// What is wrong with the command.
+        why: String,
+    },
+    /// Two plugins add one command.
+    #[error("plugins {} both add the command `{command}`", .plugins.join(" and "))]
+    SameCommand {
+        /// The plugins, as an error names them.
+        plugins: [String; 2],
+        /// The command.
+        command: &'static str,
+    },
+    /// A start would refuse the user's settings.
+    #[error("{problems}")]
+    Settings {
+        /// What is wrong with them, on one line.
+        problems: String,
+    },
+}
+
 /// What the plugins of the built app `world` add to the command line, and
 /// their [`stage_conflicts`](crate::stage_conflicts), or why the build
 /// cannot be run: two plugins adding one command, a command the launcher
 /// cannot take, such as `build`, or settings a start would refuse.
-pub fn report(world: &mut World) -> Result<AgentDescription, String> {
-    let commands: Vec<(Entity, Front)> = declared::<Front>(world)
-        .into_iter()
-        .filter(|(_, front)| front.command.is_some())
-        .collect();
+pub fn report(world: &mut World) -> Result<AgentDescription, BuildRefused> {
+    let fronts = declared::<Front>(world);
     let mut described = AgentDescription::default();
-    for (at, (entity, front)) in commands.iter().enumerate() {
+    let mut owners = std::collections::HashMap::new();
+    for (_, entity, front) in &fronts {
         let Some(command) = &front.command else {
             continue;
         };
         if let Some(why) = command_refusal(command) {
-            return Err(format!("{}: {why}", plugin_of(world, *entity)));
+            let plugin = plugin_of(world, *entity);
+            return Err(BuildRefused::Command { plugin, why });
         }
-        let earlier = commands.iter().take(at).find(|(_, other)| {
-            other.command.as_ref().map(|other| other.name) == Some(command.name)
-        });
-        if let Some((other, _)) = earlier {
-            return Err(format!(
-                "plugins {} and {} both add the command `{}`",
-                plugin_of(world, *other),
-                plugin_of(world, *entity),
-                command.name
-            ));
+        if let Some(other) = owners.insert(command.name, *entity) {
+            return Err(BuildRefused::SameCommand {
+                plugins: [other, *entity].map(|entity| plugin_of(world, entity)),
+                command: command.name,
+            });
         }
         described.commands.push(DescribedCommand {
             name: command.name.to_owned(),
@@ -110,8 +142,7 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
             help: command.help.to_owned(),
         });
     }
-    described.flags = flags(world)
-        .into_iter()
+    described.flags = flags(world, fronts)
         .map(|flag| DescribedFlag {
             name: flag.name.to_owned(),
             value: flag.value.map(str::to_owned),
@@ -120,14 +151,14 @@ pub fn report(world: &mut World) -> Result<AgentDescription, String> {
         .collect();
     described.secrets = declared::<Secret>(world)
         .into_iter()
-        .map(|(_, secret)| DescribedSecret {
+        .map(|(_, _, secret)| DescribedSecret {
             name: secret.name.to_owned(),
             help: secret.help.to_owned(),
         })
         .collect();
     described.conflicts = crate::load::stage_conflicts(world);
-    if let Some(refusal) = world.get_resource::<Settings>().and_then(Settings::refusal) {
-        return Err(refusal);
+    if let Some(problems) = world.get_resource::<Settings>().and_then(Settings::refusal) {
+        return Err(BuildRefused::Settings { problems });
     }
     Ok(described)
 }

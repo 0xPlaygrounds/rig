@@ -16,7 +16,7 @@ use crate::http_client::Error;
 use futures::{Stream, stream};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use tokio::runtime::{Handle, Runtime};
 
 static RUNTIME: LazyLock<Result<Runtime, RuntimeUnavailable>> = LazyLock::new(|| {
@@ -25,12 +25,12 @@ static RUNTIME: LazyLock<Result<Runtime, RuntimeUnavailable>> = LazyLock::new(||
         .thread_name("rig-http")
         .enable_all()
         .build()
-        .map_err(|err| RuntimeUnavailable(err.to_string()))
+        .map_err(|error| RuntimeUnavailable(Arc::new(error)))
 });
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("rig-http: failed to start the fallback tokio runtime: {0}")]
-struct RuntimeUnavailable(String);
+struct RuntimeUnavailable(#[source] Arc<std::io::Error>);
 
 /// The current runtime when called inside one, else the fallback runtime,
 /// which runs for the rest of the process. A host with no tokio runtime of

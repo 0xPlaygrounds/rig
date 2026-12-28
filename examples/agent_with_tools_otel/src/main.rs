@@ -154,7 +154,7 @@ async fn main() -> Result<(), anyhow::Error> {
     let calculator_agent = AgentBuilder::new(openai_client.completion(providers::openai::GPT_4O))
         .preamble("You are a calculator here to help the user perform arithmetic operations. Use the tools provided to answer the user's question.")
         .max_tokens(1024)
-        .default_max_turns(2)
+        .max_turns(2)
         .tool(Adder)
         .tool(Subtract)
         .build();
@@ -164,7 +164,7 @@ async fn main() -> Result<(), anyhow::Error> {
     if std::env::args().any(|arg| arg == "--stream") {
         let mut stream = calculator_agent.prompt("Calculate 2 - 5").stream();
         let res = stream_to_stdout(&mut stream).await?;
-        println!("Token usage response: {usage:?}", usage = res.usage());
+        println!("Token usage response: {usage:?}", usage = res.usage);
     } else {
         println!(
             "OpenAI Calculator Agent: {}",

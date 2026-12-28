@@ -7,6 +7,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 use super::{Aside, AsideId, Author, CallRef, Conversation, MessageId};
+use crate::error::FailureClass;
 
 /// The kind of an aside holding a [`TurnRecord`].
 pub const TURN: &str = "rig.turn";
@@ -22,8 +23,9 @@ pub struct TurnRecord {
     /// [`asked`](Conversation::asked) is what it answers,
     /// [`request`](Conversation::request) the message that asked for it.
     pub start: MessageId,
-    /// How it ended; `None` while it runs, and when a crash or an exit cut
-    /// it short.
+    /// How it ended; `None` while it runs, when a crash cut it short, and
+    /// when a plugin kept it running past an exit for the restart. An exit
+    /// otherwise stops it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<TurnEnd>,
 }
@@ -43,6 +45,16 @@ pub enum TurnEnd {
     Failed {
         /// Why.
         why: String,
+        /// What the failure means. `None` in a record saved before it was
+        /// recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        class: Option<FailureClass>,
+        /// The provider's machine code for the failure, when it gave one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<String>,
+        /// The HTTP status of the failure, when it had one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        http_status: Option<u16>,
     },
     /// The turn was stopped before an answer, for `by`.
     Stopped {
@@ -66,7 +78,7 @@ pub enum TurnEnd {
 }
 
 /// Who or what stopped a turn before it answered.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StopCause {
     /// The user stopped it.
@@ -99,9 +111,7 @@ impl TurnRecord {
     /// The record `aside` holds, when it is one: of kind [`TURN`], its
     /// value a record.
     pub fn of(aside: &Aside) -> Option<Self> {
-        (aside.kind == TURN)
-            .then(|| Self::deserialize(&aside.value).ok())
-            .flatten()
+        aside.read(TURN)
     }
 }
 
@@ -131,17 +141,19 @@ impl Conversation {
     /// Ends the last turn record, when it is open, with `end`. Returns
     /// whether it was open.
     pub fn end_turn(&mut self, end: TurnEnd) -> bool {
-        let Some((id, record)) = self.turns().next_back() else {
+        let mut turns = self.asides.iter().enumerate().rev();
+        let Some((at, mut record)) =
+            turns.find_map(|(at, (_, aside))| Some((at, TurnRecord::of(aside)?)))
+        else {
             return false;
         };
-        let Some(aside) = self.aside(id).filter(|_| record.end.is_none()).cloned() else {
+        if record.end.is_some() {
             return false;
-        };
-        let ended = TurnRecord {
-            end: Some(end),
-            ..record
-        };
-        let value = serde_json::to_value(ended).unwrap_or_default();
-        self.replace_aside(id, Aside { value, ..aside })
+        }
+        record.end = Some(end);
+        self.edit_aside(at, None, |aside| {
+            aside.value = serde_json::to_value(record).unwrap_or_default()
+        });
+        true
     }
 }

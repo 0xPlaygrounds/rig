@@ -1,4 +1,4 @@
-//! Streaming helpers for [`MockCompletionModel`](super::MockCompletionModel):
+//! Streaming helpers for `Model<MockScript, MockRuntime>`:
 //! the script a mock reply is written from, and the decoder that writes it
 //! through the completion writer, as a wire's decoder does.
 
@@ -28,9 +28,10 @@ fn fixture_item(value: serde_json::Value) -> Result<Option<serde_json::Value>, P
         serde_json::Value::Null => Ok(None),
         serde_json::Value::Object(map) if map.is_empty() => Ok(None),
         serde_json::Value::Object(map) => Ok(Some(serde_json::Value::Object(map))),
-        other => Err(ProviderError::Provider(format!(
+        other => Err(MockError::provider(format!(
             "mock stream fixture provider item must be a JSON object, got: {other}"
-        ))),
+        ))
+        .into()),
     }
 }
 
@@ -42,7 +43,7 @@ pub fn mock_final_with_total_tokens(total_tokens: u64) -> Finish {
     })
 }
 
-/// Scripted streaming event yielded by [`MockCompletionModel`](super::MockCompletionModel).
+/// Scripted streaming event yielded by `Model<MockScript, MockRuntime>`.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum MockStreamEvent {
     /// Text chunk.
@@ -235,8 +236,6 @@ pub struct MockDocument {
     failed: bool,
 }
 
-impl crate::wire::document::Serves<crate::operation::Completion> for MockDocument {}
-
 impl crate::wire::document::Reassemble<MockFrame> for MockDocument {
     fn absorb(&mut self, frame: &MockFrame) {
         if self.document.is_some() || self.failed {
@@ -260,12 +259,11 @@ impl crate::wire::document::Reassemble<MockFrame> for MockDocument {
 /// The decoder of [`MockScript`](super::MockScript): each scripted step is
 /// written through the completion writer.
 #[derive(Default)]
-pub struct MockDecoder<'id> {
+pub struct MockDecoder {
     /// The reasoning item each scripted id streams into, in start order.
     reasoning: Vec<(String, usize)>,
     /// The item index each scripted call id streams under.
     calls: HashMap<String, usize>,
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
 }
 
 /// The provider item a scripted id names, when it names one.
@@ -276,8 +274,8 @@ fn id_item(id: &str) -> serde_json::Value {
     )
 }
 
-impl<'id> MockDecoder<'id> {
-    fn call_index(&mut self, out: &mut Out<'id, Completion>, id: &str) -> usize {
+impl MockDecoder {
+    fn call_index(&mut self, out: &mut Out<'_, Completion>, id: &str) -> usize {
         if let Some(index) = self.calls.get(id) {
             return *index;
         }
@@ -291,7 +289,7 @@ impl<'id> MockDecoder<'id> {
     fn event(
         &mut self,
         event: MockStreamEvent,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event {
             MockStreamEvent::Text(text) => {
@@ -311,11 +309,11 @@ impl<'id> MockDecoder<'id> {
                 // An empty fixture object is a scripting mistake, not a no-op.
                 let Some(serde_json::Value::Object(fields)) = fixture_item(additional_params)?
                 else {
-                    return Err(ProviderError::Provider(
+                    return Err(MockError::provider(
                         "mock stream fixture `TextAdditionalParams` carries no data — \
-                         drop the event instead"
-                            .to_string(),
-                    ));
+                         drop the event instead",
+                    )
+                    .into());
                 };
                 let index = out.run(Block::Text, "")?;
                 out.edit(index, |item| {
@@ -422,7 +420,7 @@ impl<'id> MockDecoder<'id> {
                 }
                 return Ok(out.end(finish));
             }
-            MockStreamEvent::Error(error) => return Err(error.into_completion_error()),
+            MockStreamEvent::Error(error) => return Err(error.into()),
         }
         Ok(Flow::More)
     }
@@ -430,7 +428,7 @@ impl<'id> MockDecoder<'id> {
     fn response(
         &mut self,
         response: CompletionResponse,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         for content in response.choice.iter().cloned() {
             out.content(content)?;
@@ -445,7 +443,7 @@ impl<'id> MockDecoder<'id> {
     }
 }
 
-impl<'id> Decoder<'id, Completion, MockFrame> for MockDecoder<'id> {
+impl Decoder<Completion, MockFrame> for MockDecoder {
     type Event = MockFrame;
 
     fn classify(&self, frame: MockFrame) -> WireEvent<MockFrame> {
@@ -455,7 +453,7 @@ impl<'id> Decoder<'id, Completion, MockFrame> for MockDecoder<'id> {
     fn decode(
         &mut self,
         frame: MockFrame,
-        out: Out<'id, Completion>,
+        out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match frame {
             MockFrame::Event(event) => self.event(event, out),

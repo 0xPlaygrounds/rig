@@ -115,7 +115,7 @@ async fn structured_output_with_tools_and_thinking() {
                 )
                 .tool(WeatherTool::new(call_count.clone()))
                 .output_schema_raw(schema)
-                .default_max_turns(5)
+                .max_turns(5)
                 .build();
 
             let response = agent
@@ -178,7 +178,7 @@ async fn streaming_structured_output_with_tools() {
                 .tool(WeatherTool::new(call_count.clone()))
                 .output_schema_raw(schema)
                 .reasoning(rig::completion::Reasoning::Off)
-                .default_max_turns(5)
+                .max_turns(5)
                 .build();
 
             let mut stream = agent
@@ -233,7 +233,7 @@ async fn native_mode_emits_structured_output() {
             .output_schema_raw(schema)
             .output_mode(OutputMode::Native)
             .reasoning(rig::completion::Reasoning::Off)
-            .default_max_turns(3)
+            .max_turns(3)
             .build();
 
         let response = agent

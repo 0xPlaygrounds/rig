@@ -11,15 +11,15 @@
 
 use std::fmt::Display;
 use std::path::Path;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use rig_core::completion::Message;
 use rig_core::conversation::Conversation;
+use rig_core::wasm_compat::WasmBoxedFuture;
 use rig_memory::{
-    DirStore, MemoryStore, Session, SessionError, Store, Writer, estimate_tokens, load, load_async,
-    save, save_async,
+    DirStore, MemoryStore, Session, SessionError, Store, Writer, load, load_async,
+    message_estimate, save, save_async,
 };
 
 #[global_allocator]
@@ -49,9 +49,6 @@ fn at_once<T>(work: impl Future<Output = T>) -> T {
         }
     }
 }
-
-/// A future behind a `dyn` boundary, as an agent holds its store.
-type Boxed<'a, T> = Pin<Box<dyn Future<Output = Result<T, SessionError>> + Send + 'a>>;
 
 /// The agent's log in every session here.
 const LOG: &str = "agent";
@@ -167,14 +164,16 @@ fn persist_turn_3000(bencher: divan::Bencher, path: &str) {
     let boxed = path == "boxed";
     let persist = |store: &MemoryStore| -> Result<usize, SessionError> {
         let mut conversation = if boxed {
-            let load: Boxed<'_, _> = Box::pin(load_async(store, LOG));
+            let load: WasmBoxedFuture<'_, Result<_, SessionError>> =
+                Box::pin(load_async(store, LOG));
             at_once(load)?
         } else {
             load(store, LOG)?
         };
         conversation.extend(turn.iter().cloned());
         if boxed {
-            let save: Boxed<'_, _> = Box::pin(save_async(store, LOG, &mut conversation));
+            let save: WasmBoxedFuture<'_, Result<_, SessionError>> =
+                Box::pin(save_async(store, LOG, &mut conversation));
             at_once(save)?;
         } else {
             save(store, LOG, &mut conversation)?;
@@ -349,5 +348,5 @@ fn session_save_3000(bencher: divan::Bencher) {
 #[divan::bench(sample_count = 30)]
 fn estimate_tokens_3000(bencher: divan::Bencher) {
     let history = messages(750);
-    bencher.bench(|| estimate_tokens(&history));
+    bencher.bench(|| history.iter().map(message_estimate).sum::<usize>());
 }

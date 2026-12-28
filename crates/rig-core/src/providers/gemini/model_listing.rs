@@ -1,15 +1,11 @@
 use crate::error::EncodeError;
 use crate::error::ProviderError;
 use crate::json_utils::Lenient;
-use crate::wire::Flow;
 use crate::{
     model::{ModelInfo, ModelList, listing},
-    operation::{ModelListing, ModelPage, Verify},
-    providers::internal::{wire::classify_marker_keyed_frame, with_query_pairs},
-    wire::{
-        Body, Decoder, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Out, Wire, WireEvent,
-        WireFrame,
-    },
+    operation::{ModelListing, Verify, VerifyDecoder},
+    providers::internal::{chat, wire::classify_marker_keyed_frame},
+    wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -18,76 +14,48 @@ const MAX_PAGE_SIZE: usize = 1000;
 
 /// The model a listing entry names: its `baseModelId`, else its `name`
 /// without the `models/` prefix, with the limits it reports.
-fn model_of(entry: &Value) -> Option<ModelInfo> {
+fn model_of(mut entry: Value) -> Option<ModelInfo> {
     let id = entry
         .str("baseModelId")
         .map(str::trim)
         .filter(|id| !id.is_empty());
     let name = entry.str("name").map(str::trim).unwrap_or_default();
-    let name = name.strip_prefix("models/").unwrap_or(name);
+    let name = super::bare_model(name);
     let id = id.or((!name.is_empty()).then_some(name))?;
     let limit = |key: &str| entry.u64(key).and_then(|limit| u32::try_from(limit).ok());
-    let mut model = ModelInfo::from_id(id.to_owned());
-    model.name = entry.str("displayName").map(str::to_owned);
-    model.description = entry.str("description").map(str::to_owned);
+    let mut model = ModelInfo::from_id(id);
     model.context_length = limit("inputTokenLimit");
     model.max_output_tokens = limit("outputTokenLimit");
+    model.name = super::take_string(&mut entry, "displayName");
+    model.description = super::take_string(&mut entry, "description");
     Some(model)
 }
 
 fn list_models_path(page_token: Option<&str>) -> String {
-    let page_size = MAX_PAGE_SIZE.to_string();
-    let mut pairs = vec![("pageSize", page_size.as_str())];
-    if let Some(page_token) = page_token {
-        pairs.push(("pageToken", page_token));
-    }
-    with_query_pairs("/v1beta/models", &pairs)
+    super::page_path("/v1beta/models", MAX_PAGE_SIZE, page_token)
 }
 
 /// A decoded model page with an optional nonempty continuation cursor.
-#[derive(Debug)]
-struct ListingPage {
-    models: Vec<ModelInfo>,
-    next_cursor: Option<String>,
-}
-
-fn parse_models_page(body: &[u8], path: &str) -> Result<ListingPage, ProviderError> {
-    let error =
-        |details: &dyn std::fmt::Display| listing::parse_error("Gemini", path, details, body);
-    let page: Value = serde_json::from_slice(body)
-        .map_err(|parse| error(&format_args!("parse_error={parse}")))?;
+fn models_page(mut page: Value, body: &str) -> Result<ModelList, ProviderError> {
+    // Report the original bytes, but never a previous page's cursor.
+    let error = |details: &str| {
+        listing::parse_error("Gemini", &list_models_path(None), details, body.as_bytes())
+    };
     if page.get("models").is_some_and(|models| !models.is_array()) {
-        return Err(error(&"parse_error=`models` is not a list"));
+        return Err(error("parse_error=`models` is not a list"));
     }
-    let models = page
-        .arr("models")
-        .iter()
+    let models = chat::take_array(&mut page, "models")
         .map(|entry| {
             model_of(entry).ok_or_else(|| {
-                error(&"parse_error=model entry missing usable `baseModelId` and `name` values")
+                error("parse_error=model entry missing usable `baseModelId` and `name` values")
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
     // Sending an empty cursor would repeatedly fetch the same page.
-    Ok(ListingPage {
-        models,
-        next_cursor: page
-            .str("nextPageToken")
-            .filter(|token| !token.is_empty())
-            .map(str::to_owned),
+    Ok(ModelList {
+        data: models,
+        next: super::take_string(&mut page, "nextPageToken").filter(|token| !token.is_empty()),
     })
-}
-
-impl super::GeminiConfig {
-    /// The GenerateContent model-listing wire.
-    pub(crate) fn models(&self) -> Models {
-        Models::new(self.clone())
-    }
-
-    /// The credential-check wire.
-    pub(crate) fn verify(&self) -> VerifyKey {
-        VerifyKey::new(self.clone())
-    }
 }
 
 #[cfg(test)]
@@ -99,17 +67,6 @@ mod tests;
 /// neither is some other endpoint's reply rather than a page of this one.
 const MODEL_PAGE_MARKERS: &[&str] = &["models", "nextPageToken"];
 
-/// One page's request, after `page_token` when a page named one.
-fn list_models_request(
-    provider: &super::GeminiConfig,
-    page_token: Option<&str>,
-) -> Result<http::Request<Body>, EncodeError> {
-    provider
-        .request(http::Method::GET, &list_models_path(page_token))
-        .body(Body::empty())
-        .map_err(EncodeError::from)
-}
-
 /// The GenerateContent model-listing wire: `GET /v1beta/models`, paged on
 /// `nextPageToken`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -118,20 +75,8 @@ pub struct Models {
     pub provider: super::GeminiConfig,
 }
 
-impl Models {
-    /// Build the wire over `provider`.
-    pub fn new(provider: super::GeminiConfig) -> Self {
-        Self { provider }
-    }
-}
-
 impl Wire for Models {
-    type Op = ModelListing;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Event = String;
-    type Decoder<'id> = DocumentDecoder<ModelListing, String>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::http_wire!(ModelListing);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -139,71 +84,24 @@ impl Wire for Models {
 
     /// A listing never streams, so both modes send the one request.
     fn encode(&self, cursor: Option<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
-        Ok(Encoded::new(
-            list_models_request(&self.provider, cursor.as_deref())?,
-            Framing::Whole,
-        ))
+        let path = list_models_path(cursor.as_deref());
+        let request = self.provider.get(&path)?;
+        Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        models_decoder()
-    }
-}
-
-/// The Interactions API model-listing wire: the same `GET /v1beta/models`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct InteractionsModels {
-    /// The provider this wire speaks to.
-    pub provider: super::GeminiConfig,
-}
-
-impl InteractionsModels {
-    /// Build the wire over `provider`.
-    pub fn new(provider: super::GeminiConfig) -> Self {
-        Self { provider }
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(models_decoder())
     }
 }
 
-impl Wire for InteractionsModels {
-    type Op = ModelListing;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Event = String;
-    type Decoder<'id> = DocumentDecoder<ModelListing, String>;
-    type Reassembler = crate::wire::document::Unreassembled;
-
-    fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(super::PROVIDER_NAME)
-    }
-
-    /// A listing never streams, so both modes send the one request.
-    fn encode(&self, cursor: Option<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
-        Ok(Encoded::new(
-            list_models_request(&self.provider, cursor.as_deref())?,
-            Framing::Whole,
-        ))
-    }
-
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        models_decoder()
-    }
-}
-
-/// Decode model pages and the cursor each names, keeping the page JSON for
-/// model-entry error context.
-fn models_decoder() -> DocumentDecoder<ModelListing, String> {
+/// Classify once, while the original page is still available for diagnostics.
+fn models_decoder() -> DocumentDecoder<ModelListing, Result<ModelList, ProviderError>> {
     DocumentDecoder::new(
         |body| {
-            classify_marker_keyed_frame::<Value>(body, MODEL_PAGE_MARKERS).map(|_| body.to_owned())
+            classify_marker_keyed_frame::<Value>(body, MODEL_PAGE_MARKERS)
+                .map(|page| models_page(page, body))
         },
-        |payload| {
-            // Diagnostics identify the endpoint without retaining the previous page's cursor.
-            let page = parse_models_page(payload.as_bytes(), &list_models_path(None))?;
-            Ok(ModelPage {
-                models: ModelList::new(page.models),
-                next: page.next_cursor,
-            })
-        },
+        std::convert::identity,
     )
 }
 
@@ -214,59 +112,19 @@ pub struct VerifyKey {
     pub provider: super::GeminiConfig,
 }
 
-impl VerifyKey {
-    /// Build the wire over `provider`.
-    pub fn new(provider: super::GeminiConfig) -> Self {
-        Self { provider }
-    }
-}
-
 impl Wire for VerifyKey {
-    type Op = Verify;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Event = ();
-    type Decoder<'id> = VerifyKeyDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::http_wire!(Verify);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
     }
 
     fn encode(&self, _request: (), _mode: Mode) -> Result<Encoded, EncodeError> {
-        let request = self
-            .provider
-            .request(http::Method::GET, "/v1beta/models")
-            .body(Body::empty())?;
+        let request = self.provider.get("/v1beta/models")?;
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        VerifyKeyDecoder
-    }
-}
-
-/// Verify a successful response without normalizing model entries.
-#[derive(Default)]
-pub struct VerifyKeyDecoder;
-
-impl<'id> Decoder<'id, Verify> for VerifyKeyDecoder {
-    type Event = ();
-
-    fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        classify_marker_keyed_frame::<Value>(&frame.as_str(), MODEL_PAGE_MARKERS).map(|_| ())
-    }
-
-    fn decode(
-        &mut self,
-        _event: Self::Event,
-        out: Out<'id, Verify>,
-    ) -> Result<Flow, ProviderError> {
-        Ok(out.end(()))
-    }
-
-    /// A success status verifies even when no recognized page arrived.
-    fn eof(&mut self, out: Out<'id, Verify>) -> Result<Flow, ProviderError> {
-        Ok(out.end(()))
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(VerifyDecoder)
     }
 }

@@ -44,8 +44,7 @@ fn handler_key_is_a_transparent_string() {
 
 #[test]
 fn a_key_is_read_by_its_grammar_and_written_back() {
-    use super::KeyParts;
-    for (key, owner, kind, label, generation) in [
+    for (raw, owner, kind, label, generation) in [
         (
             "golden/tool:add#2",
             Some("golden"),
@@ -73,23 +72,54 @@ fn a_key_is_read_by_its_grammar_and_written_back() {
         ("retrieve", None, None, "retrieve", None),
         ("not-a-model", None, None, "not-a-model", None),
     ] {
-        let parts = HandlerKey::from(key).parts();
-        assert_eq!(parts.owner.as_deref(), owner, "{key}: owner");
-        assert_eq!(parts.kind.as_deref(), kind, "{key}: kind");
-        assert_eq!(parts.label.as_ref(), label, "{key}: label");
-        assert_eq!(parts.generation, generation, "{key}: generation");
-        assert_eq!(
-            HandlerKey::from(parts.to_string()),
-            HandlerKey::from(key),
-            "{key}: round trip"
-        );
-        assert_eq!(parts.to_string(), key);
-        assert_eq!(KeyParts::parse(key), parts);
+        let key = HandlerKey::from(raw);
+        assert_eq!(key.owner(), owner, "{raw}: owner");
+        assert_eq!(key.kind(), kind, "{raw}: kind");
+        assert_eq!(key.label(), label, "{raw}: label");
+        assert_eq!(key.generation(), generation, "{raw}: generation");
+        assert_eq!(key.as_str(), raw, "{raw}: the key is its text");
     }
     // A generation is digits after the last `#`; anything else is label.
-    let odd = HandlerKey::from("host/tool:a#b").parts();
-    assert_eq!(odd.label.as_ref(), "a#b");
-    assert_eq!(odd.generation, None);
+    let odd = HandlerKey::from("host/tool:a#b");
+    assert_eq!(odd.label(), "a#b");
+    assert_eq!(odd.generation(), None);
+}
+
+#[test]
+fn a_key_reads_its_parts_from_its_text() {
+    // A key with separators inside what an author meant as one part reads
+    // by the grammar: the accessors answer for the text, the only form a
+    // key has once built, serialized or logged.
+    let key = HandlerKey::from("a/b/c:d:e#1");
+    assert_eq!(key.owner(), Some("a"));
+    assert_eq!(key.kind(), Some("b/c"));
+    assert_eq!(key.label(), "d:e");
+    assert_eq!(key.generation(), Some(1));
+    let reread: HandlerKey = serde_json::from_value(serde_json::to_value(&key).unwrap()).unwrap();
+    assert_eq!(
+        (
+            reread.owner(),
+            reread.kind(),
+            reread.label(),
+            reread.generation()
+        ),
+        (key.owner(), key.kind(), key.label(), key.generation())
+    );
+    // A separator splits only between nonempty sides.
+    let edge = HandlerKey::from("tool:#1");
+    assert_eq!(
+        (edge.kind(), edge.label(), edge.generation()),
+        (None, "tool:", Some(1))
+    );
+    // Empty parts around a separator are not parts.
+    for raw in ["/x", "x/", ":x", "x:"] {
+        let key = HandlerKey::from(raw);
+        assert_eq!(
+            (key.owner(), key.kind(), key.label()),
+            (None, None, raw),
+            "{raw}"
+        );
+    }
 }
 
 #[test]
@@ -97,26 +127,21 @@ fn noncanonical_numeric_generations_preserve_the_key() {
     for suffix in ["00", "01", "0009", "18446744073709551616", "+1", "-1"] {
         let raw = format!("host/tool:a#{suffix}");
         let key = HandlerKey::from(raw.as_str());
-        let parts = key.parts();
-        assert_eq!(
-            parts.to_string(),
-            raw,
-            "a literal suffix must survive parsing"
-        );
-        assert_eq!(parts.generation, None);
-        assert_eq!(parts.label.as_ref(), format!("a#{suffix}"));
+        assert_eq!(key.as_str(), raw, "a literal suffix must survive parsing");
+        assert_eq!(key.generation(), None);
+        assert_eq!(key.label(), format!("a#{suffix}"));
     }
     let maximum = HandlerKey::from("tool:a#18446744073709551615");
-    assert_eq!(maximum.parts().generation, Some(u64::MAX));
-    assert_eq!(maximum.parts().to_string(), maximum.as_str());
+    assert_eq!(maximum.generation(), Some(u64::MAX));
 }
 
 #[test]
-fn family_markers_name_their_family() {
-    assert_eq!(family::Completion::FAMILY, EffectFamily::Completion);
-    assert_eq!(family::Tool::FAMILY, EffectFamily::Tool);
-    assert_eq!(family::Embed::FAMILY, EffectFamily::Embed);
-    assert_eq!(family::Retrieve::FAMILY, EffectFamily::Retrieve);
+fn request_types_name_their_family() {
+    assert_eq!(CompletionRequest::FAMILY, EffectFamily::Completion);
+    assert_eq!(ToolCallRequest::FAMILY, EffectFamily::Tool);
+    assert_eq!(EmbedInputs::FAMILY, EffectFamily::Embed);
+    assert_eq!(RerankRequest::FAMILY, EffectFamily::Rerank);
+    assert_eq!(RetrieveQuery::FAMILY, EffectFamily::Retrieve);
 }
 
 #[test]
@@ -182,10 +207,7 @@ fn every_kind_round_trips_and_names_itself() {
 
 #[test]
 fn retrieve_queries_round_trip() {
-    let req = VectorSearchRequest::builder()
-        .query("cats")
-        .samples(3)
-        .build();
+    let req = VectorSearchRequest::new("cats", 3);
     for query in [
         RetrieveQuery::TopN { req: req.clone() },
         RetrieveQuery::TopNIds { req },
@@ -315,7 +337,7 @@ fn tool_output_rejects_an_empty_wire_list() {
 #[test]
 fn a_family_reports_another_familys_outcome_as_a_mismatch() {
     let report =
-        family::Completion::unwrap(Answered::Documents(RetrievedDocuments::Ids(Vec::new())))
+        CompletionRequest::unwrap(Answered::Documents(RetrievedDocuments::Ids(Vec::new())))
             .expect_err("not a completion");
     assert_eq!(report.kind, ErrorKind::Internal);
     assert!(
@@ -343,7 +365,7 @@ impl CustomEffect for AskUser {
 
 #[test]
 fn a_custom_effect_travels_as_its_declared_kind_and_answer() {
-    let kind = family::Custom::<AskUser>::wrap(AskUser {
+    let kind = AskUser::wrap(AskUser {
         prompt: "name?".into(),
     })
     .expect("a request has a wire form");
@@ -354,33 +376,30 @@ fn a_custom_effect_travels_as_its_declared_kind_and_answer() {
         }
         other => panic!("expected a custom kind, got {other:?}"),
     }
-    let answer = family::Custom::<AskUser>::unwrap(Answered::Custom {
+    let answer = AskUser::unwrap(Answered::Custom {
         payload: json!({"text": "Ada"}),
     })
     .expect("the declared answer");
     assert_eq!(answer, Reply { text: "Ada".into() });
 
-    let report = family::Custom::<AskUser>::unwrap(Answered::Custom {
+    let report = AskUser::unwrap(Answered::Custom {
         payload: json!({"nope": 1}),
     })
     .expect_err("not a Reply");
     assert_eq!(report.kind, ErrorKind::Internal);
     assert!(report.message.contains(AskUser::KIND), "{}", report.message);
 
-    let report =
-        family::Custom::<AskUser>::unwrap(Answered::Documents(RetrievedDocuments::Ids(Vec::new())))
-            .expect_err("another family");
+    let report = AskUser::unwrap(Answered::Documents(RetrievedDocuments::Ids(Vec::new())))
+        .expect_err("another family");
     assert!(
         report.message.contains("expected a custom outcome"),
         "{}",
         report.message
     );
 
-    // The marker is `Copy` for any `E` and names its kind.
-    let marker = family::Custom::<AskUser>::new();
-    let copied = marker;
-    assert_eq!(marker, copied);
-    assert_eq!(format!("{marker:?}"), "Custom<test:ask_user>");
+    // `Key<F>` is `Clone` even when `F` is not.
+    fn cloneable<T: Clone>() {}
+    cloneable::<Key<Unserializable>>();
 }
 
 /// A custom effect whose `Serialize` fails.
@@ -403,7 +422,7 @@ impl CustomEffect for Unserializable {
 /// dispatch carrying the error as its payload.
 #[test]
 fn a_custom_effect_that_does_not_serialize_is_refused_at_wrap() {
-    let report = family::Custom::<Unserializable>::wrap(Unserializable).expect_err("no wire form");
+    let report = Unserializable::wrap(Unserializable).expect_err("no wire form");
     assert_eq!(report.kind, ErrorKind::Request);
     assert!(
         report.message.contains("test:unserializable") && report.message.contains("no wire form"),
@@ -426,7 +445,7 @@ fn descriptor(key: &str, family: FamilyDescriptor) -> HandlerDescriptor {
 /// and what serves it instead.
 #[test]
 fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
-    let row: EffectRow = [
+    let row: BTreeMap<_, _> = [
         (
             HandlerKey::from("a/model:default"),
             EffectFamily::Completion,
@@ -454,22 +473,40 @@ fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
         ),
         descriptor("host/note", FamilyDescriptor::Custom { kind: "n".into() }),
     ];
-    assert_eq!(row.is_subset_of(&served), Ok(()));
-    let gap = row
-        .is_subset_of(&served[..1])
-        .expect_err("the tool is not served");
-    assert_eq!(gap.key, HandlerKey::from("a/tool:add#0"));
-    assert_eq!(gap.needed, EffectFamily::Tool);
-    assert_eq!(gap.served, None);
-    assert_eq!(gap.to_string(), "`a/tool:add#0` (tool_call) is not served");
+    assert_eq!(check_row(&row, &served), Ok(()));
+    let gap = check_row(&row, &served[..1]).expect_err("the tool is not served");
+    let tool = HandlerKey::from("a/tool:add#0");
+    assert_eq!(
+        gap,
+        RowDiff::Missing {
+            key: tool.clone(),
+            family: EffectFamily::Tool
+        }
+    );
+    assert_eq!(gap.key(), &tool);
+    assert_eq!(gap.to_string(), "`a/tool:add#0` (tool_call) is missing");
     let wrong = vec![descriptor("a/model:default", FamilyDescriptor::Retrieve {})];
-    let gap = row
-        .is_subset_of(&wrong)
-        .expect_err("served as another family");
-    assert_eq!(gap.served, Some(EffectFamily::Retrieve));
+    let gap = check_row(&row, &wrong).expect_err("served as another family");
+    assert_eq!(
+        gap,
+        RowDiff::Family {
+            key: HandlerKey::from("a/model:default"),
+            this: EffectFamily::Completion,
+            other: EffectFamily::Retrieve,
+        }
+    );
     assert_eq!(
         gap.to_string(),
-        "`a/model:default` is needed as completion but served as retrieve"
+        "`a/model:default` is completion here and retrieve there"
+    );
+    let missing_first = vec![descriptor("a/tool:add#0", FamilyDescriptor::Retrieve {})];
+    assert_eq!(
+        check_row(&row, &missing_first)
+            .expect_err("earlier missing key precedes later family mismatch"),
+        RowDiff::Missing {
+            key: HandlerKey::from("a/model:default"),
+            family: EffectFamily::Completion,
+        }
     );
 }
 
@@ -477,19 +514,22 @@ fn a_row_is_checked_against_a_handler_table_and_names_its_first_gap() {
 /// both name as different families, in key order.
 #[test]
 fn a_row_diff_names_every_difference() {
-    let this: EffectRow = [
+    let this: BTreeMap<_, _> = [
         (HandlerKey::from("a"), EffectFamily::Completion),
         (HandlerKey::from("b"), EffectFamily::Tool),
     ]
     .into_iter()
     .collect();
-    let other: EffectRow = [
+    let other: BTreeMap<_, _> = [
         (HandlerKey::from("b"), EffectFamily::Retrieve),
         (HandlerKey::from("c"), EffectFamily::Retrieve),
     ]
     .into_iter()
     .collect();
-    let diffs: Vec<String> = this.diff(&other).iter().map(ToString::to_string).collect();
+    let diffs: Vec<String> = diff_rows(&this, &other)
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     assert_eq!(
         diffs,
         [
@@ -498,7 +538,7 @@ fn a_row_diff_names_every_difference() {
             "`c` (retrieve) is extra",
         ]
     );
-    assert!(this.diff(&this).is_empty());
+    assert!(diff_rows(&this, &this).is_empty());
     let wire = serde_json::to_value(&this).expect("serializes");
     assert_eq!(wire, json!({ "a": "completion", "b": "tool" }));
 }

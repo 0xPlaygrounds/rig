@@ -74,24 +74,15 @@ async fn main() -> Result<(), anyhow::Error> {
             .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
             .erase()
     };
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(sample_documents())?
-        .build()
-        .await?;
-
     let namespace = String::from("dictionary");
-    let vector_store = InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| {
-        format!("{namespace}:{}", doc.id)
-    });
+    let index = EmbeddingBatch::new(sample_documents())?
+        .in_memory_index_with_id(embedding_model, |doc| format!("{namespace}:{}", doc.id))
+        .await?;
 
     let query =
         "I need to buy something in a fictional universe. What type of money can I use for this?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
-    let index = vector_store.index(embedding_model);
     let results = index.top_n::<WordDefinition>(req.clone()).await?;
 
     let id_results = index.top_n_ids(req).await?;

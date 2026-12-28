@@ -211,9 +211,6 @@ pub struct Observation {
     pub tool_calls: usize,
 }
 
-/// Shared slot the cell body fills and the post-cassette assertion reads.
-pub type Observed = Arc<std::sync::Mutex<Option<Observation>>>;
-
 /// Continue the ported history on the target wire.
 pub async fn run(
     model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
@@ -223,7 +220,7 @@ pub async fn run(
     let mut builder = AgentBuilder::new(model)
         .preamble(TOOL_SYSTEM_PROMPT)
         .max_tokens(cell.max_tokens)
-        .default_max_turns(4);
+        .max_turns(4);
     if let Some(params) = (cell.params)() {
         builder = builder.additional_params(params);
     }

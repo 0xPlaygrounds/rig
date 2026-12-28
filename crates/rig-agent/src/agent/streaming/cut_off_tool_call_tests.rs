@@ -1,4 +1,4 @@
-//! A streamed reply that reached the output limit inside a tool call leaves
+//! A reply that reached the output limit inside a tool call leaves
 //! that call cut off. The call never runs, whatever its arguments look like,
 //! and the model reads that its reply reached the limit, so it sends less
 //! rather than the same call again. A cut-off call is not a malformed one.
@@ -13,21 +13,18 @@ use rig_core::operation::Finish;
 use serde::Deserialize;
 use serde_json::json;
 
-use super::MultiTurnStreamItem;
-use crate::agent::hook::{AgentHook, HookContext};
-use crate::agent::{AgentBuilder, AgentRunner, InvalidToolCallAction, InvalidToolCallContext};
+use crate::agent::{AgentBuilder, Running};
 use crate::run::OutputMode;
-use crate::test_utils::{MockCompletionModel, MockStreamEvent, mock_final};
-use crate::tool::{Tool, ToolContext, ToolExecutionError};
+use crate::test_utils::harness::{FnHook, drain_stream, test_tool};
+use crate::test_utils::{MockRuntime, MockScript, MockStreamEvent, mock_final};
+use crate::tool::ToolExecutionError;
+use rig_core::Model;
 use rig_core::structured_output::OUTPUT_TOOL_NAME;
 
 const ID: &str = "call_1";
 
 /// A file-writing tool whose arguments are all optional, so `{}` is a call
 /// it accepts. It counts the times it ran.
-#[derive(Clone, Default)]
-struct WriteFile(Arc<AtomicU32>);
-
 #[derive(Deserialize)]
 struct WriteArgs {
     #[serde(default)]
@@ -36,35 +33,17 @@ struct WriteArgs {
     _content: Option<String>,
 }
 
-impl Tool for WriteFile {
-    const NAME: &'static str = "write_file";
-    type Error = ToolExecutionError;
-    type Args = WriteArgs;
-    type Output = String;
-
-    fn description(&self) -> String {
-        "Write a file".into()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "path": {"type": "string"},
-                "content": {"type": "string"}
-            }
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut ToolContext,
-        _args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        self.0.fetch_add(1, Ordering::SeqCst);
-        Ok("written".into())
-    }
-}
+test_tool!(
+    #[derive(Clone, Default)]
+    struct WriteFile { calls: Arc<AtomicU32> },
+    name: "write_file",
+    desc: "Write a file",
+    args: WriteArgs,
+    output: String,
+    err: ToolExecutionError,
+    params: json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}}),
+    call: |this, _ctx, _args| { this.calls.fetch_add(1, Ordering::SeqCst); Ok("written".into()) }
+);
 
 /// How far the call got before the reply reached the output limit.
 #[derive(Clone, Copy, Debug)]
@@ -103,8 +82,8 @@ fn cut_turn(tool: &str, cut: Cut) -> Vec<MockStreamEvent> {
 
 /// A reply that ends at the output limit inside a `write_file` call, then
 /// a reply that answers.
-fn model(cut: Cut) -> MockCompletionModel {
-    MockCompletionModel::from_stream_turns([
+fn model(cut: Cut) -> Model<MockScript, MockRuntime> {
+    Model::from_stream_turns([
         cut_turn("write_file", cut),
         vec![
             MockStreamEvent::text("split it"),
@@ -114,28 +93,24 @@ fn model(cut: Cut) -> MockCompletionModel {
 }
 
 /// Stream `runner` to its end: its output or its error as text.
-async fn drive(runner: AgentRunner) -> Result<String, String> {
-    let mut stream = runner.stream();
-    while let Some(item) = stream.next().await {
-        match item {
-            Ok(MultiTurnStreamItem::FinalResponse(response)) => return Ok(response.output()),
-            Ok(_) => {}
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Err("no final response".to_owned())
+async fn drive(runner: AgentBuilder<Running>) -> Result<String, String> {
+    drain_stream(runner.stream())
+        .await
+        .into_outcome()
+        .map(|response| response.output())
+        .map_err(|error| error.to_string())
 }
 
 /// Stream the run to its end: its output or its error as text, the
 /// requests the model saw, and how many times the tool ran.
 async fn run(
     cut: Cut,
-    configure: impl FnOnce(AgentRunner) -> AgentRunner,
+    configure: impl FnOnce(AgentBuilder<Running>) -> AgentBuilder<Running>,
 ) -> (Result<String, String>, Vec<CompletionRequest>, u32) {
     let model = model(cut);
     let recorded = model.clone();
     let tool = WriteFile::default();
-    let ran = tool.0.clone();
+    let ran = tool.calls.clone();
     let agent = AgentBuilder::new(model).tool(tool).build();
     let outcome = drive(configure(agent.prompt("write a long file").max_turns(5))).await;
     (outcome, recorded.requests(), ran.load(Ordering::SeqCst))
@@ -163,6 +138,62 @@ fn answer(requests: &[CompletionRequest]) -> Option<String> {
             }),
             Message::System { .. } | Message::Assistant(_) => None,
         })
+}
+
+/// A unary request can still fold several frames into one reply. The call
+/// opens but never closes, and the fold supplies valid `{}` arguments.
+#[derive(Clone, Default)]
+struct UnaryCut(Arc<AtomicU32>);
+
+impl rig_core::driver::Transport<MockScript> for UnaryCut {
+    fn send(
+        &self,
+        _request: CompletionRequest,
+        exchange: rig_core::driver::Exchange,
+    ) -> rig_core::driver::Opening<rig_core::test_utils::MockFrame> {
+        assert_eq!(exchange.mode, rig_core::wire::Mode::Unary);
+        let events = if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+            cut_turn("write_file", Cut::Empty)
+        } else {
+            vec![
+                MockStreamEvent::text("split it"),
+                MockStreamEvent::final_response_with_default_usage(),
+            ]
+        };
+        let frames = events
+            .into_iter()
+            .map(|event| Ok(rig_core::test_utils::MockFrame::Event(event)));
+        rig_core::driver::Opening::ready(rig_core::driver::Opened::new(futures::stream::iter(
+            frames,
+        )))
+    }
+}
+
+#[tokio::test]
+async fn a_whole_unary_reply_cannot_grant_a_cut_call_to_either_driver() {
+    use crate::agent::ModelExt;
+    use crate::run::{AgentRun, RunSpec};
+
+    let model = || Model::new(MockScript::default(), UnaryCut::default());
+    let tool = WriteFile::default();
+    let ran = tool.calls.clone();
+    let tool = rig_core::tool::RegisteredTool::from(tool);
+    let spec = RunSpec {
+        max_turns: Some(2),
+        ..RunSpec::default()
+    };
+    let mut run = AgentRun::from_spec(&spec, "write", None);
+    let outcome = model()
+        .drive(&mut run, &spec, std::slice::from_ref(tool.definition()))
+        .await;
+    assert!(
+        matches!(outcome, Ok(std::ops::ControlFlow::Break(reply)) if reply.output() == "split it")
+    );
+
+    let agent = AgentBuilder::new(model()).tool(tool).build();
+    let reply = agent.prompt("write").max_turns(2).await.expect("after cut");
+    assert_eq!(reply.output(), "split it");
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
@@ -218,22 +249,9 @@ async fn a_call_a_real_wire_cut_at_the_output_limit_never_runs() {
             .connect(http.clone())
             .completion("deepseek-v4-flash");
         let tool = WriteFile::default();
-        let ran = tool.0.clone();
+        let ran = tool.calls.clone();
         let agent = AgentBuilder::new(model).tool(tool).build();
-        let mut stream = agent.prompt("write a long file").max_turns(5).stream();
-        let mut outcome = Err("no final response".to_owned());
-        while let Some(item) = stream.next().await {
-            match item {
-                Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                    outcome = Ok(response.output());
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    outcome = Err(error.to_string());
-                    break;
-                }
-            }
-        }
+        let outcome = drive(agent.prompt("write a long file").max_turns(5)).await;
         assert_eq!(outcome.as_deref(), Ok("split it"), "{arguments:?}");
         assert_eq!(ran.load(Ordering::SeqCst), 0, "{arguments:?}: never runs");
         let bodies: Vec<String> = http
@@ -265,7 +283,7 @@ struct Note {
 async fn a_cut_output_tool_call_is_never_the_answer() {
     for cut in CUTS {
         let whole = json!({"_path": "a.rs", "_content": "done"});
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut_turn(OUTPUT_TOOL_NAME, cut),
             vec![
                 MockStreamEvent::tool_call("call_2", OUTPUT_TOOL_NAME, whole),
@@ -298,21 +316,19 @@ async fn a_cut_output_tool_call_is_never_the_answer() {
 
 /// Records every invalid call it is offered and leaves the decision to the
 /// run.
-#[derive(Clone, Default)]
-struct Offered(Arc<std::sync::Mutex<Vec<String>>>);
-
-impl AgentHook for Offered {
-    async fn on_invalid_tool_call(
-        &self,
-        _ctx: &HookContext,
-        context: &InvalidToolCallContext,
-    ) -> Option<InvalidToolCallAction> {
-        self.0
-            .lock()
+fn offered_hook() -> (
+    Arc<std::sync::Mutex<Vec<String>>>,
+    impl crate::agent::AgentHook + Clone + 'static,
+) {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let out = seen.clone();
+    let hook = FnHook::on_invalid_tool_call(move |_, ctx| {
+        seen.lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(context.tool_name.clone());
+            .push(ctx.tool_name.clone());
         None
-    }
+    });
+    (out, hook)
 }
 
 /// A cut call naming a tool the turn does not offer is answered as cut
@@ -321,7 +337,7 @@ impl AgentHook for Offered {
 #[tokio::test]
 async fn a_cut_call_to_an_unknown_tool_is_answered_as_cut_off() {
     for cut in CUTS {
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut_turn("delete_everything", cut),
             vec![
                 MockStreamEvent::text("split it"),
@@ -329,16 +345,17 @@ async fn a_cut_call_to_an_unknown_tool_is_answered_as_cut_off() {
             ],
         ]);
         let recorded = model.clone();
-        let offered = Offered::default();
+        let (offered, hook) = offered_hook();
         let agent = AgentBuilder::new(model).tool(WriteFile::default()).build();
-        let runner = agent
-            .prompt("write a long file")
-            .max_turns(5)
-            .add_hook(offered.clone());
-        let outcome = drive(runner).await;
+        let outcome = drive(
+            agent
+                .prompt("write a long file")
+                .max_turns(5)
+                .add_hook(hook),
+        )
+        .await;
         assert_eq!(outcome.as_deref(), Ok("split it"), "{cut:?}");
         let seen = offered
-            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
@@ -377,7 +394,7 @@ async fn two_cut_calls_with_an_unknown_tool_are_both_answered_as_cut_off() {
             reason: Some(FinishReason::Length),
             ..mock_final(Usage::default())
         }));
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut,
             vec![
                 MockStreamEvent::text("split it"),
@@ -385,19 +402,20 @@ async fn two_cut_calls_with_an_unknown_tool_are_both_answered_as_cut_off() {
             ],
         ]);
         let recorded = model.clone();
-        let offered = Offered::default();
+        let (offered, hook) = offered_hook();
         let tool = WriteFile::default();
-        let ran = tool.0.clone();
+        let ran = tool.calls.clone();
         let agent = AgentBuilder::new(model).tool(tool).build();
-        let runner = agent
-            .prompt("write a long file")
-            .max_turns(5)
-            .add_hook(offered.clone());
-        let outcome = drive(runner).await;
+        let outcome = drive(
+            agent
+                .prompt("write a long file")
+                .max_turns(5)
+                .add_hook(hook),
+        )
+        .await;
         assert_eq!(outcome.as_deref(), Ok("split it"), "{tools:?}");
         assert_eq!(ran.load(Ordering::SeqCst), 0, "{tools:?}: none runs");
         let seen = offered
-            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
@@ -484,7 +502,7 @@ async fn two_cut_unknown_calls_the_later_without_arguments_are_answered_as_cut_o
             reason: Some(FinishReason::Length),
             ..mock_final(Usage::default())
         }));
-        let model = MockCompletionModel::from_stream_turns([
+        let model = Model::from_stream_turns([
             cut,
             vec![
                 MockStreamEvent::text("split it"),
@@ -492,16 +510,15 @@ async fn two_cut_unknown_calls_the_later_without_arguments_are_answered_as_cut_o
             ],
         ]);
         let recorded = model.clone();
-        let offered = Offered::default();
+        let (offered, hook) = offered_hook();
         let agent = AgentBuilder::new(model).tool(WriteFile::default()).build();
         let runner = agent
             .prompt("write a long file")
             .max_turns(5)
-            .add_hook(offered.clone());
+            .add_hook(hook);
         let outcome = drive(runner).await;
         assert_eq!(outcome.as_deref(), Ok("split it"), "{first:?}");
         let seen = offered
-            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
@@ -545,15 +562,14 @@ async fn a_responses_call_cut_between_reads_is_answered_as_cut_off() {
     let model = OpenAIConfig::with_key(&OPENAI, "key")
         .connect(paced)
         .completion("gpt-5.4");
-    let offered = Offered::default();
+    let (offered, hook) = offered_hook();
     let agent = AgentBuilder::new(model).tool(WriteFile::default()).build();
     let runner = agent
         .prompt("write a long file")
         .max_turns(2)
-        .add_hook(offered.clone());
+        .add_hook(hook);
     let outcome = drive(runner).await;
     let seen = offered
-        .0
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
@@ -595,16 +611,15 @@ async fn two_cut_unknown_calls_on_a_real_wire_are_answered_as_cut_off() {
         let model = OpenAIConfig::with_key(&DEEPSEEK, "key")
             .connect(http.clone())
             .completion("deepseek-v4-flash");
-        let offered = Offered::default();
+        let (offered, hook) = offered_hook();
         let agent = AgentBuilder::new(model).tool(WriteFile::default()).build();
         let runner = agent
             .prompt("write a long file")
             .max_turns(5)
-            .add_hook(offered.clone());
+            .add_hook(hook);
         let outcome = drive(runner).await;
         assert_eq!(outcome.as_deref(), Ok("split it"), "{first:?}");
         let seen = offered
-            .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();

@@ -5,7 +5,7 @@
 
 use serde_json::{Value, json};
 
-use super::Chat;
+use super::{Chat, ChatDecoder, document};
 use crate::completion::{CompletionRequest, FinishReason, Message};
 use crate::message::{
     AssistantContent, AssistantMessage, CallId, DocumentSourceKind, Image, ImageMediaType, Origin,
@@ -248,7 +248,15 @@ fn perplexity_reads_a_tool_exchange_as_text() {
             )],
         },
     ];
-    let body = sent(&wire(&PERPLEXITY, "sonar-pro"), history);
+    let body = sent(
+        &wire(&PERPLEXITY, crate::providers::perplexity::SONAR_PRO),
+        history,
+    );
+    assert_eq!(body["model"], "sonar-pro");
+    assert_eq!(
+        sent(&wire(&PERPLEXITY, "sonar_pro"), vec![])["model"],
+        "sonar_pro"
+    );
     assert_eq!(
         body["messages"],
         json!([
@@ -443,6 +451,43 @@ fn a_mistyped_part_never_fails_a_reply() {
     assert_eq!(text.text, "looking");
     assert_eq!(call.id.wire(), "42");
     assert_eq!(call.function.arguments_value(), json!({"x": 1}));
+}
+
+#[test]
+fn the_native_moves_out_of_the_primary_choice_without_editing_the_document() {
+    let part = json!({"type":"future", "details":[1,2]});
+    let image = json!({"type":"image_url", "image_url":{"url":"data:image/png;base64,YQ=="}});
+    let call = json!({"index":8, "type":"function", "id":"call_a", "extra":null,
+        "function":{"name":"lookup", "arguments":"{}"}});
+    let message = json!({"role":"assistant", "content":[part, image], "tool_calls":[call]});
+    let reply = json!({"object":"chat.completion", "choices":[
+        {"index":1, "message":{"role":"assistant", "content":"alternate"}},
+        {"index":0, "message":message, "finish_reason":"tool_calls"}
+    ]});
+    let response = decode(
+        &wire(&OPENAI, "gpt-4o"),
+        Mode::Unary,
+        [WireFrame::Text(reply.to_string())],
+    )
+    .expect("whole answer");
+    assert_eq!(response.raw.pointer("/choices/0/message"), Some(&message));
+    assert_eq!(
+        response.raw.pointer("/choices/1/message/content"),
+        Some(&json!("alternate"))
+    );
+    let [
+        AssistantContent::Opaque(opaque),
+        AssistantContent::Image(decoded),
+        block @ AssistantContent::ToolCall(_),
+    ] = response.choice.as_slice()
+    else {
+        panic!("unexpected answer: {:?}", response.choice);
+    };
+    assert_eq!(opaque.item, part);
+    assert_eq!(decoded.data, DocumentSourceKind::base64("YQ=="));
+    let native = block.native_item().expect("native call");
+    assert!(native.get("index").is_none());
+    assert_eq!(native.get("extra"), Some(&Value::Null));
 }
 
 /// chatB (audio): an answer's audio transcript is a text block whose native
@@ -875,10 +920,13 @@ fn litellm_thinking_blocks_are_kept_and_go_back() {
     .collect();
     frames.push(chunk(json!({}), Some("tool_calls")));
     frames.push(WireFrame::Text("[DONE]".to_owned()));
-    let document =
-        crate::wire::document::rebuild(&wire.decoder(), wire.reassembler(), frames.clone());
+    let rebuilt = crate::wire::document::rebuild(
+        &ChatDecoder::new(wire.provider.dialect.quirks),
+        document::ChatCompletion::default(),
+        frames.clone(),
+    );
     assert_eq!(
-        document.pointer("/choices/0/message/thinking_blocks"),
+        rebuilt.pointer("/choices/0/message/thinking_blocks"),
         Some(&blocks)
     );
     let replies = [
@@ -936,4 +984,58 @@ fn a_stopped_reply_goes_back_as_its_text() {
             {"role": "user", "content": "next"},
         ]))
     );
+}
+
+/// A video reaches a model on OpenAI's or Azure's dialect only when the facts
+/// bound to the wire list it, as a compatible server may be reached as
+/// either. Copies of a model share the last history they prepared, so facts
+/// that differ in video alone must not reuse each other's.
+#[test]
+fn video_follows_the_facts_bound_to_the_wire() {
+    use crate::catalog::{ModelFacts, ModelSpec};
+    use crate::message::VideoMediaType;
+    use crate::providers::openai::wire::AZURE;
+    use crate::providers::registry::ProviderId;
+
+    let clip = UserContent::video_url("https://example.test/clip.mp4", Some(VideoMediaType::MP4));
+    let turns = vec![
+        Message::from(clip),
+        Message::assistant("ok"),
+        Message::user("and now?"),
+    ];
+    let bound = |dialect: &'static Dialect, video: bool| {
+        let vendor = ProviderId::catalog(dialect.name).expect("a catalog provider");
+        let mut spec = ModelSpec::new(vendor, "my-vlm");
+        spec.input.video = video;
+        wire(dialect, "my-vlm").with_facts(ModelFacts::new(spec))
+    };
+    for dialect in [&OPENAI, &AZURE] {
+        for (first, then) in [(false, true), (true, false)] {
+            let mut model = crate::driver::Model::new(
+                bound(dialect, first),
+                crate::test_utils::RecordingHttpClient::new("{}"),
+            );
+            for video in [first, then] {
+                model = model.clone();
+                model.wire = bound(dialect, video);
+                let request = CompletionRequest::from(turns.clone());
+                let _ = futures::executor::block_on(model.call(request));
+                let requests = model.transport.requests();
+                let body = String::from_utf8_lossy(&requests.last().expect("sent").body);
+                assert_eq!(
+                    body.contains("video_url"),
+                    video,
+                    "{}: {body}",
+                    dialect.name
+                );
+                assert_eq!(body.contains("video omitted"), !video, "{body}");
+            }
+        }
+    }
+
+    // Unlisted models and other dialects keep their rule.
+    let sends = |wire: &Chat| sent(wire, turns.clone()).to_string().contains("video_url");
+    assert!(!sends(&wire(&OPENAI, "gpt-5.2")));
+    assert!(!sends(&wire(&OPENAI, "my-vlm")));
+    assert!(sends(&wire(&OPENROUTER, "openai/gpt-4o")));
 }

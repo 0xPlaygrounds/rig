@@ -29,7 +29,7 @@ use crate::MAX_FILE_BYTES;
 use crate::workspace::{Listed, Listing, Stat, Workspace};
 
 /// How often the default watch looks.
-const EVERY: Duration = Duration::from_secs(1);
+pub(crate) const EVERY: Duration = Duration::from_secs(1);
 /// How long a batch waits for the next event before it is sent.
 const QUIET: Duration = Duration::from_millis(50);
 /// The longest a batch waits, however many events come.
@@ -133,13 +133,17 @@ impl fmt::Debug for Watch {
 /// compare by it, so a file is changed when they see it changed: also one
 /// moved in for another of the same name, or edited while the system's
 /// events about it went unheard.
-type Mark = (u64, Option<SystemTime>, Option<ContentHash>);
+#[derive(PartialEq, Eq)]
+enum Mark {
+    Timed(u64, SystemTime),
+    Hashed(u64, ContentHash),
+}
 
 /// What one listing found under the paths it was asked about: each file
 /// with its [`Mark`], and the paths it could not look into.
 struct Look {
     files: BTreeMap<PathBuf, Mark>,
-    failed: Vec<PathBuf>,
+    failed: Scopes,
 }
 
 impl Look {
@@ -154,12 +158,12 @@ impl Look {
         root: &Path,
         recursive: bool,
     ) -> io::Result<Self> {
-        let mut failed = Vec::new();
+        let mut failed = Scopes::default();
         for (path, error) in listed.failed {
             if root.starts_with(&path) {
                 return Err(error);
             }
-            failed.push(path);
+            failed.add(path);
         }
         let mut files = BTreeMap::new();
         let watched = listed
@@ -173,7 +177,7 @@ impl Look {
                 }
                 Ok(None) => {}
                 Err(error) if path == root => return Err(error),
-                Err(_) => failed.push(path),
+                Err(_) => failed.add(path),
             }
         }
         Ok(Self { files, failed })
@@ -183,16 +187,16 @@ impl Look {
 /// The [`Mark`] of the file `path` in `workspace`; none when it is no
 /// file, or gone.
 fn mark<W: Workspace + ?Sized>(workspace: &W, path: &Path) -> io::Result<Option<Mark>> {
-    match workspace.stat(path)? {
-        Stat::File { size, modified, .. } => {
-            let hash = match modified {
-                Some(_) => None,
-                None => Some(content_hash(&workspace.read(path, MAX_FILE_BYTES)?.bytes)),
-            };
-            Ok(Some((size, modified, hash)))
-        }
-        Stat::Dir | Stat::Other | Stat::Missing => Ok(None),
-    }
+    let Stat::File { size, modified, .. } = workspace.stat(path)? else {
+        return Ok(None);
+    };
+    Ok(Some(match modified {
+        Some(time) => Mark::Timed(size, time),
+        None => Mark::Hashed(
+            size,
+            content_hash(&workspace.read(path, MAX_FILE_BYTES)?.bytes),
+        ),
+    }))
 }
 
 /// The paths a listing covers: each one and everything below it, none
@@ -220,7 +224,7 @@ impl Scopes {
 
     /// Whether `path` is one of the paths or below one.
     fn covers(&self, path: &Path) -> bool {
-        path.ancestors().any(|above| self.0.contains(above))
+        !self.0.is_empty() && path.ancestors().any(|above| self.0.contains(above))
     }
 
     /// Whether a walk goes into `path`: it is covered, or a covered path is
@@ -231,29 +235,22 @@ impl Scopes {
 
     /// The paths at or below `path`, which sort right after it.
     fn below<'a>(&'a self, path: &'a Path) -> impl Iterator<Item = &'a PathBuf> {
-        let from: (Bound<&Path>, Bound<&Path>) = (Bound::Included(path), Bound::Unbounded);
         self.0
-            .range::<Path, _>(from)
+            .range::<Path, _>((Bound::Included(path), Bound::Unbounded))
             .take_while(move |inner| inner.starts_with(path))
     }
 }
 
 /// The files a watch last saw, each with its [`Mark`], and whether its
 /// last listing failed.
+#[derive(Default)]
 struct Baseline {
     files: Option<BTreeMap<PathBuf, Mark>>,
     failing: bool,
+    retry: Scopes,
 }
 
 impl Baseline {
-    /// Nothing seen yet.
-    fn new() -> Self {
-        Self {
-            files: None,
-            failing: false,
-        }
-    }
-
     /// Whether a listing of some paths can be compared with it: the watch
     /// listed once, and its last listing worked.
     fn known(&self) -> bool {
@@ -262,9 +259,9 @@ impl Baseline {
 
     /// Whether a file it holds is below `dir`.
     fn holds_below(&self, dir: &Path) -> bool {
-        let from: (Bound<&Path>, Bound<&Path>) = (Bound::Excluded(dir), Bound::Unbounded);
+        let after = (Bound::Excluded(dir), Bound::Unbounded);
         (self.files.iter())
-            .flat_map(|files| files.range::<Path, _>(from).next())
+            .flat_map(|files| files.range::<Path, _>(after).next())
             .any(|(path, _)| path.starts_with(dir))
     }
 
@@ -289,27 +286,25 @@ impl Baseline {
             }
             Err(_) => return Vec::new(),
         };
-        let recovered = std::mem::replace(&mut self.failing, false);
+        self.retry = look.failed;
+        let recovered = std::mem::take(&mut self.failing);
         let Some(files) = self.files.as_mut() else {
             let paths = look.files.keys().cloned().collect();
             self.files = Some(look.files);
             return vec![WatchEvent::Snapshot(paths)];
         };
-        let unknown = |path: &Path| look.failed.iter().any(|failed| path.starts_with(failed));
         let mut changed = BTreeSet::new();
         for scope in &scopes.0 {
-            let from: (Bound<&Path>, Bound<&Path>) = (Bound::Included(scope), Bound::Unbounded);
-            let gone: Vec<PathBuf> = files
-                .range::<Path, _>(from)
+            let gone = files
+                .range::<Path, _>((Bound::Included(scope.as_path()), Bound::Unbounded))
                 .map(|(path, _)| path)
                 .take_while(|path| path.starts_with(scope))
-                .filter(|path| !look.files.contains_key(*path) && !unknown(path))
-                .cloned()
-                .collect();
-            for path in gone {
-                files.remove(&path);
-                changed.insert(path);
-            }
+                .filter(|path| !look.files.contains_key(*path) && !self.retry.covers(path))
+                .cloned();
+            changed.extend(gone);
+        }
+        for path in &changed {
+            files.remove(path);
         }
         for (path, mark) in look.files {
             if files.get(&path) != Some(&mark) || touched.contains(&path) {
@@ -325,18 +320,8 @@ impl Baseline {
 }
 
 /// The default watch: lists what `workspace` lists under `root` at once
-/// and then every second, on a thread of its own, and tells what changed.
-pub(crate) fn poll<W: Workspace + ?Sized>(
-    workspace: Arc<W>,
-    root: &Path,
-    recursive: bool,
-    listing: Listing,
-) -> io::Result<Watch> {
-    poll_every(workspace, root, recursive, listing, EVERY)
-}
-
-/// [`poll`], listing every `every`.
-fn poll_every<W: Workspace + ?Sized>(
+/// and then at intervals of `every` on a dedicated thread.
+pub(crate) fn poll_every<W: Workspace + ?Sized>(
     workspace: Arc<W>,
     root: &Path,
     recursive: bool,
@@ -348,7 +333,7 @@ fn poll_every<W: Workspace + ?Sized>(
     thread::Builder::new()
         .name("rig-watch".to_owned())
         .spawn(move || {
-            let (scopes, mut seen) = (Scopes::all(&root), Baseline::new());
+            let (scopes, mut seen) = (Scopes::all(&root), Baseline::default());
             let none = BTreeSet::new();
             while !sender.is_closed() {
                 let look = look(&*workspace, &root, recursive, listing);
@@ -396,15 +381,20 @@ fn look<W: Workspace + ?Sized>(
 /// # Errors
 ///
 /// When the system's watcher cannot be made.
-pub(crate) fn notified(root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
+pub(crate) fn notified_every(
+    root: &Path,
+    rec: bool,
+    listing: Listing,
+    every: Duration,
+) -> io::Result<Watch> {
     let Ok(meta) = fs::metadata(root) else {
-        return poll(Arc::new(crate::workspace::Local), root, recursive, listing);
+        return poll_every(Arc::new(crate::workspace::Local), root, rec, listing, every);
     };
     // The system's events name absolute paths, which a relative root never matches.
     let root = std::path::absolute(root)?;
     let tree = Tree {
         root,
-        recursive: recursive && meta.is_dir(),
+        recursive: rec && meta.is_dir(),
         listing,
     };
     let (heard, raw) = std::sync::mpsc::channel::<Heard>();
@@ -440,34 +430,29 @@ pub(crate) fn notified(root: &Path, recursive: bool, listing: Listing) -> io::Re
     let (sender, events) = unbounded();
     thread::Builder::new()
         .name("rig-watch".to_owned())
-        .spawn(move || send_batches(&raw, &sender, &tree, &mut armed))?;
+        .spawn(move || send_batches(&raw, &sender, &tree, &mut armed, every))?;
     Ok(Watch::new(events, watcher))
 }
 
-/// Which directory a path is: where the system tells it, its device,
-/// inode and birth time, so one put in its place is another even when it
-/// reuses the inode.
-#[cfg(unix)]
-type Identity = (u64, u64, Option<std::time::SystemTime>);
-#[cfg(not(unix))]
-type Identity = ();
+/// A birth time distinguishes a reused inode when the system has one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    #[cfg(unix)]
+    node: (u64, u64, Option<SystemTime>),
+}
 
-/// The [`Identity`] of what is at `path`; none when nothing is.
 fn identity(path: &Path) -> io::Result<Option<Identity>> {
+    #[cfg(unix)]
+    use std::os::unix::fs::MetadataExt as _;
     match fs::metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        meta => Ok(Some(identity_of(&meta?))),
+        Err(error) => Err(error),
+        Ok(_meta) => Ok(Some(Identity {
+            #[cfg(unix)]
+            node: (_meta.dev(), _meta.ino(), _meta.created().ok()),
+        })),
     }
 }
-
-#[cfg(unix)]
-fn identity_of(meta: &fs::Metadata) -> Identity {
-    use std::os::unix::fs::MetadataExt as _;
-    (meta.dev(), meta.ino(), meta.created().ok())
-}
-
-#[cfg(not(unix))]
-fn identity_of(_: &fs::Metadata) -> Identity {}
 
 /// The system's watch of a directory, which watches that directory and not
 /// its path: one moved or made in its place is unheard until armed again.
@@ -582,7 +567,7 @@ impl Tree {
         }
         let below = dir.strip_prefix(&self.root).ok()?;
         let near = self.recursive || below.components().count() == 1;
-        (near && self.listing.keeps(below)).then(|| dir.to_path_buf())
+        (near && self.listing.keeps(below, dir.is_dir())).then(|| dir.to_path_buf())
     }
 
     /// The top of the git work tree the root is in, as the walk finds it:
@@ -633,14 +618,11 @@ impl Tree {
         let above = self.top().into_iter().flat_map(|top| {
             (self.root.ancestors().skip(1)).take_while(move |dir| dir.starts_with(top))
         });
-        let mut dirs: Vec<PathBuf> = above.map(Path::to_path_buf).collect();
-        dirs.extend(
-            wide.iter()
-                .filter_map(|rules| rules.parent())
-                .map(Path::to_path_buf),
-        );
-        dirs.retain(|dir| !watched(dir) && dir.is_dir());
-        dirs
+        above
+            .chain(wide.iter().filter_map(|rules| rules.parent()))
+            .filter(|dir| !watched(dir) && dir.is_dir())
+            .map(Path::to_path_buf)
+            .collect()
     }
 
     /// The files under `scopes` that [`Workspace::files`] would list for
@@ -662,7 +644,6 @@ impl Tree {
         }
         let mut found = Listed::default();
         for (start, within) in starts {
-            let within = Arc::new(within);
             let mut walk =
                 crate::workspace::walk(&start, self.listing, move |path| within.leads_to(path));
             if !self.recursive {
@@ -692,20 +673,17 @@ pub(crate) fn send_batches(
     sender: &UnboundedSender<WatchEvent>,
     tree: &Tree,
     armed: &mut Armed,
+    every: Duration,
 ) {
     let wide = tree.wide_rules();
-    let mut seen = Baseline::new();
+    let mut seen = Baseline::default();
     let mut heard = Vec::new();
     // Arming a recursive watch walks the tree without reading the events
     // that walk makes, so the system may drop some and ask for a rescan
     // soon after. The first listing covers what came before it.
-    let deadline = Instant::now() + LONGEST;
-    while let Some(left) = deadline.checked_duration_since(Instant::now())
-        && raw.recv_timeout(QUIET.min(left)).is_ok()
-    {}
-    let mut failed = Scopes::default();
+    batch(raw, drop);
     loop {
-        let (mut scopes, mut touched) = (std::mem::take(&mut failed), BTreeSet::new());
+        let (mut scopes, mut touched) = (std::mem::take(&mut seen.retry), BTreeSet::new());
         if armed.follow() || !seen.known() {
             scopes = Scopes::all(&tree.root);
         }
@@ -726,11 +704,6 @@ pub(crate) fn send_batches(
             // A directory the last listing found files under is listed by
             // the rules as they are: an edit of them is a scope of its own.
             let look = tree.look(scopes.clone(), |dir| seen.holds_below(dir));
-            if let Ok(look) = &look {
-                for path in &look.failed {
-                    failed.add(path.clone());
-                }
-            }
             for event in seen.update(&scopes, look, &touched) {
                 if sender.unbounded_send(event).is_err() {
                     return;
@@ -739,29 +712,33 @@ pub(crate) fn send_batches(
         }
         // A listing that failed, in whole or in part, or a target not
         // there, is tried again every second.
-        let first = match seen.known() && armed.watching() && failed.0.is_empty() {
+        let first = match seen.known() && armed.watching() && seen.retry.0.is_empty() {
             true => raw.recv().map_err(|_| RecvTimeoutError::Disconnected),
-            false => raw.recv_timeout(EVERY),
+            false => raw.recv_timeout(every),
         };
         let first = match first {
             Ok(first) => first,
             Err(RecvTimeoutError::Timeout) => continue,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        let deadline = Instant::now() + LONGEST;
-        let mut next = Ok(first);
-        while let Ok(told) = next {
-            heard.push(told);
-            let left = deadline.saturating_duration_since(Instant::now());
-            next = match left.is_zero() {
-                true => Err(RecvTimeoutError::Timeout),
-                false => raw.recv_timeout(QUIET.min(left)),
-            };
-        }
-        if sender.is_closed() || matches!(next, Err(RecvTimeoutError::Disconnected)) {
+        heard.push(first);
+        if !batch(raw, |event| heard.push(event)) || sender.is_closed() {
             return;
         }
     }
+}
+
+/// Takes the rest of a batch. Returns false if the watcher disconnected.
+fn batch(raw: &Receiver<Heard>, mut take: impl FnMut(Heard)) -> bool {
+    let deadline = Instant::now() + LONGEST;
+    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
+        match raw.recv_timeout(QUIET.min(left)) {
+            Ok(event) => take(event),
+            Err(RecvTimeoutError::Timeout) => break,
+            Err(RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+    true
 }
 
 #[cfg(test)]

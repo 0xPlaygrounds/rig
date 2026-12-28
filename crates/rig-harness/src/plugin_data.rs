@@ -20,10 +20,13 @@ use std::sync::Arc;
 
 use bevy_ecs::prelude::*;
 use rig_core::tool::content_hash;
+use rig_ecs::session_log::SessionStore;
 use rig_harness_protocol::{Home, SessionDir};
 use rig_memory::{DirFiles, Files, MemoryStore, PluginFiles, SessionError};
 
 use crate::host::session::StoreOpener;
+use crate::services::{Project, ProjectRoot, RigHome};
+use crate::workspace::ProjectWorkspace;
 
 /// Where plugins keep their files: per session, per project and per
 /// user. Not in the project's own directory: a plugin's data is the
@@ -43,23 +46,29 @@ pub struct PluginData {
     pub user: Arc<dyn Files>,
 }
 
-impl PluginData {
-    /// The places of a session kept in `session` (in memory with `None`),
-    /// working on the project at `root` in the workspace on `host` (`None`
-    /// for this machine), under `home`.
-    pub(crate) fn new(
-        home: &Home,
-        session: Option<Arc<dyn Files>>,
-        root: &Path,
-        host: Option<&str>,
-    ) -> Self {
-        let session = session.unwrap_or_else(|| Arc::new(MemoryStore::default()));
-        Self {
-            session: Arc::new(PluginFiles(session)),
-            project: Arc::new(DirFiles::new(project_dir(home, root, host))),
-            user: Arc::new(DirFiles::new(home.data())),
-        }
+/// Resolve the storage scopes after the front has opened its session.
+pub(crate) fn insert_plugin_data(world: &mut World) {
+    if world.contains_resource::<PluginData>() {
+        return;
     }
+    let home = RigHome::of(world);
+    let session: Arc<dyn Files> = match world.get_resource::<SessionStore>() {
+        Some(store) => store.0.clone(),
+        None => Arc::new(MemoryStore::default()),
+    };
+    // Local project discovery says nothing about a remote workspace.
+    let host = world
+        .get_resource::<ProjectWorkspace>()
+        .and_then(|workspace| workspace.0.host());
+    let project = match host {
+        Some(host) => project_dir(&home, &ProjectRoot::of(world).0, Some(host)),
+        None => project_dir(&home, &world.get_resource_or_init::<Project>().root, None),
+    };
+    world.insert_resource(PluginData {
+        session: Arc::new(PluginFiles(session)),
+        project: Arc::new(DirFiles::new(project)),
+        user: Arc::new(DirFiles::new(home.data())),
+    });
 }
 
 impl PluginData {
@@ -80,17 +89,12 @@ impl PluginData {
 /// `root` on `host`: its name and the first 8 hex digits of the SHA-256
 /// of where it is, canonical on this machine.
 fn project_dir(home: &Home, root: &Path, host: Option<&str>) -> PathBuf {
-    let root = match host {
-        None => root.canonicalize().unwrap_or_else(|_| root.to_owned()),
-        Some(_) => root.to_owned(),
-    };
+    let local = host.is_none().then(|| root.canonicalize().ok()).flatten();
+    let root = local.as_deref().unwrap_or(root);
     let mut place = host.map(|host| format!("{host}:")).unwrap_or_default();
     place.push_str(&root.to_string_lossy());
     let hash = content_hash(place.as_bytes()).0;
-    let name = root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = root.file_name().unwrap_or_default().to_string_lossy();
     let key = hash.get(..8).unwrap_or(&hash);
     home.projects().join(format!("{name}-{key}"))
 }

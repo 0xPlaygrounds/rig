@@ -1,6 +1,7 @@
 //! TypeSafe's JSON protocol. Prefer the typed question constructors for application code.
 use rig_core::completion::Cost;
 use rig_core::json_utils::Lenient;
+use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -41,16 +42,23 @@ pub enum Question {
 pub enum Answer {
     Choice {
         choice: String,
+        #[serde(deserialize_with = "weights")]
         probabilities: BTreeMap<String, f64>,
+        #[serde(deserialize_with = "rig_core::json_utils::floats")]
         confidence: f64,
     },
     Score {
+        #[serde(deserialize_with = "rig_core::json_utils::floats")]
         score: f64,
+        #[serde(deserialize_with = "weights")]
         probabilities: BTreeMap<String, f64>,
+        #[serde(deserialize_with = "unique_map")]
         legend: BTreeMap<String, Value>,
+        #[serde(deserialize_with = "rig_core::json_utils::floats")]
         confidence: f64,
     },
     Noul {
+        #[serde(deserialize_with = "rig_core::json_utils::floats")]
         noul: f64,
     },
 }
@@ -82,6 +90,54 @@ pub struct Response {
     pub raw: Value,
 }
 
+// Decode the wire directly. The public Response instead keeps answers as raw JSON.
+#[derive(Deserialize)]
+pub(super) struct Reply {
+    pub model: String,
+    #[serde(deserialize_with = "unique_map")]
+    pub answers: BTreeMap<String, Answer>,
+    #[serde(default, deserialize_with = "reported_usage")]
+    pub usage: Option<Usage>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+// Read each buffered float through Value, never the map that still holds repeated labels.
+fn weights<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<String, f64>, D::Error> {
+    #[derive(Deserialize)]
+    struct Weight(#[serde(deserialize_with = "rig_core::json_utils::floats")] f64);
+
+    d.deserialize_map(Unique(|Weight(p)| p))
+}
+
+fn unique_map<'de, D, T>(d: D) -> Result<BTreeMap<String, T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    d.deserialize_map(Unique(std::convert::identity::<T>))
+}
+
+struct Unique<T, U>(fn(T) -> U);
+
+impl<'de, T: Deserialize<'de>, U> Visitor<'de> for Unique<T, U> {
+    type Value = BTreeMap<String, U>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("an object with unique Jev keys")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+        let mut entries = BTreeMap::new();
+        while let Some((key, value)) = map.next_entry::<String, T>()? {
+            if entries.insert(key, (self.0)(value)).is_some() {
+                return Err(serde::de::Error::custom("duplicate Jev key"));
+            }
+        }
+        Ok(entries)
+    }
+}
+
 /// Jev's `usage`: its token counters and, through OpenRouter, a `cost` in
 /// USD. A counter or cost of another shape is unreported rather than failing
 /// the reply, whose answers do not depend on it.
@@ -91,12 +147,7 @@ fn reported_usage<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<U
         Usage::new()
             .input_tokens(usage.u64("input_tokens"))
             .output_tokens(usage.u64("output_tokens"))
-            .cost(
-                usage
-                    .f64("cost")
-                    .filter(|cost| cost.is_finite())
-                    .map(Cost::from_total),
-            )
+            .cost(usage.f64("cost").map(Cost::from_total))
     }))
 }
 

@@ -1,7 +1,8 @@
 use super::*;
 use crate::agent::AgentBuilder;
-use crate::test_utils::{MockCompletionModel, MockContextProbeTool, MockTurn, SessionId};
+use crate::test_utils::{MockContextProbeTool, MockTurn, SessionId};
 use crate::tool::ToolContext;
+use rig_core::Model;
 
 /// A `ToolContext` set on the outer run propagates into a sub-agent
 /// invoked as a tool, so the inner agent's own tools observe it.
@@ -9,7 +10,7 @@ use crate::tool::ToolContext;
 async fn context_propagates_into_sub_agent() {
     // Inner agent: calls a context-probing tool, then answers.
     let probe = MockContextProbeTool::default();
-    let inner_model = MockCompletionModel::from_turns([
+    let inner_model = Model::from_turns([
         MockTurn::tool_call("c1", "context_probe", json!({})),
         MockTurn::text("inner done"),
     ]);
@@ -20,12 +21,12 @@ async fn context_propagates_into_sub_agent() {
 
     // Outer agent: delegates to the inner agent (registered as the
     // "researcher" tool), then answers.
-    let outer_model = MockCompletionModel::from_turns([
+    let outer_model = Model::from_turns([
         MockTurn::tool_call("c2", "researcher", json!({"prompt": "do research"})),
         MockTurn::text("outer done"),
     ]);
     let outer = AgentBuilder::new(outer_model)
-        .dynamic_tool(inner.into_tool().expect("tool name"))
+        .tool(inner.into_tool().expect("tool name"))
         .build();
 
     let mut context = ToolContext::new();
@@ -44,12 +45,10 @@ async fn context_propagates_into_sub_agent() {
 
 #[test]
 fn an_agent_with_an_empty_name_is_not_a_tool() {
-    let agent = AgentBuilder::new(MockCompletionModel::text("ok"))
-        .name("")
-        .build();
+    let agent = AgentBuilder::new(Model::text("ok")).name("").build();
     assert!(agent.into_tool().is_err());
 
-    let unnamed = AgentBuilder::new(MockCompletionModel::text("ok")).build();
+    let unnamed = AgentBuilder::new(Model::text("ok")).build();
     let tool = unnamed.into_tool().expect("default tool name");
     assert_eq!(tool.name(), "agent_tool");
 }

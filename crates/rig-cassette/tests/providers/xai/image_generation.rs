@@ -7,7 +7,7 @@ use serde_json::json;
 
 use super::support::with_xai_cassette;
 use crate::support::{IMAGE_PROMPT, assert_image_bytes};
-use rig::image_generation::ImageGenerationRequestBuilder;
+use rig::image_generation::ImageGenerationRequest;
 
 #[tokio::test]
 async fn image_generation_smoke() {
@@ -23,16 +23,14 @@ async fn image_generation_smoke() {
                     .with_base_url(responses.config.base_url),
                 responses.http,
             )
-            .image_generation(xai::image_generation::GROK_IMAGINE_IMAGE_PRO);
+            .image_generation(xai::GROK_IMAGINE_IMAGE_PRO);
 
             let response = model
                 .call(
-                    ImageGenerationRequestBuilder::new(IMAGE_PROMPT)
-                        .additional_params(json!({
-                            "resolution": "2k",
-                            "aspect_ratio": "4:3",
-                        }))
-                        .build(),
+                    ImageGenerationRequest::new(IMAGE_PROMPT).additional_params(json!({
+                        "resolution": "2k",
+                        "aspect_ratio": "4:3",
+                    })),
                 )
                 .await
                 .expect("image generation should succeed");

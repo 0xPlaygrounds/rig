@@ -3,43 +3,19 @@
 use rig::providers::openai::wire::MISTRAL;
 use rig_test_support::cassette_models::OpenAiModels;
 
-use crate::support::{
-    STREAMING_PREAMBLE, STREAMING_PROMPT, assert_nonempty_response, collect_stream_final_response,
-};
-
 use super::DEFAULT_MODEL;
+use crate::smoke_suites::{run_example_streaming_prompt, run_streaming_smoke};
 
 #[tokio::test]
 #[ignore = "requires MISTRAL_API_KEY"]
 async fn streaming_smoke() {
     let client = OpenAiModels::from_env_for(&MISTRAL).expect("MISTRAL_API_KEY should be set");
-    let agent = rig::AgentBuilder::new(client.completion(DEFAULT_MODEL))
-        .preamble(STREAMING_PREAMBLE)
-        .build();
-
-    let mut stream = agent.prompt(STREAMING_PROMPT).stream();
-    let response = collect_stream_final_response(&mut stream)
-        .await
-        .expect("streaming prompt should succeed");
-
-    assert_nonempty_response(&response);
+    run_streaming_smoke(client.completion(DEFAULT_MODEL)).await;
 }
 
 #[tokio::test]
 #[ignore = "requires MISTRAL_API_KEY"]
 async fn example_streaming_prompt() {
     let client = OpenAiModels::from_env_for(&MISTRAL).expect("MISTRAL_API_KEY should be set");
-    let agent = rig::AgentBuilder::new(client.completion(DEFAULT_MODEL))
-        .preamble("Be precise and concise.")
-        .temperature(0.5)
-        .build();
-
-    let mut stream = agent
-        .prompt("When and where and what type is the next solar eclipse?")
-        .stream();
-    let response = collect_stream_final_response(&mut stream)
-        .await
-        .expect("streaming prompt should succeed");
-
-    assert_nonempty_response(&response);
+    run_example_streaming_prompt(client.completion(DEFAULT_MODEL)).await;
 }

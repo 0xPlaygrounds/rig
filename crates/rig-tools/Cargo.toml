@@ -18,10 +18,12 @@ base64 = { workspace = true }
 futures = { workspace = true }
 # `search` walks the tree as git ignores it.
 ignore = { workspace = true }
+# SIMD byte and substring scans for `edit`, `diff`, and `search`.
+memchr = { workspace = true }
 # `Local::watch` hears of changes from the system instead of polling.
 notify = { workspace = true }
 regex = { workspace = true }
-rig-core = { path = "../rig-core", version = "0.46.0", default-features = false }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false }
 # Each tool's parameters, derived from its arguments type.
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

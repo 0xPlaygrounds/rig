@@ -1,0 +1,197 @@
+use rig_core::vector_store::request::{
+    DynamicSearchFilter, Filter as CoreFilter, FilterError, InfixFilter, SearchFilter,
+};
+use serde::{Deserialize, Serialize};
+
+/// Literal usable in a Milvus filter expression. Integers are narrowed to
+/// `f64`; null values and objects are unsupported.
+pub enum MilvusValue {
+    Number(f64),
+    Bool(bool),
+    String(String),
+    Array(Vec<Self>),
+}
+
+impl MilvusValue {
+    fn escaped(self) -> String {
+        use MilvusValue::*;
+
+        match self {
+            Number(n) => n.to_string(),
+            Bool(b) => b.to_string(),
+            String(s) => format!("\"{}\"", s.replace("\\", "\\\\").replace("\"", "\\\"")),
+            Array(arr) => format!(
+                "[{}]",
+                arr.into_iter()
+                    .map(MilvusValue::escaped)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+impl From<i64> for MilvusValue {
+    fn from(value: i64) -> Self {
+        Self::Number(value as f64)
+    }
+}
+
+impl From<u64> for MilvusValue {
+    fn from(value: u64) -> Self {
+        Self::Number(value as f64)
+    }
+}
+
+impl From<f64> for MilvusValue {
+    fn from(value: f64) -> Self {
+        Self::Number(value)
+    }
+}
+
+impl From<bool> for MilvusValue {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+
+impl From<String> for MilvusValue {
+    fn from(value: String) -> Self {
+        Self::String(value)
+    }
+}
+
+impl TryFrom<serde_json::Value> for MilvusValue {
+    type Error = FilterError;
+    fn try_from(value: serde_json::Value) -> Result<Self, Self::Error> {
+        match value {
+            serde_json::Value::Bool(b) => Ok(MilvusValue::Bool(b)),
+            serde_json::Value::Number(n) => {
+                Ok(MilvusValue::Number(n.as_f64().ok_or_else(|| {
+                    FilterError::Expected {
+                        expected: "Valid 64-bit float".into(),
+                        got: "Invalid 64-bit float".into(),
+                    }
+                })?))
+            }
+            serde_json::Value::String(s) => Ok(MilvusValue::String(s)),
+            serde_json::Value::Array(arr) => Ok(MilvusValue::Array(
+                arr.into_iter()
+                    .map(MilvusValue::try_from)
+                    .collect::<Result<_, _>>()?,
+            )),
+            serde_json::Value::Null | serde_json::Value::Object(_) => Err(FilterError::TypeError(
+                "Milvus filter does not currently support null values or objects".into(),
+            )),
+        }
+    }
+}
+
+impl<T> From<Vec<T>> for MilvusValue
+where
+    Self: From<T>,
+{
+    fn from(value: Vec<T>) -> Self {
+        Self::Array(value.into_iter().map(Self::from).collect())
+    }
+}
+
+impl<T> From<&[T]> for MilvusValue
+where
+    MilvusValue: From<T>,
+    T: Clone,
+{
+    fn from(value: &[T]) -> Self {
+        Self::Array(value.iter().cloned().map(Self::from).collect())
+    }
+}
+
+impl<T, const N: usize> From<[T; N]> for MilvusValue
+where
+    Self: From<T>,
+{
+    fn from(value: [T; N]) -> Self {
+        Self::Array(value.into_iter().map(Self::from).collect())
+    }
+}
+
+/// Milvus boolean filter expression.
+///
+/// Field names and `LIKE` patterns are spliced in verbatim, so they must not
+/// carry untrusted input; values are escaped.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Filter(String);
+
+impl InfixFilter for Filter {
+    type Operand = MilvusValue;
+    const EQUALS: &'static str = "==";
+
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self {
+        Self(format!("{} {op} {}", key.as_ref(), value.escaped()))
+    }
+
+    fn join(self, op: &'static str, rhs: Self) -> Self {
+        Self(format!("({}) {op} ({})", self.0, rhs.0))
+    }
+}
+
+impl Filter {
+    pub fn not(self) -> Self {
+        Self(format!("NOT ({})", self.0))
+    }
+
+    pub fn gte(key: &str, value: <Self as SearchFilter>::Value) -> Self {
+        Self::compare(key, ">=", value)
+    }
+
+    pub fn lte(key: &str, value: <Self as SearchFilter>::Value) -> Self {
+        Self::compare(key, "<=", value)
+    }
+
+    /// Matches fields equal to one of `values`.
+    pub fn in_values(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
+        Self::compare(key, "in", MilvusValue::Array(values))
+    }
+
+    /// Matches fields equal to none of `values`.
+    pub fn not_in(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
+        Self::compare(key, "not in", MilvusValue::Array(values))
+    }
+
+    /// Matches fields against a Milvus `LIKE` pattern.
+    pub fn like(key: &str, pattern: &str) -> Self {
+        Self(format!("{key} like '{pattern}'"))
+    }
+
+    /// Matches array fields containing `value`.
+    pub fn array_contains(key: &str, value: <Self as SearchFilter>::Value) -> Self {
+        Self(format!("array_contains({}, {})", key, value.escaped()))
+    }
+
+    /// Matches array fields containing every one of `values`.
+    pub fn array_contains_all(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
+        let values = MilvusValue::Array(values).escaped();
+        Self(format!("array_contains_all({key}, {values})"))
+    }
+
+    /// Matches array fields containing at least one of `values`.
+    pub fn array_contains_any(key: &str, values: Vec<<Self as SearchFilter>::Value>) -> Self {
+        let values = MilvusValue::Array(values).escaped();
+        Self(format!("array_contains_any({key}, {values})"))
+    }
+
+    /// Matches array fields with exactly `length` elements.
+    pub fn array_length_eq(key: &str, length: i32) -> Self {
+        Self(format!("array_length({key}) == {length}"))
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl DynamicSearchFilter for Filter {
+    fn from_dynamic_filter(filter: CoreFilter<serde_json::Value>) -> Result<Self, FilterError> {
+        filter.try_interpret(MilvusValue::try_from)
+    }
+}

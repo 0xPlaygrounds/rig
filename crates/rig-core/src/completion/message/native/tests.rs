@@ -261,6 +261,19 @@ fn a_reasoning_blob_is_read_where_its_wire_put_it() {
     );
 }
 
+/// A value that stops serializing part-way is still told from others by
+/// what it wrote.
+#[test]
+fn a_fingerprint_hashes_the_bytes_written_before_a_failure() {
+    let broken = |text: &'static str| {
+        let map: std::collections::BTreeMap<(u8, u8), u8> = [((1, 2), 3)].into();
+        (text, map)
+    };
+    let hash = Fingerprint::of_canonical(&broken("a"));
+    assert_eq!(hash, Fingerprint::of_canonical(&broken("a")));
+    assert_ne!(hash, Fingerprint::of_canonical(&broken("b")));
+}
+
 /// Stored native items carry these values, so a change to the projection or
 /// to how it is hashed would stale every saved item.
 #[test]
@@ -327,4 +340,107 @@ fn fingerprints_are_pinned() {
             "2fc10d4b16d1b11c", // tools, as a request's context hashes them
         ]
     );
+}
+
+#[test]
+fn canonical_whole_floats_match_integer_fingerprints() {
+    let cases = [
+        (json!(0.0), json!(0)),
+        (json!(20.0), json!(20)),
+        (json!(-42.0), json!(-42)),
+        (json!(-9_223_372_036_854_775_808.0_f64), json!(i64::MIN)),
+        (
+            json!(18_446_744_073_709_549_568.0_f64),
+            json!(18_446_744_073_709_549_568_u64),
+        ),
+    ];
+    for (float_val, int_val) in cases {
+        assert_eq!(
+            Fingerprint::of_canonical(&super::Canonical(&float_val)),
+            Fingerprint::of_canonical(&super::Canonical(&int_val)),
+            "{float_val} vs {int_val}"
+        );
+    }
+    assert_ne!(
+        Fingerprint::of_canonical(&super::Canonical(&json!(1.25))),
+        Fingerprint::of_canonical(&super::Canonical(&json!(1)))
+    );
+}
+
+#[test]
+fn context_fingerprint_ignores_host_annotations_and_matches_value_encoding() {
+    use crate::completion::{
+        CompletionRequest, LaterSystem, ReplayTarget, ToolAnnotations, ToolDefinition,
+    };
+
+    #[derive(Debug)]
+    struct Target;
+    impl ReplayTarget for Target {
+        fn api(&self) -> crate::message::Api {
+            crate::message::Api::from_static("test.api")
+        }
+        fn provider(&self) -> &str {
+            "test"
+        }
+        fn model(&self) -> &str {
+            "m"
+        }
+        fn accepts(&self, _model: &str) -> crate::completion::Accepts {
+            crate::completion::Accepts::ALL
+        }
+        fn map_option(
+            &self,
+            _request: &CompletionRequest,
+            _option: crate::completion::options::SetOption<'_>,
+        ) -> crate::completion::options::Mapping {
+            crate::completion::options::Mapping::Omit("test")
+        }
+        fn later_system(&self, _model: &str) -> LaterSystem {
+            LaterSystem::Leading
+        }
+    }
+
+    let plain = ToolDefinition::new(
+        ToolName::new("beta").expect("name"),
+        "Beta tool",
+        json!({"z": 20.0, "a": [1, 2.5]}),
+    );
+    let alpha = ToolDefinition::new(
+        ToolName::new("alpha").expect("name"),
+        "Alpha tool",
+        json!({"type": "object"}),
+    );
+    let annotated = alpha.clone().with_annotations(
+        ToolAnnotations::default()
+            .with_read_only(true)
+            .with_destructive(false)
+            .with_idempotent(true)
+            .with_open_world(false)
+            .with_title("Alpha"),
+    );
+    let raw_tools = json!({"tools": [{"type": "web_search", "z": 1, "a": 2.0}]});
+    let mut without_annotations = CompletionRequest::new("hello")
+        .preamble("sys one")
+        .tools([plain.clone(), alpha]);
+    without_annotations.additional_params = Some(raw_tools.clone());
+    let mut with_annotations = CompletionRequest::new("hello")
+        .preamble("sys one")
+        .tools([plain, annotated]);
+    with_annotations.additional_params = Some(raw_tools);
+
+    let direct_plain = crate::completion::history::context_of(&without_annotations, &Target, "m");
+    let direct_annotated = crate::completion::history::context_of(&with_annotations, &Target, "m");
+    assert_eq!(direct_annotated, direct_plain);
+
+    let mut sorted_tools: Vec<_> = without_annotations.tools.iter().collect();
+    sorted_tools.sort_by(|left, right| left.name.cmp(&right.name));
+    let raw = without_annotations
+        .additional_params
+        .as_ref()
+        .and_then(|p| p.get("tools"))
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let expected = Fingerprint::of(&json!(["context", sorted_tools, ["sys one"], raw]));
+    assert_eq!(direct_plain, expected);
 }

@@ -1,148 +1,53 @@
-//! Cohere's typed request options and reply extras. The shared section
-//! goes to both routes, the Compatibility API and the native chat API; the
+//! Cohere's typed request options and reply keys. The shared section
+//! goes to both APIs, the Compatibility API and the native chat API; the
 //! `"cohere.chat"` section goes to the native API only and is skipped on a
 //! request the Compatibility API takes.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::cohere::extension::{CitationMode, CohereOptions};
+//! use rig_core::providers::cohere::extension::{self as cohere, CitationMode};
 //!
-//! let options = CohereOptions::default()
-//!     .frequency_penalty(0.2)
-//!     .citation_mode(CitationMode::Fast);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .opt(cohere::FREQUENCY_PENALTY, 0.2)
+//!     .opt(cohere::CITATION_MODE, CitationMode::Fast);
+//! # let _ = request;
 //! ```
 
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
 
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use crate::message::Api;
+use crate::completion::{OptionKey, ProviderExtension, SHARED, Schema};
 
-/// The `cohere` provider: its key, [`CohereOptions`] and [`CohereExtras`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CohereExt;
-
-impl ProviderExtension for CohereExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = CohereOptions;
-    type Extras = CohereExtras;
+crate::completion::provider_options::provider_extension! {
+    /// The `cohere` provider: its key, which its options and [`reply`] keys
+    /// name.
+    CohereExt = super::PROVIDER_NAME;
+    /// The keys both Cohere APIs take.
+    KEYS: CohereShared = SHARED;
+    /// The keys only the native chat API takes.
+    CHAT: CohereChat = "cohere.chat";
 }
 
-/// Cohere's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CohereOptions {
-    /// The fields both routes read.
-    #[serde(rename = "*")]
-    pub shared: CohereShared,
-    /// The fields only the native chat API reads.
-    #[serde(rename = "cohere.chat")]
-    pub chat: CohereNative,
-}
-
-impl ExtensionOptions for CohereOptions {
-    type Ext = CohereExt;
-}
-
-impl CohereOptions {
-    /// Penalize tokens by how often they appeared (`frequency_penalty`,
-    /// 0.0 to 1.0).
-    pub fn frequency_penalty(mut self, penalty: f64) -> Self {
-        self.shared.frequency_penalty = Some(penalty);
-        self
-    }
-
-    /// Penalize tokens that appeared at all (`presence_penalty`, 0.0 to
-    /// 1.0).
-    pub fn presence_penalty(mut self, penalty: f64) -> Self {
-        self.shared.presence_penalty = Some(penalty);
-        self
-    }
-
-    /// How the native API cites the documents (`citation_options.mode`).
-    pub fn citation_mode(mut self, mode: CitationMode) -> Self {
-        self.chat.citation_mode = Some(mode);
-        self
-    }
-
-    /// The safety instruction the native API adds (`safety_mode`).
-    pub fn safety_mode(mut self, mode: SafetyMode) -> Self {
-        self.chat.safety_mode = Some(mode);
-        self
-    }
-
-    /// The request's queue priority on the native API (`priority`): lower
-    /// is served first, and 0 is the default.
-    pub fn priority(mut self, priority: u32) -> Self {
-        self.chat.priority = Some(priority);
-        self
-    }
-
-    /// Sample from the `top_k` most likely tokens on the native API (`k`,
-    /// 0 to 500).
-    pub fn top_k(mut self, top_k: u32) -> Self {
-        self.chat.top_k = Some(top_k);
-        self
-    }
-
-    /// Return each generated token's log probability on the native API
-    /// (`logprobs`), read back as [`CohereExtras::logprobs`].
-    pub fn logprobs(mut self, logprobs: bool) -> Self {
-        self.chat.logprobs = Some(logprobs);
-        self
-    }
-}
-
-/// The fields both Cohere routes read.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CohereShared {
-    /// `frequency_penalty`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f64>,
-    /// `presence_penalty`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f64>,
-}
-
-/// The fields only the native chat API reads.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CohereNative {
-    /// `citation_options.mode`.
-    #[serde(
-        rename = "citation_options",
-        serialize_with = "citation_options",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub citation_mode: Option<CitationMode>,
-    /// `safety_mode`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub safety_mode: Option<SafetyMode>,
-    /// `priority`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub priority: Option<u32>,
-    /// `k`.
-    #[serde(rename = "k", skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<u32>,
-    /// `logprobs`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub logprobs: Option<bool>,
-}
-
-/// `{"mode": <mode>}`, the `citation_options` object.
-fn citation_options<S: Serializer>(
-    mode: &Option<CitationMode>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    #[derive(Serialize)]
-    struct CitationOptions<'a> {
-        mode: &'a Option<CitationMode>,
-    }
-    CitationOptions { mode }.serialize(serializer)
-}
+/// `frequency_penalty`: penalizes tokens by how often they appeared, 0.0
+/// to 1.0.
+pub const FREQUENCY_PENALTY: OptionKey<Schema<CohereShared>, f64> =
+    KEYS.option(&["frequency_penalty"]);
+/// `presence_penalty`: penalizes tokens that appeared at all, 0.0 to 1.0.
+pub const PRESENCE_PENALTY: OptionKey<Schema<CohereShared>, f64> =
+    KEYS.option(&["presence_penalty"]);
+/// `citation_options.mode`: how the native API cites the documents.
+pub const CITATION_MODE: OptionKey<Schema<CohereChat>, CitationMode> =
+    CHAT.option(&["citation_options", "mode"]);
+/// `safety_mode`: the safety instruction the native API adds.
+pub const SAFETY_MODE: OptionKey<Schema<CohereChat>, SafetyMode> = CHAT.option(&["safety_mode"]);
+/// `priority`: the request's queue priority on the native API. Lower is
+/// served first, and 0 is the default.
+pub const PRIORITY: OptionKey<Schema<CohereChat>, u32> = CHAT.option(&["priority"]);
+/// `k`: sample from the `k` most likely tokens on the native API, 0 to
+/// 500.
+pub const TOP_K: OptionKey<Schema<CohereChat>, u32> = CHAT.option(&["k"]);
+/// `logprobs`: return each generated token's log probability on the native
+/// API, read back as [`reply::LOGPROBS`].
+pub const LOGPROBS: OptionKey<Schema<CohereChat>, bool> = CHAT.option(&["logprobs"]);
 
 /// How the native API cites the documents a reply uses.
 #[non_exhaustive]
@@ -172,29 +77,6 @@ pub enum SafetyMode {
     Strict,
     /// `OFF`.
     Off,
-}
-
-/// The fields of a Cohere reply Rig does not normalize. Every field but
-/// [`Self::id`] comes from a native chat API reply; a Compatibility API
-/// reply leaves it `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CohereExtras {
-    /// `id`, on both routes.
-    pub id: Option<String>,
-    /// `finish_reason` as Cohere spells it (`COMPLETE`, `MAX_TOKENS`, ...).
-    pub finish_reason: Option<String>,
-    /// `usage.billed_units`.
-    pub billed_units: Option<BilledUnits>,
-    /// `usage.tokens`.
-    pub tokens: Option<Tokens>,
-    /// `usage.cached_tokens`: the part of `tokens.input_tokens` read from
-    /// the cache, which `billed_units` leaves out.
-    pub cached_tokens: Option<f64>,
-    /// `message.tool_plan`: the model's plan before its tool calls.
-    pub tool_plan: Option<String>,
-    /// `logprobs`, when [`CohereOptions::logprobs`] asked for them.
-    pub logprobs: Option<Vec<Logprob>>,
 }
 
 /// The units Cohere bills a request by.
@@ -236,26 +118,32 @@ pub struct Logprob {
     pub logprobs: Vec<f64>,
 }
 
-/// The value at `pointer` in `raw`, or `None` when it is absent or `null`.
-fn at<T: DeserializeOwned>(raw: &Value, pointer: &str) -> Result<Option<T>, serde_json::Error> {
-    match raw.pointer(pointer) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => T::deserialize(value).map(Some),
-    }
-}
+/// The fields of a Cohere reply Rig does not normalize. Every key but
+/// [`ID`](reply::ID) reads a native chat API reply; a Compatibility API
+/// reply reads `None`.
+pub mod reply {
+    use super::{BilledUnits, CohereShared, KEYS, Logprob, Tokens};
+    use crate::completion::{ExtraKey, Schema};
 
-impl ReplyExtras for CohereExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            id: at(raw, "/id")?,
-            finish_reason: at(raw, "/finish_reason")?,
-            billed_units: at(raw, "/usage/billed_units")?,
-            tokens: at(raw, "/usage/tokens")?,
-            cached_tokens: at(raw, "/usage/cached_tokens")?,
-            tool_plan: at(raw, "/message/tool_plan")?,
-            logprobs: at(raw, "/logprobs")?,
-        })
-    }
+    /// `id`, on both APIs.
+    pub const ID: ExtraKey<Schema<CohereShared>, String> = KEYS.extra(&["id"]);
+    /// `finish_reason` as Cohere spells it (`COMPLETE`, `MAX_TOKENS`, ...).
+    pub const FINISH_REASON: ExtraKey<Schema<CohereShared>, String> =
+        KEYS.extra(&["finish_reason"]);
+    /// `usage.billed_units`.
+    pub const BILLED_UNITS: ExtraKey<Schema<CohereShared>, BilledUnits> =
+        KEYS.extra(&["usage", "billed_units"]);
+    /// `usage.tokens`.
+    pub const TOKENS: ExtraKey<Schema<CohereShared>, Tokens> = KEYS.extra(&["usage", "tokens"]);
+    /// `usage.cached_tokens`: the part of `tokens.input_tokens` read from
+    /// the cache, which `billed_units` leaves out.
+    pub const CACHED_TOKENS: ExtraKey<Schema<CohereShared>, f64> =
+        KEYS.extra(&["usage", "cached_tokens"]);
+    /// `message.tool_plan`: the model's plan before its tool calls.
+    pub const TOOL_PLAN: ExtraKey<Schema<CohereShared>, String> =
+        KEYS.extra(&["message", "tool_plan"]);
+    /// `logprobs`, when [`LOGPROBS`](super::LOGPROBS) asked for them.
+    pub const LOGPROBS: ExtraKey<Schema<CohereShared>, Vec<Logprob>> = KEYS.extra(&["logprobs"]);
 }
 
 #[cfg(test)]

@@ -12,11 +12,6 @@ use serde_json::Value;
 
 use crate::support::{assert_matches_recorded_token, assistant_text};
 
-/// The provider-native document a Responses stream's `raw` holds: the
-/// response object its terminal event carried, verbatim, which is also what
-/// a blocking reply's `raw` is.
-pub type Terminal = Value;
-
 /// The response object `raw` holds, checked against the normalized fields
 /// the decoder mapped from it.
 ///
@@ -24,7 +19,7 @@ pub type Terminal = Value;
 /// carries the whole response object, so `raw` is the same document a
 /// blocking reply keeps. The returned document is the cell's handle on
 /// whatever its dialect keeps beside the shared fields.
-pub fn assert_terminal_round_trips(terminal: &CompletionResponse) -> Terminal {
+pub fn assert_terminal_round_trips(terminal: &CompletionResponse) -> Value {
     let raw = terminal.raw.clone();
     assert!(raw.is_object(), "raw is the Responses response object");
     assert_eq!(terminal.response_id(), raw["id"].as_str(), "response id");

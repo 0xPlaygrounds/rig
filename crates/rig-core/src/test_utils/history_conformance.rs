@@ -4,15 +4,14 @@
 //! suite (the unpublished `rig-history-conformance` crate) and provider
 //! tests build on these.
 
-use std::sync::Mutex;
-
 use serde_json::Value;
 
 use crate::completion::{CompletionRequest, CompletionResponse};
 use crate::operation::Completion;
-use crate::streaming::{Item, StreamEvent};
-use crate::wire::document::Reassemble;
-use crate::wire::{Call, Mode, Operation, Reply, Shared, Wire};
+use crate::session::{Input, Machine};
+use crate::streaming::{Item, StreamEvent, Taken};
+use crate::wire::reply::Disposition;
+use crate::wire::{Call, Mode, Operation, Reply, Wire};
 
 /// What a reply cut off after `frames` leaves: the partial response a
 /// consumer reads, with no provider end unless the frames carried it.
@@ -35,27 +34,25 @@ pub fn cut<W: Wire<Op = Completion>>(
     let describe = wire.describe();
     let request = CompletionRequest::new("restate");
     let fold = Completion::fold(&request, &mut Call::new(&describe, mode));
-    let shared = Mutex::new(Shared::new(fold));
-    let mut decoder = wire.decoder();
-    let mut reassembler = wire.reassembler();
+    let mut reply = crate::driver::Reply::new(fold, wire.decoder());
+    let mut emitted = crate::session::Tx::default();
     let mut failure = None;
     for frame in frames {
-        match crate::driver::step(&mut decoder, Some(&mut reassembler), &shared, frame) {
-            Ok(crate::wire::Flow::More) => {}
-            Ok(crate::wire::Flow::Ended(_)) => break,
-            Err(error) => {
-                failure = Some(error);
-                break;
-            }
+        let turn = reply.step(
+            std::time::Duration::ZERO,
+            Input::Frame(crate::link::Sole, frame),
+            &mut emitted,
+        );
+        if !matches!(turn, Ok(std::ops::ControlFlow::Continue(()))) {
+            failure = turn.err();
+            break;
         }
     }
-    drop(decoder);
-    crate::driver::record(&shared, Some(reassembler.finish()));
-    let mut shared = shared
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut shared = reply.state;
     let mut items = Vec::new();
-    while let Some(item) = shared.take() {
+    while let Some(Taken::Item(item)) =
+        shared.take_next(Disposition::Observe, || emitted.events.pop_front())
+    {
         match item {
             Ok(item) => items.push(item),
             Err(error) => {
@@ -66,7 +63,7 @@ pub fn cut<W: Wire<Op = Completion>>(
     let ended = shared.end.is_some();
     let response = shared.fold.partial(
         shared.end.as_ref(),
-        &reply_of(describe.name),
+        reply_of(describe.name),
         failure.as_ref(),
     );
     (response, ended, items)

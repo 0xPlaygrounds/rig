@@ -362,7 +362,10 @@ async fn an_error_envelope_on_a_success_fails_the_xai_call() {
     .expect_err("an error envelope fails the call");
 
     assert!(
-        error.to_string().contains("no capacity"),
+        !error.to_string().contains("no capacity")
+            && error
+                .provider_response_body()
+                .is_some_and(|body| body.contains("no capacity")),
         "the provider's own message must survive: {error}"
     );
 }
@@ -465,11 +468,10 @@ fn the_chatgpt_body_sends_the_model_requested_model_reads() {
         request.provider_options = serde_json::from_value(options).expect("the options read");
         request
     };
-    let terra = json!({ "model": "gpt-6.1-terra" });
-    let luna = json!({ "model": "gpt-6-luna" });
+    let terra = json!({ "/model": "gpt-6.1-terra" });
+    let luna = json!({ "/model": "gpt-6-luna" });
     let requests = [
         prompt(),
-        prompt().model("gpt-6.1-terra"),
         prompt().additional_params(json!({ "model": "gpt-6.1-terra" })),
         options(json!({ "chatgpt": { "openai.responses": terra } })),
         options(json!({ "chatgpt": { "*": terra } })),
@@ -478,8 +480,6 @@ fn the_chatgpt_body_sends_the_model_requested_model_reads() {
         options(json!({ "openai": { "openai.responses": terra } })),
         options(json!({ "chatgpt": { "openai.responses": luna } }))
             .additional_params(json!({ "model": "gpt-6.1-terra" })),
-        options(json!({ "chatgpt": { "*": terra } })).model("gpt-6-luna"),
-        prompt().model(""),
     ];
     for request in requests {
         let named = crate::providers::chatgpt::requested_model(&request)
@@ -487,6 +487,40 @@ fn the_chatgpt_body_sends_the_model_requested_model_reads() {
             .to_owned();
         let body = prepared_body_of(&wire, request);
         assert_eq!(body["model"], json!(named), "{body}");
+    }
+}
+
+/// An agent asks for structured output through a tool where the wire does not
+/// take a schema beside tools. OpenAI and the ChatGPT backend take one, and
+/// are sent it, with tools and without.
+#[test]
+fn a_schema_is_sent_beside_tools_wherever_they_compose() {
+    let schema = crate::schemars::json_schema!({
+        "type": "object",
+        "properties": {"city": {"type": "string"}},
+    });
+    for (wire, composes) in [(openai(), true), (chatgpt(), true), (xai(), false)] {
+        let capabilities = wire.describe().capabilities.completion;
+        assert_eq!(capabilities.composes_native_output_with_tools, composes);
+        let lookup = crate::completion::ToolDefinition::new(
+            crate::message::ToolName::new("lookup").expect("a tool name"),
+            "Look something up",
+            serde_json::json!({"type": "object", "properties": {}}),
+        );
+        for tools in [vec![], vec![lookup]] {
+            let mut request = CompletionRequest::new("hi").output_schema(schema.clone());
+            request.tools = tools.into_iter().map(Into::into).collect();
+            for mode in [Mode::Unary, Mode::Streaming] {
+                let encoded = wire.encode(request.clone(), mode).expect("encodes");
+                let body = json_body(&encoded.request);
+                let format = &body["text"]["format"];
+                assert_eq!(format["type"], "json_schema", "{body}");
+                assert_eq!(
+                    format["schema"]["properties"]["city"]["type"], "string",
+                    "{body}"
+                );
+            }
+        }
     }
 }
 
@@ -506,8 +540,7 @@ fn a_wire_store_is_sent_unless_the_request_sets_its_own() {
         "{body}"
     );
 
-    let own_options = prompt()
-        .provider_option(crate::providers::openai::extension::OpenAiOptions::default().store(true));
+    let own_options = prompt().opt(crate::providers::openai::extension::STORE, true);
     let own_params = prompt().additional_params(json!({"store": true}));
     for request in [own_options, own_params] {
         let body = encoded_body_of(&wire, request, Mode::Unary);
@@ -522,4 +555,158 @@ fn a_wire_store_is_sent_unless_the_request_sets_its_own() {
     assert!(saved.get("store").is_none(), "{saved}");
     let read: Responses = serde_json::from_value(saved).expect("the wire reads");
     assert_eq!(read.store, None);
+}
+
+/// An image reaches a model only when the provider serving it lists image
+/// input: another vendor's entry or naming rule decides only for an id the
+/// serving provider does not list.
+#[test]
+fn an_image_goes_only_to_a_model_whose_serving_entry_reads_images() {
+    use crate::catalog::ModelSpec;
+    use crate::providers::openai::wire::{Dialect, GROQ, MOONSHOT, OPENAI};
+    use crate::providers::registry::ProviderId;
+
+    let body = |dialect: &'static Dialect, model: &str, facts: Option<ModelFacts>| {
+        let mut wire = OpenAIConfig::with_key(dialect, "key").responses(model);
+        if let Some(facts) = facts {
+            wire = wire.with_facts(facts);
+        }
+        let image = message::UserContent::image_url("https://example.com/a.png", None, None);
+        let history = vec![Message::User {
+            content: vec![message::UserContent::text("look"), image],
+        }];
+        prepared_body_of(&wire, turn(history)).to_string()
+    };
+    let spec = |vendor: &str, model: &str, reads: bool| {
+        let vendor = ProviderId::catalog(vendor).expect("a catalog provider");
+        let mut spec = ModelSpec::new(vendor, model);
+        spec.input.image = reads;
+        Some(ModelFacts::new(spec))
+    };
+    let gpt_oss = "openai/gpt-oss-120b";
+    for (dialect, model, facts, sent) in [
+        (&MOONSHOT, "kimi-k2-thinking", None, false),
+        (&GROQ, gpt_oss, None, false),
+        (&GROQ, gpt_oss, spec("groq", gpt_oss, true), true),
+        (&OPENAI, "gpt-5.2", None, true),
+        // Not listed by the provider: the vendor's entry, then its rule.
+        (&GROQ, "openai/gpt-9", spec("openai", "gpt-9", false), false),
+        (&GROQ, "openai/gpt-4-32k-0613", None, false),
+        (&GROQ, "a-new-model", None, true),
+    ] {
+        let body = body(dialect, model, facts);
+        assert_eq!(body.contains("input_image"), sent, "{model}: {body}");
+        let omitted = body.contains(crate::completion::history::IMAGE_OMITTED);
+        assert_eq!(omitted, !sent, "{model}: {body}");
+    }
+}
+
+/// From GPT-6.2 on, OpenAI Responses and ChatGPT Codex keep system messages
+/// in leading `developer` input items and omit top-level `instructions`,
+/// because top-level `instructions` are appended after `input` and break
+/// prompt-cache reuse across turns. Pre-6.2 models keep lifting them.
+#[test]
+fn gpt_6_2_and_later_keep_system_messages_in_leading_developer_input_items() {
+    use crate::providers::openai::wire::OPENAI;
+    use serde_json::json;
+    let conversation = || {
+        turn(vec![
+            Message::system("Follow the workspace rules."),
+            Message::user("hi"),
+        ])
+    };
+
+    for (dialect, model) in [
+        (&OPENAI, "gpt-6.2-sol"),
+        (&OPENAI, "gpt-6.3-astra"),
+        (&CHATGPT, "gpt-6.2-sol"),
+        (&CHATGPT, "gpt-6.3-astra"),
+    ] {
+        let wire = OpenAIConfig::with_key(dialect, "key").responses(model);
+        let body = prepared_body_of(&wire, conversation());
+        assert_eq!(body.get("instructions"), None, "{model}: {body}");
+        assert_eq!(
+            body.pointer("/input/0/role"),
+            Some(&json!("developer")),
+            "{model}: {body}"
+        );
+        assert_eq!(
+            body.pointer("/input/0/content/0/text"),
+            Some(&json!("Follow the workspace rules.")),
+            "{model}: {body}"
+        );
+        assert_eq!(
+            body.pointer("/input/1/role"),
+            Some(&json!("user")),
+            "{model}: {body}"
+        );
+    }
+
+    // Explicit non-default wire instructions become a leading developer item.
+    let custom = OpenAIConfig::with_key(&CHATGPT, "key")
+        .with_instructions("Gateway preamble.")
+        .responses("gpt-6.2-sol");
+    let body = prepared_body_of(&custom, conversation());
+    assert_eq!(body.get("instructions"), None, "{body}");
+    assert_eq!(body.pointer("/input/0/role"), Some(&json!("developer")));
+    assert_eq!(
+        body.pointer("/input/0/content/0/text"),
+        Some(&json!("Gateway preamble."))
+    );
+    assert_eq!(body.pointer("/input/1/role"), Some(&json!("developer")));
+    assert_eq!(
+        body.pointer("/input/1/content/0/text"),
+        Some(&json!("Follow the workspace rules."))
+    );
+
+    // Raw caller input follows the leading developer prompt on GPT-6.2+, and blank
+    // system messages are skipped.
+    let raw = OpenAIConfig::with_key(&OPENAI, "key").responses("gpt-6.2-sol");
+    let prior = json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "prior"}],
+    });
+    let body = prepared_body_of(
+        &raw,
+        turn(vec![
+            Message::system("   "),
+            Message::system("Leading rule."),
+            Message::user("hi"),
+        ])
+        .opt(crate::providers::openai::extension::INPUT, vec![prior]),
+    );
+    assert_eq!(body.get("instructions"), None, "{body}");
+    assert_eq!(
+        body.pointer("/input/0/role"),
+        Some(&json!("developer")),
+        "{body}"
+    );
+    assert_eq!(
+        body.pointer("/input/0/content/0/text"),
+        Some(&json!("Leading rule.")),
+        "{body}"
+    );
+    assert_eq!(
+        body.pointer("/input/1/content/0/text"),
+        Some(&json!("prior")),
+        "{body}"
+    );
+
+    // Pre-6.2 models continue to lift system messages into top-level instructions.
+    for (dialect, model) in [(&OPENAI, "gpt-5.4"), (&CHATGPT, "gpt-5.4")] {
+        let wire = OpenAIConfig::with_key(dialect, "key").responses(model);
+        let body = prepared_body_of(&wire, conversation());
+        assert!(
+            body.get("instructions")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.contains("Follow the workspace rules.")),
+            "{model}: {body}"
+        );
+        assert_eq!(
+            body.pointer("/input/0/role"),
+            Some(&json!("user")),
+            "{model}: {body}"
+        );
+    }
 }

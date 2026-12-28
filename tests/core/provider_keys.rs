@@ -9,17 +9,11 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use rig::catalog::Catalog;
-use rig::completion::{ExtensionOptions, ProviderExtension};
+use rig::completion::ProviderExtension;
 use rig::providers;
 
-/// `P`'s key. It compiles only when `P`'s options name `P` back
-/// ([`ExtensionOptions::Ext`]), so every marker listed here, which the
-/// count below makes every marker, takes its options by value through
-/// `ProviderOptions::set`.
-fn key<P: ProviderExtension>() -> &'static str
-where
-    P::Options: ExtensionOptions<Ext = P>,
-{
+/// `P`'s key.
+fn key<P: ProviderExtension>() -> &'static str {
     P::PROVIDER
 }
 
@@ -197,35 +191,6 @@ const MODELS_DEV_RENAMES: [(&str, &str); 9] = [
     ("github-copilot", "copilot"),
 ];
 
-/// The number of `impl ProviderExtension for` items in the non-test
-/// sources under `dir`.
-fn markers_in(dir: &Path) -> usize {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .map(|path| {
-            let name = path.file_name().and_then(|name| name.to_str());
-            if path.is_dir() {
-                return match name {
-                    Some("tests") => 0,
-                    _ => markers_in(&path),
-                };
-            }
-            if name == Some("tests.rs")
-                || path.extension().and_then(|ext| ext.to_str()) != Some("rs")
-            {
-                return 0;
-            }
-            std::fs::read_to_string(&path)
-                .map(|text| text.matches("impl ProviderExtension for ").count())
-                .unwrap_or(0)
-        })
-        .sum()
-}
-
 #[test]
 fn every_provider_extension_key_is_pinned() {
     let keys = extension_keys();
@@ -237,7 +202,7 @@ fn every_provider_extension_key_is_pinned() {
     for dir in crates {
         let pinned = keys.iter().filter(|(owner, _, _)| *owner == dir).count();
         assert_eq!(
-            markers_in(&root.join(dir)),
+            super::option_keys::markers_in(&root.join(dir)),
             pinned,
             "every ProviderExtension in {dir} has its key pinned here"
         );

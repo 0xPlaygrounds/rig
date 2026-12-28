@@ -5,7 +5,7 @@
 //! Only edges between workspace packages are followed. Target-specific
 //! dependencies count as live on every target, so a selection is never
 //! narrower than any platform's.
-use super::{Result, invalid};
+use super::{Error, invalid};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
@@ -36,39 +36,25 @@ pub(super) struct Package {
     pub(super) dir: PathBuf,
     /// Whether it has a library target (doctests and docs need one).
     pub(super) lib: bool,
+    /// An `examples/*` package with no library that declares no test: its
+    /// test build runs nothing, so only Clippy compiles it.
+    pub(super) untested_example: bool,
+    /// Whether a bare `cargo` command in the root selects it.
+    pub(super) default_member: bool,
     features: BTreeMap<String, Vec<String>>,
     deps: Vec<Dep>,
 }
 
 impl Package {
-    /// Every feature the package declares, `default` excluded.
+    /// Every feature the package declares, `default` excluded. Cargo
+    /// metadata lists an optional dependency's implicit feature too.
     pub(super) fn feature_names(&self) -> impl Iterator<Item = &str> {
         self.features
             .keys()
             .map(String::as_str)
             .filter(|f| *f != "default")
-            .chain(
-                // Optional dependencies not named by any `dep:` entry are
-                // implicit features of the same name.
-                self.deps
-                    .iter()
-                    .filter(|d| d.optional && d.kind == Kind::Normal)
-                    .filter(|d| !self.mentions_dep(&d.local))
-                    .map(|d| d.local.as_str()),
-            )
-    }
-
-    fn mentions_dep(&self, local: &str) -> bool {
-        let explicit = format!("dep:{local}");
-        self.features
-            .values()
-            .flatten()
-            .any(|item| *item == explicit)
     }
 }
-
-/// What a package compiles: each live workspace package and its features.
-pub(super) type Resolved = BTreeMap<usize, BTreeSet<String>>;
 
 #[derive(Debug)]
 pub(super) struct Graph {
@@ -85,7 +71,7 @@ pub(super) enum Features {
 }
 
 impl Graph {
-    pub(super) fn from_metadata(metadata: &Value) -> Result<Self> {
+    pub(super) fn from_metadata(metadata: &Value) -> Result<Self, Error> {
         let raw = metadata["packages"]
             .as_array()
             .ok_or_else(|| invalid("cargo metadata has no packages"))?;
@@ -98,7 +84,7 @@ impl Graph {
                     .map(Path::to_path_buf)
                     .ok_or_else(|| invalid("a package without a manifest path"))
             })
-            .collect::<Result<_>>()?;
+            .collect::<Result<_, Error>>()?;
         let mut packages = Vec::new();
         for (p, dir) in raw.iter().zip(&dirs) {
             let name = p["name"]
@@ -155,17 +141,31 @@ impl Graph {
                         .collect(),
                 });
             }
-            let lib = p["targets"].as_array().into_iter().flatten().any(|t| {
-                t["kind"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|k| matches!(k.as_str(), Some("lib" | "rlib" | "proc-macro")))
-            });
+            let has_target = |kinds: &[&str]| {
+                p["targets"].as_array().into_iter().flatten().any(|t| {
+                    t["kind"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .any(|k| k.as_str().is_some_and(|k| kinds.contains(&k)))
+                })
+            };
+            let lib = has_target(&["lib", "rlib", "proc-macro"]);
+            let untested_example = dir
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|parent| parent == "examples")
+                && !lib
+                && !has_target(&["test"])
+                && !declares_tests(dir);
             packages.push(Package {
                 name,
                 dir: dir.clone(),
                 lib,
+                untested_example,
+                default_member: metadata["workspace_default_members"]
+                    .as_array()
+                    .is_some_and(|ids| ids.contains(&p["id"])),
                 features,
                 deps,
             });
@@ -195,28 +195,41 @@ impl Graph {
 
     /// What `root` compiles with `features`, and with its dev-dependencies
     /// when `tests` (its test targets are built).
-    pub(super) fn resolve(&self, root: usize, features: &Features, tests: bool) -> Resolved {
+    pub(super) fn resolve(
+        &self,
+        root: usize,
+        features: &Features,
+        tests: bool,
+    ) -> BTreeMap<usize, BTreeSet<String>> {
+        self.resolve_build(root, Some(features), tests)
+    }
+
+    /// A build with no root features (`--no-default-features`) passes `None`.
+    pub(super) fn resolve_build(
+        &self,
+        root: usize,
+        features: Option<&Features>,
+        tests: bool,
+    ) -> BTreeMap<usize, BTreeSet<String>> {
         let mut state = Resolve {
             graph: self,
             root,
             tests,
-            enabled: Resolved::new(),
+            enabled: BTreeMap::new(),
             deps_on: BTreeSet::new(),
             queue: VecDeque::new(),
         };
         state.queue.push_back(Event::Visit(root));
         match features {
-            Features::All => {
+            None => {}
+            Some(Features::All) => {
                 if let Some(package) = self.packages.get(root) {
-                    for f in package.features.keys().map(String::as_str) {
-                        state.queue.push_back(Event::Feature(root, f.to_owned()));
-                    }
-                    for f in package.feature_names() {
-                        state.queue.push_back(Event::Feature(root, f.to_owned()));
+                    for f in package.features.keys() {
+                        state.queue.push_back(Event::Feature(root, f.clone()));
                     }
                 }
             }
-            Features::Default(extra) => {
+            Some(Features::Default(extra)) => {
                 state
                     .queue
                     .push_back(Event::Feature(root, "default".into()));
@@ -325,6 +338,20 @@ impl Graph {
     }
 }
 
+/// Whether a Rust source under `dir` declares a test or a test module; a
+/// directory or file that cannot be read counts as declaring one.
+fn declares_tests(dir: &Path) -> bool {
+    crate::support::files_under(dir, Some("rs")).map_or(true, |files| {
+        files.iter().any(|file| {
+            std::fs::read_to_string(file).map_or(true, |text| {
+                ["#[test", "::test", "cfg(test)", "wasm_bindgen_test"]
+                    .iter()
+                    .any(|marker| text.contains(marker))
+            })
+        })
+    })
+}
+
 /// A path outside a package that the package reads.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Read {
@@ -336,8 +363,16 @@ pub(super) struct Read {
 /// String literals that start with `../`, and whether each is the argument
 /// of an `include_str!` or `include_bytes!`. The text is tokenized, so
 /// comments, escapes and raw strings cannot shift what counts as a literal;
-/// text that does not tokenize names nothing.
+/// text that does not tokenize names nothing. A literal's token is its
+/// source text, so a file without `../` has none and is not tokenized.
 fn relative_literals(text: &str) -> Vec<(String, bool)> {
+    if !text.contains("../") {
+        return Vec::new();
+    }
+    tokenized_literals(text)
+}
+
+fn tokenized_literals(text: &str) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     match text.parse::<proc_macro2::TokenStream>() {
         Ok(tokens) => literals(tokens, false, &mut out),
@@ -408,7 +443,7 @@ struct Resolve<'a> {
     graph: &'a Graph,
     root: usize,
     tests: bool,
-    enabled: Resolved,
+    enabled: BTreeMap<usize, BTreeSet<String>>,
     deps_on: BTreeSet<(usize, String)>,
     queue: VecDeque<Event>,
 }

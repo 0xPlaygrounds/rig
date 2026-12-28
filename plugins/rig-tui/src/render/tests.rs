@@ -1,8 +1,39 @@
-use ratatui::style::Style;
+use bevy_ecs::prelude::*;
+use ratatui::layout::{Constraint, Position, Rect};
+use ratatui::style::{Color, Style};
 use ratatui::text::Line;
+use rig_core::completion::Message;
+use rig_ecs::agent::Conversation;
 
 use super::light;
-use crate::{Highlight, Theme};
+use crate::pick::{Item, Listing, PickerInput, Row};
+use crate::tests::{screen_rows, type_text, view_app, view_app_with, view_screen};
+use crate::{
+    Editor, Highlight, Placement, StatusLine, Theme, TuiFrame, TuiPanel, TuiPlugins, TuiTestScreen,
+};
+
+fn listing<'a>(title: &'a str, body: &'a str, items: Vec<Item<'a>>) -> Listing<'a> {
+    Listing {
+        title,
+        body,
+        items,
+        free_text: true,
+        secret: false,
+        ticks: false,
+        multiple: false,
+        selected: 0,
+        open_all: false,
+        edit: None,
+        keys: &[],
+        finds_more: false,
+    }
+}
+
+fn screen_app(width: u16, height: u16) -> (bevy_app::App, Entity) {
+    let (mut app, agent) = view_app();
+    app.insert_resource(TuiTestScreen::new(width, height));
+    (app, agent)
+}
 
 /// The screen after drawing `shown` as `choosing` says, 120 columns by
 /// 20 rows, a line per row.
@@ -12,7 +43,6 @@ fn drawn_choice(
 ) -> String {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use ratatui::layout::Position;
 
     let Ok(mut terminal) = Terminal::new(TestBackend::new(120, 20));
     let drawn = terminal.draw(|frame| {
@@ -29,42 +59,31 @@ fn drawn_choice(
 
 #[test]
 fn a_question_shows_its_body_choices_and_typed_answer() {
-    use super::super::pick::{Item, Listing, PickerInput, Row};
-
+    let items = ["Deny", "Allow once", "Allow for this session"]
+        .map(|label| Item {
+            id: label,
+            label,
+            detail: None,
+            checked: false,
+            more: None,
+            parent: None,
+        })
+        .into();
     let mut shown = Listing {
-        title: "Allow `rm -rf build`?",
-        body: "It matches `rm -rf`.\nType a reason to deny it with.",
-        items: ["Deny", "Allow once", "Allow for this session"]
-            .map(|label| Item {
-                id: label,
-                label,
-                detail: None,
-                checked: false,
-                more: None,
-            })
-            .into(),
-        free_text: true,
-        secret: false,
         ticks: true,
-        multiple: false,
-        selected: 0,
-        edit: None,
-        keys: &[],
-        finds_more: false,
+        ..listing(
+            "Allow `rm -rf build`?",
+            "It matches `rm -rf`.\nType a reason to deny it with.",
+            items,
+        )
     };
     let mut choosing = PickerInput {
         filter: "allow".to_owned(),
-        selected: 0,
-        ticked: Vec::new(),
-        scroll: 0,
-        draft: None,
-        more: false,
-        touched: false,
-        picked: None,
+        ..PickerInput::default()
     };
     // What is typed filters the choices and is an answer of its own.
     assert_eq!(
-        shown.rows(&choosing.filter),
+        shown.rows(&choosing),
         [Row::Item(1), Row::Item(2), Row::Typed]
     );
     let screen = drawn_choice(&mut choosing, &shown);
@@ -97,23 +116,34 @@ fn a_question_shows_its_body_choices_and_typed_answer() {
     assert_eq!(choosing.scroll, 30 - 8);
 }
 
+#[test]
+fn a_filter_without_matches_offers_only_available_actions() {
+    let mut choosing = PickerInput {
+        filter: "absent".into(),
+        ..PickerInput::default()
+    };
+    for multiple in [false, true] {
+        let shown = Listing {
+            free_text: false,
+            multiple,
+            ticks: multiple,
+            ..listing("Terminals", "Searching", Vec::new())
+        };
+        let screen = drawn_choice(&mut choosing, &shown);
+        assert!(screen.contains("No matches") && screen.contains("Searching"));
+        assert!(
+            !screen.contains("Enter picks") && !screen.contains("Tab ticks"),
+            "{screen}"
+        );
+    }
+}
+
 /// A secret, such as an API key, is drawn as dots wherever it shows.
 #[test]
 fn a_secret_is_drawn_hidden() {
-    use super::super::pick::{Listing, PickerInput};
-
     let shown = Listing {
-        title: "API key for openai",
-        body: "",
-        items: Vec::new(),
-        free_text: true,
         secret: true,
-        ticks: false,
-        multiple: false,
-        selected: 0,
-        edit: None,
-        keys: &[],
-        finds_more: false,
+        ..listing("API key for openai", "", Vec::new())
     };
     let mut choosing = PickerInput {
         filter: "sk-secret".to_owned(),
@@ -126,14 +156,7 @@ fn a_secret_is_drawn_hidden() {
 
 #[test]
 fn a_panel_below_the_input_takes_the_rows_under_the_input_box() {
-    use bevy_ecs::prelude::*;
-    use ratatui::layout::{Constraint, Rect};
-
-    use crate::tests::view_app;
-    use crate::{Editor, Placement, StatusLine, TuiFrame, TuiPanel, TuiTestScreen};
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(80, 24));
+    let (mut app, _) = screen_app(80, 24);
     let world = app.world_mut();
     let suggestions = world
         .spawn(TuiPanel::new(Placement::BelowInput(Constraint::Length(1))))
@@ -161,15 +184,39 @@ fn a_panel_below_the_input_takes_the_rows_under_the_input_box() {
 }
 
 #[test]
+fn a_corner_box_sits_at_the_bottom_right_of_the_transcript_above_the_input() {
+    let (mut app, _) = screen_app(80, 24);
+    let world = app.world_mut();
+    let corner = |width, height| {
+        TuiPanel::new(Placement::Corner {
+            width: Constraint::Length(width),
+            height: Constraint::Length(height),
+        })
+    };
+    let list = world.spawn(corner(30, 6)).id();
+    // Larger than what is left: it gets what is left, not the input's rows.
+    let huge = world.spawn(corner(200, 200)).id();
+    app.update();
+    let world = app.world_mut();
+    let input = world.query_filtered::<Entity, With<Editor>>().single(world);
+    let frame = world.resource::<TuiFrame>();
+    let input = input.ok().and_then(|input| frame.area(input));
+    let top = input.map_or(0, |input| input.y);
+    assert_eq!(
+        frame.area(list),
+        Some(Rect::new(50, top - 6, 30, 6)),
+        "{frame:?}"
+    );
+    assert_eq!(
+        frame.area(huge),
+        Some(Rect::new(0, 0, 80, top)),
+        "{frame:?}"
+    );
+}
+
+#[test]
 fn panels_are_laid_out_in_the_order_spawned_whatever_their_entity_index() {
-    use bevy_ecs::prelude::*;
-    use ratatui::layout::Constraint;
-
-    use crate::tests::view_app;
-    use crate::{Placement, TuiFrame, TuiPanel, TuiTestScreen};
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(80, 24));
+    let (mut app, _) = screen_app(80, 24);
     let world = app.world_mut();
     let gone: Vec<Entity> = (0..200).map(|_| world.spawn_empty().id()).collect();
     let left = || TuiPanel::new(Placement::Left(Constraint::Length(10)));
@@ -221,17 +268,16 @@ fn a_highlight_may_match_case_and_the_one_placed_first_wins() {
 
 #[test]
 fn a_test_screen_shows_the_frame_and_where_each_part_and_item_went() {
-    use rig_core::completion::Message;
     use rig_harness::prelude::*;
 
-    use crate::tests::{type_text, view_app};
-    use crate::{TerminalWrite, TranscriptItem, TuiFrame, TuiTestScreen};
+    use crate::{TerminalWrite, TranscriptItem};
 
-    let (mut app, agent) = view_app();
-    app.insert_resource(TuiTestScreen::new(60, 20));
+    let (mut app, agent) = screen_app(60, 20);
     crate::tests::keep_drawn(&mut app);
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
-        conversation.push(Message::user("where is the config read?"));
+        conversation.push(rig_core::message::Message::user(
+            "where is the config read?",
+        ));
     }
     app.world_mut()
         .write_message(TerminalWrite(b"\x1b]9;done\x07".to_vec()));
@@ -282,13 +328,9 @@ fn a_test_screen_shows_the_frame_and_where_each_part_and_item_went() {
 /// screen, though nothing in them changed.
 #[test]
 fn a_repaint_writes_its_cells_again_on_the_next_frame() {
-    use crate::tests::view_app;
-    use crate::{RedrawArea, TuiTestScreen};
-    use ratatui::layout::Rect;
+    use crate::RedrawArea;
 
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(60, 20));
-    app.update();
+    let (mut app, _) = view_screen(60, 20);
     app.update();
     assert!(
         app.world()
@@ -309,15 +351,7 @@ fn a_repaint_writes_its_cells_again_on_the_next_frame() {
 
 #[test]
 fn the_input_is_a_flat_band_with_no_box_drawing() {
-    use bevy_ecs::prelude::*;
-    use ratatui::layout::Position;
-
-    use crate::tests::view_app;
-    use crate::{Editor, TuiFrame, TuiTestScreen};
-
-    let (mut app, _) = view_app();
-    app.insert_resource(TuiTestScreen::new(80, 24));
-    app.update();
+    let (mut app, _) = view_screen(80, 24);
     let world = app.world_mut();
     let input = world.query_filtered::<Entity, With<Editor>>().single(world);
     let input = input
@@ -339,13 +373,11 @@ fn the_input_is_a_flat_band_with_no_box_drawing() {
 
 #[test]
 fn the_input_hides_its_keys_while_typed_and_keeps_the_status_line_under_its_text() {
-    use rig_core::completion::Message;
-    use rig_ecs::agent::Conversation;
+    use crate::{Side, StatusItem, StatusItems, Tone};
 
-    use crate::tests::{type_text, view_app};
-    use crate::{Side, StatusItem, StatusItems, Tone, TuiTestScreen};
-
-    let (mut app, agent) = view_app();
+    let (mut app, agent) = view_app_with(|app| {
+        app.add_plugins(TuiPlugins);
+    });
     app.insert_resource(TuiTestScreen::new(100, 24));
     if let Some(mut items) = app.world_mut().get_mut::<StatusItems>(agent) {
         items.show(StatusItem::new("model", Side::Left, 0, u8::MAX).says("a-model", Tone::Plain));
@@ -353,61 +385,43 @@ fn the_input_hides_its_keys_while_typed_and_keeps_the_status_line_under_its_text
     app.update();
     // The input's three rows, from the top.
     let input = |app: &bevy_app::App| {
-        let rows = app.world().resource::<TuiTestScreen>().rows();
+        let rows = screen_rows(app);
         rows.get(rows.len().saturating_sub(3)..)
             .map(<[String]>::to_vec)
             .unwrap_or_default()
     };
-    let keys = |rows: &[String]| rows.first().cloned();
-    let status = |rows: &[String]| rows.last().cloned();
     let rows = input(&app);
     assert!(
-        keys(&rows).is_some_and(|row| row.contains("/ commands")),
+        rows.first().is_some_and(|r| r.contains("/ commands")),
         "{rows:?}"
     );
     assert!(
-        status(&rows).is_some_and(|row| row.contains("a-model")),
+        rows.last().is_some_and(|r| r.contains("a-model")),
         "{rows:?}"
     );
-    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
-        conversation.push(Message::user("hello"));
-    }
+    crate::tests::say(&mut app, agent, Message::user("hello"));
     type_text(&mut app, "more");
     app.update();
     let rows = input(&app);
     assert!(
-        keys(&rows).is_some_and(|row| row.trim().is_empty()),
+        rows.first().is_some_and(|r| r.trim().is_empty()),
         "{rows:?}"
     );
+    assert!(rows.get(1).is_some_and(|r| r.contains("more")), "{rows:?}");
     assert!(
-        rows.get(1).is_some_and(|row| row.contains("more")),
-        "{rows:?}"
-    );
-    assert!(
-        status(&rows).is_some_and(|row| row.contains("a-model")),
+        rows.last().is_some_and(|r| r.contains("a-model")),
         "{rows:?}"
     );
 }
 
 #[test]
 fn a_replys_table_is_fit_again_when_the_width_changes() {
-    use rig_core::completion::Message;
-    use rig_ecs::agent::Conversation;
-
-    use crate::TuiTestScreen;
-    use crate::tests::view_app;
-
-    let (mut app, agent) = view_app();
-    app.insert_resource(TuiTestScreen::new(100, 30));
+    let (mut app, agent) = screen_app(100, 30);
     let table = "| Tool | What it did |\n| --- | --- |\n| read | Read the first five lines of \
                  the workspace manifest, which name the package and its edition |\n";
-    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
-        conversation.push(Message::assistant(table));
-    }
-    app.update();
-    let rows = |app: &bevy_app::App| app.world().resource::<TuiTestScreen>().rows();
+    crate::tests::say(&mut app, agent, Message::assistant(table));
     assert!(
-        rows(&app)
+        screen_rows(&app)
             .iter()
             .any(|row| row.contains("read   Read the first five lines of the workspace"))
     );
@@ -415,7 +429,7 @@ fn a_replys_table_is_fit_again_when_the_width_changes() {
         .resource_mut::<TuiTestScreen>()
         .resize(50, 30);
     app.update();
-    let rows = rows(&app);
+    let rows = screen_rows(&app);
     // Fit to 50 columns, the second column wraps in place, beside the first.
     let wrapped = rows.iter().find(|row| row.contains("manifest"));
     assert!(
@@ -426,13 +440,12 @@ fn a_replys_table_is_fit_again_when_the_width_changes() {
 
 #[test]
 fn the_inputs_keys_drop_from_the_end_on_a_narrow_screen() {
-    use crate::TuiTestScreen;
-    use crate::tests::view_app;
-
-    let (mut app, _) = view_app();
+    let (mut app, _) = view_app_with(|app| {
+        app.add_plugins(TuiPlugins);
+    });
     app.insert_resource(TuiTestScreen::new(50, 12));
     app.update();
-    let rows = app.world().resource::<TuiTestScreen>().rows();
+    let rows = screen_rows(&app);
     let keys = rows
         .get(rows.len().saturating_sub(3))
         .cloned()
@@ -443,15 +456,7 @@ fn the_inputs_keys_drop_from_the_end_on_a_narrow_screen() {
 
 #[test]
 fn a_plain_theme_draws_no_color_at_all() {
-    use ratatui::style::Color;
-    use rig_core::completion::Message;
-    use rig_ecs::agent::Conversation;
-
-    use crate::TuiTestScreen;
-    use crate::tests::view_app;
-
-    let (mut app, agent) = view_app();
-    app.insert_resource(TuiTestScreen::new(80, 20));
+    let (mut app, agent) = screen_app(80, 20);
     app.insert_resource(Theme::default().without_color());
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
         conversation.push(Message::user("hello"));
@@ -466,4 +471,143 @@ fn a_plain_theme_draws_no_color_at_all() {
         .find(|cell| cell.fg != Color::Reset || cell.bg != Color::Reset);
     assert_eq!(colored, None);
     assert!(screen.rows().iter().any(|row| row.contains("A heading")));
+}
+
+/// A queued message's tab is spacing, as the transcript draws it.
+#[test]
+fn a_queued_messages_tab_is_spacing() {
+    use rig_ecs::inbox::{DeliveryMode, Incoming, MessagePart};
+    let mut message = Incoming::new("a\tb\n\tc", DeliveryMode::Queue);
+    message.parts.push(MessagePart::Text("late result".into()));
+    let mut lines = Vec::new();
+    super::inbox_message(&message, &Theme::default(), &mut lines);
+    let rows: Vec<String> = lines
+        .iter()
+        .flat_map(|line| crate::wrap::wrap(&line.line, 80))
+        .map(|(row, _)| row.to_string())
+        .collect();
+    assert!(
+        rows.iter()
+            .any(|row| row.contains("after this turn: a    b"))
+            && rows.iter().any(|row| row.contains("        c"))
+            && rows.iter().any(|row| row.contains("late result")),
+        "{rows:#?}"
+    );
+}
+
+#[derive(Component)]
+struct FillText(&'static str);
+
+fn draw_fill_text(mut panels: Query<(&FillText, &mut crate::PanelCanvas)>) {
+    for (fill, mut canvas) in &mut panels {
+        let area = canvas.area();
+        let row = fill.0.repeat(usize::from(area.width));
+        let buf = canvas.buffer_mut();
+        for y in area.top()..area.bottom() {
+            buf.set_line(area.x, y, &Line::from(row.as_str()), area.width);
+        }
+    }
+}
+
+#[test]
+fn a_cover_panel_takes_every_row_except_below_input_rows() {
+    use bevy_app::PostUpdate;
+
+    for below_height in [1u16, 2u16] {
+        let (mut app, _) = screen_app(80, 24);
+        app.add_systems(PostUpdate, draw_fill_text.in_set(crate::TuiSystems::Draw));
+        let world = app.world_mut();
+        let bar = world
+            .spawn((
+                FillText("B"),
+                TuiPanel::new(Placement::BelowInput(Constraint::Length(below_height))),
+            ))
+            .id();
+        let cover = world
+            .spawn((FillText("C"), TuiPanel::new(Placement::Cover)))
+            .id();
+        app.update();
+
+        let frame = app.world().resource::<TuiFrame>();
+        assert_eq!(
+            frame.area(cover),
+            Some(Rect::new(0, 0, 80, 24 - below_height)),
+            "cover area with {below_height} below rows: {frame:?}"
+        );
+        assert_eq!(
+            frame.area(bar),
+            Some(Rect::new(0, 24 - below_height, 80, below_height)),
+            "bar area with {below_height} below rows: {frame:?}"
+        );
+
+        let rows = screen_rows(&app);
+        for y in 0..usize::from(24 - below_height) {
+            assert_eq!(
+                rows.get(y).map(String::as_str),
+                Some("C".repeat(80).as_str()),
+                "row {y} should be covered"
+            );
+        }
+        for y in usize::from(24 - below_height)..24 {
+            assert_eq!(
+                rows.get(y).map(String::as_str),
+                Some("B".repeat(80).as_str()),
+                "below-input row {y} must remain visible"
+            );
+        }
+    }
+}
+
+#[test]
+fn corner_and_over_panels_draw_above_a_cover_panel_whatever_the_spawn_order() {
+    use bevy_app::PostUpdate;
+
+    for cover_first in [true, false] {
+        let (mut app, _) = screen_app(80, 24);
+        app.add_systems(PostUpdate, draw_fill_text.in_set(crate::TuiSystems::Draw));
+        let world = app.world_mut();
+        let corner_panel = TuiPanel::new(Placement::Corner {
+            width: Constraint::Length(12),
+            height: Constraint::Length(4),
+        });
+        let over_panel = TuiPanel::new(Placement::Over {
+            width: Constraint::Length(10),
+            height: Constraint::Length(3),
+        });
+        let (corner, over);
+        if cover_first {
+            world.spawn((FillText("C"), TuiPanel::new(Placement::Cover)));
+            corner = world.spawn((FillText("K"), corner_panel)).id();
+            over = world.spawn((FillText("O"), over_panel)).id();
+        } else {
+            corner = world.spawn((FillText("K"), corner_panel)).id();
+            over = world.spawn((FillText("O"), over_panel)).id();
+            world.spawn((FillText("C"), TuiPanel::new(Placement::Cover)));
+        }
+        app.update();
+
+        let frame = app.world().resource::<TuiFrame>();
+        let corner_area = frame.area(corner).unwrap_or_default();
+        let over_area = frame.area(over).unwrap_or_default();
+        assert!(!corner_area.is_empty());
+        assert!(!over_area.is_empty());
+
+        let buffer = app.world().resource::<TuiTestScreen>().buffer();
+        let corner_cell = buffer
+            .cell(Position::new(corner_area.x, corner_area.y))
+            .map(ratatui::buffer::Cell::symbol);
+        let over_cell = buffer
+            .cell(Position::new(over_area.x, over_area.y))
+            .map(ratatui::buffer::Cell::symbol);
+        assert_eq!(
+            corner_cell,
+            Some("K"),
+            "corner must draw above cover (cover_first={cover_first})"
+        );
+        assert_eq!(
+            over_cell,
+            Some("O"),
+            "over must draw above cover (cover_first={cover_first})"
+        );
+    }
 }

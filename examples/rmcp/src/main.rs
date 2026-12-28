@@ -137,7 +137,7 @@ async fn main() -> anyhow::Result<()> {
         .collect::<Result<Vec<_>, _>>()?;
     let agent = AgentBuilder::new(openai.completion(openai::GPT_5_4_MINI))
         .preamble("Answer with the calculator's tools and the memo you are given.")
-        .dynamic_tools(tools)
+        .tools(tools)
         .dynamic_context_handler(1, connection.resource_context([MEMO_URI]))
         .build();
     let answer = agent

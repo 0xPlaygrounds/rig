@@ -16,10 +16,10 @@ pub mod registry;
 pub mod server;
 
 pub use catalog::ToolCatalog;
-pub use registry::{RegisteredTool, ToolSet};
+pub use registry::ToolSet;
 pub use rig_core::tool::{
-    DynamicTool, IntoToolOutput, Tool, ToolEmbedding, ToolErrorKind, ToolExecutionError,
-    ToolOutput, ToolResult, tool_definition, tool_name,
+    DynamicTool, IntoToolOutput, RegisteredTool, Tool, ToolEmbedding, ToolErrorKind,
+    ToolExecutionError, ToolOutput, ToolResult, tool_definition, tool_name,
 };
 pub use rig_core::tool::{ToolContext, ToolContextError};
 

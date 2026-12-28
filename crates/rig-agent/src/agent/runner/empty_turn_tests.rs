@@ -2,44 +2,23 @@
 //! rejects an empty turn before the provider sees it: on an awaited run, a
 //! streamed run and an extraction alike.
 
-use futures::StreamExt;
 use serde_json::json;
 
 use crate::{
-    agent::{AgentBuilder, AgentHook, DispatchAction, DispatchEvent, HookContext},
+    agent::{AgentBuilder, DispatchAction},
     completion::Message,
-    extractor::ExtractorBuilder,
-    test_utils::{MockCompletionModel, MockStreamEvent, MockTurn},
+    test_utils::harness::{FnHook, drain_stream},
+    test_utils::{MockStreamEvent, MockTurn},
 };
-
-/// Clears the history of every completion it sees: the one way an agent
-/// request reaches the model with no messages.
-struct EmptyHistory;
-
-impl AgentHook for EmptyHistory {
-    async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
-        match event.kind {
-            rig_core::effect::EffectKind::Completion { request, stream } => {
-                let mut request = request.clone();
-                std::sync::Arc::make_mut(&mut request).chat_history.clear();
-                DispatchAction::Patch(rig_core::effect::EffectKind::Completion {
-                    request,
-                    stream: *stream,
-                })
-            }
-            _ => DispatchAction::Proceed,
-        }
-    }
-}
+use rig_core::Model;
 
 fn parsed(message: serde_json::Value) -> Message {
     serde_json::from_value(message).expect("an empty list parses")
 }
 
-/// A prompt and history carrying each empty piece, whether the history is
-/// cleared on dispatch, and the text the rejection names.
-fn cases() -> Vec<(Message, Vec<Message>, bool, &'static str)> {
-    vec![
+#[tokio::test]
+async fn a_streamed_run_rejects_each_empty_piece_before_the_provider() {
+    let cases = [
         (
             Message::user("hello"),
             Vec::new(),
@@ -60,31 +39,28 @@ fn cases() -> Vec<(Message, Vec<Message>, bool, &'static str)> {
             false,
             "assistant message at index 0 has no content",
         ),
-    ]
-}
-
-#[tokio::test]
-async fn a_streamed_run_rejects_each_empty_piece_before_the_provider() {
-    for (prompt, history, clear, expected) in cases() {
-        let model = MockCompletionModel::from_stream_turns([[
+    ];
+    for (prompt, history, clear, expected) in cases {
+        let model = Model::from_stream_turns([[
             MockStreamEvent::text("unreachable"),
             MockStreamEvent::final_response(crate::completion::Usage::default()),
         ]]);
         let agent = AgentBuilder::new(model.clone()).build();
-        let runner = agent.prompt(prompt).history(history);
-        let runner = if clear {
-            runner.add_hook(EmptyHistory)
-        } else {
-            runner
-        };
-        let mut stream = runner.stream();
-        let mut failure = None;
-        while let Some(item) = stream.next().await {
-            if let Err(error) = item {
-                failure = Some(error);
-            }
+        let mut runner = agent.prompt(prompt).history(history);
+        if clear {
+            runner = runner.add_hook(FnHook::on_dispatch(|_, event| match event.kind {
+                rig_core::effect::EffectKind::Completion { request, stream } => {
+                    let mut request = request.clone();
+                    std::sync::Arc::make_mut(&mut request).chat_history.clear();
+                    DispatchAction::Patch(rig_core::effect::EffectKind::Completion {
+                        request,
+                        stream: *stream,
+                    })
+                }
+                _ => DispatchAction::Proceed,
+            }));
         }
-        let error = failure.expect("the stream fails");
+        let error = drain_stream(runner.stream()).await.expect_err();
         assert!(error.to_string().contains(expected), "{error}");
         assert_eq!(model.request_count(), 0, "{expected}");
     }
@@ -92,8 +68,8 @@ async fn a_streamed_run_rejects_each_empty_piece_before_the_provider() {
 
 #[tokio::test]
 async fn an_extraction_rejects_empty_input_before_the_provider() {
-    let model = MockCompletionModel::from_turns([MockTurn::text("unreachable")]);
-    let extractor = ExtractorBuilder::<serde_json::Value>::new(model.clone()).build();
+    let model = Model::from_turns([MockTurn::text("unreachable")]);
+    let extractor = AgentBuilder::new(model.clone()).extractor::<serde_json::Value>();
     let error = extractor
         .extract(parsed(json!({"role": "user", "content": []})))
         .await

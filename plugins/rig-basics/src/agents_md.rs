@@ -8,6 +8,7 @@
 //! edit takes effect on `/reload` or `/new`. Without this plugin the system
 //! prompt names no instruction file.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use bevy_app::prelude::*;
@@ -30,15 +31,25 @@ impl Plugin for AgentsMdPlugin {
 
     fn finish(&self, app: &mut App) {
         let world = app.world_mut();
-        let home = RigHome::of(world);
-        let dir = world.resource::<ProjectRoot>().0.clone();
-        let project = world.get_resource_or_init::<Project>().clone();
-        let text = section(&instruction_files(&project, &dir, home.root()));
+        let text = section(&project_paths(world, instruction_files));
         world.spawn((
             Name::new("prompt:project_instructions"),
             PromptSection::new(PromptSection::ORDER_PROJECT, "project_instructions", text),
         ));
     }
+}
+
+/// Resolve instructions and skills against the same project at plugin finish.
+pub(crate) fn project_paths(
+    world: &mut World,
+    paths: fn(&Project, &Path, &Path) -> Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    world.init_resource::<Project>();
+    paths(
+        world.resource::<Project>(),
+        &world.resource::<ProjectRoot>().0,
+        RigHome::of(world).root(),
+    )
 }
 
 /// The `AGENTS.md` files that apply in `dir`, in the order the model reads
@@ -66,30 +77,32 @@ pub fn instruction_files(project: &Project, dir: &Path, home: &Path) -> Vec<Path
 /// The prompt section's text: each readable file, with its path. Empty,
 /// which leaves the section out, when there is none.
 fn section(files: &[PathBuf]) -> String {
-    let texts: Vec<String> = files
-        .iter()
-        .filter_map(|file| match std::fs::read_to_string(file) {
-            Ok(text) if !text.trim().is_empty() => Some(format!(
-                "<file path=\"{}\">\n{}\n</file>",
-                file.display(),
-                text.trim()
-            )),
-            Ok(_) => None,
+    let mut section = String::new();
+    for file in files {
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) if text.trim().is_empty() => continue,
+            Ok(text) => text,
             Err(error) => {
                 warn!("{} not read: {error}", file.display());
-                None
+                continue;
             }
-        })
-        .collect();
-    if texts.is_empty() {
-        return String::new();
+        };
+        if section.is_empty() {
+            section.push_str(
+                "Instructions from the user and the project, in AGENTS.md files: the user's own \
+                 first, then from the project's root down to the working directory. Follow them. \
+                 Where two disagree, the later file wins. The user's explicit request overrides \
+                 them all.",
+            );
+        }
+        let _ = write!(
+            section,
+            "\n\n<file path=\"{}\">\n{}\n</file>",
+            file.display(),
+            text.trim()
+        );
     }
-    format!(
-        "Instructions from the user and the project, in AGENTS.md files: the user's own \
-         first, then from the project's root down to the working directory. Follow them; \
-         where two disagree, the later file wins.\n\n{}",
-        texts.join("\n\n")
-    )
+    section
 }
 
 #[cfg(test)]

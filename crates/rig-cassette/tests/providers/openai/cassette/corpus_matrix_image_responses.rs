@@ -4,15 +4,13 @@
 //! goldens. This file holds
 //! the scenario literals, the wire's model and the wire's `#[ignore]` reasons.
 
-use rig::providers::openai::GPT_5_MINI;
-
 use super::super::support::{OpenAiCassette, with_openai_cassette};
 use crate::corpus_matrix::{Wire, agent::run_agent, cells};
 
 fn wire(client: &OpenAiCassette) -> Wire<rig::Model<rig::providers::openai::wire::OpenAiWire>> {
     Wire {
         thinking: cells::ThinkingWire::OpenAiResponses,
-        model: client.openai.completion(GPT_5_MINI),
+        model: client.openai.completion("gpt-5-mini"),
         route: None,
         temperature: None,
         additional_params: Some(crate::corpus_matrix::cells::openai_responses_stateless),

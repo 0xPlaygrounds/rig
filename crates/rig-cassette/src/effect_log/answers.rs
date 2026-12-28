@@ -43,8 +43,7 @@ use super::{EffectLog, RequestCheck};
 /// first remaining record of its scope and kind whose request matches it
 /// under the [`RequestCheck`], so calls a reply made side by side match
 /// whatever order they settled in. The host maps its own scopes (agents
-/// whose ids are new in a replay) to the recorded ones, which
-/// [`Self::scopes`] lists in order of appearance.
+/// whose ids are new in a replay) to the recorded ones.
 ///
 /// Unlike [`EffectLogReplayer`](super::EffectLogReplayer), a handler that
 /// serves recorded answers beneath the host's layers, this is data the host
@@ -52,8 +51,8 @@ use super::{EffectLog, RequestCheck};
 /// way, and the host decides what a divergence means (fail, or go live).
 #[derive(Clone, Debug, Default)]
 pub struct RecordedAnswers {
-    queues: BTreeMap<(Option<Arc<str>>, String), VecDeque<EffectRecord>>,
-    scopes: Vec<Option<Arc<str>>>,
+    unscoped: BTreeMap<String, VecDeque<EffectRecord>>,
+    scoped: BTreeMap<Arc<str>, BTreeMap<String, VecDeque<EffectRecord>>>,
     check: RequestCheck,
 }
 
@@ -62,12 +61,12 @@ impl RecordedAnswers {
     pub fn new(log: &EffectLog) -> Self {
         let mut answers = Self::default();
         for record in log {
-            if !answers.scopes.contains(&record.scope) {
-                answers.scopes.push(record.scope.clone());
-            }
-            answers
-                .queues
-                .entry((record.scope.clone(), record.kind.name().to_owned()))
+            let by_kind = match &record.scope {
+                Some(scope) => answers.scoped.entry(scope.clone()).or_default(),
+                None => &mut answers.unscoped,
+            };
+            by_kind
+                .entry(record.kind.name().to_owned())
                 .or_default()
                 .push_back(record.clone());
         }
@@ -79,11 +78,6 @@ impl RecordedAnswers {
     pub fn checking(mut self, check: RequestCheck) -> Self {
         self.check = check;
         self
-    }
-
-    /// The recorded scopes, in the order of their first record.
-    pub fn scopes(&self) -> &[Option<Arc<str>>] {
-        &self.scopes
     }
 
     /// The record that answers `kind`, made in the recorded `scope`, taken
@@ -101,49 +95,46 @@ impl RecordedAnswers {
         kind: &EffectKind,
     ) -> Result<EffectRecord, Divergence> {
         let name = kind.name();
-        let scope: Option<Arc<str>> = scope.map(Arc::from);
-        let shown = scope.as_deref().unwrap_or("no scope");
-        let queue = self
-            .queues
-            .get_mut(&(scope.clone(), name.to_owned()))
-            .filter(|queue| !queue.is_empty())
-            .ok_or_else(|| Divergence {
-                expected: None,
-                report: ErrorReport::new(
-                    ErrorKind::Divergence,
-                    format!(
-                        "replay divergence: `{shown}` made a `{name}` effect the log has no more of"
-                    ),
-                ),
-            })?;
+        let shown = scope.unwrap_or("no scope");
+        let by_kind = match scope {
+            Some(scope) => self.scoped.get_mut(scope),
+            None => Some(&mut self.unscoped),
+        };
+        let refused = |expected, message: String| Divergence {
+            expected,
+            report: ErrorReport::new(ErrorKind::Divergence, message),
+        };
+        let queue = by_kind.and_then(|kinds| kinds.get_mut(name));
+        let Some(queue) = queue.filter(|queue| !queue.is_empty()) else {
+            let why = format!(
+                "replay divergence: `{shown}` made a `{name}` effect the log has no more of"
+            );
+            return Err(refused(None, why));
+        };
         let incoming = Incoming::new(self.check, kind);
-        let matched = queue
-            .iter()
-            .position(|record| incoming.divergence(&record.kind).is_none());
-        match matched.and_then(|at| queue.remove(at)) {
-            Some(record) => Ok(record),
-            None => {
-                let expected = queue.front().cloned();
-                let what = expected
-                    .as_ref()
-                    .and_then(|next| incoming.divergence(&next.kind))
-                    .unwrap_or_default();
-                Err(Divergence {
-                    expected,
-                    report: ErrorReport::new(
-                        ErrorKind::Divergence,
-                        format!(
-                            "replay divergence: no recorded `{name}` of `{shown}` matches: {what}"
-                        ),
-                    ),
-                })
-            }
-        }
+        let mut first = None;
+        let matched = queue.iter().position(|record| {
+            let Some(why) = incoming.divergence(&record.kind) else {
+                return true;
+            };
+            first.get_or_insert(why);
+            false
+        });
+        matched.and_then(|at| queue.remove(at)).ok_or_else(|| {
+            let what = first.unwrap_or_default();
+            let why =
+                format!("replay divergence: no recorded `{name}` of `{shown}` matches: {what}");
+            refused(queue.front().cloned(), why)
+        })
     }
 
     /// Records not yet answered.
     pub fn remaining(&self) -> usize {
-        self.queues.values().map(VecDeque::len).sum()
+        std::iter::once(&self.unscoped)
+            .chain(self.scoped.values())
+            .flat_map(BTreeMap::values)
+            .map(VecDeque::len)
+            .sum()
     }
 }
 

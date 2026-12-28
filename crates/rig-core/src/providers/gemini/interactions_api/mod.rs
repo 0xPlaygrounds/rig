@@ -17,21 +17,22 @@ use url::form_urlencoded;
 use crate::completion::{CompletionRequest, Media, Replay, ReplayTarget};
 use crate::error::EncodeError;
 use crate::message::{
-    AssistantContent, DocumentData, DocumentMediaType, DocumentSourceKind as Source, Message,
+    AssistantContent, Attachment, DocumentData, DocumentSourceKind as Source, MediaLink, Message,
     MimeType, ToolChoice as Choice, ToolResultContent, UserContent,
 };
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{chat, object, set_fields};
 use crate::telemetry::GenAiOperation;
-use crate::wire::{Descriptor, Mode};
+use crate::wire::{Descriptor, Mode, Reader};
 
 /// Streaming helpers for the Interactions API.
 pub mod streaming;
 
-use super::completion::PROVIDER_NAME;
+use super::completion::{PROVIDER_NAME, instructions, user_runs};
 
 /// `deep-research-preview-04-2026`, the Deep Research agent, built for
 /// speed. Name it with
-/// [`InteractionsOptions::agent`](super::extension::InteractionsOptions::agent).
+/// [`AGENT`](super::extension::AGENT).
 pub const DEEP_RESEARCH_PREVIEW_04_2026: &str = "deep-research-preview-04-2026";
 /// `deep-research-max-preview-04-2026`, Deep Research Max, built for
 /// thoroughness.
@@ -42,6 +43,59 @@ const API: crate::message::Api = crate::message::Api::from_static("gemini.intera
 
 /// Where a thought step holds its signature.
 const BLOB_SLOTS: &[&str] = &["/signature"];
+
+/// Common `Descriptor` builder for both Interactions wires.
+fn interactions_descriptor<'a>(
+    facts: &'a crate::catalog::ModelFacts,
+    replay: &'a dyn ReplayTarget,
+) -> Descriptor<'a> {
+    Descriptor::new(PROVIDER_NAME)
+        .facts(facts)
+        .telemetry(|_| GenAiOperation::Chat)
+        .replay(replay)
+}
+
+/// `ReplayTarget` methods identical across [`Interactions`] and [`InteractionResume`].
+macro_rules! interactions_replay_common {
+    () => {
+        fn facts(&self) -> Option<&crate::catalog::ModelFacts> {
+            Some(&self.facts)
+        }
+
+        fn api(&self) -> crate::message::Api {
+            API
+        }
+
+        fn provider(&self) -> &str {
+            PROVIDER_NAME
+        }
+
+        fn accepts(&self, model: &str) -> crate::completion::Accepts {
+            super::completion::accepts(model)
+        }
+
+        fn normalize_tool_call_id(
+            &self,
+            id: &str,
+            _model: &str,
+            _: Option<&crate::message::Origin>,
+        ) -> String {
+            crate::providers::internal::wire_ids::legal_call_id(id, 64)
+        }
+
+        fn later_system(&self, _model: &str) -> crate::completion::LaterSystem {
+            crate::completion::LaterSystem::Leading
+        }
+
+        fn call_id_slot(&self) -> Option<&'static str> {
+            Some("/id")
+        }
+
+        fn blob_slots(&self) -> &'static [&'static str] {
+            BLOB_SLOTS
+        }
+    };
+}
 
 /// The Interactions `speech_config`: one voice, or a voice per named
 /// speaker.
@@ -150,16 +204,9 @@ impl crate::wire::Wire for Interactions {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = streaming::InteractionsEvent;
-    type Decoder<'id> = streaming::InteractionsDecoder;
-    type Reassembler = streaming::document::Interaction;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(PROVIDER_NAME)
-            .model(self.model.as_str())
-            .facts(&self.facts)
-            .telemetry(|_| GenAiOperation::Chat)
-            .replay(self)
+        interactions_descriptor(&self.facts, self).model(super::bare_model(&self.model))
     }
 
     fn encode(
@@ -167,106 +214,61 @@ impl crate::wire::Wire for Interactions {
         request: CompletionRequest,
         mode: Mode,
     ) -> Result<crate::wire::Encoded, EncodeError> {
-        use crate::providers::internal::LogTarget;
         // `stream` is part of the request body on this wire, so the mode is
         // in the bytes as well as in the path.
         let streaming = matches!(mode, Mode::Streaming);
         let body = create_request_body(self, &request, Some(streaming))?;
-        let (path, framing, target) = match streaming {
-            true => (
-                "/v1beta/interactions?alt=sse",
-                crate::wire::Framing::Sse,
-                LogTarget::Streaming,
-            ),
-            false => (
-                "/v1beta/interactions",
-                crate::wire::Framing::Whole,
-                LogTarget::Completions,
-            ),
+        let (path, framing) = if streaming {
+            ("/v1beta/interactions?alt=sse", crate::wire::Framing::Sse)
+        } else {
+            ("/v1beta/interactions", crate::wire::Framing::Whole)
         };
-        crate::providers::internal::trace_json(
-            target,
-            "Gemini interactions completion request",
-            &body,
-        );
-        let request = self
-            .provider
-            .request(http::Method::POST, path)
-            .header("Content-Type", "application/json")
-            .body(body.into_body())?;
+        let request = self.provider.post_json(path, body.into_body())?;
         // Gemini supplies no transport request-id response header.
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        streaming::InteractionsDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            streaming::InteractionsDecoder::default(),
+            streaming::document::Interaction::default,
+        )
     }
 }
 
 impl ReplayTarget for Interactions {
     /// Section 6.4 of the typed-options design, for Interactions.
-    fn map_options(
+    fn map_option(
         &self,
-        request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        let model = request.model.as_deref().unwrap_or(&self.model);
-        super::options::interactions(&self.facts, model, fields)
+        _request: &CompletionRequest,
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        let model = super::bare_model(&self.model);
+        super::options::Api::Interactions.option(&self.facts, model, option)
     }
 
-    fn facts(&self) -> Option<&crate::catalog::ModelFacts> {
-        Some(&self.facts)
-    }
-
-    fn api(&self) -> crate::message::Api {
-        API
-    }
-
-    fn provider(&self) -> &str {
-        PROVIDER_NAME
-    }
+    interactions_replay_common!();
 
     fn model(&self) -> &str {
-        &self.model
-    }
-
-    /// What the model reads, by the classifier every Gemini wire shares.
-    fn accepts(&self, model: &str) -> crate::completion::Accepts {
-        super::completion::accepts(model)
+        super::bare_model(&self.model)
     }
 
     fn encodes(&self, _model: &str, media: Media<'_>) -> bool {
-        encodes(media)
+        // Interactions requires a type even for YouTube and PDF even by URL.
+        match media {
+            Media::Video(video) if video.media_type.is_none() => false,
+            Media::Document(document) => matches!(
+                document.attachment(false),
+                Some(Attachment::Text(_) | Attachment::Link(_))
+            ),
+            _ => super::completion::encodes(media, true),
+        }
     }
 
     /// A request naming `previous_interaction_id` continues an interaction
     /// the API stored, which holds the calls its first results answer.
     fn continues_stored(&self, request: &CompletionRequest) -> bool {
-        crate::completion::options::param(self, request, "previous_interaction_id")
-            .is_some_and(|id| !id.is_null())
-    }
-
-    fn normalize_tool_call_id(
-        &self,
-        id: &str,
-        _model: &str,
-        _: Option<&crate::message::Origin>,
-    ) -> String {
-        crate::providers::internal::wire_ids::legal_call_id(id, 64)
-    }
-
-    /// Gemini takes system text only in `systemInstruction`: later system
-    /// messages fold into the leading one.
-    fn later_system(&self, _model: &str) -> crate::completion::LaterSystem {
-        crate::completion::LaterSystem::Leading
-    }
-
-    fn call_id_slot(&self) -> Option<&'static str> {
-        Some("/id")
-    }
-
-    fn blob_slots(&self) -> &'static [&'static str] {
-        BLOB_SLOTS
+        crate::completion::options::any_param(self, request, ["previous_interaction_id"])
     }
 
     /// A step's `id` survives an edit of its block.
@@ -274,25 +276,6 @@ impl ReplayTarget for Interactions {
         item.get("id")
             .map(|id| Map::from_iter([("id".to_owned(), id.clone())]))
             .unwrap_or_default()
-    }
-}
-
-/// Whether this API takes `media`: data or a URL with a media type, an
-/// image of a type Gemini reads, a PDF, and a text document, which is sent
-/// as text. A file id is never taken.
-fn encodes(media: Media<'_>) -> bool {
-    let carried = |source: &Source| matches!(source, Source::Url(_) | Source::Base64(_));
-    match media {
-        Media::Image(image, place) => {
-            super::completion::reads_image(image.media_type.as_ref(), place) && carried(&image.data)
-        }
-        Media::Audio(audio) => audio.media_type.is_some() && carried(&audio.data),
-        Media::Video(video) => video.media_type.is_some() && carried(&video.data),
-        Media::Document(document) => match (&document.media_type, &document.data) {
-            (_, DocumentData::Text(_)) => true,
-            (Some(DocumentMediaType::PDF), DocumentData::File(data)) => carried(data),
-            _ => false,
-        },
     }
 }
 
@@ -345,24 +328,18 @@ impl crate::wire::Wire for InteractionResume {
     type Op = crate::operation::Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = streaming::InteractionsEvent;
-    type Decoder<'id> = streaming::InteractionsDecoder;
-    type Reassembler = streaming::document::Interaction;
 
     /// The interaction names its own model; this wire addresses no model id.
     /// The decoder reports the model the interaction names, which the turn's
     /// origin takes.
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(PROVIDER_NAME)
-            .facts(&self.facts)
-            .telemetry(|_| GenAiOperation::Chat)
-            .replay(self)
+        interactions_descriptor(&self.facts, self)
     }
 
     /// Reads an existing interaction, so the request carries no body: what
-    /// to read is the wire's own data. A request that sets options,
-    /// provider options or `additional_params` is refused, since nothing
-    /// would send them.
+    /// to read is the wire's own data. A request that sets provider options,
+    /// `additional_params` or any option but `cache_key` is refused, since
+    /// nothing would send them.
     fn encode(
         &self,
         request: CompletionRequest,
@@ -394,6 +371,12 @@ impl crate::wire::Wire for InteractionResume {
             ));
         }
         let id = &self.interaction_id;
+        if !super::cached_content::is_resource_id(id) {
+            return Err(EncodeError::request(format!(
+                "`{id}` is not an interaction id: expected letters, digits, `-` and `_`, since \
+                 the id is spliced into the request path"
+            )));
+        }
         let (path, framing) = match mode {
             Mode::Unary => (
                 format!("/v1beta/interactions/{id}"),
@@ -409,74 +392,37 @@ impl crate::wire::Wire for InteractionResume {
                 (path, crate::wire::Framing::Sse)
             }
         };
-        let request = self
-            .provider
-            .request(http::Method::GET, &path)
-            .body(crate::wire::Body::empty())?;
+        let request = self.provider.get(&path)?;
         Ok(crate::wire::Encoded::new(request, framing))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        streaming::InteractionsDecoder::resuming(self.interaction_id.as_str())
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            streaming::InteractionsDecoder::resuming(self.interaction_id.as_str()),
+            streaming::document::Interaction::default,
+        )
     }
 }
 
 impl ReplayTarget for InteractionResume {
     /// A resumed interaction is read, not created, so every set option is
-    /// refused.
-    fn map_options(
+    /// refused but `cache_key`, a routing hint, which is omitted.
+    fn map_option(
         &self,
         _request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
         crate::providers::internal::refuse_all(
-            fields,
+            option,
             "a resumed interaction is read, not created; its options were fixed when it was \
              created",
         )
     }
 
-    fn facts(&self) -> Option<&crate::catalog::ModelFacts> {
-        Some(&self.facts)
-    }
-
-    fn api(&self) -> crate::message::Api {
-        API
-    }
-
-    fn provider(&self) -> &str {
-        PROVIDER_NAME
-    }
+    interactions_replay_common!();
 
     fn model(&self) -> &str {
         ""
-    }
-
-    fn accepts(&self, model: &str) -> crate::completion::Accepts {
-        super::completion::accepts(model)
-    }
-
-    fn normalize_tool_call_id(
-        &self,
-        id: &str,
-        _model: &str,
-        _: Option<&crate::message::Origin>,
-    ) -> String {
-        crate::providers::internal::wire_ids::legal_call_id(id, 64)
-    }
-
-    /// Gemini takes system text only in `systemInstruction`: later system
-    /// messages fold into the leading one.
-    fn later_system(&self, _model: &str) -> crate::completion::LaterSystem {
-        crate::completion::LaterSystem::Leading
-    }
-
-    fn call_id_slot(&self) -> Option<&'static str> {
-        Some("/id")
-    }
-
-    fn blob_slots(&self) -> &'static [&'static str] {
-        BLOB_SLOTS
     }
 }
 
@@ -498,16 +444,13 @@ pub(crate) fn create_request_body(
     request: &CompletionRequest,
     stream: Option<bool>,
 ) -> Result<crate::completion::options::FinalBody, EncodeError> {
-    let rewrites: Vec<_> = stream
-        .map(crate::completion::options::Rewrite::Stream)
-        .into_iter()
-        .collect();
+    let rewrite = stream.map(crate::completion::options::Rewrite::Stream);
     crate::completion::options::request_params(
         wire,
         request,
         |input| create_base(wire, request, input),
         crate::completion::options::RawAt::Top,
-        &rewrites,
+        rewrite.as_slice(),
     )
 }
 
@@ -518,15 +461,28 @@ fn create_base(
     request: &CompletionRequest,
     input: &mut crate::completion::options::BaseInput<'_>,
 ) -> Result<Map<String, Value>, EncodeError> {
-    let model = request.model.clone().unwrap_or_else(|| wire.model.clone());
     let set = |key: &str| input.param(key).is_some_and(|value| !value.is_null());
     let agent = set("agent");
+    let model = if agent {
+        wire.model.as_str()
+    } else {
+        super::model_id(wire.model.as_str())?
+    };
     if set("response_format") && !set("response_mime_type") {
         return Err(EncodeError::request(
             "response_mime_type is required when response_format is set",
         ));
     }
-    let choice = request.tool_choice.clone().map(|choice| match choice {
+    // A caller's own format, in the raw parameters, takes the schema's place.
+    let schema = request.output_schema.as_ref();
+    let format = schema.filter(|_| !set("response_format")).map(|schema| {
+        json!({
+            "type": "text",
+            "mime_type": "application/json",
+            "schema": schema.to_value(),
+        })
+    });
+    let choice = request.tool_choice.as_ref().map(|choice| match choice {
         Choice::Auto => json!("auto"),
         Choice::None => json!("none"),
         Choice::Required => json!("any"),
@@ -534,7 +490,7 @@ fn create_base(
             json!({ "allowed_tools": { "mode": "validated", "tools": function_names } })
         }
     });
-    let config = crate::providers::internal::set_fields([
+    let config = set_fields([
         ("temperature", request.temperature.map(Value::from)),
         ("max_output_tokens", request.max_tokens.map(Value::from)),
         ("tool_choice", choice),
@@ -545,58 +501,49 @@ fn create_base(
         .map(|tool| json!({ "type": "function", "name": tool.name, "description": tool.description, "parameters": tool.parameters }))
         .collect();
     tools.extend(input.raw_tools()?);
-    let (mut system, mut history) = (Vec::new(), Vec::new());
-    for message in &request.chat_history {
-        match &**message {
-            Message::System { content } => system.push(content.as_str()),
-            message => history.push(message),
-        }
-    }
-    let mut body = Map::new();
-    if !config.is_empty() {
-        body.insert("generation_config".to_owned(), Value::Object(config));
-    }
-    if !tools.is_empty() {
-        body.insert("tools".to_owned(), Value::Array(tools));
-    }
-    if !system.is_empty() {
-        body.insert("system_instruction".to_owned(), json!(system.join("\n\n")));
-    }
-    if !agent {
-        body.insert("model".to_owned(), json!(model));
-    }
-    body.insert(
-        "input".to_owned(),
-        Value::Array(steps(&history, wire, &model)?),
-    );
-    Ok(body)
+    let system: Vec<_> = instructions(request).collect();
+    Ok(set_fields([
+        (
+            "generation_config",
+            (!config.is_empty()).then_some(Value::Object(config)),
+        ),
+        ("tools", chat::nonempty(tools)),
+        ("response_format", format),
+        (
+            "system_instruction",
+            (!system.is_empty()).then(|| Value::String(system.join("\n\n"))),
+        ),
+        ("model", (!agent).then(|| Value::from(model))),
+        (
+            "input",
+            Some(Value::Array(steps(&request.chat_history, wire, model)?)),
+        ),
+    ]))
 }
 
 /// The steps `history` sends: a user message's content grouped into
 /// `user_input` steps around its function results, each a step of its own,
 /// and one step per assistant block.
 fn steps(
-    history: &[&Message],
+    history: &[std::sync::Arc<Message>],
     target: &dyn ReplayTarget,
     model: &str,
 ) -> Result<Vec<Value>, EncodeError> {
     let ids = WireIds::for_target(history, target, model);
     let mut steps = Vec::new();
     for message in history {
-        match message {
-            Message::System { content } => {
-                steps.push(json!({ "type": "user_input", "content": [{ "type": "text", "text": content }] }));
-            }
+        match &**message {
+            Message::System { .. } => {}
             Message::User { content } => {
-                let mut run = Vec::new();
-                for part in content {
-                    let UserContent::ToolResult(result) = part else {
-                        run.push(user_content(part)?);
+                for run in user_runs(content, false) {
+                    let [UserContent::ToolResult(result)] = run else {
+                        let items = run
+                            .iter()
+                            .map(user_content)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        steps.push(user_input(items));
                         continue;
                     };
-                    if !run.is_empty() {
-                        steps.push(user_input(std::mem::take(&mut run)));
-                    }
                     let value = match result.content.as_slice() {
                         [ToolResultContent::Text(text)] => Value::from(text.text.as_str()),
                         // A scalar or array JSON result is wrapped as the
@@ -615,19 +562,13 @@ fn steps(
                                 .collect::<Result<_, _>>()?,
                         ),
                     };
-                    let mut step = Map::from_iter([
-                        ("type".to_owned(), Value::from("function_result")),
-                        ("name".to_owned(), Value::from(result.name.as_str())),
-                        ("call_id".to_owned(), Value::from(ids.of(&result.call))),
-                        ("result".to_owned(), value),
-                    ]);
-                    if result.is_error {
-                        step.insert("is_error".to_owned(), Value::Bool(true));
-                    }
-                    steps.push(Value::Object(step));
-                }
-                if !run.is_empty() {
-                    steps.push(user_input(run));
+                    steps.push(Value::Object(set_fields([
+                        ("type", Some(Value::from("function_result"))),
+                        ("name", Some(Value::from(result.name.as_str()))),
+                        ("call_id", Some(Value::from(ids.of(&result.call)))),
+                        ("result", Some(value)),
+                        ("is_error", result.is_error.then_some(Value::Bool(true))),
+                    ])));
                 }
             }
             Message::Assistant(turn) => {
@@ -640,20 +581,16 @@ fn steps(
     Ok(steps)
 }
 
-/// A `user_input` step of `content`.
-fn user_input(content: Vec<Value>) -> Value {
-    Value::Object(Map::from_iter([
-        ("type".to_owned(), Value::from("user_input")),
-        ("content".to_owned(), Value::Array(content)),
-    ]))
+pub(super) fn user_input(items: Vec<Value>) -> Value {
+    object! { "type": "user_input", "content": items }
 }
 
 /// A block of a tool result as a content item.
 fn result_content(content: &ToolResultContent) -> Result<Value, EncodeError> {
     Ok(match content {
-        ToolResultContent::Text(text) => json!({ "type": "text", "text": text.text }),
-        ToolResultContent::Json { value } => json!({ "type": "text", "text": value.to_string() }),
-        ToolResultContent::Image(image) => media("image", image.media_type.clone(), &image.data)?,
+        ToolResultContent::Text(text) => chat::text(&text.text),
+        ToolResultContent::Json { value } => chat::text(value.to_string()),
+        ToolResultContent::Image(image) => media("image", image.media_type.as_ref(), &image.data)?,
     })
 }
 
@@ -661,13 +598,13 @@ fn result_content(content: &ToolResultContent) -> Result<Value, EncodeError> {
 /// context reads as prose.
 fn user_content(part: &UserContent) -> Result<Value, EncodeError> {
     match part {
-        UserContent::Text(text) => Ok(json!({ "type": "text", "text": text.text })),
-        UserContent::Image(image) => media("image", image.media_type.clone(), &image.data),
-        UserContent::Audio(audio) => media("audio", audio.media_type.clone(), &audio.data),
-        UserContent::Video(video) => media("video", video.media_type.clone(), &video.data),
+        UserContent::Text(text) => Ok(chat::text(&text.text)),
+        UserContent::Image(image) => media("image", image.media_type.as_ref(), &image.data),
+        UserContent::Audio(audio) => media("audio", audio.media_type.as_ref(), &audio.data),
+        UserContent::Video(video) => media("video", video.media_type.as_ref(), &video.data),
         UserContent::Document(document) => match &document.data {
-            DocumentData::Text(text) => Ok(json!({ "type": "text", "text": text })),
-            DocumentData::File(data) => media("document", document.media_type.clone(), data),
+            DocumentData::Text(text) => Ok(chat::text(text)),
+            DocumentData::File(data) => media("document", document.media_type.as_ref(), data),
         },
         UserContent::ToolResult(_) => {
             Err(EncodeError::request("a tool result is a step of its own"))
@@ -676,10 +613,10 @@ fn user_content(part: &UserContent) -> Result<Value, EncodeError> {
 }
 
 /// A media content item of `kind`: a URL as its `uri`, and base64 data as its
-/// `data`. [`encodes`] refuses every other form, so the adapter passes none.
-fn media<M: MimeType>(
+/// `data`. Both forms require a media type.
+fn media(
     kind: &str,
-    media_type: Option<M>,
+    media_type: Option<&impl MimeType>,
     source: &Source,
 ) -> Result<Value, EncodeError> {
     let unsendable = || {
@@ -687,12 +624,15 @@ fn media<M: MimeType>(
             "Gemini Interactions cannot receive this {kind} in its form"
         ))
     };
-    let mime_type = media_type.ok_or_else(unsendable)?.to_mime_type().to_owned();
-    let key = match super::completion::carried(source)? {
-        (true, uri) => ("uri", uri),
-        (false, data) => ("data", data),
+    let mime_type = media_type.ok_or_else(unsendable)?.to_mime_type();
+    let (key, data) = match source
+        .link(media_type)
+        .ok_or_else(super::completion::unsendable)?
+    {
+        MediaLink::Url(uri) => ("uri", uri),
+        MediaLink::Inline(data, _) => ("data", data),
     };
-    Ok(json!({ "type": kind, key.0: key.1, "mime_type": mime_type }))
+    Ok(json!({ "type": kind, key: data, "mime_type": mime_type }))
 }
 
 /// An assistant block as its step: the provider's step while the block is
@@ -708,21 +648,16 @@ fn assistant_step(
         Replay::Identity(identity) => identity,
         Replay::Rebuild => Map::new(),
     };
-    let output = |content: Value| {
-        Value::Object(Map::from_iter([
-            ("type".to_owned(), Value::from("model_output")),
-            ("content".to_owned(), Value::Array(vec![content])),
-        ]))
-    };
+    let output = |item: Value| object! { "type": "model_output", "content": vec![item] };
     let mut step = match block {
-        AssistantContent::Text(text) => output(json!({ "type": "text", "text": text.text })),
+        AssistantContent::Text(text) => output(chat::text(&text.text)),
         AssistantContent::Reasoning(reasoning)
             if reasoning.redacted || reasoning.text.trim().is_empty() =>
         {
             return Ok(None);
         }
         AssistantContent::Reasoning(reasoning) => {
-            json!({ "type": "thought", "summary": [{ "type": "text", "text": reasoning.text }] })
+            object! { "type": "thought", "summary": vec![chat::text(&reasoning.text)] }
         }
         AssistantContent::ToolCall(call) => json!({
             "type": "function_call",
@@ -730,14 +665,14 @@ fn assistant_step(
             "arguments": call.function.arguments,
         }),
         AssistantContent::Image(image) => {
-            output(media("image", image.media_type.clone(), &image.data)?)
+            output(media("image", image.media_type.as_ref(), &image.data)?)
         }
         AssistantContent::Opaque(opaque) => return Ok(Some(opaque.item.clone())),
     };
     if let Some(fields) = step.as_object_mut() {
         fields.extend(identity);
         if let AssistantContent::ToolCall(call) = block {
-            fields.insert("id".to_owned(), json!(ids.of(&call.id)));
+            fields.insert("id".to_owned(), Value::from(ids.of(&call.id)));
         }
     }
     Ok(Some(step))

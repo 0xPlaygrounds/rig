@@ -1,10 +1,11 @@
 //! The user's settings for plugins: `RIG_HOME/settings.toml`, one table
 //! per plugin, beside the `[plugins]` table that says which run
-//! ([`config`](crate::harness_protocol::config)). A plugin names its table and a type that reads it, and gets
+//! ([`config`]). A plugin names its table and a type that reads it, and gets
 //! that type as a resource, its `Default` where the user set nothing. A
 //! table that does not read as the type refuses the run, naming the file,
 //! the table and the key, as does a file that is not TOML or cannot be
-//! read ([`Settings::problems`]). A plugin reads its table in `build`,
+//! read ([`Settings::problems`]), with exit code 2
+//! ([`AppCliExt::refuse_run`](crate::prelude::AppCliExt::refuse_run)). A plugin reads its table in `build`,
 //! whatever front takes the run, so a build describing itself checks it
 //! as a start does: a table read once the run's front is chosen refuses
 //! the run. The harness chooses it as its own plugins finish, so in
@@ -43,7 +44,7 @@ use bevy_ecs::prelude::*;
 use bevy_log::warn;
 use rig_core::catalog::closest_name;
 use rig_ecs::agent::Notice;
-use rig_harness_protocol::config::SettingsFile;
+use rig_harness_protocol::config::{self, SettingsFile};
 use serde::de::DeserializeOwned;
 
 use crate::describe::described_settings;
@@ -108,19 +109,20 @@ impl Settings {
     /// The settings `text` of `file` holds; a text that is not TOML holds
     /// none and says why, at its line and column.
     fn parse(file: String, text: &str) -> Self {
-        let read = SettingsFile::parse(PathBuf::from(&file), text)
-            .map_err(|failure| failure.to_string())
-            .and_then(|_| {
-                (text.parse::<toml::Table>())
-                    .map_err(|failure| format!("{file}: not TOML: {}", failure.message()))
-            });
+        let read = SettingsFile::parse(PathBuf::from(&file), text).and_then(|read| {
+            (text.parse::<toml::Table>()).map_err(|failure| config::Error::NotToml {
+                path: read.path,
+                at: None,
+                message: failure.message().to_owned(),
+            })
+        });
         match read {
             Ok(tables) => Self {
                 tables,
                 ..Self::empty(file)
             },
             Err(problem) => Self {
-                problems: vec![problem],
+                problems: vec![problem.to_string()],
                 ..Self::empty(file)
             },
         }
@@ -130,7 +132,7 @@ impl Settings {
     /// reason when it does not read as `T`. A key `T` does not have, such
     /// as one a later rig removed, says to delete it, and from which table
     /// when the file has that table: a nested one is `[section.inner]`.
-    pub fn get<T: DeserializeOwned + Default>(&self, section: &str) -> Result<T, String> {
+    pub fn get<T: DeserializeOwned + Default>(&self, section: &str) -> Result<T, config::Error> {
         let Some(table) = self.tables.get(section) else {
             return Ok(T::default());
         };
@@ -154,12 +156,11 @@ impl Settings {
                             format!("; delete `{key}`")
                         }
                     });
-                format!(
-                    "{} [{section}]: {}{}",
-                    self.file,
-                    text.trim_end(),
-                    unknown.unwrap_or_default()
-                )
+                config::Error::Table {
+                    path: PathBuf::from(&self.file),
+                    table: section.to_owned(),
+                    problem: format!("{}{}", text.trim_end(), unknown.unwrap_or_default()),
+                }
             })
     }
 
@@ -172,12 +173,18 @@ impl Settings {
     /// The tables read too late and the [`problems`](Self::problems), on
     /// one line, as the run is refused over them; none without either.
     pub(crate) fn refusal(&self) -> Option<String> {
-        let problems: Vec<String> = (self.problems.iter())
-            .map(|problem| problem.trim_end().replace('\n', " "))
+        let problems = self
+            .problems
+            .iter()
+            .map(|problem| problem.trim_end().replace('\n', " "));
+        let fix = (!self.problems.is_empty()).then(|| "fix the file and start again".to_owned());
+        let refusals: Vec<_> = self
+            .late
+            .iter()
+            .cloned()
+            .chain(problems)
+            .chain(fix)
             .collect();
-        let problems = (!problems.is_empty())
-            .then(|| format!("{}; fix the file and start again", problems.join("; ")));
-        let refusals: Vec<String> = self.late.iter().cloned().chain(problems).collect();
         (!refusals.is_empty()).then(|| refusals.join("; "))
     }
 
@@ -195,12 +202,12 @@ impl Settings {
     /// the read table it likely misspells, within a quarter of its length
     /// (at least one edit), else an info notice.
     pub fn unread(&self) -> Vec<Notice> {
-        let read: Vec<&str> = self.read.iter().map(String::as_str).collect();
+        let read = self.read.iter().map(String::as_str);
         // `[plugins]` is the launcher's and the agent's own.
         let unread =
             (self.tables.keys()).filter(|table| *table != "plugins" && !self.read.contains(*table));
         unread
-            .map(|table| match closest_name(table, read.iter().copied()) {
+            .map(|table| match closest_name(table, read.clone()) {
                 Some(meant) => Notice::error(
                     None,
                     format!(
@@ -260,7 +267,7 @@ impl AppSettingsExt for App {
         settings.read.insert(section.to_owned());
         let value = settings.get::<T>(section).unwrap_or_else(|problem| {
             warn!("{problem}");
-            settings.problems.push(problem);
+            settings.problems.push(problem.to_string());
             T::default()
         });
         self.insert_resource(value)

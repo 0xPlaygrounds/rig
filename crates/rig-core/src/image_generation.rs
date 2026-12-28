@@ -2,14 +2,13 @@
 //!
 //! ```no_run
 //! use rig_core::DynModel;
-//! use rig_core::image_generation::ImageGenerationRequestBuilder;
+//! use rig_core::image_generation::ImageGenerationRequest;
 //! use rig_core::operation::ImageGeneration;
 //!
 //! # async fn example(model: DynModel<ImageGeneration>) -> Result<(), Box<dyn std::error::Error>> {
-//! let request = ImageGenerationRequestBuilder::new("A mountain lake")
+//! let request = ImageGenerationRequest::new("A mountain lake")
 //!     .width(1024)
-//!     .height(1024)
-//!     .build();
+//!     .height(1024);
 //! let response = model.call(request).await?;
 //! # let _ = response;
 //! # Ok(())
@@ -21,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// Generated image bytes and normalized provider metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ImageGenerationResponse {
     /// The generated image, decoded to bytes.
     pub image: Vec<u8>,
@@ -54,16 +53,12 @@ impl ImageGenerationResponse {
     pub fn new(image: Vec<u8>) -> Self {
         Self {
             image,
-            usage: Usage::default(),
-            provider: String::new(),
-            model: None,
-            response_id: None,
-            provider_request_id: None,
-            raw: serde_json::Value::Null,
+            ..Self::default()
         }
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct ImageGenerationRequest {
     pub prompt: String,
     pub width: u32,
@@ -76,53 +71,42 @@ pub struct ImageGenerationRequest {
 
 /// Builds an image request for a prompt. Defaults to 256 by 256 pixels;
 /// supported dimensions depend on the provider.
-pub struct ImageGenerationRequestBuilder {
-    request: ImageGenerationRequest,
-}
-
-impl ImageGenerationRequestBuilder {
+impl ImageGenerationRequest {
     /// A request for `prompt`.
     pub fn new(prompt: impl Into<String>) -> Self {
         Self {
-            request: ImageGenerationRequest {
-                prompt: prompt.into(),
-                width: 256,
-                height: 256,
-                images: Vec::new(),
-                additional_params: None,
-            },
+            prompt: prompt.into(),
+            width: 256,
+            height: 256,
+            images: Vec::new(),
+            additional_params: None,
         }
     }
 
     /// The width of the generated image.
     pub fn width(mut self, width: u32) -> Self {
-        self.request.width = width;
+        self.width = width;
         self
     }
 
     /// The height of the generated image.
     pub fn height(mut self, height: u32) -> Self {
-        self.request.height = height;
+        self.height = height;
         self
     }
 
     /// Add a reference image the model draws from or edits.
     pub fn image(mut self, image: Image) -> Self {
-        self.request.images.push(image);
+        self.images.push(image);
         self
     }
 
     /// Merges provider-specific parameters over earlier ones, key by key for
     /// JSON objects; `None` clears existing parameters.
     pub fn additional_params(mut self, params: impl Into<Option<Value>>) -> Self {
-        self.request.additional_params =
-            crate::json_utils::merge_params(self.request.additional_params.take(), params.into());
+        self.additional_params =
+            crate::json_utils::merge_params(self.additional_params.take(), params.into());
         self
-    }
-
-    /// Builds the image generation request.
-    pub fn build(self) -> ImageGenerationRequest {
-        self.request
     }
 }
 

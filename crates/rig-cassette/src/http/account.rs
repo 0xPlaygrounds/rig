@@ -30,9 +30,6 @@ pub enum AccountFailure {
 }
 
 impl AccountFailure {
-    /// Every kind, for iterating declarations.
-    pub const ALL: [Self; 4] = [Self::Auth, Self::RateLimit, Self::Quota, Self::Credit];
-
     pub(crate) const fn bit(self) -> u8 {
         match self {
             Self::Auth => 1,
@@ -114,7 +111,15 @@ pub fn account_failure(status: u16, body: &str) -> Option<AccountFailure> {
     if status < 400 {
         return None;
     }
-    let fields = ErrorFields::parse(body);
+    let mut fields = ErrorFields::default();
+    match serde_json::from_str::<Value>(body.trim()) {
+        Ok(value) => fields.collect(&value, 0),
+        Err(_) => fields.text = body.to_ascii_lowercase(),
+    }
+    classify(status, &fields)
+}
+
+fn classify(status: u16, fields: &ErrorFields) -> Option<AccountFailure> {
     let has_id = |ids: &[&str]| fields.ids.iter().any(|id| ids.contains(&id.as_str()));
     let says = |phrases: &[&str]| phrases.iter().any(|phrase| fields.text.contains(phrase));
 
@@ -148,47 +153,35 @@ pub fn reply_account_failure(status: u16, body: &str) -> Option<AccountFailure> 
     if status >= 400 {
         return account_failure(status, body);
     }
-    // A JSON-array reply (Gemini's non-SSE stream) delivers one document per
-    // element.
-    super::ledger::response_documents(body.as_bytes())
-        .into_iter()
-        .flat_map(|document| match document {
-            Value::Array(items) => items,
-            document => vec![document],
-        })
-        .find_map(|document| {
-            let reply = rig_core::ProviderResponseError::from_body(document.to_string());
-            // An `error` event's own numeric `code` stands in too.
-            let status = reply.status.map(|status| status.as_u16()).or_else(|| {
-                let code = reply.machine_code()?.parse::<u16>().ok()?;
-                (400..600).contains(&code).then_some(code)
-            });
-            let status = status.unwrap_or(400);
-            account_failure(status, &reply.envelope_json()?.to_string())
-        })
+    let failure = |document: Value| {
+        let reply = rig_core::ProviderResponseError::from_body(document.to_string());
+        // An `error` event's own numeric `code` stands in too.
+        let status = reply.status.map(|status| status.as_u16()).or_else(|| {
+            let code = reply.machine_code()?.parse::<u16>().ok()?;
+            (400..600).contains(&code).then_some(code)
+        });
+        let status = status.unwrap_or(400);
+        let mut fields = ErrorFields::default();
+        fields.collect(&reply.envelope_json()?, 0);
+        classify(status, &fields)
+    };
+    // Gemini's non-SSE stream delivers one document per array element.
+    super::ledger::documents(body.as_bytes()).find_map(|document| match document {
+        Value::Array(items) => items.into_iter().find_map(failure),
+        document => failure(document),
+    })
 }
 
 /// The identifying fields of an error body, lowercased: `ids` holds type,
 /// code, status and reason values; `text` the messages, or the whole body
 /// when it is not JSON.
+#[derive(Default)]
 struct ErrorFields {
     ids: Vec<String>,
     text: String,
 }
 
 impl ErrorFields {
-    fn parse(body: &str) -> Self {
-        let mut fields = Self {
-            ids: Vec::new(),
-            text: String::new(),
-        };
-        match serde_json::from_str::<Value>(body.trim()) {
-            Ok(value) => fields.collect(&value, 0),
-            Err(_) => fields.text = body.to_ascii_lowercase(),
-        }
-        fields
-    }
-
     fn collect(&mut self, value: &Value, depth: usize) {
         // Envelopes nest the error a few levels down (a gateway wraps the
         // upstream's); deeper values are content, not the error.
@@ -203,19 +196,17 @@ impl ErrorFields {
                             self.ids.push(id.to_ascii_lowercase());
                         }
                         (
-                            "message" | "detail" | "error_description" | "raw",
+                            "message" | "detail" | "error_description" | "raw" | "error",
                             Value::String(text),
                         ) => {
                             self.text.push_str(&text.to_ascii_lowercase());
                             self.text.push('\n');
                             // A gateway can relay the upstream's body as a string.
-                            if let Ok(inner) = serde_json::from_str::<Value>(text) {
+                            if key != "error"
+                                && let Ok(inner) = serde_json::from_str::<Value>(text)
+                            {
                                 self.collect(&inner, depth + 1);
                             }
-                        }
-                        ("error", Value::String(text)) => {
-                            self.text.push_str(&text.to_ascii_lowercase());
-                            self.text.push('\n');
                         }
                         _ => self.collect(value, depth + 1),
                     }

@@ -2,12 +2,12 @@
 //! recording: see `rig_test_support::model_session`. Chat Completions takes its
 //! function tools only at the caller's `reasoning_effort: "none"`.
 
-use rig::completion::CacheRates;
 use rig::providers::openai::GPT_6_LUNA;
+use rig_test_support::cache_cost::CacheRates;
 use rig_test_support::cache_longrun::CacheWire;
 use rig_test_support::model_session::{self, ChatSupport, OpenAiProfile};
 
-use super::super::super::support::with_openai_model_session_cassette;
+use super::super::super::support::with_openai_long_run_cassette;
 
 /// `gpt-6-luna` standard prices, USD per 1M tokens: input, cached input and cache writes (OpenAI pricing page, 2026-09-29).
 const RATES: CacheRates = CacheRates {
@@ -21,9 +21,8 @@ const OUTPUT_PRICE: f64 = 0.5;
 
 #[tokio::test]
 async fn session() {
-    let session = with_openai_model_session_cassette(
-        "models/gpt_6_luna/session",
-        |client, clock| async move {
+    let session =
+        with_openai_long_run_cassette("models/gpt_6_luna/session", |client, clock| async move {
             model_session::openai(
                 client.openai,
                 client.chat,
@@ -38,9 +37,8 @@ async fn session() {
                 },
             )
             .await
-        },
-    )
-    .await;
+        })
+        .await;
     model_session::check_main(
         CacheWire::OpenAiResponses,
         "models/gpt_6_luna/session",

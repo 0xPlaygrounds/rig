@@ -2,7 +2,7 @@
 //!
 //! - **What counts.** Every settled model call ([`ModelRequest`]), a turn's
 //!   or a plugin's, is one [`Spent`], and so is each call a plugin paid for
-//!   elsewhere, such as a `helper` child's. Each adds its usage to its
+//!   elsewhere. Each adds its usage to its
 //!   agent's [`AgentUsage`] total, to the [`below`](AgentUsage::below) of
 //!   every agent above it, to the session's [`SessionUsage`] (all saved) and
 //!   to its turn's [`TurnUsage`]. A reply the turn-failure rule rejects
@@ -35,10 +35,10 @@ use rig_core::error::ErrorKind;
 use rig_core::streaming::StreamEvent;
 use rig_ecs::session_log::Reset;
 use rig_harness::prelude::*;
-use rig_memory::{HeuristicTokenCounter, TokenCounter, request_estimate};
+use rig_memory::{message_estimate, request_estimate};
 use serde::{Deserialize, Serialize};
 
-use crate::sessions::agents::{AgentColumn, ColumnOf};
+use crate::agent_picker::{AgentColumn, ColumnOf};
 
 #[cfg(feature = "tui")]
 mod status;
@@ -54,7 +54,6 @@ impl Plugin for UsagePlugin {
             .register_required_components::<TurnOf, TurnUsage>()
             .register_required_components::<ModelRequest, Streamed>()
             .init_resource::<SessionUsage>()
-            .init_resource::<UnknownSpend>()
             .init_resource::<StoppedUsage>()
             .add_command(
                 "usage",
@@ -65,8 +64,15 @@ impl Plugin for UsagePlugin {
             .add_observer(record_usage::<Add<Settled>, ()>)
             .add_observer(record_usage::<Remove<ModelRequest>, Without<Settled>>)
             .add_observer(account)
-            .add_observer(add_column)
-            .add_observer(forget_input_limit)
+            .add_observer(|added: On<Add<Agent>>, mut commands: Commands| {
+                let column = commands
+                    .spawn((AgentColumn::new("spent", ""), ColumnOf(added.entity)))
+                    .id();
+                commands.entity(added.entity).insert(SpentColumn(column));
+            })
+            .add_observer(|changed: On<Insert<Connection>>, mut commands: Commands| {
+                commands.entity(changed.entity).try_remove::<InputLimit>();
+            })
             .add_systems(Update, show_column)
             // Between every stage, as a delta moves none.
             .add_systems(BetweenStages, follow_output);
@@ -93,7 +99,7 @@ impl Plugin for UsagePlugin {
 )]
 #[serde(default)]
 pub struct AgentUsage {
-    /// Every call of its own, and those its helpers reported.
+    /// Every call of its own, and any a plugin recorded for it.
     pub total: UsageTotals,
     /// Every call of the agents below it ([`Spawned`]), including those
     /// since despawned; `total` and `below` added are its tree's spend.
@@ -110,15 +116,14 @@ impl AgentUsage {
     /// `purpose`.
     pub(crate) fn record(&mut self, model: Option<&str>, purpose: Option<&str>, usage: &Usage) {
         self.total.record(usage);
-        if let Some(model) = model {
-            self.models
-                .entry(model.to_owned())
-                .or_default()
-                .record(usage);
-        }
-        if let Some(purpose) = purpose {
-            let purpose = self.purposes.entry(purpose.to_owned()).or_default();
-            purpose.record(usage);
+        for (key, split) in [(model, &mut self.models), (purpose, &mut self.purposes)] {
+            if let Some(key) = key {
+                let total = match split.get_mut(key) {
+                    Some(total) => total,
+                    None => split.entry(key.to_owned()).or_default(),
+                };
+                total.record(usage);
+            }
         }
     }
 }
@@ -131,9 +136,8 @@ pub struct SessionUsage(pub AgentUsage);
 
 /// One model call's usage, to record on its agent, the agents above it,
 /// its turn and the session: [`UsagePlugin`] triggers one for each settled
-/// call, and a plugin paying for a call made elsewhere, such as a `helper`
-/// child's, triggers its own. `rig -p --json` writes each as a `usage`
-/// line.
+/// call, and a plugin paying for a call made elsewhere triggers its own.
+/// `rig -p --json` writes each as a `usage` line.
 #[derive(Event, Clone, Debug, PartialEq)]
 pub struct Spent {
     /// The agent the call was for; `None` counts it for the session only.
@@ -142,19 +146,11 @@ pub struct Spent {
     pub turn: Option<Entity>,
     /// The model that answered, by catalog reference (`vendor/model`).
     pub model: Option<String>,
-    /// What it was for, such as `turn`, `compaction` or `helper`.
+    /// What it was for, such as `turn` or `compaction`.
     pub purpose: Option<String>,
     /// What it used.
     pub usage: Usage,
 }
-
-/// How many reports of spend made elsewhere left some of it unknown, such
-/// as a `helper` child's that died before it reported all of it, or whose
-/// own helpers' was not all known: [`SessionUsage`] is then a lower bound.
-/// Saved with the session.
-#[derive(Resource, Reflect, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[reflect(opaque, Resource, Saved, Default, Clone, Serialize, Deserialize)]
-pub struct UnknownSpend(pub u64);
 
 /// How many model calls that ended without a reply, and without a count of
 /// what they used, are estimated or not known. Saved with the session.
@@ -229,24 +225,6 @@ impl InputLimit {
     }
 }
 
-/// Forgets the input limit of the last reply's model when the agent's
-/// model changes, such as on `/model`: the next request goes to the new one.
-fn forget_input_limit(changed: On<Insert<Connection>>, mut commands: Commands) {
-    commands.entity(changed.entity).try_remove::<InputLimit>();
-}
-
-/// A model call as [`record_usage`] reads it.
-type UsageCall<'a> = (
-    (&'a ModelRequest, &'a Effect, Option<&'a SentTo>),
-    (
-        Option<&'a Outcome>,
-        Option<&'a ReportedUsage>,
-        Option<&'a CallUsage>,
-    ),
-    (Option<&'a Streamed>, Has<StreamTiming>),
-    (Option<&'a ForAgent>, Option<&'a CallOf>, Has<TurnCall>),
-);
-
 /// Records the usage of the model call `E` targets, if `F` lets it through,
 /// as a [`Spent`] of its agent and turn, under the model it went to (where
 /// it was sent, else the call's own connection, else its agent's, else the
@@ -258,7 +236,15 @@ type UsageCall<'a> = (
 /// that reported its tokens sets its agent's [`InputLimit`].
 fn record_usage<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
     ended: On<E>,
-    calls: Query<UsageCall, F>,
+    calls: Query<
+        (
+            (&ModelRequest, &Effect, Option<&SentTo>),
+            (Option<&Outcome>, Option<&ReportedUsage>, Option<&CallUsage>),
+            (Option<&Streamed>, Has<StreamTiming>),
+            (Option<&ForAgent>, Option<&CallOf>, Has<TurnCall>),
+        ),
+        F,
+    >,
     agents: Query<Option<&Connection>>,
     mut stopped: ResMut<StoppedUsage>,
     mut commands: Commands,
@@ -334,7 +320,7 @@ fn estimate(request: &CompletionRequest, streamed: Option<&Streamed>) -> Usage {
     let output = streamed
         .filter(|Streamed(text)| !text.is_empty())
         .map_or(0, |Streamed(text)| {
-            let output = HeuristicTokenCounter::default().count(&Message::assistant(text.clone()));
+            let output = message_estimate(&Message::assistant(text.clone()));
             u64::try_from(output).unwrap_or(u64::MAX)
         });
     Usage::new()
@@ -369,19 +355,17 @@ fn account(
     lineage: Query<&SpawnedBy>,
     mut session: ResMut<SessionUsage>,
 ) {
-    let Spent {
-        agent,
-        turn,
-        model,
-        purpose,
-        usage,
-    } = spent.event();
-    if let Some(mut turn_spent) = turn.and_then(|turn| turns.get_mut(turn).ok()) {
-        turn_spent.0.record(usage);
+    let spent = spent.event();
+    let usage = &spent.usage;
+    let record = |total: &mut AgentUsage| {
+        total.record(spent.model.as_deref(), spent.purpose.as_deref(), usage);
+    };
+    if let Some(mut turn) = spent.turn.and_then(|turn| turns.get_mut(turn).ok()) {
+        turn.0.record(usage);
     }
-    if let Some(agent) = *agent {
+    if let Some(agent) = spent.agent {
         if let Ok(mut own) = agents.get_mut(agent) {
-            own.record(model.as_deref(), purpose.as_deref(), usage);
+            record(&mut own);
         }
         for above in lineage.iter_ancestors(agent) {
             if let Ok(mut above) = agents.get_mut(above) {
@@ -389,24 +373,13 @@ fn account(
             }
         }
     }
-    session
-        .0
-        .record(model.as_deref(), purpose.as_deref(), usage);
+    record(&mut session.0);
 }
 
 /// On an agent: its `/agents` column, what it and the agents below it
 /// spent.
 #[derive(Component)]
 struct SpentColumn(Entity);
-
-/// Gives each agent, spawned or restored, its `/agents` column.
-fn add_column(added: On<Add<Agent>>, mut commands: Commands) {
-    let agent = added.entity;
-    let column = commands
-        .spawn((AgentColumn::new("spent", ""), ColumnOf(agent)))
-        .id();
-    commands.entity(agent).insert(SpentColumn(column));
-}
 
 /// Keeps each agent's column current: `spent $0.12`, and `$0.40 below`
 /// once an agent below it made a call; only that for an agent with no
@@ -441,14 +414,14 @@ fn usage(
     agents: Query<(
         &AgentUsage,
         &LastUsage,
-        Has<ContextStale>,
+        Option<&ContextStale>,
         (Option<&Connection>, Option<&InputLimit>),
         Option<&ActiveTurn>,
     )>,
     turns: Query<&TurnUsage>,
     everyone: Query<(&Name, &AgentUsage), With<Agent>>,
     families: Query<&Spawned>,
-    (session, unknown, unreported): (Res<SessionUsage>, Res<UnknownSpend>, Res<StoppedUsage>),
+    (session, unreported): (Res<SessionUsage>, Res<StoppedUsage>),
     rows: Query<&UsageRow>,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -484,34 +457,31 @@ fn usage(
         lines.push(format!("This turn: {turn}."));
     }
     let limit = InputLimit::of(limit, connection);
-    match last
-        .context()
-        .filter(|_| !stale)
-        .map(|tokens| ContextUse { tokens, limit })
-    {
-        None if stale => {
+    let context = last.context().filter(|_| stale.is_none());
+    match context.map(|tokens| ContextUse { tokens, limit }) {
+        None if stale.is_some() => {
             lines.push("Context: unknown until the next reply.".to_owned());
         }
-        Some(context) => lines.push(format!(
-            "Context: {context} tokens{}.",
-            if context.limit.is_none() {
+        Some(context) => {
+            let unlisted = if context.limit.is_none() {
                 ", the model's input limit is not in the catalog"
             } else {
                 ""
-            }
-        )),
+            };
+            lines.push(format!("Context: {context} tokens{unlisted}."));
+        }
         None if spent.calls > 0 => {
             lines.push("Context: not reported by the provider.".to_owned());
         }
         None => {}
     }
-    let subagents: Vec<String> = families
+    let mut subagents = families
         .iter_descendants_depth_first::<Spawned>(args.agent)
         .filter_map(|child| everyone.get(child).ok())
         .filter(|(_, spent)| spent.total.calls > 0)
         .map(|(name, spent)| format!("  {name}: {}", calls(&spent.total)))
-        .collect();
-    if !subagents.is_empty() {
+        .peekable();
+    if subagents.peek().is_some() {
         lines.push("Its subagents:".to_owned());
         lines.extend(subagents);
     }
@@ -542,41 +512,27 @@ fn usage(
                 .to_owned(),
         );
     }
-    match unreported.estimated {
-        0 => {}
-        1 => lines.push(
+    for (count, one, many) in [
+        (
+            unreported.estimated,
             "One call that ended without a reply, before its provider reported usage, is \
-             counted at an estimate of what it was sent and streamed."
-                .to_owned(),
+             counted at an estimate of what it was sent and streamed.",
+            "calls that ended without a reply, before their provider reported usage, \
+             are counted at an estimate of what they were sent and streamed.",
         ),
-        n => lines.push(format!(
-            "{n} calls that ended without a reply, before their provider reported usage, \
-             are counted at an estimate of what they were sent and streamed."
-        )),
-    }
-    match unreported.unknown {
-        0 => {}
-        1 => lines.push(
+        (
+            unreported.unknown,
             "One call stopped before anything of its reply came: its spend is not known, \
-             so what was spent is at least these totals."
-                .to_owned(),
+             so what was spent is at least these totals.",
+            "calls stopped before anything of their reply came: their spend is not \
+             known, so what was spent is at least these totals.",
         ),
-        n => lines.push(format!(
-            "{n} calls stopped before anything of their reply came: their spend is not \
-             known, so what was spent is at least these totals."
-        )),
-    }
-    match unknown.0 {
-        0 => {}
-        1 => lines.push(
-            "One helper's spend in this session is not all known: what was spent is at \
-             least these totals."
-                .to_owned(),
-        ),
-        n => lines.push(format!(
-            "{n} helpers' spend in this session is not all known: what was spent is at \
-             least these totals."
-        )),
+    ] {
+        match count {
+            0 => {}
+            1 => lines.push(one.to_owned()),
+            n => lines.push(format!("{n} {many}")),
+        }
     }
     if total.unpriced > 0 {
         lines.push(format!(

@@ -5,7 +5,8 @@
 //! on the one the user picked from, or closed: the harness then runs the
 //! item's command, for the picker's agent or else the agent the user is
 //! looking at ([`ShownAgent`]), triggers [`Picked`] on
-//! it, and despawns it. A picker may take several items
+//! it, and despawns it. A refused command shows why and puts nothing in
+//! the input ([`run_chosen`]). A picker may take several items
 //! ([`Picker::multiple`]): the harness runs each one's command in list
 //! order. A [`Chosen`] holds the items picked and the text typed, either
 //! or both. A front answers an open [`Ask`] the same way: a `Pick` on it
@@ -43,13 +44,14 @@ use bevy_ecs::prelude::*;
 use bevy_reflect::prelude::*;
 use rig_core::conversation::{Conversation, MessageId};
 use rig_core::effect::Decider;
+use rig_ecs::AppPluginExt;
 use rig_ecs::agent::Notice;
 use rig_ecs::stage::{Decision, Outcome, Settled};
 
 use crate::ask::{Answer, Ask};
-use crate::commands::{CommandRuns, RunCommand};
 use crate::host::cli::Cli;
 use crate::main_agent::{CurrentAgentPlugin, ShownAgent};
+use rig_ecs::commands::{CommandRuns, run_chosen};
 
 /// One choice of a picker: what it shows, and the command line, without
 /// its `/`, that choosing it runs for the agent, such as
@@ -70,6 +72,30 @@ pub struct PickItem {
     pub more: Option<String>,
     /// Whether it is ticked at first, in a picker of several items.
     pub checked: bool,
+    /// The position of the item it sits under, listed before it, in a
+    /// picker with a tree. An item others sit under is a branch, which a
+    /// front shows folded at first. In a picker of several answered with its
+    /// ticks ([`Ticked`]), a branch's tick is a switch over its items:
+    /// unticked, they are off whatever their own ticks, and none of their
+    /// commands runs. An item picked by itself runs its command.
+    pub parent: Option<usize>,
+}
+
+impl PickItem {
+    /// An item showing `label` that runs `command` (empty: nothing).
+    pub fn new(label: impl Into<String>, command: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            command: command.into(),
+            ..Self::default()
+        }
+    }
+
+    /// The same item, `detail` shown beside its label.
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
 }
 
 /// A filterable list for the user to choose one item, or several, from, on
@@ -87,6 +113,8 @@ pub struct Picker {
     pub items: Vec<PickItem>,
     /// The position of the choice selected at first.
     pub selected: usize,
+    /// Open every branch when the picker first appears.
+    pub open_all: bool,
     /// Whether what the user types may be the answer itself
     /// ([`Chosen`]'s `text`), besides filtering the items.
     pub free_text: bool,
@@ -121,21 +149,7 @@ impl Picker {
     /// The same picker with an item showing `label` that runs `command`
     /// (empty: nothing).
     pub fn item(mut self, label: impl Into<String>, command: impl Into<String>) -> Self {
-        self.items.push(PickItem {
-            label: label.into(),
-            command: command.into(),
-            detail: None,
-            more: None,
-            checked: false,
-        });
-        self
-    }
-
-    /// The same picker, its last item ticked at first, or not.
-    pub fn checked(mut self, checked: bool) -> Self {
-        if let Some(item) = self.items.last_mut() {
-            item.checked = checked;
-        }
+        self.items.push(PickItem::new(label, command));
         self
     }
 
@@ -215,6 +229,52 @@ impl Chosen {
 #[reflect(Component, Clone, Debug, Default, PartialEq)]
 pub struct Highlighted(pub usize);
 
+/// How a tick box shows an item of a tree, or an item its own tick.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TickBox {
+    /// Ticked, and every item under it on.
+    On,
+    /// Some items under it on, some off.
+    Mixed,
+    /// Unticked, or every item under it off.
+    Off,
+}
+
+impl TickBox {
+    /// How the item at `index` shows with `ticked`, among items each under
+    /// the one `parents` gives ([`PickItem::parent`]), which is listed
+    /// before it: an item its tick; a branch unticked is off, else as the
+    /// items under it are, each on while it and the branches between are
+    /// ticked.
+    pub fn of(parents: &[Option<usize>], index: usize, ticked: &[usize]) -> Self {
+        let on = |index: usize| ticked.contains(&index);
+        if !on(index) {
+            return Self::Off;
+        }
+        let parent = |item: usize| parents.get(item).copied().flatten().filter(|up| *up < item);
+        let branches = |item: usize| std::iter::successors(parent(item), move |up| parent(*up));
+        let is_branch = |item: usize| (0..parents.len()).any(|other| parent(other) == Some(item));
+        let items: Vec<bool> = (0..parents.len())
+            .filter(|item| branches(*item).any(|branch| branch == index))
+            .filter(|item| !is_branch(*item))
+            .map(|item| on(item) && branches(item).take_while(|up| *up != index).all(on))
+            .collect();
+        match (items.iter().all(|on| *on), items.iter().any(|on| *on)) {
+            (true, _) => Self::On,
+            (false, true) => Self::Mixed,
+            (false, false) => Self::Off,
+        }
+    }
+}
+
+/// The positions of the items ticked in a [`Picker`] of several, in list
+/// order, branches among them ([`PickItem::parent`]), set by the front on
+/// the picker's entity as the user ticks, so a plugin can show what changed
+/// before the picker closes.
+#[derive(Component, Reflect, Clone, Debug, Default, PartialEq, Eq)]
+#[reflect(Component, Clone, Debug, Default, PartialEq)]
+pub struct Ticked(pub Vec<usize>);
+
 /// What a front shows beside a [`Picker`] of the plugin's, previewing the
 /// highlighted item ([`Highlighted`]): text, or a conversation drawn as a
 /// transcript, scrolled to entry `at` when given. Any plugin sets it on its
@@ -281,9 +341,7 @@ pub struct PickPlugin;
 
 impl Plugin for PickPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<CurrentAgentPlugin>() {
-            app.add_plugins(CurrentAgentPlugin);
-        }
+        app.ensure_plugin(CurrentAgentPlugin);
         app.add_observer(pick).add_observer(refuse_unshown);
     }
 }
@@ -308,8 +366,8 @@ fn refuse_unshown(
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
-    let front = cli.and_then(|cli| cli.pickers()).unwrap_or(true);
-    let shown = front || !shows.is_empty() || command.is_none();
+    let front = cli.as_deref().and_then(Cli::chosen);
+    let shown = front.is_none_or(|front| front.pickers) || !shows.is_empty() || command.is_none();
     if let (false, Ok(picker)) = (shown, pickers.get(added.entity)) {
         notices.write(Notice::error(picker.agent, unshown(picker)));
         commands.trigger(Pick::person(added.entity, None));
@@ -322,76 +380,96 @@ fn refuse_unshown(
 /// to pick.
 fn unshown(picker: &Picker) -> String {
     let title = &picker.title;
-    let commands: Vec<String> = (picker.items.iter())
-        .filter(|item| !item.command.is_empty())
-        .map(|item| format!("/{}", item.command))
-        .collect();
     if picker.secret {
         return format!(
             "{title}: rig cannot hide what you type here. Type it in `rig` in a terminal, with \
              this agent's RIG_HOME; a running session does not read what is saved meanwhile."
         );
     }
-    if commands.is_empty() {
+    let mut commands = picker.items.iter().filter(|item| !item.command.is_empty());
+    let shown: Vec<_> = commands
+        .by_ref()
+        .take(PICKS)
+        .map(|item| item.command.as_str())
+        .collect();
+    if shown.is_empty() {
         return format!(
             "{title}: rig cannot show a list to pick from here; give the command what to pick, \
              or use `rig` in a terminal."
         );
     }
-    let shown = commands.get(..PICKS).unwrap_or(&commands);
-    let more = if commands.len() > PICKS { ", …" } else { "" };
+    let more = if commands.next().is_some() {
+        ", …"
+    } else {
+        ""
+    };
     format!(
-        "{title}: rig cannot show a list to pick from here; type one of: {}{more}",
-        shown.join(", ")
+        "{title}: rig cannot show a list to pick from here; type one of: /{}{more}",
+        shown.join(", /")
     )
 }
 
 /// Runs the chosen items' commands, in list order, for the picker's agent,
-/// else the one shown, and triggers [`Picked`] before despawning the
-/// picker; answers a question, a closed one refused.
+/// else the one shown, but not those an unticked branch switches off
+/// ([`PickItem::parent`]), and triggers [`Picked`] with every item chosen
+/// before despawning the picker; answers a question, a closed one refused.
 fn pick(
     pick: On<Pick>,
-    pickers: Query<&Picker>,
+    pickers: Query<(&Picker, Option<&Ticked>)>,
     mut asks: Query<(&Ask, &mut Decision), (Without<Outcome>, Without<Settled>)>,
     shown: Res<ShownAgent>,
     mut commands: Commands,
 ) {
-    let (entity, chosen) = (pick.entity, pick.chosen.clone());
-    if let Ok(picker) = pickers.get(entity) {
-        let items = chosen.as_ref().map(Chosen::positions).unwrap_or_default();
-        let items = items.iter().filter_map(|index| picker.items.get(*index));
+    let entity = pick.entity;
+    let chosen = pick.chosen.as_ref();
+    if let Ok((picker, ticked)) = pickers.get(entity) {
+        let items = chosen.map(Chosen::positions).unwrap_or_default();
+        let from_ticks = picker.multiple && ticked.is_some_and(|ticked| ticked.0 == items);
+        // Bounded, so a parent that loops ends.
+        let switched_on = |item: &PickItem| {
+            !from_ticks
+                || std::iter::successors(item.parent, |branch| picker.items.get(*branch)?.parent)
+                    .take(picker.items.len())
+                    .all(|branch| items.binary_search(&branch).is_ok())
+        };
+        let items = (items.iter())
+            .filter_map(|index| picker.items.get(*index))
+            .filter(|item| switched_on(item));
         if let Some(agent) = picker.agent.or(shown.0) {
             for item in items.filter(|item| !item.command.is_empty()) {
-                commands.trigger(RunCommand::new(agent, item.command.clone()));
+                commands.queue(run_chosen(agent, item.command.clone()));
             }
         }
-        commands.trigger(Picked { entity, chosen });
+        commands.trigger(Picked {
+            entity,
+            chosen: pick.chosen.clone(),
+        });
         commands.entity(entity).try_despawn();
         return;
     }
     let Ok((ask, mut decision)) = asks.get_mut(entity) else {
         return;
     };
-    let answer = match chosen {
+    let outcome = match chosen {
         Some(chosen) => {
-            let ids = chosen
+            let choices = chosen
                 .positions()
                 .into_iter()
-                .map(|index| ask.choices.get(index));
-            let ids: Option<Vec<String>> = ids.map(|c| c.map(|c| c.id.clone())).collect();
-            let answer = ids.map(|choices| Answer {
+                .map(|index| Some(ask.choices.get(index)?.id.clone()))
+                .collect::<Option<Vec<_>>>();
+            let Some(choices) = choices else { return };
+            let answer = Answer {
                 choices,
-                text: chosen.text,
-            });
-            answer
-                .filter(|answer| ask.check(answer).is_ok())
-                .map(|answer| answer.outcome())
+                text: chosen.text.clone(),
+            };
+            if ask.check(&answer).is_err() {
+                return;
+            }
+            answer.outcome()
         }
-        None => Some(Outcome::refused("The user closed the question.")),
+        None => Outcome::refused("The user closed the question."),
     };
-    if let Some(answer) = answer {
-        decision.decide(pick.by.clone(), answer);
-    }
+    decision.decide(pick.by.clone(), outcome);
 }
 
 #[cfg(test)]

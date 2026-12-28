@@ -426,6 +426,38 @@ fn fingerprint(bencher: divan::Bencher, block: &str) {
     bencher.bench_local(|| block.fingerprint());
 }
 
+#[divan::bench]
+fn pairing_validate_3000(bencher: divan::Bencher) {
+    let messages = history(750, &Native::of_none(), true);
+    or_exit(
+        rig_core::conversation::pairing::validate(&messages),
+        "valid history",
+    );
+    bencher.bench_local(|| {
+        or_exit(
+            rig_core::conversation::pairing::validate(divan::black_box(&messages)),
+            "validate",
+        )
+    });
+}
+#[divan::bench(sample_count = 30)]
+fn pairing_pair_3000(bencher: divan::Bencher) {
+    let messages: Vec<Option<rig_core::completion::Message>> =
+        history(750, &Native::of("anthropic"), true)
+            .into_iter()
+            .map(Some)
+            .collect();
+    bencher
+        .with_inputs(|| messages.clone())
+        .bench_local_values(|history| {
+            let paired = rig_core::conversation::pairing::pair(
+                history,
+                rig_core::conversation::pairing::Pairing::canonical(),
+            );
+            paired.messages.len()
+        });
+}
+
 // The effect log.
 
 /// The completion record of `id` with `request`, answered by a short reply.
@@ -671,6 +703,113 @@ impl Transport<Local<rig_core::operation::Embedding>> for FixedEmbedding {
 /// The in-memory vector store's ten nearest of 10,000 documents of one
 /// 1,536-dimension embedding each: unfiltered, and filtered on a metadata
 /// field a quarter of the documents match.
+fn batch_edit_schema() -> Value {
+    json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "edits"],
+        "properties": {
+            "path": {"type": "string", "minLength": 1},
+            "mode": {"type": "string", "enum": ["apply", "preview"]},
+            "edits": {
+                "type": "array",
+                "minItems": 1,
+                "items": {"$ref": "#/$defs/Edit"}
+            }
+        },
+        "$defs": {
+            "Edit": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["old_text", "new_text"],
+                "properties": {
+                    "old_text": {"type": "string"},
+                    "new_text": {"type": "string"},
+                    "replace_all": {"type": "boolean"},
+                    "line": {"anyOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
+                }
+            }
+        }
+    })
+}
+/// Validating a 50-item nested batch-edit payload against a JSON schema with
+/// `$ref`, `anyOf`, `enum`, and bounds.
+#[divan::bench(sample_count = 50)]
+fn validate_nested_valid(bencher: divan::Bencher) {
+    let schema = batch_edit_schema();
+    let edits: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "old_text": format!("let old_{i} = compute({i});"),
+                "new_text": format!("let new_{i} = compute_fast({i});"),
+                "replace_all": false,
+                "line": i + 1,
+            })
+        })
+        .collect();
+    let value = json!({"path": "crates/rig-core/src/lib.rs", "mode": "apply", "edits": edits});
+    ensure(
+        rig_core::tool::validate::validate(&schema, &value).is_ok(),
+        || "valid batch edit failed".to_owned(),
+    );
+    bencher.bench_local(|| rig_core::tool::validate::validate(&schema, &value).is_ok());
+}
+/// Checking `arguments_refusal` on a valid `write_file` call carrying a 64 KB
+/// file body (no refusal).
+#[divan::bench(sample_count = 50)]
+fn arguments_refusal_write_64k(bencher: divan::Bencher) {
+    use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName};
+    let schema = json!({
+        "type": "object",
+        "required": ["path", "content"],
+        "properties": {
+            "path": {"type": "string"},
+            "content": {"type": "string"}
+        }
+    });
+    let content = "pub fn line() -> usize { 42 }\n".repeat(64 * 1024 / 30);
+    let call = ToolCall::new(
+        CallId::from_wire("call_1"),
+        ToolFunction::new(
+            or_exit(ToolName::new("write_file"), "tool name"),
+            json!({"path": "src/big.rs", "content": content}),
+        ),
+    );
+    ensure(
+        rig_core::tool::feedback::arguments_refusal(&schema, &call).is_none(),
+        || "valid write_file refused".to_owned(),
+    );
+    bencher.bench_local(|| rig_core::tool::feedback::arguments_refusal(&schema, &call).is_none());
+}
+/// Checking `arguments_refusal` on a valid 50-item nested batch-edit tool call.
+#[divan::bench(sample_count = 50)]
+fn arguments_refusal_batch_50(bencher: divan::Bencher) {
+    use rig_core::message::{CallId, ToolCall, ToolFunction, ToolName};
+    let schema = batch_edit_schema();
+    let edits: Vec<Value> = (0..50)
+        .map(|i| {
+            json!({
+                "old_text": format!("let old_{i} = compute({i});"),
+                "new_text": format!("let new_{i} = compute_fast({i});"),
+                "replace_all": false,
+                "line": i + 1,
+            })
+        })
+        .collect();
+    let call = ToolCall::new(
+        CallId::from_wire("call_2"),
+        ToolFunction::new(
+            or_exit(ToolName::new("edit"), "tool name"),
+            json!({"path": "crates/rig-core/src/lib.rs", "mode": "apply", "edits": edits}),
+        ),
+    );
+    ensure(
+        rig_core::tool::feedback::arguments_refusal(&schema, &call).is_none(),
+        || "valid batch edit refused".to_owned(),
+    );
+    bencher.bench_local(|| rig_core::tool::feedback::arguments_refusal(&schema, &call).is_none());
+}
+
 #[divan::bench(args = ["unfiltered", "filtered"], sample_count = 20)]
 fn vector_search(bencher: divan::Bencher, how: &str) {
     use rig_core::vector_store::request::{Filter, SearchFilter as _, VectorSearchRequest};
@@ -694,12 +833,10 @@ fn vector_search(bencher: divan::Bencher, how: &str) {
         FixedEmbedding(Arc::new(vector(7_777))),
     );
     let index = InMemoryVectorStore::from_documents(documents).index(model);
-    let request = VectorSearchRequest::builder()
-        .query("the query")
-        .samples(10);
+    let request = VectorSearchRequest::new("the query", 10);
     let request = match how {
-        "filtered" => request.filter(Filter::eq("kind", json!(1))).build(),
-        _ => request.build(),
+        "filtered" => request.with_filter(Filter::eq("kind", json!(1))),
+        _ => request,
     };
     let search = || futures::executor::block_on(index.top_n_ids(request.clone()));
     let found = or_exit(search(), "the search");
@@ -707,4 +844,277 @@ fn vector_search(bencher: divan::Bencher, how: &str) {
         format!("{how}: {} found", found.len())
     });
     bencher.bench_local(search);
+}
+
+/// Redacting a 64 KB clean log/code transcript (no secrets).
+#[divan::bench(sample_count = 30)]
+fn redact_text_64k(bencher: divan::Bencher) {
+    let chunk = "INFO request_id=req_98213 model=claude-sonnet-4-6 STATUS=OK RESULT=READY \
+        The streaming decoder processes SSE frames without copying unchanged fields.\n";
+    let input = chunk.repeat(64 * 1024 / chunk.len());
+    ensure(!rig_core::redact::has_secret(&input), || {
+        "clean transcript had a secret".to_owned()
+    });
+    bencher.bench_local(|| rig_core::redact::text(&input).len());
+}
+
+/// Redacting a 200-entry JSON payload (tool call records with nested JSON strings).
+#[divan::bench(sample_count = 30)]
+fn redact_json_200(bencher: divan::Bencher) {
+    let entries: Vec<Value> = (0..200)
+        .map(|i| {
+            json!({
+                "id": format!("call_{i}"),
+                "name": "read_file",
+                "status": "OK",
+                "arguments": format!(r#"{{"path":"src/mod_{i}.rs","offset":{i},"limit":200}}"#),
+                "output": format!("Line {i}: fn process_item(value: &str) -> Result<(), Error> {{ Ok(()) }}\n").repeat(4),
+            })
+        })
+        .collect();
+    let payload = json!({ "turns": entries });
+    bencher
+        .with_inputs(|| payload.clone())
+        .bench_local_values(|mut value| rig_core::redact::json(&mut value));
+}
+
+/// Streaming redaction of 500 incremental prose deltas (10-15 bytes each).
+#[divan::bench(sample_count = 30)]
+fn redact_streamed_prose(bencher: divan::Bencher) {
+    let pieces: Vec<&str> = [
+        "The ",
+        "streaming ",
+        "decoder ",
+        "parses ",
+        "frames ",
+        "with ",
+        "STATUS=OK ",
+        "in ",
+        "one ",
+        "pass.\n",
+    ]
+    .into_iter()
+    .cycle()
+    .take(500)
+    .collect();
+    bencher.bench_local(|| {
+        let mut streamed = rig_core::redact::Streamed::default();
+        let mut total = 0;
+        for &piece in &pieces {
+            total += rig_core::redact::text(&streamed.push(piece)).len();
+        }
+        total + rig_core::redact::text(&streamed.finish()).len()
+    });
+}
+
+/// Streaming redaction of a long contiguous token (400 x 100 bytes past the 16 KiB hold bound).
+#[divan::bench(sample_count = 20)]
+fn redact_streamed_bound(bencher: divan::Bencher) {
+    let piece = "a".repeat(100);
+    bencher.bench_local(|| {
+        let mut streamed = rig_core::redact::Streamed::default();
+        let mut total = 0;
+        for _ in 0..400 {
+            total += streamed.push(&piece).len();
+        }
+        total + streamed.finish().len()
+    });
+}
+
+#[divan::bench]
+fn json_partial_args_8k(bencher: divan::Bencher) {
+    let mut text = String::from(r#"{"path":"src/main.rs","edits":["#);
+    for i in 0..80 {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(&format!(
+            r#"{{"line":{i},"old":"let x_{i} = foo({i});","new":"let x_{i} = bar({i}, true);"}}"#
+        ));
+    }
+    text.push_str(r#"],"content":"partial trailing text that has not closed yet"#);
+    bencher.bench_local(|| rig_core::json_utils::parse_partial_arguments(divan::black_box(&text)));
+}
+#[divan::bench]
+fn json_partial_args_complete_8k(bencher: divan::Bencher) {
+    let mut text = String::from(r#"{"path":"src/main.rs","edits":["#);
+    for i in 0..80 {
+        if i > 0 {
+            text.push(',');
+        }
+        text.push_str(&format!(
+            r#"{{"line":{i},"old":"let x_{i} = foo({i});","new":"let x_{i} = bar({i}, true);"}}"#
+        ));
+    }
+    text.push_str(r#"],"summary":"all edits complete"}"#);
+    bencher.bench_local(|| rig_core::json_utils::parse_partial_arguments(divan::black_box(&text)));
+}
+#[divan::bench]
+fn json_to_canonical_string_nested(bencher: divan::Bencher) {
+    let items: Vec<serde_json::Value> = (0..30)
+        .map(|i| {
+            json!({
+                "z_flag": i % 2 == 0,
+                "m_id": format!("item-{i}"),
+                "a_score": i * 3,
+                "nested": {
+                    "zebra": "last",
+                    "alpha": [1, 2, 3, i],
+                    "middle": { "b": true, "a": null }
+                }
+            })
+        })
+        .collect();
+    let value = json!({
+        "version": 2,
+        "tools": items,
+        "config": { "temperature": 0.2, "max_tokens": 4096, "active": true }
+    });
+    bencher.bench_local(|| rig_core::json_utils::to_canonical_string(divan::black_box(&value)));
+}
+#[divan::bench]
+fn json_lenient_at_500(bencher: divan::Bencher) {
+    use rig_core::json_utils::Lenient as _;
+    let reply = json!({
+        "candidates": [{
+            "content": {
+                "role": "model",
+                "parts": [{ "text": "hello world" }]
+            },
+            "finishReason": "STOP"
+        }],
+        "usageMetadata": {
+            "promptTokenCount": 120,
+            "candidatesTokenCount": 42
+        }
+    });
+    bencher.bench_local(|| {
+        let mut total = 0usize;
+        for _ in 0..500 {
+            if let Some(v) = divan::black_box(&reply).at("/candidates/0/content/parts/0/text") {
+                total += v.as_str().map_or(0, str::len);
+            }
+            if let Some(v) = divan::black_box(&reply).at("/usageMetadata/promptTokenCount") {
+                total += v.as_u64_lenient().unwrap_or(0) as usize;
+            }
+        }
+        total
+    });
+}
+#[divan::bench]
+fn json_from_value_nested(bencher: divan::Bencher) {
+    #[derive(serde::Deserialize)]
+    struct Item {
+        id: String,
+        score: i64,
+        tags: Vec<String>,
+        active: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        items: Vec<Item>,
+    }
+    let items: Vec<serde_json::Value> = (0..50)
+        .map(|i| {
+            json!({
+                "id": format!("doc-{i}"),
+                "score": i,
+                "tags": ["alpha", "beta", "gamma"],
+                "active": i % 2 == 0
+            })
+        })
+        .collect();
+    let value = json!({ "items": items });
+    bencher.bench_local(|| {
+        let parsed: Payload = or_exit(
+            rig_core::json_utils::from_value(divan::black_box(&value)),
+            "from_value",
+        );
+        parsed
+            .items
+            .iter()
+            .map(|item| {
+                item.id.len() + item.tags.len() + usize::from(item.active) + item.score as usize
+            })
+            .sum::<usize>()
+    });
+}
+
+fn cohere_cited_reply(unicode: bool, count: usize) -> serde_json::Value {
+    let unit = if unicode {
+        "Résumé 𝄞 Dock Seven holds twenty crates of tea and spice across pier nine. "
+    } else {
+        "Report: Dock Seven holds twenty crates of tea and spice across pier nine. "
+    };
+    let unit_chars = unit.chars().count();
+    let repeats = 320;
+    let mut text = String::with_capacity(unit.len() * repeats);
+    for _ in 0..repeats {
+        text.push_str(unit);
+    }
+    let needle = "Dock Seven";
+    let needle_char_offset = unit
+        .find(needle)
+        .and_then(|b| unit.get(..b))
+        .map_or(0, |prefix| prefix.chars().count());
+    let needle_chars = needle.chars().count();
+    let stride = (repeats / count).max(1);
+    let citations: Vec<serde_json::Value> = (0..count)
+        .map(|i| {
+            let start = (i * stride) * unit_chars + needle_char_offset;
+            let end = start + needle_chars;
+            json!({
+                "start": start,
+                "end": end,
+                "text": needle,
+                "content_index": 0,
+                "sources": [{ "type": "document", "id": format!("doc-{i}") }]
+            })
+        })
+        .collect();
+    json!({
+        "id": "cohere-cite-bench",
+        "finish_reason": "COMPLETE",
+        "message": {
+            "role": "assistant",
+            "content": [{ "type": "text", "text": text }],
+            "citations": citations,
+        },
+        "usage": { "tokens": { "input_tokens": 500, "output_tokens": 4000 } }
+    })
+}
+#[divan::bench(args = ["ascii", "unicode"])]
+fn cohere_citations_120(bencher: divan::Bencher, kind: &str) {
+    use rig_core::providers::cohere::NativeChat;
+    use rig_core::wire::Wire;
+    let wire = NativeChat::new(
+        rig_core::providers::cohere::CohereConfig::new("bench"),
+        "command-a-03-2025",
+    );
+    let raw = cohere_cited_reply(kind == "unicode", 120)
+        .to_string()
+        .into_bytes();
+    let frame = || <NativeChat as Wire>::Frame::from_bytes(raw.clone());
+    let expected = or_exit(
+        rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame()]),
+        "decode cited cohere reply",
+    );
+    let cited = expected
+        .choice
+        .iter()
+        .find_map(|block| match block {
+            rig_core::message::AssistantContent::Text(text) => Some(text.citations().len()),
+            _ => None,
+        })
+        .unwrap_or(0);
+    ensure(cited == 120, || {
+        format!("{kind}: expected 120 citations, got {cited}")
+    });
+    bencher.with_inputs(frame).bench_local_values(|frame| {
+        let reply = or_exit(
+            rig_core::test_utils::history::decode(&wire, rig_core::wire::Mode::Unary, [frame]),
+            "decode",
+        );
+        reply.choice.len()
+    });
 }

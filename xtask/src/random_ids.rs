@@ -11,7 +11,10 @@ use std::path::Path;
 
 /// Where randomness is allowed to be drawn, and why.
 const FASTRAND_SITES: &[(&str, &str)] = &[
-    ("crates/rig-core/src/id.rs", "the id generator itself"),
+    (
+        "crates/rig-core/src/providers/internal/mod.rs",
+        "transport header ids (`x-request-id` and session headers without a cache key)",
+    ),
     (
         "crates/rig-ecs/src/retry.rs",
         "retry backoff jitter; a wait, never a request or a record",
@@ -30,31 +33,10 @@ const FASTRAND_SITES: &[(&str, &str)] = &[
     ),
 ];
 
-/// Where `id::generate` may be called, and why.
-const GENERATE_SITES: &[(&str, &str)] = &[
-    (
-        "crates/rig-core/src/id.rs",
-        "the generator's own entry point",
-    ),
-    (
-        "crates/rig-core/src/providers/copilot/mod.rs",
-        "an `x-request-id` transport header",
-    ),
-    (
-        "crates/rig-core/src/providers/internal/mod.rs",
-        "a dialect's session transport header, without a cache key",
-    ),
-];
-
-/// Every non-comment line naming `needle` in a non-test `.rs` file under
-/// `dir` outside `allowed`, as `path:line: text` with `path` relative to
-/// `workspace`.
-fn offenders(
-    workspace: &Path,
-    dir: &Path,
-    needle: &str,
-    allowed: &[(&str, &str)],
-) -> Result<Vec<String>, String> {
+/// Every non-comment line naming `fastrand::` in a non-test `.rs` file under
+/// `dir` outside [`FASTRAND_SITES`], as `path:line: text` with `path` relative
+/// to `workspace`.
+fn offenders(workspace: &Path, dir: &Path) -> Result<Vec<String>, String> {
     let mut offenders = Vec::new();
     for path in crate::support::files_under(dir, Some("rs"))? {
         let relative = path
@@ -65,7 +47,7 @@ fn offenders(
         if relative.contains("/tests/") || relative.ends_with("tests.rs") {
             continue;
         }
-        if allowed.iter().any(|(site, _)| *site == relative) {
+        if FASTRAND_SITES.iter().any(|(site, _)| *site == relative) {
             continue;
         }
         let text = std::fs::read_to_string(&path)
@@ -74,7 +56,7 @@ fn offenders(
             if line.trim_start().starts_with("//") {
                 continue;
             }
-            if line.contains(needle) {
+            if line.contains("fastrand::") {
                 offenders.push(format!("{relative}:{}: {}", number + 1, line.trim()));
             }
         }
@@ -82,33 +64,21 @@ fn offenders(
     Ok(offenders)
 }
 
-fn generator_offenders(workspace: &Path, dir: &Path) -> Result<Vec<String>, String> {
-    offenders(workspace, dir, "id::generate", GENERATE_SITES)
-}
-
-/// Fail when `fastrand` or `id::generate` is used under `workspace/crates`
-/// outside its allowed sites, or when an allowed site no longer exists.
+/// Fail when `fastrand` is used under `workspace/crates` outside its allowed
+/// sites, or when an allowed site no longer exists.
 pub(crate) fn check(workspace: &Path) -> Result<(), String> {
-    for (site, reason) in FASTRAND_SITES.iter().chain(GENERATE_SITES) {
+    for (site, reason) in FASTRAND_SITES {
         if !workspace.join(site).exists() {
             return Err(format!(
                 "allowed site `{site}` ({reason}) no longer exists; drop it"
             ));
         }
     }
-    let crates = workspace.join("crates");
-    let fastrand = offenders(workspace, &crates, "fastrand::", FASTRAND_SITES)?;
+    let fastrand = offenders(workspace, &workspace.join("crates"))?;
     if !fastrand.is_empty() {
         return Err(format!(
             "`fastrand` is drawn outside its allowed sites:\n{}",
             fastrand.join("\n")
-        ));
-    }
-    let generate = generator_offenders(workspace, &crates)?;
-    if !generate.is_empty() {
-        return Err(format!(
-            "`id::generate` is called outside the two transport headers:\n{}",
-            generate.join("\n")
         ));
     }
     Ok(())

@@ -7,7 +7,9 @@
 //! assert_eq!(spec.effective_max_turns(), 1);
 //! ```
 
-use rig_core::completion::{Document, GenerationOptions, ProviderOptions, ProviderToolDefinition};
+use rig_core::completion::{
+    Document, GenerationOptions, OutputSchema, ProviderOptions, ProviderToolDefinition,
+};
 use rig_core::message::ToolChoice;
 use serde::{Deserialize, Serialize};
 
@@ -56,7 +58,13 @@ pub struct RunSpec {
     pub max_consecutive_malformed_tool_calls: Option<usize>,
     /// JSON schema the final answer must satisfy, when structured output is
     /// requested.
-    pub output_schema: Option<rig_core::schemars::Schema>,
+    pub output_schema: Option<OutputSchema>,
+    /// How many times a final answer that fails [`Self::output_schema`] may be
+    /// reprompted before failing the run. Defaults to
+    /// [`RunSpec::DEFAULT_OUTPUT_RETRIES`]. Omitted from the serialized spec
+    /// while at its default.
+    #[serde(skip_serializing_if = "is_default_output_retries")]
+    pub max_output_retries: usize,
     /// How structured output is obtained.
     pub output_mode: OutputMode,
     /// Name of the synthetic output tool when output is collected through a
@@ -92,6 +100,11 @@ pub enum UnhandledInvalidToolCall {
 }
 
 impl RunSpec {
+    /// How many times a run re-prompts for structured output that failed
+    /// validation before giving up. The default a run built from a spec
+    /// carries; drivers that construct runs by hand pass it explicitly.
+    pub const DEFAULT_OUTPUT_RETRIES: usize = 1;
+
     /// Create a spec with a one-call budget, no preamble, tool choice, or schema,
     /// and output-preamble augmentation enabled.
     pub fn new() -> Self {
@@ -109,6 +122,7 @@ impl RunSpec {
             max_invalid_tool_call_retries: 0,
             max_consecutive_malformed_tool_calls: None,
             output_schema: None,
+            max_output_retries: Self::DEFAULT_OUTPUT_RETRIES,
             output_mode: OutputMode::default(),
             output_tool_name: None,
             output_tool_description: None,
@@ -130,11 +144,8 @@ impl Default for RunSpec {
     }
 }
 
-impl RunSpec {
-    /// How many times a run re-prompts for structured output that failed
-    /// validation before giving up. The default a run built from a spec
-    /// carries; drivers that construct runs by hand pass it explicitly.
-    pub const DEFAULT_OUTPUT_RETRIES: usize = 1;
+fn is_default_output_retries(retries: &usize) -> bool {
+    *retries == RunSpec::DEFAULT_OUTPUT_RETRIES
 }
 
 #[cfg(test)]

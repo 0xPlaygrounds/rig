@@ -11,23 +11,22 @@ use rig::bedrock::completion::{Converse, ConverseFrame, ConverseRequest};
 use rig_core::completion::{CompletionRequest, FinishReason};
 use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
 use rig_core::error::ProviderError;
+use rig_core::test_utils::MockError;
 use rig_core::test_utils::streaming_conformance::{
     ProviderWireFixture, WireDriver, WireInput, event_frame, fixtures::drain,
 };
 use serde_json::{Value, json};
 
-type Events = Vec<Result<Value, ProviderError>>;
-
 /// Replays scripted Converse events.
 #[derive(Clone)]
-struct Scripted(std::sync::Arc<std::sync::Mutex<Events>>);
+struct Scripted(std::sync::Arc<std::sync::Mutex<Vec<Result<Value, ProviderError>>>>);
 
 impl Transport<Converse> for Scripted {
     fn send(&self, _payload: ConverseRequest, _exchange: Exchange) -> Opening<ConverseFrame> {
         let events = match self.0.lock() {
             Ok(mut events) => std::mem::take(&mut *events),
             Err(_) => {
-                return Opening::failed(ProviderError::Provider("script lock poisoned".to_owned()));
+                return Opening::failed(MockError::provider("script lock poisoned").into());
             }
         };
         Opening::ready(Opened::new(futures::stream::iter(
@@ -41,13 +40,13 @@ impl Transport<Converse> for Scripted {
 fn driver() -> WireDriver {
     WireDriver::new("aws_bedrock", |chunks| {
         Box::pin(async move {
-            let events: Events = chunks
+            let events: Vec<Result<Value, ProviderError>> = chunks
                 .into_iter()
                 .map(|chunk| match chunk {
                     Ok(frame) => frame.downcast_event::<Value>().cloned().ok_or_else(|| {
-                        ProviderError::Provider(
-                            "bedrock conformance frames must be Converse events".to_string(),
-                        )
+                        ProviderError::from(MockError::provider(
+                            "bedrock conformance frames must be Converse events",
+                        ))
                     }),
                     Err(error) => Err(ProviderError::Http(error.into())),
                 })

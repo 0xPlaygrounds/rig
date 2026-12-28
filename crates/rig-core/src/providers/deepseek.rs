@@ -29,6 +29,7 @@ pub const DEEPSEEK_V4_PRO: &str = "deepseek-v4-pro";
 
 pub mod extension;
 
+use crate::error::EncodeError;
 use crate::json_utils::remove_preserving_order;
 use serde_json::{Map, Value};
 
@@ -52,27 +53,31 @@ const STRICT_FORMATS: [&str; 5] = ["email", "hostname", "ipv4", "ipv6", "uuid"];
 /// differently, a `oneOf` or a type list naming `object` or `array` beside
 /// an `anyOf`, a tuple, a type that holds itself through an `anyOf`, or a
 /// `$ref` that names no definition.
-pub(crate) fn strict_schema(schema: &mut Value) -> Result<(), &'static str> {
+pub(crate) fn strict_schema(schema: &mut Value) -> Result<(), EncodeError> {
     // Closed here rather than by the shared sanitizer, which strips the
     // keywords beside a `$ref` DeepSeek takes and joins a `oneOf` into an
     // `anyOf` beside it; before the definitions are copied, so the ones
     // written out below are closed too.
-    close(schema)?;
-    let definitions = schema.clone();
+    let definitions = if close(schema)? {
+        schema.clone()
+    } else {
+        Value::Null
+    };
     strict_node(schema, &definitions, &mut Vec::new(), true)
 }
 
 /// Close every object schema at or below `node`, through every keyword
 /// that holds schemas: `additionalProperties: false`, every property
 /// required, and `oneOf` read as `anyOf`, as OpenAI's strict mode wants.
+/// Returns whether a `$ref` could need the closed tree during inlining.
 ///
 /// # Errors
 ///
 /// A type list naming `object` or `array` beside an `anyOf` of its own, and
 /// a `oneOf` beside one, which joining would loosen.
-fn close(node: &mut Value) -> Result<(), &'static str> {
+fn close(node: &mut Value) -> Result<bool, EncodeError> {
     let Value::Object(object) = node else {
-        return Ok(());
+        return Ok(false);
     };
     split_type_list(object)?;
     if object.get("type").and_then(Value::as_str) == Some("object")
@@ -92,24 +97,29 @@ fn close(node: &mut Value) -> Result<(), &'static str> {
     }
     if let Some(one_of) = remove_preserving_order(object, "oneOf") {
         if object.contains_key("anyOf") {
-            return Err("a `oneOf` beside an `anyOf`");
+            return Err(EncodeError::request("a `oneOf` beside an `anyOf`"));
         }
         object.insert("anyOf".to_owned(), one_of);
     }
+    let mut references = object.contains_key("$ref");
     for key in ["properties", "$defs", "$def", "definitions"] {
         if let Some(Value::Object(children)) = object.get_mut(key) {
-            children.values_mut().try_for_each(close)?;
+            for child in children.values_mut() {
+                references |= close(child)?;
+            }
         }
     }
     for key in ["anyOf", "allOf"] {
         if let Some(Value::Array(members)) = object.get_mut(key) {
-            members.iter_mut().try_for_each(close)?;
+            for member in members {
+                references |= close(member)?;
+            }
         }
     }
-    match object.get_mut("items") {
-        Some(items) => close(items),
-        None => Ok(()),
+    if let Some(items) = object.get_mut("items") {
+        references |= close(items)?;
     }
+    Ok(references)
 }
 
 /// The keywords that constrain only one type, by that type.
@@ -136,28 +146,18 @@ const TYPE_KEYWORDS: [(&str, &[&str]); 5] = [
         ],
     ),
     ("string", &["minLength", "maxLength", "pattern", "format"]),
-    (
-        "number",
-        &[
-            "minimum",
-            "maximum",
-            "exclusiveMinimum",
-            "exclusiveMaximum",
-            "multipleOf",
-            "format",
-        ],
-    ),
-    (
-        "integer",
-        &[
-            "minimum",
-            "maximum",
-            "exclusiveMinimum",
-            "exclusiveMaximum",
-            "multipleOf",
-            "format",
-        ],
-    ),
+    ("number", NUMERIC_KEYWORDS),
+    ("integer", NUMERIC_KEYWORDS),
+];
+
+/// The keywords that constrain a `number` or an `integer`.
+const NUMERIC_KEYWORDS: &[&str] = &[
+    "minimum",
+    "maximum",
+    "exclusiveMinimum",
+    "exclusiveMaximum",
+    "multipleOf",
+    "format",
 ];
 
 /// Split a type list naming `object` or `array`, which strict mode refuses
@@ -169,7 +169,7 @@ const TYPE_KEYWORDS: [(&str, &[&str]); 5] = [
 /// # Errors
 ///
 /// When the parent already has an `anyOf`, which the split would join.
-fn split_type_list(object: &mut Map<String, Value>) -> Result<(), &'static str> {
+fn split_type_list(object: &mut Map<String, Value>) -> Result<(), EncodeError> {
     let Some(Value::Array(types)) = object.get("type") else {
         return Ok(());
     };
@@ -180,18 +180,20 @@ fn split_type_list(object: &mut Map<String, Value>) -> Result<(), &'static str> 
         return Ok(());
     }
     if object.contains_key("anyOf") {
-        return Err("a type list naming an object or array beside an `anyOf`");
+        return Err(EncodeError::request(
+            "a type list naming an object or array beside an `anyOf`",
+        ));
     }
     let Some(Value::Array(types)) = remove_preserving_order(object, "type") else {
         return Ok(());
     };
-    let mut members: Vec<Value> = Vec::new();
+    let mut members = Vec::with_capacity(types.len());
     for kind in types {
-        let mut member = Map::from_iter([("type".to_owned(), kind.clone())]);
         let keywords = TYPE_KEYWORDS
             .iter()
             .find(|(name, _)| kind.as_str() == Some(*name))
             .map_or(&[][..], |(_, keywords)| *keywords);
+        let mut member = Map::from_iter([("type".to_owned(), kind)]);
         for keyword in keywords {
             if let Some(value) = object.get(*keyword) {
                 member.insert((*keyword).to_owned(), value.clone());
@@ -215,21 +217,21 @@ fn strict_node(
     root: &Value,
     inlining: &mut Vec<String>,
     top: bool,
-) -> Result<(), &'static str> {
+) -> Result<(), EncodeError> {
     let Value::Object(object) = node else {
         return match node {
-            Value::Bool(_) => Err("an untyped schema"),
+            Value::Bool(_) => Err(EncodeError::request("an untyped schema")),
             _ => Ok(()),
         };
     };
     while let Some(all_of) = remove_preserving_order(object, "allOf") {
         let Value::Array(members) = all_of else {
-            return Err("an `allOf` that is not a list");
+            return Err(EncodeError::request("an `allOf` that is not a list"));
         };
         let mut members = members.into_iter();
         match (members.next(), members.next()) {
             (Some(Value::Object(member)), None) => merge(object, member)?,
-            _ => return Err("an `allOf` of several schemas"),
+            _ => return Err(EncodeError::request("an `allOf` of several schemas")),
         }
     }
     // Live, strict mode refused `true`, `{}`, a bare `enum` and a bare
@@ -238,7 +240,7 @@ fn strict_node(
         .iter()
         .any(|key| object.contains_key(*key))
     {
-        return Err("an untyped schema");
+        return Err(EncodeError::request("an untyped schema"));
     }
     // Live, an object with no properties was taken only as the whole tool's
     // parameters.
@@ -248,17 +250,19 @@ fn strict_node(
             .and_then(Value::as_object)
             .is_some_and(Map::is_empty)
     {
-        return Err("an object with no properties below the top");
+        return Err(EncodeError::request(
+            "an object with no properties below the top",
+        ));
     }
     if object.contains_key("prefixItems") || object.get("items").is_some_and(Value::is_array) {
-        return Err("a tuple");
+        return Err(EncodeError::request("a tuple"));
     }
     if object.contains_key("patternProperties")
         || object
             .get("additionalProperties")
             .is_some_and(|open| open != &Value::Bool(false))
     {
-        return Err("an object open to further properties");
+        return Err(EncodeError::request("an object open to further properties"));
     }
     // Only a plain string's format is checked: DeepSeek took `date-time` and
     // `uri` on a `["string", "null"]` type list, and numeric formats, live.
@@ -276,8 +280,7 @@ fn strict_node(
             // Written out to the end: a merged `allOf` or a definition may
             // itself be a reference.
             while let Value::Object(fields) = member {
-                if let Some(all_of) = remove_preserving_order(fields, "allOf") {
-                    fields.insert("allOf".to_owned(), all_of);
+                if fields.contains_key("allOf") {
                     strict_node(member, root, inlining, false)?;
                     continue;
                 }
@@ -285,10 +288,12 @@ fn strict_node(
                     break;
                 };
                 if inlining.contains(&name) {
-                    return Err("a type that holds itself through `anyOf`");
+                    return Err(EncodeError::request(
+                        "a type that holds itself through `anyOf`",
+                    ));
                 }
                 let Some(Value::Object(definition)) = definition(root, &name) else {
-                    return Err("a `$ref` that names no definition");
+                    return Err(EncodeError::request("a `$ref` that names no definition"));
                 };
                 merge(fields, definition.clone())?;
                 inlining.push(name);
@@ -319,14 +324,18 @@ const ANNOTATIONS: [&str; 4] = ["description", "title", "default", "examples"];
 /// # Errors
 ///
 /// When both constrain one keyword differently, which a merge would loosen.
-fn merge(outer: &mut Map<String, Value>, inner: Map<String, Value>) -> Result<(), &'static str> {
+fn merge(outer: &mut Map<String, Value>, inner: Map<String, Value>) -> Result<(), EncodeError> {
     for (key, value) in inner {
         match outer.get(&key) {
             None => {
                 outer.insert(key, value);
             }
             Some(existing) if *existing == value || ANNOTATIONS.contains(&key.as_str()) => {}
-            Some(_) => return Err("a reference or `allOf` that restates a keyword differently"),
+            Some(_) => {
+                return Err(EncodeError::request(
+                    "a reference or `allOf` that restates a keyword differently",
+                ));
+            }
         }
     }
     Ok(())
@@ -343,7 +352,7 @@ fn definition<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "deepseek";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::DEEPSEEK, "DeepSeek");
+crate::client::macros::vendor!(crate::providers::openai::wire::DEEPSEEK, "DeepSeek");
 
 #[cfg(test)]
 mod tests;

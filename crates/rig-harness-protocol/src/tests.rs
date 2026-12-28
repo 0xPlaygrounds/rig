@@ -173,7 +173,10 @@ fn the_command_line_is_read_against_the_report() {
             vec!["a".to_owned(), "--b".to_owned()]
         ))
     );
-    let refused = |args: &[&str]| words(args).err().unwrap_or_default();
+    let refused = |args: &[&str]| {
+        let why = words(args).err();
+        why.map(|why| why.to_string()).unwrap_or_default()
+    };
     // A launcher's word says the exact line that runs it: options before
     // it dropped, and only the words it takes.
     for (args, line) in [
@@ -392,17 +395,19 @@ fn a_saved_session_is_found_by_its_id_or_its_own_name() {
 
     assert!(written.iter().all(Result::is_ok) && marked.is_ok());
     assert_eq!(name.ok().flatten().as_deref(), Some("parser"));
-    assert_eq!((by_id, by_name), (Ok(parser.clone()), Ok(parser.clone())));
-    assert_eq!(only_saved, Ok(tests.clone()));
+    assert_eq!(by_id.ok().as_ref(), Some(parser));
+    assert_eq!(by_name.ok().as_ref(), Some(parser));
+    assert_eq!(only_saved.ok().as_ref(), Some(tests));
     assert!(not_saved.is_err() && nobody.is_err());
     assert!(
-        shared
-            .as_ref()
-            .is_err_and(|why| why.contains(tests.as_str()) && why.contains(unsaved.as_str())),
+        shared.as_ref().is_err_and(|why| {
+            let why = why.to_string();
+            why.contains(tests.as_str()) && why.contains(unsaved.as_str())
+        }),
         "{shared:?}"
     );
     assert!(unnamed.0.is_ok() && unnamed.1.is_ok() && unnamed.2.is_ok_and(|name| name.is_none()));
-    assert_eq!(left, Ok(unsaved.clone()));
+    assert_eq!(left.ok().as_ref(), Some(unsaved));
 }
 
 /// A saved session whose name cannot be read may have the wanted name, so
@@ -433,12 +438,13 @@ fn a_name_that_cannot_be_read_refuses_finding_by_name_but_not_by_id() {
     assert!(written.iter().all(Result::is_ok), "{written:?}");
     let read = format!("read {}: ", unreadable.display());
     assert!(
-        by_name
-            .as_ref()
-            .is_err_and(|why| why.starts_with(&read) && why.ends_with("resume it by its id")),
+        by_name.as_ref().is_err_and(|why| {
+            let why = why.to_string();
+            why.starts_with(&read) && why.ends_with("resume it by its id")
+        }),
         "{by_name:?}"
     );
-    assert_eq!(by_id, Ok(wanted.clone()));
+    assert_eq!(by_id.ok().as_ref(), Some(wanted));
 }
 
 /// `-r` goes wherever an option goes, so `rig -m a/b -r fix-login -p hi`
@@ -465,6 +471,73 @@ fn resume_goes_wherever_an_option_goes() {
         Invocation::parse(&["-r", "x"]).is_err(),
         "the agent never gets it"
     );
+}
+
+/// `--terminal` is the launcher's wherever an option goes: no build has to
+/// report it, the agent's arguments never hold it, and a prompt's or a
+/// command's own word that reads the same stays theirs.
+#[test]
+fn terminal_is_the_launchers_wherever_an_option_goes() {
+    let report = described();
+    for args in [
+        &["--terminal"][..],
+        &["-m", "a/b", "--terminal", "-p", "hi"],
+    ] {
+        assert!(report.keeps_terminal(args), "{args:?}");
+        assert!(AgentDescription::default().keeps_terminal(args), "{args:?}");
+        let read = report.invocation(args);
+        assert!(read.is_ok(), "{read:?}");
+        let read = read.unwrap_or_default();
+        assert!(!read.has_flag("terminal"), "{read:?}");
+        let passed: Vec<String> = (read.to_args().iter())
+            .map(|word| word.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !passed.iter().any(|word| word == "--terminal"),
+            "{passed:?}"
+        );
+        assert_eq!(Invocation::parse(&passed), Ok(read));
+    }
+    for args in [
+        &["stats", "--terminal"][..],
+        &["-p", "--", "--terminal"],
+        &[],
+    ] {
+        assert!(!report.keeps_terminal(args), "{args:?}");
+    }
+    assert!(
+        Invocation::parse(&["--terminal"]).is_err(),
+        "the agent never gets it"
+    );
+    // Only a build with the window view takes --window, and one without
+    // says how to get it.
+    assert!(!report.offers_window());
+    let refused = report.invocation(&["--window"]);
+    assert!(
+        refused
+            .as_ref()
+            .is_err_and(|why| why.detail.contains("rig_tui::WindowPlugin")),
+        "{refused:?}"
+    );
+    let mut windowed = report.clone();
+    windowed.flags.push(DescribedFlag {
+        name: super::WINDOW_FLAG.to_owned(),
+        value: None,
+        help: "Show the view in a window".to_owned(),
+    });
+    let mut sized = windowed.clone();
+    if let Some(option) = sized.flags.last_mut() {
+        option.value = Some("SIZE".into());
+    }
+    assert!(!sized.offers_window());
+    assert!(
+        sized
+            .invocation(&["--window", "80"])
+            .is_ok_and(|read| !read.has_flag(super::WINDOW_FLAG))
+    );
+    assert!(windowed.offers_window());
+    let asked = windowed.invocation(&["--window"]);
+    assert!(asked.is_ok_and(|read| read.has_flag(super::WINDOW_FLAG)));
 }
 
 /// A group whose leader exited is killed while a process it left carries
@@ -731,6 +804,13 @@ fn a_stamp_tells_a_replaced_file_from_the_same_one_or_none() {
     assert_eq!(Stamp::parse("12:x"), gone);
 }
 
+#[test]
+fn a_stamp_with_out_of_range_nanoseconds_reads_as_none() {
+    let none = Stamp::parse("");
+    assert_eq!(Stamp::parse("18446744073709551615.1000000000:0"), none);
+    assert_eq!(Stamp::parse("0.1000000000:1"), none);
+}
+
 /// A list holding bytes that are not text still names its groups, to the
 /// agent that takes them over and to the launcher that kills them.
 #[cfg(unix)]
@@ -779,4 +859,179 @@ fn a_secret_name_that_is_not_utf8_is_still_a_secret() {
     assert!(is_secret_variable(OsStr::from_bytes(b"RIG_SECRET_\xff")));
     assert!(is_secret_variable(OsStr::new("RIG_SECRET_CRYPT")));
     assert!(!is_secret_variable(OsStr::from_bytes(b"RIG_\xffSECRET_")));
+}
+
+/// A usage or value name that is `-`, or `\-`, is read back as it was,
+/// not as the empty field's mark.
+#[test]
+fn a_dash_usage_survives_the_report() {
+    let command = |usage: &str| DescribedCommand {
+        name: "cat".to_owned(),
+        usage: usage.to_owned(),
+        terminal: false,
+        sessionless: false,
+        help: "reads stdin".to_owned(),
+    };
+    let flag = |value: Option<&str>| DescribedFlag {
+        name: "input".to_owned(),
+        value: value.map(str::to_owned),
+        help: "where".to_owned(),
+    };
+    let described = AgentDescription {
+        commands: ["-", "\\-", ""].map(command).into(),
+        flags: [Some("-"), Some("\\\\-"), None].map(flag).into(),
+        ..AgentDescription::default()
+    };
+    assert_eq!(AgentDescription::parse(&described.write()), described);
+}
+
+/// A word that is not UTF-8 is refused, and it is the error.
+#[cfg(unix)]
+#[test]
+fn a_word_that_is_not_utf8_is_refused_by_name() {
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStringExt;
+    let words = [
+        OsString::from("-p"),
+        OsString::from_vec(b"caf\xe9".to_vec()),
+    ];
+    assert_eq!(
+        super::text_words(&words),
+        Err(words.get(1).map_or(OsStr::new(""), OsString::as_os_str))
+    );
+}
+
+/// A new session whose lock file cannot be made leaves no empty directory
+/// behind, and one that holds something is not removed with it. Root makes
+/// the file anyway, so the first half proves nothing under root and stops.
+#[cfg(unix)]
+#[test]
+fn a_new_session_whose_lock_cannot_be_opened_leaves_no_empty_directory() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = std::env::temp_dir().join(format!("rig-claim-rollback-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let home = Home::at(&root);
+    let made: Vec<_> = (0..2).filter_map(|_| home.new_session().ok()).collect();
+    let (Some((_, empty)), Some((_, full))) = (made.first(), made.last()) else {
+        return assert_eq!(made.len(), 2);
+    };
+    // A lock path that is a directory cannot be opened, and fills its own.
+    std::fs::create_dir(full.launcher_lock()).ok();
+    let kept = (full.hold_created().is_err(), full.path().is_dir());
+    std::fs::set_permissions(empty.path(), std::fs::Permissions::from_mode(0o555)).ok();
+    let rolled_back = match empty.hold_created() {
+        Ok(_) => None,
+        Err(_) => Some(!empty.path().exists()),
+    };
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(kept, (true, true));
+    assert!(rolled_back.is_none_or(|gone| gone), "{rolled_back:?}");
+}
+
+/// The lock a claimed new session comes with is the one on its directory.
+#[test]
+fn a_claimed_new_session_is_locked() {
+    let root = std::env::temp_dir().join(format!("rig-claim-new-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let claimed = Home::at(&root).claim_new_session();
+    let held = claimed.as_ref().map(|(id, lock)| {
+        (
+            lock.dir().id().as_ref() == Some(id),
+            lock.dir().runs_elsewhere(),
+        )
+    });
+    std::fs::remove_dir_all(&root).ok();
+    assert!(matches!(held, Ok((true, true))), "{held:?}");
+}
+
+/// Taking a lock that must already be there makes no lock file, takes a
+/// free one and leaves a held one.
+#[test]
+fn holding_an_existing_lock_never_makes_one() {
+    let root = std::env::temp_dir().join(format!("rig-hold-lock-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let made = Home::at(&root).new_session();
+    let Ok((_, dir)) = &made else {
+        return assert!(made.is_ok(), "{made:?}");
+    };
+    let missing = dir.hold_existing_lock().map_err(|why| why.kind());
+    let made_none = !dir.launcher_lock().exists();
+    let held = dir.hold_existing();
+    let taken = dir.hold_existing_lock();
+    drop(held);
+    let free = dir.hold_existing_lock();
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(missing.err(), Some(std::io::ErrorKind::NotFound));
+    assert!(made_none);
+    assert!(matches!(taken, Ok(None)), "{taken:?}");
+    assert!(matches!(free, Ok(Some(_))), "{free:?}");
+}
+
+/// The working directory written under a held lock goes only into the
+/// directory the lock was taken in: a session removed since, or made again
+/// at the same path, is neither recreated nor written, and the session
+/// made again outlives the removal the old lock's holder then asks for.
+#[test]
+fn a_working_directory_written_under_a_lock_never_recreates_the_session() {
+    let root = std::env::temp_dir().join(format!("rig-cwd-locked-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let made = Home::at(&root).claim_new_session();
+    let Ok((_, lock)) = made else {
+        return assert!(made.is_ok(), "{made:?}");
+    };
+    let dir = lock.dir().clone();
+    let here = root.join("here");
+    let written = lock.set_working_directory(&here).map_err(|why| why.kind());
+    let read = dir.saved_directory().ok().flatten();
+    std::fs::remove_dir_all(dir.path()).ok();
+    let removed = lock.set_working_directory(&here).map_err(|why| why.kind());
+    let recreated = dir.path().exists();
+    // Another program's session at that path, with a lock of its own.
+    std::fs::create_dir_all(dir.path()).ok();
+    let other = dir.hold_existing().ok().flatten();
+    let replaced = lock.set_working_directory(&here).map_err(|why| why.kind());
+    let untouched = dir.saved_directory().ok().flatten();
+    let discarded = lock.discard_unsaved().ok();
+    let survives = dir.launcher_lock().exists() && dir.runs_elsewhere();
+    // The session's own lock still removes it.
+    let own = other.and_then(|other| other.discard_unsaved().ok());
+    let gone = !dir.path().exists();
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!((written, read), (Ok(()), Some(here)));
+    assert_eq!(
+        (removed, recreated),
+        (Err(std::io::ErrorKind::NotFound), false)
+    );
+    assert_eq!(
+        (replaced, untouched),
+        (Err(std::io::ErrorKind::NotFound), None)
+    );
+    assert_eq!((discarded, survives), (Some(false), true));
+    // Only unix always renames a directory that holds an open lock file.
+    // Elsewhere the detach may be refused, which leaves the directory.
+    #[cfg(unix)]
+    assert_eq!((own, gone), (Some(true), true));
+    #[cfg(not(unix))]
+    assert_eq!(own == Some(true), gone);
+}
+
+/// A lock detaches only the directory it was taken in: a session made
+/// again at its path, which another program runs, stays there.
+#[test]
+fn a_lock_never_detaches_the_session_made_again_at_its_path() {
+    let root = std::env::temp_dir().join(format!("rig-detach-again-{}", std::process::id()));
+    std::fs::remove_dir_all(&root).ok();
+    let made = Home::at(&root).claim_new_session();
+    let Ok((_, lock)) = made else {
+        return assert!(made.is_ok(), "{made:?}");
+    };
+    let dir = lock.dir().clone();
+    std::fs::remove_dir_all(dir.path()).ok();
+    std::fs::create_dir_all(dir.path()).ok();
+    let other = dir.hold_existing().ok().flatten();
+    let detached = lock.detach().map_err(|why| why.kind());
+    let stays = other.is_some() && dir.runs_elsewhere();
+    std::fs::remove_dir_all(&root).ok();
+    assert_eq!(detached, Err(std::io::ErrorKind::NotFound));
+    assert!(stays);
 }

@@ -73,20 +73,17 @@ impl Terminal {
             value.and_then(|value| value.as_str()).unwrap_or_default()
         };
         if name == Shell::NAME {
-            let command = argument("command");
-            let mut lines: Vec<String> = (code::lines(command))
-                .map(|line| code::shown(line, 0..line.len()))
-                .collect();
-            if lines.is_empty() {
-                lines.push(String::new());
-            }
-            let lines = lines.into_iter().enumerate();
-            let lines = lines.map(|(index, line)| match index {
-                0 => format!("· $ {line}"),
-                _ => format!("{COMMAND_INDENT}{line}"),
-            });
-            let rows = lines.flat_map(|line| self.wrapped(Line::styled(line, dim)));
-            return self.escaped(rows);
+            let mut lines = code::lines(argument("command"));
+            let first = ("· $ ", lines.next().unwrap_or_default());
+            let rest = lines.map(|line| (COMMAND_INDENT, line));
+            return self.escaped(
+                std::iter::once(first)
+                    .chain(rest)
+                    .flat_map(|(prefix, line)| {
+                        let text = code::shown(line, 0..line.len());
+                        self.wrapped(Line::styled(format!("{prefix}{text}"), dim))
+                    }),
+            );
         }
         let summary = match name {
             Read::NAME | Write::NAME | Edit::NAME => format!("· {name} {}", argument("path")),
@@ -99,12 +96,12 @@ impl Terminal {
         self.escaped([Line::styled(summary, dim)])
     }
 
-    /// `line` wrapped to the width, each tab in it a space first, as the
-    /// wrap drops control characters.
+    /// `line` wrapped to the width, each tab in it four spaces first, as in
+    /// code, since the wrap drops control characters.
     fn wrapped(&self, mut line: Line<'static>) -> Vec<Line<'static>> {
         for span in &mut line.spans {
             if span.content.contains('\t') {
-                span.content = span.content.replace('\t', " ").into();
+                span.content = code::untabbed(&span.content).into();
             }
         }
         match self.width {
@@ -117,18 +114,25 @@ impl Terminal {
     /// style and before a reset. Control characters are left out, so the
     /// text cannot move the cursor or restyle the terminal.
     fn escaped(&self, lines: impl IntoIterator<Item = Line<'static>>) -> String {
-        let rows = lines.into_iter().map(|line| {
-            let mut row = String::new();
+        let mut output = String::new();
+        for (index, line) in lines.into_iter().enumerate() {
+            if index != 0 {
+                output.push('\n');
+            }
             for span in &line.spans {
-                let text: String = span.content.chars().filter(|c| !c.is_control()).collect();
-                match sgr(line.style.patch(span.style), self.color) {
-                    Some(codes) => row.push_str(&format!("\x1b[{codes}m{text}\x1b[0m")),
-                    None => row.push_str(&text),
+                let codes = sgr(line.style.patch(span.style), self.color);
+                if let Some(codes) = &codes {
+                    output.push_str("\x1b[");
+                    output.push_str(codes);
+                    output.push('m');
+                }
+                output.extend(span.content.chars().filter(|c| !c.is_control()));
+                if codes.is_some() {
+                    output.push_str("\x1b[0m");
                 }
             }
-            row
-        });
-        rows.collect::<Vec<_>>().join("\n")
+        }
+        output
     }
 }
 

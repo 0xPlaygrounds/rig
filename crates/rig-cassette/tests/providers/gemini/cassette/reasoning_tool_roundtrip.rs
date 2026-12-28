@@ -1,43 +1,23 @@
 //! Gemini reasoning tool roundtrip tests.
-//!
-//! Run cassette tests in replay mode by default, or set
-//! `RIG_PROVIDER_TEST_MODE=record` to record against the real provider.
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use rig::completion::Reasoning;
+use rig::providers::gemini::extension as gemini;
 
-use rig::completion::{Message, Reasoning};
-use rig::providers::gemini::extension::GeminiOptions;
-
-use crate::reasoning::{self, WeatherTool};
+use super::super::support::with_gemini_cassette;
+use crate::smoke_suites::run_reasoning_tool_nonstreaming;
 
 #[tokio::test]
 async fn nonstreaming() {
-    let call_count = Arc::new(AtomicUsize::new(0));
-    super::super::support::with_gemini_cassette(
-        "reasoning_tool_roundtrip/nonstreaming",
-        |client| async move {
-            let agent = rig::AgentBuilder::new(client.completion("gemini-2.5-flash"))
-                .preamble(reasoning::TOOL_SYSTEM_PROMPT)
+    with_gemini_cassette("reasoning_tool_roundtrip/nonstreaming", |c| async move {
+        run_reasoning_tool_nonstreaming(
+            rig::AgentBuilder::new(c.completion("gemini-2.5-flash"))
                 .max_tokens(4096)
-                .tool(WeatherTool::new(call_count.clone()))
                 .reasoning(Reasoning::Budget { tokens: 4096 })
-                .provider_option(include_thoughts())
-                .default_max_turns(2)
-                .build();
-
-            let result = agent
-                .chat(reasoning::TOOL_USER_PROMPT, &mut Vec::<Message>::new())
-                .await
-                .expect("[gemini] Non-streaming chat failed - likely 400 from dropped reasoning");
-
-            reasoning::assert_nonstreaming_universal(&result.output(), &call_count, "gemini");
-        },
-    )
+                .opt(gemini::INCLUDE_THOUGHTS, true)
+                .max_turns(2),
+            "gemini",
+        )
+        .await;
+    })
     .await;
-}
-
-/// `includeThoughts`, beside the typed thinking budget.
-fn include_thoughts() -> GeminiOptions {
-    GeminiOptions::new().include_thoughts(true)
 }

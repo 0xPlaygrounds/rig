@@ -66,7 +66,6 @@ fn completion_client_single_import_surface() {
 #[test]
 fn completion_provider_explicit_facade_import_surface() {
     use rig::agent::AgentBuilder;
-    use rig::extractor::ExtractorBuilder;
 
     #[derive(serde::Deserialize, serde::Serialize, schemars::JsonSchema)]
     struct Extracted {
@@ -76,7 +75,7 @@ fn completion_provider_explicit_facade_import_surface() {
     let openai = rig::providers::openai::OpenAI::new("test-key");
     let _model = openai.completion("gpt-4o");
     let _agent = AgentBuilder::new(openai.completion("gpt-4o")).build();
-    let _extractor = ExtractorBuilder::<Extracted>::new(openai.completion("gpt-4o")).build();
+    let _extractor = AgentBuilder::new(openai.completion("gpt-4o")).extractor::<Extracted>();
 }
 
 /// `use rig::prelude::*` still brings the classic contextual `Tool` and

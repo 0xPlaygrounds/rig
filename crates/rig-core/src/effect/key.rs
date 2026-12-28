@@ -3,10 +3,19 @@
 //! handler under it serves; it holds no reference to a dispatcher.
 //!
 //! ```
-//! use rig_core::effect::{Key, family};
+//! use rig_core::{completion::CompletionRequest, effect::Key};
 //!
-//! let key = Key::<family::Completion>::new_unchecked("model".into());
+//! let key = Key::<CompletionRequest>::new_unchecked("model".into());
 //! assert_eq!(key.as_str(), "model");
+//! ```
+//!
+//! A key of one family is not a key of another:
+//!
+//! ```compile_fail,E0308
+//! use rig_core::{completion::CompletionRequest, effect::{Key, ToolCallRequest}};
+//!
+//! let tool: Key<ToolCallRequest> = Key::new_unchecked("tool:add".into());
+//! let _model: Key<CompletionRequest> = tool;
 //! ```
 
 use std::{fmt, hash::Hash, marker::PhantomData};
@@ -67,7 +76,7 @@ impl<F: Family> AsRef<HandlerKey> for Key<F> {
     }
 }
 
-// Written by hand: a derive would demand `F: Clone` and friends.
+// Written by hand: a derive would demand `F: Clone`, `F: PartialEq` and friends.
 impl<F: Family> Clone for Key<F> {
     fn clone(&self) -> Self {
         Self::new_unchecked(self.raw.clone())
@@ -105,8 +114,12 @@ impl<F: Family> fmt::Display for Key<F> {
     }
 }
 
-// The phantom is `fn() -> F`, so the key crosses threads for every `F`.
+// The phantom is `fn() -> F`, so the key crosses threads for every `F: Family`
+// even when `F` is `!Sync` (or `!Send` on wasm).
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
-    assert_send_sync::<Key<super::family::Completion>>();
+    #[expect(dead_code)]
+    const fn check<F: Family>() {
+        assert_send_sync::<Key<F>>();
+    }
 };

@@ -35,26 +35,24 @@ use bevy_tasks::{IoTaskPool, TaskPool};
 use crossbeam_channel::{Receiver, Sender};
 use rig_core::catalog::{ModelSpec, ModelStatus, SignIn, Transport};
 use rig_core::client::signed_in::SignedInModel;
+use rig_core::providers::auth::{AuthError, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore};
 use rig_core::providers::chatgpt::{
     self,
-    auth::{
-        AuthError, AuthSource, Authenticator, DeviceCodeHandler, DeviceCodePrompt, FileTokenStore,
-        SignInMethod, SignInPrompt, SignedOut, browser_command,
-    },
+    auth::{AuthSource, Authenticator, SignInMethod, SignInPrompt, SignedOut},
 };
 use rig_core::providers::registry::ConnectError;
 use rig_core::serve::ErasedHandler;
+use rig_harness::secrets::browser_opener;
 use rig_harness::services::RigHome;
 use rig_harness::settings::AppSettingsExt;
 use serde::Deserialize;
 
 use rig_ecs::agent::{ActiveTurn, Agent, Notice};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs};
 use rig_ecs::model::{ChoiceKind, Connection, ModelChoice, Models, SetModel};
 use rig_ecs::requests::RequestOf;
 use rig_ecs::tasks::{Done, PollTasks, Running, Wake};
-use rig_harness::commands::{AppCommandsExt, CommandArgs};
-use rig_harness::harness_protocol::without_secrets;
-use rig_tools::process::{NON_INTERACTIVE, Process};
+use rig_tools::process::Process;
 
 /// The provider `/login` signs in to: the ChatGPT plan, the catalog's
 /// `chatgpt` vendor, which is also what `/login` and `/logout` take for it.
@@ -75,6 +73,7 @@ pub struct LoginPlugin;
 
 impl Plugin for LoginPlugin {
     fn build(&self, app: &mut App) {
+        app.insert_resource(crate::models::CanSignIn);
         // One reader of the credential for every request, so concurrent
         // calls refresh it once. It never starts a sign-in on its own.
         let store = FileTokenStore::new(RigHome::of(app.world()).auth());
@@ -86,26 +85,21 @@ impl Plugin for LoginPlugin {
             false,
         )
         .with_browser_opener(open_browser);
-        let settings = app.add_setting::<LoginSettings>("login");
-        if let Some(AppName(name)) = settings
-            .world()
-            .resource::<LoginSettings>()
-            .app_name
-            .clone()
-        {
-            auth = auth.with_app_name(name);
+        app.add_setting::<LoginSettings>("login");
+        if let Some(AppName(name)) = &app.world().resource::<LoginSettings>().app_name {
+            auth = auth.with_app_name(name.clone());
         }
-        let offered = Arc::new(Offered::default());
         let session = Session {
             auth,
             file,
-            offered,
+            offered: Arc::default(),
         };
         app.world_mut()
             .get_resource_or_init::<Models>()
             .0
-            .add_sign_in(ChatGptSignIn(session.clone()));
+            .add_sign_in(session.clone());
         app.insert_resource(session);
+        crate::models::word_refusals(app);
         keys::add(app);
         app.add_command(
             "login",
@@ -137,7 +131,7 @@ struct LoginSettings {
 }
 
 /// An app's name: not empty or blank.
-#[derive(Deserialize, Clone)]
+#[derive(Deserialize)]
 #[serde(try_from = "String")]
 struct AppName(String);
 
@@ -170,23 +164,21 @@ fn wake_on_answers(session: Res<Session>, wake: Option<Res<Wake>>) {
 
 /// The plan's models the account may use, connected with the signed-in
 /// credential while it is kept.
-struct ChatGptSignIn(Session);
-
-impl SignIn for ChatGptSignIn {
+impl SignIn for Session {
     fn handler(
         &self,
         spec: &ModelSpec,
         transport: &Transport,
     ) -> Option<Result<ErasedHandler, ConnectError>> {
-        if self.plan(spec).is_none() || !self.0.file.is_file() {
+        if self.plan(spec).is_none() || !self.file.is_file() {
             return None;
         }
         let Some(http) = transport.shared() else {
             return Some(Err(ConnectError::NoHttpClient));
         };
-        let Session { auth, offered, .. } = &self.0;
+        let Session { auth, offered, .. } = self;
         if let Some(why) = offered.refused(spec, auth, &http) {
-            return Some(Err(ConnectError::Provider(why)));
+            return Some(Err(ConnectError::Provider(why.into())));
         }
         let model = SignedInModel::new(spec.clone(), auth.clone(), http.clone());
         let gate = offered::Gate {
@@ -204,7 +196,7 @@ impl SignIn for ChatGptSignIn {
 
     fn offers(&self, spec: &ModelSpec, transport: &Transport) -> ModelStatus {
         match transport.shared() {
-            Some(http) => self.0.offered.status(spec, &self.0.auth, &http),
+            Some(http) => self.offered.status(spec, &self.auth, &http),
             None => ModelStatus::Usable,
         }
     }
@@ -231,7 +223,7 @@ pub(crate) struct SignInEnded(Result<(), String>);
 fn on_login(
     In(args): In<CommandArgs>,
     agents: Query<Has<ActiveTurn>, With<Agent>>,
-    pending: Query<(Entity, &PendingLogin)>,
+    pending: Query<Entity, With<PendingLogin>>,
     (wake, session, keys, models): (Res<Wake>, Res<Session>, Res<keys::Keys>, Res<Models>),
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -240,18 +232,12 @@ fn on_login(
     let Ok(busy) = agents.get(agent) else {
         return;
     };
-    let mut device_asked = false;
-    let words: Vec<&str> = args
+    let (flags, words): (Vec<_>, Vec<_>) = args
         .args
         .split_whitespace()
-        .filter(|word| {
-            let flag = *word == "--device";
-            device_asked |= flag;
-            !flag
-        })
-        .collect();
-    let named = words.join(" ");
-    if let Some((login, _)) = pending.iter().next()
+        .partition(|word| *word == "--device");
+    let (device_asked, named) = (!flags.is_empty(), words.join(" "));
+    if let Some(login) = pending.iter().next()
         && (named.is_empty() || named == PROVIDER)
     {
         commands.entity(login).despawn();
@@ -342,16 +328,7 @@ async fn sign_in_flow(
 /// the browser it starts stays as rig goes on or exits. Returns whether
 /// the opener started.
 fn open_browser(url: &str) -> bool {
-    let mut command = browser_command(url);
-    // A browser it starts outlives rig with the user's own editor and pager.
-    for (name, _) in NON_INTERACTIVE {
-        match std::env::var_os(name) {
-            Some(value) => command.env(name, value),
-            None => command.env_remove(name),
-        };
-    }
-    without_secrets(&mut command);
-    let Ok(mut opener) = Process::start_with_stdio(command) else {
+    let Ok(mut opener) = Process::start_with_stdio(browser_opener(url)) else {
         return false;
     };
     opener.release();
@@ -461,11 +438,20 @@ fn on_logout(
     if named.is_empty() {
         let signed_in = session.file.is_file().then_some((TITLE, PROVIDER));
         match keys::logout_picker(agent, signed_in, &keys) {
-            Some(picker) => {
+            Ok(Some(picker)) => {
                 commands.spawn(picker);
             }
-            None => {
+            Ok(None) => {
                 notices.write(Notice::info(agent, keys::NOTHING_STORED));
+            }
+            Err(why) => {
+                notices.write(Notice::error(
+                    agent,
+                    format!(
+                        "Could not list the saved keys in {}: {why}",
+                        keys.dir().display()
+                    ),
+                ));
             }
         }
         return;
@@ -483,37 +469,28 @@ fn on_logout(
     }
     let pool = IoTaskPool::get_or_init(TaskPool::default);
     let session = session.auth.clone();
-    let sign_out = async move { SignOutEnded(session.sign_out(&rig_reqwest::shared()).await) };
+    let sign_out =
+        async move { SignOutEnded(agent, session.sign_out(&rig_reqwest::shared()).await) };
     commands.spawn((
         Name::new(format!("logout:{PROVIDER}")),
-        PendingLogout { agent },
         Running::spawn(pool, &wake, sign_out),
     ));
 }
 
-/// A sign-out under way, on an entity of its own whose [`Running`] task
-/// ends as a [`Done<SignOutEnded>`].
-#[derive(Component)]
-struct PendingLogout {
-    /// The agent that asked.
-    agent: Entity,
-}
-
-/// How a sign-out ended.
-struct SignOutEnded(Result<SignedOut, AuthError>);
+/// The agent that asked and how the sign-out ended.
+struct SignOutEnded(Entity, Result<SignedOut, AuthError>);
 
 /// Says how a sign-out ended.
 fn on_signed_out(
     done: On<Add<Done<SignOutEnded>>>,
-    logouts: Query<(&PendingLogout, &Done<SignOutEnded>)>,
+    logouts: Query<&Done<SignOutEnded>>,
     session: Res<Session>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    let Ok((logout, Done(SignOutEnded(ended)))) = logouts.get(done.entity) else {
+    let Ok(&Done(SignOutEnded(agent, ref ended))) = logouts.get(done.entity) else {
         return;
     };
-    let agent = logout.agent;
     session.offered.forget();
     notices.write(match ended {
         Ok(SignedOut::NotSignedIn) => Notice::info(agent, format!("Not signed in to {TITLE}.")),

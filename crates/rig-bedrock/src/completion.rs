@@ -20,11 +20,11 @@ use rig_core::catalog::{ModelFacts, ModelSpec};
 use rig_core::completion::options::FinalBody;
 use rig_core::completion::{Accepts, CompletionRequest, Media, Pairing, ReplayTarget};
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::{EncodeError, ProviderError, ResponseFault};
 use rig_core::json_utils::Lenient;
-use rig_core::message::{Api, DocumentData, DocumentSourceKind, Origin, ToolChoice};
+use rig_core::message::{Api, Origin, ToolChoice};
 use rig_core::operation::Completion;
-use rig_core::wire::{Descriptor, Mode, Wire};
+use rig_core::wire::{Descriptor, Mode, Reader, Wire};
 use serde_json::Value;
 
 use crate::capture::{self, Capture, Events};
@@ -211,9 +211,6 @@ impl Wire for Converse {
     type Op = Completion;
     type Payload = ConverseRequest;
     type Frame = ConverseFrame;
-    type Event = ConverseFrame;
-    type Decoder<'id> = StreamState;
-    type Reassembler = crate::streaming::document::ConverseOutput;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -227,13 +224,18 @@ impl Wire for Converse {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<ConverseRequest, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let body = request::body(self, &request, &model)?;
-        Ok(ConverseRequest { model, body })
+        let body = request::body(self, &request, &self.model)?;
+        Ok(ConverseRequest {
+            model: self.model.clone(),
+            body,
+        })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        StreamState::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            StreamState::default(),
+            crate::streaming::document::ConverseOutput::default,
+        )
     }
 }
 
@@ -304,13 +306,12 @@ fn unrevised(id: &str) -> Option<&str> {
 impl ReplayTarget for Converse {
     /// Section 6.5 of the typed-options design: reasoning in the model's
     /// own request fields, by family and Claude class.
-    fn map_options(
+    fn map_option(
         &self,
         request: &CompletionRequest,
-        fields: rig_core::completion::options::OptionFields<'_>,
-    ) -> rig_core::completion::options::OptionMap {
-        let model = request.model.as_deref().unwrap_or(&self.model);
-        crate::options::converse(self, self.family(model), model, request, fields)
+        option: rig_core::completion::options::SetOption<'_>,
+    ) -> rig_core::completion::options::Mapping {
+        crate::options::converse(self, self.family(&self.model), &self.model, request, option)
     }
 
     fn facts(&self) -> Option<&ModelFacts> {
@@ -404,20 +405,11 @@ impl ReplayTarget for Converse {
     /// takes no audio, so a text document goes as its text.
     fn encodes(&self, model: &str, media: Media<'_>) -> bool {
         let nova = self.family(model) == Family::Nova;
-        let stored = |data: &DocumentSourceKind| {
-            nova || !matches!(data, DocumentSourceKind::Url(url) if url.starts_with("s3://"))
-        };
-        match media {
-            Media::Image(image, _) => stored(&image.data) && request::image(image).is_ok(),
-            Media::Document(document) => {
-                matches!(&document.data, DocumentData::File(data) if stored(data))
-                    && request::document(document).is_ok()
-            }
-            Media::Video(video) => {
-                nova && self.accepts(model).user_images && request::video(video).is_ok()
-            }
-            Media::Audio(_) => false,
+        if matches!(media, Media::Video(_)) && !(nova && self.accepts(model).user_images) {
+            return false;
         }
+        request::source(media)
+            .is_ok_and(|(_, _, source)| nova || matches!(source, request::Source::Inline(_)))
     }
 
     /// Converse tool-use ids match `[a-zA-Z0-9_-]{1,64}`.
@@ -484,9 +476,8 @@ impl Transport<Converse> for BedrockRuntime {
             // A success's body is never the SDK's to read, so the SDK fails a
             // unary call it could not deserialize; the reply is decoded here.
             let Some(mut body) = capture.reply() else {
-                let failure = failure.unwrap_or_else(|| {
-                    ProviderError::Response("Converse sent no reply".to_owned())
-                });
+                let failure = failure
+                    .unwrap_or_else(|| ResponseFault::Missing.because("Converse sent no reply"));
                 return Ok(Opened::failed(failure));
             };
             if unary {
@@ -496,24 +487,15 @@ impl Transport<Converse> for BedrockRuntime {
                 }
                 let document: Value = serde_json::from_slice(&bytes)
                     .map_err(|error| ProviderError::Json(error.into()))?;
-                let frames = futures::stream::iter([Ok(ConverseFrame::Whole(document.clone()))]);
-                return Ok(Opened::new(frames)
+                return Ok(Opened::once(Ok(ConverseFrame::Whole(document.clone())))
                     .with_request_id(request_id)
                     .with_document(document));
             }
-            let frames = async_stream::stream! {
+            let frames = async_stream::try_stream! {
                 let mut events = Events::default();
                 while let Some(chunk) = capture::chunk(&mut body).await {
-                    match chunk {
-                        Ok(chunk) => {
-                            for event in events.read(&chunk) {
-                                yield Ok(ConverseFrame::Event(event));
-                            }
-                        }
-                        Err(error) => {
-                            yield Err(error);
-                            break;
-                        }
+                    for event in events.read(&chunk?) {
+                        yield ConverseFrame::Event(event?);
                     }
                 }
             };

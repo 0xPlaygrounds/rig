@@ -1,40 +1,17 @@
 # Development verification
 
 `xtask/src/verify/checks.rs` defines the available checks shared by CI and
-the optional local planner. The default workflow is minimal relevant local
-checks, independent review, prompt authorized publication, and comprehensive
-GitHub CI. Broad local verification is not a prerequisite for creating or
-updating a PR.
+the optional local planner. Review the diff, push when authorized, and let
+GitHub PR CI build and test. Monitor checks for the exact PR head SHA.
+Do not duplicate CI before pushing.
 
-Before publication, inspect the intended diff against its actual merge base,
-preserve unrelated changes, check formatting/whitespace as applicable, and run
-the smallest useful check for the changed behavior. A focused regression test
-or narrow compile check can suffice for code. For documentation or instructions,
-review the diff and links/consistency; do not run Rust compilation, full docs,
-or workspace tests merely because instructions changed.
-
-Workspace-wide tests, all-features builds, every provider/example, full
-docs/doctests, WASM matrices, Docker suites, and dependency-floor checks belong
-in CI by default. Explain the concrete need before an expensive local check;
-do not invent hypothetical risks to justify a full local gate. Install only the
-prerequisites the small local checks you choose need. Iterate on one package
-with the `local` nextest profile ([Local builds](#local-builds)).
-
-Before pushing, run what CI's plan for the change selects (`--affected`): the
-tests of every package that can observe the change, each with only the
-features that observe it, and every other check whose build compiles a changed
-package. The Docker suites and the macOS job are left to CI. A change to a
-shared input (the workspace manifest, the lockfile, CI, xtask, nextest or Cargo
-configuration, test support, scripts) selects every check; `--dry-run` shows the
-selection first.
+Run local builds or tests only when explicitly requested. For local debugging,
+see [Local builds](#local-builds) or use the optional planner commands below.
+`--affected` leaves Docker and macOS jobs to CI. Add `--dry-run` to see the
+selection without running the checks.
 
 ```sh
-cargo xtask verify --affected --base origin/main   # before every push
-```
-
-Other modes, for explicit requests or deliberate debugging:
-
-```sh
+cargo xtask verify --affected --base origin/main   # run selected local checks
 cargo xtask verify --plan --base origin/main       # print the plan CI would run
 cargo xtask verify --full                          # every check; assess its cost first
 cargo xtask verify --check core-all                # one check by id, in full
@@ -48,6 +25,8 @@ Verification always replays cassettes (`RIG_PROVIDER_TEST_MODE=replay`), never
 records, and never regenerates goldens.
 
 ## Choosing a focused check
+
+For explicitly requested local debugging:
 
 | Change | Useful local evidence |
 | --- | --- |
@@ -88,14 +67,50 @@ failed job's ID. A truncated log is not evidence that later errors are absent.
   facade owns only `src/`, `tests/`, `benches/` and `README.md` at the root.
   A path in no package, or a shared input, runs every check in full. Markdown
   files at the root (but README.md), `docs/` and `prompts/` run only the tree
-  guards.
+  guards. Workspace packages under `test-support/` follow normal ownership;
+  the standalone crates (the arbitrary-precision fixture and
+  `plugins/rig-voice`) each select the check that builds them, and
+  an edit to their `Cargo.toml` also selects the dependency floors and every
+  compile guard, as a member manifest does.
+- The root `Cargo.toml` is compared with its merge-base version. Edits to
+  workspace dependency entries select the members that inherit them; edits
+  to facade-owned tables select the facade. Both select dependency floors
+  and compile guards. Whitespace and comments alone do not select packages.
+  Other changes, including release versions and workspace-wide settings,
+  or a failed manifest comparison run the full plan.
+- A `Cargo.lock` change selects dependency floors and treats changed workspace
+  entries and workspace users of changed external entries as changed packages.
+  To find users, the plan walks both lockfiles by package name and deliberately
+  overestimates which packages are affected. As with member manifest changes,
+  the merge queue's full plan covers feature-unification effects.
+  An unreadable or invalid lockfile, or a format version change, runs the full plan.
 - The tests (`tests`), doctests, docs and Clippy run over every package that
   can observe a changed one: a changed package with all its features; any
   other package with its default features plus each feature that brings in a
   package depending on a changed one, or adds features to a changed package.
-  So a vector-store change runs the store, the facade with only that store's
-  feature, and `rig-service-tests` with only that store's Docker suite.
   Dev-dependencies count for a package's own tests only, never transitively.
+  Clippy enables every feature of each selected plugin bundle in `EACH_FEATURE`
+  for both the all-targets and the headless pass.
+- `tests` never compiles a vector store (`plan::STORES`): it drops every
+  feature that brings one in, and leaves out the examples that declare no
+  test, which Clippy compiles instead. The stores' own tests run with the
+  Docker suites in `service-tests`, so a vector-store change runs the store's
+  tests in the `stable / services` job, with that store's suite of
+  `rig-service-tests` when it has one (surrealdb, milvus, helixdb, s3vectors
+  and fastembed have none), and the facade's default tests in `tests`.
+  In `rig-vector-stores`, changes confined to `src/<feature>/` select just that
+  store and the suites enabling it. Keep shared code outside those folders.
+  Edits across modules or to shared files keep the whole package selected.
+  See [Adding a store](crates/rig-vector-stores/README.md#adding-a-store) and
+  [Adding a plugin](plugins/rig-plugins/README.md#adding-a-plugin).
+- `doctests` runs over the packages and features `tests` runs, so the cache
+  `stable / test` saves covers it: no store, no store feature, nor
+  rig-derive, whose doctests run in `derive`. `cargo test --doc` skips the
+  packages with no library, and an example with a library counts as tested.
+  The stores' doctests run in `store-doctests` in the `stable / services`
+  job, over exactly the packages and features `service-tests` builds, so
+  they reuse its build. A facade doctest gated on a store feature runs
+  nowhere.
 - A package whose sources name a path outside it (`"../rig-cassette/fixtures"`
   from its manifest directory, or an `include_str!`) reads it: a change there
   runs that package's own tests with all features.
@@ -113,12 +128,15 @@ is deliberate.
 
 ## Local builds
 
-- `cargo nextest run --locked --profile local -p <crate> [filter]` is the inner
-  loop. The `local` profile has no retries, stops at the first failure, and
+- For focused tests, use `cargo nextest run --locked --profile local -p <crate> [filter]`.
+  The `local` profile has no retries, stops at the first failure, and
   skips the service suites and the trybuild cases (`--ignore-default-filter`
   runs them). The nested-Cargo builds are `guard-*` checks: the facade's
   runs its fixture's `cargo check`s directly, and the others are `#[ignore]`d
-  tests their check runs with `--run-ignored only`.
+  tests their check runs with `--run-ignored only`. `guard-each-feature`
+  builds each feature of the packages in `EACH_FEATURE`
+  (`xtask/src/verify/checks.rs`) alone; list a crate there when its optional
+  parts are features.
 - The dev profile keeps line tables for workspace code and no debuginfo for
   dependencies. For a debugger, add `--config 'profile.dev.debug=true' --config
   'profile.dev.package."*".debug=true'`; `CARGO_PROFILE_DEV_DEBUG` alone does
@@ -135,6 +153,17 @@ is deliberate.
 - On macOS, add your terminal to System Settings > Privacy & Security >
   Developer Tools; otherwise each new test binary is scanned on its first run.
 
+## The kernel laws
+
+`crates/rig-ecs/tests/laws` plays cases drawn from seeds on the kernel and holds
+its laws; a failure prints the seed and the shortest case that breaks the law.
+
+- Replay seed 1234: `RIG_LAWS_FROM=1234 RIG_LAWS_SEEDS=1 cargo nextest run --locked -p rig-ecs --test laws every_law_holds_in_runs`.
+- Search longer: `RIG_LAWS_SEEDS=100000 cargo nextest run --locked --profile laws --cargo-profile laws -p rig-ecs --test laws`.
+- Pin a case: paste the printed shortest case into `pinned()` in `seeded.rs`, with a comment on what broke.
+- `kernel-laws` runs on a PR that changes what rig-ecs is built from, with the
+  number of seeds in `xtask/src/verify/checks.rs`; `kernel-laws.yaml` searches fresh seeds each night and blocks no merge.
+
 ## Prerequisites
 
 The repository toolchain (`rust-toolchain.toml`), nextest (0.9.130 or newer,
@@ -149,10 +178,13 @@ compiling anything; a missing tool is a failed run.
 
 - `ci.yaml`, the gate: a plan job (`verify --plan`) and one job per group of
   checks (`checks::job`): guards, the release-document freeze, the runtime
-  suite (`stable / test`), the Docker suites (`stable / services`), the
+  suite (`stable / test`, split into three nextest hash partitions when it runs
+  the facade or rig-cassette, each shard building the same scope), the Docker
+  suites (`stable / services`), the
   cross-crate tripwires (`stable / test guards`), the effect corpus, the
   compile guards, doctests, docs, Clippy, the default-feature type check, the
-  wasm checks, kernel-only rig-ecs, the dependency floors and macOS. Each job
+  wasm checks, kernel-only rig-ecs, the kernel laws, the dependency floors and
+  macOS. Each job
   runs `cargo xtask verify --job <id>`, and is skipped when the plan selects
   none of its checks. `stable / required` fails unless every planned job
   succeeded and every other job was skipped: it is the one context branch
@@ -160,8 +192,12 @@ compiling anything; a missing tool is a failed run.
   input runs the plan a PR from that branch into `base` would get.
 - `cd.yaml`: the full gate on every push to `main`, then release-plz. Only
   these pushes save caches; PRs restore their base branch's entries.
-  rust-cache runs at job level everywhere so a failed or cancelled job saves
-  nothing.
+  Jobs that cache run rust-cache at job level, so a failed or cancelled job
+  saves nothing. Only the jobs on or near the slowest path cache, to stay
+  within the repository's 10 GB. A toolchain or manifest change saves a new
+  generation of entries beside the old one, and GitHub evicts the least
+  recently accessed entries, the old generation's, once the total passes
+  10 GB.
 
 Each package links its integration tests into one binary, `integration`, with
 one module per suite (see [tests/README.md](tests/README.md)). Every
@@ -257,32 +293,30 @@ cargo xtask catalog sync --from ../api.json
 
 Finish implementation, examples, tests, migration notes, and scope review.
 Inspect the complete intended diff against its actual merge base, including
-staged, unstaged, and relevant untracked files. Complete minimal relevant local
-checks and independent full-diff review before authorized publication.
+staged, unstaged, and relevant untracked files. Review formatting and
+whitespace in the diff. Preserve unrelated changes and complete independent
+full-diff review before authorized publication.
 Validate findings; fix confirmed P0/P1 and in-scope lower-severity issues, or
-document why lower-severity findings should remain. After fixes, rerun only
-useful targeted checks and the independent review; repeat if new confirmed
-P0/P1 issues appear. Do not restart the full local suite after each fix.
+document why lower-severity findings should remain. Repeat independent review
+after fixes.
 
 Commit/push/open a PR promptly when the task authorizes it; do not delay
 publication to duplicate CI locally. This policy does not independently
 authorize commits, pushes, PR creation, merging, or comments on PRs/issues.
 Do not comment on PRs/issues unless asked.
 
-After publication, inspect required checks on the current committed head and
+After each push, monitor required checks for the exact PR head SHA and inspect
 actionable review feedback. CI is the comprehensive verification gate. Confirm
 selected jobs cover the task's acceptance criteria; report and address missing
 coverage within scope — absent or skipped coverage is not successful
 verification. Preserve CI coverage, required checks, feature-isolation
 matrices, regression tests, and assertions; never disable jobs or skip failing
-checks to speed publication. Fix in-scope failures with targeted checks and
-push when authorized; report unrelated failures or missing prerequisites
-without broadening scope.
+checks to speed publication. Fix in-scope failures and push when authorized;
+report unrelated failures or missing prerequisites without broadening scope.
 
-Report publication and verification separately: "PR opened; CI pending" is a
-valid publication handoff, and an ordinary request to open a PR does not require
-waiting for CI; continue monitoring when the task asks for completion through
-CI. Never claim fully verified or ready to merge with required checks pending
+Report publication and verification separately. Use "PR opened; CI pending"
+while monitoring the current head. Never claim fully verified or ready to
+merge with required checks pending
 or failing, confirmed P0/P1 findings, or unresolved required work. Keep the
 handoff concise: PR link, review findings, local checks actually run, CI status,
 and concrete blockers. Keep one verification ledger outside the repository

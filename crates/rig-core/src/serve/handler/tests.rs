@@ -14,20 +14,20 @@ struct Seen {
 
 struct Observer(Arc<Mutex<Seen>>);
 
-impl Observe for Observer {
-    fn origin(&mut self, _origin: &crate::message::Origin) {}
-    fn outcome(&mut self, outcome: Result<Answered, ErrorReport>) {
-        self.0.lock().expect("seen").outcomes.push(outcome);
-    }
-
+impl crate::serve::Recorder for Observer {
+    fn handlers(&self, _: Vec<HandlerDescriptor>) {}
+    fn begin(&self, _: EffectId, _: HandlerKey, _: EffectKind, _: crate::serve::DispatchContext) {}
+    fn discard(&self, _: EffectId) {}
+    fn patch(&self, _: EffectId, _: EffectKind) {}
     fn keep_events(&self) -> bool {
         true
     }
-
-    fn event(&mut self, _: &Item<StreamEvent>) {}
-
-    fn discard(&mut self, _: &str) {}
-    fn patch(&mut self, _: &EffectKind) {}
+    fn event(&self, _: EffectId, _: &Item<StreamEvent>) {}
+    fn origin(&self, _: EffectId, _: &crate::message::Origin) {}
+    fn tool_output(&self, _: EffectId, _: crate::tool::ToolResultContext) {}
+    fn resolve(&self, _: EffectId, outcome: Result<Answered, ErrorReport>) {
+        self.0.lock().expect("seen").outcomes.push(outcome);
+    }
 }
 
 #[test]
@@ -182,7 +182,6 @@ fn writer_execution_outlives_its_final_until_the_owned_future_finishes() {
 fn an_observer_never_changes_what_the_consumer_receives() {
     use crate::message::{AssistantContent, DocumentSourceKind, Image};
 
-    type Shape = fn() -> Reply;
     fn terminal() -> Result<Relayed, ErrorReport> {
         Ok(Relayed::Done(Arc::new(CompletionResponse::new(
             vec![AssistantContent::text("body")],
@@ -197,7 +196,7 @@ fn an_observer_never_changes_what_the_consumer_receives() {
     fn items(items: Vec<Result<Relayed, ErrorReport>>) -> Reply {
         Reply::Stream(Box::pin(futures::stream::iter(items)))
     }
-    let shapes: [(&str, Shape); 6] = [
+    let shapes: [(&str, fn() -> Reply); 6] = [
         ("a completed response with an image", || {
             Reply::Outcome(Ok(Answered::Completion(
                 CompletionResponse::new(
@@ -245,20 +244,23 @@ fn an_observer_never_changes_what_the_consumer_receives() {
         for streaming in [true, false] {
             let seen = Arc::new(Mutex::new(Seen::default()));
             let observed = Observed {
-                observer: Box::new(Observer(seen.clone())),
+                recorder: Arc::new(Observer(seen.clone())),
+                id: EffectId::from_raw(0),
+                published: None,
+                streamed: false,
                 told: false,
             };
             if streaming {
                 assert_eq!(
                     block_on(
                         shape()
-                            .observed(true, None, None)
+                            .observed(true, None)
                             .into_stream()
                             .collect::<Vec<_>>(),
                     ),
                     block_on(
                         shape()
-                            .observed(true, Some(observed), None)
+                            .observed(true, Some(observed))
                             .into_stream()
                             .collect::<Vec<_>>(),
                     ),
@@ -266,12 +268,10 @@ fn an_observer_never_changes_what_the_consumer_receives() {
                 );
             } else {
                 assert_eq!(
+                    serde_json::to_value(block_on(shape().observed(false, None).into_outcome(),))
+                        .expect("serde"),
                     serde_json::to_value(block_on(
-                        shape().observed(false, None, None).into_outcome(),
-                    ))
-                    .expect("serde"),
-                    serde_json::to_value(block_on(
-                        shape().observed(false, Some(observed), None).into_outcome(),
+                        shape().observed(false, Some(observed)).into_outcome(),
                     ))
                     .expect("serde"),
                     "{name}, unary"
@@ -304,19 +304,17 @@ fn done(text: &str) -> Result<Relayed, ErrorReport> {
     ))))
 }
 
-/// A tap yields one outcome, the first: an error item is the outcome, and
-/// nothing observed after it yields another.
+/// A stream reply yields one outcome, the first: an error item is the
+/// outcome, and later items do not replace it.
 #[test]
-fn the_tap_yields_only_its_first_outcome() {
+fn a_stream_reply_yields_only_its_first_outcome() {
     let items: Vec<Result<Relayed, ErrorReport>> = vec![
         Err(ErrorReport::new(ErrorKind::Provider, "reset")),
         Ok(text_item("late")),
         done("late"),
     ];
-    let mut tap = StreamTap::new();
-    let outcomes: Vec<_> = items.iter().filter_map(|item| tap.observe(item)).collect();
-    assert_eq!(outcomes.len(), 1, "{outcomes:?}");
-    assert!(matches!(outcomes.first(), Some(Err(report)) if report.message == "reset"));
+    let outcome = block_on(Reply::Stream(Box::pin(futures::stream::iter(items))).into_outcome());
+    assert!(matches!(outcome, Err(report) if report.message == "reset"));
 }
 
 /// An unavailable handler keeps the descriptor it was given and answers
@@ -361,17 +359,6 @@ fn a_model_handler_names_what_its_model_leaves_out() {
     impl crate::serve::Intercept for Pass {
         fn name(&self) -> String {
             "pass".to_owned()
-        }
-        async fn before(&self, _: EffectId, _: &EffectKind) -> crate::serve::BeforeServe {
-            crate::serve::BeforeServe::Proceed
-        }
-        async fn after(
-            &self,
-            _: EffectId,
-            _: &EffectKind,
-            _: &Result<Answered, ErrorReport>,
-        ) -> crate::serve::AfterServe {
-            crate::serve::AfterServe::Keep
         }
     }
     let http = crate::test_utils::RecordingHttpClient::new("{}");
@@ -433,4 +420,181 @@ fn a_tool_handler_and_its_wrappers_have_their_descriptors_key() {
         assert_eq!(Serve::key(&handler), handler.descriptor().key);
         assert_eq!(handler.key(), &crate::effect::tool_key("think"));
     }
+}
+
+/// Counts how often it is asked whether to keep events, and keeps none.
+#[derive(Default)]
+struct Asked(std::sync::atomic::AtomicUsize);
+
+impl crate::serve::Recorder for Asked {
+    fn handlers(&self, _: Vec<HandlerDescriptor>) {}
+    fn begin(&self, _: EffectId, _: HandlerKey, _: EffectKind, _: crate::serve::DispatchContext) {}
+    fn discard(&self, _: EffectId) {}
+    fn patch(&self, _: EffectId, _: EffectKind) {}
+    fn keep_events(&self) -> bool {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        false
+    }
+    fn event(&self, _: EffectId, _: &Item<StreamEvent>) {}
+    fn origin(&self, _: EffectId, _: &crate::message::Origin) {}
+    fn tool_output(&self, _: EffectId, _: crate::tool::ToolResultContext) {}
+    fn resolve(&self, _: EffectId, _: Result<Answered, ErrorReport>) {}
+}
+
+/// A recorder is asked whether it keeps events only where the answer
+/// decides something: an origin, an error item and each item after the
+/// first.
+#[test]
+fn a_recorder_is_asked_to_keep_events_only_where_it_decides() {
+    let asked = Arc::new(Asked::default());
+    let mut observed = Observed {
+        recorder: asked.clone(),
+        id: EffectId::from_raw(0),
+        published: None,
+        streamed: false,
+        told: false,
+    };
+    let item = || {
+        Ok(Relayed::Item(Item::Unknown(UnknownPayload::new(
+            serde_json::json!({}),
+        ))))
+    };
+    for relayed in [
+        Ok(Relayed::Origin(crate::message::Origin::new(
+            "test", "test", "test",
+        ))),
+        item(),
+        item(),
+        Err(ErrorReport::new(crate::error::ErrorKind::Internal, "item")),
+    ] {
+        observed.item(&relayed);
+    }
+    assert_eq!(asked.0.load(std::sync::atomic::Ordering::SeqCst), 3);
+}
+
+/// Says its key without its descriptor, and counts the descriptors built.
+#[derive(Default)]
+struct CheapKey(std::sync::atomic::AtomicUsize);
+
+impl Serve for CheapKey {
+    fn descriptor(&self) -> HandlerDescriptor {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        HandlerDescriptor {
+            key: HandlerKey::from("cheap"),
+            family: crate::effect::FamilyDescriptor::Custom {
+                kind: "test".into(),
+            },
+            layers: Vec::new(),
+        }
+    }
+
+    fn key(&self) -> HandlerKey {
+        HandlerKey::from("cheap")
+    }
+
+    async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
+        Reply::Outcome(Ok(Answered::Custom {
+            payload: serde_json::Value::Null,
+        }))
+    }
+}
+
+/// Sharing and erasing a handler, again and again, keeps its cheap key:
+/// no descriptor is built to learn it. Checking a custom kind reads the
+/// descriptor lazily, at most once.
+#[test]
+fn sharing_and_erasing_keep_a_cheap_key() {
+    let handler = Arc::new(CheapKey::default());
+    let erased = ErasedHandler::new(Arc::clone(&handler));
+    let again = ErasedHandler::new(Arc::new(erased.clone()));
+    assert_eq!(Serve::key(&erased), HandlerKey::from("cheap"));
+    assert_eq!(again.key(), &HandlerKey::from("cheap"));
+    assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(again.serves_custom("test"));
+    assert!(!again.serves_custom("other"));
+    let mapped = again.map_stream("same", |_| |item| vec![item]);
+    assert!(mapped.serves_custom("test"));
+    assert!(!mapped.serves_custom("other"));
+    assert_eq!(handler.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// An embedding model of unknown width is described without one, not as
+/// zero wide, in the descriptor a record keeps.
+#[test]
+fn an_embedding_model_of_unknown_width_has_no_dims() {
+    let described = |ndims| {
+        let model = crate::driver::Model::new(
+            crate::driver::Local::new("mock")
+                .with_capabilities(crate::wire::Capabilities::embedding(5, ndims)),
+            crate::test_utils::MockEmbeddings,
+        );
+        let handler = ErasedHandler::new(crate::serve::adapters::ModelAdapter::new("mock", model));
+        serde_json::to_value(handler.descriptor().family).expect("serializes")
+    };
+    assert_eq!(described(10)["dims"], 10);
+    assert_eq!(described(0).get("dims"), None);
+}
+
+#[test]
+fn a_written_reply_logs_what_its_fold_reported_when_its_items_leave() {
+    use crate::completion::FinishReason;
+    use crate::test_utils::TraceCapture;
+
+    let origin = crate::message::Origin::new("example.api", "example", "example-1");
+    let Reply::Stream(stream) = Reply::written(origin, |writer| async move {
+        let reason = Some(FinishReason::Other("odd".to_owned()));
+        let finish = Finish {
+            reason,
+            ..Finish::default()
+        };
+        writer.finish(finish).await.expect("open");
+    }) else {
+        panic!("a written reply is a stream");
+    };
+    let capture = TraceCapture::default();
+    let sent: Vec<_> =
+        tracing::subscriber::with_default(capture.subscriber(), || block_on(stream.collect()));
+    assert!(
+        matches!(sent.last(), Some(Ok(Relayed::Done(_)))),
+        "{sent:?}"
+    );
+    let warnings = capture.warnings();
+    let unknown = "the provider ended the reply with an unknown finish reason";
+    let told = |warning: &String| warning.starts_with(unknown) && warning.contains("reason=odd");
+    assert!(
+        warnings.len() == 1 && warnings.iter().all(told),
+        "{warnings:?}"
+    );
+}
+
+/// A dynamic tool runs only the call that names it, as a typed tool does:
+/// a call for another tool sent to its handler is refused, not run.
+#[test]
+fn a_dynamic_tool_refuses_a_call_that_names_another_tool() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ran = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&ran);
+    let echo = crate::tool::DynamicTool::new(
+        crate::message::ToolName::new("echo").expect("a tool name"),
+        "Echoes",
+        serde_json::json!({}),
+        move |args| {
+            count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move { Ok(crate::tool::ToolOutput::json(args)) })
+        },
+    );
+    let (_, handler, _) = echo.into_parts();
+    let call = |name: &str| EffectKind::ToolCall {
+        name: name.to_owned(),
+        args: "{}".to_owned(),
+    };
+    assert!(matches!(
+        block_on(serve_inline(&handler, call("echo"))),
+        Ok(Answered::ToolResult { .. })
+    ));
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "the call that names it ran");
+    let refused = block_on(serve_inline(&handler, call("other"))).expect_err("refused");
+    assert_eq!(refused.kind, ErrorKind::Internal);
+    assert_eq!(ran.load(Ordering::SeqCst), 1, "the other call did not run");
 }

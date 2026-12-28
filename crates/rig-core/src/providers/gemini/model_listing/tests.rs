@@ -1,16 +1,23 @@
 use super::*;
 use crate::providers::gemini::GeminiConfig;
+use crate::wire::{Decoder, WireEvent, WireFrame};
+
+fn invalid_page(body: &str) -> ProviderError {
+    let WireEvent::Known(page) = models_decoder().classify(WireFrame::Text(body.to_owned())) else {
+        panic!("a page identifying its models must be recognized");
+    };
+    page.expect_err("a model needs a usable ID")
+}
 
 #[test]
 fn parse_models_page_reports_missing_model_id_when_name_is_omitted() {
-    let error = parse_models_page(br#"{"models":[{}]}"#, "/v1beta/models?pageSize=1000")
-        .expect_err("entry without name/baseModelId should fail with contextual error");
+    let error = invalid_page(r#"{"models":[{}]}"#);
 
     match error {
         ProviderError::Response(message) => {
-            assert!(message.contains("provider=Gemini"));
-            assert!(message.contains("path=/v1beta/models?pageSize=1000"));
-            assert!(message.contains(
+            assert!(message.detail.contains("provider=Gemini"));
+            assert!(message.detail.contains("path=/v1beta/models?pageSize=1000"));
+            assert!(message.detail.contains(
                 "parse_error=model entry missing usable `baseModelId` and `name` values"
             ));
         }
@@ -20,7 +27,7 @@ fn parse_models_page_reports_missing_model_id_when_name_is_omitted() {
 
 #[test]
 fn parse_models_page_returns_parse_error_when_entry_has_no_usable_id() {
-    let body = br#"{
+    let body = r#"{
             "models": [
                 {
                     "name": "models/",
@@ -30,17 +37,16 @@ fn parse_models_page_returns_parse_error_when_entry_has_no_usable_id() {
             ]
         }"#;
 
-    let error = parse_models_page(body, "/v1beta/models?pageSize=1000")
-        .expect_err("page should fail when no usable ID is available");
+    let error = invalid_page(body);
 
     match error {
         ProviderError::Response(message) => {
-            assert!(message.contains("provider=Gemini"));
-            assert!(message.contains("path=/v1beta/models?pageSize=1000"));
-            assert!(message.contains(
+            assert!(message.detail.contains("provider=Gemini"));
+            assert!(message.detail.contains("path=/v1beta/models?pageSize=1000"));
+            assert!(message.detail.contains(
                 "parse_error=model entry missing usable `baseModelId` and `name` values"
             ));
-            assert!(message.contains(r#""name": "models/""#));
+            assert!(message.detail.contains(r#""name": "models/""#));
         }
         _ => panic!("expected a response error"),
     }
@@ -52,9 +58,11 @@ fn parse_models_page_returns_parse_error_when_entry_has_no_usable_id() {
 /// pinned above.
 #[test]
 fn models_sends_the_recorded_path_and_query() {
-    let encoded = Models::new(GeminiConfig::new("test-key"))
-        .encode(None, Mode::Unary)
-        .expect("the request encodes");
+    let encoded = Models {
+        provider: GeminiConfig::new("test-key"),
+    }
+    .encode(None, Mode::Unary)
+    .expect("the request encodes");
     let request = &encoded.request;
 
     assert_eq!(encoded.framing, Framing::Whole);
@@ -64,12 +72,14 @@ fn models_sends_the_recorded_path_and_query() {
     assert_eq!(request.uri().query(), Some("pageSize=1000"));
 }
 
-/// The Interactions API reaches the same endpoint the same way.
+/// The listing sends the credential as a header only.
 #[test]
-fn interactions_models_sends_the_credential_as_a_header_only() {
-    let encoded = InteractionsModels::new(GeminiConfig::new("test-key"))
-        .encode(None, Mode::Unary)
-        .expect("the request encodes");
+fn models_sends_the_credential_as_a_header_only() {
+    let encoded = Models {
+        provider: GeminiConfig::new("test-key"),
+    }
+    .encode(None, Mode::Unary)
+    .expect("the request encodes");
     let request = &encoded.request;
 
     assert_eq!(encoded.framing, Framing::Whole);
@@ -93,7 +103,9 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
     const PAGE_ONE: &str = r#"{"models":[{"description":"Stable version of Gemini 2.5 Flash, our mid-size multimodal model that supports up to 1 million tokens, released in June of 2025.","displayName":"Gemini 2.5 Flash","inputTokenLimit":1048576,"maxTemperature":2,"name":"models/gemini-2.5-flash","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens","createCachedContent","batchGenerateContent"],"temperature":1,"thinking":true,"topK":64,"topP":0.95,"version":"001"},{"description":"Stable release (June 17th, 2025) of Gemini 2.5 Pro","displayName":"Gemini 2.5 Pro","inputTokenLimit":1048576,"maxTemperature":2,"name":"models/gemini-2.5-pro","outputTokenLimit":65536,"supportedGenerationMethods":["generateContent","countTokens","createCachedContent","batchGenerateContent"],"temperature":1,"thinking":true,"topK":64,"topP":0.95,"version":"2.5"}],"nextPageToken":"page-two"}"#;
     const PAGE_TWO: &str = r#"{"models":[{"displayName":"Gemini 2.5 Flash-Lite","inputTokenLimit":1048576,"name":"models/gemini-2.5-flash-lite","outputTokenLimit":65536}]}"#;
 
-    let wire = Models::new(GeminiConfig::new("test-key"));
+    let wire = Models {
+        provider: GeminiConfig::new("test-key"),
+    };
     let page = |page: &str| {
         let page = crate::test_utils::decode_reply(
             &wire,
@@ -103,7 +115,7 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
             serde_json::Value::Null,
         )
         .expect("the recorded page decodes");
-        let ids: Vec<_> = page.models.iter().map(|model| model.id.clone()).collect();
+        let ids: Vec<_> = page.data.iter().map(|model| model.id.clone()).collect();
         (ids, page.next)
     };
 
@@ -131,4 +143,14 @@ fn a_paged_listing_folds_in_order_and_follows_the_cursor() {
         ],
     );
     assert!(next.is_none(), "a page naming no cursor ends the listing");
+}
+
+/// A page with a number no `Value` holds is corrupt, not a known page.
+#[test]
+fn a_page_with_an_unreadable_number_is_corrupt() {
+    let frame = WireFrame::Text(r#"{"models":[],"extra":1e400}"#.to_owned());
+    assert!(matches!(
+        models_decoder().classify(frame),
+        WireEvent::Corrupt(_)
+    ));
 }

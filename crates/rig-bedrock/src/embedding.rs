@@ -8,16 +8,14 @@
 //! # let _ = model;
 //! ```
 
-use aws_smithy_types::Blob;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
-use rig_core::embeddings::{self, Embedding};
+use rig_core::embeddings;
 use rig_core::error::{EncodeError, ProviderError};
-use rig_core::wire::{Capabilities, Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Capabilities, Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
 use serde::{Deserialize, Serialize};
 
 use crate::client::BedrockRuntime;
 use crate::completion::PROVIDER_NAME;
-use crate::types::errors::sdk_error;
 use rig_core::Model;
 
 #[derive(Serialize)]
@@ -73,29 +71,16 @@ impl Embeddings {
     }
 }
 
-/// One text's embedding request: the model, the text, and its body.
+/// One batch's embedding requests: the model and each JSON body.
 pub struct EmbeddingBatch {
     model: String,
-    texts: Vec<(String, String)>,
-}
-
-/// One text's reply, or the failure that took its place. Bedrock embeds one
-/// text per request, and a failed text does not stop the rest.
-pub enum EmbeddingFrame {
-    Embedded {
-        document: String,
-        response: EmbeddingResponse,
-    },
-    Failed(ProviderError),
+    bodies: Vec<String>,
 }
 
 impl Wire for Embeddings {
     type Op = rig_core::operation::Embedding;
     type Payload = EmbeddingBatch;
-    type Frame = EmbeddingFrame;
-    type Event = EmbeddingFrame;
-    type Decoder<'id> = EmbeddingsDecoder;
-    type Reassembler = rig_core::wire::document::Unreassembled;
+    type Frame = Vec<EmbeddingResponse>;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -107,116 +92,86 @@ impl Wire for Embeddings {
     }
 
     fn encode(&self, texts: Vec<String>, _mode: Mode) -> Result<EmbeddingBatch, EncodeError> {
-        let texts = texts
+        let bodies = texts
             .into_iter()
-            .map(|text| {
-                let body = serde_json::to_string(&EmbeddingRequest {
-                    input_text: text.clone(),
+            .map(|input_text| {
+                let request = EmbeddingRequest {
+                    input_text,
                     dimensions: self.ndims.unwrap_or_default(),
                     normalize: true,
-                })?;
-                Ok((text, body))
+                };
+                Ok(serde_json::to_string(&request)?)
             })
             .collect::<Result<_, EncodeError>>()?;
         Ok(EmbeddingBatch {
             model: self.model.clone(),
-            texts,
+            bodies,
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        EmbeddingsDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(EmbeddingsDecoder)
     }
 }
 
 impl Transport<Embeddings> for BedrockRuntime {
-    fn send(&self, batch: EmbeddingBatch, _exchange: Exchange) -> Opening<EmbeddingFrame> {
+    fn send(&self, batch: EmbeddingBatch, _exchange: Exchange) -> Opening<Vec<EmbeddingResponse>> {
         let runtime = self.clone();
         // Every call completes inside the send, so the calls run under the
         // attempt's span; sequential requests limit load against account
-        // quotas.
+        // quotas, and a failed text does not stop the rest.
         Opening::new(async move {
-            let client = runtime.inner().await.clone();
-            let mut frames = Vec::with_capacity(batch.texts.len());
-            for (document, body) in batch.texts {
-                let sent = client
-                    .invoke_model()
-                    .model_id(batch.model.as_str())
-                    .content_type("application/json")
-                    .accept("application/json")
-                    .body(Blob::new(body))
-                    .send()
-                    .await;
-                let reply = sent
-                    .map_err(sdk_error)
-                    .and_then(|response| {
-                        String::from_utf8(response.body.into_inner())
-                            .map_err(|error| ProviderError::Response(error.to_string()))
-                    })
-                    .and_then(|body| serde_json::from_str(&body).map_err(ProviderError::from));
-                frames.push(Ok(match reply {
-                    Ok(response) => EmbeddingFrame::Embedded { document, response },
-                    Err(error) => EmbeddingFrame::Failed(error),
-                }));
+            let client = runtime.inner().await;
+            let mut replies = Vec::with_capacity(batch.bodies.len());
+            let mut failure = None;
+            for body in batch.bodies {
+                let reply = crate::client::invoke(client, &batch.model, body)
+                    .await
+                    .and_then(|response| Ok(serde_json::from_slice(response.body.as_ref())?));
+                match reply {
+                    Ok(response) if failure.is_none() => replies.push(response),
+                    Ok(_) => {}
+                    Err(error) => {
+                        failure.get_or_insert(error);
+                    }
+                }
             }
-            Ok(Opened::new(futures::stream::iter(frames)))
+            Ok(Opened::once(failure.map_or(Ok(replies), Err)))
         })
     }
 }
 
-/// Collects every text's reply into one response; the first failure fails
-/// the batch once every text was sent. The transport sends every text before
-/// its frames end, so the batch ends there.
+/// Decodes one batch's native replies into an embedding response.
 #[derive(Default)]
-pub struct EmbeddingsDecoder {
-    embeddings: Vec<Embedding>,
-    raw: Vec<serde_json::Value>,
-    usage: rig_core::completion::Usage,
-    failure: Option<ProviderError>,
-}
+pub struct EmbeddingsDecoder;
 
-impl<'id> Decoder<'id, rig_core::operation::Embedding, EmbeddingFrame> for EmbeddingsDecoder {
-    type Event = EmbeddingFrame;
+impl Decoder<rig_core::operation::Embedding, Vec<EmbeddingResponse>> for EmbeddingsDecoder {
+    type Event = Vec<EmbeddingResponse>;
 
-    fn classify(&self, frame: EmbeddingFrame) -> WireEvent<EmbeddingFrame> {
-        WireEvent::Known(frame)
+    fn classify(&self, replies: Vec<EmbeddingResponse>) -> WireEvent<Vec<EmbeddingResponse>> {
+        WireEvent::Known(replies)
     }
 
     fn decode(
         &mut self,
-        frame: EmbeddingFrame,
-        _out: Out<'id, rig_core::operation::Embedding>,
+        replies: Vec<EmbeddingResponse>,
+        mut out: Out<'_, rig_core::operation::Embedding>,
     ) -> Result<Flow, ProviderError> {
-        let (document, response) = match frame {
-            EmbeddingFrame::Embedded { document, response } => (document, response),
-            EmbeddingFrame::Failed(error) => {
-                self.failure.get_or_insert(error);
-                return Ok(Flow::More);
-            }
-        };
-        let tokens = response.input_text_token_count as u64;
-        self.usage += rig_core::completion::Usage::new()
-            .input_tokens(tokens)
-            .total_tokens(tokens);
-        self.raw.push(serde_json::to_value(&response)?);
-        self.embeddings.push(Embedding {
-            document,
-            vec: response.embedding,
-        });
-        Ok(Flow::More)
-    }
-
-    fn eof(
-        &mut self,
-        mut out: Out<'id, rig_core::operation::Embedding>,
-    ) -> Result<Flow, ProviderError> {
-        if let Some(error) = self.failure.take() {
-            return Err(error);
+        let mut usage = rig_core::completion::Usage::new();
+        let mut raw = Vec::with_capacity(replies.len());
+        let mut vectors = Vec::with_capacity(replies.len());
+        for response in replies {
+            let tokens = response.input_text_token_count as u64;
+            usage += rig_core::completion::Usage::new()
+                .input_tokens(tokens)
+                .total_tokens(tokens);
+            raw.push(serde_json::to_value(&response)?);
+            vectors.push(response.embedding);
         }
-        out.raw(serde_json::Value::Array(std::mem::take(&mut self.raw)));
+        out.raw(serde_json::Value::Array(raw));
         Ok(out.end(embeddings::EmbeddingResponse {
-            usage: self.usage,
-            ..embeddings::EmbeddingResponse::new(std::mem::take(&mut self.embeddings))
+            usage,
+            ..embeddings::EmbeddingResponse::from_vectors(vectors)
         }))
     }
 }

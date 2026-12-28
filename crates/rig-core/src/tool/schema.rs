@@ -22,7 +22,25 @@ use crate::json_utils::remove_preserving_order;
 use schemars::generate::SchemaSettings;
 use schemars::transform::RecursiveTransform;
 use schemars::{JsonSchema, Schema};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// How optional (`Option<T>`) properties are represented in a tool's JSON
+/// schema.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionalArguments {
+    /// Default: optional properties are left out of `required` and stripped of
+    /// `null` types. The validator reads `null` at an optional property as the
+    /// property omitted.
+    #[default]
+    Omittable,
+    /// Optional properties are listed in `required` and allow `null` (for
+    /// example `{"type": ["string", "null"]}` or an `anyOf` branch with
+    /// `{"type": "null"}`).
+    NullableRequired,
+}
 
 /// The JSON schema of the arguments type `A`, in the plain shape tool
 /// definitions use: inline, without `$schema`, `title`, `default`, `format`
@@ -33,7 +51,22 @@ use serde_json::Value;
 /// it does not declare (`additionalProperties: false`, as
 /// `deny_unknown_fields` says; a map keeps its own).
 pub fn args_schema<A: JsonSchema>() -> Value {
-    let mut settings = SchemaSettings::draft2020_12().with_transform(RecursiveTransform(plain));
+    args_schema_with::<A>(OptionalArguments::Omittable)
+}
+
+/// The JSON schema of the arguments type `A`, applying `optional` to every
+/// optional object property.
+pub fn args_schema_with<A: JsonSchema>(optional: OptionalArguments) -> Value {
+    // Schemars already marks Option<T> as nullable. A non-Option field
+    // with a serde default can be omitted but does not accept null.
+    let mut settings = SchemaSettings::draft2020_12().with_transform(RecursiveTransform(
+        move |schema: &mut Schema| {
+            if let Some(object) = schema.as_object_mut() {
+                normalize_object(object);
+                transform_optional_properties(object, optional, false);
+            }
+        },
+    ));
     settings.inline_subschemas = true;
     settings.meta_schema = None;
     let mut schema = settings.into_generator().into_root_schema_for::<A>();
@@ -43,15 +76,42 @@ pub fn args_schema<A: JsonSchema>() -> Value {
     schema.to_value()
 }
 
-/// Drops from one subschema what [`args_schema`] leaves out, keeping the
-/// other keys' order, closes an object to undeclared keys, joins a doc
-/// comment's lines as rustdoc does, and makes each property it need not
-/// have non-nullable ([`omit_null`]).
-fn plain(schema: &mut Schema) {
-    let Some(schema) = schema.as_object_mut() else {
+/// Transform a JSON Schema value in place so optional properties follow
+/// `optional`:
+/// - [`OptionalArguments::Omittable`] strips `null` from non-required
+///   properties.
+/// - [`OptionalArguments::NullableRequired`] makes every non-required property
+///   both nullable and listed in `required`.
+pub fn apply_optional_arguments(schema: &mut Value, optional: OptionalArguments) {
+    let Some(object) = schema.as_object_mut() else {
         return;
     };
-    if let Some(Value::String(text)) = schema.get_mut("description") {
+    for key in ["properties", "$defs"] {
+        if let Some(Value::Object(entries)) = object.get_mut(key) {
+            for entry in entries.values_mut() {
+                apply_optional_arguments(entry, optional);
+            }
+        }
+    }
+    for key in ["items", "additionalProperties"] {
+        if let Some(child) = object.get_mut(key) {
+            apply_optional_arguments(child, optional);
+        }
+    }
+    for key in ["anyOf", "oneOf", "allOf"] {
+        if let Some(Value::Array(branches)) = object.get_mut(key) {
+            for branch in branches {
+                apply_optional_arguments(branch, optional);
+            }
+        }
+    }
+    transform_optional_properties(object, optional, true);
+}
+
+fn normalize_object(schema: &mut serde_json::Map<String, Value>) {
+    if let Some(Value::String(text)) = schema.get_mut("description")
+        && text.contains('\n')
+    {
         let paragraphs: Vec<String> = text.split("\n\n").map(|p| p.replace('\n', " ")).collect();
         *text = paragraphs.join("\n\n");
     }
@@ -61,14 +121,118 @@ fn plain(schema: &mut Schema) {
     if schema.contains_key("properties") && !schema.contains_key("additionalProperties") {
         schema.insert("additionalProperties".to_owned(), Value::Bool(false));
     }
-    let required = schema.get("required").cloned().unwrap_or_default();
-    if let Some(Value::Object(properties)) = schema.get_mut("properties") {
-        let required = required.as_array().map(Vec::as_slice).unwrap_or_default();
-        properties
-            .iter_mut()
-            .filter(|(name, _)| !required.iter().any(|r| r.as_str() == Some(name.as_str())))
-            .for_each(|(_, property)| omit_null(property));
+}
+
+fn transform_optional_properties(
+    schema: &mut serde_json::Map<String, Value>,
+    optional: OptionalArguments,
+    make_nullable: bool,
+) {
+    let mut required: Vec<Value> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|entry| entry.is_string())
+        .cloned()
+        .collect();
+    let Some(Value::Object(properties)) = schema.get_mut("properties") else {
+        return;
+    };
+    for (name, property) in properties.iter_mut() {
+        if required.iter().any(|entry| entry == name.as_str()) {
+            continue;
+        }
+        match optional {
+            OptionalArguments::Omittable => omit_null(property),
+            OptionalArguments::NullableRequired => {
+                if make_nullable {
+                    add_null(property);
+                }
+                required.push(Value::String(name.clone()));
+            }
+        }
     }
+    if optional == OptionalArguments::NullableRequired && !required.is_empty() {
+        schema.insert("required".to_owned(), Value::Array(required));
+    }
+}
+
+/// Ensure `schema` accepts JSON `null` in addition to its existing domain.
+fn add_null(schema: &mut Value) {
+    let object = match schema {
+        Value::Bool(false) => {
+            *schema = serde_json::json!({"type": "null"});
+            return;
+        }
+        Value::Object(object) if !object.is_empty() => object,
+        _ => return,
+    };
+    const NULL_REJECTING_SIBLINGS: [&str; 10] = [
+        "const",
+        "$ref",
+        "allOf",
+        "oneOf",
+        "not",
+        "if",
+        "then",
+        "else",
+        "dependentSchemas",
+        "dependentRequired",
+    ];
+    if NULL_REJECTING_SIBLINGS
+        .iter()
+        .any(|key| object.contains_key(*key))
+    {
+        return wrap_nullable(object);
+    }
+    if object.contains_key("anyOf") {
+        if !object.contains_key("type")
+            && !object.contains_key("enum")
+            && let Some(Value::Array(alternatives)) = object.get_mut("anyOf")
+        {
+            let null = serde_json::json!({"type": "null"});
+            if !alternatives.contains(&null) {
+                alternatives.push(null);
+            }
+            return;
+        }
+        return wrap_nullable(object);
+    }
+    let enum_only = matches!(object.get("enum"), Some(Value::Array(_)));
+    match object.get_mut("type") {
+        Some(Value::String(kind)) if kind == "null" => return,
+        Some(kind @ Value::String(_)) => {
+            *kind = Value::Array(vec![kind.take(), Value::from("null")]);
+        }
+        Some(Value::Array(types)) => {
+            if !types.iter().any(|kind| kind == "null") {
+                types.push(Value::from("null"));
+            }
+        }
+        None if enum_only => {}
+        _ => return wrap_nullable(object),
+    }
+    if let Some(Value::Array(values)) = object.get_mut("enum")
+        && !values.iter().any(Value::is_null)
+    {
+        values.push(Value::Null);
+    }
+}
+
+fn wrap_nullable(object: &mut serde_json::Map<String, Value>) {
+    // Complex schema (const, $ref, oneOf, allOf, not, or mixed combinators):
+    // wrap the entire original schema in anyOf with null, preserving an outer
+    // description.
+    let description = remove_preserving_order(object, "description");
+    let inner = Value::Object(std::mem::take(object));
+    if let Some(description) = description {
+        object.insert("description".to_owned(), description);
+    }
+    object.insert(
+        "anyOf".to_owned(),
+        Value::Array(vec![inner, serde_json::json!({"type": "null"})]),
+    );
 }
 
 /// Makes an omittable property optional rather than nullable: no `null`
@@ -82,10 +246,10 @@ fn omit_null(schema: &mut Value) {
         let null = serde_json::json!({"type": "null"});
         let before = alternatives.len();
         alternatives.retain(|alternative| *alternative != null);
-        if let [Value::Object(only)] = alternatives.as_slice()
+        if let [Value::Object(only)] = alternatives.as_mut_slice()
             && before > 1
         {
-            let only = only.clone();
+            let only = std::mem::take(only);
             remove_preserving_order(schema, "anyOf");
             for (key, value) in only {
                 schema.entry(key).or_insert(value);
@@ -96,8 +260,8 @@ fn omit_null(schema: &mut Value) {
         && types.iter().any(|kind| kind == "null")
     {
         types.retain(|kind| kind != "null");
-        if let [kind] = types.as_slice() {
-            let kind = kind.clone();
+        if let [kind] = types.as_mut_slice() {
+            let kind = kind.take();
             schema.insert("type".to_owned(), kind);
         }
         if let Some(Value::Array(values)) = schema.get_mut("enum") {
@@ -105,3 +269,6 @@ fn omit_null(schema: &mut Value) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

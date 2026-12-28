@@ -10,50 +10,17 @@ use rig_memory::{Files, LogRecord, MemoryStore, Repair, Session, Store, history}
 use serde::{Deserialize, Serialize};
 
 use super::{
-    ConversationChanged, ReflectSaved, Retire, SessionLogPlugin, SessionRestored, SessionStore,
-    open_session,
+    ConversationChanged, ReflectSaved, Retire, SessionRestored, SessionStore, open_session,
 };
 use crate::AgentPlugin;
 use crate::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy};
 use crate::inbox::{Deliver, DeliveryMode};
 use crate::spawn::{AgentSpec, Origin, spawn};
 use crate::stage::{Admitted, AgentPass, ForAgent, Stage};
+use crate::test_support::{
+    edit, messages_of as messages, need, need_ok, push_message, session_app as app,
+};
 use crate::turn::TurnCall;
-
-/// Runs `edit` on the conversation of `agent`, as a plugin's system would.
-pub(crate) fn edit(
-    world: &mut World,
-    agent: Entity,
-    edit: impl FnOnce(&mut Conversation) + Send + Sync + 'static,
-) {
-    let run =
-        |In((agent, edit)): In<(Entity, Box<dyn FnOnce(&mut Conversation) + Send + Sync>)>,
-         mut agents: Query<&mut Conversation>| {
-            if let Ok(mut conversation) = agents.get_mut(agent) {
-                edit(&mut conversation);
-            }
-        };
-    let edited = world.run_system_cached_with(run, (agent, Box::new(edit)));
-    assert!(edited.is_ok(), "{edited:?}");
-}
-
-/// Pushes `message` to the conversation of `agent`.
-pub(crate) fn push_message(world: &mut World, agent: Entity, message: Message) {
-    edit(world, agent, |conversation| {
-        conversation.push(message);
-    });
-}
-
-/// An app on `store`, after its first frame restored the session.
-fn app(store: &MemoryStore) -> App {
-    let mut app = App::new();
-    app.set_error_handler(bevy_ecs::error::warn)
-        .add_plugins((AgentPlugin, SessionLogPlugin))
-        .insert_resource(SessionStore::new(store.clone()));
-    app.finish();
-    app.update();
-    app
-}
 
 /// The agents the user started, oldest id first.
 fn agents(app: &mut App) -> Vec<Entity> {
@@ -68,27 +35,17 @@ fn agents(app: &mut App) -> Vec<Entity> {
     agents.into_iter().map(|(agent, _)| agent).collect()
 }
 
-fn messages(app: &App, agent: Entity) -> Vec<Message> {
-    let conversation = app.world().get::<Conversation>(agent);
-    conversation.map_or_else(Vec::new, |conversation| {
-        conversation
-            .messages()
-            .iter()
-            .map(|message| (**message).clone())
-            .collect()
-    })
-}
-
 fn id_of(app: &App, agent: Entity) -> String {
-    let id = app.world().get::<AgentId>(agent);
-    id.map(|id| id.0.clone()).unwrap_or_default()
+    app.world()
+        .get::<AgentId>(agent)
+        .map(|id| id.0.clone())
+        .unwrap_or_default()
 }
 
 /// Every change announced so far.
 fn committed(app: &App) -> Vec<ConversationChanged> {
     let committed = app.world().resource::<Messages<ConversationChanged>>();
-    let mut cursor = committed.get_cursor();
-    cursor.read(committed).cloned().collect()
+    committed.get_cursor().read(committed).cloned().collect()
 }
 
 /// The kind of each change of the log `id`.
@@ -116,10 +73,16 @@ fn kind(change: &Change) -> &'static str {
 /// Four messages: two questions and their answers.
 fn talk(app: &mut App, agent: Entity) {
     for n in 1..=2 {
-        let question = Message::user(format!("question {n}"));
-        push_message(app.world_mut(), agent, question);
-        let answer = Message::assistant(format!("answer {n}"));
-        push_message(app.world_mut(), agent, answer);
+        push_message(
+            app.world_mut(),
+            agent,
+            Message::user(format!("question {n}")),
+        );
+        push_message(
+            app.world_mut(),
+            agent,
+            Message::assistant(format!("answer {n}")),
+        );
     }
     app.update();
 }
@@ -128,23 +91,21 @@ fn talk(app: &mut App, agent: Entity) {
 fn a_cut_and_a_retired_agent_are_logged_and_a_restore_follows_them() {
     let store = MemoryStore::default();
     let mut first = app(&store);
-    let Some(&agent) = agents(&mut first).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut first).first().copied());
     talk(&mut first, agent);
     // A subagent, and the one it spawned: retiring the first takes both.
     let child = spawn(
         first.world_mut(),
         Origin::ChildOf(agent),
         AgentSpec::default(),
-    );
-    let child = child.unwrap_or(Entity::PLACEHOLDER);
+    )
+    .unwrap_or(Entity::PLACEHOLDER);
     let grandchild = spawn(
         first.world_mut(),
         Origin::ChildOf(child),
         AgentSpec::default(),
-    );
-    let grandchild = grandchild.unwrap_or(Entity::PLACEHOLDER);
+    )
+    .unwrap_or(Entity::PLACEHOLDER);
     for spawned in [child, grandchild] {
         push_message(first.world_mut(), spawned, Message::user("work"));
     }
@@ -169,17 +130,16 @@ fn a_cut_and_a_retired_agent_are_logged_and_a_restore_follows_them() {
         .collect();
     assert_eq!(cuts, [(2, Some(Author::plugin("cut")))]);
     let session = Session::read(&store).unwrap_or_default();
-    let child = session.agent(&child_id);
-    let child = child.map(|saved| (saved.retired, saved.conversation.messages().len()));
+    let child = session
+        .agent(&child_id)
+        .map(|saved| (saved.retired, saved.conversation.messages().len()));
     assert_eq!(child, Some((true, 1)), "the work it did is saved first");
     drop(first);
 
     let mut second = app(&store);
     let restored = agents(&mut second);
     assert_eq!(restored.len(), 1, "only the agent the user started");
-    let Some(&agent) = restored.first() else {
-        return;
-    };
+    let agent = need!(restored.first().copied());
     let kept = [Message::user("question 1"), Message::assistant("answer 1")];
     assert_eq!(messages(&second, agent), kept);
     let world = second.world_mut();
@@ -196,9 +156,7 @@ fn state(conversation: &conversation::Conversation) -> (Vec<Entry>, Option<Halt>
 fn edits_keep_ids_and_authors_and_a_restore_makes_the_same_changes() {
     let store = MemoryStore::default();
     let mut app = app(&store);
-    let Some(&agent) = agents(&mut app).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut app).first().copied());
     edit(app.world_mut(), agent, |conversation| {
         conversation.extend([Message::user("question 1"), Message::assistant("answer 1")]);
         conversation.push(Entry::new(Message::user("question 2")).by(Author::plugin("note")));
@@ -206,10 +164,11 @@ fn edits_keep_ids_and_authors_and_a_restore_makes_the_same_changes() {
         conversation.halt(Halt::Stopped);
     });
     let ids = |app: &App| {
-        let conversation = app.world().get::<Conversation>(agent);
-        conversation.map_or_else(Vec::new, |conversation| {
-            conversation.entries().map(|entry| entry.id).collect()
-        })
+        app.world()
+            .get::<Conversation>(agent)
+            .map_or_else(Vec::new, |conversation| {
+                conversation.entries().map(|entry| entry.id).collect()
+            })
     };
     let before: Vec<MessageId> = ids(&app);
     assert_eq!(before.len(), 5);
@@ -238,8 +197,10 @@ fn edits_keep_ids_and_authors_and_a_restore_makes_the_same_changes() {
         Some(Halt::Stopped),
         "a splice before the end keeps it"
     );
-    let note = live.as_ref().and_then(|(entries, _)| entries.get(1));
-    let note = note.and_then(|entry| entry.author.clone());
+    let note = live
+        .as_ref()
+        .and_then(|(entries, _)| entries.get(1))
+        .and_then(|entry| entry.author.clone());
     assert_eq!(
         note,
         Some(Author::plugin("note")),
@@ -262,9 +223,7 @@ fn edits_keep_ids_and_authors_and_a_restore_makes_the_same_changes() {
     assert_eq!(live.as_ref().map(|(_, halted)| *halted), Some(None));
     drop(app);
     let mut second = self::app(&store);
-    let Some(&agent) = agents(&mut second).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut second).first().copied());
     let restored = second.world().get::<Conversation>(agent);
     assert_eq!(restored.map(|c| state(c)), live);
 }
@@ -278,9 +237,7 @@ struct Counter(u32);
 fn a_saved_change_starts_the_agents_log_and_the_values_it_was_spawned_with_do_not() {
     let store = MemoryStore::default();
     let mut first = app(&store);
-    let Some(&agent) = agents(&mut first).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut first).first().copied());
     first.update();
     let id = id_of(&first, agent);
     assert!(
@@ -295,9 +252,7 @@ fn a_saved_change_starts_the_agents_log_and_the_values_it_was_spawned_with_do_no
     drop(first);
 
     let mut second = app(&store);
-    let Some(&agent) = agents(&mut second).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut second).first().copied());
     let counter = second
         .world()
         .get::<Counter>(agent)
@@ -318,18 +273,14 @@ struct Bookmark {
 fn a_saved_component_holding_a_message_id_survives_a_restore() {
     let store = MemoryStore::default();
     let mut first = app(&store);
-    let Some(&agent) = agents(&mut first).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut first).first().copied());
     talk(&mut first, agent);
-    let second_question = first
-        .world()
-        .get::<Conversation>(agent)
-        .and_then(|c| c.id(2));
-    assert!(second_question.is_some());
-    let Some(at) = second_question else {
-        return;
-    };
+    let at = need!(
+        first
+            .world()
+            .get::<Conversation>(agent)
+            .and_then(|c| c.id(2))
+    );
     let mark = Bookmark {
         at,
         label: "the second question".to_owned(),
@@ -339,9 +290,7 @@ fn a_saved_component_holding_a_message_id_survives_a_restore() {
     drop(first);
 
     let mut second = app(&store);
-    let Some(&agent) = agents(&mut second).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut second).first().copied());
     let world = second.world();
     assert_eq!(world.get::<Bookmark>(agent), Some(&mark));
     let index = world
@@ -404,11 +353,7 @@ fn a_committed_reader_in_a_later_stage_of_the_pass_sees_the_change() {
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = world.query_filtered::<Entity, With<Agent>>().single(world);
-    assert!(agent.is_ok());
-    let Ok(agent) = agent else {
-        return;
-    };
+    let agent = need_ok!(world.query_filtered::<Entity, With<Agent>>().single(world));
     world.trigger(Deliver::new(agent, "hello", DeliveryMode::Steer));
     app.update();
     let seen = app.world().resource::<Seen>();
@@ -420,9 +365,7 @@ fn a_committed_reader_in_a_later_stage_of_the_pass_sees_the_change() {
 fn a_conversation_inserted_over_an_agents_own_is_saved_as_one_reset() {
     let store = MemoryStore::default();
     let mut first = app(&store);
-    let Some(&agent) = agents(&mut first).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut first).first().copied());
     talk(&mut first, agent);
     // An edit not saved yet when the value is replaced in the same frame.
     push_message(first.world_mut(), agent, Message::user("question 3"));
@@ -433,8 +376,10 @@ fn a_conversation_inserted_over_an_agents_own_is_saved_as_one_reset() {
         .insert(Conversation(fresh));
     first.update();
     let id = id_of(&first, agent);
-    let kinds = ["push", "push", "push", "push", "push", "reset"];
-    assert_eq!(logged(&store, &id), kinds);
+    assert_eq!(
+        logged(&store, &id),
+        ["push", "push", "push", "push", "push", "reset"]
+    );
     let committed = committed(&first);
     let last = committed
         .iter()
@@ -449,11 +394,11 @@ fn a_conversation_inserted_over_an_agents_own_is_saved_as_one_reset() {
     drop(first);
 
     let mut second = app(&store);
-    let Some(&agent) = agents(&mut second).first() else {
-        return;
-    };
-    let kept = [Message::user("fresh"), Message::assistant("hi")];
-    assert_eq!(messages(&second, agent), kept);
+    let agent = need!(agents(&mut second).first().copied());
+    assert_eq!(
+        messages(&second, agent),
+        [Message::user("fresh"), Message::assistant("hi")]
+    );
 }
 
 /// How many frames saw an agent's conversation changed.
@@ -472,9 +417,7 @@ fn a_saved_conversation_is_not_marked_changed_again() {
         .add_systems(Update, count);
     app.update();
     app.world_mut().resource_mut::<ChangedFrames>().0 = 0;
-    let Some(&agent) = agents(&mut app).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut app).first().copied());
     push_message(app.world_mut(), agent, Message::user("hello"));
     app.update();
     app.update();
@@ -487,9 +430,7 @@ fn a_saved_conversation_is_not_marked_changed_again() {
 fn unsaved_asides_never_reach_the_log() {
     let store = MemoryStore::default();
     let mut first = app(&store);
-    let Some(&agent) = agents(&mut first).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut first).first().copied());
     edit(first.world_mut(), agent, |conversation| {
         conversation.push(Message::user("hello"));
         let author = Author::plugin("notes");
@@ -505,11 +446,10 @@ fn unsaved_asides_never_reach_the_log() {
     drop(first);
 
     let mut second = app(&store);
-    let Some(&agent) = agents(&mut second).first() else {
-        return;
-    };
-    let conversation = second.world().get::<Conversation>(agent);
-    let kinds: Vec<String> = conversation
+    let agent = need!(agents(&mut second).first().copied());
+    let kinds: Vec<String> = second
+        .world()
+        .get::<Conversation>(agent)
         .map(|conversation| conversation.asides().map(|(_, a)| a.kind.clone()).collect())
         .unwrap_or_default();
     assert_eq!(kinds, ["note"]);
@@ -519,11 +459,13 @@ fn unsaved_asides_never_reach_the_log() {
 fn logs(store: &MemoryStore) -> Vec<(String, Vec<u8>)> {
     let mut names = store.logs().unwrap_or_default();
     names.sort();
-    let read = |name: String| {
-        let bytes = store.read_log(&name).unwrap_or_default();
-        (name, bytes)
-    };
-    names.into_iter().map(read).collect()
+    names
+        .into_iter()
+        .map(|name| {
+            let bytes = store.read_log(&name).unwrap_or_default();
+            (name, bytes)
+        })
+        .collect()
 }
 
 /// A session the rig before this format saved is refused untouched: the
@@ -546,8 +488,7 @@ fn an_old_format_session_is_refused_untouched() {
     let mut app = app(&store);
     assert!(!app.world().contains_resource::<SessionRestored>());
     let notices = app.world().resource::<Messages<Notice>>();
-    let mut cursor = notices.get_cursor();
-    let refused = cursor.read(notices).any(|notice| {
+    let refused = notices.get_cursor().read(notices).any(|notice| {
         notice.text.starts_with("The session cannot be resumed")
             && notice.text.contains("start a new session")
     });
@@ -566,9 +507,7 @@ fn an_old_format_session_is_refused_untouched() {
 fn a_last_line_a_crash_cut_short_is_set_aside_and_reported() {
     let store = MemoryStore::default();
     let mut first = app(&store);
-    let Some(&agent) = agents(&mut first).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut first).first().copied());
     talk(&mut first, agent);
     let id = id_of(&first, agent);
     drop(first);
@@ -576,32 +515,30 @@ fn a_last_line_a_crash_cut_short_is_set_aside_and_reported() {
     assert!(store.append_log(&id, len, b"{\"seq\":").is_ok());
 
     let mut second = app(&store);
-    let repairs = second.world().get_resource::<SessionRestored>();
-    let repairs = repairs
+    let repairs = second
+        .world()
+        .get_resource::<SessionRestored>()
         .map(|restored| restored.repairs.clone())
         .unwrap_or_default();
-    let torn = match repairs.as_slice() {
-        [
-            Repair::TornTail {
-                cut: 7,
-                set_aside: Some(file),
-                ..
-            },
-        ] => Some(file),
-        _ => None,
-    };
-    assert!(torn.is_some(), "one torn tail: {repairs:?}");
-    let Some(file) = torn else {
-        return;
-    };
+    let file = need!(
+        match repairs.as_slice() {
+            [
+                Repair::TornTail {
+                    cut: 7,
+                    set_aside: Some(file),
+                    ..
+                },
+            ] => Some(file),
+            _ => None,
+        },
+        "one torn tail: {repairs:?}"
+    );
     assert_eq!(store.read_file(file).ok(), Some(b"{\"seq\":".to_vec()));
-    let Some(&agent) = agents(&mut second).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut second).first().copied());
     assert_eq!(messages(&second, agent).len(), 4);
     let notices = second.world().resource::<Messages<Notice>>();
-    let mut cursor = notices.get_cursor();
-    let reported = cursor
+    let reported = notices
+        .get_cursor()
         .read(notices)
         .any(|notice| notice.text.contains("cut short"));
     assert!(reported);
@@ -620,19 +557,17 @@ fn a_last_line_a_crash_cut_short_is_set_aside_and_reported() {
 #[test]
 fn a_message_from_another_author_is_its_own_entry() {
     let mut app = app(&MemoryStore::default());
-    let Some(&agent) = agents(&mut app).first() else {
-        return;
-    };
+    let agent = need!(agents(&mut app).first().copied());
     let note =
         Deliver::new(agent, "build passed", DeliveryMode::Inform).with_author(Author::plugin("ci"));
     app.world_mut().trigger(note);
     app.update();
-    let world = app.world();
-    let conversation = world.get::<Conversation>(agent);
-    let authors: Vec<_> = conversation
+    let authors: Vec<_> = app
+        .world()
+        .get::<Conversation>(agent)
         .map(|conversation| {
-            let entries = conversation.entries();
-            entries
+            conversation
+                .entries()
                 .map(|entry| entry.author.map(|author| author.kind.clone()))
                 .collect()
         })

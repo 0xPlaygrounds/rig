@@ -63,27 +63,21 @@ async fn blocked_prompt_is_a_provider_refusal_not_a_truncation() {
     assert_eq!(drained.finals, 0, "{drained:?}");
     assert!(drained.text.is_empty(), "{drained:?}");
     assert_eq!(drained.errors.len(), 1, "{drained:?}");
-    let report = &drained.errors[0];
-    assert_eq!(report.kind, ErrorKind::ProviderResponse, "{report:?}");
-    assert!(
-        report.refusal,
-        "the block is a refusal on the report: {report:?}"
-    );
-    assert_eq!(report.code.as_deref(), Some("SAFETY"), "{report:?}");
-    assert!(!report.is_retryable(), "{report:?}");
-    assert!(
-        report.message.contains("block_reason=SAFETY"),
-        "the block reason is named: {report:?}"
-    );
-
     let log = agent.stamp(recorder.take());
-    let recorded = sole_failed_completion(&log);
-    assert_eq!(recorded.kind, ErrorKind::ProviderResponse, "{recorded:?}");
-    assert!(recorded.refusal, "{recorded:?}");
-    assert!(
-        recorded.message.contains("block_reason=SAFETY"),
-        "the record holds the refusal, not a truncation: {recorded:?}"
-    );
+    for report in [&drained.errors[0], sole_failed_completion(&log)] {
+        assert_eq!(report.kind, ErrorKind::ProviderResponse, "{report}");
+        assert!(
+            report.refusal,
+            "the block is a refusal on the report: {report}"
+        );
+        assert_eq!(report.code.as_deref(), Some("SAFETY"));
+        assert!(!report.is_retryable());
+        let body = report
+            .provider_response_body()
+            .expect("Gemini block reason");
+        assert!(body.contains("block_reason=SAFETY"));
+        assert!(!report.message.contains("SAFETY") && !report.to_string().contains("SAFETY"));
+    }
 }
 
 /// The stream closes after content without a terminal record: the run

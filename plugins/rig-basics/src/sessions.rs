@@ -29,19 +29,21 @@ use rig_harness::rig_memory::{SessionMeta, title_of};
 
 use crate::session_picker::{SessionPicker, SessionPickerPlugin};
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, TurnOf};
+use rig_ecs::commands::{AppCommandsExt, CommandArgs, NoArgs};
 use rig_ecs::model::ModelChoice;
 use rig_ecs::prelude::{SavedKeys, now_ms};
 use rig_ecs::session_log::{ConversationChanged, SessionStore};
+use rig_ecs::turn::BackgroundWork;
 use rig_ecs::{Persist, WriteLogs};
-use rig_harness::commands::{AppCommandsExt, CommandArgs, NoArgs};
 use rig_harness::host::session::MarkSaved;
 use rig_harness::pick::Picker;
 use rig_harness::prelude::{
-    CurrentAgent, Exit, ExitReason, Files, MainAgentQuery, RigHome, SessionPaths, first_typed,
-    main_agent,
+    AppPluginExt, CurrentAgent, Exit, ExitReason, Files, MainAgentQuery, RigHome, SessionPaths,
+    first_typed, main_agent,
 };
 
-pub mod agents;
+pub mod forks;
+pub mod replay;
 #[cfg(feature = "tui")]
 mod tui;
 
@@ -53,9 +55,7 @@ pub struct SessionsPlugin;
 
 impl Plugin for SessionsPlugin {
     fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<SessionPickerPlugin>() {
-            app.add_plugins(SessionPickerPlugin);
-        }
+        app.ensure_plugin(SessionPickerPlugin);
         app.init_resource::<SessionTitle>()
             .init_resource::<Listed>()
             .init_resource::<ListedValues>()
@@ -80,8 +80,15 @@ impl Plugin for SessionsPlugin {
                     update_meta.run_if(
                         on_message::<ConversationChanged>
                             .or_eager(resource_changed::<SessionTitle>)
-                            .or_eager(labels_changed)
-                            .or_eager(models_changed)
+                            .or_eager(
+                                |labels: Query<(), Changed<ResumeLabel>>,
+                                 mut removed: RemovedComponents<ResumeLabel>| {
+                                    removed.read().count() > 0 || !labels.is_empty()
+                                },
+                            )
+                            .or_eager(|models: Query<(), (With<Agent>, Changed<ModelChoice>)>| {
+                                !models.is_empty()
+                            })
                             .or_eager(resource_changed::<ListedValues>)
                             .or_eager(resource_exists_and_changed::<CurrentAgent>),
                     ),
@@ -97,8 +104,13 @@ impl Plugin for SessionsPlugin {
                     .run_if(resource_exists::<SessionStore>)
                     .run_if(resource_changed::<SessionTitle>),
             );
+        replay::add(app);
         #[cfg(feature = "tui")]
         tui::add(app);
+    }
+
+    fn finish(&self, app: &mut App) {
+        replay::finish(app);
     }
 }
 
@@ -121,11 +133,14 @@ impl SessionTitle {
     /// ([`SessionMeta`]); `None` when it has neither. Generic, as
     /// [`SessionMeta::read`] is.
     pub fn read(dir: &SessionDir, store: &(impl Files + ?Sized)) -> Option<Self> {
+        Self::from_listing(dir, SessionMeta::read(store).map(|meta| meta.title))
+    }
+
+    fn from_listing(dir: &SessionDir, typed: Option<String>) -> Option<Self> {
         let name = dir.name().ok().flatten();
-        let meta = SessionMeta::read(store);
-        (name.is_some() || meta.is_some()).then(|| Self {
+        (name.is_some() || typed.is_some()).then(|| Self {
             name,
-            typed: meta.map(|meta| meta.title).unwrap_or_default(),
+            typed: typed.unwrap_or_default(),
         })
     }
 
@@ -181,20 +196,10 @@ pub struct NameSession {
     pub name: String,
 }
 
-/// What the session's listing holds, as last written or read back,
-/// its time left out: a title, label, model or listed value set to what it
-/// already says is no change, so resuming a session leaves its place in
-/// `/resume`.
+/// The name and last listing. Compare with the old timestamp so resuming
+/// without a change leaves the session in place in `/resume`.
 #[derive(Resource, Default, PartialEq)]
-struct Listed(SessionTitle, SessionMeta);
-
-/// What the session in `paths`, kept in `store`, is listed as, and its
-/// listing.
-fn listed(paths: &SessionPaths, store: &SessionStore) -> Option<Listed> {
-    let title = SessionTitle::read(paths, &*store.0)?;
-    let meta = SessionMeta::read(&*store.0).unwrap_or_default();
-    Some(Listed(title, SessionMeta { updated: 0, ..meta }))
-}
+struct Listed(Option<String>, SessionMeta);
 
 /// The values of the session plugins list (rig-harness's
 /// `saved_as(..).listed()`), by key, as last read: copied into the
@@ -207,32 +212,31 @@ struct ListedType {
     key: String,
     id: TypeId,
     reflect: ReflectComponent,
+    seen: Option<(Entity, Tick)>,
 }
 
 /// Reads each listed value that changed since it was last read, or whose
 /// holder changed: a saved resource's, else the main agent's, else another
 /// agent's. Every saved value is listed or not once the app is built, so
 /// the listed types are found once.
-fn read_listed(
-    world: &mut World,
-    mut types: Local<Option<Vec<ListedType>>>,
-    mut seen: Local<BTreeMap<String, (Entity, Tick)>>,
-) {
+fn read_listed(world: &mut World, mut types: Local<Option<Vec<ListedType>>>) {
     let types = types.get_or_insert_with(|| listed_types(world));
     if types.is_empty() {
         return;
     }
-    let main = world.run_system_cached(main_of).ok().flatten();
+    let main = world
+        .run_system_cached(|agents: MainAgentQuery| main_agent(&agents))
+        .ok()
+        .flatten();
     let mut agents = world.query_filtered::<(Entity, &AgentId, Has<SpawnedBy>), With<Agent>>();
     let mut agents: Vec<_> = agents.iter(world).collect();
     agents.sort_by_key(|&(entity, id, spawned)| (Some(entity) != main, spawned, &id.0));
     let agents: Vec<Entity> = agents.into_iter().map(|(entity, ..)| entity).collect();
-    let mut values = world.resource::<ListedValues>().0.clone();
     let Some(registry) = world.get_resource::<AppTypeRegistry>().cloned() else {
         return;
     };
     let registry = registry.read();
-    for listed in types.iter() {
+    for listed in types {
         let component = world.components().get_id(listed.id);
         let holder = component.and_then(|component| {
             let resource = world.resource_entities().get(component);
@@ -242,30 +246,27 @@ fn read_listed(
             let ticks = world.entity(holder).get_change_ticks_by_id(component)?;
             Some((holder, ticks.changed))
         });
-        let Some((holder, changed)) = holder else {
-            values.remove(&listed.key);
-            seen.remove(&listed.key);
-            continue;
-        };
-        if seen.get(&listed.key) == Some(&(holder, changed)) {
+        if listed.seen == holder {
             continue;
         }
-        seen.insert(listed.key.clone(), (holder, changed));
+        listed.seen = holder;
+        let Some((holder, _)) = holder else {
+            world.resource_mut::<ListedValues>().0.remove(&listed.key);
+            continue;
+        };
         let Some(reflect) = listed.reflect.reflect(world.entity(holder)) else {
             continue;
         };
         let value = TypedReflectSerializer::new(reflect.as_partial_reflect(), &registry);
         match serde_json::to_value(value) {
             Ok(value) => {
-                values.insert(listed.key.clone(), value);
+                let mut values = world.resource_mut::<ListedValues>();
+                if values.0.get(&listed.key) != Some(&value) {
+                    values.0.insert(listed.key.clone(), value);
+                }
             }
             Err(failure) => error!("not listing `{}`: {failure}", listed.key),
         }
-    }
-    drop(registry);
-    let mut listed = world.resource_mut::<ListedValues>();
-    if listed.0 != values {
-        listed.0 = values;
     }
 }
 
@@ -278,15 +279,15 @@ fn listed_types(world: &World) -> Vec<ListedType> {
         return Vec::new();
     };
     let registry = registry.read();
-    registry
+    keys.listed()
         .iter()
-        .filter_map(|registration| {
-            let path = registration.type_info().type_path();
-            let key = keys.key(path).filter(|key| keys.is_listed(key))?;
+        .filter_map(|key| {
+            let registration = registry.get_with_type_path(keys.path(key)?)?;
             Some(ListedType {
-                key: key.to_owned(),
+                key: key.clone(),
                 id: registration.type_id(),
                 reflect: registration.data::<ReflectComponent>()?.clone(),
+                seen: None,
             })
         })
         .collect()
@@ -302,29 +303,12 @@ fn restore_title(
     let (Some(paths), Some(store)) = (paths, store) else {
         return;
     };
-    if let Some(listed) = listed(&paths, &store) {
-        // Not a change: nothing to write back.
-        *title.bypass_change_detection() = listed.0.clone();
-        *listed_now = listed;
+    let meta = SessionMeta::read(&*store.0);
+    let typed = meta.as_ref().map(|meta| meta.title.clone());
+    if let Some(read) = SessionTitle::from_listing(&paths, typed) {
+        *listed_now = Listed(read.name.clone(), meta.unwrap_or_default());
+        *title.bypass_change_detection() = read;
     }
-}
-
-/// The main agent ([`main_agent`]).
-fn main_of(agents: MainAgentQuery) -> Option<Entity> {
-    main_agent(&agents)
-}
-
-/// Whether a [`ResumeLabel`] changed, came or went.
-fn labels_changed(
-    labels: Query<(), Changed<ResumeLabel>>,
-    mut removed: RemovedComponents<ResumeLabel>,
-) -> bool {
-    removed.read().count() > 0 || !labels.is_empty()
-}
-
-/// Whether an agent's model changed.
-fn models_changed(models: Query<(), (With<Agent>, Changed<ModelChoice>)>) -> bool {
-    !models.is_empty()
 }
 
 /// Rewrites the session's listing when a conversation changed, and
@@ -372,12 +356,12 @@ fn update_meta(
         .map(|label| (label.tag.clone(), title_of(&label.text)))
         .collect();
     let main = agents.first();
-    let now = Listed(
-        title.clone(),
+    let mut now = Listed(
+        title.name.clone(),
         SessionMeta {
             title: title.typed.clone(),
             labels,
-            updated: 0,
+            updated: listed.1.updated,
             model: main
                 .and_then(|(.., model)| model.map(|model| model.0.clone()))
                 .unwrap_or_default(),
@@ -388,11 +372,8 @@ fn update_meta(
     if !changed && *listed == now {
         return;
     }
-    let meta = SessionMeta {
-        updated: now_ms(),
-        ..now.1.clone()
-    };
-    match meta.write(&*store.0) {
+    now.1.updated = now_ms();
+    match now.1.write(&*store.0) {
         Ok(()) => *listed = now,
         Err(failure) => error!("could not write the session's meta.json: {failure}"),
     }
@@ -461,9 +442,8 @@ fn name(
         return;
     }
     let name = title_of(&args.args);
-    let session = paths.as_ref().and_then(|paths| paths.id());
     let mine = paths.as_ref().map(|paths| &paths.0);
-    if let Err(refusal) = claim_name(&home.0, session.as_ref(), mine, &name) {
+    if let Err(refusal) = claim_name(&home.0, mine, &name) {
         notices.write(refusal);
         return;
     }
@@ -492,7 +472,7 @@ fn write_name(
         return;
     }
     let claimed = match title.name.as_deref().map(title_of) {
-        Some(name) => claim_name(&home.0, paths.id().as_ref(), Some(&paths.0), &name),
+        Some(name) => claim_name(&home.0, Some(&paths.0), &name),
         None => (paths.set_name(None)).map_err(|failure| {
             Notice::error(None, format!("Could not unname the session: {failure}."))
         }),
@@ -517,9 +497,9 @@ fn name_session(
     mut notices: MessageWriter<Notice>,
 ) {
     let name = title_of(&named.name);
-    let this = paths.as_ref().and_then(|paths| paths.id()).as_ref() == Some(&named.session);
+    let this = paths.filter(|paths| paths.id().as_ref() == Some(&named.session));
     let dir = home.0.session(&named.session);
-    if !this && !dir.path().is_dir() {
+    if this.is_none() && !dir.path().is_dir() {
         let why = format!(
             "Could not name session {}: there is no such session.",
             named.session
@@ -527,36 +507,23 @@ fn name_session(
         notices.write(Notice::error(None, why));
         return;
     }
-    let target = match this {
-        true => paths.as_ref().map(|paths| &paths.0),
-        false => Some(&dir),
-    };
-    if let Err(refusal) = claim_name(&home.0, Some(&named.session), target, &name) {
+    let target = this.as_ref().map_or(&dir, |paths| &paths.0);
+    if let Err(refusal) = claim_name(&home.0, Some(target), &name) {
         notices.write(refusal);
-        return;
-    }
-    if this {
+    } else if this.is_some() {
         title.name = Some(name);
     }
 }
 
-/// Gives `target`, the directory of `session`, the name `name` unless
-/// another session holds it ([`name_conflict`]): checked and written while
-/// holding the home's name lock, so two rigs naming sessions at once never
-/// both take one name. An error notice says why not.
-fn claim_name(
-    home: &Home,
-    session: Option<&SessionId>,
-    target: Option<&SessionDir>,
-    name: &str,
-) -> Result<(), Notice> {
+/// Checks and writes under one lock so two sessions cannot claim the same name.
+fn claim_name(home: &Home, target: Option<&SessionDir>, name: &str) -> Result<(), Notice> {
     let failed = |failure: std::io::Error| {
         let why = format!("Could not name the session “{name}”: {failure}.");
         Notice::error(None, why)
     };
     let lock = lock_file(&home.root().join(NAMES_LOCK), true).map_err(failed)?;
     lock.lock().map_err(failed)?;
-    if let Some(refusal) = name_conflict(home, session, name) {
+    if let Some(refusal) = name_conflict(home, target, name) {
         return Err(refusal);
     }
     match target {
@@ -571,14 +538,16 @@ const NAMES_LOCK: &str = "names.lock";
 
 /// Refuses a name another session's name file holds, of a session that
 /// is saved or that another rig runs, which may be saved later.
-fn name_conflict(home: &Home, session: Option<&SessionId>, name: &str) -> Option<Notice> {
-    let entries = std::fs::read_dir(home.sessions()).into_iter().flatten();
-    let ids = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
-    let mut sessions = ids.map(|id: SessionId| (home.session(&id), id));
-    let (_, other) = sessions.find(|(dir, id)| {
-        if Some(id) == session {
+fn name_conflict(home: &Home, target: Option<&SessionDir>, name: &str) -> Option<Notice> {
+    let mine = target.and_then(|dir| dir.path().file_name()?.to_str());
+    let entries = std::fs::read_dir(home.sessions()).ok()?;
+    let mut ids =
+        entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<SessionId>().ok());
+    let other = ids.find(|id| {
+        if Some(id.as_str()) == mine {
             return false;
         }
+        let dir = home.session(id);
         // The name first: probing the lock of every session would race a
         // launcher taking one.
         let named = dir
@@ -594,17 +563,21 @@ fn name_conflict(home: &Home, session: Option<&SessionId>, name: &str) -> Option
     ))
 }
 
+const BACKGROUND_PENDING: &str =
+    "A background call is pending. Wait for its result or stop it first.";
+
 /// Exits to run the session asked for next.
 fn on_switch_session(
     switch: On<SwitchSession>,
     turns: Query<(), With<TurnOf>>,
+    background: BackgroundWork,
     paths: Option<Res<SessionPaths>>,
     home: Res<RigHome>,
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
     if !turns.is_empty() {
-        notices.write(Notice::info(
+        notices.write(Notice::error(
             None,
             "A turn is running. Press Esc to stop it first.",
         ));
@@ -613,26 +586,25 @@ fn on_switch_session(
     let Some(paths) = paths else {
         return;
     };
+    if !background.is_empty() {
+        notices.write(Notice::error(None, BACKGROUND_PENDING));
+        return;
+    }
     let target = match &switch.session {
         None => None,
-        Some(id) => match checked(id, &home.0, &paths.0) {
+        Some(name_or_id) => match home.0.find(name_or_id) {
+            Ok(id) if home.0.session(&id).path() == paths.0.path() => {
+                notices.write(Notice::error(None, "That is this session."));
+                return;
+            }
             Ok(id) => Some(id),
             Err(why) => {
-                notices.write(Notice::error(None, why));
+                notices.write(Notice::error(None, format!("{why}.")));
                 return;
             }
         },
     };
     commands.trigger(Exit(ExitReason::Switch(target)));
-}
-
-/// The saved session other than the running one that `name_or_id` names.
-fn checked(name_or_id: &str, home: &Home, current: &SessionDir) -> Result<SessionId, String> {
-    let id = home.find(name_or_id).map_err(|why| format!("{why}."))?;
-    if home.session(&id).path() == current.path() {
-        return Err("That is this session.".to_owned());
-    }
-    Ok(id)
 }
 
 #[cfg(test)]

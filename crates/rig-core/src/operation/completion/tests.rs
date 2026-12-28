@@ -1,20 +1,25 @@
 use serde_json::{Value, json};
 
-use super::{Block, CallFragment, Completion, Finish, ReplyFold, events_of};
+use super::{
+    Block, CallFragment, Completion, Finish, MAX_TOOL_INPUT_BYTES, PendingCall, ReplyFold,
+    events_of,
+};
 use crate::completion::{CompletionResponse, Cost, Usage};
 use crate::driver::{Decoded, decode_with};
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault};
 use crate::message::{
     AssistantContent, CallId, Reasoning, Source, SourceLocation, ToolCall, ToolName,
 };
-use crate::streaming::{Item, StreamEvent, StreamRecord};
+use crate::streaming::{Item, StreamEvent, StreamRecord, Taken};
+use crate::test_utils::MockError;
+use crate::wire::reply::Disposition;
 use crate::wire::{Out, SpanUnit, WireCitation, WireSpan};
 
 /// One reply written by `write`, then ended.
 fn write(
     write: impl for<'id> FnOnce(&mut Out<'id, Completion>) -> Result<(), ProviderError>,
 ) -> Decoded<Completion> {
-    decode_with(ReplyFold::relayed("test"), "test", |reply| {
+    decode_with(ReplyFold::relayed("test"), "test", |mut reply| {
         let mut out = reply.out();
         write(&mut out)?;
         let _ = out.end(Finish::default());
@@ -72,6 +77,63 @@ fn blocks_keep_the_order_their_items_opened_in() {
 }
 
 #[test]
+fn wire_order_keeps_reused_indices_stable_and_replay_cuts_in_open_order() {
+    let decoded = write(|out| {
+        out.order_by_index();
+        out.whole(8, Block::Text, json!({"first": true}), "first")?;
+        out.content(AssistantContent::text("unindexed").with_native(json!({"extra": true})))?;
+        out.whole(9, Block::Text, Value::Null, "")?;
+        out.whole(8, Block::Text, json!({"second": true}), "second")?;
+        out.open(2, Block::Text, Value::Null)?;
+        out.push(2, "cut")?;
+        out.close(2)?;
+        out.open(10, Block::Text, json!({"late": true}))?;
+        out.lead(10)?;
+        out.push(10, "lead")?;
+        out.finish_open()
+    });
+    let choice = response(decoded).choice;
+    let order: Vec<_> = choice
+        .iter()
+        .filter_map(AssistantContent::as_text)
+        .collect();
+    assert_eq!(order, ["lead", "cut", "first", "second", "unindexed"]);
+    let replay: Vec<_> = choice
+        .iter()
+        .map(|block| block.native_item().is_some())
+        .collect();
+    assert_eq!(replay, [false, false, true, true, true]);
+}
+
+#[test]
+fn recorded_prefixes_borrow_ends_without_replaying_native_items() {
+    let decoded = write(|out| {
+        out.open(0, Block::Text, json!({"signed": true}))?;
+        out.push(0, "draft")?;
+        out.whole(1, Block::Opaque { replay: true }, json!({"kept": true}), "")?;
+        out.restate(0, "final")?;
+        out.finish(0)
+    });
+    let mut prefix = Vec::new();
+    let mut turn = ReplyFold::relayed("test");
+    for event in events(&decoded) {
+        assert!(crate::wire::Fold::<Completion>::absorb(&mut turn, &event).is_ok());
+        prefix.push(Item::Event(event));
+        let projected = crate::streaming::delivered(&prefix);
+        assert_eq!(projected, turn.partial(None, reply(), None).choice);
+    }
+    let delivered = crate::streaming::delivered(&prefix);
+    assert!(
+        matches!(delivered.as_slice(), [AssistantContent::Text(text), AssistantContent::Opaque(opaque)]
+        if text.text == "final" && text.native.is_none() && !opaque.replay && opaque.item == json!({"kept": true}))
+    );
+    assert!(
+        matches!(response(decoded).choice.as_slice(), [AssistantContent::Text(text), AssistantContent::Opaque(opaque)]
+        if text.native.is_some() && opaque.replay)
+    );
+}
+
+#[test]
 fn deltas_merge_into_the_item_signatures_concatenate_and_unknown_fields_survive() {
     let decoded = write(|out| {
         out.open(
@@ -124,6 +186,79 @@ fn empty_text_survives_only_with_a_provider_item() {
         matches!(&choice[0], AssistantContent::Text(text) if text.text.is_empty() && text.native.is_some())
     );
     assert!(matches!(&choice[1], AssistantContent::Reasoning(reasoning) if reasoning.redacted));
+}
+
+fn observe_all(
+    state: &mut crate::wire::State<Completion>,
+    items: &mut std::collections::VecDeque<Result<Item<StreamEvent>, ProviderError>>,
+) {
+    while let Some(taken) = state.take_next(Disposition::Observe, || items.pop_front()) {
+        assert!(matches!(taken, Taken::Item(Ok(_))));
+    }
+    assert!(items.is_empty());
+}
+
+#[test]
+fn native_replay_distinguishes_silent_holes_from_unanswered_starts() {
+    for announced in [false, true] {
+        let mut state = crate::wire::State::<Completion>::new(wire_fold());
+        let mut items = std::collections::VecDeque::new();
+        let mut out = Out::new(&mut state, &mut items);
+        out.open(0, Block::Text, Value::Null).expect("open");
+        if announced {
+            out.push(0, "draft").expect("publish");
+            out.restate(0, "").expect("retract");
+        }
+        out.finish(0).expect("suppress");
+        out.whole(1, Block::Text, json!({"signature":"s"}), "answer")
+            .expect("signed sibling");
+        let _ = out.end(Finish {
+            reason: Some(crate::completion::FinishReason::Stop),
+            ..Finish::default()
+        });
+        observe_all(&mut state, &mut items);
+        let prefix = state.fold.partial(state.end.as_ref(), reply(), None);
+        let last = prefix.choice.last().expect("answer");
+        assert_eq!(last.native_item().is_none(), announced);
+        assert_eq!(
+            prefix.text(),
+            if announced { "draftanswer" } else { "answer" }
+        );
+    }
+}
+
+#[test]
+fn only_an_emitted_empty_tail_delays_native_replay() {
+    for tail in [Value::Null, json!({"signature": "signed"})] {
+        let emitted = !tail.is_null();
+        let mut state = crate::wire::State::<Completion>::new(wire_fold());
+        let mut items = std::collections::VecDeque::new();
+        Out::new(&mut state, &mut items)
+            .whole(0, Block::Text, json!({"text": "answer"}), "answer")
+            .expect("write answer");
+        observe_all(&mut state, &mut items);
+        let mut out = Out::new(&mut state, &mut items);
+        out.whole(0, Block::Text, tail, "").expect("reuse index");
+        let _ = out.end(Finish {
+            reason: Some(crate::completion::FinishReason::Stop),
+            ..Finish::default()
+        });
+        assert_eq!(!items.is_empty(), emitted);
+        let prefix = state.fold.partial(state.end.as_ref(), reply(), None);
+        let [answer] = prefix.choice.as_slice() else {
+            panic!("only the answer was delivered");
+        };
+        assert_eq!(answer.native_item().is_none(), emitted);
+        observe_all(&mut state, &mut items);
+        let complete = state.fold.partial(state.end.as_ref(), reply(), None);
+        assert_eq!(complete.choice.len(), 1 + usize::from(emitted));
+        assert!(
+            complete
+                .choice
+                .iter()
+                .all(|part| part.native_item().is_some())
+        );
+    }
 }
 
 #[test]
@@ -218,7 +353,7 @@ fn write_on_wire(
         call_id_slot: slot,
         ..ReplyFold::relayed("test")
     };
-    decode_with(turn, "test", |reply| {
+    decode_with(turn, "test", |mut reply| {
         let mut out = reply.out();
         write(&mut out)?;
         let _ = out.end(finish);
@@ -272,7 +407,7 @@ fn a_reply_records_where_each_item_keeps_its_blob() {
         blob_slots: &["/sig"],
         ..ReplyFold::relayed("test")
     };
-    let decoded = decode_with(turn, "test", |reply| {
+    let decoded = decode_with(turn, "test", |mut reply| {
         let mut out = reply.out();
         let reasoning = Block::Reasoning { redacted: false };
         out.whole(0, reasoning, json!({"sig": "a"}), "plan")?;
@@ -752,7 +887,7 @@ fn a_placeholder_null_waits_for_the_real_arguments() {
 
 #[test]
 fn a_reply_that_fails_mid_call_never_ends_the_call() {
-    let decoded = decode_with(ReplyFold::relayed("test"), "test", |reply| {
+    let decoded = decode_with(ReplyFold::relayed("test"), "test", |mut reply| {
         let mut out = reply.out();
         out.fragment(
             Some(0),
@@ -762,7 +897,7 @@ fn a_reply_that_fails_mid_call_never_ends_the_call() {
                 arguments: Some(r#"{"x":"#),
             },
         )?;
-        Err(ProviderError::Response("the connection dropped".to_owned()))
+        Err(ResponseFault::Missing.because("the connection dropped"))
     });
     assert_eq!(shape(&events(&decoded)), ["0:start:add", r#"0:args:{"x":"#]);
     assert!(decoded.outcome.is_err());
@@ -1052,7 +1187,7 @@ fn write_from(
     end: Finish,
     write: impl for<'id> FnOnce(&mut Out<'id, Completion>) -> Result<(), ProviderError>,
 ) -> CompletionResponse {
-    response(decode_with(ReplyFold::new(origin), "test", |reply| {
+    response(decode_with(ReplyFold::new(origin), "test", |mut reply| {
         let mut out = reply.out();
         write(&mut out)?;
         let _ = out.end(end);
@@ -1186,11 +1321,12 @@ fn late_citations_land_on_the_closed_text() {
 
     // The consumer took the block before the provider cited it.
     let mut turn = ReplyFold::relayed("test");
-    let mut items = super::Items::new();
+    let (mut items, mut notes) = (std::collections::VecDeque::new(), Vec::new());
     turn.open_item(&mut items, 0, Block::Text, Value::Null)
         .expect("opens");
-    turn.push_item(&mut items, 0, "Dock Seven").expect("writes");
-    turn.close_item(&mut items, 0, super::Closing::Complete)
+    turn.push_item(&mut items, &mut notes, 0, "Dock Seven")
+        .expect("writes");
+    turn.close_item(&mut items, &mut notes, 0, super::Closing::Complete)
         .expect("closes");
     for item in items.drain(..) {
         if let Ok(Item::Event(event)) = item {
@@ -1198,12 +1334,30 @@ fn late_citations_land_on_the_closed_text() {
         }
     }
     let whole = |url: &str| WireCitation::new(None, vec![url_source(url)]);
-    turn.cite_item(&mut items, 0, vec![whole("https://a.example")], false);
-    turn.cite_item(&mut items, 0, vec![whole("https://b.example")], false);
-    let response = turn.partial(Some(&Finish::default()), &reply(), None);
+    turn.cite_item(
+        &mut items,
+        &mut notes,
+        0,
+        vec![whole("https://a.example")],
+        false,
+    );
+    turn.cite_item(
+        &mut items,
+        &mut notes,
+        0,
+        vec![whole("https://b.example")],
+        false,
+    );
+    let response = turn.partial(Some(&Finish::default()), reply(), None);
     assert_eq!(cited(&response).len(), 2);
-    turn.cite_item(&mut items, 0, vec![whole("https://c.example")], true);
-    let response = turn.partial(Some(&Finish::default()), &reply(), None);
+    turn.cite_item(
+        &mut items,
+        &mut notes,
+        0,
+        vec![whole("https://c.example")],
+        true,
+    );
+    let response = turn.partial(Some(&Finish::default()), reply(), None);
     assert_eq!(
         cited(&response),
         [(
@@ -1346,13 +1500,14 @@ fn native_anthropic_stream_pricing_uses_the_reassembled_cache_split() {
             "anthropic",
             "claude-opus-5-5",
         );
-        let decoded = decode_with(ReplyFold::new(origin), "anthropic", |reply| {
-            reply.feed(
-                &mut MessagesDecoder::new(crate::providers::anthropic::wire::Quirks::anthropic()),
-                Some(document::Message::default()),
-                frames.map(|frame| WireFrame::Text(frame.to_string())),
-            )
-        });
+        let decoder = MessagesDecoder::new(crate::providers::anthropic::wire::Quirks::anthropic());
+        let reader = crate::wire::Reader::new(decoder, document::Message::default);
+        let frames = frames.map(|frame| WireFrame::Text(frame.to_string()));
+        let decoded = crate::driver::Reply::new(ReplyFold::new(origin), reader).decode(
+            frames,
+            "anthropic",
+            serde_json::Value::Null,
+        );
         let response = response(decoded);
         assert!(
             response
@@ -1380,22 +1535,18 @@ fn a_reply_is_priced_by_the_wire_facts() {
     let descriptor = Descriptor::new("anthropic")
         .model("claude-sonnet-4-6")
         .facts(&facts);
-    for request in [
-        crate::completion::CompletionRequest::new("hi"),
-        crate::completion::CompletionRequest::new("hi").model("claude-haiku-4-5"),
-    ] {
-        let turn = Completion::fold(&request, &mut Call::new(&descriptor, Mode::Unary));
-        let end = Finish {
-            usage: tokens(1_000_000, 1_000_000),
-            ..Finish::default()
-        };
-        let response = response(decode_with(turn, "test", |reply| {
-            let _ = reply.out().end(end);
-            Ok(())
-        }));
-        let cost = response.usage.cost.expect("the facts price the model");
-        assert!(close(cost.total, 3.0), "{:?}: {cost:?}", request.model);
-    }
+    let request = crate::completion::CompletionRequest::new("hi");
+    let turn = Completion::fold(&request, &mut Call::new(&descriptor, Mode::Unary));
+    let end = Finish {
+        usage: tokens(1_000_000, 1_000_000),
+        ..Finish::default()
+    };
+    let response = response(decode_with(turn, "test", |mut reply| {
+        let _ = reply.out().end(end);
+        Ok(())
+    }));
+    let cost = response.usage.cost.expect("the facts price the model");
+    assert!(close(cost.total, 3.0), "{cost:?}");
 }
 
 /// No cost is made up: an unlisted model, a model with no price, or a
@@ -1446,13 +1597,13 @@ fn subscription_and_local_providers_have_no_catalog_cost() {
         assert!(
             crate::catalog::Catalog::builtin()
                 .get_vendor(vendor, model)
-                .and_then(|resolved| resolved.spec.pricing)
+                .and_then(|resolved| resolved.spec.pricing.as_ref())
                 .is_some(),
             "the catalog prices {vendor}"
         );
         let unpriced = |usage: Usage| {
             let fold = ReplyFold::new(origin(vendor, model));
-            response(decode_with(fold, "test", |reply| {
+            response(decode_with(fold, "test", |mut reply| {
                 let _ = reply.out().end(Finish {
                     usage,
                     ..Finish::default()
@@ -1486,7 +1637,7 @@ fn a_wire_that_names_no_replay_target_cannot_prepare_a_request() {
 /// each is one of the reply's unfinished calls.
 #[test]
 fn calls_closed_unfinished_at_one_index_both_end_with_the_reply() {
-    let decoded = decode_with(ReplyFold::relayed("test"), "test", |reply| {
+    let decoded = decode_with(ReplyFold::relayed("test"), "test", |mut reply| {
         let mut out = reply.out();
         for (id, arguments) in [("call_a", r#"{"x":"#), ("call_b", r#"{"y":"#)] {
             out.open(
@@ -1512,4 +1663,113 @@ fn calls_closed_unfinished_at_one_index_both_end_with_the_reply() {
         .map(|call| call.id.to_string())
         .collect();
     assert_eq!(unfinished, ["call_a", "call_b"], "{:?}", response.choice);
+}
+
+/// A fold on a wire that states a finish reason, as a real provider's is.
+fn wire_fold() -> ReplyFold {
+    ReplyFold {
+        wire: true,
+        ..ReplyFold::relayed("test")
+    }
+}
+
+/// A reply a transport error ended keeps that error as why it failed, on a
+/// wire that states a finish reason too.
+#[test]
+fn a_wire_reply_its_transport_failed_keeps_the_transports_error() {
+    let failure = ProviderError::from(MockError::provider("connection reset by peer"));
+    let response = wire_fold().partial(None, reply(), Some(&failure));
+    assert_eq!(response.error, Some(failure.to_string()));
+    assert_eq!(response.aborted, None);
+    assert_eq!(
+        response.stop(),
+        crate::message::StopReason::Error(failure.to_string())
+    );
+}
+
+/// A reply the caller stopped reading is aborted, not failed, on a wire
+/// that states a finish reason too: history then replays what it had sent.
+#[test]
+fn a_wire_reply_the_caller_stopped_is_aborted() {
+    let response = wire_fold().partial(None, reply(), None);
+    assert_eq!(response.error, None);
+    assert!(
+        matches!(response.stop(), crate::message::StopReason::Aborted(_)),
+        "{:?}",
+        response.stop()
+    );
+}
+
+#[test]
+fn a_queued_trailing_part_keeps_the_visible_prefix_canonical() {
+    let mut fold = wire_fold();
+    let finish = Finish {
+        reason: Some(crate::completion::FinishReason::Stop),
+        ..Default::default()
+    };
+    let (mut items, mut notes) = (std::collections::VecDeque::new(), Vec::new());
+    for text in ["first", "last"] {
+        let block = AssistantContent::text(text).with_native(json!({"text":text}));
+        fold.write_content(&mut items, &mut notes, block)
+            .expect("write");
+    }
+    let absorb = |fold: &mut ReplyFold, item| {
+        let Ok(Item::Event(event)) = item else {
+            panic!("event")
+        };
+        crate::wire::Fold::<Completion>::absorb(fold, &event).expect("absorb");
+        matches!(event, StreamEvent::End { .. })
+    };
+    while let Some(item) = items.pop_front() {
+        if absorb(&mut fold, item) {
+            break;
+        }
+    }
+    assert!(!items.is_empty());
+    let visible = fold.partial(Some(&finish), reply(), None);
+    assert_eq!(visible.text(), "first");
+    assert!(
+        visible
+            .choice
+            .iter()
+            .all(|block| block.native_item().is_none())
+    );
+    for item in items {
+        absorb(&mut fold, item);
+    }
+    let complete = fold.partial(Some(&finish), reply(), None);
+    assert_eq!(complete.choice.len(), 2);
+    assert!(
+        complete
+            .choice
+            .iter()
+            .all(|block| block.native_item().is_some())
+    );
+}
+
+/// Arguments that were dropped for their length leave the call invalid,
+/// also when none of them were kept and the provider had announced some.
+#[test]
+fn a_call_whose_first_fragment_is_too_long_is_invalid() {
+    let call = |fragments: &[&str]| {
+        let mut call = PendingCall {
+            name: Some(ToolName::new("write").expect("a tool name")),
+            announced: Some(serde_json::json!({})),
+            ..PendingCall::default()
+        };
+        let mut notes = Vec::new();
+        for fragment in fragments {
+            call.push(fragment, &mut notes);
+        }
+        (call.function().expect("a named call"), notes.len())
+    };
+    let long = "x".repeat(MAX_TOOL_INPUT_BYTES + 1);
+    for fragments in [vec![long.as_str()], vec!["null", long.as_str()]] {
+        let (function, notes) = call(&fragments);
+        assert!(function.invalid_arguments.is_some());
+        assert_eq!(notes, 1);
+    }
+    let (function, notes) = call(&[]);
+    assert!(function.invalid_arguments.is_none());
+    assert_eq!(notes, 0);
 }

@@ -1,12 +1,12 @@
 //! The `extras-off-decode-path` guard, run by `verify --check source-guards`.
 //!
-//! A provider's typed options and reply extras live in its `extension`
+//! A provider's typed options and reply keys live in its `extension`
 //! module, which no other provider code may name, so no decoder can come to
 //! need a typed view to decode a reply. Under rig-core's `providers` tree and
 //! the companion provider crates' `src`, outside `extension` modules, a
 //! non-test file may not name a path through a module named `extension`
 //! (in a `use`, an expression, a type, a pattern or a macro's tokens), nor
-//! `ReplyExtras` or `ProviderExtension`. Elsewhere in rig-core and the
+//! `ProviderExtension`. Elsewhere in rig-core and the
 //! facade, no `pub use` or `pub type` re-exports an extension item. Files are
 //! parsed with `syn`, and `use` trees (grouped, renamed, `self`, `super`,
 //! glob) and `type` aliases resolve names before they are matched.
@@ -31,7 +31,7 @@ use super::guards::{
 const EXTENSION: &str = "extension";
 
 /// The names only extension modules may use.
-const EXTENSION_TRAITS: &[&str] = &["ReplyExtras", "ProviderExtension"];
+const EXTENSION_NAMES: &[&str] = &["ProviderExtension", "KeyTarget", "ExtraKey"];
 
 /// The types whose values only the completion fold and `Text` build.
 const CITATION_TYPES: &[&str] = &["Citation", "Span"];
@@ -136,7 +136,7 @@ impl Guard<'_> {
                 Some(format!("names {}", path.join("::")))
             } else {
                 path.iter()
-                    .find(|segment| EXTENSION_TRAITS.contains(&segment.as_str()))
+                    .find(|segment| EXTENSION_NAMES.contains(&segment.as_str()))
                     .map(|name| format!("names {name}"))
             }
         })
@@ -284,12 +284,7 @@ impl<'ast> Visit<'ast> for Guard<'_> {
             && is_pub(&item.vis)
             && let syn::Type::Path(ty) = &*item.ty
         {
-            let segments: Vec<String> = ty
-                .path
-                .segments
-                .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect();
+            let segments = segments(&ty.path);
             if segments.iter().any(|segment| segment == EXTENSION) {
                 self.report(
                     item.span(),
@@ -302,12 +297,7 @@ impl<'ast> Visit<'ast> for Guard<'_> {
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
         if self.decode {
-            let segments = path
-                .segments
-                .iter()
-                .map(|segment| segment.ident.to_string())
-                .collect();
-            self.check_segments(segments, true, path.span());
+            self.check_segments(segments(path), true, path.span());
         }
         visit::visit_path(self, path);
     }

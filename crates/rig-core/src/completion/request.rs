@@ -12,11 +12,9 @@
 use super::message::{
     AssistantContent, AssistantMessage, CallId, DocumentMediaType, Origin, StopReason, ToolCall,
 };
-use super::options::{
-    CacheRetention, GenerationOptions, OnUnsupported, Reasoning, ServiceTier, Verbosity,
-};
-use super::provider_options::{ExtensionOptions, ProviderExtension, ProviderOptions, ReplyExtras};
-use crate::error::ProviderError;
+use super::options::{CacheMode, GenerationOptions};
+use super::provider_options::{ExtraKey, KeyTarget, ProviderOptions, read_extra};
+use crate::error::{ProviderError, ResponseFault::Malformed};
 use crate::json_utils::remove_preserving_order;
 use crate::message::ToolChoice;
 use crate::{
@@ -43,24 +41,33 @@ pub struct Document {
 
 impl std::fmt::Display for Document {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            concat!("<file id: {}>\n", "{}\n", "</file>\n"),
-            self.id,
-            if self.additional_props.is_empty() {
-                self.text.clone()
-            } else {
-                let mut sorted_props = self.additional_props.iter().collect::<Vec<_>>();
-                sorted_props.sort_by(|a, b| a.0.cmp(b.0));
-                let metadata = sorted_props
-                    .iter()
-                    .map(|(k, v)| format!("{k}: {v:?}"))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                format!("<metadata {} />\n{}", metadata, self.text)
+        writeln!(f, "<file id: {}>", self.id)?;
+        if !self.additional_props.is_empty() {
+            let mut props: Vec<_> = self.additional_props.iter().collect();
+            props.sort_unstable_by_key(|(key, _)| *key);
+            f.write_str("<metadata")?;
+            for (key, value) in props {
+                write!(f, " {key}: {value:?}")?;
             }
-        )
+            f.write_str(" />\n")?;
+        }
+        writeln!(f, "{}\n</file>", self.text)
     }
+}
+
+/// Whether a function tool asks the provider for strict JSON Schema
+/// validation.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Strictness {
+    /// Omit the `strict` field so the provider applies its own schema policy.
+    #[default]
+    ProviderDefault,
+    /// Explicitly send `strict: false`.
+    Off,
+    /// Sanitize the schema for strict mode and send `strict: true`.
+    On,
 }
 
 /// A tool the model may call: its name, description and argument schema,
@@ -79,11 +86,20 @@ pub struct ToolDefinition {
     /// the model; written only when something is stated.
     #[serde(default, skip_serializing_if = "ToolAnnotations::is_empty")]
     pub annotations: ToolAnnotations,
+    /// Optional per-tool strictness override for providers with a `strict`
+    /// function flag. `None` defers to the wire's default strictness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict: Option<Strictness>,
+    /// Host-only provenance metadata describing where this tool definition
+    /// came from. Never sent to any model provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<serde_json::Value>,
 }
 
 impl ToolDefinition {
     /// A tool the model may call by `name`, with arguments matching the
-    /// JSON Schema `parameters`, and no annotations.
+    /// JSON Schema `parameters`, and no annotations, strictness override, or
+    /// provenance metadata.
     pub fn new(
         name: ToolName,
         description: impl Into<String>,
@@ -94,12 +110,27 @@ impl ToolDefinition {
             description: description.into(),
             parameters,
             annotations: ToolAnnotations::default(),
+            strict: None,
+            provenance: None,
         }
     }
 
     /// The same definition with `annotations`.
     pub fn with_annotations(mut self, annotations: ToolAnnotations) -> Self {
         self.annotations = annotations;
+        self
+    }
+
+    /// The same definition with per-tool strictness `strict`.
+    pub fn with_strict(mut self, strict: Strictness) -> Self {
+        self.strict = Some(strict);
+        self
+    }
+
+    /// The same definition with host-only `provenance` metadata (never sent to
+    /// the model).
+    pub fn with_provenance(mut self, provenance: impl Into<serde_json::Value>) -> Self {
+        self.provenance = Some(provenance.into());
         self
     }
 }
@@ -389,38 +420,19 @@ impl CompletionResponse {
         &self.origin.provider
     }
 
-    /// `P`'s typed view of [`Self::raw`]. `None` unless `P` is the provider
-    /// that produced the reply.
+    /// The value reply key `key` reads from [`Self::raw`]: `None` when the
+    /// key belongs to another provider or to a route other than the one
+    /// that produced the reply, or when the reply lacks the value. Only the
+    /// one field is decoded.
     ///
     /// # Errors
     ///
-    /// The inner result fails when `raw` does not hold `P`'s extras.
-    pub fn extras<P: ProviderExtension>(&self) -> Option<Result<P::Extras, serde_json::Error>> {
-        (self.origin.provider == P::PROVIDER)
-            .then(|| P::Extras::from_reply(&self.origin.api, &self.raw))
-    }
-
-    /// `P`'s typed view of [`Self::raw`], or the empty view (every field
-    /// `None`) when it cannot be read: when another provider produced the
-    /// reply, or when `raw` does not hold `P`'s extras. A decode failure is
-    /// logged at `debug`; use [`Self::extras`] to tell the cases apart.
-    pub fn extras_lossy<P: ProviderExtension>(&self) -> P::Extras
-    where
-        P::Extras: Default,
-    {
-        match self.extras::<P>() {
-            Some(Ok(extras)) => extras,
-            Some(Err(error)) => {
-                tracing::debug!(
-                    provider = P::PROVIDER,
-                    api = %self.origin.api,
-                    %error,
-                    "reply extras did not decode; reading them as empty"
-                );
-                P::Extras::default()
-            }
-            None => P::Extras::default(),
-        }
+    /// When the value is present but is not the key's type.
+    pub fn extra<V>(
+        &self,
+        key: ExtraKey<impl KeyTarget, V>,
+    ) -> Result<Option<V>, serde_json::Error> {
+        read_extra(key, &self.origin.provider, &self.origin.api, &self.raw)
     }
 
     /// The model the provider reported, when it reported one.
@@ -462,15 +474,14 @@ impl CompletionResponse {
     /// reason [truncated its output](FinishReason::truncated_output), the
     /// output limit or a content filter. Empty for any other finish reason
     /// or none, even with unfinished calls, such as a reply the caller
-    /// stopped reading, whose calls are its own to settle. Today only a
-    /// streamed reply marks calls unfinished, so a reply that came whole
-    /// has none.
+    /// stopped reading, whose calls are its own to settle. A whole reply
+    /// can also mark calls unfinished. Complete calls in a truncated reply
+    /// are not cut off.
     pub fn cut_off_calls(&self) -> impl Iterator<Item = &ToolCall> {
-        let truncated = self
-            .finish_reason
-            .as_ref()
-            .is_some_and(FinishReason::truncated_output);
-        self.unfinished_calls().filter(move |_| truncated)
+        self.finish_reason
+            .iter()
+            .filter(|reason| reason.truncated_output())
+            .flat_map(move |_| self.unfinished_calls())
     }
 
     /// The same response, `calls` (ids of calls in [`Self::choice`]) being
@@ -510,12 +521,13 @@ impl CompletionResponse {
             Some(FinishReason::Other(reason)) if !self.accepts_unknown_finish_reasons => {
                 StopReason::Error(format!("Provider finish_reason: {reason}"))
             }
-            Some(FinishReason::Stop | FinishReason::Other(_)) | None
-                if self.tool_calls().next().is_some() =>
-            {
-                StopReason::ToolUse
+            Some(FinishReason::Stop | FinishReason::Other(_)) | None => {
+                if self.tool_calls().next().is_some() {
+                    StopReason::ToolUse
+                } else {
+                    StopReason::Stop
+                }
             }
-            Some(FinishReason::Stop | FinishReason::Other(_)) | None => StopReason::Stop,
         }
     }
 
@@ -535,13 +547,7 @@ impl CompletionResponse {
 
     /// The text parts of [`Self::choice`], concatenated in order.
     pub fn text(&self) -> String {
-        self.choice
-            .iter()
-            .filter_map(|part| match part {
-                AssistantContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect()
+        AssistantContent::concat_text(&self.choice)
     }
 
     /// The reasoning text of [`Self::choice`], concatenated in order.
@@ -560,13 +566,8 @@ impl CompletionResponse {
     /// order with its origin and stop, or `None` for an
     /// empty choice.
     pub fn message(&self) -> Option<Message> {
-        if self.choice.is_empty() {
-            return None;
-        }
-        Some(Message::Assistant(AssistantMessage {
-            content: self.choice.clone(),
-            ..self.head()
-        }))
+        (!self.choice.is_empty())
+            .then(|| Message::Assistant(self.head().with_content(self.choice.clone())))
     }
 
     /// The turn this response began, holding `content`, for a runtime that
@@ -579,11 +580,14 @@ impl CompletionResponse {
     pub fn continued(&self, content: Vec<AssistantContent>) -> AssistantMessage {
         let content = content
             .into_iter()
-            .map(|block| {
-                if self.choice.contains(&block) {
-                    block
-                } else {
+            .enumerate()
+            .map(|(at, block)| {
+                let native =
+                    block.provider_item().is_some() || matches!(block, AssistantContent::Opaque(_));
+                if native && self.choice.get(at) != Some(&block) && !self.choice.contains(&block) {
                     crate::operation::completion::canonical(block)
+                } else {
+                    block
                 }
             })
             .collect();
@@ -593,47 +597,36 @@ impl CompletionResponse {
     /// The turn's origin and stop with no content, for a
     /// runtime that carries the content separately.
     pub fn head(&self) -> AssistantMessage {
-        AssistantMessage {
-            content: Vec::new(),
-            origin: Some(self.origin.clone()),
-            stop: Some(self.stop()),
-        }
+        AssistantMessage::default()
+            .with_origin(self.origin.clone())
+            .with_stop(self.stop())
     }
 
     /// The tool calls in [`Self::choice`], in order.
     pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
-        self.choice.iter().filter_map(|part| match part {
-            AssistantContent::ToolCall(call) => Some(call),
-            _ => None,
-        })
+        self.choice
+            .iter()
+            .filter_map(AssistantContent::as_tool_call)
     }
 
     /// Sets or clears the finish reason, reconciling a present reason with the choice.
     pub fn with_optional_finish_reason(mut self, finish_reason: Option<FinishReason>) -> Self {
-        let has_tool_call = self
-            .choice
-            .iter()
-            .any(|content| matches!(content, AssistantContent::ToolCall(_)));
-        self.finish_reason =
-            finish_reason.map(|reason| reason.reconcile_with_output(has_tool_call));
+        self.finish_reason = finish_reason
+            .map(|reason| reason.reconcile_with_output(self.tool_calls().next().is_some()));
         self
     }
 }
 
-/// Deserialization shape routed through builders for finish-reason reconciliation
-/// and empty-identifier normalization.
+/// Deserialization shape routed through normalization for finish-reason
+/// reconciliation and empty-identifier stripping.
 #[derive(Deserialize)]
 struct CompletionResponseRepr {
     choice: Vec<AssistantContent>,
     usage: Usage,
     origin: Origin,
-    #[serde(default)]
     error: Option<String>,
-    #[serde(default)]
     aborted: Option<String>,
-    #[serde(default)]
     provider_request_id: Option<String>,
-    #[serde(default)]
     finish_reason: Option<FinishReason>,
     #[serde(default)]
     accepts_unknown_finish_reasons: bool,
@@ -644,29 +637,17 @@ struct CompletionResponseRepr {
 
 impl From<CompletionResponseRepr> for CompletionResponse {
     fn from(repr: CompletionResponseRepr) -> Self {
-        let CompletionResponseRepr {
-            choice,
-            usage,
-            mut origin,
-            error,
-            aborted,
-            provider_request_id,
-            finish_reason,
-            accepts_unknown_finish_reasons,
-            unfinished_calls,
-            raw,
-        } = repr;
         use crate::provider_response::reported;
-        origin.response_id = reported(origin.response_id);
-        origin.response_model = reported(origin.response_model);
-        let mut response =
-            Self::new(choice, usage, origin, raw).with_optional_finish_reason(finish_reason);
-        response.error = error;
-        response.aborted = aborted;
-        response.provider_request_id = reported(provider_request_id);
-        response.accepts_unknown_finish_reasons = accepts_unknown_finish_reasons;
-        response.unfinished_calls = unfinished_calls;
+        let mut response = Self::new(repr.choice, repr.usage, repr.origin, repr.raw);
+        response.origin.response_id = reported(response.origin.response_id);
+        response.origin.response_model = reported(response.origin.response_model);
+        response.provider_request_id = reported(repr.provider_request_id);
+        response.error = repr.error;
+        response.aborted = repr.aborted;
+        response.unfinished_calls = repr.unfinished_calls;
         response
+            .accept_unknown_finish_reasons(repr.accepts_unknown_finish_reasons)
+            .with_optional_finish_reason(repr.finish_reason)
     }
 }
 
@@ -722,10 +703,10 @@ pub struct Usage {
     /// counters here, and none of them is derived from it. A cost the
     /// provider reports is its figure. One priced from the model's catalog
     /// spec ([`Pricing::cost`](crate::catalog::Pricing::cost), from the
-    /// facts the wire was connected with) is the
-    /// standard-tier list price of the counted tokens: it leaves out the
-    /// service tier, long-context price tiers and hosted-tool fees (web
-    /// search, code execution), so it can be lower than the bill.
+    /// facts the wire was connected with) is the standard-tier list price of
+    /// the counted tokens, including any applicable long-context bracket: it
+    /// leaves out service-tier adjustments and hosted-tool fees (web search,
+    /// code execution), so it can differ from the invoice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost: Option<Cost>,
     /// Whether this sum misses a figure, as [`Self::tokens_complete`] reads it.
@@ -848,19 +829,36 @@ impl Usage {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cost {
     /// Uncached input tokens.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub input: Option<f64>,
     /// Output tokens, reasoning included.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub output: Option<f64>,
     /// Input tokens read from a cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub cache_read: Option<f64>,
     /// Input tokens written to a cache.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub cache_write: Option<f64>,
     /// The whole charge, or a lower bound of it when the cost is not
     /// complete.
+    #[serde(deserialize_with = "crate::json_utils::floats")]
     pub total: f64,
     /// Whether a part with tokens had no price, so `total` leaves it out.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -896,25 +894,14 @@ impl Cost {
 
     /// A cost split into its parts, each known; `total` is their sum.
     pub fn from_parts(input: f64, output: f64, cache_read: f64, cache_write: f64) -> Self {
-        Self {
-            input: Some(input),
-            output: Some(output),
-            cache_read: Some(cache_read),
-            cache_write: Some(cache_write),
-            total: input + output + cache_read + cache_write,
-            incomplete: false,
-        }
+        Self::priced(input, output, Some(cache_read), Some(cache_write))
     }
 
     /// A cost known only as its total; every part is `None`.
     pub fn from_total(total: f64) -> Self {
         Self {
-            input: None,
-            output: None,
-            cache_read: None,
-            cache_write: None,
             total,
-            incomplete: false,
+            ..Self::default()
         }
     }
 
@@ -987,7 +974,7 @@ pub(crate) fn token_sum(counts: impl IntoIterator<Item = u64>) -> Result<u64, Pr
     counts
         .into_iter()
         .try_fold(0_u64, u64::checked_add)
-        .ok_or_else(|| ProviderError::Response("the reply's token counts overflow".to_owned()))
+        .ok_or_else(|| Malformed.because("the reply's token counts overflow"))
 }
 
 impl Add for Usage {
@@ -1012,33 +999,24 @@ impl Add for Usage {
 /// [`Usage::default`]: `empty_call + call` leaves no mark.
 impl AddAssign for Usage {
     fn add_assign(&mut self, other: Self) {
-        let gap = |lhs: Option<u64>, rhs: Option<u64>| lhs.is_some() != rhs.is_some();
-        let incomplete_tokens = self.incomplete_tokens
-            || other.incomplete_tokens
-            || !other.is_reported()
-            || (self.is_reported()
-                && (gap(self.input_tokens, other.input_tokens)
-                    || gap(self.output_tokens, other.output_tokens)
-                    || gap(self.total_tokens, other.total_tokens)));
-        self.add_figures(other);
-        self.incomplete_tokens = incomplete_tokens;
-    }
-}
-
-impl Usage {
-    /// Sums the counters and cost of `other` into this one.
-    fn add_figures(&mut self, other: Self) {
         if !other.is_reported() {
+            self.incomplete_tokens = true;
             return;
         }
         if !self.is_reported() {
-            *self = other;
+            *self = Self {
+                incomplete_tokens: self.incomplete_tokens || other.incomplete_tokens,
+                ..other
+            };
             return;
         }
-        self.cost = match (self.cost, other.cost) {
-            (Some(lhs), Some(rhs)) => Some(lhs + rhs),
-            _ => None,
-        };
+        let gap = |lhs: Option<u64>, rhs: Option<u64>| lhs.is_some() != rhs.is_some();
+        self.incomplete_tokens = self.incomplete_tokens
+            || other.incomplete_tokens
+            || gap(self.input_tokens, other.input_tokens)
+            || gap(self.output_tokens, other.output_tokens)
+            || gap(self.total_tokens, other.total_tokens);
+        self.cost = self.cost.zip(other.cost).map(|(lhs, rhs)| lhs + rhs);
         self.input_tokens = add_counter(self.input_tokens, other.input_tokens);
         self.output_tokens = add_counter(self.output_tokens, other.output_tokens);
         self.total_tokens = add_counter(self.total_tokens, other.total_tokens);
@@ -1083,14 +1061,11 @@ impl UsageTotals {
     /// Adds a finished call's `usage`.
     pub fn record(&mut self, usage: &Usage) {
         self.calls += 1;
-        match usage.cost {
-            Some(cost) => {
-                self.cost += cost.total;
-                if !cost.is_complete() {
-                    self.unpriced += 1;
-                }
-            }
-            None => self.unpriced += 1,
+        if let Some(cost) = usage.cost {
+            self.cost += cost.total;
+        }
+        if usage.cost.is_none_or(|cost| !cost.is_complete()) {
+            self.unpriced += 1;
         }
         self.tokens += usage.cost(None);
     }
@@ -1149,15 +1124,13 @@ impl std::fmt::Display for UsageTotals {
             calls => write!(f, "{calls} model calls")?,
         }
         write!(f, ": {} in", tokens_label(self.uncached_input()))?;
-        if let Some(read) = self.tokens.cached_input_tokens.filter(|read| *read > 0) {
-            write!(f, ", {} cache read", tokens_label(read))?;
-        }
-        if let Some(written) = self
-            .tokens
-            .cache_creation_input_tokens
-            .filter(|written| *written > 0)
-        {
-            write!(f, ", {} cache written", tokens_label(written))?;
+        for (tokens, label) in [
+            (self.tokens.cached_input_tokens, "cache read"),
+            (self.tokens.cache_creation_input_tokens, "cache written"),
+        ] {
+            if let Some(count) = tokens.filter(|count| *count > 0) {
+                write!(f, ", {} {label}", tokens_label(count))?;
+            }
         }
         write!(
             f,
@@ -1207,17 +1180,26 @@ impl std::fmt::Display for ContextUse {
     }
 }
 
+/// Estimated input tokens for projected text measured in UTF-16 units.
+pub fn projected_tokens(units: u64) -> u64 {
+    units.saturating_mul(2).div_ceil(7)
+}
+
 /// A token count in at most four characters plus a unit: `999`, `1.2k`,
 /// `45k`, `1.2M`.
 pub fn tokens_label(count: u64) -> String {
-    // Shown rounded, so the float conversion's precision does not matter.
-    let scaled = |unit: f64| count as f64 / unit;
+    // The unit follows the rounded value, so 9,999 reads `10k`, not `10.0k`.
+    let rounded = |unit: u64| count.saturating_add(unit / 2) / unit;
+    let tenths = |unit: u64| {
+        let tenths = rounded(unit / 10);
+        format!("{}.{}", tenths / 10, tenths % 10)
+    };
     match count {
         0..1_000 => count.to_string(),
-        1_000..10_000 => format!("{:.1}k", scaled(1e3)),
-        10_000..1_000_000 => format!("{:.0}k", scaled(1e3)),
-        1_000_000..10_000_000 => format!("{:.1}M", scaled(1e6)),
-        _ => format!("{:.0}M", scaled(1e6)),
+        _ if rounded(100) < 100 => format!("{}k", tenths(1_000)),
+        _ if rounded(1_000) < 1_000 => format!("{}k", rounded(1_000)),
+        _ if rounded(100_000) < 100 => format!("{}M", tenths(1_000_000)),
+        _ => format!("{}M", rounded(1_000_000)),
     }
 }
 
@@ -1240,7 +1222,7 @@ pub struct ProviderCapabilities {
     /// Whether the model answers a forced tool choice (`Required` or
     /// `Specific`) with an error. Rig then does not force the output tool
     /// of its own structured-output flow (the extractor). Defaults to `false`.
-    #[serde(default, skip_serializing_if = "crate::json_utils::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rejects_forced_tool_choice: bool,
 }
 
@@ -1270,8 +1252,6 @@ impl ProviderCapabilities {
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompletionRequest {
-    /// Optional model override for this request.
-    pub model: Option<String>,
     /// The chat history to be sent to the completion model provider.
     /// The very last message is the prompt.
     ///
@@ -1289,6 +1269,7 @@ pub struct CompletionRequest {
     /// so copying a request copies pointers.
     pub tools: Vec<Arc<ToolDefinition>>,
     /// The temperature to be sent to the completion model provider
+    #[serde(default, deserialize_with = "crate::json_utils::floats")]
     pub temperature: Option<f64>,
     /// The max tokens to be sent to the completion model provider
     pub max_tokens: Option<u64>,
@@ -1298,7 +1279,7 @@ pub struct CompletionRequest {
     pub additional_params: Option<serde_json::Value>,
     /// Optional JSON Schema for structured output. When set, providers that support
     /// native structured outputs will constrain the model's response to match this schema.
-    pub output_schema: Option<schemars::Schema>,
+    pub output_schema: Option<OutputSchema>,
     /// Opt-in for sensitive request, response, and tool-content telemetry.
     /// Defaults to `false` and is excluded from serialization. Enabling it can
     /// expose prompts, context, tool results, and model output in span attributes
@@ -1343,6 +1324,168 @@ pub struct CompletionRequest {
     pub cache_points: Vec<CachePoint>,
 }
 
+/// Structured output schema for a completion request, carrying an optional
+/// explicit wire name and a sanitization switch.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputSchema {
+    /// Explicit wire name for the schema. When `None` (or empty), providers
+    /// fall back to `schema["title"]` and then `"response_schema"`.
+    pub name: Option<String>,
+    /// The JSON Schema constraining the model's answer.
+    pub schema: schemars::Schema,
+    /// Whether providers normalize `schema` for strict mode before sending.
+    /// Defaults to `true`; set to `false` to send `schema` verbatim.
+    pub sanitize: bool,
+}
+
+impl OutputSchema {
+    /// Wrap `schema` with default naming (`title` or `"response_schema"`) and
+    /// sanitization enabled.
+    pub fn new(schema: schemars::Schema) -> Self {
+        Self {
+            name: None,
+            schema,
+            sanitize: true,
+        }
+    }
+
+    /// Wrap `schema` with explicit wire `name` and sanitization enabled.
+    pub fn named(name: impl Into<String>, schema: schemars::Schema) -> Self {
+        Self::new(schema).with_name(name)
+    }
+
+    /// Set the explicit wire name for this schema.
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Control whether providers sanitize `schema` before sending.
+    pub fn with_sanitize(mut self, sanitize: bool) -> Self {
+        self.sanitize = sanitize;
+        self
+    }
+
+    /// Borrow the underlying JSON Schema value.
+    pub fn as_value(&self) -> &serde_json::Value {
+        self.schema.as_value()
+    }
+
+    /// Clone the underlying JSON Schema as a [`serde_json::Value`].
+    pub fn to_value(&self) -> serde_json::Value {
+        self.schema.as_value().clone()
+    }
+
+    /// The wire name for this schema: [`Self::name`] if non-empty, else
+    /// `schema["title"]`, else `"response_schema"`.
+    pub fn resolved_name(&self) -> String {
+        self.name
+            .as_deref()
+            .filter(|name| !name.is_empty())
+            .or_else(|| {
+                self.as_value()
+                    .get("title")?
+                    .as_str()
+                    .filter(|title| !title.is_empty())
+            })
+            .unwrap_or("response_schema")
+            .to_owned()
+    }
+}
+
+impl From<schemars::Schema> for OutputSchema {
+    fn from(schema: schemars::Schema) -> Self {
+        Self::new(schema)
+    }
+}
+
+/// Conversion into `Option<OutputSchema>` for [`CompletionRequest::output_schema`].
+pub trait IntoOutputSchema {
+    /// Convert into an optional [`OutputSchema`].
+    fn into_output_schema(self) -> Option<OutputSchema>;
+}
+
+impl IntoOutputSchema for OutputSchema {
+    fn into_output_schema(self) -> Option<OutputSchema> {
+        Some(self)
+    }
+}
+
+impl IntoOutputSchema for schemars::Schema {
+    fn into_output_schema(self) -> Option<OutputSchema> {
+        Some(OutputSchema::new(self))
+    }
+}
+
+impl IntoOutputSchema for Option<OutputSchema> {
+    fn into_output_schema(self) -> Option<OutputSchema> {
+        self
+    }
+}
+
+impl IntoOutputSchema for Option<schemars::Schema> {
+    fn into_output_schema(self) -> Option<OutputSchema> {
+        self.map(OutputSchema::new)
+    }
+}
+
+const OUTPUT_SCHEMA_ENVELOPE: &str = "$rig_output_schema";
+
+#[derive(Serialize, Deserialize)]
+struct OutputSchemaEnvelope<N, S> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<N>,
+    schema: S,
+    #[serde(default = "default_sanitize_true")]
+    sanitize: bool,
+}
+
+fn default_sanitize_true() -> bool {
+    true
+}
+
+impl Serialize for OutputSchema {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.name.is_none()
+            && self.sanitize
+            && !self
+                .schema
+                .as_object()
+                .is_some_and(|map| map.len() == 1 && map.contains_key(OUTPUT_SCHEMA_ENVELOPE))
+        {
+            return self.schema.serialize(serializer);
+        }
+        let envelope = OutputSchemaEnvelope {
+            name: self.name.as_deref(),
+            schema: &self.schema,
+            sanitize: self.sanitize,
+        };
+        serializer.collect_map([(OUTPUT_SCHEMA_ENVELOPE, envelope)])
+    }
+}
+
+impl<'de> Deserialize<'de> for OutputSchema {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(deserializer)?;
+        if let serde_json::Value::Object(map) = &mut value
+            && map.len() == 1
+            && let Some(inner) = remove_preserving_order(map, OUTPUT_SCHEMA_ENVELOPE)
+        {
+            let env: OutputSchemaEnvelope<String, schemars::Schema> =
+                serde_json::from_value(inner).map_err(serde::de::Error::custom)?;
+            return Ok(Self {
+                name: env.name,
+                schema: env.schema,
+                sanitize: env.sanitize,
+            });
+        }
+        serde_json::from_value(value)
+            .map(Self::new)
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// A point in a [`CompletionRequest`] that ends a stable prefix, for
 /// [`CompletionRequest::cache_points`]. Prefixes run in the order a request
 /// is sent: tools, then the system prompt, then the messages.
@@ -1353,6 +1496,10 @@ pub enum CachePoint {
     Tools,
     /// After the system prompt.
     System,
+    /// After the first `n` leading system messages (1-based: `SystemPrefix(1)`
+    /// marks the end of the first system message, before a second changing
+    /// system message).
+    SystemPrefix(usize),
     /// After the first `n` user and assistant messages. System messages
     /// are not counted, wherever they sit; `Messages(0)` is [`Self::System`].
     /// The point names the request's messages as written: adapting them
@@ -1406,58 +1553,35 @@ impl CompletionRequest {
             ));
         }
 
-        let empty_message = |role: &str, index: usize| {
-            ProviderError::request(format!(
+        for (index, message) in self.chat_history.iter().enumerate() {
+            let role = match message.as_ref() {
+                Message::User { content } if content.is_empty() => "user",
+                Message::Assistant(turn) if turn.content.is_empty() => "assistant",
+                Message::System { .. } | Message::User { .. } | Message::Assistant(_) => continue,
+            };
+            return Err(ProviderError::request(format!(
                 "{role} message at index {index} has no content; \
                  providers reject empty content blocks"
-            ))
-        };
-
-        for (index, message) in self.chat_history.iter().enumerate() {
-            match &**message {
-                Message::System { .. } => {}
-                Message::Assistant(AssistantMessage { content, .. }) => {
-                    if content.is_empty() {
-                        return Err(empty_message("assistant", index));
-                    }
-                }
-                Message::User { content } => {
-                    if content.is_empty() {
-                        return Err(empty_message("user", index));
-                    }
-                }
-            }
+            )));
         }
 
         Ok(())
     }
 
-    /// The output schema's `"title"`, else `"response_schema"`: a name for
-    /// providers that need one beside the JSON Schema (such as OpenAI).
+    /// The output schema's explicit name, else its `"title"`, else
+    /// `"response_schema"`: a name for providers that need one beside the JSON
+    /// Schema (such as OpenAI).
     pub fn output_schema_name(&self) -> Option<String> {
-        self.output_schema.as_ref().map(|schema| {
-            schema
-                .as_object()
-                .and_then(|o| o.get("title"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("response_schema")
-                .to_string()
-        })
+        self.output_schema.as_ref().map(OutputSchema::resolved_name)
     }
 
     /// Returns documents normalized into a message (if any).
     /// Most providers do not accept documents directly as input, so it needs to convert into a
     /// `Message` so that it can be incorporated into `chat_history`.
     pub fn normalized_documents(&self) -> Option<Message> {
-        Self::normalized_documents_from(&self.documents)
-    }
-
-    fn normalized_documents_from(documents: &[Document]) -> Option<Message> {
-        if documents.is_empty() {
-            return None;
-        }
-
-        let content = documents
+        self.documents.first()?;
+        let content = self
+            .documents
             .iter()
             .map(|doc| UserContent::document_text(doc.to_string(), Some(DocumentMediaType::TXT)))
             .collect();
@@ -1471,61 +1595,23 @@ impl CompletionRequest {
 /// message already there takes the documents at its front instead, so the
 /// history keeps alternating roles. Telemetry and the sent request must
 /// agree on this placement.
-pub(crate) fn insert_after_leading_system(chat_history: &mut Vec<Arc<Message>>, message: Message) {
+pub(crate) fn insert_after_leading_system(
+    chat_history: &mut Vec<Arc<Message>>,
+    mut message: Message,
+) {
     let insert_at = chat_history
         .iter()
         .position(|message| !matches!(&**message, Message::System { .. }))
         .unwrap_or(chat_history.len());
-    let joins =
-        |at: &&mut Arc<Message>| matches!(&***at, Message::User { content } if !content.is_empty());
-    match (
-        chat_history
-            .get_mut(insert_at)
-            .filter(joins)
-            .map(Arc::make_mut),
-        message,
-    ) {
-        (Some(Message::User { content }), Message::User { content: documents }) => {
-            content.splice(0..0, documents);
-        }
-        (_, message) => chat_history.insert(insert_at, Arc::new(message)),
+    if let Message::User { content: documents } = &mut message
+        && let Some(first) = chat_history.get_mut(insert_at)
+        && matches!(&**first, Message::User { content } if !content.is_empty())
+        && let Message::User { content } = Arc::make_mut(first)
+    {
+        content.splice(0..0, documents.drain(..));
+    } else {
+        chat_history.insert(insert_at, Arc::new(message));
     }
-}
-
-fn merge_provider_tools_into_additional_params(
-    additional_params: Option<serde_json::Value>,
-    provider_tools: Vec<ProviderToolDefinition>,
-) -> Option<serde_json::Value> {
-    if provider_tools.is_empty() {
-        return additional_params;
-    }
-
-    let mut provider_tools_json = provider_tools
-        .into_iter()
-        .map(|ProviderToolDefinition { kind, mut config }| {
-            // Force the provider tool type from the strongly-typed field.
-            config.insert("type".to_string(), serde_json::Value::String(kind));
-            serde_json::Value::Object(config)
-        })
-        .collect::<Vec<_>>();
-
-    let mut params_map = match additional_params {
-        Some(serde_json::Value::Object(map)) => map,
-        Some(serde_json::Value::Bool(stream)) => {
-            let mut map = serde_json::Map::new();
-            map.insert("stream".to_string(), serde_json::Value::Bool(stream));
-            map
-        }
-        _ => serde_json::Map::new(),
-    };
-
-    let mut merged_tools = match remove_preserving_order(&mut params_map, "tools") {
-        Some(serde_json::Value::Array(existing)) => existing,
-        _ => Vec::new(),
-    };
-    merged_tools.append(&mut provider_tools_json);
-    params_map.insert("tools".to_string(), serde_json::Value::Array(merged_tools));
-    Some(serde_json::Value::Object(params_map))
 }
 
 impl CompletionRequest {
@@ -1556,7 +1642,6 @@ impl CompletionRequest {
     /// A request for `chat_history` as given, with nothing else set.
     fn conversation(chat_history: Vec<Arc<Message>>) -> Self {
         Self {
-            model: None,
             chat_history,
             documents: Vec::new(),
             tools: Vec::new(),
@@ -1578,14 +1663,7 @@ impl CompletionRequest {
     /// ahead of any system message already there.
     pub fn preamble(mut self, preamble: impl Into<String>) -> Self {
         self.chat_history
-            .insert(0, Arc::new(Message::system(preamble.into())));
-        self
-    }
-
-    /// Override the model for this request.
-    pub fn model<S: Into<String>>(mut self, model: impl Into<Option<S>>) -> Self {
-        self.model = model.into().map(Into::into);
-        self.warn_if_shadowed("model", self.model.is_some());
+            .insert(0, Arc::new(Message::system(preamble)));
         self
     }
 
@@ -1629,22 +1707,52 @@ impl CompletionRequest {
     ) -> Self {
         let first = self.tools.is_empty();
         self.tools.extend(tools.into_iter().map(Into::into));
-        self.warn_if_shadowed("tools", first && !self.tools.is_empty());
+        if first {
+            self.warn_if_shadowed("tools");
+        }
         self
     }
 
     /// Add a provider-hosted tool: appended to `additional_params.tools`,
     /// so a later [`Self::additional_params`] with a `tools` key replaces
-    /// it.
+    /// it. If `additional_params` is already an invalid non-null, non-object
+    /// value, or its `tools` are no array, it is preserved unchanged so
+    /// request encoding rejects it rather than silently discarding it.
     pub fn provider_tool(self, tool: ProviderToolDefinition) -> Self {
         self.provider_tools(vec![tool])
     }
 
     /// Add provider-hosted tools in order: appended to
-    /// `additional_params.tools`.
+    /// `additional_params.tools`. If `additional_params` is already an
+    /// invalid non-null, non-object value, it is preserved unchanged so
+    /// request encoding rejects it rather than silently discarding it.
     pub fn provider_tools(mut self, tools: Vec<ProviderToolDefinition>) -> Self {
-        self.additional_params =
-            merge_provider_tools_into_additional_params(self.additional_params.take(), tools);
+        use serde_json::Value;
+        if tools.is_empty() {
+            return self;
+        }
+        let params = self.additional_params.get_or_insert(Value::Null);
+        if params.is_null() {
+            *params = Value::Object(serde_json::Map::new());
+        }
+        let Value::Object(params) = params else {
+            return self;
+        };
+        let malformed = |tools: &Value| !tools.is_array() && !tools.is_null();
+        if params.get("tools").is_some_and(malformed) {
+            return self;
+        }
+        let mut merged = match remove_preserving_order(params, "tools") {
+            Some(Value::Array(existing)) => existing,
+            _ => Vec::new(),
+        };
+        merged.reserve(tools.len());
+        for ProviderToolDefinition { kind, mut config } in tools {
+            // The typed tool kind wins over any configured type.
+            config.insert("type".to_owned(), Value::String(kind));
+            merged.push(Value::Object(config));
+        }
+        params.insert("tools".to_owned(), Value::Array(merged));
         self
     }
 
@@ -1657,19 +1765,7 @@ impl CompletionRequest {
         additional_params: impl Into<Option<serde_json::Value>>,
     ) -> Self {
         let additional_params = additional_params.into();
-        for key in shadowed_typed_fields(
-            additional_params.as_ref(),
-            &[
-                ("temperature", self.temperature.is_some()),
-                ("max_tokens", self.max_tokens.is_some()),
-                ("tool_choice", self.tool_choice.is_some()),
-                ("model", self.model.is_some()),
-                ("tools", !self.tools.is_empty()),
-                ("response_format", self.output_schema.is_some()),
-            ],
-        ) {
-            warn_shadowed(key);
-        }
+        self.warn_shadowed_in(additional_params.as_ref(), None);
         self.additional_params =
             json_utils::merge_params(self.additional_params.take(), additional_params);
         self
@@ -1678,7 +1774,7 @@ impl CompletionRequest {
     /// Set, or with `None` clear, the temperature.
     pub fn temperature(mut self, temperature: impl Into<Option<f64>>) -> Self {
         self.temperature = temperature.into();
-        self.warn_if_shadowed("temperature", self.temperature.is_some());
+        self.warn_if_shadowed("temperature");
         self
     }
 
@@ -1686,23 +1782,24 @@ impl CompletionRequest {
     /// defaults and requirements apply.
     pub fn max_tokens(mut self, max_tokens: impl Into<Option<u64>>) -> Self {
         self.max_tokens = max_tokens.into();
-        self.warn_if_shadowed("max_tokens", self.max_tokens.is_some());
+        self.warn_if_shadowed("max_tokens");
         self
     }
 
     /// Set the tool-selection policy.
     pub fn tool_choice(mut self, tool_choice: ToolChoice) -> Self {
         self.tool_choice = Some(tool_choice);
-        self.warn_if_shadowed("tool_choice", true);
+        self.warn_if_shadowed("tool_choice");
         self
     }
 
     /// Set, or with `None` clear, a native structured-output schema for
-    /// providers that support one. The returned content is not
+    /// providers that support one. Accepts a [`schemars::Schema`], an
+    /// [`OutputSchema`], or an `Option` of either. The returned content is not
     /// deserialized.
-    pub fn output_schema(mut self, schema: impl Into<Option<schemars::Schema>>) -> Self {
-        self.output_schema = schema.into();
-        self.warn_if_shadowed("response_format", self.output_schema.is_some());
+    pub fn output_schema(mut self, schema: impl IntoOutputSchema) -> Self {
+        self.output_schema = schema.into_output_schema();
+        self.warn_if_shadowed("response_format");
         self
     }
 
@@ -1740,67 +1837,14 @@ impl CompletionRequest {
         self
     }
 
-    /// Set the reasoning level or budget in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::reasoning`](GenerationOptions::reasoning) does,
+    crate::__option_setters!(self => self.options);
+
+    /// Set the prompt-cache mode in [`Self::options`](field@Self::options), as
+    /// [`GenerationOptions::cache_mode`](GenerationOptions::cache_mode) does,
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn reasoning(mut self, reasoning: impl Into<Reasoning>) -> Self {
-        self.options = std::mem::take(&mut self.options).reasoning(reasoning);
-        self
-    }
-
-    /// Set the cache retention in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::cache`](GenerationOptions::cache) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn cache(mut self, cache: CacheRetention) -> Self {
-        self.options = std::mem::take(&mut self.options).cache(cache);
-        self
-    }
-
-    /// Set the service tier in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::service_tier`](GenerationOptions::service_tier) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn service_tier(mut self, tier: ServiceTier) -> Self {
-        self.options = std::mem::take(&mut self.options).service_tier(tier);
-        self
-    }
-
-    /// Set the answer verbosity in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::verbosity`](GenerationOptions::verbosity) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn verbosity(mut self, verbosity: Verbosity) -> Self {
-        self.options = std::mem::take(&mut self.options).verbosity(verbosity);
-        self
-    }
-
-    /// Set whether the model may call several tools in one turn in
-    /// [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::parallel_tool_calls`] does, keeping its other
-    /// fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn parallel_tool_calls(mut self, parallel: bool) -> Self {
-        self.options = std::mem::take(&mut self.options).parallel_tool_calls(parallel);
-        self
-    }
-
-    /// Set the nucleus sampling probability mass in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::top_p`](GenerationOptions::top_p) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn top_p(mut self, top_p: f64) -> Self {
-        self.options = std::mem::take(&mut self.options).top_p(top_p);
-        self
-    }
-
-    /// Set the sampling seed in [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::seed`](GenerationOptions::seed) does,
-    /// keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn seed(mut self, seed: u64) -> Self {
-        self.options = std::mem::take(&mut self.options).seed(seed);
+    pub fn cache_mode(mut self, mode: CacheMode) -> Self {
+        self.options = self.options.cache_mode(mode);
         self
     }
 
@@ -1809,56 +1853,32 @@ impl CompletionRequest {
     /// keeping its other fields. See
     /// [`Self::options`](method@Self::options) for the order of calls.
     pub fn stop<S: Into<String>>(mut self, stop: impl IntoIterator<Item = S>) -> Self {
-        self.options = std::mem::take(&mut self.options).stop(stop);
-        self
-    }
-
-    /// Set what happens to an option the wire or model cannot honour in
-    /// [`Self::options`](field@Self::options), as
-    /// [`GenerationOptions::on_unsupported`] does, keeping its other fields. See
-    /// [`Self::options`](method@Self::options) for the order of calls.
-    pub fn on_unsupported(mut self, policy: OnUnsupported) -> Self {
-        self.options = std::mem::take(&mut self.options).on_unsupported(policy);
+        self.options = self.options.stop(stop);
         self
     }
 
     /// Replace the typed per-provider options.
     ///
-    /// Calls apply in order: this replaces every entry, so an entry set by
-    /// an earlier [`Self::provider_option`] is lost, and a later
-    /// [`Self::provider_option`] replaces its provider's entry on top.
+    /// Calls apply in order: this replaces every entry, so a value set by an
+    /// earlier [`Self::opt`] is lost, and a later [`Self::opt`] sets its
+    /// value on top.
+    ///
+    /// ```
+    /// use rig_core::completion::CompletionRequest;
+    /// use rig_core::providers::azure::extension::AzureExt;
+    /// use rig_core::providers::openai::extension as openai;
+    ///
+    /// let request = CompletionRequest::new("hi")
+    ///     .opt(openai::responses::TOP_LOGPROBS, 5)
+    ///     .opt(openai::LOGPROBS.on::<AzureExt>(), true);
+    /// assert!(request.provider_options.contains::<AzureExt>());
+    /// ```
     pub fn provider_options(mut self, options: ProviderOptions) -> Self {
         self.provider_options = options;
         self
     }
 
-    /// Store `options` as the entry of their provider
-    /// ([`ExtensionOptions::Ext`]), replacing that provider's entry and
-    /// keeping every other, as [`ProviderOptions::set`] does. Options that
-    /// do not serialize fail the request's encode.
-    ///
-    /// The entry is always stored under `O::Ext`'s key, the built-in
-    /// provider the options type belongs to. A third-party provider whose
-    /// extension reuses a built-in options type (say `OpenAiOptions` for an
-    /// OpenAI-compatible gateway) must store them with
-    /// [`ProviderOptions::with::<P>`](ProviderOptions::with) instead, or its
-    /// wire never reads them.
-    ///
-    /// ```
-    /// use rig_core::completion::{CompletionRequest, ProviderOptions};
-    /// use rig_core::providers::openrouter::extension::{
-    ///     OpenRouterExt, OpenRouterOptions, ProviderPreferences,
-    /// };
-    ///
-    /// let request = CompletionRequest::new("hi").provider_option(
-    ///     OpenRouterOptions::new().provider(ProviderPreferences::new().allow_fallbacks(false)),
-    /// );
-    /// assert!(request.provider_options.contains::<OpenRouterExt>());
-    /// ```
-    pub fn provider_option<O: ExtensionOptions>(mut self, options: O) -> Self {
-        self.provider_options = std::mem::take(&mut self.provider_options).set(options);
-        self
-    }
+    crate::__provider_option_setters!(self => self.provider_options);
 
     /// The input messages telemetry records: the conversation with the
     /// documents inserted after any leading system messages.
@@ -1870,10 +1890,25 @@ impl CompletionRequest {
         messages
     }
 
-    /// Log a typed field `key` that `additional_params` already overrides.
-    fn warn_if_shadowed(&self, key: &'static str, set: bool) {
-        if !shadowed_typed_fields(self.additional_params.as_ref(), &[(key, set)]).is_empty() {
-            warn_shadowed(key);
+    fn warn_if_shadowed(&self, key: &'static str) {
+        self.warn_shadowed_in(self.additional_params.as_ref(), Some(key));
+    }
+
+    /// Check the changed field, or all fields when setting additional parameters.
+    fn warn_shadowed_in(&self, params: Option<&serde_json::Value>, only: Option<&str>) {
+        let Some(serde_json::Value::Object(params)) = params else {
+            return;
+        };
+        for (key, set) in [
+            ("temperature", self.temperature.is_some()),
+            ("max_tokens", self.max_tokens.is_some()),
+            ("tool_choice", self.tool_choice.is_some()),
+            ("tools", !self.tools.is_empty()),
+            ("response_format", self.output_schema.is_some()),
+        ] {
+            if set && only.is_none_or(|changed| changed == key) && params.contains_key(key) {
+                warn_shadowed(key);
+            }
         }
     }
 }
@@ -1916,24 +1951,6 @@ impl From<Vec<Message>> for CompletionRequest {
     fn from(chat_history: Vec<Message>) -> Self {
         Self::conversation(chat_history.into_iter().map(Arc::new).collect())
     }
-}
-
-/// The passthrough keys that will override a typed field the caller also set.
-/// The override itself is the documented precedence (see
-/// [`CompletionRequest::additional_params`]); naming the collisions
-/// makes an accidental one visible instead of silent.
-pub(crate) fn shadowed_typed_fields<'a>(
-    additional_params: Option<&serde_json::Value>,
-    typed: &[(&'a str, bool)],
-) -> Vec<&'a str> {
-    let Some(serde_json::Value::Object(params)) = additional_params else {
-        return Vec::new();
-    };
-    typed
-        .iter()
-        .filter(|(key, set)| *set && params.contains_key(*key))
-        .map(|(key, _)| *key)
-        .collect()
 }
 
 #[cfg(test)]

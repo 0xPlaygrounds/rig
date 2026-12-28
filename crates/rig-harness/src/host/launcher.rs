@@ -35,6 +35,7 @@ use super::exit::{Exit, ExitReason, reason_from_exit};
 use super::session::leave_session;
 use crate::describe::{Describing, describing};
 use crate::secrets::Secrets;
+use crate::services::RigHome;
 use crate::settings::Settings;
 use rig_core::conversation::Author;
 use rig_ecs::StopTurnsOnExit;
@@ -77,10 +78,10 @@ impl Invoked {
         }
     }
 
-    /// Whether someone sits at the terminal: no `--print` and stdin is a
-    /// terminal. The terminal view runs then, `--print` otherwise.
+    /// Whether input comes from a person, including a window started without a TTY.
     pub fn interactive(&self) -> bool {
-        !self.args.is_headless() && self.terminal
+        !self.args.is_headless()
+            && (self.terminal || self.args.has_flag(rig_harness_protocol::WINDOW_FLAG))
     }
 }
 
@@ -145,9 +146,8 @@ pub struct LauncherPlugin;
 
 impl Plugin for LauncherPlugin {
     fn build(&self, app: &mut App) {
-        if !app.world().contains_resource::<Invoked>() {
-            app.insert_resource(Invoked::from_env());
-        }
+        app.world_mut()
+            .get_resource_or_insert_with(Invoked::from_env);
         if !app.world().contains_resource::<LauncherRun>()
             && let Some(run) = RunDir::from_env()
         {
@@ -157,9 +157,8 @@ impl Plugin for LauncherPlugin {
             app.insert_resource(LauncherRun(run));
         }
         watch_launcher(app);
-        if !app.world().contains_resource::<Secrets>() {
-            app.insert_resource(Secrets::from_env());
-        }
+        app.world_mut()
+            .get_resource_or_insert_with(Secrets::from_env);
         if describing().is_some() {
             app.insert_resource(Describing);
         }
@@ -201,14 +200,13 @@ impl Plugin for LauncherPlugin {
             refuse(app, refusal);
         }
         let world = app.world();
-        let terminal = !world.contains_resource::<Refused>()
+        let front = world.get_resource::<cli::Cli>().and_then(cli::Cli::chosen);
+        if !world.contains_resource::<Refused>()
+            && front.is_some_and(|front| front.terminal)
             && world
                 .get_resource::<Invoked>()
-                .is_some_and(|invoked| invoked.terminal)
-            && world
-                .get_resource::<cli::Cli>()
-                .is_some_and(cli::Cli::terminal);
-        if let (true, Some(run)) = (terminal, world.get_resource::<LauncherRun>())
+                .is_some_and(|args| args.terminal)
+            && let Some(run) = world.get_resource::<LauncherRun>()
             && let Err(failure) = run.0.say_screen()
         {
             warn!("the launcher will not put the terminal back after the agent: {failure}");
@@ -381,9 +379,8 @@ fn say_refusal(why: &str) -> String {
     said
 }
 
-/// Exits a refused run as its exit effect would, without the agent loop,
-/// which stays held until the app is gone.
-fn exit_held(
+/// Exits a refused or unstarted run while the agent loop is held.
+pub(crate) fn exit_held(
     reason: Option<Res<ExitReason>>,
     mut exits: MessageWriter<AppExit>,
     mut exited: Local<bool>,
@@ -400,15 +397,15 @@ fn exit_held(
 struct StartBuildFailure(String);
 
 /// The message on a failed build of `what`, for the model: `summary` (the
-/// reason and the first errors) and where the whole output is. It does not
-/// point at the plugin list, the generated project or rig's source, which
-/// only the user changes.
-pub fn build_failure_message(what: &str, summary: &str) -> String {
+/// reason and the first errors) and where the whole output is, the build
+/// log of `home`. It does not point at the plugin list, the generated
+/// project or rig's source, which only the user changes.
+pub fn build_failure_message(home: &Home, what: &str, summary: &str) -> String {
     format!(
         "Building the agent ({what}) failed; the previous build keeps running.\n\n{}\n\n\
          Whole build output: {}",
         summary.trim(),
-        Home::from_env().build_log().display(),
+        home.build_log().display(),
     )
 }
 
@@ -462,17 +459,18 @@ fn launcher_notice(
 /// Puts the launcher's failed build in the primary agent's conversation,
 /// once the session is restored.
 fn deliver_build_failure(
-    failure: Res<StartBuildFailure>,
+    (failure, home): (Res<StartBuildFailure>, Option<Res<RigHome>>),
     agents: MainAgentQuery,
     mut commands: Commands,
 ) {
     let Some(agent) = main_agent(&agents) else {
         return;
     };
+    let home = RigHome::resolve(home.as_deref());
     inform_build_failure(
         &mut commands,
         agent,
-        build_failure_message("before this start", &failure.0),
+        build_failure_message(&home, "before this start", &failure.0),
     );
     commands.remove_resource::<StartBuildFailure>();
 }

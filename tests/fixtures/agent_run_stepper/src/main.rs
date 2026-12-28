@@ -4,7 +4,7 @@
 //!
 //! This is the seam an ECS schedule or a job system uses when it keeps
 //! `AgentRun` as *the* loop and only owns the IO around it: an erased
-//! [`ModelHandle`] over a local model, a [`ToolSet`] of
+//! `Handle<CompletionRequest>` over a local model, a [`ToolSet`] of
 //! [`DynamicTool`]s pinned into a [`ToolCatalog`], a run built from a
 //! [`RunSpec`], [`prepare_request`] for each `CallModel` step, and tool
 //! dispatch by name for each `CallTools` step. Exits non-zero on any
@@ -21,9 +21,11 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use rig_agent::run::{AgentRun, AgentRunStep, ModelTurn, PendingToolCall, RunSpec, prepare_request};
+use rig_agent::run::{
+    AgentRun, AgentRunStep, ModelTurn, PendingToolCall, PreparedRequest, RunSpec, prepare_request,
+};
 use rig_agent::tool::{ToolCatalog, ToolSet};
-use rig_agent::handlers::{Handlers, ModelHandle};
+use rig_agent::handlers::{Handle, Handlers};
 use rig_core::completion::{
     AssistantContent, CompletionRequest, CompletionResponse, ModelRef, Usage,
 };
@@ -59,8 +61,8 @@ struct Scripted {
 impl Transport<MockScript> for Scripted {
     fn send(&self, request: CompletionRequest, exchange: Exchange) -> Opening<MockFrame> {
         if exchange.mode == Mode::Streaming {
-            return Opening::failed(ProviderError::Provider(
-                "fixture drives unary completions only".to_string(),
+            return Opening::failed(ProviderError::request(
+                "fixture drives unary completions only",
             ));
         }
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -126,12 +128,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             Model::new(MockScript::new("fixture"), Scripted::default()),
         ),
     )?;
-    let model: ModelHandle = handlers.handle(&HandlerKey::from("model"))?;
+    let model: Handle<CompletionRequest> = handlers.handle(&HandlerKey::from("model"))?;
     assert_eq!(model.label().as_str(), "fixture");
 
     // 2. An erased tool set, pinned into a catalog for the turn.
     let mut tools = ToolSet::default();
-    tools.add_dynamic_tool(add_tool());
+    tools.add_tool(add_tool());
     let catalog: ToolCatalog = tools.catalog();
     assert_eq!(catalog.names().collect::<Vec<_>>(), ["add"]);
 
@@ -153,27 +155,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 history,
                 turn,
             } => {
-                let prepared = prepare_request(
+                let PreparedRequest {
+                    request, policy, ..
+                } = prepare_request(
                     &spec,
                     &model.capabilities(),
+                    prompt,
                     &history,
-                    catalog.definitions().to_vec(),
+                    catalog.definitions(),
                     run.output_tool_name(),
                     None,
                 )?;
-                run.advertise_tools(turn, prepared.tools.clone());
-                let policy = prepared.policy.clone();
-                let request = prepared
-                    .apply(CompletionRequest::new(prompt));
+                run.advertise_tools(turn, request.tools.clone());
                 let response = block_on(model.call(request))?;
                 model_calls += 1;
-                run.model_response(ModelTurn::new(
-                    response.head(),
-                    response.choice,
-                    response.usage,
-                    policy,
-                    response.raw,
-                ))?;
+                run.model_response(ModelTurn::from_response(response, policy))?;
             }
             AgentRunStep::CallTools { calls } => {
                 for call in calls {

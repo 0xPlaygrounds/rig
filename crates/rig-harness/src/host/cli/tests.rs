@@ -51,6 +51,25 @@ fn options_no_plugin_takes_are_refused_and_the_rest_listed() {
 }
 
 #[test]
+fn a_disabled_flag_leaves_the_front_flag_but_does_not_reselect_the_front() {
+    use bevy_ecs::entity_disabling::Disabled;
+
+    let mut app = app(&["--json"], false);
+    let order = super::Declared::next(app.world_mut());
+    let flag = app
+        .world_mut()
+        .spawn((order, Flag::new("json", "Select a format").value("FORMAT")))
+        .id();
+    assert!(app.runs_front("json"));
+    // Standalone flags precede front flags, even if declared last.
+    assert!(refusal(&mut app).is_some_and(|why| why.contains("FORMAT")));
+    app.world_mut().entity_mut(flag).insert(Disabled);
+    app.add_front(Front::new("late").on_flag("json", "A competing front"));
+    assert_eq!(refusal(&mut app), None);
+    assert!(app.runs_front("json"));
+}
+
+#[test]
 fn a_terminal_no_front_takes_and_two_fronts_given_are_refused() {
     let mut bare = App::new();
     bare.insert_resource(Invoked {

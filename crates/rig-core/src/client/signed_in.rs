@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use crate::catalog::{Catalog, ModelFacts, ModelSpec};
 use crate::completion::UnsupportedOption;
-use crate::effect::{EffectKind, HandlerDescriptor, family};
+use crate::effect::{EffectKind, HandlerDescriptor};
 use crate::error::{ErrorKind, ErrorReport, ProviderError};
 use crate::http_client::DynHttpClient;
 use crate::operation::Completion;
-use crate::providers::internal::auth::{AuthContext, AuthError};
+use crate::providers::auth::{AuthContext, AuthError};
 use crate::providers::registry::{ConnectError, ConnectOptions, ProviderConfig};
 use crate::providers::{chatgpt, copilot};
 use crate::serve::adapters::ModelAdapter;
@@ -57,12 +57,13 @@ impl CredentialSource for copilot::auth::Authenticator {
 ///
 /// ```no_run
 /// use rig_core::catalog::Catalog;
-/// use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator, DeviceCodeHandler, FileTokenStore};
+/// use rig_core::providers::auth::{DeviceCodeHandler, FileTokenStore};
+/// use rig_core::providers::chatgpt::auth::{AuthSource, Authenticator};
 /// use rig_core::client::signed_in::SignedInModel;
 /// use rig_core::serve::ErasedHandler;
 ///
 /// # fn run(http: rig_core::http_client::DynHttpClient) -> Result<(), Box<dyn std::error::Error>> {
-/// let spec = Catalog::builtin().resolve("chatgpt/gpt-6.1-sol")?.spec.clone();
+/// let spec = Catalog::builtin().resolve("chatgpt/gpt-6.2-sol")?.spec.clone();
 /// let auth = Authenticator::new(AuthSource::OAuth, FileTokenStore::new("/path/to/credentials"), DeviceCodeHandler::default(), false);
 /// let handler = ErasedHandler::new(SignedInModel::new(spec, auth, http)?);
 /// # let _ = handler;
@@ -162,8 +163,6 @@ pub fn failed_sign_in(error: AuthError) -> ErrorReport {
 }
 
 impl<A: CredentialSource> Serve for SignedInModel<A> {
-    type Family = family::Completion;
-
     fn descriptor(&self) -> HandlerDescriptor {
         self.unsigned.descriptor()
     }

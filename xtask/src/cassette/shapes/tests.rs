@@ -70,14 +70,14 @@ fn a_reply_skeleton_keeps_discriminator_values() {
     );
 }
 
-fn root(object: &str) -> Facts {
-    Facts::from([Fact {
+fn root(object: &str) -> BTreeSet<Fact> {
+    BTreeSet::from([Fact {
         path: "$".to_owned(),
         object: object.to_owned(),
     }])
 }
 
-fn texts(facts: &Facts) -> Vec<String> {
+fn texts(facts: &BTreeSet<Fact>) -> Vec<String> {
     facts.iter().map(ToString::to_string).collect()
 }
 

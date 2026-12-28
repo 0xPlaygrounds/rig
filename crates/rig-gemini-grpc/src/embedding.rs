@@ -15,9 +15,9 @@ pub use rig_core::providers::gemini::embedding::{EMBEDDING_001, EMBEDDING_004};
 
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::embeddings;
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::{EncodeError, ProviderError, ResponseFault};
 use rig_core::operation::Embedding;
-use rig_core::wire::{Capabilities, Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Capabilities, Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
 
 use super::GeminiGrpc;
 use super::proto::{self, EmbedContentRequest};
@@ -50,15 +50,12 @@ impl Embeddings {
 
 impl Wire for Embeddings {
     type Op = Embedding;
-    type Payload = Vec<(String, EmbedContentRequest)>;
-    type Frame = (String, proto::EmbedContentResponse);
-    type Event = (String, proto::EmbedContentResponse);
-    type Decoder<'id> = EmbeddingsDecoder;
-    type Reassembler = rig_core::wire::document::Unreassembled;
+    type Payload = Vec<EmbedContentRequest>;
+    type Frame = Vec<proto::EmbedContentResponse>;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::completion::PROVIDER_NAME)
-            .model(self.model.as_str())
+            .model(rig_core::providers::gemini::bare_model(&self.model))
             .capabilities(Capabilities::embedding(100, self.ndims))
     }
 
@@ -66,104 +63,97 @@ impl Wire for Embeddings {
         &self,
         texts: Vec<String>,
         _mode: Mode,
-    ) -> Result<Vec<(String, EmbedContentRequest)>, EncodeError> {
+    ) -> Result<Vec<EmbedContentRequest>, EncodeError> {
+        let width = i32::try_from(self.ndims).map_err(|_| {
+            EncodeError::request(format!(
+                "embedding width {} does not fit the request's i32 field",
+                self.ndims
+            ))
+        })?;
+        let model = format!(
+            "models/{}",
+            rig_core::providers::gemini::model_id(&self.model)?
+        );
         Ok(texts
             .into_iter()
-            .map(|text| {
-                let request = EmbedContentRequest {
-                    model: format!("models/{}", self.model),
-                    content: Some(proto::Content {
-                        parts: vec![proto::Part {
-                            data: Some(proto::part::Data::Text(text.clone())),
-                            ..proto::Part::default()
-                        }],
-                        role: String::new(),
-                    }),
-                    task_type: None,
-                    title: None,
-                    output_dimensionality: Some(self.ndims as i32),
-                };
-                (text, request)
+            .map(|text| EmbedContentRequest {
+                model: model.clone(),
+                content: Some(proto::Content {
+                    parts: vec![proto::Part {
+                        data: Some(proto::part::Data::Text(text)),
+                        ..proto::Part::default()
+                    }],
+                    role: String::new(),
+                }),
+                task_type: None,
+                title: None,
+                output_dimensionality: Some(width),
             })
             .collect())
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        EmbeddingsDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(EmbeddingsDecoder)
     }
 }
 
 impl Transport<Embeddings> for GeminiGrpc {
     fn send(
         &self,
-        requests: Vec<(String, EmbedContentRequest)>,
+        requests: Vec<EmbedContentRequest>,
         _exchange: Exchange,
-    ) -> Opening<(String, proto::EmbedContentResponse)> {
+    ) -> Opening<Vec<proto::EmbedContentResponse>> {
         let mut client = self.grpc_client();
         // Sequential calls, each completed inside the send so they run under
         // the attempt's span; the first RPC error ends the batch.
         Opening::new(async move {
-            let mut frames = Vec::with_capacity(requests.len());
-            for (text, request) in requests {
+            let mut responses = Vec::with_capacity(requests.len());
+            for request in requests {
                 match client.embed_content(request).await {
-                    Ok(response) => frames.push(Ok((text, response.into_inner()))),
+                    Ok(response) => responses.push(response.into_inner()),
                     Err(status) => {
-                        frames.push(Err(super::completion::rpc_error(&status)));
-                        break;
+                        return Ok(Opened::failed(super::completion::rpc_error(&status)));
                     }
                 }
             }
-            Ok(Opened::new(futures::stream::iter(frames)))
+            Ok(Opened::once(Ok(responses)))
         })
     }
 }
 
-/// Collects every text's vector into one response.
+/// Decodes one batch's gRPC replies into an embedding response.
 #[derive(Default)]
-pub struct EmbeddingsDecoder {
-    embeddings: Vec<embeddings::Embedding>,
-    failure: Option<ProviderError>,
-}
+pub struct EmbeddingsDecoder;
 
-impl<'id> Decoder<'id, Embedding, (String, proto::EmbedContentResponse)> for EmbeddingsDecoder {
-    type Event = (String, proto::EmbedContentResponse);
+impl Decoder<Embedding, Vec<proto::EmbedContentResponse>> for EmbeddingsDecoder {
+    type Event = Vec<proto::EmbedContentResponse>;
 
     fn classify(
         &self,
-        frame: (String, proto::EmbedContentResponse),
-    ) -> WireEvent<(String, proto::EmbedContentResponse)> {
-        WireEvent::Known(frame)
+        responses: Vec<proto::EmbedContentResponse>,
+    ) -> WireEvent<Vec<proto::EmbedContentResponse>> {
+        WireEvent::Known(responses)
     }
 
     fn decode(
         &mut self,
-        (document, response): Self::Event,
-        _out: Out<'id, Embedding>,
+        responses: Self::Event,
+        out: Out<'_, Embedding>,
     ) -> Result<Flow, ProviderError> {
-        match response.embedding {
-            Some(embedding) => self.embeddings.push(embeddings::Embedding {
-                document,
-                vec: embedding.values.into_iter().map(f64::from).collect(),
-            }),
-            None => {
-                self.failure.get_or_insert(ProviderError::Response(
-                    "No embedding in response".to_string(),
-                ));
-            }
-        }
-        Ok(Flow::More)
-    }
-
-    /// The transport sends every text before its frames end, so the batch
-    /// ends there.
-    fn eof(&mut self, out: Out<'id, Embedding>) -> Result<Flow, ProviderError> {
-        if let Some(error) = self.failure.take() {
-            return Err(error);
-        }
+        let vectors = responses
+            .into_iter()
+            .map(|response| {
+                let embedding = response
+                    .embedding
+                    .ok_or_else(|| ResponseFault::Missing.because("No embedding in response"))?;
+                Ok(embedding.values.into_iter().map(f64::from).collect())
+            })
+            .collect::<Result<Vec<_>, ProviderError>>()?;
         // gRPC: the native answers are prost messages, not JSON, and
         // `EmbedContent` reports no usage or response id; `raw` stays `Null`.
-        Ok(out.end(embeddings::EmbeddingResponse::new(std::mem::take(
-            &mut self.embeddings,
-        ))))
+        Ok(out.end(embeddings::EmbeddingResponse::from_vectors(vectors)))
     }
 }
+
+#[cfg(test)]
+mod tests;

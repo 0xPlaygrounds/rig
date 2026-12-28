@@ -9,18 +9,19 @@
 //! assert!(matches!(decision, BeforeServe::Deny(_)));
 //! ```
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    effect::{Answered, EffectId, EffectKind, HandlerDescriptor, family},
+    effect::{Answered, EffectId, EffectKind},
     error::{ErrorKind, ErrorReport},
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
 
-use super::{Dispatch, ErasedHandler, Reply, Serve, stream_truncated};
+use super::handler::terminal_outcome;
+use super::{Dispatch, ErasedHandler, Reply};
 use crate::streaming::Relayed;
 
 /// What a layer decides about a dispatch before the handler sees it.
@@ -39,9 +40,13 @@ pub enum BeforeServe {
 }
 
 impl BeforeServe {
-    /// A denial by policy: `ErrorKind::Denied`, never retryable.
+    /// A denial by policy: an `ErrorKind::Denied` refusal, never retryable.
     pub fn deny(reason: impl Into<String>) -> Self {
-        Self::Deny(ErrorReport::new(ErrorKind::Denied, reason).with_retryable(false))
+        Self::Deny(
+            ErrorReport::new(ErrorKind::Denied, reason)
+                .refused()
+                .with_retryable(false),
+        )
     }
 }
 
@@ -62,6 +67,15 @@ pub enum AfterServe {
     Replace(Result<Answered, ErrorReport>),
 }
 
+impl AfterServe {
+    fn apply(self, original: Result<Answered, ErrorReport>) -> Result<Answered, ErrorReport> {
+        match self {
+            Self::Keep => original,
+            Self::Replace(replacement) => replacement,
+        }
+    }
+}
+
 /// Host policy before a handler and after its first answer. A suspended
 /// verdict keeps execution in flight; driver cancellation drops its future.
 /// Streamed verdict futures are polled on the stream consumer's thread.
@@ -70,166 +84,109 @@ pub trait Intercept: WasmCompatSend + WasmCompatSync + 'static {
     /// The layer's name, as the log records it.
     fn name(&self) -> String;
 
-    /// Before the handler: the dispatch as it will be served, or not.
+    /// Before the handler: the dispatch as it will be served, or not. By
+    /// default it proceeds.
     fn before(
         &self,
-        id: EffectId,
-        kind: &EffectKind,
-    ) -> impl Future<Output = BeforeServe> + WasmCompatSend;
+        _id: EffectId,
+        _kind: &EffectKind,
+    ) -> impl Future<Output = BeforeServe> + WasmCompatSend {
+        async { BeforeServe::Proceed }
+    }
 
     /// After the handler: the answer as the consumer will receive it. For a
     /// streaming dispatch `outcome` is the fold of the events (the
-    /// completion the record stores).
+    /// completion the record stores). By default the answer is kept.
     fn after(
         &self,
-        id: EffectId,
-        kind: &EffectKind,
-        outcome: &Result<Answered, ErrorReport>,
-    ) -> impl Future<Output = AfterServe> + WasmCompatSend;
-}
-
-/// A handler wrapped in a policy: a [`Serve`] like any other, registered
-/// under the inner handler's descriptor (with the layer's name added,
-/// outermost first). Built with [`ErasedHandler::layered`].
-pub struct Layer<I: Intercept> {
-    inner: ErasedHandler,
-    intercept: Arc<I>,
-}
-
-impl<I: Intercept> Layer<I> {
-    /// `intercept` around `inner`.
-    pub(crate) fn new(inner: ErasedHandler, intercept: I) -> Self {
-        Self {
-            inner,
-            intercept: Arc::new(intercept),
-        }
-    }
-
-    fn internal(&self, message: String) -> ErrorReport {
-        ErrorReport::new(
-            ErrorKind::Internal,
-            format!("layer `{}`: {message}", self.intercept.name()),
-        )
-        .with_retryable(false)
+        _id: EffectId,
+        _kind: &EffectKind,
+        _outcome: &Result<Answered, ErrorReport>,
+    ) -> impl Future<Output = AfterServe> + WasmCompatSend {
+        async { AfterServe::Keep }
     }
 }
 
-impl<I: Intercept> Serve for Layer<I> {
-    type Family = family::Dynamic;
+/// A layer controls delivery, not routing or scheduling. The wrapped
+/// handler remains the authority for its key, footprint and option checks.
+pub(super) struct Layer<P> {
+    pub(super) inner: ErasedHandler,
+    pub(super) policy: P,
+}
 
-    fn descriptor(&self) -> HandlerDescriptor {
-        let mut descriptor = self.inner.descriptor();
-        descriptor.layers.insert(0, self.intercept.name());
-        descriptor
+pub(super) trait Around: WasmCompatSend + WasmCompatSync + 'static {
+    fn layer_name(&self) -> String;
+    fn around(
+        &self,
+        inner: &ErasedHandler,
+        kind: EffectKind,
+        dispatch: Dispatch,
+    ) -> impl Future<Output = Reply> + WasmCompatSend;
+}
+
+/// The report of a layer that broke its contract.
+fn internal(intercept: &impl Intercept, message: String) -> ErrorReport {
+    let message = format!("layer `{}`: {message}", intercept.name());
+    ErrorReport::new(ErrorKind::Internal, message).with_retryable(false)
+}
+
+impl<I: Intercept> Around for Arc<I> {
+    fn layer_name(&self) -> String {
+        self.name()
     }
 
-    fn key(&self) -> crate::effect::HandlerKey {
-        self.inner.key().clone()
-    }
-
-    fn footprint(&self, kind: &EffectKind) -> Option<crate::tool::Touches> {
-        self.inner.footprint(kind)
-    }
-
-    fn check(&self, kind: &EffectKind) -> Vec<crate::completion::UnsupportedOption> {
-        self.inner.check(kind)
-    }
-
-    async fn serve(&self, kind: EffectKind, mut dispatch: Dispatch) -> Reply {
+    async fn around(
+        &self,
+        inner: &ErasedHandler,
+        kind: EffectKind,
+        mut dispatch: Dispatch,
+    ) -> Reply {
         let id = dispatch.id();
-        let name = self.intercept.name();
-        let kind = match self.intercept.before(id, &kind).await {
+        let kind = match self.before(id, &kind).await {
             BeforeServe::Proceed => kind,
+            BeforeServe::Deny(report) => {
+                dispatch.discard();
+                return Reply::Outcome(Err(report));
+            }
             BeforeServe::Patch(patched) => {
-                if patched.family() != kind.family() {
-                    dispatch.discard(&name);
-                    return Reply::Outcome(Err(self.internal(format!(
-                        "patched a {} effect into a {} effect; a layer never changes the family",
-                        kind.family(),
-                        patched.family()
-                    ))));
-                }
-                if let (
-                    EffectKind::ToolCall { name: original, .. },
-                    EffectKind::ToolCall {
-                        name: replacement, ..
-                    },
-                ) = (&kind, &patched)
-                    && original != replacement
-                {
-                    dispatch.discard(&name);
-                    return Reply::Outcome(Err(self.internal(format!(
-                        "patched tool target `{original}` into `{replacement}`; a layer never changes the bound tool"
-                    ))));
+                if let Some(why) = kind.refuses_patch(&patched) {
+                    dispatch.discard();
+                    return Reply::Outcome(Err(internal(self.as_ref(), why)));
                 }
                 dispatch.patched(&patched);
                 patched
             }
-            BeforeServe::Deny(report) => {
-                dispatch.discard(&name);
-                return Reply::Outcome(Err(report));
-            }
         };
-        if !dispatch.is_stream() {
-            let folded = Arc::new(Mutex::new(None));
-            let inner = dispatch.inner(Some(folded.clone()));
-            let outcome = self
-                .inner
-                .handle(kind.clone(), inner)
-                .await
-                .folded_outcome(Some(folded))
-                .await;
-            return Reply::Outcome(match self.intercept.after(id, &kind, &outcome).await {
-                AfterServe::Keep => outcome,
-                AfterServe::Replace(replacement) => replacement,
-            });
+        let streaming = dispatch.is_stream();
+        let reply = inner.handle(kind.clone(), dispatch.inner()).await;
+        if !streaming {
+            let outcome = reply.into_outcome().await;
+            return Reply::Outcome(self.after(id, &kind, &outcome).await.apply(outcome));
         }
-        let folded = Arc::new(Mutex::new(None));
-        let inner = dispatch.inner(Some(folded.clone()));
-        let stream = self
-            .inner
-            .handle(kind.clone(), inner)
-            .await
-            .into_stream()
-            .fuse();
-        let intercept = self.intercept.clone();
+        let stream = reply.into_stream().fuse();
+        let intercept = Arc::clone(self);
         Reply::Stream(Box::pin(futures::stream::unfold(
-            (stream, intercept, kind, folded, false),
-            move |(mut stream, intercept, kind, folded, mut decided)| async move {
+            (stream, intercept, kind, false),
+            move |(mut stream, intercept, kind, mut decided)| async move {
                 let item = stream.next().await;
-                if decided && item.is_none() {
-                    return None;
-                }
-                let outcome = if decided {
-                    None
-                } else {
-                    folded
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take()
-                };
+                let outcome = terminal_outcome(item.as_ref(), decided);
                 let item = if let Some(outcome) = outcome {
                     decided = true;
-                    match intercept.after(id, &kind, &outcome).await {
-                        AfterServe::Keep => item.unwrap_or_else(|| Err(stream_truncated())),
-                        AfterServe::Replace(Err(report)) => Err(report),
-                        AfterServe::Replace(Ok(Answered::Completion(response))) => {
-                            Ok(Relayed::Done(response))
-                        }
-                        AfterServe::Replace(Ok(other)) => Err(ErrorReport::new(
-                            ErrorKind::Internal,
+                    match intercept.after(id, &kind, &outcome).await.apply(outcome) {
+                        Err(report) => Err(report),
+                        Ok(Answered::Completion(response)) => Ok(Relayed::Done(response)),
+                        Ok(other) => Err(internal(
+                            &*intercept,
                             format!(
-                                "layer `{}`: replaced a streamed completion with a {} outcome",
-                                intercept.name(),
+                                "replaced a streamed completion with a {} outcome",
                                 other.family()
                             ),
-                        )
-                        .with_retryable(false)),
+                        )),
                     }
                 } else {
                     item?
                 };
-                Some((item, (stream, intercept, kind, folded, decided)))
+                Some((item, (stream, intercept, kind, decided)))
             },
         )))
     }

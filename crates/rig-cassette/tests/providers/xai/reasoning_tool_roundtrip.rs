@@ -1,38 +1,21 @@
 //! xAI reasoning tool roundtrip tests.
-//!
-//! Run only these cases with:
-//! `cargo test -p rig-cassette --test integration xai::reasoning_tool_roundtrip::streaming -- --ignored --nocapture`
 
-use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-
-use rig::completion::Message;
 use rig::providers::xai;
 
 use super::support::with_xai_cassette;
-use crate::reasoning::{self, WeatherTool};
+use crate::smoke_suites::{run_reasoning_tool_nonstreaming, store_false};
 
 #[tokio::test]
 async fn nonstreaming() {
-    with_xai_cassette(
-        "reasoning_tool_roundtrip/nonstreaming",
-        |client| async move {
-            let call_count = Arc::new(AtomicUsize::new(0));
-            let agent = rig::AgentBuilder::new(client.completion(xai::GROK_3_MINI))
-                .preamble(reasoning::TOOL_SYSTEM_PROMPT)
+    with_xai_cassette("reasoning_tool_roundtrip/nonstreaming", |c| async move {
+        run_reasoning_tool_nonstreaming(
+            rig::AgentBuilder::new(c.completion(xai::GROK_3_MINI))
                 .max_tokens(4096)
-                .tool(WeatherTool::new(call_count.clone()))
-                .additional_params(serde_json::json!({ "store": false }))
-                .default_max_turns(2)
-                .build();
-
-            let result = agent
-                .chat(reasoning::TOOL_USER_PROMPT, &mut Vec::<Message>::new())
-                .await
-                .expect("[xai] Non-streaming chat failed - likely 400 from dropped reasoning");
-
-            reasoning::assert_nonstreaming_universal(&result.output(), &call_count, "xai");
-        },
-    )
+                .additional_params(store_false())
+                .max_turns(2),
+            "xai",
+        )
+        .await;
+    })
     .await;
 }

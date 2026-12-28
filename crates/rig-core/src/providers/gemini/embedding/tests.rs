@@ -1,6 +1,7 @@
 use super::*;
 use crate::providers::gemini::{GeminiConfig, PROVIDER_NAME};
 use crate::wire::WireFrame;
+use serde_json::Value;
 
 #[test]
 fn test_embedding_values_deserializes_without_empty_values_field() {
@@ -44,18 +45,19 @@ impl crate::driver::Transport<Embeddings> for BatchSizes {
 
 /// `batchEmbedContents` takes at most 100 texts, so the builder splits 101.
 #[tokio::test]
-async fn the_builder_sends_at_most_100_texts_per_batch() {
+async fn the_batch_sends_at_most_100_texts_per_batch() {
     let sizes = BatchSizes::default();
     let model = crate::driver::Model::new(
-        GeminiConfig::new("test-key").embedding(EMBEDDING_001, Some(1)),
+        Embeddings::new(GeminiConfig::new("test-key"), EMBEDDING_001, Some(1)),
         sizes.clone(),
     );
-    let embedded = crate::embeddings::EmbeddingsBuilder::new(model)
-        .documents((0..101).map(|n| format!("text {n}")).collect::<Vec<_>>())
-        .expect("the texts embed")
-        .build()
-        .await
-        .expect("every batch answers");
+    let embedded = crate::embeddings::EmbeddingBatch::new(
+        (0..101).map(|n| format!("text {n}")).collect::<Vec<_>>(),
+    )
+    .expect("the texts embed")
+    .embed(model)
+    .await
+    .expect("every batch answers");
 
     assert_eq!(embedded.len(), 101);
     let mut sizes = sizes.0.lock().expect("sizes").clone();
@@ -83,8 +85,7 @@ fn recorded_documents() -> Vec<String> {
 
 #[test]
 fn the_batch_request_is_the_recorded_one() {
-    let encoded = GeminiConfig::new("test-key")
-        .embedding(EMBEDDING_001, None)
+    let encoded = Embeddings::new(GeminiConfig::new("test-key"), EMBEDDING_001, None)
         .encode(
             vec!["Hello, world!".to_owned(), "Goodbye, world!".to_owned()],
             Mode::Unary,
@@ -109,7 +110,7 @@ fn the_batch_request_is_the_recorded_one() {
 
 #[test]
 fn a_recorded_reply_folds_into_the_batchs_vectors_in_input_order() {
-    let wire = GeminiConfig::new("test-key").embedding(EMBEDDING_001, Some(256));
+    let wire = Embeddings::new(GeminiConfig::new("test-key"), EMBEDDING_001, Some(256));
     let documents = recorded_documents();
     let response = crate::test_utils::decode_reply(
         &wire,

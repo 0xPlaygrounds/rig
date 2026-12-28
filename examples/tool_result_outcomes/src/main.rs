@@ -18,7 +18,7 @@
 
 use anyhow::{Result, bail};
 use rig::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, OutcomeAction, OutcomeEvent,
+    AgentHook, CompletionCallEvent, HookAction, HookContext, OutcomeAction, OutcomeEvent,
     RequestPatch,
 };
 use rig::message::ToolChoice;
@@ -148,11 +148,8 @@ impl AgentHook for ForceSystemProbeOnFirstTurn {
         &self,
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        match system_probe_patch(event.turn) {
-            Some(patch) => CompletionCallAction::patch(patch),
-            None => CompletionCallAction::continue_run(),
-        }
+    ) -> HookAction<RequestPatch> {
+        system_probe_patch(event.turn).map_or(HookAction::Continue, HookAction::Apply)
     }
 }
 
@@ -201,10 +198,10 @@ impl AgentHook for FailureRecorder {
             event.tool_result(),
             event.tool_context(),
         ) else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         let Some(record) = failure_record(call_id, tool_name, result, tool_context) else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         println!(
             "[recorder] {} {} failed: kind={}, code={}, resource={}",
@@ -216,7 +213,7 @@ impl AgentHook for FailureRecorder {
         );
         ctx.scratchpad()
             .update(|ledger: &mut FailureLedger| ledger.0.push(record));
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
 }
 
@@ -252,9 +249,9 @@ fn policy_action(ledger: Option<&FailureLedger>, call_id: &rig::message::CallId)
         Some(PolicyDecision::Fatal(reason)) => OutcomeAction::stop(reason),
         Some(PolicyDecision::Recoverable) => {
             println!("[policy] recoverable failure; returning feedback to the model");
-            OutcomeAction::proceed()
+            OutcomeAction::Proceed
         }
-        None => OutcomeAction::proceed(),
+        None => OutcomeAction::Proceed,
     }
 }
 
@@ -263,10 +260,10 @@ struct FatalFailurePolicy;
 impl AgentHook for FatalFailurePolicy {
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let (Some(call_id), Some(result)) = (event.call_id, event.tool_result()) else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         if result.error().is_none() {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         }
 
         let ledger = ctx.scratchpad().get::<FailureLedger>();
@@ -344,7 +341,7 @@ mod tests {
     }
 
     async fn structured_failure(operation: Operation) -> (ToolResult, ToolContext) {
-        let tools = ToolSet::from_tools(vec![SystemProbe]);
+        let tools = ToolSet::from_iter([SystemProbe]);
         let mut context = ToolContext::new();
         let args = serde_json::json!({ "operation": operation }).to_string();
         let result = tools.execute(SystemProbe::NAME, args, &mut context).await;

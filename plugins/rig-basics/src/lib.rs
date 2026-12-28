@@ -3,29 +3,36 @@
 //! Every module holds one group of rig's plugins, each named in
 //! `settings.toml` by the path of the module that defines it, its only
 //! path: [`prompt`], [`agents_md`], [`skills`], [`models`], [`login`],
-//! [`sessions`], [`compaction`], [`telemetry`], [`activity`],
-//! [`coding_tools`], [`redact`], [`reload`], [`print`](mod@print), [`helpers`],
-//! [`budget`], [`subagents`] and [`welcome`].
-//! [`approval`], [`preview`] and [`session_picker`] are the
-//! services only some plugins add.
+//! [`sessions`], [`agent_picker`], [`compaction`], [`telemetry`],
+//! [`activity`], [`coding_tools`], [`redact`], [`approval`], [`preview`],
+//! [`reload`], [`print`](mod@print), [`budget`], [`fast`], [`subagents`],
+//! [`multiplexer`], [`orchestrator`] and [`welcome`]. [`session_picker`] is a service only some plugins add,
+//! and [`external_session`] holds the types a plugin shares with an external
+//! session front.
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 
 use rig_ecs::agent::Notice;
-use rig_harness::commands::{AppCommandsExt, NoArgs, SlashCommand};
+use rig_ecs::commands::{AppCommandsExt, NoArgs, SlashCommand};
 use rig_harness::host::exit::{Exit, ExitReason};
 use unicode_width::UnicodeWidthStr;
 
 pub mod activity;
+pub mod agent_picker;
 pub mod agents_md;
 pub mod approval;
 pub mod budget;
 pub mod coding_tools;
 pub mod compaction;
-pub mod helpers;
+pub mod external_session;
+pub mod fast;
 pub mod login;
 pub mod models;
+#[cfg(feature = "tui")]
+pub mod multiplexer;
+#[cfg(feature = "tui")]
+pub mod orchestrator;
 pub mod preview;
 pub mod print;
 pub mod prompt;
@@ -76,5 +83,7 @@ fn quit(In(_): In<NoArgs>, mut commands: Commands) {
     commands.trigger(Exit(ExitReason::Quit));
 }
 
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;

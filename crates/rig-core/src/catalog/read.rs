@@ -2,18 +2,14 @@
 //! which reports every mistake with its path, and a lenient one for
 //! models.dev's `api.json`, which skips what it cannot use and says so.
 
-use std::fmt;
-
+use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::lookup::{self, closest_name};
+use super::lookup::{self, closest_name, did_you_mean};
 use super::row::{Row, known_fields};
-use super::{Catalog, CatalogError, KEYS, vendor_of};
+use super::{Catalog, KEYS, vendor_of};
 use crate::providers::registry::{Format, ProviderId};
-
-/// Object entries in file order, borrowing each value's JSON text.
-type Entries<'a> = indexmap::IndexMap<String, &'a RawValue>;
 
 /// The row keys a model the base catalog does not list must set, since an
 /// absent one reads as "the model does not": reason, call tools, or read
@@ -22,24 +18,30 @@ const NEW_MODEL_NEEDS: [&str; 3] = ["reasoning", "tool_call", "modalities"];
 
 /// Every mistake [`Catalog::from_overrides`] found, in file order.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the catalog override file has {}", listed(.0))]
 pub struct OverrideErrors(pub Vec<OverrideError>);
 
-impl fmt::Display for OverrideErrors {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the catalog override file has ")?;
-        match self.0.as_slice() {
-            [one] => write!(f, "an error: {one}"),
-            errors => {
-                write!(f, "{} errors:", errors.len())?;
-                errors.iter().try_for_each(|error| write!(f, "\n  {error}"))
-            }
-        }
+impl OverrideErrors {
+    fn push(&mut self, path: String, kind: OverrideErrorKind) {
+        self.0.push(OverrideError { path, kind });
+    }
+}
+
+fn listed(errors: &[OverrideError]) -> String {
+    match errors {
+        [one] => format!("an error: {one}"),
+        errors => errors
+            .iter()
+            .fold(format!("{} errors:", errors.len()), |all, error| {
+                format!("{all}\n  {error}")
+            }),
     }
 }
 
 /// One mistake in an override file.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("{}{kind}", if path.is_empty() { String::new() } else { format!("`{path}`: ") })]
 pub struct OverrideError {
     /// Where it is: the keys leading to it, joined by `.`
     /// (`antropic`, `anthropic.models.claude-opus-5-5.limits`). Empty for
@@ -51,15 +53,17 @@ pub struct OverrideError {
 
 /// What is wrong at an [`OverrideError`]'s path.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OverrideErrorKind {
     /// A provider key that is neither a rig vendor nor a models.dev key for
     /// one, with the closest that is.
+    #[error("unknown vendor{}", did_you_mean(suggestion.as_slice()))]
     UnknownVendor {
         /// The closest known key, if any is close.
         suggestion: Option<&'static str>,
     },
     /// A key rig does not read at that place, with the closest that it does.
+    #[error("unknown field{}", did_you_mean(suggestion.as_slice()))]
     UnknownField {
         /// The closest known key, if any is close.
         suggestion: Option<&'static str>,
@@ -67,6 +71,11 @@ pub enum OverrideErrorKind {
     /// A model the catalog the file is laid over does not list, whose row
     /// leaves out keys that would otherwise read as "the model does not".
     /// Most often the id is misspelt.
+    #[error(
+        "not a listed model{}; to add it, set `{}`",
+        did_you_mean(suggestion.as_slice()),
+        missing.join("`, `")
+    )]
     NewModel {
         /// The keys the row must set to add the model.
         missing: Vec<&'static str>,
@@ -75,42 +84,8 @@ pub enum OverrideErrorKind {
         suggestion: Option<String>,
     },
     /// A value of the wrong type or form, or text that is not JSON.
+    #[error("{0}")]
     InvalidValue(String),
-}
-
-impl fmt::Display for OverrideError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let at = if self.path.is_empty() {
-            String::new()
-        } else {
-            format!("`{}`: ", self.path)
-        };
-        let hint = |suggestion: Option<&str>| {
-            suggestion.map_or_else(String::new, |close| format!("; did you mean `{close}`?"))
-        };
-        match &self.kind {
-            OverrideErrorKind::UnknownVendor { suggestion } => {
-                write!(f, "{at}unknown vendor{}", hint(*suggestion))
-            }
-            OverrideErrorKind::UnknownField { suggestion } => {
-                write!(f, "{at}unknown field{}", hint(*suggestion))
-            }
-            OverrideErrorKind::NewModel {
-                missing,
-                suggestion,
-            } => write!(
-                f,
-                "{at}not a listed model{}; to add it, set {}",
-                hint(suggestion.as_deref()),
-                missing
-                    .iter()
-                    .map(|key| format!("`{key}`"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            OverrideErrorKind::InvalidValue(message) => write!(f, "{at}{message}"),
-        }
-    }
 }
 
 /// A part of a models.dev file [`Catalog::from_models_dev`] did not read.
@@ -155,30 +130,28 @@ impl Catalog {
     /// a value of the wrong type. Text that is not a JSON object is one
     /// error with an empty path.
     pub fn from_overrides(json: &str, base: &Catalog) -> Result<Catalog, OverrideErrors> {
-        let whole = |message: String| {
-            OverrideErrors(vec![OverrideError {
-                path: String::new(),
-                kind: OverrideErrorKind::InvalidValue(message),
-            }])
-        };
-        let sections: Entries<'_> =
-            serde_json::from_str(json).map_err(|error| whole(error.to_string()))?;
-        let mut errors = Vec::new();
-        let mut error = |path: String, kind| errors.push(OverrideError { path, kind });
+        let sections: IndexMap<String, &RawValue> =
+            serde_json::from_str(json).map_err(|error| {
+                OverrideErrors(vec![OverrideError {
+                    path: String::new(),
+                    kind: invalid(error.to_string()),
+                }])
+            })?;
+        let mut errors = OverrideErrors(Vec::new());
         let mut catalog = Catalog::default();
         for (key, section) in &sections {
             let Some(provider) = ProviderId::catalog(vendor_of(key)) else {
                 let suggestion = closest_name(key, vendor_keys());
-                error(key.clone(), OverrideErrorKind::UnknownVendor { suggestion });
+                errors.push(key.clone(), OverrideErrorKind::UnknownVendor { suggestion });
                 continue;
             };
-            let Ok(section) = serde_json::from_str::<Entries<'_>>(section.get()) else {
-                error(key.clone(), invalid("expected an object with `models`"));
+            let Some(section) = object(section) else {
+                errors.push(key.clone(), invalid("expected an object with `models`"));
                 continue;
             };
             for field in section.keys().filter(|field| *field != "models") {
                 let suggestion = closest_name(field, ["models"]);
-                error(
+                errors.push(
                     format!("{key}.{field}"),
                     OverrideErrorKind::UnknownField { suggestion },
                 );
@@ -186,8 +159,8 @@ impl Catalog {
             let Some(models) = section.get("models") else {
                 continue;
             };
-            let Ok(models) = serde_json::from_str::<Entries<'_>>(models.get()) else {
-                error(
+            let Some(models) = object(models) else {
+                errors.push(
                     format!("{key}.models"),
                     invalid("expected an object of model ids"),
                 );
@@ -195,77 +168,54 @@ impl Catalog {
             };
             for (id, value) in &models {
                 let path = format!("{key}.models.{id}");
-                let Ok(fields) = serde_json::from_str::<Entries<'_>>(value.get()) else {
-                    error(path, invalid("expected an object"));
+                let Some(fields) = object(value) else {
+                    errors.push(path, invalid("expected an object"));
                     continue;
                 };
-                let mut problems = Vec::new();
-                let row = unknown_fields(&fields, &[], &mut |at, suggestion| {
-                    problems.push((
-                        format!("{path}.{at}"),
-                        OverrideErrorKind::UnknownField { suggestion },
-                    ));
-                })
-                .and_then(|()| {
+                let row = unknown_fields(&fields, &[], &path, &mut errors).and_then(|()| {
                     serde_path_to_error::deserialize::<_, Row>(
                         &mut serde_json::Deserializer::from_str(value.get()),
                     )
-                    .map_err(|failed| OverrideError {
-                        path: failed.path().to_string(),
-                        kind: invalid(&failed.into_inner().to_string()),
-                    })
-                });
-                let row = match row {
-                    Ok(row) => Some(row),
-                    Err(failed) => {
-                        let at = failed.path;
-                        let at = if at == "." {
-                            path.clone()
-                        } else {
-                            format!("{path}.{at}")
+                    .inspect_err(|failed| {
+                        let at = match failed.path().to_string().as_str() {
+                            "." => path.clone(),
+                            at => format!("{path}.{at}"),
                         };
-                        problems.push((at, failed.kind));
-                        None
-                    }
-                };
-                if let Some(format) = row.as_ref().and_then(Row::format)
-                    && ProviderId::new(provider.vendor(), format).is_none()
+                        errors.push(at, invalid(failed.inner().to_string()));
+                    })
+                    .ok()
+                });
+                if let Some(row) = &row
+                    && let Some((key, why)) = unserved(provider, row)
                 {
-                    problems.push((
-                        format!("{path}.rig.format"),
-                        invalid(&format!(
-                            "`{}` speaks no {format} endpoint in this build",
-                            provider.vendor()
-                        )),
-                    ));
+                    errors.push(format!("{path}.{key}"), invalid(why));
                 }
-                if base.exact(provider.vendor(), id).is_none() {
+                if base.get_exact(provider, id).is_none() {
                     let missing: Vec<&'static str> = NEW_MODEL_NEEDS
                         .into_iter()
                         .filter(|needed| !fields.contains_key(*needed))
                         .collect();
                     if !missing.is_empty() {
                         let suggestion = closest_model(base, provider, id);
-                        problems.push((
-                            path.clone(),
+                        errors.push(
+                            path,
                             OverrideErrorKind::NewModel {
                                 missing,
                                 suggestion,
                             },
-                        ));
+                        );
                     }
                 }
-                match (row, problems.is_empty()) {
-                    (Some(row), true) => catalog.put(provider, id, row, Row::overlay),
-                    _ => problems
-                        .into_iter()
-                        .for_each(|(path, kind)| error(path, kind)),
+                if let Some(row) = row
+                    && errors.0.is_empty()
+                {
+                    catalog.put(provider, id, row, Row::overlay);
                 }
             }
         }
-        match errors.is_empty() {
+        match errors.0.is_empty() {
             true => Ok(catalog),
-            false => Err(OverrideErrors(errors)),
+            false => Err(errors),
         }
     }
 
@@ -282,14 +232,14 @@ impl Catalog {
     ///
     /// # Errors
     ///
-    /// [`CatalogError::Json`] when the text is not a JSON object.
-    pub fn from_models_dev(json: &str) -> Result<(Catalog, Vec<Skipped>), CatalogError> {
+    /// When the text is not a JSON object.
+    pub fn from_models_dev(json: &str) -> Result<(Catalog, Vec<Skipped>), serde_json::Error> {
         #[derive(Deserialize)]
         struct Section<'a> {
             #[serde(borrow)]
-            models: Option<Entries<'a>>,
+            models: Option<IndexMap<String, &'a RawValue>>,
         }
-        let sections: Entries<'_> = serde_json::from_str(json)?;
+        let sections: IndexMap<String, &RawValue> = serde_json::from_str(json)?;
         let mut skipped = Vec::new();
         let mut skip = |path: String, reason| skipped.push(Skipped { path, reason });
         let mut catalog = Catalog::default();
@@ -304,87 +254,106 @@ impl Catalog {
                 continue;
             };
             for (id, text) in models {
-                let path = format!("{key}.models.{id}");
-                let row = match serde_json::from_str::<Row>(text.get()) {
-                    Ok(row) => row,
-                    Err(error) => {
-                        skip(path, SkipReason::Invalid(error.to_string()));
-                        continue;
-                    }
+                let reason = match serde_json::from_str::<Row>(text.get()) {
+                    Err(error) => error.to_string(),
+                    Ok(row) => match unserved(provider, &row) {
+                        Some((field, why)) => format!("`{field}`: {why}"),
+                        None => {
+                            catalog.put(provider, &id, row, Row::overlay);
+                            continue;
+                        }
+                    },
                 };
-                if let Some(format) = row.format()
-                    && ProviderId::new(provider.vendor(), format).is_none()
-                {
-                    let reason = format!(
-                        "`rig.format`: `{}` speaks no {format} endpoint in this build",
-                        provider.vendor()
-                    );
-                    skip(path, SkipReason::Invalid(reason));
-                    continue;
-                }
-                // The rule `cargo xtask catalog sync` applies through its
-                // `OWN_APIS`, here by registration.
-                if row.sdk_format() == Some(Format::Gemini)
-                    && ProviderId::new(provider.vendor(), Format::Gemini).is_none()
-                {
-                    let reason = format!(
-                        "`provider.npm`: `{}` serves the model on Google's API, which this \
-                         build reaches only at Gemini itself",
-                        provider.vendor()
-                    );
-                    skip(path, SkipReason::Invalid(reason));
-                    continue;
-                }
-                catalog.put(provider, &id, row, Row::overlay);
+                skip(format!("{key}.models.{id}"), SkipReason::Invalid(reason));
             }
         }
         Ok((catalog, skipped))
     }
 }
 
-fn invalid(message: &str) -> OverrideErrorKind {
-    OverrideErrorKind::InvalidValue(message.to_owned())
+/// The row key that names a protocol family `provider`'s vendor has no
+/// endpoint for in this build, and why it does not.
+fn unserved(provider: ProviderId, row: &Row) -> Option<(&'static str, String)> {
+    let vendor = provider.vendor();
+    if let Some(format) = row.format()
+        && ProviderId::new(vendor, format).is_none()
+    {
+        let why = format!("`{vendor}` speaks no {format} endpoint in this build");
+        return Some(("rig.format", why));
+    }
+    // The rule `cargo xtask catalog sync` applies through its `OWN_APIS`,
+    // here by registration.
+    let google = row.sdk_format() == Some(Format::Gemini)
+        && ProviderId::new(vendor, Format::Gemini).is_none();
+    google.then(|| {
+        let why = format!(
+            "`{vendor}` serves the model on Google's API, which this build reaches only at \
+             Gemini itself"
+        );
+        ("provider.npm", why)
+    })
 }
 
-/// Report each key of `object`, the object at `path` inside a row, that rig
+fn invalid(message: impl Into<String>) -> OverrideErrorKind {
+    OverrideErrorKind::InvalidValue(message.into())
+}
+
+/// Read an object's fields in file order without decoding their values.
+fn object(raw: &RawValue) -> Option<IndexMap<String, &RawValue>> {
+    let text = raw.get();
+    if !text.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str(text).ok()
+}
+
+/// Report each key of `fields`, the object at `path` inside a row, that rig
 /// does not read there, then the same for each object below it. An object
-/// whose keys are free is not checked, but the objects below it are.
+/// whose keys are free is not checked, but the objects below it are. Stop
+/// before decoding a row that exceeds the nesting limit.
 fn unknown_fields(
-    object: &Entries<'_>,
-    path: &[String],
-    report: &mut dyn FnMut(String, Option<&'static str>),
-) -> Result<(), OverrideError> {
+    fields: &IndexMap<String, &RawValue>,
+    path: &[&str],
+    row: &str,
+    errors: &mut OverrideErrors,
+) -> Option<()> {
     // RawValue scans below each object without serde_json's recursion limit.
     if path.len() >= 128 {
-        return Err(OverrideError {
-            path: path.join("."),
-            kind: invalid("catalog override nesting limit exceeded"),
-        });
+        errors.push(
+            format!("{row}.{}", path.join(".")),
+            invalid("catalog override nesting limit exceeded"),
+        );
+        return None;
     }
-    let keys: Vec<&str> = path.iter().map(String::as_str).collect();
-    let known = known_fields(&keys);
-    for (key, value) in object {
-        let mut at = path.to_vec();
-        at.push(key.clone());
-        if let Some(known) = &known
+    let known = known_fields(path);
+    for (key, value) in fields {
+        let at = || [path, &[key.as_str()]].concat();
+        if let Some(known) = known
             && !known.contains(&key.as_str())
         {
-            report(at.join("."), closest_name(key, known.iter().copied()));
+            let suggestion = closest_name(key, known.iter().copied());
+            errors.push(
+                format!("{row}.{}", at().join(".")),
+                OverrideErrorKind::UnknownField { suggestion },
+            );
             continue;
         }
-        if let Ok(inner) = serde_json::from_str::<Entries<'_>>(value.get()) {
-            unknown_fields(&inner, &at, report)?;
-        } else if let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(value.get()) {
+        if let Some(inner) = object(value) {
+            unknown_fields(&inner, &at(), row, errors)?;
+        } else if value.get().starts_with('[')
+            && let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(value.get())
+        {
             for (index, item) in items.iter().enumerate() {
-                if let Ok(inner) = serde_json::from_str::<Entries<'_>>(item.get()) {
-                    let mut at = at.clone();
-                    at.push(index.to_string());
-                    unknown_fields(&inner, &at, report)?;
+                if let Some(inner) = object(item) {
+                    let index = index.to_string();
+                    let mut item_path = at();
+                    item_path.push(&index);
+                    unknown_fields(&inner, &item_path, row, errors)?;
                 }
             }
         }
     }
-    Ok(())
+    Some(())
 }
 
 /// Every provider key a catalog file may use: rig's vendor names and the
@@ -396,18 +365,14 @@ fn vendor_keys() -> impl Iterator<Item = &'static str> {
 /// The id `base` lists for `provider`'s vendor that `id` most likely means:
 /// the model a dated snapshot id extends, else the closest listed id.
 fn closest_model(base: &Catalog, provider: ProviderId, id: &str) -> Option<String> {
-    if let Some(found) = base.get_vendor(provider.vendor(), id) {
-        return Some(found.spec.id.clone());
-    }
     let vendor = provider.vendor();
-    let reference = format!("{vendor}/{id}");
-    lookup::suggestions(
-        &reference,
-        base.iter().filter(|spec| spec.provider.vendor() == vendor),
-    )
-    .into_iter()
-    .next()
-    .and_then(|close| close.strip_prefix(&format!("{vendor}/")).map(str::to_owned))
+    if let Some(found) = base.matching_entry(vendor, id) {
+        return Some(found.id.clone());
+    }
+    let candidates = base.iter().filter(|spec| spec.provider.vendor() == vendor);
+    lookup::suggestions(&format!("{vendor}/{id}"), candidates, false)
+        .next()
+        .map(|(_, spec)| spec.id.clone())
 }
 
 #[cfg(test)]

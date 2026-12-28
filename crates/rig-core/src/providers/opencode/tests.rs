@@ -1,7 +1,9 @@
-use crate::completion::CompletionRequest;
+use crate::completion::{CompletionRequest, GenerationOptions};
+use crate::error::ProviderError;
+use crate::operation::Completion;
 use crate::providers::anthropic::{self, AnthropicConfig};
 use crate::providers::openai::{self, OpenAIConfig};
-use crate::wire::{Body, Mode, Wire};
+use crate::wire::{Body, Mode, Operation, Wire};
 
 /// The `x-opencode-session` header of `request`, if any.
 fn session(request: &http::Request<Body>) -> Option<&str> {
@@ -81,4 +83,29 @@ fn go_names_the_session_on_every_wire() {
         .encode(CompletionRequest::new("hi"), Mode::Unary)
         .expect("encodes");
     assert!(session(&encoded.request).is_some_and(|id| !id.is_empty()));
+}
+
+/// Neither gateway maps a typed option: every wire refuses one, as for a
+/// gateway Rig does not ship.
+#[test]
+fn every_wire_refuses_a_typed_option() {
+    let seeded = || CompletionRequest::new("hi").options(GenerationOptions::default().seed(7));
+    for (openai, messages) in [
+        (&openai::wire::OPENCODE, &anthropic::wire::OPENCODE),
+        (&openai::wire::OPENCODE_GO, &anthropic::wire::OPENCODE_GO),
+    ] {
+        let openai = OpenAIConfig::with_key(openai, "sk-test");
+        let messages = AnthropicConfig::with_key(messages, "sk-test").completion("qwen3.8-flash");
+        for described in [
+            openai.chat("glm-5.3").describe(),
+            openai.responses("gpt-6-luna").describe(),
+            messages.describe(),
+        ] {
+            let prepared = Completion::prepare(seeded(), &described);
+            assert!(
+                matches!(&prepared, Err(ProviderError::UnsupportedOption(refused)) if refused.option == "seed"),
+                "{prepared:?}"
+            );
+        }
+    }
 }

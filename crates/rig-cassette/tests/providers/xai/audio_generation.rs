@@ -5,7 +5,7 @@ use rig_test_support::cassette_models::OpenAiModels;
 use serde_json::json;
 
 use crate::support::{AUDIO_TEXT, assert_nonempty_bytes};
-use rig::audio_generation::AudioGenerationRequestBuilder;
+use rig::audio_generation::AudioGenerationRequest;
 
 #[tokio::test]
 #[ignore = "requires XAI_API_KEY"]
@@ -17,11 +17,9 @@ async fn audio_generation_smoke() {
 
     let response = model
         .call(
-            AudioGenerationRequestBuilder::new(AUDIO_TEXT, "eve")
-                .additional_params(json!({
-                    "language": "en",
-                }))
-                .build(),
+            AudioGenerationRequest::new(AUDIO_TEXT, "eve").additional_params(json!({
+                "language": "en",
+            })),
         )
         .await
         .expect("audio generation should succeed");

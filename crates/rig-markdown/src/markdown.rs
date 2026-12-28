@@ -107,12 +107,9 @@ pub fn render<H: Highlight>(
 ) -> Vec<(Line<'static>, Kind<H::Mark>)> {
     let mut writer = Writer {
         lines: Vec::new(),
-        code_lines: Vec::new(),
         line: Vec::new(),
         styles: Vec::new(),
         lists: Vec::new(),
-        quotes: 0,
-        code: None,
         item_marker: None,
         links: Vec::new(),
         table: None,
@@ -122,38 +119,47 @@ pub fn render<H: Highlight>(
         alerts: Vec::new(),
         highlight,
     };
-    for event in Parser::new_ext(text, options()) {
-        writer.event(event);
+    let mut events = Parser::new_ext(text, options());
+    while let Some(event) = events.next() {
+        if let Event::Start(Tag::CodeBlock(kind)) = event {
+            writer.block();
+            let mut code = String::new();
+            for part in events.by_ref() {
+                match part {
+                    Event::End(TagEnd::CodeBlock) => break,
+                    Event::Text(text) => code.push_str(&text),
+                    _ => {}
+                }
+            }
+            writer.code_block(kind, &code);
+            writer.gap = true;
+        } else {
+            writer.event(event);
+        }
     }
-    writer.finish()
+    writer.flush();
+    writer.lines
 }
 
 /// Whether `text` as markdown has a table, so its lines depend on the
 /// width they are rendered at.
 pub fn has_table(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'|') || !bytes.contains(&b'-') {
+        return false;
+    }
     Parser::new_ext(text, options()).any(|event| matches!(event, Event::Start(Tag::Table(_))))
 }
 
-/// A list being written: the next item's number, or `None` for bullets.
-struct List {
-    next: Option<u64>,
-}
-
 struct Writer<'h, H: Highlight> {
-    lines: Vec<Line<'static>>,
-    /// The lines of `lines` that are code, by their place, with their
-    /// marks.
-    code_lines: Vec<(usize, Option<H::Mark>)>,
+    /// The lines written, each with whether it is code.
+    lines: Vec<(Line<'static>, Kind<H::Mark>)>,
     /// The line being written.
     line: Vec<Span<'static>>,
     /// Inline styles open, innermost last.
     styles: Vec<Style>,
-    lists: Vec<List>,
-    /// How deep in block quotes.
-    quotes: usize,
-    /// Inside a fenced or indented code block: its fence's language, and
-    /// its text so far, drawn whole at its end.
-    code: Option<(String, String)>,
+    /// The next number of each enclosing list, or `None` for bullets.
+    lists: Vec<Option<u64>>,
     /// The prefix of the current item's first line, until it is written.
     item_marker: Option<String>,
     /// Link targets of the open links, written after their text.
@@ -164,7 +170,7 @@ struct Writer<'h, H: Highlight> {
     /// What tables are fit to.
     width: Option<usize>,
     palette: Palette,
-    /// The open alerts: the first of their lines and their tint, `None`
+    /// The open block quotes: an alert's first line and its tint, `None`
     /// for a plain quote.
     alerts: Vec<Option<(usize, Color)>>,
     highlight: &'h H,
@@ -172,23 +178,31 @@ struct Writer<'h, H: Highlight> {
 
 impl<H: Highlight> Writer<'_, H> {
     fn style(&self) -> Style {
-        self.styles
-            .iter()
-            .fold(Style::new(), |style, inner| style.patch(*inner))
+        self.styles.last().copied().unwrap_or_default()
+    }
+
+    fn enter(&mut self, style: Style) {
+        self.styles.push(self.style().patch(style));
     }
 
     /// The indent of the current line: the quote depth and the list depth.
     fn prefix(&mut self) -> Vec<Span<'static>> {
-        let mut prefix = vec![Span::from("  ".repeat(self.quotes))];
         let depth = self.lists.len();
-        if depth > 0 {
-            match self.item_marker.take() {
-                Some(marker) => {
-                    prefix.push(Span::from("  ".repeat(depth - 1)));
-                    prefix.push(Span::from(marker).cyan());
-                }
-                None => prefix.push(Span::from("  ".repeat(depth))),
+        let alerts = self.alerts.len();
+        let marker = if depth > 0 {
+            self.item_marker.take()
+        } else {
+            None
+        };
+        let indent = depth - usize::from(marker.is_some());
+        let mut prefix = Vec::with_capacity(usize::from(alerts > 0) + 2 * usize::from(depth > 0));
+        for levels in [alerts, indent] {
+            if levels > 0 {
+                prefix.push(Span::from(crate::wrap::spaces(levels * 2)));
             }
+        }
+        if let Some(marker) = marker {
+            prefix.push(Span::from(marker).cyan());
         }
         prefix
     }
@@ -197,7 +211,7 @@ impl<H: Highlight> Writer<'_, H> {
     fn block(&mut self) {
         self.flush();
         if self.gap && !self.lines.is_empty() && self.lists.is_empty() {
-            self.lines.push(Line::default());
+            self.lines.push((Line::default(), Kind::Text));
         }
         self.gap = false;
     }
@@ -207,62 +221,47 @@ impl<H: Highlight> Writer<'_, H> {
         if self.line.is_empty() {
             return;
         }
-        let mut spans = self.prefix();
-        spans.append(&mut self.line);
-        self.lines.push(Line::from(spans));
-    }
-
-    /// Writes `span` on the current line, or in the current table cell.
-    fn push(&mut self, span: Span<'static>) {
-        match &mut self.table {
-            Some(table) => {
-                let cell = table.rows.last_mut().and_then(|row| row.last_mut());
-                if let Some(line) = cell.and_then(|cell| cell.last_mut()) {
-                    line.push(span);
-                }
-            }
-            None => self.line.push(span),
+        let mut prefix = self.prefix();
+        if prefix.is_empty() {
+            prefix = std::mem::take(&mut self.line);
+        } else {
+            prefix.append(&mut self.line);
         }
-    }
-
-    fn text(&mut self, text: &str) {
-        if let Some((_, code)) = &mut self.code {
-            code.push_str(text);
-            return;
-        }
-        self.push(Span::styled(text.to_owned(), self.style()));
+        self.lines.push((Line::from(prefix), Kind::Text));
     }
 
     /// Writes a code block's `code` on the code tint, each line kept, empty
     /// ones too. When the highlight colors its fence's `language`, the code
     /// is in its colors under the language's name; otherwise it is plain
     /// and unlabelled.
-    fn code_block(&mut self, language: &str, code: &str) {
+    fn code_block(&mut self, kind: CodeBlockKind<'_>, code: &str) {
+        let language = match &kind {
+            CodeBlockKind::Fenced(info) => info.split_whitespace().next().unwrap_or_default(),
+            CodeBlockKind::Indented => "",
+        };
         let code = code.strip_suffix('\n').unwrap_or(code);
         let tint = self.palette.code;
-        let first = self.prefix();
+        let mut first = self.prefix();
         let mut rest = self.prefix();
         rest.push(Span::from("  "));
-        let colored = match language {
-            "" => None,
-            language => self.highlight.block(code, language, &rest),
-        };
-        let Some(colored) = colored else {
-            let prefixes = std::iter::once(first).chain(std::iter::repeat(self.prefix()));
+        if !language.is_empty()
+            && let Some(colored) = self.highlight.block(code, language, &rest)
+        {
+            first.push(Span::from(format!("  {language}")).dim().italic());
+            self.lines.push((Line::from(first).bg(tint), Kind::Text));
+            self.lines.extend(
+                colored
+                    .into_iter()
+                    .map(|(line, mark)| (line.bg(tint), Kind::Code(mark))),
+            );
+        } else {
+            first.push(Span::from("  "));
+            let prefixes = std::iter::once(first).chain(std::iter::repeat(rest));
             for (line, mut spans) in code.split('\n').zip(prefixes) {
-                spans.push(Span::from("  "));
-                spans.push(Span::from(line.replace('\t', "    ")));
-                self.code_lines.push((self.lines.len(), None));
-                self.lines.push(Line::from(spans).bg(tint));
+                spans.push(Span::from(crate::code::untabbed(line)));
+                self.lines
+                    .push((Line::from(spans).bg(tint), Kind::Code(None)));
             }
-            return;
-        };
-        let mut spans = first;
-        spans.push(Span::from(format!("  {language}")).dim().italic());
-        self.lines.push(Line::from(spans).bg(tint));
-        for (line, mark) in colored {
-            self.code_lines.push((self.lines.len(), mark));
-            self.lines.push(line.bg(tint));
         }
     }
 
@@ -272,21 +271,24 @@ impl<H: Highlight> Writer<'_, H> {
             true => Span::from(format!("`{code}`")),
             false => Span::styled(code.to_owned(), Style::new().bg(self.palette.code)),
         };
-        self.push(span.patch_style(self.style()));
+        self.line.push(span.patch_style(self.style()));
     }
 
     fn event(&mut self, event: Event<'_>) {
         match event {
             Event::Start(tag) => self.start(tag),
             Event::End(tag) => self.end(tag),
-            Event::Text(text) => self.text(&text),
+            Event::Text(text) => {
+                let style = self.style();
+                crate::wrap::append(&mut self.line, &text, style);
+            }
             Event::Code(code) => self.inline_code(&code),
             Event::Html(html) | Event::InlineHtml(html) if is_break(&html) => self.hard_break(),
             Event::Html(html) | Event::InlineHtml(html) => {
                 let style = self.style().dim();
                 for (index, line) in html.trim_end_matches('\n').split('\n').enumerate() {
                     if index > 0 {
-                        self.flush();
+                        self.hard_break();
                     }
                     self.line.push(Span::styled(line.to_owned(), style));
                 }
@@ -296,8 +298,8 @@ impl<H: Highlight> Writer<'_, H> {
             Event::Rule => {
                 self.block();
                 // A hairline: blank cells underlined.
-                self.lines
-                    .push(Line::from(" ".repeat(40)).dark_gray().underlined());
+                let rule = Line::from(crate::wrap::spaces(40)).dark_gray().underlined();
+                self.lines.push((rule, Kind::Text));
                 self.gap = true;
             }
             Event::TaskListMarker(done) => {
@@ -322,31 +324,19 @@ impl<H: Highlight> Writer<'_, H> {
                     HeadingLevel::H2 => Style::new().bold().cyan(),
                     _ => Style::new().bold(),
                 };
-                self.styles.push(style);
+                self.enter(style);
             }
             Tag::BlockQuote(kind) => {
                 self.block();
+                // An alert's name is written at the depth of what holds it.
                 let alert = kind.map(|kind| self.alert(kind));
-                self.quotes += 1;
                 // A plain quote is set apart in gray italics; an alert by its tint.
                 let style = match alert {
                     Some(_) => Style::new(),
                     None => Style::new().italic().dark_gray(),
                 };
-                self.styles.push(style);
+                self.enter(style);
                 self.alerts.push(alert);
-            }
-            // The fence's info string (the language) is not content: it
-            // colors the block's code.
-            Tag::CodeBlock(kind) => {
-                self.block();
-                let language = match kind {
-                    CodeBlockKind::Fenced(info) => {
-                        info.split_whitespace().next().map(str::to_owned)
-                    }
-                    CodeBlockKind::Indented => None,
-                };
-                self.code = Some((language.unwrap_or_default(), String::new()));
             }
             Tag::List(start) => {
                 if self.lists.is_empty() {
@@ -354,12 +344,12 @@ impl<H: Highlight> Writer<'_, H> {
                 } else {
                     self.flush();
                 }
-                self.lists.push(List { next: start });
+                self.lists.push(start);
             }
             Tag::Item => {
                 self.flush();
                 let marker = match self.lists.last_mut() {
-                    Some(List { next: Some(number) }) => {
+                    Some(Some(number)) => {
                         let marker = format!("{number}. ");
                         *number += 1;
                         marker
@@ -368,12 +358,12 @@ impl<H: Highlight> Writer<'_, H> {
                 };
                 self.item_marker = Some(marker);
             }
-            Tag::Emphasis => self.styles.push(Style::new().italic()),
-            Tag::Strong => self.styles.push(Style::new().bold()),
-            Tag::Strikethrough => self.styles.push(Style::new().crossed_out()),
+            Tag::Emphasis => self.enter(Style::new().italic()),
+            Tag::Strong => self.enter(Style::new().bold()),
+            Tag::Strikethrough => self.enter(Style::new().crossed_out()),
             // An image is drawn as a link to it.
             Tag::Link { dest_url, .. } | Tag::Image { dest_url, .. } => {
-                self.styles.push(Style::new().underlined().blue());
+                self.enter(Style::new().underlined().blue());
                 self.links.push(dest_url.to_string());
             }
             Tag::Table(_) => {
@@ -387,7 +377,7 @@ impl<H: Highlight> Writer<'_, H> {
             }
             Tag::TableCell => {
                 if let Some(row) = self.table.as_mut().and_then(|table| table.rows.last_mut()) {
-                    row.push(vec![Vec::new()]);
+                    row.push(table::Cell::default());
                 }
             }
             _ => {}
@@ -396,51 +386,49 @@ impl<H: Highlight> Writer<'_, H> {
 
     fn end(&mut self, tag: TagEnd) {
         match tag {
-            TagEnd::Paragraph | TagEnd::HtmlBlock => {
-                self.flush();
-                self.gap = true;
-            }
-            TagEnd::Heading(_) => {
-                self.styles.pop();
+            TagEnd::Paragraph | TagEnd::HtmlBlock | TagEnd::Heading(_) => {
+                if matches!(tag, TagEnd::Heading(_)) {
+                    self.styles.pop();
+                }
                 self.flush();
                 self.gap = true;
             }
             TagEnd::BlockQuote(_) => {
                 self.flush();
-                self.quotes = self.quotes.saturating_sub(1);
                 self.styles.pop();
                 if let Some(Some((first, tint))) = self.alerts.pop() {
-                    for line in self.lines.iter_mut().skip(first) {
+                    for (line, _) in self.lines.iter_mut().skip(first) {
                         line.style.bg = line.style.bg.or(Some(tint));
                     }
                 }
                 self.gap = true;
             }
-            TagEnd::CodeBlock => {
-                if let Some((language, code)) = self.code.take() {
-                    self.code_block(&language, &code);
-                }
-                self.gap = true;
-            }
+            TagEnd::TableCell => self.hard_break(),
             TagEnd::List(_) => {
                 self.flush();
                 self.lists.pop();
                 self.gap = true;
             }
-            TagEnd::Item => self.flush(),
+            TagEnd::Item => {
+                self.flush();
+                // An empty item, as an answer of `42.` is.
+                if self.item_marker.is_some() {
+                    let prefix = self.prefix();
+                    self.lines.push((Line::from(prefix), Kind::Text));
+                }
+            }
             TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough => {
                 self.styles.pop();
             }
             TagEnd::Link | TagEnd::Image => {
                 self.styles.pop();
-                if let Some(url) = self.links.pop() {
-                    let shown = self
+                if let Some(url) = self.links.pop().filter(|url| !url.is_empty())
+                    && self
                         .line
                         .last()
-                        .is_some_and(|span| span.content.as_ref() == url);
-                    if !shown && !url.is_empty() {
-                        self.line.push(Span::from(format!(" ({url})")).dark_gray());
-                    }
+                        .is_none_or(|span| span.content.as_ref() != url)
+                {
+                    self.line.push(Span::from(format!(" ({url})")).dark_gray());
                 }
             }
             TagEnd::Table => {
@@ -462,7 +450,8 @@ impl<H: Highlight> Writer<'_, H> {
     fn table_lines(&mut self, table: Table) {
         let prefixes = (self.prefix(), self.prefix());
         let lines = table::lines(table, prefixes, self.width);
-        self.lines.extend(lines);
+        self.lines
+            .extend(lines.into_iter().map(|line| (line, Kind::Text)));
     }
 
     /// Starts an alert of `kind`: its name in bold on its first line; the
@@ -479,7 +468,7 @@ impl<H: Highlight> Writer<'_, H> {
         let first = self.lines.len();
         let mut spans = self.prefix();
         spans.push(Span::from(name).bold());
-        self.lines.push(Line::from(spans));
+        self.lines.push((Line::from(spans), Kind::Text));
         (first, tint)
     }
 
@@ -488,34 +477,20 @@ impl<H: Highlight> Writer<'_, H> {
         match &mut self.table {
             Some(table) => {
                 if let Some(cell) = table.rows.last_mut().and_then(|row| row.last_mut()) {
-                    cell.push(Vec::new());
+                    cell.lines.push(std::mem::take(&mut self.line));
                 }
             }
             None => self.flush(),
         }
     }
-
-    fn finish(mut self) -> Vec<(Line<'static>, Kind<H::Mark>)> {
-        self.flush();
-        let mut code = self.code_lines.into_iter().peekable();
-        let lines = self.lines.into_iter().enumerate().map(|(at, line)| {
-            let kind = match code.next_if(|(line, _)| *line == at) {
-                Some((_, mark)) => Kind::Code(mark),
-                None => Kind::Text,
-            };
-            (line, kind)
-        });
-        lines.collect()
-    }
 }
 
 /// Whether `html` is a line break: `<br>`, `<br/>` or `<br />`, in any case.
 fn is_break(html: &str) -> bool {
-    let tag: String = html
-        .chars()
+    html.chars()
         .filter(|c| !c.is_whitespace() && *c != '/')
-        .collect();
-    tag.eq_ignore_ascii_case("<br>")
+        .map(|c| c.to_ascii_lowercase())
+        .eq("<br>".chars())
 }
 
 #[cfg(test)]

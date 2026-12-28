@@ -179,6 +179,23 @@ fn kept_facts_are_without_old_text_and_bounded() {
     assert!(size <= MAX, "{size}");
 }
 
+/// The budget is what the facts encode to, to the byte.
+#[test]
+fn facts_that_fit_the_budget_exactly_are_kept() {
+    use crate::tool::ExitStatus;
+
+    let mut context = ToolContext::new();
+    assert!(context.insert_result(ExitStatus::Exited(3)).is_ok());
+    for _ in 0..2 {
+        let facts = context.result_context();
+        let size = serde_json::to_vec(&facts).map_or(0, |json| json.len());
+        assert_eq!(facts.kept(size), facts);
+        assert_ne!(facts.kept(size - 1), facts);
+        let id = RequestId("a \"quoted\" id".to_owned());
+        assert!(context.insert_result(id).is_ok());
+    }
+}
+
 /// A budget below an empty map's `{}` keeps nothing and still encodes to
 /// those 2 bytes; a budget of exactly 2 keeps nothing either.
 #[test]
@@ -196,4 +213,31 @@ fn kept_facts_under_the_empty_map_floor_are_empty() {
         })
         .collect();
     assert_eq!(sizes, [(true, 2); 3]);
+}
+
+/// A dispatch nested in a call inherits the call's scopes and appends its
+/// own: lookups see the innermost one of a type, so a nested call reads its
+/// own cancel token rather than its parent's.
+#[test]
+fn the_innermost_scope_of_a_type_wins() {
+    use crate::tool::CancelScope;
+    let (outer, inner) = (CancelScope::new(), CancelScope::new());
+    let parent = ToolContext::new().with_scope(std::sync::Arc::new(outer.token()));
+    let nested = parent
+        .for_dispatch()
+        .with_scopes(vec![std::sync::Arc::new(inner.token())]);
+    inner.cancel(crate::tool::CancelReason::ParentEnded);
+    let seen = nested.scope::<crate::tool::CancelToken>();
+    assert_eq!(
+        seen.and_then(|token| token.reason()),
+        Some(crate::tool::CancelReason::ParentEnded)
+    );
+    let outer_seen = parent.scope::<crate::tool::CancelToken>();
+    assert_eq!(outer_seen.map(|token| token.is_cancelled()), Some(false));
+
+    let dispatch = crate::serve::Dispatch::new(crate::effect::EffectId::from_raw(1), false)
+        .with_scope(std::sync::Arc::new(outer.token()))
+        .with_scope(std::sync::Arc::new(inner.token()));
+    let seen = dispatch.scope::<crate::tool::CancelToken>();
+    assert_eq!(seen.map(|token| token.is_cancelled()), Some(true));
 }

@@ -19,19 +19,13 @@ use super::DynamicTool;
 ///
 /// Minted by a [`ManagedToolSink`] when it installs a tool; two tokens are
 /// equal only if they are the same generation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct ManagedToolToken(Arc<()>);
 
 impl ManagedToolToken {
     /// Mint a fresh generation. Only sinks should call this.
     pub fn new() -> Self {
-        Self(Arc::new(()))
-    }
-}
-
-impl Default for ManagedToolToken {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 

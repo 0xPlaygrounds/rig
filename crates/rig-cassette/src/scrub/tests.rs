@@ -1,5 +1,12 @@
 use super::*;
+use crate::traffic::tests::Checked as _;
 use serde_json::json;
+
+impl Scrubber {
+    fn learn_url(&mut self, uri: &str) {
+        self.learn_url_from(uri, SecretSource::Wire);
+    }
+}
 
 #[test]
 fn credentials_are_learned_from_each_wire_representation() {
@@ -376,28 +383,66 @@ fn query_credentials_are_explicit_and_cursors_remain_distinct() {
 }
 
 #[test]
+fn untyped_sse_requires_an_explicit_data_value_in_the_recording_grammar() {
+    for prefix in [
+        "",
+        "\u{feff}",
+        "\u{feff}\u{feff}",
+        ": keep\r",
+        "id: 7\r\n",
+        "x\n\u{feff}",
+    ] {
+        for field in [
+            "data",
+            "data:",
+            "data: {}\r\n\r\n",
+            "data : x",
+            ": data:",
+            " Data:",
+        ] {
+            let text = format!("{prefix}{field}");
+            let mut framer = SseFramer::new();
+            let mut lines = framer.push_recording(text.as_bytes()).lines;
+            lines.extend(framer.finish_recording().lines);
+            let recognized = lines
+                .iter()
+                .any(|line| line.field == SseField::Data && line.value.is_some());
+            assert_eq!(has_data_field(&text), recognized, "{text:?}");
+        }
+    }
+}
+
+#[test]
 fn one_sse_parser_handles_crlf_multiline_fields_offsets_and_partial_events() {
     let first = ": comment\r\nevent: auth\r\nid: 7\r\ndata: {\"client_secret\":\r\ndata: {\"value\":\"abc12345\",\"description\":\"temporary\"}}\r\n\r\n";
     let tail = "event: delta\ndata: {\"echo\":\"abc12345\"}";
     let body = format!("{first}{tail}");
-    let events = parse_sse(&body, false).unwrap_or_default();
-    assert_eq!(events.len(), 2);
-    assert_eq!(events.first().map(|event| event.end), Some(first.len()));
-    assert_eq!(events.last().map(|event| event.end), Some(body.len()));
-    assert_eq!(
-        events.first().and_then(|event| event.event.as_deref()),
-        Some("auth")
-    );
-    assert_eq!(
-        events.first().and_then(|event| event.id.as_deref()),
-        Some("7")
-    );
-    assert_eq!(
-        events.first().and_then(|event| event.data.as_deref()),
-        Some("{\"client_secret\":\n{\"value\":\"abc12345\",\"description\":\"temporary\"}}")
-    );
-    assert!(parse_sse("data", false).is_none());
-    assert!(parse_sse("data", true).is_some());
+    assert!(has_data_field(&body));
+    let mut count = 0;
+    SseFramer::visit_recording(&body, |lines, dispatch| {
+        let block = SseBlock { text: &body, lines };
+        let event = dispatch.expect("data");
+        if count == 0 {
+            assert_eq!(lines.last().map(|line| line.span.end), Some(first.len()));
+            assert_eq!(block.dispatch_end(), first.len() - 1);
+            assert_eq!(event.event, "auth");
+            assert_eq!(
+                event.data,
+                "{\"client_secret\":\n{\"value\":\"abc12345\",\"description\":\"temporary\"}}"
+            );
+        } else {
+            assert_eq!(block.dispatch_end(), body.len());
+        }
+        assert_eq!(event.id, "7");
+        count += 1;
+    });
+    assert_eq!(count, 2);
+    assert!(!has_data_field("data"));
+    let mut empty = false;
+    SseFramer::visit_recording("data", |_, event| {
+        empty = event.is_some_and(|e| e.data.is_empty())
+    });
+    assert!(empty);
     for purpose in [Purpose::Cassette, Purpose::Traffic] {
         let mut scrubber = Scrubber::new(purpose);
         let scrubbed = scrubber.scrub_body(&body);
@@ -410,7 +455,7 @@ fn one_sse_parser_handles_crlf_multiline_fields_offsets_and_partial_events() {
 #[tokio::test]
 async fn traffic_recognizes_sse_without_a_content_type_hint() {
     use futures::StreamExt;
-    use rig_core::http_client::{Bytes, HttpClientExt, Request};
+    use rig_core::http_client::{Bytes, Request};
     let secret = "opaque-described-secret-12345";
     let upstream = httpmock::MockServer::start_async().await;
     upstream.mock_async(|when, then| {
@@ -436,7 +481,7 @@ async fn traffic_recognizes_sse_without_a_content_type_hint() {
                 .to_string(),
         ))
         .expect("request");
-    let response = client.send_streaming(request).await.expect("reply");
+    let response = client.streamed(request).await.expect("reply");
     let _: Vec<_> = response.into_body().collect().await;
     log.flush();
     let text = std::fs::read_to_string(path).expect("written line");
@@ -549,11 +594,9 @@ fn wire_credentials_mask_object_keys_and_collisions_keep_values() {
         let sse = scrubber.scrub_body("\u{feff}id: 7\rdata: {\"opaque-header-credential\":1}\r\rdata: {\"echo\":\"opaque-header-credential\"}");
         assert!(sse.starts_with('\u{feff}'));
         assert!(!sse.contains("opaque-header-credential"), "{sse}");
-        let parsed = parse_sse(&sse, true).expect("SSE");
-        assert_eq!(
-            parsed.last().and_then(|event| event.id.as_deref()),
-            Some("7")
-        );
+        let mut last = None;
+        SseFramer::visit_recording(&sse, |_, event| last = event.map(|e| e.id.clone()));
+        assert_eq!(last.as_deref(), Some("7"));
     }
 }
 
@@ -586,7 +629,7 @@ fn bare_token_and_cookie_values_do_not_erase_ordinary_text() {
 #[tokio::test]
 async fn a_utf8_cut_withholds_the_entire_stream() {
     use futures::StreamExt;
-    use rig_core::http_client::{Bytes, HttpClientExt, Request};
+    use rig_core::http_client::{Bytes, Request};
     let secret = "opaque-prefix-credential";
     let mut bytes = format!("\u{feff}id: 7\rdata: {{\"echo\":\"{secret}\"}}\r\rdata: {{\"client_secret\":\"{secret}\"}}\r\r").into_bytes();
     bytes.extend_from_slice(&[0xe2, 0x82]);
@@ -610,7 +653,7 @@ async fn a_utf8_cut_withholds_the_entire_stream() {
             .expect("client"),
     ));
     let response = client
-        .send_streaming(
+        .streamed(
             Request::post(upstream.url("/events"))
                 .body(Bytes::new())
                 .expect("request"),
@@ -869,7 +912,7 @@ fn malformed_multipart_is_redacted_instead_of_treated_as_ordinary_text() {
 #[tokio::test]
 async fn url_keys_and_json_authorization_are_private_in_live_and_cassette_output() {
     use crate::http::{CassetteMode, CassetteSpec, ProviderCassette, RecordVia};
-    use rig_core::http_client::{HttpClientExt, Request};
+    use rig_core::http_client::Request;
     let key_password = "opaque-only-key-password-97531";
     let signed = "opaque-only-key-signature-97531";
     let nested = "opaque-only-nested-fragment-97531";
@@ -914,7 +957,7 @@ async fn url_keys_and_json_authorization_are_private_in_live_and_cassette_output
     let client = log.wrap_http(rig_reqwest::ReqwestClient::from(raw.clone()));
     let request = json!({"authorization":auth,"headers":{"Authorization":format!("Bearer {header_auth}")},"echo":format!("{key_password} {signed} {nested}"),"fingerprint":"local"});
     let response = client
-        .send::<_, Bytes>(
+        .checked(
             Request::post(format!("{}/submit", session.base_url()))
                 .header("authorization", "Bearer local")
                 .body(Bytes::from(request.to_string()))
@@ -922,7 +965,7 @@ async fn url_keys_and_json_authorization_are_private_in_live_and_cassette_output
         )
         .await
         .expect("reply");
-    response.into_body().await.expect("body");
+    response.into_body().read_all().await.expect("body");
     log.flush();
     session.try_finish().await.expect("safe recording");
     for output in [
@@ -1064,7 +1107,7 @@ fn cassette_query_values_preserve_numeric_and_json_spelling() {
 #[tokio::test]
 async fn raw_multipart_capture_keeps_only_metadata_and_omits_request_bytes() {
     use crate::http::{CassetteMode, CassetteSpec, ProviderCassette, RecordVia};
-    use rig_core::http_client::{HttpClientExt, Request};
+    use rig_core::http_client::Request;
     let secret = "opaque-review-credential-97531";
     for payload in [b"hello".as_slice(), b"\xff\x00".as_slice()] {
         let mut raw = format!(
@@ -1104,7 +1147,7 @@ async fn raw_multipart_capture_keeps_only_metadata_and_omits_request_bytes() {
                 .expect("client"),
         ));
         let response = client
-            .send::<_, Bytes>(
+            .checked(
                 Request::post(format!("{}/submit", session.base_url()))
                     .header("content-type", "multipart/form-data; boundary=sample")
                     .header("authorization", format!("Bearer {secret}"))
@@ -1114,7 +1157,12 @@ async fn raw_multipart_capture_keeps_only_metadata_and_omits_request_bytes() {
             .await
             .expect("reply");
         assert_eq!(
-            response.into_body().await.expect("body").as_ref(),
+            response
+                .into_body()
+                .read_all()
+                .await
+                .expect("body")
+                .as_ref(),
             raw.as_slice()
         );
         log.flush();
@@ -1231,7 +1279,7 @@ fn secret_names_and_url_authorities_are_shared_across_surfaces() {
 async fn short_password_and_header_echoes_are_private_in_both_output_files() {
     use crate::http::{AccountFailure, CassetteMode, CassetteSpec, ProviderCassette, RecordVia};
     use futures::StreamExt;
-    use rig_core::http_client::{HttpClientExt, Request, framing::Framing};
+    use rig_core::http_client::{Request, framing::Framing};
     let reply = json!({"error":{"message":"invalid q7Z2p9 hunter2"},"longer":"xq7Z2p9y hunter2ish","ordinary":"main"});
     for streaming in [false, true] {
         let upstream = httpmock::MockServer::start_async().await;
@@ -1283,10 +1331,10 @@ async fn short_password_and_header_echoes_are_private_in_both_output_files() {
             ))
             .expect("request");
         if streaming {
-            let response = client.send_streaming(request).await.expect("reply");
+            let response = client.streamed(request).await.expect("reply");
             let _: Vec<_> = response.into_body().collect().await;
         } else {
-            assert!(client.send::<_, Bytes>(request).await.is_err());
+            assert!(client.checked(request).await.is_err());
         }
         log.flush();
         session.try_finish().await.expect("safe recording");
@@ -1364,6 +1412,42 @@ fn loose_parameter_scrubbing_preserves_cassette_application_tokens_and_quoted_ma
 }
 
 #[test]
+fn sse_source_keeps_metadata_only_blocks_and_learns_before_rendering() {
+    let prefix = "\u{feff}: comment\r\nid: 7\r\n\r\nevent: note\r\n\r\n";
+    let source =
+        format!("{prefix}data: {{\"echo\":\"abc\"}}\r\n\r\ndata: {{\"api_key\":\"abc\"}}\n\n");
+    for purpose in [Purpose::Cassette, Purpose::Traffic] {
+        let mut scrubber = Scrubber::new(purpose);
+        let prepared = scrubber.prepare_exchange(
+            "",
+            [],
+            RequestBodyRef::Bytes(br#"{"echo":"abc"}"#),
+            [],
+            Some(source.as_bytes()),
+        );
+        let request = scrubber.scrub_prepared(prepared.request_body.expect("request"));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&request).expect("JSON"),
+            json!({"echo":REDACTED})
+        );
+        let response = prepared.response_body.expect("response");
+        if purpose == Purpose::Traffic {
+            let events = scrubber.scrub_stream(response);
+            assert_eq!(events.len(), 2);
+            let first = events.first().expect("first event");
+            assert_eq!(first.id.as_deref(), Some("7"));
+            assert_eq!(first.event, None);
+            assert_eq!(first.data, json!({"echo":REDACTED}));
+        } else {
+            let body = scrubber.scrub_prepared(response);
+            let text = std::str::from_utf8(&body).expect("text");
+            assert!(text.starts_with(prefix));
+            assert!(!text.contains("abc"));
+        }
+    }
+}
+
+#[test]
 fn retained_sse_comments_and_unknown_fields_teach_both_renderers_about_echoes() {
     use rig_core::http_client::framing::Framing;
     let comment = "opaque-comment-credential-1234";
@@ -1382,7 +1466,7 @@ fn retained_sse_comments_and_unknown_fields_teach_both_renderers_about_echoes() 
         );
         let response = prepared.response_body.expect("response");
         let (serialized, payload) = if purpose == Purpose::Traffic {
-            let events = scrubber.scrub_stream(response, [source.len()]);
+            let events = scrubber.scrub_stream(response);
             let data: Vec<_> = events.into_iter().map(|event| event.data).collect();
             (
                 serde_json::to_string(&data).expect("events"),
@@ -1521,7 +1605,7 @@ async fn capture_scrub_request_with_header_map(
 ) -> CapturedScrubCase {
     use crate::http::{CassetteMode, CassetteSpec, ProviderCassette, RecordVia};
     use futures::StreamExt;
-    use rig_core::http_client::{HttpClientExt, Request};
+    use rig_core::http_client::Request;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listener");
@@ -1601,27 +1685,27 @@ async fn capture_scrub_request_with_header_map(
                 .body(Bytes::copy_from_slice(bytes))
                 .expect("request");
             if streaming {
-                let reply = client.send_streaming(request).await.expect("reply");
+                let reply = client.streamed(request).await.expect("reply");
                 let _: Vec<_> = reply.into_body().collect().await;
             } else {
                 client
-                    .send::<_, Bytes>(request)
+                    .checked(request)
                     .await
                     .expect("reply")
                     .into_body()
-                    .await
-                    .expect("body");
+                    .collect::<Vec<_>>()
+                    .await;
             }
         }
         RequestBodyRef::Multipart(form) => {
             assert!(!streaming, "typed multipart uses unary replies");
             client
-                .send_multipart::<Bytes>(builder.body(form.clone()).expect("request"))
+                .checked(builder.body(form.clone()).expect("request"))
                 .await
                 .expect("reply")
                 .into_body()
-                .await
-                .expect("body");
+                .collect::<Vec<_>>()
+                .await;
         }
     }
     log.flush();
@@ -1756,6 +1840,7 @@ fn uninspectable_captures_retain_only_metadata_for_both_purposes() {
     let secret = "uninspectable-arbitrary-material";
     let malformed = format!("{{\"message\":\"{secret}\"");
     let partial_sse = format!("data: {secret}\n");
+    let marked_sse = "data: {\"$serde_json::private::Number\":\"1\",\"a\":1,\"a\":2}\n\n";
     let multipart = format!(
         "--sample\r\nContent-Disposition: form-data; name=\"file\"\r\nAuthorization Bearer {secret}\r\n\r\nhello\r\n--sample--\r\n"
     );
@@ -1772,6 +1857,7 @@ fn uninspectable_captures_retain_only_metadata_for_both_purposes() {
                 b"\xff\x00private-container",
             ),
             ("text/event-stream", None, partial_sse.as_bytes()),
+            ("text/event-stream", None, marked_sse.as_bytes()),
             (
                 "application/jsonl",
                 None,
@@ -1809,8 +1895,7 @@ fn uninspectable_captures_retain_only_metadata_for_both_purposes() {
                     .chain(encoding.map(|value| ("content-encoding", value))),
                 Some(source),
             );
-            let events =
-                scrubber.scrub_stream(prepared.response_body.expect("body"), [source.len()]);
+            let events = scrubber.scrub_stream(prepared.response_body.expect("body"));
             assert_eq!(events.len(), 1);
             assert_eq!(events.first().map(|event| &event.data), Some(&expected));
             assert!(!expected.to_string().contains(secret));
@@ -1910,7 +1995,7 @@ fn binary_media_keep_exact_cassette_bytes_and_traffic_metadata() {
             );
             assert_eq!(
                 scrubber
-                    .scrub_stream(prepared.response_body.expect("body"), [bytes.len()])
+                    .scrub_stream(prepared.response_body.expect("body"))
                     .first()
                     .map(|event| &event.data),
                 Some(&json!({"bytes":bytes.len(),"content_type":content_type}))
@@ -1982,8 +2067,7 @@ fn json_lines_learn_short_credentials_before_rendering_any_line() {
             [("content-type", "application/x-ndjson")],
             Some(source),
         );
-        let events =
-            scrubber.scrub_stream(prepared.response_body.expect("response"), [source.len()]);
+        let events = scrubber.scrub_stream(prepared.response_body.expect("response"));
         assert_eq!(
             events.get(1).map(|event| &event.data),
             Some(&json!({"echo":REDACTED,"longer":"abcd"}))
@@ -2658,16 +2742,49 @@ fn a_large_id_before_many_events_still_ends_at_a_frame_boundary() {
     ));
 }
 
-/// Scrubbing a recording keeps every event, however often a large id is
-/// copied into them: the recording is in memory already.
 #[test]
-fn scrubbing_keeps_every_event_after_a_large_id() {
+fn recording_visits_every_event_after_a_large_id() {
     let mut text = format!("id: {}\n", "x".repeat(1024 * 1024));
     for _ in 0..80 {
         text.push_str("data: {}\n\n");
     }
-    let events = super::parse_sse(&text, true).map(|events| events.len());
-    assert_eq!(events, Some(80));
+    let mut count = 0;
+    SseFramer::visit_recording(&text, |_, event| {
+        let event = event.expect("dispatch");
+        assert_eq!(event.id.len(), 1024 * 1024);
+        count += 1;
+    });
+    assert_eq!(count, 80);
+}
+
+#[test]
+fn both_renderers_keep_each_event_after_an_inherited_id() {
+    let source = format!("id: 7\n{}", "data: {}\n\n".repeat(80));
+    for purpose in [Purpose::Cassette, Purpose::Traffic] {
+        let mut scrubber = Scrubber::new(purpose);
+        let prepared = scrubber.prepare_exchange(
+            "",
+            [],
+            RequestBodyRef::Bytes(b"{}"),
+            [],
+            Some(source.as_bytes()),
+        );
+        let response = prepared.response_body.expect("response");
+        if purpose == Purpose::Traffic {
+            let events = scrubber.scrub_stream(response);
+            assert_eq!(events.len(), 80);
+            assert!(events.iter().all(|event| event.id.as_deref() == Some("7")));
+        } else {
+            let bytes = scrubber.scrub_prepared(response);
+            let text = std::str::from_utf8(&bytes).expect("SSE");
+            let mut count = 0;
+            SseFramer::visit_recording(text, |_, event| {
+                assert_eq!(event.expect("dispatch").id, "7");
+                count += 1;
+            });
+            assert_eq!(count, 80);
+        }
+    }
 }
 
 #[test]
@@ -2702,6 +2819,19 @@ fn frame_boundaries_use_the_same_inspected_format_and_reject_partial_records() {
     }
 }
 
+/// An event stream whose event repeats a key ended whole all the same: the
+/// repeat withholds the body, and does not make the stream unfinished.
+#[test]
+fn a_repeated_key_withholds_an_event_stream_that_ended_whole() {
+    let body = b"data: {\"n\":1,\"n\":2}\n\n";
+    for content_type in [None, Some("text/plain"), Some("text/event-stream")] {
+        let headers = Vec::from_iter(content_type.map(|value| ("content-type", value)));
+        assert!(stopped_at_frame_boundary(headers.clone(), body));
+        let format = super::capture_format(body, &headers, false);
+        assert!(matches!(format, super::BodyFormat::Opaque));
+    }
+}
+
 #[test]
 fn unique_json_preserves_scalar_types_and_rejects_nested_duplicates() {
     let source = r#"{"array":[null,true,-17,18446744073709551615,1.25,1e200,"é"],"ordinary":3}"#;
@@ -2713,6 +2843,51 @@ fn unique_json_preserves_scalar_types_and_rejects_nested_duplicates() {
         assert_eq!(decode_json(source), Err(JsonFailure::DuplicateKey));
     }
     assert_eq!(decode_json("{not JSON}"), Err(JsonFailure::Invalid));
+    // A private marker key is no JSON at any depth or escaping; as a string value it is text.
+    let marked = r#"{"$serde_json::private::RawValue":"{\"a\":1}"}"#;
+    let (deep, escaped) = (format!("[[[{marked}]]]"), marked.replace('$', "\\u0024"));
+    for source in [marked, &*deep, &*escaped] {
+        assert_eq!(decode_json(source), Err(JsonFailure::Invalid), "{source}");
+    }
+    assert_eq!(decode_json(&json!(marked).to_string()), Ok(json!(marked)));
+}
+
+#[test]
+fn decode_json_answers_as_the_unmarked_decode_does_but_for_a_marker_key_it_would_read() {
+    use JsonFailure::{DuplicateKey, Invalid};
+    // `M` is a marker. `+`: a key is one. Then the answer's initial, `?` by feature.
+    let rows = r#"
+-O {"a":["M",":"],"b":"\"M\":","\"M":1}
+-O {"t":0.7,"n":-0}
+-? {"n":1e400}
++I {"M":"1"}
++I {"M":1}
++I {"a":"\\","M":"1"}
++I {"M":"1"} x
++I {"M":"1"
++D {"M":"1","a":1,"a":2}
++D {"a":1,"a":2,"M":"1"}
++D [{"x":{"M":"1","a":1,"a":2}}]
++D [{"x":{"a":1,"a":2}},{"M":"1"}]
++D [{"M":"1"},{"a":1,"a":2}
+"#;
+    for (code, text) in rows.lines().filter_map(|row| row.split_once(' ')) {
+        let text = &text.replace('M', "$serde_json::private::RawValue");
+        let (mut repeat, mut walk) = (false, serde_json::Deserializer::from_str(text));
+        let walked = serde::de::DeserializeSeed::deserialize(UniqueJson(&mut repeat), &mut walk);
+        let unmarked = match walked {
+            Ok(()) if walk.end().is_ok() => serde_json::from_str(text).map_err(|_| Invalid),
+            _ if repeat => Err(DuplicateKey),
+            _ => Err(Invalid),
+        };
+        let law = unmarked.and_then(|json| code.starts_with('-').then_some(json).ok_or(Invalid));
+        assert_eq!(decode_json(text), law, "{text}");
+        let answer = law.map_or_else(|failure| format!("{failure:?}"), |_| "Ok".to_owned());
+        assert!(
+            answer.starts_with(code.trim_matches(['+', '-', '?'])),
+            "{text}"
+        );
+    }
 }
 
 #[cfg(feature = "http")]
@@ -3505,4 +3680,258 @@ fn cassettes_scrub_quoted_team_ids_and_refuse_unscrubbed_ones() {
             "{kept}"
         );
     }
+}
+
+/// The last check reads each distinct text once, and at most `SEARCH` bytes
+/// for each byte it is given: a string past that is found, not searched on.
+#[test]
+fn the_last_check_reads_a_bounded_number_of_bytes() {
+    let mut scrubber = Scrubber::default();
+    scrubber.learn_header("authorization", "Bearer opaque-sweep-7731");
+    let mut nested = json!({"k": 1}).to_string();
+    for _ in 0..12 {
+        nested = json!(nested).to_string();
+    }
+    let mut quoted = String::from("harmless");
+    for _ in 0..30 {
+        quoted = format!("%22{}%22", quoted.replace('%', "%25"));
+    }
+    // Thirty percent layers beside thirty of escapes: each pair of depths is a distinct text.
+    let grid = format!(r"%{}41\u005c{}u0041", "25".repeat(29), "u005c".repeat(29));
+    for (text, found) in [(nested, false), (quoted, false), (grid, true)] {
+        READ.set(0);
+        assert_eq!(scrubber.finds(&json!([text])), found, "{text}");
+        let (read, given) = (READ.get(), text.len() + 1);
+        println!("given {given} bytes: read {read}");
+        assert!(read <= SEARCH * given, "{text}");
+    }
+}
+
+/// A string holding JSON that repeats a key is read like any other text:
+/// the secret inside is found, and a clean one is not refused.
+#[test]
+fn the_last_check_reads_json_in_a_string_that_repeats_a_key() {
+    let mut scrubber = Scrubber::default();
+    scrubber.learn_header("authorization", "Bearer canary-7731");
+    let payload = r#"{"a":1,"a":2,"k":"canary\u002d7731"}"#;
+    assert!(scrubber.finds(&json!({"type": "told", "payload": payload})));
+    let clean = [
+        r#"{"a":1,"a":2}"#,
+        r#"{"a":1,"b":{"a":2}}"#,
+        "[DONE",
+        r#"{"loc"#,
+        r#""said" she"#,
+    ];
+    assert!(!scrubber.finds(&json!(clean)));
+}
+
+/// The last check reads a JSON escape wherever it is written: in JSON a
+/// parser refuses, in a fragment, and in a number written with an exponent.
+#[test]
+fn the_last_check_reads_escapes_in_text_that_is_not_json() {
+    let mut scrubber = Scrubber::default();
+    scrubber.learn_header("authorization", "Bearer canary-7731");
+    scrubber.learn_header("authorization", "Bearer 12345678");
+    let escaped = r#""canary\u002d7731""#;
+    let deep = format!("{}{escaped}{}", "[".repeat(160), "]".repeat(160));
+    let told = |payload: &str| json!({"type": "told", "payload": payload}).to_string();
+    for (found, message) in [
+        (true, told(&format!(r#"{{"k":{escaped},"n":1e400}}"#))),
+        (true, told(&format!(r#"{{"k":{escaped},"s":"\ud800"}}"#))),
+        (
+            true,
+            told(&format!(
+                r#"{{"k":{}{escaped}{}}}"#,
+                "[".repeat(129),
+                "]".repeat(129)
+            )),
+        ),
+        (true, json!({"type": "told", &deep: 1}).to_string()),
+        (true, told(&format!(r#"{{"k":{escaped}"#))),
+        (true, told(r#"{"n":1.2345678e7}"#)),
+        (false, told(r#"{"a":1,"a":2"#)),
+        (
+            false,
+            told(r#"{"k":"canary\u002e7731","s":"\ud800\q","n":[1e400,1.2345679e7]}"#),
+        ),
+    ] {
+        assert_eq!(scrubber.finds(&json!([message])), found, "{message}");
+    }
+}
+
+/// The last check finds a learned value under every spelling of at most four
+/// layers, each some or all characters escaped (a `%` or not), a form value
+/// or a JSON string.
+#[test]
+fn the_last_check_finds_a_secret_under_any_four_layers() {
+    let layer = |text: String, kind: usize| -> String {
+        let escaped = |some: &str| {
+            let escape = |c: char| {
+                c.is_ascii() && !c.is_alphanumeric() && (some.is_empty() || some.contains(c))
+            };
+            let spell = |c: char| {
+                if escape(c) {
+                    format!("%{:02x}", u32::from(c))
+                } else {
+                    c.to_string()
+                }
+            };
+            text.chars().map(spell).collect()
+        };
+        match kind {
+            0 => escaped(""),
+            1 => escaped("%-=\"\\/"),
+            4 => escaped("-=\"\\/"),
+            2 => url::form_urlencoded::Serializer::new(String::new())
+                .append_key_only(&text)
+                .finish(),
+            _ => json!(text).to_string(),
+        }
+    };
+    let secrets = ["left+right-secret", "a b+c=d", r"back\slash/secret-7731"];
+    let mut scrubber = Scrubber::default();
+    for secret in secrets {
+        scrubber.learn_header("authorization", &format!("Bearer {secret}"));
+    }
+    let mut missed = Vec::new();
+    for (layers, kinds) in
+        (0..=4).flat_map(|layers| (0..5_usize.pow(layers)).map(move |kinds| (layers, kinds)))
+    {
+        let spelled = |text: &str| {
+            (0..layers).fold(text.to_owned(), |text, at| {
+                layer(text, kinds / 5_usize.pow(at) % 5)
+            })
+        };
+        for text in secrets.map(spelled) {
+            if !scrubber.finds(&json!({&text: 1})) || !scrubber.finds(&json!([text])) {
+                missed.push(text);
+            }
+        }
+        // The same layers over a value nobody learned are clean, so no bound answered.
+        let clean = spelled("left right+secret=");
+        assert!(!scrubber.finds(&json!([clean])), "{clean}");
+    }
+    assert_eq!(missed, [""; 0]);
+}
+
+#[test]
+fn multibyte_utf8_delimiter_before_team_uuid_is_scrubbed() {
+    let uuid = "12345678-1234-1234-1234-123456789abc";
+    let mut scrubber = Scrubber::default();
+    for text in [
+        format!("Your account\u{2014}team {uuid}"),
+        format!("\u{201c}team {uuid}"),
+    ] {
+        let scrubbed = scrubber.scrub_text(&text);
+        assert!(
+            !scrubbed.contains(uuid),
+            "team UUID leaked after multi-byte UTF-8 delimiter: {scrubbed}"
+        );
+    }
+}
+
+#[cfg(feature = "http")]
+#[tokio::test]
+async fn withheld_response_protocol_headers_still_scrub_learned_secrets() {
+    let canary = "canarycredential987";
+    let content_type = format!("application/{canary}");
+    let reply = br#"{"ok":true}"#;
+    for unreadable_header in [true, false] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            format!("Bearer {canary}").parse().expect("header"),
+        );
+        headers.insert("content-type", "application/json".parse().expect("type"));
+        let request = if unreadable_header {
+            headers.insert(
+                "x-api-key",
+                rig_core::http_client::HeaderValue::from_bytes(b"\xffunreadable-secret")
+                    .expect("header"),
+            );
+            b"{}".as_slice()
+        } else {
+            b"{\"truncated\":".as_slice()
+        };
+        let captured = capture_scrub_case_with_header_map(
+            "",
+            &headers,
+            request,
+            reply,
+            false,
+            None,
+            &[("content-type", content_type.as_str())],
+        )
+        .await;
+        assert!(
+            !captured.fixture.to_string().contains(canary),
+            "serialized recording leaked canary: {}",
+            captured.fixture
+        );
+        assert!(
+            !captured.traffic.to_string().contains(canary),
+            "traffic log leaked canary: {}",
+            captured.traffic
+        );
+        assert!(
+            captured
+                .fixture
+                .pointer("/then/body")
+                .is_none_or(Value::is_null)
+        );
+        assert_eq!(
+            captured.fixture.pointer("/then/withheld/bytes"),
+            Some(&json!(reply.len()))
+        );
+        assert_eq!(
+            captured.traffic.pointer("/response/body/bytes"),
+            Some(&json!(reply.len()))
+        );
+    }
+}
+
+#[test]
+fn deeply_nested_multipart_short_circuits_without_recursing_while_flat_multipart_passes() {
+    let depth = 3_000;
+    let mut nested = Vec::with_capacity(depth * 128);
+    for level in 0..depth {
+        let next_type = if level + 1 == depth {
+            "application/json".to_owned()
+        } else {
+            format!("multipart/form-data; boundary=b{}", level + 1)
+        };
+        nested.extend_from_slice(
+            format!(
+                "--b{level}\r\nContent-Disposition: form-data; name=\"p\"\r\nContent-Type: {next_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    nested.extend_from_slice(br#"{"secret":"leaf-canary-987"}"#);
+    for level in (0..depth).rev() {
+        nested.extend_from_slice(format!("\r\n--b{level}--\r\n").as_bytes());
+    }
+
+    let mut scrubber = Scrubber::new(Purpose::Cassette);
+    let prepared = scrubber.prepare_exchange(
+        "",
+        [("content-type", "multipart/form-data; boundary=b0")],
+        RequestBodyRef::Bytes(&nested),
+        [("content-type", "application/json")],
+        Some(b"{}"),
+    );
+    assert!(prepared.request_withheld().is_some());
+    assert!(prepared.response_withheld().is_some());
+
+    let flat = b"--flat\r\nContent-Disposition: form-data; name=\"payload\"\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}\r\n--flat--\r\n";
+    let mut scrubber = Scrubber::new(Purpose::Cassette);
+    let prepared = scrubber.prepare_exchange(
+        "",
+        [("content-type", "multipart/form-data; boundary=flat")],
+        RequestBodyRef::Bytes(flat),
+        [("content-type", "application/json")],
+        Some(b"{}"),
+    );
+    assert!(prepared.request_withheld().is_none());
+    assert!(prepared.response_withheld().is_none());
 }

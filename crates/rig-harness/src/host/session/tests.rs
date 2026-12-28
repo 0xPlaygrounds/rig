@@ -17,8 +17,8 @@ use rig_harness_test_support::{commit_message, first_agent, scratch_home};
 use rig_memory::{DirStore, Files, MemoryStore, SessionMeta, Store, Strings, save};
 
 use super::{
-    AppStart, DeleteSession, Scratch, SessionDeleteFailed, SessionDeleted, SessionPaths,
-    SessionPlugin, StoreOpener, log_layer, paths_in, rewrite_stopped,
+    AppStart, DeleteSession, Scratch, SessionDeleted, SessionPaths, SessionPlugin, StoreOpener,
+    log_layer, paths_in, rewrite_stopped,
 };
 use crate::host::cli::{AppCliExt, Front};
 use crate::host::exit::ExitReason;
@@ -31,22 +31,14 @@ use crate::services::{ProjectRoot, RigHome};
 #[derive(Resource, Default)]
 struct Seen {
     deleted: Vec<SessionId>,
-    failed: Vec<(SessionId, String)>,
     notices: Vec<String>,
 }
 
 fn watch(
-    (mut deleted, mut failed): (
-        MessageReader<SessionDeleted>,
-        MessageReader<SessionDeleteFailed>,
-    ),
+    mut deleted: MessageReader<SessionDeleted>,
     mut notices: MessageReader<Notice>,
     mut seen: ResMut<Seen>,
 ) {
-    let failed = failed
-        .read()
-        .map(|failed| (failed.id.clone(), failed.why.clone()));
-    seen.failed.extend(failed);
     seen.deleted
         .extend(deleted.read().map(|deleted| deleted.0.clone()));
     seen.notices
@@ -119,13 +111,67 @@ fn another_session_can_be_deleted_but_not_this_one_nor_one_another_rig_runs() {
     let seen = app.world().resource::<Seen>();
     assert_eq!(seen.deleted, std::slice::from_ref(&to));
     assert!(!copy.path().exists());
-    assert_eq!(seen.notices.len(), 2, "{:?}", seen.notices);
-    let failed = [
-        (to, "another rig runs it".to_owned()),
-        (id, "it is this session".to_owned()),
+    let refused = [
+        format!("Could not delete session {to}: another rig runs it."),
+        format!("Could not delete session {id}: it is this session."),
     ];
-    assert_eq!(seen.failed, failed);
+    assert_eq!(seen.notices, refused);
     fs::remove_dir_all(&root).ok();
+}
+
+/// A delete holds the session's launcher lock, as a rewrite does, from
+/// its check until the session is gone, so no launcher resumes it in
+/// between; one another rig runs is refused with a rewrite's text.
+#[test]
+fn a_delete_holds_the_session_lock_as_a_rewrite_does() {
+    let home = scratch_home("rig-session-delete-held");
+    let (Some(id), Some(here)) = (
+        "1700000000-30".parse::<SessionId>().ok(),
+        "1700000000-31".parse::<SessionId>().ok(),
+    ) else {
+        return;
+    };
+    let (session, here) = (home.session(&id), home.session(&here));
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let saw = seen.clone();
+    let stores = StoreOpener::new(move |dir| {
+        if let Ok(mut saw) = saw.lock() {
+            saw.push(dir.runs_elsewhere());
+        }
+        Ok(Arc::new(DirStore::open(dir.path())?))
+    });
+    fs::create_dir_all(session.path()).ok();
+    let mut app = App::new();
+    app.add_message::<Notice>()
+        .init_resource::<Seen>()
+        .insert_resource(RigHome(home.clone()))
+        .insert_resource(SessionPaths(here.clone()))
+        .insert_resource(stores.clone())
+        .add_plugins(SessionPlugin)
+        .add_systems(Last, watch);
+    drop(std::panic::take_hook());
+    app.update();
+    let lock = File::create(session.launcher_lock()).ok();
+    assert!(lock.as_ref().is_some_and(|lock| lock.try_lock().is_ok()));
+    let rewrite = rewrite_stopped(&stores, &here, &session, Author::plugin("p"), &redact());
+    app.world_mut().trigger(DeleteSession(id.clone()));
+    app.update();
+    drop(lock);
+    let refused = format!(
+        "Could not delete session {id}: {}.",
+        rewrite.err().map(|why| why.to_string()).unwrap_or_default()
+    );
+    assert_eq!(app.world().resource::<Seen>().notices, [refused]);
+    if let Ok(mut seen) = seen.lock() {
+        seen.clear();
+    }
+    app.world_mut().trigger(DeleteSession(id.clone()));
+    app.update();
+    assert!(!session.path().exists());
+    assert_eq!(app.world().resource::<Seen>().deleted, [id]);
+    let held = seen.lock().map(|seen| seen.clone()).unwrap_or_default();
+    assert_eq!(held, [true], "its store was opened under the lock");
+    fs::remove_dir_all(home.root()).ok();
 }
 
 /// A delete reaches a store a plugin keeps outside the session's
@@ -821,11 +867,14 @@ fn a_rewrite_of_a_stopped_session_reaches_its_scratch_files() {
     let lock = File::create(stopped.launcher_lock()).ok();
     assert!(lock.as_ref().is_some_and(|lock| lock.try_lock().is_ok()));
     let elsewhere = rewrite_stopped(&stores, &session, &stopped, by(), &redact());
-    assert_eq!(elsewhere.err().as_deref(), Some("another rig runs it"));
+    assert_eq!(
+        elsewhere.err().map(|why| why.to_string()).as_deref(),
+        Some("another rig runs it")
+    );
     assert_eq!(secret_in(stopped.path()).len(), 4, "nothing was changed");
     drop(lock);
     let done = rewrite_stopped(&stores, &session, &stopped, by(), &redact());
-    assert_eq!(done.map(|done| done.logs.len()), Ok(1));
+    assert_eq!(done.ok().map(|done| done.logs.len()), Some(1));
     assert_eq!(secret_in(stopped.path()), Vec::<PathBuf>::new());
     assert_eq!(
         stopped.name().ok().flatten().as_deref(),
@@ -1003,4 +1052,329 @@ fn a_failed_saved_marker_write_does_not_lose_the_conversation() {
     let kept = (session.path().exists(), session.is_saved());
     fs::remove_dir_all(home.root()).ok();
     assert_eq!(kept, (true, true), "(kept on disk, marked saved)");
+}
+
+/// Set, to the id of the session marked deleting, in the copy of
+/// [`an_app_without_a_rig_home_finishes_deletes_in_the_environments`] that
+/// runs with `RIG_HOME` set.
+const CUT_SHORT: &str = "RIG_TEST_CUT_SHORT_DELETE";
+
+/// An app with no [`RigHome`] deletes in the home the environment names, so
+/// it also finishes there the deletes a crash cut short.
+#[cfg(unix)]
+#[test]
+#[allow(clippy::disallowed_methods, reason = "runs this test binary again")]
+fn an_app_without_a_rig_home_finishes_deletes_in_the_environments() {
+    let Some(cut) = std::env::var_os(CUT_SHORT) else {
+        let home = scratch_home("rig-session-delete-env");
+        let saved = |id: &str| {
+            let id: SessionId = id.parse().ok()?;
+            let session = home.session(&id);
+            fs::create_dir_all(session.path()).ok()?;
+            session.mark_saved().ok()?;
+            Some((id, session))
+        };
+        let sessions = (saved("1700000000-30"), saved("1700000000-31"));
+        assert!(matches!(sessions, (Some(_), Some(_))), "saved");
+        let (Some((cut, cut_dir)), Some(_)) = sessions else {
+            return;
+        };
+        assert!(cut_dir.mark_deleting().is_ok());
+        let name =
+            "host::session::tests::an_app_without_a_rig_home_finishes_deletes_in_the_environments";
+        let output = std::env::current_exe().and_then(|test| {
+            std::process::Command::new(test)
+                .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+                .env(rig_harness_protocol::env::HOME, home.root())
+                .env(CUT_SHORT, cut.as_str())
+                .output()
+        });
+        let ran = output.map(|output| {
+            let passed = String::from_utf8_lossy(&output.stdout).contains("1 passed");
+            let said = String::from_utf8_lossy(&output.stderr).into_owned();
+            (output.status.success() && passed, said)
+        });
+        assert!(ran.as_ref().is_ok_and(|(passed, _)| *passed), "{ran:?}");
+        assert!(!cut_dir.path().exists());
+        fs::remove_dir_all(home.root()).ok();
+        return;
+    };
+    let here: Option<SessionId> = "1700000000-31".parse().ok();
+    assert!(here.is_some());
+    let Some(here) = here.map(|id| Home::from_env().session(&id)) else {
+        return;
+    };
+    let mut app = App::new();
+    app.add_message::<Notice>()
+        .init_resource::<Seen>()
+        .insert_resource(SessionPaths(here))
+        .add_plugins(SessionPlugin)
+        .add_systems(Last, watch);
+    drop(std::panic::take_hook());
+    app.update();
+    let deleted = &app.world().resource::<Seen>().deleted;
+    let deleted: Vec<String> = deleted.iter().map(ToString::to_string).collect();
+    assert_eq!(deleted, [cut.to_string_lossy()]);
+}
+
+/// Recovery (`finish_deletes`) skips a locked session marked `deleting`,
+/// holds the session lock while destroying an unlocked one, and never
+/// recreates a missing session directory.
+#[test]
+fn delete_recovery_holds_the_session_lock_and_skips_locked_sessions() {
+    let home = scratch_home("rig-session-delete-recovery-lock");
+    let (Some(locked_id), Some(unlocked_id), Some(here_id)) = (
+        "1700000000-40".parse::<SessionId>().ok(),
+        "1700000000-41".parse::<SessionId>().ok(),
+        "1700000000-42".parse::<SessionId>().ok(),
+    ) else {
+        return;
+    };
+    let (locked_dir, unlocked_dir, here_dir) = (
+        home.session(&locked_id),
+        home.session(&unlocked_id),
+        home.session(&here_id),
+    );
+    fs::create_dir_all(locked_dir.path()).ok();
+    fs::create_dir_all(unlocked_dir.path()).ok();
+    fs::create_dir_all(here_dir.path()).ok();
+    assert!(locked_dir.mark_deleting().is_ok());
+    assert!(unlocked_dir.mark_deleting().is_ok());
+
+    let lock = File::create(locked_dir.launcher_lock()).ok();
+    assert!(lock.as_ref().is_some_and(|lock| lock.try_lock().is_ok()));
+
+    let opened = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let saw = opened.clone();
+    let stores = StoreOpener::new(move |dir| {
+        if let Ok(mut saw) = saw.lock() {
+            saw.push((dir.id(), dir.runs_elsewhere()));
+        }
+        Ok(Arc::new(DirStore::open(dir.path())?))
+    });
+    let mut app = App::new();
+    app.add_message::<Notice>()
+        .init_resource::<Seen>()
+        .insert_resource(RigHome(home.clone()))
+        .insert_resource(SessionPaths(here_dir))
+        .insert_resource(stores)
+        .add_plugins(SessionPlugin)
+        .add_systems(Last, watch);
+    drop(std::panic::take_hook());
+    app.update();
+
+    let saw = opened.lock().map(|saw| saw.clone()).unwrap_or_default();
+    assert!(locked_dir.path().is_dir(), "locked session stays intact");
+    assert!(!unlocked_dir.path().exists(), "unlocked session is removed");
+    assert_eq!(
+        app.world().resource::<Seen>().deleted,
+        std::slice::from_ref(&unlocked_id)
+    );
+    assert_eq!(
+        saw,
+        [(Some(unlocked_id), true)],
+        "recovery opens the store while holding the session lock"
+    );
+    let missing = home.session(&"1700000000-49".parse::<SessionId>().unwrap_or(locked_id));
+    let held = missing.hold_existing();
+    assert!(
+        held.as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        "{held:?}"
+    );
+    assert!(
+        !missing.path().exists(),
+        "locking an existing session must not recreate a vanished directory"
+    );
+    drop(lock);
+    fs::remove_dir_all(home.root()).ok();
+}
+
+/// Corrupt metadata on disk is not overwritten with default empty title
+/// and labels when relisting a stopped session.
+#[test]
+fn relist_does_not_overwrite_corrupt_metadata() {
+    let home = scratch_home("rig-session-relist-corrupt-meta");
+    let (Some(id), Some(here_id)) = (
+        "1700000000-43".parse::<SessionId>().ok(),
+        "1700000000-44".parse::<SessionId>().ok(),
+    ) else {
+        return;
+    };
+    let (session, here) = (home.session(&id), home.session(&here_id));
+    fs::create_dir_all(session.path()).ok();
+    fs::create_dir_all(here.path()).ok();
+    let stores = StoreOpener::default();
+    let opened = stores.open(&session);
+    assert!(opened.is_ok(), "open store failed");
+    let Ok(store) = opened else {
+        fs::remove_dir_all(home.root()).ok();
+        return;
+    };
+    let mut said = conversation::Conversation::from_messages([Message::user("secret-123")]);
+    assert!(save(&*store, "agent-1", &mut said).is_ok());
+    let corrupt = b"{ not valid meta json";
+    assert!(store.write_file(rig_memory::META, corrupt).is_ok());
+
+    let parsed = rig_memory::Session::read(&*store);
+    assert!(parsed.is_ok());
+    if let Ok(parsed) = parsed {
+        assert!(
+            stores.relist(&*store, &parsed).is_err(),
+            "relist must fail on corrupt metadata instead of overwriting it"
+        );
+    }
+    assert_eq!(
+        store.read_file(rig_memory::META).ok().as_deref(),
+        Some(corrupt.as_slice()),
+        "corrupt metadata must stay byte-for-byte intact"
+    );
+
+    let rewritten = rewrite_stopped(&stores, &here, &session, Author::plugin("p"), &redact());
+    assert!(rewritten.is_ok(), "{rewritten:?}");
+    assert_eq!(
+        store.read_file(rig_memory::META).ok().as_deref(),
+        Some(corrupt.as_slice()),
+        "rewrite_stopped must not overwrite corrupt metadata"
+    );
+    fs::remove_dir_all(home.root()).ok();
+}
+
+/// Leftover `.deleting-*` trash directories are ignored by session listing
+/// and cleaned up by `finish_deletes` unless locked, and a detached session
+/// cannot be re-locked or resurrected under its live name.
+#[test]
+fn detached_deleting_trash_is_recovered_and_live_name_cannot_be_relocked() {
+    let home = scratch_home("rig-session-delete-detach");
+    let (Some(leftover_id), Some(locked_trash_id), Some(live_id), Some(here_id)) = (
+        "1700000000-50".parse::<SessionId>().ok(),
+        "1700000000-51".parse::<SessionId>().ok(),
+        "1700000000-52".parse::<SessionId>().ok(),
+        "1700000000-53".parse::<SessionId>().ok(),
+    ) else {
+        return;
+    };
+    let here_dir = home.session(&here_id);
+    fs::create_dir_all(here_dir.path()).ok();
+
+    // Create two leftover `.deleting-*` trash directories (even with a `saved`
+    // marker inside to prove `saved_sessions()` ignores `.deleting-*`).
+    let leftover_trash = SessionDir::at(home.sessions().join(format!(
+        "{}{leftover_id}",
+        rig_harness_protocol::DELETING_PREFIX
+    )));
+    let locked_trash = SessionDir::at(home.sessions().join(format!(
+        "{}{locked_trash_id}",
+        rig_harness_protocol::DELETING_PREFIX
+    )));
+    fs::create_dir_all(leftover_trash.path()).ok();
+    fs::create_dir_all(locked_trash.path()).ok();
+    assert!(leftover_trash.mark_saved().is_ok());
+    assert!(locked_trash.mark_saved().is_ok());
+    let trash_lock = File::create(locked_trash.launcher_lock()).ok();
+    assert!(
+        trash_lock
+            .as_ref()
+            .is_some_and(|lock| lock.try_lock().is_ok())
+    );
+    assert!(
+        home.saved_sessions().is_empty(),
+        "saved_sessions must ignore .deleting-* directories"
+    );
+
+    // Detach a live session while locked and verify its live name cannot be
+    // re-locked or recreated by `hold_existing`.
+    let live_dir = home.session(&live_id);
+    fs::create_dir_all(live_dir.path()).ok();
+    assert!(live_dir.mark_saved().is_ok());
+    let live_lock = live_dir.hold_existing().ok().flatten();
+    let Some(live_lock) = live_lock else {
+        return assert!(live_lock.is_some());
+    };
+    let detached = live_lock.detach();
+    assert!(detached.is_ok(), "{detached:?}");
+    let relock = live_dir.hold_existing();
+    assert!(
+        relock
+            .as_ref()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+        "detached session must not be re-lockable under its live name: {relock:?}"
+    );
+    assert!(
+        !live_dir.path().exists(),
+        "failed hold_existing must not recreate detached session directory"
+    );
+
+    // Recovery cleans up both the leftover unlocked trash dir and the detached
+    // trash dir, while leaving the locked trash dir intact.
+    let mut app = App::new();
+    app.add_message::<Notice>()
+        .init_resource::<Seen>()
+        .insert_resource(RigHome(home.clone()))
+        .insert_resource(SessionPaths(here_dir))
+        .add_plugins(SessionPlugin)
+        .add_systems(Last, watch);
+    drop(std::panic::take_hook());
+    app.update();
+
+    assert!(!leftover_trash.path().exists(), "leftover trash cleaned up");
+    assert!(
+        detached.as_ref().is_ok_and(|path| !path.exists()),
+        "detached trash cleaned up"
+    );
+    assert!(locked_trash.path().is_dir(), "locked trash stays intact");
+    let deleted = &app.world().resource::<Seen>().deleted;
+    assert!(deleted.contains(&leftover_id), "{deleted:?}");
+    assert!(deleted.contains(&live_id), "{deleted:?}");
+    assert!(!deleted.contains(&locked_trash_id), "{deleted:?}");
+
+    drop(trash_lock);
+    fs::remove_dir_all(home.root()).ok();
+}
+
+/// A session another storage keeps, as its `backend` marker says, is
+/// refused by the default store rather than opened empty.
+#[test]
+fn the_default_store_refuses_a_session_another_backend_keeps() {
+    let home = scratch_home("rig-session-backend-marker");
+    let dir = home.session(&SessionId::generate());
+    fs::create_dir_all(dir.path()).ok();
+    assert!(StoreOpener::default().open(&dir).is_ok());
+    let marker = dir.path().join(super::BACKEND_MARKER);
+    fs::write(&marker, "sqlite /srv/sessions.db\n").ok();
+    let refused = StoreOpener::default()
+        .open(&dir)
+        .err()
+        .map(|e| e.to_string());
+    assert_eq!(
+        refused.as_deref(),
+        Some("session uses 'sqlite' storage; enable rig-db-sessions with that backend to open it")
+    );
+    // A huge marker is read only so far; one that is no plain file is refused.
+    fs::write(&marker, "x".repeat(1 << 20)).ok();
+    let read = super::read_backend_marker(dir.path());
+    assert_eq!(read.ok().flatten().map(|text| text.len()), Some(4096));
+    fs::remove_file(&marker).ok();
+    fs::create_dir(&marker).ok();
+    assert!(StoreOpener::default().open(&dir).is_err());
+    fs::remove_dir_all(home.root()).ok();
+}
+
+#[test]
+fn a_plugin_can_keep_logged_work_resumable_before_the_first_message() {
+    let home = scratch_home("rig-session-work");
+    let Some((mut app, session)) = new_session(&home, "1700000000-81") else {
+        return;
+    };
+    app.insert_resource(super::ResumeWithoutMessages);
+    app.update();
+    assert!(!session.is_saved(), "nothing was logged yet");
+    assert!(change_a_setting(&mut app));
+    assert!(session.is_saved());
+    app.world_mut()
+        .remove_resource::<super::ResumeWithoutMessages>();
+    app.update();
+    assert!(!session.is_saved());
+    drop(app);
+    fs::remove_dir_all(home.root()).ok();
 }

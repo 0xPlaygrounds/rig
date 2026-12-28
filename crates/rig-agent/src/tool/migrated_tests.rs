@@ -1,4 +1,5 @@
-use crate::test_utils::{MockObjectOutputTool, MockToolError, mock_math_toolset};
+use crate::test_utils::harness::test_tool;
+use crate::test_utils::{MockObjectOutputTool, mock_math_toolset};
 use portable_fixtures::{PortableEmbeddingFixture, portable_fixture_output};
 use rig_core::embeddings::tool::ToolSchema;
 use serde_json::json;
@@ -104,9 +105,7 @@ mod portable_fixtures {
     }
 
     impl ToolEmbedding for PortableEmbeddingFixture {
-        type InitError = std::convert::Infallible;
         type Context = PortableEmbeddingContext;
-        type State = ();
 
         fn embedding_docs(&self) -> Vec<String> {
             vec![format!(
@@ -117,10 +116,6 @@ mod portable_fixtures {
 
         fn context(&self) -> Self::Context {
             self.context.clone()
-        }
-
-        fn init(_state: Self::State, context: Self::Context) -> Result<Self, Self::InitError> {
-            Ok(Self { context })
         }
     }
 }
@@ -150,7 +145,7 @@ fn deleting_a_middle_tool_preserves_order_of_survivors() {
     // a `swap_remove("beta")` would yield [alpha, delta, gamma].
     let mut toolset = ToolSet::default();
     for name in ["alpha", "beta", "gamma", "delta"] {
-        toolset.add_dynamic_tool(named_tool(name, "test tool"));
+        toolset.add_tool(named_tool(name, "test tool"));
     }
 
     toolset.remove_tool("beta");
@@ -188,7 +183,7 @@ async fn tool_definitions_follow_registration_order() {
     let names: Vec<String> = (0..32).map(|i| format!("tool_{i:02}")).collect();
     let mut toolset = ToolSet::default();
     for name in &names {
-        toolset.add_dynamic_tool(named_tool(name, "test tool"));
+        toolset.add_tool(named_tool(name, "test tool"));
     }
 
     let defs = toolset.tool_definitions();
@@ -198,49 +193,23 @@ async fn tool_definitions_follow_registration_order() {
 
 #[test]
 fn retrieved_tool_schemas_use_canonical_name() {
-    #[derive(Debug, thiserror::Error)]
-    #[error("init error")]
-    struct InitError;
-
-    struct RetrievedTool;
-
-    impl Tool for RetrievedTool {
-        const NAME: &'static str = "retrieved";
-        type Error = rig::tool::ToolExecutionError;
-        type Args = serde_json::Value;
-        type Output = String;
-
-        fn description(&self) -> String {
-            "dynamic tool".to_string()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            json!({ "type": "object", "properties": {} })
-        }
-
-        async fn call(
-            &self,
-            _context: &mut ToolContext,
-            _args: Self::Args,
-        ) -> Result<Self::Output, ToolExecutionError> {
-            Ok("ok".to_string())
-        }
-    }
+    test_tool!(
+        struct RetrievedTool,
+        name: "retrieved",
+        desc: "dynamic tool",
+        output: String,
+        err: ToolExecutionError,
+        call: |_this, _ctx, _args| { Ok("ok".to_string()) }
+    );
 
     impl ToolEmbedding for RetrievedTool {
-        type InitError = InitError;
         type Context = ();
-        type State = ();
 
         fn embedding_docs(&self) -> Vec<String> {
             vec!["dynamic tool docs".to_string()]
         }
 
         fn context(&self) -> Self::Context {}
-
-        fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
-            Ok(Self)
-        }
     }
 
     let mut toolset = ToolSet::default();
@@ -248,7 +217,7 @@ fn retrieved_tool_schemas_use_canonical_name() {
         .add_retrieved_tool(RetrievedTool)
         .expect("the tool context serializes");
 
-    let schemas = toolset.schemas().unwrap();
+    let schemas = toolset.schemas();
     assert_eq!(schemas.len(), 1);
     assert_eq!(schemas[0].name, RetrievedTool::NAME);
     assert_eq!(schemas[0].embedding_docs, vec!["dynamic tool docs"]);
@@ -267,7 +236,7 @@ async fn portable_embedding_tool_uses_classic_retrieval_without_schema_drift() {
         .add_retrieved_tool(tool)
         .expect("the tool context serializes");
 
-    let schemas = toolset.schemas().unwrap();
+    let schemas = toolset.schemas();
     assert_eq!(schemas.len(), 1);
     assert_eq!(schemas[0].name, portable_schema.name);
     assert_eq!(schemas[0].context, portable_schema.context);
@@ -277,9 +246,23 @@ async fn portable_embedding_tool_uses_classic_retrieval_without_schema_drift() {
         .retrieved_tools(
             1,
             crate::test_utils::MockToolIndex::new([portable_schema.name.as_str()]),
-            toolset,
+            toolset.clone(),
         )
         .run();
+    check_retrieved_tool(&handle, &portable_schema).await;
+
+    let index = rig_core::embeddings::EmbeddingBatch::new(schemas)
+        .unwrap_or_else(|e| panic!("tool schema extraction: {e}"))
+        .in_memory_tool_index(rig_core::test_utils::MockEmbeddings::model())
+        .await
+        .unwrap_or_else(|e| panic!("tool indexing: {e}"));
+    let indexed = server::ToolServer::new()
+        .retrieved_tools(1, index, toolset)
+        .run();
+    check_retrieved_tool(&indexed, &portable_schema).await;
+}
+
+async fn check_retrieved_tool(handle: &server::ToolServerHandle, portable_schema: &ToolSchema) {
     let definitions = handle
         .tool_defs(Some("find the shared portable tool".to_string()))
         .await
@@ -337,12 +320,12 @@ async fn portable_embedding_tool_uses_classic_retrieval_without_schema_drift() {
 #[tokio::test]
 async fn add_tools_merges_in_order_and_replaces_existing() {
     let mut base = ToolSet::default();
-    base.add_dynamic_tool(named_tool("alpha", "base alpha"));
-    base.add_dynamic_tool(named_tool("beta", "base beta"));
+    base.add_tool(named_tool("alpha", "base alpha"));
+    base.add_tool(named_tool("beta", "base beta"));
 
     let mut incoming = ToolSet::default();
-    incoming.add_dynamic_tool(named_tool("gamma", "incoming gamma"));
-    incoming.add_dynamic_tool(named_tool("alpha", "incoming alpha"));
+    incoming.add_tool(named_tool("gamma", "incoming gamma"));
+    incoming.add_tool(named_tool("alpha", "incoming alpha"));
 
     base.add_tools(incoming);
 
@@ -357,30 +340,15 @@ async fn add_tools_merges_in_order_and_replaces_existing() {
 
 #[tokio::test]
 async fn json_shaped_string_output_stays_literal_text_through_dispatch() {
-    struct JsonShapedStringTool;
-
-    impl Tool for JsonShapedStringTool {
-        const NAME: &'static str = "json_shaped_string";
-        type Error = rig::tool::ToolExecutionError;
-        type Args = serde_json::Value;
-        type Output = String;
-
-        fn description(&self) -> String {
-            "Returns text that happens to look like a rich-content envelope".into()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            json!({"type": "object"})
-        }
-
-        async fn call(
-            &self,
-            _context: &mut ToolContext,
-            _args: Self::Args,
-        ) -> Result<Self::Output, ToolExecutionError> {
-            Ok(r#"{"type":"image","data":"literal"}"#.to_string())
-        }
-    }
+    test_tool!(
+        struct JsonShapedStringTool,
+        name: "json_shaped_string",
+        desc: "Returns text that happens to look like a rich-content envelope",
+        output: String,
+        err: ToolExecutionError,
+        params: json!({"type": "object"}),
+        call: |_this, _ctx, _args| { Ok(r#"{"type":"image","data":"literal"}"#.to_string()) }
+    );
 
     let mut toolset = ToolSet::default();
     toolset.add_tool(JsonShapedStringTool);
@@ -424,30 +392,14 @@ async fn null_args_are_normalized_to_empty_object() {
         label: Option<String>,
     }
 
-    struct NoArgTool;
-
-    impl Tool for NoArgTool {
-        const NAME: &'static str = "no_arg_tool";
-        type Error = MockToolError;
-        type Args = NoRequiredArgs;
-        type Output = String;
-
-        fn description(&self) -> String {
-            "Tool with no required arguments".to_string()
-        }
-
-        fn parameters(&self) -> serde_json::Value {
-            json!({"type": "object", "properties": {}})
-        }
-
-        async fn call(
-            &self,
-            _context: &mut ToolContext,
-            args: Self::Args,
-        ) -> Result<Self::Output, Self::Error> {
-            Ok(args.label.unwrap_or_else(|| "default".to_string()))
-        }
-    }
+    test_tool!(
+        struct NoArgTool,
+        name: "no_arg_tool",
+        desc: "Tool with no required arguments",
+        args: NoRequiredArgs,
+        output: String,
+        call: |_this, _ctx, args| { Ok(args.label.unwrap_or_else(|| "default".to_string())) }
+    );
 
     let mut toolset = ToolSet::default();
     toolset.add_tool(NoArgTool);

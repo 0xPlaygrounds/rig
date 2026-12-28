@@ -26,7 +26,7 @@ describes using it.
   [`plugins/`](https://github.com/0xPlaygrounds/rig/tree/main/plugins) folder, turned on or off in `settings.toml` and built only
   on public API, exactly as a third-party plugin is: the compiler holds them
   to it. Most are in [`rig-basics`](https://github.com/0xPlaygrounds/rig/tree/main/plugins/rig-basics), one module
-  per group, with the services only some plugins use: approvals, the preview
+  per area, with the services only some plugins use: approvals, the preview
   of tool calls, and the session picker. The launcher's
   generated `main.rs` adds the plugins the settings turn on as one
   `PluginGroup`, each wrapped in `Loaded`, which records it as an entity
@@ -41,13 +41,16 @@ whose README lists its modules.
 
 The agent builds rig's own crates from crates.io at the launcher's version, or
 from the rig checkout it is built from (`RIG_SOURCE`); a crate that is not
-rig's is a `[[plugins.extra]]` table of `RIG_HOME/settings.toml`. A plugin crate that adds to the
+rig's is a `[[plugins.extra]]` table of `RIG_HOME/settings.toml`, which
+`rig plugin add` writes. A plugin crate that adds to the
 terminal view (status line items, pickers, transcript render systems) does so
 behind a default `tui` cargo feature, so it also builds without `rig-tui`.
 
-[`PLUGINS.md`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md) shows how to write a plugin: an index from task to
-section, then one example per extension point.
-[`keep_last_compaction`](https://github.com/0xPlaygrounds/rig/blob/main/corpus/ct/src/keep_last_compaction.rs) replaces
+[`PLUGINS.md`](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md) explains the basics of a plugin and points at a
+working example of each idea.
+[`examples/plugins`](https://github.com/0xPlaygrounds/rig/tree/main/examples/plugins)
+holds small ones to start from.
+[`keep_last_compaction`](https://github.com/0xPlaygrounds/rig/blob/main/examples/plugins/src/keep_last_compaction.rs) replaces
 a default plugin, the compaction, on public API alone. A plugin's tests run a
 small app frame by frame, and `stage_conflicts` checks that its stage systems
 are ordered against those of the plugins it is used with
@@ -55,16 +58,5 @@ are ordered against those of the plugins it is used with
 
 ## Install
 
-`rig-cli` is not on crates.io yet. Until the next release, `cargo install rig`
-installs the last release, 0.46.0. To install `main`, build it from a checkout
-(`--force` replaces a `rig` installed by another crate):
-
-```bash
-git clone https://github.com/0xPlaygrounds/rig && cd rig
-cargo install --locked --force --path crates/rig-cli
-rig
-```
-
-It needs Rust 1.97.1 or newer and runs on Linux and macOS. The
-[agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md#install-and-run)
-has the quick start and how to update.
+The [agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md#install-and-run)
+says how to install the coding agent and how to update it.

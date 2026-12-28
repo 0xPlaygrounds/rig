@@ -28,10 +28,11 @@ fn a_rejected_listing_names_its_provider_and_path() {
     assert_eq!(response.status, Some(http::StatusCode::NOT_FOUND));
     assert_eq!(response.body, "Not found");
     assert_eq!(
-        error.to_string(),
-        "ProviderResponseError: status 404 Not Found: Not found (request id: req_1) \
-         [provider=openai path=/v1/models]"
+        response.route.as_deref(),
+        Some("provider=openai path=/v1/models")
     );
+    assert_eq!(error.provider_request_id(), Some("req_1"));
+    assert_eq!(error.to_string(), "provider_response (final) [HTTP 404]");
 }
 
 #[test]
@@ -39,12 +40,16 @@ fn a_listing_that_did_not_parse_names_its_provider_and_path() {
     let json = serde_json::from_str::<serde_json::Value>("{").expect_err("malformed");
     for error in [
         ProviderError::Json(json.into()),
-        ProviderError::Response("Invalid JSON".to_owned()),
+        Malformed.because("Invalid JSON"),
     ] {
         let ProviderError::Response(message) = with_route(error, "openai", "/v1/models") else {
             panic!("a listing decode failure reports as a response error");
         };
-        assert!(message.starts_with("provider=openai\npath=/v1/models\nparse_error\n"));
+        assert_eq!(
+            message.detail,
+            "provider=openai\npath=/v1/models\nparse_error"
+        );
+        assert!(std::error::Error::source(&message).is_some());
     }
 }
 
@@ -76,7 +81,7 @@ fn a_listing_route_is_a_diagnostic_and_is_not_serialized() {
     let response = restored.provider_response.expect("reply is preserved");
     assert_eq!(response.route, None);
     assert_eq!(response.status, Some(http::StatusCode::UNAUTHORIZED));
-    assert!(report.message.contains("[provider=openai path=/v1/models]"));
+    assert!(!report.message.contains("/v1/models"));
 }
 
 #[test]
@@ -108,15 +113,23 @@ fn test_model_serde() {
 
 #[test]
 fn test_model_list_serde() {
-    let list = ModelList {
-        data: vec![ModelInfo::from_id("gpt-4")],
-    };
+    let list = ModelList::new(vec![ModelInfo::from_id("gpt-4")]);
 
     let json = serde_json::to_string(&list).unwrap();
     assert!(json.contains("gpt-4"));
+    assert!(!json.contains("next"));
 
     let deserialized: ModelList = serde_json::from_str(&json).unwrap();
     assert_eq!(deserialized.len(), 1);
+    assert_eq!(deserialized.next, None);
+
+    let paged = ModelList {
+        data: vec![ModelInfo::from_id("gpt-4")],
+        next: Some("p2".to_string()),
+    };
+    let paged_json = serde_json::to_string(&paged).unwrap();
+    let round_trip: ModelList = serde_json::from_str(&paged_json).unwrap();
+    assert_eq!(round_trip.next.as_deref(), Some("p2"));
 }
 
 #[test]
@@ -142,10 +155,18 @@ fn test_parse_error_with_context_includes_parse_error_and_preview() {
 
     match error {
         ProviderError::Response(message) => {
-            assert!(message.contains("provider=Gemini"));
-            assert!(message.contains("path=/v1beta/models?pageSize=1000"));
-            assert!(message.contains("parse_error=EOF while parsing an object"));
-            assert!(message.contains(r#"{"models":[{"displayName":"broken"}]}"#));
+            assert!(message.detail.contains("provider=Gemini"));
+            assert!(message.detail.contains("path=/v1beta/models?pageSize=1000"));
+            assert!(
+                message
+                    .detail
+                    .contains("parse_error=EOF while parsing an object")
+            );
+            assert!(
+                message
+                    .detail
+                    .contains(r#"{"models":[{"displayName":"broken"}]}"#)
+            );
         }
         _ => panic!("Expected a response error"),
     }

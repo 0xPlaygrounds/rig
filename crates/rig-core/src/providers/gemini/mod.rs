@@ -13,18 +13,15 @@
 //!
 //! Pair a wire with a transport in a [`Model`](crate::driver::Model) to call it.
 
-#[cfg(feature = "audio")]
-#[cfg_attr(docsrs, doc(cfg(feature = "audio")))]
 pub mod audio_generation;
 pub mod cached_content;
 pub mod caching;
 pub mod completion;
 pub mod embedding;
 pub mod extension;
-#[cfg(feature = "image")]
-#[cfg_attr(docsrs, doc(cfg(feature = "image")))]
 pub mod image_generation;
 pub mod interactions_api;
+pub mod live;
 pub mod model_listing;
 mod options;
 pub mod streaming;
@@ -32,13 +29,11 @@ pub mod transcription;
 
 pub use crate::client::gemini::Gemini;
 pub use crate::client::gemini_caching::Caching;
-#[cfg(feature = "audio")]
 pub use audio_generation::{GEMINI_3_8_FLASH_LITE_TTS, GEMINI_3_8_FLASH_TTS};
 pub use cached_content::{CacheExpiry, CachedContent, CachedContents, NewCachedContent};
-pub use caching::{AutoCache, CacheBook, CacheEvent, CacheReport, Clock, CreatedCache, Lease};
+pub use caching::{AutoCache, CacheBook, CacheEvent, CacheReport, CreatedCache, Lease};
 pub use completion::ThoughtReplay;
 pub use embedding::{EMBEDDING_001, EMBEDDING_004};
-#[cfg(feature = "image")]
 pub use image_generation::{
     GEMINI_2_5_FLASH_IMAGE, GEMINI_3_1_FLASH_IMAGE, GEMINI_3_1_FLASH_LITE_IMAGE,
     GEMINI_3_PRO_IMAGE, GEMINI_NANO_BANANA_2_1,
@@ -47,7 +42,8 @@ pub use interactions_api::{DEEP_RESEARCH_MAX_PREVIEW_04_2026, DEEP_RESEARCH_PREV
 pub use model_listing::*;
 
 use crate::client::env::{self, EnvError};
-use crate::wire::Secret;
+use crate::providers::internal::chat::take_string;
+use crate::wire::{Body, Secret};
 
 /// Stable descriptor name for both Gemini surfaces, as records and
 /// telemetry spell it.
@@ -106,17 +102,65 @@ impl GeminiConfig {
         )
     }
 
-    /// The header that authenticates every request.
-    pub(crate) const API_KEY_HEADER: &'static str = "x-goog-api-key";
-
-    /// The `generateContent` / `streamGenerateContent` completion wire.
-    pub(crate) fn completion(&self, model: impl Into<String>) -> completion::GenerateContent {
-        completion::GenerateContent::new(self.clone(), model)
+    fn get(&self, path: &str) -> Result<http::Request<Body>, http::Error> {
+        self.request(http::Method::GET, path).body(Body::empty())
     }
 
-    /// The Interactions API completion wire.
-    pub(crate) fn interactions(&self, model: impl Into<String>) -> interactions_api::Interactions {
-        interactions_api::Interactions::new(self.clone(), model)
+    /// A JSON `POST` of `body` to `path` under the API root, as
+    /// [`request`](Self::request) builds it.
+    pub(crate) fn post_json(
+        &self,
+        path: &str,
+        body: Body,
+    ) -> Result<http::Request<Body>, crate::error::EncodeError> {
+        Ok(self
+            .request(http::Method::POST, path)
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(body)?)
+    }
+
+    /// The header that authenticates every request.
+    pub(crate) const API_KEY_HEADER: &'static str = "x-goog-api-key";
+}
+
+/// Strip an optional `models/` resource prefix from a Gemini model name.
+///
+/// For rig's own crates; not covered by semver.
+#[doc(hidden)]
+pub fn bare_model(model: &str) -> &str {
+    model.strip_prefix("models/").unwrap_or(model)
+}
+
+/// Bare Gemini model id without a leading `models/` resource prefix,
+/// validated as a safe URI path segment.
+///
+/// For rig's own crates; not covered by semver.
+#[doc(hidden)]
+pub fn model_id(model: &str) -> Result<&str, crate::error::EncodeError> {
+    let bare = bare_model(model);
+    let valid = !bare.is_empty()
+        && bare != "."
+        && !bare.contains("..")
+        && bare.bytes().all(|b| {
+            b.is_ascii_graphic() && !matches!(b, b'/' | b'\\' | b'?' | b'#' | b'%' | b':')
+        });
+    if !valid {
+        return Err(crate::error::EncodeError::request(format!(
+            "model identifier is invalid: `{model}`"
+        )));
+    }
+    Ok(bare)
+}
+
+/// Percent-encode the cursor as a single query value on either listing endpoint.
+fn page_path(path: &str, size: usize, token: Option<&str>) -> String {
+    let size = size.to_string();
+    let page = ("pageSize", size.as_str());
+    match token {
+        Some(token) => {
+            crate::providers::internal::with_query_pairs(path, &[page, ("pageToken", token)])
+        }
+        None => crate::providers::internal::with_query_pairs(path, &[page]),
     }
 }
 

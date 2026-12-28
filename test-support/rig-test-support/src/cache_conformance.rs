@@ -293,6 +293,8 @@ pub fn cache_probe_tools(label: &str) -> Vec<ToolDefinition> {
                 "required": ["topic"]
             }),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         },
         ToolDefinition {
             name: rig_core::message::ToolName::new("lookup_cache_fixture").expect("tool name"),
@@ -308,6 +310,8 @@ pub fn cache_probe_tools(label: &str) -> Vec<ToolDefinition> {
                 "required": ["fixture"]
             }),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         },
     ]
 }
@@ -680,7 +684,7 @@ pub fn assert_prefix_stable(provider: &str, scenario: &str) {
     );
 
     let path = crate::cassettes::recorded_request_paths(provider, scenario);
-    let mut previous: Option<(String, Vec<cache_prefix::PrefixBlock>)> = None;
+    let mut previous: Option<(String, Vec<(&'static str, String)>)> = None;
     let mut compared = 0usize;
 
     for (index, ((request, _), request_path)) in interactions.iter().zip(path.iter()).enumerate() {

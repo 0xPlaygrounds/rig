@@ -106,7 +106,8 @@ fn a_bad_file_names_itself() {
         "{:?}",
         unparsed.problems()
     );
-    let problem = mistyped.err().unwrap_or_default();
+    let problem = mistyped.err();
+    let problem = problem.map(|why| why.to_string()).unwrap_or_default();
     assert!(
         problem.starts_with(&format!("{} [limits]: ", think.display())),
         "{problem}"
@@ -129,7 +130,8 @@ struct Dotted {
 #[test]
 fn a_key_the_table_does_not_have_says_to_delete_it_from_its_table() {
     let settings = Settings::from_toml("[limits]\ncalls = 3\nmax_depth = 2\n");
-    let problem = settings.get::<Limits>("limits").err().unwrap_or_default();
+    let problem = settings.get::<Limits>("limits").err();
+    let problem = problem.map(|why| why.to_string()).unwrap_or_default();
     assert!(
         problem.contains("unknown field `max_depth`")
             && problem.contains("delete `max_depth` from [limits]"),
@@ -137,20 +139,23 @@ fn a_key_the_table_does_not_have_says_to_delete_it_from_its_table() {
     );
     // A key of a nested table names that table.
     let nested = Settings::from_toml("[remote]\n[remote.limits]\ncalls = 3\nmax_depth = 2\n");
-    let problem = nested.get::<Outer>("remote").err().unwrap_or_default();
+    let problem = nested.get::<Outer>("remote").err();
+    let problem = problem.map(|why| why.to_string()).unwrap_or_default();
     assert!(
         problem.contains("delete `max_depth` from [remote.limits]"),
         "{problem}"
     );
     // A table name toml cannot give back, a key with a dot in it, is left out.
     let dotted = Settings::from_toml("[remote]\n[remote.\"limits.x\"]\nmax_depth = 2\n");
-    let problem = (dotted.get::<Dotted>("remote").err()).unwrap_or_default();
+    let problem = dotted.get::<Dotted>("remote").err();
+    let problem = problem.map(|why| why.to_string()).unwrap_or_default();
     assert!(
         problem.contains("delete `max_depth`") && !problem.contains("from ["),
         "{problem}"
     );
     let mistyped = Settings::from_toml("[limits]\ncalls = \"many\"\n");
-    let problem = mistyped.get::<Limits>("limits").err().unwrap_or_default();
+    let problem = mistyped.get::<Limits>("limits").err();
+    let problem = problem.map(|why| why.to_string()).unwrap_or_default();
     assert!(!problem.contains("delete"), "{problem}");
 }
 

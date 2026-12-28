@@ -1,57 +1,41 @@
-//! GitHub Copilot's typed reply extras, on Chat Completions and Responses
+//! GitHub Copilot's typed reply keys, on Chat Completions and Responses
 //! alike. Copilot has no typed request option.
 //!
 //! ```
 //! use rig_core::completion::CompletionResponse;
-//! use rig_core::providers::copilot::extension::CopilotExt;
+//! use rig_core::providers::copilot::extension::reply;
 //!
-//! fn billed(reply: &CompletionResponse) -> Option<u64> {
-//!     reply.extras_lossy::<CopilotExt>().copilot_usage?.total_nano_aiu
+//! fn billed(response: &CompletionResponse) -> Option<u64> {
+//!     response.extra(reply::COPILOT_USAGE).ok()??.total_nano_aiu
 //! }
 //! # let _ = billed;
 //! ```
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Deserialize;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use crate::message::Api;
+use crate::completion::{ProviderExtension, SHARED};
 
-/// Copilot's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct CopilotExt;
-
-impl ProviderExtension for CopilotExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = CopilotOptions;
-    type Extras = CopilotExtras;
+crate::completion::provider_options::provider_extension! {
+    /// Copilot's extension marker.
+    CopilotExt = super::PROVIDER_NAME;
+    /// The reply fields Copilot returns.
+    KEYS: CopilotReply = SHARED;
 }
 
-/// Copilot's request options: none.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CopilotOptions {}
+/// Copilot's reply keys.
+pub mod reply {
+    use serde_json::Value;
 
-impl CopilotOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
+    use super::{CopilotReply, CopilotUsage, KEYS};
+    use crate::completion::{ExtraKey, Schema};
 
-impl ExtensionOptions for CopilotOptions {
-    type Ext = CopilotExt;
-}
-
-/// Copilot's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct CopilotExtras {
-    /// What the request was billed. Both routes.
-    pub copilot_usage: Option<CopilotUsage>,
-    /// The content filter's verdicts on the prompt. Chat only.
-    pub prompt_filter_results: Option<Vec<Value>>,
+    /// `copilot_usage`: what the request was billed. Both routes.
+    pub const COPILOT_USAGE: ExtraKey<Schema<CopilotReply>, CopilotUsage> =
+        KEYS.extra(&["copilot_usage"]);
+    /// `prompt_filter_results`: the content filter's verdicts on the
+    /// prompt. Chat only.
+    pub const PROMPT_FILTER_RESULTS: ExtraKey<Schema<CopilotReply>, Vec<Value>> =
+        KEYS.extra(&["prompt_filter_results"]);
 }
 
 /// What a Copilot request was billed.
@@ -59,10 +43,8 @@ pub struct CopilotExtras {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct CopilotUsage {
     /// The tokens billed, by kind.
-    #[serde(default)]
     pub token_details: Option<Vec<TokenDetail>>,
     /// The total, in billionths of an AI unit.
-    #[serde(default)]
     pub total_nano_aiu: Option<u64>,
 }
 
@@ -71,26 +53,13 @@ pub struct CopilotUsage {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct TokenDetail {
     /// The kind, such as `input`, `output` or `cache_read`.
-    #[serde(default)]
     pub token_type: Option<String>,
     /// How many tokens.
-    #[serde(default)]
     pub token_count: Option<u64>,
     /// The tokens one price applies to.
-    #[serde(default)]
     pub batch_size: Option<u64>,
     /// The price per batch, in billionths of an AI unit.
-    #[serde(default)]
     pub cost_per_batch: Option<u64>,
-}
-
-impl ReplyExtras for CopilotExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            copilot_usage: reply_field(raw, "/copilot_usage")?,
-            prompt_filter_results: reply_field(raw, "/prompt_filter_results")?,
-        })
-    }
 }
 
 #[cfg(test)]

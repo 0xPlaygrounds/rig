@@ -195,25 +195,16 @@ pub(super) fn assert_recorded_response_excludes(scenario: &str, needles: &[&str]
     }
 }
 
-async fn gemini_cassette(spec: impl Into<CassetteSpec>) -> (ProviderCassette, GeminiConfig) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "gemini",
-        spec,
-        "https://generativelanguage.googleapis.com",
-    )
-    .await;
-    let gemini =
-        GeminiConfig::new(cassette.api_key("GEMINI_API_KEY")).with_base_url(cassette.base_url());
+const GEMINI_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
-    (cassette, gemini)
+fn gemini_config(c: &ProviderCassette) -> GeminiConfig {
+    GeminiConfig::new(c.api_key("GEMINI_API_KEY")).with_base_url(c.base_url())
 }
 
-/// Automatic-caching long runs
-/// (`crates/rig-cassette/fixtures/cassettes/gemini/auto_caching/`). The body
-/// gets the client and the session's recorded clock, which the cache book
-/// reads so its time-dependent decisions replay; it returns whatever the
-/// test wants to assert on after the session is finished.
+fn gemini_models(c: &ProviderCassette) -> GeminiModels {
+    GeminiModels::new(gemini_config(c), rig_test_support::cassettes::local_http())
+}
+
 pub(super) async fn with_gemini_auto_caching_cassette<F, Fut, R>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -222,24 +213,15 @@ where
     F: FnOnce(rig::providers::gemini::Gemini, crate::cassettes::CassetteClock) -> Fut,
     Fut: Future<Output = R>,
 {
-    let spec = spec.into();
-    let (cassette, config) = gemini_cassette(spec).await;
-    let client = config.connect(rig_test_support::cassettes::local_http());
-    let clock = cassette.clock();
-    let result = AssertUnwindSafe(test_body(client, clock))
-        .catch_unwind()
-        .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "gemini", spec.scenario()).await;
-    match result {
-        Ok(value) => {
-            cassette.finish_after_test(Ok(())).await;
-            value
-        }
-        Err(payload) => {
-            cassette.finish_after_test(Err(payload)).await;
-            unreachable!("finishing a failed session resumes its panic")
-        }
-    }
+    crate::provider_support::run_cassette_returning(
+        "gemini",
+        spec,
+        GEMINI_BASE_URL,
+        true,
+        |c| gemini_config(c).connect(rig_test_support::cassettes::local_http()),
+        test_body,
+    )
+    .await
 }
 
 pub(super) async fn with_gemini_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
@@ -247,20 +229,17 @@ where
     F: FnOnce(GeminiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, client) = gemini_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(GeminiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    crate::provider_support::run_cassette(
+        "gemini",
+        spec,
+        GEMINI_BASE_URL,
+        true,
+        gemini_models,
+        test_body,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "gemini", spec.scenario()).await;
-    cassette.finish_after_test(result).await;
 }
 
-/// [`with_gemini_cassette`], with `check` run on what the session
-/// recorded before the recording is written (`cassettes::finish_checked`).
 pub(super) async fn with_gemini_checked_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -269,19 +248,17 @@ pub(super) async fn with_gemini_checked_cassette<F, Fut>(
     F: FnOnce(GeminiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, bound) = gemini_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(GeminiModels::new(
-        bound,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    crate::provider_support::run_cassette_checked(
+        "gemini",
+        spec,
+        GEMINI_BASE_URL,
+        gemini_models,
+        test_body,
+        check,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "gemini", spec.scenario()).await;
-    crate::cassettes::finish_checked(cassette, "gemini", spec.scenario(), result, check).await;
 }
 
-/// Bogus-key variant for recording real 401/403s for the error matrix.
 pub(super) async fn with_gemini_cassette_bogus_key<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -289,23 +266,13 @@ pub(super) async fn with_gemini_cassette_bogus_key<F, Fut>(
     F: FnOnce(GeminiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "gemini",
-        spec,
-        "https://generativelanguage.googleapis.com",
-    )
-    .await;
-    // The rejected credential is this wrapper's subject.
+    let cassette = crate::provider_support::start_cassette("gemini", spec, GEMINI_BASE_URL).await;
     cassette.expect_account_failure(crate::cassettes::AccountFailure::Auth);
-    let client = GeminiConfig::new(cassette.bogus_api_key()).with_base_url(cassette.base_url());
-    let result = AssertUnwindSafe(test_body(GeminiModels::new(
-        client,
+    let models = GeminiModels::new(
+        GeminiConfig::new(cassette.bogus_api_key()).with_base_url(cassette.base_url()),
         rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test(result).await;
+    );
+    crate::provider_support::finish_started(cassette, models, test_body).await;
 }
 
 /// Run `body`, then delete `handles` — including when `body` panics.
@@ -391,6 +358,116 @@ async fn always_deleting_cached_contents_reporting<Fut, R>(
         "every cached content a cell creates must be deleted — storage bills until it lands: {}",
         failures.join("; ")
     );
+}
+
+const fn holds(pointer: &'static str) -> rig_cassette::http::link::Like {
+    rig_cassette::http::link::Like {
+        pointer,
+        values: &[],
+    }
+}
+
+/// The rules of a Gemini Live voice socket. A message is named by its one
+/// key, and holds no other but the usage beside server content. The
+/// microphone and a model turn's audio keep their listed fields and no
+/// payload. The setup, a tool call and its answer, and server content with
+/// no audio are whole, unless one holds what `kept_whole` refuses, as a
+/// setup with a handle to resume a session does. Any other message refuses
+/// the recording. The setup and the microphone cause what follows them, the
+/// microphone needs the setup to be complete, and a tool's answer needs its
+/// call. A cause or a need is declared when a recording pins it.
+pub(super) const GEMINI_LIVE_SOCKET_RULES: rig_cassette::http::link::LinkRules = {
+    use rig_cassette::http::link::{Dir, Kind, Layout, LinkRules, Message};
+    LinkRules {
+        before_send: |_| true,
+        classify: |dir, message| {
+            let has =
+                |message: &serde_json::Value, pointer: &str| message.pointer(pointer).is_some();
+            // The message is the one named `key`, with at most `beside` beside it.
+            let only = |message: &serde_json::Value, key: &str, beside: &str| {
+                let mut keys = message.as_object().into_iter().flatten();
+                has(message, &format!("/{key}"))
+                    && keys.all(|(found, _)| found == key || found == beside)
+                    && crate::voice::kept_whole(message)
+            };
+            match (dir, message) {
+                (Dir::Up, Message::Json(sent)) if has(sent, "/realtimeInput") => {
+                    Some(Layout::Fields(&[
+                        ("/realtimeInput/audio/data", Kind::Media),
+                        ("/realtimeInput/audio/mimeType", Kind::String),
+                    ]))
+                }
+                (Dir::Up, Message::Json(sent))
+                    if only(sent, "setup", "") || only(sent, "toolResponse", "") =>
+                {
+                    Some(Layout::Whole)
+                }
+                (Dir::Down, Message::Json(read)) if has(read, "/serverContent/modelTurn") => {
+                    Some(Layout::Fields(&[
+                        (
+                            "/serverContent/modelTurn/parts/*/inlineData/data",
+                            Kind::Media,
+                        ),
+                        (
+                            "/serverContent/modelTurn/parts/*/inlineData/mimeType",
+                            Kind::String,
+                        ),
+                    ]))
+                }
+                (Dir::Down, Message::Json(read))
+                    if only(read, "serverContent", "usageMetadata")
+                        || only(read, "setupComplete", "")
+                        || only(read, "toolCall", "") =>
+                {
+                    Some(Layout::Whole)
+                }
+                (Dir::Up, Message::Close(None)) => Some(Layout::Whole),
+                (Dir::Down, Message::Close(_)) => Some(Layout::Fields(&[])),
+                _ => None,
+            }
+        },
+        causes: &[holds("/setup"), holds("/realtimeInput")],
+        needs: &[
+            (holds("/realtimeInput"), holds("/setupComplete")),
+            (holds("/toolResponse"), holds("/toolCall")),
+        ],
+    }
+};
+
+/// A cell that holds a Gemini Live session on the cassette's links. The
+/// body gets the configuration and the links: it opens its session on
+/// the links, which are its backend and its clock, and makes no HTTP call.
+pub(super) async fn with_gemini_voice_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
+where
+    F: FnOnce(GeminiConfig, rig_cassette::http::link::Links) -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mode = rig_cassette::http::CassetteMode::current();
+    let (cassette, config, links) = gemini_voice(spec.into(), mode).await;
+    let body = links.drive(test_body(config, links.clone()));
+    let result = std::panic::AssertUnwindSafe(body).catch_unwind().await;
+    cassette.finish_after_test(result).await;
+}
+
+/// The cassette, the configuration and the links of a voice cell in `mode`.
+/// A session that is wrong on purpose takes them in replay, whatever the run records.
+pub(super) async fn gemini_voice(
+    spec: CassetteSpec,
+    mode: rig_cassette::http::CassetteMode,
+) -> (
+    ProviderCassette,
+    GeminiConfig,
+    rig_cassette::http::link::Links,
+) {
+    let path = crate::cassettes::cassette_path("gemini", spec.scenario());
+    let via = rig_cassette::http::RecordVia::Proxy;
+    let origin = "https://generativelanguage.googleapis.com";
+    let cassette = ProviderCassette::start_at(via, "gemini", spec, origin, mode, path).await;
+    let config =
+        GeminiConfig::new(cassette.api_key("GEMINI_API_KEY")).with_base_url(cassette.base_url());
+    let live = rig::tungstenite::TungsteniteClient::new();
+    let links = cassette.links(GEMINI_LIVE_SOCKET_RULES, live);
+    (cassette, config, links)
 }
 
 #[cfg(test)]

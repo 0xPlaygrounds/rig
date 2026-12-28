@@ -5,7 +5,13 @@
 //! feature, the runtime from `rig_agent` at `rig::agent`. `rig::tool` then
 //! carries the agent's tool registry alongside the `rig-core` tool contracts,
 //! which are always available. `use rig::prelude::*;` brings in
-//! [`Model`], [`DynModel`] and, with `agent`, the common agent types.
+//! [`Model`], [`DynModel`] and, with `agent`, the common agent types. The
+//! `ModelExt` trait adds direct questions, typed output, local conversation and
+//! agent configuration to completion models with `agent`. Use
+//! `model.instruct(system).prompt(input)` for one run or build for reuse.
+//! The default `cli` feature adds no library items:
+//! on native targets it builds
+//! the `rig` binary, the coding agent's launcher from `rig-cli`.
 //!
 //! Companion provider and vector-store crates are feature-gated modules, named
 //! after their features wherever module naming allows:
@@ -22,8 +28,9 @@
 //! those features, schema properties and JSON text in prompts, embeddings and
 //! tool results use sorted object keys, and parsed floats can differ in their
 //! low bits. Cargo unifies features: `rig-cassette` with `traffic` (including
-//! `rig-traffic`) enables both; `rig-claude-cloak`, `rig-mcp-client` and
-//! `rig-mongodb` through BSON enable `preserve_order`. Rig has no forwarding feature for either setting.
+//! `rig-plugins` with `traffic`) enables both. `rig-mcp-client` and the
+//! `mongodb` feature of `rig-vector-stores` (through BSON) enable `preserve_order`.
+//! Rig has no forwarding feature for either setting.
 
 pub use rig_core::*;
 
@@ -34,15 +41,20 @@ pub use rig_core::*;
 #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
 pub use rig_reqwest;
 
-/// The bundled `tokio-tungstenite` websocket backend (`rig-tungstenite`), on
-/// native targets. With the `websocket` feature,
-/// `model.responses_websocket().connect()` opens a session over it with no
-/// backend named; without it, rig has no websocket backend and a session is
-/// opened with `responses_websocket().connect_with(..)` and any
+/// Native websocket backend. `model.responses_websocket().connect()` uses
+/// it by default. Use `connect_with(..)` for another
 /// [`rig_core::ws_client::WebSocketClientExt`] implementation.
 #[cfg(all(feature = "websocket", not(target_family = "wasm")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
-pub use rig_tungstenite;
+pub use rig_http::tungstenite;
+
+/// A WebRTC peer connection as links (`rig-webrtc`), on native targets: a
+/// data channel of text messages and an audio track each way, opened with an
+/// offer exchange the caller supplies. A live voice machine built for a call
+/// runs on the data channel, with the audio on the tracks.
+#[cfg(all(feature = "webrtc", not(target_family = "wasm")))]
+#[cfg_attr(docsrs, doc(cfg(feature = "webrtc")))]
+pub use rig_webrtc;
 
 /// Transport-agnostic HTTP contracts, plus the bundled reqwest transport type.
 pub mod http_client {
@@ -54,7 +66,9 @@ pub mod http_client {
 
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub use rig_agent::{Agent, AgentBuilder, AgentRun, AgentRunner, TypedPromptResponse};
+pub use rig_agent::{
+    Agent, AgentBuilder, AgentRun, Chat, ChatReply, ModelExt, TypedPromptResponse,
+};
 
 #[doc(hidden)]
 pub use rig_core as __core;
@@ -78,16 +92,12 @@ pub use rig_cassette as cassette;
 /// rig-core keeps only the message-model invariants (`rig::conversation::pairing`).
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub mod run {
-    pub use rig_agent::run::*;
-}
+pub use rig_agent::run;
 
 /// Classic agent orchestration and lifecycle APIs.
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub mod agent {
-    pub use rig_agent::agent::*;
-}
+pub use rig_agent::agent;
 
 /// Low-level completion contracts plus the classic runtime's errors.
 pub mod completion {
@@ -99,16 +109,12 @@ pub mod completion {
 /// Classic typed extraction.
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub mod extractor {
-    pub use rig_agent::extractor::*;
-}
+pub use rig_agent::extractor;
 
 /// Classic runtime integrations.
 #[cfg(feature = "agent")]
 #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-pub mod integrations {
-    pub use rig_agent::integrations::*;
-}
+pub use rig_agent::integrations;
 
 /// Common portable imports plus additive classic-runtime conveniences.
 pub mod prelude {
@@ -117,7 +123,7 @@ pub mod prelude {
     pub use crate::tool::{Tool, ToolContext};
     #[cfg(feature = "agent")]
     pub use rig_agent::prelude::{
-        Agent, AgentBuilder, MultiTurnStreamItem, PromptError, RunEvents, StreamingResult,
+        Agent, AgentBuilder, ModelExt, MultiTurnStreamItem, PromptError, RunEvents,
         StructuredOutputError, ToolSet,
     };
     pub use rig_core::prelude::*;
@@ -136,11 +142,11 @@ pub mod tool {
 
     #[cfg(feature = "agent")]
     #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
-    pub use rig_agent::tool::{RegisteredTool, ToolCatalog, ToolSet};
+    pub use rig_agent::tool::{ToolCatalog, ToolSet};
     pub use rig_core::tool::builtin;
     pub use rig_core::tool::{
-        ContextValue, DynamicTool, Tool, ToolContext, ToolContextError, ToolEmbedding,
-        tool_definition, tool_name,
+        CancelReason, CancelScope, CancelToken, ContextValue, DynamicTool, RegisteredTool, Review,
+        ReviewEnd, Tool, ToolContext, ToolContextError, ToolEmbedding, tool_definition, tool_name,
     };
     pub use rig_core::tool::{
         IntoToolOutput, ToolErrorKind, ToolExecutionError, ToolOutput, ToolResult,
@@ -149,9 +155,9 @@ pub mod tool {
     /// MCP tool support from `rig-rmcp`, which supports native targets only.
     #[cfg(all(feature = "rmcp", not(target_family = "wasm")))]
     #[cfg_attr(docsrs, doc(cfg(feature = "rmcp")))]
-    pub mod rmcp {
-        pub use rig_rmcp::*;
-    }
+    #[doc(inline)]
+    pub use rig_rmcp as rmcp;
+
     /// The live registry, layered over the contracts above.
     #[cfg(feature = "agent")]
     #[cfg_attr(docsrs, doc(cfg(feature = "agent")))]
@@ -161,9 +167,7 @@ pub mod tool {
 /// rig-agent's helpers for tests of code built on it.
 #[cfg(all(feature = "agent", any(test, feature = "test-utils")))]
 #[cfg_attr(docsrs, doc(cfg(feature = "test-utils")))]
-pub mod test_utils {
-    pub use rig_agent::test_utils::*;
-}
+pub use rig_agent::test_utils;
 
 #[cfg(feature = "derive")]
 #[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
@@ -179,65 +183,48 @@ pub use rig_core::conversation;
 #[cfg_attr(docsrs, doc(cfg(feature = "memory")))]
 pub use rig_memory as memory;
 
-/// Declares one feature-gated facade module per companion crate, each row giving
-/// the module, its crate, and the features enabling it.
-///
-/// The single-feature arm is separate so rustdoc renders "Available on crate
-/// feature `x` only" rather than a one-element `any`.
+/// Declares one feature-gated facade module per companion, each row giving
+/// the module, its source path, and the features enabling it.
 macro_rules! companion_modules {
-    () => {};
-    (
+    ($(
         $(#[doc = $doc:literal])*
-        $module:ident = $krate:ident [$feature:literal];
-        $($rest:tt)*
-    ) => {
-        $(#[doc = $doc])*
-        #[cfg(feature = $feature)]
-        #[cfg_attr(docsrs, doc(cfg(feature = $feature)))]
-        pub mod $module {
-            pub use $krate::*;
-        }
-        companion_modules! { $($rest)* }
-    };
-    (
-        $(#[doc = $doc:literal])*
-        $module:ident = $krate:ident [$($feature:literal),+ $(,)?];
-        $($rest:tt)*
-    ) => {
-        $(#[doc = $doc])*
-        #[cfg(any($(feature = $feature),+))]
-        #[cfg_attr(docsrs, doc(cfg(any($(feature = $feature),+))))]
-        pub mod $module {
-            pub use $krate::*;
-        }
-        companion_modules! { $($rest)* }
+        $module:ident = $krate:ident $(::$item:ident)? [$gate:meta];
+    )*) => {
+        $(
+            $(#[doc = $doc])*
+            #[cfg($gate)]
+            #[cfg_attr(docsrs, doc(cfg($gate)))]
+            pub mod $module {
+                pub use $krate $(::$item)?::*;
+            }
+        )*
     };
 }
 
 companion_modules! {
     /// Typed TypeSafe Jev judgments for routing and rubric evaluation.
-    typesafeai = rig_typesafeai ["typesafeai"];
-    bedrock = rig_bedrock ["bedrock"];
+    typesafeai = rig_typesafeai [feature = "typesafeai"];
+    bedrock = rig_bedrock [feature = "bedrock"];
     /// Local CPU inference with validated Llama/SmolLM2 and native tool-capable Qwen3 models,
     /// and YOLOv8 pose estimation.
-    candle = rig_candle ["candle"];
-    fastembed = rig_fastembed [
-        "fastembed",
-        "fastembed-hf-hub",
-        "fastembed-ort-download-binaries",
-    ];
-    gemini_grpc = rig_gemini_grpc ["gemini-grpc"];
-    helixdb = rig_helixdb ["helixdb"];
-    lancedb = rig_lancedb ["lancedb"];
-    milvus = rig_milvus ["milvus"];
-    mongodb = rig_mongodb ["mongodb"];
-    neo4j = rig_neo4j ["neo4j"];
-    postgres = rig_postgres ["postgres"];
-    qdrant = rig_qdrant ["qdrant"];
-    s3vectors = rig_s3vectors ["s3vectors"];
-    scylladb = rig_scylladb ["scylladb"];
-    sqlite = rig_sqlite ["sqlite"];
-    surrealdb = rig_surrealdb ["surrealdb"];
-    vectorize = rig_vectorize ["vectorize"];
-    vertexai = rig_vertexai ["vertexai"];
+    candle = rig_candle [feature = "candle"];
+    fastembed = rig_fastembed [any(
+        feature = "fastembed",
+        feature = "fastembed-hf-hub",
+        feature = "fastembed-ort-download-binaries",
+    )];
+    gemini_grpc = rig_gemini_grpc [feature = "gemini-grpc"];
+    helixdb = rig_vector_stores::helixdb [feature = "helixdb"];
+    lancedb = rig_lancedb [feature = "lancedb"];
+    milvus = rig_vector_stores::milvus [feature = "milvus"];
+    mongodb = rig_vector_stores::mongodb [feature = "mongodb"];
+    neo4j = rig_vector_stores::neo4j [feature = "neo4j"];
+    postgres = rig_postgres [feature = "postgres"];
+    qdrant = rig_vector_stores::qdrant [feature = "qdrant"];
+    s3vectors = rig_vector_stores::s3vectors [feature = "s3vectors"];
+    scylladb = rig_vector_stores::scylladb [feature = "scylladb"];
+    sqlite = rig_sqlite [feature = "sqlite"];
+    surrealdb = rig_surrealdb [feature = "surrealdb"];
+    vectorize = rig_vector_stores::vectorize [feature = "vectorize"];
+    vertexai = rig_vertexai [feature = "vertexai"];
 }

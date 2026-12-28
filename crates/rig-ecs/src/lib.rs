@@ -1,15 +1,20 @@
 //! rig-ecs, the kernel of the rig coding agent: agents, their turns and
 //! their calls are Bevy entities, and the calls run on Bevy's task pools.
 //! Every call goes through one effect dispatch path, recorded as it settles
-//! ([`effects`]); plugins register the tools. The kernel saves every change
-//! of an agent's [`Conversation`](agent::Conversation) to the
-//! [`session_log::SessionStore`] the app inserts. Time is Bevy's: a retried
+//! ([`effects`]); plugins register the tools. Time is Bevy's: a retried
 //! model call waits on a delayed command, and plugins that animate or poll
 //! run on `on_real_timer`, not on threads of their own.
 //!
+//! Each [`Agent`] entity owns one [`Conversation`](agent::Conversation) component.
+//! There is no session entity. The app's [`SessionLog`] writes each agent's
+//! changes and session-wide [`ReflectSaved`](session_log::ReflectSaved)
+//! resources to the [`session_log::SessionStore`].
+//!
 //! The kernel depends on no view and no file system: the app fills in what
 //! it needs, such as the store (any [`rig_memory::Store`]) and the
-//! [`model::Models`].
+//! [`model::Models`]. A host can hydrate a [`rig_memory::Replica`] from a
+//! database before startup and drain it after a frame. For historical
+//! inspection without execution, use [`restore::project_session`].
 //!
 //! ```no_run
 //! use rig_ecs::session_log::SessionStore;
@@ -22,10 +27,12 @@
 //! ```
 
 pub mod agent;
+pub mod commands;
 pub mod effects;
 pub mod fork;
 pub mod inbox;
 pub mod model;
+pub mod nudge;
 pub mod prompt;
 pub mod requests;
 pub mod restore;
@@ -36,6 +43,9 @@ pub mod stage;
 pub mod tasks;
 pub mod tools;
 pub mod turn;
+
+#[cfg(test)]
+mod test_support;
 
 /// What a plugin needs: Bevy's app, ECS, reflection and time preludes (with
 /// the time run conditions and `Disabled`), the kernel's components,
@@ -51,22 +61,26 @@ pub mod prelude {
     pub use bevy_time::common_conditions::{on_real_timer, on_timer};
     pub use bevy_time::prelude::*;
 
-    pub use crate::AgentPlugin;
     pub use crate::agent::{
         ActiveTurn, Agent, AgentId, CacheKey, CallOf, Calls, ContextStale, Conversation,
         EffectParent, LastUsage, Notice, NoticeLevel, Partial, PartialCall, RunTools, Spawned,
-        SpawnedBy, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess, Turn, TurnOf,
-        TurnOutcome,
+        SpawnedBy, Stop, StopReached, StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure,
+        TurnOf, TurnOutcome,
+    };
+    pub use crate::commands::{
+        AppCommandsExt, Args, CommandArgs, CommandPlugin, CommandRuns, CommandSystems, NoArgs,
+        RunCommand, SlashCommand,
     };
     pub use crate::fork::{AgentForked, ForkAgent, ForkError, ForkResult};
     pub use crate::inbox::{
-        Attachment, Deliver, DeliveredIn, DeliveryMode, Incoming, MessagePart, MessageRecord,
-        Recalled, Unsent,
+        Attachment, Deliver, DeliveredAs, DeliveredIn, DeliveryMode, Incoming, MessagePart,
+        MessageRecord, Recalled, Unsent,
     };
     pub use crate::model::{
-        ChoiceKind, ChoiceTaken, Connection, ModelChoice, ModelRefused, Models, ReasoningSetting,
-        SetModel, SetReasoning,
+        CacheSetting, ChoiceKind, ChoiceTaken, ConnectWording, Connection, ModelChoice,
+        ModelRefused, ModelSetting, Models, ReasoningSetting, SetModel, SetSetting,
     };
+    pub use crate::nudge::{Foreground, Nudge, NudgePlugin};
     pub use crate::prompt::{AgentSections, PromptSection, SectionOf};
     pub use crate::requests::{RequestOf, Requests};
     pub use crate::restore::{CarryOn, Interrupted, Restored, SavedKeys};
@@ -76,31 +90,34 @@ pub mod prelude {
     };
     pub use crate::spawn::{AgentSpec, Origin, SpawnRefused, Spawner, spawn_root};
     pub use crate::stage::{
-        Admitted, AgentLoop, AgentPass, AgentWork, BetweenStages, Decision, Effect, EffectRecorded,
-        EffectRequest, ForAgent, GateSystems, HoldOf, Holds, IfStopped, IncomingMessages,
-        ModelCalls, Outcome, PluginEffects, PrepareSystems, Published, ReadyToSettle, ReadyToStart,
-        ReviewSystems, Settled, Stage, Started, SupersededBy, Supersedes, ToolCalls, Waiting,
-        despawn_open_children, follow_successor,
+        Admitted, AgentLoop, AgentPass, AgentWork, BetweenStages, CallCancel, Decision, Effect,
+        EffectRecorded, EffectRequest, ForAgent, GateSystems, HoldOf, Holds, IfStopped,
+        IncomingMessages, ModelCalls, Outcome, PluginEffects, PrepareSystems, Published,
+        ReadyToSettle, ReadyToStart, ReviewSystems, Settled, Stage, Started, SupersededBy,
+        Supersedes, ToolCalls, Waiting, despawn_open_children, follow_successor,
     };
-    pub use crate::tasks::{Done, PollTasks, Running, Wake};
+    pub use crate::tasks::{DRAIN_GRACE, Done, Draining, PollTasks, Running, Wake};
     pub use crate::tools::{
         AppToolsExt, CallHandler, DeclaredFootprint, Footprint, InReply, ToolCalled, ToolDef,
         ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
-        Adapted, Backoff, DroppedOptions, Exiting, FirstStreamed, ModelRequest, Recovery,
+        Adapted, Backoff, Detached, Exiting, FirstStreamed, ModelRequest, Rebuilt, Recovery,
         ReportedUsage, RetryVerdict, SentTo, SideCall, StreamDelta, StreamTiming, TurnCall,
     };
+    pub use crate::{AgentPlugin, AppPluginExt};
     pub use rig_core::conversation::{
         Aside, AsideId, Author, AuthorKind, CallRef, Change, ChangeRecord, Entry, EntryRef, Halt,
         MessageId, RequestId, STOPPED, Spliced, StopCause, TurnEnd, TurnRecord,
     };
     pub use rig_core::effect::Decider;
+    pub use rig_core::error::FailureClass;
     pub use rig_core::message::{self, AssistantContent, AssistantMessage, ToolCall, UserContent};
     pub use rig_core::now_ms;
     pub use rig_core::streaming::{Part, PartKind, StreamEvent};
     pub use rig_core::tool::{
-        Scope, Tool, ToolContext, ToolExecutionError, ToolResult, Touches, args_schema,
+        CancelReason, CancelToken, CleanupGuard, Scope, Tool, ToolContext, ToolExecutionError,
+        ToolResult, Touches, args_schema,
     };
     pub use rig_memory::{
         Files, LogWriteError, Repair, Rewrite, Rewritten, SavedAgent, Session, Stamp, Store,
@@ -116,10 +133,33 @@ use bevy_ecs::schedule::SingleThreadedExecutor;
 use bevy_time::TimePlugin;
 
 use agent::{Agent, Notice};
-use session_log::{
-    SaveConversations, SaveFrame, SavedOne, SessionLog, save_conversations, save_now,
-};
-use tasks::{PollTasks, Wake, poll_tasks, run_settle_frames};
+use session_log::{SaveConversations, SaveFrame, SessionLog, save_now};
+use tasks::{PollTasks, Wake, finish, poll_drains, run_settle_frames};
+
+/// Idempotent plugin registration on [`App`].
+pub trait AppPluginExt {
+    /// Adds `plugin` unless the app already has one of type `P`.
+    ///
+    /// Use this for internal service plugins (`ClockPlugin`, `WatchPlugin`,
+    /// `SessionPickerPlugin`, `CurrentAgentPlugin`, etc.) that do not need
+    /// their own `PluginSource` / `ProvidedBy` attribution. User-facing
+    /// plugins that need attribution must still use `rig_harness::load`.
+    fn ensure_plugin<P: Plugin>(&mut self, plugin: P) -> &mut Self;
+}
+
+impl AppPluginExt for App {
+    fn ensure_plugin<P: Plugin>(&mut self, plugin: P) -> &mut Self {
+        if !self.is_plugin_added::<P>() {
+            self.add_plugins(plugin);
+        }
+        self
+    }
+}
+
+/// Runs `schedule`'s systems on the calling thread.
+pub(crate) fn single_threaded(schedule: &mut Schedule) {
+    schedule.set_executor(SingleThreadedExecutor::new());
+}
 
 /// The system in `Last`, on exit, that stops the running turns as the
 /// user's stop does, for the [`Exiting`](turn::Exiting) reason, in Bevy's
@@ -155,15 +195,15 @@ pub struct Persist;
 /// The systems in [`Persist`] that write the frame's log records to the
 /// [`session_log::SessionStore`], and those a plugin adds to write its own
 /// logs, such as the effect log: such a system goes in [`Persist`] and
-/// says `.in_set(WriteLogs)`. A failed write stops the logging and sends a
+/// says `.in_set(WriteLogs)`. A failed session write pauses or stops logging and sends a
 /// [`Notice`] here, at the end of the frame, which a system in an earlier
 /// schedule reads the next frame and, on the exit frame, never: on exit,
 /// read [`SessionLog::failure`] in [`Persist`], `.after(WriteLogs)`.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct WriteLogs;
 
-/// The kernel: agents, their turn loop, effects and the tool registry, and
-/// the saving of every conversation change (announced as
+/// The kernel: agents, their turn loop, effects, the tool registry, and the
+/// saving of every conversation change (announced as
 /// [`session_log::ConversationChanged`]).
 ///
 /// It spawns one agent at startup when the restored session has none, and
@@ -184,14 +224,11 @@ impl Plugin for AgentPlugin {
             // would wake the task pool for them every frame (a frame that
             // saves a conversation paid more in thread handoffs than in
             // saving).
-            let single = |schedule: &mut Schedule| {
-                schedule.set_executor(SingleThreadedExecutor::new());
-            };
             app.add_plugins(TimePlugin)
-                .edit_schedule(First, single)
-                .edit_schedule(PreUpdate, single)
-                .edit_schedule(Last, single)
-                .edit_schedule(Persist, single);
+                .edit_schedule(First, single_threaded)
+                .edit_schedule(PreUpdate, single_threaded)
+                .edit_schedule(Last, single_threaded)
+                .edit_schedule(Persist, single_threaded);
         }
         if let Some(mut order) = app.world_mut().get_resource_mut::<MainScheduleOrder>() {
             // A conversation changed before `Update` is saved before it runs.
@@ -204,17 +241,16 @@ impl Plugin for AgentPlugin {
             order.labels.push(SaveFrame.intern());
             order.labels.push(Persist.intern());
         }
-        app.init_resource::<effects::Effects>()
+        app.register_type::<fork::ForkBase>()
+            .register_type::<model::ReportedWindow>()
+            .register_type::<model::SetSetting<model::ReasoningSetting>>()
+            .register_type::<model::SetSetting<model::CacheSetting>>()
+            .init_resource::<effects::Effects>()
             .init_resource::<SessionLog>()
-            .init_resource::<SavedOne>()
             .init_resource::<spawn::PendingIds>()
-            .edit_schedule(SaveConversations, |schedule| {
-                schedule.set_executor(SingleThreadedExecutor::new());
-            })
-            .edit_schedule(SaveFrame, |schedule| {
-                schedule.set_executor(SingleThreadedExecutor::new());
-            })
-            .add_systems(SaveConversations, save_conversations)
+            .edit_schedule(SaveConversations, single_threaded)
+            .edit_schedule(SaveFrame, single_threaded)
+            .add_systems(SaveConversations, save_now.map(drop))
             .add_systems(SaveFrame, save_now.map(drop))
             .init_resource::<Wake>()
             .init_resource::<model::Models>()
@@ -238,7 +274,10 @@ impl Plugin for AgentPlugin {
             )
             // A reply that came in this frame has its calls started in it.
             .configure_sets(Update, PollTasks.before(stage::AgentLoop))
-            .add_systems(Update, poll_tasks.in_set(PollTasks))
+            .add_systems(
+                Update,
+                (finish::<Without<stage::Effect>>, poll_drains).in_set(PollTasks),
+            )
             .add_systems(
                 PreUpdate,
                 model::reconnect.run_if(resource_changed::<model::Models>),
@@ -256,14 +295,18 @@ impl Plugin for AgentPlugin {
             .add_observer(requests::end_with_settled)
             .add_observer(requests::refuse_ended)
             .add_observer(inbox::on_deliver)
+            .add_observer(inbox::keep_recipient)
             .add_observer(turn::on_stop_turn)
             .add_observer(turn::reach_once_gone)
             .add_observer(inbox::unsent_on_turn_end)
             .add_observer(inbox::unmark)
             .add_observer(model::on_set_model)
             .add_observer(model::connect)
-            .add_observer(model::check_effort)
-            .add_observer(model::on_set_reasoning);
+            .add_observer(model::restore_window)
+            .add_observer(model::check_setting::<model::ReasoningSetting>)
+            .add_observer(model::on_set_setting::<model::ReasoningSetting>)
+            .add_observer(model::check_setting::<model::CacheSetting>)
+            .add_observer(model::on_set_setting::<model::CacheSetting>);
         stage::build(app);
     }
 }
@@ -271,6 +314,6 @@ impl Plugin for AgentPlugin {
 fn spawn_first_agent(world: &mut World) {
     let mut agents = world.query_filtered::<(), With<Agent>>();
     if agents.iter(world).next().is_none() {
-        spawn::spawn_root(world);
+        spawn::spawn_root(world, ());
     }
 }

@@ -26,12 +26,8 @@ pub struct Observed {
     pub spans: Vec<String>,
 }
 
-/// Where a cassette body leaves its observation for the checks that run
-/// after the cassette is written.
-pub type Slot = Arc<Mutex<Option<Observed>>>;
-
 /// Take the observation a cassette body stored.
-pub fn take(slot: &Slot) -> Observed {
+pub fn take(slot: &Arc<Mutex<Option<Observed>>>) -> Observed {
     slot.lock()
         .ok()
         .and_then(|mut observed| observed.take())
@@ -43,7 +39,7 @@ pub fn take(slot: &Slot) -> Observed {
 /// request: an unknown model, or an argument out of range where the
 /// unknown-model error names the account.
 pub async fn run<W, T, Wm, Tr>(
-    slot: Slot,
+    slot: Arc<Mutex<Option<Observed>>>,
     model: rig::driver::Model<W, T>,
     rejected: rig::driver::Model<Wm, Tr>,
     params: Option<Value>,

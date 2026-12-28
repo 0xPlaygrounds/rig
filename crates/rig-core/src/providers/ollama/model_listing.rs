@@ -10,8 +10,8 @@
 
 use crate::error::EncodeError;
 use crate::model::{ModelInfo, ModelList};
-use crate::operation::{ModelListing, ModelPage};
-use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::operation::ModelListing;
+use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire};
 use serde::{Deserialize, Serialize};
 
 use super::{OllamaConfig, PROVIDER_NAME};
@@ -38,15 +38,6 @@ impl From<ListModelEntry> for ModelInfo {
     }
 }
 
-impl OllamaConfig {
-    /// The model-listing wire.
-    pub(crate) fn models(&self) -> Models {
-        Models {
-            provider: self.clone(),
-        }
-    }
-}
-
 /// The model-listing wire: `GET /api/tags`, unpaged.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Models {
@@ -55,12 +46,7 @@ pub struct Models {
 }
 
 impl Wire for Models {
-    type Op = ModelListing;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Event = ListModelsResponse;
-    type Decoder<'id> = DocumentDecoder<ModelListing, Self::Event>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::http_wire!(ModelListing);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME)
@@ -76,16 +62,15 @@ impl Wire for Models {
 
     /// Decodes `GET /api/tags`. The daemon answers with every installed model at
     /// once, so there is no cursor to follow.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| crate::providers::internal::wire::classify_marker_keyed_frame(body, &["models"]),
-            |reply| {
-                Ok(ModelPage {
-                    models: ModelList::new(reply.models.into_iter().map(ModelInfo::from).collect()),
-                    next: None,
-                })
+            |reply: ListModelsResponse| {
+                Ok(ModelList::new(
+                    reply.models.into_iter().map(ModelInfo::from).collect(),
+                ))
             },
-        )
+        ))
     }
 }
 

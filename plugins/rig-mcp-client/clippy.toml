@@ -1,0 +1,16 @@
+# The plugins directory's clippy.toml, plus: every session process the router starts is
+# built by rig_harness_protocol::launch::Launch, which drops every variable
+# of the protocol and every secret and sets only what that process gets.
+# Clippy reads the nearest clippy.toml, so this covers this crate alone;
+# keep the shared entries in sync with ../clippy.toml.
+disallowed-methods = [
+    { path = "serde_json::Map::remove", reason = "with preserve_order it moves the last key into the gap; use shift_remove to keep a provider item's key order" },
+    { path = "serde_json::Map::remove_entry", reason = "with preserve_order it moves the last key into the gap; use shift_remove_entry" },
+    { path = "std::process::Command::spawn", reason = "start it with rig_tools::process::Process::start, which owns it: listed in the ledger, tied to its call" },
+    { path = "std::process::Command::output", reason = "use rig_tools::process::Process::start(..).output(..), which owns the process" },
+    { path = "std::process::Command::status", reason = "use rig_tools::process::Process::start, or process::foreground for a program a person works in" },
+    { path = "tokio::process::Command::spawn", reason = "start it with rig_tools::process::Process::start_with_stdio and take its pipes", allow-invalid = true },
+    { path = "tokio::process::Command::output", reason = "use rig_tools::process::Process::start(..).output(..), which owns the process", allow-invalid = true },
+    { path = "tokio::process::Command::status", reason = "use rig_tools::process::Process::start, which owns the process", allow-invalid = true },
+    { path = "std::process::Command::new", reason = "build it with Launch (agent), so it inherits no secret and no launch state" },
+]

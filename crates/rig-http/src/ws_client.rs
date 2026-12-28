@@ -1,4 +1,4 @@
-//! Transport-independent websocket handshakes, connections, and frames.
+//! Transport-independent websocket handshakes, sockets, and frames.
 //! Backends preserve rejected upgrades as HTTP errors with status, headers, and body.
 //!
 //! ```
@@ -9,9 +9,11 @@
 //! # Ok::<(), rig_http::http_client::Error>(())
 //! ```
 
-use crate::http_client::{Error, NoBody, Request, Result};
-use crate::wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync};
+use crate::http_client::{Error, NoBody, Request};
+use crate::wasm_compat::{WasmBoxedStream, WasmCompatSend, WasmCompatSync};
 use bytes::Bytes;
+use futures::Sink;
+use std::pin::Pin;
 use std::time::Duration;
 
 /// One websocket data or control frame, in either direction.
@@ -65,74 +67,66 @@ impl ConnectOptions {
 /// headers. Backends supply websocket handshake headers such as
 /// `Sec-WebSocket-Key`; callers must not supply those headers.
 pub trait WebSocketClientExt: Clone + WasmCompatSend + WasmCompatSync + 'static {
-    /// Opens a connection, preserving rejected upgrades with their HTTP status,
-    /// headers, and response body.
+    /// Opens a connection and returns the accepted socket. A rejected upgrade
+    /// is the error, with its HTTP status, headers, and response body.
     fn connect(
         &self,
         request: Request<NoBody>,
         options: ConnectOptions,
-    ) -> impl Future<Output = Result<BoxedWebSocketConnection>> + WasmCompatSend;
+    ) -> impl Future<Output = Result<WebSocket, Error>> + WasmCompatSend;
 }
 
-/// One open websocket connection, usable as a trait object.
-/// Calls are sequential: sessions must not poll send and receive concurrently.
-/// WASM-compatible bounds preserve the containing session's thread-safety contract.
-pub trait WebSocketConnection: WasmCompatSend + WasmCompatSync {
-    /// Write one frame.
-    fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, Result<()>>;
-
-    /// Read the next frame; `Ok(None)` means the peer ended the stream.
-    fn recv(&mut self) -> WasmBoxedFuture<'_, Result<Option<Frame>>>;
-
-    /// Completes a close handshake. Callers must avoid repeated closes;
-    /// backends may return an error for an already closed socket.
-    fn close(&mut self, frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, Result<()>>;
-}
-
-/// A type-erased [`WebSocketConnection`].
-pub type BoxedWebSocketConnection = Box<dyn WebSocketConnection>;
-
-impl WebSocketConnection for BoxedWebSocketConnection {
-    fn send(&mut self, frame: Frame) -> WasmBoxedFuture<'_, Result<()>> {
-        (**self).send(frame)
-    }
-
-    fn recv(&mut self) -> WasmBoxedFuture<'_, Result<Option<Frame>>> {
-        (**self).recv()
-    }
-
-    fn close(&mut self, frame: Option<CloseFrame>) -> WasmBoxedFuture<'_, Result<()>> {
-        (**self).close(frame)
-    }
+/// One accepted websocket: what the handshake answered, and the socket as a
+/// sink and a stream of frames that are polled independently.
+///
+/// A close is a [`Frame::Close`] sent like any frame. Closing the sink only
+/// flushes it and starts no close. The backend answers a ping itself, and has
+/// flushed the reply it owes to the peer's close, if any, before the stream
+/// yields that close. The stream ends when the transport does: after the peer's
+/// close, or with no close frame when the peer dropped the transport, which
+/// is for the reader to tell apart. Dropping both halves drops the transport
+/// with no closing handshake.
+pub struct WebSocket {
+    /// The status of the handshake's reply.
+    pub status: http::StatusCode,
+    /// Its headers.
+    pub headers: http::HeaderMap,
+    /// The sending half.
+    #[cfg(not(target_family = "wasm"))]
+    pub sink: Pin<Box<dyn Sink<Frame, Error = Error> + Send>>,
+    /// The sending half.
+    #[cfg(target_family = "wasm")]
+    pub sink: Pin<Box<dyn Sink<Frame, Error = Error>>>,
+    /// The reading half.
+    pub stream: WasmBoxedStream<'static, Result<Frame, Error>>,
 }
 
 /// A base URL that cannot be turned into a websocket URL.
 #[derive(Debug, thiserror::Error)]
-#[error("invalid websocket base URL: {0}")]
-pub struct InvalidWebSocketUrl(String);
+pub enum InvalidWebSocketUrl {
+    /// It does not parse.
+    #[error("invalid websocket base URL: {0}: {1}")]
+    Parse(String, #[source] url::ParseError),
+    /// Its scheme is none of `http`, `https`, `ws` and `wss`.
+    #[error("invalid websocket base URL: unsupported base URL scheme for websocket mode: {0}")]
+    Scheme(String),
+}
 
 /// Appends `path` to a base URL, converting HTTP(S) to WS(S) and retaining
 /// existing WS(S) schemes, query, and fragment. Trims boundary slashes from the
 /// appended path. Returns an error for invalid URLs or unsupported schemes.
-pub fn websocket_url(base_url: &str, path: &str) -> Result<String> {
-    fn invalid(message: impl Into<String>) -> Error {
-        Error::permanent(InvalidWebSocketUrl(message.into()))
-    }
-
-    let mut url =
-        url::Url::parse(base_url).map_err(|error| invalid(format!("{base_url}: {error}")))?;
-
+pub fn websocket_url(base_url: &str, path: &str) -> Result<String, Error> {
+    let mut url = url::Url::parse(base_url).map_err(|error| {
+        Error::permanent(InvalidWebSocketUrl::Parse(base_url.to_owned(), error))
+    })?;
+    let unsupported =
+        |scheme: &str| Error::permanent(InvalidWebSocketUrl::Scheme(scheme.to_owned()));
     let scheme = match url.scheme() {
         "https" | "wss" => "wss",
         "http" | "ws" => "ws",
-        other => {
-            return Err(invalid(format!(
-                "unsupported base URL scheme for websocket mode: {other}"
-            )));
-        }
+        other => return Err(unsupported(other)),
     };
-    url.set_scheme(scheme)
-        .map_err(|()| invalid(format!("failed to convert {base_url} to a websocket URL")))?;
+    url.set_scheme(scheme).map_err(|()| unsupported(scheme))?;
 
     let path = format!(
         "{}/{}",
@@ -140,7 +134,7 @@ pub fn websocket_url(base_url: &str, path: &str) -> Result<String> {
         path.trim_matches('/')
     );
     url.set_path(&path);
-    Ok(url.to_string())
+    Ok(url.into())
 }
 
 #[cfg(test)]

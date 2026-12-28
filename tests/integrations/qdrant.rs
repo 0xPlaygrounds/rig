@@ -16,7 +16,7 @@ use qdrant_client::{
 use rig::qdrant::QdrantVectorStore;
 use rig::vector_store::request::VectorSearchRequest;
 use rig::{
-    Embed, driver::Model, embeddings::EmbeddingsBuilder, providers::openai,
+    Embed, driver::Model, embeddings::EmbeddingBatch, providers::openai,
     vector_store::VectorStoreIndex,
 };
 
@@ -102,10 +102,7 @@ async fn vector_search_test() {
     let vector_store = QdrantVectorStore::new(client, model, query_params.build());
 
     let query = "What is a linglingdong?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     let results = vector_store.top_n::<serde_json::Value>(req).await.unwrap();
 
@@ -134,10 +131,9 @@ async fn create_points(model: Model<openai::wire::Embeddings>) -> Vec<PointStruc
             definition: definition.to_string(),
         });
 
-    let documents = EmbeddingsBuilder::new(model)
-        .documents(words)
+    let documents = EmbeddingBatch::new(words)
         .unwrap()
-        .build()
+        .embed(model)
         .await
         .unwrap();
 

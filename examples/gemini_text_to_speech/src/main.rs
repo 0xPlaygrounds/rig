@@ -7,7 +7,7 @@
 //! ```
 
 use anyhow::{Context, Result};
-use rig::audio_generation::AudioGenerationRequestBuilder;
+use rig::audio_generation::AudioGenerationRequest;
 use rig::providers::gemini::Gemini;
 use rig::providers::gemini::audio_generation::{
     AudioFormat, GEMINI_3_8_FLASH_LITE_TTS, GEMINI_3_8_FLASH_TTS, Script, Turn, format_of,
@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
     // One voice: the reply is a WAV file.
     let hello = gemini
         .audio_generation(GEMINI_3_8_FLASH_LITE_TTS)
-        .call(AudioGenerationRequestBuilder::new("Have a wonderful day!", "Kore").build())
+        .call(AudioGenerationRequest::new("Have a wonderful day!", "Kore"))
         .await?;
     let path = dir.join("rig-gemini-hello.wav");
     std::fs::write(&path, &hello.audio)?;

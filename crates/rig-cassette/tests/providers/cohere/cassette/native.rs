@@ -1,15 +1,17 @@
 //! Cassette-backed coverage of Cohere's native chat API: documents with
 //! citations, the tool plan and streamed tool calls, and a conversation that
-//! moves between the native and Compatibility APIs.
+//! moves between the native and Compatibility wires.
 
 use std::collections::HashMap;
 
 use futures::StreamExt;
-use rig::completion::{CompletionRequest, CompletionResponse, Cost, Document, Message};
+use rig::completion::{
+    CompletionRequest, CompletionResponse, Cost, Document, ExtraKey, KeyTarget, Message,
+};
 use rig::message::{AssistantContent, Source, SourceLocation, ToolResultContent, UserContent};
-use rig::providers::cohere::extension::{CohereExt, CohereExtras};
-use rig::providers::cohere::{ChatRoute, CohereChat};
-use rig::providers::ollama::extension::OllamaExt;
+use rig::providers::cohere::NativeChat;
+use rig::providers::cohere::extension::reply;
+use rig::providers::ollama::extension::reply as ollama;
 use rig::streaming::{Item, StreamEvent};
 use rig::tool::Tool;
 use serde_json::Value;
@@ -76,7 +78,7 @@ fn billed(input: f64, output: f64) -> Option<Cost> {
 
 /// The events of a streamed reply, and the response it folds into.
 async fn streamed(
-    model: &rig::Model<CohereChat>,
+    model: &rig::Model<NativeChat>,
     request: CompletionRequest,
 ) -> (Vec<StreamEvent>, CompletionResponse) {
     let mut stream = model.stream(request).expect("the stream opens");
@@ -90,7 +92,7 @@ async fn streamed(
     (events, response)
 }
 
-/// On the `Auto` route a streamed answer grounded in documents cites them:
+/// On the native API a streamed answer grounded in documents cites them:
 /// each citation spans the characters it quotes and names its source
 /// document, and its JSON sits in the provider item of the text it cites.
 /// The second citation arrives after the last text it spans. The cost
@@ -100,8 +102,7 @@ async fn documents_ground_a_streamed_answer_with_citations() {
     with_cohere_cassette(
         "native/documents_ground_a_streamed_answer_with_citations",
         |client| async move {
-            let mut model = client.completion(CASSETTE_MODEL);
-            model.wire = model.wire.with_route(ChatRoute::Auto);
+            let model = client.native_completion(CASSETTE_MODEL);
             let mut request =
                 CompletionRequest::new("Which dock has beacon amber-73, and when does it close?")
                     .max_tokens(96);
@@ -134,29 +135,31 @@ async fn documents_ground_a_streamed_answer_with_citations() {
             assert_eq!(response.usage.input_tokens, Some(1696));
             assert_eq!(response.usage.cost, billed(45.0, 17.0));
             // The streamed reply's extras read what a unary reply's do.
-            let extras = extras(&response);
             assert_eq!(
-                extras.id.as_deref(),
+                read(&response, reply::ID).as_deref(),
                 Some("6f0073cc-024b-4df8-866e-2d4712519fca")
             );
-            assert_eq!(extras.finish_reason.as_deref(), Some("COMPLETE"));
-            let billed = extras.billed_units.expect("billed units");
+            assert_eq!(
+                read(&response, reply::FINISH_REASON).as_deref(),
+                Some("COMPLETE")
+            );
+            let billed = read(&response, reply::BILLED_UNITS).expect("billed units");
             assert_eq!(
                 (billed.input_tokens, billed.output_tokens),
                 (Some(45.0), Some(17.0))
             );
-            let tokens = extras.tokens.expect("tokens");
+            let tokens = read(&response, reply::TOKENS).expect("tokens");
             assert_eq!(
                 (tokens.input_tokens, tokens.output_tokens),
                 (Some(1696.0), Some(41.0))
             );
-            assert_eq!(extras.cached_tokens, Some(112.0));
+            assert_eq!(read(&response, reply::CACHED_TOKENS), Some(112.0));
         },
     )
     .await;
 }
 
-/// On the native route a streamed tool turn plans as reasoning, streams its
+/// On the native API a streamed tool turn plans as reasoning, streams its
 /// call's arguments fragment by fragment, and replays its plan and call to
 /// the native API on the next turn.
 #[tokio::test]
@@ -164,8 +167,7 @@ async fn a_streamed_tool_plan_and_call_replay_natively() {
     with_cohere_cassette(
         "native/a_streamed_tool_plan_and_call_replay_natively",
         |client| async move {
-            let mut model = client.completion(CASSETTE_MODEL);
-            model.wire = model.wire.with_route(ChatRoute::Native);
+            let model = client.native_completion(CASSETTE_MODEL);
             let subtract = rig::completion::ToolDefinition::new(
                 rig::message::ToolName::new(IntegerSubtract::NAME).expect("a tool name"),
                 IntegerSubtract.description(),
@@ -195,9 +197,14 @@ async fn a_streamed_tool_plan_and_call_replay_natively() {
             assert!(!plan.text.is_empty());
             // The streamed reply's raw is the chat response, so its extras
             // read the plan where a unary reply states it.
-            let turn_extras = extras(&turn);
-            assert_eq!(turn_extras.tool_plan.as_deref(), Some(plan.text.as_str()));
-            assert_eq!(turn_extras.finish_reason.as_deref(), Some("TOOL_CALL"));
+            assert_eq!(
+                read(&turn, reply::TOOL_PLAN).as_deref(),
+                Some(plan.text.as_str())
+            );
+            assert_eq!(
+                read(&turn, reply::FINISH_REASON).as_deref(),
+                Some("TOOL_CALL")
+            );
             let call = turn
                 .choice
                 .iter()
@@ -243,26 +250,23 @@ async fn a_streamed_tool_plan_and_call_replay_natively() {
     .await;
 }
 
-/// The typed extras of `reply`, a Cohere reply.
-fn extras(reply: &CompletionResponse) -> CohereExtras {
-    reply
-        .extras::<CohereExt>()
-        .expect("a Cohere reply")
-        .expect("the extras read")
+/// The value `key` reads from `response`, a Cohere reply.
+fn read<V>(response: &CompletionResponse, key: ExtraKey<impl KeyTarget, V>) -> Option<V> {
+    response.extra(key).expect("the field reads")
 }
 
-/// A conversation the `Auto` route moves between the APIs replays on each:
-/// a native turn grounded in documents, a Compatibility API turn without
-/// them that reads the first canonically, and a native turn that sends the
-/// first back with its citations and the second canonically. Each reply's
-/// typed extras read what its route returns.
+/// A conversation that moves between the two wires replays on each: a
+/// native turn grounded in documents, a Compatibility API turn without them
+/// that reads the first canonically, and a native turn that sends the first
+/// back with its citations and the second canonically. Each reply's typed
+/// extras read what its API returns.
 #[tokio::test]
 async fn a_conversation_switching_routes_replays() {
     with_cohere_cassette(
         "native/a_conversation_switching_routes_replays",
         |client| async move {
-            let mut model = client.completion(CASSETTE_MODEL);
-            model.wire = model.wire.with_route(ChatRoute::Auto);
+            let native = client.native_completion(CASSETTE_MODEL);
+            let compatibility = client.completion(CASSETTE_MODEL);
             let ask = |history: &[Message], prompt: &str, grounded: bool| {
                 let mut request = CompletionRequest::new(prompt).max_tokens(64);
                 request
@@ -276,7 +280,7 @@ async fn a_conversation_switching_routes_replays() {
             let mut history = Vec::new();
 
             let question = "Which dock has beacon amber-73?";
-            let first = model
+            let first = native
                 .call(ask(&history, question, true))
                 .await
                 .expect("the native turn succeeds");
@@ -286,13 +290,15 @@ async fn a_conversation_switching_routes_replays() {
                 [("Dock Seven".to_owned(), vec![document("harbor-record-1")])]
             );
             assert_eq!(first.usage.cost, billed(39.0, 9.0));
-            let first_extras = extras(&first);
             assert_eq!(
-                first_extras.id.as_deref(),
+                read(&first, reply::ID).as_deref(),
                 Some("203d7b74-eb9e-4de8-a159-7684818071fe")
             );
-            assert_eq!(first_extras.finish_reason.as_deref(), Some("COMPLETE"));
-            let billed = first_extras.billed_units.expect("billed units");
+            assert_eq!(
+                read(&first, reply::FINISH_REASON).as_deref(),
+                Some("COMPLETE")
+            );
+            let billed = read(&first, reply::BILLED_UNITS).expect("billed units");
             assert_eq!(
                 (
                     billed.input_tokens,
@@ -301,58 +307,54 @@ async fn a_conversation_switching_routes_replays() {
                 ),
                 (Some(39.0), Some(9.0), None)
             );
-            let tokens = first_extras.tokens.expect("tokens");
+            let tokens = read(&first, reply::TOKENS).expect("tokens");
             assert_eq!(
                 (tokens.input_tokens, tokens.output_tokens),
                 (Some(1690.0), Some(23.0))
             );
-            assert_eq!(first_extras.cached_tokens, Some(704.0));
-            assert_eq!(first_extras.tool_plan, None);
-            assert_eq!(first_extras.logprobs, None);
-            assert!(first.extras::<OllamaExt>().is_none());
+            assert_eq!(read(&first, reply::CACHED_TOKENS), Some(704.0));
+            assert_eq!(read(&first, reply::TOOL_PLAN), None);
+            assert_eq!(read(&first, reply::LOGPROBS), None);
+            assert!(matches!(first.extra(ollama::MODEL), Ok(None)));
             history.push(Message::user(question));
             history.push(first.message().expect("an assistant turn"));
 
             let question = "Repeat the dock's name in capital letters.";
-            let second = model
+            let second = compatibility
                 .call(ask(&history, question, false))
                 .await
                 .expect("the Compatibility API turn succeeds");
             assert_eq!(second.origin.api.as_str(), "openai.chat");
             // A Compatibility API reply carries only the id.
-            let second_extras = extras(&second);
             assert_eq!(
-                second_extras.id.as_deref(),
+                read(&second, reply::ID).as_deref(),
                 Some("8bb2c505-4106-4988-9a52-24fb0bb78cd7")
             );
-            assert_eq!(second_extras.finish_reason, None);
-            assert_eq!(second_extras.billed_units, None);
-            assert_eq!(second_extras.tokens, None);
-            assert_eq!(second_extras.cached_tokens, None);
+            assert_eq!(read(&second, reply::FINISH_REASON), None);
+            assert_eq!(read(&second, reply::BILLED_UNITS), None);
+            assert_eq!(read(&second, reply::TOKENS), None);
+            assert_eq!(read(&second, reply::CACHED_TOKENS), None);
             history.push(Message::user(question));
             history.push(second.message().expect("an assistant turn"));
 
-            let third = model
+            let third = native
                 .call(ask(&history, "When does that dock close?", true))
                 .await
                 .expect("the native turn after a switch succeeds");
             assert_eq!(third.origin.api.as_str(), "cohere.chat");
-            let third_extras = extras(&third);
             assert_eq!(
-                third_extras.id.as_deref(),
+                read(&third, reply::ID).as_deref(),
                 Some("bb085c96-3b3f-4531-b6d2-724501c09272")
             );
             assert_eq!(
-                third_extras
-                    .billed_units
-                    .and_then(|units| units.input_tokens),
+                read(&third, reply::BILLED_UNITS).and_then(|units| units.input_tokens),
                 Some(68.0)
             );
             assert_eq!(
-                third_extras.tokens.and_then(|tokens| tokens.input_tokens),
+                read(&third, reply::TOKENS).and_then(|tokens| tokens.input_tokens),
                 Some(1735.0)
             );
-            assert_eq!(third_extras.cached_tokens, Some(112.0));
+            assert_eq!(read(&third, reply::CACHED_TOKENS), Some(112.0));
             let text = third
                 .choice
                 .iter()
@@ -369,15 +371,14 @@ async fn a_conversation_switching_routes_replays() {
     .await;
 }
 
-/// The Compatibility route keeps documents off the native API: they reach
+/// The Compatibility API keeps documents off the native API: they reach
 /// the model as text in the history, and the answer has no citations.
 #[tokio::test]
 async fn the_compatibility_route_sends_documents_as_text() {
     with_cohere_cassette(
         "native/the_compatibility_route_sends_documents_as_text",
         |client| async move {
-            let mut model = client.completion(CASSETTE_MODEL);
-            model.wire = model.wire.with_route(ChatRoute::Compatibility);
+            let model = client.completion(CASSETTE_MODEL);
             let mut request = CompletionRequest::new(
                 "Which dock has beacon amber-73? Answer with the dock's name only.",
             )

@@ -3,11 +3,11 @@
 //! rerank cassette suite), and a `Prompted` answer the run refuses because
 //! it misses the output schema.
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::{EffectFamily, HandlerKey};
 use rig::handlers::Handlers;
 use rig::run::OutputMode;
-use rig::test_utils::MockCompletionModel;
 use rig_cassette::agent::AgentReplayExt;
 
 use crate::goldens::{MockRerank, RERANK_KEY, RerankDocs, event_schema, families};
@@ -26,7 +26,7 @@ async fn oracle_rerank_effect_log_is_the_golden_fixture() {
             model_key.clone(),
             rig::serve::ErasedHandler::new(rig::serve::adapters::ModelAdapter::new(
                 "default",
-                MockCompletionModel::text("ready"),
+                Model::text("ready"),
             )),
         )
         .expect("a fresh key");
@@ -73,7 +73,7 @@ async fn oracle_rerank_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn oracle_prompted_misses_schema_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::text("not an object"))
+    let agent = AgentBuilder::new(Model::text("not an object"))
         .name("golden")
         .preamble(PREAMBLE)
         .output_schema_raw(event_schema())

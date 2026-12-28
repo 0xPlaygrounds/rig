@@ -1,7 +1,7 @@
 //! Tool-call approval from rules set up front, with no human prompt.
 //!
 //! The [`ApprovalPolicy`] hook fires on each tool call's [`DispatchEvent`]. It
-//! returns [`DispatchAction::proceed`] for allow-listed tools and for guarded tools
+//! returns [`DispatchAction::Proceed`] for allow-listed tools and for guarded tools
 //! whose arguments satisfy the rule, and [`DispatchAction::skip`] otherwise, which
 //! returns the denial reason as the tool result so the model can adjust. Any tool
 //! not allowed is denied. This is a guardrail, not a security boundary, so enforce
@@ -19,10 +19,6 @@ use rig::tool::Tool;
 use serde::Deserialize;
 use serde_json::json;
 
-#[derive(Debug, thiserror::Error)]
-#[error("tool failed: {0}")]
-struct ToolError(String);
-
 #[derive(Deserialize)]
 struct SearchArgs {
     query: String,
@@ -32,7 +28,7 @@ struct SearchWeb;
 
 impl Tool for SearchWeb {
     const NAME: &'static str = "search_web";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = SearchArgs;
     type Output = String;
 
@@ -68,7 +64,7 @@ struct TransferFunds;
 
 impl Tool for TransferFunds {
     const NAME: &'static str = "transfer_funds";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = TransferArgs;
     type Output = String;
 
@@ -114,11 +110,11 @@ impl AgentHook for ApprovalPolicy {
         // `on_dispatch` fires for every effect family (completions included);
         // the policy only governs tool calls.
         let (Some(tool_name), Some(args)) = (event.tool_name(), event.tool_args()) else {
-            return DispatchAction::proceed();
+            return DispatchAction::Proceed;
         };
         if self.auto_approve.contains(tool_name) {
             println!("[policy] auto-approve `{tool_name}` (safe)");
-            return DispatchAction::proceed();
+            return DispatchAction::Proceed;
         }
         if tool_name == TransferFunds::NAME {
             let amount = serde_json::from_str::<serde_json::Value>(args)
@@ -130,7 +126,7 @@ impl AgentHook for ApprovalPolicy {
                         "[policy] approve transfer ${amount} (<= ${})",
                         self.max_auto_transfer
                     );
-                    DispatchAction::proceed()
+                    DispatchAction::Proceed
                 }
                 Some(amount) => DispatchAction::skip(format!(
                     "denied by policy: transfers over ${} require human approval; ${amount} exceeds the limit",

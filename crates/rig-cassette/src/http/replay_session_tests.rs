@@ -34,6 +34,7 @@ fn write_fixture(root: &Path, scenario: &str, answers: &[&str]) {
                 body: Some((*answer).into()),
                 body_encoding: BodyEncoding::Utf8,
                 withheld: None,
+                link: None,
             },
         })
         .collect();
@@ -64,7 +65,7 @@ async fn post_body(cassette: &ProviderCassette, body: serde_json::Value) -> Stat
         .status()
 }
 
-fn panic_message(payload: PanicPayload) -> String {
+fn panic_message(payload: Box<dyn Any + Send + 'static>) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()

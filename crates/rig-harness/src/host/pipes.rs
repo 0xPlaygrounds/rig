@@ -85,9 +85,6 @@ struct Queue {
     items: VecDeque<(Stream, Vec<u8>)>,
     /// The bytes handed and not written yet, the one being written too.
     backlog: usize,
-    /// Whether the backlog went past [`ROOM`] since the loop was last
-    /// woken for room.
-    full: bool,
     closed: bool,
     /// Whether the thread wrote everything and ended.
     done: bool,
@@ -100,9 +97,8 @@ struct Shared {
     inline: Option<Mutex<Targets>>,
     wake: Wake,
     interrupted: Box<dyn Fn() -> bool + Send + Sync>,
-    /// Counts the times the backlog came back under [`ROOM`], for every
-    /// task that waits for room.
-    roomy: tokio::sync::watch::Sender<u64>,
+    /// Wakes every task waiting for the backlog to return under [`ROOM`].
+    roomy: tokio::sync::Notify,
     /// Whether nobody reads stdout in effect: writing it failed, or the
     /// backlog passed [`BACKLOG_LIMIT`].
     gone: tokio::sync::watch::Sender<bool>,
@@ -170,7 +166,7 @@ impl Writer {
             inline,
             wake,
             interrupted,
-            roomy: tokio::sync::watch::Sender::new(0),
+            roomy: tokio::sync::Notify::new(),
             gone: tokio::sync::watch::Sender::new(false),
         }))
     }
@@ -190,7 +186,6 @@ impl Writer {
             return;
         }
         queue.backlog = queue.backlog.saturating_add(bytes.len());
-        queue.full |= queue.backlog > ROOM;
         self.0.broke(queue.backlog > BACKLOG_LIMIT);
         queue.items.push_back((stream, bytes));
         self.0.changed.notify_all();
@@ -217,11 +212,13 @@ impl Writer {
 
     /// Done once at most [`ROOM`] waits; every task that waits is woken.
     pub async fn room(&self) {
-        let mut roomy = self.0.roomy.subscribe();
-        while !self.has_room() {
-            if roomy.changed().await.is_err() {
+        loop {
+            // Register before the check so a concurrent drain is not missed.
+            let drained = self.0.roomy.notified();
+            if self.has_room() {
                 return;
             }
+            drained.await;
         }
     }
 
@@ -240,8 +237,7 @@ impl Writer {
         while !queue.done {
             // Gone once is gone: a backlog that passed its limit and then
             // drained a little still has no reader.
-            let gone = *self.0.gone.borrow();
-            if deadline.is_none() && (gone || (self.0.interrupted)()) {
+            if deadline.is_none() && (self.is_gone() || (self.0.interrupted)()) {
                 deadline = Some(Instant::now() + DRAIN);
             }
             let wait = match deadline {
@@ -249,10 +245,12 @@ impl Writer {
                 Some(deadline) => deadline.saturating_duration_since(Instant::now()).min(LOOK),
                 None => LOOK,
             };
-            queue = match self.0.changed.wait_timeout(queue, wait) {
-                Ok((queue, _)) => queue,
-                Err(poisoned) => poisoned.into_inner().0,
-            };
+            queue = self
+                .0
+                .changed
+                .wait_timeout(queue, wait)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 }
@@ -261,13 +259,10 @@ impl Writer {
 /// and empty, waking the loop when the backlog comes back under [`ROOM`].
 fn write_all(shared: &Shared, targets: &mut Targets) {
     loop {
-        let mut queue = shared.queue();
-        while queue.items.is_empty() && !queue.closed {
-            queue = shared
-                .changed
-                .wait(queue)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
+        let mut queue = shared
+            .changed
+            .wait_while(shared.queue(), |q| q.items.is_empty() && !q.closed)
+            .unwrap_or_else(PoisonError::into_inner);
         let Some((stream, bytes)) = queue.items.pop_front() else {
             queue.done = true;
             shared.changed.notify_all();
@@ -277,10 +272,10 @@ fn write_all(shared: &Shared, targets: &mut Targets) {
         targets.write(stream, &bytes);
         shared.broke(targets.out_failed);
         let mut queue = shared.queue();
-        queue.backlog = queue.backlog.saturating_sub(bytes.len());
-        if queue.full && queue.backlog <= ROOM {
-            queue.full = false;
-            shared.roomy.send_modify(|times| *times += 1);
+        let before = queue.backlog;
+        queue.backlog = before.saturating_sub(bytes.len());
+        if before > ROOM && queue.backlog <= ROOM {
+            shared.roomy.notify_waiters();
             shared.wake.wake();
         }
         shared.changed.notify_all();
@@ -366,20 +361,13 @@ impl<R: AsyncRead + Unpin> futures::Stream for Lines<R> {
                 return Poll::Ready(None);
             }
             let mut buffer = ReadBuf::new(&mut this.chunk);
-            match Pin::new(&mut this.read).poll_read(cx, &mut buffer) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Ok(())) if !buffer.filled().is_empty() => {
-                    let filled = buffer.filled().len();
-                    let chunk = this.chunk.get(..filled).unwrap_or_default();
-                    this.ready.extend(this.framer.push(chunk));
-                }
-                Poll::Ready(Ok(())) => {
-                    this.ended = true;
-                    this.ready.extend(this.framer.finish().map(Ok));
-                }
-                // A read error ends the input too; the line it cut is no line.
-                Poll::Ready(Err(_)) => this.ended = true,
+            let result = std::task::ready!(Pin::new(&mut this.read).poll_read(cx, &mut buffer));
+            if result.is_err() || buffer.filled().is_empty() {
+                this.ended = true;
+                // A line cut by a read error is no line.
+                return Poll::Ready(result.ok().and_then(|()| this.framer.finish().map(Ok)));
             }
+            this.ready.extend(this.framer.push(buffer.filled()));
         }
     }
 }

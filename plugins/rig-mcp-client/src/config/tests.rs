@@ -237,6 +237,56 @@ fn a_write_keeps_the_files_group() {
     fs::remove_dir_all(dir).ok();
 }
 
+/// A private file's staged copy is never readable by others, watched
+/// while writes run.
+#[cfg(unix)]
+#[test]
+fn a_private_file_is_never_staged_readable() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = scratch("staged");
+    let user = user_file(&dir);
+    // Long enough that writing it outlasts one look at the directory.
+    let padded = json!({ "pad": "x".repeat(1 << 20), "mcpServers": {} });
+    fs::write(user.path(), padded.to_string()).ok();
+    fs::set_permissions(user.path(), fs::Permissions::from_mode(0o600)).ok();
+    let done = AtomicBool::new(false);
+    let (open, writes) = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    if !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".mcp.json.")
+                    {
+                        continue;
+                    }
+                    let seen = entry
+                        .metadata()
+                        .map(|meta| meta.permissions().mode() & 0o777);
+                    if let Some(open) = seen.ok().filter(|seen| seen & 0o077 != 0) {
+                        return Some(open);
+                    }
+                }
+            }
+            None
+        });
+        let writes: Vec<_> = (0..40)
+            .take_while(|_| !watcher.is_finished())
+            .map(|at| user.add(&format!("s{at}"), json!({ "command": "x" })))
+            .collect();
+        done.store(true, Ordering::Relaxed);
+        (watcher.join().ok().flatten(), writes)
+    });
+    let mode = fs::metadata(user.path()).map(|meta| meta.permissions().mode() & 0o777);
+    fs::remove_dir_all(&dir).ok();
+    assert!(writes.iter().all(Result::is_ok), "{writes:?}");
+    assert_eq!(open, None, "staged readable by others");
+    assert_eq!(mode.ok(), Some(0o600));
+}
+
 #[test]
 fn a_secret_variable_is_refused_by_name_and_never_expanded() {
     let header = json!({ "url": "https://h", "headers": { "X": "${RIG_SECRET_CRYPT}" } });
@@ -259,4 +309,90 @@ fn a_secret_variable_is_refused_by_name_and_never_expanded() {
         ServerSpec::parse(&lower),
         refusal("url", "rig_secret_crypt")
     );
+}
+
+/// A new mcp.json, whose headers may hold a token, is private.
+#[cfg(unix)]
+#[test]
+fn a_new_mcp_json_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("new-mode");
+    fs::create_dir_all(dir.join("home")).ok();
+    let user = user_file(&dir.join("home"));
+    let server = json!({ "url": "https://h", "headers": { "Authorization": "Bearer sk-secret" } });
+    assert_eq!(user.add("x", server), Ok(()));
+    let mode = fs::metadata(user.path()).map(|metadata| metadata.permissions().mode() & 0o777);
+    fs::remove_dir_all(dir).ok();
+    assert_eq!(mode.ok(), Some(0o600));
+}
+
+/// A default with paired braces is whole: with the variable set, none of
+/// it is left behind. An unpaired `{` leaves the `${` unclosed.
+#[test]
+fn a_default_with_braces_is_whole() {
+    let path = std::env::var("PATH").unwrap_or_default();
+    assert_eq!(expand(r#"${PATH:-{"a":{"b":1}}}"#, "env.K"), Ok(path));
+    assert_eq!(
+        expand(r#"${RIG_TEST_UNSET_B59:-{"a":1}}!"#, "env.K"),
+        Ok(r#"{"a":1}!"#.to_owned())
+    );
+    assert_eq!(
+        expand("${PATH:-{a}", "env.K"),
+        Err("`env.K`: a `${` is not closed".to_owned())
+    );
+}
+
+#[test]
+fn a_non_object_mcp_json_is_rejected_on_read_and_edit() {
+    let dir = scratch("non-object");
+    let user = user_file(&dir);
+    fs::write(user.path(), "[]\n").ok();
+    let read = user.servers();
+    assert!(
+        read.as_ref()
+            .is_err_and(|why| why.ends_with("is not a JSON object")),
+        "{read:?}"
+    );
+    let edit = user.add("x", json!({ "command": "x" }));
+    assert!(
+        edit.as_ref()
+            .is_err_and(|why| why.ends_with("is not a JSON object")),
+        "{edit:?}"
+    );
+    assert_eq!(fs::read_to_string(user.path()).unwrap_or_default(), "[]\n");
+    fs::remove_dir_all(dir).ok();
+}
+
+#[test]
+fn a_blank_mcp_json_can_be_edited_while_non_objects_stay_rejected() {
+    for blank in ["", "\n", "   \n\t "] {
+        let dir = scratch("blank-edit");
+        let user = user_file(&dir);
+        fs::write(user.path(), blank).ok();
+        assert!(
+            user.servers().is_err(),
+            "read of blank `{blank:?}` must fail"
+        );
+        assert_eq!(user.add("x", json!({ "command": "x" })), Ok(()));
+        let listed = user.servers();
+        assert_eq!(
+            listed,
+            Ok(vec![("x".to_owned(), json!({ "command": "x" }))]),
+            "blank `{blank:?}`"
+        );
+        fs::remove_dir_all(dir).ok();
+    }
+    for bad in ["[]", "123", "\"hi\"", "null"] {
+        let dir = scratch("non-object-edit");
+        let user = user_file(&dir);
+        fs::write(user.path(), bad).ok();
+        let edit = user.add("x", json!({ "command": "x" }));
+        assert!(
+            edit.as_ref()
+                .is_err_and(|why| why.ends_with("is not a JSON object")),
+            "input `{bad}`: {edit:?}"
+        );
+        assert_eq!(fs::read_to_string(user.path()).unwrap_or_default(), bad);
+        fs::remove_dir_all(dir).ok();
+    }
 }

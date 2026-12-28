@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use futures::StreamExt as _;
-use rig_cassette::http::recorded_statuses_and_bodies;
+use rig_cassette::http::recorded_exchanges;
 use rig_core::DynModel;
 use rig_core::completion::{
     AssistantContent, AssistantMessage, CompletionRequest, CompletionResponse, Message,
@@ -16,7 +16,7 @@ use rig_core::completion::{
 };
 use rig_core::error::ProviderError;
 use rig_core::http_client::{
-    self, Bytes, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
+    self, Bytes, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
 use rig_core::message::{DocumentSourceKind, Image, ImageMediaType, Origin, StopReason};
 use rig_core::operation::Completion;
@@ -47,7 +47,7 @@ pub fn ensure(holds: bool, why: impl FnOnce() -> String) {
 
 // The transport.
 
-/// Answers every streaming request with `reply`'s chunks, after turning the
+/// Answers every request with `reply`'s chunks, after turning the
 /// request body into bytes as a real client does; with no reply it fails
 /// the request once the body is built. `sent` is the last body.
 #[derive(Clone, Default)]
@@ -57,55 +57,33 @@ pub struct Replay {
 }
 
 fn refused() -> http_client::Error {
-    http_client::Error::non_success_with_details(
-        http_client::StatusCode::NOT_IMPLEMENTED,
-        http_client::HeaderMap::new(),
-        String::new(),
-    )
+    http_client::Error::permanent("no reply is scripted")
 }
 
 impl HttpClientExt for Replay {
-    fn send<T, U>(
+    fn send(
         &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
-        std::future::ready(Err(refused()))
-    }
-
-    fn send_multipart<U>(
-        &self,
-        _req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        std::future::ready(Err(refused()))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        let body: Bytes = req.into_body().into();
-        if let Ok(mut sent) = self.sent.lock() {
+        if let (RequestBody::Bytes(body), Ok(mut sent)) = (req.into_body(), self.sent.lock()) {
             *sent = body;
         }
         let reply = self.reply.clone();
         async move {
             let reply = reply.ok_or_else(refused)?;
-            let chunks: Vec<http_client::Result<Bytes>> = reply.iter().cloned().map(Ok).collect();
-            let stream: http_client::BoxedStream = Box::pin(futures::stream::iter(chunks));
+            let body = match reply.as_slice() {
+                [] => ResponseBody::Empty,
+                [chunk] => ResponseBody::Complete(chunk.clone()),
+                _ => {
+                    let chunks = reply.as_ref().clone().into_iter().map(Ok);
+                    ResponseBody::stream(futures::stream::iter(chunks))
+                }
+            };
             Response::builder()
                 .status(http_client::StatusCode::OK)
                 .header("content-type", "text/event-stream")
-                .body(stream)
+                .body(body)
                 .map_err(http_client::Error::Protocol)
         }
     }
@@ -202,10 +180,10 @@ fn events(body: &str) -> Vec<&str> {
 pub fn long_reply(family: &str, deltas: usize) -> String {
     let (provider, scenario, is_delta) = recording(family);
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/cassettes");
-    let bodies = recorded_statuses_and_bodies(&root, provider, scenario);
-    let body = bodies
+    let exchanges = recorded_exchanges(&root, provider, scenario);
+    let body = exchanges
         .into_iter()
-        .map(|(_, body)| body)
+        .map(|exchange| exchange.response_body)
         .find(|body| events(body).iter().any(|event| is_delta(event)));
     let Some(body) = body else {
         eprintln!("{provider}/{scenario} has no streamed text");

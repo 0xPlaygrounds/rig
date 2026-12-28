@@ -36,7 +36,7 @@ use rig::completion::CompletionRequest;
 /// which is what makes the hit ratios comparable across the matrix.
 const LLAMACPP_CACHE_SUPPORT: CacheSupport = CacheSupport {
     provider: "llamacpp",
-    // `openai::Usage`: `prompt_tokens_details.cached_tokens` is a breakdown of
+    // OpenAI Chat usage: `prompt_tokens_details.cached_tokens` is a breakdown of
     // `prompt_tokens`, not a sibling of it.
     // The KV cache is automatic; there is no `cache_control` on this wire.
     explicit_breakpoints: false,
@@ -228,11 +228,11 @@ async fn agent_loop_does_not_move_its_own_prefix() {
             .expect("llamacpp agent cache probe should complete");
 
         assert!(
-            response.completion_calls().len() >= 2,
+            response.completion_calls.len() >= 2,
             "[llamacpp] agent loop: the run made {} completion calls; a tool \
              round-trip is at least two, so the model never called the tool and \
              the prefix never grew",
-            response.completion_calls().len()
+            response.completion_calls.len()
         );
     })
     .await;

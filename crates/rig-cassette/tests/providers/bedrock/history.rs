@@ -67,6 +67,8 @@ pub(super) fn assert_recorded_history(model: &str, response: &CompletionResponse
             description: String::new(),
             parameters: json!({ "type": "object" }),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })
         .map(Into::into)
         .collect();

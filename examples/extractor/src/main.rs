@@ -3,12 +3,12 @@
 //! Run it to compare a plain structured extraction with a usage-aware one.
 
 use anyhow::Result;
-use rig::extractor::ExtractorBuilder;
-use rig::providers::openai::{self, OpenAI};
+use rig::AgentBuilder;
+use rig::providers::openai::{GPT_4O, OpenAI};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Deserialize, JsonSchema, Serialize)]
+#[derive(Deserialize, JsonSchema, Serialize)]
 struct Person {
     #[schemars(required)]
     first_name: Option<String>,
@@ -23,8 +23,8 @@ const SECOND_INPUT: &str = "Jane Smith is a data scientist.";
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let client = OpenAI::from_env()?;
-    let extractor = ExtractorBuilder::<Person>::new(client.completion(openai::GPT_4)).build();
+    let model = OpenAI::from_env()?.completion(GPT_4O);
+    let extractor = AgentBuilder::new(model).extractor::<Person>();
 
     let person = extractor.extract(FIRST_INPUT).await?.output;
     println!("{}", serde_json::to_string_pretty(&person)?);

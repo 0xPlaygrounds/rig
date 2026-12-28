@@ -5,6 +5,7 @@
 //! [`check`] reports every refused option before a wire encodes.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 
 use serde::de::DeserializeOwned;
 use serde::ser::SerializeMap;
@@ -13,10 +14,10 @@ use serde_json::{Map, Value};
 
 use super::mapping::{Mapping, OptionName};
 use super::{CacheRetention, OnUnsupported, UnsupportedOption};
-use crate::completion::provider_options::SHARED;
+use crate::completion::provider_options::{SHARED, expand};
 use crate::completion::{CompletionRequest, ReplayTarget};
 use crate::error::EncodeError;
-use crate::json_utils::remove_preserving_order;
+use crate::json_utils::{deep_merge, merge_value, needs_text, remove_preserving_order};
 use crate::providers::openai::wire::BodyRewrite;
 use crate::wire::Body;
 
@@ -59,16 +60,22 @@ impl FinalBody {
 
     /// The value at the JSON pointer `pointer`.
     pub fn pointer(&self, pointer: &str) -> Option<&Value> {
-        let path = pointer.strip_prefix('/')?;
-        let (head, rest) = path.split_once('/').unwrap_or((path, ""));
-        let value = self
-            .fields
-            .get(&head.replace("~1", "/").replace("~0", "~"))?;
-        if rest.is_empty() {
-            Some(value)
-        } else {
-            value.pointer(&format!("/{rest}"))
+        let mut keys = crate::json_utils::pointer_tokens(pointer)?;
+        let first = self.get(&keys.next()?)?;
+        keys.try_fold(first, |value, key| crate::json_utils::member(value, &key))
+    }
+
+    /// Feed a reflection decoder the merged fields without copying their values.
+    /// With insertion-ordered maps, apply `MoveLast` just as serialization does.
+    pub fn into_deserializer(
+        mut self,
+    ) -> impl serde::Deserializer<'static, Error = serde_json::Error> {
+        for key in self.last {
+            if let Some(value) = remove_preserving_order(&mut self.fields, key) {
+                self.fields.insert(key.to_owned(), value);
+            }
         }
+        Value::Object(self.fields)
     }
 
     /// The request bytes of an HTTP completion wire: the body as compact
@@ -88,6 +95,11 @@ impl FinalBody {
     /// When the body is not a `T`.
     pub fn deserialize<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
         // Read in place: a `Value` of the body would copy the whole history.
+        // A body holding an integer beyond u64 or i64 is read as
+        // `json_utils::from_value` reads it.
+        if needs_text(self.fields.values()) {
+            return serde_json::from_str(&serde_json::to_string(&self.fields)?);
+        }
         let fields = self.fields.iter().map(|(key, value)| (key.as_str(), value));
         T::deserialize(serde::de::value::MapDeserializer::new(fields))
     }
@@ -178,6 +190,12 @@ pub enum Rewrite {
     /// For rig's own crates; not covered by semver.
     #[doc(hidden)]
     ChatDialect(BodyRewrite),
+    /// The Hugging Face router: `model` suffixed with the sub-provider it
+    /// selects.
+    ///
+    /// For rig's own crates; not covered by semver.
+    #[doc(hidden)]
+    RouterProvider(crate::providers::openai::wire::SubRoute),
     /// Gemini `cachedContent`: each raw `cachedContent`/`cached_content`
     /// handle, then the wire's own, checked against the body. The
     /// GenerateContent wires that name it also read a raw
@@ -200,8 +218,10 @@ pub struct BaseInput<'a> {
     target: &'a dyn ReplayTarget,
     request: &'a CompletionRequest,
     cache: Option<CacheRetention>,
-    upper: &'a Map<String, Value>,
+    sends: &'a [Map<String, Value>],
     provider: &'a Map<String, Value>,
+    raw: &'a Map<String, Value>,
+    merged: OnceLock<Map<String, Value>>,
     claimed: Vec<&'static str>,
     raw_tools: Option<Value>,
 }
@@ -221,7 +241,7 @@ impl BaseInput<'_> {
     ///
     /// Under [`OnUnsupported::Error`].
     pub fn refuse_cache(&mut self, reason: impl Into<String>) -> Result<(), EncodeError> {
-        refuse(self.target, self.request, "cache", reason.into())
+        report(self.target, self.request, "cache", reason.into(), SKIPPED)
     }
 
     /// The value top-level `key` gets from the layers above the base: the
@@ -229,7 +249,16 @@ impl BaseInput<'_> {
     /// merged as the body merges them. Read only, so it cannot rank
     /// anything.
     pub fn param(&self, key: &str) -> Option<&Value> {
-        self.upper.get(key)
+        let layers = || layers(self.sends.iter(), self.provider, self.raw);
+        let mut values = layers().rev().filter_map(|layer| layer.get(key));
+        let top = values.next()?;
+        // A scalar between two objects cuts off the lower one.
+        if !top.is_object() || !values.next().is_some_and(Value::is_object) {
+            return Some(top);
+        }
+        self.merged
+            .get_or_init(|| overlay(layers().cloned()))
+            .get(key)
     }
 
     /// The provider options' top-level `key`, which the base places itself.
@@ -258,92 +287,68 @@ impl BaseInput<'_> {
     }
 }
 
-/// The answers of a wire for a request's options, after the policy.
-#[derive(Default)]
-struct Settled {
-    /// Each `Send` object, in option order.
-    sends: Vec<Value>,
-    /// The retention honoured by `Send` or `Place`.
-    cache: Option<CacheRetention>,
-    /// The options skipped under `Ignore`.
-    ignored: Vec<OptionName>,
-}
+const SKIPPED: &str = "option skipped: the provider cannot honour it";
 
-/// The model the request resolves to on `target`.
-fn model_of<'a>(target: &'a dyn ReplayTarget, request: &'a CompletionRequest) -> &'a str {
-    request
-        .model
-        .as_deref()
-        .filter(|model| !model.is_empty())
-        .unwrap_or_else(|| target.model())
-}
-
-/// Report `option` as unsupported for `reason` under the request's policy.
-fn refuse(
+/// Collect a refusal during a dry run, otherwise apply the request policy.
+fn report(
     target: &dyn ReplayTarget,
     request: &CompletionRequest,
     option: impl Into<Cow<'static, str>>,
     reason: String,
+    warning: &'static str,
 ) -> Result<(), EncodeError> {
-    let option = option.into();
     let provider = target.provider();
-    let model = model_of(target, request);
-    if collected(|| UnsupportedOption::new(option.clone(), provider, model, reason.clone())) {
-        return Ok(());
-    }
-    match request.options.unsupported_policy() {
-        OnUnsupported::Error => Err(EncodeError::unsupported(UnsupportedOption::new(
-            option, provider, model, reason,
-        ))),
-        OnUnsupported::Ignore => {
-            tracing::warn!(
-                option = option.as_ref(),
-                provider,
-                model,
-                reason = reason.as_str(),
-                "option skipped: the provider cannot honour it"
-            );
-            Ok(())
+    let model = target.model();
+    let refusal = UnsupportedOption::new(option, provider, model, reason);
+    COLLECTED.with(|slot| {
+        if let Some(refusals) = slot.borrow_mut().as_mut() {
+            refusals.push(refusal);
+            return Ok(());
         }
-    }
+        if request.options.unsupported_policy() == OnUnsupported::Error {
+            return Err(EncodeError::unsupported(refusal));
+        }
+        tracing::warn!(
+            option = refusal.option.as_ref(),
+            provider,
+            model,
+            reason = refusal.reason.as_str(),
+            "{warning}"
+        );
+        Ok(())
+    })
 }
 
-/// `target`'s answer for every option of `request`, with each refusal
+/// `target`'s answer for every option `request` sets, with each refusal
 /// reported under the request's policy.
-fn settle(target: &dyn ReplayTarget, request: &CompletionRequest) -> Result<Settled, EncodeError> {
-    let fields = request.options.fields();
-    let map = target.map_options(request, fields);
+fn settle(
+    target: &dyn ReplayTarget,
+    request: &CompletionRequest,
+    mut emit: impl FnMut(Map<String, Value>),
+    mut ignore: impl FnMut(OptionName),
+) -> Result<Option<CacheRetention>, EncodeError> {
+    if let Some(error) = request.provider_options.failure() {
+        return Err(EncodeError::request(error.clone()));
+    }
     let provider = target.provider();
-    let mut settled = Settled::default();
-    for (option, mapping) in map.into_slots() {
-        let set = fields.is_set(option);
+    let mut cache = None;
+    for set in request.options.iter() {
+        let option = set.name();
         let name = option.as_str();
         let fail = |what: String| Err(EncodeError::request(format!("{provider} {what}")));
-        match (mapping, set) {
-            (Mapping::Nothing, false) => {}
-            (Mapping::Nothing, true) => {
-                return fail(format!(
-                    "answered `Mapping::Nothing` for the option `{name}`, which the request sets"
-                ));
-            }
-            (_, false) => {
-                return fail(format!(
-                    "answered the option `{name}`, which the request does not set; \
-                     an unset option answers `Mapping::Nothing` (see `Mapping::of`)"
-                ));
-            }
-            (Mapping::Send(value), true) => {
-                if !value.is_object() {
-                    return fail(format!(
-                        "sent a value that is not a JSON object for the option `{name}`"
-                    ));
-                }
-                settled.sends.push(value);
+        match target.map_option(request, set) {
+            Mapping::Send(Value::Object(send)) => {
+                emit(send);
                 if option == OptionName::Cache {
-                    settled.cache = request.options.cache;
+                    cache = request.options.cache;
                 }
             }
-            (Mapping::Omit(reason), true) => {
+            Mapping::Send(_) => {
+                return fail(format!(
+                    "sent a value that is not a JSON object for the option `{name}`"
+                ));
+            }
+            Mapping::Omit(reason) => {
                 tracing::debug!(
                     option = name,
                     provider,
@@ -351,28 +356,25 @@ fn settle(target: &dyn ReplayTarget, request: &CompletionRequest) -> Result<Sett
                     "option honoured by sending nothing"
                 );
             }
-            (Mapping::Place, true) if option == OptionName::Cache => {
-                settled.cache = request.options.cache
-            }
-            (Mapping::Place, true) => {
+            Mapping::Place if option == OptionName::Cache => cache = request.options.cache,
+            Mapping::Place => {
                 return fail(format!(
                     "answered `Mapping::Place` for the option `{name}`; only `cache` places markers"
                 ));
             }
-            (Mapping::Unsupported(reason), true) => {
-                refuse(target, request, name, reason)?;
-                settled.ignored.push(option);
+            Mapping::Unsupported(reason) => {
+                report(target, request, name, reason, SKIPPED)?;
+                ignore(option);
             }
         }
     }
-    Ok(settled)
+    Ok(cache)
 }
 
 /// Report each option `target` cannot honour for `request` under its
 /// policy: an error under [`OnUnsupported::Error`]; under
 /// [`OnUnsupported::Ignore`] a warning, and the option is cleared on
-/// `request`, so it is reported once. A set option the wire answers
-/// [`Mapping::Nothing`] is an error. `Completion::prepare` calls it on the
+/// `request`, so it is reported once. `Completion::prepare` calls it on the
 /// routed target before every completion encode.
 ///
 /// # Errors
@@ -384,28 +386,20 @@ pub fn check(
     target: &dyn ReplayTarget,
     request: &mut CompletionRequest,
 ) -> Result<(), EncodeError> {
-    unserialized(request)?;
-    let settled = settle(target, request)?;
-    for option in settled.ignored {
+    let mut ignored = Vec::new();
+    settle(target, request, drop, |option| ignored.push(option))?;
+    for option in ignored {
         option.clear(request);
     }
     model_rules(target, request)?;
-    let layer = provider_layer(target, request);
-    for refusal in &layer.refused {
-        refuse(
-            target,
-            request,
-            refusal.name(target),
-            refusal.reason.clone(),
-        )?;
-    }
+    let (_, refused) = provider_layer(target, request, &[]);
+    let mut fields = Vec::new();
+    report_fields(target, request, refused, |field| fields.push(field))?;
     let api = target.api();
-    for refusal in layer.refused {
-        request.provider_options.remove_field(
-            target.provider(),
-            &[SHARED, api.as_str()],
-            refusal.field,
-        );
+    for field in fields {
+        request
+            .provider_options
+            .remove_field(target.provider(), &[SHARED, api.as_str()], field);
     }
     Ok(())
 }
@@ -422,11 +416,11 @@ fn model_rules(
     let facts = target
         .facts()
         .unwrap_or_else(|| crate::catalog::ModelFacts::builtin());
-    let Some(spec) = facts.for_model(target.provider(), model_of(target, request)) else {
+    let Some(spec) = facts.for_model(target.provider(), target.model()) else {
         return Ok(());
     };
     for CatalogRefusal { option, reason } in spec.request_rules(request) {
-        refuse(target, request, option.as_str(), reason)?;
+        report(target, request, option.as_str(), reason, SKIPPED)?;
         option.clear(request);
     }
     Ok(())
@@ -463,219 +457,112 @@ pub(crate) fn collect_refusals<T>(encode: impl FnOnce() -> T) -> (T, Vec<Unsuppo
     (value, refusals)
 }
 
-/// Whether a [`collect_refusals`] scope is open, after adding the refusal
-/// `make` builds to it.
-fn collected(make: impl FnOnce() -> UnsupportedOption) -> bool {
-    COLLECTED.with(|collected| match collected.borrow_mut().as_mut() {
-        Some(refusals) => {
-            refusals.push(make());
-            true
-        }
-        None => false,
-    })
-}
-
 /// An option a model's catalog entry refuses, and why.
 pub(crate) struct CatalogRefusal {
     pub(crate) option: OptionName,
     pub(crate) reason: String,
 }
 
-/// A part of a final body that a model's catalog entry says the API
-/// rejects: a top-level body key, or `tools` for the request's tools, and
-/// why. Found on the final body, because `additional_params` can set the
-/// same keys.
-pub(crate) struct BodyRefusal {
-    pub(crate) field: &'static str,
-    pub(crate) reason: String,
-}
-
-/// `body` after the refusals `target`'s catalog entry for the model makes
-/// of it. A request that sets no [`GenerationOptions`] is sent as built,
-/// and the provider decides. Otherwise each refusal goes through the
-/// request's policy under the name of its body key: an error under
-/// [`OnUnsupported::Error`]; under [`OnUnsupported::Ignore`] a warning, and
-/// a field rig wrote from a typed source (a request field such as
-/// `temperature`, a generation option, a provider option) is left out of
-/// the body. A key whose value `additional_params` sets, and the request's
-/// `tools`, are sent as written.
-///
-/// Inside [`collect_refusals`], every refusal is collected and handled as
-/// under [`OnUnsupported::Ignore`], so a dry run lists them all.
-///
-/// # Errors
-///
-/// Under [`OnUnsupported::Error`], for the first refusal.
-///
-/// [`GenerationOptions`]: super::GenerationOptions
-pub(crate) fn catalog_refusals(
-    target: &dyn ReplayTarget,
-    request: &CompletionRequest,
-    body: FinalBody,
-    refusals: Vec<BodyRefusal>,
-) -> Result<FinalBody, EncodeError> {
-    let provider = target.provider();
-    let model = model_of(target, request);
-    if request.options.is_default() {
-        for refusal in &refusals {
+impl FinalBody {
+    /// Apply one catalog refusal after all rewrites. Only a typed field can
+    /// be skipped. Tools and a value supplied verbatim by `additional_params`
+    /// survive, and without generation options every refusal is diagnostic only.
+    pub(crate) fn catalog_refusal(
+        mut self,
+        target: &dyn ReplayTarget,
+        request: &CompletionRequest,
+        field: &'static str,
+        reason: String,
+    ) -> Result<Self, EncodeError> {
+        if request.options.is_default() {
             tracing::debug!(
-                option = refusal.field,
-                provider,
-                model,
-                reason = refusal.reason.as_str(),
+                option = field,
+                provider = target.provider(),
+                model = target.model(),
+                reason = reason.as_str(),
                 "catalog refusal not applied: the request sets no generation options"
             );
-        }
-        return Ok(body);
-    }
-    let mut body = body;
-    for BodyRefusal { field, reason } in refusals {
-        let collecting =
-            collected(|| UnsupportedOption::new(field, provider, model, reason.clone()));
-        if !collecting && request.options.unsupported_policy() == OnUnsupported::Error {
-            return Err(EncodeError::unsupported(UnsupportedOption::new(
-                field, provider, model, reason,
-            )));
+            return Ok(self);
         }
         let raw = request
             .additional_params
             .as_ref()
             .and_then(|params| params.get(field));
-        let typed = field != "tools" && raw.is_none_or(|raw| body.get(field) != Some(raw));
+        let typed = field != "tools" && raw.is_none_or(|raw| self.get(field) != Some(raw));
+        let warning = if typed {
+            "option skipped: the model's catalog entry refuses it"
+        } else {
+            "catalog refusal ignored: sent as written"
+        };
+        report(target, request, field, reason, warning)?;
         if typed {
-            remove_preserving_order(&mut body.fields, field);
+            remove_preserving_order(&mut self.fields, field);
         }
-        if collecting {
-            continue;
-        }
-        tracing::warn!(
-            option = field,
-            provider,
-            model,
-            reason = reason.as_str(),
-            "{}",
-            match typed {
-                true => "option skipped: the model's catalog entry refuses it",
-                false => "catalog refusal ignored: sent as written",
-            }
-        );
-    }
-    Ok(body)
-}
-
-/// A provider field the target cannot send: its body key, the section it
-/// came from and why.
-struct Refused {
-    field: &'static str,
-    section: String,
-    reason: String,
-}
-
-impl Refused {
-    /// The field's name, `"<provider>.<section>.<field>"`.
-    fn name(&self, target: &dyn ReplayTarget) -> String {
-        format!("{}.{}.{}", target.provider(), self.section, self.field)
+        Ok(self)
     }
 }
 
-/// The provider options `target` reads from `request`, with the fields it
-/// cannot send taken out.
-struct ProviderLayer {
-    fields: Map<String, Value>,
-    refused: Vec<Refused>,
-}
-
-/// The entry of `request`'s provider options named by `target`'s provider:
-/// its [`SHARED`] section, then the section named by `target`'s API, merged.
-/// A section for another route is skipped. Each set field the entry's
-/// typed options refuse for `target` is taken out and listed.
-fn provider_layer(target: &dyn ReplayTarget, request: &CompletionRequest) -> ProviderLayer {
+/// Name each refusal by the winning section before clearing either section.
+fn report_fields(
+    target: &dyn ReplayTarget,
+    request: &CompletionRequest,
+    refused: Vec<(&'static str, String)>,
+    mut ignore: impl FnMut(&'static str),
+) -> Result<(), EncodeError> {
     let provider = target.provider();
     let api = target.api();
-    let mut layer = ProviderLayer {
-        fields: Map::new(),
-        refused: Vec::new(),
-    };
-    let Some(sections) = request.provider_options.sections(provider) else {
-        return layer;
-    };
-    let mut route = None;
-    for (name, section) in sections {
-        let Value::Object(section) = section else {
-            continue;
-        };
-        if name == SHARED {
-            deep_merge(&mut layer.fields, section.clone());
-        } else if name == api.as_str() {
-            route = Some(section);
-        } else {
-            tracing::debug!(
-                provider,
-                section = name.as_str(),
-                api = api.as_str(),
-                "provider options section skipped: the request takes another route"
-            );
-        }
-    }
-    if let Some(route) = route {
-        deep_merge(&mut layer.fields, route.clone());
-    }
-    for (field, reason) in request.provider_options.refusals(provider, target, request) {
-        layer.refuse(target, request, field, reason);
-    }
-    layer
-}
-
-impl ProviderLayer {
-    /// Take `field` out and list it as refused for `reason`, when the layer
-    /// sets it. It is named by the section it came from: the route's when
-    /// that section sets it, [`SHARED`] otherwise.
-    fn refuse(
-        &mut self,
-        target: &dyn ReplayTarget,
-        request: &CompletionRequest,
-        field: &'static str,
-        reason: String,
-    ) {
-        if remove_preserving_order(&mut self.fields, field).is_none() {
-            return;
-        }
-        let api = target.api();
-        let in_route = request
+    for (field, reason) in refused {
+        let section = if request
             .provider_options
-            .sections(target.provider())
-            .and_then(|sections| sections.get(api.as_str()))
-            .and_then(Value::as_object)
-            .is_some_and(|route| route.contains_key(field));
-        let section = if in_route { api.as_str() } else { SHARED };
-        self.refused.push(Refused {
-            field,
-            section: section.to_owned(),
-            reason,
-        });
+            .has_field(provider, api.as_str(), field)
+        {
+            api.as_str()
+        } else {
+            SHARED
+        };
+        let name = format!("{provider}.{section}.{field}");
+        report(target, request, name, reason, SKIPPED)?;
+        ignore(field);
     }
+    Ok(())
 }
 
-/// The error of provider options [`ProviderOptions::set`] stored without
-/// sections, as an encode error.
-///
-/// [`ProviderOptions::set`]: crate::completion::ProviderOptions::set
-fn unserialized(request: &CompletionRequest) -> Result<(), EncodeError> {
-    match request.provider_options.failure() {
-        Some(error) => Err(EncodeError::request(error.clone())),
-        None => Ok(()),
+/// Merge the route over [`SHARED`] and remove refused fields in wire order.
+fn provider_layer(
+    target: &dyn ReplayTarget,
+    request: &CompletionRequest,
+    rewrites: &[Rewrite],
+) -> (Map<String, Value>, Vec<(&'static str, String)>) {
+    let provider = target.provider();
+    let api = target.api();
+    let Some(sections) = request.provider_options.routes(provider) else {
+        return (Map::new(), Vec::new());
+    };
+    for name in sections
+        .keys()
+        .filter(|name| *name != SHARED && *name != api.as_str())
+    {
+        tracing::debug!(
+            provider,
+            section = name.as_str(),
+            api = api.as_str(),
+            "provider options section skipped: the request takes another route"
+        );
     }
-}
-
-/// `additional_params` as an object, or empty.
-fn raw_layer(request: &CompletionRequest) -> Result<Map<String, Value>, EncodeError> {
-    match &request.additional_params {
-        None | Some(Value::Null) => Ok(Map::new()),
-        Some(Value::Object(params)) => Ok(params.clone()),
-        Some(_) => Err(EncodeError::request(
-            "`additional_params` must be a JSON object",
-        )),
+    let route = sections
+        .get(api.as_str())
+        .filter(|_| api.as_str() != SHARED);
+    let mut fields = overlay(sections.get(SHARED).into_iter().chain(route).map(expand));
+    let mut refused = target.refused_fields(request, &fields);
+    // The rewrite drops raw `background`, but a typed one must be reported.
+    if rewrites.contains(&Rewrite::NoBackground) && fields.contains_key("background") {
+        refused.push((
+            "background",
+            "a WebSocket session takes no `background`".to_owned(),
+        ));
     }
+    refused.retain(|(field, _)| remove_preserving_order(&mut fields, field).is_some());
+    (fields, refused)
 }
 
 /// `raw` placed in the body as `raw_at` says.
@@ -684,29 +571,26 @@ fn placed(raw: Map<String, Value>, raw_at: RawAt) -> Map<String, Value> {
         RawAt::Top => raw,
         RawAt::Under(_) if raw.is_empty() => Map::new(),
         RawAt::Under(pointer) => {
-            let mut value = Value::Object(raw);
+            let mut fields = raw;
             for key in pointer.rsplit('/').filter(|key| !key.is_empty()) {
-                value = Value::Object(Map::from_iter([(key.to_owned(), value)]));
+                fields = Map::from_iter([(key.to_owned(), Value::Object(fields))]);
             }
-            match value {
-                Value::Object(map) => map,
-                _ => Map::new(),
-            }
+            fields
         }
         RawAt::Split { top, rest } => {
             let mut body = Map::new();
             let mut under = Map::new();
             for (key, value) in raw {
                 if key == rest || top.contains(&key.as_str()) {
-                    deep_merge(&mut body, Map::from_iter([(key, value)]));
+                    body.insert(key, value);
                 } else {
                     under.insert(key, value);
                 }
             }
             if !under.is_empty() {
-                deep_merge(
-                    &mut body,
-                    Map::from_iter([(rest.to_owned(), Value::Object(under))]),
+                merge_value(
+                    body.entry(rest).or_insert(Value::Null),
+                    Value::Object(under),
                 );
             }
             body
@@ -720,57 +604,81 @@ fn placed(raw: Map<String, Value>, raw_at: RawAt) -> Map<String, Value> {
     }
 }
 
-/// Merge `upper` into `body`: objects key by key, recursively; any other
-/// value, `null` and arrays included, replaces.
-pub(crate) fn deep_merge(body: &mut Map<String, Value>, upper: Map<String, Value>) {
-    for (key, value) in upper {
-        match (body.get_mut(&key), value) {
-            (Some(Value::Object(lower)), Value::Object(upper)) => deep_merge(lower, upper),
-            (_, value) => {
-                body.insert(key, value);
+/// Keep reads and writes in the same order, whether borrowed or owned.
+fn layers<T>(
+    sends: impl DoubleEndedIterator<Item = T>,
+    provider: T,
+    raw: T,
+) -> impl DoubleEndedIterator<Item = T> {
+    sends.chain([provider, raw])
+}
+
+/// Pre-merging would lose scalar replacements between objects at the same key.
+fn overlay(layers: impl Iterator<Item = Map<String, Value>>) -> Map<String, Value> {
+    layers
+        .reduce(|mut lower, upper| {
+            deep_merge(&mut lower, upper);
+            lower
+        })
+        .unwrap_or_default()
+}
+
+/// Read-only layers before encoding. A refused option contributes nothing.
+/// `map_option` and `refused_fields` cannot query these layers recursively.
+fn param_layers<'a>(
+    target: &dyn ReplayTarget,
+    request: &'a CompletionRequest,
+) -> impl Iterator<Item = Cow<'a, Map<String, Value>>> {
+    let sends = (request.options.iter()).filter_map(move |option| {
+        match target.map_option(request, option) {
+            Mapping::Send(Value::Object(send)) => Some(Cow::Owned(send)),
+            _ => None,
+        }
+    });
+    let (provider, _) = provider_layer(target, request, &[]);
+    let raw = request
+        .additional_params
+        .as_ref()
+        .and_then(Value::as_object)
+        .map(Cow::Borrowed)
+        .unwrap_or_default();
+    layers(sends, Cow::Owned(provider), raw)
+}
+
+/// Whether any of `keys` has a non-null value. Object merges always leave
+/// objects, so each key needs only its last write, even for a long `input`.
+pub(crate) fn any_param<const N: usize>(
+    target: &dyn ReplayTarget,
+    request: &CompletionRequest,
+    keys: [&str; N],
+) -> bool {
+    let mut present = [false; N];
+    for layer in param_layers(target, request) {
+        for (key, set) in keys.into_iter().zip(&mut present) {
+            if let Some(value) = layer.get(key) {
+                *set = !value.is_null();
             }
         }
     }
-}
-
-/// The layers above the base, merged: the mapped options, then the
-/// provider options, then the raw layer as placed.
-fn upper_layers(
-    sends: &[Value],
-    provider: &Map<String, Value>,
-    raw: &Map<String, Value>,
-) -> Map<String, Value> {
-    let mut upper = Map::new();
-    for send in sends {
-        if let Value::Object(send) = send {
-            deep_merge(&mut upper, send.clone());
-        }
-    }
-    deep_merge(&mut upper, provider.clone());
-    deep_merge(&mut upper, raw.clone());
-    upper
+    present.contains(&true)
 }
 
 /// The value top-level `key` gets from the mapped options, the provider
 /// options and `additional_params`, merged as [`request_params`] merges
 /// them, with no base. For a reader that runs before encoding and must
 /// agree with the body. Read only, so it cannot rank anything, and it
-/// reports nothing: a refused option adds nothing here. The one sanctioned
-/// reader of these layers on the completion path outside the merge. A
-/// wire's `map_options` must not call it, since it calls `map_options`.
+/// reports nothing: a refused option adds nothing here. A wire's
+/// `map_option` must not call it, since it calls `map_option`.
 pub fn param(target: &dyn ReplayTarget, request: &CompletionRequest, key: &str) -> Option<Value> {
-    let map = target.map_options(request, request.options.fields());
-    let mut upper = Map::new();
-    for (_, mapping) in map.into_slots() {
-        if let Mapping::Send(Value::Object(send)) = mapping {
-            deep_merge(&mut upper, send);
-        }
-    }
-    deep_merge(&mut upper, provider_layer(target, request).fields);
-    if let Some(Value::Object(raw)) = &request.additional_params {
-        deep_merge(&mut upper, raw.clone());
-    }
-    remove_preserving_order(&mut upper, key)
+    param_layers(target, request)
+        .filter_map(|layer| match layer {
+            Cow::Owned(mut map) => map.get_mut(key).map(Value::take),
+            Cow::Borrowed(map) => map.get(key).cloned(),
+        })
+        .reduce(|mut lower, upper| {
+            merge_value(&mut lower, upper);
+            lower
+        })
 }
 
 /// The body `target` sends for `request`. Reports each refused option
@@ -795,24 +703,19 @@ pub fn request_params(
     raw_at: RawAt,
     rewrites: &[Rewrite],
 ) -> Result<FinalBody, EncodeError> {
-    unserialized(request)?;
-    let settled = settle(target, request)?;
-    let mut provider = provider_layer(target, request);
-    // The rewrite drops a raw `background` as it always has; a typed one is
-    // refused rather than dropped unseen.
-    if rewrites.contains(&Rewrite::NoBackground) {
-        provider.refuse(
-            target,
-            request,
-            "background",
-            "a WebSocket session takes no `background`".to_owned(),
-        );
-    }
-    for refusal in provider.refused {
-        refuse(target, request, refusal.name(target), refusal.reason)?;
-    }
-    let mut provider = provider.fields;
-    let mut raw = raw_layer(request)?;
+    let mut sends = Vec::new();
+    let cache = settle(target, request, |send| sends.push(send), drop)?;
+    let (mut provider, refused) = provider_layer(target, request, rewrites);
+    report_fields(target, request, refused, drop)?;
+    let mut raw = match &request.additional_params {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(params)) => params.clone(),
+        Some(_) => {
+            return Err(EncodeError::request(
+                "`additional_params` must be a JSON object",
+            ));
+        }
+    };
     let raw_tools = match raw_at {
         RawAt::Top | RawAt::Split { .. } => remove_preserving_order(&mut raw, "tools"),
         RawAt::Under(_) | RawAt::Ignored(_) => None,
@@ -840,29 +743,23 @@ pub fn request_params(
         }
     }
     let raw = placed(raw, raw_at);
-    let upper = upper_layers(&settled.sends, &provider, &raw);
     let mut input = BaseInput {
         target,
         request,
-        cache: settled.cache,
-        upper: &upper,
+        cache,
+        sends: &sends,
         provider: &provider,
+        raw: &raw,
+        merged: OnceLock::new(),
         claimed: Vec::new(),
         raw_tools,
     };
-    let mut body = base(&mut input)?;
+    let body = base(&mut input)?;
     for key in input.claimed {
         remove_preserving_order(&mut provider, key);
     }
-    for send in settled.sends {
-        if let Value::Object(send) = send {
-            deep_merge(&mut body, send);
-        }
-    }
-    deep_merge(&mut body, provider);
-    deep_merge(&mut body, raw);
     let mut body = FinalBody {
-        fields: body,
+        fields: overlay(std::iter::once(body).chain(layers(sends.into_iter(), provider, raw))),
         last: Vec::new(),
     };
     for rewrite in rewrites {
@@ -952,6 +849,9 @@ fn apply(
         }
         Rewrite::ChatDialect(kind) => {
             crate::providers::openai::wire::chat::rewrite_body(*kind, body)?;
+        }
+        Rewrite::RouterProvider(route) => {
+            crate::providers::openai::wire::chat::select_router_provider(route, body)?;
         }
         Rewrite::GeminiCachedContent(handle) => {
             for name in handles.iter().chain(handle) {

@@ -17,10 +17,10 @@
 //!
 //! ```no_run
 //! use rig_core::Model;
-//! use rig_vertexai::{VertexAi, completion::{GEMINI_2_5_FLASH, GenerateContent}};
+//! use rig_vertexai::{VertexAi, completion::{GEMINI_3_8_FLASH, GenerateContent}};
 //!
 //! # async fn example() -> Result<(), rig_vertexai::client::VertexAiClientError> {
-//! let model = VertexAi::from_env()?.completion(GEMINI_2_5_FLASH);
+//! let model = VertexAi::from_env()?.completion(GEMINI_3_8_FLASH);
 //! # let _ = model;
 //! # Ok(())
 //! # }
@@ -30,7 +30,11 @@ pub mod anthropic;
 mod auth;
 pub mod client;
 pub mod completion;
+pub mod embedding;
 pub mod extension;
+pub mod google_tts;
 pub(crate) mod types;
 
+pub use auth::AdcCredentials;
 pub use client::{VertexAi, VertexAiBuilder};
+pub use google_tts::GoogleTts;

@@ -5,8 +5,10 @@
 //! where it is scrolled, and the recent notices ([`Notices`]), which a
 //! reload keeps in the session's [`PluginData`] for the build it starts.
 
+use std::collections::HashMap;
 use std::ops::Range;
 
+use bevy_ecs::change_detection::Tick;
 use bevy_ecs::message::MessageCursor;
 use bevy_ecs::prelude::*;
 use bevy_log::warn;
@@ -15,17 +17,19 @@ use ratatui::style::Style;
 use rig_core::completion::Message;
 use rig_core::conversation;
 use rig_core::conversation::CallRef;
-use serde::{Deserialize, Serialize};
+use serde::de::IntoDeserializer;
+use serde::{Deserialize, Deserializer, Serialize};
 
-use super::complete::Completion;
+use super::complete::CompletionState;
 use super::editor::{Editor, MainEditor};
 use super::jsonl::{self, Kept};
-use super::keys::KeyPress;
+use super::keys::{KeyPress, KeyPressed};
 use super::pane::{PaneState, TranscriptPane, TranscriptSource};
-use super::pick::PickerInput;
-use super::selection::Selection;
+use super::selection::{ClickStreak, Selection, Surfaces};
+use super::transcript::ShownEntries;
 use rig_ecs::agent::{Agent, AgentId, Conversation, Notice, NoticeLevel};
 use rig_ecs::inbox::Recalled;
+use rig_ecs::model::Connection;
 use rig_ecs::prelude::{Aside, AsideId, MessageId};
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::prelude::{ExitReason, PluginData};
@@ -37,6 +41,7 @@ const KEPT_NOTICES: usize = 200;
 /// for the build a reload starts, until it reads them.
 const NOTICES_FILE: &str = "tui/notices.jsonl";
 
+pub(crate) mod positions;
 /// The file of the session's [`PluginData`] that keeps what was typed and
 /// not sent for the build a reload starts.
 const DRAFT_FILE: &str = "tui/draft.txt";
@@ -53,27 +58,37 @@ pub struct ShowAgent {
 /// The terminal view's state. Never saved and never read by the core.
 #[derive(Resource, Default)]
 pub(crate) struct TuiView {
-    /// The open completion list.
-    pub(crate) completion: Option<Completion>,
-    /// Where the token starts whose completion was closed with Esc.
-    pub(crate) dismissed: Option<usize>,
+    /// Completion popup or dismissal state for the main editor.
+    pub(crate) completion: CompletionState,
+    /// The same list is refreshed between keys and during layout. Track only
+    /// visible commands, not every named entity added or removed in the world.
+    pub(crate) command_versions: Vec<(Entity, Tick, Tick)>,
+    pub(crate) help_fits: bool,
+    /// Text was pasted into the main input since the completion last
+    /// followed it: the word the paste ends in opens no list.
+    pub(crate) pasted: bool,
     /// The pickers and questions to show, in the order they came; the
     /// first is shown over the transcript and takes the keys.
     pub(crate) queue: Vec<Entity>,
     /// The keys pressed so far of a binding of several.
     pub(crate) pending: Vec<KeyPress>,
+    /// A release belongs to the binding that saw the press, even across focus changes.
+    pub(crate) held: HashMap<KeyPress, KeyPressed>,
     /// A refused command put back in the input: sent again unchanged, it
-    /// goes to the model as a message.
+    /// goes to the model as a message. Forgotten once the input changes.
     pub(crate) refused: Option<String>,
     /// The open questions shown beside the work, oldest first; the first
     /// is shown.
     pub(crate) inline: Vec<Entity>,
     /// What the mouse dragged over, until the next click, key or scroll.
     pub(crate) selection: Option<Selection>,
+    pub(crate) click_streak: Option<ClickStreak>,
+    /// The last painted surfaces, used to identify where a press landed.
+    pub(crate) surfaces: Surfaces,
 }
 
 /// An item of a transcript, as plugins name it.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum TranscriptItem {
     /// A message, by id.
     Message(MessageId),
@@ -83,11 +98,12 @@ pub enum TranscriptItem {
     /// [`Note`](rig_harness::rig_core::conversation::Note), by its id
     /// ([`RenderBatch::asides_mut`](crate::RenderBatch::asides_mut)).
     Aside(AsideId),
-    /// A notice, by its number in the [`Notices`].
+    /// A notice the view shows, by its number: 0 for the first the session
+    /// showed, those dropped since counted.
     Notice(usize),
     /// A content block of a message, an image, audio, a video or a
     /// document, by the message's id and the block's place in it
-    /// ([`ContentView`](crate::ContentView)).
+    /// ([`ContentRender`](crate::ContentRender)).
     Content(MessageId, usize),
     /// The rows a named decoration drew under a call, by the call's place
     /// and the decoration's name
@@ -100,7 +116,7 @@ pub enum TranscriptItem {
 /// call by its place, which a reply that repeats a provider's call id does
 /// not share; a call still streaming in, which has none yet, by its
 /// position among the streaming reply's calls.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CallItem {
     /// A call of a reply of the shown conversation.
     Reply(CallRef),
@@ -110,7 +126,7 @@ pub enum CallItem {
 
 /// A transcript pane's view, as plugins read and steer it: on each
 /// [`TranscriptPane`] (the default screen's is the
-/// [`MainTranscript`](crate::MainTranscript)). A change to it draws the
+/// [`MainPane`](crate::MainPane)). A change to it draws the
 /// pane again.
 ///
 /// ```no_run
@@ -154,7 +170,7 @@ pub struct TranscriptView {
 /// was written. [`TranscriptItem::Notice`] names one by its number: its
 /// index here plus the older ones dropped.
 #[derive(Resource, Default)]
-pub struct Notices {
+pub(crate) struct Notices {
     shown: Vec<ShownNotice>,
     dropped: usize,
     /// The notices collected, shared by each run of [`collect_notices`].
@@ -234,8 +250,9 @@ pub struct LineSpan {
     /// The item whose lines `line` counts, from its first; `None` counts
     /// the whole transcript's, for rows of no item.
     pub item: Option<TranscriptItem>,
-    /// The line, by its index in the item's
-    /// ([`DrawnTranscript::item`]'s [`lines`](DrawnTranscript::lines)).
+    /// The line, by its index among the item's
+    /// [`lines`](DrawnTranscript::lines), counted from the one at the
+    /// first of its [`rows_of`](DrawnTranscript::rows_of).
     pub line: usize,
     /// Its bytes in the line's text; a match a wrap split is lit on each
     /// of its rows and counted in the row it starts in.
@@ -339,6 +356,29 @@ pub struct DrawnLine {
     pub starts: Vec<usize>,
 }
 
+/// Restores wrap gaps and leaves out the synthetic continuation indent.
+pub(crate) fn join_rows<'a>(
+    rows: Range<usize>,
+    source: impl Iterator<Item = (impl AsRef<str>, Option<&'a RowWrap>)>,
+) -> DrawnLine {
+    let mut text = String::new();
+    let mut starts = Vec::with_capacity(rows.len());
+    for (row, joint) in source {
+        let (gap, content) = unwrapped_row(row.as_ref(), joint);
+        text.push_str(gap);
+        starts.push(text.len());
+        text.push_str(content);
+    }
+    DrawnLine { rows, text, starts }
+}
+
+/// The dropped gap before `row` and its content without hanging indent.
+pub(crate) fn unwrapped_row<'a>(row: &'a str, joint: Option<&'a RowWrap>) -> (&'a str, &'a str) {
+    joint.map_or(("", row), |joint| {
+        (joint.gap.as_str(), row.get(joint.indent..).unwrap_or(row))
+    })
+}
+
 impl DrawnLine {
     /// The row of the transcript byte `at` of its text is drawn in.
     pub fn row_at(&self, at: usize) -> usize {
@@ -407,28 +447,12 @@ impl DrawnTranscript {
         let mut start = 0;
         let lines = self.rows.chunk_by(|_, next| next.continues.is_some());
         lines.map(move |rows| {
-            let mut text = String::new();
-            let mut starts = Vec::with_capacity(rows.len());
-            for row in rows {
-                match &row.continues {
-                    Some(joint) => {
-                        text.push_str(&joint.gap);
-                        starts.push(text.len());
-                        text.push_str(row.text.get(joint.indent..).unwrap_or(&row.text));
-                    }
-                    None => {
-                        starts.push(text.len());
-                        text.push_str(&row.text);
-                    }
-                }
-            }
-            let line = start..start + rows.len();
-            start = line.end;
-            DrawnLine {
-                rows: line,
-                text,
-                starts,
-            }
+            let range = start..start + rows.len();
+            start = range.end;
+            join_rows(
+                range,
+                rows.iter().map(|row| (&row.text, row.continues.as_ref())),
+            )
         })
     }
 
@@ -468,51 +492,19 @@ impl DrawnTranscript {
     pub fn on_screen(&self) -> Range<usize> {
         self.on_screen.clone()
     }
-
-    /// Only `item`'s rows, as a transcript of their own: its rows from 0,
-    /// the items drawn in it, and its rows on screen.
-    /// `None` when it is not drawn.
-    pub fn item(&self, item: &TranscriptItem) -> Option<Self> {
-        let at = self.items.iter().position(|(drawn, _)| drawn == item)?;
-        let rows = self.items.get(at).map(|(_, rows)| rows.clone())?;
-        let start = rows.start;
-        let within = |inner: &Range<usize>| rows.start <= inner.start && inner.end <= rows.end;
-        // An item holding it comes before it, though it may have the same
-        // rows, such as a reply that only calls a tool.
-        let items: Vec<(TranscriptItem, Range<usize>)> = self
-            .items
-            .iter()
-            .skip(at)
-            .filter(|(_, inner)| within(inner))
-            .map(|(item, inner)| (item.clone(), inner.start - start..inner.end - start))
-            .collect();
-        let on_screen = self.on_screen.start.max(rows.start)..self.on_screen.end.min(rows.end);
-        let on_screen = if on_screen.is_empty() {
-            0..0
-        } else {
-            on_screen.start - start..on_screen.end - start
-        };
-        Some(Self {
-            agent: self.agent,
-            area: self.area,
-            rows: self.rows.get(rows).unwrap_or_default().to_vec(),
-            items,
-            on_screen,
-        })
-    }
 }
 
 /// A notice placed in a transcript.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ShownNotice {
+pub(crate) struct ShownNotice {
     /// The agent it is about, or `None` for every agent.
     pub agent: Option<AgentId>,
     /// Where it was written in its agent's transcript (the one shown, for
     /// a notice about every agent); `None` before that agent had a
     /// message, or with no agent shown.
     at: Option<Anchor>,
-    /// Whether it informs, warns or reports a failure.
-    #[serde(with = "level")]
+    /// Whether it informs, warns or reports a failure, saved as its word.
+    #[serde(deserialize_with = "level_word")]
     pub level: NoticeLevel,
     /// The text.
     pub text: String,
@@ -529,12 +521,10 @@ struct Anchor {
 }
 
 /// Where a notice or a note is drawn in an agent's transcript, by the
-/// index of a message in its [`Conversation`]. Slots order as they are
-/// drawn: the top, then each message with the slots inside it by item,
-/// then the slot after it. Those in the same slot are drawn in the order
-/// they came.
+/// index of a message in its [`Conversation`]. Those in the same slot are
+/// drawn in the order they came.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum TranscriptSlot {
+pub(crate) enum TranscriptSlot {
     /// Before the first message.
     Top,
     /// After this message.
@@ -548,77 +538,50 @@ impl TranscriptSlot {
     /// follows while that is there, else after the first item of the entry
     /// that stands for it now, such as the summary of a compaction that
     /// took it out.
-    pub fn of_aside(aside: &Aside, conversation: &conversation::Conversation) -> Self {
+    pub(crate) fn of_aside(
+        aside: &Aside,
+        conversation: &conversation::Conversation,
+        shown: Option<&ShownEntries<'_>>,
+    ) -> Self {
         let Some(after) = aside.after else {
             return Self::Top;
         };
-        if let Some(index) = conversation.index_of(after) {
+        let index = match shown {
+            Some(entries) => entries.of_id(after),
+            None => conversation.index_of(after),
+        };
+        if let Some(index) = index {
             return Self::After(index);
         }
         let Some(last) = conversation.messages().len().checked_sub(1) else {
             return Self::Top;
         };
         let standing = conversation.start_of(after).min(last);
-        match items(conversation, standing) {
-            0 | 1 => Self::After(standing),
-            _ => Self::Inside(standing, 1),
+        let index = shown
+            .and_then(|entries| entries.of_live(standing))
+            .unwrap_or(standing);
+        Self::after_items(index, 1, items(conversation, standing))
+    }
+
+    fn after_items(index: usize, at: usize, total: usize) -> Self {
+        if at < total {
+            Self::Inside(index, at)
+        } else {
+            Self::After(index)
         }
-    }
-
-    /// Its place in drawing order.
-    fn order(self) -> Option<(usize, bool, usize)> {
-        match self {
-            Self::Top => None,
-            Self::Inside(message, item) => Some((message, false, item)),
-            Self::After(message) => Some((message, true, 0)),
-        }
-    }
-}
-
-impl Ord for TranscriptSlot {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.order().cmp(&other.order())
-    }
-}
-
-impl PartialOrd for TranscriptSlot {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
     }
 }
 
 impl ShownNotice {
-    /// Whether it is shown with no agent shown: it is about every agent.
-    pub(crate) fn is_for_every_agent(&self) -> bool {
-        self.agent.is_none()
-    }
-
-    /// The agent whose transcript draws it: the one it is about, or for a
-    /// notice about every agent the one it was written in. `None` for one
-    /// about every agent written before any had a message, which every
-    /// transcript draws at its top. With no agent shown, the view draws
-    /// every notice about every agent.
-    pub fn drawn_in(&self) -> Option<&AgentId> {
-        let written = self.at.as_ref().map(|at| &at.agent);
-        written.or(self.agent.as_ref())
-    }
-
-    /// The message it was written after in the transcript of the agent
-    /// `id`, when it was written there, with how many of its content items
-    /// there were then.
-    pub(crate) fn message_in(&self, id: &AgentId) -> Option<(MessageId, usize)> {
-        let at = self.at.as_ref().filter(|at| &at.agent == id)?;
-        Some((at.message, at.items))
-    }
-
     /// Where it is drawn in the transcript of the agent `id` with
     /// `conversation`, or `None` when it is no part of it: it is about
     /// another agent, or about every agent and was written in another's.
     /// One whose message is gone goes where that message was.
-    pub fn slot(
+    pub(crate) fn slot(
         &self,
         id: &AgentId,
         conversation: &conversation::Conversation,
+        shown: &ShownEntries<'_>,
     ) -> Option<TranscriptSlot> {
         if self.agent.as_ref().is_some_and(|agent| agent != id) {
             return None;
@@ -629,15 +592,13 @@ impl ShownNotice {
         if &at.agent != id {
             return None;
         }
-        Some(match conversation.index_of(at.message) {
-            Some(index) if items(conversation, index) > at.items => {
-                TranscriptSlot::Inside(index, at.items)
-            }
-            Some(index) => TranscriptSlot::After(index),
-            None => match conversation.start_of(at.message).checked_sub(1) {
-                Some(index) => TranscriptSlot::After(index),
-                None => TranscriptSlot::Top,
-            },
+        if let Some(index) = shown.of_id(at.message) {
+            let total = message_items(shown.ordered.get(index)?.message);
+            return Some(TranscriptSlot::after_items(index, at.items, total));
+        }
+        Some(match conversation.start_of(at.message).checked_sub(1) {
+            Some(index) => TranscriptSlot::After(shown.of_live(index)?),
+            None => TranscriptSlot::Top,
         })
     }
 }
@@ -651,7 +612,7 @@ fn items(conversation: &conversation::Conversation, index: usize) -> usize {
 }
 
 /// The content items of `message`.
-pub(crate) fn message_items(message: &Message) -> usize {
+fn message_items(message: &Message) -> usize {
     match message {
         Message::User { content } => content.len(),
         Message::Assistant(assistant) => assistant.content.len(),
@@ -669,28 +630,9 @@ fn anchor(id: &AgentId, conversation: &conversation::Conversation) -> Option<Anc
     })
 }
 
-/// A [`NoticeLevel`] as a word.
-mod level {
-    use rig_ecs::agent::NoticeLevel;
-    use serde::{Deserialize, Deserializer, Serializer};
-
-    pub(super) fn serialize<S: Serializer>(level: &NoticeLevel, out: S) -> Result<S::Ok, S::Error> {
-        out.serialize_str(match level {
-            NoticeLevel::Info => "info",
-            NoticeLevel::Warn => "warn",
-            NoticeLevel::Error => "error",
-        })
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        input: D,
-    ) -> Result<NoticeLevel, D::Error> {
-        Ok(match String::deserialize(input)?.as_str() {
-            "warn" => NoticeLevel::Warn,
-            "error" => NoticeLevel::Error,
-            _ => NoticeLevel::Info,
-        })
-    }
+/// A [`NoticeLevel`] read only from its word, as it is saved.
+fn level_word<'de, D: Deserializer<'de>>(input: D) -> Result<NoticeLevel, D::Error> {
+    NoticeLevel::deserialize(String::deserialize(input)?.into_deserializer())
 }
 
 impl TranscriptView {
@@ -709,27 +651,26 @@ impl TranscriptView {
         self.width
     }
 
-    /// Notes the item and row at the top as the layout placed them.
-    pub(crate) fn set_top(&mut self, top: Option<(TranscriptItem, usize)>) {
-        self.top = top;
-    }
-
-    /// Notes the width the layout laid the pane out at.
-    pub(crate) fn set_width(&mut self, width: u16) {
-        self.width = Some(width);
+    /// Mark the view changed only when the placement changed.
+    pub(crate) fn place(mut view: Mut<Self>, top: Option<(TranscriptItem, usize)>, width: u16) {
+        if view.top != top || view.width != Some(width) {
+            view.top = top;
+            view.width = Some(width);
+        }
     }
 }
 
 impl Notices {
-    /// The notices, oldest first.
-    pub fn all(&self) -> &[ShownNotice] {
-        &self.shown
-    }
-
     /// The notices, oldest first, each with its number.
     pub(crate) fn numbered(&self) -> impl Iterator<Item = (usize, &ShownNotice)> {
         let numbers = self.dropped..;
         numbers.zip(&self.shown)
+    }
+
+    /// Drops the notices `restored` matches. Only for Startup, before a
+    /// [`TranscriptItem::Notice`] names one by its number.
+    pub(crate) fn forget(&mut self, restored: impl Fn(&ShownNotice) -> bool) {
+        self.shown.retain(|notice| !restored(notice));
     }
 
     /// Keeps `notice` for display, dropping the oldest past
@@ -775,16 +716,12 @@ pub(crate) fn keep_notices(
 pub(crate) fn keep_draft(
     reason: Option<Res<ExitReason>>,
     data: Option<Res<PluginData>>,
-    (input, showing): (Query<&Editor, With<MainEditor>>, Query<&PickerInput>),
+    input: Query<&Editor, With<MainEditor>>,
 ) {
     let (Some(reason), Some(data)) = (reason, data) else {
         return;
     };
-    let draft = showing
-        .iter()
-        .find_map(|choosing| choosing.draft.as_deref());
-    let typed = input.single().ok().map(Editor::unsent);
-    let text = draft.or(typed).unwrap_or_default();
+    let text = input.single().ok().map(Editor::unsent).unwrap_or_default();
     if *reason != ExitReason::Reload || text.is_empty() {
         return;
     }
@@ -807,26 +744,37 @@ pub(crate) fn load_draft(
     }
 }
 
-/// Shows the agent a [`ShowAgent`] names: the panes of the shown agent follow
-/// its newest output.
+/// Move the editor and transcript together, before another key or ScrollTo can arrive.
 pub(crate) fn on_focus(
     focus: On<ShowAgent>,
-    agents: Query<(), With<Agent>>,
+    agents: Query<&AgentId, With<Agent>>,
     mut shown: ResMut<ShownAgent>,
     mut view: ResMut<TuiView>,
-    mut panes: Query<(&TranscriptPane, &mut PaneState)>,
+    positions: Option<ResMut<positions::AgentPositions>>,
+    mut input: Query<&mut Editor, With<MainEditor>>,
+    mut panes: Query<(&TranscriptPane, &mut PaneState, Has<crate::MainPane>)>,
 ) {
-    if !agents.contains(focus.entity) || shown.0 == Some(focus.entity) {
+    let Ok(id) = agents.get(focus.entity) else {
+        return;
+    };
+    if shown.0 == Some(focus.entity) {
         return;
     }
     shown.0 = Some(focus.entity);
-    let following = panes
-        .iter_mut()
-        .filter(|(pane, _)| matches!(pane.source, TranscriptSource::Shown));
-    for (_, mut state) in following {
-        state.scroll.follow();
+    view.completion.close();
+    let mut main = None;
+    for (pane, mut state, primary) in &mut panes {
+        if matches!(pane.source, TranscriptSource::Shown) {
+            if primary && positions.is_some() {
+                main = Some(state);
+            } else {
+                state.scroll.follow();
+            }
+        }
     }
-    view.completion = None;
+    if let (Some(mut positions), Ok(mut input)) = (positions, input.single_mut()) {
+        positions.switch(id.clone(), &mut input, main.as_deref_mut(), &mut view);
+    }
 }
 
 /// Scrolls the pane a [`ScrollTo`] names to its item, which the next frame
@@ -858,12 +806,8 @@ pub(crate) fn collect_notices(
     }
     let mut read = std::mem::take(&mut kept.read);
     for notice in read.read(&notices) {
-        let about = match notice.agent {
-            Some(agent) => match agents.get(agent) {
-                Ok(about) => Some(about),
-                Err(_) => continue,
-            },
-            None => None,
+        let Ok(about) = notice.agent.map(|agent| agents.get(agent)).transpose() else {
+            continue;
         };
         let written = about.or_else(|| shown.0.and_then(|agent| agents.get(agent).ok()));
         kept.keep(ShownNotice {
@@ -879,6 +823,16 @@ pub(crate) fn collect_notices(
 /// What the view says of a message it puts back in the input.
 const BACK: &str = "Your message is back in the input: press Enter to send it again.";
 
+/// What the view says of a refused command: why, and that Enter sends it
+/// to the model, when the agent has one connected to send it to.
+pub(crate) fn refused_notice(why: &str, connected: bool) -> String {
+    if connected {
+        format!("{why} Enter sends it to the model as it is.")
+    } else {
+        why.to_owned()
+    }
+}
+
 /// Puts what was typed and not sent back in the input, before what is
 /// typed there now, and says so, or why a refused command was. What comes back
 /// to an agent not shown waits until it is, and all of it while a question
@@ -886,45 +840,40 @@ const BACK: &str = "Your message is back in the input: press Enter to send it ag
 pub(crate) fn recall_messages(
     mut recalled: MessageReader<Recalled>,
     mut waiting: Local<Vec<Recalled>>,
-    agents: Query<(&AgentId, &Conversation)>,
+    agents: Query<(&AgentId, &Conversation, Has<Connection>)>,
     shown: Res<ShownAgent>,
     (mut view, mut notices): (ResMut<TuiView>, ResMut<Notices>),
-    (mut input, showing): (Query<&mut Editor, With<MainEditor>>, Query<&PickerInput>),
+    mut input: Query<&mut Editor, With<MainEditor>>,
 ) {
     waiting.extend(recalled.read().cloned());
     waiting.retain(|recalled| agents.contains(recalled.agent));
-    if showing.iter().any(|choosing| choosing.draft.is_some()) {
-        return;
-    }
-    let (now, later) = waiting
-        .drain(..)
-        .partition(|recalled| shown.0 == Some(recalled.agent));
-    *waiting = later;
-    let mut back = Vec::new();
-    for recalled in now {
-        if let Some(why) = &recalled.why {
-            let agent = agents.get(recalled.agent).ok();
-            notices.keep(ShownNotice {
-                agent: agent.map(|(id, _)| id.clone()),
-                at: agent.and_then(|(id, conversation)| anchor(id, conversation)),
-                level: NoticeLevel::Error,
-                text: format!("{why} Enter sends it to the model as it is."),
-            });
-            view.refused = Some(recalled.text.clone());
-        } else {
-            let agent = agents.get(recalled.agent).ok();
-            notices.keep(ShownNotice {
-                agent: agent.map(|(id, _)| id.clone()),
-                at: agent.and_then(|(id, conversation)| anchor(id, conversation)),
-                level: NoticeLevel::Info,
-                text: BACK.to_owned(),
-            });
-        }
-        back.push(recalled.text);
-    }
     let Ok(mut input) = input.single_mut() else {
         return;
     };
+    if waiting.is_empty() || input.answering().is_some() {
+        return;
+    }
+    let Some(agent) = shown.0 else { return };
+    let Ok((id, conversation, connected)) = agents.get(agent) else {
+        return;
+    };
+    let mut back = Vec::new();
+    for recalled in waiting.extract_if(.., |message| message.agent == agent) {
+        let (level, text) = match &recalled.why {
+            Some(why) => {
+                view.refused = Some(recalled.text.clone());
+                (NoticeLevel::Error, refused_notice(why, connected))
+            }
+            None => (NoticeLevel::Info, BACK.to_owned()),
+        };
+        notices.keep(ShownNotice {
+            agent: Some(id.clone()),
+            at: anchor(id, conversation),
+            level,
+            text,
+        });
+        back.push(recalled.text);
+    }
     if back.is_empty() {
         return;
     }

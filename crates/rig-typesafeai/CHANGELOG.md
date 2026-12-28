@@ -6,6 +6,48 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.3](https://github.com/0xPlaygrounds/rig/compare/rig-typesafeai-v0.48.0-rc.2...rig-typesafeai-v0.48.0-rc.3) - 2026-12-21
+
+### Other
+
+- simplify Rig from application workflows to execution primitives ([#3737](https://github.com/0xPlaygrounds/rig/pull/3737)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3737
+- [**breaking**] simplify production inference, execution and replay across Rig ([#3731](https://github.com/0xPlaygrounds/rig/pull/3731)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3731
+- [**breaking**] simplify Rig’s public type boundaries ([#3728](https://github.com/0xPlaygrounds/rig/pull/3728)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3728
+- [**breaking**] simplify Rig’s public API and execution model ([#3721](https://github.com/0xPlaygrounds/rig/pull/3721)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3721
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
+## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-typesafeai-v0.47.0...rig-typesafeai-v0.47.1) - 2026-11-25
+
+### Other
+
+- release v0.47.1 ([#3442](https://github.com/0xPlaygrounds/rig/pull/3442)) (by [github-actions[bot]](https://github.com/github-actions[bot])) - #3442
+
+### Contributors
+
+* [github-actions[bot]](https://github.com/github-actions[bot])
+## [0.47.0](https://github.com/0xPlaygrounds/rig/compare/rig-typesafeai-v0.46.0...rig-typesafeai-v0.47.0) - 2026-11-20
+
+### Added
+
+- *(typesafeai)* set a loaded JevConfig's token ([#3180](https://github.com/0xPlaygrounds/rig/pull/3180)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(typesafeai)* send OpenRouter provider preferences from JevConfig ([#3118](https://github.com/0xPlaygrounds/rig/pull/3118)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-core)* read the catalog and effect logs under serde_json/arbitrary_precision ([#3414](https://github.com/0xPlaygrounds/rig/pull/3414)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(typesafeai)* choice labels decode into string newtypes ([#3237](https://github.com/0xPlaygrounds/rig/pull/3237)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(typesafeai)* [**breaking**] a stored JevConfig with an unknown key fails to load ([#3130](https://github.com/0xPlaygrounds/rig/pull/3130)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(openrouter)* a stored provider preference with an unknown key fails to load ([#3127](https://github.com/0xPlaygrounds/rig/pull/3127)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Other
+
+- *(rig-core)* [**breaking**] remove provider observations, which nothing produces ([#3302](https://github.com/0xPlaygrounds/rig/pull/3302)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.45.0](https://github.com/0xPlaygrounds/rig/compare/rig-typesafeai-v0.44.0...rig-typesafeai-v0.45.0) - 2026-10-19
 
 ### Fixed

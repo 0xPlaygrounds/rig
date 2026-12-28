@@ -10,10 +10,11 @@
 //! own dispatch.
 //!
 //! ```
-//! use rig_agent::handlers::{Handlers, ModelHandle};
+//! use rig_agent::handlers::{Handle, Handlers};
+//! use rig_core::completion::CompletionRequest;
 //! use rig_core::effect::HandlerKey;
 //! let handlers = Handlers::default();
-//! let model: Result<ModelHandle, _> = handlers.handle(&HandlerKey::from("model"));
+//! let model: Result<Handle<CompletionRequest>, _> = handlers.handle(&HandlerKey::from("model"));
 //! assert!(model.is_err());
 //! ```
 
@@ -27,25 +28,26 @@ use std::{
     task::Poll,
 };
 
-use futures::StreamExt;
+use futures::{StreamExt, TryFutureExt, stream::FusedStream};
 use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
 use rig_core::{
-    completion::{CompletionRequest, ModelRef, ProviderCapabilities},
+    completion::{CompletionRequest, CompletionResponse, ModelRef, ProviderCapabilities},
     effect::{
-        Answered, CustomEffect, EffectFamily, EffectId, EffectKind, Family, FamilyDescriptor,
-        HandlerDescriptor, HandlerKey, Key, RetrieveQuery, RetrievedDocuments, family,
+        Answered, EffectId, EffectKind, Family, FamilyDescriptor, HandlerDescriptor, HandlerKey,
+        Key, RetrieveQuery, RetrievedDocuments, ToolCallRequest,
     },
     error::{ErrorKind, ErrorReport},
+    operation::Completion,
     serve::{Dispatch, DispatchContext, ErasedHandler, Recorder, Serve, catch_panics},
-    streaming::{CompletionStream, Relayed, StreamEvents},
+    streaming::{Relayed, Streamed},
     tool::{PublishedContext, ToolContext, ToolResult},
     vector_store::{
         VectorSearchIdResult, VectorSearchResult,
         request::{Filter, VectorSearchRequest},
     },
-    wasm_compat::WasmCompatSend,
+    wasm_compat::{WasmBoxedStream, WasmCompatSend},
 };
 
 /// A keyed table of effect handlers, dispatched inline. Clones share the
@@ -64,7 +66,7 @@ use rig_core::{
 /// ```
 /// use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
 /// use rig_agent::handlers::Handlers;
-/// use rig_core::effect::{family, Answered, EffectKind, FamilyDescriptor, HandlerDescriptor};
+/// use rig_core::effect::{Answered, EffectKind, FamilyDescriptor, HandlerDescriptor};
 /// use rig_core::serve::{Dispatch, Reply, Serve};
 /// use tokio::sync::{Mutex, Semaphore};
 ///
@@ -77,7 +79,6 @@ use rig_core::{
 /// struct Lookup { permits: Semaphore, running: AtomicUsize, peak: Arc<AtomicUsize> }
 ///
 /// impl Serve for Lookup {
-///     type Family = family::Dynamic;
 ///     fn descriptor(&self) -> HandlerDescriptor { describe("lookup") }
 ///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
 ///         let _permit = self.permits.acquire().await;
@@ -93,7 +94,6 @@ use rig_core::{
 /// struct Counter { count: Mutex<u64> }
 ///
 /// impl Serve for Counter {
-///     type Family = family::Dynamic;
 ///     fn descriptor(&self) -> HandlerDescriptor { describe("counter") }
 ///     async fn serve(&self, _kind: EffectKind, _dispatch: Dispatch) -> Reply {
 ///         let mut count = self.count.lock().await;
@@ -146,8 +146,19 @@ struct Shared {
 
 #[derive(Default)]
 struct Table {
-    handlers: BTreeMap<HandlerKey, (ErasedHandler, HandlerDescriptor)>,
+    handlers: BTreeMap<HandlerKey, (ErasedHandler, Arc<HandlerDescriptor>)>,
     recorder: Option<Arc<dyn Recorder + Send + Sync>>,
+}
+
+impl Table {
+    fn descriptors(&self) -> Vec<HandlerDescriptor> {
+        self.handlers.values().map(|(_, d)| (**d).clone()).collect()
+    }
+
+    fn lookup(&self, key: &HandlerKey) -> Result<ErasedHandler, ErrorReport> {
+        let found = self.handlers.get(key).map(|(handler, _)| handler.clone());
+        found.ok_or_else(|| handler_unavailable(key))
+    }
 }
 
 impl std::fmt::Debug for Handlers {
@@ -193,12 +204,8 @@ impl Handlers {
     ) -> Result<(), ErrorReport> {
         let key = key.into();
         // User code (the descriptor) runs outside the lock.
-        let described = handler.descriptor();
-        let descriptor = HandlerDescriptor {
-            key: key.clone(),
-            family: described.family,
-            layers: described.layers,
-        };
+        let mut descriptor = handler.descriptor();
+        descriptor.key = key.clone();
         let mut table = self.write();
         if let Some((_, current)) = table.handlers.get(&key) {
             let (current, family) = (current.family.family(), descriptor.family.family());
@@ -215,7 +222,7 @@ impl Handlers {
         if let Some(recorder) = &table.recorder {
             recorder.handlers(vec![descriptor.clone()]);
         }
-        let displaced = table.handlers.insert(key, (handler, descriptor));
+        let displaced = table.handlers.insert(key, (handler, Arc::new(descriptor)));
         drop(table);
         // A handler's destructor may reenter the table.
         drop(displaced);
@@ -245,22 +252,22 @@ impl Handlers {
 
     pub(crate) fn record_with(&self, recorder: Arc<dyn Recorder + Send + Sync>) {
         let mut table = self.write();
-        recorder.handlers(table.handlers.values().map(|(_, d)| d.clone()).collect());
+        recorder.handlers(table.descriptors());
         table.recorder = Some(recorder);
     }
 
     /// The descriptor of the handler serving `key`, if any.
     pub fn descriptor(&self, key: &HandlerKey) -> Option<HandlerDescriptor> {
+        self.snapshot(key).map(Arc::unwrap_or_clone)
+    }
+
+    fn snapshot(&self, key: &HandlerKey) -> Option<Arc<HandlerDescriptor>> {
         self.read().handlers.get(key).map(|(_, d)| d.clone())
     }
 
     /// Every registered descriptor, in key order.
     pub fn descriptors(&self) -> Vec<HandlerDescriptor> {
-        self.read()
-            .handlers
-            .values()
-            .map(|(_, d)| d.clone())
-            .collect()
+        self.read().descriptors()
     }
 
     /// Every registered key, in key order.
@@ -304,26 +311,26 @@ impl Handlers {
         EffectId::from_raw(self.shared.next_id.fetch_add(1, Ordering::SeqCst) + 1)
     }
 
-    /// The handler under `key` and the recorder, read under one lock.
-    fn lookup(
-        &self,
-        key: &HandlerKey,
-    ) -> Result<(ErasedHandler, Option<Arc<dyn Recorder + Send + Sync>>), ErrorReport> {
-        let table = self.read();
-        let (handler, _) = table
-            .handlers
-            .get(key)
-            .ok_or_else(|| handler_unavailable(key))?;
-        Ok((handler.clone(), table.recorder.clone()))
-    }
-
     /// The dispatch `id` of `kind`, with the scopes it is served with and,
     /// when the table records, its record begun and the recorder.
-    fn open(&self, id: EffectId, key: &HandlerKey, kind: &EffectKind, beside: Beside) -> Opened {
-        let (handler, recorder) = match &beside.handler {
-            Some(handler) => (handler.clone(), self.read().recorder.clone()),
-            None => self.lookup(key)?,
+    fn open(
+        &self,
+        id: EffectId,
+        key: &HandlerKey,
+        kind: &EffectKind,
+        beside: Beside,
+    ) -> Result<OpenedDispatch, ErrorReport> {
+        let table = self.read();
+        let handler = match beside.handler {
+            Some(pinned) => pinned,
+            None => table.lookup(key)?,
         };
+        let recorder = table.recorder.clone();
+        drop(table);
+        // A replacement may serve another custom kind under the same key.
+        if let Some(report) = handler.refuses(kind) {
+            return Err(report);
+        }
         let mut dispatch = Dispatch::new(id, kind.streams());
         #[cfg(not(target_family = "wasm"))]
         {
@@ -347,7 +354,11 @@ impl Handlers {
             recorder.begin(id, key.clone(), kind.clone(), origin);
             dispatch = dispatch.recorded_by(Arc::clone(recorder));
         }
-        Ok((handler, dispatch, recorder))
+        Ok(OpenedDispatch {
+            handler,
+            dispatch,
+            recorder,
+        })
     }
 
     /// Dispatch a unary effect to the handler under `key`. A streaming
@@ -362,10 +373,13 @@ impl Handlers {
         self.serve(self.mint_id(), key.clone(), kind, beside)
     }
 
-    /// Dispatch a streaming effect to the handler under `key`. A unary kind
-    /// yields one request error without reaching a handler.
-    pub fn dispatch_stream(&self, key: &HandlerKey, kind: EffectKind) -> StreamEvents {
-        self.serve_stream(self.mint_id(), key.clone(), kind, None)
+    /// Dispatch a streaming completion to the handler under `key`.
+    pub fn dispatch_stream(
+        &self,
+        key: &HandlerKey,
+        request: Arc<CompletionRequest>,
+    ) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
+        self.serve_stream(self.mint_id(), key.clone(), request)
     }
 
     /// Serve `kind` as the effect `id`, in the returned future. A panic in
@@ -381,7 +395,11 @@ impl Handlers {
         let this = self.clone();
         async move {
             yield_once().await;
-            let (handler, dispatch, recorder) = this.open(id, &key, &kind, beside)?;
+            let OpenedDispatch {
+                handler,
+                dispatch,
+                recorder,
+            } = this.open(id, &key, &kind, beside)?;
             let work = async move { handler.handle(kind, dispatch).await.into_outcome().await };
             catch_panics(recorder, id, work).await
         }
@@ -389,83 +407,66 @@ impl Handlers {
         .instrument(tracing::Span::current())
     }
 
-    /// Serve the streaming `kind` as the effect `id`, on `handler` when
-    /// given, else on the one under `key`. A stream that ends before its
-    /// response or error ends with `stream_truncated`.
+    /// Serve a streaming completion under `key`. A stream that ends before
+    /// its response or error ends with `stream_truncated`.
     pub(crate) fn serve_stream(
         &self,
         id: EffectId,
         key: HandlerKey,
-        kind: EffectKind,
-        handler: Option<ErasedHandler>,
-    ) -> StreamEvents {
-        if !kind.streams() {
-            let report = ErrorReport::new(
-                ErrorKind::Request,
-                format!(
-                    "invalid dispatch: `{}` is a unary effect and cannot be dispatched as a stream",
-                    kind.name()
-                ),
-            );
-            return Box::pin(futures::stream::iter([Err(report)]));
-        }
-        let this = self.clone();
-        let beside = Beside {
-            handler,
-            ..Beside::default()
-        };
-        let events = async_stream::stream! {
+        request: Arc<CompletionRequest>,
+    ) -> WasmBoxedStream<'static, Result<Relayed, ErrorReport>> {
+        let handlers = self.clone();
+        let opening = async move {
             yield_once().await;
-            let (handler, dispatch, _) = match this.open(id, &key, &kind, beside) {
-                Ok(opened) => opened,
-                Err(report) => {
-                    yield Err(report);
-                    return;
-                }
+            let kind = EffectKind::Completion {
+                request,
+                stream: true,
             };
-            let mut events = handler.handle(kind, dispatch).await.into_stream();
-            let (mut ahead, mut drained, mut ended) = (VecDeque::new(), false, false);
-            loop {
-                // What the handler has ready is read, and recorded, before
-                // the next item is handed on, up to `READ_AHEAD` items.
-                let next = std::future::poll_fn(|cx| {
-                    while !drained && ahead.len() < READ_AHEAD {
-                        match events.poll_next_unpin(cx) {
-                            Poll::Ready(Some(item)) => ahead.push_back(item),
-                            Poll::Ready(None) => drained = true,
-                            Poll::Pending => break,
-                        }
-                    }
-                    match ahead.pop_front() {
-                        Some(item) => Poll::Ready(Some(item)),
-                        None if drained => Poll::Ready(None),
-                        None => Poll::Pending,
-                    }
-                })
-                .await;
-                let Some(item) = next else { break };
-                ended |= matches!(item, Ok(Relayed::Done(_)) | Err(_));
-                yield item;
-            }
-            if !ended {
-                yield Err(rig_core::serve::stream_truncated());
-            }
+            let OpenedDispatch {
+                handler, dispatch, ..
+            } = handlers.open(id, &key, &kind, Beside::default())?;
+            drop(handlers);
+            drop(key);
+            let mut stream = handler.handle(kind, dispatch).await.into_stream().fuse();
+            let mut ahead = VecDeque::with_capacity(READ_AHEAD);
+            let mut ended = false;
+            let events = futures::stream::poll_fn(move |cx| {
+                // Record all readily available events up to the read-ahead limit
+                // before handing the next one to the consumer.
+                while ahead.len() < READ_AHEAD {
+                    let Poll::Ready(Some(item)) = stream.poll_next_unpin(cx) else {
+                        break;
+                    };
+                    ahead.push_back(item);
+                }
+                if let Some(item) = ahead.pop_front() {
+                    ended |= matches!(item, Ok(Relayed::Done(_)) | Err(_));
+                    return Poll::Ready(Some(item));
+                }
+                if !stream.is_terminated() {
+                    return Poll::Pending;
+                }
+                Poll::Ready(
+                    (!std::mem::replace(&mut ended, true))
+                        .then(|| Err(rig_core::serve::stream_truncated())),
+                )
+            });
+            Ok::<_, ErrorReport>(events)
         };
         Box::pin(tracing_futures::Instrument::instrument(
-            events,
+            opening.try_flatten_stream(),
             tracing::Span::current(),
         ))
     }
 
     /// Bind a typed view to `key`, checking the handler's family against
-    /// `F` now rather than at first dispatch.
+    /// `F` now rather than at first dispatch. For a
+    /// [`CustomEffect`](rig_core::effect::CustomEffect) the handler must also
+    /// serve its kind label.
     pub fn handle<F: Family>(&self, key: &HandlerKey) -> Result<Handle<F>, ErrorReport> {
-        let descriptor = self
-            .descriptor(key)
-            .ok_or_else(|| handler_unavailable(key))?;
-        let found = descriptor.family.family();
-        if found != F::FAMILY {
-            return Err(family_mismatch(key, F::FAMILY, found));
+        let descriptor = self.snapshot(key).ok_or_else(|| handler_unavailable(key))?;
+        if !F::served_by(&descriptor.family) {
+            return Err(family_mismatch::<F>(key, &descriptor.family));
         }
         Ok(Handle {
             handlers: self.clone(),
@@ -474,29 +475,30 @@ impl Handlers {
         })
     }
 
-    /// Bind a typed key, checking that a handler of its family serves it.
+    /// Bind a typed key, checking that a handler of its family (and, for a
+    /// custom effect, its kind) serves it: a key read from a string or a log
+    /// asserts its family, and the assertion is checked here. A typed key
+    /// of another family does not bind to this family's handle:
+    ///
+    /// ```compile_fail,E0308
+    /// use rig_agent::handlers::{Handle, Handlers};
+    /// use rig_core::completion::CompletionRequest;
+    /// use rig_core::effect::{Key, ToolCallRequest};
+    ///
+    /// let key = Key::<ToolCallRequest>::new_unchecked("tool:add".into());
+    /// let model: Handle<CompletionRequest> = Handlers::default().bind(&key)?;
+    /// # Ok::<(), rig_core::error::ErrorReport>(())
+    /// ```
+    ///
+    /// and a type that is no family is no key:
+    ///
+    /// ```compile_fail,E0277
+    /// use rig_core::effect::Key;
+    ///
+    /// let key = Key::<String>::new_unchecked("model".into());
+    /// ```
     pub fn bind<F: Family>(&self, key: &Key<F>) -> Result<Handle<F>, ErrorReport> {
         self.handle(key.raw())
-    }
-
-    /// Bind a typed view to a host's custom effect: the handler under `key`
-    /// must describe itself as [`FamilyDescriptor::Custom`] with `E::KIND`.
-    pub fn custom<E: CustomEffect>(
-        &self,
-        key: &HandlerKey,
-    ) -> Result<Handle<family::Custom<E>>, ErrorReport> {
-        let handle = self.handle::<family::Custom<E>>(key)?;
-        match &handle.descriptor.family {
-            FamilyDescriptor::Custom { kind } if kind == E::KIND => Ok(handle),
-            FamilyDescriptor::Custom { kind } => Err(ErrorReport::new(
-                ErrorKind::HandlerUnavailable,
-                format!(
-                    "handler `{key}` serves the custom kind `{kind}`, not `{}`",
-                    E::KIND
-                ),
-            )),
-            other => Err(family_mismatch(key, EffectFamily::Custom, other.family())),
-        }
     }
 }
 
@@ -512,14 +514,11 @@ impl WeakHandlers {
     }
 }
 
-type Opened = Result<
-    (
-        ErasedHandler,
-        Dispatch,
-        Option<Arc<dyn Recorder + Send + Sync>>,
-    ),
-    ErrorReport,
->;
+struct OpenedDispatch {
+    handler: ErasedHandler,
+    dispatch: Dispatch,
+    recorder: Option<Arc<dyn Recorder + Send + Sync>>,
+}
 
 /// How many items of a streamed reply are read ahead of its consumer.
 const READ_AHEAD: usize = 64;
@@ -569,27 +568,51 @@ fn handler_unavailable(key: &HandlerKey) -> ErrorReport {
     .with_retryable(false)
 }
 
-fn family_mismatch(key: &HandlerKey, wanted: EffectFamily, found: EffectFamily) -> ErrorReport {
-    ErrorReport::new(
-        ErrorKind::HandlerUnavailable,
-        format!("handler `{key}` serves the {found} family, not {wanted}"),
-    )
+fn family_mismatch<F: Family>(key: &HandlerKey, found: &FamilyDescriptor) -> ErrorReport {
+    let message = match (F::CUSTOM_KIND, found) {
+        (Some(wanted), FamilyDescriptor::Custom { kind }) => {
+            format!("handler `{key}` serves the custom kind `{kind}`, not `{wanted}`")
+        }
+        _ => format!(
+            "handler `{key}` serves the {} family, not {}",
+            found.family(),
+            F::FAMILY
+        ),
+    };
+    ErrorReport::new(ErrorKind::HandlerUnavailable, message).with_retryable(false)
 }
 
 /// A typed view over a [`Handlers`] key for the family `F`.
-#[derive(Clone)]
 pub struct Handle<F: Family> {
     handlers: Handlers,
-    descriptor: HandlerDescriptor,
+    descriptor: Arc<HandlerDescriptor>,
     _family: PhantomData<fn() -> F>,
 }
 
-/// A completion model: `call`, `stream`, `capabilities`, `label`.
-pub type ModelHandle = Handle<family::Completion>;
-/// A tool: `call`.
-pub type ToolHandle = Handle<family::Tool>;
-/// A vector-store index: `top_n`, `top_n_ids`.
-pub type IndexHandle = Handle<family::Retrieve>;
+// Written by hand: a derive would demand `F: Clone`.
+impl<F: Family> Clone for Handle<F> {
+    fn clone(&self) -> Self {
+        Self {
+            handlers: self.handlers.clone(),
+            descriptor: self.descriptor.clone(),
+            _family: PhantomData,
+        }
+    }
+}
+
+// `Handle<F>` is `Clone` (and `Send + Sync` on native) for every `F: Family`,
+// even when `F` is neither `Clone` nor `Sync`.
+const _: () = {
+    const fn assert_clone<T: Clone + 'static>() {}
+    #[cfg(not(target_family = "wasm"))]
+    const fn assert_send_sync<T: Send + Sync + 'static>() {}
+    #[expect(dead_code)]
+    const fn check<F: Family>() {
+        assert_clone::<Handle<F>>();
+        #[cfg(not(target_family = "wasm"))]
+        assert_send_sync::<Handle<F>>();
+    }
+};
 
 impl<F: Family> std::fmt::Debug for Handle<F> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -610,8 +633,12 @@ impl<F: Family> Handle<F> {
     /// visible. Falls back to the bind-time snapshot when nothing serves the
     /// key any more.
     pub fn descriptor(&self) -> HandlerDescriptor {
+        Arc::unwrap_or_clone(self.snapshot())
+    }
+
+    fn snapshot(&self) -> Arc<HandlerDescriptor> {
         self.handlers
-            .descriptor(&self.descriptor.key)
+            .snapshot(self.key())
             .unwrap_or_else(|| self.descriptor.clone())
     }
 
@@ -619,14 +646,14 @@ impl<F: Family> Handle<F> {
     /// fails without reaching a handler or the recorder.
     pub fn dispatch(
         &self,
-        request: F::Request,
+        request: F,
     ) -> impl Future<Output = Result<F::Answer, ErrorReport>> + WasmCompatSend + 'static {
         self.dispatch_mapped(request, Ok)
     }
 
     fn dispatch_mapped<T: 'static>(
         &self,
-        request: F::Request,
+        request: F,
         map: fn(F::Answer) -> Result<T, ErrorReport>,
     ) -> impl Future<Output = Result<T, ErrorReport>> + WasmCompatSend + 'static {
         let id = self.handlers.mint_id();
@@ -639,53 +666,36 @@ impl<F: Family> Handle<F> {
     }
 }
 
-impl ModelHandle {
-    fn family(&self) -> Option<(ModelRef, ProviderCapabilities)> {
-        match self.descriptor().family {
-            FamilyDescriptor::Completion {
-                model,
-                capabilities,
-            } => Some((model, capabilities)),
-            _ => None,
-        }
-    }
-
+impl Handle<CompletionRequest> {
     /// The capability snapshot the handler advertises now.
     pub fn capabilities(&self) -> ProviderCapabilities {
-        self.family()
-            .map(|(_, capabilities)| capabilities)
-            .unwrap_or_default()
+        match &self.snapshot().family {
+            FamilyDescriptor::Completion { capabilities, .. } => *capabilities,
+            _ => ProviderCapabilities::default(),
+        }
     }
 
     /// The model's label as the handler advertises it now.
     pub fn label(&self) -> ModelRef {
-        self.family()
-            .map_or_else(|| ModelRef::new(self.key().as_str()), |(model, _)| model)
+        match &self.snapshot().family {
+            FamilyDescriptor::Completion { model, .. } => model.clone(),
+            _ => ModelRef::new(self.key().as_str()),
+        }
     }
 
     /// A unary completion.
     pub fn call(
         &self,
         request: CompletionRequest,
-    ) -> impl Future<Output = Result<<family::Completion as Family>::Answer, ErrorReport>>
-    + WasmCompatSend
-    + 'static {
+    ) -> impl Future<Output = Result<CompletionResponse, ErrorReport>> + WasmCompatSend + 'static
+    {
         self.dispatch(request)
     }
 
     /// A streamed completion, folded by the returned stream.
-    pub fn stream(&self, request: CompletionRequest) -> CompletionStream {
-        let kind = EffectKind::Completion {
-            request: request.into(),
-            stream: true,
-        };
-        let events = self.handlers.serve_stream(
-            self.handlers.mint_id(),
-            self.descriptor.key.clone(),
-            kind,
-            None,
-        );
-        CompletionStream::relay(self.label().to_string(), events)
+    pub fn stream(&self, request: CompletionRequest) -> Streamed<Completion> {
+        let events = self.handlers.dispatch_stream(self.key(), request.into());
+        Streamed::<Completion>::relay(self.label().to_string(), events)
     }
 }
 
@@ -699,7 +709,7 @@ pub struct ToolAnswer {
     pub context: ToolContext,
 }
 
-impl ToolHandle {
+impl Handle<ToolCallRequest> {
     /// Call the tool with raw JSON `args` under `context`: the context
     /// travels beside the effect to the tool (never on the wire), and the
     /// answer carries what the tool published.
@@ -729,7 +739,7 @@ impl ToolHandle {
             beside,
         );
         async move {
-            let result = family::Tool::unwrap(served.await?)?;
+            let result = ToolCallRequest::unwrap(served.await?)?;
             let context = published.take().unwrap_or_else(|| {
                 inbound.clear_scope();
                 inbound
@@ -739,7 +749,7 @@ impl ToolHandle {
     }
 }
 
-impl IndexHandle {
+impl Handle<RetrieveQuery> {
     /// Scored documents, deserialized as `T`.
     pub fn top_n<T: DeserializeOwned + WasmCompatSend + 'static>(
         &self,
@@ -750,7 +760,7 @@ impl IndexHandle {
             RetrievedDocuments::Scored(results) => results
                 .into_iter()
                 .map(
-                    |(score, id, document)| match serde_json::from_value(document) {
+                    |(score, id, document)| match rig_core::json_utils::from_value(&document) {
                         Ok(document) => Ok(VectorSearchResult {
                             score,
                             id,

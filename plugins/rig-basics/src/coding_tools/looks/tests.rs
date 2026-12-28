@@ -1,38 +1,32 @@
-use rig_harness::rig_core::message::{ToolCall, ToolFunction, ToolName};
 use rig_harness::rig_core::serde_json::{Value, json};
 use rig_harness::rig_core::tool::{
     ContentHash, FileChange, FileRead, FilesChanged, FilesRead, Hunk, HunkLine, Lines, LinesShown,
     ToolContext, ToolResult, ToolResultContext,
 };
-use rig_tui::{CallState, LookLine, ToolCallView};
+use rig_tui::{CallState, LookLine, ToolRender};
 
 use super::{edit, read, shell, write};
+use crate::test_support::{need, tool_call};
 
 /// What `look` draws for a `tool` call with `args` that answered `output`.
-fn drawn(
-    look: fn(&ToolCallView<'_>) -> Vec<LookLine>,
-    tool: &str,
-    args: Value,
-    output: &str,
-) -> String {
+fn drawn(look: fn(&ToolRender) -> Vec<LookLine>, tool: &str, args: Value, output: &str) -> String {
     drawn_with(look, tool, args, output, None)
 }
 
 /// [`drawn`], for a call that published `facts`.
 fn drawn_with(
-    look: fn(&ToolCallView<'_>) -> Vec<LookLine>,
+    look: fn(&ToolRender) -> Vec<LookLine>,
     tool: &str,
     args: Value,
     output: &str,
     facts: Option<&ToolResultContext>,
 ) -> String {
-    let Ok(name) = ToolName::new(tool) else {
+    let Some(call) = tool_call("c1", tool, args) else {
         return String::new();
     };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, args));
     let result = call.answer(&ToolResult::success(output.to_owned().into()));
-    let mut view = ToolCallView::new(&call, Some(&result), CallState::Done);
-    view.facts = facts;
+    let mut view = ToolRender::new(call, Some(result), CallState::Done);
+    view.facts = facts.cloned();
     let lines: Vec<String> = look(&view).iter().map(ToString::to_string).collect();
     lines.join("\n")
 }
@@ -99,13 +93,10 @@ fn a_call_draws_every_line() {
 
 #[test]
 fn a_read_file_is_drawn_in_its_languages_colors() {
-    let Ok(name) = ToolName::new("read") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, json!({ "path": "a.rs" })));
+    let call = need!(tool_call("c1", "read", json!({ "path": "a.rs" })));
     let output = "fn main() {}\n";
     let result = call.answer(&ToolResult::success(output.to_owned().into()));
-    let view = ToolCallView::new(&call, Some(&result), CallState::Done);
+    let view = ToolRender::new(call, Some(result), CallState::Done);
     let lines = read(&view);
     let code = lines
         .get(1)
@@ -174,18 +165,15 @@ fn an_edit_is_drawn_as_the_diff_it_published() {
 fn a_stopped_call_draws_its_answer_not_its_proposal() {
     use rig_harness::rig_core::tool::ToolExecutionError;
 
-    let Ok(name) = ToolName::new("write") else {
-        return;
-    };
     let args = json!({ "path": "a.rs", "content": "fn proposed() {}\n" });
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, args));
+    let call = need!(tool_call("c1", "write", args));
     for said in [
         "Not run: the user stopped the turn.",
         "Stopped before it finished; it may have partly run.",
     ] {
         let stopped = ToolResult::failed(ToolExecutionError::other(said.to_owned()));
         let result = call.answer(&stopped);
-        let view = ToolCallView::new(&call, Some(&result), CallState::Stopped);
+        let view = ToolRender::new(call.clone(), Some(result), CallState::Stopped);
         let lines: Vec<String> = write(&view).iter().map(ToString::to_string).collect();
         let drawn = lines.join("\n");
         assert!(drawn.contains("· stopped"), "{drawn}");

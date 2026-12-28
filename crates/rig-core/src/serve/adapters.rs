@@ -25,7 +25,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::{
     completion::{CompletionRequest, ModelRef, UnsupportedOption},
-    driver::{DynModel, Sending, without_messages},
+    driver::{DynModel, Exchange, without_messages},
     effect::{
         Answered, EffectFamily, EffectId, EffectKind, EmbedInputs, EmbedModality, EmbedOutputs,
         FamilyDescriptor, HandlerDescriptor, HandlerKey, RetrieveQuery, RetrievedDocuments,
@@ -34,14 +34,16 @@ use crate::{
     error::{ErrorKind, ErrorReport},
     operation::{Completion, Embedding, Rerank},
     providers::registry::ProviderId,
-    tool::{Tool, ToolEmbedding, ToolExecutionError},
+    tool::{
+        IntoToolOutput, Tool, ToolContext, ToolEmbedding, ToolExecutionError, ToolOutput,
+        ToolResult, contextual::parse_tool_args,
+    },
     vector_store::{VectorStoreError, VectorStoreIndex, request::DynamicSearchFilter},
-    wasm_compat::{WasmBoxedFuture, WasmCompatSend, WasmCompatSync},
-    wire::Operation,
+    wasm_compat::{WasmCompatSend, WasmCompatSync},
+    wire::{Mode, Operation},
 };
 
 use super::{Dispatch, Reply, Serve};
-use crate::effect::family;
 
 fn wrong_family(handler: EffectFamily, kind: &EffectKind) -> ErrorReport {
     ErrorReport::new(
@@ -74,16 +76,36 @@ impl<Op: Operation> ModelAdapter<Op> {
         }
     }
 
-    /// How the model sends for `dispatch` under `handler`: its HTTP request
-    /// carries the [`Serving`].
-    fn sending(&self, handler: HandlerKey, dispatch: &Dispatch) -> Sending {
-        let mut extensions = http::Extensions::new();
-        extensions.insert(Serving {
+    fn exchange(&self, dispatch: &Dispatch, mode: Mode) -> Exchange
+    where
+        Self: Serve,
+    {
+        let mut exchange = Exchange::new(mode);
+        exchange.extensions.insert(Serving {
             effect: dispatch.id(),
-            handler,
+            handler: self.key(),
             provider: self.model.spec().map(|spec| spec.provider),
         });
-        Sending { extensions }
+        exchange
+    }
+
+    async fn unary(
+        &self,
+        request: Op::Request,
+        dispatch: &Dispatch,
+        answer: fn(Op::Response) -> Answered,
+    ) -> Reply
+    where
+        Self: Serve,
+    {
+        let result = match self
+            .model
+            .open(request, self.exchange(dispatch, Mode::Unary))
+        {
+            Ok(stream) => stream.finish().await.map(answer),
+            Err(error) => Err(error),
+        };
+        Reply::Outcome(result.map_err(ErrorReport::from))
     }
 }
 
@@ -134,11 +156,13 @@ impl Serving {
 /// Unary and streaming completions both route here; the descriptor carries
 /// the model's label and capability snapshot.
 impl Serve for ModelAdapter<Completion> {
-    type Family = family::Completion;
+    fn key(&self) -> HandlerKey {
+        crate::effect::model_key(&self.label)
+    }
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
-            key: crate::effect::model_key(self.label.as_str()),
+            key: self.key(),
             family: FamilyDescriptor::Completion {
                 model: self.label.clone(),
                 capabilities: self.model.capabilities().completion,
@@ -147,21 +171,26 @@ impl Serve for ModelAdapter<Completion> {
         }
     }
 
+    fn request_fit(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        self.model.request_fit(request, projection)
+    }
+
     /// What the model's wire or the model leaves out of a completion's
     /// request ([`DynModel::check`]); nothing for a request that cannot be
     /// built at all, which sending reports, or for another family. The
     /// check reads no messages but the system prompt, so the answer for
     /// the last request is kept for the next that differs only in its
-    /// messages. A request with provider options is always checked: two
-    /// equal entries can still refuse differently.
+    /// messages.
     fn check(&self, kind: &EffectKind) -> Vec<UnsupportedOption> {
         let EffectKind::Completion { request, .. } = kind else {
             return Vec::new();
         };
-        let memo = request.provider_options.is_empty();
         let checked = without_messages(request);
-        if memo
-            && let Ok(last) = self.checked.lock()
+        if let Ok(last) = self.checked.lock()
             && let Some((last, refused)) = last.as_ref()
             && *last == checked
         {
@@ -171,53 +200,47 @@ impl Serve for ModelAdapter<Completion> {
             Err(crate::completion::CheckError::Unsupported(refused)) => refused,
             Ok(()) | Err(crate::completion::CheckError::Invalid(_)) => Vec::new(),
         };
-        if memo && let Ok(mut last) = self.checked.lock() {
+        if let Ok(mut last) = self.checked.lock() {
             *last = Some((checked, refused.clone()));
         }
         refused
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
-        let model = &self.model;
-        let sending = self.sending(crate::effect::model_key(self.label.as_str()), &dispatch);
-        match kind {
-            EffectKind::Completion {
-                request,
-                stream: false,
-            } => {
-                let result = model.finished(Arc::unwrap_or_clone(request), sending).await;
-                let result = result.map(Arc::new);
-                Reply::Outcome(result.map(Answered::Completion).map_err(ErrorReport::from))
-            }
-            EffectKind::Completion {
-                request,
-                stream: true,
-            } => match model.opened(Arc::unwrap_or_clone(request), sending) {
-                Ok(stream) => Reply::Stream(stream.into_relay()),
-                Err(error) => Reply::Outcome(Err(ErrorReport::from(error))),
-            },
-            other @ (EffectKind::ToolCall { .. }
-            | EffectKind::Embed { .. }
-            | EffectKind::Retrieve { .. }
-            | EffectKind::Rerank { .. }
-            | EffectKind::Custom { .. }) => {
-                Reply::Outcome(Err(wrong_family(EffectFamily::Completion, &other)))
-            }
+        let EffectKind::Completion { request, stream } = kind else {
+            return Reply::Outcome(Err(wrong_family(EffectFamily::Completion, &kind)));
+        };
+        let request = Arc::unwrap_or_clone(request);
+        if !stream {
+            return self
+                .unary(request, &dispatch, |response| {
+                    Answered::Completion(Arc::new(response))
+                })
+                .await;
+        }
+        match self
+            .model
+            .open(request, self.exchange(&dispatch, Mode::Streaming))
+        {
+            Ok(stream) => Reply::Stream(stream.into_relay()),
+            Err(error) => Reply::Outcome(Err(ErrorReport::from(error))),
         }
     }
 }
 
 /// A text embedding model embeds texts and refuses images.
 impl Serve for ModelAdapter<Embedding> {
-    type Family = family::Embed;
+    fn key(&self) -> HandlerKey {
+        crate::effect::embed_key(&self.label)
+    }
 
     fn descriptor(&self) -> HandlerDescriptor {
         let capabilities = self.model.capabilities();
         HandlerDescriptor {
-            key: crate::effect::embed_key(self.label.as_str()),
+            key: self.key(),
             family: FamilyDescriptor::Embed {
                 model: self.label.to_string(),
-                dims: Some(capabilities.ndims),
+                dims: (capabilities.ndims != 0).then_some(capabilities.ndims),
                 max_documents: capabilities.max_documents,
                 modality: EmbedModality::Text,
             },
@@ -226,42 +249,35 @@ impl Serve for ModelAdapter<Embedding> {
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
-        let model = &self.model;
-        let sending = self.sending(crate::effect::embed_key(self.label.as_str()), &dispatch);
         match kind {
             EffectKind::Embed {
                 inputs: EmbedInputs::Texts(texts),
-            } => Reply::Outcome(
-                model
-                    .finished(texts, sending)
-                    .await
-                    .map(|response| Answered::Embeddings(EmbedOutputs::Texts(response)))
-                    .map_err(ErrorReport::from),
-            ),
+            } => {
+                self.unary(texts, &dispatch, |response| {
+                    Answered::Embeddings(EmbedOutputs::Texts(response))
+                })
+                .await
+            }
             EffectKind::Embed {
                 inputs: EmbedInputs::Images(_),
             } => Reply::Outcome(Err(ErrorReport::new(
                 ErrorKind::HandlerUnavailable,
                 "a text embedding handler cannot embed images",
             ))),
-            other @ (EffectKind::Completion { .. }
-            | EffectKind::ToolCall { .. }
-            | EffectKind::Retrieve { .. }
-            | EffectKind::Rerank { .. }
-            | EffectKind::Custom { .. }) => {
-                Reply::Outcome(Err(wrong_family(EffectFamily::Embed, &other)))
-            }
+            other => Reply::Outcome(Err(wrong_family(EffectFamily::Embed, &other))),
         }
     }
 }
 
 /// A reranking model orders documents for a query.
 impl Serve for ModelAdapter<Rerank> {
-    type Family = family::Rerank;
+    fn key(&self) -> HandlerKey {
+        crate::effect::rerank_key(&self.label)
+    }
 
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
-            key: crate::effect::rerank_key(self.label.as_str()),
+            key: self.key(),
             family: FamilyDescriptor::Rerank {
                 model: self.label.to_string(),
                 max_documents: self.model.capabilities().max_documents,
@@ -271,24 +287,10 @@ impl Serve for ModelAdapter<Rerank> {
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
-        let model = &self.model;
-        let sending = self.sending(crate::effect::rerank_key(self.label.as_str()), &dispatch);
-        match kind {
-            EffectKind::Rerank { request } => Reply::Outcome(
-                model
-                    .finished(request, sending)
-                    .await
-                    .map(Answered::Reranked)
-                    .map_err(ErrorReport::from),
-            ),
-            other @ (EffectKind::Completion { .. }
-            | EffectKind::ToolCall { .. }
-            | EffectKind::Embed { .. }
-            | EffectKind::Retrieve { .. }
-            | EffectKind::Custom { .. }) => {
-                Reply::Outcome(Err(wrong_family(EffectFamily::Rerank, &other)))
-            }
-        }
+        let EffectKind::Rerank { request } = kind else {
+            return Reply::Outcome(Err(wrong_family(EffectFamily::Rerank, &kind)));
+        };
+        self.unary(request, &dispatch, Answered::Reranked).await
     }
 }
 
@@ -299,102 +301,85 @@ impl Serve for ModelAdapter<Rerank> {
 /// call. What the tool published goes back beside the dispatch when the
 /// driver asked for it ([`PublishedContext`](crate::tool::PublishedContext)
 /// in the dispatch's scope); the result carries data only. A call to
-/// another tool than `bound`, when given, is refused, so key routing never
-/// runs a different tool than the bound target.
+/// another tool than `bound` is refused, so key routing never runs a
+/// different tool than the bound target.
 pub(crate) async fn call_tool<A, O>(
     kind: EffectKind,
     dispatch: Dispatch,
-    bound: Option<&str>,
-    call: impl AsyncFnOnce(&mut crate::tool::ToolContext, A) -> Result<O, ToolExecutionError>,
+    bound: &str,
+    call: impl AsyncFnOnce(&mut ToolContext, A) -> Result<O, ToolExecutionError>,
 ) -> Reply
 where
     A: serde::de::DeserializeOwned,
-    O: crate::tool::IntoToolOutput,
+    O: IntoToolOutput,
 {
-    let args = match (kind, bound) {
-        (EffectKind::ToolCall { name, .. }, Some(bound)) if bound != name => {
+    let args = match kind {
+        EffectKind::ToolCall { name, .. } if bound != name => {
             return Reply::Outcome(Err(ErrorReport::new(
                 ErrorKind::Internal,
                 format!("tool handler `{bound}` asked to run `{name}`"),
             )));
         }
-        (EffectKind::ToolCall { args, .. }, _) => args,
-        (
-            other @ (EffectKind::Completion { .. }
-            | EffectKind::Embed { .. }
-            | EffectKind::Retrieve { .. }
-            | EffectKind::Rerank { .. }
-            | EffectKind::Custom { .. }),
-            _,
-        ) => return Reply::Outcome(Err(wrong_family(EffectFamily::Tool, &other))),
+        EffectKind::ToolCall { args, .. } => args,
+        other @ (EffectKind::Completion { .. }
+        | EffectKind::Embed { .. }
+        | EffectKind::Retrieve { .. }
+        | EffectKind::Rerank { .. }
+        | EffectKind::Custom { .. }) => {
+            return Reply::Outcome(Err(wrong_family(EffectFamily::Tool, &other)));
+        }
     };
-    let result = run_tool(&args, &dispatch, call).await;
-    Reply::Outcome(Ok(Answered::ToolResult { result }))
-}
-
-/// The body of [`call_tool`] once the call is known to be the tool's: `args`
-/// parsed and handed to `call` in the dispatch's context, and what the tool
-/// published handed back.
-pub(crate) async fn run_tool<A, O>(
-    args: &str,
-    dispatch: &Dispatch,
-    call: impl AsyncFnOnce(&mut crate::tool::ToolContext, A) -> Result<O, ToolExecutionError>,
-) -> crate::tool::ToolResult
-where
-    A: serde::de::DeserializeOwned,
-    O: crate::tool::IntoToolOutput,
-{
     let mut context = dispatch
-        .scope::<crate::tool::ToolContext>()
+        .scope::<ToolContext>()
         .map(|inbound| inbound.for_dispatch())
         .unwrap_or_default()
         .with_scopes(dispatch.scopes());
-    let result = run_in(args, &mut context, call).await;
+    let result = run_in(&args, &mut context, call)
+        .await
+        .map_or_else(ToolResult::failed, ToolResult::success);
     if let Some(published) = dispatch.scope::<crate::tool::PublishedContext>() {
         published.publish(context);
     }
-    result
+    Reply::Outcome(Ok(Answered::ToolResult { result }))
 }
 
 /// A direct call of a tool, outside any dispatch: [`run_in`] over the
 /// caller's inbound values (as `for_dispatch`), with what the tool published
 /// handed back into `context` (as `accept_dispatch_result`).
 pub(crate) async fn run_direct<A, O>(
-    context: &mut crate::tool::ToolContext,
+    context: &mut ToolContext,
     args: serde_json::Value,
-    call: impl AsyncFnOnce(&mut crate::tool::ToolContext, A) -> Result<O, ToolExecutionError>,
-) -> Result<crate::tool::ToolOutput, ToolExecutionError>
+    call: impl AsyncFnOnce(&mut ToolContext, A) -> Result<O, ToolExecutionError>,
+) -> Result<ToolOutput, ToolExecutionError>
 where
     A: serde::de::DeserializeOwned,
-    O: crate::tool::IntoToolOutput,
+    O: IntoToolOutput,
 {
     let mut dispatched = context.for_dispatch();
     let result = run_in(&args.to_string(), &mut dispatched, call).await;
     context.accept_dispatch_result(dispatched);
-    result.into_result()
+    result
 }
 
 /// Every tool call's body: `args` parsed and handed to `call` in `context`,
 /// and its output converted.
 async fn run_in<A, O>(
     args: &str,
-    context: &mut crate::tool::ToolContext,
-    call: impl AsyncFnOnce(&mut crate::tool::ToolContext, A) -> Result<O, ToolExecutionError>,
-) -> crate::tool::ToolResult
+    context: &mut ToolContext,
+    call: impl AsyncFnOnce(&mut ToolContext, A) -> Result<O, ToolExecutionError>,
+) -> Result<ToolOutput, ToolExecutionError>
 where
     A: serde::de::DeserializeOwned,
-    O: crate::tool::IntoToolOutput,
+    O: IntoToolOutput,
 {
-    match crate::tool::contextual::parse_tool_args::<A>(args) {
-        Ok(args) => crate::tool::contextual::tool_result_from(call(context, args).await),
-        Err(error) => crate::tool::ToolResult::failed(error),
-    }
+    let args = parse_tool_args(args)?;
+    call(context, args).await?.into_tool_output()
 }
 
 /// A [`Tool`] as a handler, keyed by its name.
 pub struct ToolAdapter<T> {
     tool: T,
-    embedding: Option<ToolEmbeddingDescriptor>,
+    pub(crate) embedding: Option<Arc<ToolEmbeddingDescriptor>>,
 }
 
 impl<T: Tool> ToolAdapter<T> {
@@ -406,8 +391,8 @@ impl<T: Tool> ToolAdapter<T> {
         }
     }
 
-    /// Wraps a tool with embedding descriptions and serialized reconstruction
-    /// context. Returns an error if context serialization fails.
+    /// Wraps a tool with its embedding documents and serialized context.
+    /// Returns an error if context serialization fails.
     pub fn retrievable(tool: T) -> Result<Self, serde_json::Error>
     where
         T: ToolEmbedding,
@@ -418,7 +403,7 @@ impl<T: Tool> ToolAdapter<T> {
         };
         Ok(Self {
             tool,
-            embedding: Some(embedding),
+            embedding: Some(Arc::new(embedding)),
         })
     }
 
@@ -429,19 +414,13 @@ impl<T: Tool> ToolAdapter<T> {
 
     /// The retrieval descriptor of a [`Self::retrievable`] adapter.
     pub fn embedding(&self) -> Option<&ToolEmbeddingDescriptor> {
-        self.embedding.as_ref()
+        self.embedding.as_deref()
     }
 
     /// Runs the tool on JSON `args` with an empty [`ToolContext`], as
     /// [`Self::run_with`] does.
-    ///
-    /// [`ToolContext`]: crate::tool::ToolContext
-    pub async fn run(
-        &self,
-        args: serde_json::Value,
-    ) -> Result<crate::tool::ToolOutput, ToolExecutionError> {
-        self.run_with(&mut crate::tool::ToolContext::new(), args)
-            .await
+    pub async fn run(&self, args: serde_json::Value) -> Result<ToolOutput, ToolExecutionError> {
+        self.run_with(&mut ToolContext::new(), args).await
     }
 
     /// Runs the tool on JSON `args` as a dispatch of its call runs it:
@@ -490,9 +469,9 @@ impl<T: Tool> ToolAdapter<T> {
     /// ```
     pub async fn run_with(
         &self,
-        context: &mut crate::tool::ToolContext,
+        context: &mut ToolContext,
         args: serde_json::Value,
-    ) -> Result<crate::tool::ToolOutput, ToolExecutionError> {
+    ) -> Result<ToolOutput, ToolExecutionError> {
         run_direct(context, args, async |context, args| {
             self.call(context, args).await
         })
@@ -502,7 +481,7 @@ impl<T: Tool> ToolAdapter<T> {
     /// The tool's call with its error normalized, as every run makes it.
     async fn call(
         &self,
-        context: &mut crate::tool::ToolContext,
+        context: &mut ToolContext,
         args: T::Args,
     ) -> Result<T::Output, ToolExecutionError> {
         self.tool
@@ -516,8 +495,6 @@ impl<T> Serve for ToolAdapter<T>
 where
     T: Tool + 'static,
 {
-    type Family = family::Tool;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: crate::effect::tool_key(T::NAME),
@@ -525,7 +502,7 @@ where
                 name: T::NAME.to_owned(),
                 description: self.tool.description(),
                 parameters: self.tool.parameters(),
-                embedding: self.embedding.clone(),
+                embedding: self.embedding().cloned(),
             },
             layers: Vec::new(),
         }
@@ -538,7 +515,7 @@ where
     fn footprint(&self, kind: &EffectKind) -> Option<crate::tool::Touches> {
         match kind {
             EffectKind::ToolCall { name, args } if name == T::NAME => {
-                let args = crate::tool::contextual::parse_tool_args::<T::Args>(args).ok()?;
+                let args = parse_tool_args::<T::Args>(args).ok()?;
                 Some(self.tool.footprint(&args))
             }
             _ => None,
@@ -546,37 +523,11 @@ where
     }
 
     async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
-        call_tool(kind, dispatch, Some(T::NAME), async |context, args| {
+        call_tool(kind, dispatch, T::NAME, async |context, args| {
             self.call(context, args).await
         })
         .await
     }
-}
-
-/// Contextual tool callback accepting JSON arguments and returning canonical
-/// output or a tool execution error.
-pub trait ToolCallback:
-    for<'a> Fn(
-        &'a mut crate::tool::ToolContext,
-        serde_json::Value,
-    ) -> WasmBoxedFuture<
-        'a,
-        Result<crate::tool::ToolOutput, crate::tool::ToolExecutionError>,
-    > + WasmCompatSend
-    + WasmCompatSync
-{
-}
-
-impl<F> ToolCallback for F where
-    F: for<'a> Fn(
-            &'a mut crate::tool::ToolContext,
-            serde_json::Value,
-        ) -> WasmBoxedFuture<
-            'a,
-            Result<crate::tool::ToolOutput, crate::tool::ToolExecutionError>,
-        > + WasmCompatSend
-        + WasmCompatSync
-{
 }
 
 /// A [`VectorStoreIndex`] as a handler. The index's filter type is rebuilt
@@ -614,8 +565,6 @@ where
     I: VectorStoreIndex<Filter = F> + 'static,
     F: DynamicSearchFilter + WasmCompatSend + WasmCompatSync + 'static,
 {
-    type Family = family::Retrieve;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: self
@@ -630,51 +579,38 @@ where
     async fn serve(&self, kind: EffectKind, _dispatch: Dispatch) -> Reply {
         match kind {
             EffectKind::Retrieve { query } => {
-                let outcome = match query {
-                    RetrieveQuery::TopN { req } => {
-                        match req.try_map_filter(F::from_dynamic_filter) {
-                            Ok(req) => self
-                                .index
-                                .top_n::<serde_json::Value>(req)
-                                .await
-                                .map(|results| {
-                                    Answered::Documents(RetrievedDocuments::Scored(
-                                        results
-                                            .into_iter()
-                                            .map(|result| {
-                                                (
-                                                    result.score,
-                                                    result.id,
-                                                    F::normalize_dynamic_document(result.document),
-                                                )
-                                            })
-                                            .collect(),
-                                    ))
-                                })
-                                .map_err(ErrorReport::from),
-                            Err(error) => Err(ErrorReport::from(VectorStoreError::from(error))),
-                        }
-                    }
-                    RetrieveQuery::TopNIds { req } => {
-                        match req.try_map_filter(F::from_dynamic_filter) {
-                            Ok(req) => self
-                                .index
-                                .top_n_ids(req)
-                                .await
-                                .map(|results| {
-                                    Answered::Documents(RetrievedDocuments::Ids(
-                                        results
-                                            .into_iter()
-                                            .map(|result| (result.score, result.id))
-                                            .collect(),
-                                    ))
-                                })
-                                .map_err(ErrorReport::from),
-                            Err(error) => Err(ErrorReport::from(VectorStoreError::from(error))),
-                        }
-                    }
+                let ids = matches!(query, RetrieveQuery::TopNIds { .. });
+                let (RetrieveQuery::TopN { req } | RetrieveQuery::TopNIds { req }) = query;
+                let outcome = match req.try_map_filter(F::from_dynamic_filter) {
+                    Ok(req) if ids => self.index.top_n_ids(req).await.map(|results| {
+                        RetrievedDocuments::Ids(
+                            results
+                                .into_iter()
+                                .map(|result| (result.score, result.id))
+                                .collect(),
+                        )
+                    }),
+                    Ok(req) => self
+                        .index
+                        .top_n::<serde_json::Value>(req)
+                        .await
+                        .map(|results| {
+                            RetrievedDocuments::Scored(
+                                results
+                                    .into_iter()
+                                    .map(|result| {
+                                        (
+                                            result.score,
+                                            result.id,
+                                            F::normalize_dynamic_document(result.document),
+                                        )
+                                    })
+                                    .collect(),
+                            )
+                        }),
+                    Err(error) => Err(VectorStoreError::from(error)),
                 };
-                Reply::Outcome(outcome)
+                Reply::Outcome(outcome.map(Answered::Documents).map_err(ErrorReport::from))
             }
             other @ (EffectKind::Completion { .. }
             | EffectKind::ToolCall { .. }

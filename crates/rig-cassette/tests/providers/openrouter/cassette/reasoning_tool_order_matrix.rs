@@ -47,8 +47,6 @@ struct Cell {
     shape: Shape,
 }
 
-type SharedChoice = Arc<Mutex<Option<Vec<AssistantContent>>>>;
-
 #[derive(Clone)]
 struct Lookup {
     invocations: Arc<AtomicUsize>,
@@ -99,6 +97,8 @@ fn tool(name: &str) -> rig::completion::ToolDefinition {
             "additionalProperties": false
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -133,7 +133,11 @@ fn request(cell: Cell) -> rig::completion::CompletionRequest {
     builder
 }
 
-async fn run_cell(client: OpenAiModels, cell: Cell, observed: SharedChoice) -> Result<()> {
+async fn run_cell(
+    client: OpenAiModels,
+    cell: Cell,
+    observed: Arc<Mutex<Option<Vec<AssistantContent>>>>,
+) -> Result<()> {
     let model = client.completion(MODEL);
     let choice = match cell.transport {
         Transport::Blocking => model.call(request(cell)).await?.choice,
@@ -164,7 +168,7 @@ async fn run_signed_agent(
         .reasoning(Reasoning::Budget { tokens: 1024 })
         .provider_options(pinned_order(&["Anthropic"]))
         .max_tokens(1200)
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
 
     match transport {
@@ -295,7 +299,11 @@ fn assert_fixture(scenario: &str, cell: Cell) {
     }
 }
 
-fn assert_normalized_order(scenario: &str, cell: Cell, observed: SharedChoice) {
+fn assert_normalized_order(
+    scenario: &str,
+    cell: Cell,
+    observed: Arc<Mutex<Option<Vec<AssistantContent>>>>,
+) {
     let choice = observed
         .lock()
         .expect("choice observation poisoned")
@@ -415,7 +423,7 @@ fn assert_signed_agent_fixture(scenario: &str, transport: Transport) {
     );
 }
 
-async fn finish(scenario: &str, cell: Cell, observed: SharedChoice) {
+async fn finish(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Vec<AssistantContent>>>>) {
     assert_fixture(scenario, cell);
     assert_normalized_order(scenario, cell, observed);
 }
@@ -427,7 +435,7 @@ async fn blocking_single() -> Result<()> {
         transport: Transport::Blocking,
         shape: Shape::Single,
     };
-    let observed = SharedChoice::default();
+    let observed = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&observed);
     with_openrouter_cassette_result(
         "reasoning_tool_order_matrix/blocking_single",
@@ -445,7 +453,7 @@ async fn streaming_single() -> Result<()> {
         transport: Transport::Streaming,
         shape: Shape::Single,
     };
-    let observed = SharedChoice::default();
+    let observed = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&observed);
     with_openrouter_cassette_result(
         "reasoning_tool_order_matrix/streaming_single",

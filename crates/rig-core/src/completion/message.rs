@@ -1,7 +1,5 @@
-use crate::error::ProviderError;
 use serde::{Deserialize, Serialize};
-use std::{convert::Infallible, str::FromStr};
-use thiserror::Error;
+use std::{borrow::Cow, convert::Infallible, str::FromStr};
 
 /// A provider-agnostic chat message.
 ///
@@ -30,6 +28,7 @@ mod native;
 
 pub use citation::{Citation, DocumentRange, Source, SourceLocation, Span};
 
+pub(crate) use identity::CallIds;
 pub use identity::{CallId, EmptyCallId, EmptyToolName, LocalCallId, ProviderCallId, ToolName};
 pub(crate) use native::Canonical;
 pub use native::{Api, Blob, Fingerprint, Native, Opaque, Origin, StopReason};
@@ -66,11 +65,9 @@ impl AssistantMessage {
     /// `origin`, stopped to call tools, since the runtime answers its calls.
     /// `content` keeps only the provider items its fold kept.
     pub fn rolled_back(origin: Option<Origin>, content: Vec<AssistantContent>) -> Self {
-        Self {
-            content,
-            origin,
-            stop: Some(StopReason::ToolUse),
-        }
+        Self::new(content)
+            .with_origin(origin)
+            .with_stop(StopReason::ToolUse)
     }
 
     /// The turn a run stopped before the reply ended: kept in history as no
@@ -80,11 +77,9 @@ impl AssistantMessage {
         content: Vec<AssistantContent>,
         reason: impl Into<String>,
     ) -> Self {
-        Self {
-            content,
-            origin,
-            stop: Some(StopReason::Aborted(reason.into())),
-        }
+        Self::new(content)
+            .with_origin(origin)
+            .with_stop(StopReason::Aborted(reason.into()))
     }
 
     /// This turn holding `content` in place of its blocks.
@@ -107,21 +102,14 @@ impl AssistantMessage {
 
     /// The tool calls, in order.
     pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> {
-        self.content.iter().filter_map(|part| match part {
-            AssistantContent::ToolCall(call) => Some(call),
-            _ => None,
-        })
+        self.content
+            .iter()
+            .filter_map(AssistantContent::as_tool_call)
     }
 
     /// The text parts, concatenated.
     pub fn text(&self) -> String {
-        self.content
-            .iter()
-            .filter_map(|part| match part {
-                AssistantContent::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect()
+        AssistantContent::concat_text(&self.content)
     }
 
     /// Whether this generated turn is empty: every part is blank
@@ -153,12 +141,8 @@ pub fn turn_failure(
     stop: Option<&StopReason>,
     finish: Option<&crate::completion::FinishReason>,
 ) -> Option<String> {
-    let failed = stop.filter(|stop| stop.is_failure());
-    let calls = choice
-        .iter()
-        .any(|block| matches!(block, AssistantContent::ToolCall(_)));
-    if let Some(StopReason::Error(reason) | StopReason::Aborted(reason)) = failed
-        && calls
+    if let Some(StopReason::Error(reason) | StopReason::Aborted(reason)) = stop
+        && choice.iter().any(|block| block.as_tool_call().is_some())
     {
         return Some(format!(
             "the turn failed, so none of its tool calls ran: {reason}"
@@ -168,7 +152,7 @@ pub fn turn_failure(
     if !answered && let Some(finish) = finish.filter(|finish| finish.truncated_output()) {
         return Some(finish.no_answer_message());
     }
-    match failed {
+    match stop {
         Some(StopReason::Error(reason)) if answered => {
             Some(format!("the provider failed the turn: {reason}"))
         }
@@ -217,8 +201,31 @@ pub enum AssistantContent {
 }
 
 impl AssistantContent {
+    /// Borrow the text of a text block.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(&text.text),
+            _ => None,
+        }
+    }
+
+    /// Borrow the call of a tool-call block.
+    pub fn as_tool_call(&self) -> Option<&ToolCall> {
+        match self {
+            Self::ToolCall(call) => Some(call),
+            _ => None,
+        }
+    }
+
+    /// The text blocks of `parts`, concatenated in order.
+    pub fn concat_text(parts: &[Self]) -> String {
+        parts.iter().filter_map(Self::as_text).collect()
+    }
+
     /// This block without its provider item: what a different provider can
-    /// use, and what its fingerprint covers. The item is not copied.
+    /// use, and what its fingerprint covers. For typed blocks, copies the
+    /// canonical fields without copying the native provider item; opaque
+    /// blocks are cloned unchanged.
     pub fn canonical(&self) -> Self {
         match self {
             Self::Text(text) => Self::Text(Text {
@@ -269,11 +276,17 @@ impl AssistantContent {
     /// replay.
     pub fn is_blank(&self) -> bool {
         match self {
-            Self::Text(Text { text, .. }) => text.trim().is_empty() && self.native_item().is_none(),
-            Self::Reasoning(Reasoning { text, redacted, .. }) => {
-                (*redacted || text.trim().is_empty()) && self.native_item().is_none()
-            }
             Self::Opaque(opaque) => !opaque.replay,
+            _ => self.canonical_blank() && self.native_item().is_none(),
+        }
+    }
+
+    /// Whether the block has nothing to send outside its native wire.
+    pub(super) fn canonical_blank(&self) -> bool {
+        match self {
+            Self::Text(text) => text.text.trim().is_empty(),
+            Self::Reasoning(reasoning) => reasoning.redacted || reasoning.text.trim().is_empty(),
+            Self::Opaque(_) => true,
             Self::ToolCall(_) | Self::Image(_) => false,
         }
     }
@@ -335,28 +348,26 @@ impl AssistantContent {
         self
     }
 
-    /// The provider item the block holds, and whether it is still current
-    /// (the block is what it was decoded from).
-    pub(crate) fn native(&self) -> Option<(&serde_json::Value, bool)> {
-        let native = match self {
+    /// The provider item, including stale data that must not cross wires.
+    pub(super) fn provider_item(&self) -> Option<&Native> {
+        match self {
             Self::Text(text) => text.native.as_ref(),
             Self::ToolCall(call) => call.native.as_ref(),
             Self::Reasoning(reasoning) => reasoning.native.as_ref(),
             Self::Image(image) => image.native.as_ref(),
             Self::Opaque(_) => None,
-        }?;
+        }
+    }
+
+    /// The provider item the block holds, and whether it is still current
+    /// (the block is what it was decoded from).
+    pub(crate) fn native(&self) -> Option<(&serde_json::Value, bool)> {
+        let native = self.provider_item()?;
         let current = match self {
             Self::ToolCall(call) => call.native_is_current(native),
             _ => !native.edited && native.fingerprint == self.fingerprint(),
         };
         Some((&native.item, current))
-    }
-
-    /// The provider item of an edited block: no longer current, but its
-    /// identity keys still name the item it was.
-    pub(crate) fn stale_item(&self) -> Option<&serde_json::Value> {
-        self.native()
-            .and_then(|(item, current)| (!current).then_some(item))
     }
 
     /// The provider item, while the block is still what it was decoded
@@ -375,13 +386,13 @@ pub struct Reasoning {
     /// The reasoning text, summaries included.
     pub text: String,
     /// Whether the provider withheld the text.
-    #[serde(default, skip_serializing_if = "crate::json_utils::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub redacted: bool,
     /// The provider item this block was decoded from.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "native::lenient"
+        deserialize_with = "lenient"
     )]
     pub native: Option<Native>,
 }
@@ -411,7 +422,7 @@ pub struct ToolResult {
     pub content: Vec<ToolResultContent>,
     /// Whether the tool failed, was refused, or never ran: `content` then
     /// says why.
-    #[serde(default, skip_serializing_if = "crate::json_utils::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_error: bool,
 }
 
@@ -447,6 +458,16 @@ impl ToolResultContent {
         }
     }
 
+    /// The content as text: literal text, JSON as its compact text, and an
+    /// image as `image`.
+    pub fn to_text(&self, image: &str) -> String {
+        match self {
+            Self::Text(text) => text.text.clone(),
+            Self::Json { value } => value.to_string(),
+            Self::Image(_) => image.to_owned(),
+        }
+    }
+
     /// Decodes the content as `T`: structured JSON directly, and text parsed
     /// as JSON, since many tools return JSON as text. An image, or text that
     /// is not `T`'s JSON, is an error. The content itself is unchanged.
@@ -467,7 +488,7 @@ impl ToolResultContent {
         T: serde::de::DeserializeOwned,
     {
         match self {
-            Self::Json { value } => T::deserialize(value),
+            Self::Json { value } => crate::json_utils::from_value(value),
             Self::Text(text) => serde_json::from_str(&text.text),
             Self::Image(_) => Err(<serde_json::Error as serde::de::Error>::custom(
                 "an image tool result is not JSON",
@@ -488,21 +509,23 @@ pub struct ToolCall {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "native::lenient"
+        deserialize_with = "lenient"
     )]
     pub native: Option<Native>,
 }
 
 impl ToolCall {
+    /// The id the fingerprint and the projection see: every local id is one
+    /// placeholder.
+    fn fingerprint_id(&self) -> &str {
+        self.id.provider().map_or("~local", ProviderCallId::as_str)
+    }
+
     fn fingerprint(&self) -> Fingerprint {
-        let id = match &self.id {
-            CallId::Provider(id) => id.as_str(),
-            CallId::Local(_) => "~local",
-        };
         Fingerprint::of_canonical(&(
             "v1",
             "call",
-            id,
+            self.fingerprint_id(),
             self.function.name.as_str(),
             native::Canonical(&self.function.arguments),
             &self.function.invalid_arguments,
@@ -534,18 +557,30 @@ impl ToolCall {
     }
 
     fn projection(&self) -> serde_json::Value {
-        let id = match &self.id {
-            CallId::Provider(id) => id.as_str(),
-            CallId::Local(_) => "~local",
-        };
         serde_json::json!([
             "v1",
             "call",
-            id,
+            self.fingerprint_id(),
             self.function.name.as_str(),
             self.function.arguments,
             self.function.invalid_arguments,
         ])
+    }
+
+    /// Rename a replayed call. Only a current item with a rewritable id slot
+    /// can remain current under the new id.
+    pub(crate) fn renamed(&self, id: CallId, rewritable: bool) -> Self {
+        let mut call = Self::new(id, self.function.clone());
+        call.native = self.native.clone().map(|mut native| {
+            if rewritable && self.native_is_current(&native) {
+                native.fingerprint = call.fingerprint();
+                native.baseline = call.baseline();
+            } else {
+                native.edited = true;
+            }
+            native
+        });
+        call
     }
 
     /// A call with `id` and no provider item.
@@ -590,18 +625,18 @@ impl Serialize for ToolCall {
             id: &'a CallId,
             function: &'a ToolFunction,
             #[serde(skip_serializing_if = "Option::is_none")]
-            native: Option<std::borrow::Cow<'a, Native>>,
+            native: Option<Cow<'a, Native>>,
         }
 
         let native = self.native.as_ref().map(|native| {
             // Record staleness before parsing can collapse adjacent floats.
             // The attachment baseline itself is never regenerated on save.
-            if self.native_is_current(native) {
-                std::borrow::Cow::Borrowed(native)
+            if native.edited || self.native_is_current(native) {
+                Cow::Borrowed(native)
             } else {
                 let mut stale = native.clone();
                 stale.edited = true;
-                std::borrow::Cow::Owned(stale)
+                Cow::Owned(stale)
             }
         });
         Stored {
@@ -727,15 +762,9 @@ impl<'de> Deserialize<'de> for ToolFunction {
             #[serde(default)]
             invalid_arguments: Option<String>,
         }
-        let Repr {
-            name,
-            arguments,
-            invalid_arguments,
-        } = Repr::deserialize(deserializer)?;
-        let mut function = Self::new(name, arguments);
-        if invalid_arguments.is_some() {
-            function.invalid_arguments = invalid_arguments;
-        }
+        let stored = Repr::deserialize(deserializer)?;
+        let mut function = Self::new(stored.name, stored.arguments);
+        function.invalid_arguments = stored.invalid_arguments.or(function.invalid_arguments);
         Ok(function)
     }
 }
@@ -757,9 +786,19 @@ pub struct Text {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "native::lenient"
+        deserialize_with = "lenient"
     )]
     pub native: Option<Native>,
+}
+
+/// A stored field, or `None` when it cannot be read, such as a `native`
+/// fingerprinted by an earlier projection: the item then loads with its
+/// canonical fields and replays from them.
+fn lenient<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| crate::json_utils::from_value(&value).ok()))
 }
 
 /// A stored [`Text`], read leniently: unreadable citations or native load
@@ -767,23 +806,18 @@ pub struct Text {
 #[derive(Deserialize)]
 struct TextRepr {
     text: String,
-    #[serde(default, deserialize_with = "citation::lenient")]
+    #[serde(default, deserialize_with = "lenient")]
     citations: Option<citation::Citations>,
-    #[serde(default, deserialize_with = "native::lenient")]
+    #[serde(default, deserialize_with = "lenient")]
     native: Option<Native>,
 }
 
 impl From<TextRepr> for Text {
     fn from(repr: TextRepr) -> Self {
-        let TextRepr {
-            text,
-            citations,
-            native,
-        } = repr;
         Self {
-            text,
-            citations,
-            native,
+            text: repr.text,
+            citations: repr.citations,
+            native: repr.native,
         }
         .checked()
     }
@@ -828,9 +862,15 @@ pub struct Image {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "native::lenient"
+        deserialize_with = "lenient"
     )]
     pub native: Option<Native>,
+}
+
+impl Image {
+    pub(crate) fn link(&self) -> Option<MediaLink<'_>> {
+        self.data.link(self.media_type.as_ref())
+    }
 }
 
 /// Where a file's bytes are; never the content as text.
@@ -866,16 +906,37 @@ impl DocumentSourceKind {
     pub fn file_id(file_id: impl Into<String>) -> Self {
         Self::FileId(file_id.into())
     }
+
+    pub(crate) fn link(&self, media_type: Option<&impl MimeType>) -> Option<MediaLink<'_>> {
+        match self {
+            Self::Url(url) => Some(MediaLink::Url(url)),
+            Self::Base64(data) => Some(MediaLink::Inline(data, media_type?.to_mime_type())),
+            _ => None,
+        }
+    }
+}
+
+/// A URL or typed inline data. Checking a link never builds the data URI.
+pub(crate) enum MediaLink<'a> {
+    Url(&'a str),
+    Inline(&'a str, &'static str),
+}
+
+impl MediaLink<'_> {
+    pub(crate) fn url(self) -> String {
+        match self {
+            Self::Url(url) => url.to_owned(),
+            Self::Inline(data, mime) => format!("data:{mime};base64,{data}"),
+        }
+    }
 }
 
 impl std::fmt::Display for DocumentSourceKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Url(string) => write!(f, "{string}"),
-            Self::Base64(string) => write!(f, "{string}"),
-            Self::FileId(string) => write!(f, "{string}"),
-            Self::Raw(_) => write!(f, "<binary data>"),
-            Self::Unknown => write!(f, "<unknown>"),
+            Self::Url(string) | Self::Base64(string) | Self::FileId(string) => f.write_str(string),
+            Self::Raw(_) => f.write_str("<binary data>"),
+            Self::Unknown => f.write_str("<unknown>"),
         }
     }
 }
@@ -942,13 +1003,45 @@ pub struct DocumentContent {
     pub additional_params: Option<serde_json::Value>,
 }
 
-/// Helper enum that tracks the media type of the content.
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
-pub enum MediaType {
-    Image(ImageMediaType),
-    Audio(AudioMediaType),
-    Document(DocumentMediaType),
-    Video(VideoMediaType),
+/// A wire attachment, borrowing its payload unless it needed decoding.
+pub(crate) enum Attachment<'a> {
+    Text(Cow<'a, str>),
+    Id(&'a str),
+    Link(MediaLink<'a>),
+}
+
+impl DocumentContent {
+    /// Explicit text, file IDs and PDFs. A wire that can infer the file type
+    /// from a URL may also admit URLs not declared as PDFs.
+    pub(crate) fn attachment(&self, infer_url: bool) -> Option<Attachment<'_>> {
+        use DocumentSourceKind::{FileId, Url};
+        match &self.data {
+            DocumentData::Text(text) => Some(Attachment::Text(Cow::Borrowed(text))),
+            DocumentData::File(FileId(id)) => Some(Attachment::Id(id)),
+            DocumentData::File(Url(url)) if infer_url => {
+                Some(Attachment::Link(MediaLink::Url(url)))
+            }
+            DocumentData::File(source) if self.media_type == Some(DocumentMediaType::PDF) => {
+                source.link(self.media_type.as_ref()).map(Attachment::Link)
+            }
+            DocumentData::File(_) => None,
+        }
+    }
+
+    /// Explicit text or typed non-PDF data that decodes as UTF-8.
+    pub(crate) fn text(&self) -> Option<Cow<'_, str>> {
+        use base64::{Engine as _, prelude::BASE64_STANDARD};
+        match &self.data {
+            DocumentData::Text(text) => Some(Cow::Borrowed(text)),
+            DocumentData::File(DocumentSourceKind::Base64(data))
+                if !matches!(self.media_type, None | Some(DocumentMediaType::PDF)) =>
+            {
+                let bytes = BASE64_STANDARD.decode(data).ok()?;
+                String::from_utf8(bytes).ok().map(Cow::Owned)
+            }
+            DocumentData::File(_) => None,
+        }
+    }
 }
 
 /// Describes the image media type of the content. Not every provider supports every media type.
@@ -1052,13 +1145,52 @@ pub enum VideoMediaType {
 
 /// The resolution a wire that takes one reads an image at. Wires without the
 /// setting ignore it.
-#[derive(Default, Clone, Debug, Deserialize, Serialize, PartialEq)]
-#[serde(rename_all = "lowercase")]
+#[derive(Default, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ImageDetail {
     Low,
     High,
     #[default]
     Auto,
+    Original,
+    /// Any provider-specific resolution string not listed above.
+    Other(String),
+}
+
+impl ImageDetail {
+    /// Wire string representation of this detail level.
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Low => "low",
+            Self::High => "high",
+            Self::Auto => "auto",
+            Self::Original => "original",
+            Self::Other(value) => value.as_str(),
+        }
+    }
+}
+
+impl Serialize for ImageDetail {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ImageDetail {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        if raw.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "image detail must not be empty or whitespace",
+            ));
+        }
+        Ok(match raw.as_str() {
+            "low" => Self::Low,
+            "high" => Self::High,
+            "auto" => Self::Auto,
+            "original" => Self::Original,
+            _ => Self::Other(raw),
+        })
+    }
 }
 
 impl Message {
@@ -1076,14 +1208,14 @@ impl Message {
         let Message::Assistant(reply) = self else {
             return None;
         };
-        let mut parts = Vec::new();
-        for item in reply.content.iter() {
-            match item {
-                AssistantContent::Text(text) => parts.push(text.text.as_str()),
-                AssistantContent::ToolCall(_) => return None,
-                _ => {}
-            }
+        if reply.tool_calls().next().is_some() {
+            return None;
         }
+        let parts: Vec<&str> = reply
+            .content
+            .iter()
+            .filter_map(AssistantContent::as_text)
+            .collect();
         let text = parts.join("\n\n");
         let text = text.trim();
         (!text.is_empty()).then(|| text.to_owned())
@@ -1092,16 +1224,11 @@ impl Message {
     /// Clones the first text block of a user message, or returns `None`.
     pub fn rag_text(&self) -> Option<String> {
         match self {
-            Message::User { content } => {
-                for item in content.iter() {
-                    if let UserContent::Text(Text { text, .. }) = item {
-                        return Some(text.clone());
-                    }
-                }
-                None
-            }
-            Message::System { .. } => None,
-            _ => None,
+            Message::User { content } => content
+                .iter()
+                .find_map(UserContent::as_text)
+                .map(str::to_owned),
+            Message::System { .. } | Message::Assistant(_) => None,
         }
     }
 
@@ -1114,27 +1241,19 @@ impl Message {
 
     /// Creates a user message containing one text block.
     pub fn user(text: impl Into<String>) -> Self {
-        Message::User {
-            content: vec![UserContent::text(text)],
-        }
+        UserContent::text(text).into()
     }
 
     /// Creates a hand-built assistant message containing one text block.
     pub fn assistant(text: impl Into<String>) -> Self {
-        Message::Assistant(AssistantMessage::new(vec![AssistantContent::text(text)]))
+        AssistantContent::text(text).into()
     }
 
     /// Creates a user message containing a text tool result answering the
     /// call `call` to the tool `name`. To answer a call you hold, prefer
     /// [`ToolCall::result`] with [`Self::tool_results`].
     pub fn tool_result(call: CallId, name: ToolName, content: impl Into<String>) -> Self {
-        Message::User {
-            content: vec![UserContent::tool_result(
-                call,
-                name,
-                vec![ToolResultContent::text(content)],
-            )],
-        }
+        UserContent::tool_result(call, name, vec![ToolResultContent::text(content)]).into()
     }
 
     /// Creates a user message carrying `results`, in order.
@@ -1142,6 +1261,16 @@ impl Message {
         Message::User {
             content: results.into_iter().map(UserContent::ToolResult).collect(),
         }
+    }
+
+    /// The tool results a user message carries, in order; none for other
+    /// roles.
+    pub fn results(&self) -> impl Iterator<Item = &ToolResult> {
+        let content = match self {
+            Message::User { content } => content.as_slice(),
+            _ => &[],
+        };
+        content.iter().filter_map(UserContent::as_tool_result)
     }
 
     /// The images of this message, in order: a user message's own and
@@ -1250,9 +1379,25 @@ macro_rules! media_ctors {
 }
 
 impl UserContent {
+    /// Borrow the text of a text block.
+    pub fn as_text(&self) -> Option<&str> {
+        match self {
+            Self::Text(text) => Some(&text.text),
+            _ => None,
+        }
+    }
+
+    /// Borrow the result of a tool-result block.
+    pub fn as_tool_result(&self) -> Option<&ToolResult> {
+        match self {
+            Self::ToolResult(result) => Some(result),
+            _ => None,
+        }
+    }
+
     /// Creates user text content.
     pub fn text(text: impl Into<String>) -> Self {
-        UserContent::Text(text.into().into())
+        UserContent::Text(Text::new(text))
     }
 
     media_ctors! {
@@ -1300,7 +1445,7 @@ impl UserContent {
 impl AssistantContent {
     /// Creates assistant text content.
     pub fn text(text: impl Into<String>) -> Self {
-        AssistantContent::Text(text.into().into())
+        AssistantContent::Text(Text::new(text))
     }
 
     media_ctors! {
@@ -1323,7 +1468,7 @@ impl AssistantContent {
 impl ToolResultContent {
     /// Creates literal text tool-result content.
     pub fn text(text: impl Into<String>) -> Self {
-        ToolResultContent::Text(text.into().into())
+        ToolResultContent::Text(Text::new(text))
     }
 
     /// Creates structured JSON tool-result content.
@@ -1347,25 +1492,6 @@ pub trait MimeType {
     where
         Self: Sized;
     fn to_mime_type(&self) -> &'static str;
-}
-
-impl MimeType for MediaType {
-    fn from_mime_type(mime_type: &str) -> Option<Self> {
-        ImageMediaType::from_mime_type(mime_type)
-            .map(MediaType::Image)
-            .or_else(|| DocumentMediaType::from_mime_type(mime_type).map(MediaType::Document))
-            .or_else(|| AudioMediaType::from_mime_type(mime_type).map(MediaType::Audio))
-            .or_else(|| VideoMediaType::from_mime_type(mime_type).map(MediaType::Video))
-    }
-
-    fn to_mime_type(&self) -> &'static str {
-        match self {
-            MediaType::Image(media_type) => media_type.to_mime_type(),
-            MediaType::Audio(media_type) => media_type.to_mime_type(),
-            MediaType::Document(media_type) => media_type.to_mime_type(),
-            MediaType::Video(media_type) => media_type.to_mime_type(),
-        }
-    }
 }
 
 // Emits both directions of a [`MimeType`] impl from a single pair list, so a
@@ -1463,27 +1589,16 @@ text_content_from_string!(ToolResultContent, AssistantContent, UserContent);
 /// One-line `From<T> for Message` forwards: convert the value, wrap it in the
 /// named content variant, and build a single-content message.
 macro_rules! single_content_message_from {
-    (User { $($src:ty => $variant:ident),+ $(,)? }) => {$(
+    ($($src:ty => $variant:ident),+ $(,)?) => {$(
         impl From<$src> for Message {
             fn from(value: $src) -> Self {
-                Message::User {
-                    content: vec![UserContent::$variant(value.into())],
-                }
-            }
-        }
-    )+};
-    (Assistant { $($src:ty => $variant:ident),+ $(,)? }) => {$(
-        impl From<$src> for Message {
-            fn from(value: $src) -> Self {
-                Message::Assistant(AssistantMessage::new(vec![AssistantContent::$variant(
-                    value.into(),
-                )]))
+                UserContent::$variant(value.into()).into()
             }
         }
     )+};
 }
 
-single_content_message_from!(User {
+single_content_message_from!(
     String => Text,
     &str => Text,
     &String => Text,
@@ -1492,11 +1607,13 @@ single_content_message_from!(User {
     Audio => Audio,
     DocumentContent => Document,
     ToolResult => ToolResult,
-});
+);
 
-single_content_message_from!(Assistant {
-    ToolCall => ToolCall,
-});
+impl From<ToolCall> for Message {
+    fn from(call: ToolCall) -> Self {
+        AssistantContent::ToolCall(call).into()
+    }
+}
 
 impl FromStr for Text {
     type Err = Infallible;
@@ -1568,19 +1685,6 @@ pub enum ToolChoice {
         /// The tools' names.
         function_names: Vec<ToolName>,
     },
-}
-
-/// Error type to represent issues with converting messages to and from specific provider messages.
-#[derive(Debug, Error)]
-pub enum MessageError {
-    #[error("Message conversion error: {0}")]
-    ConversionError(String),
-}
-
-impl From<MessageError> for ProviderError {
-    fn from(error: MessageError) -> Self {
-        ProviderError::request(error)
-    }
 }
 
 #[cfg(test)]

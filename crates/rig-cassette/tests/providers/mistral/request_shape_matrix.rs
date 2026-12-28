@@ -61,8 +61,6 @@ struct Observation {
     calls: Vec<(String, Value)>,
 }
 
-type SharedObservation = Arc<Mutex<Option<Observation>>>;
-
 fn prompt(cell: Cell) -> &'static str {
     match (cell.format, cell.tool_policy) {
         (Format::Plain, ToolPolicy::Any) => {
@@ -86,6 +84,8 @@ fn tool_definition() -> rig::completion::ToolDefinition {
             "required": ["x", "y"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -122,7 +122,11 @@ fn model_name(model: ModelVariant) -> &'static str {
     }
 }
 
-async fn run_cell(client: OpenAiModels, cell: Cell, observed: SharedObservation) -> Result<()> {
+async fn run_cell(
+    client: OpenAiModels,
+    cell: Cell,
+    observed: Arc<Mutex<Option<Observation>>>,
+) -> Result<()> {
     let model = client.completion(model_name(cell.model));
     let observation = match cell.transport {
         Transport::Blocking => {
@@ -281,7 +285,7 @@ fn recorded_stream_chunks(scenario: &str) -> Vec<Value> {
     crate::cassettes::recorded_sse_json_frames("mistral", scenario)
 }
 
-fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
+fn assert_cell(scenario: &str, cell: Cell, observed: Arc<Mutex<Option<Observation>>>) {
     let request = recorded_request(scenario);
     assert_eq!(
         request["model"],
@@ -416,7 +420,7 @@ async fn blocking_mistral_small_json_none() -> Result<()> {
         Format::Json,
         ToolPolicy::None,
     );
-    let observed = SharedObservation::default();
+    let observed = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&observed);
     with_mistral_cassette_result(
         "request_shape_matrix/blocking_mistral_small_json_none",
@@ -436,7 +440,7 @@ async fn streaming_mistral_small_json_any() -> Result<()> {
         Format::Json,
         ToolPolicy::Any,
     );
-    let observed = SharedObservation::default();
+    let observed = Arc::new(Mutex::new(None));
     let capture = Arc::clone(&observed);
     with_mistral_cassette_result(
         "request_shape_matrix/streaming_mistral_small_json_any",

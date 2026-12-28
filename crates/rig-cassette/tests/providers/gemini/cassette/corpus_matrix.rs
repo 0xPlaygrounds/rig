@@ -8,7 +8,7 @@
 //! the grid missing from this file reuses a recording the corpus already
 //! had, whose producer stays where it is.
 
-use rig::providers::gemini::completion::{GEMINI_3_1_FLASH_LITE_PREVIEW, GEMINI_3_FLASH_PREVIEW};
+use rig::providers::gemini::completion::GEMINI_3_FLASH_PREVIEW;
 use rig_test_support::cassette_models::GeminiModels;
 
 use super::super::support::with_gemini_cassette;
@@ -25,7 +25,7 @@ fn wire(
     Wire {
         thinking: crate::corpus_matrix::cells::ThinkingWire::Gemini,
         model: client.completion(GEMINI_3_FLASH_PREVIEW),
-        route: Some(client.completion(GEMINI_3_1_FLASH_LITE_PREVIEW)),
+        route: Some(client.completion("gemini-3.1-flash-lite-preview")),
         temperature: Some(0.0),
         additional_params: None,
         options: None,

@@ -90,6 +90,31 @@ fn a_name_no_tool_has_refuses_the_run_once_the_start_is_over() {
     assert_eq!(app.world().resource::<Passes>().0, 0);
 }
 
+/// A refusal a front took stays a refusal: the start is never over, so the
+/// agent loop never runs with every tool.
+#[test]
+fn a_taken_refusal_never_starts_the_run() {
+    /// The refusal the front took.
+    #[derive(Resource, Default)]
+    struct Taken(Option<String>);
+    let (mut app, held) = app(Front::new("view").on_terminal(), true, Some("shel"));
+    let take = |mut start: ResMut<RunStart>, mut taken: ResMut<Taken>| {
+        if let Some(why) = start.take_refusal() {
+            taken.0 = Some(why);
+        }
+    };
+    app.init_resource::<Taken>()
+        .add_systems(Update, take.after(RunStartSystems));
+    app.world_mut().despawn(held);
+    for _ in 0..3 {
+        app.update();
+    }
+    assert!(app.world().resource::<Taken>().0.is_some());
+    assert!(app.should_exit().is_none());
+    assert!(!app.world().resource::<RunStart>().is_over());
+    assert_eq!(app.world().resource::<Passes>().0, 0);
+}
+
 #[test]
 fn a_terminal_run_without_tools_runs_while_its_start_is_held() {
     let (mut app, _held) = app(Front::new("view").on_terminal(), true, None);
@@ -146,7 +171,7 @@ fn the_unknown_names_are_named_with_the_tools_they_likely_mean() {
 #[test]
 fn the_start_makes_the_names_the_runs_tools_and_leaves_every_access() {
     let (mut app, held) = app(Front::new("view").on_terminal(), true, Some("read"));
-    let agent = spawn_root(app.world_mut()).id();
+    let agent = spawn_root(app.world_mut(), ()).id();
     app.update();
     app.world_mut().despawn(held);
     app.update();
@@ -199,4 +224,24 @@ fn the_tools_table_sets_the_unavailable_call_limit() {
     assert_eq!(limit(""), (3, 0));
     assert_eq!(limit("[tools]\nmax_unavailable_calls = 8\n"), (8, 0));
     assert_eq!(limit("[tools]\nmax_unavailable_calls = 0\n").1, 1);
+}
+
+/// A run refused at build that also waits for its start exits once, not
+/// once for each exit system.
+#[test]
+fn a_refused_run_that_waits_for_its_start_exits_once() {
+    #[derive(Resource, Default)]
+    struct Exits(Vec<AppExit>);
+    let (mut app, _held) = app(Front::new("view").on_terminal(), true, Some("read"));
+    app.init_resource::<Exits>().add_systems(
+        Last,
+        |mut read: MessageReader<AppExit>, mut exits: ResMut<Exits>| {
+            exits.0.extend(read.read().cloned());
+        },
+    );
+    app.refuse_run("no".to_owned());
+    app.update();
+    app.update();
+    let exits = &app.world().resource::<Exits>().0;
+    assert_eq!(exits.len(), 1, "{exits:?}");
 }

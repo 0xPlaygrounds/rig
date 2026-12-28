@@ -3,8 +3,8 @@
 # keys match, and the optional tools. Caching is not in here on purpose: a
 # post step nested inside a composite action ignores its `post-if` and saves
 # even after a failed or cancelled job, which once published a partial cache
-# entry that later complete builds treated as up to date. Each job invokes
-# rust-cache itself, right after this action.
+# entry that later complete builds treated as up to date. Each job that
+# caches invokes rust-cache itself, right after this action.
 name: Rust setup
 description: Toolchain from rust-toolchain.toml, shared cargo env, optional nextest/protoc/ALSA
 
@@ -22,7 +22,7 @@ inputs:
     description: Install the system protoc (required whenever the lance chain builds)
     default: "false"
   alsa:
-    description: Install the ALSA development headers (required whenever rig-inspect builds, as in a workspace build or the rig agent's plugin tests)
+    description: Install the ALSA development headers (required whenever the inspect plugin builds, as in a workspace build or the rig agent's plugin tests)
     default: "false"
 runs:
   using: composite
@@ -58,6 +58,22 @@ runs:
         target: ${{ inputs.target }}
         cache: "false"
 
+    # rust-cache hashes every toolchain `rustup toolchain list` reports, so
+    # the runner image's preinstalled stable would split keys whenever images
+    # differ; nothing in CI uses it, and the pin becomes the default.
+    - name: Leave the pinned toolchain the only one installed
+      shell: bash
+      run: |
+        rustup default "$RIG_CI_TOOLCHAIN"
+        installed=$(rustup toolchain list --quiet)
+        while read -r toolchain _; do
+          case "$toolchain" in
+            "$RIG_CI_TOOLCHAIN"-* | "") ;;
+            *) rustup toolchain uninstall "$toolchain" ;;
+          esac
+        done <<< "$installed"
+        rustup toolchain list
+
     - name: Install nextest
       if: inputs.nextest == 'true'
       uses: taiki-e/install-action@v2
@@ -71,10 +87,10 @@ runs:
       shell: bash
       run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
-    # rig-inspect builds on bevy_remote, which always pulls
-    # bevy_dev_tools and with it bevy_audio's `alsa-sys`; the corpus's
-    # window front builds on bevy_winit, whose `wayland-sys` needs the
-    # Wayland and xkbcommon headers. Their build scripts need the headers
+    # The inspect plugin builds on bevy_remote, which always pulls
+    # bevy_dev_tools and with it bevy_audio's `alsa-sys`; rig-tui's window
+    # builds on bevy_winit, whose `wayland-sys` needs the Wayland and
+    # xkbcommon headers. Their build scripts need the headers
     # even for `cargo check` and `cargo doc`.
     - name: Install ALSA, Wayland and xkbcommon headers
       if: inputs.alsa == 'true'

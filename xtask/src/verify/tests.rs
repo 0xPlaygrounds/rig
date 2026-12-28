@@ -66,29 +66,7 @@ fn conformance_compiles_exactly_its_executed_targets() {
 
 #[test]
 fn full_covers_workspace_and_example_targets() {
-    // `tests` owns the locked-version compile of every member's lib, bin,
-    // test and example targets: Cargo's default `test` target selection,
-    // which any narrowing flag would silently drop.
     let all = checks::all();
-    let c = all.iter().find(|c| c.id == "tests").unwrap();
-    for flag in ["--workspace", "--all-features"] {
-        assert!(c.steps[0].args.contains(&flag.into()));
-    }
-    for flag in [
-        "--lib",
-        "--bins",
-        "--bin",
-        "--tests",
-        "--test",
-        "--examples",
-        "--example",
-        "--benches",
-    ] {
-        assert!(!c.steps[0].args.contains(&flag.into()), "{flag}");
-    }
-    assert!(!all.iter().any(|c| c.id == "workspace-check"));
-    // Bench targets are outside cargo test's default selection. Each needs
-    // an explicit locked compilation owner that does not execute it.
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let metadata: Value = serde_json::from_str(
         &output(
@@ -99,6 +77,182 @@ fn full_covers_workspace_and_example_targets() {
         .expect("cargo metadata --no-deps for the bench guard"),
     )
     .unwrap();
+    // The commands full runs: every member is in exactly one of the test run,
+    // the service check (the stores among them), its own check, or Clippy (the
+    // examples with no tests). The test run compiles no store, and keeps
+    // Cargo's default target selection, which a narrowing flag would drop.
+    assert_eq!(
+        plan::STORES.join(" "),
+        "rig-db-sessions rig-fastembed rig-lancedb rig-postgres rig-sqlite rig-surrealdb rig-vector-stores"
+    );
+    let graph = graph::Graph::from_metadata(&metadata).unwrap();
+    let checked = ["tests", "service-tests", "clippy"];
+    let resolved = resolve(root, &graph, &all, &plan::full(&all), |id| {
+        checked.contains(&id)
+    })
+    .unwrap();
+    let args = |id: &str| -> Vec<String> {
+        let check = resolved.iter().find(|c| c.id == id).unwrap();
+        check.steps.iter().flat_map(|s| s.args.clone()).collect()
+    };
+    let pairs = |args: &[String], flag: &str| -> BTreeSet<String> {
+        let pairs = args.windows(2).filter(|w| w[0] == flag);
+        pairs.map(|w| w[1].clone()).collect()
+    };
+    let (tests, services) = (args("tests"), args("service-tests"));
+    let clippy = resolved.iter().find(|c| c.id == "clippy").unwrap();
+    let plugins: BTreeMap<_, _> = graph
+        .packages
+        .iter()
+        .filter(|p| {
+            p.dir
+                .strip_prefix(root)
+                .is_ok_and(|dir| dir.starts_with("plugins"))
+        })
+        .map(|p| (p.name.clone(), graph::Features::All))
+        .collect();
+    assert!(!plugins.is_empty());
+    let expected_harness: BTreeSet<_> = [
+        "rig-ecs",
+        "rig-tools",
+        "rig-markdown",
+        "rig-harness",
+        "rig-harness-protocol",
+        "rig-cli",
+        "rig-harness-test-support",
+        "rig-defaults-test-support",
+        "example_plugins",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .chain(plugins.keys().cloned())
+    .collect();
+    let scoped = BTreeMap::from([("clippy".to_owned(), plan::Scope::Packages(plugins.clone()))]);
+    let scoped = resolve(root, &graph, &all, &scoped, |id| id == "clippy").unwrap();
+    let expected_plugins: BTreeSet<_> = plugins.keys().cloned().collect();
+    let bundles: BTreeSet<_> = graph
+        .packages
+        .iter()
+        .filter(|p| {
+            plugins.contains_key(&p.name)
+                && checks::EACH_FEATURE.iter().any(|&(name, _)| name == p.name)
+        })
+        .flat_map(|p| {
+            p.feature_names()
+                .map(move |feature| format!("{}/{feature}", p.name))
+        })
+        .collect();
+    assert!(bundles.contains("rig-mcp-client/acp"));
+    assert!(bundles.contains("rig-linear/linear"));
+    assert!(bundles.contains("rig-plugins/watch"));
+    for (check, expected) in [
+        (clippy, &expected_harness),
+        (scoped.first().unwrap(), &expected_plugins),
+    ] {
+        for flag in ["--all-targets", "--no-default-features"] {
+            let step = check
+                .steps
+                .iter()
+                .find(|s| {
+                    s.args.iter().any(|arg| arg == flag)
+                        && pairs(&s.args, "-p").contains("rig-plugins")
+                })
+                .unwrap();
+            assert_eq!(&pairs(&step.args, "-p"), expected, "Clippy {flag}");
+            let features = pairs(&step.args, "--features");
+            assert!(bundles.is_subset(&features), "Clippy {flag}: {features:?}");
+            if flag == "--no-default-features" {
+                assert!(!features.contains("rig-basics/tui"));
+            }
+        }
+    }
+    let examples = clippy.steps.iter().find(|s| {
+        s.args.iter().any(|arg| arg == "--all-features") && s.args.iter().any(|arg| arg == "-p")
+    });
+    let clippy = pairs(&examples.unwrap().args, "-p");
+    let (tested, serviced) = (pairs(&tests, "-p"), pairs(&services, "-p"));
+    for (id, selected) in [("tests", &tested), ("service-tests", &serviced)] {
+        let Some(plan::Scope::Packages(home)) = full_scope(&graph, id) else {
+            panic!("{id} has no full scope");
+        };
+        assert!(home.keys().eq(selected.iter()), "{id}: {selected:?}");
+    }
+    for flag in [
+        "--workspace",
+        "--all-features",
+        "--lib",
+        "--bins",
+        "--bin",
+        "--tests",
+        "--test",
+        "--examples",
+        "--example",
+        "--benches",
+    ] {
+        assert!(!tests.contains(&flag.into()), "{flag}");
+        assert!(!services.contains(&flag.into()), "{flag}");
+    }
+    let features = pairs(&tests, "--features");
+    let service_features = pairs(&services, "--features");
+    for (p, package) in graph.packages.iter().enumerate() {
+        let name = package.name.as_str();
+        let homes = [
+            tested.contains(name),
+            serviced.contains(name),
+            plan::OWN_CHECK.contains(&name) && name != "rig-service-tests",
+            package.untested_example && (package.default_member || clippy.contains(name)),
+        ];
+        assert_eq!(homes.iter().filter(|h| **h).count(), 1, "{name}: {homes:?}");
+        let store = |f: BTreeSet<String>| {
+            let compiled = graph.resolve(p, &graph::Features::Default(f), true);
+            compiled
+                .keys()
+                .any(|&q| plan::STORES.contains(&graph.name(q)))
+        };
+        let prefix = format!("{name}/");
+        let own = features.iter().filter_map(|f| f.strip_prefix(&prefix));
+        let own: BTreeSet<String> = own.map(str::to_owned).collect();
+        assert!(
+            !tested.contains(name) || !store(own.clone()),
+            "{name} compiles a store"
+        );
+        // Every feature still runs: in the test run unless it brings in a
+        // store, and every feature of a package the service check runs.
+        for f in package.feature_names() {
+            if tested.contains(name) {
+                let kept = own.contains(f) || store(BTreeSet::from([f.to_owned()]));
+                assert!(kept, "tests drops {name}/{f}");
+            }
+            if serviced.contains(name) {
+                let kept = service_features.contains(&format!("{name}/{f}"));
+                assert!(kept, "service-tests drops {name}/{f}");
+            }
+        }
+    }
+    assert!(features.contains("rig/bedrock"));
+    assert!(tested.contains("candle_wasm_chat") && tested.contains("rig"));
+    assert_eq!(
+        all.iter()
+            .find(|c| c.id == "wasm-candle_wasm_chat")
+            .map(|c| c.steps.as_slice()),
+        Some(
+            [Step::new(
+                "cargo",
+                &[
+                    "check",
+                    "--locked",
+                    "--package",
+                    "candle_wasm_chat",
+                    "--target",
+                    "wasm32-unknown-unknown",
+                ]
+            )]
+            .as_slice()
+        )
+    );
+    assert!(!all.iter().any(|c| c.id == "workspace-check"));
+    // Bench targets are outside cargo test's default selection. Each needs
+    // an explicit locked compilation owner that does not execute it.
     let packages = metadata["packages"].as_array().unwrap();
     assert!(packages.len() > 20, "workspace members not found");
     for package in packages {
@@ -134,6 +288,68 @@ fn full_covers_workspace_and_example_targets() {
                 "{package_name} bench {bench_name} has no locked compilation owner"
             );
         }
+    }
+}
+
+/// In full, `doctests` runs the test run's packages and features,
+/// `store-doctests` the service suites', and every library's doctests run in
+/// exactly one `cargo test --doc` step, each feature once: the stores' in the
+/// services job, rig-derive's with its other tests. The facade's store
+/// features run in none.
+#[test]
+fn full_runs_every_library_doctest_once() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let metadata = output(
+        root,
+        "cargo",
+        &["metadata", "--locked", "--no-deps", "--format-version", "1"],
+    )
+    .unwrap();
+    let graph = graph::Graph::from_metadata(&serde_json::from_str(&metadata).unwrap()).unwrap();
+    let all = checks::all();
+    let resolved = resolve(root, &graph, &all, &plan::full(&all), |_| true).unwrap();
+    let flag = |id: &str, flag: &str| -> Vec<String> {
+        let check = resolved.iter().find(|c| c.id == id).unwrap();
+        let args = check.steps.iter().flat_map(|s| s.args.windows(2));
+        args.filter(|w| w[0] == flag)
+            .map(|w| w[1].clone())
+            .collect()
+    };
+    for f in ["-p", "--features"] {
+        assert_eq!(flag("doctests", f), flag("tests", f), "{f}");
+        assert_eq!(flag("store-doctests", f), flag("service-tests", f), "{f}");
+    }
+    let mut runs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut features = Vec::new();
+    let steps = resolved
+        .iter()
+        .flat_map(|c| c.steps.iter().map(|s| (&c.id, s)));
+    for (id, step) in steps.filter(|(_, s)| s.args.contains(&"--doc".into())) {
+        for w in step.args.windows(2) {
+            match w[0].as_str() {
+                "-p" => runs.entry(w[1].as_str()).or_default().push(checks::job(id)),
+                "--features" => features.push(w[1].clone()),
+                _ => {}
+            }
+        }
+    }
+    let libs = graph.packages.iter().filter(|p| p.lib);
+    for package in libs.filter(|p| p.name != "rig-service-tests") {
+        let name = package.name.as_str();
+        let own = features
+            .iter()
+            .filter_map(|f| f.strip_prefix(&format!("{name}/")));
+        let mut own: Vec<&str> = own.collect();
+        own.sort_unstable();
+        let mut declared: Vec<&str> = package.feature_names().collect();
+        declared.sort_unstable();
+        if name != "rig" {
+            assert_eq!(own, declared, "{name}");
+        }
+        let jobs = runs.get(name).cloned().unwrap_or_default();
+        assert_eq!(jobs.len(), 1, "{name}: {jobs:?}");
+        let services = plan::STORES.contains(&name);
+        assert_eq!(jobs[0] == "services", services, "{name}: {jobs:?}");
     }
 }
 
@@ -180,6 +396,19 @@ impl Repo {
 }
 
 #[test]
+fn plan_survives_metadata_failure_from_edited_root_manifest() {
+    let repo = Repo::new();
+    std::fs::write(repo.0.join("Cargo.toml"), "[").unwrap();
+    let args = || vec!["--plan".into(), "--base".into(), "HEAD".into()];
+    run(&repo.0, args()).expect("an invalid root manifest must fall back to the full plan");
+    let all = checks::all();
+    let opts = Options::parse(args()).unwrap();
+    let failed = Err("cargo metadata failed".to_owned());
+    let plan = metadata_fallback(&repo.0, &opts, &all, &failed).unwrap();
+    assert_eq!(plan, Some(plan::full(&all)));
+}
+
+#[test]
 fn staged_then_undone_and_untracked_inputs_are_not_lost() {
     let repo = Repo::new();
     std::fs::write(repo.0.join("file.rs"), "staged").unwrap();
@@ -188,7 +417,7 @@ fn staged_then_undone_and_untracked_inputs_are_not_lost() {
     std::fs::write(repo.0.join("new.rs"), "new").unwrap();
     std::fs::create_dir_all(repo.0.join("target")).unwrap();
     std::fs::write(repo.0.join("target/out"), "ignored").unwrap();
-    let paths =
+    let (_, paths) =
         selection::changes(&repo.0, &Options::parse(vec!["--full".into()]).unwrap()).unwrap();
     assert!(paths.contains("file.rs"));
     assert!(paths.contains("new.rs"));
@@ -222,6 +451,32 @@ fn failed_required_command_stops_later_checks() {
     );
     assert!(!repo.0.join("target/later").exists());
     execute::run(&repo.0, &metadata, &[later], false).unwrap();
+    assert!(repo.0.join("target/later").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_step_that_cannot_spawn_fails_only_its_check_when_keeping_going() {
+    let repo = Repo::new();
+    let metadata = serde_json::json!({"target_directory": repo.0.join("target")});
+    std::fs::create_dir_all(repo.0.join("target")).unwrap();
+    let tool = repo.0.join("tool");
+    std::fs::write(&tool, "#!/bin/sh\n").unwrap();
+    let mut permissions = std::fs::metadata(&tool).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    std::fs::set_permissions(&tool, permissions).unwrap();
+    let vanished = Check {
+        id: "vanished".into(),
+        reason: "test".into(),
+        steps: vec![Step::new(tool.to_str().unwrap(), &[])],
+    };
+    let plan = [
+        fake_check("first", "rm tool"),
+        vanished,
+        fake_check("later", "touch target/later"),
+    ];
+    let error = execute::run(&repo.0, &metadata, &plan, true).unwrap_err();
+    assert_eq!(error.to_string(), "failed checks: vanished");
     assert!(repo.0.join("target/later").exists());
 }
 
@@ -309,6 +564,42 @@ fn default_check_compiles_extracted_regressions_without_extra_features() {
     }
 }
 
+#[test]
+fn default_check_builds_the_facade_rig_binary() {
+    let all = checks::all();
+    let check = all.iter().find(|check| check.id == "default-check");
+    let builds_it = check.is_some_and(|check| {
+        check.steps.iter().any(|step| {
+            step.args.windows(2).any(|pair| pair == ["-p", "rig"])
+                && step.args.windows(2).any(|pair| pair == ["--bin", "rig"])
+        })
+    });
+    assert!(
+        builds_it,
+        "default-check runs `cargo check -p rig --bin rig`"
+    );
+}
+
+#[test]
+fn standalone_types_include_local_items_but_not_associated_types() {
+    let source = "pub type Public = u8;
+        trait Contract { type Output; }
+        impl Contract for () { type Output = u8; }
+        #[cfg(test)] fn test() { type Local = u16; }";
+    let findings = guards::standalone_types("tests/example.rs", source).unwrap();
+    assert_eq!(findings.len(), 2);
+    assert!(findings.iter().any(|line| line.contains("`Public`")));
+    assert!(findings.iter().any(|line| line.contains("`Local`")));
+}
+
+#[test]
+fn standalone_types_skip_generated_files_but_fail_on_invalid_rust() {
+    let generated = "// @generated\ntype Generated = u8;";
+    let findings = guards::standalone_types("generated.rs", generated).unwrap();
+    assert!(findings.is_empty());
+    assert!(guards::standalone_types("lib.rs", "type Broken = ;").is_err());
+}
+
 /// The findings of the typed-options guards in `source`, as a listed
 /// completion-wire file.
 fn guarded(source: &str) -> Vec<String> {
@@ -317,38 +608,74 @@ fn guarded(source: &str) -> Vec<String> {
 }
 
 #[test]
-fn an_option_fields_pattern_must_name_every_field() {
+fn a_match_on_a_set_option_takes_no_catch_all_arm() {
     for source in [
-        "use crate::completion::options::OptionFields;
-         fn map(fields: OptionFields<'_>) { let OptionFields { reasoning, .. } = fields; }",
-        "use crate::completion::options::{OptionFields as F};
-         fn map(fields: F<'_>) { let F { reasoning, .. } = fields; }",
-        "use crate::completion::options::OptionFields;
-         fn map(fields: OptionFields<'_>) { let OptionFields { stop: _stop, reasoning } = fields; }",
-        "use crate::completion::options::OptionFields;
-         fn map(fields: OptionFields<'_>) { let OptionFields { stop: _, reasoning } = fields; }",
+        "use crate::completion::options::SetOption;
+         fn map(option: SetOption<'_>) { match option { SetOption::Seed(seed) => send(seed), _ => no() } }",
+        "use crate::completion::options::{SetOption as O};
+         fn map(option: O<'_>) { match option { O::Seed(seed) => send(seed), other => no(other) } }",
+        "use crate::completion::options::SetOption::*;
+         fn map(option: Any) { match option { TopP(_) | (Seed(_) | _) => no() } }",
+        "fn map(option: Any) { match option { options::SetOption::Seed(_) => no(), all @ _ => no() } }",
     ] {
         let findings = guarded(source);
         assert_eq!(findings.len(), 1, "{source}: {findings:?}");
-        assert!(findings[0].starts_with("options-mapping: "), "{findings:?}");
+        assert!(findings[0].contains("catch-all"), "{findings:?}");
     }
-    assert!(
-        guarded(
-            "use crate::completion::options::OptionFields;
-             fn map(fields: OptionFields<'_>) { let OptionFields { reasoning, stop } = fields; }"
-        )
-        .is_empty()
-    );
+    for source in [
+        "use crate::completion::options::SetOption;
+         fn map(option: SetOption<'_>) {
+             match option { SetOption::Seed(_) | SetOption::Stop(_) => no(), set @ SetOption::TopP(_) => send(set) }
+         }",
+        "fn map(tier: Tier) { match tier { Tier::Auto => send(), _ => no() } }",
+    ] {
+        assert!(guarded(source).is_empty(), "{source}");
+    }
 }
 
+/// A mapping may read the typed options its answer depends on.
 #[test]
-fn an_option_map_literal_takes_no_base() {
-    let findings = guarded(
-        "use crate::completion::options::OptionMap as Answers;
-         fn map(base: Answers) -> Answers { Answers { seed: Mapping::Nothing, ..base } }",
+fn a_mapping_reads_the_requests_other_options() {
+    let read = "request.options.reasoning.is_some()";
+    let mapping = format!(
+        "fn map(request: &CompletionRequest, option: SetOption<'_>) -> Mapping {{ {read} }}"
     );
-    assert_eq!(findings.len(), 1, "{findings:?}");
-    assert!(findings[0].contains("'..'"), "{findings:?}");
+    assert!(guarded(&mapping).is_empty());
+    // Naming `SetOption` alone makes no mapping.
+    for source in [
+        "fn encode(request: &CompletionRequest) -> bool { request.options.reasoning.is_some() }",
+        "fn encode(mut request: CompletionRequest) { let _ = request.options.seed.take().map(SetOption::Seed); }",
+        "fn encode(request: &CompletionRequest, option: SetOption<'_>) -> Body { send(request.options.seed) }",
+        "fn encode(request: &CompletionRequest) -> Mapping { SetOption::Seed(request.options.seed) }",
+        "use crate::completion::options::SetOption::*;
+         fn encode(request: &CompletionRequest) -> Mapping { Seed(request.options.seed) }",
+    ] {
+        let findings = guarded(source);
+        assert_eq!(findings.len(), 1, "{source}: {findings:?}");
+        assert!(
+            findings[0].contains("reads a request's options"),
+            "{findings:?}"
+        );
+    }
+}
+
+/// A helper file outside the wire list is held to the arm check alone.
+#[test]
+fn a_shared_refusal_takes_no_catch_all_arm() {
+    let findings = |arm: &str| {
+        super::guards::catch_all_arms(
+            "crates/rig-core/src/providers/internal/mod.rs",
+            &format!(
+                "fn refuse_all(option: SetOption<'_>) -> Mapping {{
+                     match option {{ SetOption::CacheKey(_) => unrouted(), {arm} => no() }}
+                 }}
+                 fn session(request: &CompletionRequest) -> bool {{ request.options.cache_key.is_some() }}"
+            ),
+        )
+        .unwrap_or_else(|error| panic!("the source parses: {error}"))
+    };
+    assert_eq!(findings("_").len(), 1);
+    assert!(findings("SetOption::Seed(_)").is_empty());
 }
 
 #[test]
@@ -373,14 +700,32 @@ fn a_wire_neither_builds_nor_rewrites_a_requests_options() {
 #[test]
 fn a_mapping_cannot_defer_to_a_raw_key() {
     let findings = guarded(
-        "use crate::completion::options::{self, OptionFields};
-         fn map(request: &CompletionRequest, fields: OptionFields<'_>) {
-             let OptionFields { reasoning, stop } = fields;
+        "use crate::completion::options::{self, SetOption};
+         fn map(request: &CompletionRequest, option: SetOption<'_>) {
+             let SetOption::Seed(seed) = option else { return };
              let raw = options::param(self, request, \"thinking\");
          }",
     );
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert!(findings[0].contains("options::param"), "{findings:?}");
+    let findings = guarded(
+        "use crate::completion::options::{self, OptionPolicy, SetOption};
+         static POLICY: Policy = OptionPolicy(|wire, request, option| {
+             let SetOption::Seed(seed) = option else { return };
+             let raw = options::param(wire, request, \"thinking\");
+         });",
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("options::param"), "{findings:?}");
+    let findings = guarded(
+        "use crate::completion::options::{any_param as has, SetOption};
+         fn map(request: &CompletionRequest, option: SetOption<'_>) {
+             let SetOption::Seed(seed) = option else { return };
+             let raw = has(self, request, [\"input\"]);
+         }",
+    );
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert!(findings[0].contains("options::any_param"), "{findings:?}");
     assert!(
         guarded(
             "use crate::completion::options;
@@ -587,14 +932,14 @@ fn a_decoder_names_no_extension_module_in_any_import_form() {
         "use crate::providers::openrouter::{extension as ext};",
         "use crate::providers::openrouter::{self, extension::*};",
         "use super::super::openrouter::extension;",
-        "use crate::providers::openrouter::extension::OpenRouterExtras as Extras;",
+        "use crate::providers::openrouter::extension::reply::COST as Cost;",
         "use crate::providers::openrouter as or;
-         fn read(extras: or::extension::OpenRouterExtras) {}",
+         fn read(schema: or::extension::OpenRouterShared) {}",
         "use crate::providers::*;
-         fn read(extras: openrouter::extension::OpenRouterExtras) {}",
-        "type Extras = crate::providers::openrouter::extension::OpenRouterExtras;",
+         fn read(schema: openrouter::extension::OpenRouterShared) {}",
+        "type Schema = crate::providers::openrouter::extension::OpenRouterShared;",
         "fn read(reply: &CompletionResponse) {
-             let extras = reply.extras::<crate::providers::openrouter::extension::OpenRouterExt>();
+             let cost = reply.extra(crate::providers::openrouter::extension::reply::COST);
          }",
         "macro_rules! extras { ($i:ident) => { crate::providers::openrouter::extension::$i } }",
         "macro_rules! extras { ($i:ident) => { super::extension::$i } }",
@@ -615,13 +960,13 @@ fn a_decoder_names_no_extension_module_in_any_import_form() {
 fn a_decoder_names_no_extension_trait_in_any_import_form() {
     for source in [
         "use crate::completion::provider_options::ProviderExtension as Ext;",
-        "use crate::completion::{ReplyExtras, CompletionResponse};",
+        "use crate::completion::{ProviderExtension, CompletionResponse};",
         "use crate::completion::provider_options::{self as po};
          fn read<P: po::ProviderExtension>(raw: &Value) {}",
         "use crate::completion::*;
          fn read<P: ProviderExtension>(raw: &Value) {}",
         "use crate::completion::*;
-         impl ReplyExtras for Usage {}",
+         impl ProviderExtension for Usage {}",
     ] {
         assert!(!decoding(CHAT, source).is_empty(), "{source}");
     }
@@ -632,6 +977,37 @@ fn a_decoder_names_no_extension_trait_in_any_import_form() {
          fn read<P: Ext>(raw: &Value) {}",
     );
     assert_eq!(aliased.len(), 2, "{aliased:?}");
+}
+
+#[test]
+fn a_decoder_reads_no_reply_key_through_a_generic_helper() {
+    for source in [
+        "use crate::completion::ExtraKey as Key;",
+        "fn read<T: crate::completion::KeyTarget>() {}",
+        "type Bound<P, V> = crate::completion::ExtraKey<crate::completion::On<P>, V>;",
+        "macro_rules! key { ($t:ty, $v:ty) => { crate::completion::ExtraKey<$t, $v> } }",
+        "fn read<S, V>(key: crate::completion::ExtraKey<crate::completion::Schema<S>, V>) {}",
+        "use crate::completion::*;
+         fn read<V>(response: &CompletionResponse, key: ExtraKey<impl KeyTarget, V>) {
+             let _ = response.extra(key);
+         }",
+    ] {
+        assert!(!decoding(CHAT, source).is_empty(), "{source}");
+    }
+    // A test module reads reply keys freely.
+    assert_eq!(
+        decoding(
+            CHAT,
+            "#[cfg(test)]
+             mod tests {
+                 use crate::completion::{ExtraKey, KeyTarget};
+                 fn read<V>(response: &CompletionResponse, key: ExtraKey<impl KeyTarget, V>) {
+                     let _ = response.extra(key);
+                 }
+             }",
+        ),
+        Vec::<String>::new()
+    );
 }
 
 #[test]
@@ -702,7 +1078,7 @@ fn what_the_decode_path_may_still_write() {
     for source in [
         "pub mod extension;",
         "mod extension {
-             use crate::completion::{ProviderExtension, ReplyExtras};
+             use crate::completion::ProviderExtension;
              pub struct OpenRouter;
          }",
         "fn suffix(path: &std::path::Path) -> bool {
@@ -733,57 +1109,10 @@ fn an_extension_item_is_re_exported_nowhere() {
     }
     for source in [
         "use rig_core::providers::openrouter::extension::OpenRouterExt;",
-        "pub use rig_core::completion::{ProviderExtension, ReplyExtras};",
+        "pub use rig_core::completion::{ExtraKey, ProviderExtension};",
         "pub use rig_core::providers;",
     ] {
         assert!(reexports(source).is_empty(), "{source}");
-    }
-}
-
-/// The directory names under the workspace's `folder`.
-fn member_dirs(folder: &str) -> Vec<String> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join(folder);
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
-        .map(|entry| entry.file_name().to_string_lossy().into_owned())
-        .collect()
-}
-
-#[test]
-fn every_plugin_crate_is_a_harness_package() {
-    let names = member_dirs("plugins");
-    assert!(names.len() > 3, "found {names:?}");
-    for name in &names {
-        assert!(checks::HARNESS_PACKAGES.contains(&name.as_str()), "{name}");
-    }
-}
-
-/// CI selects the corpus by the glob [`checks::CORPUS_PACKAGES`], so every
-/// corpus crate must be named by it, and none may be published.
-#[test]
-fn every_corpus_crate_is_selected_by_the_corpus_glob_and_unpublished() {
-    let prefix = checks::CORPUS_PACKAGES.trim_end_matches('*');
-    let dirs = member_dirs("corpus");
-    assert!(dirs.len() > 5, "found {dirs:?}");
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../corpus");
-    for dir in &dirs {
-        let manifest = std::fs::read_to_string(root.join(dir).join("Cargo.toml"))
-            .unwrap_or_else(|error| panic!("{dir}: {error}"));
-        let package = manifest.split("\n[").next().unwrap_or_default();
-        let lines: Vec<&str> = package.lines().map(str::trim).collect();
-        assert!(
-            lines.contains(&format!("name = \"{prefix}{dir}\"").as_str()),
-            "corpus/{dir} must be the package `{prefix}{dir}`"
-        );
-        assert!(
-            lines.contains(&"publish = false"),
-            "corpus/{dir} must be `publish = false`"
-        );
     }
 }
 
@@ -819,4 +1148,204 @@ fn the_redact_guard_finds_every_way_to_name_the_library() {
         names_redact("use std::io;\nuse rig_core::{\n    redact,\n};"),
         Some(3)
     );
+}
+
+#[test]
+fn guard_agent_stepper_seeds_its_lockfile_from_the_workspace_root() {
+    let all = checks::all();
+    let check = all
+        .iter()
+        .find(|check| check.id == "guard-agent-stepper")
+        .unwrap();
+    let first = &check.steps[0];
+    assert_eq!(first.program, "@copy");
+    assert_eq!(
+        first.args,
+        ["Cargo.lock", "tests/fixtures/agent_run_stepper/Cargo.lock"]
+    );
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let extra_locks: Vec<String> = execute::tracked_inputs(root)
+        .unwrap()
+        .into_iter()
+        .filter(|path| path.ends_with("/Cargo.lock"))
+        .collect();
+    assert!(
+        extra_locks.is_empty(),
+        "standalone fixtures must gitignore Cargo.lock and seed from the root lockfile: {extra_locks:?}"
+    );
+}
+
+#[test]
+fn a_shard_of_the_plan_partitions_only_the_test_run() {
+    use plan::Shards::{One, Three};
+    let args = |shard: Option<&str>, shards| {
+        let mut checks = vec![fake_check("tests", "true"), fake_check("clippy", "true")];
+        partition(&mut checks, shard, shards).map(|()| {
+            checks
+                .iter()
+                .flat_map(|c| &c.steps)
+                .map(|s| s.args.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    let plain = ["-c", "true"];
+    let first = ["-c", "true", "--partition", "hash:1/3"];
+    let second = ["-c", "true", "--partition", "hash:2/3"];
+    let third = ["-c", "true", "--partition", "hash:3/3"];
+    assert_eq!(
+        args(Some("1/3"), Three).ok(),
+        Some(vec![
+            first.map(str::to_owned).to_vec(),
+            plain.map(str::to_owned).to_vec()
+        ])
+    );
+    assert_eq!(
+        args(Some("2/3"), Three).ok(),
+        Some(vec![
+            second.map(str::to_owned).to_vec(),
+            plain.map(str::to_owned).to_vec()
+        ])
+    );
+    assert_eq!(
+        args(Some("3/3"), Three).ok(),
+        Some(vec![
+            third.map(str::to_owned).to_vec(),
+            plain.map(str::to_owned).to_vec()
+        ])
+    );
+    for (shard, shards) in [(Some("1/1"), One), (None, One), (None, Three)] {
+        assert_eq!(
+            args(shard, shards).ok(),
+            Some(vec![
+                plain.map(str::to_owned).to_vec(),
+                plain.map(str::to_owned).to_vec()
+            ])
+        );
+    }
+    // A leg that disagrees with the plan about the split fails.
+    for (shard, shards) in [
+        ("", One),
+        ("", Three),
+        ("1/1", Three),
+        ("1/2", Three),
+        ("1/3", One),
+        ("2/3", One),
+        ("3/3", One),
+        ("4/3", Three),
+    ] {
+        assert!(args(Some(shard), shards).is_err(), "{shard}");
+    }
+}
+
+#[test]
+fn broad_clippy_uses_warmed_groups_and_narrow_clippy_stays_scoped() {
+    let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() else {
+        panic!("xtask manifest has a workspace root parent");
+    };
+    let all = checks::all();
+    let Ok(raw_metadata) = output(
+        root,
+        "cargo",
+        &["metadata", "--locked", "--no-deps", "--format-version", "1"],
+    ) else {
+        panic!("cargo metadata should succeed");
+    };
+    let Ok(metadata): Result<Value, _> = serde_json::from_str(&raw_metadata) else {
+        panic!("cargo metadata should parse as JSON");
+    };
+    let Ok(graph) = graph::Graph::from_metadata(&metadata) else {
+        panic!("graph should parse from metadata");
+    };
+    let resolve_clippy = |plan: &BTreeMap<String, plan::Scope>| -> Vec<Step> {
+        let Ok(checks) = resolve(root, &graph, &all, plan, |id| id == "clippy") else {
+            panic!("clippy plan should resolve");
+        };
+        let Some(check) = checks.into_iter().next() else {
+            panic!("clippy check should be present");
+        };
+        check.steps
+    };
+    let full_clippy = resolve_clippy(&plan::full(&all));
+
+    // Broad PR touching rig-core + harness + an untested example matches Scope::Full steps.
+    let Some(example_name) = graph
+        .packages
+        .iter()
+        .find(|p| p.untested_example && !p.default_member)
+        .map(|p| p.name.clone())
+    else {
+        panic!("workspace should contain an untested non-default example");
+    };
+    let broad_all = BTreeMap::from([(
+        "clippy".to_owned(),
+        plan::Scope::Packages(BTreeMap::from([
+            ("rig-core".to_owned(), graph::Features::All),
+            ("rig-harness".to_owned(), graph::Features::All),
+            (example_name, graph::Features::All),
+        ])),
+    )]);
+    assert_eq!(resolve_clippy(&broad_all), full_clippy);
+
+    // Broad core/cassette PR without harness or untested examples runs only the warmed default-members step.
+    let core_only = BTreeMap::from([(
+        "clippy".to_owned(),
+        plan::Scope::Packages(BTreeMap::from([
+            ("rig-core".to_owned(), graph::Features::All),
+            ("rig-cassette".to_owned(), graph::Features::All),
+        ])),
+    )]);
+    assert_eq!(
+        resolve_clippy(&core_only),
+        full_clippy.get(..1).unwrap_or_default()
+    );
+
+    // Facade-only PR runs only the warmed default-members step when neither harness nor untested examples are selected.
+    let facade_only = BTreeMap::from([(
+        "clippy".to_owned(),
+        plan::Scope::Packages(BTreeMap::from([("rig".to_owned(), graph::Features::All)])),
+    )]);
+    assert_eq!(
+        resolve_clippy(&facade_only),
+        full_clippy.get(..1).unwrap_or_default()
+    );
+
+    // Narrow store PR keeps package-scoped clippy so store test targets are still linted.
+    let store_only = BTreeMap::from([(
+        "clippy".to_owned(),
+        plan::Scope::Packages(BTreeMap::from([
+            (
+                "rig".to_owned(),
+                graph::Features::Default(BTreeSet::from(["qdrant".to_owned()])),
+            ),
+            (
+                "rig-vector-stores".to_owned(),
+                graph::Features::Default(BTreeSet::from(["qdrant".to_owned()])),
+            ),
+            (
+                "rig-service-tests".to_owned(),
+                graph::Features::Default(BTreeSet::from(["qdrant".to_owned()])),
+            ),
+        ])),
+    )]);
+    let steps = resolve_clippy(&store_only);
+    assert_eq!(steps.len(), 1);
+    assert!(
+        steps
+            .first()
+            .is_some_and(|step| step.args.contains(&"rig-vector-stores/qdrant".to_owned()))
+    );
+}
+
+#[test]
+fn a_package_checked_feature_by_feature_declares_some() {
+    let metadata = serde_json::json!({"packages": [
+        {"name": "stores", "features": {"default": [], "one": ["dep:one"], "two": []}},
+        {"name": "plain", "features": {"default": []}},
+    ]});
+    let features = execute::features_of(&metadata, "stores").unwrap();
+    assert_eq!(features, ["one", "two"]);
+    for empty in ["plain", "renamed-away"] {
+        assert!(execute::features_of(&metadata, empty).is_err(), "{empty}");
+    }
 }

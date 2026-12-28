@@ -40,6 +40,8 @@ fn record_tool() -> rig::completion::ToolDefinition {
             "required": ["note"],
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

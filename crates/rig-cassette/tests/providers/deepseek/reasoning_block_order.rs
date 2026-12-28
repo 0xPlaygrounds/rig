@@ -38,6 +38,8 @@ fn weather_tool_definition() -> ToolDefinition {
             "required": ["city"],
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -51,6 +53,8 @@ fn air_quality_tool_definition() -> ToolDefinition {
             "required": ["city"],
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

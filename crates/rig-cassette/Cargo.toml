@@ -64,16 +64,17 @@ http = [
 bedrock = ["http", "dep:aws-smithy-eventstream", "dep:aws-smithy-types"]
 
 [dependencies]
-rig-core = { path = "../rig-core", version = "0.46.0", default-features = false }
-rig-memory = { path = "../rig-memory", version = "0.46.0", optional = true }
-rig-agent = { path = "../rig-agent", version = "0.46.0", default-features = false, optional = true }
-rig-reqwest = { path = "../rig-reqwest", version = "0.46.0", default-features = false, features = ["rustls"], optional = true }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false }
+rig-memory = { path = "../rig-memory", version = "0.48.0-rc.3", optional = true }
+rig-agent = { path = "../rig-agent", version = "0.48.0-rc.3", default-features = false, optional = true }
+rig-reqwest = { path = "../rig-reqwest", version = "0.48.0-rc.3", default-features = false, features = ["rustls"], optional = true }
 aws-smithy-eventstream = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }
 base64 = { workspace = true }
 futures = { workspace = true }
 httpdate = { workspace = true, optional = true }
+memchr = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 serde_yaml = { workspace = true, optional = true }
@@ -87,21 +88,22 @@ url = { workspace = true, optional = true }
 [dev-dependencies]
 rig = { path = "../..", default-features = false, features = [
   "agent",
-  "audio",
   "bedrock",
   "cassette",
   "derive",
-  "image",
   "reqwest",
   "rustls",
   "test-utils",
   "typesafeai",
+  "webrtc",
   "websocket",
 ] }
 rig-test-support = { path = "../../test-support/rig-test-support" }
-rig-core = { path = "../rig-core", features = ["test-utils"] }
+rig-live-fakes = { path = "../../test-support/rig-live-fakes" }
+rig-core = { path = "../rig-core", features = ["kit", "test-utils"] }
 rig-agent = { path = "../rig-agent", features = ["test-utils"] }
 rig-memory = { path = "../rig-memory", features = ["fs"] }
+rig-http = { path = "../rig-http", features = ["tungstenite-rustls"] }
 anyhow = { workspace = true }
 assert_fs = { workspace = true }
 async-stream = { workspace = true }

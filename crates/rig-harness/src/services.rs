@@ -40,9 +40,11 @@ pub struct RigHome(pub Home);
 impl RigHome {
     /// The app's home, else the one the environment names.
     pub fn of(world: &World) -> Home {
-        world
-            .get_resource::<Self>()
-            .map_or_else(Home::from_env, |home| home.0.clone())
+        Self::resolve(world.get_resource())
+    }
+
+    pub(crate) fn resolve(home: Option<&Self>) -> Home {
+        home.cloned().unwrap_or_default().0
     }
 }
 
@@ -69,6 +71,12 @@ pub struct ProjectRoot(pub PathBuf);
 impl Default for ProjectRoot {
     fn default() -> Self {
         Self(std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+    }
+}
+
+impl ProjectRoot {
+    pub(crate) fn of(world: &World) -> Self {
+        world.get_resource::<Self>().cloned().unwrap_or_default()
     }
 }
 
@@ -134,12 +142,8 @@ impl Project {
 /// The project of the app's [`ProjectRoot`].
 impl FromWorld for Project {
     fn from_world(world: &mut World) -> Self {
-        let dir = world
-            .get_resource::<ProjectRoot>()
-            .cloned()
-            .unwrap_or_default();
         Self::find(
-            &dir.0,
+            &ProjectRoot::of(world).0,
             RigHome::of(world).root(),
             std::env::home_dir().as_deref(),
         )
@@ -176,25 +180,25 @@ pub struct Processes {
 
 impl Processes {
     /// How the next process starts: the launcher set, keeping every secret
-    /// from the command.
+    /// from the command. A bare `std::process::Command` passes the secrets
+    /// on, so start every child from this. One that runs in the project
+    /// goes through the workspace's
+    /// [`spawn`](rig_tools::workspace::Workspace::spawn) with it.
     pub fn launcher(&self) -> Launcher {
-        let launcher = self
-            .launcher
+        self.launcher
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let kept: Vec<OsString> = self
-            .secrets
-            .iter()
-            .filter(|secret| !launcher.unset_env.contains(secret))
-            .cloned()
-            .collect();
-        launcher.without_env(kept)
+            .clone()
     }
 
     /// Starts every process from now on as `launcher` says, without the
     /// secrets.
-    pub fn set(&self, launcher: Launcher) {
+    pub fn set(&self, mut launcher: Launcher) {
+        for secret in self.secrets.iter() {
+            if !launcher.unset_env.contains(secret) {
+                launcher.unset_env.push(secret.clone());
+            }
+        }
         *self
             .launcher
             .write()
@@ -204,11 +208,12 @@ impl Processes {
 
 impl Default for Processes {
     fn default() -> Self {
-        let launcher = Launcher::default().without_env(env::AGENT_ONLY);
-        Self {
-            launcher: Arc::new(RwLock::new(launcher)),
+        let processes = Self {
+            launcher: Arc::default(),
             secrets: secret_variables().into(),
-        }
+        };
+        processes.set(Launcher::default().without_env(env::AGENT_ONLY));
+        processes
     }
 }
 

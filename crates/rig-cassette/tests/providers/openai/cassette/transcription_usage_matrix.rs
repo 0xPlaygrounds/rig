@@ -21,7 +21,7 @@ use serde_json::json;
 
 use super::super::support::with_openai_cassette;
 use crate::support::AUDIO_FIXTURE_PATH;
-use rig::transcription::TranscriptionRequestBuilder;
+use rig::transcription::TranscriptionRequest;
 
 fn audio() -> Vec<u8> {
     std::fs::read(AUDIO_FIXTURE_PATH).expect("audio fixture should be readable")
@@ -57,11 +57,7 @@ async fn completions_client_reports_duration_usage() {
             let response = client
                 .openai
                 .transcription(openai::WHISPER_1)
-                .call(
-                    TranscriptionRequestBuilder::new(audio())
-                        .filename(Some("audio.mp3".to_owned()))
-                        .build(),
-                )
+                .call(TranscriptionRequest::new(audio()).filename(Some("audio.mp3".to_owned())))
                 .await
                 .expect("transcription should succeed");
 
@@ -83,11 +79,7 @@ async fn completions_client_reports_token_usage() {
             let response = client
                 .openai
                 .transcription("gpt-4o-transcribe")
-                .call(
-                    TranscriptionRequestBuilder::new(audio())
-                        .filename(Some("audio.mp3".to_owned()))
-                        .build(),
-                )
+                .call(TranscriptionRequest::new(audio()).filename(Some("audio.mp3".to_owned())))
                 .await
                 .expect("transcription should succeed");
 
@@ -114,10 +106,9 @@ async fn verbose_json_still_reports_duration_usage() {
                 .openai
                 .transcription(openai::WHISPER_1)
                 .call(
-                    TranscriptionRequestBuilder::new(audio())
+                    TranscriptionRequest::new(audio())
                         .filename(Some("audio.mp3".to_owned()))
-                        .additional_params(json!({ "response_format": "verbose_json" }))
-                        .build(),
+                        .additional_params(json!({ "response_format": "verbose_json" })),
                 )
                 .await
                 .expect("transcription should succeed");
@@ -162,10 +153,9 @@ async fn rejected_request_surfaces_the_provider_body() {
                 .openai
                 .transcription(openai::WHISPER_1)
                 .call(
-                    TranscriptionRequestBuilder::new(audio())
+                    TranscriptionRequest::new(audio())
                         .filename(Some("audio.mp3".to_owned()))
-                        .additional_params(json!({ "response_format": "rig-invalid" }))
-                        .build(),
+                        .additional_params(json!({ "response_format": "rig-invalid" })),
                 )
                 .await
             else {

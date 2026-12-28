@@ -97,7 +97,7 @@ async fn rich_json_schema_reaches_gemini_unchanged() {
                 .preamble("You are a travel planner. You must use the plan_trip tool to plan trips, then confirm the booking to the user.")
                 .temperature(0.0)
                 .tool(PlanTrip)
-                .default_max_turns(3)
+                .max_turns(3)
                 .build();
 
             let mut history = Vec::<Message>::new();
@@ -163,7 +163,7 @@ mod derive_macro {
                     .preamble("You must use the macro_calculator tool for arithmetic, then report the result.")
                     .temperature(0.0)
                     .tool(MacroCalculator)
-                    .default_max_turns(3)
+                    .max_turns(3)
                     .build();
 
                 let mut history = Vec::<Message>::new();

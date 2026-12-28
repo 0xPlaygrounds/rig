@@ -42,6 +42,15 @@ fn a_null_argument_placeholder_gives_way_to_the_first_real_fragment() {
 }
 
 #[test]
+fn literal_null_text_is_text_not_a_placeholder() {
+    let part = merged(
+        json!({}),
+        &[json!({"text": "null"}), json!({"text": " hypothesis"})],
+    );
+    assert_eq!(part, json!({"text": "null hypothesis"}));
+}
+
+#[test]
 fn null_and_empty_strings_never_erase_a_value() {
     let item = merged(
         json!({"id": "call_1", "name": "lookup"}),
@@ -75,64 +84,6 @@ fn a_value_never_replaces_one_of_another_type_but_fills_a_null() {
         &[json!({"index": "zero", "extra": {"k": 1}})],
     );
     assert_eq!(item, json!({"index": 0, "extra": {"k": 1}}));
-}
-
-#[test]
-fn content_becomes_parts_once_either_side_is_a_part_array() {
-    let message = merged(
-        json!({"content": "Hel"}),
-        &[
-            json!({"content": [{"type": "text", "text": "lo"}]}),
-            json!({"content": [{"type": "image_url", "image_url": {"url": "u"}}]}),
-            json!({"content": "!"}),
-        ],
-    );
-    assert_eq!(
-        message,
-        json!({"content": [
-            {"type": "text", "text": "Hello"},
-            {"type": "image_url", "image_url": {"url": "u"}},
-            {"type": "text", "text": "!"},
-        ]})
-    );
-}
-
-#[test]
-fn empty_or_non_text_content_adds_no_part() {
-    let message = merged(
-        json!({"content": ""}),
-        &[
-            json!({"content": [{"type": "text", "text": "a"}]}),
-            json!({"content": [7]}),
-        ],
-    );
-    // A part that is not an object is kept as it came, after the text.
-    assert_eq!(
-        message,
-        json!({"content": [{"type": "text", "text": "a"}, 7]})
-    );
-    let message = merged(json!({"content": 3}), &[json!({"content": []})]);
-    assert_eq!(message, json!({"content": []}));
-}
-
-#[test]
-fn thinking_parts_continue_the_last_thinking_part() {
-    let message = merged(
-        json!({"content": [{"type": "thinking", "thinking": [{"type": "text", "text": "a"}]}]}),
-        &[json!({"content": [
-            {"type": "thinking", "thinking": [{"type": "text", "text": "b"}], "signature": "s"},
-            {"type": "untyped"},
-            {"no": "type"},
-        ]})],
-    );
-    assert_eq!(
-        message,
-        json!({"content": [
-            {"type": "thinking", "thinking": [{"type": "text", "text": "ab"}], "signature": "s"},
-            {"type": "untyped"},
-            {"no": "type"},
-        ]})
-    );
 }
 
 #[test]

@@ -18,17 +18,21 @@ use std::{
     time::Duration,
 };
 
-use rig_agent::handlers::{Handlers, ModelHandle, ToolHandle};
+use rig_agent::handlers::{Handle, Handlers};
 use rig_agent::{
     AgentBuilder,
-    run::{AgentRun, AgentRunStep, ModelTurn, PendingToolCall, RunSpec, prepare_request},
+    run::{
+        AgentRun, AgentRunStep, ModelTurn, PendingToolCall, PreparedRequest, RunSpec,
+        prepare_request,
+    },
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder, EffectLogReplayer};
+use rig_core::Model;
 use rig_core::{
     completion::CompletionRequest,
-    effect::EffectFamily,
-    test_utils::{MockCompletionModel, MockTurn},
+    effect::{EffectFamily, ToolCallRequest},
+    test_utils::{MockRuntime, MockScript, MockTurn},
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -93,8 +97,8 @@ fn tool_call_turn(id: &str, tag: &str) -> MockTurn {
 }
 
 /// Three turns: tool, tool, then the answer.
-fn script() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn script() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         tool_call_turn("tc-1", "first"),
         tool_call_turn("tc-2", "second"),
         MockTurn::text("done"),
@@ -102,8 +106,8 @@ fn script() -> MockCompletionModel {
 }
 
 /// Two turns: two tool calls at once, then the answer.
-fn two_calls_script() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn two_calls_script() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::from_contents([
             rig_core::message::AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
                 "tc-1",
@@ -134,7 +138,7 @@ struct Scenario {
 }
 
 impl Scenario {
-    fn model(self) -> MockCompletionModel {
+    fn model(self) -> Model<MockScript, MockRuntime> {
         if self.two_calls {
             two_calls_script()
         } else {
@@ -173,13 +177,13 @@ async fn drive_until_tool(scenario: Scenario, tools_before_stop: usize) -> (Agen
     let agent = scenario.builder().record_to(recorder.clone()).build();
     let model_key = agent.model_key().clone();
     let handlers = agent.handlers().clone();
-    let model: ModelHandle = handlers.bind(&model_key).expect("the model");
+    let model: Handle<CompletionRequest> = handlers.bind(&model_key).expect("the model");
     let tool_key = handlers
         .keys()
         .into_iter()
         .find(|key| key.as_str().contains("/tool:tag#"))
         .expect("the tool is published");
-    let tool: ToolHandle = handlers.handle(&tool_key).expect("the tool");
+    let tool: Handle<ToolCallRequest> = handlers.handle(&tool_key).expect("the tool");
     let catalog = agent.tool_server_handle().snapshot();
 
     let spec = RunSpec {
@@ -195,27 +199,22 @@ async fn drive_until_tool(scenario: Scenario, tools_before_stop: usize) -> (Agen
                 history,
                 turn,
             } => {
-                let prepared = prepare_request(
+                let PreparedRequest {
+                    request, policy, ..
+                } = prepare_request(
                     &spec,
                     &model.capabilities(),
+                    prompt,
                     &history,
-                    catalog.definitions().to_vec(),
+                    catalog.definitions(),
                     run.output_tool_name(),
                     None,
                 )
                 .expect("prepared");
-                run.advertise_tools(turn, prepared.tools.clone());
-                let policy = prepared.policy.clone();
-                let request = prepared.apply(CompletionRequest::new(prompt));
+                run.advertise_tools(turn, request.tools.clone());
                 let response = within(model.call(request)).await.expect("the model");
-                run.model_response(ModelTurn::new(
-                    response.head(),
-                    response.choice,
-                    response.usage,
-                    policy,
-                    response.raw,
-                ))
-                .expect("a model turn");
+                run.model_response(ModelTurn::from_response(response, policy))
+                    .expect("a model turn");
             }
             AgentRunStep::CallTools { calls } => {
                 if tools_done == tools_before_stop {
@@ -291,7 +290,7 @@ async fn resumes_identically(scenario: Scenario, tools_before_stop: usize) {
     let resumed_agent = AgentBuilder::over_handlers(handlers.clone(), OWNER, model_key)
         .tool_server_handle({
             let server = rig_agent::tool::server::ToolServer::new().run();
-            server.add_registered_tool(
+            server.add_tool(
                 rig_agent::tool::RegisteredTool::from_handler(tool_replayer)
                     .expect("a tool-family replayer"),
             );
@@ -379,12 +378,12 @@ impl rig_agent::agent::AgentHook for PatchesTag {
     ) -> rig_agent::agent::DispatchAction {
         match event.kind {
             rig_core::effect::EffectKind::ToolCall { name, .. } if name == "tag" => {
-                rig_agent::agent::DispatchAction::patch(rig_core::effect::EffectKind::ToolCall {
+                rig_agent::agent::DispatchAction::Patch(rig_core::effect::EffectKind::ToolCall {
                     name: name.clone(),
                     args: json!({"tag": "patched"}).to_string(),
                 })
             }
-            _ => rig_agent::agent::DispatchAction::proceed(),
+            _ => rig_agent::agent::DispatchAction::Proceed,
         }
     }
 }
@@ -440,7 +439,7 @@ async fn a_hooks_decision_is_program_not_record() {
             let mut builder = AgentBuilder::over_handlers(handlers.clone(), OWNER, model_key)
                 .tool_server_handle({
                     let server = rig_agent::tool::server::ToolServer::new().run();
-                    server.add_registered_tool(
+                    server.add_tool(
                         rig_agent::tool::RegisteredTool::from_handler(tool_replayer).expect("tool"),
                     );
                     server
@@ -473,8 +472,6 @@ async fn a_hooks_decision_is_program_not_record() {
 struct Echo;
 
 impl rig_core::serve::Serve for Echo {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: "echo".into(),

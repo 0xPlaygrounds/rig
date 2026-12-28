@@ -1,31 +1,18 @@
 //! Venice prompt-caching cassette suite.
-//!
-//! Rig normalizes `Usage::cached_input_tokens` for this provider, and the three-turn probe makes
-//! the provider's actual caching behavior observable, including the possibility that it does
-//! not cache at all. Venice also takes an explicit `prompt_cache_key`, carried through
-//! `additional_params`, which these cells pin on the wire.
 
 use rig::providers::openai::wire::VENICE;
 use rig::providers::venice;
 use rig_test_support::cassette_models::OpenAiModels;
 
-use crate::cache_conformance::{
-    CacheProbe, CacheSupport, assert_breakpoints_match_support, assert_cache_conformance,
-    assert_cache_key_stable, assert_prefix_stable, report_and_assert_live, run_cache_probe,
-    run_cache_probe_streaming,
-};
-
 use super::super::support::with_venice_cassette;
-
-pub(super) const CACHE_MODEL: &str = venice::QWEN3_5_9B;
-
-/// Venice with the explicit `prompt_cache_key` rig can send.
-const VENICE_KEYED_SUPPORT: CacheSupport = CacheSupport {
-    cache_key_field: Some("prompt_cache_key"),
-    ..VENICE_CACHE_SUPPORT
+use crate::cache_conformance::{CacheProbe, CacheSupport, assert_cache_key_stable};
+use crate::smoke_suites::{
+    CacheExpect, assert_cache_prefix, run_cache_live_economics, run_cache_probe_blocking,
+    run_cache_probe_stream,
 };
 
-pub(super) const VENICE_CACHE_SUPPORT: CacheSupport = CacheSupport {
+const CACHE_MODEL: &str = venice::QWEN3_5_9B;
+const SUPPORT: CacheSupport = CacheSupport {
     provider: "venice",
     explicit_breakpoints: false,
     reports_writes: false,
@@ -33,92 +20,76 @@ pub(super) const VENICE_CACHE_SUPPORT: CacheSupport = CacheSupport {
     cache_key_field: None,
     hit_ratio_floor: 0.80,
 };
+const KEYED_SUPPORT: CacheSupport = CacheSupport {
+    cache_key_field: Some("prompt_cache_key"),
+    ..SUPPORT
+};
 
-/// Room for a reasoning model to finish thinking and answer in text, so
-/// each turn's reply goes back and the next request extends it.
-const ANSWERING_MAX_TOKENS: u64 = 1024;
-
-pub(super) fn probe() -> CacheProbe {
+fn probe() -> CacheProbe {
     CacheProbe::new("venice prompt caching")
 }
 
 #[tokio::test]
 #[ignore = "stale cassette: its request predates the rebuilt Chat history, and Venice cached none of a byte-identical second turn in all three re-record attempts"]
 async fn blocking_probe_hits_and_keeps_hitting_as_the_prefix_grows() {
-    const SCENARIO: &str = "prompt_caching/blocking_probe";
-
-    with_venice_cassette("prompt_caching/blocking_probe", |client| async move {
-        let model = client.completion(CACHE_MODEL);
-        let observation = run_cache_probe(model, &probe()).await;
-        assert_cache_conformance(&observation, &VENICE_CACHE_SUPPORT, "blocking probe");
+    with_venice_cassette("prompt_caching/blocking_probe", |c| async move {
+        run_cache_probe_blocking(
+            c.completion(CACHE_MODEL),
+            &probe(),
+            &SUPPORT,
+            CacheExpect::Conformance,
+            "blocking probe",
+        )
+        .await;
     })
     .await;
-
-    assert_prefix_stable("venice", SCENARIO);
-    assert_breakpoints_match_support("venice", SCENARIO, &VENICE_CACHE_SUPPORT);
+    assert_cache_prefix("venice", "prompt_caching/blocking_probe", Some(&SUPPORT));
 }
 
 #[tokio::test]
 async fn streaming_probe_survives_the_streaming_accumulator() {
-    const SCENARIO: &str = "prompt_caching/streaming_probe";
-
-    with_venice_cassette("prompt_caching/streaming_probe", |client| async move {
-        let model = client.completion(CACHE_MODEL);
-        let observation = run_cache_probe_streaming(model, &probe()).await;
-        assert_cache_conformance(&observation, &VENICE_CACHE_SUPPORT, "streaming probe");
+    with_venice_cassette("prompt_caching/streaming_probe", |c| async move {
+        run_cache_probe_stream(
+            c.completion(CACHE_MODEL),
+            &probe(),
+            &SUPPORT,
+            CacheExpect::Conformance,
+            "streaming probe",
+        )
+        .await;
     })
     .await;
-
-    assert_prefix_stable("venice", SCENARIO);
-    assert_breakpoints_match_support("venice", SCENARIO, &VENICE_CACHE_SUPPORT);
+    assert_cache_prefix("venice", "prompt_caching/streaming_probe", Some(&SUPPORT));
 }
 
-/// Venice's `prompt_cache_key` must reach the wire and stay identical across turns.
-///
-/// The field is Venice's own request extension, reaching the wire through
-/// `additional_params`, and nothing pinned it on the wire before this cell. A
-/// key that changes between turns partitions the
-/// cache and guarantees a miss, which is indistinguishable from "caching is off"
-/// in the usage numbers alone — so it is asserted against the recorded request
-/// bodies rather than the response.
 #[tokio::test]
 async fn prompt_cache_key_reaches_the_wire_and_is_stable() {
-    const SCENARIO: &str = "prompt_caching/cache_key_stable";
-
-    with_venice_cassette("prompt_caching/cache_key_stable", |client| async move {
-        let model = client.completion(CACHE_MODEL);
+    with_venice_cassette("prompt_caching/cache_key_stable", |c| async move {
         let probe = CacheProbe {
-            max_tokens: ANSWERING_MAX_TOKENS,
+            max_tokens: 1024,
             ..probe()
         }
-        .with_provider_options(
-            rig::completion::ProviderOptions::new().set(
-                rig::providers::venice::extension::VeniceOptions::new()
-                    .prompt_cache_key("rig-cache-conformance-venice"),
-            ),
-        );
-        let observation = run_cache_probe(model, &probe).await;
-        assert_cache_conformance(&observation, &VENICE_KEYED_SUPPORT, "keyed probe");
+        .with_provider_options(rig::completion::ProviderOptions::new().set(
+            rig::providers::venice::extension::PROMPT_CACHE_KEY,
+            "rig-cache-conformance-venice",
+        ));
+        run_cache_probe_blocking(
+            c.completion(CACHE_MODEL),
+            &probe,
+            &KEYED_SUPPORT,
+            CacheExpect::Conformance,
+            "keyed probe",
+        )
+        .await;
     })
     .await;
-
-    assert_prefix_stable("venice", SCENARIO);
-    assert_breakpoints_match_support("venice", SCENARIO, &VENICE_CACHE_SUPPORT);
-    assert_cache_key_stable("venice", SCENARIO, &VENICE_KEYED_SUPPORT);
+    assert_cache_prefix("venice", "prompt_caching/cache_key_stable", Some(&SUPPORT));
+    assert_cache_key_stable("venice", "prompt_caching/cache_key_stable", &KEYED_SUPPORT);
 }
 
-/// Live economics: run the same probe against the real API.
-///
-/// A cassette pins what venice did at record time. Only a live run catches
-/// venice changing its cache semantics under us — a shorter TTL, a higher
-/// minimum, a different block granularity — which is exactly the kind of change
-/// that costs money silently. `#[ignore]`d so it never runs in the key-free
-/// gate; run it with `--ignored` and a key present.
 #[tokio::test]
 #[ignore = "requires VENICE_API_KEY and spends real tokens"]
 async fn live_cache_economics() {
     let client = OpenAiModels::from_env_for(&VENICE).expect("VENICE_API_KEY");
-    let model = client.completion(CACHE_MODEL);
-    let observation = run_cache_probe(model, &probe()).await;
-    report_and_assert_live(&observation, &VENICE_CACHE_SUPPORT, "live_cache_economics");
+    run_cache_live_economics(client.completion(CACHE_MODEL), &probe(), &SUPPORT).await;
 }

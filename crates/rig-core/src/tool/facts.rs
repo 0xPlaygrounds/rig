@@ -56,8 +56,18 @@ pub struct ContentHash(pub String);
 /// ```
 pub fn content_hash(bytes: &[u8]) -> ContentHash {
     use sha2::Digest as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = sha2::Sha256::digest(bytes);
-    ContentHash(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let hi = usize::from(byte >> 4);
+        let lo = usize::from(byte & 0x0f);
+        if let (Some(&h), Some(&l)) = (HEX.get(hi), HEX.get(lo)) {
+            out.push(char::from(h));
+            out.push(char::from(l));
+        }
+    }
+    ContentHash(out)
 }
 
 /// The files a tool call read, in the order it read them, each once: a
@@ -134,7 +144,9 @@ impl LinesShown {
     }
 }
 
-/// The files a tool call changed, in the order it changed them.
+/// The files a tool call changed, in the order it changed them. The file
+/// tools publish it for what they write. A tool that does not publish it,
+/// such as `shell`, says nothing about the files it changed.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct FilesChanged(pub Vec<FileChange>);
@@ -208,11 +220,9 @@ pub struct FileState {
 impl FileState {
     /// A file that held `bytes`, read whole.
     pub fn of(bytes: &[u8]) -> Self {
-        let breaks = bytes.iter().filter(|byte| **byte == b'\n').count();
-        let unended = !bytes.is_empty() && !bytes.ends_with(b"\n");
         Self {
             bytes: bytes.len() as u64,
-            lines: Some(breaks + usize::from(unended)),
+            lines: Some(bytes.split_inclusive(|byte| *byte == b'\n').count()),
             hash: Some(content_hash(bytes)),
         }
     }
@@ -228,25 +238,10 @@ impl FileState {
 }
 
 impl FileChange {
-    /// `path` was created with `lines` lines.
-    pub fn created(path: impl Into<String>, lines: usize) -> Self {
+    fn new(path: impl Into<String>, kind: ChangeKind, added: usize, removed: usize) -> Self {
         Self {
             path: path.into(),
-            kind: ChangeKind::Created,
-            added: lines,
-            removed: 0,
-            hunks: Vec::new(),
-            before_text: None,
-            before: None,
-            after: None,
-        }
-    }
-
-    /// `path` was changed: `added` lines added and `removed` removed.
-    pub fn modified(path: impl Into<String>, added: usize, removed: usize) -> Self {
-        Self {
-            path: path.into(),
-            kind: ChangeKind::Modified,
+            kind,
             added,
             removed,
             hunks: Vec::new(),
@@ -256,18 +251,19 @@ impl FileChange {
         }
     }
 
+    /// `path` was created with `lines` lines.
+    pub fn created(path: impl Into<String>, lines: usize) -> Self {
+        Self::new(path, ChangeKind::Created, lines, 0)
+    }
+
+    /// `path` was changed: `added` lines added and `removed` removed.
+    pub fn modified(path: impl Into<String>, added: usize, removed: usize) -> Self {
+        Self::new(path, ChangeKind::Modified, added, removed)
+    }
+
     /// `path`, which had `lines` lines, was deleted.
     pub fn deleted(path: impl Into<String>, lines: usize) -> Self {
-        Self {
-            path: path.into(),
-            kind: ChangeKind::Deleted,
-            added: 0,
-            removed: lines,
-            hunks: Vec::new(),
-            before_text: None,
-            before: None,
-            after: None,
-        }
+        Self::new(path, ChangeKind::Deleted, 0, lines)
     }
 
     /// This change, made by `hunks`.
@@ -360,11 +356,7 @@ impl FileChange {
             ChangeKind::Created => "",
             ChangeKind::Modified => self.before_text.as_deref()?,
         };
-        let lines = self.hunks.iter().flat_map(|hunk| &hunk.lines);
-        let counted = |sign| lines.clone().filter(|line| line.sign() == sign).count();
-        if (counted('+'), counted('-')) != (self.added, self.removed) {
-            return None;
-        }
+        let (mut added, mut removed) = (self.added, self.removed);
         let mut old = text_lines(before);
         let mut next = 1;
         let mut out = String::with_capacity(before.len());
@@ -375,6 +367,7 @@ impl FileChange {
             }
             for line in &hunk.lines {
                 if let HunkLine::Added(text) = line {
+                    added = added.checked_sub(1)?;
                     out.push_str(text);
                     continue;
                 }
@@ -384,8 +377,13 @@ impl FileChange {
                 next += 1;
                 if let HunkLine::Same(text) = line {
                     out.push_str(text);
+                } else {
+                    removed = removed.checked_sub(1)?;
                 }
             }
+        }
+        if added != 0 || removed != 0 {
+            return None;
         }
         out.extend(old);
         Some(out)
@@ -395,7 +393,10 @@ impl FileChange {
     /// after it.
     pub fn changed_lines(&self) -> impl Iterator<Item = usize> + '_ {
         self.hunks.iter().flat_map(|hunk| {
-            let new = hunk.lines.iter().filter(|line| line.sign() != '-');
+            let new = hunk
+                .lines
+                .iter()
+                .filter(|line| !matches!(line, HunkLine::Removed(_)));
             new.zip(hunk.new.start..)
                 .filter_map(|(line, at)| matches!(line, HunkLine::Added(_)).then_some(at))
         })
@@ -492,15 +493,20 @@ impl From<HunkLine> for String {
     }
 }
 
-impl TryFrom<String> for HunkLine {
-    type Error = String;
+/// This line starts with no sign, so it is no [`HunkLine`].
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a hunk line starts with ' ', '-' or '+': {0:?}")]
+pub struct UnsignedLine(pub String);
 
-    fn try_from(mut line: String) -> Result<Self, Self::Error> {
+impl TryFrom<String> for HunkLine {
+    type Error = UnsignedLine;
+
+    fn try_from(mut line: String) -> Result<Self, UnsignedLine> {
         let make = match line.chars().next() {
             Some(' ') => Self::Same,
             Some('-') => Self::Removed,
             Some('+') => Self::Added,
-            _ => return Err(format!("a hunk line starts with ' ', '-' or '+': {line:?}")),
+            _ => return Err(UnsignedLine(line)),
         };
         line.remove(0);
         Ok(make(line))

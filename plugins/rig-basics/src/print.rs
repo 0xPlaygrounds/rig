@@ -12,7 +12,8 @@
 //! the agent exits, after its session log, with why the run failed as its
 //! `error`, and nothing is written after it. Without `-p` it is
 //! long-lived: each line on stdin is a request, answered by a `reply`
-//! line, and the end of stdin ends the agent at once. Nobody answers a
+//! line, and the end of stdin ends the agent at once, or once its start
+//! is over, so a run that cannot start still says why. Nobody answers a
 //! one-shot run's questions: each is refused, with why, unless
 //! `--answer=ID[,ID…]` ([`ANSWER`]) gives choices to answer with. A
 //! long-lived run is an [`Answerer`]: a question is an `ask` event, and
@@ -20,12 +21,13 @@
 //!
 //! [`AppHeadlessExt::run_headless`] is the run loop of both, and of any
 //! front nobody sits at. It sends the prompt to the main agent once it has
-//! a model (`--model`, else its restored session's, else the first one
-//! reachable; a `/command` needs none) and exits once no agent works, so
-//! the subagents it started have answered. A plugin that sends the agent
-//! work over time, such as a file watch, keeps the run going with a
-//! [`KeepRunning`] entity, and one whose tools come in the background holds
-//! the start until they are in with a [`Starting`] entity. A kept run may
+//! a model (`--model`, else its restored session's, else the saved
+//! default, else the [`FirstPick`]; a `/command` needs none) and exits
+//! once no agent works, so the subagents it started have answered. A
+//! plugin that sends the agent work over time, such as a file watch, keeps
+//! the run going with a [`KeepRunning`] entity, and one whose tools come in
+//! the background holds the start until they are in with a [`Starting`]
+//! entity. A kept run may
 //! start without a prompt, and so may one whose restored session has a turn
 //! a plugin carries on (`CarryOn`, `rig -r <id> -p`): that turn's answer is
 //! the run's. A turn an exit or a crash cut short is stopped, not finished,
@@ -44,25 +46,27 @@
 use std::collections::HashSet;
 use std::io::{IsTerminal, Read};
 use std::sync::mpsc::RecvTimeoutError;
+use std::thread::Builder;
 
 use async_channel::Receiver;
 use bevy_ecs::message::{MessageCursor, Messages};
 use bevy_ecs::system::SystemParam;
 use ratatui_core::style::Style;
 use rig_core::json_utils::remove_preserving_order;
+use rig_ecs::turn::BackgroundWork;
 use rig_ecs::{Persist, StartupSystems, StopTurnsOnExit, WriteLogs};
 use rig_harness::harness_protocol::REFUSED_EXIT_CODE;
 use rig_harness::host::launcher::Refused;
 use rig_harness::host::pipes::{self, Stream, TooLarge, Writer};
 use rig_harness::prelude::*;
 use rig_harness::rig_core::tool::feedback::not_finished;
-use rig_harness::run::{RunExitSystems, RunPlugin, RunStartSystems};
+use rig_harness::run::{RunExitSystems, RunPlugin};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use self::terminal::Terminal;
-use crate::models::FirstPick;
-use crate::telemetry::usage::{SessionUsage, Spent, StoppedUsage, TurnUsage, UnknownSpend};
+use crate::models::{FirstPick, FirstPickPlugin};
+use crate::telemetry::usage::{SessionUsage, Spent, StoppedUsage, TurnUsage};
 
 /// `--print`'s name as a front.
 pub const FRONT: &str = "print";
@@ -79,6 +83,11 @@ pub const ANSWER: &str = "answer";
 
 /// The version of the JSON lines, `v` on every line both ways.
 pub const VERSION: u64 = 3;
+
+/// The print front has a nonblank initial prompt, after reading any piped input.
+/// Available at startup so another source of prompts can avoid delivering it again.
+#[derive(Resource)]
+pub struct InitialPrompt;
 
 /// What a print run writes to stdout after the answer, such as a todo
 /// list: spawn one and keep its `text` current. Sections follow the
@@ -135,33 +144,14 @@ impl Plugin for PrintPlugin {
         let json = "Write the run as JSON lines; without -p, read requests as JSON lines on \
                     stdin (rig help-agents)";
         let answer = "Answer the questions of a -p run with these choices";
-        if !app.is_plugin_added::<RunPlugin>() {
-            app.add_plugins(RunPlugin);
-        }
+        app.ensure_plugin(RunPlugin);
+        app.ensure_plugin(FirstPickPlugin);
         app.add_front(Front::new(FRONT).headless())
             .add_front(Front::new(JSON).on_flag(JSON, json))
             .add_flag(Flag::new(ANSWER, answer).value("ID[,ID…]"));
     }
 
     fn finish(&self, app: &mut App) {
-        let invoked = app.world().get_resource::<Invoked>().cloned();
-        let list = |name| -> Vec<String> {
-            let list = invoked
-                .as_ref()
-                .and_then(|invoked| invoked.flag_value(name));
-            let items = list.unwrap_or_default().split(',').map(str::trim);
-            items
-                .filter(|item| !item.is_empty())
-                .map(str::to_owned)
-                .collect()
-        };
-        let answers = list(ANSWER);
-        app.add_systems(
-            AgentPass,
-            hold_calls
-                .in_set(Stage::Gate)
-                .run_if(resource_exists::<HoldCalls>),
-        );
         let json = app.runs_front(JSON);
         if !json && !app.runs_front(FRONT) {
             return;
@@ -170,79 +160,99 @@ impl Plugin for PrintPlugin {
         if !json || !app.world().contains_resource::<JsonOut>() {
             app.init_resource::<ExitWhenUnread>();
         }
-        let unread = app
-            .world()
-            .get_resource::<ExitWhenUnread>()
-            .map(|unread| unread.0);
-        let prompt = invoked.and_then(|invoked| invoked.args.print);
+        let invoked = app.world().get_resource::<Invoked>();
+        let prompt = invoked.and_then(|invoked| invoked.args.print.clone());
         if json {
             if !app.world().contains_resource::<JsonOut>() {
                 let writer = front_writer(app.world());
                 app.insert_resource(JsonOut::to(writer));
             }
-            app.add_observer(turn_started)
-                .add_observer(started)
-                .add_observer(settled)
-                .add_observer(spent)
-                .add_observer(json_ended)
-                .add_systems(
-                    Startup,
-                    ready
-                        .run_if(resource_exists::<SessionRestored>)
-                        .after(StartupSystems::FirstAgent)
-                        .before(StartupSystems::Reconcile),
-                )
-                .init_resource::<LinesRead>()
-                .add_systems(PostUpdate, flush)
-                .add_systems(
-                    Last,
-                    note_cut_off
-                        .after(RunExitSystems)
-                        .before(StopTurnsOnExit)
-                        .in_set(OnAppExitSystems)
-                        .run_if(on_message::<AppExit>),
-                )
-                .add_systems(
-                    Persist,
-                    (json_exit, finish_json)
-                        .chain()
-                        .after(WriteLogs)
-                        .run_if(on_message::<AppExit>),
-                );
+            app.add_observer(
+                |turn: On<Add<TurnOf>>, turns: Query<&TurnOf>, mut out: Out| {
+                    if let Ok(&TurnOf(agent)) = turns.get(turn.entity) {
+                        out.emit(Some(agent), "turn_start", json!({}));
+                    }
+                },
+            )
+            .add_observer(started)
+            .add_observer(settled)
+            .add_observer(spent)
+            .add_observer(|ended: On<HeadlessEnded>, mut out: ResMut<JsonOut>| {
+                out.ended = Some(ended.event().clone());
+            })
+            .add_systems(
+                Startup,
+                ready
+                    .run_if(resource_exists::<SessionRestored>)
+                    .after(StartupSystems::FirstAgent)
+                    .before(StartupSystems::Reconcile),
+            )
+            .init_resource::<LinesRead>()
+            .add_systems(PostUpdate, flush)
+            .add_systems(
+                Last,
+                note_cut_off
+                    .after(RunExitSystems)
+                    .before(StopTurnsOnExit)
+                    .in_set(OnAppExitSystems)
+                    .run_if(on_message::<AppExit>),
+            )
+            .add_systems(
+                Persist,
+                (json_exit, |out: Res<JsonOut>| out.out.finish())
+                    .chain()
+                    .after(WriteLogs)
+                    .run_if(on_message::<AppExit>),
+            );
             if prompt.is_some() {
                 app.world_mut().resource_mut::<JsonOut>().one_shot = true;
             }
         } else {
-            let command = prompt.as_deref().unwrap_or_default().trim_start();
+            let command = prompt
+                .as_ref()
+                .is_some_and(|text| Incoming::new(text, DeliveryMode::Steer).command().is_some());
             if !app.world().contains_resource::<Printed>() {
                 let writer = front_writer(app.world());
                 let out = Terminal::of(&std::io::stdout());
                 let err = Terminal::of(&std::io::stderr());
                 app.insert_resource(Printed::by(writer, out, err));
             }
-            if (app.world().get_resource::<Printed>()).is_some_and(|printed| printed.err.is_some())
-            {
+            if app.world().resource::<Printed>().err.is_some() {
                 app.init_resource::<Narrated>()
-                    .add_systems(PostUpdate, read_narration)
+                    .add_systems(PostUpdate, |mut narration: Narration| narration.read())
                     .add_observer(print_call)
-                    .add_observer(end_narration);
+                    .add_observer(|ended: On<HeadlessTurnEnded>, mut narration: Narration| {
+                        if Some(ended.agent) == main_agent(&narration.primary) {
+                            narration.take();
+                        }
+                    });
             }
             app.add_systems(
                 Update,
                 (
                     // Before the run can end on what they say, so its
                     // why knows them.
-                    print_notices(command.starts_with('/'))
-                        .after(AgentLoop)
-                        .before(drive),
+                    print_notices(command).after(AgentLoop).before(drive),
                     print_progress,
                 ),
             )
-            .add_observer(print_answer)
+            .add_observer(
+                |ended: On<HeadlessTurnEnded>, mut printed: ResMut<Printed>| {
+                    let block = output(ended.answer.as_deref(), [], printed.out.as_ref());
+                    printed.print(block);
+                },
+            )
             .add_observer(print_ended)
             .add_systems(
                 Persist,
-                (print_interrupted, finish_printed)
+                (
+                    |reason: Option<Res<ExitReason>>, mut printed: ResMut<Printed>| {
+                        if reason.as_deref() == Some(&ExitReason::Signal) {
+                            printed.error("the run was interrupted");
+                        }
+                    },
+                    |printed: Res<Printed>| printed.writer.finish(),
+                )
                     .chain()
                     .after(WriteLogs)
                     .run_if(on_message::<AppExit>),
@@ -273,29 +283,27 @@ impl Plugin for PrintPlugin {
                 .run_headless(None);
             return;
         }
-        let prompt = prompt.unwrap_or_default();
+        let answers: Vec<_> = app
+            .world()
+            .get_resource::<Invoked>()
+            .and_then(|invoked| invoked.flag_value(ANSWER))
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect();
         if !answers.is_empty() {
             app.world_mut().spawn(Answerer::default());
         }
-        // Read before the first frame, so no work starts before the
-        // prompt is known; a signal, the launcher's death or a reader of
-        // stdout gone ends the wait, and the first frame exits.
-        let signalled = signals::interruption(app.world());
-        let interrupted = move || signalled() || unread.is_some_and(|unread| unread());
-        let piped = app.world_mut().remove_resource::<PipedIn>();
-        // Refused input holds the run as an interrupted one is held: the
-        // refusal ends it with code 2 after the first frame. A run refused
-        // already, such as for its settings, reads nothing.
-        let prompt = match app.world().contains_resource::<Refused>() {
-            true => None,
-            false => full_prompt(&prompt, piped, interrupted).unwrap_or_else(|refused| {
-                app.refuse_run(format!("stdin: {refused}"));
-                None
-            }),
-        };
+        // Refusal and interruption both hold calls until the first frame exits.
+        let prompt = full_prompt(app, prompt.unwrap_or_default()).unwrap_or_else(|refused| {
+            app.refuse_run(format!("stdin: {refused}"));
+            None
+        });
         let interrupted = prompt.is_none();
         if interrupted {
-            app.insert_resource(HoldCalls);
+            app.add_systems(AgentPass, hold_calls.in_set(Stage::Gate));
         }
         app.insert_resource(Answers(answers))
             .configure_sets(
@@ -303,32 +311,21 @@ impl Plugin for PrintPlugin {
                 PrintSystems.in_set(Stage::Gate).after(AskSystems),
             )
             .add_systems(AgentPass, answer.in_set(PrintSystems))
-            .run_headless(Some(prompt.unwrap_or_default()));
-        if let Some(mut run) = app.world_mut().get_resource_mut::<Run>() {
-            run.interrupted = interrupted;
-            run.unread = unread;
+            .run_headless(prompt);
+        let unread = app
+            .world()
+            .get_resource::<ExitWhenUnread>()
+            .map(|unread| unread.0);
+        let mut run = app.world_mut().resource_mut::<Run>();
+        run.interrupted = interrupted;
+        run.unread = unread;
+        if run.prompt.is_some() {
+            app.insert_resource(InitialPrompt);
         }
     }
 }
 
-/// Takes the end of the start ([`RunStart`]): the agent loop runs from the
-/// frame it is over, and a run whose `--tools` was refused [`drive`] ends,
-/// keeping every agent's tool access as the session has it. A `/command`
-/// waits too: it may start a turn, as a skill's does.
-fn check_start(mut start: ResMut<RunStart>, mut run: ResMut<Run>) {
-    if run.checked || run.refused.is_some() {
-        return;
-    }
-    run.refused = start.take_refusal();
-    run.checked = run.refused.is_none() && start.is_over();
-}
-
-/// While it exists, model and tool calls are held: for a run interrupted
-/// before its first frame.
-#[derive(Resource)]
-struct HoldCalls;
-
-/// Holds model and tool calls while [`HoldCalls`] exists.
+/// Hold model and tool calls when interrupted before the first frame.
 fn hold_calls(
     calls: Query<Entity, (ReadyToStart, Or<(ModelCalls, ToolCalls)>)>,
     mut commands: Commands,
@@ -358,29 +355,27 @@ fn answer(
         if decision.is_decided() {
             continue;
         }
-        let offered = |id: &&String| ask.choices.iter().any(|choice| &choice.id == *id);
-        let taken = ask.choices.iter().map(|choice| &choice.id);
-        let taken: Vec<String> = taken.filter(|id| answers.0.contains(id)).cloned().collect();
-        let answer = match ask.multiple {
-            true => Some(taken)
-                .filter(|taken| !taken.is_empty())
-                .map(Answer::choices),
-            false => answers.0.iter().find(offered).cloned().map(Answer::choice),
+        // Multiple answers follow the question's order. A single choice follows --answer order.
+        let offered = ask.choices.iter().map(|choice| &choice.id);
+        let answer = if ask.multiple {
+            Answer::choices(offered.filter(|id| answers.0.contains(id)))
+        } else {
+            let matches = |id: &&String| offered.clone().any(|choice| choice == *id);
+            Answer::choices(answers.0.iter().find(matches))
         };
-        let outcome = match answer {
-            Some(answer) => answer.outcome(),
-            None => {
-                let why = match answers.0.is_empty() {
-                    true => format!(
-                        "nobody answers questions in a -p run, such as “{}”: --answer=ID \
-                         answers them",
-                        ask.title
-                    ),
-                    false => format!("--answer offers none of the choices of “{}”", ask.title),
-                };
-                notices.write(Notice::warn(None, why.clone()));
-                Outcome::refused(why)
-            }
+        let outcome = if answer.choices.is_empty() {
+            let why = match answers.0.is_empty() {
+                true => format!(
+                    "nobody answers questions in a -p run, such as “{}”: --answer=ID \
+                     answers them",
+                    ask.title
+                ),
+                false => format!("--answer offers none of the choices of “{}”", ask.title),
+            };
+            notices.write(Notice::warn(None, why.clone()));
+            Outcome::refused(why)
+        } else {
+            answer.outcome()
         };
         decision.decide(Decider::plugin(ORIGIN), outcome);
     }
@@ -424,22 +419,20 @@ impl std::fmt::Display for Unpiped {
     }
 }
 
-/// The prompt with what was piped in after it, on stdin or `piped`, read
-/// to its end; `None` once `interrupted` says the run is, and [`Unpiped`]
-/// when what was piped in is past [`PIPED_LIMIT`], could not be read, or
-/// is not text. A stdin that stays open holds the run until it closes, as
-/// it holds any filter: give `/dev/null` for none.
-fn full_prompt(
-    prompt: &str,
-    piped: Option<PipedIn>,
-    interrupted: impl Fn() -> bool,
-) -> Result<Option<String>, Unpiped> {
+/// Reads the prompt before the first frame. A refused run reads nothing;
+/// interruption ends the wait even if the pipe stays open.
+fn full_prompt(app: &mut App, prompt: String) -> Result<Option<String>, Unpiped> {
+    let piped = app.world_mut().remove_resource::<PipedIn>();
+    if app.world().contains_resource::<Refused>() {
+        return Ok(None);
+    }
     let piped = match piped {
         Some(PipedIn(piped)) => piped,
-        None if std::io::stdin().is_terminal() => return Ok(Some(prompt.to_owned())),
+        None if std::io::stdin().is_terminal() => return Ok(Some(prompt)),
         None => Box::new(std::io::stdin()),
     };
-    with_piped(prompt, piped, PIPED_LIMIT, interrupted)
+    let cut = interrupted(app.world());
+    with_piped(prompt, piped, PIPED_LIMIT, Builder::new(), cut)
 }
 
 /// How often a wait for what is piped in looks whether the run was
@@ -449,16 +442,18 @@ const INTERRUPT_CHECK: Duration = Duration::from_millis(50);
 /// `prompt` with what `piped` holds after it, read to its end. At most
 /// `limit` bytes are read: more is refused ([`Unpiped::TooLarge`])
 /// without holding more than one byte past it, as are a failed read and
-/// bytes that are not UTF-8. `None` once `interrupted` says the run is,
-/// however long the wait was.
+/// bytes that are not UTF-8, and a `reader` thread that could not start or
+/// stopped before it reported.
+/// `None` once `interrupted` says the run is, however long the wait was.
 fn with_piped(
-    prompt: &str,
+    prompt: impl Into<String>,
     piped: impl Read + Send + 'static,
     limit: usize,
+    reader: Builder,
     interrupted: impl Fn() -> bool,
 ) -> Result<Option<String>, Unpiped> {
     let (sender, read) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
+    let started = reader.spawn(move || {
         let mut text = Vec::new();
         let room = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
         let read = match piped.take(room).read_to_end(&mut text) {
@@ -472,53 +467,57 @@ fn with_piped(
         };
         sender.send(read).ok();
     });
+    started.map_err(|error| Unpiped::Failed(error.to_string()))?;
     let piped = loop {
         if interrupted() {
             return Ok(None);
         }
         match read.recv_timeout(INTERRUPT_CHECK) {
             Ok(piped) => break piped?,
-            Err(RecvTimeoutError::Disconnected) => break String::new(),
+            Err(RecvTimeoutError::Disconnected) => {
+                return Err(Unpiped::Failed("the stdin reader stopped".into()));
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
     };
-    Ok(Some(match piped {
-        piped if piped.trim().is_empty() => prompt.to_owned(),
-        piped if prompt.trim().is_empty() => piped,
-        piped => format!("{prompt}\n\n{piped}"),
-    }))
+    let mut prompt = prompt.into();
+    if !piped.trim().is_empty() {
+        if prompt.trim().is_empty() {
+            return Ok(Some(piped));
+        }
+        prompt.push_str("\n\n");
+        prompt.push_str(&piped);
+    }
+    Ok(Some(prompt))
 }
 
 /// Starts a run nobody sits at on an [`App`].
 pub trait AppHeadlessExt {
-    /// Sends `prompt` to the main agent once it has a model, and exits when
-    /// no agent works any more and no [`KeepRunning`] exists. Without a
-    /// prompt, the run finishes the turns a plugin carries on from its
-    /// restored session (`CarryOn`), and waits for the work a `KeepRunning`
-    /// plugin sends.
+    /// Sends `prompt` to the main agent once it has a model, the
+    /// [`FirstPick`] when nothing else gave it one, and exits when no agent
+    /// works any more and no [`KeepRunning`] exists. Without a prompt, the
+    /// run finishes the turns a plugin carries on from its restored session
+    /// (`CarryOn`), and waits for the work a `KeepRunning` plugin sends.
     /// Call it once, from the front's `finish`.
     fn run_headless(&mut self, prompt: Option<String>) -> &mut Self;
 }
 
 impl AppHeadlessExt for App {
     fn run_headless(&mut self, prompt: Option<String>) -> &mut Self {
+        self.ensure_plugin(FirstPickPlugin);
         let invoked = self.world().get_resource::<Invoked>();
         let model = invoked.is_some_and(|invoked| invoked.args.model.is_some());
         let world = self.world_mut();
         let kept = world.query::<&KeepRunning>().iter(world).next().is_some();
         self.insert_resource(Run {
-            prompt: prompt.filter(|prompt| !prompt.trim().is_empty()),
+            prompt: prompt
+                .filter(|prompt| !prompt.trim().is_empty())
+                .map(|text| Incoming::new(text, DeliveryMode::Steer)),
             model,
             kept,
             ..Run::default()
         })
-        .add_systems(
-            Update,
-            (
-                check_start.after(RunStartSystems).before(AgentLoop),
-                drive.after(AgentLoop),
-            ),
-        )
+        .add_systems(Update, drive.after(AgentLoop))
         // Nothing runs before the start: no restored turn, request or
         // prompt sees the tools still coming, or a refused `--tools`.
         .run_after_start()
@@ -531,7 +530,7 @@ impl AppHeadlessExt for App {
 /// Where the run is.
 #[derive(Resource, Default)]
 struct Run {
-    prompt: Option<String>,
+    prompt: Option<Incoming>,
     /// Whether `--model` named the model, which a models plugin chooses.
     model: bool,
     /// Whether a [`KeepRunning`] ever existed: a run something kept going
@@ -539,10 +538,8 @@ struct Run {
     /// looked.
     kept: bool,
     step: Step,
-    /// What the agent's last turn since the work last settled answered.
-    answer: Option<String>,
-    /// Whether a turn of the agent ended since the work last settled.
-    turned: bool,
+    /// Present once a turn ended, even if it left no answer to print.
+    pending: Option<Pending>,
     /// The answer of the last [`HeadlessTurnEnded`].
     last: Option<String>,
     /// The last error notice about the agent since the work last settled,
@@ -554,17 +551,24 @@ struct Run {
     told: bool,
     /// Why `--tools` is refused, which ends the run at once.
     refused: Option<String>,
-    /// Whether the start is over and `--tools` names only registered
-    /// tools: the agent loop runs from then on.
-    checked: bool,
-    /// Whether the agent's last turn ended with no answer text.
-    unanswered: bool,
     /// Whether the run was interrupted before its first frame, which then
     /// exits: nothing is sent.
     interrupted: bool,
+    /// Whether a long-lived run's input ended while it was starting
+    /// ([`Step::starting`]): [`drive`] ends the run once it has started,
+    /// unless it ended first for its own reason.
+    input_ended: bool,
     /// What says that nobody reads the run's output any more, which cuts
     /// it off ([`ExitWhenUnread`]).
     unread: Option<fn() -> bool>,
+}
+
+/// What a turn that ended since the work last settled left to report.
+enum Pending {
+    Answered(String),
+    Unanswered,
+    /// A failed or stopped turn has no answer to check at settlement.
+    Cleared,
 }
 
 /// Why a run fails: its exit code, why, and whether a line already said so.
@@ -586,23 +590,19 @@ impl Run {
 
     /// Notes a turn of the agent that ended: a failed one fails the run,
     /// told already by the kernel's error notice, and takes back an earlier
-    /// answer, as one with no answer text does; a stopped one changes
-    /// neither.
+    /// answer, as one with no answer text does; a stopped one clears a
+    /// pending unanswered turn without taking back an earlier answer.
     fn turn_ended(&mut self, ended: TurnEnd) {
-        self.turned = true;
-        self.unanswered = false;
-        match ended {
-            TurnEnd::Answered(answer) => self.answer = Some(answer),
-            TurnEnd::Unanswered => {
-                self.unanswered = true;
-                self.answer = None;
-            }
-            TurnEnd::Failed(why) => {
+        self.pending = Some(match ended {
+            TurnEnd::Answered(answer) => Pending::Answered(answer),
+            TurnEnd::Unanswered => Pending::Unanswered,
+            TurnEnd::Failed(why, _) => {
                 self.fail(1, why, true);
-                self.answer = None;
+                Pending::Cleared
             }
-            TurnEnd::Stopped(_) => {}
-        }
+            TurnEnd::Stopped(_) if matches!(self.pending, Some(Pending::Answered(_))) => return,
+            TurnEnd::Stopped(_) => Pending::Cleared,
+        });
     }
 
     /// Takes what came since the work last settled: the answer, and the
@@ -610,10 +610,14 @@ impl Run {
     /// no answer earns. A turn with no text that a later one answers after,
     /// such as once a subagent reported, fails nothing.
     fn settled(&mut self) -> Option<String> {
-        let answer = self.answer.take();
-        if std::mem::take(&mut self.unanswered) && answer.is_none() {
-            self.fail(1, NO_ANSWER.to_owned(), false);
-        }
+        let answer = match self.pending.take() {
+            Some(Pending::Answered(answer)) => Some(answer),
+            Some(Pending::Unanswered) => {
+                self.fail(1, NO_ANSWER.to_owned(), false);
+                None
+            }
+            Some(Pending::Cleared) | None => None,
+        };
         self.notice_fails(answer.is_some());
         answer
     }
@@ -653,8 +657,8 @@ enum TurnEnd {
     /// Answered with no final text, such as a reply of reasoning alone: a
     /// failed turn, [`NO_ANSWER`].
     Unanswered,
-    /// For this reason.
-    Failed(String),
+    /// For this reason, and what the failure means.
+    Failed(String, FailureClass),
     /// Stopped, and why when it was not the user.
     Stopped(Option<String>),
 }
@@ -665,7 +669,7 @@ impl TurnEnd {
             TurnOutcome::Answered(message) => message
                 .final_answer()
                 .map_or(Self::Unanswered, Self::Answered),
-            TurnOutcome::Failed(why) => Self::Failed(why.clone()),
+            TurnOutcome::Failed(failure) => Self::Failed(failure.why().to_owned(), failure.class()),
             TurnOutcome::Stopped(stop) => Self::Stopped(match stop.cause() {
                 StopCause::User => None,
                 cause => Some(cause.to_string()),
@@ -693,6 +697,14 @@ enum Step {
     Done,
 }
 
+impl Step {
+    /// Whether the run has yet to learn that it can start: its `--tools`
+    /// are unchecked, or its model is not connected.
+    fn starting(self) -> bool {
+        matches!(self, Self::Start | Self::Connecting { .. })
+    }
+}
+
 /// The agents as the run reads them.
 #[derive(SystemParam)]
 struct Agents<'w, 's> {
@@ -704,206 +716,144 @@ struct Agents<'w, 's> {
     keep: Query<'w, 's, (), With<KeepRunning>>,
 }
 
-/// Once [`check_start`] passed, ends a run whose `--tools` was refused,
-/// chooses the model, sends the prompt, and exits after the turn.
+/// After [`RunStart`], reports a refusal or sends the prompt once its model
+/// connects. A slash command also waits for tools, since it can start a turn.
 fn drive(
     mut run: ResMut<Run>,
+    mut tools: ResMut<RunStart>,
     agents: Agents,
     models: Res<Models>,
     (start, wake): (Option<Res<AppStart>>, Res<Wake>),
     (mut notices, mut recalled): (MessageReader<Notice>, MessageReader<Recalled>),
     mut commands: Commands,
 ) {
+    // Claim the refusal before PostUpdate, even if the first agent is late.
+    if !tools.is_over() && run.refused.is_none() {
+        run.refused = tools.take_refusal();
+    }
     if run.interrupted {
         return;
     }
     for why in recalled.read().filter_map(|recalled| recalled.why.clone()) {
         run.fail(REFUSED_EXIT_CODE, why, true);
     }
-    // A command such as `/login` runs without a model.
-    let command = run
-        .prompt
-        .as_ref()
-        .is_some_and(|prompt| prompt.trim_start().starts_with('/'));
-    let to = run.agent(&agents.primary);
+    let Some(agent) = run.agent(&agents.primary) else {
+        notices.clear();
+        return;
+    };
     for notice in notices.read() {
-        if let Some(agent) = to
-            && notice.level == NoticeLevel::Error
-            && notice.agent.is_none_or(|about| about == agent)
-        {
+        if notice.level == NoticeLevel::Error && notice.agent.is_none_or(|about| about == agent) {
             run.notice = Some(notice.text.clone());
         }
     }
-    // The launcher restarts a run whose agent reloaded without its prompt.
-    let restarted = start
-        .is_some_and(|start| matches!(start.0, StartReason::Reloaded | StartReason::Restarted));
-    let ended = match run.step {
-        Step::Start => {
-            if !run.checked && run.refused.is_none() {
-                return;
-            }
-            let Some(agent) = main_agent(&agents.primary) else {
-                return;
-            };
-            if let Some(why) = run.refused.take() {
-                let ended = ended(Some(agent), REFUSED_EXIT_CODE);
-                return end(&mut run, (ended, Reason::Said(&why)), commands);
-            }
-            let Ok((chosen, connected)) = agents.choices.get(agent) else {
-                return;
-            };
-            let model = match (run.model, chosen) {
-                // `--model` chose it, or the restored session did, and it
-                // was connected, or refused with a notice, already.
-                (true, _) | (false, Some(_)) => None,
-                (false, None) => match FirstPick::of(&models) {
-                    // The answer wakes the loop and changes the models.
-                    FirstPick::Checking => return,
-                    FirstPick::Model(model) => Some(model),
-                    FirstPick::Nothing(_) if command => None,
-                    FirstPick::Nothing(refused) => {
-                        let why = match refused {
-                            Some(refused) => format!("no model can be reached: {refused}"),
-                            None => "no model can be reached: set a provider's API key, or \
-                                     name one with --model"
-                                .to_owned(),
-                        };
-                        let ended = ended(Some(agent), 1);
-                        return end(&mut run, (ended, Reason::Said(&why)), commands);
-                    }
-                },
-            };
-            // Connected already, as `--model` or the restored session
-            // leaves it: the prompt goes out in the first frame after the
-            // start, so a kill soon after leaves it in the session to resume.
-            if model.is_none() && (connected || command) {
-                send(&mut run, agent, &agents, command, restarted, &mut commands)
-            } else {
-                if let Some(model) = model {
-                    commands.trigger(SetModel {
-                        entity: agent,
-                        model,
-                        kind: ChoiceKind::ForThisRun,
-                    });
-                }
-                run.step = Step::Connecting { agent };
-                // The model connects as this frame ends, or a refusal says
-                // why not; nothing else may ask for the frame that sees it.
-                wake.wake();
-                return;
-            }
+    if !run.step.starting() {
+        if !agents.work.idle() {
+            run.step = Step::Sent { agent };
+            return;
         }
-        Step::Connecting { agent } => {
-            send(&mut run, agent, &agents, command, restarted, &mut commands)
+        let keep = !agents.keep.is_empty();
+        // A fast turn can start and end between two runs of this system.
+        if run.pending.is_some() {
+            let answer = run.settled();
+            run.last.clone_from(&answer);
+            commands.trigger(HeadlessTurnEnded { agent, answer });
+        } else if matches!(run.step, Step::Sent { .. }) || !keep {
+            run.notice_fails(false);
         }
-        Step::Sent { agent } | Step::Waiting { agent } => {
-            // The turn starts with the request once the agent accepted
-            // it; a command may start none, or other work, such as a
-            // sign-in. A subagent's answer starts another turn of the agent
-            // that started it.
-            if !agents.work.idle() {
-                run.step = Step::Sent { agent };
-                return;
-            }
-            let keep = !agents.keep.is_empty();
-            // A turn may start and end between two runs of this system, as
-            // a fast model's can within one run of the agent loop: the
-            // turn's end, not having seen it work, says it happened.
-            if run.step == (Step::Sent { agent }) || run.turned || !keep {
-                settle(&mut run, agent, &mut commands);
-            }
-            if keep {
-                run.step = Step::Waiting { agent };
-                return;
-            }
-            let code = run.failed.as_ref().map_or(0, |failed| failed.code);
-            let ended = HeadlessEnded {
-                answer: run.last.clone(),
-                ..ended(Some(agent), code)
-            };
-            Some((ended, Reason::Worst))
+        if keep {
+            run.step = Step::Waiting { agent };
+            return;
         }
-        Step::Done => None,
-    };
-    if let Some(ended) = ended {
-        end(&mut run, ended, commands);
+        let code = run.failed.as_ref().map_or(0, |failed| failed.code);
+        return end(&mut run, agent, code, None, commands);
     }
-}
 
-/// Sends the prompt to `agent` once it is connected, or else moves on to
-/// the work there is; how the run ends, when it ends here.
-fn send(
-    run: &mut Run,
-    agent: Entity,
-    agents: &Agents,
-    command: bool,
-    restarted: bool,
-    commands: &mut Commands,
-) -> Option<(HeadlessEnded, Reason<'static>)> {
-    let connected = command || agents.choices.get(agent).is_ok_and(|(_, on)| on);
-    if !connected {
-        // The model's refusal, which its notice told, is why, over any
-        // failure before it.
-        let refused = agents.refused.get(agent).ok();
-        let reason = refused.map_or(Reason::Worst, |ModelRefused(why)| Reason::Told(why.clone()));
-        // `--model` named a model the catalog lacks or that does not
-        // connect, which leaves the agent with none: a command line
-        // refused, not a failed run.
-        let unknown = run.model
-            && agents
-                .choices
-                .get(agent)
-                .is_ok_and(|(chosen, _)| chosen.is_none());
-        return Some((ended(Some(agent), if unknown { 2 } else { 1 }), reason));
+    // A command such as `/login` runs without a model.
+    let command = run.prompt.as_ref().and_then(Incoming::command).is_some();
+    let choice = agents.choices.get(agent).ok();
+    let connected = choice.is_some_and(|(_, on)| on);
+    if run.step == Step::Start {
+        if let Some(why) = run.refused.take() {
+            return end(
+                &mut run,
+                agent,
+                REFUSED_EXIT_CODE,
+                Some((why, false)),
+                commands,
+            );
+        }
+        if !tools.is_over() || choice.is_none() {
+            return;
+        }
+        if !run.model && matches!(choice, Some((None, _))) {
+            match FirstPick::of(&models) {
+                FirstPick::Checking => return,
+                FirstPick::Nothing(refused) if !command => {
+                    let why = match refused {
+                        Some(refused) => format!("no model can be reached: {refused}"),
+                        None => "no model can be reached: set a provider's API key, or \
+                                 name one with --model"
+                            .to_owned(),
+                    };
+                    return end(&mut run, agent, 1, Some((why, false)), commands);
+                }
+                FirstPick::Model(_) | FirstPick::Nothing(_) => {}
+            }
+        }
+        // A connection or its refusal may arrive at frame end. Otherwise
+        // send at once so a kill soon after leaves the prompt to resume.
+        if !connected && !command {
+            run.step = Step::Connecting { agent };
+            wake.wake();
+            return;
+        }
+    } else if !connected && !command {
+        // A refusal takes precedence over earlier failures. An unknown
+        // explicit model refuses the command line rather than failing a run.
+        let why = agents
+            .refused
+            .get(agent)
+            .ok()
+            .map(|ModelRefused(why)| (why.clone(), true));
+        let unknown = run.model && matches!(choice, Some((None, _)));
+        return end(&mut run, agent, if unknown { 2 } else { 1 }, why, commands);
     }
-    match run.prompt.clone() {
-        Some(text) => {
-            // Nor does a restored turn that failed before it: this run's
-            // own prompt has its own end. Without one, that turn's is the
-            // run's.
+
+    run.step = match run.prompt.take() {
+        Some(message) => {
+            // A restored turn's failure does not belong to a new prompt.
             run.notice = None;
             run.failed = None;
-            commands.trigger(Deliver::new(agent, text, DeliveryMode::Steer));
-            run.step = Step::Sent { agent };
+            commands.trigger(Deliver {
+                entity: agent,
+                message,
+            });
+            Step::Sent { agent }
         }
-        // Something keeps the run going, or already did: a turn it started
-        // may have ended while the model was connecting.
-        None if !agents.keep.is_empty() || run.turned || run.kept => {
-            run.step = Step::Waiting { agent }
+        None if !agents.keep.is_empty() || run.pending.is_some() || run.kept => {
+            Step::Waiting { agent }
         }
-        // Work the restored session left runs, such as a turn a plugin
-        // carries on after a crash: it finishes, and its answer is the
-        // run's.
-        None if !agents.work.idle() => run.step = Step::Sent { agent },
-        // The run restarted on a reload with nothing left to do.
-        None if restarted => return Some((ended(Some(agent), 0), Reason::Worst)),
+        None if !agents.work.idle() => Step::Sent { agent },
+        None if start.is_some_and(|start| {
+            matches!(start.0, StartReason::Reloaded | StartReason::Restarted)
+        }) =>
+        {
+            return end(&mut run, agent, 0, None, commands);
+        }
         None => {
-            let why = "no prompt: give one after --print, or pipe it in";
-            return Some((ended(Some(agent), REFUSED_EXIT_CODE), Reason::Said(why)));
+            let why = "no prompt: give one after --print, or pipe it in".to_owned();
+            return end(
+                &mut run,
+                agent,
+                REFUSED_EXIT_CODE,
+                Some((why, false)),
+                commands,
+            );
         }
+    };
+    if std::mem::take(&mut run.input_ended) {
+        commands.trigger(Exit(ExitReason::Quit));
     }
-    None
-}
-
-/// A run that ended with `code`, its reason named by [`end`].
-fn ended(agent: Option<Entity>, code: u8) -> HeadlessEnded {
-    HeadlessEnded {
-        agent,
-        answer: None,
-        why: None,
-        code,
-    }
-}
-
-/// Why a run that failed did, as [`end`] names it.
-enum Reason<'a> {
-    /// This, which no line told yet.
-    Said(&'a str),
-    /// This, which a notice told already, such as the agent's model's
-    /// refusal.
-    Told(String),
-    /// The worst failure so far, else the latest error notice.
-    Worst,
 }
 
 /// A plugin's stop that reached the agent the run follows, and so the
@@ -945,43 +895,38 @@ fn keep_answer(
     run.turn_ended(TurnEnd::of(outcome));
 }
 
-/// Takes what came since the work last settled: the exit code it earns,
-/// and a [`HeadlessTurnEnded`] when a turn of `agent` ended.
-fn settle(run: &mut Run, agent: Entity, commands: &mut Commands) {
-    let answer = run.settled();
-    if std::mem::take(&mut run.turned) {
-        let ended = HeadlessTurnEnded { agent, answer };
-        run.last.clone_from(&ended.answer);
-        commands.trigger(ended);
-    }
-}
-
-/// Ends the run as `ended` says, naming why, by `reason`, when it failed.
-fn end(run: &mut Run, (mut ended, reason): (HeadlessEnded, Reason), mut commands: Commands) {
+/// Ends the run. A specific reason and whether it was already printed
+/// take precedence over the worst failure and the latest error notice.
+fn end(
+    run: &mut Run,
+    agent: Entity,
+    code: u8,
+    reason: Option<(String, bool)>,
+    mut commands: Commands,
+) {
     run.step = Step::Done;
-    if ended.code != 0 {
-        let picked = match reason {
-            Reason::Said(why) => Some((why.to_owned(), false)),
-            Reason::Told(why) => Some((why, true)),
-            Reason::Worst => {
+    let why = (code != 0).then(|| {
+        let (why, told) = reason
+            .or_else(|| {
                 run.notice_fails(false);
-                let failed = run.failed.take();
-                failed.map(|failed| (failed.why, failed.told))
-            }
-        };
-        let (why, told) =
-            picked.unwrap_or_else(|| ("the run failed without saying why".to_owned(), false));
-        ended.why = Some(why);
+                run.failed.take().map(|failed| (failed.why, failed.told))
+            })
+            .unwrap_or_else(|| ("the run failed without saying why".to_owned(), false));
         run.told = told;
-    }
-    let exit = match ended.code {
-        // Nobody reads the answer: the run was cut off, as by SIGPIPE.
+        why
+    });
+    let exit = match code {
         _ if run.unread.is_some_and(|unread| unread()) => ExitReason::Signal,
         0 => ExitReason::Quit,
         code => ExitReason::Failed(FailCode::or_failure(code)),
     };
     commands.trigger(Exit(exit));
-    commands.trigger(ended);
+    commands.trigger(HeadlessEnded {
+        agent: Some(agent),
+        answer: run.last.take(),
+        why,
+        code,
+    });
 }
 
 /// The front's writer of stdout and stderr, on a thread of its own: the
@@ -989,12 +934,16 @@ fn end(run: &mut Run, (mut ended, reason): (HeadlessEnded, Reason), mut commands
 /// interrupted, as by a signal, its last lines get [`pipes::DRAIN`].
 fn front_writer(world: &World) -> Writer {
     let wake = world.get_resource::<Wake>().cloned().unwrap_or_default();
-    let interrupted = signals::interruption(world);
+    let cut = interrupted(world);
+    Writer::spawn(std::io::stdout(), std::io::stderr(), wake, cut)
+}
+
+fn interrupted(world: &World) -> impl Fn() -> bool + Send + 'static {
+    let signalled = signals::interruption(world);
     let unread = world
         .get_resource::<ExitWhenUnread>()
         .map(|unread| unread.0);
-    let cut = move || interrupted() || unread.is_some_and(|unread| unread());
-    Writer::spawn(std::io::stdout(), std::io::stderr(), wake, cut)
+    move || signalled() || unread.is_some_and(|unread| unread())
 }
 
 /// The front's writer: `--json`'s, else plain `-p`'s.
@@ -1085,12 +1034,6 @@ impl Printed {
     }
 }
 
-/// Writes each answer to stdout as it comes.
-fn print_answer(ended: On<HeadlessTurnEnded>, mut printed: ResMut<Printed>) {
-    let block = output(ended.answer.as_deref(), [], printed.out.as_ref());
-    printed.print(block);
-}
-
 /// Once the run ends, writes the [`PrintSection`]s to stdout, and why it
 /// failed to stderr unless a line already told it.
 fn print_ended(
@@ -1120,19 +1063,22 @@ fn output<'a>(
         .filter(|section| !section.text.is_empty())
         .collect();
     sections.sort_by(|a, b| a.tag.cmp(&b.tag));
-    let answer = answer.map(str::trim_end).map(|answer| match terminal {
+    let mut block = answer.map(str::trim_end).map(|answer| match terminal {
         Some(terminal) => terminal.markdown(answer),
         None => answer.to_owned(),
     });
-    let sections = sections.iter().map(|section| {
-        let text = section.text.trim_end();
-        match terminal {
-            Some(terminal) => terminal.text(text, Style::new()),
-            None => text.to_owned(),
+    for section in sections {
+        if let Some(previous) = &mut block {
+            previous.push_str("\n\n");
         }
-    });
-    let parts: Vec<String> = answer.into_iter().chain(sections).collect();
-    (!parts.is_empty()).then(|| parts.join("\n\n"))
+        let text = section.text.trim_end();
+        let block = block.get_or_insert_default();
+        match terminal {
+            Some(terminal) => block.push_str(&terminal.text(text, Style::new())),
+            None => block.push_str(text),
+        }
+    }
+    block
 }
 
 /// Writes each new line of a running call's [`ToolProgress`] to stderr,
@@ -1192,15 +1138,25 @@ fn excerpt(text: &str) -> String {
         .match_indices('\n')
         .nth(EXCERPT_LINES - 1)
         .map_or(text.len(), |(at, _)| at);
-    let mut end = lines_end.min(EXCERPT_BYTES);
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = text.floor_char_boundary(lines_end.min(EXCERPT_BYTES));
     let (shown, left) = text.split_at(end);
     match left.trim_end().len() {
         0 => text.trim_end().to_owned(),
         _ => format!("{}\n… ({} more bytes)", shown.trim_end(), left.len()),
     }
+}
+
+/// Only text streamed by turn calls belongs to either front's transcript.
+fn turn_text<'a>(
+    deltas: impl Iterator<Item = &'a StreamDelta>,
+    calls: &Query<(), With<TurnCall>>,
+) -> impl Iterator<Item = (Option<Entity>, Entity, &'a str)> {
+    deltas.filter_map(move |delta| match &delta.event {
+        StreamEvent::Text { text, .. } if calls.contains(delta.effect) => {
+            Some((delta.agent, delta.effect, text.as_str()))
+        }
+        _ => None,
+    })
 }
 
 /// The text the main agent's model calls streamed since its last tool
@@ -1229,17 +1185,15 @@ impl Narration<'_, '_> {
     fn read(&mut self) {
         let main = main_agent(&self.primary);
         let Narrated { read, text, call } = &mut *self.narrated;
-        for delta in read.read(&self.deltas) {
-            if let StreamEvent::Text { text: streamed, .. } = &delta.event
-                && delta.agent.is_some_and(|agent| Some(agent) == main)
-                && self.turn_calls.contains(delta.effect)
-            {
-                if *call != Some(delta.effect) && !text.is_empty() {
-                    text.push('\n');
-                }
-                *call = Some(delta.effect);
-                text.push_str(streamed);
+        for (agent, effect, streamed) in turn_text(read.read(&self.deltas), &self.turn_calls) {
+            if agent.is_none() || agent != main {
+                continue;
             }
+            if *call != Some(effect) && !text.is_empty() {
+                text.push('\n');
+            }
+            *call = Some(effect);
+            text.push_str(streamed);
         }
     }
 
@@ -1248,11 +1202,6 @@ impl Narration<'_, '_> {
         self.read();
         std::mem::take(&mut self.narrated.text)
     }
-}
-
-/// Keeps the narration each frame, before its messages are dropped.
-fn read_narration(mut narration: Narration) {
-    narration.read();
 }
 
 /// On a terminal's stderr: writes the main agent's narration before a
@@ -1278,28 +1227,6 @@ fn print_call(
         }
     }
     printed.note(&terminal.call(&request.call));
-}
-
-/// Drops the narration of a turn of the main agent that ended: its last
-/// text is the answer.
-fn end_narration(ended: On<HeadlessTurnEnded>, mut narration: Narration) {
-    if Some(ended.agent) == main_agent(&narration.primary) {
-        narration.take();
-    }
-}
-
-/// Plain `-p`: says on stderr that a signal, the launcher's death or a
-/// reader gone cut the run off, which no line said otherwise.
-fn print_interrupted(reason: Option<Res<ExitReason>>, mut printed: ResMut<Printed>) {
-    if reason.as_deref() == Some(&ExitReason::Signal) {
-        printed.error("the run was interrupted");
-    }
-}
-
-/// On the exit frame, last: waits for the answer and notices to be written
-/// ([`Writer::finish`]).
-fn finish_printed(printed: Res<Printed>) {
-    printed.writer.finish();
 }
 
 /// Where `--json` lines go: the front's writer of stdout unless the app
@@ -1346,18 +1273,15 @@ impl JsonOut {
     }
 }
 
-/// A request line, or why it was refused.
-type RequestLine = Result<Vec<u8>, TooLarge>;
-
 /// The request lines of a long-lived `--json` run: stdin's, at most
 /// [`REQUEST_LIMIT`] bytes each ([`pipes::read_lines`]), unless the app
 /// inserted another. They end when every sender dropped.
 #[derive(Resource)]
-struct JsonIn(Receiver<RequestLine>);
+struct JsonIn(Receiver<Result<Vec<u8>, TooLarge>>);
 
 impl JsonIn {
     #[cfg(test)]
-    fn channel() -> (async_channel::Sender<RequestLine>, Self) {
+    fn channel() -> (async_channel::Sender<Result<Vec<u8>, TooLarge>>, Self) {
         let (sender, receiver) = async_channel::bounded(64);
         (sender, Self(receiver))
     }
@@ -1389,67 +1313,53 @@ impl Out<'_, '_> {
     /// Writes the event `kind` with `fields` about `agent`.
     fn emit(&mut self, agent: Option<Entity>, kind: &str, fields: Value) {
         self.flush();
-        self.write(agent, kind, fields);
+        self.out.write(&self.ids, agent, kind, fields);
     }
 
-    /// Writes the notices written, then the text streamed, since the last
-    /// line, so every line comes after the notices pending before it.
+    /// Notices and recalled lines precede streamed text. Adjacent deltas
+    /// for the same agent share a line.
     fn flush(&mut self) {
-        let notices: Vec<Notice> = self.read.notices.read(&self.notices).cloned().collect();
-        for notice in notices {
-            let level = match notice.level {
-                NoticeLevel::Info => "info",
-                NoticeLevel::Warn => "warn",
-                NoticeLevel::Error => "error",
-            };
-            let fields = json!({ "level": level, "text": notice.text });
-            self.write(notice.agent, "notice", fields);
+        for notice in self.read.notices.read(&self.notices) {
+            let fields = json!({ "level": notice.level, "text": notice.text });
+            self.out.write(&self.ids, notice.agent, "notice", fields);
         }
-        let recalled: Vec<Recalled> = self.read.recalled.read(&self.recalled).cloned().collect();
-        for recalled in recalled {
+        for recalled in self.read.recalled.read(&self.recalled) {
             let fields = json!({ "text": recalled.text, "why": recalled.why });
-            self.write(Some(recalled.agent), "recalled", fields);
+            self.out
+                .write(&self.ids, Some(recalled.agent), "recalled", fields);
         }
-        self.text();
-    }
-
-    /// Writes the text each turn's model call streamed since the last
-    /// event, one line per agent's run of it.
-    fn text(&mut self) {
-        let mut runs: Vec<(Option<Entity>, String)> = Vec::new();
-        let deltas = self.read.text.read(&self.deltas);
-        for delta in deltas.filter(|delta| self.turn_calls.contains(delta.effect)) {
-            let StreamEvent::Text { text, .. } = &delta.event else {
-                continue;
-            };
-            match runs.last_mut() {
-                Some((agent, run)) if *agent == delta.agent => run.push_str(text),
-                _ => runs.push((delta.agent, text.clone())),
+        let read = self.read.text.read(&self.deltas);
+        let mut deltas = turn_text(read, &self.turn_calls).peekable();
+        while let Some((agent, _, first)) = deltas.next() {
+            let mut text = first.to_owned();
+            while let Some((_, _, next)) = deltas.next_if(|(who, ..)| *who == agent) {
+                text.push_str(next);
             }
-        }
-        for (agent, text) in runs {
-            self.write(agent, "text", json!({ "text": text }));
+            self.out
+                .write(&self.ids, agent, "text", json!({ "text": text }));
         }
     }
+}
 
-    fn write(&mut self, agent: Option<Entity>, kind: &str, fields: Value) {
-        if self.out.closed {
+impl JsonOut {
+    fn write(&mut self, ids: &Query<&AgentId>, agent: Option<Entity>, kind: &str, fields: Value) {
+        if self.closed {
             return;
         }
-        self.out.ms = self.out.ms.max(now_ms());
+        self.ms = self.ms.max(now_ms());
         let mut line = Map::from_iter([
             ("v".to_owned(), VERSION.into()),
             ("type".to_owned(), kind.into()),
-            ("ms".to_owned(), self.out.ms.into()),
+            ("ms".to_owned(), self.ms.into()),
         ]);
         if let Value::Object(fields) = fields {
             line.extend(fields);
         }
-        if let Some(AgentId(id)) = agent.and_then(|agent| self.ids.get(agent).ok()) {
+        if let Some(AgentId(id)) = agent.and_then(|agent| ids.get(agent).ok()) {
             line.insert("agent".to_owned(), id.clone().into());
         }
         let line = format!("{}\n", Value::Object(line));
-        self.out.out.write(Stream::Out, line.into_bytes());
+        self.out.write(Stream::Out, line.into_bytes());
     }
 }
 
@@ -1462,15 +1372,10 @@ fn session_id(paths: Option<Res<SessionPaths>>) -> Option<String> {
 /// exists: at startup, before a restored turn resumes and before any frame
 /// reads a request.
 fn ready(primary: MainAgentQuery, paths: Option<Res<SessionPaths>>, mut out: Out) {
-    let session = session_id(paths);
+    let fields = json!({ "session": session_id(paths) });
     // First: what came before it follows.
-    out.write(main_agent(&primary), "ready", json!({ "session": session }));
-}
-
-/// Keeps how the run ended for its `exit` line, which the real exit
-/// writes.
-fn json_ended(ended: On<HeadlessEnded>, mut out: ResMut<JsonOut>) {
-    out.ended = Some(ended.event().clone());
+    out.out
+        .write(&out.ids, main_agent(&primary), "ready", fields);
 }
 
 /// The code on the exit line: the one the launcher exits with for this
@@ -1536,21 +1441,8 @@ fn note_cut_off(
             continue;
         }
         let kept = outcome.or(if_stopped.map(|stopped| &stopped.0));
-        let (ok, output) = match kept.map(Outcome::tool_result) {
-            Some(result) => (result.is_success(), result.output().render()),
-            None => {
-                let footprint = footprint.cloned().unwrap_or_default();
-                (false, not_finished(&why, true, &footprint.0))
-            }
-        };
-        let fields = json!({
-            "id": call_id(place),
-            "name": request.call.function.name.as_str(),
-            "ok": ok,
-            "refused": false,
-            "cancelled": outcome.is_none(),
-            "output": output,
-        });
+        let result = kept.ok_or((why.as_str(), footprint));
+        let fields = result_fields(request, place, result, true, outcome.is_none());
         closing.push((agent, "tool_result", fields));
     }
     for (&TurnOf(agent), used, first) in &left {
@@ -1567,10 +1459,9 @@ fn note_cut_off(
 fn json_exit(
     (reason, refused): (Option<Res<ExitReason>>, Option<Res<Refused>>),
     primary: MainAgentQuery,
-    (paths, usage, unknown, stopped): (
+    (paths, usage, stopped): (
         Option<Res<SessionPaths>>,
         Option<Res<SessionUsage>>,
-        Option<Res<UnknownSpend>>,
         Option<Res<StoppedUsage>>,
     ),
     mut out: Out,
@@ -1607,24 +1498,11 @@ fn json_exit(
         "session": session_id(paths),
         "usage": usage.as_ref().map(|usage| usage.0.total),
         "usage_complete": usage.is_some()
-            && unknown.is_none_or(|unknown| unknown.0 == 0)
             && stopped.is_none_or(|stopped| stopped.unknown == 0),
     });
     out.emit(agent, "exit", fields);
     // Nothing after it.
     out.out.closed = true;
-}
-
-/// On the exit frame, last: waits for the lines to be written
-/// ([`Writer::finish`]).
-fn finish_json(out: Res<JsonOut>) {
-    out.out.finish();
-}
-
-fn turn_started(turn: On<Add<TurnOf>>, turns: Query<&TurnOf>, mut out: Out) {
-    if let Ok(&TurnOf(agent)) = turns.get(turn.entity) {
-        out.emit(Some(agent), "turn_start", json!({}));
-    }
 }
 
 /// A call's `id`: where its reply asked for it, such as `m4/1`; `null`
@@ -1639,6 +1517,35 @@ fn call_fields(call: &ToolCall, place: Option<&InReply>) -> Value {
         "id": call_id(place),
         "name": call.function.name.as_str(),
         "args": call.function.arguments_value(),
+    })
+}
+
+/// A result can be missing only when the exit leaves a call unsettled.
+fn result_fields(
+    request: &ToolRequest,
+    place: Option<&InReply>,
+    outcome: Result<&Outcome, (&str, Option<&Footprint>)>,
+    started: bool,
+    cancelled: bool,
+) -> Value {
+    let (ok, refused, output) = match outcome {
+        Ok(outcome) => {
+            let result = outcome.tool_result();
+            let refused = !started && matches!(&outcome.0, Err(report) if report.refusal);
+            (result.is_success(), refused, result.output().render())
+        }
+        Err((why, footprint)) => {
+            let output = not_finished(why, true, &footprint.unwrap_or(&Footprint::default()).0);
+            (false, false, output)
+        }
+    };
+    json!({
+        "id": call_id(place),
+        "name": request.call.function.name.as_str(),
+        "ok": ok,
+        "refused": refused,
+        "cancelled": cancelled,
+        "output": output,
     })
 }
 
@@ -1686,18 +1593,8 @@ fn settled(
         if !started {
             out.emit(Some(agent), "tool_call", call_fields(&request.call, place));
         }
-        let result = outcome.tool_result();
         let cancelled = out.out.cancelled.contains(&settled.entity);
-        let fields = json!({
-            "id": call_id(place),
-            "name": request.call.function.name.as_str(),
-            "ok": result.is_success(),
-            // Refused before it ran: the agent may not use it, or a gate
-            // refused it, as its report says.
-            "refused": !started && outcome.0.as_ref().err().is_some_and(|report| report.refusal),
-            "cancelled": cancelled,
-            "output": result.output().render(),
-        });
+        let fields = result_fields(request, place, Ok(outcome), started, cancelled);
         out.emit(Some(agent), "tool_result", fields);
     } else if let Some(ended) = ended {
         let fields = turn_end_fields(TurnEnd::of(ended), used, first);
@@ -1708,15 +1605,8 @@ fn settled(
 /// A model call's usage was recorded ([`Spent`]): its agent's, a
 /// plugin's for a call made elsewhere, such as a helper's, included.
 fn spent(spent: On<Spent>, mut out: Out) {
-    let Spent {
-        agent,
-        model,
-        purpose,
-        usage,
-        ..
-    } = spent.event();
-    let fields = json!({ "model": model, "purpose": purpose, "usage": usage });
-    out.emit(*agent, "usage", fields);
+    let fields = json!({ "model": spent.model, "purpose": spent.purpose, "usage": spent.usage });
+    out.emit(spent.agent, "usage", fields);
 }
 
 /// The fields of a `turn_end` line.
@@ -1725,19 +1615,23 @@ fn turn_end_fields(
     used: Option<&TurnUsage>,
     first: Option<&FirstStreamed>,
 ) -> Value {
-    let (outcome, answer, error) = match ended {
-        TurnEnd::Answered(answer) => ("answered", Some(answer), None),
-        TurnEnd::Unanswered => ("failed", None, Some(NO_ANSWER.to_owned())),
-        TurnEnd::Failed(why) => ("failed", None, Some(why)),
-        TurnEnd::Stopped(why) => ("stopped", None, why),
+    let (outcome, answer, error, class) = match ended {
+        TurnEnd::Answered(answer) => ("answered", Some(answer), None, None),
+        TurnEnd::Unanswered => ("failed", None, Some(NO_ANSWER.to_owned()), None),
+        TurnEnd::Failed(why, class) => ("failed", None, Some(why), Some(class)),
+        TurnEnd::Stopped(why) => ("stopped", None, why, None),
     };
-    json!({
+    let mut fields = json!({
         "outcome": outcome,
         "answer": answer,
         "error": error,
         "usage": used.map(|used| used.0),
         "first_token_ms": first.map(|first| rig_harness::rig_core::millis(first.0)),
-    })
+    });
+    if let (Some(class), Some(fields)) = (class, fields.as_object_mut()) {
+        fields.insert("failure_class".to_owned(), json!(class));
+    }
+    fields
 }
 
 /// Writes the text that streamed and the notices written this frame.
@@ -1767,21 +1661,27 @@ fn listen(
 
 /// The end of stdin ends the run; as cut off when the replies it asked
 /// for passed [`pipes::BACKLOG_LIMIT`] unread, which a last batch of
-/// requests may do in the frame its input ends.
+/// requests may do in the frame its input ends. Input that ends while the
+/// run is starting ([`Step::starting`]) ends it once it has started
+/// ([`drive`]), so a refused `--tools`, a refused `--model` or no model to
+/// reach still ends it with its own code.
 fn input_ended(
     ended: On<Remove<Running>>,
     requests: Query<(), With<Requests>>,
     out: Option<Res<JsonOut>>,
+    run: Option<ResMut<Run>>,
     mut commands: Commands,
 ) {
-    if requests.contains(ended.entity) {
-        let unread = out.is_some_and(|out| out.out.is_gone());
-        let reason = if unread {
-            ExitReason::Signal
-        } else {
-            ExitReason::Quit
-        };
-        commands.trigger(Exit(reason));
+    if !requests.contains(ended.entity) {
+        return;
+    }
+    if out.is_some_and(|out| out.out.is_gone()) {
+        commands.trigger(Exit(ExitReason::Signal));
+        return;
+    }
+    match run {
+        Some(mut run) if run.step.starting() => run.input_ended = true,
+        _ => commands.trigger(Exit(ExitReason::Quit)),
     }
 }
 
@@ -1811,6 +1711,7 @@ enum Request {
 /// What a request needs of the app.
 #[derive(SystemParam)]
 struct Requested<'w, 's> {
+    background: BackgroundWork<'w, 's>,
     agents: Query<
         'w,
         's,
@@ -1855,7 +1756,8 @@ impl Requested<'_, '_> {
         let agents: Vec<Value> = self
             .agents
             .iter()
-            .map(|(_, id, working, model)| {
+            .map(|(agent, id, active, model)| {
+                let working = active || self.background.for_agent(agent);
                 json!({ "agent": id.0, "working": working, "model": model.map(|model| &model.0) })
             })
             .collect();
@@ -1874,38 +1776,29 @@ impl Requested<'_, '_> {
 /// Carries out a request line and answers it with a `reply`; a line past
 /// [`REQUEST_LIMIT`], or not UTF-8, is answered with why it was refused.
 fn request(
-    line: On<Insert<Done<RequestLine>>>,
-    lines: Query<&Done<RequestLine>, With<Requests>>,
+    line: On<Insert<Done<Result<Vec<u8>, TooLarge>>>>,
+    lines: Query<&Done<Result<Vec<u8>, TooLarge>>, With<Requests>>,
     mut requested: Requested,
     mut out: Out,
 ) {
     let Ok(Done(line)) = lines.get(line.entity) else {
         return;
     };
-    let why = match line.as_deref().map(std::str::from_utf8) {
-        Ok(Ok(text)) => Ok(text),
-        Ok(Err(error)) => Err(format!("not a UTF-8 line: {error}")),
-        Err(refused) => Err(format!(
-            "the request line has {refused}, which is too much: send less"
-        )),
-    };
-    let line = match why {
-        Ok(line) => line,
-        Err(why) => {
-            let fields = json!({ "id": Value::Null, "ok": false, "error": why });
-            return out.emit(None, "reply", fields);
-        }
-    };
-    if line.trim().is_empty() {
+    let text = line
+        .as_deref()
+        .map_err(|refused| format!("the request line has {refused}, which is too much: send less"))
+        .and_then(|bytes| {
+            std::str::from_utf8(bytes).map_err(|error| format!("not a UTF-8 line: {error}"))
+        });
+    if text.as_ref().is_ok_and(|text| text.trim().is_empty()) {
         return;
     }
-    let (id, done) = match serde_json::from_str::<Value>(line) {
-        Ok(value) => (
-            value.get("id").cloned().unwrap_or(Value::Null),
-            versioned(value).and_then(|request| carry_out(&mut requested, request)),
-        ),
-        Err(error) => (Value::Null, Err(format!("not a JSON line: {error}"))),
-    };
+    let mut id = Value::Null;
+    let done = text.and_then(|text| {
+        let value: Value =
+            serde_json::from_str(text).map_err(|error| format!("not a JSON line: {error}"))?;
+        carry_out(&mut requested, versioned(value, &mut id)?)
+    });
     let fields = match done {
         Ok(None) => json!({ "id": id, "ok": true }),
         Ok(Some(state)) => json!({ "id": id, "ok": true, "state": state }),
@@ -1915,10 +1808,10 @@ fn request(
 }
 
 /// The request a line of this version holds, or why it is refused.
-fn versioned(mut value: Value) -> Result<Request, String> {
+fn versioned(mut value: Value, id: &mut Value) -> Result<Request, String> {
     let fields = value.as_object_mut().ok_or("a request is a JSON object")?;
     let version = remove_preserving_order(fields, "v");
-    remove_preserving_order(fields, "id");
+    *id = remove_preserving_order(fields, "id").unwrap_or(Value::Null);
     match version.as_ref().and_then(Value::as_u64) {
         Some(VERSION) => {}
         Some(newer) if newer > VERSION => {
@@ -1934,7 +1827,7 @@ fn versioned(mut value: Value) -> Result<Request, String> {
             ));
         }
     }
-    serde_json::from_value(value).map_err(|error| format!("not a request: {error}"))
+    rig_core::json_utils::from_value(&value).map_err(|error| format!("not a request: {error}"))
 }
 
 /// Carries out `request`; what `state` asked for.

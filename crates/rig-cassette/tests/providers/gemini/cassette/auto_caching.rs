@@ -17,12 +17,13 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use rig::agent::Agent;
-use rig::completion::{CacheCost, CacheRates, Effort, GenerationOptions, Message};
+use rig::completion::{Effort, GenerationOptions, Message};
 use rig::providers::gemini::{
     AutoCache, CacheBook, CacheEvent, CacheReport, Gemini, Lease, ThoughtReplay,
 };
 use rig::tool::Tool;
 use rig::{AgentBuilder, AgentRun};
+use rig_test_support::cache_cost::{CacheCost, CacheRates};
 use rig_test_support::cache_longrun::{
     self, CacheWire, Created, Interaction, Limits, LongRun, LookupOrder, Recording, RunLog,
     SUPPORT_PREAMBLE, chat, chat_streamed, question,
@@ -145,7 +146,7 @@ fn support_agent(
         .tool(LookupOrder)
         .max_tokens(800)
         .options(thinking_low())
-        .default_max_turns(4)
+        .max_turns(4)
         .build()
 }
 
@@ -600,7 +601,7 @@ async fn agent_loop_large_results() {
                 .tool(ReadLog)
                 .max_tokens(800)
                 .options(thinking_low())
-                .default_max_turns(70)
+                .max_turns(70)
                 .build();
             let mut log = RunLog::default();
             let mut history = Vec::new();

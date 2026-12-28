@@ -15,6 +15,7 @@ use rig::{
         VectorSearchIdResult, VectorSearchRequest, VectorSearchResult, VectorStoreError,
         VectorStoreIndex, request::Filter,
     },
+    wasm_compat::WasmCompatSend,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -78,50 +79,16 @@ impl RedisVectorStore {
 }
 
 impl VectorStoreIndex for RedisVectorStore {
-    // Irrelevant for our program, but if we wanted to filter out query results
-    // creating a simple 'RedisSearchFilter' would be the easiest way.
-    // Alternatively, you can use vector_store::request::Filter as your filter DSL.
-    //
-    // For example, to filter out results with a distance >= 0.2 from our query:
-    // ```rust
-    // let req = VectorSearchRequest::builder()
-    //      .query(query)
-    //      .samples(2)
-    //      .filter(Filter::lt("Distance", 0.2))
-    //      .build()?;
-    // ```
+    // This example does not translate metadata filters to Redis expressions.
     type Filter = Filter<serde_json::Value>;
 
-    async fn top_n<T: DeserializeOwned + Send>(
+    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
         &self,
         req: VectorSearchRequest<Self::Filter>,
     ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        // Get the embedding vector for your content
-        let embedding = self
-            .embedding_model
-            .embed_text(req.query())
-            .await
-            .map_err(VectorStoreError::EmbeddingError)?;
-
-        // Convert to Vec<f32> for Redis
-        let vec_f32: Vec<f32> = embedding.vec.iter().map(|&x| x as f32).collect();
-
-        let results: Vec<(String, f64)> = self
-            .conn
-            .clone()
-            .vsim_options(
-                &self.key,
-                VectorSimilaritySearchInput::Fp32(&vec_f32),
-                &VSimOptions::default()
-                    .set_count(req.samples() as usize)
-                    .set_with_scores(true),
-            )
-            .await
-            .map_err(|e| VectorStoreError::DatastoreError(Box::new(e)))?;
-
-        // For each result, fetch the attributes
+        let results = self.top_n_ids(req).await?;
         let mut output = Vec::with_capacity(results.len());
-        for (id, score) in results {
+        for VectorSearchIdResult { id, score } in results {
             let attrs: Option<String> = self
                 .conn
                 .clone()
@@ -129,19 +96,9 @@ impl VectorStoreIndex for RedisVectorStore {
                 .await
                 .map_err(|e| VectorStoreError::DatastoreError(Box::new(e)))?;
 
-            let metadata: T = attrs
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(|e| VectorStoreError::DatastoreError(Box::new(e)))?
-                .map_or_else(|| serde_json::from_str("{}"), Ok)
-                .map_err(|e| VectorStoreError::DatastoreError(Box::new(e)))?;
-
-            output.push(VectorSearchResult {
-                score,
-                id,
-                document: metadata,
-            });
+            let metadata = serde_json::from_str(attrs.as_deref().unwrap_or("{}"))
+                .map_err(VectorStoreError::datastore)?;
+            output.push(VectorSearchResult::new(score, id, metadata));
         }
 
         Ok(output)
@@ -151,14 +108,13 @@ impl VectorStoreIndex for RedisVectorStore {
         &self,
         req: VectorSearchRequest<Self::Filter>,
     ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let embedding = self
-            .embedding_model
-            .embed_text(req.query())
-            .await
-            .map_err(VectorStoreError::EmbeddingError)?;
-
-        let vec_f32: Vec<f32> = embedding.vec.iter().map(|&x| x as f32).collect();
-
+        if req.filter().is_some() || req.threshold().is_some() {
+            return Err(VectorStoreError::datastore(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this Redis example does not support filters or thresholds",
+            )));
+        }
+        let vec_f32 = req.embed_f32(&self.embedding_model).await?;
         let opts = VSimOptions::default()
             .set_count(req.samples() as usize)
             .set_with_scores(true);
@@ -236,10 +192,7 @@ async fn main() -> Result<(), anyhow::Error> {
     println!("\nQuery: '{query}'");
 
     // Create a query
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(2)
-        .build();
+    let req = VectorSearchRequest::new(query, 2);
 
     // Execute the query
     let results = store.top_n::<Document>(req).await?;

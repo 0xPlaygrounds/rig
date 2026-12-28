@@ -4,14 +4,16 @@
 use futures::{StreamExt, channel::oneshot, executor::block_on};
 use rig_core::{
     completion::{CompletionResponse, Usage},
-    effect::{
-        Answered, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey, family,
-    },
+    effect::{Answered, EffectId, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey},
     error::{ErrorKind, ErrorReport},
     message::{AssistantContent, DocumentSourceKind, Image},
     operation::Finish,
-    serve::{AfterServe, BeforeServe, Dispatch, ErasedHandler, Intercept, Observe, Reply, Serve},
+    serve::{
+        AfterServe, BeforeServe, Dispatch, DispatchContext, ErasedHandler, Intercept, Recorder,
+        Reply, Serve,
+    },
     streaming::{Item, Relayed, StreamEvent},
+    tool::ToolResultContext,
 };
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
@@ -31,9 +33,12 @@ struct Seen {
     discarded: usize,
 }
 struct Observer(Arc<Mutex<Seen>>);
-impl Observe for Observer {
-    fn origin(&mut self, _origin: &rig_core::message::Origin) {}
-    fn outcome(&mut self, outcome: Result<Answered, ErrorReport>) {
+impl Recorder for Observer {
+    fn handlers(&self, _: Vec<HandlerDescriptor>) {}
+    fn begin(&self, _: EffectId, _: HandlerKey, _: EffectKind, _: DispatchContext) {}
+    fn origin(&self, _: EffectId, _: &rig_core::message::Origin) {}
+    fn tool_output(&self, _: EffectId, _: ToolResultContext) {}
+    fn resolve(&self, _: EffectId, outcome: Result<Answered, ErrorReport>) {
         self.0
             .lock()
             .unwrap()
@@ -43,24 +48,24 @@ impl Observe for Observer {
     fn keep_events(&self) -> bool {
         true
     }
-    fn event(&mut self, event: &Item<StreamEvent>) {
+    fn event(&self, _: EffectId, event: &Item<StreamEvent>) {
         self.0
             .lock()
             .unwrap()
             .events
             .push(serde_json::to_value(event).unwrap());
     }
-    fn stream_error(&mut self, error: &ErrorReport) {
+    fn stream_error(&self, _: EffectId, error: &ErrorReport) {
         self.0
             .lock()
             .unwrap()
             .events
             .push(serde_json::to_value(error).unwrap());
     }
-    fn discard(&mut self, _: &str) {
+    fn discard(&self, _: EffectId) {
         self.0.lock().unwrap().discarded += 1;
     }
-    fn patch(&mut self, kind: &EffectKind) {
+    fn patch(&self, _: EffectId, kind: EffectKind) {
         self.0
             .lock()
             .unwrap()
@@ -69,14 +74,13 @@ impl Observe for Observer {
     }
 }
 fn dispatch(streaming: bool, seen: &Arc<Mutex<Seen>>) -> Dispatch {
-    Dispatch::new(EffectId::from_raw(1), streaming).with_observer(Box::new(Observer(seen.clone())))
+    Dispatch::new(EffectId::from_raw(1), streaming).recorded_by(Arc::new(Observer(seen.clone())))
 }
 
 struct Answer {
     streaming: bool,
 }
 impl Serve for Answer {
-    type Family = family::Dynamic;
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("proof"),
@@ -145,7 +149,6 @@ fn policy(decision: BeforeServe, verdict: AfterServe) -> Policy {
 
 struct ImageAnswer;
 impl Serve for ImageAnswer {
-    type Family = family::Dynamic;
     fn descriptor(&self) -> HandlerDescriptor {
         Answer { streaming: false }.descriptor()
     }
@@ -208,7 +211,6 @@ fn unary_image_recording_survives_stream_projection_and_replacement() {
 fn a_layer_does_not_repoll_an_exhausted_non_fused_stream() {
     struct Empty;
     impl Serve for Empty {
-        type Family = family::Dynamic;
         fn descriptor(&self) -> HandlerDescriptor {
             HandlerDescriptor {
                 key: "empty".into(),
@@ -228,17 +230,6 @@ fn a_layer_does_not_repoll_an_exhausted_non_fused_stream() {
     impl Intercept for Keep {
         fn name(&self) -> String {
             "keep".into()
-        }
-        async fn before(&self, _: EffectId, _: &EffectKind) -> BeforeServe {
-            BeforeServe::Proceed
-        }
-        async fn after(
-            &self,
-            _: EffectId,
-            _: &EffectKind,
-            _: &Result<Answered, ErrorReport>,
-        ) -> AfterServe {
-            AfterServe::Keep
         }
     }
     block_on(async {

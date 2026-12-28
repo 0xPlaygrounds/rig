@@ -6,10 +6,10 @@
 //! ```
 
 use anyhow::{Context, Result};
-use rig::image_generation::ImageGenerationRequestBuilder;
+use rig::image_generation::ImageGenerationRequest;
 use rig::message::{DocumentSourceKind, Image, ImageMediaType};
 use rig::providers::gemini::image_generation::{
-    GEMINI_3_1_FLASH_IMAGE, ImageOptions, ImagePart, parts_of,
+    GEMINI_3_1_FLASH_IMAGE, ImageConfig, ImagePart, parts_of,
 };
 use rig::providers::gemini::{Gemini, ImageSize};
 
@@ -17,17 +17,16 @@ use rig::providers::gemini::{Gemini, ImageSize};
 async fn main() -> Result<()> {
     let model = Gemini::from_env()?.image_generation(GEMINI_3_1_FLASH_IMAGE);
 
-    let mut request = ImageGenerationRequestBuilder::new(
+    let mut request = ImageGenerationRequest::new(
         "Write one sentence describing a flat icon of a yellow banana on a white background, \
          then generate the icon.",
     )
     .width(16)
     .height(9)
     .additional_params(
-        ImageOptions::new()
+        ImageConfig::new()
             .image_size(ImageSize::OneK)
-            .with_text()
-            .params(),
+            .params_with_text(),
     );
     if let Some(path) = std::env::args().nth(1) {
         let bytes = std::fs::read(&path).with_context(|| format!("reading {path}"))?;
@@ -43,7 +42,7 @@ async fn main() -> Result<()> {
         });
     }
 
-    let response = model.call(request.build()).await?;
+    let response = model.call(request).await?;
     for (index, part) in parts_of(&response.raw)?.into_iter().enumerate() {
         match part {
             ImagePart::Text(text) => println!("{text}"),

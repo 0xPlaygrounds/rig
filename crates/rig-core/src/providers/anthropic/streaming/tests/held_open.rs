@@ -1,6 +1,5 @@
 use super::*;
-use crate::http_client::{self, HttpClientExt, LazyBody, MultipartForm, StreamingResponse};
-use crate::test_utils::MockStreamingClient;
+use crate::http_client::{self, Error, HttpClientExt, RequestBody, ResponseBody};
 use crate::wasm_compat::WasmCompatSend;
 use bytes::Bytes;
 use futures::StreamExt;
@@ -10,45 +9,20 @@ use http::{Request, Response};
 struct HeldOpenClient(Bytes);
 
 impl HttpClientExt for HeldOpenClient {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let client = MockStreamingClient {
-            sse_bytes: self.0.clone(),
-        };
-        let req = req.map(Into::into);
-        async move { client.send(req).await }
-    }
-
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let client = MockStreamingClient {
-            sse_bytes: self.0.clone(),
-        };
-        async move { client.send_multipart(req).await }
-    }
-
-    async fn send_streaming<T>(&self, _req: Request<T>) -> http_client::Result<StreamingResponse>
-    where
-        T: Into<Bytes> + WasmCompatSend,
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let stream = futures::stream::iter([Ok(self.0.clone())]).chain(futures::stream::pending());
-        let body: http_client::BoxedStream = Box::pin(stream);
-        Response::builder()
-            .status(http::StatusCode::OK)
-            .header(http::header::CONTENT_TYPE, "text/event-stream")
-            .body(body)
-            .map_err(http_client::Error::Protocol)
+        let body = ResponseBody::stream(stream);
+        std::future::ready(
+            Response::builder()
+                .status(http::StatusCode::OK)
+                .header(http::header::CONTENT_TYPE, "text/event-stream")
+                .body(body)
+                .map_err(http_client::Error::Protocol),
+        )
     }
 }
 

@@ -10,10 +10,8 @@
 //! Gate after [`AskSystems`], so a line the user typed wins. A plugin asks only
 //! when [`Answerers::can_answer`], else it applies its own policy, such as
 //! refusing. While a question that takes text is open, the user's next line to
-//! the agent answers it, unless the question is [`inline`](Ask::inline). The
-//! plugin guide's
-//! [questions section](crate::plugin_guide#asking-the-user-questions-and-pickers)
-//! has the rest.
+//! the agent answers it, unless the question is [`inline`](Ask::inline).
+//! Choices from a list are a [`Picker`](crate::pick::Picker) instead.
 //!
 //! ```
 //! use rig_harness::prelude::*;
@@ -48,7 +46,7 @@ use rig_ecs::stage::{
     ReadyToStart, Settled, Stage,
 };
 
-use crate::commands::CommandSystems;
+use rig_ecs::commands::CommandSystems;
 use serde::{Deserialize, Serialize};
 
 /// A question for the user. Spawn it with the agent it is about
@@ -227,28 +225,19 @@ impl Ask {
 }
 
 /// Why an [`Answer`] does not answer an [`Ask`] ([`Ask::check`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum AnswerRefused {
     /// It takes a choice, by this id, that the question does not offer.
+    #[error("the question offers no choice `{0}`")]
     NotOffered(String),
     /// It takes no choice, and no text the question takes.
+    #[error("the answer needs a choice")]
     NoChoice,
     /// It takes several choices for a question that takes one.
+    #[error("the question takes one choice")]
     SeveralChoices,
 }
-
-impl std::fmt::Display for AnswerRefused {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotOffered(id) => write!(f, "the question offers no choice `{id}`"),
-            Self::NoChoice => f.write_str("the answer needs a choice"),
-            Self::SeveralChoices => f.write_str("the question takes one choice"),
-        }
-    }
-}
-
-impl std::error::Error for AnswerRefused {}
 
 /// How an [`Ask`] was answered: the choices taken and the text typed,
 /// either or both, such as a choice with a note on it.
@@ -299,7 +288,7 @@ impl Answer {
     /// refused.
     pub fn of(outcome: &Outcome) -> Option<Self> {
         match &outcome.0 {
-            Ok(EffectOutcome::Custom { payload }) => Self::deserialize(payload).ok(),
+            Ok(EffectOutcome::Custom { payload }) => rig_core::json_utils::from_value(payload).ok(),
             _ => None,
         }
     }
@@ -377,7 +366,7 @@ fn request(mut world: DeferredWorld, context: HookContext) {
 fn answer_with_text(
     mut typed: Query<(&Incoming, &ForAgent, &mut Decision), (ReadyToStart, IncomingMessages)>,
     mut asks: Query<
-        (Entity, &Ask, &ForAgent, &Effect, &mut Decision),
+        (&Ask, &ForAgent, &Effect, &mut Decision),
         (PluginEffects, Without<Outcome>, Without<Settled>),
     >,
 ) {
@@ -387,13 +376,12 @@ fn answer_with_text(
             continue;
         }
         let open = asks
-            .iter()
-            .filter(|(_, question, to, _, decision)| {
+            .iter_mut()
+            .filter(|(question, to, _, decision)| {
                 question.free_text && !question.inline && to.0 == agent && !decision.is_decided()
             })
-            .min_by_key(|(_, _, _, effect, _)| effect.id())
-            .map(|(ask, ..)| ask);
-        let Some(Ok((.., mut decision))) = open.map(|ask| asks.get_mut(ask)) else {
+            .min_by_key(|(_, _, effect, _)| effect.id());
+        let Some((.., mut decision)) = open else {
             continue;
         };
         let answer = Answer::text(incoming.text()).outcome();

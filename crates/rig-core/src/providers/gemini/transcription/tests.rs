@@ -5,6 +5,7 @@ fn transcription_request() -> transcription::TranscriptionRequest {
     transcription::TranscriptionRequest {
         data: b"audio bytes".to_vec(),
         filename: "audio.mp3".to_string(),
+        content_type: None,
         language: None,
         prompt: None,
         temperature: None,
@@ -20,10 +21,10 @@ fn transcription_request() -> transcription::TranscriptionRequest {
 /// that one string differs.
 #[test]
 fn the_wire_encodes_the_recorded_generate_content_request() {
-    let wire = Transcriptions::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        GEMINI_3_FLASH_PREVIEW,
-    );
+    let wire = Transcriptions {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_3_FLASH_PREVIEW.to_owned(),
+    };
 
     let encoded = wire
         .encode(transcription_request(), Mode::Unary)
@@ -105,4 +106,52 @@ fn the_prompt_and_language_reach_the_wire() {
         body.pointer("/systemInstruction/parts/1"),
         Some(&json!({ "text": "Use fr as the output language.", "thought": false }))
     );
+}
+
+#[test]
+fn transcript_without_response_id_reports_none() {
+    let reply = serde_json::json!({
+        "candidates": [{"content": {"parts": [{"text": "hello"}]}}]
+    });
+    let transcript = transcript_of(&reply).expect("a transcript");
+    assert_eq!(transcript.response_id, None);
+}
+
+/// The system instruction asks for a transcript. With no language set it
+/// names no target, so it must not ask for a translation.
+#[test]
+fn the_instruction_asks_for_a_transcript_not_a_translation() {
+    let body: Value = serde_json::from_slice(
+        &transcription_body(transcription_request()).expect("the request encodes"),
+    )
+    .expect("the body is JSON");
+    let instruction = body
+        .pointer("/systemInstruction/parts/0/text")
+        .and_then(Value::as_str)
+        .expect("the instruction is text");
+
+    assert!(instruction.starts_with("Transcribe "), "{instruction}");
+    assert!(!instruction.contains("Translate"), "{instruction}");
+}
+
+#[test]
+fn the_callers_content_type_outranks_the_filename() {
+    let wire = Transcriptions {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_3_FLASH_PREVIEW.to_owned(),
+    };
+    for (content_type, filename, expected) in [
+        (Some("audio/wav"), "audio.mp3", "audio/wav"),
+        (Some("audio/ogg"), "file", "audio/ogg"),
+        (None, "audio.mp3", "audio/mpeg"),
+        (None, "file", "audio/mpeg"),
+    ] {
+        let mut request = transcription_request();
+        request.content_type = content_type.map(str::to_owned);
+        request.filename = filename.to_owned();
+        let encoded = wire.encode(request, Mode::Unary).expect("encodes");
+        let body = crate::test_utils::json_body(&encoded.request);
+        let sent = &body["contents"][0]["parts"][0]["inlineData"]["mimeType"];
+        assert_eq!(sent, expected, "{content_type:?} {filename}");
+    }
 }

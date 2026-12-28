@@ -24,8 +24,11 @@
 
 use std::sync::LazyLock;
 
+use base64::{Engine, prelude::BASE64_STANDARD};
 use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
-use serde_json::Value;
+use prost_types::{Struct, Value as ProtoValue, value::Kind};
+use rig_core::error::ResponseFault;
+use serde_json::{Map, Value};
 
 use crate::proto;
 
@@ -52,13 +55,19 @@ pub enum TranscodeError {
 
 impl From<TranscodeError> for rig_core::error::ProviderError {
     fn from(error: TranscodeError) -> Self {
-        Self::Response(error.to_string())
+        match error {
+            // Descriptors are compiled in, so this is no fault of the reply.
+            TranscodeError::Descriptor(_) => Self::request(error),
+            error => ResponseFault::Malformed
+                .found("unreadable Gemini reply", error)
+                .into(),
+        }
     }
 }
 
 impl From<TranscodeError> for rig_core::error::EncodeError {
     fn from(error: TranscodeError) -> Self {
-        Self::request(error.to_string())
+        Self::request(error)
     }
 }
 
@@ -67,26 +76,53 @@ pub trait Rest: prost::Message + Default {
     /// The message's full name in the `google.ai.generativelanguage.v1beta`
     /// package.
     const NAME: &'static str;
+
+    /// Cached descriptor for this message type.
+    #[doc(hidden)]
+    fn descriptor() -> Result<MessageDescriptor, TranscodeError> {
+        DESCRIPTORS
+            .as_ref()
+            .ok()
+            .and_then(|pool| pool.get_message_by_name(Self::NAME))
+            .ok_or(TranscodeError::Descriptor(Self::NAME))
+    }
+
+    /// Optional direct proto3 JSON conversion avoiding `DynamicMessage`
+    /// reflection overhead on common streaming payloads.
+    #[doc(hidden)]
+    fn fast_to_rest(&self) -> Option<Value> {
+        None
+    }
 }
 
 macro_rules! rest_messages {
-    ($($message:ident),+ $(,)?) => {
+    ($($message:ident $(=> $fast:ident)?),+ $(,)?) => {
         $(impl Rest for proto::$message {
             const NAME: &'static str =
                 concat!("google.ai.generativelanguage.v1beta.", stringify!($message));
+
+            fn descriptor() -> Result<MessageDescriptor, TranscodeError> {
+                static DESCRIPTOR: LazyLock<Option<MessageDescriptor>> = LazyLock::new(|| {
+                    DESCRIPTORS.as_ref().ok()?.get_message_by_name(<proto::$message as Rest>::NAME)
+                });
+                DESCRIPTOR
+                    .as_ref()
+                    .cloned()
+                    .ok_or(TranscodeError::Descriptor(Self::NAME))
+            }
+
+            $(fn fast_to_rest(&self) -> Option<Value> {
+                $fast(self).map(Value::Object)
+            })?
         })+
     };
 }
 
-rest_messages!(Content, GenerateContentRequest, GenerateContentResponse);
-
-fn descriptor<M: Rest>() -> Result<MessageDescriptor, TranscodeError> {
-    DESCRIPTORS
-        .as_ref()
-        .ok()
-        .and_then(|pool| pool.get_message_by_name(M::NAME))
-        .ok_or(TranscodeError::Descriptor(M::NAME))
-}
+rest_messages!(
+    Content,
+    GenerateContentRequest,
+    GenerateContentResponse => direct_response_to_map,
+);
 
 /// `message` as its REST JSON. A value of an enum the proto does not list
 /// is spelled as its number, as proto3 JSON spells it. A whole-number
@@ -97,24 +133,273 @@ fn descriptor<M: Rest>() -> Result<MessageDescriptor, TranscodeError> {
 ///
 /// When the descriptors do not describe the message.
 pub fn to_rest<M: Rest>(message: &M) -> Result<Value, TranscodeError> {
-    let mut dynamic = DynamicMessage::new(descriptor::<M>()?);
+    if let Some(json) = message.fast_to_rest() {
+        return Ok(json);
+    }
+    to_rest_dynamic(message)
+}
+
+pub(crate) fn to_rest_dynamic<M: Rest>(message: &M) -> Result<Value, TranscodeError> {
+    let mut dynamic = DynamicMessage::new(M::descriptor()?);
     dynamic.transcode_from(message)?;
     let mut json = serde_json::to_value(&dynamic)?;
     integral_numbers(&mut json);
     Ok(json)
 }
 
+/// Proto3 omits defaults for implicit fields, but keeps explicit optional
+/// values and selected oneof members, even when empty.
+fn fields<const N: usize>(entries: [(&str, Option<Value>); N]) -> Map<String, Value> {
+    let mut map = Map::with_capacity(N);
+    for (key, value) in entries {
+        if let Some(value) = value {
+            map.insert(key.to_owned(), value);
+        }
+    }
+    map
+}
+
+fn text(value: &str) -> Option<Value> {
+    (!value.is_empty()).then(|| value.into())
+}
+
+fn count(value: &i32) -> Option<Value> {
+    (*value != 0).then(|| (*value).into())
+}
+
+fn bytes(value: &[u8]) -> Option<Value> {
+    (!value.is_empty()).then(|| encode_base64(value).into())
+}
+
+fn enum_field<T: TryFrom<i32>>(number: i32, name: fn(&T) -> &'static str) -> Option<Value> {
+    (number != 0).then(|| match T::try_from(number) {
+        Ok(value) => name(&value).into(),
+        Err(_) => number.into(),
+    })
+}
+
+fn direct_response_to_map(response: &proto::GenerateContentResponse) -> Option<Map<String, Value>> {
+    // Exhaustive destructuring: adding a proto field must fail to compile here
+    // rather than silently dropping it on the fast path.
+    let proto::GenerateContentResponse {
+        candidates,
+        prompt_feedback,
+        usage_metadata,
+        model_version,
+        response_id,
+    } = response;
+    if prompt_feedback.is_some() {
+        return None;
+    }
+    let candidates = candidates
+        .iter()
+        .map(direct_candidate)
+        .collect::<Option<_>>()?;
+    Some(fields([
+        ("candidates", repeated(candidates)),
+        ("usageMetadata", usage_metadata.as_ref().map(direct_usage)),
+        ("modelVersion", text(model_version)),
+        ("responseId", text(response_id)),
+    ]))
+}
+
+fn repeated(items: Vec<Value>) -> Option<Value> {
+    (!items.is_empty()).then_some(Value::Array(items))
+}
+
+fn direct_candidate(candidate: &proto::Candidate) -> Option<Value> {
+    let proto::Candidate {
+        content,
+        finish_reason,
+        index,
+        finish_message,
+        safety_ratings,
+        citation_metadata,
+        token_count,
+        grounding_metadata,
+        avg_logprobs,
+        logprobs_result,
+    } = candidate;
+    if !safety_ratings.is_empty()
+        || citation_metadata.is_some()
+        || grounding_metadata.is_some()
+        || logprobs_result.is_some()
+        || *avg_logprobs != 0.0
+    {
+        return None;
+    }
+    let content = match content {
+        Some(proto::Content { parts, role }) => {
+            let parts = parts.iter().map(direct_part).collect::<Option<_>>()?;
+            Some(Value::Object(fields([
+                ("parts", repeated(parts)),
+                ("role", text(role)),
+            ])))
+        }
+        None => None,
+    };
+    Some(Value::Object(fields([
+        ("content", content),
+        (
+            "finishReason",
+            enum_field(*finish_reason, proto::candidate::FinishReason::as_str_name),
+        ),
+        ("index", index.map(Value::from)),
+        ("finishMessage", finish_message.as_deref().map(Value::from)),
+        ("tokenCount", count(token_count)),
+    ])))
+}
+
+fn direct_part(part: &proto::Part) -> Option<Value> {
+    use proto::part::Data;
+    let proto::Part {
+        data,
+        metadata,
+        thought,
+        thought_signature,
+        part_metadata,
+    } = part;
+    if metadata.is_some() || part_metadata.is_some() {
+        return None;
+    }
+    let data = match data {
+        Some(Data::Text(value)) => ("text", Some(value.as_str().into())),
+        Some(Data::FunctionCall(proto::FunctionCall { name, args, id })) => {
+            let args = match args {
+                Some(args) => Some(direct_struct(args)?),
+                None => None,
+            };
+            (
+                "functionCall",
+                Some(Value::Object(fields([
+                    ("name", text(name)),
+                    ("args", args),
+                    ("id", text(id)),
+                ]))),
+            )
+        }
+        Some(Data::InlineData(proto::Blob { mime_type, data })) => (
+            "inlineData",
+            Some(Value::Object(fields([
+                ("mimeType", text(mime_type)),
+                ("data", bytes(data)),
+            ]))),
+        ),
+        Some(
+            Data::FunctionResponse(_)
+            | Data::FileData(_)
+            | Data::ExecutableCode(_)
+            | Data::CodeExecutionResult(_),
+        ) => return None,
+        None => ("", None),
+    };
+    Some(Value::Object(fields([
+        data,
+        ("thought", thought.then_some(Value::Bool(true))),
+        ("thoughtSignature", bytes(thought_signature)),
+    ])))
+}
+
+fn direct_struct(Struct { fields }: &Struct) -> Option<Value> {
+    let mut map = Map::with_capacity(fields.len());
+    for (key, value) in fields {
+        map.insert(key.clone(), direct_proto_value_to_json(value)?);
+    }
+    Some(Value::Object(map))
+}
+
+fn direct_proto_value_to_json(value: &ProtoValue) -> Option<Value> {
+    let ProtoValue { kind } = value;
+    match kind {
+        None | Some(Kind::NullValue(_)) => Some(Value::Null),
+        Some(Kind::NumberValue(float)) => integral(*float)
+            .or_else(|| serde_json::Number::from_f64(*float))
+            .map(Value::Number),
+        Some(Kind::StringValue(text)) => Some(Value::String(text.clone())),
+        Some(Kind::BoolValue(flag)) => Some(Value::Bool(*flag)),
+        Some(Kind::StructValue(s)) => direct_struct(s),
+        Some(Kind::ListValue(list)) => list
+            .values
+            .iter()
+            .map(direct_proto_value_to_json)
+            .collect::<Option<Vec<_>>>()
+            .map(Value::Array),
+    }
+}
+
+fn direct_usage(usage: &proto::UsageMetadata) -> Value {
+    fn detail(entry: &proto::ModalityTokenCount) -> Value {
+        let proto::ModalityTokenCount {
+            modality,
+            token_count,
+        } = entry;
+        Value::Object(fields([
+            (
+                "modality",
+                enum_field(*modality, proto::Modality::as_str_name),
+            ),
+            ("tokenCount", count(token_count)),
+        ]))
+    }
+    fn details(entries: &[proto::ModalityTokenCount]) -> Option<Value> {
+        repeated(entries.iter().map(detail).collect())
+    }
+
+    let proto::UsageMetadata {
+        prompt_token_count,
+        candidates_token_count,
+        total_token_count,
+        cached_content_token_count,
+        prompt_tokens_details,
+        cache_tokens_details,
+        candidates_tokens_details,
+        tool_use_prompt_token_count,
+        tool_use_prompt_tokens_details,
+        thoughts_token_count,
+    } = usage;
+
+    Value::Object(fields([
+        ("promptTokenCount", count(prompt_token_count)),
+        ("candidatesTokenCount", count(candidates_token_count)),
+        ("totalTokenCount", count(total_token_count)),
+        ("cachedContentTokenCount", count(cached_content_token_count)),
+        ("promptTokensDetails", details(prompt_tokens_details)),
+        ("cacheTokensDetails", details(cache_tokens_details)),
+        (
+            "candidatesTokensDetails",
+            details(candidates_tokens_details),
+        ),
+        (
+            "toolUsePromptTokenCount",
+            count(tool_use_prompt_token_count),
+        ),
+        (
+            "toolUsePromptTokensDetails",
+            details(tool_use_prompt_tokens_details),
+        ),
+        ("thoughtsTokenCount", count(thoughts_token_count)),
+    ]))
+}
+
+/// Standard padded RFC 4648 base64 encoding matching proto3 JSON `bytes`.
+fn encode_base64(input: &[u8]) -> String {
+    BASE64_STANDARD.encode(input)
+}
+
 /// The largest magnitude a double holds every integer up to.
 const EXACT: f64 = 9_007_199_254_740_992.0;
+
+fn integral(float: f64) -> Option<serde_json::Number> {
+    (float.fract() == 0.0 && float.abs() <= EXACT).then(|| (float as i64).into())
+}
 
 fn integral_numbers(value: &mut Value) {
     match value {
         Value::Number(number) => {
-            if let Some(float) = number.as_f64().filter(|_| number.is_f64())
-                && float.fract() == 0.0
-                && float.abs() <= EXACT
+            if number.is_f64()
+                && let Some(integer) = number.as_f64().and_then(integral)
             {
-                *number = (float as i64).into();
+                *number = integer;
             }
         }
         Value::Array(values) => values.iter_mut().for_each(integral_numbers),
@@ -131,7 +416,12 @@ fn integral_numbers(value: &mut Value) {
 /// # Errors
 ///
 /// When `json` is not the message's proto3 JSON.
-pub fn from_rest<M: Rest>(json: Value) -> Result<M, TranscodeError> {
-    let dynamic = DynamicMessage::deserialize(descriptor::<M>()?, json)?;
+pub fn from_rest<'de, M: Rest>(
+    json: impl serde::Deserializer<'de, Error = serde_json::Error>,
+) -> Result<M, TranscodeError> {
+    let dynamic = DynamicMessage::deserialize(M::descriptor()?, json)?;
     Ok(dynamic.transcode_to()?)
 }
+
+#[cfg(test)]
+mod tests;

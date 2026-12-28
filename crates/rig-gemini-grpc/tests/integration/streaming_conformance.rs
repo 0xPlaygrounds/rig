@@ -14,6 +14,7 @@ use rig_core::completion::{CompletionRequest, FinishReason};
 use rig_core::driver::{Exchange, Model, Opened, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::providers::gemini::streaming::GenerateContentChunk;
+use rig_core::test_utils::MockError;
 use rig_core::test_utils::streaming_conformance::{
     InterleavedReasoningFixture, ProviderWireFixture, WireDriver, WireInput, event_frame,
     fixtures::drain,
@@ -34,7 +35,7 @@ impl Transport<GenerateContent> for Scripted {
         let chunks = match self.0.lock() {
             Ok(mut chunks) => std::mem::take(&mut *chunks),
             Err(_) => {
-                return Opening::failed(ProviderError::Provider("script lock poisoned".to_owned()));
+                return Opening::failed(MockError::provider("script lock poisoned").into());
             }
         };
         Opening::ready(Opened::new(futures::stream::iter(chunks)))
@@ -50,10 +51,9 @@ fn driver() -> WireDriver {
                     Ok(frame) => frame
                         .downcast_event::<proto::GenerateContentResponse>()
                         .ok_or_else(|| {
-                            ProviderError::Provider(
-                                "gemini-grpc conformance frames must be protobuf responses"
-                                    .to_string(),
-                            )
+                            ProviderError::from(MockError::provider(
+                                "gemini-grpc conformance frames must be protobuf responses",
+                            ))
                         })
                         .and_then(rest_chunk),
                     Err(error) => Err(ProviderError::Http(error.into())),

@@ -129,6 +129,8 @@ impl StopReason {
     }
 }
 
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+
 /// A 64-bit FNV-1a hash of a value's JSON serialization with every object's
 /// keys in sorted order and every whole number written as an integer, so a
 /// store that reorders keys (Postgres `jsonb`, sorted-key dumps) or writes
@@ -139,7 +141,7 @@ pub struct Fingerprint(u64);
 
 impl Serialize for Fingerprint {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&format!("{:016x}", self.0))
+        serializer.collect_str(&format_args!("{:016x}", self.0))
     }
 }
 
@@ -156,56 +158,41 @@ impl Fingerprint {
     /// The fingerprint of `value`'s JSON bytes, keys sorted and whole
     /// numbers as integers.
     pub fn of(value: &impl Serialize) -> Self {
-        let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
         // Message types always serialize; a failure would only leave a
         // fingerprint no native item matches, which replays canonically.
-        if let Ok(value) = serde_json::to_value(value) {
-            let _ = serde_json::to_writer(&mut hash, &Canonical(&value));
-        }
-        Self(hash.0)
+        serde_json::to_value(value).map_or(Self(FNV_OFFSET), |v| Self::of_canonical(&Canonical(&v)))
     }
 
     /// The fingerprint of `value` hashed exactly as it serializes: every
     /// JSON object inside must already be canonical (wrapped in
     /// [`Canonical`], or with sorted keys and no floats).
     pub(crate) fn of_canonical(value: &impl Serialize) -> Self {
-        let mut hash = Fnv(0xcbf2_9ce4_8422_2325);
-        let _ = serde_json::to_writer(&mut hash, value);
-        Self(hash.0)
+        // FNV-1a over the bytes, those before a failure included.
+        let mut hash = FNV_OFFSET;
+        let _ = crate::json_utils::visit_json(value, |bytes| {
+            for &byte in bytes {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        });
+        Self(hash)
     }
 }
 
-/// FNV-1a over the bytes written to it.
-struct Fnv(u64);
-
-impl std::io::Write for Fnv {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        for byte in bytes {
-            self.0 ^= u64::from(*byte);
-            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// A JSON value (or object) that serializes canonically: object keys
+/// A JSON value, object or slice that serializes canonically: object keys
 /// sorted, and whole floats as integers (through `format!("{float:.0}")`
 /// parsed back, so `1e20` and `-0.0` come out as that parse writes them).
 pub(crate) struct Canonical<'a, T: ?Sized>(pub(crate) &'a T);
 
 impl Serialize for Canonical<'_, serde_json::Map<String, serde_json::Value>> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut fields: Vec<_> = self.0.iter().collect();
-        fields.sort_by_key(|(left, _)| *left);
-        serializer.collect_map(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key, Canonical(value))),
-        )
+        crate::json_utils::serialize_sorted_object(self.0, serializer, Canonical)
+    }
+}
+
+impl Serialize for Canonical<'_, [serde_json::Value]> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(Canonical))
     }
 }
 
@@ -213,17 +200,26 @@ impl Serialize for Canonical<'_, serde_json::Value> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
             serde_json::Value::Object(fields) => Canonical(fields).serialize(serializer),
-            serde_json::Value::Array(values) => {
-                serializer.collect_seq(values.iter().map(Canonical))
+            serde_json::Value::Array(values) => Canonical(values.as_slice()).serialize(serializer),
+            serde_json::Value::Number(number) => {
+                if number.is_f64()
+                    && let Some(float) = number.as_f64()
+                    && float.fract() == 0.0
+                {
+                    if float.is_sign_positive()
+                        && (0.0..18_446_744_073_709_551_616.0).contains(&float)
+                    {
+                        return serializer.serialize_u64(float as u64);
+                    }
+                    if (-9_223_372_036_854_775_808.0..0.0).contains(&float) {
+                        return serializer.serialize_i64(float as i64);
+                    }
+                    if let Ok(whole) = format!("{float:.0}").parse::<serde_json::Number>() {
+                        return whole.serialize(serializer);
+                    }
+                }
+                number.serialize(serializer)
             }
-            serde_json::Value::Number(number) => match number
-                .as_f64()
-                .filter(|float| number.is_f64() && float.fract() == 0.0)
-                .and_then(|float| format!("{float:.0}").parse::<serde_json::Number>().ok())
-            {
-                Some(whole) => whole.serialize(serializer),
-                None => number.serialize(serializer),
-            },
             value => value.serialize(serializer),
         }
     }
@@ -250,7 +246,7 @@ pub struct Native {
     pub baseline: Option<serde_json::Value>,
     /// Whether an edit was detected before serialization. A stored edit
     /// stays stale even if JSON parsing makes its numbers equal again.
-    #[serde(default, skip_serializing_if = "crate::json_utils::is_false")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edited: bool,
     /// Where the item keeps its reasoning blob, as a JSON pointer such as
     /// `/signature`, when it holds one. The reply fold sets it from the
@@ -319,20 +315,21 @@ fn blob_in(item: &serde_json::Value, slot: &'static str) -> Option<Cow<'static, 
         .map(Cow::Owned)
 }
 
-pub(super) fn baseline(value: serde_json::Value) -> serde_json::Value {
-    use serde_json::Value;
-    match value {
-        Value::Number(number) if !number.is_f64() => Value::String(format!("i:{number}")),
-        Value::String(text) => Value::String(format!("s:{text}")),
-        Value::Array(values) => Value::Array(values.into_iter().map(baseline).collect()),
-        Value::Object(fields) => Value::Object(
-            fields
-                .into_iter()
-                .map(|(key, value)| (key, baseline(value)))
-                .collect(),
-        ),
-        value => value,
+pub(super) fn baseline(mut value: serde_json::Value) -> serde_json::Value {
+    fn mark(value: &mut serde_json::Value) {
+        use serde_json::Value;
+        match value {
+            Value::Number(number) if !number.is_f64() => {
+                *value = Value::String(format!("i:{number}"))
+            }
+            Value::String(text) => *text = format!("s:{text}"),
+            Value::Array(values) => values.iter_mut().for_each(mark),
+            Value::Object(fields) => fields.values_mut().for_each(mark),
+            _ => {}
+        }
     }
+    mark(&mut value);
+    value
 }
 
 pub(super) fn matches_baseline(saved: &serde_json::Value, current: &serde_json::Value) -> bool {
@@ -374,16 +371,6 @@ pub(super) fn matches_baseline(saved: &serde_json::Value, current: &serde_json::
         | (Value::Null, Value::Null) => saved == current,
         _ => false,
     }
-}
-
-/// A block's stored `native`, or `None` when it cannot be read, such as one
-/// fingerprinted by an earlier projection: the block then loads with its
-/// canonical fields and replays from them.
-pub(crate) fn lenient<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Native>, D::Error> {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|value| Native::deserialize(value).ok()))
 }
 
 /// A provider item with no canonical meaning, such as a hosted-tool step or

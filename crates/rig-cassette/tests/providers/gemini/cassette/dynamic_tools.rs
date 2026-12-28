@@ -7,7 +7,7 @@
 //! build time, query embedding at prompt time) alongside the completion
 //! turns.
 
-use rig::embeddings::EmbeddingsBuilder;
+use rig::embeddings::EmbeddingBatch;
 use rig::providers::gemini::{self};
 use rig::tool::ToolSet;
 use rig::vector_store::in_memory_store::InMemoryVectorStore;
@@ -25,10 +25,9 @@ async fn build_tool_index(
     let embedding_model = client.embedding(gemini::embedding::EMBEDDING_001, None);
     // ToolSet::schemas() returns registration order, so the recorded
     // embedding batch replays deterministically.
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(toolset.schemas().expect("tool schemas should build"))
+    let embeddings = EmbeddingBatch::new(toolset.schemas())
         .expect("documents should be added")
-        .build()
+        .embed(embedding_model.clone())
         .await
         .expect("tool schema embeddings should succeed");
 

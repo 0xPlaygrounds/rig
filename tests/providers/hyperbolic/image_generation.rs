@@ -3,7 +3,7 @@
 use rig::providers::hyperbolic;
 
 use crate::support::{IMAGE_PROMPT, assert_nonempty_bytes};
-use rig::image_generation::ImageGenerationRequestBuilder;
+use rig::image_generation::ImageGenerationRequest;
 
 #[tokio::test]
 #[ignore = "requires HYPERBOLIC_API_KEY"]
@@ -13,10 +13,9 @@ async fn image_generation_smoke() {
 
     let response = model
         .call(
-            ImageGenerationRequestBuilder::new(IMAGE_PROMPT)
+            ImageGenerationRequest::new(IMAGE_PROMPT)
                 .width(1024)
-                .height(1024)
-                .build(),
+                .height(1024),
         )
         .await
         .expect("image generation should succeed");

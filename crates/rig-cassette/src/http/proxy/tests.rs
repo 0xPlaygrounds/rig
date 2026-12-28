@@ -23,14 +23,15 @@ fn recorder(
         scrubber: Arc::default(),
         in_flight: Arc::default(),
         started: Arc::default(),
+        marks: Arc::default(),
     };
     (recorder, interactions)
 }
 
-/// A proxy forwarding to `origin` through a recorded [`Raw`] transport.
+/// A proxy forwarding to `origin` through a recorded [`raw`] transport.
 async fn start(origin: String, recorder: DirectRecorder) -> std::io::Result<Proxy> {
     let http = traffic::recorded(
-        DynHttpClient::new(Raw::new()?),
+        DynHttpClient::new(raw()?),
         traffic::Sink::Cassette(recorder),
     );
     Proxy::start(origin, http).await
@@ -698,7 +699,7 @@ async fn replies_the_client_does_not_read_whole_are_recorded_whole() {
         interactions[2].then.body.as_deref(),
         Some(error_page.as_str())
     );
-    assert_eq!(recorder.refusals(), Vec::<String>::new());
+    assert_eq!(recorder.refusals(Vec::new()), Vec::<String>::new());
 }
 
 /// The provider is asked for every reply uncompressed, whatever the client

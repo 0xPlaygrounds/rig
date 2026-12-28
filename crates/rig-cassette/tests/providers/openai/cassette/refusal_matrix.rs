@@ -19,7 +19,6 @@
 use serde_json::{Value, json};
 
 use super::super::support::with_openai_cassette;
-use crate::cassettes;
 use crate::support::{
     assert_nonempty_response, assistant_text_response, collect_stream_observation,
 };
@@ -175,90 +174,15 @@ async fn cross_surface_refusal_parity() {
 // ---------------------------------------------------------------------------
 
 fn recorded_response_bodies(scenario: &str) -> Vec<String> {
-    cassettes::recorded_interaction_bodies("openai", scenario)
-        .into_iter()
-        .map(|(_, response)| response)
-        .filter(|response| !response.is_empty())
-        .collect()
-}
-
-/// The blocking chat-completions premise: some recorded choice carries a
-/// non-empty top-level `refusal`.
-fn chat_refusals(scenario: &str) -> Vec<String> {
-    recorded_response_bodies(scenario)
-        .iter()
-        .filter_map(|body| serde_json::from_str::<Value>(body).ok())
-        .filter_map(|body| {
-            Some(
-                body.get("choices")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|choice| {
-                        choice
-                            .get("message")?
-                            .get("refusal")?
-                            .as_str()
-                            .filter(|refusal| !refusal.is_empty())
-                            .map(ToOwned::to_owned)
-                    })
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .flatten()
-        .collect()
+    crate::chat_matrices::recorded_nonempty_response_bodies("openai", scenario)
 }
 
 fn assert_recorded_chat_refusal(scenario: &str) {
-    assert!(
-        !chat_refusals(scenario).is_empty(),
-        "cassette {scenario} no longer records a top-level `message.refusal`; \
-         this cell would pass while covering nothing"
-    );
+    crate::chat_matrices::assert_recorded_chat_refusal("openai", scenario);
 }
 
-fn recorded_chat_deltas(scenario: &str) -> Vec<Value> {
-    let bodies = recorded_response_bodies(scenario);
-    bodies
-        .iter()
-        .flat_map(|body| body.lines())
-        .filter_map(|line| line.strip_prefix("data:"))
-        .map(str::trim)
-        .filter(|data| !data.is_empty() && *data != "[DONE]")
-        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
-        .filter_map(|chunk| {
-            Some(
-                chunk
-                    .get("choices")?
-                    .as_array()?
-                    .iter()
-                    .filter_map(|choice| choice.get("delta").cloned())
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .flatten()
-        .collect()
-}
-
-/// The streaming premise: some recorded SSE body carries a non-empty
-/// `delta.refusal` and never a non-empty `delta.content`.
 fn assert_recorded_chat_refusal_stream(scenario: &str) {
-    let deltas = recorded_chat_deltas(scenario);
-
-    assert!(
-        deltas.iter().any(|delta| delta
-            .get("refusal")
-            .and_then(Value::as_str)
-            .is_some_and(|refusal| !refusal.is_empty())),
-        "cassette {scenario} no longer records a non-empty `delta.refusal`"
-    );
-    assert!(
-        !deltas.iter().any(|delta| delta
-            .get("content")
-            .and_then(Value::as_str)
-            .is_some_and(|content| !content.is_empty())),
-        "cassette {scenario} records `delta.content` too, so it no longer \
-         isolates the refusal-only stream this cell is about"
-    );
+    crate::chat_matrices::assert_recorded_chat_refusal_stream("openai", scenario);
 }
 
 /// The Responses premise: a `refusal` **content part** inside an output

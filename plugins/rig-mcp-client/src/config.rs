@@ -5,12 +5,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::ErrorKind;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use rig_core::json_utils::remove_preserving_order;
+use rig_harness::harness_protocol::config::linked;
 use rig_harness::harness_protocol::env::SECRET_PREFIX;
+use rig_harness::harness_protocol::fs as harness_fs;
 use serde::{Deserialize, Serialize};
 use serde_json::ser::PrettyFormatter;
 use serde_json::{Map, Value};
@@ -22,7 +24,7 @@ mod tests;
 const SERVERS: &str = "mcpServers";
 
 /// Where a server is named: which `mcp.json`, or the client's
-/// [`AddMcpServer`](crate::AddMcpServer).
+/// [`AddMcpServer`](crate::mcp::AddMcpServer).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     /// `RIG_HOME/mcp.json`, the user's in every project.
@@ -120,10 +122,11 @@ impl ServerSpec {
             }
         };
         let expand_all = |field: &str, map: Option<BTreeMap<String, String>>| {
-            map.unwrap_or_default()
-                .into_iter()
-                .map(|(key, value)| Ok((key.clone(), expand(&value, &format!("{field}.{key}"))?)))
-                .collect::<Result<BTreeMap<_, _>, String>>()
+            let mut map = map.unwrap_or_default();
+            for (key, value) in &mut map {
+                *value = expand(value, &format!("{field}.{key}"))?;
+            }
+            Ok::<_, String>(map)
         };
         if http {
             let other = [
@@ -208,16 +211,31 @@ fn refuse_fields(fields: &[(&str, bool)], whose: &str) -> Result<(), String> {
 
 /// `text` with each `${VAR}` replaced by the variable, and each
 /// `${VAR:-default}` by the variable unless it is unset or empty, else
-/// by `default`. Errors name `field`; a secret variable
+/// by `default`, as written. A `${` ends at the `}` that pairs with it, so
+/// a default may hold paired braces, such as `{"a":1}`; text after that `}`
+/// is kept as it is, and a `${` whose braces never pair, such as one with
+/// an unpaired `{` in its default, is refused as not closed. Errors name
+/// `field`; a secret variable
 /// ([`SECRET_PREFIX`], in any case, as Windows reads names) is refused,
 /// set or not.
 fn expand(text: &str, field: &str) -> Result<String, String> {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
-    while let Some(start) = rest.find("${") {
-        out.push_str(rest.get(..start).unwrap_or_default());
-        let after = rest.get(start + 2..).unwrap_or_default();
-        let Some(end) = after.find('}') else {
+    while let Some((before, after)) = rest.split_once("${") {
+        out.push_str(before);
+        let mut depth = 0_usize;
+        let end = after.bytes().position(|byte| match byte {
+            b'{' => {
+                depth += 1;
+                false
+            }
+            b'}' if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            byte => byte == b'}',
+        });
+        let Some(end) = end else {
             return Err(format!("`{field}`: a `${{` is not closed"));
         };
         let inner = after.get(..end).unwrap_or_default();
@@ -259,12 +277,6 @@ pub struct McpFile {
 /// The file's name in its directory.
 const FILE: &str = "mcp.json";
 
-/// A change of a file's `mcpServers`.
-enum Change {
-    Add(String, Value),
-    Remove(String),
-}
-
 impl McpFile {
     /// Where it is.
     pub fn path(&self) -> PathBuf {
@@ -276,16 +288,16 @@ impl McpFile {
     ///
     /// # Errors
     ///
-    /// When it cannot be read, is not JSON, or its `mcpServers` is not an
-    /// object, saying so with its path.
+    /// When it cannot be read, is not a JSON object, or its `mcpServers` is
+    /// not an object, saying so with its path.
     pub fn servers(&self) -> Result<Vec<(String, Value)>, String> {
         let Some(text) = self.text()? else {
             return Ok(Vec::new());
         };
-        let root = self.parse(&text)?;
-        match root.get(SERVERS) {
+        let mut object = self.parse_object(&text)?;
+        match remove_preserving_order(&mut object, SERVERS) {
             None => Ok(Vec::new()),
-            Some(Value::Object(servers)) => Ok(servers.clone().into_iter().collect()),
+            Some(Value::Object(servers)) => Ok(servers.into_iter().collect()),
             Some(_) => Err(self.not_servers()),
         }
     }
@@ -296,7 +308,7 @@ impl McpFile {
     ///
     /// When the file names it already, or as [`Self::remove`].
     pub fn add(&self, name: &str, written: Value) -> Result<(), String> {
-        self.change(Change::Add(name.to_owned(), written)).map(drop)
+        self.change(name, Some(written)).map(drop)
     }
 
     /// Removes the server `name`; whether the file named it.
@@ -305,108 +317,68 @@ impl McpFile {
     ///
     /// When the file cannot be read or written, or is not an `mcp.json`.
     pub fn remove(&self, name: &str) -> Result<bool, String> {
-        self.change(Change::Remove(name.to_owned()))
+        self.change(name, None)
     }
 
-    /// Applies `change` under the lock, changing only the bytes of the
-    /// server it adds or removes, so the rest of the file stays as it was;
-    /// else, for a file whose layout that cannot keep, writing the whole
-    /// file with its indent and line ends. A file that does not read as
-    /// JSON is left alone. Whether anything changed.
-    fn change(&self, change: Change) -> Result<bool, String> {
-        let _lock = self.locked()?;
-        let path = self.path();
-        let text = self.text()?.filter(|text| !text.trim().is_empty());
-        let mut root = match &text {
-            Some(text) => self.parse(text)?,
-            None => Value::Object(Map::new()),
-        };
-        let Value::Object(object) = &mut root else {
-            return Err(format!("{} is not a JSON object", path.display()));
+    /// Adds `written` or removes `name` under the file lock. Keep the other
+    /// bytes when the splice reads back as the edited document.
+    fn change(&self, name: &str, written: Option<Value>) -> Result<bool, String> {
+        let _lock = lock(&self.lock)?;
+        let text = self
+            .text()?
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or_default();
+        let mut object = if text.is_empty() {
+            Map::new()
+        } else {
+            self.parse_object(&text)?
         };
         let servers = object
             .entry(SERVERS)
             .or_insert_with(|| Value::Object(Map::new()));
-        let Value::Object(servers) = servers else {
-            return Err(self.not_servers());
-        };
-        match &change {
-            Change::Add(name, _) if servers.contains_key(name) => {
-                return Err(format!("{} names `{name}` already", path.display()));
+        let entries = servers.as_object_mut().ok_or_else(|| self.not_servers())?;
+        if let Some(written) = written {
+            if entries.insert(name.to_owned(), written).is_some() {
+                return Err(format!("{} names `{name}` already", self.path().display()));
             }
-            Change::Add(name, written) => {
-                servers.insert(name.clone(), written.clone());
-            }
-            Change::Remove(name) => {
-                if remove_preserving_order(servers, name).is_none() {
-                    return Ok(false);
-                }
-            }
+        } else if remove_preserving_order(entries, name).is_none() {
+            return Ok(false);
         }
-        let layout = Layout::of(text.as_deref().unwrap_or_default());
-        let spliced = text
-            .as_deref()
-            .and_then(|text| splice(text, &change, &layout))
-            .filter(|edited| serde_json::from_str::<Value>(edited).ok().as_ref() == Some(&root));
-        let bytes = match spliced {
-            Some(edited) => edited,
-            None => layout.render(&root, "") + layout.newline,
-        };
+        let layout = Layout::of(&text);
+        let spliced = splice(text, servers, name, &layout);
+        let root = Value::Object(object);
+        let bytes = spliced
+            .filter(|edited| serde_json::from_str::<Value>(edited).ok().as_ref() == Some(&root))
+            .unwrap_or_else(|| layout.render(&root, "") + layout.newline);
         self.write(bytes.as_bytes())?;
         Ok(true)
     }
 
-    /// The lock, held until it is dropped.
-    fn locked(&self) -> Result<File, String> {
-        lock(&self.lock)
+    /// Parses `text` as a JSON object.
+    fn parse_object(&self, text: &str) -> Result<Map<String, Value>, String> {
+        let root = serde_json::from_str(text)
+            .map_err(|error| format!("{} is not JSON: {error}", self.path().display()))?;
+        match root {
+            Value::Object(object) => Ok(object),
+            _ => Err(format!("{} is not a JSON object", self.path().display())),
+        }
     }
 
-    /// Replaces the file with `bytes`, atomically, through a new file of
-    /// its own beside it, with the old one's permissions and group: never through a
-    /// file that was there, such as a link a checkout planted. The user's
-    /// own file, when it is a link, is replaced where it points.
+    /// Replaces the file with `bytes` by [`harness_fs::replace`], private
+    /// when new as its headers may hold tokens, and never through a file
+    /// that was there, such as a link a checkout planted. The user's own
+    /// file, when it is a link, is replaced where it points.
     fn write(&self, bytes: &[u8]) -> Result<(), String> {
         let path = match self.scope {
-            Scope::User => followed(self.path()),
+            Scope::User => linked(&self.path()).map_err(|error| error.to_string())?,
             Scope::Project | Scope::Client => self.path(),
         };
         let failed = |error: std::io::Error| format!("could not write {}: {error}", path.display());
-        let dir = path.parent().unwrap_or(&self.dir);
-        fs::create_dir_all(dir).map_err(failed)?;
+        fs::create_dir_all(path.parent().unwrap_or(&self.dir)).map_err(failed)?;
         if self.scope == Scope::Project {
             self.inside_project()?;
         }
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.as_nanos());
-        let part = dir.join(format!(".{FILE}.{}-{nanos}.part", std::process::id()));
-        let kept = fs::symlink_metadata(&path)
-            .ok()
-            .filter(|metadata| metadata.is_file());
-        let written = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&part)
-            .and_then(|mut file| {
-                if let Some(kept) = &kept {
-                    // Its group too, as a directory may give a new file
-                    // another; a group that cannot be kept fails the write.
-                    #[cfg(unix)]
-                    std::os::unix::fs::fchown(
-                        &file,
-                        None,
-                        Some(std::os::unix::fs::MetadataExt::gid(kept)),
-                    )?;
-                    file.set_permissions(kept.permissions())?;
-                }
-                file.write_all(bytes)?;
-                file.sync_all()
-            })
-            .and_then(|()| fs::rename(&part, &path));
-        if written.is_err() {
-            fs::remove_file(&part).ok();
-        }
-        written.map_err(failed)
+        harness_fs::replace(&path, bytes).map_err(failed)
     }
 
     /// Refuses a project's `.rig` that leads out of the project, such as a
@@ -445,30 +417,9 @@ impl McpFile {
         }
     }
 
-    fn parse(&self, text: &str) -> Result<Value, String> {
-        serde_json::from_str(text)
-            .map_err(|error| format!("{} is not JSON: {error}", self.path().display()))
-    }
-
     fn not_servers(&self) -> String {
         format!("{}: `{SERVERS}` is not an object", self.path().display())
     }
-}
-
-/// Where the links from `path` lead, the last one's target even when it
-/// does not exist yet; `path` itself when it is no link.
-fn followed(mut path: PathBuf) -> PathBuf {
-    // Bounded, as a loop of links never ends.
-    for _ in 0..40 {
-        let Ok(target) = fs::read_link(&path) else {
-            return path;
-        };
-        path = match path.parent() {
-            Some(dir) => dir.join(target),
-            None => target,
-        };
-    }
-    path
 }
 
 /// The lock file at `path`, locked until it is dropped: what every change of
@@ -524,224 +475,91 @@ impl Layout {
         let formatter = PrettyFormatter::with_indent(self.indent.as_bytes());
         let mut writer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
         value.serialize(&mut writer).ok();
-        let text = String::from_utf8_lossy(&bytes);
-        text.lines()
-            .collect::<Vec<_>>()
-            .join(&format!("{}{margin}", self.newline))
+        String::from_utf8_lossy(&bytes).replace('\n', &format!("{}{margin}", self.newline))
     }
 }
 
-/// `text` with `change` made by changing only the bytes of one member; `None`
-/// when its layout is not one this keeps, such as an object on one line.
-fn splice(text: &str, change: &Change, layout: &Layout) -> Option<String> {
-    let root = Spans::new(text).object()?;
-    let servers = root.members.iter().find(|member| member.key == SERVERS);
-    let edit = match (change, servers) {
-        (Change::Add(name, written), Some(servers)) => {
-            let object = Spans::at(text, servers.value).object()?;
-            let entry = Value::Object(Map::from_iter([(name.clone(), written.clone())]));
-            insert(text, &object, &entry, layout)?
-        }
-        (Change::Add(name, written), None) => {
-            let servers = Map::from_iter([(name.clone(), written.clone())]);
-            let entry = Value::Object(Map::from_iter([(
-                SERVERS.to_owned(),
-                Value::Object(servers),
-            )]));
-            insert(text, &root, &entry, layout)?
-        }
-        (Change::Remove(name), Some(servers)) => {
-            let object = Spans::at(text, servers.value).object()?;
-            let at = object
-                .members
-                .iter()
-                .position(|member| member.key == *name)?;
-            let member = object.members.get(at)?;
-            match (at.checked_sub(1), object.members.get(at + 1)) {
-                (Some(before), _) => (object.members.get(before)?.end, member.end, String::new()),
-                (None, Some(next)) => (member.start, next.start, String::new()),
-                (None, None) => (object.open + 1, object.close, String::new()),
-            }
-        }
-        (Change::Remove(_), None) => return None,
+/// Splices the edited server, or the whole `mcpServers` member if absent.
+fn splice(mut text: String, servers: &Value, name: &str, layout: &Layout) -> Option<String> {
+    let (slot, key, value) = match locate(&text, 0, SERVERS)? {
+        Slot::Present { value, .. } => (locate(&text, value, name)?, name, servers.get(name)),
+        slot => (slot, SERVERS, Some(servers)),
     };
-    let (from, to, with) = edit;
-    Some(format!("{}{with}{}", text.get(..from)?, text.get(to..)?))
-}
-
-/// The edit that adds the one member of `entry` after the last member of
-/// `object`, indented as it is, or into it when it is empty: from, to, and
-/// what goes there.
-fn insert(
-    text: &str,
-    object: &Object,
-    entry: &Value,
-    layout: &Layout,
-) -> Option<(usize, usize, String)> {
-    let Value::Object(entry) = entry else {
-        return None;
+    let line = |at: usize| text.get(..at)?.rsplit('\n').next();
+    let newline = layout.newline;
+    let (range, with) = match (slot, value) {
+        (Slot::Present { remove, .. }, None) => (remove, String::new()),
+        (Slot::Empty(braces), Some(value)) => {
+            let before = line(braces.start)?;
+            let margin = before.get(..before.len() - before.trim_start().len())?;
+            let inner = format!("{margin}{}", layout.indent);
+            let value = layout.render(value, &inner);
+            let key = serde_json::to_string(key).ok()?;
+            (
+                braces,
+                format!("{{{newline}{inner}{key}: {value}{newline}{margin}}}"),
+            )
+        }
+        (Slot::After(last), Some(value)) => {
+            let margin = line(last.start)?;
+            if !margin.chars().all(char::is_whitespace) {
+                return None;
+            }
+            let value = layout.render(value, margin);
+            let key = serde_json::to_string(key).ok()?;
+            (
+                last.end..last.end,
+                format!(",{newline}{margin}{key}: {value}"),
+            )
+        }
+        _ => return None,
     };
-    let (key, value) = entry.iter().next()?;
-    let key = Value::String(key.clone());
-    let Some(last) = object.members.last() else {
-        // An empty object: its member goes on a line of its own.
-        let line = text.get(..object.open)?.rfind('\n').map_or(0, |at| at + 1);
-        let before = text.get(line..object.open)?;
-        let margin = before.get(..before.len() - before.trim_start().len())?;
-        let inner = format!("{margin}{}", layout.indent);
-        let value = layout.render(value, &inner);
-        let newline = layout.newline;
-        let added = format!("{{{newline}{inner}{key}: {value}{newline}{margin}}}");
-        return Some((object.open, object.close + 1, added));
-    };
-    // The margin of the last member's line, which must hold only it.
-    let line = text.get(..last.start)?.rfind('\n').map_or(0, |at| at + 1);
-    let margin = text.get(line..last.start)?;
-    if !margin.chars().all(char::is_whitespace) {
-        return None;
-    }
-    let value = layout.render(value, margin);
-    let added = format!(",{}{margin}{key}: {value}", layout.newline);
-    Some((last.end, last.end, added))
+    text.replace_range(range, &with);
+    Some(text)
 }
 
-/// The byte spans of a JSON text serde_json read.
-struct Spans<'a> {
-    text: &'a [u8],
-    at: usize,
+/// Where to descend, remove a member with its separator, or insert one.
+enum Slot {
+    Present { value: usize, remove: Range<usize> },
+    Empty(Range<usize>),
+    After(Range<usize>),
 }
 
-/// An object's spans: its braces and members.
-struct Object {
-    open: usize,
-    close: usize,
-    members: Vec<Member>,
+/// Walk an already validated object, keeping only the preceding span.
+fn locate(text: &str, at: usize, wanted: &str) -> Option<Slot> {
+    let offset = |tail: &str| text.len() - tail.len();
+    let mut tail = text.get(at..)?.trim_start();
+    let open = offset(tail);
+    tail = tail.strip_prefix('{')?.trim_start();
+    let mut last: Option<Range<usize>> = None;
+    while !tail.starts_with('}') {
+        let start = offset(tail);
+        let key = take::<String>(&mut tail)?;
+        tail = tail.trim_start().strip_prefix(':')?.trim_start();
+        let value = offset(tail);
+        take::<serde::de::IgnoredAny>(&mut tail)?;
+        let end = offset(tail);
+        tail = tail.trim_start();
+        let next = tail.strip_prefix(',').map(str::trim_start);
+        if key == wanted {
+            let remove = match (last, next) {
+                (Some(before), _) => before.end..end,
+                (None, Some(next)) => start..offset(next),
+                (None, None) => open + 1..offset(tail),
+            };
+            return Some(Slot::Present { value, remove });
+        }
+        last = Some(start..end);
+        tail = next.unwrap_or(tail);
+    }
+    Some(last.map_or_else(|| Slot::Empty(open..offset(tail) + 1), Slot::After))
 }
 
-/// A member of an object: from its key's quote to the end of its value,
-/// and where its value starts.
-struct Member {
-    key: String,
-    start: usize,
-    value: usize,
-    end: usize,
-}
-
-impl<'a> Spans<'a> {
-    fn new(text: &'a str) -> Self {
-        Self::at(text, 0)
-    }
-
-    fn at(text: &'a str, at: usize) -> Self {
-        Self {
-            text: text.as_bytes(),
-            at,
-        }
-    }
-
-    fn peek(&mut self) -> Option<u8> {
-        while self.text.get(self.at)?.is_ascii_whitespace() {
-            self.at += 1;
-        }
-        self.text.get(self.at).copied()
-    }
-
-    /// The object here.
-    fn object(&mut self) -> Option<Object> {
-        if self.peek()? != b'{' {
-            return None;
-        }
-        let open = self.at;
-        self.at += 1;
-        let mut members = Vec::new();
-        loop {
-            match self.peek()? {
-                b'}' => {
-                    return Some(Object {
-                        open,
-                        close: self.at,
-                        members,
-                    });
-                }
-                b',' => self.at += 1,
-                b'"' => {
-                    let start = self.at;
-                    let key = self.string()?;
-                    if self.peek()? != b':' {
-                        return None;
-                    }
-                    self.at += 1;
-                    let value = {
-                        self.peek()?;
-                        self.at
-                    };
-                    self.value()?;
-                    members.push(Member {
-                        key,
-                        start,
-                        value,
-                        end: self.at,
-                    });
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    /// Skips the value here.
-    fn value(&mut self) -> Option<()> {
-        match self.peek()? {
-            b'"' => self.string().map(drop),
-            b'{' | b'[' => {
-                let mut depth = 0usize;
-                loop {
-                    match self.text.get(self.at)? {
-                        b'"' => {
-                            self.string()?;
-                            continue;
-                        }
-                        b'{' | b'[' => depth += 1,
-                        b'}' | b']' => {
-                            depth = depth.checked_sub(1)?;
-                            if depth == 0 {
-                                self.at += 1;
-                                return Some(());
-                            }
-                        }
-                        _ => {}
-                    }
-                    self.at += 1;
-                }
-            }
-            _ => {
-                let rest = self.text.get(self.at..)?;
-                let len = rest
-                    .iter()
-                    .position(|byte| {
-                        matches!(byte, b',' | b'}' | b']') || byte.is_ascii_whitespace()
-                    })
-                    .unwrap_or(rest.len());
-                self.at += len;
-                Some(())
-            }
-        }
-    }
-
-    /// The string here, unescaped.
-    fn string(&mut self) -> Option<String> {
-        let start = self.at;
-        self.at += 1;
-        loop {
-            match self.text.get(self.at)? {
-                b'\\' => self.at += 2,
-                b'"' => break,
-                _ => self.at += 1,
-            }
-        }
-        self.at += 1;
-        let raw = self.text.get(start..self.at)?;
-        serde_json::from_slice(raw).ok()
-    }
+fn take<T: serde::de::DeserializeOwned>(tail: &mut &str) -> Option<T> {
+    let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<T>();
+    let value = stream.next()?.ok()?;
+    *tail = tail.get(stream.byte_offset()..)?;
+    Some(value)
 }
 
 /// The user's file in `home`, its changes locked by `home/mcp.lock`.

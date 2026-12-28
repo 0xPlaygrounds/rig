@@ -1,20 +1,13 @@
 use anyhow::Result;
-use rig::integrations::cli_chatbot::ChatBotBuilder;
+use rig::integrations::cli_chatbot::ChatBot;
 use rig::prelude::*;
-use rig::providers::openai::{self, OpenAI};
-use rig::{
-    agent::{Agent, AgentBuilder},
-    completion::Message,
-    tool::Tool,
-};
+use rig::providers::openai::{GPT_4O, OpenAI};
 use serde::Deserialize;
 use serde_json::json;
 
 // Define a wrapper around an agent so that it can be provided to another agent
 // as a tool
 struct TranslatorTool(Agent);
-
-const TRANSLATOR_TOOL_NAME: &str = "translator";
 
 // The input that will be sent to the translator agent from the main agent
 #[derive(Deserialize)]
@@ -23,7 +16,7 @@ struct TranslatorArgs {
 }
 
 impl Tool for TranslatorTool {
-    const NAME: &'static str = TRANSLATOR_TOOL_NAME;
+    const NAME: &'static str = "translator";
 
     type Error = PromptError;
 
@@ -50,17 +43,12 @@ impl Tool for TranslatorTool {
 
     async fn call(
         &self,
-        _context: &mut rig::tool::ToolContext,
+        _context: &mut ToolContext,
         args: Self::Args,
     ) -> Result<Self::Output, Self::Error> {
-        let mut empty_history = Vec::<Message>::new();
-        match self.0.chat(&args.prompt, &mut empty_history).await {
-            Ok(response) => {
-                println!("Translated prompt: {}", response.output());
-                Ok(response.output())
-            }
-            Err(e) => Err(e),
-        }
+        let translated = self.0.chat(args.prompt, &mut Vec::new()).await?.output();
+        println!("Translated prompt: {translated}");
+        Ok(translated)
     }
 }
 
@@ -70,37 +58,30 @@ impl Tool for TranslatorTool {
 /// the translator agent to translate the prompt in english, before answering it with GPT-4.
 /// The answer in english is returned.
 #[tokio::main]
-async fn main() -> Result<(), anyhow::Error> {
-    // Create OpenAI client
-    let openai_client = OpenAI::from_env()?;
-    let model = openai_client.completion(openai::GPT_4O).erase();
+async fn main() -> Result<()> {
+    let model = OpenAI::from_env()?.completion(GPT_4O).erase();
 
-    let translator_agent = AgentBuilder::new(model.clone())
-                .preamble(
-                    "You are a translator assistant that will translate any input text into english. \
-                    If the text is already in english, simply respond with the original text but fix any mistakes (grammar, syntax, etc.)."
-                )
-                .build();
+    let translator_agent = model
+        .clone()
+        .instruct(
+            "You are a translator assistant that will translate any input text into english. \
+            If the text is already in english, simply respond with the original text but fix any mistakes (grammar, syntax, etc.).",
+        )
+        .build();
 
-    let translator_tool = TranslatorTool(translator_agent);
-
-    let multi_agent_system = AgentBuilder::new(model)
-        .preamble(format!(
+    let multi_agent_system = model
+        .instruct(format!(
             "You are a helpful assistant that can work with text in any language. \
             When you receive input that is not in English, or contains grammatical errors \
-            use the {TRANSLATOR_TOOL_NAME} tool first to ensure proper English, then provide your response. \
-            Always show both the translated text and your final response."
+            use the {} tool first to ensure proper English, then provide your response. \
+            Always show both the translated text and your final response.",
+            TranslatorTool::NAME
         ))
-        .tool(translator_tool)
+        .tool(TranslatorTool(translator_agent))
         .build();
 
     // Spin up a CLI chatbot using the multi-agent system
-    let chatbot = ChatBotBuilder::new()
-        .agent(multi_agent_system)
-        .max_turns(2)
-        .build();
-
-    chatbot.run().await?;
+    ChatBot::new(multi_agent_system).max_turns(2).run().await?;
 
     Ok(())
 }

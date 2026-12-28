@@ -20,10 +20,6 @@ pub const API_BASE_URL: &str = "https://api.xiaomimimo.com/v1";
 /// Anthropic-compatible base URL.
 pub const ANTHROPIC_API_BASE_URL: &str = "https://api.xiaomimimo.com/anthropic";
 
-/// `mimo-v2.5`
-pub const MIMO_V2_5: &str = "mimo-v2.5";
-/// `mimo-v2.5-pro`
-pub const MIMO_V2_5_PRO: &str = "mimo-v2.5-pro";
 /// `mimo-v2.6-flash`
 pub const MIMO_V2_6_FLASH: &str = "mimo-v2.6-flash";
 /// `mimo-v2.6-pro`
@@ -45,10 +41,4 @@ pub mod extension;
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "xiaomimimo";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::XIAOMIMIMO, "Xiaomi MiMo");
-crate::client::macros::anthropic_vendor!(
-    crate::providers::anthropic::wire::XIAOMIMIMO,
-    "Xiaomi MiMo",
-    anthropic_from_env,
-    anthropic_new
-);
+crate::client::macros::vendor!(@both XIAOMIMIMO, "Xiaomi MiMo");

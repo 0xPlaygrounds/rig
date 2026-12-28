@@ -1,219 +1,101 @@
-//! Typed request options and reply extras for Vertex AI, keyed by
-//! `"vertexai"`. [`VertexOptions`] holds the GenerateContent fields Vertex
-//! AI's request declares, and [`VertexExtras`] reads its reply.
+//! Typed request options and reply keys for Vertex AI, keyed by
+//! `"vertexai"`. Vertex AI takes the Gemini API's [`GenerationConfig`]
+//! keys, re-exported here bound to [`VertexExt`], and its own [`Vertex`]
+//! keys; the keys in [`reply`] read its reply.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_vertexai::extension::{VertexOptions};
+//! use rig_vertexai::extension as vertex;
 //!
-//! let options = VertexOptions::new()
-//!     .label("team", "rig")
-//!     .top_k(40);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .insert_opt(vertex::LABELS, "team", "rig")
+//!     .opt(vertex::TOP_K, 40);
 //! # let _ = request;
 //! ```
 
 use std::collections::BTreeMap;
 
-use rig_core::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use rig_core::message::Api;
-use rig_core::providers::gemini::extension::{
-    CandidateCount, GeminiExtras, GenerationConfig, GroundingMetadata, HarmBlockThreshold,
-    HarmCategory, LogprobsResult, MediaResolution, ModalityTokenCount, PromptFeedback,
-    ResponseModality, SafetyRating, UrlContextMetadata,
+use rig_core::completion::{
+    MapOptionKey, On, OptionKey, OptionSchema, ProviderExtension, Schema, Supports,
 };
-use serde::de::Error as _;
+use rig_core::providers::gemini::extension::{
+    self as gemini, CandidateCount, GenerateContentReply, GenerationConfig, HarmBlockThreshold,
+    HarmCategory, ImageConfig, MediaResolution, ResponseModality, SpeechConfig,
+};
 use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
 
 /// The API name of the Vertex AI route.
 const API: &str = "vertexai.generate_content";
 
-/// Vertex AI's extension: [`VertexOptions`] and [`VertexExtras`].
+/// Vertex AI's extension: its keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VertexExt;
 
 impl ProviderExtension for VertexExt {
     const PROVIDER: &'static str = crate::types::completion_response::PROVIDER_NAME;
-    type Options = VertexOptions;
-    type Extras = VertexExtras;
 }
 
-/// Whether `value` is its type's default, so a config that sets nothing
-/// writes no key.
-fn is_default<T: Default + PartialEq>(value: &T) -> bool {
-    *value == T::default()
+impl Supports<GenerationConfig> for VertexExt {
+    const SECTION: &'static str = API;
 }
 
-/// Vertex AI's request options. Vertex AI has one route, so every field is
-/// in its section.
-///
-/// The `generationConfig` setters here (`top_k`, `include_thoughts`, ...)
-/// write the same entry as [`generation_config`](Self::generation_config),
-/// which replaces every such entry set before it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct VertexOptions {
-    /// The GenerateContent fields.
-    #[serde(rename = "vertexai.generate_content")]
-    pub generate_content: VertexGenerateContent,
+/// Gemini's [`INCLUDE_THOUGHTS`](gemini::INCLUDE_THOUGHTS) on Vertex AI.
+pub const INCLUDE_THOUGHTS: OptionKey<On<VertexExt>, bool> = gemini::INCLUDE_THOUGHTS.on();
+/// Gemini's [`TOP_K`](gemini::TOP_K) on Vertex AI.
+pub const TOP_K: OptionKey<On<VertexExt>, u32> = gemini::TOP_K.on();
+/// Gemini's [`PRESENCE_PENALTY`](gemini::PRESENCE_PENALTY) on Vertex AI.
+pub const PRESENCE_PENALTY: OptionKey<On<VertexExt>, f64> = gemini::PRESENCE_PENALTY.on();
+/// Gemini's [`FREQUENCY_PENALTY`](gemini::FREQUENCY_PENALTY) on Vertex AI.
+pub const FREQUENCY_PENALTY: OptionKey<On<VertexExt>, f64> = gemini::FREQUENCY_PENALTY.on();
+/// Gemini's [`RESPONSE_LOGPROBS`](gemini::RESPONSE_LOGPROBS) on Vertex AI.
+pub const RESPONSE_LOGPROBS: OptionKey<On<VertexExt>, bool> = gemini::RESPONSE_LOGPROBS.on();
+/// Gemini's [`LOGPROBS`](gemini::LOGPROBS) on Vertex AI.
+pub const LOGPROBS: OptionKey<On<VertexExt>, u32> = gemini::LOGPROBS.on();
+/// Gemini's [`CANDIDATE_COUNT`](gemini::CANDIDATE_COUNT) on Vertex AI.
+pub const CANDIDATE_COUNT: OptionKey<On<VertexExt>, CandidateCount> = gemini::CANDIDATE_COUNT.on();
+/// Gemini's [`RESPONSE_MODALITIES`](gemini::RESPONSE_MODALITIES) on Vertex AI.
+pub const RESPONSE_MODALITIES: OptionKey<On<VertexExt>, Vec<ResponseModality>> =
+    gemini::RESPONSE_MODALITIES.on();
+/// Gemini's [`IMAGE_CONFIG`](gemini::IMAGE_CONFIG) on Vertex AI.
+pub const IMAGE_CONFIG: OptionKey<On<VertexExt>, ImageConfig> = gemini::IMAGE_CONFIG.on();
+/// Gemini's [`generate_content::SPEECH_CONFIG`](gemini::generate_content::SPEECH_CONFIG)
+/// on Vertex AI.
+pub const SPEECH_CONFIG: OptionKey<On<VertexExt>, SpeechConfig> =
+    gemini::generate_content::SPEECH_CONFIG.on();
+/// Gemini's [`MEDIA_RESOLUTION`](gemini::MEDIA_RESOLUTION) on Vertex AI.
+pub const MEDIA_RESOLUTION: OptionKey<On<VertexExt>, MediaResolution> =
+    gemini::MEDIA_RESOLUTION.on();
+
+/// The fields of Vertex AI's `GenerateContentRequest` rig does not set and
+/// the Gemini API does not share.
+#[derive(Clone, Copy, Debug)]
+pub struct Vertex(());
+const KEYS: Schema<Vertex> = Schema::new(Vertex(()));
+
+impl Supports<Vertex> for VertexExt {
+    const SECTION: &'static str = API;
 }
 
-impl VertexOptions {
-    /// No field set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// The `generationConfig` entries every GenerateContent route takes.
-    pub fn generation_config(mut self, config: GenerationConfig) -> Self {
-        self.generate_content.generation_config.common = config;
-        self
-    }
-
-    /// `generationConfig.routingConfig`: how Vertex AI picks the model.
-    pub fn routing(mut self, routing: RoutingConfig) -> Self {
-        self.generate_content.generation_config.routing_config = Some(routing);
-        self
-    }
-
-    /// `generationConfig.audioTimestamp`: read timestamps in audio inputs.
-    pub fn audio_timestamp(mut self, enable: bool) -> Self {
-        self.generate_content.generation_config.audio_timestamp = Some(enable);
-        self
-    }
-
-    /// Add a safety setting (`safetySettings`).
-    pub fn safety_setting(mut self, setting: VertexSafetySetting) -> Self {
-        self.generate_content.safety_settings.push(setting);
-        self
-    }
-
-    /// Add the label `key` = `value` (`labels`), user metadata Vertex AI
-    /// reports billing by.
-    pub fn label(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.generate_content
-            .labels
-            .insert(key.into(), value.into());
-        self
-    }
-
-    /// `modelArmorConfig`: the Model Armor templates that screen the prompt
-    /// and the reply.
-    pub fn model_armor(mut self, config: ModelArmorConfig) -> Self {
-        self.generate_content.model_armor_config = Some(config);
-        self
-    }
-
-    /// Apply `set` to the `generationConfig` entries every GenerateContent
-    /// route takes.
-    fn generation_config_entry(
-        mut self,
-        set: impl FnOnce(GenerationConfig) -> GenerationConfig,
-    ) -> Self {
-        let common = std::mem::take(&mut self.generate_content.generation_config.common);
-        self.generate_content.generation_config.common = set(common);
-        self
-    }
-
-    /// `generationConfig.thinkingConfig.includeThoughts`, as
-    /// [`GenerationConfig::include_thoughts`] through
-    /// [`generation_config`](Self::generation_config).
-    pub fn include_thoughts(self, include: bool) -> Self {
-        self.generation_config_entry(|config| config.include_thoughts(include))
-    }
-
-    /// `generationConfig.topK`, as [`GenerationConfig::top_k`].
-    pub fn top_k(self, top_k: u32) -> Self {
-        self.generation_config_entry(|config| config.top_k(top_k))
-    }
-
-    /// `generationConfig.presencePenalty`, as
-    /// [`GenerationConfig::presence_penalty`].
-    pub fn presence_penalty(self, penalty: f64) -> Self {
-        self.generation_config_entry(|config| config.presence_penalty(penalty))
-    }
-
-    /// `generationConfig.frequencyPenalty`, as
-    /// [`GenerationConfig::frequency_penalty`].
-    pub fn frequency_penalty(self, penalty: f64) -> Self {
-        self.generation_config_entry(|config| config.frequency_penalty(penalty))
-    }
-
-    /// `generationConfig.responseLogprobs`, as
-    /// [`GenerationConfig::response_logprobs`].
-    pub fn response_logprobs(self, enable: bool) -> Self {
-        self.generation_config_entry(|config| config.response_logprobs(enable))
-    }
-
-    /// `generationConfig.logprobs`, as [`GenerationConfig::logprobs`].
-    pub fn logprobs(self, top: u32) -> Self {
-        self.generation_config_entry(|config| config.logprobs(top))
-    }
-
-    /// `generationConfig.candidateCount`, as
-    /// [`GenerationConfig::candidate_count`].
-    pub fn candidate_count(self, count: CandidateCount) -> Self {
-        self.generation_config_entry(|config| config.candidate_count(count))
-    }
-
-    /// `generationConfig.responseModalities`, as
-    /// [`GenerationConfig::response_modalities`].
-    pub fn response_modalities(
-        self,
-        modalities: impl IntoIterator<Item = ResponseModality>,
-    ) -> Self {
-        self.generation_config_entry(|config| config.response_modalities(modalities))
-    }
-
-    /// `generationConfig.mediaResolution`, as
-    /// [`GenerationConfig::media_resolution`].
-    pub fn media_resolution(self, resolution: MediaResolution) -> Self {
-        self.generation_config_entry(|config| config.media_resolution(resolution))
-    }
+impl OptionSchema for Vertex {
+    type Provider = VertexExt;
 }
 
-impl ExtensionOptions for VertexOptions {
-    type Ext = VertexExt;
-}
-
-/// The fields of Vertex AI's `GenerateContentRequest` rig does not set.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VertexGenerateContent {
-    /// `generationConfig` entries, merged key by key with the ones the
-    /// request and its generation options write.
-    #[serde(skip_serializing_if = "is_default")]
-    pub generation_config: VertexGenerationConfig,
-    /// `safetySettings`, which take the place of the `null` sent otherwise.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub safety_settings: Vec<VertexSafetySetting>,
-    /// `labels`.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub labels: BTreeMap<String, String>,
-    /// `modelArmorConfig`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model_armor_config: Option<ModelArmorConfig>,
-}
-
-/// Vertex AI's `generationConfig` entries: the ones every GenerateContent
-/// route takes and Vertex AI's own.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct VertexGenerationConfig {
-    /// The entries every GenerateContent route takes.
-    #[serde(flatten)]
-    pub common: GenerationConfig,
-    /// `routingConfig`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub routing_config: Option<RoutingConfig>,
-    /// `audioTimestamp`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub audio_timestamp: Option<bool>,
-}
+/// `generationConfig.routingConfig`: how Vertex AI picks the model.
+pub const ROUTING: OptionKey<Schema<Vertex>, RoutingConfig> =
+    KEYS.option(&["generationConfig", "routingConfig"]);
+/// `generationConfig.audioTimestamp`: read timestamps in audio inputs.
+pub const AUDIO_TIMESTAMP: OptionKey<Schema<Vertex>, bool> =
+    KEYS.option(&["generationConfig", "audioTimestamp"]);
+/// `safetySettings`, which take the place of the `null` sent otherwise.
+pub const SAFETY_SETTINGS: OptionKey<Schema<Vertex>, Vec<VertexSafetySetting>> =
+    KEYS.option(&["safetySettings"]);
+/// `labels`: user metadata Vertex AI reports billing by.
+pub const LABELS: MapOptionKey<Schema<Vertex>, String, String> = KEYS.map(&["labels"]);
+/// `modelArmorConfig`: the Model Armor templates that screen the prompt and
+/// the reply.
+pub const MODEL_ARMOR: OptionKey<Schema<Vertex>, ModelArmorConfig> =
+    KEYS.option(&["modelArmorConfig"]);
 
 /// How Vertex AI picks the model that answers.
 #[non_exhaustive]
@@ -256,7 +138,8 @@ pub enum ModelRoutingPreference {
 
 /// How a safety threshold is measured.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum HarmBlockMethod {
     /// `SEVERITY`: by probability and severity.
     Severity,
@@ -264,25 +147,16 @@ pub enum HarmBlockMethod {
     Probability,
 }
 
-impl HarmBlockMethod {
-    /// Vertex AI's spelling.
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Severity => "SEVERITY",
-            Self::Probability => "PROBABILITY",
-        }
-    }
-}
-
 /// Block `category` at `threshold`, measured by `method` when set.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct VertexSafetySetting {
     /// The category.
     pub category: HarmCategory,
     /// The threshold.
     pub threshold: HarmBlockThreshold,
     /// The method, Vertex AI's default when `None`.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub method: Option<HarmBlockMethod>,
 }
 
@@ -300,18 +174,6 @@ impl VertexSafetySetting {
     pub fn method(mut self, method: HarmBlockMethod) -> Self {
         self.method = Some(method);
         self
-    }
-}
-
-impl Serialize for VertexSafetySetting {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        map.serialize_entry("category", self.category.as_str())?;
-        map.serialize_entry("threshold", self.threshold.as_str())?;
-        if let Some(method) = self.method {
-            map.serialize_entry("method", method.as_str())?;
-        }
-        map.end()
     }
 }
 
@@ -348,106 +210,72 @@ impl ModelArmorConfig {
     }
 }
 
-/// Vertex AI's reply fields rig does not normalize. A candidate field is
-/// the first candidate's, the one rig reads. A field the reply left out
-/// reads `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct VertexExtras {
-    /// `modelVersion`.
-    pub model_version: Option<String>,
-    /// `responseId`.
-    pub response_id: Option<String>,
+impl Supports<GenerateContentReply> for VertexExt {
+    const SECTION: &'static str = API;
+}
+
+/// Vertex AI's reply keys: the Gemini API's GenerateContent ones bound to
+/// [`VertexExt`], and Vertex AI's own. A candidate key reads the first
+/// candidate, the one rig reads.
+pub mod reply {
+    use rig_core::completion::{ExtraKey, On, Schema};
+    use rig_core::providers::gemini::extension::reply as gemini;
+    use rig_core::providers::gemini::extension::{
+        GroundingMetadata, LogprobsResult, ModalityTokenCount, PromptFeedback, SafetyRating,
+        UrlContextMetadata,
+    };
+
+    use super::{KEYS, Vertex, VertexCitation, VertexExt};
+
+    /// Gemini's [`MODEL_VERSION`](gemini::MODEL_VERSION) on Vertex AI.
+    pub const MODEL_VERSION: ExtraKey<On<VertexExt>, String> = gemini::MODEL_VERSION.on();
+    /// Gemini's [`RESPONSE_ID`](gemini::RESPONSE_ID) on Vertex AI.
+    pub const RESPONSE_ID: ExtraKey<On<VertexExt>, String> = gemini::RESPONSE_ID.on();
     /// `createTime`, an RFC 3339 timestamp.
-    pub create_time: Option<String>,
+    pub const CREATE_TIME: ExtraKey<Schema<Vertex>, String> = KEYS.extra(&["createTime"]);
     /// `usageMetadata.trafficType`, such as `ON_DEMAND`.
-    pub traffic_type: Option<String>,
-    /// `usageMetadata.promptTokensDetails`.
-    pub prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `usageMetadata.cacheTokensDetails`.
-    pub cache_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `usageMetadata.candidatesTokensDetails`.
-    pub candidates_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `usageMetadata.toolUsePromptTokensDetails`.
-    pub tool_use_prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `promptFeedback`.
-    pub prompt_feedback: Option<PromptFeedback>,
-    /// `safetyRatings` of the candidate.
-    pub safety_ratings: Option<Vec<SafetyRating>>,
-    /// `finishMessage` of the candidate.
-    pub finish_message: Option<String>,
+    pub const TRAFFIC_TYPE: ExtraKey<Schema<Vertex>, String> =
+        KEYS.extra(&["usageMetadata", "trafficType"]);
+    /// Gemini's [`PROMPT_TOKENS_DETAILS`](gemini::PROMPT_TOKENS_DETAILS) on
+    /// Vertex AI.
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
+        gemini::PROMPT_TOKENS_DETAILS.on();
+    /// Gemini's [`CACHE_TOKENS_DETAILS`](gemini::CACHE_TOKENS_DETAILS) on
+    /// Vertex AI.
+    pub const CACHE_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
+        gemini::CACHE_TOKENS_DETAILS.on();
+    /// Gemini's [`CANDIDATES_TOKENS_DETAILS`](gemini::CANDIDATES_TOKENS_DETAILS)
+    /// on Vertex AI.
+    pub const CANDIDATES_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
+        gemini::CANDIDATES_TOKENS_DETAILS.on();
+    /// Gemini's [`TOOL_USE_PROMPT_TOKENS_DETAILS`](gemini::TOOL_USE_PROMPT_TOKENS_DETAILS)
+    /// on Vertex AI.
+    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: ExtraKey<On<VertexExt>, Vec<ModalityTokenCount>> =
+        gemini::TOOL_USE_PROMPT_TOKENS_DETAILS.on();
+    /// Gemini's [`PROMPT_FEEDBACK`](gemini::PROMPT_FEEDBACK) on Vertex AI.
+    pub const PROMPT_FEEDBACK: ExtraKey<On<VertexExt>, PromptFeedback> =
+        gemini::PROMPT_FEEDBACK.on();
+    /// Gemini's [`SAFETY_RATINGS`](gemini::SAFETY_RATINGS) on Vertex AI.
+    pub const SAFETY_RATINGS: ExtraKey<On<VertexExt>, Vec<SafetyRating>> =
+        gemini::SAFETY_RATINGS.on();
+    /// Gemini's [`FINISH_MESSAGE`](gemini::FINISH_MESSAGE) on Vertex AI.
+    pub const FINISH_MESSAGE: ExtraKey<On<VertexExt>, String> = gemini::FINISH_MESSAGE.on();
     /// `citationMetadata.citations` of the candidate.
-    pub citations: Option<Vec<VertexCitation>>,
-    /// `groundingMetadata` of the candidate.
-    pub grounding_metadata: Option<GroundingMetadata>,
-    /// `urlContextMetadata` of the candidate.
-    pub url_context_metadata: Option<UrlContextMetadata>,
-    /// `avgLogprobs` of the candidate.
-    pub avg_logprobs: Option<f64>,
-    /// `logprobsResult` of the candidate.
-    pub logprobs_result: Option<LogprobsResult>,
-}
-
-impl ReplyExtras for VertexExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if api.as_str() != API {
-            return Err(serde_json::Error::custom(format!(
-                "Vertex AI returns no `{}` reply",
-                api.as_str()
-            )));
-        }
-        // The reply is a GenerateContent document, as rig keeps it.
-        let shared = GeminiExtras::from_reply(&Api::from_static("gemini.generate_content"), raw)?;
-        let own = VertexReply::deserialize(raw)?;
-        let candidate = own.candidates.into_iter().next();
-        Ok(Self {
-            model_version: shared.model_version,
-            response_id: shared.response_id,
-            create_time: own.create_time,
-            traffic_type: own.usage_metadata.and_then(|usage| usage.traffic_type),
-            prompt_tokens_details: shared.prompt_tokens_details,
-            cache_tokens_details: shared.cache_tokens_details,
-            candidates_tokens_details: shared.candidates_tokens_details,
-            tool_use_prompt_tokens_details: shared.tool_use_prompt_tokens_details,
-            prompt_feedback: shared.prompt_feedback,
-            safety_ratings: shared.safety_ratings,
-            finish_message: shared.finish_message,
-            citations: candidate
-                .and_then(|candidate| candidate.citation_metadata)
-                .and_then(|metadata| metadata.citations),
-            grounding_metadata: shared.grounding_metadata,
-            url_context_metadata: shared.url_context_metadata,
-            avg_logprobs: shared.avg_logprobs,
-            logprobs_result: shared.logprobs_result,
-        })
-    }
-}
-
-/// The parts of a Vertex AI reply only Vertex AI returns.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VertexReply {
-    create_time: Option<String>,
-    usage_metadata: Option<VertexUsage>,
-    #[serde(default)]
-    candidates: Vec<VertexCandidate>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VertexUsage {
-    traffic_type: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct VertexCandidate {
-    citation_metadata: Option<VertexCitationMetadata>,
-}
-
-#[derive(Deserialize)]
-struct VertexCitationMetadata {
-    citations: Option<Vec<VertexCitation>>,
+    pub const CITATIONS: ExtraKey<Schema<Vertex>, Vec<VertexCitation>> =
+        KEYS.extra(&["candidates", "0", "citationMetadata", "citations"]);
+    /// Gemini's [`GROUNDING_METADATA`](gemini::GROUNDING_METADATA) on Vertex
+    /// AI.
+    pub const GROUNDING_METADATA: ExtraKey<On<VertexExt>, GroundingMetadata> =
+        gemini::GROUNDING_METADATA.on();
+    /// Gemini's [`URL_CONTEXT_METADATA`](gemini::URL_CONTEXT_METADATA) on
+    /// Vertex AI.
+    pub const URL_CONTEXT_METADATA: ExtraKey<On<VertexExt>, UrlContextMetadata> =
+        gemini::URL_CONTEXT_METADATA.on();
+    /// Gemini's [`AVG_LOGPROBS`](gemini::AVG_LOGPROBS) on Vertex AI.
+    pub const AVG_LOGPROBS: ExtraKey<On<VertexExt>, f64> = gemini::AVG_LOGPROBS.on();
+    /// Gemini's [`LOGPROBS_RESULT`](gemini::LOGPROBS_RESULT) on Vertex AI.
+    pub const LOGPROBS_RESULT: ExtraKey<On<VertexExt>, LogprobsResult> =
+        gemini::LOGPROBS_RESULT.on();
 }
 
 /// A source a Vertex AI candidate recites.

@@ -70,22 +70,28 @@ const MODULES: [(&str, &str); 26] = [
 ];
 
 /// The item-level macros this guard has read, whose expansions define no
-/// public string constant that names a model: the two vendor-constructor
-/// macros (functions only), rig-gemini-grpc's `rest_messages!` (each
-/// message's protobuf `NAME`) and `tonic::include_proto!` (the generated
-/// protobuf types, whose only strings are service and message names). Any
-/// other macro call at item level in a scanned module fails the guard.
-const KNOWN_MACROS: [&str; 4] = [
-    "openai_vendor",
-    "anthropic_vendor",
+/// public string constant that names a model: `vendor!` (constructor
+/// functions only), `provider_extension!` (only provider and section
+/// names), `http_wire!` (associated types), `interactions_replay_common!` (methods
+/// only), rig-gemini-grpc's `rest_messages!` (each message's protobuf
+/// `NAME`), rig-candle's `body_parts!` (an enum and an array of its variants)
+/// and `tonic::include_proto!` (the generated protobuf types, whose only
+/// strings are service and message names). Any other macro call at item
+/// level in a scanned module fails the guard.
+const KNOWN_MACROS: [&str; 7] = [
+    "provider_extension",
+    "http_wire",
+    "vendor",
+    "interactions_replay_common",
     "rest_messages",
+    "body_parts",
     "include_proto",
 ];
 
 /// Whether a constant named `name` in `module` holds something other than a
 /// model id. In an `extension` module, `PROVIDER` is a `ProviderExtension`'s
-/// provider key and a `_BETA` constant is a beta header value; elsewhere
-/// those names are read like any other.
+/// provider key, `SECTION` a `Supports` section name and a `_BETA` constant
+/// a beta header value; elsewhere those names are read like any other.
 fn names_no_model(module: &[String], name: &str) -> bool {
     let extension = module.last().is_some_and(|last| last == "extension");
     name.ends_with("_URL")
@@ -95,7 +101,7 @@ fn names_no_model(module: &[String], name: &str) -> bool {
             name,
             "PROVIDER_NAME" | "PLAN_TITLE" | "AZURE_DEFAULT_API_VERSION" | "DEFAULT_LOCATION"
         )
-        || (extension && (name == "PROVIDER" || name.ends_with("_BETA")))
+        || (extension && (name == "PROVIDER" || name == "SECTION" || name.ends_with("_BETA")))
 }
 
 /// One public `&str` constant or static, at module, impl or trait level.
@@ -611,6 +617,9 @@ fn model_constants(
 ) -> Vec<(Constant, String)> {
     let mut found: Vec<(String, Vec<String>, String, String)> = Vec::new();
     for constant in &read.constants {
+        if names_no_model(&constant.module, &constant.name) {
+            continue;
+        }
         // Spelled as a string: its value must be readable and resolve.
         // Otherwise it is a string constant only if its value is a string
         // literal or resolves to one.

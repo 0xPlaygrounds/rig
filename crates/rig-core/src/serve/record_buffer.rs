@@ -17,13 +17,11 @@
 //! # Ok::<(), &str>(())
 //! ```
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::{DispatchContext, Recorder};
 use crate::{
-    effect::{
-        Answered, Disposition, EffectId, EffectKind, EffectRecord, HandlerDescriptor, HandlerKey,
-    },
+    effect::{Answered, EffectId, EffectKind, EffectRecord, HandlerDescriptor, HandlerKey},
     error::ErrorReport,
     streaming::{Item, StreamEvent, StreamRecord},
     tool::ToolResultContext,
@@ -39,7 +37,7 @@ use crate::{
 ///
 /// It keeps no handler descriptions and no delivery boundaries: an owner
 /// that writes a log keeps those itself. Its records are
-/// [`Disposition::Ran`] with no reviewed outcome; a host that answers,
+/// [`Disposition::Ran`](crate::effect::Disposition::Ran) with no reviewed outcome; a host that answers,
 /// reviews or cancels effects itself sets those on the records it takes.
 #[derive(Clone, Default)]
 pub struct RecordBuffer {
@@ -56,6 +54,7 @@ struct Slot {
     kind: EffectKind,
     origin: DispatchContext,
     outcome: Option<Result<Answered, ErrorReport>>,
+    events_at_resolution: usize,
     events: Option<Vec<Item<StreamEvent>>>,
     stream_origin: Option<crate::message::Origin>,
     tool_output: Option<ToolResultContext>,
@@ -65,29 +64,35 @@ struct Slot {
 }
 
 impl Slot {
+    /// When ids repeat, edit the newest dispatch eligible for this update.
+    fn latest(slots: &mut [Self], id: EffectId, keep: impl Fn(&Self) -> bool) -> Option<&mut Self> {
+        slots.iter_mut().rfind(|slot| slot.id == id && keep(slot))
+    }
+
     /// The record, once the dispatch resolved.
     fn into_record(self) -> Option<EffectRecord> {
+        let outcome = self.outcome?;
+        let events = self
+            .events
+            .and_then(|items| StreamRecord::from_items(items).ok());
+        let items_after_done = match (&events, &outcome) {
+            (Some(items), Ok(Answered::Completion(_))) => {
+                std::num::NonZeroUsize::new(items.len() - self.events_at_resolution)
+            }
+            _ => None,
+        };
         Some(EffectRecord {
             published: self.tool_output,
-            id: self.id,
-            key: self.key,
-            kind: self.kind,
-            outcome: self.outcome?,
-            events: self
-                .events
-                .and_then(|items| StreamRecord::from_items(items).ok()),
+            events,
+            items_after_done,
             stream_origin: self.stream_origin,
             parent: self.origin.parent,
             scope: self.origin.scope,
             purpose: self.origin.purpose,
-            turn: None,
-            call: None,
             started_ms: self.started_ms,
             first_item_ms: self.first_item_ms,
             finished_ms: self.finished_ms,
-            reviewed: None,
-            disposition: Disposition::Ran,
-            decided_by: None,
+            ..EffectRecord::new(self.id, self.key, self.kind, outcome)
         })
     }
 }
@@ -193,20 +198,7 @@ impl RecordBuffer {
     }
 
     fn slots(&self) -> MutexGuard<'_, Vec<Slot>> {
-        self.slots.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Edits the newest record of `id` that `keep` accepts. Records in
-    /// flight are usually the newest, so the search starts there.
-    fn with_slot(&self, id: EffectId, keep: impl Fn(&Slot) -> bool, edit: impl FnOnce(&mut Slot)) {
-        let mut slots = self.slots();
-        if let Some(slot) = slots
-            .iter_mut()
-            .rev()
-            .find(|slot| slot.id == id && keep(slot))
-        {
-            edit(slot);
-        }
+        crate::lock(&self.slots)
     }
 
     /// Milliseconds since the Unix epoch, when the buffer keeps times.
@@ -236,6 +228,7 @@ impl Recorder for RecordBuffer {
             kind,
             origin,
             outcome: None,
+            events_at_resolution: 0,
             events,
             stream_origin: None,
             tool_output: None,
@@ -250,7 +243,9 @@ impl Recorder for RecordBuffer {
     }
 
     fn patch(&self, id: EffectId, kind: EffectKind) {
-        self.with_slot(id, |_| true, |slot| slot.kind = kind);
+        if let Some(slot) = Slot::latest(&mut self.slots(), id, |_| true) {
+            slot.kind = kind;
+        }
     }
 
     fn keep_events(&self) -> bool {
@@ -261,40 +256,33 @@ impl Recorder for RecordBuffer {
         if !self.keep_events && !self.timed {
             return;
         }
-        self.with_slot(
-            id,
-            |_| true,
-            |slot| {
-                slot.first_item_ms = slot.first_item_ms.or_else(|| self.now());
-                if let Some(events) = &mut slot.events {
-                    events.push(item.clone());
-                }
-            },
-        );
+        if let Some(slot) = Slot::latest(&mut self.slots(), id, |_| true) {
+            slot.first_item_ms = slot.first_item_ms.or_else(|| self.now());
+            if let Some(events) = &mut slot.events {
+                events.push(item.clone());
+            }
+        }
     }
 
     fn origin(&self, id: EffectId, origin: &crate::message::Origin) {
-        let keeps = |slot: &Slot| slot.events.is_some();
-        self.with_slot(id, keeps, |slot| {
+        if let Some(slot) = Slot::latest(&mut self.slots(), id, |slot| slot.events.is_some()) {
             slot.stream_origin = Some(origin.clone());
-        });
+        }
     }
 
     fn tool_output(&self, id: EffectId, output: ToolResultContext) {
-        let open = |slot: &Slot| slot.outcome.is_none();
-        self.with_slot(id, open, |slot| slot.tool_output = Some(output));
+        if let Some(slot) = Slot::latest(&mut self.slots(), id, |slot| slot.outcome.is_none()) {
+            slot.tool_output = Some(output);
+        }
     }
 
     fn resolve(&self, id: EffectId, outcome: Result<Answered, ErrorReport>) {
         let finished_ms = self.now();
-        self.with_slot(
-            id,
-            |_| true,
-            |slot| {
-                slot.outcome = Some(outcome);
-                slot.finished_ms = finished_ms;
-            },
-        );
+        if let Some(slot) = Slot::latest(&mut self.slots(), id, |_| true) {
+            slot.events_at_resolution = slot.events.as_ref().map_or(0, Vec::len);
+            slot.outcome = Some(outcome);
+            slot.finished_ms = finished_ms;
+        }
     }
 }
 

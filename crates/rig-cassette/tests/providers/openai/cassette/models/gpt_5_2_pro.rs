@@ -1,12 +1,12 @@
 //! `gpt-5.2-pro`'s recorded session: see `rig_test_support::model_session`. It is served on Responses
 //! only, and its page lists no structured outputs and no hosted tools.
 
-use rig::completion::CacheRates;
 use rig::providers::openai::GPT_5_2_PRO;
+use rig_test_support::cache_cost::CacheRates;
 use rig_test_support::cache_longrun::CacheWire;
 use rig_test_support::model_session::{self, ChatSupport, OpenAiProfile};
 
-use super::super::super::support::with_openai_model_session_cassette;
+use super::super::super::support::with_openai_long_run_cassette;
 
 /// `gpt-5.2-pro` standard prices, USD per 1M tokens: input, no cached or write price is listed, so both are the input price (OpenAI pricing page, 2026-09-29).
 const RATES: CacheRates = CacheRates {
@@ -20,9 +20,8 @@ const OUTPUT_PRICE: f64 = 168.0;
 
 #[tokio::test]
 async fn session() {
-    let session = with_openai_model_session_cassette(
-        "models/gpt_5_2_pro/session",
-        |client, clock| async move {
+    let session =
+        with_openai_long_run_cassette("models/gpt_5_2_pro/session", |client, clock| async move {
             model_session::openai(
                 client.openai,
                 client.chat,
@@ -37,9 +36,8 @@ async fn session() {
                 },
             )
             .await
-        },
-    )
-    .await;
+        })
+        .await;
     // The pricing page lists no cached-input price for the pro models, and
     // the gpt-5.2-pro rehearsal (2026-09-29) read no cached token on any of
     // its 15 main-conversation calls: the provider does not cache them. So

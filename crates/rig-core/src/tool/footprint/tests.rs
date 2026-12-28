@@ -45,6 +45,32 @@ fn the_conflict_table() {
     }
 }
 
+/// No paths name nothing: such a footprint conflicts with no other, a
+/// writer of anything included, whichever of the two writes.
+#[test]
+fn a_footprint_that_names_no_path_conflicts_with_nothing() {
+    let read_none = Touches::Reads(paths(&[]));
+    let write_none = Touches::Writes(paths(&[]));
+    let others = [
+        Touches::Reads(Scope::Anything),
+        Touches::Writes(Scope::Anything),
+        Touches::Writes(paths(&["/w/a.rs"])),
+        Touches::Independent,
+        read_none.clone(),
+        write_none.clone(),
+    ];
+    for none in [&read_none, &write_none] {
+        for other in &others {
+            assert!(!none.conflicts_with(other), "{none:?} / {other:?}");
+            assert!(!other.conflicts_with(none), "{other:?} / {none:?}");
+        }
+    }
+    // Normalizing keeps it: nothing in it is relative.
+    assert_eq!(read_none.clone().normalized(), read_none);
+    // `Independent` still reads anything, so it waits for a writer.
+    assert!(Touches::Independent.conflicts_with(&Touches::Writes(Scope::Anything)));
+}
+
 /// Only `Reads` only reads; a tool's annotations give a coarse default.
 #[test]
 fn reads_only_and_the_default_from_annotations() {

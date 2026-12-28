@@ -1,171 +1,103 @@
-//! Estimating how many tokens a message, and the next request, cost.
-//!
-//! The next request is estimated from the last usage a provider reported
-//! while it still describes the request ([`next_request_tokens`]), and
-//! from the request as a whole otherwise. [`request_estimate`] estimates a
-//! request built to send.
+//! Estimating how many tokens a message ([`message_estimate`]), a tool
+//! definition ([`tool_estimate`]) and a request built to send
+//! ([`request_estimate`]) cost.
 
-use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io;
-use std::sync::Arc;
-
-use rig_core::catalog::ModelSpec;
 use rig_core::completion::{CompletionRequest, Message, ToolDefinition, Usage};
-use rig_core::conversation::{Conversation, MessageId};
-use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
+use rig_core::conversation::MessageId;
+use rig_core::json_utils::json_len;
+use rig_core::message::{AssistantContent, ToolResultContent, UserContent};
 use serde::{Deserialize, Serialize};
-
-/// Counts the tokens of one [`Message`]: the provider's tokenizer (such as
-/// `tiktoken-rs` for OpenAI) or an estimate. It runs once per message a
-/// window or a compaction weighs, so it must be cheap.
-pub trait TokenCounter: WasmCompatSend + WasmCompatSync {
-    /// About how many tokens `message` costs.
-    fn count(&self, message: &Message) -> usize;
-}
-
-impl<F> TokenCounter for F
-where
-    F: Fn(&Message) -> usize + WasmCompatSend + WasmCompatSync,
-{
-    fn count(&self, message: &Message) -> usize {
-        (self)(message)
-    }
-}
-
-/// Estimates token cost from UTF-8 lengths, rounded up per text-bearing part.
-/// Tool calls count name bytes plus serialized argument bytes. Attachments and
-/// message overhead have fixed costs.
-///
-/// ```
-/// use rig_core::completion::Message;
-/// use rig_memory::{HeuristicTokenCounter, TokenCounter};
-///
-/// let counter = HeuristicTokenCounter::default();
-/// assert_eq!(counter.count(&Message::user("12345678")), 2 + 4);
-/// ```
-#[derive(Debug, Clone, Copy)]
-pub struct HeuristicTokenCounter {
-    bytes_per_token: f32,
-    per_message_overhead: usize,
-    per_attachment_tokens: usize,
-}
-
-impl HeuristicTokenCounter {
-    fn bytes_to_tokens(&self, bytes: usize) -> usize {
-        // Rounded up, so a non-empty input costs at least one token.
-        let tokens = (bytes as f32) / self.bytes_per_token;
-        tokens.ceil() as usize
-    }
-
-    /// About how many tokens the definition of a tool costs as a request
-    /// sends it: its name, description and parameters' JSON.
-    pub fn count_tool(&self, tool: &ToolDefinition) -> usize {
-        let bytes = tool.name.len().saturating_add(tool.description.len());
-        self.bytes_to_tokens(bytes.saturating_add(json_len(&tool.parameters)))
-            .saturating_add(self.per_message_overhead)
-    }
-
-    /// About how many tokens one item of a user message costs, without the
-    /// per-message overhead.
-    pub(crate) fn count_user(&self, content: &rig_core::message::UserContent) -> usize {
-        use rig_core::message::UserContent;
-        match content {
-            UserContent::Text(text) => self.bytes_to_tokens(text.text.len()),
-            UserContent::ToolResult(result) => result
-                .content
-                .iter()
-                .map(|c| match c {
-                    rig_core::message::ToolResultContent::Text(t) => {
-                        self.bytes_to_tokens(t.text.len())
-                    }
-                    rig_core::message::ToolResultContent::Json { value } => {
-                        self.bytes_to_tokens(json_len(value))
-                    }
-                    rig_core::message::ToolResultContent::Image(_) => self.per_attachment_tokens,
-                })
-                .fold(0, usize::saturating_add),
-            UserContent::Image(_)
-            | UserContent::Audio(_)
-            | UserContent::Video(_)
-            | UserContent::Document(_) => self.per_attachment_tokens,
-        }
-    }
-
-    /// About how many tokens one item of an assistant message costs, without
-    /// the per-message overhead.
-    fn count_assistant(&self, content: &rig_core::message::AssistantContent) -> usize {
-        use rig_core::message::AssistantContent;
-        match content {
-            AssistantContent::Text(text) => self.bytes_to_tokens(text.text.len()),
-            AssistantContent::Reasoning(reasoning) => self.bytes_to_tokens(reasoning.text.len()),
-            AssistantContent::ToolCall(call) => {
-                let name_bytes = call.function.name.len();
-                let args_bytes = json_len(&call.function.arguments);
-                self.bytes_to_tokens(name_bytes + args_bytes)
-            }
-            AssistantContent::Image(_) => self.per_attachment_tokens,
-            // A provider-only item is sent back to the model that made it.
-            AssistantContent::Opaque(opaque) => self.bytes_to_tokens(json_len(&opaque.item)),
-            other => self.bytes_to_tokens(json_len(other)),
-        }
-    }
-}
-
-/// The bytes of `value`'s JSON text, counted as it is written; 0 when it
-/// does not serialize.
-fn json_len(value: &impl serde::Serialize) -> usize {
-    struct Len(usize);
-    impl io::Write for Len {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut len = Len(0);
-    serde_json::to_writer(&mut len, value).map_or(0, |()| len.0)
-}
 
 /// About how many tokens an image, or another attachment, costs.
 pub const ATTACHMENT_TOKENS: usize = 1_200;
 
-impl Default for HeuristicTokenCounter {
-    /// Uses four bytes per token, four tokens per message, and
-    /// [`ATTACHMENT_TOKENS`] per attachment.
-    fn default() -> Self {
-        Self {
-            bytes_per_token: 4.0,
-            per_message_overhead: 4,
-            per_attachment_tokens: ATTACHMENT_TOKENS,
-        }
+/// The fixed cost of each message and each tool definition.
+const MESSAGE_OVERHEAD: usize = 4;
+
+/// Four bytes per token, rounded up, so a non-empty input costs at least one
+/// token.
+fn bytes_to_tokens(bytes: usize) -> usize {
+    bytes.div_ceil(4)
+}
+
+/// About how many tokens the definition of a tool costs as a request sends
+/// it: its name, description and parameters' JSON, plus the message overhead.
+pub fn tool_estimate(tool: &ToolDefinition) -> usize {
+    let bytes = tool.name.len().saturating_add(tool.description.len());
+    bytes_to_tokens(bytes.saturating_add(json_len(&tool.parameters)))
+        .saturating_add(MESSAGE_OVERHEAD)
+}
+
+/// About how many tokens one item of a user message costs, without the
+/// per-message overhead.
+fn user_tokens(content: &UserContent) -> usize {
+    match content {
+        UserContent::Text(text) => bytes_to_tokens(text.text.len()),
+        UserContent::ToolResult(result) => result
+            .content
+            .iter()
+            .map(|c| match c {
+                ToolResultContent::Text(t) => bytes_to_tokens(t.text.len()),
+                ToolResultContent::Json { value } => bytes_to_tokens(json_len(value)),
+                ToolResultContent::Image(_) => ATTACHMENT_TOKENS,
+            })
+            .fold(0, usize::saturating_add),
+        UserContent::Image(_)
+        | UserContent::Audio(_)
+        | UserContent::Video(_)
+        | UserContent::Document(_) => ATTACHMENT_TOKENS,
     }
 }
 
-impl TokenCounter for HeuristicTokenCounter {
-    fn count(&self, message: &Message) -> usize {
-        let content_tokens: usize = match message {
-            Message::User { content } => content
-                .iter()
-                .map(|c| self.count_user(c))
-                .fold(0, usize::saturating_add),
-            Message::Assistant(turn) => turn
-                .content
-                .iter()
-                .map(|c| self.count_assistant(c))
-                .fold(0, usize::saturating_add),
-            Message::System { content } => self.bytes_to_tokens(content.len()),
-        };
-        content_tokens.saturating_add(self.per_message_overhead)
+/// About how many tokens one item of an assistant message costs, without the
+/// per-message overhead.
+fn assistant_tokens(content: &AssistantContent) -> usize {
+    match content {
+        AssistantContent::Text(text) => bytes_to_tokens(text.text.len()),
+        AssistantContent::Reasoning(reasoning) => bytes_to_tokens(reasoning.text.len()),
+        AssistantContent::ToolCall(call) => {
+            let name_bytes = call.function.name.len();
+            let args_bytes = json_len(&call.function.arguments);
+            bytes_to_tokens(name_bytes + args_bytes)
+        }
+        AssistantContent::Image(_) => ATTACHMENT_TOKENS,
+        // A provider-only item is sent back to the model that made it.
+        AssistantContent::Opaque(opaque) => bytes_to_tokens(json_len(&opaque.item)),
+        other => bytes_to_tokens(json_len(other)),
     }
+}
+
+/// About how many tokens `message` costs: four bytes per token of each
+/// text-bearing part, rounded up per part, [`ATTACHMENT_TOKENS`] per
+/// attachment, and four tokens of message overhead. A tool call counts its
+/// name bytes plus its serialized argument bytes.
+///
+/// ```
+/// use rig_core::completion::Message;
+/// use rig_memory::message_estimate;
+///
+/// assert_eq!(message_estimate(&Message::user("12345678")), 2 + 4);
+/// ```
+pub fn message_estimate(message: &Message) -> usize {
+    let content_tokens = match message {
+        Message::User { content } => content
+            .iter()
+            .map(user_tokens)
+            .fold(0, usize::saturating_add),
+        Message::Assistant(turn) => turn
+            .content
+            .iter()
+            .map(assistant_tokens)
+            .fold(0, usize::saturating_add),
+        Message::System { content } => bytes_to_tokens(content.len()),
+    };
+    content_tokens.saturating_add(MESSAGE_OVERHEAD)
 }
 
 /// The usage a provider reported for an agent's last reply, and the last
 /// entry of the conversation it counts: the reply, or the request's last
 /// message when the reply added none. It anchors the estimate of the next
-/// request ([`next_request_tokens`]).
+/// request: the reported tokens plus an estimate of the messages after it.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Anchor {
     /// What the provider reported. Its input counts every token the
@@ -175,65 +107,9 @@ pub struct Anchor {
     pub through: MessageId,
 }
 
-/// A request as prepared to be sent, as [`next_request_tokens`] reads it.
-#[derive(Clone, Copy, Debug)]
-pub struct Prepared<'a> {
-    /// The model it goes to.
-    pub model: &'a str,
-    /// The system prompt sent before the messages, if any.
-    pub prompt: Option<&'a str>,
-    /// The tools it offers.
-    pub tools: &'a [Arc<ToolDefinition>],
-    /// Its messages, with their ids.
-    pub history: &'a Conversation,
-}
-
-/// What a sent request started with, to tell whether the usage reported
-/// for its reply still describes the next request: a fingerprint of its
-/// model, system prompt, tools and messages (each by id, the time it was
-/// made and the shared message it holds, so an edit, a splice or a restore
-/// changes it), and how many messages it had. It holds in the process that
-/// made it only.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RequestStart {
-    fingerprint: u64,
-    messages: usize,
-}
-
-impl Prepared<'_> {
-    /// What this request starts with, to keep once it is sent.
-    pub fn start(&self) -> RequestStart {
-        let messages = self.history.messages().len();
-        RequestStart {
-            fingerprint: self.fingerprint(messages),
-            messages,
-        }
-    }
-
-    /// The fingerprint of the model, prompt, tools and first `messages`
-    /// messages.
-    fn fingerprint(&self, messages: usize) -> u64 {
-        let mut hasher = DefaultHasher::new();
-        (self.model, self.prompt).hash(&mut hasher);
-        for tool in self.tools {
-            let mut bytes = HashWriter(&mut hasher);
-            let _ = serde_json::to_writer(&mut bytes, &**tool);
-        }
-        for entry in self.history.entries().take(messages) {
-            (entry.key(), std::ptr::from_ref(entry.message).addr()).hash(&mut hasher);
-        }
-        hasher.finish()
-    }
-
-    /// The estimate of the whole request: its system prompt, tools and
-    /// messages, by the default [`HeuristicTokenCounter`].
-    pub fn whole_tokens(&self) -> u64 {
-        estimate_sent(self.prompt, self.tools, self.history.messages())
-    }
-}
-
-/// The estimate of a request sent as it is: its messages and tools, by the
-/// default [`HeuristicTokenCounter`]. Its documents are not counted.
+/// The estimate of a request sent as it is: its messages by
+/// [`message_estimate`] and its tools by [`tool_estimate`]. Its documents are
+/// not counted.
 ///
 /// ```
 /// use rig_core::completion::{CompletionRequest, Message};
@@ -243,93 +119,12 @@ impl Prepared<'_> {
 /// assert_eq!(request_estimate(&request), 2 + 4);
 /// ```
 pub fn request_estimate(request: &CompletionRequest) -> u64 {
-    estimate_sent(None, &request.tools, &request.chat_history)
-}
-
-/// The estimated tokens of `prompt`, `tools` and `messages`, by the
-/// default [`HeuristicTokenCounter`].
-fn estimate_sent(
-    prompt: Option<&str>,
-    tools: &[Arc<ToolDefinition>],
-    messages: &[Arc<Message>],
-) -> u64 {
-    let counter = HeuristicTokenCounter::default();
-    let prompt = prompt.map_or(0, |prompt| counter.count(&Message::system(prompt)));
-    let tools = tools.iter().map(|tool| counter.count_tool(tool));
-    let tools = tools.fold(0, usize::saturating_add);
-    (prompt.saturating_add(tools) as u64).saturating_add(estimate_messages(messages))
-}
-
-/// Feeds bytes written to it to a hasher.
-struct HashWriter<'h>(&'h mut DefaultHasher);
-
-impl io::Write for HashWriter<'_> {
-    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        self.0.write(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-/// The estimated tokens of `messages`, by the default
-/// [`HeuristicTokenCounter`].
-fn estimate_messages(messages: &[Arc<Message>]) -> u64 {
-    let counter = HeuristicTokenCounter::default();
-    messages
+    let tools = request.tools.iter().map(|tool| tool_estimate(tool));
+    let messages = request
+        .chat_history
         .iter()
-        .map(|message| counter.count(message) as u64)
-        .fold(0, u64::saturating_add)
-}
-
-/// About how many tokens `request` sends. Anchored, it is the usage the
-/// provider reported for the reply to the request that started as `sent`
-/// says, plus the estimate of the messages after the anchor's entry: the
-/// anchor holds while that entry is the reply to that request (or its last
-/// message) and `request` starts as that request did, with the same
-/// model, system prompt, tools and messages. Otherwise, such as after a
-/// compaction, a model change, a prompt or tool change, or a cleared copy,
-/// it is [`Prepared::whole_tokens`]. The tool definitions are counted
-/// once either way: reported input counts them already.
-pub fn next_request_tokens(
-    anchor: Option<&Anchor>,
-    sent: Option<RequestStart>,
-    request: &Prepared<'_>,
-) -> u64 {
-    let anchored = anchor.zip(sent).and_then(|(anchor, sent)| {
-        let at = request.history.index_of(anchor.through)?;
-        let follows = at == sent.messages || at.saturating_add(1) == sent.messages;
-        let same = follows && request.fingerprint(sent.messages) == sent.fingerprint;
-        let reported = anchor.usage.context_tokens().filter(|_| same)?;
-        let after = request.history.messages().get(at.saturating_add(1)..);
-        Some(reported.saturating_add(estimate_messages(after.unwrap_or_default())))
-    });
-    anchored.unwrap_or_else(|| request.whole_tokens())
-}
-
-/// Tokens a request leaves free below the window, besides the output it
-/// asks for: a margin for the estimate's error.
-const OUTPUT_MARGIN: u64 = 4_096;
-
-/// The output a request of an estimated `tokens` to `spec` may ask for, at
-/// most `asked`: what the window leaves after the request and a margin for
-/// the estimate's error, or `asked` when the window is not known.
-pub fn output_room(spec: &ModelSpec, tokens: u64, asked: u64) -> u64 {
-    spec.context_window.map_or(asked, |window| {
-        asked.min(u64::from(window).saturating_sub(tokens.saturating_add(OUTPUT_MARGIN)))
-    })
-}
-
-/// Whether a request of an estimated `tokens` to `spec` that asks for
-/// `asked` tokens of output fits: within the model's input limit, with
-/// [`output_room`] for at least `least` of them. A limit not known is taken
-/// to fit.
-pub fn fits(spec: &ModelSpec, tokens: u64, asked: u64, least: u64) -> bool {
-    spec.input_limit()
-        .is_none_or(|limit| tokens <= u64::from(limit))
-        && output_room(spec, tokens, asked) >= least
+        .map(|message| message_estimate(message));
+    tools.chain(messages).fold(0, usize::saturating_add) as u64
 }
 
 #[cfg(test)]

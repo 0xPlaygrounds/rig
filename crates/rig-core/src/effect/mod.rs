@@ -3,14 +3,15 @@
 //! the exchange. Host-defined operations use [`CustomEffect`].
 //!
 //! ```
-//! use rig_core::effect::{EffectFamily, EffectRow, model_key};
+//! use std::collections::BTreeMap;
+//! use rig_core::effect::{EffectFamily, model_key};
 //!
-//! let mut row = EffectRow::new();
+//! let mut row = BTreeMap::new();
 //! row.insert(model_key("primary"), EffectFamily::Completion);
 //! assert_eq!(row.len(), 1);
 //! ```
 
-use std::{borrow::Cow, fmt, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, fmt, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,6 +54,22 @@ impl fmt::Display for EffectId {
 }
 
 /// String identifier for a registered handler, serializable without a live handle.
+///
+/// Keys follow one grammar:
+///
+/// ```text
+/// [<owner>/]<name>[#<generation>]     where <name> is [<kind>:]<label>
+/// ```
+///
+/// `golden/tool:add#2` has owner `golden`, kind `tool`, label `add`,
+/// generation `2`; `host/note` has owner `host`, no kind, label `note`;
+/// `model:fast` has no owner, kind `model`, label `fast`. Read in this
+/// order: the owner is the text before the first `/`; then the generation
+/// is the canonical `u64` digits after the last `#`; then the kind is the
+/// text before the first `:` of what remains. A `/` or `:` only splits when
+/// both sides are nonempty, so `tool:#1` has generation `1`, no kind and
+/// label `tool:`. A label holds anything else, including leading-zero or
+/// overflowing numeric suffixes.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct HandlerKey(Arc<str>);
@@ -68,92 +85,46 @@ impl HandlerKey {
         &self.0
     }
 
-    /// Parses the key into [`KeyParts`] without failure. Formatting the parts
-    /// reproduces the original key.
-    pub fn parts(&self) -> KeyParts {
-        KeyParts::parse(&self.0)
-    }
-}
-
-/// A key's parts, by the grammar every key the tree mints follows:
-///
-/// ```text
-/// [<owner>/]<name>[#<generation>]     where <name> is [<kind>:]<label>
-/// ```
-///
-/// `golden/tool:add#2` is owner `golden`, kind `tool`, label `add`,
-/// generation `2`; `host/note` is owner `host`, no kind, label `note`;
-/// `model:fast` is no owner, kind `model`, label `fast`. The owner is the
-/// text before the first `/`, the kind the text before the first `:` of
-/// what follows, the generation the digits after the last `#`; a label
-/// holds anything else, so a key whose label contains one of those
-/// separators is read as its grammar says, not as its author meant. The
-/// string is the wire form; this is how a reader takes it apart without
-/// a hand parser of its own.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct KeyParts {
     /// The program or host the key belongs to (`golden`, `host`).
-    pub owner: Option<Arc<str>>,
-    /// The family-shaped prefix of the name (`model`, `tool`, `retrieve`).
-    pub kind: Option<Arc<str>>,
-    /// The name proper: a model label, a tool name, `retrieve`, `note`.
-    pub label: Arc<str>,
-    /// The disambiguating generation (`#2`): the same tool registered
-    /// again under a fresh key. Only canonical `u64` decimal suffixes are
-    /// generations; leading zeroes and overflow remain literal label text.
-    pub generation: Option<u64>,
-}
-
-impl KeyParts {
-    /// Read `key` by the grammar.
-    pub fn parse(key: &str) -> Self {
-        let (owner, rest) = match key.split_once('/') {
-            Some((owner, rest)) if !owner.is_empty() && !rest.is_empty() => {
-                (Some(Arc::from(owner)), rest)
-            }
-            _ => (None, key),
-        };
-        let (rest, generation) = match rest.rsplit_once('#') {
-            Some((head, digits))
-                if !digits.is_empty()
-                    && (digits.len() == 1 || !digits.starts_with('0'))
-                    && digits.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                match digits.parse::<u64>() {
-                    Ok(generation) => (head, Some(generation)),
-                    Err(_) => (rest, None),
-                }
-            }
-            _ => (rest, None),
-        };
-        let (kind, label) = match rest.split_once(':') {
-            Some((kind, label)) if !kind.is_empty() && !label.is_empty() => {
-                (Some(Arc::from(kind)), label)
-            }
-            _ => (None, rest),
-        };
-        Self {
-            owner,
-            kind,
-            label: Arc::from(label),
-            generation,
-        }
+    pub fn owner(&self) -> Option<&str> {
+        self.split().0
     }
-}
 
-impl fmt::Display for KeyParts {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if let Some(owner) = &self.owner {
-            write!(f, "{owner}/")?;
+    /// The family-shaped prefix of the name (`model`, `tool`, `retrieve`).
+    pub fn kind(&self) -> Option<&str> {
+        self.split().1
+    }
+
+    /// The name proper: a model label, a tool name, `retrieve`, `note`.
+    pub fn label(&self) -> &str {
+        self.split().2
+    }
+
+    /// The disambiguating generation (`#2`): only canonical `u64` decimal
+    /// suffixes after the last `#` parse as generations.
+    pub fn generation(&self) -> Option<u64> {
+        self.split().3
+    }
+
+    fn split(&self) -> (Option<&str>, Option<&str>, &str, Option<u64>) {
+        fn prefix(text: &str, separator: char) -> (Option<&str>, &str) {
+            match text.split_once(separator) {
+                Some((name, rest)) if !name.is_empty() && !rest.is_empty() => (Some(name), rest),
+                _ => (None, text),
+            }
         }
-        if let Some(kind) = &self.kind {
-            write!(f, "{kind}:")?;
-        }
-        f.write_str(&self.label)?;
-        if let Some(generation) = self.generation {
-            write!(f, "#{generation}")?;
-        }
-        Ok(())
+        let (owner, rest) = prefix(&self.0, '/');
+        let (rest, generation) = if let Some((head, digits)) = rest.rsplit_once('#')
+            && !digits.starts_with('+')
+            && (digits == "0" || !digits.starts_with('0'))
+            && let Ok(number) = digits.parse::<u64>()
+        {
+            (head, Some(number))
+        } else {
+            (rest, None)
+        };
+        let (kind, label) = prefix(rest, ':');
+        (owner, kind, label, generation)
     }
 }
 
@@ -225,21 +196,40 @@ impl fmt::Display for EffectFamily {
     }
 }
 
-/// Sealed mapping between typed requests and answers and the wire's
-/// [`EffectKind`] and [`Answered`]. Hosts extend the protocol through
-/// [`CustomEffect`] and [`family::Custom`], not new family implementations.
-pub trait Family: sealed::Sealed + Clone + Copy + Send + Sync + 'static {
-    /// The family this marker names.
+/// Sealed mapping between a typed request and its answer and the wire's
+/// [`EffectKind`] and [`Answered`]. The request type is the family: the
+/// built-in ones are [`CompletionRequest`], [`ToolCallRequest`],
+/// [`EmbedInputs`], [`RerankRequest`], and [`RetrieveQuery`], and every
+/// [`CustomEffect`] is its own. Hosts extend the protocol through
+/// [`CustomEffect`], not new family implementations.
+///
+/// ```
+/// use rig_core::{completion::CompletionRequest, effect::{EffectFamily, Family}};
+/// assert_eq!(CompletionRequest::FAMILY, EffectFamily::Completion);
+/// ```
+pub trait Family: sealed::Sealed + WasmCompatSend + 'static {
+    /// The family this request belongs to.
     const FAMILY: EffectFamily;
-    /// What a typed dispatch of this family takes.
-    type Request: WasmCompatSend + 'static;
-    /// What it resolves to.
+    /// The custom kind label for a [`CustomEffect`], or `None` for the
+    /// built-in families.
+    const CUSTOM_KIND: Option<&'static str> = None;
+    /// What a typed dispatch of this request resolves to.
     type Answer: WasmCompatSend + 'static;
+    /// Whether a handler advertising `descriptor` serves this family (and,
+    /// for a [`CustomEffect`], its kind label).
+    fn served_by(descriptor: &FamilyDescriptor) -> bool {
+        match Self::CUSTOM_KIND {
+            Some(wanted) => {
+                matches!(descriptor, FamilyDescriptor::Custom { kind } if kind == wanted)
+            }
+            None => descriptor.family() == Self::FAMILY,
+        }
+    }
     /// The wire form of a request, or the report for a request that has
     /// none (a [`CustomEffect`] whose `Serialize` fails). The in-tree
     /// families always have one; a typed dispatch of a request without one
     /// is pre-failed and never reaches a handler or a log.
-    fn wrap(request: Self::Request) -> Result<EffectKind, ErrorReport>;
+    fn wrap(request: Self) -> Result<EffectKind, ErrorReport>;
     /// The typed answer, or the report for an outcome of another family.
     fn unwrap(outcome: Answered) -> Result<Self::Answer, ErrorReport>;
     /// The report [`Family::unwrap`] gives for an outcome of another family.
@@ -257,20 +247,6 @@ pub trait Family: sealed::Sealed + Clone + Copy + Send + Sync + 'static {
 
 mod sealed {
     pub trait Sealed {}
-}
-
-/// Sealed handler-family declaration. Typed families expose `Some(F::FAMILY)`;
-/// [`family::Dynamic`] exposes `None` and requires runtime family checks.
-pub trait Served: sealed::Sealed + 'static {
-    /// The family, when the handler has one.
-    const SERVED: Option<EffectFamily>;
-}
-
-// `Served` is sealed; a handler's family is a `Family` marker or `Dynamic`,
-// and an error about it should say so rather than suggest this impl.
-#[diagnostic::do_not_recommend]
-impl<F: Family> Served for F {
-    const SERVED: Option<EffectFamily> = Some(F::FAMILY);
 }
 
 /// A tool call as a typed request: the name and the raw JSON arguments.
@@ -302,208 +278,127 @@ mod key;
 
 pub use key::Key;
 
+fn prefixed_key(prefix: &str, suffix: &str) -> HandlerKey {
+    let total = prefix.len() + suffix.len();
+    if let Some(bytes) = [0u8; 64].get_mut(..total) {
+        let (head, tail) = bytes.split_at_mut(prefix.len());
+        head.copy_from_slice(prefix.as_bytes());
+        tail.copy_from_slice(suffix.as_bytes());
+        if let Ok(key) = std::str::from_utf8(bytes) {
+            return HandlerKey::from(key);
+        }
+    }
+    let mut key = String::with_capacity(total);
+    key.push_str(prefix);
+    key.push_str(suffix);
+    HandlerKey::from(key)
+}
+
 /// A key for a model handler: `model:<label>`.
 pub fn model_key(label: &str) -> HandlerKey {
-    HandlerKey::from(format!("model:{label}"))
+    prefixed_key("model:", label)
 }
 
 /// A key for a tool handler: `tool:<name>`.
 pub fn tool_key(name: &str) -> HandlerKey {
-    HandlerKey::from(format!("tool:{name}"))
+    prefixed_key("tool:", name)
 }
 
 /// A key for an embedding handler: `embed:<label>`.
 pub fn embed_key(label: &str) -> HandlerKey {
-    HandlerKey::from(format!("embed:{label}"))
+    prefixed_key("embed:", label)
 }
 
 /// A key for a rerank handler: `rerank:<label>`.
 pub fn rerank_key(label: &str) -> HandlerKey {
-    HandlerKey::from(format!("rerank:{label}"))
+    prefixed_key("rerank:", label)
 }
 
 /// A key for a labelled retrieval handler: `retrieve:<label>`. An agent's
 /// own index is registered under the bare `retrieve` key.
 pub fn retrieve_key(label: &str) -> HandlerKey {
-    HandlerKey::from(format!("retrieve:{label}"))
+    prefixed_key("retrieve:", label)
 }
 
-/// Type-level markers for built-in and host-defined effect families.
-///
-/// ```
-/// use rig_core::effect::{family, Family, EffectFamily};
-/// assert_eq!(family::Completion::FAMILY, EffectFamily::Completion);
-/// ```
-pub mod family {
-    use std::marker::PhantomData;
+macro_rules! built_in_family {
+    ($($request:ty => $family:ident, $answer:ty, |$input:ident| $wrap:expr, $pat:pat => $ok:expr;)+) => {$(
+        impl sealed::Sealed for $request {}
 
-    use super::{
-        Answered, CustomEffect, EffectFamily, EffectKind, EmbedInputs, EmbedOutputs, Family,
-        RetrieveQuery, RetrievedDocuments, ToolCallRequest, sealed::Sealed,
-    };
-    use crate::{
-        completion::{CompletionRequest, CompletionResponse},
-        error::{ErrorKind, ErrorReport},
-        operation::RerankRequest,
-        rerank::RerankResponse,
-        tool::ToolResult,
-    };
+        impl Family for $request {
+            const FAMILY: EffectFamily = EffectFamily::$family;
+            type Answer = $answer;
 
-    macro_rules! marker {
-        ($($(#[$doc:meta])* $name:ident => $family:ident, $request:ty, $answer:ty, $wrap:expr, $unwrap:expr;)+) => {$(
-            $(#[$doc])*
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-            pub struct $name;
+            fn wrap($input: Self) -> Result<EffectKind, ErrorReport> {
+                Ok($wrap)
+            }
 
-            impl Sealed for $name {}
-
-            impl Family for $name {
-                const FAMILY: EffectFamily = EffectFamily::$family;
-                type Request = $request;
-                type Answer = $answer;
-
-                fn wrap(request: Self::Request) -> Result<EffectKind, ErrorReport> {
-                    let wrap: fn(Self::Request) -> EffectKind = $wrap;
-                    Ok(wrap(request))
-                }
-
-                fn unwrap(outcome: Answered) -> Result<Self::Answer, ErrorReport> {
-                    let unwrap: fn(Answered) -> Result<Self::Answer, ErrorReport> = $unwrap;
-                    unwrap(outcome)
+            fn unwrap(outcome: Answered) -> Result<Self::Answer, ErrorReport> {
+                match outcome {
+                    $pat => Ok($ok),
+                    other => Err(Self::mismatch(&other)),
                 }
             }
-        )+};
-    }
-
-    marker! {
-        /// The completion family: a unary completion (a streaming dispatch is
-        /// `ModelHandle::stream`, not a typed request).
-        Completion => Completion, CompletionRequest, CompletionResponse,
-            |request| EffectKind::Completion { request: std::sync::Arc::new(request), stream: false },
-            |outcome| match outcome {
-                Answered::Completion(response) => Ok(std::sync::Arc::unwrap_or_clone(response)),
-                other => Err(Completion::mismatch(&other)),
-            };
-        /// The tool family.
-        Tool => Tool, ToolCallRequest, ToolResult,
-            |request| EffectKind::ToolCall { name: request.name, args: request.args },
-            |outcome| match outcome {
-                Answered::ToolResult { result } => Ok(result),
-                other => Err(Tool::mismatch(&other)),
-            };
-        /// The embedding family.
-        Embed => Embed, EmbedInputs, EmbedOutputs,
-            |inputs| EffectKind::Embed { inputs },
-            |outcome| match outcome {
-                Answered::Embeddings(outputs) => Ok(outputs),
-                other => Err(Embed::mismatch(&other)),
-            };
-        /// The reranking family.
-        Rerank => Rerank, RerankRequest, RerankResponse,
-            |request| EffectKind::Rerank { request },
-            |outcome| match outcome {
-                Answered::Reranked(response) => Ok(response),
-                other => Err(Rerank::mismatch(&other)),
-            };
-        /// The retrieval family.
-        Retrieve => Retrieve, RetrieveQuery, RetrievedDocuments,
-            |query| EffectKind::Retrieve { query },
-            |outcome| match outcome {
-                Answered::Documents(documents) => Ok(documents),
-                other => Err(Retrieve::mismatch(&other)),
-            };
-    }
-
-    /// A handler with no one family: a replayer answering whatever its log
-    /// holds, or an erased handler forwarding to whatever it wraps.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-    pub struct Dynamic;
-
-    impl Sealed for Dynamic {}
-
-    impl super::Served for Dynamic {
-        const SERVED: Option<EffectFamily> = None;
-    }
-
-    /// The family of one host-defined effect `E`: dispatches
-    /// [`EffectKind::Custom`] under `E::KIND` and answers `E::Answer`.
-    pub struct Custom<E: CustomEffect>(PhantomData<fn() -> E>);
-
-    impl<E: CustomEffect> Custom<E> {
-        /// The marker.
-        pub const fn new() -> Self {
-            Self(PhantomData)
         }
+    )+};
+}
+
+built_in_family! {
+    CompletionRequest => Completion, CompletionResponse,
+        |request| EffectKind::Completion { request: Arc::new(request), stream: false },
+        Answered::Completion(response) => Arc::unwrap_or_clone(response);
+    ToolCallRequest => Tool, ToolResult,
+        |request| EffectKind::ToolCall { name: request.name, args: request.args },
+        Answered::ToolResult { result } => result;
+    EmbedInputs => Embed, EmbedOutputs,
+        |inputs| EffectKind::Embed { inputs },
+        Answered::Embeddings(outputs) => outputs;
+    RerankRequest => Rerank, RerankResponse,
+        |request| EffectKind::Rerank { request },
+        Answered::Reranked(response) => response;
+    RetrieveQuery => Retrieve, RetrievedDocuments,
+        |query| EffectKind::Retrieve { query },
+        Answered::Documents(documents) => documents;
+}
+
+// Every host-defined effect is its own family: dispatched as
+// `EffectKind::Custom` under `E::KIND`, answered with `E::Answer`.
+impl<E: CustomEffect> sealed::Sealed for E {}
+
+impl<E: CustomEffect> Family for E {
+    const FAMILY: EffectFamily = EffectFamily::Custom;
+    const CUSTOM_KIND: Option<&'static str> = Some(<E as CustomEffect>::KIND);
+    type Answer = <E as CustomEffect>::Answer;
+
+    fn wrap(request: E) -> Result<EffectKind, ErrorReport> {
+        // Reject unencodable requests before dispatch so no handler or log
+        // receives an effect without a wire representation.
+        serde_json::to_value(&request)
+            .map(|payload| EffectKind::Custom {
+                kind: Arc::from(E::KIND),
+                payload,
+            })
+            .map_err(|error| {
+                ErrorReport::new(
+                    crate::error::ErrorKind::Request,
+                    format!("the `{}` effect did not serialize: {error}", E::KIND),
+                )
+            })
     }
 
-    // Written by hand: a derive would demand `E: Clone` (and friends), and
-    // the marker must be `Copy` for every `E`.
-    impl<E: CustomEffect> Clone for Custom<E> {
-        fn clone(&self) -> Self {
-            *self
-        }
-    }
-    impl<E: CustomEffect> Copy for Custom<E> {}
-    impl<E: CustomEffect> Default for Custom<E> {
-        fn default() -> Self {
-            Self::new()
-        }
-    }
-    impl<E: CustomEffect> std::fmt::Debug for Custom<E> {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "Custom<{}>", E::KIND)
-        }
-    }
-    impl<E: CustomEffect> PartialEq for Custom<E> {
-        fn eq(&self, _: &Self) -> bool {
-            true
-        }
-    }
-    impl<E: CustomEffect> Eq for Custom<E> {}
-    impl<E: CustomEffect> std::hash::Hash for Custom<E> {
-        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-            E::KIND.hash(state);
-        }
-    }
-
-    impl<E: CustomEffect> Sealed for Custom<E> {}
-
-    impl<E: CustomEffect> Family for Custom<E> {
-        const FAMILY: EffectFamily = EffectFamily::Custom;
-        type Request = E;
-        type Answer = E::Answer;
-
-        fn wrap(request: E) -> Result<EffectKind, ErrorReport> {
-            // Reject unencodable requests before dispatch so no handler or log
-            // receives an effect without a wire representation.
-            serde_json::to_value(&request)
-                .map(|payload| EffectKind::Custom {
-                    kind: std::sync::Arc::from(E::KIND),
-                    payload,
-                })
-                .map_err(|error| {
+    fn unwrap(outcome: Answered) -> Result<Self::Answer, ErrorReport> {
+        match outcome {
+            Answered::Custom { payload: value } => {
+                crate::json_utils::from_value(&value).map_err(|error| {
                     ErrorReport::new(
-                        ErrorKind::Request,
-                        format!("the `{}` effect did not serialize: {error}", E::KIND),
+                        crate::error::ErrorKind::Internal,
+                        format!(
+                            "the answer to the `{}` effect did not deserialize: {error}",
+                            E::KIND
+                        ),
                     )
                 })
-        }
-
-        fn unwrap(outcome: Answered) -> Result<E::Answer, ErrorReport> {
-            match outcome {
-                Answered::Custom { payload: value } => {
-                    serde_json::from_value(value).map_err(|error| {
-                        ErrorReport::new(
-                            ErrorKind::Internal,
-                            format!(
-                                "the answer to the `{}` effect did not deserialize: {error}",
-                                E::KIND
-                            ),
-                        )
-                    })
-                }
-                other => Err(Self::mismatch(&other)),
             }
+            other => Err(Self::mismatch(&other)),
         }
     }
 }
@@ -702,6 +597,31 @@ impl EffectKind {
         }
     }
 
+    /// Why `patched` may not be served in this effect's place: it has another
+    /// family, tool or custom kind, so another handler. `None` when it may.
+    pub fn refuses_patch(&self, patched: &Self) -> Option<String> {
+        let (from, to) = (self.family(), patched.family());
+        if from != to {
+            return Some(format!(
+                "patched a {from} effect into a {to} effect; a layer never changes the family"
+            ));
+        }
+        let (what, from, to) = match (self, patched) {
+            (Self::ToolCall { name: from, .. }, Self::ToolCall { name: to, .. }) => {
+                ("tool", from.as_str(), to.as_str())
+            }
+            (Self::Custom { kind: from, .. }, Self::Custom { kind: to, .. }) => {
+                ("kind", &**from, &**to)
+            }
+            _ => return None,
+        };
+        (from != to).then(|| {
+            format!(
+                "patched {what} target `{from}` into `{to}`; a layer never changes the bound {what}"
+            )
+        })
+    }
+
     /// Classification label without payload data. Custom effects return their
     /// host-defined kind label.
     pub fn name(&self) -> &str {
@@ -759,7 +679,7 @@ pub enum RetrieveQuery {
     },
 }
 
-/// What a handler answered.
+/// What a handler answered, or what a decision gave in its place.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Answered {
@@ -814,9 +734,12 @@ pub enum EmbedOutputs {
 #[serde(tag = "retrieved", content = "results", rename_all = "snake_case")]
 pub enum RetrievedDocuments {
     /// Scored documents: `(score, id, document)`.
-    Scored(Vec<(f64, String, serde_json::Value)>),
+    Scored(
+        #[serde(deserialize_with = "crate::json_utils::floats")]
+        Vec<(f64, String, serde_json::Value)>,
+    ),
     /// Scored ids: `(score, id)`.
-    Ids(Vec<(f64, String)>),
+    Ids(#[serde(deserialize_with = "crate::json_utils::floats")] Vec<(f64, String)>),
 }
 
 /// One recorded exchange: the effect, who served it, and the answer.
@@ -845,6 +768,10 @@ pub struct EffectRecord {
     /// boundaries. They read back through [`StreamRecord::parse_prefix`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub events: Option<StreamRecord>,
+    /// Number of kept items after the successful completion, excluding errors.
+    /// Only present for a streamed completion with a nonempty trailing sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_after_done: Option<std::num::NonZeroUsize>,
     /// Who a streamed dispatch's reply was from, as its relay stated it
     /// before the first item, when the items are kept. A replayer sends it
     /// first, so a replayed stream cut short knows its origin.
@@ -961,6 +888,7 @@ impl EffectRecord {
             kind,
             outcome,
             events: None,
+            items_after_done: None,
             stream_origin: None,
             parent: None,
             scope: None,
@@ -984,38 +912,8 @@ impl Disposition {
     }
 }
 
-/// Required handler keys and their effect families, ordered by key.
-/// [`Self::is_subset_of`] validates the requirements against handler descriptors.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct EffectRow(std::collections::BTreeMap<HandlerKey, EffectFamily>);
-
-/// The first entry of a row a set of handlers does not serve: the key,
-/// the family the row needs, and what serves the key instead, if anything.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RowGap {
-    /// The key the row names.
-    pub key: HandlerKey,
-    /// The family the row needs it as.
-    pub needed: EffectFamily,
-    /// The family a handler serves it as, or `None` when nothing serves it.
-    pub served: Option<EffectFamily>,
-}
-
-impl std::fmt::Display for RowGap {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.served {
-            Some(served) => write!(
-                f,
-                "`{}` is needed as {} but served as {served}",
-                self.key, self.needed
-            ),
-            None => write!(f, "`{}` ({}) is not served", self.key, self.needed),
-        }
-    }
-}
-
-/// One difference between two rows.
+/// One difference between two rows, or between a required row and a set of
+/// served handlers (`this` is needed, `other` is served).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowDiff {
     /// The other row lacks this entry.
@@ -1038,8 +936,18 @@ pub enum RowDiff {
         key: HandlerKey,
         /// This row's family for it.
         this: EffectFamily,
+        /// The other row's family for it.
         other: EffectFamily,
     },
+}
+
+impl RowDiff {
+    /// The handler key this difference names.
+    pub fn key(&self) -> &HandlerKey {
+        match self {
+            Self::Missing { key, .. } | Self::Extra { key, .. } | Self::Family { key, .. } => key,
+        }
+    }
 }
 
 impl std::fmt::Display for RowDiff {
@@ -1054,131 +962,52 @@ impl std::fmt::Display for RowDiff {
     }
 }
 
-impl EffectRow {
-    /// An empty row.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Name `key` as `family`; a key already named is re-named.
-    pub fn insert(&mut self, key: HandlerKey, family: EffectFamily) -> Option<EffectFamily> {
-        self.0.insert(key, family)
-    }
-
-    /// Name `key` as `family` unless the row already names it.
-    pub fn insert_if_absent(&mut self, key: HandlerKey, family: EffectFamily) {
-        self.0.entry(key).or_insert(family);
-    }
-
-    /// Remove `key` from the row; the family it named, if it was there.
-    pub fn remove(&mut self, key: &HandlerKey) -> Option<EffectFamily> {
-        self.0.remove(key)
-    }
-
-    /// The family the row names `key` as.
-    pub fn get(&self, key: &HandlerKey) -> Option<&EffectFamily> {
-        self.0.get(key)
-    }
-
-    /// Whether the row names `key`.
-    pub fn contains_key(&self, key: &HandlerKey) -> bool {
-        self.0.contains_key(key)
-    }
-
-    /// The keys, in order.
-    pub fn keys(&self) -> impl Iterator<Item = &HandlerKey> {
-        self.0.keys()
-    }
-
-    /// The entries, in key order.
-    pub fn iter(&self) -> impl Iterator<Item = (&HandlerKey, &EffectFamily)> {
-        self.0.iter()
-    }
-
-    /// How many keys the row names.
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    /// Whether the row names no key.
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// Validates that every key is served with the required family, returning
-    /// the first gap in key order. Uses the first descriptor matching each key.
-    pub fn is_subset_of(&self, handlers: &[HandlerDescriptor]) -> Result<(), RowGap> {
-        for (key, needed) in &self.0 {
-            let served = handlers
-                .iter()
-                .find(|descriptor| &descriptor.key == key)
-                .map(|descriptor| descriptor.family.family());
-            match served {
-                Some(served) if served == *needed => {}
-                served => {
-                    return Err(RowGap {
-                        key: key.clone(),
-                        needed: *needed,
-                        served,
-                    });
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Returns missing and mismatched entries in this row's key order, followed
-    /// by extra entries in the other row's key order.
-    pub fn diff(&self, other: &EffectRow) -> Vec<RowDiff> {
-        let mut diffs = Vec::new();
-        for (key, family) in &self.0 {
-            match other.0.get(key) {
-                None => diffs.push(RowDiff::Missing {
-                    key: key.clone(),
-                    family: *family,
-                }),
-                Some(theirs) if theirs != family => diffs.push(RowDiff::Family {
-                    key: key.clone(),
-                    this: *family,
-                    other: *theirs,
-                }),
-                Some(_) => {}
-            }
-        }
-        for (key, family) in &other.0 {
-            if !self.0.contains_key(key) {
-                diffs.push(RowDiff::Extra {
-                    key: key.clone(),
-                    family: *family,
-                });
-            }
-        }
-        diffs
-    }
+/// Validates that every key is served with the required family, returning
+/// the first [`RowDiff::Missing`] or [`RowDiff::Family`] in key order.
+/// Uses the first descriptor matching each key.
+pub fn check_row(
+    row: &BTreeMap<HandlerKey, EffectFamily>,
+    handlers: &[HandlerDescriptor],
+) -> Result<(), RowDiff> {
+    let lookup = |key: &HandlerKey| {
+        let handler = handlers.iter().find(|entry| &entry.key == key)?;
+        Some(handler.family.family())
+    };
+    gaps(row, lookup).next().map_or(Ok(()), Err)
 }
 
-impl FromIterator<(HandlerKey, EffectFamily)> for EffectRow {
-    fn from_iter<I: IntoIterator<Item = (HandlerKey, EffectFamily)>>(iter: I) -> Self {
-        Self(iter.into_iter().collect())
-    }
+fn gaps(
+    row: &BTreeMap<HandlerKey, EffectFamily>,
+    lookup: impl Fn(&HandlerKey) -> Option<EffectFamily>,
+) -> impl Iterator<Item = RowDiff> {
+    row.iter().filter_map(move |(key, &this)| {
+        let other = lookup(key);
+        if other == Some(this) {
+            return None;
+        }
+        let key = key.clone();
+        Some(match other {
+            Some(other) => RowDiff::Family { key, this, other },
+            None => RowDiff::Missing { key, family: this },
+        })
+    })
 }
 
-impl<'a> IntoIterator for &'a EffectRow {
-    type Item = (&'a HandlerKey, &'a EffectFamily);
-    type IntoIter = std::collections::btree_map::Iter<'a, HandlerKey, EffectFamily>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.iter()
-    }
-}
-
-impl IntoIterator for EffectRow {
-    type Item = (HandlerKey, EffectFamily);
-    type IntoIter = std::collections::btree_map::IntoIter<HandlerKey, EffectFamily>;
-
-    fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
-    }
+/// Returns missing and mismatched entries in the key order of `row`, followed
+/// by extra entries in the key order of `other`.
+pub fn diff_rows(
+    row: &BTreeMap<HandlerKey, EffectFamily>,
+    other: &BTreeMap<HandlerKey, EffectFamily>,
+) -> Vec<RowDiff> {
+    let ours = gaps(row, |key| other.get(key).copied());
+    let extra = other
+        .iter()
+        .filter(|(key, _)| !row.contains_key(*key))
+        .map(|(key, &family)| RowDiff::Extra {
+            key: key.clone(),
+            family,
+        });
+    ours.chain(extra).collect()
 }
 
 // The protocol crosses threads and serializes on every target.
@@ -1200,7 +1029,7 @@ const _: fn() = || {
     assert_wire::<RetrievedDocuments>();
     assert_wire::<EffectRecord>();
     assert_wire::<Decider>();
-    assert_wire::<EffectRow>();
+    assert_wire::<BTreeMap<HandlerKey, EffectFamily>>();
     assert_wire::<StreamRecord>();
 };
 

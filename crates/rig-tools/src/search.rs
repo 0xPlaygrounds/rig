@@ -12,7 +12,7 @@ use rig_core::tool::{
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, Serializer};
 
-use crate::fs::{listed, shown, unread};
+use crate::fs::{has_lone_cr, listed, shown, unread};
 use crate::workspace::{Listing, Observation, Root, Workspace};
 use crate::{MAX_FILE_BYTES, Source, blocking, excerpt, shell_path};
 
@@ -205,9 +205,7 @@ impl Tool for Search {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default()
-            .with_read_only(true)
-            .with_open_world(false)
+        crate::reading()
     }
 
     fn footprint(&self, args: &SearchArgs) -> Touches {
@@ -222,19 +220,14 @@ impl Tool for Search {
         mut args: SearchArgs,
     ) -> Result<String, ToolExecutionError> {
         let path = args.path.as_deref().unwrap_or(".");
-        self.root.place(path)?;
-        let joined = self.root.workspace.join(
-            self.root.base.as_deref().unwrap_or(Path::new("")),
-            Path::new(path),
-        );
+        let (workspace, _) = self.root.plan(path)?;
         let given = Path::new(path);
-        let base = (given.is_relative() && !given.starts_with("~"))
-            .then(|| self.root.base.clone())
-            .flatten();
+        let base = self.root.base.as_deref();
+        let joined = workspace.join(base.unwrap_or(Path::new("")), given);
+        let base = base.filter(|_| given.is_relative() && !given.starts_with("~"));
         args.path = Some(joined.to_string_lossy().into_owned());
-        let workspace = self.root.workspace.clone();
         let mut found = blocking(move || find(&*workspace, &args)).await?;
-        if let Some(base) = &base {
+        if let Some(base) = base {
             let paths = found.hits.iter_mut().map(|hit| &mut hit.path);
             let unread = found.unread.iter_mut().map(|unread| &mut unread.path);
             for path in paths.chain(&mut found.names).chain(unread) {
@@ -242,7 +235,7 @@ impl Tool for Search {
                 if let Ok(below) = path.strip_prefix(base)
                     && !below.as_os_str().is_empty()
                 {
-                    *path = shown(below);
+                    *path = shown(below).into_owned();
                 }
             }
         }
@@ -250,8 +243,7 @@ impl Tool for Search {
             context.insert_result(FilesRead(found.files.clone()))?;
         }
         let text = render(&found);
-        context.insert_result(SearchHits(found))?;
-        Ok(text)
+        crate::publish(context, text, SearchHits(found), None)
     }
 }
 
@@ -260,19 +252,14 @@ impl Tool for Search {
 /// [`MAX_MATCHES`] or [`MAX_FILES`], a line counting the files it
 /// skipped, and a last line naming the paths it could not read.
 pub fn render(found: &Found) -> String {
-    let (mut lines, stop): (Vec<String>, _) = match found.names.is_empty() {
-        true => (
-            found.hits.iter().map(Hit::to_string).collect(),
-            format!("[stopped at {MAX_MATCHES} matches]"),
-        ),
-        false => (
-            found
-                .names
-                .iter()
-                .map(|name| name.display().to_string())
-                .collect(),
-            format!("[stopped at {MAX_FILES} files; narrow the search with path or glob]"),
-        ),
+    let mut lines: Vec<String> = if found.names.is_empty() {
+        found.hits.iter().map(Hit::to_string).collect()
+    } else {
+        found
+            .names
+            .iter()
+            .map(|name| name.display().to_string())
+            .collect()
     };
     if lines.is_empty() && found.unread.is_empty() && found.skipped == 0 {
         return "No matches.".to_owned();
@@ -281,17 +268,17 @@ pub fn render(found: &Found) -> String {
         lines.push("No matches in the files read.".to_owned());
     }
     if found.stopped {
-        lines.push(stop);
+        lines.push(if found.names.is_empty() {
+            format!("[stopped at {MAX_MATCHES} matches]")
+        } else {
+            format!("[stopped at {MAX_FILES} files; narrow the search with path or glob]")
+        });
     }
     if found.skipped > 0 {
         let (files, mb) = (found.skipped, MAX_FILE_BYTES / 1024 / 1024);
-        let files = if files == 1 {
-            "1 file".to_owned()
-        } else {
-            format!("{files} files")
-        };
+        let noun = if files == 1 { "file" } else { "files" };
         lines.push(format!(
-            "[skipped {files}: larger than {mb} MB, not a regular file, or not text; `shell` with \
+            "[skipped {files} {noun}: larger than {mb} MB, not a regular file, or not text; `shell` with \
              `grep -a` searches them]"
         ));
     }
@@ -337,13 +324,12 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
         .collect();
     let files = listed.files;
     if args.files && args.pattern.is_empty() {
-        for file in files {
-            found.names.push(walked(&file).to_path_buf());
-            if found.names.len() == MAX_FILES {
-                found.stopped = true;
-                break;
-            }
-        }
+        found.names = files
+            .iter()
+            .take(MAX_FILES)
+            .map(|path| walked(path).to_path_buf())
+            .collect();
+        found.stopped = found.names.len() == MAX_FILES;
         return Ok(found);
     }
     let read = files.chunks(100).flat_map(|chunk| {
@@ -370,13 +356,14 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
             found.skipped += 1;
             continue;
         };
+        let path = walked(file);
+        // Whole-text `.` skips lone carriage returns that a line match accepts.
         if let Some(whole) = &whole
-            && !lone_cr(&text)
+            && !has_lone_cr(text.as_bytes())
             && !whole.is_match(&text)
         {
             continue;
         }
-        let path = walked(file);
         let mut lines = text
             .lines()
             .enumerate()
@@ -385,7 +372,7 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
         if lines.peek().is_none() {
             continue;
         }
-        found.files.push(FileRead::new(
+        let read = found.files.push_mut(FileRead::new(
             workspace.canonical(path).to_string_lossy(),
             content_hash(text.as_bytes()),
         ));
@@ -399,10 +386,10 @@ pub fn find(workspace: &dyn Workspace, args: &SearchArgs) -> Result<Found, ToolE
         }
         // Only a file's first hit cut before its match gives the command,
         // which the others follow with their own line and bytes.
-        let mut resolved = found.files.last().and_then(|read| shell_path(&read.path));
+        let mut command = Some(read.path.as_str());
         for (number, line, span) in lines {
             let cut = excerpt(line, Some(span), MAX_LINE);
-            let shown = cut.hidden().and_then(|_| resolved.take());
+            let shown = cut.hidden().and_then(|_| shell_path(command.take()?));
             let source = shown.as_deref().map(|path| Source {
                 path,
                 line: number + 1,
@@ -437,12 +424,6 @@ fn whole_text(pattern: &str) -> Option<Regex> {
         .crlf(true)
         .build()
         .ok()
-}
-
-/// Whether `text` has a `\r` that does not end a line: [`whole_text`]'s
-/// `.` does not match it, though a line's does.
-fn lone_cr(text: &str) -> bool {
-    text.contains('\r') && text.matches('\r').count() != text.matches("\r\n").count()
 }
 
 impl Unread {

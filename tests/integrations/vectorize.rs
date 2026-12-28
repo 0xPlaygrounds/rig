@@ -1,4 +1,4 @@
-//! Integration tests for rig-vectorize.
+//! Integration tests for `rig::vectorize`.
 //!
 //! These tests require a real Cloudflare Vectorize index and valid credentials.
 //!
@@ -17,7 +17,7 @@
 //!
 
 use rig::Embed;
-use rig::embeddings::{EmbedError, Embedding, TextEmbedder};
+use rig::embeddings::{EmbedError, TextEmbedder};
 use rig::vector_store::VectorSearchResult;
 use rig::vector_store::request::{SearchFilter, VectorSearchRequest};
 use rig::vector_store::{InsertDocuments, VectorStoreIndex};
@@ -30,15 +30,6 @@ const EVENTUAL_CONSISTENCY_DELAY: Duration = Duration::from_secs(5);
 
 #[tokio::test]
 async fn test_insert_documents() {
-    clear_test_index().await;
-
-    let Some(vector_store) = create_vector_store() else {
-        eprintln!("Skipping test: Required environment variables not set");
-        return;
-    };
-
-    let model = mock_model(1536);
-
     let docs = vec![
         TestDocument {
             id: "doc-1".to_string(),
@@ -52,62 +43,26 @@ async fn test_insert_documents() {
         },
     ];
 
-    let embeddings = model
-        .call(docs.iter().map(|d| d.content.clone()).collect::<Vec<_>>())
-        .await
-        .map(|response| response.embeddings)
-        .expect("Failed to generate embeddings");
-
-    let documents_with_embeddings: Vec<(TestDocument, Vec<Embedding>)> = docs
-        .into_iter()
-        .zip(embeddings.into_iter())
-        .map(|(doc, emb)| (doc, vec![emb]))
-        .collect();
-
-    vector_store
-        .insert_documents(documents_with_embeddings)
-        .await
-        .expect("Insert should succeed");
+    seeded_store(docs, "Insert should succeed").await;
 }
 
 #[tokio::test]
 async fn test_insert_and_query() {
-    clear_test_index().await;
-
-    let Some(vector_store) = create_vector_store() else {
-        eprintln!("Skipping test: Required environment variables not set");
-        return;
-    };
-
-    let model = mock_model(1536);
-
     let doc = TestDocument {
         id: "test-doc".to_string(),
         content: "Rig is a Rust library for building AI applications".to_string(),
         category: "ai".to_string(),
     };
 
-    let embeddings = model
-        .call(vec![doc.content.clone()])
-        .await
-        .map(|response| response.embeddings)
-        .expect("Failed to generate embeddings");
-
-    let documents_with_embeddings =
-        vec![(doc.clone(), vec![embeddings.into_iter().next().unwrap()])];
-
-    vector_store
-        .insert_documents(documents_with_embeddings)
-        .await
-        .expect("Failed to insert document");
+    let Some(vector_store) = seeded_store(vec![doc.clone()], "Failed to insert document").await
+    else {
+        return;
+    };
 
     // Wait for eventual consistency
     tokio::time::sleep(EVENTUAL_CONSISTENCY_DELAY).await;
 
-    let request = VectorSearchRequest::builder()
-        .query(&doc.content)
-        .samples(5)
-        .build();
+    let request = VectorSearchRequest::new(&doc.content, 5);
 
     let results = vector_store
         .top_n_ids(request)
@@ -119,41 +74,20 @@ async fn test_insert_and_query() {
 
 #[tokio::test]
 async fn test_top_n_returns_full_documents() {
-    clear_test_index().await;
-
-    let Some(vector_store) = create_vector_store() else {
-        eprintln!("Skipping test: Required environment variables not set");
-        return;
-    };
-
-    let model = mock_model(1536);
     let doc = TestDocument {
         id: "doc-rust".to_string(),
         content: "Rust is a systems programming language".to_string(),
         category: "programming".to_string(),
     };
 
-    let embeddings = model
-        .call(vec![doc.content.clone()])
-        .await
-        .map(|response| response.embeddings)
-        .expect("Failed to generate embeddings");
-
-    vector_store
-        .insert_documents(vec![(
-            doc.clone(),
-            vec![embeddings.into_iter().next().unwrap()],
-        )])
-        .await
-        .expect("Failed to insert document");
+    let Some(vector_store) = seeded_store(vec![doc], "Failed to insert document").await else {
+        return;
+    };
 
     // Wait for eventual consistency
     tokio::time::sleep(EVENTUAL_CONSISTENCY_DELAY).await;
 
-    let request = VectorSearchRequest::builder()
-        .query("Rust programming language systems")
-        .samples(5)
-        .build();
+    let request = VectorSearchRequest::new("Rust programming language systems", 5);
 
     let results = vector_store
         .top_n::<TestDocument>(request)
@@ -179,14 +113,6 @@ async fn test_top_n_returns_full_documents() {
 
 #[tokio::test]
 async fn test_top_n_with_multiple_documents() {
-    clear_test_index().await;
-
-    let Some(vector_store) = create_vector_store() else {
-        eprintln!("Skipping test: Required environment variables not set");
-        return;
-    };
-
-    let model = mock_model(1536);
     let docs = vec![
         TestDocument {
             id: "doc-rust".to_string(),
@@ -200,30 +126,14 @@ async fn test_top_n_with_multiple_documents() {
         },
     ];
 
-    let embeddings = model
-        .call(docs.iter().map(|d| d.content.clone()).collect::<Vec<_>>())
-        .await
-        .map(|response| response.embeddings)
-        .expect("Failed to generate embeddings");
-
-    let documents_with_embeddings: Vec<(TestDocument, Vec<Embedding>)> = docs
-        .into_iter()
-        .zip(embeddings.into_iter())
-        .map(|(doc, emb)| (doc, vec![emb]))
-        .collect();
-
-    vector_store
-        .insert_documents(documents_with_embeddings)
-        .await
-        .expect("Failed to insert documents");
+    let Some(vector_store) = seeded_store(docs, "Failed to insert documents").await else {
+        return;
+    };
 
     // Wait for eventual consistency
     tokio::time::sleep(EVENTUAL_CONSISTENCY_DELAY).await;
 
-    let request = VectorSearchRequest::builder()
-        .query("programming language")
-        .samples(10)
-        .build();
+    let request = VectorSearchRequest::new("programming language", 10);
 
     let results = vector_store
         .top_n::<TestDocument>(request)
@@ -239,14 +149,6 @@ async fn test_top_n_with_multiple_documents() {
 
 #[tokio::test]
 async fn test_query_with_eq_filter() {
-    clear_test_index().await;
-
-    let Some(vector_store) = create_vector_store() else {
-        eprintln!("Skipping test: Required environment variables not set");
-        return;
-    };
-
-    let model = mock_model(1536);
     let docs = vec![
         TestDocument {
             id: "doc-rust".to_string(),
@@ -260,70 +162,27 @@ async fn test_query_with_eq_filter() {
         },
     ];
 
-    let embeddings = model
-        .call(docs.iter().map(|d| d.content.clone()).collect::<Vec<_>>())
-        .await
-        .map(|response| response.embeddings)
-        .expect("Failed to generate embeddings");
-
-    let documents_with_embeddings: Vec<(TestDocument, Vec<Embedding>)> = docs
-        .into_iter()
-        .zip(embeddings.into_iter())
-        .map(|(doc, emb)| (doc, vec![emb]))
-        .collect();
-
-    vector_store
-        .insert_documents(documents_with_embeddings)
-        .await
-        .expect("Failed to insert documents");
+    let Some(vector_store) = seeded_store(docs, "Failed to insert documents").await else {
+        return;
+    };
 
     // Wait for eventual consistency
     tokio::time::sleep(EVENTUAL_CONSISTENCY_DELAY).await;
 
     let filter = VectorizeFilter::eq("category", serde_json::json!("programming"));
 
-    let request = VectorSearchRequest::builder()
-        .query("language")
-        .samples(10)
-        .filter(filter)
-        .build();
+    let request = VectorSearchRequest::new("language", 10).with_filter(filter);
 
-    match vector_store.top_n::<TestDocument>(request).await {
-        Ok(results) => {
-            if results.is_empty() {
-                eprintln!(
-                    "Filter test inconclusive - no results returned (metadata index may not exist)"
-                );
-                return;
-            }
-            for VectorSearchResult {
-                score: _score,
-                id: _id,
-                document,
-            } in &results
-            {
-                assert_eq!(
-                    document.category, "programming",
-                    "Filter should only return programming documents"
-                );
-            }
-        }
-        Err(e) => {
-            eprintln!("Filter test skipped - metadata may not be indexed: {e:?}");
-        }
+    for document in filtered_documents(&vector_store, request).await {
+        assert_eq!(
+            document.category, "programming",
+            "Filter should only return programming documents"
+        );
     }
 }
 
 #[tokio::test]
 async fn test_query_with_combined_filters() {
-    clear_test_index().await;
-
-    let Some(vector_store) = create_vector_store() else {
-        eprintln!("Skipping test: Required environment variables not set");
-        return;
-    };
-
-    let model = mock_model(1536);
     let docs = vec![
         TestDocument {
             id: "doc-rust".to_string(),
@@ -342,22 +201,9 @@ async fn test_query_with_combined_filters() {
         },
     ];
 
-    let embeddings = model
-        .call(docs.iter().map(|d| d.content.clone()).collect::<Vec<_>>())
-        .await
-        .map(|response| response.embeddings)
-        .expect("Failed to generate embeddings");
-
-    let documents_with_embeddings: Vec<(TestDocument, Vec<Embedding>)> = docs
-        .into_iter()
-        .zip(embeddings.into_iter())
-        .map(|(doc, emb)| (doc, vec![emb]))
-        .collect();
-
-    vector_store
-        .insert_documents(documents_with_embeddings)
-        .await
-        .expect("Failed to insert documents");
+    let Some(vector_store) = seeded_store(docs, "Failed to insert documents").await else {
+        return;
+    };
 
     // Wait for eventual consistency
     tokio::time::sleep(EVENTUAL_CONSISTENCY_DELAY).await;
@@ -366,49 +212,19 @@ async fn test_query_with_combined_filters() {
     let filter = VectorizeFilter::eq("category", serde_json::json!("programming"))
         .and(VectorizeFilter::ne("id", &serde_json::json!("doc-rust")));
 
-    let request = VectorSearchRequest::builder()
-        .query("programming")
-        .samples(10)
-        .filter(filter)
-        .build();
+    let request = VectorSearchRequest::new("programming", 10).with_filter(filter);
 
-    match vector_store.top_n::<TestDocument>(request).await {
-        Ok(results) => {
-            if results.is_empty() {
-                eprintln!(
-                    "Filter test inconclusive - no results returned (metadata index may not exist)"
-                );
-                return;
-            }
-            for VectorSearchResult {
-                score: _score,
-                id: _id,
-                document,
-            } in &results
-            {
-                assert_ne!(document.id, "doc-rust", "Filter should exclude doc-rust");
-                assert_eq!(
-                    document.category, "programming",
-                    "Filter should only return programming documents"
-                );
-            }
-        }
-        Err(e) => {
-            eprintln!("Filter test skipped - metadata may not be indexed: {e:?}");
-        }
+    for document in filtered_documents(&vector_store, request).await {
+        assert_ne!(document.id, "doc-rust", "Filter should exclude doc-rust");
+        assert_eq!(
+            document.category, "programming",
+            "Filter should only return programming documents"
+        );
     }
 }
 
 #[tokio::test]
 async fn test_query_with_in_filter() {
-    clear_test_index().await;
-
-    let Some(vector_store) = create_vector_store() else {
-        eprintln!("Skipping test: Required environment variables not set");
-        return;
-    };
-
-    let model = mock_model(1536);
     let docs = vec![
         TestDocument {
             id: "doc-rust".to_string(),
@@ -427,22 +243,9 @@ async fn test_query_with_in_filter() {
         },
     ];
 
-    let embeddings = model
-        .call(docs.iter().map(|d| d.content.clone()).collect::<Vec<_>>())
-        .await
-        .map(|response| response.embeddings)
-        .expect("Failed to generate embeddings");
-
-    let documents_with_embeddings: Vec<(TestDocument, Vec<Embedding>)> = docs
-        .into_iter()
-        .zip(embeddings.into_iter())
-        .map(|(doc, emb)| (doc, vec![emb]))
-        .collect();
-
-    vector_store
-        .insert_documents(documents_with_embeddings)
-        .await
-        .expect("Failed to insert documents");
+    let Some(vector_store) = seeded_store(docs, "Failed to insert documents").await else {
+        return;
+    };
 
     // Wait for eventual consistency
     tokio::time::sleep(EVENTUAL_CONSISTENCY_DELAY).await;
@@ -455,35 +258,66 @@ async fn test_query_with_in_filter() {
         ],
     );
 
-    let request = VectorSearchRequest::builder()
-        .query("Rust Vectorize")
-        .samples(10)
-        .filter(filter)
-        .build();
+    let request = VectorSearchRequest::new("Rust Vectorize", 10).with_filter(filter);
 
+    for document in filtered_documents(&vector_store, request).await {
+        assert!(
+            document.category == "programming" || document.category == "database",
+            "Filter should only return programming or database documents, got: {}",
+            document.category
+        );
+    }
+}
+
+/// A store over a cleared index holding `docs`, each with its embedding, or
+/// `None` without credentials. `failure` is the message of a refused insert.
+async fn seeded_store(docs: Vec<TestDocument>, failure: &str) -> Option<VectorizeVectorStore> {
+    clear_test_index().await;
+
+    let Some(vector_store) = create_vector_store() else {
+        eprintln!("Skipping test: Required environment variables not set");
+        return None;
+    };
+
+    let embeddings = mock_model(1536)
+        .call(docs.iter().map(|d| d.content.clone()).collect::<Vec<_>>())
+        .await
+        .expect("Failed to generate embeddings")
+        .embeddings;
+    assert_eq!(embeddings.len(), docs.len(), "one embedding per document");
+
+    let documents_with_embeddings = docs
+        .into_iter()
+        .zip(embeddings)
+        .map(|(doc, emb)| (doc, vec![emb]))
+        .collect();
+
+    vector_store
+        .insert_documents(documents_with_embeddings)
+        .await
+        .expect(failure);
+
+    Some(vector_store)
+}
+
+/// The documents a filtered search returns. An empty or refused search is
+/// reported and yields none, for the metadata index may not exist.
+async fn filtered_documents(
+    vector_store: &VectorizeVectorStore,
+    request: VectorSearchRequest<VectorizeFilter>,
+) -> Vec<TestDocument> {
     match vector_store.top_n::<TestDocument>(request).await {
         Ok(results) => {
             if results.is_empty() {
                 eprintln!(
                     "Filter test inconclusive - no results returned (metadata index may not exist)"
                 );
-                return;
             }
-            for VectorSearchResult {
-                score: _score,
-                id: _id,
-                document,
-            } in &results
-            {
-                assert!(
-                    document.category == "programming" || document.category == "database",
-                    "Filter should only return programming or database documents, got: {}",
-                    document.category
-                );
-            }
+            results.into_iter().map(|result| result.document).collect()
         }
         Err(e) => {
             eprintln!("Filter test skipped - metadata may not be indexed: {e:?}");
+            Vec::new()
         }
     }
 }
@@ -509,10 +343,10 @@ struct MockEmbeddings {
     dimensions: usize,
 }
 
-type MockEmbeddingModel = rig::Model<rig::driver::Local<rig::operation::Embedding>, MockEmbeddings>;
-
 /// The mock runtime as a model.
-fn mock_model(dimensions: usize) -> MockEmbeddingModel {
+fn mock_model(
+    dimensions: usize,
+) -> rig::Model<rig::driver::Local<rig::operation::Embedding>, MockEmbeddings> {
     rig::Model::new(
         rig::driver::Local::new("mock")
             .with_capabilities(rig::wire::Capabilities::embedding(100, dimensions)),

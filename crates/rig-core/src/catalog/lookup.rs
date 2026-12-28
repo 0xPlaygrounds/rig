@@ -1,6 +1,7 @@
 //! The one rule every catalog lookup follows, what a lookup returns, and the
 //! suggestions a miss carries.
 
+use std::borrow::Borrow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -42,7 +43,11 @@ impl Resolved<'_> {
 /// whose references are close to it, or else the closest models of its
 /// vendor.
 #[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the catalog lists no model `{reference}`{}",
+    did_you_mean(suggestions)
+)]
 pub struct NotFound {
     /// The reference as given.
     pub reference: String,
@@ -51,18 +56,14 @@ pub struct NotFound {
     pub suggestions: Vec<String>,
 }
 
-impl fmt::Display for NotFound {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "the catalog lists no model `{}`", self.reference)?;
-        match self.suggestions.as_slice() {
-            [] => Ok(()),
-            [only] => write!(f, "; did you mean `{only}`?"),
-            many => write!(f, "; did you mean one of `{}`?", many.join("`, `")),
-        }
+/// The close `names` to offer after what is not one.
+pub(super) fn did_you_mean<S: Borrow<str> + fmt::Display>(names: &[S]) -> String {
+    match names {
+        [] => String::new(),
+        [only] => format!("; did you mean `{only}`?"),
+        many => format!("; did you mean one of `{}`?", many.join("`, `")),
     }
 }
-
-impl std::error::Error for NotFound {}
 
 /// The most suggestions a [`NotFound`] carries.
 const SUGGESTIONS: usize = 5;
@@ -70,8 +71,8 @@ const SUGGESTIONS: usize = 5;
 /// The listed ids `model` may be a dated snapshot of, longest first: each
 /// prefix of `model` that is followed by `-20` and two more digits.
 pub(super) fn snapshot_bases(model: &str) -> impl Iterator<Item = &str> {
-    let mut bases: Vec<&str> = model
-        .match_indices("-20")
+    model
+        .rmatch_indices("-20")
         .filter(|(at, _)| {
             model
                 .get(at + 3..at + 5)
@@ -79,62 +80,40 @@ pub(super) fn snapshot_bases(model: &str) -> impl Iterator<Item = &str> {
         })
         .filter_map(|(at, _)| model.get(..at))
         .filter(|base| !base.is_empty())
-        .collect();
-    bases.reverse();
-    bases.into_iter()
 }
 
-/// Up to [`SUGGESTIONS`] references from `candidates` close to `reference`,
+/// Up to [`SUGGESTIONS`] references and their models close to `reference`,
 /// closest first. A candidate is close when it contains the reference's
 /// model id or its edit distance is at most a third of the reference's
-/// length.
+/// length. With `vendor_fallback`, keep the vendor's other models only
+/// until the first close match, so each distance is computed once.
 pub(super) fn suggestions<'a>(
     reference: &str,
     candidates: impl Iterator<Item = &'a ModelSpec>,
-) -> Vec<String> {
+    mut vendor_fallback: bool,
+) -> impl Iterator<Item = (String, &'a ModelSpec)> {
     let wanted = reference.to_lowercase();
-    let model = wanted
-        .split_once('/')
-        .map_or(wanted.as_str(), |(_, model)| model);
+    let (vendor, model) = wanted.split_once('/').unwrap_or(("", &wanted));
     let limit = wanted.chars().count() / 3 + 1;
-    closest(&wanted, candidates, |spec, distance| {
-        let contains = !model.is_empty() && spec.id.to_lowercase().contains(model);
-        contains || distance <= limit
-    })
-}
-
-/// Up to [`SUGGESTIONS`] models of `reference`'s vendor from `candidates`,
-/// closest first however far, for a miss no listed model is close to.
-pub(super) fn vendor_models<'a>(
-    reference: &str,
-    candidates: impl Iterator<Item = &'a ModelSpec>,
-) -> Vec<String> {
-    let wanted = reference.to_lowercase();
-    let vendor = wanted.split_once('/').map_or("", |(vendor, _)| vendor);
-    closest(&wanted, candidates, |spec, _| {
-        spec.provider.vendor().eq_ignore_ascii_case(vendor)
-    })
-}
-
-/// Up to [`SUGGESTIONS`] references from `candidates` that are not
-/// deprecated and that `keep` takes, given their edit distance from
-/// `wanted` (lowercase), closest first.
-fn closest<'a>(
-    wanted: &str,
-    candidates: impl Iterator<Item = &'a ModelSpec>,
-    keep: impl Fn(&ModelSpec, usize) -> bool,
-) -> Vec<String> {
-    let mut close: Vec<(usize, String)> = candidates
-        .filter(|spec| !spec.deprecated)
-        .filter_map(|spec| {
-            let candidate = format!("{}/{}", spec.provider.vendor(), spec.id);
-            let distance = edit_distance(wanted, &candidate.to_lowercase());
-            keep(spec, distance).then_some((distance, candidate))
-        })
-        .collect();
-    close.sort();
-    close.truncate(SUGGESTIONS);
-    close.into_iter().map(|(_, candidate)| candidate).collect()
+    let mut ranked = Vec::new();
+    for spec in candidates.filter(|spec| !spec.deprecated) {
+        let candidate = spec.reference();
+        let distance = edit_distance(&wanted, &candidate.to_lowercase());
+        if distance <= limit || (!model.is_empty() && spec.id.to_lowercase().contains(model)) {
+            if vendor_fallback {
+                ranked.clear();
+                vendor_fallback = false;
+            }
+        } else if !vendor_fallback || !spec.provider.vendor().eq_ignore_ascii_case(vendor) {
+            continue;
+        }
+        ranked.push(((distance, candidate), spec));
+    }
+    ranked.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ranked
+        .into_iter()
+        .take(SUGGESTIONS)
+        .map(|((_, name), spec)| (name, spec))
 }
 
 /// The name in `names` closest to `word` by [`edit_distance`], if within a
@@ -162,30 +141,28 @@ pub fn closest_name<'a>(word: &str, names: impl IntoIterator<Item = &'a str>) ->
 /// deletions, substitutions and swaps of two adjacent characters each count
 /// one (optimal string alignment), so `inptu` is one edit from `input`.
 pub fn edit_distance(a: &str, b: &str) -> usize {
-    let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let at = |row: &[usize], k: usize| row.get(k).copied().unwrap_or(usize::MAX);
     let mut before: Vec<usize> = Vec::new();
     let mut previous: Vec<usize> = (0..=b.len()).collect();
-    for (i, left) in a.iter().enumerate() {
-        let mut current = Vec::with_capacity(b.len() + 1);
+    let mut last = None;
+    let mut current = Vec::new();
+    for (i, left) in a.chars().enumerate() {
+        current.clear();
+        current.reserve(b.len() + 1);
         current.push(i + 1);
-        for (j, right) in b.iter().enumerate() {
+        for (j, &right) in b.iter().enumerate() {
             let substitute = at(&previous, j).saturating_add(usize::from(left != right));
             let delete = at(&previous, j + 1).saturating_add(1);
             let insert = at(&current, j).saturating_add(1);
             let mut best = substitute.min(delete).min(insert);
-            let swapped = i > 0
-                && j > 0
-                && a.get(i - 1) == Some(right)
-                && b.get(j - 1) == Some(left)
-                && left != right;
-            if swapped {
+            if last == Some(right) && j > 0 && b.get(j - 1) == Some(&left) && left != right {
                 best = best.min(at(&before, j - 1).saturating_add(1));
             }
             current.push(best);
         }
-        before = std::mem::replace(&mut previous, current);
+        last = Some(left);
+        (before, previous, current) = (previous, current, before);
     }
     previous.last().copied().unwrap_or(0)
 }

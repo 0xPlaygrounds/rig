@@ -4,11 +4,12 @@
 //! HTTP client its models are reached through is wrapped.
 
 use super::*;
+use crate::Model;
 use crate::catalog::Pricing;
 use crate::completion::CompletionRequest;
 use crate::effect::{Answered, EffectKind};
 use crate::serve::serve_inline;
-use crate::test_utils::{MockCompletionModel, RecordingHttpClient};
+use crate::test_utils::RecordingHttpClient;
 
 /// A sign-in that serves nothing but names a plan for every model.
 struct Plan;
@@ -60,7 +61,7 @@ async fn a_declared_vendor_is_reached_through_its_provider_and_listed_first() {
 
     // A provider that sends no HTTP ignores the transport.
     connector.provide(corp, |spec: &ModelSpec, _: &Catalog, _: &Transport| {
-        Ok(adapted(spec, MockCompletionModel::text("from corp").into()))
+        Ok(adapted(spec, Model::text("from corp").into()))
     });
     assert!(connector.is_provided(corp));
     let (spec, handler) = connector
@@ -195,8 +196,8 @@ fn status_says_why_a_model_cannot_serve_an_agent() {
                 vendor: "connector-status-corp".to_owned(),
                 tried: vec![Cow::Owned(format!("{}_KEY", "CORP"))],
             }),
-            "down" => Err(ConnectError::Provider("the gateway is down".to_owned())),
-            _ => Ok(adapted(spec, MockCompletionModel::text("ok").into())),
+            "down" => Err(ConnectError::Provider("the gateway is down".into())),
+            _ => Ok(adapted(spec, Model::text("ok").into())),
         },
     );
     let model = |id: &str| ModelSpec::new(corp, id).with_tools(true);
@@ -224,7 +225,7 @@ impl crate::http_client::HttpMiddleware for Served {
         &'a self,
         exchange: crate::http_client::Exchange<'a>,
         _headers: &'a mut crate::http_client::HeaderMap,
-    ) -> crate::wasm_compat::WasmBoxedFuture<'a, crate::http_client::Result<()>> {
+    ) -> crate::wasm_compat::WasmBoxedFuture<'a, Result<(), crate::http_client::Error>> {
         if let Ok(mut seen) = self.0.lock() {
             seen.push(exchange.extensions.get().cloned());
         }
@@ -294,9 +295,9 @@ impl SignIn for AccountOffers {
         _: &Transport,
     ) -> Option<Result<ErasedHandler, ConnectError>> {
         Some(if spec.id == "unlisted" {
-            Err(ConnectError::Provider("not offered".to_owned()))
+            Err(ConnectError::Provider("not offered".into()))
         } else {
-            Ok(adapted(spec, MockCompletionModel::text("ok").into()))
+            Ok(adapted(spec, Model::text("ok").into()))
         })
     }
 
@@ -359,7 +360,7 @@ fn a_sign_in_reports_each_models_offer_and_only_offered_models_are_reachable() {
     );
 
     connector.provide(vendor, |spec: &ModelSpec, _: &Catalog, _: &Transport| {
-        Ok(adapted(spec, MockCompletionModel::text("direct").into()))
+        Ok(adapted(spec, Model::text("direct").into()))
     });
     assert_eq!(connector.reachable().len(), 3);
 }
@@ -380,8 +381,8 @@ fn a_registered_providers_models_are_checked_one_by_one() {
     connector.provide(
         vendor,
         |spec: &ModelSpec, _: &Catalog, _: &Transport| match spec.id.ends_with("down") {
-            true => Err(ConnectError::Provider("its server is down".to_owned())),
-            false => Ok(adapted(spec, MockCompletionModel::text("ok").into())),
+            true => Err(ConnectError::Provider("its server is down".into())),
+            false => Ok(adapted(spec, Model::text("ok").into())),
         },
     );
     let reachable: Vec<String> = connector
@@ -390,4 +391,115 @@ fn a_registered_providers_models_are_checked_one_by_one() {
         .map(ModelSpec::reference)
         .collect();
     assert_eq!(reachable, ["connector-mixed/b-up"]);
+}
+
+/// Connecting an unlisted feature-flagged model via `connect_or_template`
+/// succeeds with the template's capabilities and leaves the shared catalog
+/// untouched.
+#[test]
+fn connect_or_template_connects_unlisted_model_without_mutating_catalog() {
+    let mut connector = Connector::default();
+    let gemini = ProviderId::catalog("gcp.gemini").expect("gemini vendor");
+    connector.provide(gemini, |spec: &ModelSpec, _: &Catalog, _: &Transport| {
+        Ok(adapted(spec, Model::text("ok").into()))
+    });
+    let hydrogen = connector
+        .catalog()
+        .resolve("gcp.gemini/gemini-4-hydrogen")
+        .expect("listed")
+        .spec
+        .clone();
+    let unlisted = "gcp.gemini/gemini-4-neon-exp-flag";
+    assert!(connector.connect(unlisted).is_err());
+
+    let (spec, _handler) = connector
+        .connect_or_template(unlisted, Some(&hydrogen))
+        .expect("unlisted model connects on known vendor");
+    assert_eq!(spec.id, "gemini-4-neon-exp-flag");
+    assert_eq!(spec.display_name, "gemini-4-neon-exp-flag");
+    assert_eq!(spec.provider.vendor(), "gcp.gemini");
+    assert_eq!(spec.tools, hydrogen.tools);
+    assert_eq!(spec.reasoning, hydrogen.reasoning);
+    assert_eq!(spec.context_window, hydrogen.context_window);
+    // Shared catalog must not be polluted by the transient flag candidate.
+    assert!(connector.catalog().resolve(unlisted).is_err());
+
+    // Bare model id inherits the template's vendor (and resolves listed models too).
+    let (bare_unlisted, _) = connector
+        .connect_or_template("gemini-4-neon-bare", Some(&hydrogen))
+        .expect("bare unlisted id uses template vendor");
+    assert_eq!(bare_unlisted.id, "gemini-4-neon-bare");
+    assert_eq!(bare_unlisted.provider.vendor(), "gcp.gemini");
+    assert_eq!(bare_unlisted.context_window, hydrogen.context_window);
+
+    let (bare_listed, _) = connector
+        .connect_or_template(&hydrogen.id, Some(&hydrogen))
+        .expect("bare listed id resolves catalog entry");
+    assert_eq!(bare_listed.id, hydrogen.id);
+
+    assert!(matches!(
+        connector.connect_or_template("gemini-4-neon-bare", None),
+        Err(ConnectError::Malformed { .. })
+    ));
+    assert!(matches!(
+        connector.connect_or_template("   ", Some(&hydrogen)),
+        Err(ConnectError::Malformed { .. })
+    ));
+    assert!(matches!(
+        connector.connect_or_template("gcp.gemini/   ", Some(&hydrogen)),
+        Err(ConnectError::Malformed { .. })
+    ));
+
+    // Cross-vendor template must NOT leak Anthropic capabilities onto a Gemini spec.
+    let claude = connector
+        .catalog()
+        .resolve("anthropic/claude-opus-4-5")
+        .expect("listed claude")
+        .spec
+        .clone();
+    let (cross, _) = connector
+        .connect_or_template("gcp.gemini/gemini-4-cross-flag", Some(&claude))
+        .expect("cross-vendor unlisted connects cleanly");
+    assert_eq!(cross.provider.vendor(), "gcp.gemini");
+    assert_eq!(cross.context_window, None);
+    assert_ne!(cross.reasoning, claude.reasoning);
+    assert_eq!(cross.pricing, None);
+}
+
+/// The model that is asked for is the one called: a dated snapshot by its
+/// own id, with the facts of the entry it versions, and a listed id as it
+/// is. A family the vendor has no provider for is refused.
+#[test]
+fn a_reference_connects_to_the_model_it_names_not_the_entry_it_matched() {
+    let vendor = ProviderId::catalog("anthropic").expect("a catalog vendor");
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut connector = Connector::default();
+    let seen = Arc::clone(&asked);
+    connector.provide(
+        vendor,
+        move |spec: &ModelSpec, _: &Catalog, _: &Transport| {
+            seen.lock().expect("seen").push(spec.id.clone());
+            Ok(adapted(spec, Model::text("ok").into()))
+        },
+    );
+    let base = "claude-sonnet-4-6";
+    let snapshot = "claude-sonnet-4-6-20990101";
+    let listed = connector.catalog().resolve("anthropic/claude-sonnet-4-6");
+    let listed = listed.expect("listed").shared();
+    for id in [snapshot, base] {
+        let reference = format!("anthropic/{id}");
+        let (spec, _) = connector.connect(&reference).expect("connects");
+        assert_eq!(spec.id, id);
+        assert_eq!(spec.context_window, listed.context_window);
+        assert_eq!(spec.pricing, listed.pricing);
+        let template = connector.connect_or_template(&reference, None);
+        assert_eq!(template.expect("connects").0.id, id);
+    }
+    let asked = std::mem::take(&mut *asked.lock().expect("asked"));
+    assert_eq!(asked, [snapshot, snapshot, base, base]);
+    // The catalog itself still holds the base alone.
+    assert!(connector.catalog().get_exact(vendor, snapshot).is_none());
+
+    let wrong = connector.connect("anthropic/gemini:claude-sonnet-4-6");
+    assert!(matches!(wrong, Err(ConnectError::Selection(_))));
 }

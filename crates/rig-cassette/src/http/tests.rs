@@ -1,4 +1,5 @@
 use super::*;
+use crate::traffic::tests::Checked as _;
 #[cfg(feature = "bedrock")]
 use aws_smithy_eventstream::frame::{read_message_from, write_message_to};
 #[cfg(feature = "bedrock")]
@@ -61,7 +62,16 @@ fn cassette_response() -> CassetteResponse {
         body: None,
         body_encoding: BodyEncoding::Utf8,
         withheld: None,
+        link: None,
     }
+}
+
+fn replay(when: CassetteRequest) -> ReplayInteraction {
+    ReplayInteraction::parse(CassetteInteraction {
+        when,
+        then: cassette_response(),
+    })
+    .expect("test interaction should parse")
 }
 
 fn incoming_request(path: &str, body: impl Into<Bytes>) -> IncomingRequest {
@@ -71,6 +81,7 @@ fn incoming_request(path: &str, body: impl Into<Bytes>) -> IncomingRequest {
         headers: axum::http::HeaderMap::new(),
         body: body.into(),
         context: std::sync::OnceLock::new(),
+        normalized: Default::default(),
     }
 }
 
@@ -162,14 +173,16 @@ fn body_matches_for_request(
     expected: Option<&str>,
     expected_encoding: BodyEncoding,
 ) -> bool {
-    super::body_matches(
-        &Scrubber::for_request(uri, actual_headers),
-        actual_headers,
-        expected_headers,
-        actual,
-        expected,
-        expected_encoding,
-    )
+    let mut request = incoming_request("/", Bytes::copy_from_slice(actual));
+    request.headers = actual_headers.clone();
+    request.context = Scrubber::for_request(uri, actual_headers).into();
+    let expected = replay(CassetteRequest {
+        header: expected_headers.to_vec(),
+        body: expected.map(str::to_owned),
+        body_encoding: expected_encoding,
+        ..cassette_request("/")
+    });
+    recorded_body_matches(&request, &expected)
 }
 
 #[test]
@@ -209,20 +222,27 @@ fn bodyless_cassette_request_only_matches_empty_actual_body() {
 }
 
 #[test]
+fn replay_compares_json_as_data_without_reordering_arrays() {
+    let request = incoming_request("/", r#"{"nested":{"a":1,"b":[1,2]}}"#);
+    let matches = |body: &str| {
+        let recorded = replay(CassetteRequest {
+            body: Some(body.to_owned()),
+            ..cassette_request("/")
+        });
+        recorded_body_matches(&request, &recorded)
+    };
+    assert!(matches(r#"{"nested":{"b":[1,2],"a":1}}"#));
+    assert!(!matches(r#"{"nested":{"b":[2,1],"a":1}}"#));
+    assert!(!matches(r#"{"nested":{"b":[1,2],"a":0,"a":1}}"#));
+}
+
+#[test]
 fn replay_matching_is_ordered_by_default() {
     let policy = CassettePolicy::default();
     let request = incoming_request("/v1/second", Bytes::new());
     let interactions = vec![
-        ReplayInteraction {
-            when: cassette_request("/v1/first"),
-            then: cassette_response(),
-            consumed: false,
-        },
-        ReplayInteraction {
-            when: cassette_request("/v1/second"),
-            then: cassette_response(),
-            consumed: false,
-        },
+        replay(cassette_request("/v1/first")),
+        replay(cassette_request("/v1/second")),
     ];
 
     assert_eq!(
@@ -239,16 +259,8 @@ fn replay_matching_can_be_explicitly_unordered() {
     };
     let request = incoming_request("/v1/second", Bytes::new());
     let interactions = vec![
-        ReplayInteraction {
-            when: cassette_request("/v1/first"),
-            then: cassette_response(),
-            consumed: false,
-        },
-        ReplayInteraction {
-            when: cassette_request("/v1/second"),
-            then: cassette_response(),
-            consumed: false,
-        },
+        replay(cassette_request("/v1/first")),
+        replay(cassette_request("/v1/second")),
     ];
 
     assert_eq!(
@@ -268,21 +280,10 @@ fn unordered_shape_matching_serves_the_closest_interaction() {
         body: Some(json!({ "input": input }).to_string()),
         ..cassette_request("/v1/answer")
     };
-    let interactions = vec![
-        ReplayInteraction {
-            when: recorded("first"),
-            then: cassette_response(),
-            consumed: false,
-        },
-        ReplayInteraction {
-            when: recorded("second"),
-            then: cassette_response(),
-            consumed: false,
-        },
-    ];
+    let interactions = vec![replay(recorded("first")), replay(recorded("second"))];
     let keys: Vec<Value> = interactions
         .iter()
-        .map(|interaction| shape::shape_key(&recorded_body_view(&interaction.when)))
+        .map(|interaction| shape::shape_key(&recorded_body_view(interaction)))
         .collect();
     let request = incoming_request("/v1/answer", json!({ "input": "second" }).to_string());
     let sent = shape::shape_key(&incoming_body_view(&request).expect("body view"));
@@ -291,7 +292,7 @@ fn unordered_shape_matching_serves_the_closest_interaction() {
         sent: &sent,
     });
     let distance = |index: usize| {
-        let recorded = recorded_body_view(&interactions[index].when);
+        let recorded = recorded_body_view(&interactions[index]);
         snapshot::diff(&recorded, &incoming_body_view(&request).expect("body view")).len()
     };
 
@@ -312,11 +313,7 @@ fn replay_matching_requires_bearer_provider_auth_without_recording_its_value() {
     for provider in ["openai", "doubleword"] {
         let policy =
             CassettePolicy::for_scenario(provider, CassetteSpec::new("agent/completion_smoke"));
-        let interaction = ReplayInteraction {
-            when: cassette_request("/v1/responses"),
-            then: cassette_response(),
-            consumed: false,
-        };
+        let interaction = replay(cassette_request("/v1/responses"));
         let interactions = vec![interaction];
         let request_without_auth = incoming_request("/v1/responses", Bytes::new());
         let mut request_with_auth = incoming_request("/v1/responses", Bytes::new());
@@ -356,7 +353,7 @@ fn gemini_interactions_policy_requires_api_key_header() {
         .headers
         .insert("x-goog-api-key", HeaderValue::from_static("[REDACTED]"));
 
-    assert!(required_headers_present(policy, &request.headers));
+    assert!(missing_required_headers(policy, &request.headers).is_empty());
 }
 
 /// A streamed reply through a direct session's client is kept whole, so a
@@ -364,7 +361,6 @@ fn gemini_interactions_policy_requires_api_key_header() {
 #[tokio::test]
 async fn direct_recording_keeps_a_streamed_reply() {
     use futures::StreamExt;
-    use rig_core::http_client::HttpClientExt;
 
     let interactions = Arc::new(std::sync::Mutex::new(Vec::new()));
     let ledger_dir = assert_fs::TempDir::new().expect("ledger directory");
@@ -380,6 +376,7 @@ async fn direct_recording_keeps_a_streamed_reply() {
         scrubber: Arc::default(),
         in_flight: Arc::default(),
         started: Arc::default(),
+        marks: Arc::default(),
     };
     let sse = "data: {\"text\":\"hi\"}\n\ndata: [DONE]\n\n";
     let provider = rig_core::test_utils::MockStreamingClient {
@@ -394,7 +391,7 @@ async fn direct_recording_keeps_a_streamed_reply() {
         .body(Bytes::from_static(br#"{"stream":true}"#))
         .expect("a request");
 
-    let response = http.send_streaming(request).await.expect("a reply");
+    let response = http.streamed(request).await.expect("a reply");
     let _: Vec<_> = response.into_body().collect().await;
 
     let interactions: Vec<_> = interactions
@@ -424,6 +421,7 @@ async fn direct_recorder_omits_sigv4_headers() {
         scrubber: Arc::default(),
         in_flight: Arc::default(),
         started: Arc::default(),
+        marks: Arc::default(),
     };
 
     recorder.record_http_interaction(
@@ -485,11 +483,7 @@ fn replay_miss_diagnostics_scrub_actual_request_details() {
         "/v1/miss?key=AIzaSyExampleSecretToken123456&api_key=raw-api-key",
         r#"{"url":"https://example.test/file?api_key=body-secret&access_token=body-token","id":"resp_12345678"}"#,
     );
-    let interactions = vec![ReplayInteraction {
-        when: cassette_request("/v1/other"),
-        then: cassette_response(),
-        consumed: false,
-    }];
+    let interactions = vec![replay(cassette_request("/v1/other"))];
 
     let message = replay_miss_message(policy, &request, &interactions, None, None);
 
@@ -507,11 +501,7 @@ fn replay_miss_diagnostics_report_missing_required_headers_without_values() {
     let policy =
         CassettePolicy::for_scenario("anthropic", CassetteSpec::new("agent/completion_smoke"));
     let request = incoming_request("/v1/messages", Bytes::new());
-    let interactions = vec![ReplayInteraction {
-        when: cassette_request("/v1/messages"),
-        then: cassette_response(),
-        consumed: false,
-    }];
+    let interactions = vec![replay(cassette_request("/v1/messages"))];
 
     let message = replay_miss_message(policy, &request, &interactions, None, None);
 
@@ -523,19 +513,19 @@ fn replay_miss_diagnostics_report_missing_required_headers_without_values() {
 
 #[test]
 fn replay_finish_fails_when_replay_misses_were_recorded() {
-    let misses = vec![ReplayMiss {
-        diagnostic:
-            r#"{"actual_path":"/v1/miss","message":"Request did not match any route or mock"}"#
-                .to_string(),
-    }];
+    let misses = vec![
+        r#"{"actual_path":"/v1/miss","message":"Request did not match any route or mock"}"#
+            .to_string(),
+    ];
 
     let result = std::panic::catch_unwind(|| {
         assert_replay_finished(Path::new("fixture.yaml"), &[], &misses);
     });
 
     assert!(result.is_err());
-    let message = replay_completion_failure_message(Path::new("fixture.yaml"), &[], &misses)
-        .expect("recorded replay miss should produce a failure message");
+    let message = replay_mismatch(Path::new("fixture.yaml"), &[], &misses)
+        .expect("recorded replay miss should produce a failure message")
+        .to_string();
     assert!(message.contains("unexpected replay request"));
     assert!(message.contains("/v1/miss"));
 }
@@ -544,11 +534,7 @@ fn replay_finish_fails_when_replay_misses_were_recorded() {
 async fn replay_request_records_unexpected_misses() {
     let state = Arc::new(Mutex::new(ReplayState {
         cassette_path: PathBuf::from("fixture.yaml"),
-        interactions: vec![ReplayInteraction {
-            when: cassette_request("/v1/expected"),
-            then: cassette_response(),
-            consumed: false,
-        }],
+        interactions: vec![replay(cassette_request("/v1/expected"))],
         misses: Vec::new(),
         policy: CassettePolicy::default(),
         snapshots: None,
@@ -568,13 +554,13 @@ async fn replay_request_records_unexpected_misses() {
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
     let state = state.lock().await;
     assert_eq!(state.misses.len(), 1);
-    assert!(state.misses[0].diagnostic.contains("/v1/unexpected"));
+    assert!(state.misses[0].contains("/v1/unexpected"));
 }
 
 #[test]
 fn sse_body_chunks_reconstruct_original_body() {
     let body = "data: {\"text\":\"hello\"}\n\ndata: {\"text\":\"snowman ☃\"}\n\n";
-    let chunks = sse_body_chunks(body);
+    let chunks: Vec<_> = sse_body_chunks(body.into()).collect();
     let reconstructed = chunks
         .iter()
         .map(|chunk| std::str::from_utf8(chunk).expect("chunk should be UTF-8"))
@@ -585,7 +571,7 @@ fn sse_body_chunks_reconstruct_original_body() {
 
 #[test]
 fn sse_response_body_uses_multiple_fragmented_chunks() {
-    let chunks = sse_body_chunks("data: one\n\ndata: two\n\n");
+    let chunks: Vec<_> = sse_body_chunks("data: one\n\ndata: two\n\n".into()).collect();
 
     assert!(
         chunks.len() > 2,
@@ -596,7 +582,7 @@ fn sse_response_body_uses_multiple_fragmented_chunks() {
 #[test]
 fn sse_response_body_can_split_inside_event() {
     let body = "data: one\n\ndata: two\n\n";
-    let chunks = sse_body_chunks(body);
+    let chunks: Vec<_> = sse_body_chunks(body.into()).collect();
     let first_event_end = body
         .find("\n\n")
         .map(|index| index + "\n\n".len())
@@ -614,34 +600,73 @@ fn sse_response_body_can_split_inside_event() {
     );
 }
 
+/// Loading refuses every interaction the server could not serve, so serving
+/// a loaded one has nothing left to fail on.
 #[test]
-fn cassette_response_rejects_invalid_response_header_name() {
-    let mut response = cassette_response();
-    response.header.push(NameValue {
-        name: "bad header".to_string(),
-        value: "ok".to_string(),
-    });
-
-    let result = std::panic::catch_unwind(|| {
-        super::cassette_response(&response, Path::new("fixture.yaml"));
-    });
-
-    assert!(result.is_err());
+fn parsing_refuses_an_interaction_the_server_could_not_serve() {
+    let header = |name: &str, value: &str| {
+        let mut then = cassette_response();
+        then.header.push(query_pair(name, value));
+        then
+    };
+    let base64 = |mut then: CassetteResponse| {
+        then.body = Some("not base64!".to_owned());
+        then.body_encoding = BodyEncoding::Base64;
+        then
+    };
+    let mut request = cassette_request("/v1");
+    request.body = Some("not base64!".to_owned());
+    request.body_encoding = BodyEncoding::Base64;
+    let cases = [
+        (
+            cassette_request("/v1"),
+            header("bad header", "ok"),
+            "header name",
+        ),
+        (
+            cassette_request("/v1"),
+            header("x-ok", "bad\nvalue"),
+            "value for",
+        ),
+        (
+            cassette_request("/v1"),
+            CassetteResponse {
+                status: 1000,
+                ..cassette_response()
+            },
+            "response status",
+        ),
+        (
+            cassette_request("/v1"),
+            base64(cassette_response()),
+            "response body",
+        ),
+        (request, cassette_response(), "request body"),
+    ];
+    for (when, then, reason) in cases {
+        match ReplayInteraction::parse(CassetteInteraction { when, then }) {
+            Err(error) => assert!(error.to_string().contains(reason), "{error}"),
+            Ok(_) => panic!("an interaction with a bad {reason} parsed"),
+        }
+    }
 }
 
-#[test]
-fn cassette_response_rejects_invalid_response_header_value() {
-    let mut response = cassette_response();
-    response.header.push(NameValue {
-        name: "x-valid-name".to_string(),
-        value: "bad\nvalue".to_string(),
-    });
-
-    let result = std::panic::catch_unwind(|| {
-        super::cassette_response(&response, Path::new("fixture.yaml"));
-    });
-
-    assert!(result.is_err());
+async fn served_body(then: CassetteResponse) -> Bytes {
+    let interaction = ReplayInteraction::parse(CassetteInteraction {
+        when: cassette_request("/v1"),
+        then,
+    })
+    .expect("interaction should parse");
+    axum::body::to_bytes(
+        interaction
+            .reply
+            .expect("unplayed reply")
+            .response()
+            .into_body(),
+        usize::MAX,
+    )
+    .await
+    .expect("cassette body should collect")
 }
 
 #[tokio::test]
@@ -655,14 +680,13 @@ async fn cassette_response_preserves_non_sse_body() {
         body: Some(r#"{"ok":true}"#.to_string()),
         body_encoding: BodyEncoding::Utf8,
         withheld: None,
+        link: None,
     };
 
-    let response = super::cassette_response(&response, Path::new("fixture.yaml"));
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("non-SSE cassette body should collect");
-
-    assert_eq!(body, Bytes::from_static(br#"{"ok":true}"#));
+    assert_eq!(
+        served_body(response).await,
+        Bytes::from_static(br#"{"ok":true}"#)
+    );
 }
 
 #[tokio::test]
@@ -676,22 +700,21 @@ async fn cassette_response_decodes_base64_body() {
         body: Some(BASE64_STANDARD.encode([0, 159, 146, 150])),
         body_encoding: BodyEncoding::Base64,
         withheld: None,
+        link: None,
     };
 
-    let response = super::cassette_response(&response, Path::new("fixture.yaml"));
-    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("base64 cassette body should collect");
-
-    assert_eq!(body, Bytes::from_static(&[0, 159, 146, 150]));
+    assert_eq!(
+        served_body(response).await,
+        Bytes::from_static(&[0, 159, 146, 150])
+    );
 }
 
 #[test]
 fn recorded_body_base64_encodes_non_utf8_bytes() {
-    let recorded = recorded_body(&[0, 159, 146, 150]);
+    let (body, encoding) = recorded_body(&[0, 159, 146, 150]);
 
-    assert_eq!(recorded.encoding, BodyEncoding::Base64);
-    assert_eq!(recorded.body.as_deref(), Some("AJ+Slg=="));
+    assert_eq!(encoding, BodyEncoding::Base64);
+    assert_eq!(body.as_deref(), Some("AJ+Slg=="));
 }
 
 #[test]
@@ -730,6 +753,26 @@ fn scrubber_reframes_binary_event_stream_payloads() {
         payload.contains(generated_id),
         "the id is recorded verbatim"
     );
+}
+
+/// Scrubbing a recording with nothing to hide changes nothing, also where
+/// its base64 does not decode.
+#[test]
+fn a_base64_body_with_nothing_to_scrub_is_unchanged() {
+    for body in ["AJ+Slg==", "", "not base64!"] {
+        let mut then = cassette_response();
+        then.body = Some(body.to_owned());
+        then.body_encoding = BodyEncoding::Base64;
+        let mut interaction = CassetteInteraction {
+            when: cassette_request("/v1"),
+            then,
+        };
+        let changed =
+            Scrubber::default().scrub_interactions(std::slice::from_mut(&mut interaction));
+        assert!(!changed, "{body}");
+        assert_eq!(interaction.then.body.as_deref(), Some(body));
+        assert_eq!(interaction.then.body_encoding, BodyEncoding::Base64);
+    }
 }
 
 #[test]
@@ -1084,6 +1127,183 @@ then:
 }
 
 #[test]
+fn a_session_descriptions_credentials_are_refused_wherever_a_fixture_holds_them() {
+    let refused = |text: &str| !artifact_safety_failures(Path::new("f.yaml"), text).is_empty();
+    // A description with none of them, and a model's fingerprint, are not what the rule is for.
+    assert!(!refused(
+        "v=0 a=mid:0 a=sendrecv \"system_fingerprint\": \"fp_1\" 100%3done"
+    ));
+    // The rules a fixture had before read the text as it is, so an encoded label is not one.
+    assert!(!refused("credential%3D"));
+    assert!(!refused("bearer%20example"));
+    assert!(refused("credential=") && refused("bearer example"));
+    // An address family is a description's only with its network type and the space after it.
+    assert!(!refused("o=x 1 2 on ip4 networks, in ip6, IN IP4."));
+    for credential in [
+        "a=ice-ufrag:Ab1+",
+        "a=ice-pwd:0123456789abcdef012345",
+        "a=fingerprint:sha-256 0A:1B",
+        "A=ICE-PWD:0123456789abcdef012345",
+        // This side's addresses and a media key are a description's too.
+        "a=candidate:1 1 udp 1 192.0.2.1 9 typ host",
+        "c=IN IP4 192.0.2.1",
+        "c=IN IP6 2001:db8::1",
+        "o=- 1 1 IN IP4 192.0.2.1",
+        "o%3D-%201%201%20IN%20IP6%202001%3Adb8%3A%3A1",
+        // An address is refused by its family, whatever line holds it.
+        "a=rtcp:49170 IN IP4 192.0.2.17",
+        "a=source-filter: incl IN IP6 * 2001:db8::1",
+        "x=later in ip6 2001:db8::2",
+        // The one address line that names no family.
+        "a=remote-candidates:1 192.0.2.3 45664",
+        // Also behind a JSON escape, of a string inside a string too, and a form's `+`.
+        "c\\u003dIN IP4 192.0.2.1",
+        "a=rtcp:9 IN\\\\u0020IP6\\\\u0020::1",
+        "a\\u003dice-pwd:0123456789abcdef012345",
+        "c%3DIN+IP4+192.0.2.1",
+        "a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:abcd",
+        // The same as a field of a message, in any spelling of its name.
+        "\"ice_ufrag\": \"Ab1+\"",
+        "\"icePwd\": \"0123456789abcdef012345\"",
+        "\"ice-pwd\": \"0123456789abcdef012345\"",
+        // And percent-encoded, as a header or a query holds it.
+        "a%3Dfingerprint%3Asha-256%200A",
+        "a%3dcandidate%3a1%201%20udp",
+        "c%3DIN%20IP4%20192.0.2.1",
+    ] {
+        let header = format!("header:\n- name: x-request-id\n  value: '{credential}'\n");
+        assert!(refused(&header), "{credential} in a header");
+        let body = format!("body: 'v=0\\r\\n{credential}\\r\\na=mid:0'");
+        assert!(refused(&body), "{credential} in a body");
+    }
+}
+
+#[test]
+fn a_session_description_pattern_is_refused_in_every_spelling_of_any_of_its_characters() {
+    /// The escape of the capital of `c` in capital hex, its backslash as `slash`.
+    fn escape(c: char, slash: &str) -> Option<String> {
+        Some(format!("{slash}u{:04X}", u32::from(c.to_ascii_uppercase())))
+    }
+    /// The percent form of the capital of `c` in capital hex, its `%` as `percent`.
+    fn coded(c: char, percent: &str) -> Option<String> {
+        Some(format!(
+            "{percent}{:02X}",
+            u32::from(c.to_ascii_uppercase())
+        ))
+    }
+    let spellings: &[(&str, fn(char) -> Option<String>)] = &[
+        ("an escape", |c| Some(format!("\\u{:04x}", u32::from(c)))),
+        ("the capital's", |c| escape(c, "\\")),
+        ("a percent", |c| coded(c, "%")),
+        ("one in small hex", |c| Some(coded(c, "%")?.to_lowercase())),
+        ("a form's plus", |c| (c == ' ').then(|| "+".to_owned())),
+        ("an escape that yields the percent", |c| coded(c, "\\u0025")),
+        ("an escape of an escape", |c| escape(c, "\\\\")),
+        ("an escaped backslash's", |c| escape(c, "\\u005C")),
+        ("a percent of a percent", |c| coded(c, "%25")),
+        ("all of them", |c| coded(c, "%25\\\\u0032\\u0035")),
+        ("a percent of the backslash of", |c| escape(c, "%5C")),
+        ("one in small hex of", |c| escape(c, "%5c")),
+        ("a percent, its hex escaped, of the backslash of", |c| {
+            escape(c, "%5\\u0043")
+        }),
+        ("an escape of each character of a percent", |c| {
+            coded(c, "%")?.chars().map(|c| escape(c, "\\")).collect()
+        }),
+    ];
+    let failures = |text: &str| artifact_safety_failures(Path::new("f.yaml"), text);
+    for pattern in SESSION_DESCRIPTION_PATTERNS {
+        for (name, spelling) in spellings {
+            let all = (pattern.chars()).map(|c| spelling(c).unwrap_or(c.into()));
+            let one = pattern.char_indices().filter_map(|(at, c)| {
+                let (before, after) = (pattern.get(..at)?, pattern.get(at + 1..)?);
+                Some(format!("x {before}{}{after} y", spelling(c)?))
+            });
+            for text in one.chain([all.collect()]) {
+                assert_eq!(failures(&text).len(), 1, "{name} in {pattern:?}: {text}");
+            }
+        }
+    }
+    // A pattern is refused whatever stands before it, as written and in each spelling.
+    for pattern in SESSION_DESCRIPTION_PATTERNS {
+        for before in ["", "%2", "%", "\\u002", "\\u00", "\\u0", "\\u", "\\\\"] {
+            let written = format!("x {before}{pattern} y");
+            assert_eq!(failures(&written).len(), 1, "{written}");
+            for (name, spelling) in spellings {
+                let all = (pattern.chars()).map(|c| spelling(c).unwrap_or(c.into()));
+                let text = format!("x {before}{} y", all.collect::<String>());
+                assert_eq!(failures(&text).len(), 1, "{name} after {before}: {text}");
+            }
+        }
+    }
+    // Nor does the order two readers decode in hide one.
+    for text in [
+        "\\u002a%3dcandidate:",
+        "\\U002a\\u003dcandidate:",
+        "\\u002a%253dcandidate:",
+        "c=%49n+ip4+192.0.2.1",
+        "x \\\"%49n ip6\\u0020::1\\\"/",
+    ] {
+        assert_eq!(failures(text).len(), 1, "{text}");
+    }
+    // Text encoded deeper than the view reads is refused for that, and plain text is not.
+    let deep = format!("c%{}3dx", "25".repeat(40));
+    assert!(failures(&deep).iter().any(|why| why.contains("too deep")));
+    // Text built to branch is refused before a 65th text is kept.
+    let branching = format!("A%{}41{}u0041", "25".repeat(6), "\\".repeat(16));
+    let (views, whole) = plain_views(&branching);
+    assert!(!whole && views.len() == 64, "{} texts", views.len());
+    assert!(
+        failures(&branching)
+            .iter()
+            .any(|why| why.contains("too deep"))
+    );
+    assert!(failures("x 100%25 a\\\\\\\\n b+c %3D\\u0041 y").is_empty());
+}
+
+#[test]
+fn the_description_rules_decode_only_the_parts_of_a_text_that_a_decoder_acts_on() {
+    let read = |text: &str| {
+        READ.set(0);
+        let failures = artifact_safety_failures(Path::new("f.yaml"), text);
+        (READ.get(), failures.len())
+    };
+    let plain = "\"Name\": \"A value, of 1+1.\"\n".repeat(4096);
+    assert_eq!(read(&plain), (plain.len(), 0));
+    // A part is decoded alone, and once however often the text holds it: as it is, folded, decoded.
+    let part = "a%3Dcandidate%3A";
+    let coded = format!("{plain},{part},{plain}{part}.");
+    assert_eq!(read(&coded), (coded.len() + 16 + 16 + 12, 1));
+    // A text that is one part is read at most 64 times beside the once.
+    let branching = format!("A%{}41{}u0041", "25".repeat(6), "\\".repeat(16));
+    let (bytes, _) = read(&branching);
+    assert!(bytes <= 65 * branching.len(), "{bytes}");
+}
+
+#[test]
+fn a_fixture_is_judged_by_the_text_its_reader_yields_as_well_as_the_text_of_its_file() {
+    let described = |name: &str, body: &str| {
+        let yaml = format!(
+            "when:\n  path: /v1\n  method: POST\n  header:\n  - name: {name}\n    value: x\n\
+             then:\n  status: 200\n  body: {body}\n"
+        );
+        let failures = cassette_safety_failures(Path::new("f.yaml"), &yaml);
+        (failures.iter().filter(|why| why.contains(" contains "))).count()
+    };
+    assert_eq!(described("x-request-id", "'c=in ip5'"), 0);
+    for escape in ["\\x49", "\\u0049", "\\U00000049"] {
+        let body = format!("\"c={escape}N IP4 192.0.2.1\"");
+        assert_eq!(described("x-request-id", &body), 1, "{escape} in a body");
+        let name = format!("\"x-{escape}ce-ufrag\"");
+        assert_eq!(described(&name, "'{}'"), 1, "{escape} in a name");
+    }
+    // Outside double quotes the same characters are no escape, and the reader yields them as they are.
+    assert_eq!(described("x-request-id", "'c=\\x49N IP4 192.0.2.1'"), 0);
+    assert_eq!(described("x-request-id", "c=\\x49N IP4 192.0.2.1"), 0);
+    assert_eq!(described("x-\\x49ce-ufrag", "'{}'"), 0);
+}
+
+#[test]
 fn scrubber_removes_sensitive_query_params_embedded_in_body_text() {
     let cassette = r#"when:
   path: /v1beta/models
@@ -1210,10 +1430,7 @@ async fn replay_shape_cache_tracks_authoritative_credentials() {
         misses: Vec::new(),
         policy: CassettePolicy::default(),
         snapshots: None,
-        shapes: Some(ReplayShapes {
-            keys: vec![shape::shape_key(&view)],
-            views: vec![view.clone()],
-        }),
+        shapes: Some(Arc::from([view.clone()])),
         contextual_shapes: None,
     }));
     let mut cached = None;
@@ -1282,6 +1499,67 @@ fn fixture_normalization_withholds_binary_bytes_containing_credentials() {
         Some("[REDACTED]")
     );
     assert_eq!(scrub_cassette_contents(&scrubbed), scrubbed);
+}
+
+/// Each recorded value of a header is matched with a live recordable value
+/// of its own, in order, and live header values are read as UTF-8 across
+/// header, multipart body, and snapshot matching, as recording reads them.
+#[test]
+fn recorded_header_values_each_match_their_own_live_utf8_value() {
+    let mut request = incoming_request("/", Bytes::new());
+    for value in [&b"a"[..], &b"\xff"[..], &b"b"[..]] {
+        let value = HeaderValue::from_bytes(value).expect("header");
+        request.headers.append("anthropic-beta", value);
+    }
+    let recorded: Vec<NameValue> =
+        crate::scrub::recordable_pairs(request.headers.get_all("anthropic-beta").iter().map(
+            |value| {
+                (
+                    "anthropic-beta",
+                    crate::scrub::HeaderText::from(value.as_bytes()),
+                )
+            },
+        ))
+        .map(|(name, value)| query_pair(name, value))
+        .collect();
+    let beta = |value| query_pair("anthropic-beta", value);
+    let recorded_pairs: Vec<_> = recorded
+        .iter()
+        .map(|h| (h.name.as_str(), h.value.as_str()))
+        .collect();
+    assert_eq!(
+        recorded_pairs,
+        [("anthropic-beta", "a"), ("anthropic-beta", "b")]
+    );
+    assert!(headers_match(&request, &recorded));
+    assert!(!headers_match(&request, &[beta("a"), beta("a")]));
+    assert!(!headers_match(&request, &[beta("a"), beta("b"), beta("b")]));
+
+    let accented = "text/plain; note=caf\u{e9}";
+    let value = HeaderValue::from_bytes(accented.as_bytes()).expect("header");
+    request.headers.insert("accept", value);
+    assert!(headers_match(&request, &[query_pair("accept", accented)]));
+
+    let body =
+        b"--abc\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nhello\r\n--abc--\r\n";
+    let content_type = "multipart/form-data; boundary=abc; note=\"caf\u{e9}\"";
+    let mut multipart = incoming_request("/", Bytes::from_static(body));
+    multipart.headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_bytes(content_type.as_bytes()).expect("content-type"),
+    );
+    let expected_headers = vec![query_pair("content-type", content_type)];
+    assert!(headers_match(&multipart, &expected_headers));
+    let expected = replay(CassetteRequest {
+        header: expected_headers,
+        body: Some(std::str::from_utf8(body).expect("valid text").to_owned()),
+        ..cassette_request("/")
+    });
+    assert!(recorded_body_matches(&multipart, &expected));
+    assert_eq!(
+        incoming_body_view(&multipart).expect("snapshot view"),
+        snapshot::body_view(Some(content_type), body)
+    );
 }
 
 #[test]
@@ -1636,15 +1914,114 @@ fn paths_and_headers_normalize_legacy_values_and_unordered_miss_candidates() {
     }
     let mut expected = cassette_request("/files/[REDACTED]");
     expected.method = "POST".to_owned();
-    let interactions = [ReplayInteraction {
-        when: expected,
-        then: cassette_response(),
-        consumed: false,
-    }];
+    let interactions = [replay(expected)];
     let policy =
         CassettePolicy::for_scenario("example", CassetteSpec::new("candidate").unordered());
     assert_eq!(
         miss_candidate_index(policy, &interactions, &request),
         Some(0)
+    );
+}
+
+#[test]
+fn withheld_exchange_does_not_advance_scrubber_counters() {
+    let dir = assert_fs::TempDir::new().expect("temp dir");
+    let recorder = DirectRecorder {
+        interactions: Arc::new(std::sync::Mutex::new(Vec::new())),
+        ledger: Arc::new(ledger::LedgerTarget {
+            path: dir.path().join(ledger::LEDGER_FILE),
+            provider: "example".into(),
+            scenario: "withheld".into(),
+            origin: "https://api.example.test".into(),
+        }),
+        refusals: Arc::new(std::sync::Mutex::new(Vec::new())),
+        scrubber: Arc::new(std::sync::Mutex::new(Scrubber::default())),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        started: Arc::new(AtomicU64::new(0)),
+        marks: Arc::new(std::sync::Mutex::new(Vec::new())),
+    };
+    recorder.keep_exchange(
+        1,
+        DirectHttpRequest {
+            method: "POST",
+            uri: "https://api.example.test/v1/token",
+            headers: || std::iter::once(("authorization", HeaderText::from(&b"Bearer \xff"[..]))),
+            body: b"{}",
+        },
+        DirectHttpResponse {
+            status: 200,
+            headers: || {
+                std::iter::once(("content-type", HeaderText::from(&b"application/json"[..])))
+            },
+            body: br#"{"access_token":"tok_secret_a"}"#,
+        },
+    );
+    recorder.keep_exchange(
+        2,
+        DirectHttpRequest {
+            method: "POST",
+            uri: "https://api.example.test/v1/token",
+            headers: || std::iter::once(("authorization", HeaderText::from(&b"Bearer ok"[..]))),
+            body: b"{}",
+        },
+        DirectHttpResponse {
+            status: 200,
+            headers: || {
+                std::iter::once(("content-type", HeaderText::from(&b"application/json"[..])))
+            },
+            body: br#"{"access_token":"tok_secret_b"}"#,
+        },
+    );
+    let kept = crate::lock(&recorder.interactions);
+    let first = &kept.first().expect("first interaction").1;
+    assert!(first.when.withheld.is_some());
+    assert!(first.then.withheld.is_some());
+    assert!(first.then.body.is_none());
+    let body = kept
+        .get(1)
+        .expect("second interaction")
+        .1
+        .then
+        .body
+        .as_deref()
+        .expect("second body");
+    assert!(
+        body.contains("id_REDACTED_1") && !body.contains("id_REDACTED_2"),
+        "withheld body must not advance placeholder counter: {body}"
+    );
+}
+
+#[test]
+fn cassette_safety_failures_catches_non_canonical_and_unscrubbed_forms() {
+    let canonical = scrub_cassette_contents(
+        "when:\n  path: /v1/chat\n  method: POST\n  header:\n  - name: content-type\n    value: application/json\n  body: '{\"ok\":true}'\nthen:\n  status: 200\n  header:\n  - name: content-type\n    value: application/json\n  body: '{\"reply\":\"hi\"}'\n",
+    );
+    assert!(
+        cassette_safety_failures(Path::new("canonical.yaml"), &canonical).is_empty(),
+        "canonical scrubbed cassette must pass"
+    );
+
+    // Scrubber makes zero changes, but the YAML text is non-canonical.
+    let non_canonical = format!("{canonical}\n");
+    let failures = cassette_safety_failures(Path::new("non_canonical.yaml"), &non_canonical);
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure.contains("is not in scrubbed cassette form")),
+        "non-canonical YAML with zero scrubber edits must still fail: {failures:?}"
+    );
+
+    // Scrubber drops a non-allowlisted response header even with no secret tokens.
+    let unscrubbed = canonical.replace(
+        "  body: '{\"reply\":\"hi\"}'",
+        "  - name: x-unlisted-header\n    value: noisy\n  body: '{\"reply\":\"hi\"}'",
+    );
+    assert_ne!(unscrubbed, canonical);
+    let failures = cassette_safety_failures(Path::new("unscrubbed.yaml"), &unscrubbed);
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure.contains("is not in scrubbed cassette form")),
+        "unscrubbed header must fail: {failures:?}"
     );
 }

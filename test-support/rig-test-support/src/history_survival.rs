@@ -24,7 +24,7 @@ pub mod driver;
 pub mod portability;
 pub mod sessions;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rig_agent::agent::AgentBuilder;
 use rig_cassette::http::ledger::response_documents;
@@ -324,23 +324,9 @@ fn call_anchor(object: &serde_json::Map<String, Value>, complete: bool) -> Optio
             Value::String(text) => serde_json::from_str(text).unwrap_or(arguments.clone()),
             other => other.clone(),
         })
-        .map(|arguments| canonical(&arguments).to_string())
+        .map(|arguments| rig_core::json_utils::canonical(arguments).to_string())
         .unwrap_or_default();
     Some(format!("{name}{arguments}"))
-}
-
-fn canonical(value: &Value) -> Value {
-    match value {
-        Value::Object(object) => {
-            let sorted: std::collections::BTreeMap<_, _> = object
-                .iter()
-                .map(|(key, value)| (key.clone(), canonical(value)))
-                .collect();
-            Value::Object(sorted.into_iter().collect())
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
-        other => other.clone(),
-    }
 }
 
 /// A Gemini part's owner: a function call, a thought, or answer text. The
@@ -471,20 +457,19 @@ pub enum Leg {
 /// Every value a request carries, indexed by the slot it occupies (the kind
 /// of value that slot holds and the leg of the pairing), with the anchors of
 /// the owners that carry it.
-pub type Slots = std::collections::BTreeMap<
-    (&'static str, Leg),
-    std::collections::BTreeMap<String, BTreeSet<Option<String>>>,
->;
-
-/// Every value a request carries, indexed by the slot it occupies: the kind
-/// of value that slot holds and the leg of the pairing.
-pub fn request_slots(request: &Value) -> Slots {
+pub fn request_slots(
+    request: &Value,
+) -> BTreeMap<(&'static str, Leg), BTreeMap<String, BTreeSet<Option<String>>>> {
     let mut slots = std::collections::BTreeMap::new();
     collect_slots(None, request, &mut slots);
     slots
 }
 
-fn collect_slots(parent_key: Option<&str>, value: &Value, slots: &mut Slots) {
+fn collect_slots(
+    parent_key: Option<&str>,
+    value: &Value,
+    slots: &mut BTreeMap<(&'static str, Leg), BTreeMap<String, BTreeSet<Option<String>>>>,
+) {
     match value {
         Value::Object(object) => {
             let kind_of = object.get("type").and_then(Value::as_str);

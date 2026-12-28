@@ -5,10 +5,8 @@ use fastembed::{
 };
 use rig_core::{
     Embed,
-    embeddings::EmbeddingsBuilder,
-    vector_store::{
-        VectorStoreIndex, in_memory_store::InMemoryVectorStore, request::VectorSearchRequest,
-    },
+    embeddings::EmbeddingBatch,
+    vector_store::{VectorStoreIndex, request::VectorSearchRequest},
 };
 use rig_fastembed::Fastembed;
 use serde::{Deserialize, Serialize};
@@ -53,8 +51,7 @@ async fn main() -> Result<(), anyhow::Error> {
         UserDefinedEmbeddingModel::new(onnx_file, tokenizer_files).with_pooling(Pooling::Mean);
 
     let embedding_model = Fastembed::from_user_defined(user_defined_model)?
-        .embedding(&test_model_info.model, Some(384))?
-        .erase();
+        .embedding(&test_model_info.model, Some(384))?;
 
     // Create documents
     let documents = vec![
@@ -84,24 +81,14 @@ async fn main() -> Result<(), anyhow::Error> {
         },
     ];
 
-    // Create embeddings using EmbeddingsBuilder
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(documents)?
-        .build()
+    let index = EmbeddingBatch::new(documents)?
+        .in_memory_index_with_id(embedding_model, |doc| doc.id.clone())
         .await?;
-
-    // Create vector store
-    let vector_store =
-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone());
-    let index = vector_store.index(embedding_model);
 
     let query =
         "I need to buy something in a fictional universe. What type of money can I use for this?";
 
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     let results = index
         .top_n::<WordDefinition>(req)

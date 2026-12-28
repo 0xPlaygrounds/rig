@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex};
 
 use futures::StreamExt;
 use rig::agent::{
-    AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, InvalidToolCallAction,
+    AgentHook, CompletionCallEvent, HookAction, HookContext, InvalidToolCallAction,
     InvalidToolCallContext, MultiTurnStreamItem, RequestPatch,
 };
 use rig::providers::anthropic;
@@ -100,11 +100,11 @@ impl AgentHook for CutFirstCall {
         &self,
         _ctx: &HookContext,
         event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         if event.turn == 1 {
-            CompletionCallAction::patch(RequestPatch::new().max_tokens(CUT_AT))
+            HookAction::Apply(RequestPatch::new().max_tokens(CUT_AT))
         } else {
-            CompletionCallAction::Continue
+            HookAction::Continue
         }
     }
 }
@@ -143,7 +143,7 @@ fn agent(client: AnthropicModels, calls: usize) -> rig::agent::Agent {
         .preamble(STREAMING_TOOLS_PREAMBLE)
         .tool(Adder)
         .tool(Subtract)
-        .default_max_turns(calls)
+        .max_turns(calls)
         .build()
 }
 

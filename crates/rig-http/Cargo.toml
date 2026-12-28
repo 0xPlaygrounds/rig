@@ -5,7 +5,7 @@ edition = { workspace = true }
 rust-version = { workspace = true }
 license = "MIT"
 readme = "README.md"
-description = "Rig's transport contracts: the HTTP client and websocket traits a transport implements, and the wasm-compatible bounds they are written with."
+description = "Rig's HTTP and websocket contracts, wasm-compatible bounds and optional native websocket backend."
 repository = "https://github.com/0xPlaygrounds/rig"
 
 [package.metadata.docs.rs]
@@ -20,6 +20,7 @@ bytes = { workspace = true }
 futures = { workspace = true }
 futures-timer = { workspace = true }
 http = { workspace = true }
+memchr = { workspace = true }
 mime = { workspace = true }
 thiserror = { workspace = true }
 url = { workspace = true }
@@ -34,16 +35,27 @@ futures-timer = { workspace = true, features = ["wasm-bindgen"] }
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 tokio = { workspace = true, optional = true, features = ["rt", "rt-multi-thread", "net", "time"] }
+tokio-tungstenite = { workspace = true, optional = true, features = ["connect", "handshake"] }
+
+# TCP_NOTSENT_LOWAT for the native websocket backend.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+socket2 = { workspace = true, optional = true, features = ["all"] }
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive"] }
 tokio = { workspace = true, features = ["full"] }
 
 [features]
-# The transport-agnostic websocket contract (`ws_client`). Adds no dependency.
-websocket = []
 # `runtime`: the tokio runtime the bundled transports poll their I/O in (native).
 tokio = ["dep:tokio"]
+tungstenite = ["tokio", "dep:tokio-tungstenite", "dep:socket2"]
+tungstenite-rustls = ["tungstenite", "tokio-tungstenite/rustls-tls-webpki-roots"]
+tungstenite-native-tls = ["tungstenite", "tokio-tungstenite/native-tls"]
 # HTTP client doubles (`test_utils`) for tests of code that sends through an
 # `HttpClientExt`.
 test-utils = []
+
+# Isolate the fallback runtime from other integration tests.
+[[test]]
+name = "off_runtime_ownership"
+required-features = ["tungstenite"]

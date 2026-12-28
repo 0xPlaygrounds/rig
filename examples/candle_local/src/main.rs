@@ -2,7 +2,7 @@ use std::io::Write;
 
 use anyhow::Context;
 use futures::StreamExt;
-use rig::candle::extension::CandleExt;
+use rig::candle::extension::reply;
 use rig::candle::{CandleModel, ModelData};
 use rig::completion::CompletionRequest;
 use rig::streaming::{Item, StreamEvent};
@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
 
     // The local generation metrics printed below (throughput, prefill time,
     // time-to-first-token) are Candle's own; Rig's normalized response carries
-    // usage and a finish reason, not these. Candle's typed reply extras read
+    // usage and a finish reason, not these. Candle's typed reply keys read
     // them from the terminal record.
     let mut stream = model.stream(request)?;
     while let Some(item) = stream.next().await {
@@ -45,29 +45,30 @@ async fn main() -> anyhow::Result<()> {
     }
     let response = stream.finish().await?;
     println!();
-    let extras = response
-        .extras::<CandleExt>()
-        .context("the response did not come from Candle")?
-        .context("Candle's terminal record did not deserialize")?;
+    let count = |key| {
+        response
+            .extra(key)
+            .context("Candle's terminal record did not deserialize")
+    };
     let show = |value: Option<u64>| value.map_or_else(|| "n/a".to_string(), |n| n.to_string());
-    let prompt_tokens = extras.prompt_tokens.unwrap_or_default();
-    let generated_tokens = extras.generated_tokens.unwrap_or_default();
+    let prompt_tokens = count(reply::PROMPT_TOKENS)?.unwrap_or_default();
+    let generated_tokens = count(reply::GENERATED_TOKENS)?.unwrap_or_default();
     println!(
         "tokens: prompt={prompt_tokens}, generated={generated_tokens}, total={}",
         prompt_tokens.saturating_add(generated_tokens)
     );
-    let throughput = match extras.tokens_per_second {
+    let throughput = match response.extra(reply::TOKENS_PER_SECOND)? {
         Some(value) => format!("{value:.2} tokens/s"),
         None => "n/a".to_string(),
     };
     println!(
         "finish: {:?}; requested max: {}; effective max: {}; prefill: {} ms; time to first token: {} ms; total: {} ms; throughput: {}",
-        extras.finish_reason,
-        show(extras.requested_max_tokens),
-        show(extras.effective_max_tokens),
-        show(extras.prefill_duration_ms),
-        show(extras.time_to_first_token_ms),
-        show(extras.generation_duration_ms),
+        response.extra(reply::FINISH_REASON)?,
+        show(count(reply::REQUESTED_MAX_TOKENS)?),
+        show(count(reply::EFFECTIVE_MAX_TOKENS)?),
+        show(count(reply::PREFILL_DURATION_MS)?),
+        show(count(reply::TIME_TO_FIRST_TOKEN_MS)?),
+        show(count(reply::GENERATION_DURATION_MS)?),
         throughput
     );
     Ok(())

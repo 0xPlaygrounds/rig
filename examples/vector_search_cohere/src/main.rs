@@ -2,15 +2,9 @@
 //! Requires `COHERE_API_KEY` and the `derive` feature.
 //! Run it to see a semantic query retrieve the closest matching document.
 
-use rig::{
-    Embed,
-    embeddings::EmbeddingsBuilder,
-    providers::cohere::{self, Cohere},
-    vector_store::{
-        VectorSearchResult, VectorStoreIndex, in_memory_store::InMemoryVectorStore,
-        request::VectorSearchRequest,
-    },
-};
+use rig::prelude::*;
+use rig::providers::cohere::{self, Cohere};
+use rig::vector_store::VectorSearchResult;
 use serde::{Deserialize, Serialize};
 
 // Shape of data that needs to be RAG'ed.
@@ -71,21 +65,15 @@ async fn main() -> Result<(), anyhow::Error> {
     document_model.wire = document_model.wire.with_input_type("search_document");
     let mut search_model = cohere_client.embedding(cohere::EMBED_ENGLISH_V3, None);
     search_model.wire = search_model.wire.with_input_type("search_query");
-    let embeddings = EmbeddingsBuilder::new(document_model)
-        .documents(sample_documents())?
-        .build()
+    let embeddings = EmbeddingBatch::new(sample_documents())?
+        .embed(document_model)
         .await?;
-
-    let vector_store =
-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone());
+    let index = InMemoryVectorStore::from_documents_with_id_f(embeddings, |doc| doc.id.clone())
+        .index(search_model);
 
     let query = "Which instrument is found in the Nebulon Mountain Ranges?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
-    let index = vector_store.index(search_model);
     let results = index.top_n::<WordDefinition>(req).await?;
 
     print_matches(&results);

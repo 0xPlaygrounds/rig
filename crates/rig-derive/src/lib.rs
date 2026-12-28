@@ -8,6 +8,17 @@ mod embed;
 mod resolve;
 mod tool;
 
+/// Keep the literal's span and suffix for the caller's diagnostics.
+fn string_literal(expr: &syn::Expr) -> Option<&syn::LitStr> {
+    match expr {
+        syn::Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Str(text),
+            ..
+        }) => Some(text),
+        _ => None,
+    }
+}
+
 /// Derives `rig_core::embeddings::Embed` using fields marked with `#[embed]`.
 ///
 /// ```
@@ -86,7 +97,7 @@ pub fn rig_tool(args: TokenStream, input: TokenStream) -> TokenStream {
     let args = parse_macro_input!(args as tool::args::MacroArgs);
     let input_fn = parse_macro_input!(input as syn::ItemFn);
 
-    tool::expand::expand_rig_tool(&args, &input_fn)
+    tool::expand::expand_rig_tool(args, input_fn)
         .unwrap_or_else(syn::Error::into_compile_error)
         .into()
 }

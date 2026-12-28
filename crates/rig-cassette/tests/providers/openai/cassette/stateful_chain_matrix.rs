@@ -32,6 +32,8 @@ fn lookup_tool() -> ToolDefinition {
             "required": ["record"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -76,11 +78,7 @@ fn answer(call: &ToolCall) -> Message {
     }
 }
 
-/// Resource paths (`responses/<id>`, `files/<id>`) a chain created, in
-/// creation order.
-type Created = Arc<Mutex<Vec<String>>>;
-
-fn created(resources: &Created, path: String) {
+fn created(resources: &Arc<Mutex<Vec<String>>>, path: String) {
     resources
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -91,7 +89,11 @@ fn created(resources: &Created, path: String) {
 /// session, whether it passed or panicked, so cleanup is part of the fixture
 /// and nothing a recording created outlives it. Every delete is attempted;
 /// failures are reported after the body's own panic, which is never hidden.
-async fn cleaned<F: Future<Output = ()>>(client: &OpenAiCassette, resources: &Created, body: F) {
+async fn cleaned<F: Future<Output = ()>>(
+    client: &OpenAiCassette,
+    resources: &Arc<Mutex<Vec<String>>>,
+    body: F,
+) {
     let outcome = AssertUnwindSafe(body).catch_unwind().await;
     // A body that panicked holding the lock still names what it created.
     let paths = resources
@@ -170,7 +172,7 @@ async fn stored_chain_with_tool_call() {
     with_openai_cassette(
         "stateful_chain_matrix/stored_chain_with_tool_call",
         |client| async move {
-            let resources = Created::default();
+            let resources = Arc::new(Mutex::new(Vec::new()));
             cleaned(&client, &resources, async {
                 let model = client.openai.responses(MODEL);
                 let stored = |request: CompletionRequest, previous: Option<&str>| {
@@ -267,7 +269,7 @@ async fn stored_chain_with_tool_call() {
 async fn file_id_chain() {
     const SCENARIO: &str = "stateful_chain_matrix/file_id_chain";
     with_openai_cassette("stateful_chain_matrix/file_id_chain", |client| async move {
-        let resources = Created::default();
+        let resources = Arc::new(Mutex::new(Vec::new()));
         cleaned(&client, &resources, async {
             let config = &client.openai.config;
             let bytes = std::fs::read(crate::support::PDF_FIXTURE_PATH).expect("fixture PDF");

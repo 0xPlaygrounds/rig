@@ -305,7 +305,7 @@ fn a_streams_cut_last_event_still_reaches_the_ledger() {
     .expect("a creating request");
     ledger.push(b"data: {\"type\":\"response.in_progress\"}\n\n");
     ledger.push(b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\"}}");
-    ledger.finish(&[]);
+    ledger.finish(|| panic!("a framed reply should not join the whole body"));
 
     let outstanding = outstanding(&dir.path().join(LEDGER_FILE));
     assert_eq!(outstanding.len(), 1);
@@ -341,5 +341,43 @@ fn a_json_lines_record_reaches_the_ledger_as_it_arrives() {
     let outstanding = outstanding(&dir.path().join(LEDGER_FILE));
     assert_eq!(outstanding.len(), 1);
     assert_eq!(outstanding[0].id, "resp_line");
-    ledger.finish(&[]);
+    ledger.finish(|| panic!("a framed reply should not join the whole body"));
+}
+
+#[test]
+fn outstanding_tracks_reused_delete_url_chronologically() {
+    let dir = assert_fs::TempDir::new().expect("ledger directory");
+    let path = dir.path().join(LEDGER_FILE);
+    let url = "https://api.example.test/v1/resources/shared".to_owned();
+    let created = || {
+        LedgerEntry::Created(CreatedResource {
+            provider: "example".into(),
+            scenario: "ledger/reuse".into(),
+            kind: ResourceKind::File,
+            id: "shared".into(),
+            delete_url: url.clone(),
+        })
+    };
+    append(
+        &path,
+        &[
+            created(),
+            LedgerEntry::Cleanup {
+                delete_url: url.clone(),
+                outcome: CleanupOutcome::Deleted,
+                status: Some(200),
+            },
+            created(),
+        ],
+    );
+    let live = outstanding(&path);
+    assert_eq!(
+        live.len(),
+        1,
+        "re-created resource after cleanup must remain outstanding"
+    );
+    assert_eq!(
+        live.first().map(|r| r.delete_url.as_str()),
+        Some(url.as_str())
+    );
 }

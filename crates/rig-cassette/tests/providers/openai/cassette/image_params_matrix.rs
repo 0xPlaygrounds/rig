@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 
 use super::super::support::with_openai_cassette;
 use crate::cassettes;
-use rig::image_generation::ImageGenerationRequestBuilder;
+use rig::image_generation::ImageGenerationRequest;
 
 /// The cheapest currently served image model.
 const UNLISTED_MODEL: &str = "gpt-image-1-mini";
@@ -50,12 +50,7 @@ async fn retired_model_reaches_model_validation() {
             let model = client.openai.image_generation(openai::DALL_E_3);
 
             let error = model
-                .call(
-                    ImageGenerationRequestBuilder::new(PROMPT)
-                        .width(SIDE)
-                        .height(SIDE)
-                        .build(),
-                )
+                .call(ImageGenerationRequest::new(PROMPT).width(SIDE).height(SIDE))
                 .await
                 .expect_err("dall-e-3 is retired");
 
@@ -86,11 +81,10 @@ async fn additional_params_quality_reaches_the_api() {
 
             let response = model
                 .call(
-                    ImageGenerationRequestBuilder::new(PROMPT)
+                    ImageGenerationRequest::new(PROMPT)
                         .width(SIDE)
                         .height(SIDE)
-                        .additional_params(json!({ "quality": "low", "background": "opaque" }))
-                        .build(),
+                        .additional_params(json!({ "quality": "low", "background": "opaque" })),
                 )
                 .await
                 .expect("generation with caller parameters");
@@ -115,11 +109,10 @@ async fn additional_params_output_format_reaches_the_api() {
 
             let response = model
                 .call(
-                    ImageGenerationRequestBuilder::new(PROMPT)
+                    ImageGenerationRequest::new(PROMPT)
                         .width(SIDE)
                         .height(SIDE)
-                        .additional_params(json!({ "quality": "low", "output_format": "jpeg" }))
-                        .build(),
+                        .additional_params(json!({ "quality": "low", "output_format": "jpeg" })),
                 )
                 .await
                 .expect("generation with caller parameters");
@@ -148,11 +141,10 @@ async fn additional_params_invalid_background_is_rejected() {
 
             let error = model
                 .call(
-                    ImageGenerationRequestBuilder::new(PROMPT)
+                    ImageGenerationRequest::new(PROMPT)
                         .width(SIDE)
                         .height(SIDE)
-                        .additional_params(json!({ "background": "rig-invalid" }))
-                        .build(),
+                        .additional_params(json!({ "background": "rig-invalid" })),
                 )
                 .await
                 .expect_err("an invalid caller parameter must be rejected by OpenAI");
@@ -177,11 +169,10 @@ async fn additional_params_invalid_output_format_is_rejected() {
 
             let error = model
                 .call(
-                    ImageGenerationRequestBuilder::new(PROMPT)
+                    ImageGenerationRequest::new(PROMPT)
                         .width(SIDE)
                         .height(SIDE)
-                        .additional_params(json!({ "output_format": "rig-invalid" }))
-                        .build(),
+                        .additional_params(json!({ "output_format": "rig-invalid" })),
                 )
                 .await
                 .expect_err("rejected parameter");
@@ -208,11 +199,10 @@ async fn caller_can_reinstate_response_format() {
 
             let error = model
                 .call(
-                    ImageGenerationRequestBuilder::new(PROMPT)
+                    ImageGenerationRequest::new(PROMPT)
                         .width(SIDE)
                         .height(SIDE)
-                        .additional_params(json!({ "response_format": "b64_json" }))
-                        .build(),
+                        .additional_params(json!({ "response_format": "b64_json" })),
                 )
                 .await
                 .expect_err("OpenAI rejects the reinstated field, which proves it was sent");

@@ -3,119 +3,75 @@
 //! per anchor. The layout and tensor names follow Candle's YOLOv8 example
 //! (MIT or Apache-2.0), so its safetensors checkpoints load unchanged.
 
-use candle_core::{D, DType, IndexOp, Module, Result, Tensor};
+use candle_core::{IndexOp, Module, Result, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, VarBuilder, batch_norm, conv2d, conv2d_no_bias};
 
-/// Depth, width and ratio multiples of one YOLOv8 size.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Multiples {
-    depth: f64,
-    width: f64,
-    ratio: f64,
+use super::{BodyPart, KEYPOINT_VALUES};
+
+/// First and last channel counts and bottlenecks per short block.
+/// Intermediate widths double, and long blocks repeat twice.
+pub(super) struct Multiples {
+    pub(super) stem: usize,
+    top: usize,
+    repeats: usize,
 }
 
 impl Multiples {
-    pub(crate) const N: Self = Self::new(0.33, 0.25, 2.0);
-    pub(crate) const S: Self = Self::new(0.33, 0.50, 2.0);
-    pub(crate) const M: Self = Self::new(0.67, 0.75, 1.5);
-    pub(crate) const L: Self = Self::new(1.00, 1.00, 1.0);
-    pub(crate) const X: Self = Self::new(1.00, 1.25, 1.0);
+    pub(super) const N: Self = Self::new(16, 256, 1);
+    pub(super) const S: Self = Self::new(32, 512, 1);
+    pub(super) const M: Self = Self::new(48, 576, 2);
+    pub(super) const L: Self = Self::new(64, 512, 3);
+    pub(super) const X: Self = Self::new(80, 640, 3);
 
-    const fn new(depth: f64, width: f64, ratio: f64) -> Self {
-        Self {
-            depth,
-            width,
-            ratio,
-        }
-    }
-
-    /// Channels scaled by the width multiple.
-    fn channels(&self, base: f64) -> usize {
-        (base * self.width) as usize
-    }
-
-    /// Repeats scaled by the depth multiple.
-    fn repeats(&self, base: f64) -> usize {
-        (base * self.depth).round() as usize
-    }
-
-    /// The channels of the three feature maps the head reads.
-    fn filters(&self) -> (usize, usize, usize) {
-        (
-            self.channels(256.),
-            self.channels(512.),
-            self.channels(512. * self.ratio),
-        )
+    const fn new(stem: usize, top: usize, repeats: usize) -> Self {
+        Self { stem, top, repeats }
     }
 }
 
 /// A convolution with its batch norm folded in, then SiLU.
-#[derive(Debug)]
-struct ConvBlock {
-    conv: Conv2d,
-}
+struct ConvBlock(Conv2d);
 
-impl ConvBlock {
-    fn load(vb: VarBuilder, c1: usize, c2: usize, k: usize, stride: usize) -> Result<Self> {
-        let cfg = Conv2dConfig {
-            padding: k / 2,
-            stride,
-            ..Default::default()
-        };
-        let bn = batch_norm(c2, 1e-3, vb.pp("bn"))?;
-        let conv = conv2d_no_bias(c1, c2, k, cfg, vb.pp("conv"))?.absorb_bn(&bn)?;
-        Ok(Self { conv })
-    }
+fn block(vb: VarBuilder, c1: usize, c2: usize, k: usize, stride: usize) -> Result<ConvBlock> {
+    let cfg = Conv2dConfig {
+        padding: k / 2,
+        stride,
+        ..Default::default()
+    };
+    let bn = batch_norm(c2, 1e-3, vb.pp("bn"))?;
+    let conv = conv2d_no_bias(c1, c2, k, cfg, vb.pp("conv"))?.absorb_bn(&bn)?;
+    Ok(ConvBlock(conv))
 }
 
 impl Module for ConvBlock {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        candle_nn::ops::silu(&self.conv.forward(xs)?)
-    }
-}
-
-#[derive(Debug)]
-struct Bottleneck {
-    cv1: ConvBlock,
-    cv2: ConvBlock,
-    residual: bool,
-}
-
-impl Bottleneck {
-    fn load(vb: VarBuilder, c1: usize, c2: usize, shortcut: bool) -> Result<Self> {
-        Ok(Self {
-            cv1: ConvBlock::load(vb.pp("cv1"), c1, c2, 3, 1)?,
-            cv2: ConvBlock::load(vb.pp("cv2"), c2, c2, 3, 1)?,
-            residual: c1 == c2 && shortcut,
-        })
-    }
-}
-
-impl Module for Bottleneck {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let ys = self.cv2.forward(&self.cv1.forward(xs)?)?;
-        if self.residual { xs + ys } else { Ok(ys) }
+        candle_nn::ops::silu(&self.0.forward(xs)?)
     }
 }
 
 /// Cross-stage partial block with two convolutions.
-#[derive(Debug)]
 struct C2f {
     cv1: ConvBlock,
     cv2: ConvBlock,
-    bottleneck: Vec<Bottleneck>,
+    bottlenecks: Vec<[ConvBlock; 2]>,
+    residual: bool,
 }
 
 impl C2f {
-    fn load(vb: VarBuilder, c1: usize, c2: usize, n: usize, shortcut: bool) -> Result<Self> {
+    fn load(vb: VarBuilder, c1: usize, c2: usize, n: usize, residual: bool) -> Result<Self> {
         let c = c2 / 2;
-        let bottleneck = (0..n)
-            .map(|index| Bottleneck::load(vb.pp(format!("bottleneck.{index}")), c, c, shortcut))
-            .collect::<Result<_>>()?;
+        let mut bottlenecks = Vec::with_capacity(n);
+        for index in 0..n {
+            let layer = vb.pp(format!("bottleneck.{index}"));
+            bottlenecks.push([
+                block(layer.pp("cv1"), c, c, 3, 1)?,
+                block(layer.pp("cv2"), c, c, 3, 1)?,
+            ]);
+        }
         Ok(Self {
-            cv1: ConvBlock::load(vb.pp("cv1"), c1, 2 * c, 1, 1)?,
-            cv2: ConvBlock::load(vb.pp("cv2"), (2 + n) * c, c2, 1, 1)?,
-            bottleneck,
+            cv1: block(vb.pp("cv1"), c1, 2 * c, 1, 1)?,
+            cv2: block(vb.pp("cv2"), (2 + n) * c, c2, 1, 1)?,
+            bottlenecks,
+            residual,
         })
     }
 }
@@ -123,202 +79,134 @@ impl C2f {
 impl Module for C2f {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         let mut ys = self.cv1.forward(xs)?.chunk(2, 1)?;
-        let mut last = ys
-            .last()
-            .cloned()
-            .ok_or_else(|| candle_core::Error::Msg("C2f split produced no chunk".into()))?;
-        for bottleneck in &self.bottleneck {
-            last = bottleneck.forward(&last)?;
-            ys.push(last.clone());
+        for [first, second] in &self.bottlenecks {
+            let last = ys
+                .last()
+                .ok_or_else(|| candle_core::Error::Msg("C2f split produced no chunk".into()))?;
+            let output = second.forward(&first.forward(last)?)?;
+            let next = if self.residual {
+                (last + output)?
+            } else {
+                output
+            };
+            ys.push(next);
         }
         self.cv2.forward(&Tensor::cat(&ys, 1)?)
     }
 }
 
-/// Spatial pyramid pooling, fast: three chained max pools.
-#[derive(Debug)]
-struct Sppf {
-    cv1: ConvBlock,
-    cv2: ConvBlock,
-    k: usize,
+/// Each backbone stage halves the spatial resolution before its residual block.
+struct Stage {
+    down: ConvBlock,
+    body: C2f,
 }
 
-impl Sppf {
-    fn load(vb: VarBuilder, c1: usize, c2: usize, k: usize) -> Result<Self> {
-        let c = c1 / 2;
-        Ok(Self {
-            cv1: ConvBlock::load(vb.pp("cv1"), c1, c, 1, 1)?,
-            cv2: ConvBlock::load(vb.pp("cv2"), c * 4, c2, 1, 1)?,
-            k,
-        })
-    }
-
-    fn pool(&self, xs: &Tensor) -> Result<Tensor> {
-        let pad = self.k / 2;
-        xs.pad_with_zeros(2, pad, pad)?
-            .pad_with_zeros(3, pad, pad)?
-            .max_pool2d_with_stride(self.k, 1)
-    }
-}
-
-impl Module for Sppf {
+impl Stage {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let xs = self.cv1.forward(xs)?;
-        let xs2 = self.pool(&xs)?;
-        let xs3 = self.pool(&xs2)?;
-        let xs4 = self.pool(&xs3)?;
-        self.cv2.forward(&Tensor::cat(&[&xs, &xs2, &xs3, &xs4], 1)?)
+        self.body.forward(&self.down.forward(xs)?)
     }
 }
 
-/// Distribution focal loss decoding: the expected box side from 16 bins.
-#[derive(Debug)]
-struct Dfl {
-    conv: Conv2d,
-    bins: usize,
+pub(super) struct YoloV8Pose {
+    stem: [ConvBlock; 2],
+    initial: C2f,
+    stages: [Stage; 3],
+    pool: [ConvBlock; 2],
+    up: [C2f; 2],
+    down: [(ConvBlock, C2f); 2],
+    head: PoseHead,
 }
 
-impl Dfl {
-    fn load(vb: VarBuilder, bins: usize) -> Result<Self> {
-        let conv = conv2d_no_bias(bins, 1, 1, Default::default(), vb.pp("conv"))?;
-        Ok(Self { conv, bins })
-    }
-}
-
-impl Module for Dfl {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (batch, _channels, anchors) = xs.dims3()?;
-        let xs = xs
-            .reshape((batch, 4, self.bins, anchors))?
-            .transpose(2, 1)?;
-        let xs = candle_nn::ops::softmax(&xs, 1)?;
-        self.conv.forward(&xs)?.reshape((batch, 4, anchors))
-    }
-}
-
-#[derive(Debug)]
-struct DarkNet {
-    b1: [ConvBlock; 2],
-    b2_0: C2f,
-    b2_1: ConvBlock,
-    b2_2: C2f,
-    b3_0: ConvBlock,
-    b3_1: C2f,
-    b4_0: ConvBlock,
-    b4_1: C2f,
-    b5: Sppf,
-}
-
-impl DarkNet {
-    fn load(vb: VarBuilder, m: Multiples) -> Result<Self> {
-        let c = |base| m.channels(base);
-        let top = c(512. * m.ratio);
+impl YoloV8Pose {
+    pub(super) fn load(vb: VarBuilder, m: Multiples) -> Result<Self> {
+        let Multiples { stem, top, repeats } = m;
+        let (base, fine, mid) = (2 * stem, 4 * stem, 8 * stem);
+        let net = vb.pp("net");
+        let stage = |down: &str, body: &str, input, output, n| -> Result<Stage> {
+            Ok(Stage {
+                down: block(net.pp(down), input, output, 3, 2)?,
+                body: C2f::load(net.pp(body), output, output, n, true)?,
+            })
+        };
+        let fpn = vb.pp("fpn");
+        let merge =
+            |name: &str, input, output| C2f::load(fpn.pp(name), input, output, repeats, false);
         Ok(Self {
-            b1: [
-                ConvBlock::load(vb.pp("b1.0"), 3, c(64.), 3, 2)?,
-                ConvBlock::load(vb.pp("b1.1"), c(64.), c(128.), 3, 2)?,
+            stem: [
+                block(net.pp("b1.0"), 3, stem, 3, 2)?,
+                block(net.pp("b1.1"), stem, base, 3, 2)?,
             ],
-            b2_0: C2f::load(vb.pp("b2.0"), c(128.), c(128.), m.repeats(3.), true)?,
-            b2_1: ConvBlock::load(vb.pp("b2.1"), c(128.), c(256.), 3, 2)?,
-            b2_2: C2f::load(vb.pp("b2.2"), c(256.), c(256.), m.repeats(6.), true)?,
-            b3_0: ConvBlock::load(vb.pp("b3.0"), c(256.), c(512.), 3, 2)?,
-            b3_1: C2f::load(vb.pp("b3.1"), c(512.), c(512.), m.repeats(6.), true)?,
-            b4_0: ConvBlock::load(vb.pp("b4.0"), c(512.), top, 3, 2)?,
-            b4_1: C2f::load(vb.pp("b4.1"), top, top, m.repeats(3.), true)?,
-            b5: Sppf::load(vb.pp("b5.0"), top, top, 5)?,
+            initial: C2f::load(net.pp("b2.0"), base, base, repeats, true)?,
+            stages: [
+                stage("b2.1", "b2.2", base, fine, 2 * repeats)?,
+                stage("b3.0", "b3.1", fine, mid, 2 * repeats)?,
+                stage("b4.0", "b4.1", mid, top, repeats)?,
+            ],
+            pool: [
+                block(net.pp("b5.0.cv1"), top, top / 2, 1, 1)?,
+                block(net.pp("b5.0.cv2"), top * 2, top, 1, 1)?,
+            ],
+            up: [merge("n1", top + mid, mid)?, merge("n2", mid + fine, fine)?],
+            down: [
+                (
+                    block(fpn.pp("n3"), fine, fine, 3, 2)?,
+                    merge("n4", fine + mid, mid)?,
+                ),
+                (
+                    block(fpn.pp("n5"), mid, mid, 3, 2)?,
+                    merge("n6", mid + top, top)?,
+                ),
+            ],
+            head: PoseHead::load(vb.pp("head"), [fine, mid, top])?,
         })
     }
 
-    fn forward(&self, xs: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
-        let [b1_0, b1_1] = &self.b1;
-        let x1 = b1_1.forward(&b1_0.forward(xs)?)?;
-        let x2 = self
-            .b2_2
-            .forward(&self.b2_1.forward(&self.b2_0.forward(&x1)?)?)?;
-        let x3 = self.b3_1.forward(&self.b3_0.forward(&x2)?)?;
-        let x4 = self.b4_1.forward(&self.b4_0.forward(&x3)?)?;
-        Ok((x2, x3, self.b5.forward(&x4)?))
+    /// Spatial pyramid pooling with three chained 5x5 max pools.
+    fn pool(&self, xs: &Tensor) -> Result<Tensor> {
+        let [reduce, fuse] = &self.pool;
+        let pool = |xs: &Tensor| {
+            xs.pad_with_zeros(2, 2, 2)?
+                .pad_with_zeros(3, 2, 2)?
+                .max_pool2d_with_stride(5, 1)
+        };
+        let xs = reduce.forward(xs)?;
+        let x2 = pool(&xs)?;
+        let x3 = pool(&x2)?;
+        let x4 = pool(&x3)?;
+        fuse.forward(&Tensor::cat(&[xs, x2, x3, x4], 1)?)
     }
 }
 
-#[derive(Debug)]
-struct Neck {
-    n1: C2f,
-    n2: C2f,
-    n3: ConvBlock,
-    n4: C2f,
-    n5: ConvBlock,
-    n6: C2f,
-}
+impl Module for YoloV8Pose {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
+        let [first, second] = &self.stem;
+        let [fine, mid, coarse] = &self.stages;
+        let p3 = {
+            let base = self
+                .initial
+                .forward(&second.forward(&first.forward(xs)?)?)?;
+            fine.forward(&base)?
+        };
+        let p4 = mid.forward(&p3)?;
+        let p5 = self.pool(&coarse.forward(&p4)?)?;
 
-impl Neck {
-    fn load(vb: VarBuilder, m: Multiples) -> Result<Self> {
-        let c = |base| m.channels(base);
-        let n = m.repeats(3.);
-        Ok(Self {
-            n1: C2f::load(vb.pp("n1"), c(512. * (1. + m.ratio)), c(512.), n, false)?,
-            n2: C2f::load(vb.pp("n2"), c(768.), c(256.), n, false)?,
-            n3: ConvBlock::load(vb.pp("n3"), c(256.), c(256.), 3, 2)?,
-            n4: C2f::load(vb.pp("n4"), c(768.), c(512.), n, false)?,
-            n5: ConvBlock::load(vb.pp("n5"), c(512.), c(512.), 3, 2)?,
-            n6: C2f::load(
-                vb.pp("n6"),
-                c(512. * (1. + m.ratio)),
-                c(512. * m.ratio),
-                n,
-                false,
-            )?,
-        })
-    }
-
-    fn forward(&self, p3: &Tensor, p4: &Tensor, p5: &Tensor) -> Result<[Tensor; 3]> {
-        let x = self.n1.forward(&Tensor::cat(&[&upsample(p5)?, p4], 1)?)?;
-        let head_1 = self.n2.forward(&Tensor::cat(&[&upsample(&x)?, p3], 1)?)?;
-        let head_2 = self
-            .n4
-            .forward(&Tensor::cat(&[&self.n3.forward(&head_1)?, &x], 1)?)?;
-        let head_3 = self
-            .n6
-            .forward(&Tensor::cat(&[&self.n5.forward(&head_2)?, p5], 1)?)?;
-        Ok([head_1, head_2, head_3])
+        let [up4, up3] = &self.up;
+        let [(down4, fuse4), (down5, fuse5)] = &self.down;
+        let x = up4.forward(&Tensor::cat(&[upsample(&p5)?, p4], 1)?)?;
+        let h3 = up3.forward(&Tensor::cat(&[upsample(&x)?, p3], 1)?)?;
+        let h4 = fuse4.forward(&Tensor::cat(&[down4.forward(&h3)?, x], 1)?)?;
+        let h5 = fuse5.forward(&Tensor::cat(&[down5.forward(&h4)?, p5], 1)?)?;
+        self.head.forward(&[h3, h4, h5])
     }
 }
 
-/// Nearest-neighbour upsampling by two.
 fn upsample(xs: &Tensor) -> Result<Tensor> {
-    let (_batch, _channels, h, w) = xs.dims4()?;
+    let (_, _, h, w) = xs.dims4()?;
     xs.upsample_nearest2d(2 * h, 2 * w)
 }
 
-/// Two convolution blocks and a plain 1x1 convolution: one branch of a head
-/// at one scale.
-#[derive(Debug)]
+/// Two convolution blocks and a plain 1x1 convolution at one scale.
 struct Branch(ConvBlock, ConvBlock, Conv2d);
-
-impl Branch {
-    fn load(vb: VarBuilder, filter: usize, hidden: usize, out: usize) -> Result<Self> {
-        Ok(Self(
-            ConvBlock::load(vb.pp("0"), filter, hidden, 3, 1)?,
-            ConvBlock::load(vb.pp("1"), hidden, hidden, 3, 1)?,
-            conv2d(hidden, out, 1, Default::default(), vb.pp("2"))?,
-        ))
-    }
-
-    /// One branch per feature map, named `<name>.0` to `<name>.2`.
-    fn load_scales(
-        vb: &VarBuilder,
-        name: &str,
-        filters: (usize, usize, usize),
-        hidden: usize,
-        out: usize,
-    ) -> Result<[Self; 3]> {
-        Ok([
-            Self::load(vb.pp(format!("{name}.0")), filters.0, hidden, out)?,
-            Self::load(vb.pp(format!("{name}.1")), filters.1, hidden, out)?,
-            Self::load(vb.pp(format!("{name}.2")), filters.2, hidden, out)?,
-        ])
-    }
-}
 
 impl Module for Branch {
     fn forward(&self, xs: &Tensor) -> Result<Tensor> {
@@ -326,113 +214,91 @@ impl Module for Branch {
     }
 }
 
-/// Strides of the three feature maps.
-const STRIDES: [usize; 3] = [8, 16, 32];
-
 /// Box distribution bins per side.
 const BINS: usize = 16;
 
-/// Predicts a box, a class score and the keypoints per anchor, in input
-/// pixels.
-#[derive(Debug)]
 struct PoseHead {
-    dfl: Dfl,
+    dfl: Conv2d,
     boxes: [Branch; 3],
-    classes: [Branch; 3],
+    scores: [Branch; 3],
     keypoints: [Branch; 3],
-    classes_count: usize,
-    kpt: (usize, usize),
 }
 
 impl PoseHead {
-    fn load(
-        vb: VarBuilder,
-        classes_count: usize,
-        kpt: (usize, usize),
-        filters: (usize, usize, usize),
-    ) -> Result<Self> {
-        let nk = kpt.0 * kpt.1;
+    fn load(vb: VarBuilder, [fine, mid, top]: [usize; 3]) -> Result<Self> {
+        let scales = |name: &str, hidden, out| -> Result<[Branch; 3]> {
+            let branch = |index: usize, input| -> Result<Branch> {
+                let layer = vb.pp(format!("{name}.{index}"));
+                Ok(Branch(
+                    block(layer.pp("0"), input, hidden, 3, 1)?,
+                    block(layer.pp("1"), hidden, hidden, 3, 1)?,
+                    conv2d(hidden, out, 1, Default::default(), layer.pp("2"))?,
+                ))
+            };
+            Ok([branch(0, fine)?, branch(1, mid)?, branch(2, top)?])
+        };
         Ok(Self {
-            dfl: Dfl::load(vb.pp("dfl"), BINS)?,
-            boxes: Branch::load_scales(
-                &vb,
-                "cv2",
-                filters,
-                usize::max(filters.0 / 4, BINS * 4),
-                4 * BINS,
-            )?,
-            classes: Branch::load_scales(
-                &vb,
-                "cv3",
-                filters,
-                usize::max(filters.0, classes_count),
-                classes_count,
-            )?,
-            keypoints: Branch::load_scales(&vb, "cv4", filters, usize::max(filters.0 / 4, nk), nk)?,
-            classes_count,
-            kpt,
+            dfl: conv2d_no_bias(BINS, 1, 1, Default::default(), vb.pp("dfl.conv"))?,
+            boxes: scales("cv2", (fine / 4).max(4 * BINS), 4 * BINS)?,
+            scores: scales("cv3", fine, 1)?,
+            keypoints: scales("cv4", (fine / 4).max(KEYPOINT_VALUES), KEYPOINT_VALUES)?,
         })
     }
 
-    /// `(batch, 4 + classes + keypoints * 3, anchors)`: box centre and size,
-    /// class scores, then each keypoint's x, y and visibility.
+    /// `(batch, 4 + 1 + keypoints * 3, anchors)`: box centre and size,
+    /// person score, then each keypoint's x, y and visibility.
     fn forward(&self, features: &[Tensor; 3]) -> Result<Tensor> {
-        let per_anchor = 4 * BINS + self.classes_count;
-        let mut detections = Vec::with_capacity(3);
-        let mut keypoints = Vec::with_capacity(3);
-        let mut anchors = Vec::with_capacity(3);
-        let mut strides = Vec::with_capacity(3);
-        for ((((xs, boxes), classes), kpts), stride) in features
-            .iter()
-            .zip(&self.boxes)
-            .zip(&self.classes)
-            .zip(&self.keypoints)
-            .zip(STRIDES)
-        {
-            let (batch, _, h, w) = xs.dims4()?;
-            let detection = Tensor::cat(&[boxes.forward(xs)?, classes.forward(xs)?], 1)?;
-            detections.push(detection.reshape((batch, per_anchor, h * w))?);
-            keypoints.push(
-                kpts.forward(xs)?
-                    .reshape((batch, self.kpt.0 * self.kpt.1, h * w))?,
-            );
-            let (points, scale) = anchor_grid(xs, stride)?;
-            anchors.push(points);
-            strides.push(scale);
-        }
-        // Anchor centres `(1, 2, anchors)` and their strides `(1, anchors)`.
-        let anchors = Tensor::cat(&anchors, 0)?.t()?.unsqueeze(0)?;
-        let strides = Tensor::cat(&strides, 0)?.unsqueeze(0)?;
+        let (anchors, strides) = anchor_grid(features)?;
+        let predict = |branches: &[Branch; 3]| {
+            let mut outputs = Vec::with_capacity(3);
+            for (xs, branch) in features.iter().zip(branches) {
+                outputs.push(branch.forward(xs)?.flatten(2, 3)?);
+            }
+            Tensor::cat(&outputs, 2)
+        };
 
-        let detection = Tensor::cat(&detections, 2)?;
-        let distances = self.dfl.forward(&detection.i((.., ..4 * BINS))?)?;
-        let boxes = distance_to_box(&distances, &anchors)?.broadcast_mul(&strides.unsqueeze(1)?)?;
-        let scores = candle_nn::ops::sigmoid(&detection.i((.., 4 * BINS..))?)?;
+        // Each box side is the expectation of a distribution over BINS distances.
+        let distances = {
+            let logits = predict(&self.boxes)?;
+            let (batch, _, count) = logits.dims3()?;
+            let logits = logits.reshape((batch, 4, BINS, count))?.transpose(2, 1)?;
+            let weights = candle_nn::ops::softmax(&logits, 1)?;
+            self.dfl.forward(&weights)?.reshape((batch, 4, count))?
+        };
+        let boxes = distance_to_box(&distances, &anchors)?.broadcast_mul(&strides)?;
+        let scores = candle_nn::ops::sigmoid(&predict(&self.scores)?)?;
 
-        let keypoints = Tensor::cat(&keypoints, D::Minus1)?;
+        let keypoints = predict(&self.keypoints)?;
         let (batch, _, count) = keypoints.dims3()?;
-        let keypoints = keypoints.reshape((batch, self.kpt.0, self.kpt.1, count))?;
+        let keypoints = keypoints.reshape((batch, BodyPart::ALL.len(), 3, count))?;
         let positions =
             ((keypoints.i((.., .., 0..2))? * 2.)?.broadcast_add(&anchors.unsqueeze(1)?)? - 0.5)?
-                .broadcast_mul(&strides.unsqueeze(1)?.unsqueeze(1)?)?;
+                .broadcast_mul(&strides.unsqueeze(1)?)?;
         let visibility = candle_nn::ops::sigmoid(&keypoints.i((.., .., 2..3))?)?;
         let keypoints = Tensor::cat(&[positions, visibility], 2)?.flatten(1, 2)?;
         Tensor::cat(&[boxes, scores, keypoints], 1)
     }
 }
 
-/// The cell centres of one feature map, `(h * w, 2)`, and their stride,
-/// `(h * w)`.
-fn anchor_grid(xs: &Tensor, stride: usize) -> Result<(Tensor, Tensor)> {
-    let device = xs.device();
-    let (_, _, h, w) = xs.dims4()?;
-    let sx = (Tensor::arange(0, w as u32, device)?.to_dtype(DType::F32)? + 0.5)?;
-    let sy = (Tensor::arange(0, h as u32, device)?.to_dtype(DType::F32)? + 0.5)?;
-    let sx = sx.reshape((1, w))?.repeat((h, 1))?.flatten_all()?;
-    let sy = sy.reshape((h, 1))?.repeat((1, w))?.flatten_all()?;
-    let points = Tensor::stack(&[&sx, &sy], D::Minus1)?;
-    let scale = (Tensor::ones(h * w, DType::F32, device)? * stride as f64)?;
-    Ok((points, scale))
+/// Cell centres and strides in the same scale and row order as `predict`.
+/// Build the final CPU buffers directly instead of tiling three pairs of tensors.
+pub(super) fn anchor_grid(features: &[Tensor; 3]) -> Result<(Tensor, Tensor)> {
+    let [fine, mid, top] = features;
+    let shapes = [fine.dims4()?, mid.dims4()?, top.dims4()?];
+    let count = shapes.iter().map(|(_, _, h, w)| h * w).sum::<usize>();
+    let mut points = Vec::with_capacity(2 * count);
+    let mut strides = Vec::with_capacity(count);
+    for ((_, _, h, w), stride) in shapes.into_iter().zip([8_f32, 16., 32.]) {
+        for y in 0..h {
+            for x in 0..w {
+                points.extend([x as f32 + 0.5, y as f32 + 0.5]);
+                strides.push(stride);
+            }
+        }
+    }
+    let anchors = Tensor::from_vec(points, (1, count, 2), fine.device())?.transpose(1, 2)?;
+    let strides = Tensor::from_vec(strides, (1, 1, count), fine.device())?;
+    Ok((anchors, strides))
 }
 
 /// Left-top and right-bottom distances from each anchor to its box centre
@@ -445,30 +311,4 @@ fn distance_to_box(distance: &Tensor, anchors: &Tensor) -> Result<Tensor> {
     let centre = ((&x1y1 + &x2y2)? * 0.5)?;
     let size = (&x2y2 - &x1y1)?;
     Tensor::cat(&[centre, size], 1)
-}
-
-/// The whole pose network.
-#[derive(Debug)]
-pub(crate) struct YoloV8Pose {
-    net: DarkNet,
-    fpn: Neck,
-    head: PoseHead,
-}
-
-impl YoloV8Pose {
-    /// Load a `(keypoints, 3)` pose network of size `m` with one class.
-    pub(crate) fn load(vb: VarBuilder, m: Multiples, keypoints: usize) -> Result<Self> {
-        Ok(Self {
-            net: DarkNet::load(vb.pp("net"), m)?,
-            fpn: Neck::load(vb.pp("fpn"), m)?,
-            head: PoseHead::load(vb.pp("head"), 1, (keypoints, 3), m.filters())?,
-        })
-    }
-}
-
-impl Module for YoloV8Pose {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        let (p3, p4, p5) = self.net.forward(xs)?;
-        self.head.forward(&self.fpn.forward(&p3, &p4, &p5)?)
-    }
 }

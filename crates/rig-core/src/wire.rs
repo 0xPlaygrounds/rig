@@ -13,10 +13,13 @@
 //! assert_eq!(frame.as_str(), "response");
 //! ```
 
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 use crate::error::{EncodeError, ProviderError};
-use crate::http_client::MultipartForm;
+use crate::http_client::{MultipartForm, RequestBody};
+use crate::streaming::Item;
+use crate::telemetry::{GenAiOperation, SpanBuilder};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
 pub use crate::http_client::framing::{Framing, WireFrame};
@@ -26,6 +29,7 @@ pub mod document;
 pub(crate) mod secret;
 
 pub use citation::{SpanUnit, WireCitation, WireSpan};
+pub use document::Reader;
 pub use secret::Secret;
 
 /// The request a wire sends, and how its reply is framed.
@@ -49,6 +53,9 @@ pub struct Encoded {
     /// replays Responses bodies without it). A *wrong* content type is
     /// still rejected.
     pub relaxed_content_type: bool,
+    /// Whether non-success HTTP replies drop raw provider prose from the
+    /// surfaced error message after classifying the status and class.
+    pub scrub_error_body: bool,
 }
 
 impl Encoded {
@@ -59,6 +66,7 @@ impl Encoded {
             framing,
             request_id_header: None,
             relaxed_content_type: false,
+            scrub_error_body: false,
         }
     }
 
@@ -71,6 +79,13 @@ impl Encoded {
     /// Accept a streamed reply that names no content type.
     pub fn with_relaxed_content_type(mut self) -> Self {
         self.relaxed_content_type = true;
+        self
+    }
+
+    /// Drop raw provider prose from non-success HTTP error messages after
+    /// classifying status and failure class.
+    pub fn with_scrubbed_error_body(mut self) -> Self {
+        self.scrub_error_body = true;
         self
     }
 }
@@ -90,6 +105,13 @@ impl Body {
     /// An empty body, for a `GET`.
     pub fn empty() -> Self {
         Self::Bytes(Vec::new())
+    }
+
+    pub(crate) fn into_request(self) -> RequestBody {
+        match self {
+            Self::Bytes(bytes) => RequestBody::Bytes(bytes.into()),
+            Self::Multipart(form) => RequestBody::Multipart(form),
+        }
     }
 }
 
@@ -127,12 +149,22 @@ pub enum Mode {
     Streaming,
 }
 
+impl Mode {
+    pub(crate) fn framing(self, streaming: Framing) -> Framing {
+        match self {
+            Self::Unary => Framing::Whole,
+            Self::Streaming => streaming,
+        }
+    }
+}
+
 /// An operation: what goes in, what comes out event by event, what ends a
 /// reply, and how those fold into one response.
 ///
 /// Implemented once per operation, never per provider, so every provider of
 /// an operation is interchangeable behind a [`DynModel`](crate::DynModel).
-pub trait Operation: Sized + 'static {
+/// It is a unit marker, so what is generic over one derives its own traits.
+pub trait Operation: Copy + std::fmt::Debug + Default + PartialEq + 'static {
     /// The normalized request this operation accepts.
     type Request: WasmCompatSend + 'static;
     /// One decoded step of a reply.
@@ -167,6 +199,33 @@ pub trait Operation: Sized + 'static {
         let _ = wire;
         Ok(request)
     }
+
+    /// Clone `request` for a retry, hedge, stall resend, or fallback attempt.
+    /// Operations whose requests are `Clone` return `Some(request.clone())`.
+    fn clone_request(request: &Self::Request) -> Option<Self::Request> {
+        let _ = request;
+        None
+    }
+
+    /// Adapt a cloned request before dispatching it to a fallback model
+    /// described by `spec` (for example, fitting options to the fallback
+    /// model's capabilities). Leaves the request unchanged by default.
+    fn fit_for_fallback(request: &mut Self::Request, spec: Option<&crate::catalog::ModelSpec>) {
+        let _ = (request, spec);
+    }
+
+    /// Content-free structural telemetry metadata for `request`.
+    fn request_telemetry(request: &Self::Request) -> crate::telemetry::RequestTelemetry {
+        let _ = request;
+        crate::telemetry::RequestTelemetry::default()
+    }
+
+    /// Content-free structural telemetry metadata extracted from `state` once
+    /// an attempt settles.
+    fn response_telemetry(state: &State<Self>) -> crate::telemetry::ResponseTelemetry {
+        let _ = state;
+        crate::telemetry::ResponseTelemetry::default()
+    }
 }
 
 /// What a model keeps from preparing one request for the next
@@ -195,7 +254,11 @@ pub enum Assembled {}
 pub trait Emit<Op: Operation>: reply::Closing<Op> {}
 
 impl<Op: Operation> reply::Closing<Op> for Free {
-    fn close(_shared: &mut Shared<Op>) {}
+    fn close(
+        _state: &mut State<Op>,
+        _items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+    ) {
+    }
 }
 
 impl<Op: Operation> Emit<Op> for Free {}
@@ -207,6 +270,7 @@ pub struct Call<'a> {
     /// How the reply arrives.
     pub mode: Mode,
     pub(crate) span: tracing::Span,
+    reuse_span: Option<tracing::Span>,
 }
 
 impl<'a> Call<'a> {
@@ -216,7 +280,38 @@ impl<'a> Call<'a> {
             wire,
             mode,
             span: tracing::Span::none(),
+            reuse_span: None,
         }
+    }
+
+    /// A fold build reusing an existing call span (no duplicate GenAI tracing
+    /// span emitted), used for retries, hedges, fallbacks, and placeholder
+    /// state so whichever attempt commits still records response fields on the
+    /// one caller-visible span.
+    pub(crate) fn with_span(wire: &'a Descriptor<'a>, mode: Mode, span: tracing::Span) -> Self {
+        Self {
+            wire,
+            mode,
+            span: span.clone(),
+            reuse_span: Some(span),
+        }
+    }
+
+    /// Share one span with the fold. Secondary attempts reuse the caller's
+    /// span without building another or collecting request content again.
+    pub(crate) fn start_span<'m>(
+        &'m mut self,
+        model: &'m str,
+        default: GenAiOperation,
+        configure: impl FnOnce(SpanBuilder<'m>) -> SpanBuilder<'m>,
+    ) -> tracing::Span {
+        let operation = self.wire.telemetry.map_or(default, |op| op(self.mode));
+        debug_assert_eq!(operation.is_completion(), default.is_completion());
+        let span = self.reuse_span.clone().unwrap_or_else(|| {
+            configure(SpanBuilder::new(self.wire.name, model, operation)).build()
+        });
+        self.instrument(span.clone());
+        span
     }
 
     /// Run the call under `span`: a unary call sends under it and a stream
@@ -228,10 +323,10 @@ impl<'a> Call<'a> {
 
 /// One reply's state for an operation.
 ///
-/// Each event is [`absorb`](Self::absorb)ed as the consumer takes it, so
-/// the fold never runs ahead of what was delivered. The reply's end is what
-/// [`finish`](Self::finish) needs: without the provider's end there is no
-/// response.
+/// A [`Free`] operation absorbs each event in order, including when the
+/// caller drains the reply without reading individual events. The completion
+/// writer can take whole blocks when no partial response is needed.
+/// [`finish`](Self::finish) requires the provider's end.
 pub trait Fold<Op: Operation> {
     /// Absorb one event the consumer is about to see. An error fails the
     /// reply.
@@ -248,7 +343,7 @@ pub struct Reply {
     /// The provider descriptor name, for the response's `provider` field.
     pub provider: String,
     /// The reply's provider document (a completion's `raw`): the whole body
-    /// when it is one JSON document, else what the wire's reassembler
+    /// when it is one JSON document, else what the reply's reader
     /// rebuilt or a free-event decoder recorded, else `Null`.
     pub raw: serde_json::Value,
     /// The provider's transport request id from the reply headers.
@@ -270,7 +365,7 @@ pub enum Flow {
 #[derive(Debug)]
 pub struct Ended(());
 
-pub(crate) use reply::Shared;
+pub(crate) use reply::State;
 
 pub(crate) mod reply {
     use std::collections::VecDeque;
@@ -278,76 +373,188 @@ pub(crate) mod reply {
     use super::{Fold, Operation, ProviderError, Reply};
     use crate::streaming::Item;
 
-    /// One reply's items and end, shared by the driver that writes them and
-    /// the stream that takes them.
-    pub struct Shared<Op: Operation> {
+    /// One reply's fold and end, owned by the machine that reads the reply.
+    pub struct State<Op: Operation> {
         pub(crate) fold: Op::Fold,
-        pub(crate) items: VecDeque<Result<Item<Op::Event>, ProviderError>>,
         pub(crate) end: Option<Op::End>,
         /// The usage the provider reported before the end that no relay
         /// has forwarded yet.
         pub(crate) usage: Option<crate::completion::Usage>,
-        pub(crate) raw: Option<serde_json::Value>,
-        /// The response a relayed reply's origin already folded.
+        raw: Option<serde_json::Value>,
+        pub(crate) whole: bool,
+        /// A response already folded by the unary attempt or relay origin.
         pub(crate) response: Option<Op::Response>,
-        /// What the transport reported: the reply's request id, its whole
-        /// document and its request path.
+        /// The transport's request id, HTTP status and request path.
         pub(crate) request_id: Option<String>,
-        pub(crate) document: Option<serde_json::Value>,
+        pub(crate) status: Option<u16>,
         pub(crate) route: String,
+        /// What the steps reported for the log, until an item is next asked for.
+        pub(crate) notes: Vec<Note>,
+        /// When the caller began to wait for the item it waits for.
+        pub(crate) waiting_since: std::time::Duration,
     }
 
-    impl<Op: Operation> Shared<Op> {
+    /// What a step reports for the reply's log. A step only queues it: it
+    /// is logged under the call's span when the reply's items are next asked for.
+    pub enum Note {
+        /// The kind and size of a frame the wire does not model.
+        Unmodeled(String, usize),
+        Warn(&'static str),
+        /// A warning about the provider item at an index.
+        Item(&'static str, usize),
+        /// A citation of the item at an index that `provider` sent and the reply dropped.
+        Citation(&'static str, String, usize, Option<&'static str>),
+        /// A call's input passed the accumulation bound.
+        Overflow(String),
+        /// The provider named two calls with one id.
+        Renamed(crate::message::CallId),
+        /// A field of the call's span.
+        Record(&'static str, String),
+        /// The message of an error the provider sent in the reply's stream.
+        Failure(String),
+        /// `provider` ended the reply with a finish reason rig does not
+        /// know, and whether the request accepts one.
+        UnknownFinish(String, String, bool),
+    }
+
+    impl Note {
+        pub(crate) fn log(self) {
+            match self {
+                Self::Unmodeled(kind, payload_bytes) => {
+                    tracing::warn!(kind, payload_bytes, "skipping unmodeled wire payload");
+                }
+                Self::Warn(message) => tracing::warn!("{message}"),
+                Self::Item(message, index) => tracing::warn!(index, "{message}"),
+                Self::Citation(message, provider, index, None) => {
+                    tracing::warn!(provider, index, "{message}");
+                }
+                Self::Citation(message, provider, index, Some(reason)) => {
+                    tracing::warn!(provider, index, reason, "{message}");
+                }
+                Self::Overflow(tool) => tracing::warn!(
+                    tool,
+                    "streamed tool-call input exceeded the accumulation bound; truncating"
+                ),
+                Self::Renamed(id) => tracing::warn!(
+                    %id,
+                    "the provider named two tool calls with one id; renaming the second"
+                ),
+                Self::Record(field, value) => {
+                    tracing::Span::current().record(field, value);
+                }
+                Self::Failure(message) => {
+                    tracing::warn!(message, "provider returned a streaming error event");
+                }
+                Self::UnknownFinish(provider, reason, accepted) => tracing::warn!(
+                    provider,
+                    reason,
+                    accepted,
+                    "the provider ended the reply with an unknown finish reason"
+                ),
+            }
+        }
+    }
+
+    impl<Op: Operation> State<Op> {
         pub(crate) fn new(fold: Op::Fold) -> Self {
             Self {
                 fold,
-                items: VecDeque::new(),
                 end: None,
                 usage: None,
                 raw: None,
+                whole: false,
                 response: None,
                 request_id: None,
-                document: None,
+                status: None,
                 route: String::new(),
+                notes: Vec::new(),
+                waiting_since: std::time::Duration::ZERO,
             }
         }
 
-        /// Take the next item: an event is absorbed by the fold before it
-        /// leaves, and an error is stamped with the reply's request id.
-        pub(crate) fn take(&mut self) -> Option<Result<Item<Op::Event>, ProviderError>> {
-            Some(match self.items.pop_front()? {
-                Ok(Item::Event(event)) => self.fold.absorb(&event).map(|()| Item::Event(event)),
-                Ok(unknown) => Ok(unknown),
-                // An id an upstream constructor already attached wins: it
-                // saw the reply.
-                Err(error) => Err(error.with_provider_request_id(self.request_id.clone())),
-            })
+        /// A whole transport document outranks every decoder or reassembler write.
+        pub(crate) fn set_whole(&mut self, document: serde_json::Value) {
+            self.raw = Some(document);
+            self.whole = true;
+        }
+
+        pub(crate) fn record_raw(&mut self, document: serde_json::Value) {
+            if !self.whole {
+                self.raw = Some(document);
+            }
+        }
+
+        pub(crate) fn raw(&self) -> Option<&serde_json::Value> {
+            self.raw.as_ref()
+        }
+
+        /// Only errors from the queue inherit the request id, not failures of the fold.
+        pub(crate) fn deliver(
+            &mut self,
+            how: Disposition,
+            item: Result<Item<Op::Event>, ProviderError>,
+        ) -> Result<Option<Item<Op::Event>>, ProviderError> {
+            match item {
+                Ok(Item::Event(event)) => {
+                    <Op::Emit as Closing<Op>>::take(&mut self.fold, how, event)
+                        .map(|event| event.map(Item::Event))
+                }
+                Ok(unknown) => Ok(Some(unknown)),
+                Err(error) => Err(self.stamp(error)),
+            }
+        }
+
+        pub(crate) fn stamp(&self, error: ProviderError) -> ProviderError {
+            if error.provider_response().is_some_and(|r| r.is_scrubbed()) {
+                error
+            } else {
+                error.with_provider_request_id(self.request_id.clone())
+            }
+        }
+
+        /// Fold queued items in order, moving them unless a recording needs them.
+        pub(crate) fn drain(
+            &mut self,
+            items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+            mut record: Option<&mut Vec<Result<Item<Op::Event>, ProviderError>>>,
+        ) -> Result<(), ProviderError> {
+            self.notes.drain(..).for_each(Note::log);
+            // A rejected unary fold must not leave a visible suffix for attempt selection.
+            for item in items.drain(..) {
+                if let Some(record) = &mut record {
+                    record.extend(self.deliver(Disposition::Forward, item)?.map(Ok));
+                } else {
+                    drop(self.deliver(Disposition::Consume, item)?);
+                }
+            }
+            Ok(())
         }
 
         /// What the driver learned about the reply so far, from `provider`.
         pub(crate) fn reply(&self, provider: &str) -> Reply {
-            reply(
-                provider,
-                self.document.clone().or_else(|| self.raw.clone()),
-                self.request_id.clone(),
-            )
+            reply(provider, self.raw.clone(), self.request_id.clone())
         }
 
-        /// Fold the absorbed reply with the provider's end into the
-        /// response, or return the response a relay's origin folded. A
-        /// reply the provider did not end is [`ProviderError::Truncated`].
-        pub(crate) fn conclude(self, provider: &str) -> Result<Op::Response, ProviderError> {
+        /// A failed drain outranks even an end in the same turn. Otherwise
+        /// use the origin's response or fold the provider's end.
+        pub(crate) fn conclude(
+            mut self,
+            provider: &str,
+            drained: Result<(), ProviderError>,
+        ) -> Result<Op::Response, ProviderError> {
+            drained?;
+            self.notes.drain(..).for_each(Note::log);
             if let Some(response) = self.response {
                 return Ok(response);
             }
-            let reply = reply(provider, self.document.or(self.raw), self.request_id);
             let end = self.end.ok_or(ProviderError::Truncated)?;
-            self.fold.finish(end, reply)
+            self.fold
+                .finish(end, reply(provider, self.raw, self.request_id))
         }
     }
 
     /// The reply from `provider` whose document is `raw`: a whole body, or
-    /// what the wire's reassembler rebuilt of a stream, or what the decoder
+    /// what the reply's reader rebuilt of a stream, or what the decoder
     /// of an operation with free events recorded.
     fn reply(provider: &str, raw: Option<serde_json::Value>, request_id: Option<String>) -> Reply {
         Reply {
@@ -357,9 +564,29 @@ pub(crate) mod reply {
         }
     }
 
-    /// What the reply's end closes, after it is recorded.
+    /// Who still needs a queued event after the fold takes it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum Disposition {
+        Observe,
+        Forward,
+        Consume,
+    }
+
+    /// How a reply takes events and closes. Only Consume may keep the event.
     pub trait Closing<Op: Operation> {
-        fn close(shared: &mut Shared<Op>);
+        fn take(
+            fold: &mut Op::Fold,
+            _how: Disposition,
+            event: Op::Event,
+        ) -> Result<Option<Op::Event>, ProviderError> {
+            fold.absorb(&event)?;
+            Ok(Some(event))
+        }
+
+        fn close(
+            state: &mut State<Op>,
+            items: &mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+        );
     }
 }
 
@@ -406,29 +633,6 @@ impl Capabilities {
     pub const fn declaring(mut self, declared: Option<usize>) -> Self {
         self.declared = declared;
         self
-    }
-
-    /// Returns [`ProviderError::MismatchedDimensions`] for the first width
-    /// differing from a positive caller declaration. Otherwise succeeds.
-    pub(crate) fn honour_declaration(
-        &self,
-        provider: &str,
-        widths: impl IntoIterator<Item = usize>,
-    ) -> Result<(), ProviderError> {
-        // Zero is rig's sentinel for an unknown width, never a claim about
-        // one: a model absent from every table this build knows resolves to
-        // it, and treating that as a declaration would fail every reply.
-        let Some(requested) = self.declared.filter(|declared| *declared > 0) else {
-            return Ok(());
-        };
-        let Some(returned) = widths.into_iter().find(|width| *width != requested) else {
-            return Ok(());
-        };
-        Err(ProviderError::MismatchedDimensions {
-            provider: provider.to_owned(),
-            requested,
-            returned,
-        })
     }
 }
 
@@ -520,8 +724,13 @@ impl<'a> Descriptor<'a> {
 /// One classified wire frame.
 #[derive(Debug)]
 pub enum WireEvent<T> {
-    /// The frame carries a discriminator this client models and its payload
-    /// decoded fully.
+    /// The frame carries a decoded protocol outcome modeled by this wire.
+    ///
+    /// A custom protocol whose framing delimits independent, self-contained
+    /// records (without partially mutating an in-flight item) may model a
+    /// rejected record as a variant of `T` inside `Known` when the framing
+    /// boundary is trusted. Built-in completion wires never demote malformed
+    /// provider JSON into `Known`.
     Known(T),
     /// Valid JSON not recognized by this classifier.
     /// Drivers log structural metadata only and skip interpretation.
@@ -532,7 +741,7 @@ pub enum WireEvent<T> {
         value: crate::streaming::UnknownPayload,
     },
     /// Invalid JSON or a recognized frame that failed typed decoding.
-    /// Must not be demoted to `Unknown`.
+    /// Ends the reply attempt; must not be demoted to `Unknown`.
     Corrupt(serde_json::Error),
 }
 
@@ -551,8 +760,8 @@ impl<T> WireEvent<T> {
     }
 }
 
-/// Where a decoder writes one reply. The `'id` brand ties it to that one
-/// reply: a writer cannot be kept past the decode step that received it.
+/// Where a decoder writes one reply. Its `'id` borrows tie it to one decode
+/// step: a writer cannot be kept past the step that received it.
 ///
 /// ```compile_fail
 /// use rig_core::operation::Completion;
@@ -566,31 +775,26 @@ impl<T> WireEvent<T> {
 /// }
 /// ```
 pub struct Out<'id, Op: Operation> {
-    shared: &'id std::sync::Mutex<Shared<Op>>,
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
+    pub(crate) state: &'id mut State<Op>,
+    pub(crate) items: &'id mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
 }
 
 impl<'id, Op: Operation> Out<'id, Op> {
-    pub(crate) fn new(shared: &'id std::sync::Mutex<Shared<Op>>) -> Self {
-        Self {
-            shared,
-            brand: std::marker::PhantomData,
-        }
-    }
-
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'id, Shared<Op>> {
-        self.shared
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    /// The writer of one decode step: it holds the reply's state and the
+    /// step's output exclusively, so nothing else writes either meanwhile.
+    pub(crate) fn new(
+        state: &'id mut State<Op>,
+        items: &'id mut VecDeque<Result<Item<Op::Event>, ProviderError>>,
+    ) -> Self {
+        Self { state, items }
     }
 
     /// End the reply with what the provider sent at its end. It consumes the
     /// writer: nothing is written after the end.
     pub fn end(self, end: Op::End) -> Flow {
-        let mut shared = self.lock();
         // Recorded first: what closes the open parts may read how it ended.
-        shared.end = Some(end);
-        <Op::Emit as reply::Closing<Op>>::close(&mut shared);
+        self.state.end = Some(end);
+        <Op::Emit as reply::Closing<Op>>::close(self.state, self.items);
         Flow::Ended(Ended(()))
     }
 
@@ -599,14 +803,18 @@ impl<'id, Op: Operation> Out<'id, Op> {
     /// [`Relayed::Usage`](crate::streaming::Relayed::Usage); a later report
     /// replaces it, and the end's usage is the whole.
     pub fn usage(&mut self, usage: crate::completion::Usage) {
-        self.lock().usage = Some(usage);
+        self.state.usage = Some(usage);
+    }
+
+    /// Report `note` for the reply's log. A decode step does not log.
+    pub(crate) fn note(&mut self, note: reply::Note) {
+        self.state.notes.push(note);
     }
 
     /// A payload the provider sent that this decoder does not model. It
     /// reaches the consumer as [`Item::Unknown`](crate::streaming::Item).
     pub fn unknown(&mut self, payload: crate::streaming::UnknownPayload) {
-        self.lock()
-            .items
+        self.items
             .push_back(Ok(crate::streaming::Item::Unknown(payload)));
     }
 }
@@ -618,7 +826,7 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
     ///
     /// Only an operation whose decoders build their own events has this. A
     /// completion's `raw` is what its wire's
-    /// [`Reassembler`](Wire::Reassembler) rebuilds, never what a decoder
+    /// [`Reader`] rebuilds, never what a decoder
     /// writes:
     ///
     /// ```compile_fail,E0599
@@ -630,7 +838,7 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
     /// }
     /// ```
     pub fn raw(&mut self, raw: serde_json::Value) {
-        self.lock().raw = Some(raw);
+        self.state.record_raw(raw);
     }
 
     /// One event of the reply.
@@ -663,8 +871,7 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
     /// }
     /// ```
     pub fn event(&mut self, event: Op::Event) {
-        self.lock()
-            .items
+        self.items
             .push_back(Ok(crate::streaming::Item::Event(event)));
     }
 }
@@ -673,23 +880,27 @@ impl<Op: Operation<Emit = Free>> Out<'_, Op> {
 /// decodes known events into the reply's writer, without transport access
 /// and without being told how the reply arrives. HTTP wires read
 /// [`WireFrame`]s; other transports name their own frame type.
-pub trait Decoder<'id, Op: Operation, Frame = WireFrame> {
+pub trait Decoder<Op: Operation, Frame = WireFrame> {
     /// The wire's typed event, produced by this decoder's classifier.
     type Event;
 
-    /// Decode and classify one frame. A JSON wire MUST delegate to a
+    /// Decode and classify one frame. Built-in JSON wires MUST delegate to a
     /// classifier in [`crate::providers::internal::wire`], so the
-    /// decode-then-validate policy is not re-derived per provider.
+    /// decode-then-validate policy is not re-derived per provider. Out-of-tree
+    /// decoders for independent record protocols may define their own frame
+    /// type and `Known` event enum (for example, `Event::Rejected(RecordError)`
+    /// for a bounded record rejected before installing partial state).
     fn classify(&self, frame: Frame) -> WireEvent<Self::Event>;
 
     /// Write one `Known` event into the reply. An error ends the reply with
     /// it.
-    fn decode(&mut self, event: Self::Event, out: Out<'id, Op>) -> Result<Flow, ProviderError>;
+    fn decode<'id>(&mut self, event: Self::Event, out: Out<'id, Op>)
+    -> Result<Flow, ProviderError>;
 
     /// The frames ran out without an end. A decoder that already saw the
     /// provider's end, in a form the provider sends before its last frame,
     /// ends the reply here; otherwise the reply is truncated.
-    fn eof(&mut self, out: Out<'id, Op>) -> Result<Flow, ProviderError> {
+    fn eof<'id>(&mut self, out: Out<'id, Op>) -> Result<Flow, ProviderError> {
         let _ = out;
         Err(ProviderError::Truncated)
     }
@@ -701,8 +912,8 @@ pub trait Decoder<'id, Op: Operation, Frame = WireFrame> {
 /// No transport, no future, no type parameter. Implementations are plain
 /// data (`Clone + PartialEq + Debug + Serialize + Deserialize`, with
 /// credentials held in [`Secret`]), so a host can store one in a scene, a
-/// component, or a config file. `Clone` is a supertrait: the driver clones
-/// the wire into every call's `'static` stream.
+/// component, or a config file. `Clone` is a supertrait: a call clones its
+/// model, wire included, into the `'static` future it returns.
 pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     /// The operation this wire performs.
     type Op: Operation;
@@ -710,43 +921,49 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
     type Payload: WasmCompatSend + 'static;
     /// One unit of a reply, as the transport delivers it.
     type Frame: WasmCompatSend + 'static;
-    /// The decoder's classified event, which the reassembler reads too.
-    type Event: WasmCompatSend + 'static;
-    /// The decoder for one of its replies, branded with that reply.
-    type Decoder<'id>: Decoder<'id, Self::Op, Self::Frame, Event = Self::Event> + WasmCompatSend;
-    /// What rebuilds a reply's provider document from its events when the
-    /// transport reports no whole document, as for a stream. The driver
-    /// hands it every known event before the decoder decodes it, and
-    /// records what it finishes with as `raw`. A wire whose operation's
-    /// decoders record `raw` themselves names [`document::Unreassembled`];
-    /// a completion wire cannot, because it does not
-    /// [`Serve`](document::Serves) completions.
-    type Reassembler: document::Reassemble<Self::Event> + document::Serves<Self::Op>;
 
     /// What the wire says about itself.
     fn describe(&self) -> Descriptor<'_>;
 
+    /// Project a request before encoding or sending it. Unknown local limits do not reject it.
+    fn request_fit(
+        &self,
+        _request: &<Self::Op as Operation>::Request,
+        _projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        crate::serve::RequestFit::Fits
+    }
+
     /// The request to send. Pure: it may read `self`, `request` and `mode`,
     /// and nothing else. A request that cannot be built is an
     /// [`EncodeError`], which always reports as a request failure.
-    fn encode(&self, request: Request<Self>, mode: Mode) -> Result<Self::Payload, EncodeError>;
+    fn encode(
+        &self,
+        request: <Self::Op as Operation>::Request,
+        mode: Mode,
+    ) -> Result<Self::Payload, EncodeError>;
 
-    /// A fresh decoder for one reply.
-    fn decoder<'id>(&self) -> Self::Decoder<'id>;
-
-    /// A fresh reassembler for one reply. A wire that picks its API per
-    /// reply builds the matching one.
-    fn reassembler(&self) -> Self::Reassembler {
-        Self::Reassembler::default()
-    }
+    /// A fresh reader of one reply: its decoder, and the document its events
+    /// rebuild.
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame>;
 }
 
+// The associated types of a wire sent and read over HTTP.
+macro_rules! http_wire {
+    ($op:ty) => {
+        type Op = $op;
+        type Payload = $crate::wire::Encoded;
+        type Frame = $crate::wire::WireFrame;
+    };
+}
+pub(crate) use http_wire;
+
 /// One reply of `wire` to `request`, decoded from frames already in hand as
-/// a live call in `mode` would decode them: through the wire's decoder,
-/// reassembler and fold, with no transport. A reply that arrives some other
+/// a live call in `mode` would decode them: through the wire's reader
+/// and the operation's fold, with no transport. A reply that arrives some other
 /// way, such as a batch result's body ([`WireFrame::Bytes`], unary) or a
-/// recorded stream, becomes an ordinary response. `raw` is what the wire's
-/// reassembler rebuilds from the frames, and the request is the one sent,
+/// recorded stream, becomes an ordinary response. `raw` is what the
+/// reader rebuilds from the frames, and the request is the one sent,
 /// as [`Wire::encode`] took it.
 ///
 /// ```
@@ -772,10 +989,10 @@ pub trait Wire: Clone + WasmCompatSend + WasmCompatSync + 'static {
 /// frames end before the provider ended the reply.
 pub fn decode_reply<W: Wire>(
     wire: &W,
-    request: &Request<W>,
+    request: &<W::Op as Operation>::Request,
     mode: Mode,
     frames: impl IntoIterator<Item = W::Frame>,
-) -> Result<Response<W>, ProviderError> {
+) -> Result<<W::Op as Operation>::Response, ProviderError> {
     crate::driver::decode_reply(wire, request, mode, frames, serde_json::Value::Null)
 }
 
@@ -784,7 +1001,7 @@ pub fn decode_reply<W: Wire>(
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Json;
 
-impl<'id, Op> Decoder<'id, Op, WireFrame> for Json
+impl<Op> Decoder<Op, WireFrame> for Json
 where
     Op: Operation<Emit = Free>,
     Op::End: serde::de::DeserializeOwned,
@@ -792,23 +1009,36 @@ where
     type Event = (Op::End, serde_json::Value);
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        let document = match serde_json::from_str::<serde_json::Value>(&frame.as_str()) {
-            Ok(document) => document,
-            Err(error) => return WireEvent::Corrupt(error),
-        };
-        match <Op::End as serde::Deserialize>::deserialize(&document) {
-            Ok(end) => WireEvent::Known((end, document)),
+        let document = serde_json::from_str::<serde_json::Value>(&frame.as_str());
+        let end = |document| Ok((crate::json_utils::from_value(&document)?, document));
+        match document.and_then(end) {
+            Ok(event) => WireEvent::Known(event),
             Err(error) => WireEvent::Corrupt(error),
         }
     }
 
-    fn decode(
+    fn decode<'id>(
         &mut self,
         (end, document): Self::Event,
         mut out: Out<'id, Op>,
     ) -> Result<Flow, ProviderError> {
         out.raw(document);
         Ok(out.end(end))
+    }
+}
+
+/// A whole reply that must reach the parser without UTF-8 conversion.
+pub(crate) struct ByteDecoder<T>(pub(crate) fn(Vec<u8>) -> Result<T, ProviderError>);
+
+impl<Op: Operation> Decoder<Op> for ByteDecoder<Op::End> {
+    type Event = Vec<u8>;
+
+    fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
+        WireEvent::Known(frame.into_bytes())
+    }
+
+    fn decode(&mut self, body: Vec<u8>, out: Out<'_, Op>) -> Result<Flow, ProviderError> {
+        Ok(out.end((self.0)(body)?))
     }
 }
 
@@ -827,26 +1057,35 @@ impl<Op: Operation, Event> DocumentDecoder<Op, Event> {
     ) -> Self {
         Self { classify, end }
     }
+
+    /// The decoder that deserializes a whole JSON document into `Event` (routing
+    /// syntax or schema errors through [`WireEvent::Corrupt`]) and ends it with
+    /// `end`.
+    pub fn json(end: fn(Event) -> Result<Op::End, ProviderError>) -> Self
+    where
+        Event: serde::de::DeserializeOwned,
+    {
+        Self {
+            classify: |body| match serde_json::from_str::<Event>(body) {
+                Ok(parsed) => WireEvent::Known(parsed),
+                Err(err) => WireEvent::Corrupt(err),
+            },
+            end,
+        }
+    }
 }
 
-impl<'id, Op: Operation, Event> Decoder<'id, Op> for DocumentDecoder<Op, Event> {
+impl<Op: Operation, Event> Decoder<Op> for DocumentDecoder<Op, Event> {
     type Event = Event;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Event> {
         (self.classify)(&frame.as_str())
     }
 
-    fn decode(&mut self, event: Event, out: Out<'id, Op>) -> Result<Flow, ProviderError> {
+    fn decode<'id>(&mut self, event: Event, out: Out<'id, Op>) -> Result<Flow, ProviderError> {
         Ok(out.end((self.end)(event)?))
     }
 }
-
-/// A wire's request type.
-pub type Request<W> = <<W as Wire>::Op as Operation>::Request;
-/// A wire's response type.
-pub type Response<W> = <<W as Wire>::Op as Operation>::Response;
-/// A wire's event type.
-pub type Event<W> = <<W as Wire>::Op as Operation>::Event;
 
 #[cfg(test)]
 mod tests;

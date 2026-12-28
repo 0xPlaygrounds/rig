@@ -12,17 +12,17 @@
 
 use crate::catalog::ModelFacts;
 use crate::client::env::{self, EnvError};
-use crate::completion::options::FinalBody;
+use crate::completion::options::{FinalBody, OptionPolicy};
 use crate::completion::{CompletionRequest, ProviderCapabilities};
 use crate::error::EncodeError;
 use crate::operation::Completion;
 use crate::providers::internal::{credential_header, named_dialect};
-use crate::wire::{Body, Capabilities, Descriptor, Encoded, Framing, Mode, Secret, Wire};
+use crate::wire::{Body, Capabilities, Descriptor, Encoded, Framing, Mode, Reader, Secret, Wire};
 use serde::{Deserialize, Serialize};
 
 use super::completion::{
-    CacheTtl, default_max_tokens_for_model, document_source, image_source,
-    rejects_forced_tool_choice,
+    CacheTtl, FAST_MODE_BETA, FINE_GRAINED_TOOL_STREAMING_BETA, THINKING_BINDING_BETA,
+    default_max_tokens_for_model, document_source, image_source, rejects_forced_tool_choice,
 };
 use super::streaming::MessagesDecoder;
 
@@ -51,6 +51,11 @@ pub struct Dialect {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Quirks {
+    /// How the dialect answers a request's typed options.
+    /// [`Quirks::gateway`] refuses every option set but `cache_key`, which it
+    /// omits from the request body (a session header can still carry it),
+    /// since no mapping is known for a gateway Rig does not ship.
+    pub option_policy: &'static OptionPolicy<Messages>,
     /// How `max_tokens` is defaulted when the caller sets none. Anthropic
     /// requires the field, so a wire that cannot supply it fails the request
     /// rather than sending one the API rejects.
@@ -117,15 +122,11 @@ impl Quirks {
     /// Anthropic's own contract.
     pub const fn anthropic() -> Self {
         Self {
+            option_policy: &super::options::ANTHROPIC,
             max_tokens: MaxTokens::ByModel,
             strict_tool_schemas: true,
-            unsigned_thinking: false,
-            tool_input_streaming: ToolInputStreaming::Eager,
-            auth: Auth::ApiKey,
-            session_header: None,
-            supports_output_format: true,
-            catalog_priced: true,
             cache_ttl_pricing: true,
+            ..Self::gateway()
         }
     }
 
@@ -134,6 +135,7 @@ impl Quirks {
     /// known to reject it.
     pub const fn gateway() -> Self {
         Self {
+            option_policy: &super::options::GATEWAY,
             max_tokens: MaxTokens::Fixed(4096),
             strict_tool_schemas: false,
             unsigned_thinking: false,
@@ -225,6 +227,12 @@ pub const fn compatible(
 }
 
 impl Dialect {
+    /// This dialect answering typed options by `policy`.
+    pub const fn with_option_policy(mut self, policy: &'static OptionPolicy<Messages>) -> Self {
+        self.quirks.option_policy = policy;
+        self
+    }
+
     /// The `max_tokens` this dialect defaults `model` to, by the output
     /// limit `facts` give it where the dialect defaults by model.
     pub fn default_max_tokens(&self, facts: &ModelFacts, model: &str) -> Option<u64> {
@@ -241,7 +249,8 @@ pub const ZAI: Dialect = compatible(
     crate::providers::zai::ANTHROPIC_API_BASE_URL,
     "ZAI_API_KEY",
     Some("ZAI_ANTHROPIC_API_BASE"),
-);
+)
+.with_option_policy(&super::options::IMPLICIT_CACHE);
 
 /// MiniMax's Anthropic-format endpoint.
 pub const MINIMAX: Dialect = compatible(
@@ -249,12 +258,14 @@ pub const MINIMAX: Dialect = compatible(
     crate::providers::minimax::GLOBAL_ANTHROPIC_API_BASE_URL,
     "MINIMAX_API_KEY",
     Some("MINIMAX_ANTHROPIC_API_BASE"),
-);
+)
+.with_option_policy(&super::options::MINIMAX);
 
 /// Moonshot's Anthropic-format endpoint, which sends and takes back
 /// thinking without a signature.
 pub const MOONSHOT: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &super::options::IMPLICIT_CACHE,
         unsigned_thinking: true,
         ..Quirks::gateway()
     },
@@ -272,7 +283,8 @@ pub const XIAOMIMIMO: Dialect = compatible(
     crate::providers::xiaomimimo::ANTHROPIC_API_BASE_URL,
     "XIAOMI_MIMO_API_KEY",
     Some("XIAOMI_MIMO_ANTHROPIC_API_BASE"),
-);
+)
+.with_option_policy(&super::options::XIAOMIMIMO);
 
 /// An Ollama daemon's Messages-format endpoint. A local daemon takes no
 /// credential; Ollama's cloud takes its key only as a bearer token. Its
@@ -281,6 +293,7 @@ pub const XIAOMIMIMO: Dialect = compatible(
 /// [`Ollama`](crate::providers::ollama::Ollama) client.
 pub const OLLAMA: Dialect = Dialect {
     quirks: Quirks {
+        option_policy: &super::options::OLLAMA,
         auth: Auth::OptionalBearer,
         unsigned_thinking: true,
         // Its `output_config` reads only `effort`.
@@ -304,14 +317,15 @@ pub const OPENCODE: Dialect = compatible(
     "https://opencode.ai/inference/anthropic",
     "OPENCODE_API_KEY",
     Some("OPENCODE_ANTHROPIC_BASE_URL"),
-);
+)
+.with_option_policy(&super::options::OPENCODE);
 
 /// OpenCode Go's Messages-format endpoint, which refuses a request without
 /// an `x-opencode-session` header.
 pub const OPENCODE_GO: Dialect = Dialect {
     quirks: Quirks {
         session_header: Some(crate::providers::opencode::SESSION_HEADER),
-        ..Quirks::gateway()
+        ..OPENCODE.quirks
     },
     ..compatible(
         crate::providers::opencode::GO,
@@ -476,18 +490,6 @@ impl AnthropicConfig {
             builder.header("anthropic-beta", betas.join(","))
         }
     }
-
-    /// The configured `anthropic-beta` flags, then each of `extra` not
-    /// among them.
-    fn betas_with(&self, extra: &[&str]) -> Vec<String> {
-        let mut betas = self.betas.clone();
-        for extra in extra {
-            if !betas.iter().any(|beta| beta == extra) {
-                betas.push((*extra).to_owned());
-            }
-        }
-        betas
-    }
 }
 
 /// Trim the suffixes a user may paste from the API docs, so a base URL that
@@ -536,8 +538,7 @@ pub struct Messages {
 impl Messages {
     /// The same wire, encoding with `facts` and pricing its replies by
     /// them. The `max_tokens` a request without one defaults to becomes the
-    /// dialect's default for the model under `facts`; set another with
-    /// [`Self::with_default_max_tokens`] after this.
+    /// dialect's default for the model under `facts`.
     pub fn with_facts(mut self, facts: ModelFacts) -> Self {
         self.default_max_tokens = self
             .provider
@@ -547,10 +548,16 @@ impl Messages {
         self
     }
 
-    /// Set the `max_tokens` a request without one defaults to.
-    pub fn with_default_max_tokens(mut self, tokens: u64) -> Self {
-        self.default_max_tokens = Some(tokens);
-        self
+    /// The `max_tokens` a request to `model` sends: its own, else the
+    /// dialect's default for another model than the wire's, else the wire's.
+    pub(super) fn max_tokens(&self, request: &CompletionRequest, model: &str) -> Option<u64> {
+        let other_model = (model != self.model).then_some(model);
+        request
+            .max_tokens
+            .or_else(|| {
+                other_model.and_then(|m| self.provider.dialect.default_max_tokens(&self.facts, m))
+            })
+            .or(self.default_max_tokens)
     }
 
     /// Enable cache breakpoints on the system prompt, final tool, and final message block.
@@ -660,38 +667,31 @@ impl Messages {
         mode: Mode,
         envelope: impl FnOnce(Prepared) -> Result<http::Request<Body>, EncodeError>,
     ) -> Result<Encoded, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
+        let body = super::completion::body(self, &request, mode)?;
+        let binding = body
+            .get("thinking")
+            .and_then(|thinking| thinking.get("block_binding"))
+            .is_some_and(serde_json::Value::is_object);
         let fine_grained = !request.tools.is_empty()
             && self.tool_input_streaming == ToolInputStreaming::BetaHeader;
-        let body = super::completion::body(self, &request, mode)?;
-        let betas: Vec<&str> = [
-            body.get("thinking")
-                .and_then(|thinking| thinking.get("block_binding"))
-                .is_some_and(serde_json::Value::is_object)
-                .then_some(super::completion::THINKING_BINDING_BETA),
-            fine_grained.then_some(super::completion::FINE_GRAINED_TOOL_STREAMING_BETA),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "Anthropic completion request",
-            &body,
-        );
+        let fast = body.get("speed").and_then(serde_json::Value::as_str) == Some("fast");
+        let mut betas = self.provider.betas.clone();
+        for (needed, flag) in [
+            (binding, THINKING_BINDING_BETA),
+            (fine_grained, FINE_GRAINED_TOOL_STREAMING_BETA),
+            (fast, FAST_MODE_BETA),
+        ] {
+            if needed && !betas.iter().any(|beta| beta == flag) {
+                betas.push(flag.to_owned());
+            }
+        }
         let request = envelope(Prepared {
-            model,
+            model: self.model.clone(),
             body,
-            betas: self.provider.betas_with(&betas),
+            betas,
         })?;
-        Ok(Encoded::new(
-            request,
-            match mode {
-                Mode::Unary => Framing::Whole,
-                Mode::Streaming => Framing::Sse,
-            },
-        )
-        .with_request_id_header(self.provider.dialect.request_id_header))
+        Ok(Encoded::new(request, mode.framing(Framing::Sse))
+            .with_request_id_header(self.provider.dialect.request_id_header))
     }
 }
 
@@ -699,9 +699,6 @@ impl Wire for Messages {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = super::streaming::MessagesEvent;
-    type Decoder<'id> = MessagesDecoder;
-    type Reassembler = super::streaming::document::Message;
 
     /// Constrained output decoding does not suppress strict tool calls. A
     /// dialect that reads no output format leaves the output to the agent's
@@ -743,8 +740,11 @@ impl Wire for Messages {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        MessagesDecoder::new(self.provider.dialect.quirks)
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            MessagesDecoder::new(self.provider.dialect.quirks),
+            super::streaming::document::Message::default,
+        )
     }
 }
 
@@ -755,13 +755,29 @@ impl crate::completion::ReplayTarget for Messages {
         self.provider.dialect.quirks.catalog_priced
     }
 
-    /// Section 6.1 of the typed-options design, by dialect and model class.
-    fn map_options(
+    /// The dialect's [`Quirks::option_policy`].
+    fn map_option(
         &self,
         request: &CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        super::options::map_options(self, request, fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        (self.provider.dialect.quirks.option_policy.0)(self, request, option)
+    }
+
+    /// Anthropic's and Ollama's own rules, each for its dialect only:
+    /// another Messages-format provider is sent every field it is given.
+    fn refused_fields(
+        &self,
+        request: &CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        match self.provider.dialect.name {
+            super::PROVIDER_NAME => super::options::claude_refused_fields(self, request, fields),
+            crate::providers::ollama::PROVIDER_NAME => {
+                super::options::ollama_refused_fields(fields)
+            }
+            _ => Vec::new(),
+        }
     }
 
     fn facts(&self) -> Option<&ModelFacts> {
@@ -786,18 +802,17 @@ impl crate::completion::ReplayTarget for Messages {
     /// them, or for a model the catalog does not list each dialect's
     /// documented vision naming.
     fn accepts(&self, model: &str) -> crate::completion::Accepts {
-        let rule: Option<fn(&str) -> bool> = match self.provider.dialect.name {
-            name if name == ANTHROPIC.name => None,
-            name if name == ZAI.name => Some(crate::providers::zai::reads_images),
-            name if name == MOONSHOT.name => Some(crate::providers::moonshot::reads_images),
-            name if name == MINIMAX.name => Some(crate::providers::minimax::reads_images),
-            name if name == XIAOMIMIMO.name => Some(crate::providers::xiaomimimo::reads_images),
-            _ => Some(|_| true),
+        use crate::providers::{minimax, moonshot, xiaomimimo, zai};
+        let provider = self.provider.dialect.name;
+        let fallback = |model: &str| match provider {
+            zai::PROVIDER_NAME => zai::reads_images(model),
+            moonshot::PROVIDER_NAME => moonshot::reads_images(model),
+            minimax::PROVIDER_NAME => minimax::reads_images(model),
+            xiaomimimo::PROVIDER_NAME => xiaomimimo::reads_images(model),
+            _ => true,
         };
-        let images = rule.is_none_or(|rule| {
-            self.facts
-                .reads_images_or(self.provider.dialect.name, model, rule)
-        });
+        let images =
+            provider == ANTHROPIC.name || self.facts.reads_images_or(provider, model, fallback);
         crate::completion::Accepts {
             user_images: images,
             assistant_images: false,
@@ -850,8 +865,6 @@ impl crate::completion::ReplayTarget for Messages {
         }
     }
 
-    /// A container item is request state, never content, and unsigned
-    /// thinking that is redacted or blank has nothing to send.
     /// Claude models whose thinking binds to the tools and system prompt it
     /// was made under.
     fn binds_context(&self, model: &str) -> bool {
@@ -864,15 +877,20 @@ impl crate::completion::ReplayTarget for Messages {
     /// The thinking read is what the body sends: the mapped `reasoning`,
     /// with `additional_params` over it.
     fn drops_unbound_items(&self, request: &CompletionRequest) -> bool {
-        let model = request.model.as_deref().unwrap_or(&self.model);
+        let model = &self.model;
         let thinking = crate::completion::options::param(self, request, "thinking");
         super::completion::drops_unbound_thinking(self, model, thinking.as_ref())
     }
 
-    /// What the encoder sends for the block, so the two never disagree.
+    /// The encoder and cache points skip the container (request state)
+    /// and redacted or blank reasoning without a current provider item.
     fn sends_alone(&self, block: &crate::message::AssistantContent) -> bool {
-        let ids = crate::providers::internal::wire_ids::WireIds::default();
-        super::completion::assistant_part(block, self, &ids).is_some()
+        use crate::message::AssistantContent;
+        match block {
+            AssistantContent::Opaque(opaque) => opaque.kind() != Some("container"),
+            AssistantContent::Reasoning(_) => !block.is_blank(),
+            _ => true,
+        }
     }
 
     fn call_id_slot(&self) -> Option<&'static str> {

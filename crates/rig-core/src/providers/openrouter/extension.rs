@@ -1,108 +1,74 @@
-//! OpenRouter's typed request options and reply extras. Every option is
+//! OpenRouter's typed request options and reply keys. Every option is
 //! in the shared section, so one entry serves the Chat and the Responses
-//! route alike.
+//! route alike; the reply keys are in [`reply`].
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
 //! use rig_core::providers::openrouter::extension::{
-//!     ModelFallbacks, OpenRouterOptions, ProviderPreferences,
+//!     self as openrouter, ModelFallbacks, ProviderPreferences,
 //! };
 //!
 //! # fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let options = OpenRouterOptions::new()
-//!     .provider(ProviderPreferences::new().only(["anthropic"]).zdr(true))
-//!     .models(ModelFallbacks::new(["openai/gpt-4o-mini"])?);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .opt(
+//!         openrouter::PROVIDER,
+//!         ProviderPreferences::new().only(["anthropic"]).zdr(true),
+//!     )
+//!     .opt(openrouter::MODELS, ModelFallbacks::new(["openai/gpt-4o-mini"])?);
 //! # let _ = request;
 //! # Ok(())
 //! # }
 //! ```
 
-use std::collections::BTreeMap;
-
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use crate::message::Api;
+use crate::completion::{MapOptionKey, OptionKey, ProviderExtension, SHARED, Schema};
 
-/// OpenRouter's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct OpenRouterExt;
-
-impl ProviderExtension for OpenRouterExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = OpenRouterOptions;
-    type Extras = OpenRouterExtras;
+crate::completion::provider_options::provider_extension! {
+    /// OpenRouter's extension marker.
+    OpenRouterExt = super::PROVIDER_NAME;
+    /// The keys OpenRouter takes, on every route.
+    KEYS: OpenRouterShared = SHARED;
+    /// The reply keys OpenRouter returns on Chat Completions only.
+    CHAT: OpenRouterChat = crate::providers::openai::extension::CHAT_API;
+    /// The reply keys OpenRouter returns on Responses only.
+    RESPONSES: OpenRouterResponses = crate::providers::openai::extension::RESPONSES_API;
 }
 
-/// OpenRouter's request options, all sent on every route.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OpenRouterOptions {
-    /// The fields every route takes.
-    #[serde(rename = "*")]
-    pub shared: OpenRouterShared,
-}
-
-/// The fields OpenRouter takes on every route.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OpenRouterShared {
-    /// Which upstream providers may serve the request, and in what order.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub provider: Option<ProviderPreferences>,
-    /// The models tried after the request's own, in order.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub models: Option<ModelFallbacks>,
-    /// Plugins such as `{"id": "web"}`.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub plugins: Vec<Value>,
-    /// Groups requests into one session in OpenRouter's logs.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    /// String pairs attached to the request.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    pub metadata: BTreeMap<String, String>,
-    /// Reasoning fields sent beside the mapped effort.
-    #[serde(skip_serializing_if = "ReasoningExtra::is_empty")]
-    pub reasoning: ReasoningExtra,
-    /// Sample from the `k` most likely tokens.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<u32>,
-    /// The minimum probability of a token, relative to the most likely one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min_p: Option<f64>,
-    /// Top-a sampling.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_a: Option<f64>,
-    /// Penalizes tokens already in the prompt and the output.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repetition_penalty: Option<f64>,
-    /// A stable id of the end user.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user: Option<String>,
-}
-
-/// The `reasoning` fields OpenRouter takes beside the effort or budget the
-/// generation options map.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ReasoningExtra {
-    /// Reason, but leave the reasoning out of the reply.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exclude: Option<bool>,
-    /// How much of the reasoning the reply summarizes.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<ReasoningSummary>,
-}
-
-impl ReasoningExtra {
-    fn is_empty(&self) -> bool {
-        self.exclude.is_none() && self.summary.is_none()
-    }
-}
+/// `provider`: which upstream providers may serve the request, and in what
+/// order.
+pub const PROVIDER: OptionKey<Schema<OpenRouterShared>, ProviderPreferences> =
+    KEYS.option(&["provider"]);
+/// `models`: the models tried after the request's own, in order.
+pub const MODELS: OptionKey<Schema<OpenRouterShared>, ModelFallbacks> = KEYS.option(&["models"]);
+/// `plugins`: plugins such as `{"id": "web"}`.
+pub const PLUGINS: OptionKey<Schema<OpenRouterShared>, Vec<Value>> = KEYS.option(&["plugins"]);
+/// `session_id`: groups requests into one session in OpenRouter's logs.
+pub const SESSION_ID: OptionKey<Schema<OpenRouterShared>, String> = KEYS.option(&["session_id"]);
+/// `metadata`: string pairs attached to the request.
+pub const METADATA: MapOptionKey<Schema<OpenRouterShared>, String, String> =
+    KEYS.map(&["metadata"]);
+/// `reasoning.exclude`: reason, but leave the reasoning out of the reply.
+/// Sent beside the effort or budget the generation options map.
+pub const REASONING_EXCLUDE: OptionKey<Schema<OpenRouterShared>, bool> =
+    KEYS.option(&["reasoning", "exclude"]);
+/// `reasoning.summary`: how much of the reasoning the reply summarizes.
+pub const REASONING_SUMMARY: OptionKey<Schema<OpenRouterShared>, ReasoningSummary> =
+    KEYS.option(&["reasoning", "summary"]);
+/// `top_k`: sample from the `k` most likely tokens.
+pub const TOP_K: OptionKey<Schema<OpenRouterShared>, u32> = KEYS.option(&["top_k"]);
+/// `min_p`: the minimum probability of a token, relative to the most likely
+/// one.
+pub const MIN_P: OptionKey<Schema<OpenRouterShared>, f64> = KEYS.option(&["min_p"]);
+/// `top_a`: top-a sampling.
+pub const TOP_A: OptionKey<Schema<OpenRouterShared>, f64> = KEYS.option(&["top_a"]);
+/// `repetition_penalty`: penalizes tokens already in the prompt and the
+/// output.
+pub const REPETITION_PENALTY: OptionKey<Schema<OpenRouterShared>, f64> =
+    KEYS.option(&["repetition_penalty"]);
+/// `user`: a stable id of the end user.
+pub const USER: OptionKey<Schema<OpenRouterShared>, String> = KEYS.option(&["user"]);
 
 /// How much of the reasoning a reply summarizes.
 #[non_exhaustive]
@@ -115,89 +81,6 @@ pub enum ReasoningSummary {
     Concise,
     /// A detailed summary.
     Detailed,
-}
-
-impl OpenRouterOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Route by `preferences`.
-    pub fn provider(mut self, preferences: ProviderPreferences) -> Self {
-        self.shared.provider = Some(preferences);
-        self
-    }
-
-    /// Fall back to `models`, in order, after the request's own model.
-    pub fn models(mut self, models: ModelFallbacks) -> Self {
-        self.shared.models = Some(models);
-        self
-    }
-
-    /// Add `plugin`, such as `{"id": "web"}`.
-    pub fn plugin(mut self, plugin: Value) -> Self {
-        self.shared.plugins.push(plugin);
-        self
-    }
-
-    /// Group the request under session `id`.
-    pub fn session_id(mut self, id: impl Into<String>) -> Self {
-        self.shared.session_id = Some(id.into());
-        self
-    }
-
-    /// Attach the metadata pair `key`, `value`.
-    pub fn metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.shared.metadata.insert(key.into(), value.into());
-        self
-    }
-
-    /// Reason but leave the reasoning out of the reply when `exclude`.
-    pub fn reasoning_exclude(mut self, exclude: bool) -> Self {
-        self.shared.reasoning.exclude = Some(exclude);
-        self
-    }
-
-    /// Summarize the reasoning at `summary`.
-    pub fn reasoning_summary(mut self, summary: ReasoningSummary) -> Self {
-        self.shared.reasoning.summary = Some(summary);
-        self
-    }
-
-    /// Sample from the `k` most likely tokens.
-    pub fn top_k(mut self, k: u32) -> Self {
-        self.shared.top_k = Some(k);
-        self
-    }
-
-    /// Set the minimum relative token probability.
-    pub fn min_p(mut self, p: f64) -> Self {
-        self.shared.min_p = Some(p);
-        self
-    }
-
-    /// Set top-a sampling.
-    pub fn top_a(mut self, a: f64) -> Self {
-        self.shared.top_a = Some(a);
-        self
-    }
-
-    /// Set the repetition penalty.
-    pub fn repetition_penalty(mut self, penalty: f64) -> Self {
-        self.shared.repetition_penalty = Some(penalty);
-        self
-    }
-
-    /// Name the end user.
-    pub fn user(mut self, user: impl Into<String>) -> Self {
-        self.shared.user = Some(user.into());
-        self
-    }
-}
-
-impl ExtensionOptions for OpenRouterOptions {
-    type Ext = OpenRouterExt;
 }
 
 /// A non-empty list of fallback models.
@@ -345,7 +228,7 @@ impl From<ProviderSortConfig> for ProviderSort {
 #[serde(untagged)]
 pub enum ThroughputThreshold {
     /// One floor.
-    Simple(f64),
+    Simple(#[serde(deserialize_with = "crate::json_utils::floats")] f64),
     /// A floor per percentile.
     Percentile(PercentileThresholds),
 }
@@ -357,7 +240,7 @@ pub enum ThroughputThreshold {
 #[serde(untagged)]
 pub enum LatencyThreshold {
     /// One ceiling.
-    Simple(f64),
+    Simple(#[serde(deserialize_with = "crate::json_utils::floats")] f64),
     /// A ceiling per percentile.
     Percentile(PercentileThresholds),
 }
@@ -365,6 +248,7 @@ pub enum LatencyThreshold {
 /// A threshold per percentile.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(from = "PercentilesRead")]
 pub struct PercentileThresholds {
     /// The median.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -378,6 +262,33 @@ pub struct PercentileThresholds {
     /// The 99th percentile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub p99: Option<f64>,
+}
+
+/// [`PercentileThresholds`] as read: each percentile goes through `floats`
+/// in a plain `Option`, so it reads in the thresholds' untagged buffer and
+/// keeps serde's rules for an absent, repeated or unknown key.
+#[derive(Deserialize)]
+struct PercentilesRead {
+    p50: Option<Percentile>,
+    p75: Option<Percentile>,
+    p90: Option<Percentile>,
+    p99: Option<Percentile>,
+}
+
+/// One percentile's threshold.
+#[derive(Deserialize)]
+struct Percentile(#[serde(deserialize_with = "crate::json_utils::floats")] f64);
+
+impl From<PercentilesRead> for PercentileThresholds {
+    fn from(read: PercentilesRead) -> Self {
+        let value = |percentile: Option<Percentile>| percentile.map(|Percentile(value)| value);
+        Self {
+            p50: value(read.p50),
+            p75: value(read.p75),
+            p90: value(read.p90),
+            p99: value(read.p99),
+        }
+    }
 }
 
 impl PercentileThresholds {
@@ -595,65 +506,52 @@ impl ProviderPreferences {
     }
 }
 
-/// OpenRouter's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct OpenRouterExtras {
-    /// The upstream provider that served the request. Chat; Responses when
-    /// sent.
-    pub provider: Option<String>,
-    /// The upstream provider's own finish reason. Chat only.
-    pub native_finish_reason: Option<String>,
-    /// The service tier that served the request. Both routes.
-    pub service_tier: Option<String>,
-    /// The upstream backend's fingerprint. Chat only.
-    pub system_fingerprint: Option<String>,
-    /// The request's cost in credits. Both routes.
-    pub cost: Option<f64>,
-    /// The cost broken down by upstream charge. Both routes, keyed as each
-    /// route spells them.
-    pub cost_details: Option<Map<String, Value>>,
-    /// Whether the request ran on the caller's own provider key. Both
-    /// routes.
-    pub is_byok: Option<bool>,
-    /// Prompt token details: `usage.prompt_tokens_details` on Chat,
-    /// `usage.input_tokens_details` on Responses.
-    pub prompt_tokens_details: Option<Value>,
-    /// Server tool usage, such as web searches. Chat only.
-    pub server_tool_use_details: Option<Value>,
-    /// OpenRouter's routing metadata. Chat only.
-    pub openrouter_metadata: Option<Value>,
-    /// The message's annotations, such as URL citations. Chat only.
-    pub annotations: Option<Vec<Value>>,
-}
+/// OpenRouter's reply keys. Each reads `None` when the reply lacks its
+/// field, and on a route other than the one its doc names.
+pub mod reply {
+    use serde_json::{Map, Value};
 
-impl ReplyExtras for OpenRouterExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if api.as_str() == "openai.responses" {
-            return Ok(Self {
-                provider: reply_field(raw, "/provider")?,
-                service_tier: reply_field(raw, "/service_tier")?,
-                cost: reply_field(raw, "/usage/cost")?,
-                cost_details: reply_field(raw, "/usage/cost_details")?,
-                is_byok: reply_field(raw, "/usage/is_byok")?,
-                prompt_tokens_details: reply_field(raw, "/usage/input_tokens_details")?,
-                ..Self::default()
-            });
-        }
-        Ok(Self {
-            provider: reply_field(raw, "/provider")?,
-            native_finish_reason: reply_field(raw, "/choices/0/native_finish_reason")?,
-            service_tier: reply_field(raw, "/service_tier")?,
-            system_fingerprint: reply_field(raw, "/system_fingerprint")?,
-            cost: reply_field(raw, "/usage/cost")?,
-            cost_details: reply_field(raw, "/usage/cost_details")?,
-            is_byok: reply_field(raw, "/usage/is_byok")?,
-            prompt_tokens_details: reply_field(raw, "/usage/prompt_tokens_details")?,
-            server_tool_use_details: reply_field(raw, "/usage/server_tool_use_details")?,
-            openrouter_metadata: reply_field(raw, "/openrouter_metadata")?,
-            annotations: reply_field(raw, "/choices/0/message/annotations")?,
-        })
-    }
+    use super::{CHAT, KEYS, OpenRouterChat, OpenRouterResponses, OpenRouterShared};
+    use crate::completion::{ExtraKey, Schema};
+
+    /// `provider`: the upstream provider that served the request.
+    pub const PROVIDER: ExtraKey<Schema<OpenRouterShared>, String> = KEYS.extra(&["provider"]);
+    /// The first choice's `native_finish_reason` on Chat: the upstream
+    /// provider's own finish reason.
+    pub const NATIVE_FINISH_REASON: ExtraKey<Schema<OpenRouterChat>, String> =
+        CHAT.extra(&["choices", "0", "native_finish_reason"]);
+    /// `service_tier`: the service tier that served the request.
+    pub const SERVICE_TIER: ExtraKey<Schema<OpenRouterShared>, String> =
+        KEYS.extra(&["service_tier"]);
+    /// `system_fingerprint` on Chat: the upstream backend's fingerprint.
+    pub const SYSTEM_FINGERPRINT: ExtraKey<Schema<OpenRouterChat>, String> =
+        CHAT.extra(&["system_fingerprint"]);
+    /// `usage.cost`: the request's cost in credits.
+    pub const COST: ExtraKey<Schema<OpenRouterShared>, f64> = KEYS.extra(&["usage", "cost"]);
+    /// `usage.cost_details`: the cost broken down by upstream charge, keyed
+    /// as each route spells them.
+    pub const COST_DETAILS: ExtraKey<Schema<OpenRouterShared>, Map<String, Value>> =
+        KEYS.extra(&["usage", "cost_details"]);
+    /// `usage.is_byok`: whether the request ran on the caller's own
+    /// provider key.
+    pub const IS_BYOK: ExtraKey<Schema<OpenRouterShared>, bool> = KEYS.extra(&["usage", "is_byok"]);
+    /// `usage.prompt_tokens_details` on Chat.
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<Schema<OpenRouterChat>, Value> =
+        CHAT.extra(&["usage", "prompt_tokens_details"]);
+    /// `usage.input_tokens_details` on Responses.
+    pub const INPUT_TOKENS_DETAILS: ExtraKey<Schema<OpenRouterResponses>, Value> =
+        super::RESPONSES.extra(&["usage", "input_tokens_details"]);
+    /// `usage.server_tool_use_details` on Chat: server tool usage, such as
+    /// web searches.
+    pub const SERVER_TOOL_USE_DETAILS: ExtraKey<Schema<OpenRouterChat>, Value> =
+        CHAT.extra(&["usage", "server_tool_use_details"]);
+    /// `openrouter_metadata` on Chat: OpenRouter's routing metadata.
+    pub const OPENROUTER_METADATA: ExtraKey<Schema<OpenRouterChat>, Value> =
+        CHAT.extra(&["openrouter_metadata"]);
+    /// The first choice's `message.annotations` on Chat, such as URL
+    /// citations.
+    pub const ANNOTATIONS: ExtraKey<Schema<OpenRouterChat>, Vec<Value>> =
+        CHAT.extra(&["choices", "0", "message", "annotations"]);
 }
 
 #[cfg(test)]

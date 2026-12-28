@@ -38,10 +38,10 @@
 #[doc = include_str!("../PLUGINS.md")]
 pub mod plugin_guide {}
 
+pub mod activity;
 pub mod agent_title;
 pub mod ask;
 pub mod clock;
-pub mod commands;
 pub mod describe;
 pub mod host;
 mod load;
@@ -50,6 +50,7 @@ pub mod per_call;
 pub mod pick;
 pub mod plugin_data;
 pub mod progress;
+pub mod roster;
 pub mod run;
 pub mod secrets;
 pub mod services;
@@ -85,9 +86,10 @@ pub use rig_ecs;
 /// The `rig` launcher protocol: the `RIG_HOME` layout, sessions, and the
 /// environment and exit codes the launcher and the agent share.
 pub use rig_harness_protocol as harness_protocol;
-/// The store this app keeps its sessions in, for reading and saving a
-/// session without restoring it (`rig_harness::rig_memory::DirStore`,
-/// `load`, `save`) and for compaction's pure functions.
+/// Session storage and compaction. Use [`rig_memory::Session::read`] and
+/// [`rig_memory::Session::save`] with a store such as `DirStore` to work with
+/// a whole session outside ECS. `rig_memory::load` and `rig_memory::save`
+/// handle one conversation log.
 pub use rig_memory;
 /// The tool library this app is built on, for the process runner
 /// [`Processes`](services::Processes) hands out
@@ -96,8 +98,14 @@ pub use rig_memory;
 pub use rig_tools;
 
 /// What a plugin needs, so a typical one imports only this: the kernel's
-/// prelude and the harness's services. A plugin crate's own types come from
-/// that crate, such as the terminal view's panels from `rig-tui`.
+/// prelude (with Bevy's) and the harness's services. A plugin crate's own
+/// types come from that crate, such as the terminal view's panels from
+/// `rig-tui`.
+///
+/// It holds common names such as [`Project`](crate::services::Project) and
+/// [`Settings`](crate::settings::Settings). A file that also glob-imports a
+/// module with a `Project` of its own gets an ambiguity error (E0659) where
+/// it uses the name, so it imports that one by name: `use domain::{Project, *};`.
 pub mod prelude {
     pub use rig_ecs::prelude::*;
 
@@ -105,28 +113,27 @@ pub mod prelude {
 
     pub use bevy_app::OnAppExitSystems;
 
+    pub use crate::activity::{Activity, ActivityStatus, ActivitySystems, ToolActivity};
     pub use crate::agent_title::AgentTitle;
     pub use crate::ask::{Answer, AnswerRefused, Answerer, Answerers, Ask, AskSystems, Choice};
     pub use crate::clock::{Due, KeepAwake, WakeAt};
-    pub use crate::commands::{
-        AppCommandsExt, Args, CommandArgs, CommandSystems, NoArgs, RunCommand, SlashCommand,
-    };
     pub use crate::harness_protocol::end::FailCode;
     pub use crate::harness_protocol::{Home, StartReason};
     pub use crate::host::cli::{AppCliExt, Declared, Flag, Front};
     pub use crate::host::exit::{Exit, ExitReason, ExitRequest};
     pub use crate::host::launcher::{self, Invoked};
     pub use crate::host::session::{
-        AppStart, DeleteSession, Logged, LoggedQueue, Scratch, SessionDeleteFailed, SessionDeleted,
-        SessionPaths, StoreOpener, rewrite_stopped,
+        AppStart, DeleteSession, Logged, LoggedQueue, Scratch, SessionDeleted, SessionPaths,
+        StoreOpener, rewrite_stopped,
     };
     pub use crate::host::signals::{self, ExitWhenUnread};
     pub use crate::main_agent::{
         CurrentAgent, CurrentAgentPlugin, CurrentAgentSystems, MainAgentQuery, ShownAgent,
-        main_agent,
+        main_agent, main_agent_only,
     };
     pub use crate::per_call::{
-        AppPerCallExt, CallPlace, PerCall, PerCallShell, PerCallSystems, PerCallTool, PerCallTools,
+        AppPerCallExt, CallPlace, FilesSeen, PerCall, PerCallShell, PerCallSystems, PerCallTool,
+        PerCallTools, ShellOutput,
     };
     pub use crate::pick::{
         Chosen, Highlighted, Pick, PickItem, PickPreview, Picked, Picker, ShowsPickers,
@@ -137,7 +144,7 @@ pub mod prelude {
     pub use crate::secrets::{Secret, Secrets};
     pub use crate::services::{Processes, Project, ProjectRoot, RigHome, TokioRuntime, WorkDir};
     pub use crate::settings::{AppSettingsExt, Settings};
-    pub use crate::successor::resend;
+    pub use crate::successor::{resend, resend_on};
     pub use crate::timings::{PluginTimings, SystemTimings};
     pub use crate::watch::{FileChanges, FileWatch, WatchEvent};
     pub use crate::workspace::ProjectWorkspace;
@@ -166,7 +173,7 @@ impl PluginGroup for RigHarnessPlugins {
             .add(host::session::SessionPlugin)
             .add(rig_ecs::AgentPlugin)
             .add(rig_ecs::session_log::SessionLogPlugin)
-            .add(commands::CommandPlugin)
+            .add(rig_ecs::commands::CommandPlugin)
             .add(host::launcher::LauncherPlugin)
             .add(host::exit::ExitPlugin)
             .add(clock::ClockPlugin)
@@ -175,6 +182,7 @@ impl PluginGroup for RigHarnessPlugins {
             .add(pick::PickPlugin)
             .add(run::RunPlugin)
             .add(progress::ProgressPlugin)
+            .add(activity::ActivityPlugin)
     }
 }
 
@@ -211,7 +219,18 @@ impl PluginGroup for HeadlessPlugins {
 /// `plugins`, such as Bevy's `DefaultPlugins`, without what
 /// [`HeadlessPlugins`] already sets: the log, the task pools, the frame
 /// count, the clock, the signal handler and the loop. Its windowing plugin
-/// then runs the loop; [`plugin_guide`] shows how a window plugin wakes it.
+/// then runs the loop.
+///
+/// A window crate depends on `bevy` at exactly
+/// [`BEVY_VERSION`](rig_harness_protocol::BEVY_VERSION), without default
+/// features, with `ui`. A window beside the terminal view
+/// ([`Invoked::interactive`](prelude::Invoked::interactive)) sets
+/// `ExitCondition::DontExit`, so closing it leaves the agent running, and
+/// `WinitSettings` with `UpdateMode::reactive_low_power` of a second. In
+/// `Plugin::finish` it points the agent's [`Wake`](rig_ecs::tasks::Wake)
+/// at winit's `EventLoopProxyWrapper`, sending `WinitUserEvent::WakeUp`, so
+/// agent work wakes the window. A window that is the run's front offers
+/// itself with [`Front::on_flag`](prelude::Front::on_flag).
 pub fn windowed(plugins: impl PluginGroup) -> PluginGroupBuilder {
     let plugins = without::<LogPlugin>(plugins.build());
     let plugins = without::<TaskPoolPlugin>(plugins);

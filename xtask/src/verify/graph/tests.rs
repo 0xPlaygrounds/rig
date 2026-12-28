@@ -164,3 +164,21 @@ fn a_literal_is_found_whatever_quotes_and_comments_come_before_it() {
         ]
     );
 }
+
+/// The `../` gate is necessary for every literal the scan finds: over this
+/// checkout, the gated scan matches tokenizing every file.
+#[test]
+fn the_relative_path_gate_finds_what_tokenizing_every_file_finds() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let files = crate::support::output(root, "git", &["ls-files", "*.rs"]).unwrap();
+    for file in files.lines() {
+        let Ok(text) = std::fs::read_to_string(root.join(file)) else {
+            continue;
+        };
+        assert_eq!(
+            relative_literals(&text),
+            tokenized_literals(&text),
+            "{file}"
+        );
+    }
+}

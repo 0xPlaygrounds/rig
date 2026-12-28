@@ -83,6 +83,7 @@ fn answer(index: usize) -> CassetteInteraction {
             body: Some(json!({ "answer": index }).to_string()),
             body_encoding: BodyEncoding::Utf8,
             withheld: None,
+            link: None,
         },
     }
 }
@@ -180,7 +181,14 @@ async fn an_unreadable_fixture_is_an_error() {
         .expect_err("a directory is not a fixture");
 
     assert!(
-        matches!(error, CassetteError::UnreadableFixture { .. }),
+        matches!(
+            error,
+            CassetteError::File {
+                kind: SessionFile::Fixture,
+                step: FileStep::Read,
+                ..
+            }
+        ),
         "{error:?}"
     );
 }
@@ -196,7 +204,14 @@ async fn a_malformed_fixture_is_an_error() {
         .expect_err("the fixture does not deserialize");
 
     assert!(
-        matches!(error, CassetteError::MalformedFixture { .. }),
+        matches!(
+            error,
+            CassetteError::File {
+                kind: SessionFile::Fixture,
+                step: FileStep::Parse,
+                ..
+            }
+        ),
         "{error:?}"
     );
 }
@@ -217,8 +232,33 @@ async fn an_interaction_the_server_cannot_serve_is_an_error() {
         .expect_err("the second response is not valid HTTP");
 
     assert!(
-        matches!(&error, CassetteError::InvalidInteraction { index: 1, reason, .. }
-            if reason.contains("not a header")),
+        matches!(&error, CassetteError::InvalidInteraction { index: 1, source, .. }
+            if source.to_string().contains("not a header")),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_response_with_more_headers_than_a_header_map_holds_is_an_error() {
+    let scratch = Scratch::new();
+    let mut crowded = answer(1);
+    crowded
+        .then
+        .header
+        .extend((0..=1 << 15).map(|index| NameValue {
+            name: format!("x-header-{index}"),
+            value: "value".into(),
+        }));
+    scratch.write_fixture(&serialize_cassette_interactions(&[answer(0), crowded]));
+
+    let error = scratch
+        .try_start(CassetteMode::Replay)
+        .await
+        .expect_err("the second response has too many headers");
+
+    assert!(
+        matches!(&error, CassetteError::InvalidInteraction { index: 1, source, .. }
+            if source.to_string().contains("too many response headers")),
         "{error:?}"
     );
 }
@@ -235,8 +275,25 @@ async fn malformed_clock_readings_are_an_error() {
         .expect_err("the clock readings do not parse");
 
     assert!(
-        matches!(&error, CassetteError::MalformedClock { sidecar, .. }
-            if *sidecar == clock_sidecar(&fixture)),
+        matches!(&error, CassetteError::File { kind, path, step: FileStep::Parse, .. }
+            if kind.at(path) == clock_sidecar(&fixture)),
+        "{error:?}"
+    );
+}
+
+#[tokio::test]
+async fn unreadable_clock_readings_are_an_error() {
+    let scratch = Scratch::new();
+    let fixture = scratch.write_answers(1);
+    fs::write(clock_sidecar(&fixture), [0xff, 0xfe]).expect("write invalid utf-8 clock");
+
+    let error = scratch
+        .try_start(CassetteMode::Replay)
+        .await
+        .expect_err("non-utf-8 clock sidecar must surface an error, not be treated as absent");
+    assert!(
+        matches!(&error, CassetteError::File { kind, path, step: FileStep::Read, .. }
+            if kind.at(path) == clock_sidecar(&fixture)),
         "{error:?}"
     );
 }
@@ -441,7 +498,14 @@ async fn a_fixture_that_cannot_be_written_is_an_error() {
         .expect_err("the fixture's parent is a file");
 
     assert!(
-        matches!(error, CassetteError::WriteFixture { .. }),
+        matches!(
+            error,
+            CassetteError::File {
+                kind: SessionFile::Fixture,
+                step: FileStep::Write,
+                ..
+            }
+        ),
         "{error:?}"
     );
 }
@@ -464,7 +528,14 @@ async fn clock_readings_that_cannot_be_written_are_an_error() {
         .expect_err("the readings path is a directory");
 
     assert!(
-        matches!(error, CassetteError::ClockWrite { .. }),
+        matches!(
+            error,
+            CassetteError::File {
+                kind: SessionFile::Clock,
+                step: FileStep::Write,
+                ..
+            }
+        ),
         "{error:?}"
     );
     assert!(fixture.exists(), "the fixture itself was written");

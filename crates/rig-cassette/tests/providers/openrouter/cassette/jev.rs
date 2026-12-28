@@ -4,7 +4,7 @@
 
 use rig::completion::Cost;
 use rig::providers::openrouter::extension::{DataCollection, ProviderPreferences};
-use rig::typesafeai::{Evaluate, Noul, Query};
+use rig::typesafeai::{Evaluate, Predicate, Query};
 
 use super::super::support::with_openrouter_jev_cassette_result;
 use crate::cassettes::CassetteMode;
@@ -18,10 +18,10 @@ async fn evaluation_reads_the_reported_cost() -> anyhow::Result<()> {
         |config| config,
         |jev| async move {
             let question =
-                Noul::new("Does the customer report a billing problem?")?.named("billing")?;
+                Predicate::new("Does the customer report a billing problem?")?.named("billing")?;
             let state = serde_json::json!({"message": "I was charged twice for one order."});
             let result = jev.evaluation().evaluate(&state, question).await?;
-            anyhow::ensure!((0.0..=1.0).contains(&result.answers.noul));
+            anyhow::ensure!((0.0..=1.0).contains(&result.answers.probability));
 
             let cost = result.usage.and_then(|usage| usage.cost);
             anyhow::ensure!(
@@ -61,10 +61,10 @@ async fn evaluation_sends_provider_preferences() -> anyhow::Result<()> {
         },
         |jev| async move {
             let question =
-                Noul::new("Does the customer report a billing problem?")?.named("billing")?;
+                Predicate::new("Does the customer report a billing problem?")?.named("billing")?;
             let state = serde_json::json!({"message": "I was charged twice for one order."});
             let result = jev.evaluation().evaluate(&state, question).await?;
-            anyhow::ensure!((0.0..=1.0).contains(&result.answers.noul));
+            anyhow::ensure!((0.0..=1.0).contains(&result.answers.probability));
             Ok(())
         },
     )

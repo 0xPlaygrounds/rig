@@ -16,8 +16,8 @@ use futures::{StreamExt, stream};
 use rig_agent::{
     AgentBuilder,
     agent::{
-        AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, ModelTurnAction,
-        ModelTurnFinished, MultiTurnStreamItem, RequestPatch,
+        AgentHook, CompletionCallEvent, HookAction, HookContext, ModelTurnFinished,
+        MultiTurnStreamItem, RequestPatch, RetryRequest,
     },
     completion::{CompletionRequest, FinishReason, Usage},
 };
@@ -92,17 +92,15 @@ impl AgentHook for GrowCapOnTruncation {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
-        CompletionCallAction::patch(
-            RequestPatch::new().max_tokens(self.cap.load(Ordering::Relaxed)),
-        )
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(RequestPatch::new().max_tokens(self.cap.load(Ordering::Relaxed)))
     }
 
     async fn on_model_turn_finished(
         &self,
         _ctx: &HookContext,
         event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let reason = event.finish_reason;
         println!(
             "  turn {} · cap {:?} · stopped: {:?}",
@@ -129,9 +127,9 @@ impl AgentHook for GrowCapOnTruncation {
                 .map_or(self.ceiling, |cap| cap.saturating_mul(2).min(self.ceiling));
             self.cap.store(grown, Ordering::Relaxed);
             println!("  ↳ truncated with room to grow; retrying at {grown}");
-            return ModelTurnAction::repeat();
+            return HookAction::repeat();
         }
-        ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 

@@ -70,3 +70,17 @@ fn transitive_requirements_need_not_match_the_workspace_pin() {
     ]);
     check(&declared).unwrap();
 }
+
+#[test]
+fn adapter_requires_its_own_exact_registry_release() {
+    let mut meta = metadata();
+    meta["packages"][0]["dependencies"][0]["name"] = json!("bevy_terminal_ratatui");
+    for req in ["^0.12.2", "=0.13.0", "=0.20.1"] {
+        meta["packages"][0]["dependencies"][0]["req"] = json!(req);
+        assert!(matches!(check(&meta), Err(Error::Requirement(..))));
+    }
+    meta["packages"][0]["dependencies"][0]["req"] = json!("=0.12.2");
+    check(&meta).unwrap();
+    meta["packages"][0]["dependencies"][0]["source"] = Value::Null;
+    assert!(matches!(check(&meta), Err(Error::Source(..))));
+}

@@ -16,12 +16,15 @@
 //! ```
 
 use crate::completion::CompletionRequest;
+use crate::json_utils::Lenient;
+use crate::model::{ModelInfo, ModelList};
 use crate::providers::internal::credential_header;
 use crate::providers::openai::responses_api::SystemInstructionsPlacement;
 use crate::providers::openai::wire::{
     Dialect, DialectHooks, EmbeddingQuirks, OpenAIConfig, Quirks, ResponsesQuirks, Route,
 };
 use crate::wire::Body;
+use serde_json::Value;
 
 use super::PROVIDER_NAME;
 
@@ -37,6 +40,7 @@ pub const DIALECT: Dialect = Dialect {
     base_url_env: Some("GITHUB_COPILOT_API_BASE"),
     request_id_header: REQUEST_ID_HEADER,
     quirks: Quirks {
+        option_policy: &crate::providers::openai::options::COPILOT,
         hooks: Some(&HOOKS),
         verify_path: "",
         // Copilot bills a subscription, not the catalog's API rates.
@@ -80,8 +84,36 @@ static HOOKS: DialectHooks = DialectHooks {
     modality_envelope: Some(|provider, request| {
         stamp(request, provider.api_key.expose(), "user", false)
     }),
-    model_listing: Some(super::model_listing::catalogue),
+    model_listing: Some(catalogue),
 };
+
+/// The `GET /models` catalogue's `data`, each entry naming its id, its name,
+/// its vendor, its modality under `capabilities.type` and its tool-call
+/// support under `capabilities.supports.tool_calls` and its token limits
+/// under `capabilities.limits`. The whole catalogue comes in one reply.
+fn catalogue(event: Value) -> ModelList {
+    let text =
+        |entry: &Value, pointer: &str| entry.at(pointer).and_then(Value::as_str).map(str::to_owned);
+    let models = event
+        .arr("data")
+        .iter()
+        .filter_map(|entry| {
+            let mut model = ModelInfo::from_id(entry.str("id")?);
+            model.name = text(entry, "/name");
+            model.owned_by = text(entry, "/vendor");
+            model.r#type = text(entry, "/capabilities/type");
+            model.supports_tool_calls = entry
+                .at("/capabilities/supports/tool_calls")
+                .and_then(Value::as_bool);
+            let limits = entry.at("/capabilities/limits");
+            let limit = |key: &str| u32::try_from(limits?.u64(key)?).ok();
+            model.context_length = limit("max_context_window_tokens");
+            model.max_output_tokens = limit("max_output_tokens");
+            Some(model)
+        })
+        .collect();
+    ModelList::new(models)
+}
 
 /// The editor envelope of a completion request: the initiator and vision
 /// flag follow the request's history.

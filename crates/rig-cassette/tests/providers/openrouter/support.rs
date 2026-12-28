@@ -1,64 +1,34 @@
+use std::future::Future;
+
 use rig::providers::openai::wire::{OPENROUTER, OpenAIConfig, Route};
 use rig::typesafeai::{Jev, JevConfig};
 use rig_test_support::cassette_models::OpenAiModels;
-use std::future::Future;
-use std::panic::AssertUnwindSafe;
 
-use crate::cassettes::{CassetteSpec, ProviderCassette};
-use futures::FutureExt;
+use crate::cassettes::CassetteSpec;
+use crate::provider_support::{
+    openai_models, run_cassette, run_cassette_checked, run_cassette_result, run_openai_cassette,
+    run_openai_cassette_result,
+};
 
 const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
-
-async fn openrouter_cassette(spec: impl Into<CassetteSpec>) -> (ProviderCassette, OpenAIConfig) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "openrouter",
-        spec,
-        OPENROUTER_BASE_URL,
-    )
-    .await;
-    let bound = OpenAIConfig::with_key(&OPENROUTER, cassette.api_key("OPENROUTER_API_KEY"))
-        .with_base_url(cassette.base_url());
-
-    (cassette, bound)
-}
-
-async fn openrouter_openai_cassette(
-    spec: impl Into<CassetteSpec>,
-) -> (ProviderCassette, OpenAIConfig) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "openrouter",
-        spec,
-        OPENROUTER_BASE_URL,
-    )
-    .await;
-    let bound = OpenAIConfig::with_key(&OPENROUTER, cassette.api_key("OPENROUTER_API_KEY"))
-        .with_base_url(cassette.base_url())
-        .with_route(Route::Responses);
-
-    (cassette, bound)
-}
 
 pub(super) async fn with_openrouter_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, bound) = openrouter_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        bound,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    run_openai_cassette(
+        "openrouter",
+        spec,
+        OPENROUTER_BASE_URL,
+        &OPENROUTER,
+        "OPENROUTER_API_KEY",
+        true,
+        test_body,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "openrouter", spec.scenario()).await;
-    cassette.finish_after_test(result).await;
 }
 
-/// [`with_openrouter_cassette`], with `check` run on what the session
-/// recorded before the recording is written (`cassettes::finish_checked`).
 pub(super) async fn with_openrouter_checked_cassette<F, Fut>(
     spec: impl Into<CassetteSpec>,
     test_body: F,
@@ -67,16 +37,15 @@ pub(super) async fn with_openrouter_checked_cassette<F, Fut>(
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, bound) = openrouter_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        bound,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    run_cassette_checked(
+        "openrouter",
+        spec,
+        OPENROUTER_BASE_URL,
+        |c| openai_models(&OPENROUTER, c.api_key("OPENROUTER_API_KEY"), c.base_url()),
+        test_body,
+        check,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "openrouter", spec.scenario()).await;
-    crate::cassettes::finish_checked(cassette, "openrouter", spec.scenario(), result, check).await;
 }
 
 pub(super) async fn with_openrouter_cassette_result<F, Fut, E>(
@@ -87,18 +56,18 @@ where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = Result<(), E>>,
 {
-    let (cassette, bound) = openrouter_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        bound,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test_result(result).await
+    run_openai_cassette_result(
+        "openrouter",
+        spec,
+        OPENROUTER_BASE_URL,
+        &OPENROUTER,
+        "OPENROUTER_API_KEY",
+        false,
+        test_body,
+    )
+    .await
 }
 
-/// A TypeSafe Jev client on OpenRouter's `/systemone`, with `configure`
-/// applied to its settings, replaying or recording `spec`.
 pub(super) async fn with_openrouter_jev_cassette_result<F, Fut, E>(
     spec: impl Into<CassetteSpec>,
     configure: impl FnOnce(JevConfig) -> JevConfig,
@@ -108,21 +77,22 @@ where
     F: FnOnce(Jev) -> Fut,
     Fut: Future<Output = Result<(), E>>,
 {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
+    run_cassette_result(
         "openrouter",
         spec,
         OPENROUTER_BASE_URL,
+        false,
+        |c| {
+            configure(
+                JevConfig::new(c.api_key("OPENROUTER_API_KEY"))
+                    .model("typesafe/jev-1.13")
+                    .with_endpoint(format!("{}/systemone", c.base_url())),
+            )
+            .connect(rig_test_support::cassettes::local_http())
+        },
+        test_body,
     )
-    .await;
-    let jev = configure(
-        JevConfig::new(cassette.api_key("OPENROUTER_API_KEY"))
-            .model("typesafe/jev-1.13")
-            .with_endpoint(format!("{}/systemone", cassette.base_url())),
-    )
-    .connect(rig_test_support::cassettes::local_http());
-    let result = AssertUnwindSafe(test_body(jev)).catch_unwind().await;
-    cassette.finish_after_test_result(result).await
+    .await
 }
 
 pub(super) async fn with_openrouter_openai_cassette<F, Fut>(
@@ -132,30 +102,29 @@ pub(super) async fn with_openrouter_openai_cassette<F, Fut>(
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let (cassette, bound) = openrouter_openai_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        bound,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    run_cassette(
+        "openrouter",
+        spec,
+        OPENROUTER_BASE_URL,
+        false,
+        |c| {
+            OpenAiModels::new(
+                OpenAIConfig::with_key(&OPENROUTER, c.api_key("OPENROUTER_API_KEY"))
+                    .with_base_url(c.base_url())
+                    .with_route(Route::Responses),
+                rig_test_support::cassettes::local_http(),
+            )
+        },
+        test_body,
+    )
     .await;
-    cassette.finish_after_test(result).await;
 }
 
-/// `options` as the typed provider options of an OpenRouter request.
-pub(super) fn openrouter_options(
-    options: rig::providers::openrouter::extension::OpenRouterOptions,
-) -> rig::completion::ProviderOptions {
-    rig::completion::ProviderOptions::new().set(options)
-}
-
-/// Provider preferences that pin `providers`, in order, with no fallback.
 pub(super) fn pinned_order(providers: &[&str]) -> rig::completion::ProviderOptions {
-    openrouter_options(
-        rig::providers::openrouter::extension::OpenRouterOptions::new().provider(
-            rig::providers::openrouter::extension::ProviderPreferences::new()
-                .order(providers.iter().copied())
-                .allow_fallbacks(false),
-        ),
+    rig::completion::ProviderOptions::new().set(
+        rig::providers::openrouter::extension::PROVIDER,
+        rig::providers::openrouter::extension::ProviderPreferences::new()
+            .order(providers.iter().copied())
+            .allow_fallbacks(false),
     )
 }

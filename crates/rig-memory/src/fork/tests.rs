@@ -1,11 +1,9 @@
 use std::sync::Arc;
 
 use rig_core::completion::Message;
-use rig_core::conversation::{Author, Conversation, MessageId};
+use rig_core::conversation::{Conversation, MessageId};
 
-use crate::{
-    MemoryStore, Session, SummaryState, Writer, apply_summary, as_of, history, load, undo_summary,
-};
+use crate::{MemoryStore, Session, Writer, apply_summary, as_of, history, load, summarized_in_log};
 
 /// A running writer on a fresh store, started.
 fn writer() -> (Arc<MemoryStore>, Writer) {
@@ -79,10 +77,101 @@ fn a_fork_copies_the_log_up_to_a_turn_boundary_and_goes_on_by_itself() {
     assert_eq!(read.agents.len(), 5);
 }
 
-/// A fork made after a compaction undoes it: the copy holds the records
-/// that made the summary, with their stamps.
 #[test]
-fn a_fork_made_after_a_compaction_can_undo_it() {
+fn a_fork_of_a_retired_agent_stays_live_on_reopen() {
+    let (store, writer) = writer();
+    let mut main = Conversation::new();
+    say(
+        &writer,
+        "main",
+        &mut main,
+        &[Message::user("one?"), Message::assistant("one.")],
+    );
+    writer.retire("main");
+    let child = writer.fork_log("main", "child", None).expect("forked");
+    assert!(!child.retired);
+    assert_eq!(child.conversation.messages(), main.messages());
+
+    let (_, reopened) = Writer::open(store).expect("reopened");
+    assert!(reopened.agent("main").is_none());
+    assert_eq!(reopened.agent("child"), Some(&child));
+}
+
+#[test]
+fn a_historical_cut_can_stop_inside_a_copied_prefix_but_the_stored_log_cannot() {
+    use crate::{SessionError, Store};
+
+    let (store, writer) = writer();
+    writer.save_value("root", "mode", Some(serde_json::json!(1)), true);
+    writer.retire("root");
+    let child = writer.fork_log("root", "child", None).expect("forked");
+    let records = history(&*store, "child").expect("child history");
+    let (retired, _) = records.last().expect("copied retirement");
+    let before = Session::as_of(&*store, retired.n).expect("inside copied prefix");
+    assert_eq!(before.agent("child"), Some(&child));
+
+    let bytes = store.read_log("child").expect("child log");
+    let lines = crate::format::LogLines::parse(bytes);
+    let (_, end, _) = lines.iter().nth(1).expect("saved value");
+    store
+        .replace_log("child", lines.len(), lines.prefix(end))
+        .expect("shortened");
+    assert!(matches!(
+        Writer::open(store),
+        Err(SessionError::Record { log, line: 1, .. }) if log == "child"
+    ));
+}
+
+#[test]
+fn only_retirements_after_the_copied_prefix_retire_the_fork() {
+    use super::ForkPoint;
+    use serde_json::json;
+
+    let (store, writer) = writer();
+    writer.save_value("root", "mode", Some(json!("early")), true);
+    writer.retire("root");
+    writer.save_value("root", "mode", Some(json!("late")), true);
+    let child = writer.fork_log("root", "child", None).expect("forked");
+    let copied = history(&*store, "child").expect("child history");
+    assert_eq!(copied, history(&*store, "root").expect("root history"));
+    assert_eq!(child.saved.get("mode"), Some(&json!("late")));
+
+    writer.retire("child");
+    writer.flush().expect("flushed");
+    let source = history(&*store, "child").expect("child history");
+    let (retired, _) = source.last().expect("child retirement");
+    let before = Session::as_of(&*store, retired.n).expect("before retirement");
+    assert_eq!(before.agent("child"), Some(&child));
+    let lineage = child.conversation.lineage();
+    let point = ForkPoint::Checkpoint {
+        lineage,
+        seq: retired.seq,
+    };
+    let mut base = None;
+    let copy = writer
+        .fork_with_state("child", "copy", point, |_, parent, seq, _| {
+            base = Some((parent, seq));
+            Ok(std::collections::BTreeMap::from([("new".into(), json!(1))]))
+        })
+        .expect("forked again");
+    assert_eq!(base, Some((lineage, retired.seq)));
+    let records = history(&*store, "copy").expect("copy history");
+    let ((added, _), prefix) = records.split_last().expect("initial state");
+    assert_eq!(prefix, source.as_slice());
+    assert_eq!(added.seq, retired.seq + 1);
+    assert!(added.n > retired.n);
+    assert_eq!(copy.saved.get("new"), Some(&json!(1)));
+    assert_eq!(copy.saved.get("mode"), Some(&json!("late")));
+    let (_, reopened) = Writer::open(store).expect("reopened");
+    assert!(reopened.agent("root").is_none());
+    assert!(reopened.agent("child").is_none());
+    assert_eq!(reopened.agent("copy"), Some(&copy));
+}
+
+/// A fork made after a compaction holds what it replaced: the copy has
+/// the records that made the summary, with their stamps.
+#[test]
+fn a_fork_made_after_a_compaction_holds_what_it_replaced() {
     let (store, writer) = writer();
     let mut main = Conversation::new();
     let turns = [
@@ -92,23 +181,22 @@ fn a_fork_made_after_a_compaction_can_undo_it() {
         Message::assistant("two."),
     ];
     say(&writer, "main", &mut main, &turns);
-    let kept = main.id(2);
-    let state = SummaryState {
-        summary: "Asked one.".to_owned(),
-        ..SummaryState::default()
-    };
-    assert!(apply_summary(&mut main, kept, &state).is_some());
+    let read = main.messages().get(..2).unwrap_or_default().to_vec();
+    assert!(apply_summary(&mut main, &read, "Asked one.").is_some());
     writer.save("main", &mut main);
     say(&writer, "main", &mut main, &[Message::user("three?")]);
     say(&writer, "main", &mut main, &[Message::assistant("three.")]);
 
-    let mut copy = writer.fork_log("main", "fork", None).expect("forked");
+    let copy = writer.fork_log("main", "fork", None).expect("forked");
     assert_eq!(copy.conversation.messages(), main.messages());
-    let by = Author::plugin("test");
-    let undone = undo_summary(&mut copy.conversation, &*store, "fork", by);
-    assert!(undone.is_ok(), "{undone:?}");
-    let all = ["one?", "one.", "two?", "two.", "three?", "three."];
-    assert_eq!(copy.conversation.messages(), said(&all));
+    let found = summarized_in_log(&*store, "fork").expect("read");
+    let replaced = copy
+        .conversation
+        .id(0)
+        .and_then(|summary| found.get(&summary));
+    let replaced = replaced.map(|entries| entries.iter().map(|entry| entry.message.clone()));
+    let replaced: Option<Vec<_>> = replaced.map(Iterator::collect);
+    assert_eq!(replaced.as_deref(), Some(&*said(&["one?", "one."])));
     // The copy's history reads as the source's did, record for record.
     let copied = history(&*store, "fork").expect("history");
     let source = history(&*store, "main").expect("history");
@@ -116,4 +204,48 @@ fn a_fork_made_after_a_compaction_can_undo_it() {
     let (stamp, _) = copied.get(2).expect("a third record");
     let then = as_of(&*store, "fork", stamp.n).expect("as of");
     assert_eq!(then.messages(), said(&["one?", "one."]));
+}
+
+#[test]
+fn r1_a_fork_of_an_unlogged_empty_agent_uses_a_real_source_header() {
+    use super::ForkPoint;
+    use crate::session::{log_lines, read_header};
+
+    fn check() -> Result<bool, crate::SessionError> {
+        let (store, writer) = writer();
+        say(
+            &writer,
+            "earlier",
+            &mut Conversation::new(),
+            &[Message::user("earlier")],
+        );
+        writer.flush()?;
+        let header = |name| {
+            let lines = log_lines(&*store, name)?.unwrap_or_default();
+            let (_, _, first) = lines
+                .iter()
+                .next()
+                .ok_or_else(|| std::io::Error::other(format!("missing {name} header")))?;
+            read_header(name, first)
+        };
+        let mut base = (Default::default(), 0);
+        let child = writer.fork_with_state(
+            "empty",
+            "child",
+            ForkPoint::Through(None),
+            |_, source, seq, _| {
+                base = (source, seq);
+                Ok(Default::default())
+            },
+        )?;
+        let (source_stamp, source) = header("empty")?;
+        let (child_stamp, _) = header("child")?;
+        Ok(child.conversation.messages().is_empty()
+            && base.0 != Default::default()
+            && base == (source.lineage, source_stamp.seq)
+            && child_stamp.n == source_stamp.n
+            && source_stamp.n > header("earlier")?.0.n)
+    }
+    let checked = check();
+    assert!(matches!(checked, Ok(true)), "{checked:?}");
 }

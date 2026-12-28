@@ -107,13 +107,6 @@ fn adapted(spec: &ModelSpec, model: crate::driver::DynModel<Completion>) -> Eras
     ErasedHandler::new(ModelAdapter::<Completion>::new(spec.reference(), model))
 }
 
-/// One wrapper of a [`Transport`], `Send` and `Sync` outside browser wasm.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-type Wrapper = Arc<dyn Fn(DynHttpClient) -> DynHttpClient + Send + Sync>;
-/// One wrapper of a [`Transport`], which may hold browser values.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-type Wrapper = Arc<dyn Fn(DynHttpClient) -> DynHttpClient>;
-
 /// The wrappers a [`Connector`] applies to every HTTP client its models are
 /// reached through, in the order added: the first is closest to the
 /// network. Cloning is cheap.
@@ -130,7 +123,10 @@ type Wrapper = Arc<dyn Fn(DynHttpClient) -> DynHttpClient>;
 /// ```
 #[derive(Clone, Default)]
 pub struct Transport {
-    wrappers: Vec<Wrapper>,
+    #[cfg(not(target_family = "wasm"))]
+    wrappers: Vec<Arc<dyn Fn(DynHttpClient) -> DynHttpClient + Send + Sync>>,
+    #[cfg(target_family = "wasm")]
+    wrappers: Vec<Arc<dyn Fn(DynHttpClient) -> DynHttpClient>>,
 }
 
 impl Transport {
@@ -297,7 +293,9 @@ impl Connector {
     }
 
     /// The catalog model `reference` names, as [`Catalog::resolve`] finds
-    /// it, and that model as an effect handler: from the provider
+    /// it, and that model as an effect handler. A dated snapshot the
+    /// catalog lists only by its base is called by its own id, with the
+    /// base's facts. The handler is from the provider
     /// registered for its vendor, else its provider's client built from the
     /// environment, on the shared HTTP client of the `reqwest` feature, or,
     /// without a key in either, the handler of a sign-in that serves it. The
@@ -313,9 +311,74 @@ impl Connector {
         &self,
         reference: &str,
     ) -> Result<(Arc<ModelSpec>, ErasedHandler), ConnectError> {
-        let spec = self.catalog.resolve(reference)?.shared();
+        let mut spec = self.catalog.resolve(reference)?.shared();
+        // A snapshot is described by the entry it versions, and is still the
+        // model to call; so is the API family the reference names.
+        if let Some(asked) = super::Reference::parse(reference)
+            && (asked.model != spec.id || asked.format.is_some())
+        {
+            let spec = Arc::make_mut(&mut spec);
+            spec.id = asked.model.to_owned();
+            spec.provider = spec.provider.selecting(asked.format)?;
+        }
+        self.connect_spec(spec)
+    }
+
+    /// Connect directly to an explicit [`ModelSpec`] without requiring it to
+    /// be listed in the catalog (for example, a feature-flagged or preview
+    /// model). Registered providers, HTTP wrappers, and sign-ins apply as in
+    /// [`Self::connect`], and the shared catalog is not mutated.
+    pub fn connect_spec(
+        &self,
+        spec: impl Into<Arc<ModelSpec>>,
+    ) -> Result<(Arc<ModelSpec>, ErasedHandler), ConnectError> {
+        let spec = spec.into();
         let (handler, _) = self.handler(&spec);
         Ok((spec, handler?))
+    }
+
+    /// Connect to `reference` (`vendor/model`, or bare `model` when `template`
+    /// supplies the vendor) as [`Self::connect`] does, or, when the catalog
+    /// does not list that model on a known vendor, construct a transient
+    /// [`ModelSpec`] from `template` (when its vendor matches) or a minimal
+    /// spec for that vendor, without mutating the shared catalog.
+    pub fn connect_or_template(
+        &self,
+        reference: &str,
+        template: Option<&ModelSpec>,
+    ) -> Result<(Arc<ModelSpec>, ErasedHandler), ConnectError> {
+        let qualified = match template {
+            Some(t) if !reference.trim().is_empty() && !reference.contains('/') => {
+                Cow::Owned(format!("{}/{reference}", t.provider.vendor()))
+            }
+            _ => Cow::Borrowed(reference),
+        };
+        match self.connect(&qualified) {
+            Err(ConnectError::NotFound(_)) => {}
+            other => return other,
+        }
+        let parsed = super::Reference::parse(&qualified)
+            .filter(|parsed| !parsed.model.trim().is_empty())
+            .ok_or_else(|| ConnectError::Malformed {
+                reference: reference.to_owned(),
+            })?;
+        let matched = template.filter(|t| t.provider.vendor() == parsed.vendor);
+        let provider = match parsed.format {
+            Some(format) => ProviderId::selection(parsed.vendor, Some(format))?,
+            None => matched
+                .map(|t| t.provider)
+                .or_else(|| ProviderId::catalog(parsed.vendor))
+                .ok_or_else(|| self.catalog.not_found(&qualified))?,
+        };
+        let mut spec = match matched {
+            Some(t) => t
+                .clone()
+                .with_id(parsed.model)
+                .with_display_name(parsed.model),
+            None => ModelSpec::new(provider, parsed.model),
+        };
+        spec.provider = provider;
+        self.connect_spec(spec)
     }
 
     /// The handler serving `spec`, as [`Self::connect`] finds it, and the
@@ -326,15 +389,7 @@ impl Connector {
     ) -> (Result<ErasedHandler, ConnectError>, Option<&dyn SignIn>) {
         let connected = match self.providers.get(spec.provider.vendor()) {
             Some(provider) => provider.handler(spec, &self.catalog, &self.transport),
-            None => {
-                let options = match self.transport.shared() {
-                    Some(http) => ConnectOptions::new().http(http),
-                    None => ConnectOptions::new(),
-                };
-                self.catalog
-                    .connect_with(spec, options)
-                    .map(|model| adapted(spec, model))
-            }
+            None => ConnectOptions::new().handler(spec, &self.catalog, &self.transport),
         };
         match connected {
             Err(error @ ConnectError::MissingKey { .. }) => self
@@ -450,7 +505,7 @@ impl Connector {
 
 // On browser wasm a provider, a sign-in and an HTTP wrapper may hold values
 // that are neither `Send` nor `Sync`, such as JavaScript handles.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[cfg(target_family = "wasm")]
 const _: fn(&mut Connector, ProviderId) = |connector, vendor| {
     use std::rc::Rc;
 

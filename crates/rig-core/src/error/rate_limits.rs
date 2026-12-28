@@ -131,17 +131,22 @@ fn leading_number(text: &str) -> Option<u64> {
 
 /// How long after `now` the reset `text` names comes.
 fn reset_in(text: &str, now: SystemTime) -> Option<Duration> {
-    if plain_decimal(text).is_some() {
+    if let Some((whole, fraction, places)) = plain_decimal(text) {
         let number: f64 = text.parse().ok()?;
         // Numbers this large are Unix times, not waits: no window lasts 30 years.
-        return if number > 1e12 {
-            unix_wait(text, 1_000_000, now)
-        } else if number > 1e9 {
-            unix_wait(text, NANOS, now)
-        } else {
-            // A wait is read in floating point, as `retry_after` reads one.
-            seconds(number)
-        };
+        if number <= 1e9 {
+            return seconds(number);
+        }
+        // Subtract before rounding to nanoseconds, ties to even. At most
+        // 18 fractional digits times 10^9 fit comfortably in i128.
+        let unit = if number > 1e12 { 1_000_000 } else { NANOS };
+        let scale = 10_i128.pow(places);
+        let fraction = fraction * unit;
+        let whole = whole.checked_mul(unit)?.checked_sub(since_epoch(now)?)?;
+        let left = whole.checked_add(fraction / scale)?;
+        let twice = (fraction % scale) * 2;
+        let up = twice > scale || (twice == scale && left.rem_euclid(2) == 1);
+        return nanoseconds(left.checked_add(i128::from(up))?);
     }
     if let Some(wait) = hinted_wait(text) {
         return Some(wait);
@@ -150,12 +155,6 @@ fn reset_in(text: &str, now: SystemTime) -> Option<Duration> {
         Some(at) => at,
         None => since_epoch(httpdate::parse_http_date(text).ok()?)?,
     };
-    until(at, now)
-}
-
-/// The wait from `now` until `at`, in nanoseconds since the Unix epoch;
-/// zero once it has passed.
-fn until(at: i128, now: SystemTime) -> Option<Duration> {
     nanoseconds(at.checked_sub(since_epoch(now)?)?)
 }
 
@@ -172,7 +171,7 @@ fn since_epoch(time: SystemTime) -> Option<i128> {
 /// The instant an RFC 3339 date names, in nanoseconds since the Unix epoch:
 /// `2026-01-01T00:00:00Z`, with an optional fraction of a second (digits
 /// past the ninth dropped, not rounded) and a `Z` or `+hh:mm` offset.
-fn rfc3339(text: &str) -> Option<i128> {
+pub(crate) fn rfc3339(text: &str) -> Option<i128> {
     let (date, time) = text.split_once(['T', 't', ' '])?;
     let mut date = date.split('-');
     let year = digits(date.next()?, 4)?;
@@ -196,9 +195,9 @@ fn rfc3339(text: &str) -> Option<i128> {
         return None;
     }
     // Digits past the nanosecond are dropped, as chrono does.
-    let fraction: i128 = format!("{:0<9}", fraction.get(..9).unwrap_or(fraction))
-        .parse()
-        .ok()?;
+    let fraction = fraction.get(..9).unwrap_or(fraction);
+    let fraction =
+        fraction.parse::<i128>().ok()? * 10_i128.pow(9 - u32::try_from(fraction.len()).ok()?);
     let mut clock = clock.split(':');
     let hour = digits(clock.next()?, 2)?;
     let minute = digits(clock.next()?, 2)?;
@@ -214,21 +213,6 @@ fn rfc3339(text: &str) -> Option<i128> {
         .checked_add(fraction)
 }
 
-/// The wait from `now` until the Unix time `text` names, in units
-/// `unit` nanoseconds long. It is computed exactly from the kept digits and
-/// rounded once to the nearest nanosecond, ties to even; zero once it has
-/// passed.
-fn unix_wait(text: &str, unit: i128, now: SystemTime) -> Option<Duration> {
-    let (whole, fraction, places) = plain_decimal(text)?;
-    let whole = whole.checked_mul(unit)?.checked_sub(since_epoch(now)?)?;
-    let scale = 10_i128.checked_pow(places)?;
-    let fraction = fraction.checked_mul(unit)?;
-    let left = whole.checked_add(fraction.div_euclid(scale))?;
-    let twice = fraction.rem_euclid(scale).checked_mul(2)?;
-    let up = twice > scale || (twice == scale && left.rem_euclid(2) == 1);
-    nanoseconds(left.checked_add(i128::from(up))?)
-}
-
 /// A plain decimal (`34`, `1.5`, `.5`) as its whole part, its fraction's
 /// digits as a whole number and how many decimal places they are. Digits
 /// past the eighteenth decimal place are dropped. `None` for anything else,
@@ -240,9 +224,13 @@ fn plain_decimal(text: &str) -> Option<(i128, i128, u32)> {
         return None;
     }
     let fraction = fraction.get(..18).unwrap_or(fraction);
+    let number = |part: &str| match part {
+        "" => Some(0),
+        digits => digits.parse().ok(),
+    };
     Some((
-        format!("0{whole}").parse().ok()?,
-        format!("0{fraction}").parse().ok()?,
+        number(whole)?,
+        number(fraction)?,
         u32::try_from(fraction.len()).ok()?,
     ))
 }

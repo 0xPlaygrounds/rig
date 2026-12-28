@@ -1,24 +1,25 @@
 use super::*;
 use crate::test_utils::RecordingHttpClient;
+use bytes::Bytes;
 use futures::executor::block_on;
 
-fn request(body: &'static str) -> Request<&'static str> {
+fn request(body: &'static str) -> Request<RequestBody> {
     Request::builder()
         .method(http::Method::POST)
         .uri("https://example.test/v1/echo?x=1")
         .header("x-probe", "yes")
-        .body(body)
+        .body(RequestBody::Bytes(Bytes::from_static(body.as_bytes())))
         .expect("valid request")
 }
 
 #[test]
-fn unary_request_passes_through_unchanged_and_body_converts() {
+fn unary_request_and_reply_pass_through_unchanged() {
     let inner = RecordingHttpClient::new(r#"{"ok":true}"#);
     let erased = DynHttpClient::new(inner.clone());
 
-    let response = block_on(erased.send::<_, Vec<u8>>(request("hello"))).expect("send");
-    let body = block_on(response.into_body()).expect("body");
-    assert_eq!(body, br#"{"ok":true}"#);
+    let response = block_on(erased.send(request("hello"))).expect("send");
+    let body = block_on(response.into_body().read_all()).expect("body");
+    assert_eq!(body, Bytes::from_static(br#"{"ok":true}"#));
 
     let captured = inner.requests();
     assert_eq!(captured.len(), 1);
@@ -74,7 +75,7 @@ mod middleware {
             &'a self,
             _exchange: Exchange<'a>,
             headers: &'a mut HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             Box::pin(async move {
                 self.log("headers");
                 headers.append("x-tag", HeaderValue::from_static(self.tag));
@@ -87,7 +88,7 @@ mod middleware {
             _exchange: Exchange<'a>,
             headers: &'a HeaderMap,
             body: Bytes,
-        ) -> WasmBoxedFuture<'a, Result<Bytes>> {
+        ) -> WasmBoxedFuture<'a, Result<Bytes, Error>> {
             Box::pin(async move {
                 self.log("body");
                 // Every body hook sees the fully mutated headers: its own
@@ -110,7 +111,7 @@ mod middleware {
             _exchange: Exchange<'a>,
             status: StatusCode,
             _headers: &'a HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             Box::pin(async move {
                 self.log(&format!("response:{}", status.as_u16()));
                 Ok(())
@@ -132,7 +133,7 @@ mod middleware {
                 log: log.clone(),
             });
 
-        block_on(erased.send::<_, Bytes>(request("body-"))).expect("send");
+        block_on(erased.send(request("body-"))).expect("send");
 
         let captured = inner.requests();
         assert_eq!(captured.len(), 1);
@@ -168,7 +169,7 @@ mod middleware {
             &'a self,
             _exchange: Exchange<'a>,
             _headers: &'a mut HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             let fail = self.0 == "headers";
             Box::pin(async move {
                 if fail {
@@ -187,7 +188,7 @@ mod middleware {
             _exchange: Exchange<'a>,
             _status: StatusCode,
             _headers: &'a HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             let fail = self.0 == "response";
             Box::pin(async move {
                 if fail {
@@ -203,10 +204,28 @@ mod middleware {
     }
 
     #[test]
+    fn extending_a_stack_leaves_clones_and_pending_sends_alone() {
+        let inner = RecordingHttpClient::new("ok");
+        let original = DynHttpClient::new(inner.clone()).with_middleware(Tagger {
+            tag: "a",
+            log: Arc::default(),
+        });
+        let pending = original.send(request("before"));
+        let extended = original.clone().with_middleware(FailAt("headers"));
+        assert!(original.ptr_eq(&extended));
+        assert!(block_on(extended.send(request("blocked"))).is_err());
+        block_on(pending).expect("existing send");
+        block_on(original.send(request("after"))).expect("sibling send");
+        let sent = inner.requests();
+        let bodies = sent.iter().map(|req| req.body.as_ref());
+        assert!(bodies.eq([b"beforea".as_slice(), b"aftera".as_slice()]));
+    }
+
+    #[test]
     fn request_side_failure_aborts_before_sending() {
         let inner = RecordingHttpClient::new("ok");
         let erased = DynHttpClient::new(inner.clone()).with_middleware(FailAt("headers"));
-        let Err(err) = block_on(erased.send::<_, Bytes>(request("hello"))) else {
+        let Err(err) = block_on(erased.send(request("hello"))) else {
             panic!("must abort")
         };
         assert_eq!(err.non_success_status(), Some(StatusCode::BAD_REQUEST));
@@ -217,7 +236,7 @@ mod middleware {
     fn response_hook_failure_surfaces_as_the_request_error() {
         let inner = RecordingHttpClient::new("ok");
         let erased = DynHttpClient::new(inner.clone()).with_middleware(FailAt("response"));
-        let Err(err) = block_on(erased.send::<_, Bytes>(request("hello"))) else {
+        let Err(err) = block_on(erased.send(request("hello"))) else {
             panic!("must fail")
         };
         assert_eq!(
@@ -239,7 +258,7 @@ mod middleware {
                 _exchange: Exchange<'a>,
                 status: StatusCode,
                 headers: &'a HeaderMap,
-            ) -> WasmBoxedFuture<'a, Result<()>> {
+            ) -> WasmBoxedFuture<'a, Result<(), Error>> {
                 Box::pin(async move {
                     let content_type = headers
                         .get(http::header::CONTENT_TYPE)
@@ -259,9 +278,9 @@ mod middleware {
             sse_bytes: Bytes::from_static(b"data: hi\n\n"),
         };
         let erased = DynHttpClient::new(inner).with_middleware(CaptureContentType(seen.clone()));
-        // The hook has run by the time `send_streaming` resolves — before
-        // any of the body stream is polled.
-        let response = block_on(erased.send_streaming(request(""))).expect("stream");
+        // The hook has run by the time `send` resolves, before any of the
+        // body stream is polled.
+        let response = block_on(erased.send(request(""))).expect("stream");
         assert_eq!(
             seen.lock().expect("seen").as_deref(),
             Some("200:text/event-stream")
@@ -278,7 +297,7 @@ mod middleware {
             _exchange: Exchange<'a>,
             status: StatusCode,
             headers: &'a HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             Box::pin(async move {
                 let wait = headers
                     .get(http::header::RETRY_AFTER)
@@ -294,24 +313,49 @@ mod middleware {
     }
 
     #[test]
-    fn an_error_reply_reaches_the_response_hooks_and_still_fails_the_request() {
+    fn an_error_reply_reaches_the_response_hooks_as_a_response() {
         let mut headers = HeaderMap::new();
         headers.insert(http::header::RETRY_AFTER, HeaderValue::from_static("7"));
         let inner =
             RecordingHttpClient::with_error_headers(StatusCode::TOO_MANY_REQUESTS, "slow", headers);
         let seen = Arc::new(Mutex::new(Vec::new()));
+        let erased = DynHttpClient::new(inner).with_middleware(SeeReplies(seen.clone()));
+        let response = block_on(erased.send(request("hello"))).expect("a reply");
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(seen.lock().expect("seen").as_slice(), ["429:7"]);
+    }
+
+    #[test]
+    fn a_response_hook_error_supersedes_an_error_reply() {
+        let inner = RecordingHttpClient::with_error(StatusCode::INTERNAL_SERVER_ERROR, "boom");
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let erased = DynHttpClient::new(inner)
             .with_middleware(SeeReplies(seen.clone()))
             .with_middleware(FailAt("response"));
-        let Err(err) = block_on(erased.send::<_, Bytes>(request("hello"))) else {
-            panic!("an error reply fails the request")
+        let Err(err) = block_on(erased.send(request("hello"))) else {
+            panic!("the hook error fails the request")
         };
-        assert_eq!(seen.lock().expect("seen").as_slice(), ["429:7"]);
+        assert_eq!(seen.lock().expect("seen").as_slice(), ["500:-"]);
         assert_eq!(
-            err.non_success_body(),
-            Some("slow"),
-            "the reply's own error"
+            err.non_success_status(),
+            Some(StatusCode::TOO_MANY_REQUESTS)
         );
+        assert_eq!(err.non_success_body(), Some("rejected response"));
+    }
+
+    /// A transport that fails with no reply.
+    struct Reset;
+
+    impl HttpClientExt for Reset {
+        fn send(
+            &self,
+            _req: Request<RequestBody>,
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
+            std::future::ready(Err(crate::http_client::Error::transient(
+                std::io::Error::other("connection reset"),
+            )))
+        }
     }
 
     /// A transport error that kept no reply, such as a reset connection, has
@@ -320,15 +364,10 @@ mod middleware {
     #[test]
     fn a_transport_error_without_a_reply_runs_no_response_hook() {
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let erased = DynHttpClient::new(RecordingHttpClient::new(""))
-            .with_middleware(SeeReplies(seen.clone()));
-        let (parts, body) = request("hello").into_parts();
-        let failed = block_on(erased.observe(parts, body, |_| async {
-            Err::<Response<Bytes>, _>(crate::http_client::Error::transient(std::io::Error::other(
-                "connection reset",
-            )))
-        }));
-        let err = failed.err().map(|err| err.to_string());
+        let erased = DynHttpClient::new(Reset).with_middleware(SeeReplies(seen.clone()));
+        let err = block_on(erased.send(request("hello")))
+            .err()
+            .map(|err| err.to_string());
         assert!(
             err.is_some_and(|err| err.contains("connection reset")),
             "the transport's error"
@@ -358,7 +397,7 @@ mod middleware {
             &'a self,
             exchange: Exchange<'a>,
             _headers: &'a mut HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             self.note("headers", exchange);
             Box::pin(async { Ok(()) })
         }
@@ -368,7 +407,7 @@ mod middleware {
             exchange: Exchange<'a>,
             _headers: &'a HeaderMap,
             body: Bytes,
-        ) -> WasmBoxedFuture<'a, Result<Bytes>> {
+        ) -> WasmBoxedFuture<'a, Result<Bytes, Error>> {
             self.note("body", exchange);
             Box::pin(async move { Ok(body) })
         }
@@ -378,7 +417,7 @@ mod middleware {
             exchange: Exchange<'a>,
             _status: StatusCode,
             _headers: &'a HeaderMap,
-        ) -> WasmBoxedFuture<'a, Result<()>> {
+        ) -> WasmBoxedFuture<'a, Result<(), Error>> {
             self.note("response", exchange);
             Box::pin(async { Ok(()) })
         }
@@ -391,7 +430,7 @@ mod middleware {
         let erased = DynHttpClient::new(inner).with_middleware(SeeServes(seen.clone()));
         let mut marked = request("hello");
         marked.extensions_mut().insert(Serves(7));
-        let _ = block_on(erased.send::<_, Bytes>(marked));
+        let _ = block_on(erased.send(marked));
         assert_eq!(
             seen.lock().expect("seen").as_slice(),
             [
@@ -414,20 +453,17 @@ mod middleware {
         assert!(plain.ptr_eq(&layered));
         // Re-erasing clones the handle, middleware included.
         let reerased = DynHttpClient::new(layered);
-        block_on(reerased.send::<_, Bytes>(request("x"))).expect("send");
+        block_on(reerased.send(request("x"))).expect("send");
         assert!(!log.lock().expect("log").is_empty());
     }
 }
 
 #[test]
-fn transport_errors_surface_unchanged() {
+fn non_success_replies_pass_through_as_responses() {
     let inner = RecordingHttpClient::with_error(http::StatusCode::TOO_MANY_REQUESTS, "slow");
     let erased = DynHttpClient::new(inner);
-    let Err(err) = block_on(erased.send::<_, Bytes>(request(""))) else {
-        panic!("expected a transport error")
-    };
-    assert_eq!(
-        err.non_success_status(),
-        Some(http::StatusCode::TOO_MANY_REQUESTS)
-    );
+    let response = block_on(erased.send(request(""))).expect("a reply");
+    assert_eq!(response.status(), http::StatusCode::TOO_MANY_REQUESTS);
+    let body = block_on(response.into_body().read_all()).expect("body");
+    assert_eq!(body, Bytes::from_static(b"slow"));
 }

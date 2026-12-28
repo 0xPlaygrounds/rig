@@ -9,18 +9,17 @@
 
 use std::sync::{Arc, Mutex};
 
-use super::MultiTurnStreamItem;
 use crate::AgentRun;
-use crate::agent::hook::{AgentHook, HookContext};
+use crate::agent::hook::{AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch};
 use crate::agent::{
-    AgentBuilder, AgentRunner, InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason,
+    AgentBuilder, InvalidToolCallAction, InvalidToolCallContext, InvalidToolCallReason, Running,
 };
 use crate::run::{
     AgentRunStep, ModelTurn, ModelTurnOutcome, OutputMode, PendingToolCall, TurnPolicy,
     UnhandledInvalidToolCall,
 };
-use crate::test_utils::{MockAddTool, MockCompletionModel, MockStreamEvent, MockTurn};
-use futures::StreamExt;
+use crate::test_utils::{MockAddTool, MockRuntime, MockScript, MockStreamEvent, MockTurn};
+use rig_core::Model;
 use rig_core::completion::{CompletionRequest, Usage};
 use rig_core::message::{
     AssistantContent, AssistantMessage, Message, ToolCall, ToolChoice, ToolFunction, ToolName,
@@ -57,10 +56,10 @@ fn add() -> ToolName {
     ToolName::new("add").unwrap_or_else(|error| panic!("{error}"))
 }
 
-fn model(surface: Surface, script: &[Turn]) -> MockCompletionModel {
+fn model(surface: Surface, script: &[Turn]) -> Model<MockScript, MockRuntime> {
     match surface {
-        Surface::Blocking => MockCompletionModel::from_turns(script.iter().enumerate().map(
-            |(index, turn)| match turn {
+        Surface::Blocking => {
+            Model::from_turns(script.iter().enumerate().map(|(index, turn)| match turn {
                 Turn::Malformed => MockTurn::from_content(AssistantContent::ToolCall(
                     ToolCall::from_wire(call_id(index + 1), ToolFunction::parse(add(), RAW)),
                 )),
@@ -68,10 +67,10 @@ fn model(surface: Surface, script: &[Turn]) -> MockCompletionModel {
                     MockTurn::tool_call(call_id(index + 1), "add", json!({"x": 1, "y": 2}))
                 }
                 Turn::Answer => MockTurn::text("recovered"),
-            },
-        )),
-        Surface::Streamed => MockCompletionModel::from_stream_turns(script.iter().enumerate().map(
-            |(index, turn)| {
+            }))
+        }
+        Surface::Streamed => {
+            Model::from_stream_turns(script.iter().enumerate().map(|(index, turn)| {
                 let id = call_id(index + 1);
                 let mut events = match turn {
                     Turn::Malformed => vec![
@@ -90,8 +89,8 @@ fn model(surface: Surface, script: &[Turn]) -> MockCompletionModel {
                 };
                 events.push(MockStreamEvent::final_response_with_total_tokens(4));
                 events
-            },
-        )),
+            }))
+        }
     }
 }
 
@@ -130,13 +129,11 @@ impl AgentHook for Decide {
     async fn on_completion_call(
         &self,
         _ctx: &HookContext,
-        _event: crate::agent::CompletionCallEvent<'_>,
-    ) -> crate::agent::CompletionCallAction {
+        _event: CompletionCallEvent<'_>,
+    ) -> HookAction<RequestPatch> {
         match &self.choice {
-            Some(choice) => crate::agent::CompletionCallAction::patch(
-                crate::agent::RequestPatch::new().tool_choice(choice.clone()),
-            ),
-            None => crate::agent::CompletionCallAction::Continue,
+            Some(choice) => HookAction::Apply(RequestPatch::new().tool_choice(choice.clone())),
+            None => HookAction::Continue,
         }
     }
 
@@ -154,35 +151,18 @@ impl AgentHook for Decide {
 }
 
 /// The run's output, or its error as text.
-async fn drive(surface: Surface, runner: AgentRunner) -> Result<String, String> {
-    match surface {
-        Surface::Blocking => runner
-            .run()
-            .await
-            .map(|response| response.output())
-            .map_err(|error| error.to_string()),
-        Surface::Streamed => {
-            let mut stream = runner.stream();
-            let mut output = None;
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                        output = Some(response.output());
-                    }
-                    Ok(_) => {}
-                    Err(error) => return Err(error.to_string()),
-                }
-            }
-            output.ok_or_else(|| "no final response".to_owned())
-        }
-    }
+async fn drive(surface: Surface, runner: AgentBuilder<Running>) -> Result<String, String> {
+    crate::test_utils::harness::drive_surface(matches!(surface, Surface::Streamed), runner)
+        .await
+        .map(|response| response.output())
+        .map_err(|error| error.to_string())
 }
 
 /// Run `script` on `surface` with `configure` applied to the runner.
 async fn run(
     surface: Surface,
     script: &[Turn],
-    configure: impl FnOnce(AgentRunner) -> AgentRunner,
+    configure: impl FnOnce(AgentBuilder<Running>) -> AgentBuilder<Running>,
 ) -> (Result<String, String>, Vec<CompletionRequest>) {
     let model = model(surface, script);
     let recorded = model.clone();
@@ -348,7 +328,7 @@ async fn stop_ends_the_run_with_the_hooks_reason() {
 #[tokio::test]
 async fn fail_and_repair_end_the_run_naming_the_tool_and_the_parse_error() {
     for action in [
-        InvalidToolCallAction::fail(),
+        InvalidToolCallAction::Fail,
         InvalidToolCallAction::repair("add"),
     ] {
         for surface in SURFACES {
@@ -556,7 +536,7 @@ async fn the_structured_output_path_is_unchanged() {
     for surface in SURFACES {
         let output_raw = "{\"answer\":";
         let model = match surface {
-            Surface::Blocking => MockCompletionModel::from_turns([
+            Surface::Blocking => Model::from_turns([
                 MockTurn::from_content(AssistantContent::ToolCall(ToolCall::from_wire(
                     "out1",
                     ToolFunction::parse(
@@ -566,7 +546,7 @@ async fn the_structured_output_path_is_unchanged() {
                 ))),
                 MockTurn::tool_call("out2", "final_result", json!({"answer": "done"})),
             ]),
-            Surface::Streamed => MockCompletionModel::from_stream_turns([
+            Surface::Streamed => Model::from_stream_turns([
                 vec![
                     MockStreamEvent::tool_call_name_delta("out1", "final_result"),
                     MockStreamEvent::tool_call_arguments_delta("out1", output_raw),
@@ -580,7 +560,7 @@ async fn the_structured_output_path_is_unchanged() {
             ]),
         };
         let recorded = model.clone();
-        let hook = Decide::new(Some(InvalidToolCallAction::fail()));
+        let hook = Decide::new(Some(InvalidToolCallAction::Fail));
         let agent = AgentBuilder::new(model)
             .tool(MockAddTool)
             .output_schema::<Answer>()
@@ -636,10 +616,10 @@ enum Call {
 }
 
 /// One model turn calling `calls` in order, then a final answer.
-fn mixed_model(surface: Surface, calls: [Call; 2]) -> MockCompletionModel {
+fn mixed_model(surface: Surface, calls: [Call; 2]) -> Model<MockScript, MockRuntime> {
     let id = |index: usize| format!("mixed_{index}");
     match surface {
-        Surface::Blocking => MockCompletionModel::from_turns([
+        Surface::Blocking => Model::from_turns([
             MockTurn::from_contents(calls.iter().enumerate().map(|(index, call)| {
                 let function = match call {
                     Call::Malformed => ToolFunction::parse(add(), RAW),
@@ -667,7 +647,7 @@ fn mixed_model(surface: Surface, calls: [Call; 2]) -> MockCompletionModel {
                 })
                 .collect();
             events.push(MockStreamEvent::final_response_with_total_tokens(4));
-            MockCompletionModel::from_stream_turns([
+            Model::from_stream_turns([
                 events,
                 vec![
                     MockStreamEvent::text("unreachable"),
@@ -726,7 +706,7 @@ impl AgentHook for StopBoth {
         event: crate::agent::DispatchEvent<'_>,
     ) -> crate::agent::DispatchAction {
         if event.tool_name().is_none() {
-            return crate::agent::DispatchAction::proceed();
+            return crate::agent::DispatchAction::Proceed;
         }
         *self
             .dispatched
@@ -734,7 +714,7 @@ impl AgentHook for StopBoth {
             .unwrap_or_else(std::sync::PoisonError::into_inner) += 1;
         self.order(Call::Valid).await;
         if self.proceeds {
-            return crate::agent::DispatchAction::proceed();
+            return crate::agent::DispatchAction::Proceed;
         }
         crate::agent::DispatchAction::stop("dispatch halted")
     }
@@ -797,33 +777,20 @@ async fn drive_mixed(
                 }
             },
             Surface::Streamed => {
-                let mut stream = runner.stream();
-                let mut surfaced = 0;
-                let mut error = None;
-                let mut kept = 0;
-                while let Some(item) = stream.next().await {
-                    match item {
-                        Ok(
-                            MultiTurnStreamItem::ToolResult { .. }
-                            | MultiTurnStreamItem::ToolExecutionCommitted { .. },
-                        ) => surfaced += 1,
-                        Ok(MultiTurnStreamItem::FinalResponse(response)) => {
-                            panic!("the batch ends the run, got {}", response.output())
-                        }
-                        Ok(_) => {}
-                        Err(err) => {
-                            if let crate::completion::PromptError::Cancelled {
-                                chat_history, ..
-                            } = &err
-                            {
-                                kept = committed(chat_history);
-                            }
-                            error = Some(err.to_string());
-                        }
-                    }
+                let cap = crate::test_utils::harness::drain_stream(runner.stream()).await;
+                if let Some(response) = cap.final_response {
+                    panic!("the batch ends the run, got {}", response.output());
                 }
+                let surfaced = cap.tool_results.len() + cap.tool_commits.len();
+                let kept = match &cap.error {
+                    Some(crate::completion::PromptError::Cancelled { chat_history, .. }) => {
+                        committed(chat_history)
+                    }
+                    _ => 0,
+                };
                 (
-                    error.unwrap_or_else(|| "no error".to_owned()),
+                    cap.error
+                        .map_or_else(|| "no error".to_owned(), |e| e.to_string()),
                     surfaced,
                     kept,
                 )

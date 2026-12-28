@@ -11,8 +11,9 @@
 
 use rig::AgentBuilder;
 use rig::agent::Agent;
-use rig::completion::{CacheRates, CacheRetention, GenerationOptions};
+use rig::completion::{CacheRetention, GenerationOptions};
 use rig::providers::anthropic::completion::CLAUDE_OPUS_5_5;
+use rig_test_support::cache_cost::CacheRates;
 use rig_test_support::cache_longrun::workloads::{self, DOCUMENT_PREAMBLE};
 use rig_test_support::cache_longrun::{
     self, CacheWire, Figures, Limits, LongRun, LookupOrder, Recording, RunLog, SUPPORT_PREAMBLE,
@@ -51,7 +52,7 @@ pub(super) fn support_agent(model: rig::DynModel<rig::operation::Completion>) ->
         .preamble(SUPPORT_PREAMBLE)
         .tool(LookupOrder)
         .max_tokens(800)
-        .default_max_turns(4)
+        .max_turns(4)
         .build()
 }
 

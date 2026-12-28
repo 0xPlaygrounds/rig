@@ -15,7 +15,7 @@
 //! ```console
 //! cargo xtask check-packaging     # fail on stowaways, bloat and unused deps
 //! cargo xtask check-test-layout   # fail on inline `mod tests { }`
-//! cargo xtask check-stage-order   # fail if a corpus crate's stages go unchecked
+//! cargo xtask check-stage-order   # fail if a plugin's stages go unchecked
 //! cargo xtask check-wires         # fail if a provider is not a wire
 //! cargo xtask cassette record …   # re-record fixtures by owning test
 //! cargo xtask catalog sync         # regenerate rig-core's model catalog
@@ -76,8 +76,7 @@ usage: cargo xtask <task>
 
 tasks:
   verify --affected --base REF
-                              run every check the change selects: the tests of
-                              each package that can observe it (before every push)
+                              run selected checks for optional local debugging
   verify --plan --base REF|--full
                               print the plan CI's jobs run (`plan=` and `jobs=`)
   verify --job ID             run one CI job's checks from the plan in RIG_CI_PLAN
@@ -89,10 +88,10 @@ tasks:
                               dependency its sources never use, or if a facade
                               feature is outside the additivity guard
   check-test-layout           fail if any crates/*/src, plugins/*/src or
-                              corpus/*/src file has an inline test-gated
-                              `mod x { }` instead of `mod x;`
-  check-stage-order           fail if a corpus plugin adds agent-loop systems
-                              and no test of it calls assert_stages_ordered
+                              examples/plugins/src file has an inline
+                              test-gated `mod x { }` instead of `mod x;`
+  check-stage-order           fail if a plugin adds agent-loop systems whose
+                              order no test checks
   check-wires                 fail if anything under rig-core's providers/ is
                               not a wire: `.await`, `async`, a transport type
                               parameter, or a consumer-trait impl

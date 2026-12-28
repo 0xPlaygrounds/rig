@@ -80,3 +80,51 @@ fn a_list_item_that_starts_with_code_keeps_its_marker() {
         }
     }
 }
+
+#[test]
+fn an_empty_list_item_shows_its_marker() {
+    assert_eq!(texts("42.", &Plain), ["42. "]);
+    assert_eq!(texts("- a\n-\n- b\n", &Plain), ["• a", "• ", "• b"]);
+    assert_eq!(texts("- - a\n", &Plain).len(), 1);
+}
+
+/// A tab in prose and in inline code is drawn as spacing once wrapped.
+#[test]
+fn a_tab_in_prose_and_inline_code_is_spacing() {
+    let lines = render("a\tb `c\td`", &Palette::default(), None, &Plain);
+    let lines: Vec<Line<'static>> = lines.into_iter().map(|(line, _)| line).collect();
+    let rows = crate::wrap::wrap_all(&lines, 80);
+    let text: Vec<String> = rows.iter().map(ToString::to_string).collect();
+    assert_eq!(text, ["a    b c    d"]);
+}
+
+/// A quote indents by how many quotes it is in, an alert's name by what
+/// holds the alert, and what follows a quote is back at the margin.
+#[test]
+fn quotes_indent_by_their_depth() {
+    let lines = texts("> outer\n>\n> > [!NOTE]\n> > inner\n\nafter\n", &Plain);
+    assert_eq!(lines, ["  outer", "", "  Note", "    inner", "", "after"]);
+}
+
+#[test]
+fn has_table_agrees_with_parser_on_edge_cases() {
+    for sample in [
+        "",
+        "plain paragraph",
+        "foo\n---",
+        "foo\n:---",
+        "a | b\nplain",
+        "a - b\nplain",
+        "| a |\n| --- |\n| 1 |",
+        "a | b\n--- | ---\n1 | 2",
+        "a |\n--- |\n1 |",
+    ] {
+        let parsed = pulldown_cmark::Parser::new_ext(sample, super::options()).any(|event| {
+            matches!(
+                event,
+                pulldown_cmark::Event::Start(pulldown_cmark::Tag::Table(_))
+            )
+        });
+        assert_eq!(super::has_table(sample), parsed, "{sample:?}");
+    }
+}

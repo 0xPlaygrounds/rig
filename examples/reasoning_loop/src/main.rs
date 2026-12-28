@@ -1,5 +1,4 @@
 use rig::error::ProviderError;
-use rig::extractor::ExtractorBuilder;
 use rig::prelude::*;
 use rig::{
     agent::Agent,
@@ -7,11 +6,11 @@ use rig::{
     extractor::Extractor,
     message::Message,
     providers::anthropic::{self, Anthropic},
-    tool::Tool,
+    rig_tool,
+    tool::ToolExecutionError,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 const CHAIN_OF_THOUGHT_PROMPT: &str = "
 You are an assistant that extracts reasoning steps from a given prompt.
@@ -38,7 +37,7 @@ impl ReasoningAgent {
             .await
             .map_err(|e| {
                 tracing::error!("Extraction error: {:?}", e);
-                ProviderError::Provider("".into())
+                ProviderError::provider(e)
             })?
             .output;
         if extracted.steps.is_empty() {
@@ -77,9 +76,9 @@ async fn main() -> anyhow::Result<()> {
         .completion(anthropic::completion::CLAUDE_SONNET_4_6)
         .erase();
     let agent = ReasoningAgent {
-        chain_of_thought_extractor: ExtractorBuilder::new(model.clone())
-            .append_preamble(CHAIN_OF_THOUGHT_PROMPT)
-            .build(),
+        chain_of_thought_extractor: AgentBuilder::new(model.clone())
+            .extractor()
+            .append_preamble(CHAIN_OF_THOUGHT_PROMPT),
 
         executor: AgentBuilder::new(model)
             .preamble(
@@ -108,162 +107,50 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(Deserialize)]
-struct OperationArgs {
+/// Add x and y together
+#[rig_tool]
+fn add(
+    /// The first number to add
     x: i32,
+    /// The second number to add
     y: i32,
+) -> Result<i32, ToolExecutionError> {
+    Ok(x + y)
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("Math error")]
-struct MathError;
-
-#[derive(Deserialize, Serialize)]
-struct Add;
-
-impl Tool for Add {
-    const NAME: &'static str = "add";
-    type Error = MathError;
-    type Args = OperationArgs;
-    type Output = i32;
-
-    fn description(&self) -> String {
-        "Add x and y together".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "x": {
-                    "type": "number",
-                    "description": "The first number to add"
-                },
-                "y": {
-                    "type": "number",
-                    "description": "The second number to add"
-                }
-            }
-        })
-    }
-    async fn call(
-        &self,
-        _context: &mut rig::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let result = args.x + args.y;
-        Ok(result)
-    }
-}
-#[derive(Deserialize, Serialize)]
-struct Subtract;
-impl Tool for Subtract {
-    const NAME: &'static str = "subtract";
-    type Error = MathError;
-    type Args = OperationArgs;
-    type Output = i32;
-    fn description(&self) -> String {
-        "Subtract y from x (i.e.: x - y)".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "x": {
-                    "type": "number",
-                    "description": "The number to subtract from"
-                },
-                "y": {
-                    "type": "number",
-                    "description": "The number to subtract"
-                }
-            }
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut rig::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let result = args.x - args.y;
-        Ok(result)
-    }
+/// Subtract y from x (i.e.: x - y)
+#[rig_tool]
+fn subtract(
+    /// The number to subtract from
+    x: i32,
+    /// The number to subtract
+    y: i32,
+) -> Result<i32, ToolExecutionError> {
+    Ok(x - y)
 }
 
-struct Multiply;
-
-impl Tool for Multiply {
-    const NAME: &'static str = "multiply";
-    type Error = MathError;
-    type Args = OperationArgs;
-    type Output = i32;
-
-    fn description(&self) -> String {
-        "Compute the product of x and y (i.e.: x * y)".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "x": {
-                    "type": "number",
-                    "description": "The first factor in the product"
-                },
-                "y": {
-                    "type": "number",
-                    "description": "The second factor in the product"
-                }
-            }
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut rig::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let result = args.x * args.y;
-        Ok(result)
-    }
+/// Compute the product of x and y (i.e.: x * y)
+#[rig_tool]
+fn multiply(
+    /// The first factor in the product
+    x: i32,
+    /// The second factor in the product
+    y: i32,
+) -> Result<i32, ToolExecutionError> {
+    Ok(x * y)
 }
 
-struct Divide;
-
-impl Tool for Divide {
-    const NAME: &'static str = "divide";
-    type Error = MathError;
-    type Args = OperationArgs;
-    type Output = i32;
-
-    fn description(&self) -> String {
-        "Compute the Quotient of x and y (i.e.: x / y). Useful for ratios.".to_string()
-    }
-
-    fn parameters(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "x": {
-                    "type": "number",
-                    "description": "The Dividend of the division. The number being divided"
-                },
-                "y": {
-                    "type": "number",
-                    "description": "The Divisor of the division. The number by which the dividend is being divided"
-                }
-            }
-        })
-    }
-
-    async fn call(
-        &self,
-        _context: &mut rig::tool::ToolContext,
-        args: Self::Args,
-    ) -> Result<Self::Output, Self::Error> {
-        let result = args.x / args.y;
-        Ok(result)
+/// Compute the Quotient of x and y (i.e.: x / y). Useful for ratios.
+#[rig_tool]
+fn divide(
+    /// The Dividend of the division. The number being divided
+    x: i32,
+    /// The Divisor of the division. The number by which the dividend is being divided
+    y: i32,
+) -> Result<i32, ToolExecutionError> {
+    if y == 0 {
+        Err(ToolExecutionError::other("Division by zero"))
+    } else {
+        Ok(x / y)
     }
 }

@@ -6,33 +6,66 @@
 //!
 //! [`GenerationOptions`]: crate::completion::GenerationOptions
 
-use serde_json::json;
+use serde_json::{Map, Value, json};
 
-use crate::catalog::ModelSpec;
-use crate::completion::options::{Mapping, OptionFields, OptionMap};
+use crate::catalog::{ModelSpec, Sampling};
+use crate::completion::history::declares_tools;
+use crate::completion::options::{Mapping, OptionPolicy, SetOption};
 use crate::completion::{CacheRetention, CompletionRequest, Effort, Reasoning, ServiceTier};
 use crate::message::ToolChoice;
-use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family};
+use crate::providers::minimax::{Family as MiniMaxFamily, family as minimax_family, takes_effort};
 
-use super::wire::{ANTHROPIC, MINIMAX, MOONSHOT, Messages, OLLAMA, XIAOMIMIMO, ZAI};
+use super::wire::Messages;
+
+/// The provider fields Anthropic's own API refuses for `request`: `top_k`
+/// on a model that fixes its sampling, and fast mode on a listed model that
+/// does not offer it. A model the catalog does not list is sent everything.
+pub(super) fn claude_refused_fields(
+    wire: &Messages,
+    _request: &CompletionRequest,
+    fields: &Map<String, Value>,
+) -> Vec<(&'static str, String)> {
+    let Some(spec) = wire.facts.for_model(super::PROVIDER_NAME, &wire.model) else {
+        return Vec::new();
+    };
+    let mut refused = Vec::new();
+    if fields.contains_key("top_k") && spec.sampling == Some(Sampling::Never) {
+        refused.push(("top_k", "this model does not take `top_k`".to_owned()));
+    }
+    if fields.get("speed").and_then(Value::as_str) == Some("fast")
+        && !spec.details.modes.contains_key("fast")
+    {
+        refused.push(("speed", "this model does not offer fast mode".to_owned()));
+    }
+    refused
+}
+
+/// The provider fields Ollama's Messages-format route refuses: `keep_alive`,
+/// which its body has no field for.
+pub(super) fn ollama_refused_fields(fields: &Map<String, Value>) -> Vec<(&'static str, String)> {
+    match fields.contains_key("keep_alive") {
+        true => vec![(
+            "keep_alive",
+            "Ollama's Anthropic-compatible API does not read it".to_owned(),
+        )],
+        false => Vec::new(),
+    }
+}
 
 /// The `thinking` and `output_config` Anthropic's Messages API takes for
 /// `reasoning` on the model `spec` describes (`None`: a model the catalog
 /// does not list, which gets the newest models' shapes), with `max_tokens`
 /// the request's output cap.
-fn claude_reasoning(
+///
+/// For rig's own crates; not covered by semver.
+pub fn claude_reasoning(
     spec: Option<&ModelSpec>,
     reasoning: &Reasoning,
     max_tokens: Option<u64>,
 ) -> Mapping {
     let support = spec.map(|spec| &spec.reasoning);
-    // A model the catalog says does not reason is answered by the shared
-    // rule: nothing to turn off, and nothing else to take.
-    if let Some(support) = support.filter(|support| !support.supported()) {
-        return match support.refusal(reasoning) {
-            Some(reason) => Mapping::unsupported(reason),
-            None => Mapping::Omit("the model does not reason"),
-        };
+    if support.is_some_and(|support| !support.supported()) {
+        return Mapping::does_not_reason(reasoning);
     }
     match reasoning {
         Reasoning::Off => match spec {
@@ -49,28 +82,15 @@ fn claude_reasoning(
         Reasoning::Effort(Effort::Minimal) => {
             Mapping::unsupported("Claude has no `minimal` effort level")
         }
-        Reasoning::Effort(effort) => match spec {
-            Some(spec) if spec.reasoning.levels().is_some_and(<[Effort]>::is_empty) => {
+        Reasoning::Effort(effort) => match support.and_then(|support| support.levels()) {
+            Some([]) => {
                 Mapping::unsupported("this model takes a thinking budget, not an effort level")
             }
-            Some(spec)
-                if spec
-                    .reasoning
-                    .levels()
-                    .is_some_and(|levels| !levels.contains(effort)) =>
-            {
-                Mapping::unsupported(format!(
-                    "this model has no `{}` effort level",
-                    effort.as_str()
-                ))
-            }
-            Some(spec) if !spec.compat.adaptive_thinking => {
-                Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}))
-            }
-            _ => Mapping::Send(json!({
-                "thinking": {"type": "adaptive"},
-                "output_config": {"effort": effort.as_str()},
-            })),
+            Some(levels) if !levels.contains(effort) => Mapping::unsupported(format!(
+                "this model has no `{}` effort level",
+                effort.as_str()
+            )),
+            _ => claude_effort(spec, *effort),
         },
         Reasoning::Budget { tokens } => match support {
             // Known levels with no budget: the catalog says it takes none.
@@ -88,6 +108,21 @@ fn claude_reasoning(
             })),
         },
     }
+}
+
+/// The Messages fields for an effort the endpoint has already accepted.
+/// Adaptive models, and one the catalog does not list (`None`), also need
+/// `thinking` enabled.
+///
+/// For rig's own crates; not covered by semver.
+pub fn claude_effort(spec: Option<&ModelSpec>, effort: Effort) -> Mapping {
+    if spec.is_some_and(|spec| !spec.compat.adaptive_thinking) {
+        return Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}));
+    }
+    Mapping::Send(json!({
+        "thinking": {"type": "adaptive"},
+        "output_config": {"effort": effort.as_str()},
+    }))
 }
 
 /// `top_p` on the model `spec` describes: refused by its catalog entry's
@@ -113,13 +148,12 @@ fn claude_top_p(
 
 /// `parallel_tool_calls` on the Messages API: `false` sets
 /// `disable_parallel_tool_use` on the request's tool choice, the default
-/// `auto` when it names none. `has_tools` counts the request's tools and the
-/// raw `additional_params.tools` the base appends to them.
-fn parallel_tool_calls(request: &CompletionRequest, has_tools: bool, parallel: bool) -> Mapping {
+/// `auto` when it names none. Count raw tools as well as declared functions.
+fn parallel_tool_calls(request: &CompletionRequest, parallel: bool) -> Mapping {
     if parallel {
         return Mapping::Omit("parallel tool use is the default");
     }
-    if !has_tools {
+    if !declares_tools(request) {
         return Mapping::Omit("the request declares no tools to call in parallel");
     }
     match &request.tool_choice {
@@ -138,92 +172,105 @@ fn stop_sequences(stop: &[String]) -> Mapping {
     Mapping::Send(json!({"stop_sequences": stop}))
 }
 
-/// How `wire` answers `fields` for `request`.
-pub(super) fn map_options(
-    wire: &Messages,
-    request: &CompletionRequest,
-    fields: OptionFields<'_>,
-) -> OptionMap {
-    let model = request.model.as_deref().unwrap_or(&wire.model);
-    let max_tokens = request.max_tokens.or_else(|| {
-        if model == wire.model {
-            wire.default_max_tokens
-        } else {
-            wire.provider.dialect.default_max_tokens(&wire.facts, model)
+// Each Messages-format dialect's option policy, which its
+// `Quirks::option_policy` names.
+pub(super) static ANTHROPIC: OptionPolicy<Messages> = OptionPolicy(anthropic);
+pub(super) static MINIMAX: OptionPolicy<Messages> =
+    OptionPolicy(|wire, _, option| minimax(wire, option));
+pub(super) static XIAOMIMIMO: OptionPolicy<Messages> =
+    OptionPolicy(|_, request, option| xiaomimimo(request, option));
+pub(super) static OLLAMA: OptionPolicy<Messages> = OptionPolicy(|_, _, option| ollama(option));
+pub(super) static IMPLICIT_CACHE: OptionPolicy<Messages> =
+    OptionPolicy(|_, _, option| implicit_cache_gateway(option));
+/// A gateway's: no option mapping is known, so every option set but
+/// `cache_key` is refused, and `cache_key` is omitted from the request body.
+pub(super) static GATEWAY: OptionPolicy<Messages> = OptionPolicy(|_, _, option| {
+    crate::providers::internal::refuse_all(
+        option,
+        "no option mapping is known for this Messages-format provider",
+    )
+});
+
+/// OpenCode's gateways: a gateway's, plus the effort levels and prompt-cache
+/// retentions the catalog lists for a model there.
+pub(super) static OPENCODE: OptionPolicy<Messages> = OptionPolicy(|wire, request, option| {
+    if let SetOption::Cache(cache) = option
+        && wire
+            .facts
+            .for_model(wire.provider.dialect.name, &wire.model)
+            .is_some_and(|spec| !spec.caching.retention.is_empty())
+    {
+        return claude_cache(wire, cache);
+    }
+    Mapping::listed_effort(wire, option, |spec, effort| {
+        claude_reasoning(Some(spec), &effort.into(), None)
+    })
+    .unwrap_or_else(|| (GATEWAY.0)(wire, request, option))
+});
+
+/// Anthropic's prompt-cache option mapping (five-minute and one-hour tiers).
+fn claude_cache(wire: &Messages, cache: &CacheRetention) -> Mapping {
+    let places = wire.prompt_caching || wire.static_prefix_cache_ttl.is_some();
+    let five_m = Some(std::time::Duration::from_secs(300));
+    let one_h = std::time::Duration::from_secs(3600);
+    match cache.tiered(five_m, one_h) {
+        CacheRetention::None if places => Mapping::unsupported(
+            "the wire places cache markers (`with_prompt_caching` or \
+             `with_static_prefix_cache_ttl`)",
+        ),
+        CacheRetention::None => Mapping::Omit("no cache marker is sent"),
+        CacheRetention::Short => Mapping::Send(json!({"cache_control": {"type": "ephemeral"}})),
+        CacheRetention::Long => {
+            Mapping::Send(json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}))
         }
-    });
-    // Not `options::param`, which calls `map_options`.
-    let has_tools = crate::completion::history::declares_tools(request);
-    match wire.provider.dialect.name {
-        name if name == ANTHROPIC.name => {
-            anthropic(wire, request, model, max_tokens, has_tools, fields)
-        }
-        name if name == MINIMAX.name => minimax(model, fields),
-        name if name == XIAOMIMIMO.name => xiaomimimo(request, has_tools, fields),
-        name if name == OLLAMA.name => ollama(fields),
-        name if name == ZAI.name || name == MOONSHOT.name => implicit_cache_gateway(fields),
-        _ => unknown(fields),
+        CacheRetention::For(_) => Mapping::unsupported(
+            "Anthropic takes only the five-minute and one-hour cache retentions",
+        ),
     }
 }
 
 /// Anthropic's own API (section 2.1 of `TYPED_OPTIONS.md`).
-fn anthropic(
-    wire: &Messages,
-    request: &CompletionRequest,
-    model: &str,
-    max_tokens: Option<u64>,
-    has_tools: bool,
-    fields: OptionFields<'_>,
-) -> OptionMap {
-    let spec = super::completion::spec(&wire.facts, model);
-    let places = wire.prompt_caching || wire.static_prefix_cache_ttl.is_some();
-    OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| {
-            claude_reasoning(spec, reasoning, max_tokens)
-        }),
-        cache: Mapping::of(fields.cache, |cache| match cache {
-            CacheRetention::None if places => Mapping::unsupported(
-                "the wire places cache markers (`with_prompt_caching` or \
-                 `with_static_prefix_cache_ttl`)",
-            ),
-            CacheRetention::None => Mapping::Omit("no cache marker is sent"),
-            CacheRetention::Short => Mapping::Send(json!({"cache_control": {"type": "ephemeral"}})),
-            CacheRetention::Long => {
-                Mapping::Send(json!({"cache_control": {"type": "ephemeral", "ttl": "1h"}}))
-            }
-        }),
-        service_tier: Mapping::of(fields.service_tier, |tier| match tier {
+fn anthropic(wire: &Messages, request: &CompletionRequest, option: SetOption<'_>) -> Mapping {
+    let model = &wire.model;
+    let spec = || super::completion::spec(&wire.facts, model);
+    match option {
+        SetOption::Reasoning(reasoning) => {
+            claude_reasoning(spec(), reasoning, wire.max_tokens(request, model))
+        }
+        SetOption::Cache(cache) => claude_cache(wire, cache),
+        SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+        SetOption::ServiceTier(tier) => match tier {
             ServiceTier::Auto => Mapping::Send(json!({"service_tier": "auto"})),
             ServiceTier::Default => Mapping::Send(json!({"service_tier": "standard_only"})),
-            ServiceTier::Priority => Mapping::unsupported(
-                "Anthropic has no priority-only tier; `auto` uses Priority capacity under a \
-                 commitment",
-            ),
+            // Its faster, dearer processing is a speed, not a tier.
+            ServiceTier::Priority => match spec() {
+                Some(spec) if !spec.details.modes.contains_key("fast") => {
+                    Mapping::unsupported("this model does not offer fast mode")
+                }
+                _ => Mapping::Send(json!({"speed": "fast"})),
+            },
             ServiceTier::Flex => Mapping::unsupported("Anthropic has no flex tier"),
-        }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("Anthropic has no verbosity setting")
-        }),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| {
-            parallel_tool_calls(request, has_tools, parallel)
-        }),
-        top_p: Mapping::of(fields.top_p, |top_p| {
-            claude_top_p(spec, fields.reasoning, top_p, request.temperature.is_some())
-        }),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("Anthropic has no seed parameter")
-        }),
-        stop: Mapping::of_stop(fields.stop, stop_sequences),
-        cache_key: Mapping::unrouted(fields.cache_key),
+        },
+        SetOption::Verbosity(_) => Mapping::unsupported("Anthropic has no verbosity setting"),
+        SetOption::ParallelToolCalls(parallel) => parallel_tool_calls(request, parallel),
+        SetOption::TopP(top_p) => claude_top_p(
+            spec(),
+            request.options.reasoning.as_ref(),
+            top_p,
+            request.temperature.is_some(),
+        ),
+        SetOption::Seed(_) => Mapping::unsupported("Anthropic has no seed parameter"),
+        SetOption::Stop(stop) => stop_sequences(stop),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
 }
 
-/// MiniMax's Messages endpoint: block-level cache markers, and reasoning
-/// only on the M3 models.
-fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
-    let family = minimax_family(model);
-    OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
+/// MiniMax's Messages endpoint: block-level cache markers, thinking off only
+/// on M3, and the effort levels the model takes.
+fn minimax(wire: &Messages, option: SetOption<'_>) -> Mapping {
+    let family = minimax_family(&wire.model);
+    match option {
+        SetOption::Reasoning(reasoning) => match reasoning {
             Reasoning::Off if family == MiniMaxFamily::M3 => {
                 Mapping::Send(json!({"thinking": {"type": "disabled"}}))
             }
@@ -231,82 +278,69 @@ fn minimax(model: &str, fields: OptionFields<'_>) -> OptionMap {
             Reasoning::Effort(Effort::Minimal) => {
                 Mapping::unsupported("MiniMax has no `minimal` effort level")
             }
-            Reasoning::Effort(effort) if family == MiniMaxFamily::M31Flash => {
+            Reasoning::Effort(effort) if takes_effort(&wire.facts, &wire.model, effort) => {
                 Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}))
             }
             Reasoning::Effort(_) => Mapping::unsupported("this model takes no effort level"),
             Reasoning::Budget { .. } => Mapping::unsupported("unverified for minimax"),
-        }),
-        cache: Mapping::of(fields.cache, |cache| match cache {
+        },
+        SetOption::Cache(cache) => match cache {
             CacheRetention::None => {
                 Mapping::Omit("passive caching cannot be turned off; no marker is sent")
             }
             CacheRetention::Short => Mapping::Place,
-            CacheRetention::Long => Mapping::unsupported("MiniMax caches for five minutes only"),
-        }),
-        service_tier: Mapping::of(fields.service_tier, |tier| match tier {
-            ServiceTier::Default => Mapping::Send(json!({"service_tier": "standard"})),
-            ServiceTier::Priority => Mapping::Send(json!({"service_tier": "priority"})),
-            ServiceTier::Auto | ServiceTier::Flex => {
-                Mapping::unsupported("MiniMax takes only the standard and priority tiers")
+            CacheRetention::Long | CacheRetention::For(_) => {
+                Mapping::unsupported("MiniMax caches for five minutes only")
             }
-        }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("MiniMax has no verbosity setting")
-        }),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {
+        },
+        SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+        SetOption::ServiceTier(tier) => {
+            let refusal = "MiniMax takes only the standard and priority tiers";
+            crate::providers::minimax::service_tier(family, tier, refusal)
+        }
+        SetOption::Verbosity(_) => Mapping::unsupported("MiniMax has no verbosity setting"),
+        SetOption::ParallelToolCalls(parallel) => match parallel {
             true => Mapping::Omit("parallel tool use is the default"),
             false => Mapping::unsupported("unverified for minimax"),
-        }),
-        top_p: Mapping::of(fields.top_p, |top_p| Mapping::Send(json!({"top_p": top_p}))),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("MiniMax has no seed parameter")
-        }),
-        stop: Mapping::of_stop(fields.stop, |_| {
-            Mapping::unsupported("MiniMax documents `stop_sequences` as ignored")
-        }),
-        cache_key: Mapping::unrouted(fields.cache_key),
+        },
+        SetOption::TopP(top_p) => Mapping::Send(json!({"top_p": top_p})),
+        SetOption::Seed(_) => Mapping::unsupported("MiniMax has no seed parameter"),
+        SetOption::Stop(_) => Mapping::unsupported("MiniMax documents `stop_sequences` as ignored"),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
 }
 
 /// Xiaomi MiMo's Messages endpoint: thinking on or off, implicit caching.
-fn xiaomimimo(request: &CompletionRequest, has_tools: bool, fields: OptionFields<'_>) -> OptionMap {
-    OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
+fn xiaomimimo(request: &CompletionRequest, option: SetOption<'_>) -> Mapping {
+    match option {
+        SetOption::Reasoning(reasoning) => match reasoning {
             Reasoning::Off => Mapping::Send(json!({"thinking": {"type": "disabled"}})),
             _ => Mapping::unsupported("MiMo takes only thinking enabled or disabled"),
-        }),
-        cache: Mapping::of(fields.cache, implicit_cache),
-        service_tier: Mapping::of(fields.service_tier, |_| {
+        },
+        SetOption::Cache(cache) => implicit_cache(cache),
+        SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+        SetOption::ServiceTier(_) | SetOption::Verbosity(_) | SetOption::Seed(_) => {
             Mapping::unsupported("unverified for xiaomimimo")
-        }),
-        verbosity: Mapping::of(fields.verbosity, |_| {
-            Mapping::unsupported("unverified for xiaomimimo")
-        }),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| {
-            parallel_tool_calls(request, has_tools, parallel)
-        }),
-        top_p: Mapping::of(fields.top_p, |top_p| {
+        }
+        SetOption::ParallelToolCalls(parallel) => parallel_tool_calls(request, parallel),
+        SetOption::TopP(top_p) => {
             if (0.01..=1.0).contains(&top_p) {
                 Mapping::Send(json!({"top_p": top_p}))
             } else {
                 Mapping::unsupported("MiMo takes `top_p` from 0.01 to 1.0")
             }
-        }),
-        seed: Mapping::of(fields.seed, |_| {
-            Mapping::unsupported("unverified for xiaomimimo")
-        }),
-        stop: Mapping::of_stop(fields.stop, stop_sequences),
-        cache_key: Mapping::unrouted(fields.cache_key),
+        }
+        SetOption::Stop(stop) => stop_sequences(stop),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
 }
 
 /// An Ollama daemon's Messages endpoint, which reads `thinking` as on or
 /// off, `output_config.effort`, `top_p` and `stop_sequences`.
-fn ollama(fields: OptionFields<'_>) -> OptionMap {
+fn ollama(option: SetOption<'_>) -> Mapping {
     const UNSUPPORTED: &str = "Ollama's Anthropic-compatible API does not support it";
-    OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |reasoning| match reasoning {
+    match option {
+        SetOption::Reasoning(reasoning) => match reasoning {
             Reasoning::Off => Mapping::Send(json!({"thinking": {"type": "disabled"}})),
             Reasoning::Effort(effort @ (Effort::Low | Effort::Medium | Effort::High)) => {
                 Mapping::Send(json!({"output_config": {"effort": effort.as_str()}}))
@@ -317,20 +351,21 @@ fn ollama(fields: OptionFields<'_>) -> OptionMap {
             Reasoning::Budget { .. } => {
                 Mapping::unsupported("Ollama takes an effort level, not a budget")
             }
-        }),
-        cache: Mapping::of(fields.cache, |cache| match cache {
+        },
+        SetOption::Cache(cache) => match cache {
             CacheRetention::Short => Mapping::Omit("Ollama reuses the loaded prompt"),
-            CacheRetention::None | CacheRetention::Long => Mapping::unsupported(UNSUPPORTED),
-        }),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNSUPPORTED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNSUPPORTED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |_| {
-            Mapping::unsupported(UNSUPPORTED)
-        }),
-        top_p: Mapping::of(fields.top_p, |top_p| Mapping::Send(json!({"top_p": top_p}))),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNSUPPORTED)),
-        stop: Mapping::of_stop(fields.stop, stop_sequences),
-        cache_key: Mapping::unrouted(fields.cache_key),
+            CacheRetention::None | CacheRetention::Long | CacheRetention::For(_) => {
+                Mapping::unsupported(UNSUPPORTED)
+            }
+        },
+        SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+        SetOption::ServiceTier(_)
+        | SetOption::Verbosity(_)
+        | SetOption::ParallelToolCalls(_)
+        | SetOption::Seed(_) => Mapping::unsupported(UNSUPPORTED),
+        SetOption::TopP(top_p) => Mapping::Send(json!({"top_p": top_p})),
+        SetOption::Stop(stop) => stop_sequences(stop),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
 }
 
@@ -341,37 +376,31 @@ fn implicit_cache(cache: &CacheRetention) -> Mapping {
             Mapping::Omit("caching is implicit and cannot be turned off; no marker is sent")
         }
         CacheRetention::Short => Mapping::Omit("caching is implicit"),
-        CacheRetention::Long => Mapping::unsupported("the provider has no retention control"),
+        CacheRetention::Long | CacheRetention::For(_) => {
+            Mapping::unsupported("the provider has no retention control")
+        }
     }
 }
 
 /// Z.AI and Moonshot's Messages endpoints: implicit caching, and no other
 /// option a vendor page or recording confirms.
-fn implicit_cache_gateway(fields: OptionFields<'_>) -> OptionMap {
+fn implicit_cache_gateway(option: SetOption<'_>) -> Mapping {
     const UNVERIFIED: &str = "unverified for this Messages-format provider";
-    OptionMap {
-        reasoning: Mapping::of(fields.reasoning, |_| Mapping::unsupported(UNVERIFIED)),
-        cache: Mapping::of(fields.cache, implicit_cache),
-        service_tier: Mapping::of(fields.service_tier, |_| Mapping::unsupported(UNVERIFIED)),
-        verbosity: Mapping::of(fields.verbosity, |_| Mapping::unsupported(UNVERIFIED)),
-        parallel_tool_calls: Mapping::of(fields.parallel_tool_calls, |parallel| match parallel {
+    match option {
+        SetOption::Reasoning(_)
+        | SetOption::ServiceTier(_)
+        | SetOption::Verbosity(_)
+        | SetOption::TopP(_)
+        | SetOption::Seed(_)
+        | SetOption::Stop(_) => Mapping::unsupported(UNVERIFIED),
+        SetOption::Cache(cache) => implicit_cache(cache),
+        SetOption::CacheMode(_) => Mapping::no_cache_mode(),
+        SetOption::ParallelToolCalls(parallel) => match parallel {
             true => Mapping::Omit("parallel tool use is the default"),
             false => Mapping::unsupported(UNVERIFIED),
-        }),
-        top_p: Mapping::of(fields.top_p, |_| Mapping::unsupported(UNVERIFIED)),
-        seed: Mapping::of(fields.seed, |_| Mapping::unsupported(UNVERIFIED)),
-        stop: Mapping::of_stop(fields.stop, |_| Mapping::unsupported(UNVERIFIED)),
-        cache_key: Mapping::unrouted(fields.cache_key),
+        },
+        SetOption::CacheKey(_) => Mapping::unrouted(),
     }
-}
-
-/// A Messages-format dialect this build does not know: no option is known
-/// to reach it.
-fn unknown(fields: OptionFields<'_>) -> OptionMap {
-    crate::providers::internal::refuse_all(
-        fields,
-        "no option mapping is known for this Messages-format provider",
-    )
 }
 
 #[cfg(test)]

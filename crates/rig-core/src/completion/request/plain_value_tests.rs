@@ -10,7 +10,6 @@ use crate::message::{Reasoning, ToolChoice};
 /// built before any setter.
 fn bare(chat_history: Vec<Message>) -> CompletionRequest {
     CompletionRequest {
-        model: None,
         chat_history: chat_history.into_iter().map(Into::into).collect(),
         documents: Vec::new(),
         tools: Vec::new(),
@@ -47,6 +46,8 @@ fn tool(name: &str) -> ToolDefinition {
         description: format!("the {name} tool"),
         parameters: serde_json::json!({"type": "object"}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -190,26 +191,59 @@ fn additional_params_merge_and_none_clears() {
     assert_same(&cleared, &bare(vec![Message::user("p")]));
 }
 
+/// Non-object `additional_params` stay untouched when provider tools are added
+/// so encoding's boundary check rejects them consistently, while `null` still
+/// acts as absent params.
+#[test]
+fn provider_tools_preserve_invalid_non_object_additional_params() {
+    for invalid in [
+        serde_json::json!(["x"]),
+        serde_json::json!(true),
+        serde_json::json!(7),
+        serde_json::json!("oops"),
+        serde_json::json!({"tools": {"type": "web_search"}}),
+        serde_json::json!({"tools": "web_search", "user": "u"}),
+    ] {
+        let request = CompletionRequest::new("hi")
+            .additional_params(invalid.clone())
+            .provider_tool(ProviderToolDefinition::new("web_search"));
+        assert_eq!(request.additional_params, Some(invalid));
+    }
+
+    let null_tools = CompletionRequest::new("hi")
+        .additional_params(serde_json::json!({"tools": null}))
+        .provider_tool(ProviderToolDefinition::new("web_search"));
+    assert_eq!(
+        null_tools.additional_params,
+        Some(serde_json::json!({"tools": [{"type": "web_search"}]}))
+    );
+
+    let from_null = CompletionRequest::new("hi")
+        .additional_params(serde_json::Value::Null)
+        .provider_tool(ProviderToolDefinition::new("web_search"));
+    assert_eq!(
+        from_null.additional_params,
+        Some(serde_json::json!({"tools": [{"type": "web_search"}]}))
+    );
+}
+
 #[test]
 fn sampling_setters_set_and_none_clears() {
     let request = CompletionRequest::new("p")
         .temperature(0.2)
         .max_tokens(64)
         .tool_choice(ToolChoice::Required)
-        .model("gpt-5.2")
         .record_content_telemetry(true);
     let mut expected = bare(vec![Message::user("p")]);
     expected.temperature = Some(0.2);
     expected.max_tokens = Some(64);
     expected.tool_choice = Some(ToolChoice::Required);
-    expected.model = Some("gpt-5.2".to_owned());
     expected.record_telemetry_content = true;
     assert_same(&request, &expected);
 
     let cleared = request
         .temperature(None)
         .max_tokens(None)
-        .model::<String>(None)
         .record_content_telemetry(false);
     let mut expected = bare(vec![Message::user("p")]);
     expected.tool_choice = Some(ToolChoice::Required);
@@ -221,12 +255,29 @@ fn output_schema_sets_and_none_clears() {
     let schema = schemars::json_schema!({"type": "object", "title": "Answer"});
     let request = CompletionRequest::new("p").output_schema(schema.clone());
     let mut expected = bare(vec![Message::user("p")]);
-    expected.output_schema = Some(schema);
+    expected.output_schema = Some(schema.into());
     assert_same(&request, &expected);
     assert_same(
-        &request.output_schema(None),
+        &request.output_schema(None::<OutputSchema>),
         &bare(vec![Message::user("p")]),
     );
+}
+
+#[test]
+fn output_schema_round_trips_envelope_collision_schemas_losslessly() {
+    for raw in [
+        serde_json::json!({"$rig_output_schema": 42}),
+        serde_json::json!({"$rig_output_schema": {"schema": false}}),
+    ] {
+        let schema: schemars::Schema =
+            serde_json::from_value(raw).unwrap_or_else(|e| panic!("schema: {e}"));
+        let wrapped = OutputSchema::new(schema);
+        let serialized =
+            serde_json::to_string(&wrapped).unwrap_or_else(|e| panic!("serialize: {e}"));
+        let round_tripped: OutputSchema =
+            serde_json::from_str(&serialized).unwrap_or_else(|e| panic!("deserialize: {e}"));
+        assert_eq!(round_tripped, wrapped);
+    }
 }
 
 #[test]

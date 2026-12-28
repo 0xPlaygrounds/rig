@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use super::MessagesEvent;
 use crate::wire::document::{Reassemble, keep, slot};
@@ -26,11 +26,8 @@ pub struct Message {
     /// The input JSON streamed to each block not yet stopped.
     inputs: BTreeMap<usize, String>,
     closed: BTreeSet<usize>,
-    starts: BTreeMap<usize, Vec<Map<String, Value>>>,
     positions: BTreeMap<usize, usize>,
-    reconnecting: bool,
-    replayed: BTreeSet<usize>,
-    message_started: bool,
+    replays: super::Replays,
 }
 
 impl Message {
@@ -39,66 +36,40 @@ impl Message {
     }
 
     /// The block at `index` in `content`, when one was placed there.
-    fn block(&mut self, index: usize) -> Option<&mut Map<String, Value>> {
+    fn block(&mut self, index: usize) -> Option<&mut Value> {
         let index = self.positions.get(&index).copied()?;
         self.message
             .as_mut()?
             .get_mut("content")?
             .as_array_mut()?
-            .get_mut(index)?
-            .as_object_mut()
+            .get_mut(index)
+            .filter(|block| block.is_object())
     }
 
     /// Append a new block to `content`, mapping its wire index to where it
     /// went for subsequent deltas. The wire index never sizes `content`.
     fn place(&mut self, index: usize, block: Map<String, Value>) {
-        if let Value::Array(content) = slot(self.message(), "content", Value::Array) {
+        if let Some(Value::Array(content)) = slot(self.message(), "content", Value::Array) {
             let position = content.len();
             content.push(Value::Object(block));
             self.positions.insert(index, position);
         }
     }
 
-    fn delta(&mut self, index: usize, delta: &Map<String, Value>) {
-        let kind = delta
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        // A gateway that skips `content_block_start` still streams the
-        // block's text, so the first delta opens it, as the decoder does.
-        if self.block(index).is_none() {
-            let opened = match kind {
-                "text_delta" => json!({"type": "text", "text": ""}),
-                "thinking_delta" => json!({"type": "thinking", "thinking": ""}),
-                _ => Value::Null,
-            };
-            if let Value::Object(block) = opened {
-                self.place(index, block);
-            }
-        }
+    fn delta(&mut self, index: usize, kind: &str, delta: &Map<String, Value>) {
         if kind == "input_json_delta" {
             if let Some(fragment) = delta.get("partial_json").and_then(Value::as_str) {
                 self.inputs.entry(index).or_default().push_str(fragment);
             }
             return;
         }
-        let Some(block) = self.block(index) else {
-            return;
-        };
-        if kind == "citations_delta" {
-            let citation = delta.get("citation").cloned().unwrap_or_default();
-            match block.get_mut("citations") {
-                Some(Value::Array(citations)) => citations.push(citation),
-                _ => {
-                    block.insert("citations".to_owned(), Value::Array(vec![citation]));
-                }
-            }
-            return;
+        if self.block(index).is_none()
+            && let Some(block) = super::implicit_block(kind)
+        {
+            self.place(index, block);
         }
-        let mut item = Value::Object(std::mem::take(block));
-        crate::operation::completion::merge(&mut item, delta);
-        if let Value::Object(item) = item {
-            *block = item;
+        if let Some(block) = self.block(index) {
+            super::merge_delta(block, kind, delta);
         }
     }
 
@@ -112,7 +83,7 @@ impl Message {
         let Ok(input) = crate::json_utils::parse_tool_arguments(&json) else {
             return;
         };
-        if let Some(block) = self.block(index) {
+        if let Some(Value::Object(block)) = self.block(index) {
             block.insert("input".to_owned(), input);
         }
     }
@@ -124,33 +95,24 @@ impl Message {
                 keep(message, key, value);
             }
         }
-        if let Some(Value::Object(terminal)) = event.fields.get("usage") {
-            let usage = self
-                .message()
-                .entry("usage")
-                .or_insert_with(|| Value::Object(Map::new()));
-            if !usage.is_object() {
-                *usage = Value::Object(Map::new());
-            }
-            if let Value::Object(usage) = usage {
-                // Zero input is how some gateways leave the count out of
-                // `message_delta`, as the decoder reads it.
-                let started = usage
-                    .get("input_tokens")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|tokens| tokens > 0);
-                for (key, value) in terminal {
-                    if key == "input_tokens" && started && value.as_u64() == Some(0) {
-                        continue;
-                    }
-                    keep(usage, key, value);
+        if let Some(Value::Object(terminal)) = event.fields.get("usage")
+            && let Some(Value::Object(usage)) = slot(self.message(), "usage", Value::Object)
+        {
+            // Zero input is how some gateways leave the count out of
+            // `message_delta`, as the decoder reads it.
+            let started = usage
+                .get("input_tokens")
+                .and_then(Value::as_u64)
+                .is_some_and(|tokens| tokens > 0);
+            for (key, value) in terminal {
+                if key == "input_tokens" && started && value.as_u64() == Some(0) {
+                    continue;
                 }
+                keep(usage, key, value);
             }
         }
     }
 }
-
-impl crate::wire::document::Serves<crate::operation::Completion> for Message {}
 
 impl Reassemble<MessagesEvent> for Message {
     fn absorb(&mut self, event: &MessagesEvent) {
@@ -162,14 +124,9 @@ impl Reassemble<MessagesEvent> for Message {
                 }
             }
             "message_start" => {
-                if self.message_started && event.fields.get("message").is_some_and(Value::is_object)
+                if let Some(Value::Object(start)) = event.fields.get("message")
+                    && self.replays.message_start()
                 {
-                    self.reconnecting = true;
-                }
-                if !self.message_started
-                    && let Some(Value::Object(start)) = event.fields.get("message")
-                {
-                    self.message_started = true;
                     let message = self.message();
                     for (key, value) in start {
                         keep(message, key, value);
@@ -177,36 +134,29 @@ impl Reassemble<MessagesEvent> for Message {
                 }
             }
             "content_block_start" => {
-                if let (Ok(index), Ok(block)) = (event.index(), event.item("content_block")) {
-                    if self.closed.contains(&index) {
-                        if self.starts.get(&index).is_some_and(|previous| {
-                            super::replayed_start(previous, block, self.reconnecting)
-                        }) {
-                            self.replayed.insert(index);
-                            return;
-                        }
-                        self.closed.remove(&index);
-                        self.replayed.remove(&index);
-                        self.reconnecting = false;
-                        self.starts.entry(index).or_default().push(block.clone());
-                        self.place(index, block.clone());
-                    } else if self.block(index).is_none() {
-                        self.reconnecting = false;
-                        self.starts.entry(index).or_default().push(block.clone());
-                        self.place(index, block.clone());
+                // Only a closed index can be replayed. A block still open
+                // keeps its first start, as the decoder's does.
+                if let Ok((index, _, block)) = event.item("content_block") {
+                    let closed = self.closed.contains(&index);
+                    if (!closed && self.block(index).is_some())
+                        || !self.replays.start(index, block, closed)
+                    {
+                        return;
                     }
+                    self.closed.remove(&index);
+                    self.place(index, block.clone());
                 }
             }
             "content_block_delta" => {
-                if let (Ok(index), Ok(delta)) = (event.index(), event.item("delta"))
-                    && !self.replayed.contains(&index)
+                if let Ok((index, kind, delta)) = event.item("delta")
+                    && !self.replays.replayed.contains(&index)
                 {
-                    self.delta(index, delta);
+                    self.delta(index, kind, delta);
                 }
             }
             "content_block_stop" => {
                 if let Ok(index) = event.index()
-                    && !self.replayed.remove(&index)
+                    && !self.replays.replayed.remove(&index)
                 {
                     self.settle(index);
                     self.closed.insert(index);
@@ -220,8 +170,7 @@ impl Reassemble<MessagesEvent> for Message {
     }
 
     fn finish(mut self) -> Value {
-        let open: Vec<usize> = self.inputs.keys().copied().collect();
-        for index in open {
+        while let Some(&index) = self.inputs.keys().next() {
             self.settle(index);
         }
         self.message.map_or(Value::Null, Value::Object)

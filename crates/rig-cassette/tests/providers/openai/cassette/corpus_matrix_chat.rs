@@ -8,16 +8,14 @@
 //! the grid missing from this file reuses a recording the corpus already
 //! had, whose producer stays where it is.
 
-use rig::providers::openai::{GPT_5_MINI, GPT_5_NANO};
-
 use super::super::support::{OpenAiCassette, with_openai_cassette};
 use crate::corpus_matrix::{Wire, agent::run_agent, cells};
 
 fn wire(client: &OpenAiCassette) -> Wire<rig::Model<rig::providers::openai::wire::Chat>> {
     Wire {
         thinking: crate::corpus_matrix::cells::ThinkingWire::OpenAiChat,
-        model: client.openai.chat(GPT_5_MINI),
-        route: Some(client.openai.chat(GPT_5_NANO)),
+        model: client.openai.chat("gpt-5-mini"),
+        route: Some(client.openai.chat("gpt-5-nano")),
         temperature: None,
         additional_params: None,
         options: None,
@@ -61,7 +59,7 @@ crate::matrix::case_matrix! {
 fn reasoning_wire(client: &OpenAiCassette) -> Wire<rig::Model<rig::providers::openai::wire::Chat>> {
     Wire {
         thinking: cells::ThinkingWire::OpenAiChat,
-        model: client.openai.chat(rig::providers::openai::GPT_5_MINI),
+        model: client.openai.chat("gpt-5-mini"),
         route: None,
         temperature: None,
         additional_params: None,

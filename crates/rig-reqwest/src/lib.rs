@@ -38,9 +38,8 @@ pub use reqwest;
 ///
 /// [`Default`] is the process-wide client, built once and shared by every
 /// clone; `From<reqwest::Client>` wraps a configured client and keeps its
-/// connection pool. Non-success responses retain at most 64 KiB of body bytes,
-/// with a truncation marker only after observing excess data. Partial diagnostic
-/// text survives body read failures; the client's timeout policy governs reads.
+/// connection pool. Every status is a response; the client's timeout policy
+/// governs body reads.
 ///
 /// On native targets, [`Default`]'s client follows a redirect to another origin
 /// (scheme, host or port) with only harmless headers, so no credential reaches
@@ -169,27 +168,23 @@ fn with_bundled_roots(
     Ok(client)
 }
 
-/// The error every send on an unbuilt client reports.
-fn unbuilt(error: &Arc<reqwest::Error>) -> Error {
-    Error::permanent(TransportBuildError(Arc::clone(error)))
-}
-
 impl From<reqwest::Client> for ReqwestClient {
     fn from(client: reqwest::Client) -> Self {
         Self(Built::Client(Arc::new(client)))
     }
 }
 
+#[cfg(any(test, not(target_family = "wasm")))]
 use bytes::Bytes;
 use rig_http::http_client::{
-    BoxedStream, DynHttpClient, Error, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    Result, StreamingResponse, multipart::PartContent, retryable_status,
+    DynHttpClient, Error, HttpClientExt, MultipartForm, Request, RequestBody, Response,
+    ResponseBody, multipart::PartContent, retryable_status,
 };
-use rig_http::wasm_compat::*;
+use rig_http::wasm_compat::WasmCompatSend;
 use std::sync::Arc;
 
 /// A transport build failure that displays the source chain and retains the
-/// original reqwest error as its source.
+/// original reqwest error, not its `Arc`, as its source.
 #[derive(Debug)]
 struct TransportBuildError(Arc<reqwest::Error>);
 
@@ -209,12 +204,8 @@ struct Chain<'a>(&'a (dyn std::error::Error + 'static));
 impl std::fmt::Display for Chain<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.0)?;
-        let mut source = self.0.source();
-        while let Some(cause) = source {
-            write!(f, ": {cause}")?;
-            source = cause.source();
-        }
-        Ok(())
+        std::iter::successors(self.0.source(), |cause| cause.source())
+            .try_for_each(|cause| write!(f, ": {cause}"))
     }
 }
 
@@ -229,10 +220,6 @@ impl std::error::Error for TransportBuildError {
 /// status [`retryable_status`] does not retry (from `error_for_status`) are
 /// [`Error::Permanent`]; every other failure (connecting, a timeout, a body
 /// cut short, a retried status) is [`Error::Transient`].
-///
-/// A non-success reply this transport reads itself goes through
-/// [`non_success_body_error`] instead, which keeps its status, headers and
-/// body.
 pub fn from_reqwest(err: reqwest::Error) -> Error {
     if is_transient(&err) {
         Error::transient(err)
@@ -250,143 +237,26 @@ fn is_transient(err: &reqwest::Error) -> bool {
     }
 }
 
-/// The most of a non-success reply's body its error keeps.
-const ERROR_BODY_LIMIT: usize = 64 * 1024;
-
-/// Read at most 64 KiB of a failed response, retaining status and headers.
-/// The client's timeout policy still governs body reads.
-async fn non_success_status_error(response: reqwest::Response) -> Error {
-    let status = response.status();
-    let headers = response.headers().clone();
-    non_success_body_error(status, headers, &mut Box::pin(response.bytes_stream())).await
-}
-
-/// The error a non-success reply becomes, read from its body's chunks: its
-/// status and headers, and at most the first 64 KiB of the body decoded as
-/// text by its charset, with a truncation marker when there was more. The
-/// body is read until one byte past the limit or its first error; the bytes
-/// read before an error are kept, and with none the error is the text. The
-/// rest of `body` is left unread for the caller. Every transport that gives
-/// providers rig-reqwest's errors builds them here, so the same reply gives
-/// the same error whichever reads it.
-pub async fn non_success_body_error<S, B, E>(
-    status: http::StatusCode,
-    headers: http::HeaderMap,
-    body: &mut S,
-) -> Error
-where
-    S: futures::Stream<Item = std::result::Result<B, E>> + Unpin,
-    B: AsRef<[u8]>,
-    E: std::fmt::Display,
-{
-    use futures::StreamExt;
-
-    let mut bytes = Vec::new();
-    let mut failure = None;
-    while let Some(chunk) = body.next().await {
-        match chunk {
-            Ok(chunk) => {
-                // One byte past the limit is enough to know the body was cut.
-                let remaining = ERROR_BODY_LIMIT + 1 - bytes.len();
-                bytes.extend(chunk.as_ref().iter().take(remaining));
-                if bytes.len() > ERROR_BODY_LIMIT {
-                    break;
-                }
-            }
-            Err(error) => {
-                failure = Some(error.to_string());
-                break;
-            }
-        }
+/// Every status is a response. The body streams with the request's reactor context.
+fn into_response(
+    mut response: reqwest::Response,
+    expected: Option<reqwest::Url>,
+) -> Result<Response<ResponseBody>, Error> {
+    if expected.is_some_and(|url| response.url() != &url) {
+        return Err(Error::permanent("redirect refused for no-redirect request"));
     }
-    let kept = bytes.get(..ERROR_BODY_LIMIT).unwrap_or(&bytes);
-    let mut text = if kept.is_empty() {
-        failure
-            .map(|failure| format!("failed to read error response body: {failure}"))
-            .unwrap_or_default()
-    } else {
-        decode_error_body(kept.to_vec(), &headers).await
-    };
-    if bytes.len() > ERROR_BODY_LIMIT {
-        text.push_str("\n[Response body truncated after 64 KiB]");
-    }
-    Error::non_success_with_details(status, headers, text)
-}
-
-/// Keep reqwest's charset decoding for the bounded, in-memory body.
-#[cfg(not(target_family = "wasm"))]
-async fn decode_error_body(bytes: Vec<u8>, headers: &http::HeaderMap) -> String {
-    let mut response = http::Response::new(bytes);
-    *response.headers_mut() = headers.clone();
-    reqwest::Response::from(response)
-        .text()
-        .await
-        .unwrap_or_else(|error| format!("failed to read error response body: {error}"))
-}
-
-#[cfg(target_family = "wasm")]
-async fn decode_error_body(bytes: Vec<u8>, _headers: &http::HeaderMap) -> String {
-    let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-/// Keep successful bodies lazy and owned by the response on every executor.
-async fn into_response<U>(mut response: reqwest::Response) -> Result<Response<LazyBody<U>>>
-where
-    U: From<Bytes>,
-    U: WasmCompatSend + 'static,
-{
-    if !response.status().is_success() {
-        return Err(non_success_status_error(response).await);
-    }
-
-    let mut res = Response::builder().status(response.status());
-    if let Some(headers) = res.headers_mut() {
-        *headers = std::mem::take(response.headers_mut());
-    }
-
-    let body = async {
-        let bytes = response.bytes().await.map_err(from_reqwest)?;
-        Ok(U::from(bytes))
-    };
+    let mut reply = Response::new(());
+    *reply.status_mut() = response.status();
+    *reply.headers_mut() = std::mem::take(response.headers_mut());
     #[cfg(not(target_family = "wasm"))]
-    let body = rig_http::runtime::bind(body)?;
-    let body: LazyBody<U> = Box::pin(body);
-    res.body(body).map_err(Error::Protocol)
-}
-
-fn streaming_head(response: &mut reqwest::Response) -> http::response::Builder {
-    #[cfg(not(target_family = "wasm"))]
-    let mut res = Response::builder()
-        .status(response.status())
-        .version(response.version());
-
-    #[cfg(target_family = "wasm")]
-    let mut res = Response::builder().status(response.status());
-
-    if let Some(hs) = res.headers_mut() {
-        *hs = std::mem::take(response.headers_mut());
+    {
+        *reply.version_mut() = response.version();
     }
-    res
-}
-
-/// Convert an already-sent streaming response into the transport-agnostic
-/// [`StreamingResponse`], rejecting non-success statuses with the
-/// headers-preserving error. The body retains the request's reactor context.
-async fn into_streaming_response(mut response: reqwest::Response) -> Result<StreamingResponse> {
-    if !response.status().is_success() {
-        return Err(non_success_status_error(response).await);
-    }
-    let res = streaming_head(&mut response);
-
-    use futures::StreamExt;
-    let stream = response
-        .bytes_stream()
-        .map(|chunk| chunk.map_err(from_reqwest));
+    use futures::TryStreamExt;
+    let stream = response.bytes_stream().map_err(from_reqwest);
     #[cfg(not(target_family = "wasm"))]
     let stream = rig_http::runtime::bind_stream(stream)?;
-    let stream: BoxedStream = Box::pin(stream);
-    res.body(stream).map_err(Error::Protocol)
+    Ok(reply.map(|()| ResponseBody::stream(stream)))
 }
 
 /// A part's content type was not a MIME type reqwest would accept.
@@ -400,87 +270,81 @@ struct InvalidPartContentType {
 
 /// Render a [`MultipartForm`] as a `reqwest::multipart::Form`.
 ///
-/// Returns an error when a binary part has a content type reqwest rejects.
-pub fn multipart_form(value: MultipartForm) -> Result<reqwest::multipart::Form> {
+/// Returns an error when a part has a content type reqwest rejects.
+pub fn multipart_form(value: MultipartForm) -> Result<reqwest::multipart::Form, Error> {
     let mut form = reqwest::multipart::Form::new();
 
     for part in value.into_parts() {
         let (name, content, filename, content_type) = part.into_pieces();
-        match content {
-            PartContent::Text(text) => {
-                form = form.text(name, text);
+        let mut req_part = match content {
+            // reqwest's WASM form overwrites any non-`text/plain` MIME on `Part::text`,
+            // so send those as bytes while keeping plain text fields as strings.
+            PartContent::Text(text)
+                if cfg!(target_family = "wasm")
+                    && content_type
+                        .as_ref()
+                        .is_some_and(|ct| ct.as_ref() != "text/plain") =>
+            {
+                reqwest::multipart::Part::bytes(text.into_bytes())
             }
-            PartContent::Binary(bytes) => {
-                // A `Bytes` body is the same reusable part `Part::bytes` makes, uncopied.
-                let mut req_part = reqwest::multipart::Part::stream(bytes);
-                if let Some(content_type) = content_type.as_ref() {
-                    req_part = req_part.mime_str(content_type.as_ref()).map_err(|source| {
-                        Error::permanent(InvalidPartContentType {
-                            part: name.clone(),
-                            content_type: content_type.as_ref().to_string(),
-                            source,
-                        })
-                    })?;
-                }
-
-                if let Some(filename) = filename {
-                    req_part = req_part.file_name(filename);
-                }
-
-                form = form.part(name, req_part);
-            }
+            PartContent::Text(text) => reqwest::multipart::Part::text(text),
+            // A `Bytes` body is the same reusable part `Part::bytes` makes, uncopied.
+            PartContent::Binary(bytes) => reqwest::multipart::Part::stream(bytes),
+        };
+        if let Some(content_type) = content_type.as_ref() {
+            req_part = req_part.mime_str(content_type.as_ref()).map_err(|source| {
+                Error::permanent(InvalidPartContentType {
+                    part: name.clone(),
+                    content_type: content_type.as_ref().to_string(),
+                    source,
+                })
+            })?;
         }
+        if let Some(filename) = filename {
+            req_part = req_part.file_name(filename);
+        }
+        form = form.part(name, req_part);
     }
 
     Ok(form)
 }
 
-/// What a request carries: bytes, or a multipart form.
-enum Payload {
-    Bytes(Bytes),
-    Form(reqwest::multipart::Form),
-}
-
-/// A reqwest client, plain or with middleware.
-trait Execute: WasmCompatSend + WasmCompatSync {
-    /// The send of `parts` with `payload`, or why it cannot be sent.
-    fn execute(
+impl HttpClientExt for ReqwestClient {
+    fn send(
         &self,
-        parts: http::request::Parts,
-        payload: Result<Payload>,
-    ) -> Result<impl Future<Output = Result<reqwest::Response>> + WasmCompatSend + 'static>;
-}
-
-impl Execute for ReqwestClient {
-    fn execute(
-        &self,
-        parts: http::request::Parts,
-        payload: Result<Payload>,
-    ) -> Result<impl Future<Output = Result<reqwest::Response>> + WasmCompatSend + 'static> {
-        let client = match &self.0 {
-            Built::Shared(client) | Built::Client(client) => client,
-            Built::Failed(error) => return Err(unbuilt(error)),
-        };
-        #[cfg(not(target_family = "wasm"))]
-        let follow = matches!(self.0, Built::Shared(_)).then(|| match &payload {
-            Ok(Payload::Bytes(bytes)) => Some(bytes.clone()),
-            _ => None,
-        });
-        let request = client
-            .request(parts.method, parts.uri.to_string())
-            .headers(parts.headers);
-        let request = match payload? {
-            Payload::Bytes(bytes) => request.body(bytes),
-            Payload::Form(form) => request.multipart(form),
-        };
-        let request = request.build().map_err(from_reqwest)?;
-        let client = Arc::clone(client);
-        Ok(async move {
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        send_with(req, |parts, body, no_redirects| {
+            let client = match &self.0 {
+                Built::Shared(client) | Built::Client(client) => client,
+                Built::Failed(error) => {
+                    return Err(Error::permanent(TransportBuildError(error.clone())));
+                }
+            };
             #[cfg(not(target_family = "wasm"))]
-            if let Some(body) = follow {
-                return follow_redirects(client, request, body).await;
-            }
-            client.execute(request).await.map_err(from_reqwest)
+            let follow =
+                (matches!(self.0, Built::Shared(_)) && !no_redirects).then(|| match &body {
+                    RequestBody::Bytes(bytes) => Some(bytes.clone()),
+                    RequestBody::Multipart(_) => None,
+                });
+            let request = client
+                .request(parts.method, parts.uri.to_string())
+                .headers(parts.headers);
+            let request = match body {
+                RequestBody::Bytes(bytes) => request.body(bytes),
+                RequestBody::Multipart(form) => request.multipart(multipart_form(form)?),
+            };
+            let request = request.build().map_err(from_reqwest)?;
+            let requested_url = no_redirects.then(|| request.url().clone());
+            let client = Arc::clone(client);
+            Ok((requested_url, async move {
+                #[cfg(not(target_family = "wasm"))]
+                if let Some(body) = follow {
+                    return follow_redirects(client, request, body).await;
+                }
+                client.execute(request).await.map_err(from_reqwest)
+            }))
         })
     }
 }
@@ -500,7 +364,7 @@ async fn follow_redirects(
     client: Arc<reqwest::Client>,
     request: reqwest::Request,
     mut body: Option<Bytes>,
-) -> Result<reqwest::Response> {
+) -> Result<reqwest::Response, Error> {
     use http::header::{
         ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RANGE, REFERER,
         TRANSFER_ENCODING, USER_AGENT,
@@ -561,74 +425,32 @@ async fn follow_redirects(
     Ok(response)
 }
 
-/// Sends `parts` with `payload` through `client` and reads the reply with
-/// `convert`. The reactor is selected on first poll and kept through the
-/// conversion.
-fn send_with<C, T, F>(
-    client: &C,
-    parts: http::request::Parts,
-    payload: Result<Payload>,
-    convert: impl FnOnce(reqwest::Response) -> F + WasmCompatSend + 'static,
-) -> impl Future<Output = Result<T>> + WasmCompatSend + 'static
+/// The reactor selected on first poll also binds the response body.
+fn send_with<F>(
+    req: Request<RequestBody>,
+    prepare: impl FnOnce(
+        http::request::Parts,
+        RequestBody,
+        bool,
+    ) -> Result<(Option<reqwest::Url>, F), Error>,
+) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
 where
-    C: Execute,
-    F: Future<Output = Result<T>> + WasmCompatSend,
+    F: Future<Output = Result<reqwest::Response, Error>> + WasmCompatSend + 'static,
 {
-    let sent = client.execute(parts, payload);
+    let (parts, body) = req.into_parts();
+    let no_redirects = parts
+        .extensions
+        .get::<rig_http::http_client::NoRedirects>()
+        .is_some();
+    let prepared = prepare(parts, body, no_redirects);
     async move {
-        let sent = sent?;
-        let operation = async move { convert(sent.await?).await };
+        let (expected, sent) = prepared?;
+        let operation = async move { into_response(sent.await?, expected) };
         #[cfg(not(target_family = "wasm"))]
         let operation = rig_http::runtime::bind(operation)?;
         operation.await
     }
 }
-
-/// [`HttpClientExt`] for a client that implements [`Execute`].
-macro_rules! http_client_ext {
-    ($client:ty) => {
-        impl HttpClientExt for $client {
-            fn send<T, U>(
-                &self,
-                req: Request<T>,
-            ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-            where
-                T: Into<Bytes>,
-                U: From<Bytes> + WasmCompatSend + 'static,
-            {
-                let (parts, body) = req.into_parts();
-                let payload = Ok(Payload::Bytes(body.into()));
-                send_with(self, parts, payload, into_response::<U>)
-            }
-
-            fn send_multipart<U>(
-                &self,
-                req: Request<MultipartForm>,
-            ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-            where
-                U: From<Bytes> + WasmCompatSend + 'static,
-            {
-                let (parts, form) = req.into_parts();
-                // Reject invalid MIME types locally rather than sending incomplete metadata.
-                let payload = multipart_form(form).map(Payload::Form);
-                send_with(self, parts, payload, into_response::<U>)
-            }
-
-            fn send_streaming<T>(
-                &self,
-                req: Request<T>,
-            ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend
-            where
-                T: Into<Bytes> + WasmCompatSend,
-            {
-                let (parts, body) = req.into_parts();
-                let payload = Ok(Payload::Bytes(body.into()));
-                send_with(self, parts, payload, into_streaming_response)
-            }
-        }
-    };
-}
-http_client_ext!(ReqwestClient);
 
 #[cfg(any(
     feature = "reqwest-middleware-rustls",

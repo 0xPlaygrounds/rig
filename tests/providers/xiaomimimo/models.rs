@@ -1,8 +1,6 @@
 //! Xiaomi MiMo model listing smoke test.
 
-use rig::providers::xiaomimimo::{
-    self, MIMO_V2_5, MIMO_V2_5_PRO, MIMO_V2_6_FLASH, MIMO_V2_6_PRO, MIMO_V2_6_PRO_ULTRASPEED,
-};
+use rig::providers::xiaomimimo::{self, MIMO_V2_6_FLASH, MIMO_V2_6_PRO, MIMO_V2_6_PRO_ULTRASPEED};
 
 #[tokio::test]
 #[ignore = "requires XIAOMI_MIMO_API_KEY"]
@@ -29,13 +27,7 @@ async fn list_models_smoke() {
 
     let model_ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
 
-    for expected_id in [
-        MIMO_V2_5,
-        MIMO_V2_5_PRO,
-        MIMO_V2_6_FLASH,
-        MIMO_V2_6_PRO,
-        MIMO_V2_6_PRO_ULTRASPEED,
-    ] {
+    for expected_id in [MIMO_V2_6_FLASH, MIMO_V2_6_PRO, MIMO_V2_6_PRO_ULTRASPEED] {
         assert!(
             model_ids.contains(&expected_id),
             "expected model {expected_id:?} in response\nReturned model IDs: {model_ids:#?}"

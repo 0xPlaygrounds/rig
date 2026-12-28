@@ -9,7 +9,7 @@ use std::io;
 
 use rig_core::completion::Message;
 use rig_core::conversation::EntryRef;
-use rig_core::message::{AssistantContent, UserContent};
+use rig_core::message::UserContent;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -51,7 +51,25 @@ pub struct SessionMeta {
 impl SessionMeta {
     /// The listing kept in `files`, if it has one that reads.
     pub fn read(files: &(impl Files + ?Sized)) -> Option<Self> {
-        serde_json::from_slice(&files.read_file(META).ok()?).ok()
+        Self::try_read(files).ok().flatten()
+    }
+
+    /// The listing kept in `files`: `Ok(None)` when there is no listing
+    /// file yet, `Ok(Some(meta))` when it reads, and `Err` when reading or
+    /// parsing it fails.
+    ///
+    /// # Errors
+    ///
+    /// When the file exists and cannot be read or parsed as JSON.
+    pub fn try_read(files: &(impl Files + ?Sized)) -> io::Result<Option<Self>> {
+        let bytes = match files.read_file(META) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
     }
 
     /// Keeps it as the listing in `files`.
@@ -74,9 +92,7 @@ impl SessionMeta {
     pub fn relist(&mut self, session: &Session, listed: &BTreeSet<String>) {
         let main = session.main_agent();
         let is_main = |agent: &SavedAgent| main.is_some_and(|main| std::ptr::eq(agent, main));
-        let mut agents: Vec<_> = (session.agents.iter())
-            .filter(|agent| !agent.retired)
-            .collect();
+        let mut agents: Vec<_> = session.active_agents().collect();
         agents.sort_by_key(|agent| (!is_main(agent), agent.parent.is_some(), &agent.id));
         self.messages = main.map_or(0, |main| main.conversation.messages().len());
         self.model = main.and_then(|main| main.model()).unwrap_or_default();
@@ -123,13 +139,7 @@ pub fn excerpt(entry: &EntryRef<'_>) -> String {
     let (who, text) = match entry.message {
         Message::System { content } => ("system", content.clone()),
         Message::User { content } => {
-            let text: Vec<&str> = content
-                .iter()
-                .filter_map(|part| match part {
-                    UserContent::Text(text) => Some(text.text.as_str()),
-                    _ => None,
-                })
-                .collect();
+            let text: Vec<&str> = content.iter().filter_map(UserContent::as_text).collect();
             match text.is_empty() {
                 true => ("tool results", String::new()),
                 false => ("user", text.join(" ")),
@@ -138,12 +148,8 @@ pub fn excerpt(entry: &EntryRef<'_>) -> String {
         Message::Assistant(turn) => {
             let text = turn.text();
             let calls: Vec<&str> = turn
-                .content
-                .iter()
-                .filter_map(|part| match part {
-                    AssistantContent::ToolCall(call) => Some(call.function.name.as_str()),
-                    _ => None,
-                })
+                .tool_calls()
+                .map(|call| call.function.name.as_str())
                 .collect();
             match (text.trim().is_empty(), calls.is_empty()) {
                 (true, false) => ("calls", calls.join(", ")),

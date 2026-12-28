@@ -4,7 +4,7 @@ use crate::run::{
 };
 use rig_core::completion::Usage;
 use rig_core::message::{
-    AssistantMessage, CallId, Reasoning, ToolFunction, ToolName, ToolResultContent,
+    AssistantContent, CallId, Reasoning, ToolFunction, ToolName, ToolResultContent, UserContent,
 };
 use serde_json::json;
 

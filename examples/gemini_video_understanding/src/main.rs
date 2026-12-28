@@ -5,7 +5,7 @@
 use anyhow::Result;
 use rig::message::{Message, UserContent, Video};
 use rig::prelude::*;
-use rig::providers::gemini::extension::{CandidateCount, GeminiOptions};
+use rig::providers::gemini::extension::{CANDIDATE_COUNT, CandidateCount, TOP_K};
 use rig::providers::gemini::{self, Gemini};
 use serde_json::json;
 
@@ -32,11 +32,8 @@ async fn main() -> Result<()> {
         .preamble("Be creative and concise. Answer directly and clearly.")
         .temperature(0.5)
         .top_p(0.95)
-        .provider_option(
-            GeminiOptions::new()
-                .candidate_count(CandidateCount::One)
-                .top_k(1),
-        )
+        .opt(CANDIDATE_COUNT, CandidateCount::One)
+        .opt(TOP_K, 1)
         .build();
 
     println!("Sending a video-understanding request to Gemini...");

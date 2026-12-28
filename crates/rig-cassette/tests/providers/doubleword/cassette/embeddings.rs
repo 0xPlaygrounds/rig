@@ -3,23 +3,12 @@
 use rig::providers::doubleword;
 
 use super::super::support::with_doubleword_cassette;
-use crate::support::{EMBEDDING_INPUTS, assert_embeddings_nonempty_and_consistent};
+use crate::smoke_suites::run_embeddings_smoke;
 
 #[tokio::test]
 async fn embeddings_smoke() {
-    with_doubleword_cassette("embeddings/embeddings_smoke", |client| async move {
-        let model = client.embedding(doubleword::QWEN3_EMBEDDING_8B, None);
-        let embeddings = model
-            .call(
-                EMBEDDING_INPUTS
-                    .iter()
-                    .map(|input| (*input).to_string())
-                    .collect::<Vec<_>>(),
-            )
-            .await
-            .map(|response| response.embeddings)
-            .expect("embedding request should succeed");
-        assert_embeddings_nonempty_and_consistent(&embeddings, EMBEDDING_INPUTS.len());
+    with_doubleword_cassette("embeddings/embeddings_smoke", |c| async move {
+        run_embeddings_smoke(c.embedding(doubleword::QWEN3_EMBEDDING_8B, None)).await;
     })
     .await;
 }

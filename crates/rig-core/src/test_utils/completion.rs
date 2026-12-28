@@ -7,8 +7,9 @@ use std::{
 
 use crate::driver::{Exchange, Model, Opened, Opening, Transport};
 use crate::error::{EncodeError, ProviderError};
+use crate::lock;
 use crate::operation::Completion;
-use crate::wire::{Capabilities, Descriptor, Mode, Wire};
+use crate::wire::{Capabilities, Descriptor, Mode, Reader, Wire};
 use crate::{
     completion::{AssistantContent, CompletionRequest, CompletionResponse, Usage},
     message::{ToolCall, ToolFunction},
@@ -16,16 +17,20 @@ use crate::{
 
 use super::streaming::{MOCK_PROVIDER, MockDecoder, MockDocument, MockFrame, MockStreamEvent};
 
-/// Scripted error returned by [`MockCompletionModel`].
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+/// Scripted error returned by `Model<MockScript, MockRuntime>`.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize, thiserror::Error)]
 pub enum MockError {
     /// Provider error.
+    #[error("{0}")]
     Provider(String),
     /// Request construction error.
+    #[error("{0}")]
     Request(String),
     /// A preserved provider error response, id included.
+    #[error(transparent)]
     ProviderResponse(crate::provider_response::ProviderResponseError),
     /// A streamed reply that sent no frame for this long.
+    #[error("the reply sent nothing for {0:?}")]
     Stalled(std::time::Duration),
 }
 
@@ -39,13 +44,15 @@ impl MockError {
     pub fn request(message: impl Into<String>) -> Self {
         Self::Request(message.into())
     }
+}
 
-    pub(crate) fn into_completion_error(self) -> ProviderError {
-        match self {
-            Self::Provider(message) => ProviderError::Provider(message),
-            Self::Request(message) => ProviderError::request(message),
-            Self::ProviderResponse(response) => ProviderError::ProviderResponse(response),
-            Self::Stalled(idle) => ProviderError::Stalled(idle),
+impl From<MockError> for ProviderError {
+    fn from(error: MockError) -> Self {
+        match error {
+            MockError::Provider(_) => Self::provider(error),
+            MockError::Request(message) => Self::request(message),
+            MockError::ProviderResponse(response) => Self::ProviderResponse(response),
+            MockError::Stalled(idle) => Self::Stalled(idle),
         }
     }
 }
@@ -53,7 +60,7 @@ impl MockError {
 /// A scripted non-streaming mock completion turn.
 ///
 /// A turn is data: a script serializes, so a scripted model can be written
-/// to a fixture and read back (see `MockCompletionModel::script`).
+/// to a fixture and read back (see `Model::script`).
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MockTurn {
     response: Result<MockTurnResponse, MockError>,
@@ -139,16 +146,7 @@ impl MockTurn {
 
     /// Create a response turn from one assistant content item.
     pub fn from_content(content: AssistantContent) -> Self {
-        Self {
-            response: Ok(MockTurnResponse {
-                choice: vec![content],
-                usage: Usage::default(),
-                response_id: None,
-                provider_request_id: None,
-                finish_reason: None,
-                raw: None,
-            }),
-        }
+        Self::from_contents([content])
     }
 
     /// Create a response turn from assistant content items.
@@ -228,7 +226,7 @@ impl MockTurn {
         let response = self
             .response
             .as_ref()
-            .map_err(|error| error.clone().into_completion_error())?;
+            .map_err(|error| ProviderError::from(error.clone()))?;
         match &response.raw {
             Some(raw) => Ok(raw.clone()),
             None => Ok(serde_json::to_value(response)?),
@@ -237,7 +235,7 @@ impl MockTurn {
 
     fn into_completion_response(self) -> Result<CompletionResponse, ProviderError> {
         let raw = self.raw()?;
-        let response = self.response.map_err(MockError::into_completion_error)?;
+        let response = self.response?;
         let mut origin = crate::message::Origin::new(MOCK_API, MOCK_PROVIDER, "");
         origin.response_id = response.response_id;
         let mut completion = CompletionResponse::new(response.choice, response.usage, origin, raw)
@@ -319,14 +317,16 @@ impl crate::completion::ReplayTarget for MockScript {
 
     /// A script takes every option and sends nothing for it, so a test
     /// reads the options it set on the request the script records.
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        each_set(fields, || {
-            crate::completion::options::Mapping::Omit("a scripted reply ignores options")
-        })
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        use crate::completion::options::{Mapping, SetOption};
+        if matches!(option, SetOption::CacheKey(_)) {
+            return Mapping::unrouted();
+        }
+        Mapping::Omit("a scripted reply ignores options")
     }
 
     // Scripts state a finish reason only when a test is about one.
@@ -358,9 +358,6 @@ impl Wire for MockScript {
     type Op = Completion;
     type Payload = CompletionRequest;
     type Frame = MockFrame;
-    type Event = MockFrame;
-    type Decoder<'id> = MockDecoder<'id>;
-    type Reassembler = MockDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(&self.name)
@@ -380,12 +377,12 @@ impl Wire for MockScript {
         Ok(request)
     }
 
-    fn decoder<'id>(&self) -> MockDecoder<'id> {
-        MockDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(MockDecoder::default(), MockDocument::default)
     }
 }
 
-/// The scripted runtime behind [`MockCompletionModel`]: the transport of a
+/// The scripted runtime behind `Model<MockScript, MockRuntime>`: the transport of a
 /// [`MockScript`] wire named [`MOCK_PROVIDER`].
 ///
 /// Each call consumes exactly one scripted turn. If no turn is available,
@@ -398,9 +395,7 @@ pub struct MockRuntime {
 
 /// A cloneable scripted completion model for tests: the scripted wire over
 /// its runtime. Clones share the script and the recorded requests.
-pub type MockCompletionModel = Model<MockScript, MockRuntime>;
-
-impl MockCompletionModel {
+impl Model<MockScript, MockRuntime> {
     /// Create a mock model that returns one text completion.
     pub fn text(text: impl Into<String>) -> Self {
         Self::from_turns([MockTurn::text(text)])
@@ -468,13 +463,6 @@ impl MockRuntime {
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    match mutex.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    }
-}
-
 impl Transport<MockScript> for MockRuntime {
     fn send(&self, request: CompletionRequest, exchange: Exchange) -> Opening<MockFrame> {
         let mode = exchange.mode;
@@ -484,9 +472,12 @@ impl Transport<MockScript> for MockRuntime {
             // `raw`; a scripted failure fails the reply.
             Mode::Unary => {
                 let Some(turn) = lock(&self.state.turns).pop_front() else {
-                    return Opening::failed(ProviderError::Provider(
-                        "mock completion model has no scripted completion turn".to_string(),
-                    ));
+                    return Opening::failed(
+                        MockError::provider(
+                            "mock completion model has no scripted completion turn",
+                        )
+                        .into(),
+                    );
                 };
                 match turn.into_completion_response() {
                     Ok(response) => {
@@ -505,9 +496,10 @@ impl Transport<MockScript> for MockRuntime {
             }
             Mode::Streaming => {
                 let Some(turn) = lock(&self.state.stream_turns).pop_front() else {
-                    return Opening::failed(ProviderError::Provider(
-                        "mock completion model has no scripted streaming turn".to_string(),
-                    ));
+                    return Opening::failed(
+                        MockError::provider("mock completion model has no scripted streaming turn")
+                            .into(),
+                    );
                 };
                 let request_id = turn.iter().find_map(|event| match event {
                     MockStreamEvent::RequestId(id) => Some(id.clone()),
@@ -529,34 +521,9 @@ impl Transport<MockScript> for MockRuntime {
 #[cfg(test)]
 mod tests;
 
-/// Every set option refused, for a test target that takes none.
+/// `option` refused, for a test target that takes none.
 pub fn refuse_options(
-    fields: crate::completion::options::OptionFields<'_>,
-) -> crate::completion::options::OptionMap {
-    each_set(fields, || {
-        crate::completion::options::Mapping::unsupported("the test target takes no options")
-    })
-}
-
-/// `answer` for every set option but the cache key, which is unrouted.
-fn each_set(
-    fields: crate::completion::options::OptionFields<'_>,
-    answer: impl Fn() -> crate::completion::options::Mapping,
-) -> crate::completion::options::OptionMap {
-    use crate::completion::options::{Mapping, OptionMap, OptionName};
-    let each = |option| match fields.is_set(option) {
-        true => answer(),
-        false => Mapping::Nothing,
-    };
-    OptionMap {
-        reasoning: each(OptionName::Reasoning),
-        cache: each(OptionName::Cache),
-        service_tier: each(OptionName::ServiceTier),
-        verbosity: each(OptionName::Verbosity),
-        parallel_tool_calls: each(OptionName::ParallelToolCalls),
-        top_p: each(OptionName::TopP),
-        seed: each(OptionName::Seed),
-        stop: each(OptionName::Stop),
-        cache_key: Mapping::unrouted(fields.cache_key),
-    }
+    option: crate::completion::options::SetOption<'_>,
+) -> crate::completion::options::Mapping {
+    crate::providers::internal::refuse_all(option, "the test target takes no options")
 }

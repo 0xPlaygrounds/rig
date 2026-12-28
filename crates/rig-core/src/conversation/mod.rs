@@ -68,6 +68,29 @@ pub fn attached_file(text: &str) -> Option<(&str, &str)> {
     rest.split_once("\">\n")
 }
 
+/// How a note that a path a user's message named is not attached starts,
+/// followed by its label and `">`.
+pub const UNATTACHED_OPEN: &str = "<unattached path=\"";
+
+/// How a note that a path a user's message named is not attached ends.
+pub const UNATTACHED_CLOSE: &str = "</unattached>";
+
+/// The label and the reason of a note that a path a user's message named
+/// is not attached, when `text` is one.
+pub fn unattached(text: &str) -> Option<(&str, &str)> {
+    let rest = text
+        .strip_prefix(UNATTACHED_OPEN)?
+        .strip_suffix(UNATTACHED_CLOSE)?;
+    rest.split_once("\">\n")
+}
+
+/// Whether `text` is what attaching put in a user's message, an
+/// [`attached_file`] or an [`unattached`] note, rather than the user's
+/// own typing.
+pub fn is_attachment_text(text: &str) -> bool {
+    attached_file(text).is_some() || unattached(text).is_some()
+}
+
 /// A conversation: its entries (each a message with an id and, when it is
 /// not the user's own or the model's, an author), its asides, why its last
 /// user message is unanswered, and the changes made to it that nobody has
@@ -131,20 +154,21 @@ struct Meta {
     facts: ResultFacts,
 }
 
+impl PartialEq for Meta {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id && self.author == other.author && self.facts == other.facts
+    }
+}
+
 /// A conversation as saved, checked before it becomes one.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
 struct State {
-    #[serde(default)]
     messages: Vec<Arc<Message>>,
-    #[serde(default)]
     meta: Vec<Meta>,
-    #[serde(default)]
     asides: Vec<(AsideId, Aside)>,
-    #[serde(default)]
     halted: Option<Halt>,
-    #[serde(default)]
     next_id: u64,
-    #[serde(default)]
     next_aside: u64,
 }
 
@@ -153,28 +177,15 @@ impl TryFrom<State> for Conversation {
 
     fn try_from(state: State) -> Result<Self, ApplyError> {
         if state.meta.len() != state.messages.len() {
-            return Err(mismatch(format!(
-                "{} messages but {} ids",
-                state.messages.len(),
-                state.meta.len()
-            )));
+            return Err(ApplyError::Uneven {
+                messages: state.messages.len(),
+                ids: state.meta.len(),
+            });
         }
-        let mut ids = HashSet::new();
-        if let Some(meta) = state
-            .meta
-            .iter()
-            .find(|meta| meta.id.0 >= state.next_id || !ids.insert(meta.id))
-        {
-            return Err(mismatch(format!("message id {} reused", meta.id.0)));
-        }
-        let mut asides = HashSet::new();
-        if let Some((id, _)) = state
-            .asides
-            .iter()
-            .find(|(id, _)| id.0 >= state.next_aside || !asides.insert(*id))
-        {
-            return Err(mismatch(format!("aside id {} reused", id.0)));
-        }
+        let messages = state.meta.iter().map(|meta| meta.id.0);
+        let asides = state.asides.iter().map(|(id, _)| id.0);
+        check_ids("message", messages, state.next_id)?;
+        check_ids("aside", asides, state.next_aside)?;
         Ok(Self {
             messages: state.messages,
             meta: state.meta,
@@ -182,12 +193,22 @@ impl TryFrom<State> for Conversation {
             halted: state.halted,
             next_id: state.next_id,
             next_aside: state.next_aside,
-            revision: 0,
             lineage: Lineage::DETACHED,
-            unsaved: Vec::new(),
-            clock: None,
+            ..Self::default()
         })
     }
+}
+
+fn check_ids(
+    kind: &'static str,
+    mut ids: impl Iterator<Item = u64>,
+    next: u64,
+) -> Result<(), ApplyError> {
+    let mut seen = HashSet::new();
+    if let Some(id) = ids.find(|&id| id >= next || !seen.insert(id)) {
+        return Err(ApplyError::Reused { kind, id });
+    }
+    Ok(())
 }
 
 fn saved_asides<S: Serializer>(
@@ -200,10 +221,8 @@ fn saved_asides<S: Serializer>(
 impl PartialEq for Conversation {
     fn eq(&self, other: &Self) -> bool {
         let saved = |(_, aside): &&(AsideId, Aside)| aside.saved;
-        let same = |a: &Meta, b: &Meta| a.id == b.id && a.author == b.author && a.facts == b.facts;
         self.messages == other.messages
-            && self.meta.len() == other.meta.len()
-            && self.meta.iter().zip(&other.meta).all(|(a, b)| same(a, b))
+            && self.meta == other.meta
             && self.halted == other.halted
             && self
                 .asides
@@ -372,31 +391,29 @@ impl EntryRef<'_> {
     /// not only tool results, with no author or [`AuthorKind::User`] with
     /// no title.
     pub fn is_users_own(&self) -> bool {
-        let typed = match self.message {
-            Message::User { content } => content
-                .iter()
-                .any(|item| !matches!(item, UserContent::ToolResult(_))),
-            _ => false,
-        };
-        let users = self
-            .author
-            .is_none_or(|author| author.kind == AuthorKind::User && author.title.is_none());
-        typed && users
+        self.says_something()
+            && self
+                .author
+                .is_none_or(|author| author.kind == AuthorKind::User && author.title.is_none())
     }
 
     /// Whether it asks something of the model: a user message with text
     /// or attachments, not only tool results, that is not rig's own (the
     /// [`STOPPED`] note). The user's, an agent's or a plugin's.
     pub fn is_request(&self) -> bool {
-        let asks = match self.message {
-            Message::User { content } => content
-                .iter()
-                .any(|item| !matches!(item, UserContent::ToolResult(_))),
+        self.says_something()
+            && self
+                .author
+                .is_none_or(|author| author.kind != AuthorKind::Rig)
+    }
+
+    /// Whether it is a user message with text or attachments, not only
+    /// tool results.
+    fn says_something(&self) -> bool {
+        match self.message {
+            Message::User { content } => content.iter().any(|item| !pairing::is_result(item)),
             _ => false,
-        };
-        asks && self
-            .author
-            .is_none_or(|author| author.kind != AuthorKind::Rig)
+        }
     }
 
     /// Whether it is the [`STOPPED`] note rig puts between a request the
@@ -440,14 +457,15 @@ pub enum Halt {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
-    /// Entries added at the end, each with its id.
+    /// Entries added at the end, each with its id. It clears the halt.
     Push {
         /// The entries.
         entries: Vec<Entry>,
     },
     /// Entries `from..to`, whose ids were `removed`, replaced by `with`
     /// (each with its id). `removed` doubles as a check: applying it where
-    /// the range holds other ids fails.
+    /// the range holds other ids fails. One that reaches the end clears the
+    /// halt.
     Splice {
         /// The first entry replaced.
         from: usize,
@@ -477,6 +495,54 @@ pub enum Change {
         /// The new value.
         state: Box<Conversation>,
     },
+}
+
+impl Change {
+    /// Edits a stored record in place, recording no change to a live
+    /// conversation. Each visitor reports whether it changed its value.
+    /// Pushes and splices visit each message then its facts, even if empty.
+    /// A reset visits all messages, then nonempty facts, then saved asides.
+    /// Messages shared with another value are copied before visiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first visitor error. Discard the partially edited record.
+    pub fn edit_stored<E>(
+        &mut self,
+        mut message: impl FnMut(&mut Message) -> Result<bool, E>,
+        mut facts: impl FnMut(&mut ResultFacts) -> Result<bool, E>,
+        mut aside: impl FnMut(&mut Aside) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        let mut changed = false;
+        match self {
+            Self::Push { entries } | Self::Splice { with: entries, .. } => {
+                for entry in entries {
+                    changed |= message(Arc::make_mut(&mut entry.message))?;
+                    changed |= facts(&mut entry.facts)?;
+                }
+            }
+            Self::Reset { state } => {
+                for value in &mut state.messages {
+                    changed |= message(Arc::make_mut(value))?;
+                }
+                for meta in &mut state.meta {
+                    if !meta.facts.is_empty() {
+                        changed |= facts(&mut meta.facts)?;
+                    }
+                }
+                for (_, value) in &mut state.asides {
+                    if value.saved {
+                        changed |= aside(value)?;
+                    }
+                }
+            }
+            Self::Aside {
+                aside: Some(value), ..
+            } => changed = aside(value)?,
+            Self::Aside { aside: None, .. } | Self::Halt { .. } => {}
+        }
+        Ok(changed)
+    }
 }
 
 /// A change as kept in the outbox and saved: who made it and when.
@@ -509,13 +575,31 @@ pub struct Spliced {
 /// conversation, such as a splice of a range holding other ids.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ApplyError {
-    /// The change does not match the conversation.
-    #[error("{0}")]
-    Mismatch(String),
-}
-
-fn mismatch(why: String) -> ApplyError {
-    ApplyError::Mismatch(why)
+    /// An id is not new.
+    #[error("{kind} id {id} reused")]
+    Reused {
+        /// `message` or `aside`.
+        kind: &'static str,
+        /// The id.
+        id: u64,
+    },
+    /// An aside to take away is not there.
+    #[error("no aside {0}")]
+    NoAside(u64),
+    /// A range is not in the conversation, or holds other ids.
+    #[error("splice of {0:?} names entries the conversation does not hold there")]
+    Splice(Range<usize>),
+    /// A saved state does not hold one id per message.
+    #[error("{messages} messages but {ids} ids")]
+    Uneven {
+        /// How many messages it holds.
+        messages: usize,
+        /// How many ids it holds.
+        ids: usize,
+    },
+    /// A recorded entry has no id.
+    #[error("a recorded entry without an id")]
+    NoId,
 }
 
 /// The first characters of the agent id `id`, enough to tell agents apart.
@@ -583,8 +667,7 @@ impl Conversation {
 
     /// The identity of entry `at` beyond this conversation.
     pub fn key(&self, at: usize) -> Option<MessageKey> {
-        let meta = self.meta.get(at)?;
-        Some(MessageKey {
+        self.meta.get(at).map(|meta| MessageKey {
             made: meta.made,
             id: meta.id,
         })
@@ -593,8 +676,8 @@ impl Conversation {
     /// Where the entry with identity `key` is now; `None` when it is not
     /// here, also when an entry with its id was made at another time.
     pub fn index_of_key(&self, key: MessageKey) -> Option<usize> {
-        let at = self.index_of(key.id)?;
-        (self.meta.get(at)?.made == key.made).then_some(at)
+        self.index_of(key.id)
+            .filter(|&at| self.key(at) == Some(key))
     }
 
     /// Who wrote entry `at`; `None` for the user's own text, the model's
@@ -629,13 +712,11 @@ impl Conversation {
     /// Where a turn starting now begins: the first of the user messages at
     /// the end, which it answers, else the first entry it adds.
     pub fn turn_start(&self) -> MessageId {
-        let trailing = self.messages.iter().rev();
-        let trailing = trailing
-            .take_while(|message| matches!(&***message, Message::User { .. }))
-            .count();
-        let first = self.messages.len().saturating_sub(trailing);
-        let answered = (trailing > 0).then(|| self.id(first)).flatten();
-        answered.unwrap_or(MessageId(self.next_id))
+        self.entries()
+            .rev()
+            .take_while(|entry| matches!(entry.message, Message::User { .. }))
+            .last()
+            .map_or_else(|| self.next_id(), |entry| entry.id)
     }
 
     /// The entries a turn that began at `start` (its
@@ -701,26 +782,9 @@ impl Conversation {
 
     /// Aside `id`.
     pub fn aside(&self, id: AsideId) -> Option<&Aside> {
-        let mut asides = self.asides.iter();
-        asides
+        self.asides()
             .find(|(known, _)| *known == id)
             .map(|(_, aside)| aside)
-    }
-
-    /// Where `aside` is drawn: before entry `position`, after entry
-    /// `position - 1`. While an edit took out the entry it follows, after
-    /// the entry that stands for it now ([`start_of`](Self::start_of)).
-    pub fn aside_position(&self, aside: &Aside) -> usize {
-        let Some(after) = aside.after else {
-            return 0;
-        };
-        match self.index_of(after) {
-            Some(index) => index.saturating_add(1),
-            None => self
-                .messages
-                .len()
-                .min(self.start_of(after).saturating_add(1)),
-        }
     }
 
     // Editing: each builds a change with every id filled in, applies it and
@@ -732,8 +796,7 @@ impl Conversation {
     pub fn push(&mut self, entry: impl Into<Entry>) -> MessageId {
         let entry = entry.into();
         let by = entry.author.clone();
-        let mut ids = self.push_entries(vec![entry], by);
-        ids.pop().unwrap_or(MessageId(self.next_id))
+        self.push_entries(vec![entry], by)
     }
 
     /// Pushes each of `messages` as its own entry without an author, in one
@@ -743,31 +806,22 @@ impl Conversation {
         self.push_entries(entries, None);
     }
 
-    fn push_entries(&mut self, entries: Vec<Entry>, by: Option<Author>) -> Vec<MessageId> {
+    /// Returns the last id assigned, or the next id for an empty batch.
+    fn push_entries(&mut self, mut entries: Vec<Entry>, by: Option<Author>) -> MessageId {
         if entries.is_empty() {
-            return Vec::new();
+            return self.next_id();
         }
-        let stop = (self.halted == Some(Halt::Stopped))
-            .then(|| Entry::new(Message::user(STOPPED)).by(Author::rig()));
-        let mut next = self.next_id;
-        let mut ids = Vec::with_capacity(entries.len());
-        let mut fill = |mut entry: Entry| {
-            let id = MessageId(next);
-            next = next.saturating_add(1);
-            entry.id = Some(id);
+        if self.halted == Some(Halt::Stopped) {
+            entries.insert(0, Entry::new(Message::user(STOPPED)).by(Author::rig()));
+        }
+        let mut last = self.next_id();
+        for (offset, entry) in entries.iter_mut().enumerate() {
+            last = MessageId(self.next_id.saturating_add(offset as u64));
+            entry.id = Some(last);
             entry.made = None;
-            (entry, id)
-        };
-        let stop = stop.map(|entry| fill(entry).0);
-        let entries = entries.into_iter().map(|entry| {
-            let (entry, id) = fill(entry);
-            ids.push(id);
-            entry
-        });
-        let entries = stop.into_iter().chain(entries).collect();
+        }
         self.record(Change::Push { entries }, by);
-        self.clear_halt();
-        ids
+        last
     }
 
     /// Replaces entries in `range`, clamped to the conversation, with
@@ -775,7 +829,9 @@ impl Conversation {
     /// when that id was in the range and no earlier entry of `with` kept
     /// it; any other gets a new id. Nothing merges. A splice reaching the
     /// end clears the halt. An empty range replaced by nothing changes and
-    /// records nothing.
+    /// records nothing. A provider's prompt cache is lost from the first
+    /// entry replaced on, so a splice before the end costs the requests
+    /// after it.
     pub fn splice(
         &mut self,
         range: impl RangeBounds<usize>,
@@ -823,34 +879,24 @@ impl Conversation {
     /// and end it shares with them (the same messages, ids and authors), so
     /// entries taken from it keep their ids. Nothing when they are equal.
     pub fn set_entries(&mut self, entries: Vec<Entry>, by: Author) -> Spliced {
-        let same = |entry: &Entry, at: usize| {
-            entry.id.is_some()
-                && entry.id == self.id(at)
-                && entry.author.as_ref() == self.author(at)
-                && Some(&entry.message) == self.messages.get(at)
-                && Some(&entry.facts) == self.meta.get(at).map(|meta| &meta.facts)
+        let same = |(old, new): &(EntryRef<'_>, &Entry)| {
+            Some(old.id) == new.id
+                && old.author == new.author.as_ref()
+                && old.message == new.message.as_ref()
+                && old.facts == &new.facts
         };
-        let (len, count) = (self.messages.len(), entries.len());
-        let start = entries
-            .iter()
-            .enumerate()
-            .take_while(|(at, entry)| same(entry, *at))
-            .count();
-        let end = entries
-            .iter()
+        let len = self.messages.len();
+        let start = self.entries().zip(&entries).take_while(same).count();
+        let end = self
+            .entries()
             .rev()
-            .zip((0..len).rev())
-            .take(len.min(count).saturating_sub(start))
-            .take_while(|(entry, at)| same(entry, *at))
+            .zip(entries.iter().rev())
+            .take(len.min(entries.len()) - start)
+            .take_while(same)
             .count();
-        if start == len && start == count {
-            return Spliced::default();
-        }
-        let with = entries
-            .into_iter()
-            .skip(start)
-            .take(count.saturating_sub(start).saturating_sub(end));
-        self.restore(start..len.saturating_sub(end), with, by)
+        let count = entries.len() - start - end;
+        let with = entries.into_iter().skip(start).take(count);
+        self.restore(start..len - end, with, by)
     }
 
     /// Replaces entries in `range` with `with`: [`splice`](Self::splice),
@@ -880,64 +926,37 @@ impl Conversation {
         }
         let replaced = self.meta.get(from..to).unwrap_or_default();
         let removed: Vec<MessageId> = replaced.iter().map(|meta| meta.id).collect();
-        let in_range: HashSet<MessageId> = removed.iter().copied().collect();
-        let mut outside = None;
-        let mut taken = HashSet::new();
+        let mut ids = SpliceIds::new(from..to, replaced, self.next_id);
         let mut restored = Vec::new();
-        let mut next = self.next_id;
         for entry in &mut with {
-            let id = entry.id.filter(|id| !taken.contains(id));
-            if let Some(id) = id.filter(|id| in_range.contains(id)) {
-                taken.insert(id);
-                entry.made = None;
-                continue;
+            if let Some(id) = entry.id.filter(|&id| ids.claim(id, self, restores)) {
+                if !ids.made.contains_key(&id) {
+                    restored.push(id);
+                    continue;
+                }
+            } else {
+                entry.id = Some(MessageId(ids.next));
+                ids.next = ids.next.saturating_add(1);
             }
-            let back = id.filter(|id| {
-                restores
-                    && id.0 < self.next_id
-                    && !self.outside(from..to, &mut outside).contains(id)
-            });
-            if let Some(id) = back {
-                taken.insert(id);
-                restored.push(id);
-                continue;
-            }
-            entry.id = Some(MessageId(next));
             entry.made = None;
-            next = next.saturating_add(1);
         }
         let changed = with.iter().filter_map(|entry| entry.id).collect();
-        let gone = removed.iter().filter(|id| !taken.contains(id)).copied();
+        let gone = removed.iter().filter(|id| !ids.taken.contains(id)).copied();
         let spliced = Spliced {
             removed: gone.collect(),
             changed,
             restored,
         };
+        let at = self.now();
+        self.write_splice(&with, ids, at);
         let change = Change::Splice {
             from,
             to,
             removed,
             with,
         };
-        self.record(change, Some(by));
-        if to == len {
-            self.clear_halt();
-        }
+        self.log_at(change, Some(by), at);
         spliced
-    }
-
-    /// The ids of the entries outside `range`, gathered into `outside` the
-    /// first time they are asked for.
-    fn outside<'s>(
-        &self,
-        range: Range<usize>,
-        outside: &'s mut Option<HashSet<MessageId>>,
-    ) -> &'s HashSet<MessageId> {
-        outside.get_or_insert_with(|| {
-            let before = self.meta.get(..range.start).unwrap_or_default();
-            let after = self.meta.get(range.end..).unwrap_or_default();
-            before.iter().chain(after).map(|meta| meta.id).collect()
-        })
     }
 
     /// Rewrites entries in place, as made by `by`: `edit` sees each entry,
@@ -969,35 +988,23 @@ impl Conversation {
         by: Author,
         mut edit: impl FnMut(EntryRef<'_>) -> Option<Message>,
     ) -> Vec<MessageId> {
-        let rewritten: Vec<(usize, MessageId, Message)> = self
-            .entries()
-            .filter_map(|entry| {
-                let (at, id) = (entry.index, entry.id);
-                edit(entry).map(|message| (at, id, message))
-            })
-            .collect();
-        let (Some(&(first, ..)), Some(&(last, ..))) = (rewritten.first(), rewritten.last()) else {
-            return Vec::new();
-        };
-        let ids = rewritten.iter().map(|(_, id, _)| *id).collect();
-        let mut rewritten = rewritten.into_iter().peekable();
-        let entries: Vec<Entry> = (first..=last)
-            .filter_map(|at| match rewritten.next_if(|(next, ..)| *next == at) {
-                Some((_, id, message)) => Some(Entry {
-                    message: Arc::new(message),
-                    author: self.author(at).cloned(),
-                    id: Some(id),
-                    made: None,
-                    facts: self
-                        .meta
-                        .get(at)
-                        .map(|meta| meta.facts.clone())
-                        .unwrap_or_default(),
-                }),
-                None => self.entry(at),
-            })
-            .collect();
-        self.splice(first..=last, entries, by);
+        let mut ids = Vec::new();
+        let mut entries = Vec::new();
+        let mut end = 0;
+        for entry in self.entries() {
+            let Some(message) = edit(entry) else { continue };
+            // Copy a gap only when a later edit includes it in the splice.
+            if !ids.is_empty() {
+                entries.extend((end..entry.index).filter_map(|at| self.entry(at)));
+            }
+            ids.push(entry.id);
+            if let Some(mut rewritten) = self.entry(entry.index) {
+                rewritten.message = Arc::new(message);
+                entries.push(rewritten);
+            }
+            end = entry.index + 1;
+        }
+        self.splice(end - entries.len()..end, entries, by);
         ids
     }
 
@@ -1010,83 +1017,34 @@ impl Conversation {
     pub fn normalize(&mut self, by: Author) -> Normalized {
         let entries = (0..self.messages.len()).filter_map(|at| self.entry(at));
         let normalized = pairing::normalize(entries.collect());
-        let into: HashMap<MessageId, MessageId> = normalized
+        let mut anchors: HashMap<MessageId, Option<MessageId>> = normalized
             .merged
             .iter()
-            .map(|(kept, gone)| (*gone, *kept))
+            .map(|&(kept, gone)| (gone, Some(kept)))
+            .chain(normalized.dropped.iter().map(|&gone| (gone, None)))
             .collect();
-        let dropped: HashSet<MessageId> = normalized.dropped.iter().copied().collect();
-        // Where an aside that followed `id` goes: the entry it went into,
-        // or for a dropped one, the entry before it that stays.
-        let anchor = |id: MessageId| -> Option<MessageId> {
-            let before = self.meta.iter().rev().skip_while(|meta| meta.id != id);
-            before
-                .map(|meta| meta.id)
-                .find_map(|id| match into.get(&id) {
-                    Some(kept) => Some(*kept),
-                    None => (!dropped.contains(&id)).then_some(id),
-                })
-        };
-        let moves: Vec<(AsideId, Option<MessageId>)> = self
-            .asides
-            .iter()
-            .filter_map(|(at, aside)| {
-                let after = aside.after?;
-                let moves = into.contains_key(&after) || dropped.contains(&after);
-                moves.then(|| (*at, anchor(after)))
-            })
-            .collect();
+        // Dropped entries inherit the preceding surviving anchor, even across a run of drops.
+        let mut previous = None;
+        for meta in &self.meta {
+            previous = match anchors.get_mut(&meta.id) {
+                Some(anchor) => {
+                    *anchor = anchor.or(previous);
+                    *anchor
+                }
+                None => Some(meta.id),
+            };
+        }
         self.set_entries(normalized.entries.clone(), by.clone());
-        for (id, after) in moves {
-            self.move_aside(id, after, &by);
+        for at in 0..self.asides.len() {
+            if let Some(&after) = self
+                .asides
+                .get(at)
+                .and_then(|(_, aside)| anchors.get(&aside.after?))
+            {
+                self.edit_aside(at, Some(&by), |aside| aside.after = after);
+            }
         }
         normalized
-    }
-
-    /// Takes everything a log holds from `from_log`, a value read from that
-    /// log: entries, saved asides, halt, next ids, lineage and revision.
-    /// This value's unsaved asides stay, with their ids. For a host whose
-    /// log was rewritten under the value it holds.
-    ///
-    /// # Errors
-    ///
-    /// [`ApplyError::Mismatch`], changing nothing, while either value has
-    /// unsaved changes, or when an unsaved aside's id is a saved one's in
-    /// `from_log`.
-    pub fn reread(&mut self, from_log: Conversation) -> Result<(), ApplyError> {
-        if !self.unsaved.is_empty() || !from_log.unsaved.is_empty() {
-            return Err(mismatch(
-                "a value with unsaved changes is not reread".to_owned(),
-            ));
-        }
-        let mut asides = from_log.asides;
-        asides.retain(|(_, aside)| aside.saved);
-        let unsaved = self.asides.iter().filter(|(_, aside)| !aside.saved);
-        if let Some((id, _)) = unsaved
-            .clone()
-            .find(|(id, _)| asides.iter().any(|(saved, _)| saved == id))
-        {
-            return Err(mismatch(format!("aside id {} is saved in the log", id.0)));
-        }
-        let next_aside = unsaved
-            .clone()
-            .map(|(id, _)| id.0.saturating_add(1))
-            .fold(from_log.next_aside, u64::max);
-        asides.extend(unsaved.cloned());
-        asides.sort_by_key(|(id, _)| *id);
-        *self = Self {
-            messages: from_log.messages,
-            meta: from_log.meta,
-            asides,
-            halted: from_log.halted,
-            next_id: from_log.next_id,
-            next_aside,
-            revision: from_log.revision,
-            lineage: from_log.lineage,
-            unsaved: Vec::new(),
-            clock: self.clock,
-        };
-        Ok(())
     }
 
     /// Leaves the user's last message unanswered, for `halt`. Whether it
@@ -1099,20 +1057,14 @@ impl Conversation {
         halts
     }
 
-    fn clear_halt(&mut self) {
-        if self.halted.is_some() {
-            self.record(Change::Halt { halt: None }, None);
-        }
-    }
-
     /// Puts `aside` after the asides already put and returns its id. An
     /// unsaved aside is not recorded.
     pub fn add_aside(&mut self, aside: Aside) -> AsideId {
         let id = AsideId(self.next_aside);
         if aside.saved {
-            let by = Some(aside.author.clone());
+            let author = aside.author.clone();
             let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, by);
+            self.record(Change::Aside { id, aside }, Some(author));
         } else {
             self.place_aside(id, aside);
         }
@@ -1123,21 +1075,26 @@ impl Conversation {
     /// one. Replacing a saved aside with an unsaved one records its
     /// removal.
     pub fn replace_aside(&mut self, id: AsideId, aside: Aside) -> bool {
-        let Some(was_saved) = self.aside(id).map(|old| old.saved) else {
+        let Some(at) = self.asides.iter().position(|(known, _)| *known == id) else {
             return false;
         };
-        if aside.saved {
-            let by = Some(aside.author.clone());
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, by);
-        } else {
-            // The saved value loses it; the live one keeps it in its place.
-            self.place_aside(id, aside);
-            if was_saved {
-                self.log(Change::Aside { id, aside: None }, None);
-            }
-        }
+        self.edit_aside(at, None, |slot| *slot = aside);
         true
+    }
+
+    /// The index already names the live slot. Only a saved change needs a copy.
+    fn edit_aside(&mut self, at: usize, by: Option<&Author>, edit: impl FnOnce(&mut Aside)) {
+        let Some((id, aside)) = self.asides.get_mut(at) else {
+            return;
+        };
+        let id = *id;
+        let saved = aside.saved;
+        edit(aside);
+        if saved || aside.saved {
+            let by = aside.saved.then(|| by.unwrap_or(&aside.author).clone());
+            let aside = aside.saved.then(|| aside.clone());
+            self.log_at(Change::Aside { id, aside }, by, self.now());
+        }
     }
 
     /// Removes aside `id` and returns it, or `None` if there was none.
@@ -1145,24 +1102,9 @@ impl Conversation {
         let at = self.asides.iter().position(|(known, _)| *known == id)?;
         let (_, aside) = self.asides.remove(at);
         if aside.saved {
-            self.log(Change::Aside { id, aside: None }, None);
+            self.log_at(Change::Aside { id, aside: None }, None, self.now());
         }
         Some(aside)
-    }
-
-    /// Makes aside `id` follow `after`, recorded as made by `by` when it is
-    /// saved.
-    fn move_aside(&mut self, id: AsideId, after: Option<MessageId>, by: &Author) {
-        let Some(aside) = self.aside(id).cloned() else {
-            return;
-        };
-        let aside = aside.after(after);
-        if aside.saved {
-            let aside = Some(aside);
-            self.record(Change::Aside { id, aside }, Some(by.clone()));
-        } else {
-            self.place_aside(id, aside);
-        }
     }
 
     /// Puts `aside` as `id` without recording it: in place of the aside
@@ -1276,14 +1218,12 @@ impl Conversation {
         Self {
             messages: self.messages.clone(),
             meta: self.meta.clone(),
-            asides: Vec::new(),
             halted: self.halted,
             next_id: self.next_id,
             next_aside: self.next_aside,
             revision: self.revision,
             lineage: self.lineage,
-            unsaved: Vec::new(),
-            clock: None,
+            ..Self::default()
         }
     }
 
@@ -1294,12 +1234,6 @@ impl Conversation {
             Ok(()) => self.log_at(change, by, at),
             Err(error) => tracing::error!(%error, "a conversation edit did not fit; dropped"),
         }
-    }
-
-    /// Records `change`, already applied, as made now.
-    fn log(&mut self, change: Change, by: Option<Author>) {
-        let at = self.now();
-        self.log_at(change, by, at);
     }
 
     fn log_at(&mut self, change: Change, by: Option<Author>, at: u64) {
@@ -1315,21 +1249,10 @@ impl Conversation {
     /// checking it fits. An entry that keeps its id keeps when it was made;
     /// any other was made when its record says, else at `at`.
     fn change(&mut self, change: &Change, at: u64) -> Result<(), ApplyError> {
-        let meta = |entry: &Entry, made: u64| Meta {
-            id: entry.id.unwrap_or_default(),
-            author: entry.author.clone(),
-            made,
-            facts: entry.facts.clone(),
-        };
         match change {
             Change::Push { entries } => {
                 let end = self.meta.len();
-                let next = self.new_ids(entries, &HashSet::new(), end..end)?;
-                for entry in entries {
-                    self.messages.push(entry.message.clone());
-                    self.meta.push(meta(entry, entry.made.unwrap_or(at)));
-                }
-                self.next_id = next;
+                self.apply_splice(end..end, &[], entries, at)?;
             }
             Change::Splice {
                 from,
@@ -1337,30 +1260,7 @@ impl Conversation {
                 removed,
                 with,
             } => {
-                let (from, to) = (*from, *to);
-                let replaced = self.meta.get(from..to).ok_or_else(|| {
-                    mismatch(format!(
-                        "splice of {from}..{to} in {} entries",
-                        self.meta.len()
-                    ))
-                })?;
-                if !replaced.iter().map(|meta| &meta.id).eq(removed) {
-                    return Err(mismatch(format!("splice of {from}..{to} names other ids")));
-                }
-                let kept: HashMap<MessageId, u64> =
-                    replaced.iter().map(|meta| (meta.id, meta.made)).collect();
-                let next = self.new_ids(with, &removed.iter().copied().collect(), from..to)?;
-                let metas: Vec<Meta> = with
-                    .iter()
-                    .map(|entry| {
-                        let made = entry.id.and_then(|id| kept.get(&id).copied());
-                        meta(entry, made.or(entry.made).unwrap_or(at))
-                    })
-                    .collect();
-                self.messages
-                    .splice(from..to, with.iter().map(|entry| entry.message.clone()));
-                self.meta.splice(from..to, metas);
-                self.next_id = next;
+                self.apply_splice(*from..*to, removed, with, at)?;
             }
             Change::Halt { halt } => self.halted = *halt,
             Change::Aside {
@@ -1369,52 +1269,110 @@ impl Conversation {
             } => self.place_aside(*id, aside.clone()),
             Change::Aside { id, aside: None } => {
                 let at = self.asides.iter().position(|(known, _)| known == id);
-                let at = at.ok_or_else(|| mismatch(format!("no aside {}", id.0)))?;
+                let at = at.ok_or(ApplyError::NoAside(id.0))?;
                 self.asides.remove(at);
             }
             // Exactly the new value, its next ids too: the live value goes
             // on numbering from them, so a fold must as well.
             Change::Reset { state } => {
-                let (unsaved, revision) = (std::mem::take(&mut self.unsaved), self.revision);
-                let lineage = self.lineage;
-                *self = state.view();
-                self.unsaved = unsaved;
-                self.revision = revision;
-                self.lineage = lineage;
+                *self = Self {
+                    unsaved: std::mem::take(&mut self.unsaved),
+                    revision: self.revision,
+                    lineage: self.lineage,
+                    ..state.view()
+                };
             }
         }
         Ok(())
     }
 
-    /// Checks that each of `entries`, which replace `range`, has an id
-    /// that is, at most once, one of `reused` or an earlier id no entry
-    /// outside `range` holds (put back), or else new: rising from the next
-    /// id. Returns the next id after them.
-    fn new_ids(
-        &self,
-        entries: &[Entry],
-        reused: &HashSet<MessageId>,
+    /// Validate the range and every incoming id before changing either column.
+    fn apply_splice(
+        &mut self,
         range: Range<usize>,
-    ) -> Result<u64, ApplyError> {
-        let mut next = self.next_id;
-        let mut seen = HashSet::new();
-        let mut outside = None;
+        removed: &[MessageId],
+        entries: &[Entry],
+        at: u64,
+    ) -> Result<(), ApplyError> {
+        let replaced = self
+            .meta
+            .get(range.clone())
+            .filter(|held| held.iter().map(|meta| &meta.id).eq(removed))
+            .ok_or_else(|| ApplyError::Splice(range.clone()))?;
+        let mut ids = SpliceIds::new(range, replaced, self.next_id);
         for entry in entries {
-            let id = entry
-                .id
-                .ok_or_else(|| mismatch("a recorded entry without an id".to_owned()))?;
-            if id.0 >= next {
-                next = id.0.saturating_add(1);
-                continue;
-            }
-            let fits = reused.contains(&id)
-                || (id.0 < self.next_id
-                    && !self.outside(range.clone(), &mut outside).contains(&id));
-            if !fits || !seen.insert(id) {
-                return Err(mismatch(format!("message id {} reused", id.0)));
+            let id = entry.id.ok_or(ApplyError::NoId)?;
+            if id.0 >= ids.next {
+                ids.next = id.0.saturating_add(1);
+            } else if !ids.claim(id, self, true) {
+                return Err(ApplyError::Reused {
+                    kind: "message",
+                    id: id.0,
+                });
             }
         }
-        Ok(next)
+        self.write_splice(entries, ids, at);
+        Ok(())
+    }
+
+    /// Both live edits and replay have already claimed every old id once.
+    fn write_splice(&mut self, entries: &[Entry], ids: SpliceIds, at: u64) {
+        let range = ids.range;
+        let metas = entries.iter().map(|entry| {
+            let id = entry.id.unwrap_or_default();
+            Meta {
+                id,
+                author: entry.author.clone(),
+                made: ids.made.get(&id).copied().or(entry.made).unwrap_or(at),
+                facts: entry.facts.clone(),
+            }
+        });
+        if range.end == self.meta.len() {
+            self.halted = None;
+        }
+        self.messages.splice(
+            range.clone(),
+            entries.iter().map(|entry| entry.message.clone()),
+        );
+        self.meta.splice(range, metas);
+        self.next_id = ids.next;
+    }
+}
+
+struct SpliceIds {
+    range: Range<usize>,
+    next: u64,
+    made: HashMap<MessageId, u64>,
+    taken: HashSet<MessageId>,
+    outside: Option<HashSet<MessageId>>,
+}
+
+impl SpliceIds {
+    fn new(range: Range<usize>, replaced: &[Meta], next: u64) -> Self {
+        Self {
+            range,
+            next,
+            made: replaced.iter().map(|meta| (meta.id, meta.made)).collect(),
+            taken: HashSet::new(),
+            outside: None,
+        }
+    }
+
+    fn claim(&mut self, id: MessageId, old: &Conversation, restores: bool) -> bool {
+        if !self.made.contains_key(&id) {
+            if !restores || id.0 >= old.next_id {
+                return false;
+            }
+            let outside = self.outside.get_or_insert_with(|| {
+                let before = old.meta.get(..self.range.start).unwrap_or_default();
+                let after = old.meta.get(self.range.end..).unwrap_or_default();
+                before.iter().chain(after).map(|meta| meta.id).collect()
+            });
+            if outside.contains(&id) {
+                return false;
+            }
+        }
+        self.taken.insert(id)
     }
 }
 

@@ -1,6 +1,5 @@
-//! What the model reads about its tool calls: a tool's result shaped as a
-//! tool result, the error result of a call that never ran, what a call
-//! that did not finish says ([`not_finished`]), and the feedback for
+//! What the model reads about its tool calls: the error result of a call
+//! that never ran, what a call that did not finish says ([`not_finished`]), and the feedback for
 //! unavailable tool names and arguments that do not fit a tool.
 //!
 //! ```
@@ -9,21 +8,14 @@
 //! assert!(invalid_arguments_feedback("add", "[1]").contains("not a JSON object"));
 //! ```
 
+use std::fmt::Write as _;
+
+use super::validate::{quoted, validate_object};
+use crate::json_utils::Lenient;
 use crate::message::{
     self, AssistantContent, CallId, ToolCall, ToolName, ToolResultContent, UserContent,
 };
-use crate::tool::{ToolResult, Touches};
-
-/// Shape a tool's result as the tool result the model reads, without
-/// reparsing text. Anything but a success is an error result.
-pub fn tool_result_output(call: CallId, name: ToolName, result: &ToolResult) -> UserContent {
-    UserContent::ToolResult(message::ToolResult {
-        call,
-        name,
-        content: result.output().clone().into_content(),
-        is_error: !result.is_success(),
-    })
-}
+use crate::tool::Touches;
 
 /// Constructs the error result of a call that never ran, its text verbatim,
 /// such as recovery feedback or a skip reason. JSON-shaped text is not
@@ -105,7 +97,7 @@ fn echoed(raw: &str) -> String {
         Some((end, _)) => format!(
             "{}… ({} more characters)",
             raw.get(..end).unwrap_or_default(),
-            raw.len().saturating_sub(end)
+            raw.get(end..).map_or(0, |rest| rest.chars().count())
         ),
         None => raw.to_owned(),
     }
@@ -117,17 +109,20 @@ pub const TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER: &str =
     "Tool not executed because another tool call in the same assistant turn was invalid.";
 
 /// The tool results answering a turn with an invalid call, in call order:
-/// `feedback` for the call `invalid`, [`TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER`]
-/// for every other call. Empty when `content` has no tool calls.
+/// `feedback` for the call at position `invalid_at` in `content`,
+/// [`TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER`] for every other call. The call is
+/// picked by position because a peer may share its id. Empty when `content`
+/// has no tool calls.
 pub fn invalid_call_feedback(
     content: &[AssistantContent],
-    invalid: &CallId,
+    invalid_at: usize,
     feedback: &str,
 ) -> Vec<UserContent> {
     content
         .iter()
-        .filter_map(|part| match part {
-            AssistantContent::ToolCall(call) if &call.id == invalid => Some(tool_result_message(
+        .enumerate()
+        .filter_map(|(at, part)| match part {
+            AssistantContent::ToolCall(call) if at == invalid_at => Some(tool_result_message(
                 call.id.clone(),
                 call.function.name.clone(),
                 feedback.to_owned(),
@@ -170,47 +165,35 @@ pub fn arguments_refusal(parameters: &serde_json::Value, call: &ToolCall) -> Opt
         .get("additionalProperties")
         .is_some_and(|more| more != &serde_json::Value::Bool(false))
         || parameters.get("patternProperties").is_some();
-    let declared = parameters
-        .get("properties")
-        .and_then(serde_json::Value::as_object)
-        .filter(|_| !allows_more);
-    fn quoted<'a>(names: impl Iterator<Item = &'a String>) -> String {
-        names
-            .map(|arg| format!("`{arg}`"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    }
-    let unknown = quoted(
-        call.function
-            .arguments
-            .keys()
-            .filter(|arg| declared.is_some_and(|declared| !declared.contains_key(arg.as_str()))),
-    );
-    if let Some(declared) = declared.filter(|_| !unknown.is_empty()) {
-        let mut known = quoted(declared.keys());
-        if known.is_empty() {
-            known = "none".to_owned();
-        }
+    let arguments = &call.function.arguments;
+    if !allows_more
+        && let Some(declared) = parameters.obj("properties")
+        && let Some(unknown) = quoted(
+            arguments
+                .keys()
+                .filter(|arg| !declared.contains_key(arg.as_str())),
+        )
+    {
+        let known = quoted(declared.keys()).unwrap_or_else(|| "none".to_owned());
         return Some(format!(
             "`{name}` has no argument {unknown}. Its arguments are: {known}. Call it again with \
              only those."
         ));
     }
     const SHOWN: usize = 5;
-    let arguments = serde_json::Value::Object(call.function.arguments.clone());
-    let problems = crate::tool::validate::validate(parameters, &arguments).err()?;
-    let mut named: Vec<String> = problems
-        .iter()
-        .take(SHOWN)
-        .map(ToString::to_string)
-        .collect();
-    if let Some(more) = problems.len().checked_sub(SHOWN).filter(|more| *more > 0) {
-        named.push(format!("and {more} more"));
+    let problems = validate_object(parameters, arguments).err()?;
+    let mut message = format!("`{name}`'s arguments do not fit its schema: ");
+    for (index, problem) in problems.iter().take(SHOWN).enumerate() {
+        if index > 0 {
+            message.push_str("; ");
+        }
+        let _ = write!(message, "{problem}");
     }
-    Some(format!(
-        "`{name}`'s arguments do not fit its schema: {}. Call it again with arguments that fit.",
-        named.join("; ")
-    ))
+    if problems.len() > SHOWN {
+        let _ = write!(message, "; and {} more", problems.len() - SHOWN);
+    }
+    message.push_str(". Call it again with arguments that fit.");
+    Some(message)
 }
 
 /// What the model reads of a call that did not finish, for any early end

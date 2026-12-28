@@ -3,15 +3,14 @@ use std::sync::{Arc, Mutex};
 
 use rig_core::completion::{CompletionRequest, OnUnsupported, ProviderOptions, Reasoning};
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
-use rig_core::error::ProviderError;
 use rig_core::wire::{Mode, Wire};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::generation::effective_generation;
 use crate::{
-    CandleCompletionResponse, CandleFrame, CandleRequest, ConversationProtocol, Generation,
-    GenerationConfig, GenerationEvent,
+    CandleCompletionResponse, CandleFrame, CandleRequest, ConversationProtocol, FinishReason,
+    Generation, GenerationConfig, GenerationEvent,
 };
 
 fn scripted() -> Generation {
@@ -22,8 +21,8 @@ fn scripted() -> Generation {
     }
 }
 
-fn with(options: &CandleOptions) -> CompletionRequest {
-    CompletionRequest::new("hello").provider_option(options.clone())
+fn with(options: ProviderOptions) -> CompletionRequest {
+    CompletionRequest::new("hello").provider_options(options)
 }
 
 /// The generation settings `request` gets over the default configuration.
@@ -35,22 +34,14 @@ fn settings(request: CompletionRequest) -> Result<GenerationConfig, crate::Candl
 }
 
 #[test]
-fn top_k_sets_the_sampler_top_k() {
-    let generation = settings(with(&CandleOptions::default().top_k(4))).expect("valid settings");
+fn every_key_sets_its_sampler_setting() {
+    let options = ProviderOptions::new()
+        .set(TOP_K, 4)
+        .set(REPEAT_PENALTY, 1.3)
+        .set(REPEAT_LAST_N, 9);
+    let generation = settings(with(options)).expect("valid settings");
     assert_eq!(generation.top_k, Some(4));
-}
-
-#[test]
-fn repeat_penalty_is_applied() {
-    let generation =
-        settings(with(&CandleOptions::default().repeat_penalty(1.3))).expect("valid settings");
     assert_eq!(generation.repeat_penalty, 1.3);
-}
-
-#[test]
-fn repeat_last_n_is_applied() {
-    let generation =
-        settings(with(&CandleOptions::default().repeat_last_n(9))).expect("valid settings");
     assert_eq!(generation.repeat_last_n, 9);
 }
 
@@ -58,7 +49,7 @@ fn repeat_last_n_is_applied() {
 /// replaces a typed one.
 #[test]
 fn the_options_join_the_mapped_ones_and_raw_beats_them() {
-    let mut request = with(&CandleOptions::default().top_k(4).repeat_last_n(9))
+    let mut request = with(ProviderOptions::new().set(TOP_K, 4).set(REPEAT_LAST_N, 9))
         .top_p(0.7)
         .seed(11);
     let generation = settings(request.clone()).expect("valid settings");
@@ -75,7 +66,7 @@ fn the_options_join_the_mapped_ones_and_raw_beats_them() {
 /// A `top_k` the vocabulary cannot hold is refused as a raw one is.
 #[test]
 fn an_invalid_top_k_is_refused() {
-    assert!(settings(with(&CandleOptions::default().top_k(65))).is_err());
+    assert!(settings(with(ProviderOptions::new().set(TOP_K, 65))).is_err());
 }
 
 /// Every key of `value`, at any depth.
@@ -94,13 +85,9 @@ fn keys(value: &Value, out: &mut BTreeSet<String>) {
 #[test]
 fn no_field_writes_a_reserved_key() {
     let options = ProviderOptions::new()
-        .with::<CandleExt>(
-            &CandleOptions::default()
-                .top_k(4)
-                .repeat_penalty(1.3)
-                .repeat_last_n(9),
-        )
-        .expect("the options serialize");
+        .set(TOP_K, 4)
+        .set(REPEAT_PENALTY, 1.3)
+        .set(REPEAT_LAST_N, 9);
     let mut provider = BTreeSet::new();
     for section in options.get::<CandleExt>().expect("an entry").values() {
         keys(section, &mut provider);
@@ -135,9 +122,10 @@ impl Transport<Generation> for Scripted {
         let events = match self.0.lock() {
             Ok(mut events) => std::mem::take(&mut *events),
             Err(_) => {
-                return Opening::failed(ProviderError::Provider(
-                    "the script lock was poisoned".to_owned(),
-                ));
+                return Opening::failed(
+                    rig_core::test_utils::MockError::provider("the script lock was poisoned")
+                        .into(),
+                );
             }
         };
         Opening::ready(Opened::new(futures::stream::iter(
@@ -179,23 +167,45 @@ async fn extras_read_the_local_generation_record() {
         item.expect("a stream item");
     }
     let response = stream.finish().await.expect("the stream finishes");
-    let extras = response
-        .extras::<CandleExt>()
-        .expect("a Candle reply")
-        .expect("the extras read");
+    let read = |key| response.extra(key).expect("the field reads");
     assert_eq!(
-        extras,
-        CandleExtras {
-            text: Some("done".to_owned()),
-            prompt_tokens: Some(5),
-            generated_tokens: Some(2),
-            requested_max_tokens: Some(4),
-            effective_max_tokens: Some(3),
-            finish_reason: Some(FinishReason::MaxTokens),
-            prefill_duration_ms: Some(8),
-            time_to_first_token_ms: Some(10),
-            generation_duration_ms: Some(20),
-            tokens_per_second: Some(100.5),
-        }
+        response
+            .extra(reply::TEXT)
+            .expect("the text reads")
+            .as_deref(),
+        Some("done")
+    );
+    assert_eq!(
+        [
+            reply::PROMPT_TOKENS,
+            reply::GENERATED_TOKENS,
+            reply::REQUESTED_MAX_TOKENS,
+            reply::EFFECTIVE_MAX_TOKENS,
+            reply::PREFILL_DURATION_MS,
+            reply::TIME_TO_FIRST_TOKEN_MS,
+            reply::GENERATION_DURATION_MS,
+        ]
+        .map(read),
+        [
+            Some(5),
+            Some(2),
+            Some(4),
+            Some(3),
+            Some(8),
+            Some(10),
+            Some(20)
+        ]
+    );
+    assert_eq!(
+        response
+            .extra(reply::FINISH_REASON)
+            .expect("the reason reads"),
+        Some(FinishReason::MaxTokens)
+    );
+    assert_eq!(
+        response
+            .extra(reply::TOKENS_PER_SECOND)
+            .expect("the rate reads"),
+        Some(100.5)
     );
 }

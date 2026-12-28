@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rig::agent::{
-    AgentHook, HookContext, InvalidToolCallAction, InvalidToolCallContext, ModelTurnAction,
-    ModelTurnFinished,
+    AgentHook, HookAction, HookContext, InvalidToolCallAction, InvalidToolCallContext,
+    ModelTurnFinished, RetryRequest,
 };
 use rig::providers::anthropic::completion::CLAUDE_SONNET_4_6;
 
@@ -41,7 +41,7 @@ async fn repaired_invalid_call_keeps_call_identity() {
             &self,
             ctx: &HookContext,
             event: ModelTurnFinished<'_>,
-        ) -> ModelTurnAction {
+        ) -> HookAction<RetryRequest> {
             self.probe.on_model_turn_finished(ctx, event).await
         }
     }
@@ -94,7 +94,7 @@ async fn repaired_invalid_call_keeps_call_identity() {
             assert!(!response.completion_calls.is_empty());
             for call in &response.completion_calls {
                 assert_transport_request_id(
-                    call.provider_request_id.as_deref(),
+                    call.identity.provider_request_id.as_deref(),
                     "recovered-run completion call",
                 );
             }

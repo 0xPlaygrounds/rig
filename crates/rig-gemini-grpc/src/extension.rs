@@ -1,157 +1,143 @@
-//! Typed request options and reply extras for the Gemini gRPC API, keyed by
-//! `"gemini-grpc"`. [`GeminiGrpcOptions`] carries the Gemini API's
-//! [`GeminiOptions`], of which the gRPC request sends the GenerateContent
-//! fields its proto declares; [`GeminiGrpcExtras`] reads its reply.
+//! Typed request options and reply keys for the Gemini gRPC API, keyed by
+//! `"gemini-grpc"`. It takes the Gemini API's shared, `generationConfig` and
+//! GenerateContent keys. The ones its proto declares are re-exported here,
+//! bound to [`GeminiGrpcExt`]; the wire refuses the shared `store` and
+//! `labels`, set with `.on::<GeminiGrpcExt>()`, and a
+//! `HARM_CATEGORY_JAILBREAK` safety setting through the request's
+//! unsupported-option policy. The keys in [`reply`] read its reply.
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::gemini::extension::GeminiOptions;
-//! use rig_gemini_grpc::extension::GeminiGrpcOptions;
+//! use rig_gemini_grpc::extension as grpc;
 //!
-//! let options = GeminiOptions::new().top_k(40);
-//! let request =
-//!     CompletionRequest::new("hi").provider_option(GeminiGrpcOptions::from(options));
+//! let request = CompletionRequest::new("hi").opt(grpc::TOP_K, 40);
 //! # let _ = request;
 //! ```
 
-use rig_core::completion::{
-    CompletionRequest, ExtensionOptions, ProviderExtension, ReplayTarget, ReplyExtras,
-};
-use rig_core::message::Api;
+use rig_core::completion::{On, OptionKey, ProviderExtension, SHARED, Supports};
 use rig_core::providers::gemini::extension::{
-    CitationMetadata, GeminiExtras, GeminiOptions, GroundingMetadata, HarmCategory, LogprobsResult,
-    ModalityTokenCount, PromptFeedback, SafetyRating,
+    self as gemini, CandidateCount, GeminiGenerateContent, GeminiShared, GenerateContentReply,
+    GenerationConfig, ImageConfig, MediaResolution, ResponseModality, SafetySetting, SpeechConfig,
 };
-use rig_core::serde::de::Error as _;
-use rig_core::serde::{Serialize, Serializer};
-use serde_json::Value;
 
 /// The API name of the gRPC route, the GenerateContent one.
 const API: &str = "gemini.generate_content";
 
-/// The Gemini gRPC API's extension: [`GeminiGrpcOptions`] and
-/// [`GeminiGrpcExtras`].
+/// The Gemini gRPC API's extension: the Gemini API's keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GeminiGrpcExt;
 
 impl ProviderExtension for GeminiGrpcExt {
     const PROVIDER: &'static str = crate::completion::PROVIDER_NAME;
-    type Options = GeminiGrpcOptions;
-    type Extras = GeminiGrpcExtras;
 }
 
-/// The Gemini API's options, sent over gRPC: its `"*"` and
-/// `gemini.generate_content` sections, serialized as they are. The proto
-/// declares no `store` or `labels` and no `HARM_CATEGORY_JAILBREAK`, so
-/// those go through the request's unsupported-option policy.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GeminiGrpcOptions(pub GeminiOptions);
-
-impl From<GeminiOptions> for GeminiGrpcOptions {
-    fn from(options: GeminiOptions) -> Self {
-        Self(options)
-    }
+impl Supports<GeminiShared> for GeminiGrpcExt {
+    const SECTION: &'static str = SHARED;
 }
 
-impl Serialize for GeminiGrpcOptions {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
+impl Supports<GenerationConfig> for GeminiGrpcExt {
+    const SECTION: &'static str = API;
 }
 
-impl ExtensionOptions for GeminiGrpcOptions {
-    type Ext = GeminiGrpcExt;
-
-    fn unsupported(
-        &self,
-        _target: &dyn ReplayTarget,
-        _request: &CompletionRequest,
-    ) -> Vec<(&'static str, String)> {
-        let mut refused = vec![
-            (
-                "store",
-                "the Gemini gRPC request declares no `store`".to_owned(),
-            ),
-            (
-                "labels",
-                "the Gemini gRPC request declares no `labels`".to_owned(),
-            ),
-        ];
-        let settings = &self.0.generate_content.safety_settings;
-        if settings
-            .iter()
-            .any(|setting| setting.category == HarmCategory::Jailbreak)
-        {
-            refused.push((
-                "safetySettings",
-                "the Gemini gRPC proto declares no HARM_CATEGORY_JAILBREAK".to_owned(),
-            ));
-        }
-        refused
-    }
+impl Supports<GeminiGenerateContent> for GeminiGrpcExt {
+    const SECTION: &'static str = API;
 }
 
-/// The Gemini gRPC API's reply fields rig does not normalize. A candidate
-/// field is the first candidate's, the one rig reads. A field the reply
-/// left out reads `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct GeminiGrpcExtras {
-    /// `modelVersion`.
-    pub model_version: Option<String>,
-    /// `responseId`.
-    pub response_id: Option<String>,
-    /// `usageMetadata.promptTokensDetails`.
-    pub prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `usageMetadata.cacheTokensDetails`.
-    pub cache_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `usageMetadata.candidatesTokensDetails`.
-    pub candidates_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `usageMetadata.toolUsePromptTokensDetails`.
-    pub tool_use_prompt_tokens_details: Option<Vec<ModalityTokenCount>>,
-    /// `promptFeedback`.
-    pub prompt_feedback: Option<PromptFeedback>,
-    /// `safetyRatings` of the candidate.
-    pub safety_ratings: Option<Vec<SafetyRating>>,
-    /// `finishMessage` of the candidate.
-    pub finish_message: Option<String>,
-    /// `citationMetadata` of the candidate.
-    pub citation_metadata: Option<CitationMetadata>,
-    /// `groundingMetadata` of the candidate: its chunks and supports, the
-    /// parts the proto declares.
-    pub grounding_metadata: Option<GroundingMetadata>,
-    /// `avgLogprobs` of the candidate.
-    pub avg_logprobs: Option<f64>,
-    /// `logprobsResult` of the candidate.
-    pub logprobs_result: Option<LogprobsResult>,
+/// Gemini's [`INCLUDE_THOUGHTS`](gemini::INCLUDE_THOUGHTS) on the gRPC API.
+pub const INCLUDE_THOUGHTS: OptionKey<On<GeminiGrpcExt>, bool> = gemini::INCLUDE_THOUGHTS.on();
+/// Gemini's [`TOP_K`](gemini::TOP_K) on the gRPC API.
+pub const TOP_K: OptionKey<On<GeminiGrpcExt>, u32> = gemini::TOP_K.on();
+/// Gemini's [`PRESENCE_PENALTY`](gemini::PRESENCE_PENALTY) on the gRPC API.
+pub const PRESENCE_PENALTY: OptionKey<On<GeminiGrpcExt>, f64> = gemini::PRESENCE_PENALTY.on();
+/// Gemini's [`FREQUENCY_PENALTY`](gemini::FREQUENCY_PENALTY) on the gRPC API.
+pub const FREQUENCY_PENALTY: OptionKey<On<GeminiGrpcExt>, f64> = gemini::FREQUENCY_PENALTY.on();
+/// Gemini's [`RESPONSE_LOGPROBS`](gemini::RESPONSE_LOGPROBS) on the gRPC API.
+pub const RESPONSE_LOGPROBS: OptionKey<On<GeminiGrpcExt>, bool> = gemini::RESPONSE_LOGPROBS.on();
+/// Gemini's [`LOGPROBS`](gemini::LOGPROBS) on the gRPC API.
+pub const LOGPROBS: OptionKey<On<GeminiGrpcExt>, u32> = gemini::LOGPROBS.on();
+/// Gemini's [`CANDIDATE_COUNT`](gemini::CANDIDATE_COUNT) on the gRPC API.
+pub const CANDIDATE_COUNT: OptionKey<On<GeminiGrpcExt>, CandidateCount> =
+    gemini::CANDIDATE_COUNT.on();
+/// Gemini's [`RESPONSE_MODALITIES`](gemini::RESPONSE_MODALITIES) on the gRPC
+/// API.
+pub const RESPONSE_MODALITIES: OptionKey<On<GeminiGrpcExt>, Vec<ResponseModality>> =
+    gemini::RESPONSE_MODALITIES.on();
+/// Gemini's [`IMAGE_CONFIG`](gemini::IMAGE_CONFIG) on the gRPC API.
+pub const IMAGE_CONFIG: OptionKey<On<GeminiGrpcExt>, ImageConfig> = gemini::IMAGE_CONFIG.on();
+/// Gemini's [`generate_content::SPEECH_CONFIG`](gemini::generate_content::SPEECH_CONFIG)
+/// on the gRPC API.
+pub const SPEECH_CONFIG: OptionKey<On<GeminiGrpcExt>, SpeechConfig> =
+    gemini::generate_content::SPEECH_CONFIG.on();
+/// Gemini's [`MEDIA_RESOLUTION`](gemini::MEDIA_RESOLUTION) on the gRPC API.
+pub const MEDIA_RESOLUTION: OptionKey<On<GeminiGrpcExt>, MediaResolution> =
+    gemini::MEDIA_RESOLUTION.on();
+/// Gemini's [`ENABLE_ENHANCED_CIVIC_ANSWERS`](gemini::ENABLE_ENHANCED_CIVIC_ANSWERS)
+/// on the gRPC API.
+pub const ENABLE_ENHANCED_CIVIC_ANSWERS: OptionKey<On<GeminiGrpcExt>, bool> =
+    gemini::ENABLE_ENHANCED_CIVIC_ANSWERS.on();
+/// Gemini's [`generate_content::SAFETY_SETTINGS`](gemini::generate_content::SAFETY_SETTINGS)
+/// on the gRPC API.
+pub const SAFETY_SETTINGS: OptionKey<On<GeminiGrpcExt>, Vec<SafetySetting>> =
+    gemini::generate_content::SAFETY_SETTINGS.on();
+
+impl Supports<GenerateContentReply> for GeminiGrpcExt {
+    const SECTION: &'static str = API;
 }
 
-impl ReplyExtras for GeminiGrpcExtras {
-    fn from_reply(api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        if api.as_str() != API {
-            return Err(serde_json::Error::custom(format!(
-                "the Gemini gRPC API returns no `{}` reply",
-                api.as_str()
-            )));
-        }
-        // The reply is kept as its REST JSON, a GenerateContent document.
-        let shared = GeminiExtras::from_reply(api, raw)?;
-        Ok(Self {
-            model_version: shared.model_version,
-            response_id: shared.response_id,
-            prompt_tokens_details: shared.prompt_tokens_details,
-            cache_tokens_details: shared.cache_tokens_details,
-            candidates_tokens_details: shared.candidates_tokens_details,
-            tool_use_prompt_tokens_details: shared.tool_use_prompt_tokens_details,
-            prompt_feedback: shared.prompt_feedback,
-            safety_ratings: shared.safety_ratings,
-            finish_message: shared.finish_message,
-            citation_metadata: shared.citation_metadata,
-            grounding_metadata: shared.grounding_metadata,
-            avg_logprobs: shared.avg_logprobs,
-            logprobs_result: shared.logprobs_result,
-        })
-    }
+/// The Gemini API's GenerateContent reply keys the gRPC API returns, bound
+/// to [`GeminiGrpcExt`]. A candidate key reads the first candidate, the one
+/// rig reads.
+pub mod reply {
+    use rig_core::completion::{ExtraKey, On};
+    use rig_core::providers::gemini::extension::reply as gemini;
+    use rig_core::providers::gemini::extension::{
+        CitationMetadata, GroundingMetadata, LogprobsResult, ModalityTokenCount, PromptFeedback,
+        SafetyRating,
+    };
+
+    use super::GeminiGrpcExt;
+
+    /// Gemini's [`MODEL_VERSION`](gemini::MODEL_VERSION) on the gRPC API.
+    pub const MODEL_VERSION: ExtraKey<On<GeminiGrpcExt>, String> = gemini::MODEL_VERSION.on();
+    /// Gemini's [`RESPONSE_ID`](gemini::RESPONSE_ID) on the gRPC API.
+    pub const RESPONSE_ID: ExtraKey<On<GeminiGrpcExt>, String> = gemini::RESPONSE_ID.on();
+    /// Gemini's [`PROMPT_TOKENS_DETAILS`](gemini::PROMPT_TOKENS_DETAILS) on the
+    /// gRPC API.
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<On<GeminiGrpcExt>, Vec<ModalityTokenCount>> =
+        gemini::PROMPT_TOKENS_DETAILS.on();
+    /// Gemini's [`CACHE_TOKENS_DETAILS`](gemini::CACHE_TOKENS_DETAILS) on the
+    /// gRPC API.
+    pub const CACHE_TOKENS_DETAILS: ExtraKey<On<GeminiGrpcExt>, Vec<ModalityTokenCount>> =
+        gemini::CACHE_TOKENS_DETAILS.on();
+    /// Gemini's [`CANDIDATES_TOKENS_DETAILS`](gemini::CANDIDATES_TOKENS_DETAILS)
+    /// on the gRPC API.
+    pub const CANDIDATES_TOKENS_DETAILS: ExtraKey<On<GeminiGrpcExt>, Vec<ModalityTokenCount>> =
+        gemini::CANDIDATES_TOKENS_DETAILS.on();
+    /// Gemini's [`TOOL_USE_PROMPT_TOKENS_DETAILS`](gemini::TOOL_USE_PROMPT_TOKENS_DETAILS)
+    /// on the gRPC API.
+    pub const TOOL_USE_PROMPT_TOKENS_DETAILS: ExtraKey<On<GeminiGrpcExt>, Vec<ModalityTokenCount>> =
+        gemini::TOOL_USE_PROMPT_TOKENS_DETAILS.on();
+    /// Gemini's [`PROMPT_FEEDBACK`](gemini::PROMPT_FEEDBACK) on the gRPC API.
+    pub const PROMPT_FEEDBACK: ExtraKey<On<GeminiGrpcExt>, PromptFeedback> =
+        gemini::PROMPT_FEEDBACK.on();
+    /// Gemini's [`SAFETY_RATINGS`](gemini::SAFETY_RATINGS) on the gRPC API.
+    pub const SAFETY_RATINGS: ExtraKey<On<GeminiGrpcExt>, Vec<SafetyRating>> =
+        gemini::SAFETY_RATINGS.on();
+    /// Gemini's [`FINISH_MESSAGE`](gemini::FINISH_MESSAGE) on the gRPC API.
+    pub const FINISH_MESSAGE: ExtraKey<On<GeminiGrpcExt>, String> = gemini::FINISH_MESSAGE.on();
+    /// Gemini's [`CITATION_METADATA`](gemini::CITATION_METADATA) on the gRPC
+    /// API.
+    pub const CITATION_METADATA: ExtraKey<On<GeminiGrpcExt>, CitationMetadata> =
+        gemini::CITATION_METADATA.on();
+    /// Gemini's [`GROUNDING_METADATA`](gemini::GROUNDING_METADATA) on the gRPC
+    /// API: its chunks and supports, the parts the proto declares.
+    pub const GROUNDING_METADATA: ExtraKey<On<GeminiGrpcExt>, GroundingMetadata> =
+        gemini::GROUNDING_METADATA.on();
+    /// Gemini's [`AVG_LOGPROBS`](gemini::AVG_LOGPROBS) on the gRPC API.
+    pub const AVG_LOGPROBS: ExtraKey<On<GeminiGrpcExt>, f64> = gemini::AVG_LOGPROBS.on();
+    /// Gemini's [`LOGPROBS_RESULT`](gemini::LOGPROBS_RESULT) on the gRPC API.
+    pub const LOGPROBS_RESULT: ExtraKey<On<GeminiGrpcExt>, LogprobsResult> =
+        gemini::LOGPROBS_RESULT.on();
 }
 
 #[cfg(test)]

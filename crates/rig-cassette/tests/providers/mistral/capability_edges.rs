@@ -3,7 +3,7 @@
 //! Three defects live here, all found by comparing what the live API returns
 //! and accepts against what rig models:
 //!
-//! - `EmbeddingsBuilder` chunked by the shared OpenAI cap of 1024 inputs;
+//! - Batches used the shared OpenAI cap of 1024 inputs;
 //!   Mistral rejects anything over 256. The cap itself is pinned live here;
 //!   that rig now chunks *below* it is a unit assertion, because recording a
 //!   256-input success would commit ~5 MB of returned vectors to a fixture.
@@ -29,7 +29,7 @@ async fn one_request_over_mistrals_batch_cap_is_rejected() -> Result<()> {
     with_mistral_cassette_result(
         "capability_edges/one_request_over_mistrals_batch_cap_is_rejected",
         |client| async move {
-            let model = client.embedding(mistral::embedding::MISTRAL_EMBED, None);
+            let model = client.embedding(mistral::MISTRAL_EMBED, None);
             // Straight through the model, bypassing the builder's chunking, so
             // the cell pins Mistral's own cap rather than rig's arithmetic.
             let error = model
@@ -51,11 +51,14 @@ async fn one_request_over_mistrals_batch_cap_is_rejected() -> Result<()> {
 }
 
 fn assert_batch_cap_rejection(error: &rig::error::ProviderError) {
-    let rendered = error.to_string();
+    let body = error
+        .provider_response_body()
+        .expect("Mistral's rejection body");
     assert!(
-        rendered.contains("Too many inputs"),
-        "the rejection must be Mistral's batch-cap error, not some other failure: {rendered}"
+        body.contains("Too many inputs"),
+        "the rejection must be Mistral's batch-cap error, not some other failure: {error}"
     );
+    assert!(!error.to_string().contains("Too many inputs"));
 }
 
 /// `n > 1` streams as interleaved chunks distinguished only by
@@ -71,7 +74,7 @@ async fn streaming_with_two_candidates_answers_from_the_first() -> Result<()> {
         "capability_edges/streaming_with_two_candidates_answers_from_the_first",
         |client| async move {
             let model = client.completion(mistral::MISTRAL_SMALL);
-            let mut stream: rig::streaming::CompletionStream = model.stream(
+            let mut stream = model.stream(
                 CompletionRequest::new("Say one random word.")
                     .temperature(1.0)
                     .max_tokens(8)
@@ -224,6 +227,8 @@ fn add_tool_definition() -> rig::completion::ToolDefinition {
             "required": ["x", "y"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

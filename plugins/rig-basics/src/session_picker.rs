@@ -2,7 +2,9 @@
 //! sessions, or the entries of one agent's conversation, in a plain
 //! [`Picker`] that [`SessionPickerPlugin`] fills in place as items are
 //! read off the main thread, newest first, and previews the highlighted item
-//! ([`PickPreview`]). A plugin opens one with its
+//! ([`PickPreview`]). `/resume` and `/fork at` are this view; a program
+//! without Bevy reads the same with `Home::saved_sessions`,
+//! `SessionMeta::read` and `read_conversation`. A plugin opens one with its
 //! own source, filter, labels and command:
 //!
 //! ```no_run
@@ -120,10 +122,15 @@ impl SessionEntry {
     /// What is shown when the user asks for more: its whole
     /// [`label`](Self::label), then its whole directory.
     pub fn more(&self) -> String {
-        match &self.directory {
-            Some(directory) => format!("{}\n{}", self.label(), tilde(directory)),
-            None => self.label(),
+        self.with_directory(self.label())
+    }
+
+    fn with_directory(&self, mut label: String) -> String {
+        if let Some(directory) = &self.directory {
+            label.push('\n');
+            label.push_str(&tilde(directory));
         }
+        label
     }
 }
 
@@ -131,19 +138,17 @@ impl SessionEntry {
 /// that is shorter.
 fn compact(path: &Path) -> String {
     let shown = tilde(path);
-    let parts = Path::new(&shown)
+    let mut parts = Path::new(&shown)
         .components()
         .filter_map(|part| match part {
             path::Component::Normal(part) => Some(part.to_string_lossy()),
             _ => None,
         });
-    let compact = match parts.collect::<Vec<_>>().as_slice() {
-        [.., parent, last] => {
-            let separator = path::MAIN_SEPARATOR;
-            format!("…{separator}{parent}{separator}{last}")
-        }
-        _ => return shown,
+    let (Some(last), Some(parent)) = (parts.next_back(), parts.next_back()) else {
+        return shown;
     };
+    let separator = path::MAIN_SEPARATOR;
+    let compact = format!("…{separator}{parent}{separator}{last}");
     // `~/rig/work` says more than `…/rig/work`, in as many columns.
     match compact.chars().count() < shown.chars().count() {
         true => compact,
@@ -152,8 +157,8 @@ fn compact(path: &Path) -> String {
 }
 
 /// `path` with the home directory shown as `~`.
-fn tilde(path: &Path) -> String {
-    match std::env::home_dir().and_then(|home| path.strip_prefix(home).ok().map(Path::to_owned)) {
+pub(crate) fn tilde(path: &Path) -> String {
+    match std::env::home_dir().and_then(|home| path.strip_prefix(home).ok()) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~{}{}", path::MAIN_SEPARATOR, rest.display()),
         None => path.display().to_string(),
@@ -198,9 +203,10 @@ impl Default for SessionPicker {
 }
 
 /// What a [`SessionPicker`] lists.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum SessionSource {
     /// The saved sessions of this home.
+    #[default]
     Saved,
     /// These sessions.
     Sessions(Vec<SessionId>),
@@ -238,66 +244,82 @@ pub struct SessionPicked {
 }
 
 impl SessionFilter {
-    /// Whether `session`, shown as `shown`, passes.
-    fn passes(&self, session: &SessionEntry, shown: &Shown) -> bool {
-        let text = self.text.to_lowercase();
-        let holds = |part: &str| part.to_lowercase().contains(&text);
-        let (label, detail, more) = shown;
-        (self.running || !session.running)
-            && (self.project.is_none() || session.directory == self.project)
-            && (text.is_empty()
-                || holds(label)
-                || detail.as_deref().is_some_and(holds)
-                || more.as_deref().is_some_and(holds))
+    fn item(&self, session: &SessionEntry, current: bool) -> Option<PickItem> {
+        if (!self.running && (session.running || current))
+            || (self.project.is_some() && session.directory != self.project)
+        {
+            return None;
+        }
+        let label = session.label();
+        let detail = session.detail();
+        let more = session.with_directory(label.clone());
+        if !self.text.is_empty() {
+            let text = self.text.to_lowercase();
+            if ![&label, &detail, &more]
+                .iter()
+                .any(|part| part.to_lowercase().contains(&text))
+            {
+                return None;
+            }
+        }
+        Some(PickItem {
+            label,
+            detail: Some(detail),
+            more: Some(more),
+            ..Default::default()
+        })
     }
 }
 
 /// What a [`SessionPicker`] read so far, on its entity, and what each of
 /// its picker's items names.
-#[derive(Component)]
+#[derive(Component, Default)]
 struct SessionView {
     /// Where the sessions it reads are.
-    home: Home,
+    home: Option<Home>,
     /// The source it read, to start again when the picker's changes.
     source: Option<SessionSource>,
-    /// The sessions read, newest first (one for entries).
-    sessions: Vec<SessionEntry>,
-    /// The agent whose entries are listed.
-    agent: String,
-    /// The conversation whose entries are listed.
-    conversation: Option<Conversation>,
-    /// Why reading failed.
-    failed: Option<String>,
-    /// What each item of the picker names, and the session it is in.
-    shown: Vec<(SessionPicked, SessionDir)>,
-    /// The previews read, by what they preview.
-    previews: Vec<(SessionPicked, PickPreview)>,
-    /// What is being previewed, and the task reading it.
-    previewing: Option<(SessionPicked, Entity)>,
-}
-
-impl Default for SessionView {
-    fn default() -> Self {
-        Self {
-            home: Home::at(PathBuf::new()),
-            source: None,
-            sessions: Vec::new(),
-            agent: String::new(),
-            conversation: None,
-            failed: None,
-            shown: Vec::new(),
-            previews: Vec::new(),
-            previewing: None,
-        }
-    }
+    read: Read,
+    /// The running session if listed, which may live outside `home`.
+    current: Option<SessionDir>,
+    /// Only saved sessions need a row map. Entries retain conversation order.
+    shown: Vec<Option<SessionId>>,
+    /// Only session previews need a task. `None` names the running session.
+    previews: Vec<(Option<SessionId>, PickPreview)>,
+    previewing: Option<(Option<SessionId>, Entity)>,
 }
 
 /// What one task read for a [`SessionPicker`].
+#[derive(Component)]
 enum Read {
     /// Some saved sessions.
     Sessions(Vec<SessionEntry>),
     /// A session, its agent and the agent's conversation.
-    Entries(SessionEntry, String, Conversation),
+    Entries(SessionId, String, Conversation),
+    Failed(String),
+}
+
+impl Default for Read {
+    fn default() -> Self {
+        Self::Sessions(Vec::new())
+    }
+}
+
+impl SessionView {
+    fn picked(&self, at: usize) -> Option<SessionPicked> {
+        match &self.read {
+            Read::Failed(_) => None,
+            Read::Sessions(_) => Some(SessionPicked {
+                session: self.shown.get(at)?.clone(),
+                ..Default::default()
+            }),
+            Read::Entries(id, agent, conversation) => Some(SessionPicked {
+                session: self.current.is_none().then(|| id.clone()),
+                agent: Some(agent.clone()),
+                entry: Some(conversation.id(at)?),
+            }),
+        }
+    }
 }
 
 /// A task reading for the session picker it names.
@@ -310,26 +332,10 @@ struct ReadFor(Entity);
 #[relationship_target(relationship = ReadFor, linked_spawn)]
 struct Reading(Vec<Entity>);
 
-/// What a task of [`Reading`] read.
-#[derive(Component)]
-struct ReadDone(Option<Result<Read, String>>);
-
-impl From<Result<Read, String>> for ReadDone {
-    fn from(read: Result<Read, String>) -> Self {
-        Self(Some(read))
-    }
-}
-
 /// What a preview task of [`Reading`] read: what it previews, and the
 /// preview.
 #[derive(Component)]
-struct PreviewDone(SessionPicked, PickPreview);
-
-impl From<(SessionPicked, PickPreview)> for PreviewDone {
-    fn from((picked, preview): (SessionPicked, PickPreview)) -> Self {
-        Self(picked, preview)
-    }
-}
+struct PreviewDone(Option<SessionId>, PickPreview);
 
 /// Opens session stores off the main thread: the running session's as it
 /// runs, any other as [`StoreOpener`] opens it.
@@ -349,12 +355,7 @@ impl Opener {
         }
     }
 
-    /// The session `session`, this one with `None`, its directory and its
-    /// store.
-    fn session(
-        &self,
-        session: Option<&SessionId>,
-    ) -> Result<(SessionEntry, Arc<dyn Store>), String> {
+    fn entries(&self, session: Option<&SessionId>, agent: Option<&str>) -> Result<Read, String> {
         let dir = match session {
             Some(id) => self.home.session(id),
             None => self
@@ -364,8 +365,9 @@ impl Opener {
                 .ok_or("there is no running session")?,
         };
         let id = dir.id().ok_or("the session has no id")?;
-        let store = self.open(&dir)?;
-        Ok((SessionEntry::of(id, &dir, Some(&*store)), store))
+        let (agent, conversation) =
+            read_conversation(&*self.open(&dir)?, agent).map_err(|why| why.to_string())?;
+        Ok(Read::Entries(id, agent, conversation))
     }
 }
 
@@ -381,14 +383,14 @@ struct Sessions<'w> {
 
 impl Sessions<'_> {
     fn opener(&self) -> Opener {
-        let running = self.paths.as_ref().map(|paths| {
-            let store = self.store.as_ref().map(|store| store.0.clone());
-            (paths.0.clone(), store)
-        });
         let stores = self.stores.as_deref().cloned().unwrap_or_default();
-        let running = running.and_then(|(dir, store)| {
-            let store = store.or_else(|| stores.open(&dir).ok())?;
-            Some((dir, store))
+        let running = self.paths.as_ref().and_then(|paths| {
+            let store = self
+                .store
+                .as_ref()
+                .map(|store| store.0.clone())
+                .or_else(|| stores.open(&paths.0).ok())?;
+            Some((paths.0.clone(), store))
         });
         Opener {
             home: self
@@ -401,19 +403,15 @@ impl Sessions<'_> {
     }
 
     /// Runs `work` for the picker `picker`, ending as `C` on its entity.
-    fn spawn<C: Component + From<T>, T: Send + 'static>(
+    fn spawn<C: Component>(
         &self,
         picker: Entity,
         commands: &mut Commands,
-        work: impl FnOnce() -> T + Send + 'static,
+        work: impl FnOnce() -> C + Send + 'static,
     ) -> Entity {
         let pool = AsyncComputeTaskPool::get_or_init(TaskPool::default);
-        let wake = self
-            .wake
-            .as_deref()
-            .cloned()
-            .unwrap_or_else(|| Wake::new(|| {}));
-        let running = Running::spawn_into::<C, T>(pool, &wake, async move { work() });
+        let wake = self.wake.as_deref().cloned().unwrap_or_default();
+        let running = Running::spawn_into::<C, C>(pool, &wake, async move { work() });
         commands
             .spawn((Name::new("session picker"), ReadFor(picker), running))
             .id()
@@ -435,81 +433,67 @@ fn start(
         commands.entity(entity).despawn_related::<Reading>();
         let opener = sessions.opener();
         *view = SessionView {
-            home: opener.home.clone(),
+            home: Some(opener.home.clone()),
             source: Some(picker.source.clone()),
             ..SessionView::default()
         };
-        match &picker.source {
-            SessionSource::Saved | SessionSource::Sessions(_) => {
-                let dirs: Vec<SessionDir> = match &picker.source {
-                    SessionSource::Sessions(ids) => {
-                        let dirs = ids.iter().map(|id| opener.home.session(id));
-                        dirs.filter(SessionDir::is_saved).collect()
-                    }
-                    _ => opener
-                        .home
-                        .saved_sessions()
-                        .into_iter()
-                        .map(|(_, dir)| dir)
-                        .collect(),
-                };
-                for batch in dirs.chunks(BATCH) {
-                    let (batch, opener) = (batch.to_vec(), opener.clone());
-                    sessions.spawn::<ReadDone, _>(entity, &mut commands, move || {
-                        let read = batch.iter().filter_map(|dir| {
-                            let store = opener.open(dir).ok();
-                            Some(SessionEntry::of(dir.id()?, dir, store.as_deref()))
-                        });
-                        Ok(Read::Sessions(read.collect()))
-                    });
-                }
-            }
+        let dirs = match &picker.source {
+            SessionSource::Saved => opener.home.saved_sessions(),
+            SessionSource::Sessions(ids) => ids
+                .iter()
+                .filter_map(|id| {
+                    let dir = opener.home.session(id);
+                    dir.is_saved().then(|| (id.clone(), dir))
+                })
+                .collect(),
             SessionSource::Entries { session, agent } => {
                 let (session, agent) = (session.clone(), agent.clone());
-                sessions.spawn::<ReadDone, _>(entity, &mut commands, move || {
-                    let (entry, store) = opener.session(session.as_ref())?;
-                    let (agent, conversation) = read_conversation(&*store, agent.as_deref())
-                        .map_err(|why| why.to_string())?;
-                    Ok(Read::Entries(entry, agent, conversation))
+                sessions.spawn(entity, &mut commands, move || {
+                    opener
+                        .entries(session.as_ref(), agent.as_deref())
+                        .unwrap_or_else(Read::Failed)
                 });
+                continue;
             }
+        };
+        let mut dirs = dirs.into_iter().peekable();
+        while dirs.peek().is_some() {
+            let batch: Vec<_> = dirs.by_ref().take(BATCH).collect();
+            let opener = opener.clone();
+            sessions.spawn(entity, &mut commands, move || {
+                let read = batch.into_iter().map(|(id, dir)| {
+                    let store = opener.open(&dir).ok();
+                    SessionEntry::of(id, &dir, store.as_deref())
+                });
+                Read::Sessions(read.collect())
+            });
         }
     }
 }
 
 /// Takes what a task read into its picker's view, to be filled in.
 fn read_done(
-    done: On<Insert<ReadDone>>,
-    mut tasks: Query<(&ReadFor, &mut ReadDone)>,
+    done: On<Insert<Read>>,
+    mut tasks: Query<(&ReadFor, &mut Read)>,
     mut views: Query<&mut SessionView>,
     mut commands: Commands,
 ) {
     let Ok((ReadFor(picker), mut read)) = tasks.get_mut(done.entity) else {
         return;
     };
-    let read = read.0.take();
+    let read = std::mem::take(&mut *read);
     commands.entity(done.entity).despawn();
     let Ok(mut view) = views.get_mut(*picker) else {
         return;
     };
-    match read {
-        Some(Ok(Read::Sessions(read))) => {
-            view.sessions.extend(read);
-            view.sessions
-                .sort_by_key(|session| std::cmp::Reverse(session.updated));
+    match (&mut view.read, read) {
+        (Read::Sessions(sessions), Read::Sessions(batch)) => {
+            sessions.extend(batch);
+            sessions.sort_by_key(|session| std::cmp::Reverse(session.updated));
         }
-        Some(Ok(Read::Entries(session, agent, conversation))) => {
-            view.sessions = vec![session];
-            view.agent = agent;
-            view.conversation = Some(conversation);
-        }
-        Some(Err(why)) => view.failed = Some(why),
-        None => {}
+        (read, batch) => *read = batch,
     }
 }
-
-/// An item's label, detail and more.
-type Shown = (String, Option<String>, Option<String>);
 
 /// Fills each session picker whose view or filter changed in place with
 /// what its view read that it lists, and keeps in the view what each item
@@ -534,98 +518,57 @@ fn fill_one(
     items: &mut Mut<Picker>,
     paths: Option<&SessionPaths>,
 ) {
-    let this =
-        |session: &SessionEntry| paths.and_then(|paths| paths.id()).as_ref() == Some(&session.id);
-    let named = |session: &SessionEntry| (!this(session)).then(|| session.id.clone());
-    let dir = |session: &SessionEntry| match paths {
-        Some(paths) if this(session) => paths.0.clone(),
-        _ => view.home.session(&session.id),
-    };
-    let mut made: Vec<(PickItem, SessionPicked, SessionDir)> = Vec::new();
-    let mut push = |(label, detail, more): Shown, picked: SessionPicked, at: SessionDir| {
-        let command = placeholders(&picker.command, &picked, paths);
-        made.push((
-            PickItem {
-                label,
-                command,
-                detail,
-                more,
-                checked: false,
-            },
-            picked,
-            at,
-        ));
-    };
-    let session = view.sessions.first();
-    match (&view.conversation, session) {
-        (Some(conversation), Some(session)) => {
-            for entry in conversation.entries() {
-                let picked = SessionPicked {
-                    session: named(session),
-                    agent: Some(view.agent.clone()),
-                    entry: Some(entry.id),
-                };
-                let shown = (excerpt(&entry), Some(entry.id.to_string()), None);
-                push(shown, picked, dir(session));
+    let current = paths.and_then(|paths| paths.id());
+    view.shown.clear();
+    view.current = None;
+    let mut new = Vec::new();
+    match &view.read {
+        Read::Failed(why) => {
+            let body = format!("Could not read it: {why}");
+            if items.body != body {
+                items.body = body;
             }
         }
-        _ => {
-            for session in &view.sessions {
-                let mut session = session.clone();
-                session.running |= this(&session);
-                let shown = (
-                    session.label(),
-                    Some(session.detail()),
-                    Some(session.more()),
-                );
-                if !picker.filter.passes(&session, &shown) {
+        Read::Entries(id, agent, conversation) => {
+            view.current = paths
+                .filter(|_| current.as_ref() == Some(id))
+                .map(|paths| paths.0.clone());
+            for entry in conversation.entries() {
+                let detail = entry.id.to_string();
+                let command = picker.command(id, agent, &detail);
+                new.push(PickItem::new(excerpt(&entry), command).detail(detail));
+            }
+        }
+        Read::Sessions(sessions) => {
+            for session in sessions {
+                let current = current.as_ref() == Some(&session.id);
+                let Some(mut item) = picker.filter.item(session, current) else {
                     continue;
-                }
-                let picked = SessionPicked {
-                    session: named(&session),
-                    ..SessionPicked::default()
                 };
-                push(shown, picked, dir(&session));
+                if current {
+                    view.current = paths.map(|paths| paths.0.clone());
+                }
+                item.command = picker.command(&session.id, "", "");
+                new.push(item);
+                view.shown.push((!current).then(|| session.id.clone()));
             }
         }
     }
-    let new: Vec<PickItem> = made.iter().map(|(item, ..)| item.clone()).collect();
     if items.items != new {
         items.items = new;
     }
-    view.shown = made
-        .into_iter()
-        .map(|(_, picked, at)| (picked, at))
-        .collect();
-    if let Some(why) = &view.failed {
-        let body = format!("Could not read it: {why}");
-        if items.body != body {
-            items.body = body;
-        }
-    }
 }
 
-/// `command` with `{session}`, `{agent}` and `{entry}` replaced by what
-/// `picked` names (empty where it names none); empty for an empty
-/// command.
-fn placeholders(command: &str, picked: &SessionPicked, paths: Option<&SessionPaths>) -> String {
-    if command.is_empty() {
-        return String::new();
+impl SessionPicker {
+    fn command(&self, session: &SessionId, agent: &str, entry: &str) -> String {
+        if self.command.is_empty() {
+            return String::new();
+        }
+        self.command
+            .replace("{session}", session.as_str())
+            .replace("{agent}", agent)
+            .replace("{entry}", entry)
     }
-    let session = picked
-        .session
-        .clone()
-        .or_else(|| paths.and_then(|paths| paths.id()));
-    command
-        .replace(
-            "{session}",
-            &session.map(|id| id.to_string()).unwrap_or_default(),
-        )
-        .replace("{agent}", picked.agent.as_deref().unwrap_or_default())
-        .replace(
-            "{entry}",
-            &picked.entry.map(|id| id.to_string()).unwrap_or_default(),
-        )
 }
 
 /// Previews the highlighted item of each session picker that previews:
@@ -646,55 +589,60 @@ fn preview(
     mut commands: Commands,
 ) {
     for (entity, picker, highlighted, mut view, shown) in &mut pickers {
-        let Some((picked, dir)) = view
-            .shown
-            .get(highlighted.0)
-            .cloned()
-            .filter(|_| picker.preview)
-        else {
+        if !picker.preview {
+            continue;
+        }
+        if let Read::Entries(_, _, conversation) = &view.read {
+            if let Some(id) = conversation.id(highlighted.0) {
+                let ready = PickPreview::Conversation {
+                    conversation: conversation.clone(),
+                    at: Some(id),
+                };
+                if shown != Some(&ready) {
+                    commands.entity(entity).insert(ready);
+                }
+            }
+            continue;
+        }
+        let Some(picked) = view.shown.get(highlighted.0) else {
             continue;
         };
-        let ready = match &view.conversation {
-            Some(conversation) => Some(PickPreview::Conversation {
-                conversation: conversation.clone(),
-                at: picked.entry,
-            }),
-            None => view
-                .previews
-                .iter()
-                .find(|(previewed, _)| *previewed == picked)
-                .map(|(_, preview)| preview.clone()),
-        };
-        if let Some(ready) = ready {
-            if shown != Some(&ready) {
-                commands.entity(entity).insert(ready);
+        if let Some((_, ready)) = view.previews.iter().find(|(id, _)| id == picked) {
+            if shown != Some(ready) {
+                commands.entity(entity).insert(ready.clone());
             }
             continue;
         }
         if view
             .previewing
             .as_ref()
-            .is_some_and(|(previewing, _)| *previewing == picked)
+            .is_some_and(|(previewing, _)| previewing == picked)
         {
             continue;
         }
+        let dir = match (picked, &view.home, &view.current) {
+            (Some(id), Some(home), _) => home.session(id),
+            (None, _, Some(dir)) => dir.clone(),
+            _ => continue,
+        };
+        let picked = picked.clone();
         if let Some((_, task)) = view.previewing.take() {
             commands.entity(task).try_despawn();
         }
         let opener = sessions.opener();
         let asked = picked.clone();
-        let task = sessions.spawn::<PreviewDone, _>(entity, &mut commands, move || {
-            let read = opener.open(&dir).and_then(|store| {
-                read_conversation(&*store, asked.agent.as_deref()).map_err(|why| why.to_string())
-            });
+        let task = sessions.spawn(entity, &mut commands, move || {
+            let read = opener
+                .open(&dir)
+                .and_then(|store| read_conversation(&*store, None).map_err(|why| why.to_string()));
             let preview = match read {
                 Ok((_, conversation)) => PickPreview::Conversation {
                     conversation,
-                    at: asked.entry,
+                    at: None,
                 },
                 Err(why) => PickPreview::Text(format!("Cannot preview it: {why}")),
             };
-            (asked, preview)
+            PreviewDone(asked, preview)
         });
         view.bypass_change_detection().previewing = Some((picked, task));
     }
@@ -723,11 +671,7 @@ fn preview_done(
         view.previewing = None;
     }
     view.previews.push((picked.clone(), preview.clone()));
-    if view
-        .shown
-        .get(highlighted.0)
-        .is_some_and(|(shown, _)| shown == picked)
-    {
+    if view.shown.get(highlighted.0) == Some(picked) {
         commands.entity(*picker).insert(preview.clone());
     }
 }
@@ -742,13 +686,13 @@ fn picked(pick: On<Pick>, mut pickers: Query<(&SessionView, &mut SessionPicked)>
         .chosen
         .as_ref()
         .and_then(|chosen| chosen.items.iter().min());
-    if let Some((named, _)) = first.and_then(|at| view.shown.get(*at)) {
-        *picked = named.clone();
+    if let Some(named) = first.and_then(|at| view.picked(*at)) {
+        *picked = named;
     }
 }
 
 /// Fills and previews every [`SessionPicker`]. A plugin that shows one
-/// adds it, unless `app.is_plugin_added::<SessionPickerPlugin>()`.
+/// calls `app.ensure_plugin(SessionPickerPlugin)`.
 #[derive(Default)]
 pub struct SessionPickerPlugin;
 

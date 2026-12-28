@@ -11,13 +11,17 @@
 )]
 //! Conversations over time, over rig-core's [`Conversation`]:
 //! - [`recent`]: which newest messages a request sends.
-//! - [`CompactionPolicy`], [`apply_summary`], [`undo_summary`]: compacting a long conversation.
-//! - [`load`], [`save`], [`Session`], [`Writer`]: saving and resuming, in the one format
-//!   [`FORMAT`]. Reading is strict: a session of another format, or that does not read whole,
-//!   is refused and nothing is written.
-//!   [`load_async`] and [`save_async`] keep a conversation
-//!   in any [`AsyncStore`], such as a database or IndexedDB.
-//! - [`history`], [`as_of`]: how a conversation got where it is.
+//! - [`plan_compaction`], [`apply_summary`]: compacting a long conversation.
+//! - [`load`] and [`save`]: one [`Conversation`] log under one key. Use
+//!   [`load_async`] and [`save_async`] with any [`AsyncStore`], such as a
+//!   database or IndexedDB.
+//! - [`Session`] and [`Writer`]: a multi-agent session in one store, with
+//!   `agents: Vec<SavedAgent>` and shared saved values in the [`SESSION`] log.
+//!   Use [`Session::read`] and [`Session::save`] for the whole session or
+//!   [`Writer`] to append changes as they happen. Both APIs use [`FORMAT`].
+//!   `Session::read` refuses the whole session if a log cannot be read.
+//! - [`history`], [`as_of`], [`Session::as_of`]: how a conversation or session
+//!   got where it is.
 //! - [`rewrite`] (what it promises is on it): rewriting a saved session.
 //! - [`SessionMeta`], [`read_conversation`]: what a session list shows, read without folding
 //!   every log.
@@ -28,6 +32,7 @@
 //!   one log the second is refused ([`SessionError::Changed`]) and writes nothing to it.
 //!   `rig-sqlite` and `rig-postgres` keep sessions in a database with their `memory` feature, and
 //!   `conformance` (feature `test-utils`) checks a store against the contract.
+//!   A [`Replica`] lets a synchronous host use an async store with ordered write-behind.
 //!
 //! ```
 //! use rig_core::message::Message;
@@ -53,11 +58,12 @@ mod compaction;
 pub mod conformance;
 #[cfg(feature = "fs")]
 mod dir;
-mod fork;
+pub mod fork;
 mod format;
 mod listing;
 mod meta;
 pub mod recent;
+mod replica;
 mod rewrite;
 mod saved;
 mod session;
@@ -67,17 +73,17 @@ mod writer;
 
 pub use blobs::BLOBS;
 pub use compaction::{
-    AFTER_OVERFLOW, COMPACTED, ClearPlan, ClearToolOutputs, Cleared, CompactReason, Compacted,
-    CompactionPolicy, NearWindow, Summarized, Summarizer, SummaryCut, SummaryError, SummaryLimits,
-    SummaryPlan, SummaryPrompts, SummaryState, TrackArgument, TrackedSet, Uncompacted, UndoError,
-    apply_summary, estimate_tokens, is_output_notes, known_limits, summarized_in_log,
-    summarized_prefix, summary_author, summary_in, summary_state, undo_summary,
+    CompactionCut, CompactionSettings, already_compacted, apply_summary, compaction_reasoning,
+    extract_summary, find_cut_point, may_keep_from, plan_compaction, plan_compaction_at,
+    previous_summary, serialize_for_budget, summarized_in_log, summarized_prefix, summary_author,
+    summary_body, summary_in, summary_request,
 };
 #[cfg(feature = "fs")]
 pub use dir::{DirFiles, DirStore};
 pub use format::{FORMAT, LogRewrite, Repair, SESSION, SessionError, Stamp};
 pub use listing::read_conversation;
 pub use meta::{META, SessionMeta, excerpt, title_of};
+pub use replica::{Replica, ReplicaFailure};
 pub use rewrite::{
     Messages, Place, Rewrite, Rewritten, RewrittenLog, Strings, map_strings, rewrite, rewrite_file,
 };
@@ -87,10 +93,7 @@ pub use session::{
 };
 pub use store::{
     AsyncStore, Files, LogWriteError, MAX_NEW_LOG_NAME, MemoryStore, PLUGINS, PluginFiles, Store,
-    check_log_name, check_name, check_new_log_name, same_log_name,
+    check_log_name, check_name, check_new_log_name, same_log_name, session_prefix,
 };
-pub use tokens::{
-    ATTACHMENT_TOKENS, Anchor, HeuristicTokenCounter, Prepared, RequestStart, TokenCounter, fits,
-    next_request_tokens, output_room, request_estimate,
-};
+pub use tokens::{ATTACHMENT_TOKENS, Anchor, message_estimate, request_estimate, tool_estimate};
 pub use writer::Writer;

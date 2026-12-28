@@ -2,12 +2,12 @@
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
 use rig::completion::CompletionRequest;
-use rig_core::http_client::{Request, Response, StatusCode};
+use rig_core::http_client::{Error, Request, RequestBody, Response, ResponseBody};
 use rig_core::{
-    http_client::{self, BoxedStream, HttpClientExt, LazyBody, MultipartForm, StreamingResponse},
+    http_client::{self, HttpClientExt},
     providers::{anthropic::wire::AnthropicConfig, openai::OpenAIConfig},
-    streaming::StreamEvents,
-    wasm_compat::WasmCompatSend,
+    streaming::Relayed,
+    wasm_compat::{WasmBoxedStream, WasmCompatSend},
 };
 use std::{
     pin::Pin,
@@ -44,41 +44,12 @@ impl Stream for Chunks {
     }
 }
 impl HttpClientExt for Replay {
-    fn send<T, U>(
+    fn send(
         &self,
-        _: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        _: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
-        std::future::ready(Err(http_client::Error::non_success_with_details(
-            StatusCode::NOT_IMPLEMENTED,
-            rig::http_client::HeaderMap::new(),
-            String::new(),
-        )))
-    }
-    fn send_multipart<U>(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        std::future::ready(Err(http_client::Error::non_success_with_details(
-            StatusCode::NOT_IMPLEMENTED,
-            rig::http_client::HeaderMap::new(),
-            String::new(),
-        )))
-    }
-    fn send_streaming<T>(
-        &self,
-        _: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        let body: BoxedStream = Box::pin(Chunks {
+        let body = ResponseBody::stream(Chunks {
             replay: self.clone(),
             offset: 0,
             pending: false,
@@ -100,7 +71,10 @@ fn body(path: &str) -> Bytes {
     let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
     Bytes::from(doc["then"]["body"].as_str().unwrap().to_owned())
 }
-async fn adapted<W, T>(model: rig::Model<W, T>, direct: bool) -> StreamEvents
+async fn adapted<W, T>(
+    model: rig::Model<W, T>,
+    direct: bool,
+) -> WasmBoxedStream<'static, Result<Relayed, rig_core::error::ErrorReport>>
 where
     W: rig::wire::Wire<Op = rig::operation::Completion>,
     T: rig::driver::Transport<W>,
@@ -125,7 +99,11 @@ where
     }
 }
 
-async fn stream(provider: &str, http: Replay, direct: bool) -> StreamEvents {
+async fn stream(
+    provider: &str,
+    http: Replay,
+    direct: bool,
+) -> WasmBoxedStream<'static, Result<Relayed, rig_core::error::ErrorReport>> {
     match provider {
         "openai" => {
             adapted(
@@ -232,18 +210,6 @@ fn recorded_streams_equal_async_consumption_across_chunking_and_pending() {
                 if yielding {
                     assert!(pending > 0, "injected Pending must reach the consumer");
                 }
-                let mut expected_fold = rig_core::serve::StreamTap::new();
-                let mut actual_fold = rig_core::serve::StreamTap::new();
-                assert_eq!(
-                    serde_json::to_value(
-                        reference
-                            .iter()
-                            .find_map(|item| expected_fold.observe(item))
-                    )
-                    .unwrap(),
-                    serde_json::to_value(actual.iter().find_map(|item| actual_fold.observe(item)))
-                        .unwrap()
-                );
             }
         }
     }

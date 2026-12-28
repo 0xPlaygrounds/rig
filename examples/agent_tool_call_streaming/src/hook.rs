@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rig::agent::{AgentHook, HookContext, ObservationAction, ToolCallDelta};
+use rig::agent::{AgentHook, HookAction, HookContext, ToolCallDelta};
 use rig::streaming::parse_partial_arguments;
 
 #[derive(Clone, Default)]
@@ -34,11 +34,7 @@ impl FragmentHook {
 }
 
 impl AgentHook for FragmentHook {
-    async fn on_tool_call_delta(
-        &self,
-        _ctx: &HookContext,
-        event: ToolCallDelta<'_>,
-    ) -> ObservationAction {
+    async fn on_tool_call_delta(&self, _ctx: &HookContext, event: ToolCallDelta<'_>) -> HookAction {
         let total = {
             let mut counts = self.counts.lock().unwrap_or_else(PoisonError::into_inner);
             let count = counts
@@ -51,12 +47,12 @@ impl AgentHook for FragmentHook {
             Some(limit) if total >= limit => {
                 let partial = parse_partial_arguments(event.aggregated);
                 let keys: Vec<&str> = partial.keys().map(String::as_str).collect();
-                ObservationAction::stop(format!(
+                HookAction::stop(format!(
                     "stopped after {total} argument fragments; `{}` had stated {keys:?}",
                     event.tool_name
                 ))
             }
-            _ => ObservationAction::continue_run(),
+            _ => HookAction::Continue,
         }
     }
 }

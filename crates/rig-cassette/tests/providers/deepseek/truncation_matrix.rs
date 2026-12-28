@@ -52,6 +52,8 @@ fn file_report_tool() -> ToolDefinition {
             "required": ["summary"],
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -65,6 +67,8 @@ fn page_oncall_tool() -> ToolDefinition {
             "required": ["team"],
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

@@ -4,7 +4,7 @@
 use serde_json::{Map, Value};
 
 use super::ChatRecord;
-use crate::wire::document::Reassemble;
+use crate::wire::document::{Reassemble, keep, object_or_null};
 
 /// The `/api/chat` reply a stream of records adds up to.
 ///
@@ -45,15 +45,16 @@ fn fold<'a>(
             {
                 items.extend(more.iter().cloned());
             }
-            (Some(_), Value::Null) => {}
-            (_, value) => {
-                into.insert(key.clone(), value.clone());
+            // Replace changed metadata wholesale, including nested key order.
+            (Some(Value::Object(held)), Value::Object(more)) => {
+                if held != more {
+                    held.clone_from(more);
+                }
             }
+            _ => keep(into, key, value),
         }
     }
 }
-
-impl crate::wire::document::Serves<crate::operation::Completion> for ChatResponse {}
 
 impl Reassemble<ChatRecord> for ChatResponse {
     fn absorb(&mut self, ChatRecord(fields): &ChatRecord) {
@@ -71,10 +72,6 @@ impl Reassemble<ChatRecord> for ChatResponse {
     }
 
     fn finish(self) -> Value {
-        if self.document.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(self.document)
-        }
+        object_or_null(self.document)
     }
 }

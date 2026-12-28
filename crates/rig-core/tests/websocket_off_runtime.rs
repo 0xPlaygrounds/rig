@@ -58,7 +58,7 @@ fn serve_one_turn_after(
                     .expect("address should send");
 
                 let (stream, _) = listener.accept().await.expect("accept");
-                let mut socket = rig_tungstenite::tokio_tungstenite::accept_async(stream)
+                let mut socket = tokio_tungstenite::accept_async(stream)
                     .await
                     .expect("upgrade");
 
@@ -81,7 +81,7 @@ fn serve_one_turn_after(
 
                 for event in events {
                     socket
-                        .send(rig_tungstenite::tokio_tungstenite::tungstenite::Message::text(event))
+                        .send(tokio_tungstenite::tungstenite::Message::text(event))
                         .await
                         .expect("event should send");
                 }
@@ -203,7 +203,7 @@ fn an_event_timeout_still_allows_close_without_a_tokio_runtime() {
 
         let mut session = match bound
             .responses_websocket()
-            .event_timeout(Duration::from_millis(50))
+            .event_timeout(Some(Duration::from_millis(50)))
             .connect()
             .await
         {

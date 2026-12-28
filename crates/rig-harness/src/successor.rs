@@ -29,15 +29,17 @@
 
 use bevy_ecs::prelude::*;
 use rig_ecs::agent::CallOf;
+use rig_ecs::model::Connection;
 use rig_ecs::stage::{Effect, EffectRequest, ForAgent, Settled, SupersededBy};
 use rig_ecs::tools::ToolRequest;
-use rig_ecs::turn::{ModelRequest, SideCall, TurnCall};
+use rig_ecs::turn::{ModelRequest, Rebuilt, SideCall, TurnCall};
 
 use crate::load::ProvidedBy;
 
 /// Sends `effect` again: spawns a successor that supersedes it, with its
 /// request, unless it settled or was superseded already. A [`TurnCall`]
-/// or [`SideCall`] is built anew by the kernel. A plugin's own
+/// or [`SideCall`] is built anew by the kernel, for the connection its
+/// request named ([`Rebuilt`]). A plugin's own
 /// [`ModelRequest`], [`EffectRequest`] or [`ToolRequest`] is copied as it
 /// is now, with its Prepare edits (a model call's connection is routed and
 /// adapted again in Prepare, as `Adapted` is not copied), and its
@@ -46,6 +48,18 @@ use crate::load::ProvidedBy;
 /// owner's markers follow by [`follow_successor`](rig_ecs::stage::follow_successor):
 /// `commands.queue(resend(call))`.
 pub fn resend(effect: Entity) -> impl Command {
+    resend_with(effect, None)
+}
+
+/// Like [`resend`], but directs the successor to `connection` instead of its
+/// predecessor's connection: a [`TurnCall`] or [`SideCall`] is rebuilt anew
+/// for `connection` (capabilities, defaults, reasoning, Prepare/attachment
+/// repair), and a plugin's own [`ModelRequest`] has its connection replaced.
+pub fn resend_on(effect: Entity, connection: Connection) -> impl Command {
+    resend_with(effect, Some(connection))
+}
+
+fn resend_with(effect: Entity, connection: Option<Connection>) -> impl Command {
     move |world: &mut World| {
         let Ok(old) = world.get_entity(effect) else {
             return;
@@ -60,7 +74,8 @@ pub fn resend(effect: Entity) -> impl Command {
         again.purpose.clone_from(&was.purpose);
         let turn_call = old.contains::<TurnCall>();
         let build_from = old.get::<SideCall>().copied();
-        let copied = if turn_call || build_from.is_some() {
+        let rebuilt = turn_call || build_from.is_some();
+        let (mut model, request, tool) = if rebuilt {
             (None, None, None)
         } else {
             (
@@ -83,7 +98,12 @@ pub fn resend(effect: Entity) -> impl Command {
         if turn_call {
             successor.insert(TurnCall);
         }
-        let (model, request, tool) = copied;
+        if rebuilt {
+            successor.insert(Rebuilt);
+            insert(&mut successor, connection);
+        } else if let (Some(model), Some(conn)) = (model.as_mut(), connection) {
+            model.connection = Some(conn);
+        }
         insert(&mut successor, build_from);
         insert(&mut successor, model);
         insert(&mut successor, request);

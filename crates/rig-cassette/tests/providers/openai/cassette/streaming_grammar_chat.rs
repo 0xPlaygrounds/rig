@@ -1,6 +1,6 @@
 //! Canonical streaming-grammar coverage for the OpenAI **chat-completions**
 //! wire (the compat family's canonical wire), asserted through the
-//! *normalized* path: the aggregated `choice` from `CompletionStream::finish`,
+//! *normalized* path: the aggregated `choice` from `Streamed::finish`,
 //! the terminal `CompletionResponse` record, usage, IDs, and finish reason — real
 //! recorded wire traffic, not synthetic chunks.
 //!
@@ -11,101 +11,16 @@
 //! preserved); assertions derive expected IDs from the recorded turn and never
 //! mint literal IDs.
 
-use futures::StreamExt;
-use rig::completion::CompletionResponse;
 use rig::completion::FinishReason;
-use rig::message::{AssistantContent, ToolCall};
 use rig::providers::openai;
-use rig::streaming::Item;
-use rig::streaming::StreamEvent;
-
-use rig::providers::openai::extension::{ChatOptions, OpenAiOptions};
 
 use super::super::support::with_openai_completions_cassette;
 use crate::support::{AlphaSignal, BetaSignal, TWO_TOOL_STREAM_PREAMBLE, TWO_TOOL_STREAM_PROMPT};
 use rig::completion::CompletionRequest;
 
-/// Everything observed while draining a normalized stream, alongside the
-/// aggregated stream state itself.
-struct StreamRun {
-    text: String,
-    text_chunks: usize,
-    tool_calls: Vec<ToolCall>,
-    choice: Vec<AssistantContent>,
-    response: Option<CompletionResponse>,
-}
-
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> StreamRun {
-    let mut run = StreamRun {
-        text: String::new(),
-        text_chunks: 0,
-        tool_calls: Vec::new(),
-        choice: vec![AssistantContent::text("")],
-        response: None,
-    };
-
-    let mut raw_items = Vec::new();
-    while let Some(item) = stream.next().await {
-        let item = item.expect("stream item should be ok");
-        raw_items.push(Ok(item.clone()));
-        match item {
-            Item::Event(StreamEvent::Text { text, .. }) => {
-                run.text.push_str(&text);
-                run.text_chunks += 1;
-            }
-            Item::Event(StreamEvent::End {
-                content: AssistantContent::ToolCall(tool_call),
-                ..
-            }) => run.tool_calls.push(tool_call),
-            _ => {}
-        }
-    }
-    let response = stream.finish().await.expect("the stream ends");
-
-    run.choice = response.choice.clone();
-    // The shared lifecycle validator runs over every recorded turn this
-    // suite drains.
-    rig_core::test_utils::streaming_conformance::assert_valid_event_stream(&raw_items, &run.choice);
-    run.response = Some(response.clone());
-    run
-}
-
-fn assert_terminal(run: &StreamRun, expected_finish: FinishReason) {
-    let terminal = run
-        .response
-        .as_ref()
-        .expect("aggregated stream should retain the terminal record");
-    assert_eq!(
-        terminal.finish_reason(),
-        Some(expected_finish),
-        "unexpected finish reason"
-    );
-    assert!(
-        terminal.usage.total_tokens.is_some_and(|n| n > 0),
-        "terminal record should carry non-zero usage, got {:?}",
-        terminal.usage
-    );
-}
-
-fn aggregated_tool_calls(choice: &[AssistantContent]) -> Vec<&ToolCall> {
-    choice
-        .iter()
-        .filter_map(|content| match content {
-            AssistantContent::ToolCall(tool_call) => Some(tool_call),
-            _ => None,
-        })
-        .collect()
-}
-
-fn aggregated_text(choice: &[AssistantContent]) -> String {
-    choice
-        .iter()
-        .filter_map(|content| match content {
-            AssistantContent::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect()
-}
+use crate::provider_support::{
+    aggregated_text, aggregated_tool_calls, assert_terminal_usage as assert_terminal, drain_stream,
+};
 
 /// Parallel tool calls on the chat wire: both indexed calls survive into the
 /// aggregated choice as distinct parts with distinct wire ids and uncorrupted
@@ -175,9 +90,8 @@ async fn logprobs_chunks_are_forward_compatible() {
         |client| async move {
             let model = client.chat(openai::GPT_4O);
             let request = CompletionRequest::new("Reply with one short sentence about tides.")
-                .provider_option(
-                    OpenAiOptions::new().chat(ChatOptions::new().logprobs(true).top_logprobs(2)),
-                );
+                .opt(rig::providers::openai::extension::LOGPROBS, true)
+                .opt(rig::providers::openai::extension::chat::TOP_LOGPROBS, 2);
             let run = drain_stream(model.stream(request).expect("stream should start")).await;
 
             assert_terminal(&run, FinishReason::Stop);

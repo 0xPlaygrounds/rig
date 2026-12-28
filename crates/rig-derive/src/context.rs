@@ -2,7 +2,7 @@
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{DeriveInput, Expr, ExprLit, Lit, Meta};
+use syn::{DeriveInput, Meta};
 
 use crate::resolve::CrateRefs;
 
@@ -17,51 +17,33 @@ pub(crate) fn expand_derive_context_value(input: &DeriveInput) -> syn::Result<To
         ));
     }
     let ident = &input.ident;
-    let mut key = ident.to_string();
+    const EXPECT_KEY: &str = "expected `#[context(key = \"…\")]`";
+    let mut key = None;
     for attr in input
         .attrs
         .iter()
         .filter(|attr| attr.path().is_ident("context"))
     {
         let Meta::List(list) = &attr.meta else {
-            return Err(syn::Error::new_spanned(
-                attr,
-                "expected `#[context(key = \"…\")]`",
-            ));
+            return Err(syn::Error::new_spanned(attr, EXPECT_KEY));
         };
         let value: Meta = list.parse_args()?;
-        match value {
-            Meta::NameValue(name_value) if name_value.path.is_ident("key") => {
-                match name_value.value {
-                    Expr::Lit(ExprLit {
-                        lit: Lit::Str(text),
-                        ..
-                    }) => {
-                        let text = text.value();
-                        if text.is_empty() {
-                            return Err(syn::Error::new_spanned(
-                                attr,
-                                "a `ContextValue` key must not be empty",
-                            ));
-                        }
-                        key = text;
-                    }
-                    other => {
-                        return Err(syn::Error::new_spanned(
-                            other,
-                            "`key` takes a string literal",
-                        ));
-                    }
-                }
-            }
-            other => {
-                return Err(syn::Error::new_spanned(
-                    other,
-                    "expected `#[context(key = \"…\")]`",
-                ));
-            }
+        let expr = match value {
+            Meta::NameValue(nv) if nv.path.is_ident("key") => nv.value,
+            other => return Err(syn::Error::new_spanned(other, EXPECT_KEY)),
+        };
+        let text = crate::string_literal(&expr)
+            .ok_or_else(|| syn::Error::new_spanned(&expr, "`key` takes a string literal"))?
+            .value();
+        if text.is_empty() {
+            return Err(syn::Error::new_spanned(
+                attr,
+                "a `ContextValue` key must not be empty",
+            ));
         }
+        key = Some(text);
     }
+    let key = key.unwrap_or_else(|| ident.to_string());
     let core = CrateRefs::resolve().core;
     Ok(quote! {
         impl #core::tool::ContextValue for #ident {

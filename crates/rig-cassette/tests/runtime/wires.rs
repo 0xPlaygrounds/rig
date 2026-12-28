@@ -6,25 +6,20 @@ use rig::http_client::DynHttpClient;
 use rig::providers::anthropic::wire::AnthropicConfig;
 use rig::providers::doubleword::{QWEN3_5_9B, QWEN3_5_397B_A17B};
 use rig::providers::gemini::GeminiConfig;
-use rig::providers::gemini::completion::{
-    GEMINI_3_1_FLASH_LITE_PREVIEW, GEMINI_3_FLASH_PREVIEW, GenerateContent,
-};
+use rig::providers::gemini::completion::{GEMINI_3_FLASH_PREVIEW, GenerateContent};
 use rig::providers::openai::wire::{Chat, DEEPSEEK, DOUBLEWORD, OpenAIConfig, OpenAiWire, VENICE};
-use rig::providers::openai::{GPT_5_MINI, GPT_5_NANO};
 use rig::providers::venice::MISTRAL_SMALL_3_2_24B;
 use rig_test_support::cassette_models::{AnthropicModels, GeminiModels, OpenAiModels};
 
 use rig::completion::{GenerationOptions, ProviderOptions, Reasoning};
-use rig::providers::openai::extension::{OpenAiOptions, OpenAiShared};
+use rig::providers::openai::extension::STORE;
 
 use crate::corpus_matrix::{Wire, cells, cells::ThinkingWire, corpus::TypedOptions};
 
 const KEY: &str = "bank";
 const BASE_URL: &str = "http://bank.invalid";
 
-pub(crate) type OpenAi = Wire<rig::Model<OpenAiWire>>;
-
-pub(crate) fn deepseek(http: DynHttpClient) -> OpenAi {
+pub(crate) fn deepseek(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(
         OpenAIConfig::with_key(&DEEPSEEK, KEY).with_base_url(BASE_URL),
         http,
@@ -39,7 +34,7 @@ pub(crate) fn deepseek(http: DynHttpClient) -> OpenAi {
     }
 }
 
-pub(crate) fn doubleword(http: DynHttpClient) -> OpenAi {
+pub(crate) fn doubleword(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(
         OpenAIConfig::with_key(&DOUBLEWORD, KEY).with_base_url(BASE_URL),
         http,
@@ -54,7 +49,7 @@ pub(crate) fn doubleword(http: DynHttpClient) -> OpenAi {
     }
 }
 
-pub(crate) fn venice(http: DynHttpClient) -> OpenAi {
+pub(crate) fn venice(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(
         OpenAIConfig::with_key(&VENICE, KEY).with_base_url(BASE_URL),
         http,
@@ -73,23 +68,23 @@ pub(crate) fn openai_chat(http: DynHttpClient) -> Wire<rig::Model<Chat>> {
     let client = OpenAiModels::new(OpenAIConfig::new(KEY).with_base_url(BASE_URL), http);
     Wire {
         thinking: ThinkingWire::OpenAiChat,
-        model: client.chat(GPT_5_MINI),
-        route: Some(client.chat(GPT_5_NANO)),
+        model: client.chat("gpt-5-mini"),
+        route: Some(client.chat("gpt-5-nano")),
         temperature: None,
         additional_params: None,
         options: None,
     }
 }
 
-pub(crate) fn openai_responses(http: DynHttpClient) -> OpenAi {
+pub(crate) fn openai_responses(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(OpenAIConfig::new(KEY).with_base_url(BASE_URL), http);
     Wire {
         thinking: ThinkingWire::OpenAiResponses,
-        model: client.completion(GPT_5_MINI),
-        route: Some(client.completion(GPT_5_NANO)),
+        model: client.completion("gpt-5-mini"),
+        route: Some(client.completion("gpt-5-nano")),
         temperature: None,
         additional_params: None,
-        options: Some(|| openai_shared(OpenAiShared::default().store(false))),
+        options: Some(|| TypedOptions::provider(ProviderOptions::new().set(STORE, false))),
     }
 }
 
@@ -98,7 +93,7 @@ pub(crate) fn gemini(http: DynHttpClient) -> Wire<rig::Model<GenerateContent, Dy
     Wire {
         thinking: ThinkingWire::Gemini,
         model: client.completion(GEMINI_3_FLASH_PREVIEW),
-        route: Some(client.completion(GEMINI_3_1_FLASH_LITE_PREVIEW)),
+        route: Some(client.completion("gemini-3.1-flash-lite-preview")),
         temperature: Some(0.0),
         additional_params: None,
         options: None,
@@ -126,13 +121,7 @@ fn thinking_disabled() -> TypedOptions {
     TypedOptions::generation(GenerationOptions::default().reasoning(Reasoning::Off))
 }
 
-/// `shared` as OpenAI's typed provider options.
-fn openai_shared(shared: OpenAiShared) -> TypedOptions {
-    let options = OpenAiOptions::new().shared(shared);
-    TypedOptions::provider(ProviderOptions::new().set(options))
-}
-
-pub(crate) fn deepseek_flash(http: DynHttpClient) -> OpenAi {
+pub(crate) fn deepseek_flash(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(
         OpenAIConfig::with_key(&DEEPSEEK, KEY).with_base_url(BASE_URL),
         http,
@@ -192,7 +181,7 @@ pub(crate) fn openai_chat_mini(http: DynHttpClient) -> Wire<rig::Model<Chat>> {
     }
 }
 
-pub(crate) fn openai_responses_mini(http: DynHttpClient) -> OpenAi {
+pub(crate) fn openai_responses_mini(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     let client = OpenAiModels::new(OpenAIConfig::new(KEY).with_base_url(BASE_URL), http);
     Wire {
         thinking: ThinkingWire::OpenAiResponses,
@@ -211,7 +200,7 @@ pub(crate) fn openai_chat_image(http: DynHttpClient) -> Wire<rig::Model<Chat>> {
     }
 }
 
-pub(crate) fn openai_responses_image(http: DynHttpClient) -> OpenAi {
+pub(crate) fn openai_responses_image(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     Wire {
         route: None,
         ..openai_responses(http)
@@ -232,7 +221,7 @@ pub(crate) fn anthropic_sonnet(
     }
 }
 
-pub(crate) fn deepseek_scripted(http: DynHttpClient) -> OpenAi {
+pub(crate) fn deepseek_scripted(http: DynHttpClient) -> Wire<rig::Model<OpenAiWire>> {
     Wire {
         route: None,
         ..deepseek(http)

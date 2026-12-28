@@ -6,25 +6,34 @@ use futures::StreamExt;
 use serde_json::{Value, json};
 
 use super::DynModel;
+use crate::Model;
 use crate::completion::{CompletionRequest, Usage};
 use crate::message::AssistantContent;
 use crate::operation::Completion;
 use crate::streaming::StreamEvent;
-use crate::test_utils::{
-    CapturedSpan, MockCompletionModel, MockStreamEvent, MockTurn, TraceCapture,
-};
+use crate::test_utils::{CapturedSpan, MockStreamEvent, MockTurn, TraceCapture};
 
 /// Every span `body` opens, without ids.
 fn spans_of(body: impl FnOnce()) -> Vec<Value> {
     let capture = TraceCapture::default();
     tracing::subscriber::with_default(capture.subscriber(), body);
-    capture.spans().iter().map(CapturedSpan::summary).collect()
+    let mut spans: Vec<_> = capture.spans().iter().map(CapturedSpan::summary).collect();
+    for span in &mut spans {
+        if span.get("name").and_then(Value::as_str) == Some("provider_request") {
+            // Separate calls need not take the same wall time.
+            let values = span.get_mut("values").expect("span values");
+            let timing = |key: &str| values.get(key).and_then(Value::as_u64).expect(key);
+            assert!(timing("first_byte_ms") <= timing("duration_ms"));
+            for key in ["first_byte_ms", "duration_ms"] {
+                *values.get_mut(key).expect(key) = json!(0);
+            }
+        }
+    }
+    spans
 }
 
 fn request() -> CompletionRequest {
-    CompletionRequest::new("hello")
-        .preamble("be brief")
-        .model("probe-model")
+    CompletionRequest::new("hello").preamble("be brief")
 }
 
 fn usage() -> Usage {
@@ -57,7 +66,7 @@ fn stream_turn() -> Vec<MockStreamEvent> {
 #[test]
 fn an_erased_unary_call_matches_the_direct_call_and_its_span() {
     let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
-    let model = MockCompletionModel::from_turns([unary_turn(), unary_turn()]);
+    let model = Model::from_turns([unary_turn(), unary_turn()]);
     let dyn_model: DynModel<Completion> = model.clone().erase();
 
     let mut direct = None;
@@ -87,7 +96,7 @@ fn an_erased_unary_call_matches_the_direct_call_and_its_span() {
 #[test]
 fn an_erased_stream_yields_the_direct_stream_item_for_item() {
     let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
-    let model = MockCompletionModel::from_stream_turns([stream_turn(), stream_turn()]);
+    let model = Model::from_stream_turns([stream_turn(), stream_turn()]);
     let dyn_model = DynModel::from(model.clone());
 
     let mut direct = Vec::new();
@@ -126,7 +135,7 @@ fn an_erased_stream_yields_the_direct_stream_item_for_item() {
 
 #[test]
 fn an_erased_model_names_its_wire() {
-    let erased = MockCompletionModel::text("x").erase();
+    let erased = Model::text("x").erase();
     assert_eq!(erased.name(), crate::test_utils::MOCK_PROVIDER);
     assert_eq!(erased.id(), None);
     assert_eq!(
@@ -145,8 +154,7 @@ fn an_erased_call_on_a_borrowed_prompt_outlives_the_prompt() {
     fn spawnable<F: std::future::Future + Send + 'static>(future: F) -> F {
         future
     }
-    let dyn_model: DynModel<Completion> =
-        MockCompletionModel::from_turns([MockTurn::text("hi")]).erase();
+    let dyn_model: DynModel<Completion> = Model::from_turns([MockTurn::text("hi")]).erase();
     let future = {
         let prompt = String::from("Say hi.");
         spawnable(dyn_model.call(prompt.as_str()))

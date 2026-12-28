@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use futures::StreamExt;
 use rig_core::effect::{EffectId, HandlerKey};
 use rig_core::http_client::{
-    self, BoxedStream, Bytes, HeaderMap, HeaderValue, HttpClientExt, LazyBody, MultipartForm,
-    Request, Response, StatusCode, StreamingResponse,
+    self, Bytes, HeaderMap, HeaderValue, HttpClientExt, Request, RequestBody, Response,
+    ResponseBody, StatusCode,
 };
 use rig_core::serve::Serving;
 use rig_core::wasm_compat::WasmCompatSend;
@@ -37,61 +37,50 @@ impl Scripted {
 }
 
 impl HttpClientExt for Scripted {
-    fn send<T, U>(
+    fn send(
         &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let (status, headers, body) = (self.status, self.reply(), self.chunks.concat());
-        async move {
-            if !status.is_success() {
-                return Err(http_client::Error::non_success_with_details(
-                    status, headers, body,
-                ));
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, http_client::Error>>
+    + WasmCompatSend
+    + 'static {
+        let body = match self.chunks.as_slice() {
+            [] => ResponseBody::Empty,
+            [chunk] => ResponseBody::Complete(Bytes::from(chunk.clone())),
+            _ => {
+                let chunks = self.chunks.clone().into_iter().map(|s| Ok(Bytes::from(s)));
+                ResponseBody::stream(futures::stream::iter(chunks))
             }
-            let body: LazyBody<U> = Box::pin(async move { Ok(U::from(Bytes::from(body))) });
-            let mut response = Response::new(body);
-            *response.status_mut() = status;
-            *response.headers_mut() = headers;
-            Ok(response)
-        }
-    }
-
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        self.send(req.map(|_| Bytes::new()))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        let (status, headers) = (self.status, self.reply());
-        let chunks: Vec<http_client::Result<Bytes>> = self
-            .chunks
-            .iter()
-            .map(|chunk| Ok(Bytes::from(chunk.clone())))
-            .collect();
-        async move {
-            let body: BoxedStream = Box::pin(futures::stream::iter(chunks));
-            let mut response = Response::new(body);
-            *response.status_mut() = status;
-            *response.headers_mut() = headers;
-            Ok(response)
-        }
+        };
+        let mut response = Response::new(body);
+        *response.status_mut() = self.status;
+        *response.headers_mut() = self.reply();
+        std::future::ready(Ok(response))
     }
 }
+
+/// [`HttpClientExt::send`] with a non-success reply rejected, as a caller
+/// rejects one.
+pub(crate) trait Checked: HttpClientExt {
+    async fn checked<B: Into<RequestBody>>(
+        &self,
+        request: Request<B>,
+    ) -> Result<Response<ResponseBody>, http_client::Error> {
+        http_client::reject_non_success(self.send(request.map(Into::into)).await?).await
+    }
+
+    /// [`Self::checked`] for a reply the caller reads as it arrives.
+    async fn streamed<B: Into<RequestBody>>(
+        &self,
+        mut request: Request<B>,
+    ) -> Result<Response<ResponseBody>, http_client::Error> {
+        request
+            .extensions_mut()
+            .insert(rig_core::wire::Mode::Streaming);
+        self.checked(request).await
+    }
+}
+
+impl<H: HttpClientExt> Checked for H {}
 
 /// The lines a log wrote, shared with the test.
 #[derive(Clone, Default)]
@@ -150,11 +139,11 @@ async fn exchange(provider: Scripted, request: Request<Bytes>, streamed: bool) -
     let log = TrafficLog::new(written.clone()).unwrap_or_else(|_| unreachable!());
     let http = log.wrap_http(provider);
     if streamed {
-        if let Ok(response) = http.send_streaming(request).await {
+        if let Ok(response) = http.streamed(request).await {
             let _: Vec<_> = response.into_body().collect().await;
         }
-    } else if let Ok(response) = http.send::<_, Bytes>(request).await {
-        response.into_body().await.ok();
+    } else if let Ok(response) = http.checked(request).await {
+        response.into_body().read_all().await.ok();
     }
     log.flush();
     written
@@ -226,10 +215,7 @@ async fn keys_set_in_a_request_reach_the_file_nowhere() {
                 line.pointer("/request/headers/authorization"),
                 Some(&json!("[REDACTED]"))
             );
-            assert_eq!(
-                line.pointer("/end"),
-                Some(&json!(if streamed { "complete" } else { "error" }))
-            );
+            assert_eq!(line.pointer("/end"), Some(&json!("complete")));
         }
     }
 }
@@ -242,7 +228,7 @@ async fn a_secret_part_of_a_multipart_request_reaches_the_file_nowhere() {
         headers: vec![("content-type", "application/json")],
         chunks: vec![json!({"error": {"message": format!("bad secret {secret}")}}).to_string()],
     };
-    let form = MultipartForm::new()
+    let form = http_client::MultipartForm::new()
         .text("client_secret", secret)
         .text("purpose", "fine-tune");
     let request = Request::post("https://api.example.com/v1/files")
@@ -250,10 +236,7 @@ async fn a_secret_part_of_a_multipart_request_reaches_the_file_nowhere() {
         .expect("a request");
     let written = Written::default();
     let log = TrafficLog::new(written.clone()).expect("the writer starts");
-    log.wrap_http(provider)
-        .send_multipart::<Bytes>(request)
-        .await
-        .ok();
+    log.wrap_http(provider).checked(request).await.ok();
     log.flush();
     let text = written.text();
     let line = written.lines().into_iter().next().unwrap_or_default();
@@ -376,11 +359,31 @@ async fn an_error_reply_keeps_its_status_headers_and_body() {
         line.pointer("/response/body/error/type"),
         Some(&json!("rate_limit"))
     );
+    assert_eq!(line.pointer("/error"), None);
+    assert_eq!(line.pointer("/end"), Some(&json!("complete")));
+}
+
+#[tokio::test]
+async fn a_whole_reply_in_many_chunks_is_kept_as_one_body() {
+    let provider = Scripted {
+        status: StatusCode::OK,
+        headers: vec![("content-type", "application/json")],
+        chunks: vec![
+            r#"{"text":"#.into(),
+            String::new(),
+            r#""split","#.into(),
+            r#""n":3}"#.into(),
+        ],
+    };
+
+    let written = exchange(provider, request("{}"), false).await;
+    let line = written.lines().into_iter().next().unwrap_or_default();
+
     assert_eq!(
-        line.pointer("/error"),
-        Some(&json!("non-success status 429 Too Many Requests"))
+        line.pointer("/response/body"),
+        Some(&json!({"text": "split", "n": 3}))
     );
-    assert_eq!(line.pointer("/end"), Some(&json!("error")));
+    assert_eq!(line.pointer("/end"), Some(&json!("complete")));
 }
 
 #[tokio::test]
@@ -400,8 +403,8 @@ async fn a_call_is_written_against_its_own_conversations_last_one() {
     let log = TrafficLog::new(written.clone()).expect("the writer starts");
     let http = log.wrap_http(provider);
     for body in [first, other, second] {
-        let response = http.send::<_, Bytes>(request(body)).await.expect("a reply");
-        response.into_body().await.expect("its body");
+        let response = http.checked(request(body)).await.expect("a reply");
+        response.into_body().read_all().await.expect("its body");
     }
     log.flush();
     let lines = written.lines();
@@ -461,9 +464,9 @@ async fn a_request_completes_while_the_writer_is_stuck_and_the_log_is_gone() {
     let log = TrafficLog::new(Gated { gate, done }).expect("the writer starts");
     let http = log.wrap_http(ok_reply());
     // The first line takes the writer and holds it at the gate.
-    let first = http.send::<_, Bytes>(request("{}")).await.expect("a reply");
-    first.into_body().await.expect("a body");
-    let last = http.send::<_, Bytes>(request("{}")).await.expect("a reply");
+    let first = http.checked(request("{}")).await.expect("a reply");
+    first.into_body().read_all().await.expect("a body");
+    let last = http.checked(request("{}")).await.expect("a reply");
     drop(log);
     drop(http);
 
@@ -471,7 +474,9 @@ async fn a_request_completes_while_the_writer_is_stuck_and_the_log_is_gone() {
     // regression that waits on the writer fail here instead of hanging.
     let body = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || futures::executor::block_on(last.into_body())),
+        tokio::task::spawn_blocking(move || {
+            futures::executor::block_on(last.into_body().read_all())
+        }),
     )
     .await
     .expect("the body completes without waiting on the writer")
@@ -495,8 +500,8 @@ async fn a_request_never_awaited_writes_nothing() {
     let written = Written::default();
     let log = TrafficLog::new(written.clone()).expect("the writer starts");
     let http = log.wrap_http(ok_reply());
-    drop(http.send::<_, Bytes>(request("{}")));
-    drop(http.send_streaming(request("{}")));
+    drop(http.checked(request("{}")));
+    drop(http.streamed(request("{}")));
     log.flush();
     assert_eq!(written.text(), "");
 }
@@ -543,16 +548,16 @@ fn ended(
         request_body: super::RequestBody::Bytes(Bytes::new()),
         status: status.and_then(|status| StatusCode::from_u16(status).ok()),
         response_headers: Some(headers),
-        response_body: body.map(|body| Bytes::from(body.to_owned())),
-        chunks: chunks.map(|chunks| {
-            chunks
-                .iter()
-                .map(|chunk| (std::time::Duration::ZERO, Bytes::from((*chunk).to_owned())))
-                .collect()
-        }),
+        reply: match chunks {
+            Some(chunks) => super::Reply::Stream(
+                chunks
+                    .iter()
+                    .map(|chunk| (std::time::Duration::ZERO, Bytes::from((*chunk).to_owned())))
+                    .collect(),
+            ),
+            None => super::Reply::Unary(body.unwrap_or_default().as_bytes().to_vec()),
+        },
         headers_at: None,
-        first_byte_at: None,
-        last_byte_at: None,
         ended_at: None,
         error: None,
         end,
@@ -568,6 +573,8 @@ fn whether_a_reply_ended_whole_is_one_rule() {
     const SSE: Option<&str> = Some("text/event-stream");
     const NDJSON: Option<&str> = Some("application/x-ndjson");
     let event = "data: {\"n\":1}\n\n";
+    // An event that repeats a key ends where its frame does.
+    let repeat = "data: {\"n\":1,\"n\":2}\n\n";
     let record = "{\"done\":true,\"eval_count\":3}\n";
     for (exchange, expected) in [
         (ended(None, None, None, Error, None), Some("got no reply")),
@@ -582,6 +589,7 @@ fn whether_a_reply_ended_whole_is_one_rule() {
             Some("was never read"),
         ),
         (ended(Some(200), Some(&[event]), None, Stopped, SSE), None),
+        (ended(Some(200), Some(&[repeat]), None, Stopped, SSE), None),
         (
             ended(
                 Some(200),
@@ -595,10 +603,6 @@ fn whether_a_reply_ended_whole_is_one_rule() {
         (
             ended(Some(200), Some(&["partial text"]), None, Stopped, None),
             Some("stopped before it was complete"),
-        ),
-        (
-            ended(Some(429), None, Some("{\"error\":1}"), Error, None),
-            None,
         ),
         (
             ended(Some(200), None, None, Error, None),
@@ -623,8 +627,9 @@ fn whether_a_reply_ended_whole_is_one_rule() {
             Some("stopped before it was complete"),
         ),
     ] {
+        let body = exchange.response_bytes().unwrap_or_default();
         assert_eq!(
-            exchange.incomplete(),
+            exchange.incomplete(|| body.as_ref()),
             expected,
             "{:?} {:?}",
             exchange.status,
@@ -650,7 +655,7 @@ async fn a_json_lines_stream_stopped_after_its_last_record_is_kept() {
     };
     let written = Written::default();
     let log = TrafficLog::new(written.clone()).unwrap_or_else(|_| unreachable!());
-    if let Ok(response) = log.wrap_http(provider).send_streaming(request("{}")).await {
+    if let Ok(response) = log.wrap_http(provider).streamed(request("{}")).await {
         // The reader takes the last record and drops the body unread to its end.
         let _: Vec<_> = response.into_body().take(records.len()).collect().await;
     }

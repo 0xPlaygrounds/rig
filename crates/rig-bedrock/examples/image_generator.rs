@@ -1,6 +1,6 @@
 use rig_bedrock::client::BedrockRuntime;
 use rig_bedrock::image::AMAZON_NOVA_CANVAS;
-use rig_core::image_generation::ImageGenerationRequestBuilder;
+use rig_core::image_generation::ImageGenerationRequest;
 use std::fs::File;
 use std::io::Write;
 use std::path::Path;
@@ -12,12 +12,11 @@ async fn main() -> Result<(), anyhow::Error> {
     let image_generation_model = BedrockRuntime::from_env().image_generation(AMAZON_NOVA_CANVAS);
     let response = image_generation_model
         .call(
-            ImageGenerationRequestBuilder::new(
+            ImageGenerationRequest::new(
                 "A castle sitting upon a large mountain, overlooking the water.",
             )
             .width(512)
-            .height(512)
-            .build(),
+            .height(512),
         )
         .await?;
 

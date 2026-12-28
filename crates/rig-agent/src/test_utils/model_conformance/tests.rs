@@ -1,8 +1,9 @@
 use super::*;
 use crate::{
     completion::Usage,
-    test_utils::{MockCompletionModel, MockStreamEvent, MockTurn, mock_final},
+    test_utils::{MockStreamEvent, MockTurn, mock_final},
 };
+use rig_core::Model;
 use rig_core::message::{ToolCall, ToolFunction};
 
 fn tool_call(id: &str, name: &str, arguments: serde_json::Value) -> AssistantContent {
@@ -41,7 +42,7 @@ async fn parallel_contract_validates_batch_and_correlation() -> Result<(), Scena
         ),
     ]);
     let report = parallel_tools(
-        MockCompletionModel::from_turns([first, MockTurn::text("7 and 8")]),
+        Model::from_turns([first, MockTurn::text("7 and 8")]),
         |builder| builder,
         Some(1),
     )
@@ -54,7 +55,7 @@ async fn parallel_contract_validates_batch_and_correlation() -> Result<(), Scena
 #[tokio::test]
 async fn zero_argument_and_output_serialization_contracts_pass() -> Result<(), ScenarioError> {
     let zero = zero_argument_tool(
-        MockCompletionModel::from_turns([
+        Model::from_turns([
             MockTurn::tool_call("ping_call", "ping", serde_json::json!({})),
             MockTurn::text(PING_OUTPUT),
         ]),
@@ -68,7 +69,7 @@ async fn zero_argument_and_output_serialization_contracts_pass() -> Result<(), S
         tool_call("config_call", "fetch_config", serde_json::json!({})),
     ]);
     let serialized = tool_output_serialization(
-        MockCompletionModel::from_turns([first, MockTurn::text("summary")]),
+        Model::from_turns([first, MockTurn::text("summary")]),
         |builder| builder,
     )
     .await?;
@@ -85,7 +86,7 @@ async fn complex_arguments_preserve_nested_unicode_and_escapes() -> Result<(), S
         "quote": "path C:\\tmp and \"quoted\""
     });
     let report = complex_tool_arguments(
-        MockCompletionModel::from_turns([
+        Model::from_turns([
             MockTurn::tool_call("profile_call", "store_profile", arguments),
             MockTurn::text("stored"),
         ]),
@@ -99,7 +100,7 @@ async fn complex_arguments_preserve_nested_unicode_and_escapes() -> Result<(), S
 #[tokio::test]
 async fn extraction_contract_requires_fields_and_usage() -> Result<(), ScenarioError> {
     let report = structured_extraction(
-        MockCompletionModel::from_turns([MockTurn::tool_call(
+        Model::from_turns([MockTurn::tool_call(
             "submit_call",
             "submit",
             serde_json::json!({
@@ -119,7 +120,7 @@ async fn extraction_contract_requires_fields_and_usage() -> Result<(), ScenarioE
 
 #[tokio::test]
 async fn streaming_contract_checks_events_history_and_usage() -> Result<(), ScenarioError> {
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             MockStreamEvent::tool_call("add_call", "add", serde_json::json!({"a": 17, "b": 25})),
             MockStreamEvent::FinalResponse(mock_final(usage(10, 2))),
@@ -138,7 +139,7 @@ async fn streaming_contract_checks_events_history_and_usage() -> Result<(), Scen
 #[tokio::test]
 async fn invalid_recovery_paths_do_not_execute_tools() -> Result<(), ScenarioError> {
     let report = invalid_tool_recovery(
-        MockCompletionModel::from_turns([MockTurn::tool_call(
+        Model::from_turns([MockTurn::tool_call(
             "invalid-add",
             "add",
             serde_json::json!({ "x": 2, "y": 3 }),
@@ -153,7 +154,7 @@ async fn invalid_recovery_paths_do_not_execute_tools() -> Result<(), ScenarioErr
 #[tokio::test]
 async fn hook_rewrites_chain_and_request_patch_is_turn_local() -> Result<(), ScenarioError> {
     let report = hook_rewrites_and_request_patch(
-        MockCompletionModel::from_turns([
+        Model::from_turns([
             MockTurn::tool_call("hook-add", "add", serde_json::json!({ "x": 1, "y": 1 })),
             MockTurn::text("[portable-redacted]"),
         ]),
@@ -167,7 +168,7 @@ async fn hook_rewrites_chain_and_request_patch_is_turn_local() -> Result<(), Sce
 #[tokio::test]
 async fn cancellation_and_max_turn_controls_retain_diagnostics() -> Result<(), ScenarioError> {
     let report = cancellation_and_max_turns(
-        MockCompletionModel::from_turns([
+        Model::from_turns([
             MockTurn::tool_call("cancel-add", "add", serde_json::json!({ "x": 20, "y": 22 })),
             MockTurn::tool_call("budget-add", "add", serde_json::json!({ "x": 20, "y": 22 })),
         ]),

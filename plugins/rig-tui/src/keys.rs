@@ -30,13 +30,15 @@ use bevy_app::App;
 use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::Allow;
-use bevy_ecs::system::IntoObserverSystem;
+use bevy_ecs::system::{IntoObserverSystem, SystemParam};
 use bevy_log::warn;
 use bevy_reflect::prelude::*;
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use rig_harness::commands::RunCommand;
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use rig_ecs::commands::run_chosen;
+use rig_harness::prelude::{Notice, NoticeLevel};
 
-use super::view::TuiView;
+use super::editor::Editor;
+use super::view::{Notices, TuiView};
 
 /// One key with its modifiers, as the terminal reports it. A character
 /// carries its case instead of Shift (`A` is Shift+a); Shift+Tab is
@@ -74,24 +76,19 @@ impl KeyPress {
         Self::new(KeyCode::Char(character), KeyModifiers::ALT)
     }
 
-    /// `code` with Shift.
-    pub fn shift(code: KeyCode) -> Self {
-        Self::new(code, KeyModifiers::SHIFT)
-    }
-
     /// The press `event` reports.
     pub fn of(event: &KeyEvent) -> Self {
         Self::new(event.code, event.modifiers)
     }
 
     /// Whether it types its character into the input: a character with
-    /// neither Ctrl nor Alt.
+    /// neither Ctrl, Alt nor Super, a Mac's Cmd.
     pub fn typed(&self) -> Option<char> {
         match self.code {
             KeyCode::Char(character)
-                if !self
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                if !self.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) =>
             {
                 Some(character)
             }
@@ -369,7 +366,7 @@ impl KeyBinding {
 pub struct KeyPressed {
     /// The binding.
     pub entity: Entity,
-    /// The shown agent, if any.
+    /// The agent shown at press time, also for the matching release.
     pub agent: Option<Entity>,
     /// Whether the key was let go rather than pressed.
     pub released: bool,
@@ -394,9 +391,10 @@ pub(crate) fn release_focus(removed: On<Remove<crate::TuiPanel>>, mut focus: Res
 /// Binds keys on an [`App`].
 pub trait AppKeyBindingsExt {
     /// Spawns `binding` with `on_press`, an observer of the [`KeyPressed`]
-    /// it triggers, and returns its entity, unless another binding
-    /// conflicts with it ([`KeyBinding::conflicts`]): that one stays, with
-    /// a warning.
+    /// it triggers, and returns its entity, unless its keys are empty or
+    /// another binding conflicts with it ([`KeyBinding::conflicts`]):
+    /// either way it is refused with a warning, which the terminal view
+    /// shows as it starts, and any conflicting binding stays.
     fn add_key_binding<M>(
         &mut self,
         binding: KeyBinding,
@@ -416,31 +414,62 @@ impl AppKeyBindingsExt for App {
     }
 }
 
-/// Spawns `binding`, unless one conflicts with it: that one stays, with a
-/// warning. A query skips a disabled binding.
+/// Spawns `binding`, unless its keys are empty or one conflicts with it:
+/// that one stays, with a warning, which the view also shows as it starts
+/// ([`tell_refused`]). A query skips a disabled binding.
 fn bind(world: &mut World, binding: KeyBinding) -> Option<EntityWorldMut<'_>> {
+    if binding.keys.presses().is_empty() {
+        let why = format!(
+            "Key binding ({}) is not bound: no keys given.",
+            binding.label
+        );
+        warn!("{why}");
+        world.get_resource_or_init::<RefusedKeys>().0.push(why);
+        return None;
+    }
     let mut bindings = world.query::<&KeyBinding>();
     if let Some(taken) = bindings.iter(world).find(|bound| bound.conflicts(&binding)) {
-        warn!(
-            "key binding `{}` ({}) not added: `{}` ({}) is bound; insert `Disabled` on it to \
-             replace it",
+        let why = format!(
+            "Key `{}` ({}) is not bound: `{}` ({}) has it.",
             binding.keys, binding.label, taken.keys, taken.label
         );
+        warn!("{why} Insert `Disabled` on that binding to replace it.");
+        world.get_resource_or_init::<RefusedKeys>().0.push(why);
         return None;
     }
     let name = Name::new(format!("key:{}", binding.keys));
     Some(world.spawn((name, binding)))
 }
 
+/// Why [`bind`] refused each binding, until the view says it.
+#[derive(Resource, Default)]
+pub(crate) struct RefusedKeys(Vec<String>);
+
+/// Says each refused binding as a warning in the view, once: a copy the
+/// build before a reload kept goes, so the view shows one per refusal of
+/// this build, as the latest, within the notices it keeps.
+pub(crate) fn tell_refused(
+    refused: Option<ResMut<RefusedKeys>>,
+    mut shown: ResMut<Notices>,
+    mut notices: MessageWriter<Notice>,
+) {
+    let Some(mut refused) = refused else {
+        return;
+    };
+    shown.forget(|notice| notice.level == NoticeLevel::Warn && refused.0.contains(&notice.text));
+    notices.write_batch(refused.0.drain(..).map(|why| Notice::warn(None, why)));
+}
+
 /// An observer for [`AppKeyBindingsExt::add_key_binding`] that runs the
-/// slash command `line` (without its `/`) for the shown agent.
+/// slash command `line` (without its `/`) for the shown agent. A refusal
+/// shows why and leaves the input as it is.
 pub fn run_command(
     line: impl Into<String>,
 ) -> impl FnMut(On<KeyPressed>, Commands) + Send + Sync + 'static {
     let line = line.into();
     move |pressed: On<KeyPressed>, mut commands: Commands| {
         if let (Some(entity), false) = (pressed.agent, pressed.released) {
-            commands.trigger(RunCommand::new(entity, line.clone()));
+            commands.queue(run_chosen(entity, line.clone()));
         }
     }
 }
@@ -543,94 +572,73 @@ pub enum InputAction {
     DismissInline,
 }
 
+impl InputAction {
+    /// Does it to `editor`, if all it does is edit; whether it does.
+    pub(crate) fn edit(self, editor: &mut Editor) -> bool {
+        match self {
+            Self::Clear => editor.clear(),
+            Self::NewLine => editor.insert_char('\n'),
+            Self::LineStart => editor.home(),
+            Self::LineEnd => editor.end(),
+            Self::Left => editor.left(),
+            Self::Right => editor.right(),
+            Self::WordLeft => editor.word_left(),
+            Self::WordRight => editor.word_right(),
+            Self::Backspace => editor.backspace(),
+            Self::Delete => editor.delete(),
+            Self::DeleteWordBefore => editor.delete_word_before(),
+            Self::DeleteWordAfter => editor.delete_word_after(),
+            Self::DeleteToLineStart => editor.delete_to_line_start(),
+            Self::DeleteToLineEnd => editor.delete_to_line_end(),
+            _ => return false,
+        }
+        true
+    }
+}
+
+/// The keys of Rig's input, the user's own bindings included, for a line of a plugin's that is no
+/// part of the terminal view. Nothing it does reaches Rig's input or screen.
+#[derive(SystemParam)]
+pub struct EditorKeys<'w, 's> {
+    bindings: Query<'w, 's, (Entity, &'static KeyBinding, &'static InputAction)>,
+}
+
+impl EditorKeys<'_, '_> {
+    /// Edits `editor`, which has one row, as `event` asks. Gives back what is no edit, such as
+    /// [`InputAction::Send`], for the caller to do or to leave.
+    pub fn edit(&self, editor: &mut Editor, event: &Event) -> Option<InputAction> {
+        let press = match event {
+            Event::Paste(text) => {
+                editor.insert(&text.trim().replace(char::is_control, " "));
+                return None;
+            }
+            Event::Key(key) if key.kind != KeyEventKind::Release => KeyPress::of(key),
+            _ => return None,
+        };
+        let input = self.bindings.iter();
+        let input = input.filter(|(_, binding, _)| binding.scope == KeyScope::Input);
+        let input = input.map(|(entity, binding, _)| (entity, binding));
+        match lookup(input, &[press], KeyScope::Input) {
+            Found::Binding(entity) => {
+                let (.., action) = self.bindings.get(entity).ok()?;
+                let edits = *action != InputAction::NewLine && action.edit(editor);
+                return (!edits).then_some(*action);
+            }
+            Found::Partial => {}
+            Found::Nothing => {
+                if let Some(character) = press.typed() {
+                    editor.insert_char(character);
+                }
+            }
+        }
+        None
+    }
+}
+
 /// On the bindings of the keys that answer a question shown beside the
 /// work: bound only while one shows.
 #[derive(Component)]
 pub(crate) struct InlineKey;
-
-/// The view's own keys, as `(keys, label, action)`.
-fn built_in() -> Vec<(Keys, &'static str, InputAction)> {
-    use InputAction as Do;
-    use KeyCode as K;
-    let key = |code| Keys::from(KeyPress::key(code));
-    let ctrl = |character| Keys::from(KeyPress::ctrl(character));
-    let alt = |character| Keys::from(KeyPress::alt(character));
-    let with = |modifiers, code| Keys::from(KeyPress::new(code, modifiers));
-    let (control, meta) = (KeyModifiers::CONTROL, KeyModifiers::ALT);
-    vec![
-        (ctrl('c'), "Clear the input; Up brings it back", Do::Clear),
-        (ctrl('d'), "Quit, on an empty input", Do::Exit),
-        (ctrl('j'), "New line", Do::NewLine),
-        (with(KeyModifiers::SHIFT, K::Enter), "New line", Do::NewLine),
-        (with(meta, K::Enter), "New line", Do::NewLine),
-        (ctrl('a'), "Start of the line", Do::LineStart),
-        (key(K::Home), "Start of the line", Do::LineStart),
-        (ctrl('e'), "End of the line", Do::LineEnd),
-        (key(K::End), "End of the line", Do::LineEnd),
-        (ctrl('b'), "Back a character", Do::Left),
-        (key(K::Left), "Back a character", Do::Left),
-        (ctrl('f'), "Forward a character", Do::Right),
-        (key(K::Right), "Forward a character", Do::Right),
-        (alt('b'), "Back a word", Do::WordLeft),
-        (with(control, K::Left), "Back a word", Do::WordLeft),
-        (with(meta, K::Left), "Back a word", Do::WordLeft),
-        (alt('f'), "Forward a word", Do::WordRight),
-        (with(control, K::Right), "Forward a word", Do::WordRight),
-        (with(meta, K::Right), "Forward a word", Do::WordRight),
-        (key(K::Backspace), "Delete back", Do::Backspace),
-        (key(K::Delete), "Delete forward", Do::Delete),
-        (ctrl('w'), "Delete the word back", Do::DeleteWordBefore),
-        (
-            with(control, K::Backspace),
-            "Delete the word back",
-            Do::DeleteWordBefore,
-        ),
-        (
-            with(meta, K::Backspace),
-            "Delete the word back",
-            Do::DeleteWordBefore,
-        ),
-        (alt('d'), "Delete the word forward", Do::DeleteWordAfter),
-        (
-            with(control, K::Delete),
-            "Delete the word forward",
-            Do::DeleteWordAfter,
-        ),
-        (
-            with(meta, K::Delete),
-            "Delete the word forward",
-            Do::DeleteWordAfter,
-        ),
-        (
-            ctrl('u'),
-            "Delete to the line's start",
-            Do::DeleteToLineStart,
-        ),
-        (ctrl('k'), "Delete to the line's end", Do::DeleteToLineEnd),
-        (ctrl('p'), "Line up, or an earlier prompt", Do::LineUp),
-        (ctrl('n'), "Line down, or a later prompt", Do::LineDown),
-        (key(K::Up), "Previous completion, line or prompt", Do::Up),
-        (key(K::Down), "Next completion, line or prompt", Do::Down),
-        (with(KeyModifiers::SHIFT, K::Up), "Scroll up", Do::ScrollUp),
-        (
-            with(KeyModifiers::SHIFT, K::Down),
-            "Scroll down",
-            Do::ScrollDown,
-        ),
-        (key(K::PageUp), "Scroll a page up", Do::PageUp),
-        (key(K::PageDown), "Scroll a page down", Do::PageDown),
-        (key(K::Tab), "Complete, or send after this turn", Do::Tab),
-        (key(K::Enter), "Send, or steer the running turn", Do::Send),
-        (
-            key(K::Esc),
-            "Close the completion, or stop the agent",
-            Do::Stop,
-        ),
-        (ctrl('v'), "Paste an image", Do::PasteImage),
-        (with(meta, K::Up), "Select the item above", Do::SelectUp),
-        (with(meta, K::Down), "Select the item below", Do::SelectDown),
-    ]
-}
 
 /// Spawns the view's own key bindings, in the input's scope, and Esc on
 /// the transcript, which gives the keys back to the input; the keys that
@@ -639,10 +647,97 @@ fn built_in() -> Vec<(Keys, &'static str, InputAction)> {
 /// keys wins over them.
 pub(crate) fn add_built_in(app: &mut App) {
     app.init_resource::<KeyFocus>();
-    for (keys, label, action) in built_in() {
-        let binding = KeyBinding::new(keys, label).in_scope(KeyScope::Input);
-        if let Some(mut bound) = bind(app.world_mut(), binding) {
-            bound.insert(action);
+    use InputAction as Do;
+    use KeyCode as K;
+    let (key, ctrl, alt) = (KeyPress::key, KeyPress::ctrl, KeyPress::alt);
+    let control = |code| KeyPress::new(code, KeyModifiers::CONTROL);
+    let meta = |code| KeyPress::new(code, KeyModifiers::ALT);
+    let shift = |code| KeyPress::new(code, KeyModifiers::SHIFT);
+    let actions: &[(InputAction, &str, &[KeyPress])] = &[
+        (
+            Do::Clear,
+            "Clear the input; Up brings it back",
+            &[ctrl('c')],
+        ),
+        (Do::Exit, "Quit, on an empty input", &[ctrl('d')]),
+        (
+            Do::NewLine,
+            "New line",
+            &[ctrl('j'), shift(K::Enter), meta(K::Enter)],
+        ),
+        (
+            Do::LineStart,
+            "Start of the line",
+            &[ctrl('a'), key(K::Home)],
+        ),
+        (Do::LineEnd, "End of the line", &[ctrl('e'), key(K::End)]),
+        (Do::Left, "Back a character", &[ctrl('b'), key(K::Left)]),
+        (
+            Do::Right,
+            "Forward a character",
+            &[ctrl('f'), key(K::Right)],
+        ),
+        (
+            Do::WordLeft,
+            "Back a word",
+            &[alt('b'), control(K::Left), meta(K::Left)],
+        ),
+        (
+            Do::WordRight,
+            "Forward a word",
+            &[alt('f'), control(K::Right), meta(K::Right)],
+        ),
+        (Do::Backspace, "Delete back", &[key(K::Backspace)]),
+        (Do::Delete, "Delete forward", &[key(K::Delete)]),
+        (
+            Do::DeleteWordBefore,
+            "Delete the word back",
+            &[ctrl('w'), control(K::Backspace), meta(K::Backspace)],
+        ),
+        (
+            Do::DeleteWordAfter,
+            "Delete the word forward",
+            &[alt('d'), control(K::Delete), meta(K::Delete)],
+        ),
+        (
+            Do::DeleteToLineStart,
+            "Delete to the line's start",
+            &[ctrl('u')],
+        ),
+        (
+            Do::DeleteToLineEnd,
+            "Delete to the line's end",
+            &[ctrl('k')],
+        ),
+        (Do::LineUp, "Line up, or an earlier prompt", &[ctrl('p')]),
+        (Do::LineDown, "Line down, or a later prompt", &[ctrl('n')]),
+        (Do::Up, "Previous completion, line or prompt", &[key(K::Up)]),
+        (Do::Down, "Next completion, line or prompt", &[key(K::Down)]),
+        (Do::ScrollUp, "Scroll up", &[shift(K::Up)]),
+        (Do::ScrollDown, "Scroll down", &[shift(K::Down)]),
+        (Do::PageUp, "Scroll half a page up", &[key(K::PageUp)]),
+        (Do::PageDown, "Scroll half a page down", &[key(K::PageDown)]),
+        (Do::Tab, "Complete, or send after this turn", &[key(K::Tab)]),
+        (
+            Do::Send,
+            "Send, or steer the running turn",
+            &[key(K::Enter)],
+        ),
+        (
+            Do::Stop,
+            "Close the completion, or stop the agent",
+            &[key(K::Esc)],
+        ),
+        (Do::PasteImage, "Paste an image", &[ctrl('v')]),
+        (Do::SelectUp, "Select the item above", &[meta(K::Up)]),
+        (Do::SelectDown, "Select the item below", &[meta(K::Down)]),
+    ];
+    for &(action, label, keys) in actions {
+        for &key in keys {
+            let binding = KeyBinding::new(key, label).in_scope(KeyScope::Input);
+            if let Some(mut bound) = bind(app.world_mut(), binding) {
+                bound.insert(action);
+            }
         }
     }
     let back = KeyBinding::new(KeyPress::key(KeyCode::Esc), "Back to the input");
@@ -702,31 +797,34 @@ pub enum Found {
 /// check. A single key that is no character, pressed with modifiers that
 /// nothing binds, is that key alone.
 pub fn find(bindings: &[(Entity, &KeyBinding)], typed: &[KeyPress], focus: KeyScope) -> Found {
-    let scoped = |scope: KeyScope| {
-        bindings
-            .iter()
-            .filter(move |(_, binding)| binding.scope == scope)
-    };
-    let exact = |typed: &[KeyPress], scope: KeyScope| {
-        scoped(scope)
-            .filter(|(_, binding)| binding.keys.presses() == typed)
-            .map(|(entity, _)| *entity)
-            .min()
-    };
-    for scope in focus.applying() {
-        if let Some(entity) = exact(typed, scope) {
-            return Found::Binding(entity);
-        }
-        if scoped(scope).any(|(_, binding)| binding.keys.starts_with(typed)) {
-            return Found::Partial;
-        }
-    }
+    lookup(bindings.iter().copied(), typed, focus)
+}
+
+/// Resolve a slice or the live binding query in one pass. A partial match
+/// beats an exact one in a lower scope, but never in its own scope.
+pub(crate) fn lookup<'a>(
+    bindings: impl Iterator<Item = (Entity, &'a KeyBinding)>,
+    typed: &[KeyPress],
+    focus: KeyScope,
+) -> Found {
     let bare = match typed {
         [press] => press.bare(),
         _ => None,
     };
-    bare.and_then(|bare| focus.applying().find_map(|scope| exact(&[bare], scope)))
-        .map_or(Found::Nothing, Found::Binding)
+    let matches = bindings.filter_map(|(entity, binding)| {
+        let keys = binding.keys.presses();
+        let fallback = !keys.starts_with(typed);
+        if fallback && bare.is_none_or(|press| keys != [press]) {
+            return None;
+        }
+        let scope = focus.applying().position(|scope| scope == binding.scope)?;
+        Some((fallback, scope, keys.len() != typed.len(), entity))
+    });
+    match matches.min() {
+        Some((_, _, false, entity)) => Found::Binding(entity),
+        Some(_) => Found::Partial,
+        None => Found::Nothing,
+    }
 }
 
 #[cfg(test)]

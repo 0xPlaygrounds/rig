@@ -5,8 +5,8 @@ use std::io;
 
 use rig_core::conversation::Conversation;
 
-use crate::format::SESSION;
-use crate::session::{Fold, Folded, conversation_of, fold, log_lines, read_header};
+use crate::format::{LogLines, SESSION};
+use crate::session::{Fold, Folded, conversation_of, log_bytes, log_lines, read_header};
 use crate::{CURRENT, SessionError, Store};
 
 /// The conversation of `agent` (the main agent when `None`, found from the
@@ -21,29 +21,29 @@ pub fn read_conversation(
     store: &dyn Store,
     agent: Option<&str>,
 ) -> Result<(String, Conversation), SessionError> {
-    let how = Fold::WHOLE;
     let folded = match agent {
-        Some(agent) => fold(store, agent, how)?,
-        None => main_log(store, how)?,
+        Some(agent) => Fold::Whole.read(store, agent)?,
+        None => main_log(store)?,
     };
-    let Some(folded) = folded.filter(|folded| folded.name != SESSION) else {
+    let Some(folded) = folded.filter(|folded| folded.agent.id != SESSION) else {
         let why = format!("the session has no agent {}", agent.unwrap_or("to talk to"));
         return Err(io::Error::new(io::ErrorKind::NotFound, why).into());
     };
-    Ok((folded.name.clone(), conversation_of(Some(folded))?))
+    Ok((folded.agent.id.clone(), conversation_of(Some(folded))?))
 }
 
 /// The main agent's log, folded: of the logs whose header names no parent
 /// and that are not retired, the one the session's [`CURRENT`] names, else
 /// the first by id, as [`Session::main_agent`](crate::Session::main_agent)
 /// finds it; only its candidates are folded.
-fn main_log(store: &dyn Store, how: Fold) -> Result<Option<Folded>, SessionError> {
-    let own = Fold {
-        images: false,
-        ..how
-    };
-    let current = fold(store, SESSION, own)?
-        .and_then(|session| session.state.get(CURRENT)?.as_str().map(str::to_owned));
+fn main_log(store: &dyn Store) -> Result<Option<Folded>, SessionError> {
+    let current = Fold::Whole
+        .lines(
+            SESSION,
+            &mut LogLines::split(log_bytes(store.read_log(SESSION))?.unwrap_or_default()),
+            None,
+        )?
+        .and_then(|log| log.agent.saved.get(CURRENT)?.as_str().map(str::to_owned));
     let mut candidates = Vec::new();
     for name in store.logs()? {
         if name == SESSION {
@@ -61,7 +61,10 @@ fn main_log(store: &dyn Store, how: Fold) -> Result<Option<Folded>, SessionError
     }
     candidates.sort();
     for (.., name) in candidates {
-        if let Some(folded) = fold(store, &name, how)?.filter(|folded| !folded.retired) {
+        if let Some(folded) = Fold::Whole
+            .read(store, &name)?
+            .filter(|folded| !folded.agent.retired)
+        {
             return Ok(Some(folded));
         }
     }

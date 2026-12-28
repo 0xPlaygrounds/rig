@@ -9,7 +9,7 @@
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 use rig_core::serve::{DispatchContext, RecordBuffer, Recorder};
@@ -28,11 +28,10 @@ use super::{EffectLog, LogHeader};
 #[derive(Clone, Default)]
 pub struct EffectLogRecorder {
     records: RecordBuffer,
-    /// Locked before the records whenever both are.
-    header: Arc<Mutex<LogHeader>>,
-    /// Records per key, taken or not: the signature names a key while one
-    /// exists, and forgets it when a layer's decision discards the last.
-    touched: Arc<Mutex<BTreeMap<HandlerKey, usize>>>,
+    /// `(header, touched)` — locked before the records whenever both are.
+    /// `touched` counts records per key (taken or not) so discarded dispatches
+    /// remove a key from the signature only when none remain.
+    state: Arc<Mutex<(LogHeader, BTreeMap<HandlerKey, usize>)>>,
 }
 
 impl EffectLogRecorder {
@@ -66,7 +65,7 @@ impl EffectLogRecorder {
     /// Return a snapshot of registered handlers and the effect signature
     /// accumulated from served dispatches.
     pub fn header(&self) -> LogHeader {
-        self.lock_header().clone()
+        self.lock_state().0.clone()
     }
 
     /// A copy of every resolved dispatch so far, in dispatch order, under
@@ -75,34 +74,31 @@ impl EffectLogRecorder {
     /// resolves.
     #[must_use = "the log is a copy of the recorder's state"]
     pub fn log(&self) -> EffectLog {
-        let header = self.lock_header();
+        let state = self.lock_state();
+        let header = state.0.clone();
         let records = self.records.records();
-        let mut log = EffectLog {
-            header: header.clone(),
-            records,
-        };
-        drop(header);
-        log.retain_recorded_errors();
-        log
+        drop(state);
+        EffectLog::snapshot(header, records)
     }
 
     /// Take the resolved dispatches, leaving the recorder holding only the
     /// ones still in flight; the header stays (the signature keeps growing).
     #[must_use = "the taken log is the only copy"]
     pub fn take(&self) -> EffectLog {
-        let mut header = self.lock_header();
-        let taken = self.records.take_resolved();
-        let taken_ids: std::collections::BTreeSet<_> =
-            taken.iter().map(|record| record.id).collect();
-        let taken_header = header.clone();
-        header.stream_errors.retain(|id, _| !taken_ids.contains(id));
-        drop(header);
-        let mut log = EffectLog {
-            header: taken_header,
-            records: taken,
-        };
-        log.retain_recorded_errors();
-        log
+        let mut state = self.lock_state();
+        let records = self.records.take_resolved();
+        // Errors belong to the records, unlike the cumulative metadata.
+        let mut errors = std::mem::take(&mut state.0.stream_errors);
+        let mut header = state.0.clone();
+        if !errors.is_empty() {
+            for record in &records {
+                if let Some(items) = errors.remove(&record.id) {
+                    header.stream_errors.insert(record.id, items);
+                }
+            }
+            state.0.stream_errors = errors;
+        }
+        EffectLog { header, records }
     }
 
     /// Stamp one program's identity under its scope
@@ -113,7 +109,7 @@ impl EffectLogRecorder {
     /// across the log: separate dispatchers each number from 1, and a by-id
     /// replay refuses a log holding one key's id twice.
     pub fn set_program_identity(&self, scope: impl Into<String>, identity: super::ProgramIdentity) {
-        self.lock_header().programs.insert(scope.into(), identity);
+        self.lock_state().0.programs.insert(scope.into(), identity);
     }
 
     /// Dispatches resolved and not yet taken: what [`take`](Self::take)
@@ -127,8 +123,8 @@ impl EffectLogRecorder {
         self.records.in_flight()
     }
 
-    fn lock_header(&self) -> MutexGuard<'_, LogHeader> {
-        self.header.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock_state(&self) -> MutexGuard<'_, (LogHeader, BTreeMap<HandlerKey, usize>)> {
+        crate::lock(&self.state)
     }
 }
 
@@ -143,11 +139,11 @@ impl fmt::Debug for EffectLogRecorder {
 
 impl Recorder for EffectLogRecorder {
     fn stream_error(&self, id: EffectId, error: &ErrorReport) {
-        let mut header = self.lock_header();
+        let mut state = self.lock_state();
         let Some(kept) = self.records.kept_events(id) else {
             return;
         };
-        let errors = header.stream_errors.entry(id).or_default();
+        let errors = state.0.stream_errors.entry(id).or_default();
         errors.push(super::RecordedStreamError {
             item: kept + errors.len(),
             error: error.clone(),
@@ -162,41 +158,38 @@ impl Recorder for EffectLogRecorder {
     /// one appended, so the header lists every handler the driver served
     /// during the recording, in installation order.
     fn handlers(&self, handlers: Vec<HandlerDescriptor>) {
-        self.lock_header().describe(handlers);
+        self.lock_state().0.describe(handlers);
     }
 
     fn begin(&self, id: EffectId, key: HandlerKey, kind: EffectKind, origin: DispatchContext) {
-        let mut header = self.lock_header();
-        header
+        let mut state = self.lock_state();
+        state
+            .0
             .signature
-            .insert_if_absent(key.clone(), kind.family());
-        *self
-            .touched
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
             .entry(key.clone())
-            .or_insert(0) += 1;
-        drop(header);
+            .or_insert(kind.family());
+        *state.1.entry(key.clone()).or_insert(0) += 1;
+        drop(state);
         self.records.begin(id, key, kind, origin);
     }
 
     /// A layer decided the dispatch before any handler served it: no
     /// record.
     fn discard(&self, id: EffectId) {
-        let mut header = self.lock_header();
+        let mut state = self.lock_state();
         let Some(key) = self.records.remove(id) else {
             return;
         };
+        let (header, touched) = &mut *state;
         header.stream_errors.remove(&id);
-        // A key belongs in the signature only while it has retained or taken records.
-        let mut touched = self.touched.lock().unwrap_or_else(PoisonError::into_inner);
-        let remaining = touched.get(&key).copied().unwrap_or(0).saturating_sub(1);
-        if remaining == 0 {
-            touched.remove(&key);
-            header.signature.remove(&key);
-        } else {
-            touched.insert(key, remaining);
+        if let Some(count) = touched.get_mut(&key)
+            && *count > 1
+        {
+            *count -= 1;
+            return;
         }
+        touched.remove(&key);
+        header.signature.remove(&key);
     }
 
     fn patch(&self, id: EffectId, kind: EffectKind) {

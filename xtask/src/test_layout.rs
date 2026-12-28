@@ -16,12 +16,13 @@ use std::path::{Path, PathBuf};
 
 use syn::{Item, ItemMod, Meta, Token, punctuated::Punctuated};
 
-/// Run the check over every `crates/*/src`, `plugins/*/src` and
-/// `corpus/*/src` tree under `workspace`.
+/// Run the check over every `crates/*/src` and `plugins/*/src` tree and
+/// `examples/plugins/src` under `workspace`.
 pub(crate) fn check(workspace: &Path) -> Result<(), String> {
     let mut files = source_files(&workspace.join("crates"))?;
     files.extend(source_files(&workspace.join("plugins"))?);
-    files.extend(source_files(&workspace.join("corpus"))?);
+    let examples = workspace.join("examples/plugins/src");
+    files.extend(crate::support::files_under(&examples, Some("rs"))?);
     if files.len() < 100 {
         return Err(format!(
             "the source walk found only {} files under crates/; refusing to pass vacuously",

@@ -1,8 +1,9 @@
-//! File helpers the tools share: an atomic write, capped text reads, JSON
-//! files, and the [`FileChange`] a tool that writes publishes. The reads and
-//! the path rules here are this machine's ([`Local`]); a tool reads through
-//! its [`Workspace`].
+//! File helpers the tools share: an atomic write, JSON files, and the
+//! [`FileChange`] a tool that writes publishes. The path rules here are this
+//! machine's ([`Local`](crate::workspace::Local)); a tool reads through its
+//! [`Workspace`].
 
+use std::borrow::Cow;
 use std::fs;
 use std::io::{self, ErrorKind, Write as _};
 use std::path::{Component, Path, PathBuf};
@@ -13,59 +14,7 @@ use rig_core::tool::{FileChange, FileState, Hunk, HunkLine, Lines, ToolExecution
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::workspace::{Contents, Listed, Listing, Local, Stat, Workspace};
-
-/// Reads `path` as text after checking, without opening it, that it is a
-/// regular file of at most [`MAX_FILE_BYTES`](crate::MAX_FILE_BYTES):
-/// opening a FIFO or a device can block forever. [`Local`]'s
-/// `read_text`.
-pub fn read_text(path: &str) -> Result<String, ToolExecutionError> {
-    <dyn Workspace>::read_text(&Local, Path::new(path))
-}
-
-/// The start of a file read by [`read_prefix`].
-pub struct Prefix {
-    /// At most the asked number of bytes, as text, without a byte-order
-    /// mark.
-    pub text: String,
-    /// The file's size, more than `text` holds when it was cut.
-    pub size: u64,
-}
-
-impl Prefix {
-    /// Whether the file is longer than [`text`](Self::text).
-    pub fn cut(&self) -> bool {
-        self.size > self.text.len() as u64
-    }
-
-    /// `contents`, read with a limit of `cap` bytes, as text without a
-    /// byte-order mark. A character cut at the end is dropped; bad bytes
-    /// inside are replaced.
-    pub fn of(contents: Contents, cap: usize) -> Self {
-        let Contents { bytes, size } = contents;
-        let mut text = match String::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(error) => {
-                let valid = error.utf8_error().valid_up_to();
-                let mut bytes = error.into_bytes();
-                if size > cap as u64 && bytes.len().saturating_sub(valid) < 4 {
-                    bytes.truncate(valid);
-                }
-                String::from_utf8_lossy(&bytes).into_owned()
-            }
-        };
-        if let Some(rest) = text.strip_prefix('\u{feff}') {
-            text = rest.to_owned();
-        }
-        Self { text, size }
-    }
-}
-
-/// Reads at most `cap` bytes of the regular file at `path` on this machine
-/// as a [`Prefix`].
-pub fn read_prefix(path: &Path, cap: usize) -> io::Result<Prefix> {
-    Ok(Prefix::of(Local.read(path, cap as u64)?, cap))
-}
+use crate::workspace::{Contents, Listed, Listing, Stat, Workspace, not_a_file, read_only};
 
 /// Replaces the file at `path` with `contents` in one step, creating its
 /// directory: a temporary file beside it is written, synced and renamed
@@ -80,19 +29,91 @@ pub fn read_prefix(path: &Path, cap: usize) -> io::Result<Prefix> {
 /// text) and makes this process the file's owner. A crash between create
 /// and rename can leave a `.name.<pid>-<n>.tmp` beside the file.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    write_atomic_if(path, contents, || Ok(true)).map(drop)
+}
+
+/// [`write_atomic`], but only while the file still holds what `still`
+/// checks for, asked once the new text is in place beside it, just
+/// before the rename: `false`, and nothing written, when it does not. A
+/// save landing between that check and the rename is still replaced; no
+/// portable call compares and replaces a file in one step.
+pub fn write_atomic_if(
+    path: &Path,
+    contents: &[u8],
+    still: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    publish(path, contents, |temporary, target| {
+        if !still()? {
+            return Ok(false);
+        }
+        fs::rename(temporary, target).map(|()| true)
+    })
+}
+
+/// Creates the file at `path` with `contents` as [`write_atomic`] writes
+/// it, but only while there is no file there: the temporary file is
+/// linked to its name, which fails with an
+/// [`AlreadyExists`](ErrorKind::AlreadyExists) error, the file there kept,
+/// when one appeared at any moment before.
+pub fn write_new(path: &Path, contents: &[u8]) -> io::Result<()> {
+    publish(path, contents, link_new).map(drop)
+}
+
+/// Gives the file `temporary` the name `target` only while nothing has
+/// it, by [`place_new`] with a hard link.
+fn link_new(temporary: &Path, target: &Path) -> io::Result<bool> {
+    place_new(temporary, target, |from, to| fs::hard_link(from, to))
+}
+
+/// Gives the file `temporary` the name `target` with `link` only while
+/// nothing has it, then drops the temporary name. Where `link` fails for
+/// another reason, as hard links do on vfat or some network mounts, the
+/// file is copied to `target` by a create that refuses a name anything
+/// has; one the copy fails to fill is removed, but a crash during it can
+/// leave `target` short.
+fn place_new(
+    temporary: &Path,
+    target: &Path,
+    link: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> io::Result<bool> {
+    match link(temporary, target) {
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => return Err(error),
+        Err(_) => {
+            let mut created = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)?;
+            let copied = fs::File::open(temporary)
+                .and_then(|mut from| io::copy(&mut from, &mut created))
+                .and_then(|_| created.sync_all());
+            // The file made here holds less than all of it: it goes.
+            copied.inspect_err(|_| {
+                fs::remove_file(target).ok();
+            })?;
+        }
+        Ok(()) => {}
+    }
+    // The file is made; a temporary name left behind is only clutter.
+    fs::remove_file(temporary).ok();
+    Ok(true)
+}
+
+/// Writes `contents` to a temporary file beside `path`'s target, as
+/// [`write_atomic`] says, then hands it and the target to `place`, which
+/// puts it there and says whether it did; the temporary file is removed
+/// when it did not.
+fn publish(
+    path: &Path,
+    contents: &[u8],
+    place: impl FnOnce(&Path, &Path) -> io::Result<bool>,
+) -> io::Result<bool> {
     let target = real_path(path);
     let permissions = match fs::symlink_metadata(&target) {
         Ok(meta) if !meta.is_file() => {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "not a regular file",
-            ));
+            return Err(not_a_file());
         }
         Ok(meta) if meta.permissions().readonly() => {
-            return Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "the file is read-only; leave it unchanged or ask the user",
-            ));
+            return Err(read_only());
         }
         Ok(meta) => Some(meta.permissions()),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
@@ -121,11 +142,12 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
         if let Some(permissions) = permissions {
             file.set_permissions(permissions)?;
         }
-        fs::rename(&temporary, &target)
+        place(&temporary, &target)
     });
-    written.inspect_err(|_| {
+    if !matches!(written, Ok(true)) {
         fs::remove_file(&temporary).ok();
-    })
+    }
+    written
 }
 
 /// A temporary file's path beside `target`, whose file name is `name`:
@@ -272,11 +294,7 @@ pub(crate) fn unread(
     let mut named: Vec<String> = Vec::new();
     let mut bytes = 0;
     for (path, why) in paths.take(MAX_UNREAD) {
-        let cut = |text: &str, chars| {
-            let cut = crate::excerpt(text, None, chars);
-            let mark = if cut.is_cut() { crate::CUT_MARK } else { "" };
-            format!("{}{mark}", cut.kept())
-        };
+        let cut = |text: &str, chars| crate::excerpt(text, None, chars).shown();
         let one = format!(
             "{} ({})",
             cut(&path, MAX_PATH_CHARS),
@@ -301,10 +319,10 @@ pub(crate) fn unread(
 /// `path`, relative to where a tool looked, as the tool shows it: with `./`
 /// in front when its first component is `~`, so that a tool given the
 /// shown path back reaches this file and not one in the home directory.
-pub(crate) fn shown(path: &Path) -> PathBuf {
+pub(crate) fn shown(path: &Path) -> Cow<'_, Path> {
     match path.starts_with("~") {
-        true => Path::new(".").join(path),
-        false => path.to_path_buf(),
+        true => Cow::Owned(Path::new(".").join(path)),
+        false => Cow::Borrowed(path),
     }
 }
 
@@ -341,115 +359,164 @@ pub fn file_change(path: &str, before: Option<&str>, after: Option<&str>) -> Fil
     change
 }
 
+/// Whether `bytes` contains any `\r` not immediately followed by `\n`.
+pub(crate) fn has_lone_cr(bytes: &[u8]) -> bool {
+    memchr::memchr_iter(b'\r', bytes).any(|at| bytes.get(at + 1) != Some(&b'\n'))
+}
+
+/// How far the two scans agree. Both ends compare whole words, then bytes.
+fn matching<T: PartialEq>(a: impl Iterator<Item = T>, b: impl Iterator<Item = T>) -> usize {
+    a.zip(b).take_while(|(x, y)| x == y).count()
+}
+
+pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = 8 * matching(a.chunks_exact(8), b.chunks_exact(8));
+    n + matching(a.split_at(n).1.iter(), b.split_at(n).1.iter())
+}
+
+pub(crate) fn common_suffix_len(a: &[u8], b: &[u8]) -> usize {
+    let n = 8 * matching(a.rchunks_exact(8), b.rchunks_exact(8));
+    let a = a.split_at(a.len() - n).0;
+    let b = b.split_at(b.len() - n).0;
+    n + matching(a.iter().rev(), b.iter().rev())
+}
+
+/// Trim identical leading and trailing `\n`-terminated lines outside a 3-line
+/// context margin around the changed span, returning `(a_mid, b_mid, skipped_lines)`.
+fn trim_unchanged_lines<'a>(a: &'a str, b: &'a str) -> (&'a str, &'a str, usize) {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if has_lone_cr(ab) || has_lone_cr(bb) {
+        return (a, b, 0);
+    }
+    let p = common_prefix_len(ab, bb);
+    // Keep at least 3 full lines of context before the first differing line.
+    let prefix = ab.split_at(p).0;
+    let prefix_cut = memchr::memchr_iter(b'\n', prefix)
+        .rev()
+        .nth(3)
+        .map_or(0, |nl| nl + 1);
+    // The byte matches may split UTF-8, but both cuts follow a shared newline.
+    let (skipped, a_tail) = a.split_at(prefix_cut);
+    let b_tail = b.split_at(prefix_cut).1;
+    let s = common_suffix_len(a_tail.as_bytes(), b_tail.as_bytes());
+    let suffix = a_tail.as_bytes().split_at(a_tail.len() - s).1;
+    // Keep at least 3 full lines of context after the last differing line.
+    let drop_suffix = memchr::memchr_iter(b'\n', suffix)
+        .nth(3)
+        .map_or(0, |nl| suffix.len() - nl - 1);
+    let a_mid = a_tail.split_at(a_tail.len() - drop_suffix).0;
+    let b_mid = b_tail.split_at(b_tail.len() - drop_suffix).0;
+    (
+        a_mid,
+        b_mid,
+        memchr::memchr_iter(b'\n', skipped.as_bytes()).count(),
+    )
+}
+
 /// [`file_change`] without the text before and the states, for a caller
 /// that has them.
 pub(crate) fn diff(path: &str, before: Option<&str>, after: Option<&str>) -> FileChange {
+    let (a, b) = (before.unwrap_or_default(), after.unwrap_or_default());
+    let change = match (before, after) {
+        (_, None) => FileChange::deleted(path, 0),
+        (None, Some(_)) => FileChange::created(path, 0),
+        (Some(_), Some(_)) => FileChange::modified(path, 0, 0),
+    };
+    if a == b {
+        return change;
+    }
+    let (a_mid, b_mid, line_offset) = match (before, after) {
+        (Some(a), Some(b)) => trim_unchanged_lines(a, b),
+        _ => (a, b, 0),
+    };
     // Past the deadline the diff is still exact, only less minimal.
     let diff = similar::TextDiff::configure()
         .timeout(Duration::from_millis(100))
-        .diff_lines(before.unwrap_or_default(), after.unwrap_or_default());
-    let hunks: Vec<Hunk> = diff
-        .grouped_ops(3)
-        .iter()
-        .filter_map(|ops| hunk(&diff, ops))
-        .collect();
-    let lines = hunks.iter().flat_map(|hunk| &hunk.lines);
-    let counted = |sign| lines.clone().filter(|line| line.sign() == sign).count();
-    let (added, removed) = (counted('+'), counted('-'));
-    let mut change = match (before, after) {
-        (_, None) => FileChange::deleted(path, removed),
-        (None, Some(_)) => FileChange::created(path, added),
-        (Some(_), Some(_)) => FileChange::modified(path, added, removed),
-    };
-    change.hunks = hunks;
-    change
+        .diff_lines(a_mid, b_mid);
+    hunks(change, &diff, line_offset)
 }
 
-/// The hunk `ops`, a group of [`similar::TextDiff::grouped_ops`], spans.
-fn hunk(diff: &similar::TextDiff<'_, '_, str>, ops: &[similar::DiffOp]) -> Option<Hunk> {
-    let (first, last) = (ops.first()?, ops.last()?);
+/// Add each hunk and count its lines directly in the file change.
+fn hunks(
+    mut change: FileChange,
+    diff: &similar::TextDiff<'_, '_, str>,
+    line_offset: usize,
+) -> FileChange {
+    let groups = diff.grouped_ops(3);
+    change.hunks.reserve(groups.len());
     let span = |start: usize, end: usize| Lines {
-        start: start + 1,
+        start: start + line_offset + 1,
         count: end.saturating_sub(start),
     };
-    let lines = ops
-        .iter()
-        .flat_map(|op| diff.iter_changes(op))
-        .map(|change| {
-            let text = change.value().to_owned();
-            match change.tag() {
+    for ops in &groups {
+        let (Some(first), Some(last)) = (ops.first(), ops.last()) else {
+            continue;
+        };
+        let old = span(first.old_range().start, last.old_range().end);
+        let new = span(first.new_range().start, last.new_range().end);
+        // Context appears in both spans, but only once in the hunk.
+        let context: usize = ops
+            .iter()
+            .filter(|op| matches!(op, similar::DiffOp::Equal { .. }))
+            .map(|op| op.old_range().len())
+            .sum();
+        change.added += new.count - context;
+        change.removed += old.count - context;
+        let mut lines = Vec::with_capacity(old.count + new.count - context);
+        for line in ops.iter().flat_map(|op| diff.iter_changes(op)) {
+            let text = line.value().to_owned();
+            lines.push(match line.tag() {
                 similar::ChangeTag::Equal => HunkLine::Same(text),
                 similar::ChangeTag::Delete => HunkLine::Removed(text),
                 similar::ChangeTag::Insert => HunkLine::Added(text),
-            }
-        });
-    Some(Hunk {
-        old: span(first.old_range().start, last.old_range().end),
-        new: span(first.new_range().start, last.new_range().end),
-        lines: lines.collect(),
-    })
+            });
+        }
+        change.hunks.push(Hunk { old, new, lines });
+    }
+    change
 }
 
-/// What a file held before a tool changed it.
+/// What a file held before a tool changed it. Keep raw bytes until the
+/// change is known, so an overlay can compare them without hashing.
 #[derive(Default)]
-pub(crate) struct Previous {
-    /// Its text, any bytes that are not UTF-8 replaced, to diff; empty when
-    /// it was not read.
-    pub(crate) text: String,
-    /// Whether [`text`](Self::text) is the file exactly: it was read and is
-    /// UTF-8.
-    pub(crate) exact: bool,
-    /// The file, when it is a regular file.
-    pub(crate) state: Option<FileState>,
+pub(crate) enum Previous {
+    Read(Vec<u8>),
+    Large(u64),
+    #[default]
+    Unknown,
 }
 
 impl Previous {
-    /// A file that held `bytes`.
-    pub(crate) fn of(bytes: Vec<u8>) -> Self {
-        let state = Some(FileState::of(&bytes));
-        let (text, exact) = match String::from_utf8(bytes) {
-            Ok(text) => (text, true),
-            Err(error) => (String::from_utf8_lossy(error.as_bytes()).into(), false),
-        };
-        Self { text, exact, state }
-    }
-
-    /// What a [`read`](Workspace::read) of a file with a limit of
-    /// [`MAX_FILE_BYTES`](crate::MAX_FILE_BYTES) found: `None` when there
-    /// is no file; one with only its size when it is larger; one with no
-    /// state when it is no regular file or could not be read.
-    pub(crate) fn read(read: io::Result<Contents>) -> Option<Self> {
-        match read {
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Ok(contents) if contents.size > crate::MAX_FILE_BYTES => {
-                Some(Self::unread(contents.size))
-            }
-            Ok(contents) => Some(Self::of(contents.bytes)),
-            Err(_) => Some(Self::default()),
-        }
-    }
-
-    /// A file of `size` bytes that was not read.
-    pub(crate) fn unread(size: u64) -> Self {
-        Self {
-            text: String::new(),
-            exact: false,
-            state: Some(FileState::unread(size)),
+    /// A read capped at [`MAX_FILE_BYTES`](crate::MAX_FILE_BYTES).
+    pub(crate) fn read(contents: Contents) -> Self {
+        if contents.size > crate::MAX_FILE_BYTES {
+            Self::Large(contents.size)
+        } else {
+            Self::Read(contents.bytes)
         }
     }
 
     /// The change from this file (`None`: none) to `after` (`None`: removed):
-    /// a [`file_change`] with this file's own state and text (none unless
-    /// [`exact`](Self::exact)), and the state of the bytes `after` holds.
+    /// diff lossy text but publish only exact UTF-8 as the previous text.
     pub(crate) fn change(this: Option<Self>, path: &str, after: Option<&[u8]>) -> FileChange {
-        let text = after.map(String::from_utf8_lossy);
-        let before = this.as_ref().map(|it| it.text.as_str());
-        let mut change = diff(path, before, text.as_deref());
+        let new = after.map(String::from_utf8_lossy);
+        let compare = |old: Option<&str>| diff(path, old, new.as_deref());
+        let mut change = match this {
+            None => compare(None),
+            Some(Self::Large(size)) => compare(Some("")).with_before(FileState::unread(size)),
+            Some(Self::Unknown) => compare(Some("")),
+            Some(Self::Read(bytes)) => {
+                let state = FileState::of(&bytes);
+                let text = String::from_utf8(bytes);
+                let exact = text.is_ok();
+                let text = text
+                    .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+                let mut change = compare(Some(&text)).with_before(state);
+                change.before_text = exact.then_some(text);
+                change
+            }
+        };
         change.after = after.map(FileState::of);
-        if let Some(this) = this {
-            change.before = this.state;
-            change.before_text = this.exact.then_some(this.text);
-        }
         change
     }
 }

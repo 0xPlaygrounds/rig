@@ -7,7 +7,7 @@ use crate::error::ProviderError;
 use crate::model::ModelList;
 
 use crate::providers::anthropic::Messages;
-use crate::providers::ollama::{self, Embeddings, OllamaConfig};
+use crate::providers::ollama::{self, Embeddings, Models, OllamaConfig};
 use crate::providers::openai::wire::Chat;
 
 http_client!(
@@ -27,15 +27,6 @@ impl Ollama {
     )]
     pub fn new() -> Self {
         OllamaConfig::new().client()
-    }
-
-    /// The daemon `OLLAMA_API_BASE_URL` names, with the token
-    /// `OLLAMA_API_KEY` carries, on the shared reqwest client. Both are
-    /// optional.
-    #[cfg(feature = "reqwest")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "reqwest")))]
-    pub fn from_env() -> Result<Self, crate::client::env::EnvError> {
-        Ok(OllamaConfig::from_env()?.client())
     }
 
     /// The chat model for `model`, on the daemon's OpenAI-compatible API. It
@@ -68,6 +59,7 @@ impl Ollama {
 
     /// The models the daemon serves.
     pub async fn list_models(&self) -> Result<ModelList, ProviderError> {
-        self.model(self.config.models()).list().await
+        let provider = self.config.clone();
+        self.model(Models { provider }).list().await
     }
 }

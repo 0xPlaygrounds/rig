@@ -23,13 +23,12 @@ use futures::StreamExt;
 use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
-use rig_core::message;
 use rig_core::operation::Completion;
-use rig_core::providers::gemini::completion as rest;
 use rig_core::providers::gemini::streaming::document::GenerateContentResponse as Document;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
+use rig_core::providers::gemini::{bare_model, completion as rest};
 use rig_core::telemetry::GenAiOperation;
-use rig_core::wire::{Descriptor, Mode, Wire};
+use rig_core::wire::{Descriptor, Mode, Reader, Wire};
 use serde_json::Value;
 
 use super::GeminiGrpc;
@@ -68,16 +67,9 @@ impl Wire for GenerateContent {
     /// Each reply's REST chunk, transcoded once by the transport
     /// ([`rest_chunk`]) and read by the Gemini API's decoder.
     type Frame = GenerateContentChunk;
-    type Event = GenerateContentChunk;
-    type Decoder<'id> = GenerateContentDecoder;
-    type Reassembler = Document;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(PROVIDER_NAME)
-            .model(self.model.as_str())
-            .facts(&self.facts)
-            .telemetry(|_| GenAiOperation::GenerateContent)
-            .replay(self)
+        rest::GenerateContentWire::descriptor(self).telemetry(|_| GenAiOperation::GenerateContent)
     }
 
     /// The REST wire's request, transcoded: every field the shared encoder
@@ -88,82 +80,52 @@ impl Wire for GenerateContent {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<GenerateContentRequest, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let body = rest::request_body(&request, self, &model, None, |body| {
+        let model = rig_core::providers::gemini::model_id(&self.model)?;
+        let body = rest::request_body(&request, self, model, None, |body| {
             body.insert("model".to_owned(), format!("models/{model}").into());
         })?;
-        Ok(crate::rest::from_rest(serde_json::to_value(&body)?)?)
+        Ok(crate::rest::from_rest(body.into_deserializer())?)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        GenerateContentDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(GenerateContentDecoder::default(), Document::default)
     }
 }
 
-impl rig_core::completion::ReplayTarget for GenerateContent {
-    /// The GenerateContent mapping, for what the gRPC request declares.
-    fn map_options(
+impl rest::GenerateContentWire for GenerateContent {
+    const ROUTE: rest::Route = rest::Route::Grpc;
+
+    fn wire_identity(&self) -> (&'static str, &str, &rig_core::catalog::ModelFacts) {
+        (PROVIDER_NAME, bare_model(&self.model), &self.facts)
+    }
+
+    /// The proto declares no `store` or `labels` and no
+    /// `HARM_CATEGORY_JAILBREAK`.
+    fn refused_fields(
         &self,
-        request: &CompletionRequest,
-        fields: rig_core::completion::options::OptionFields<'_>,
-    ) -> rig_core::completion::options::OptionMap {
-        let model = request.model.as_deref().unwrap_or(&self.model);
-        rest::generate_content_options(&self.facts, model, rest::Route::Grpc, fields)
-    }
-
-    fn facts(&self) -> Option<&rig_core::catalog::ModelFacts> {
-        Some(&self.facts)
-    }
-
-    fn api(&self) -> message::Api {
-        message::Api::from_static("gemini.generate_content")
-    }
-
-    fn provider(&self) -> &str {
-        PROVIDER_NAME
-    }
-
-    fn model(&self) -> &str {
-        &self.model
-    }
-
-    /// What the model reads, as on every GenerateContent wire.
-    fn accepts(&self, model: &str) -> rig_core::completion::Accepts {
-        rest::accepts(model)
-    }
-
-    /// The media the Gemini API takes, as on the REST wire.
-    fn encodes(&self, _model: &str, media: rig_core::completion::Media<'_>) -> bool {
-        rest::encodes(media, false)
-    }
-
-    fn normalize_tool_call_id(
-        &self,
-        id: &str,
-        model: &str,
-        _source: Option<&message::Origin>,
-    ) -> String {
-        rest::normalize_tool_call_id(model, id)
-    }
-
-    /// Gemini takes system text only in `systemInstruction`: later system
-    /// messages fold into the leading one, as pi's `collapseSystemMessages`.
-    fn later_system(&self, _model: &str) -> rig_core::completion::LaterSystem {
-        rig_core::completion::LaterSystem::Leading
-    }
-
-    fn call_id_slot(&self) -> Option<&'static str> {
-        rest::CALL_ID_SLOT
-    }
-
-    fn blob_slots(&self) -> &'static [&'static str] {
-        rest::BLOB_SLOTS
-    }
-
-    /// Tools in `additional_params` or a cached content count, as on the
-    /// REST wire.
-    fn declares_tools(&self, request: &CompletionRequest) -> bool {
-        rest::declares_tools(self, request)
+        _request: &CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        let jailbreak = fields
+            .get("safetySettings")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|settings| {
+                settings.iter().any(|setting| {
+                    setting.get("category").and_then(serde_json::Value::as_str)
+                        == Some("HARM_CATEGORY_JAILBREAK")
+                })
+            });
+        [
+            ("store", "the Gemini gRPC request declares no `store`"),
+            ("labels", "the Gemini gRPC request declares no `labels`"),
+        ]
+        .into_iter()
+        .chain(jailbreak.then_some((
+            "safetySettings",
+            "the Gemini gRPC proto declares no HARM_CATEGORY_JAILBREAK",
+        )))
+        .map(|(field, reason)| (field, reason.to_owned()))
+        .collect()
     }
 }
 
@@ -184,16 +146,14 @@ impl Transport<GenerateContent> for GeminiGrpc {
                 Mode::Streaming => match client.stream_generate_content(request).await {
                     // Each message is transcoded as it arrives; the first
                     // failure ends the stream.
-                    Ok(response) => Opened::new(futures::stream::unfold(
-                        Some(response.into_inner()),
-                        |chunks| async move {
-                            let mut chunks = chunks?;
-                            let chunk = match chunks.next().await? {
-                                Ok(response) => rest_chunk(&response),
-                                Err(status) => Err(rpc_error(&status)),
+                    Ok(response) => Opened::new(futures::stream::try_unfold(
+                        response.into_inner(),
+                        |mut chunks| async move {
+                            let Some(response) = chunks.next().await else {
+                                return Ok(None);
                             };
-                            let rest = chunk.is_ok().then_some(chunks);
-                            Some((chunk, rest))
+                            let response = response.map_err(|error| rpc_error(&error))?;
+                            Ok(Some((rest_chunk(&response)?, chunks)))
                         },
                     )),
                     Err(status) => Opened::failed(rpc_error(&status)),
@@ -210,7 +170,7 @@ pub fn rest_chunk(
     response: &GenerateContentResponse,
 ) -> Result<GenerateContentChunk, ProviderError> {
     Ok(match crate::rest::to_rest(response)? {
-        Value::Object(chunk) => GenerateContentChunk(chunk),
+        Value::Object(map) => GenerateContentChunk(map),
         _ => GenerateContentChunk::default(),
     })
 }
@@ -221,7 +181,7 @@ pub(crate) fn unary(
 ) -> Result<Opened<GenerateContentChunk>, ProviderError> {
     let chunk = rest_chunk(response)?;
     let document = Value::Object(chunk.0.clone());
-    Ok(Opened::new(futures::stream::iter([Ok(chunk)])).with_document(document))
+    Ok(Opened::once(Ok(chunk)).with_document(document))
 }
 
 /// Preserves tonic status display text with the RPC code, which decides

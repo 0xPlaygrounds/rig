@@ -49,13 +49,16 @@ pub enum Language<'a> {
     File(&'a str),
 }
 
-/// Loads the grammars and the theme on a thread of their own, so the
-/// first code drawn does not wait for them.
-pub(crate) fn warm_up() {
-    std::thread::spawn(|| {
-        LazyLock::force(&SYNTAXES);
-        LazyLock::force(&THEME);
-    });
+/// Loads the grammars and the theme on a `loader` thread, so the first
+/// code drawn does not wait for them. A loader that cannot start leaves
+/// them to load when code is first drawn.
+pub(crate) fn warm_up(loader: std::thread::Builder) {
+    loader
+        .spawn(|| {
+            LazyLock::force(&SYNTAXES);
+            LazyLock::force(&THEME);
+        })
+        .ok();
 }
 
 /// Texts shorter than this are not kept for a longer one to go on from:
@@ -208,7 +211,7 @@ impl Code {
     /// draws plain.
     pub(crate) fn spans(&self, index: usize) -> Option<Vec<Span<'static>>> {
         let syntax = self.0.syntax?;
-        let line = self.raw(index)?;
+        self.0.lines.get(index)?;
         let mut colors = self.colors();
         if colors.failed {
             return None;
@@ -216,54 +219,37 @@ impl Code {
         if let Some(spans) = colors.lines.get(index) {
             return Some(spans.clone());
         }
-        let ended = line.ends_with('\n');
-        if !ended && let Some(spans) = &colors.last {
-            return Some(spans.clone());
+        // Only an unfinished final line can be outside the reusable prefix.
+        if let Some(last) = &colors.last {
+            return Some(last.clone());
         }
-        let through = if ended { index + 1 } else { index };
-        let spans = self.color(&mut colors, syntax, through).and_then(|()| {
-            if ended {
-                return colors.lines.get(index).cloned();
+        let mut parser = match colors.state.take() {
+            Some((highlight, parse)) => HighlightLines::from_state(&THEME, highlight, parse),
+            None => HighlightLines::new(syntax, &THEME),
+        };
+        for at in colors.lines.len()..=index {
+            let line = self.raw(at)?;
+            let unfinished = !line.ends_with('\n');
+            if unfinished {
+                let state = parser.state();
+                let (highlight, parse) = state.clone();
+                colors.state = Some(state);
+                parser = HighlightLines::from_state(&THEME, highlight, parse);
             }
-            let (highlight, parse) = colors
-                .state
-                .clone()
-                .unwrap_or_else(|| HighlightLines::new(syntax, &THEME).state());
-            let mut parser = HighlightLines::from_state(&THEME, highlight, parse);
-            spans(&mut parser, line)
-        });
-        match &spans {
-            Some(spans) if !ended => colors.last = Some(spans.clone()),
-            Some(_) => {}
-            None => colors.fail(),
-        }
-        spans
-    }
-
-    /// Colors the lines before `through` that `colors` has not.
-    fn color(
-        &self,
-        colors: &mut Colors,
-        syntax: &'static SyntaxReference,
-        through: usize,
-    ) -> Option<()> {
-        if colors.lines.len() >= through {
-            return Some(());
-        }
-        let (highlight, parse) = colors
-            .state
-            .take()
-            .unwrap_or_else(|| HighlightLines::new(syntax, &THEME).state());
-        let mut parser = HighlightLines::from_state(&THEME, highlight, parse);
-        for index in colors.lines.len()..through {
-            let line = self.raw(index)?;
-            let spans = spans(&mut parser, line)?;
+            let Some(row) = spans(&mut parser, line) else {
+                colors.fail();
+                return None;
+            };
+            if unfinished {
+                colors.last = Some(row.clone());
+                return Some(row);
+            }
             colors.bytes +=
-                size_of::<Vec<Span>>() + spans.capacity() * size_of::<Span>() + line.len();
-            colors.lines.push(spans);
+                size_of::<Vec<Span>>() + row.capacity() * size_of::<Span>() + line.len();
+            colors.lines.push(row);
         }
         colors.state = Some(parser.state());
-        Some(())
+        colors.lines.get(index).cloned()
     }
 
     /// The bytes of its text that its colored lines span.
@@ -320,22 +306,19 @@ impl Code {
     /// bounds, and drops the oldest codes past them. The bounds are counted
     /// each time a code is kept, so a kept code colored since counts then.
     fn keep(&self, kept: &mut Vec<Self>) {
-        if self.bytes() > KEPT_BYTES {
+        let Some(mut remaining) = KEPT_BYTES.checked_sub(self.bytes()) else {
             return;
-        }
-        kept.push(self.clone());
-        // Each measured once: a code may be colored on another thread meanwhile.
-        let sizes: Vec<usize> = kept.iter().map(Self::bytes).collect();
-        let mut total: usize = sizes.iter().sum();
-        let mut dropped = 0;
-        for size in &sizes {
-            if kept.len() - dropped <= KEPT_COUNT && total <= KEPT_BYTES {
+        };
+        let mut first = kept.len();
+        for code in kept.iter().rev().take(KEPT_COUNT - 1) {
+            let Some(rest) = remaining.checked_sub(code.bytes()) else {
                 break;
-            }
-            total -= size;
-            dropped += 1;
+            };
+            remaining = rest;
+            first -= 1;
         }
-        kept.drain(..dropped);
+        kept.drain(..first);
+        kept.push(self.clone());
     }
 }
 

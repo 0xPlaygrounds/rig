@@ -1,40 +1,25 @@
-//! Typesafe's unary evaluation operation, using Rig's shared HTTP driver.
+//! TypeSafe's `POST /v1/systemone` wire implementing [`Wire<Op = Decide>`].
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use rig_core::client::{EnvError, env};
+use rig_core::decision::{
+    Answer, ChoiceValue, Decide, DecisionInput, DecisionRequest, DecisionResponse, Question,
+    validate_question,
+};
 use rig_core::driver::Model;
-use rig_core::error::EncodeError;
+use rig_core::error::{EncodeError, ProviderError, ResponseFault};
 use rig_core::http_client::{DynHttpClient, HttpClientExt};
-use rig_core::operation::Whole;
 use rig_core::providers::openrouter::extension::ProviderPreferences;
 use rig_core::wire::{
-    Body, Call, Descriptor, Encoded, Framing, Free, Json, Mode, Operation, Secret, Wire,
+    Body, Decoder, Descriptor, Encoded, Flow, Framing, Mode, Out, Reader, Secret, Wire, WireEvent,
+    WireFrame,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
-use crate::types::{Request, Response};
-
-/// A batch of independent questions about one state.
-pub struct Evaluation;
-
-impl Operation for Evaluation {
-    type Request = Request;
-    // No events: the reply's end is the response.
-    type Event = std::convert::Infallible;
-    type End = Response;
-    type Response = Response;
-    type Fold = Whole<Self>;
-    type Emit = Free;
-
-    /// The transport request id and the reply document reach the response.
-    fn fold(_request: &Request, _call: &mut Call<'_>) -> Whole<Self> {
-        Whole::<Self>::stamping(|response, reply| {
-            response
-                .provider_request_id
-                .clone_from(&reply.provider_request_id);
-            response.raw.clone_from(&reply.raw);
-        })
-    }
-}
+use crate::types;
 
 /// The settings of Jev's `POST /v1/systemone` endpoint, which are also its
 /// wire. [`connect`](Self::connect) puts them on a transport as a [`Jev`]
@@ -151,37 +136,92 @@ impl Jev {
     }
 }
 
+/// Decoder for TypeSafe Jev `POST /v1/systemone` JSON replies.
+#[derive(Default)]
+pub struct JevDecoder;
+
+impl Decoder<Decide> for JevDecoder {
+    type Event = Vec<u8>;
+
+    fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
+        WireEvent::Known(frame.into_bytes())
+    }
+
+    fn decode(&mut self, event: Self::Event, out: Out<'_, Decide>) -> Result<Flow, ProviderError> {
+        let reply: types::Reply =
+            serde_json::from_slice(&event).map_err(scrubbed_jev_json_error)?;
+        let response = DecisionResponse {
+            answers: reply
+                .answers
+                .into_iter()
+                .map(convert_answer)
+                .collect::<Result<_, _>>()?,
+            model: Some(reply.model),
+            usage: reply.usage,
+            extra: reply.extra,
+            provider_request_id: None,
+        };
+        Ok(out.end_json(event, response))
+    }
+}
+
 impl Wire for JevConfig {
-    type Op = Evaluation;
+    type Op = Decide;
     type Payload = Encoded;
-    type Frame = rig_core::wire::WireFrame;
-    type Event = (Response, serde_json::Value);
-    // One JSON document in, the reply's end out, the document kept as `raw`.
-    type Decoder<'id> = Json;
-    type Reassembler = rig_core::wire::document::Unreassembled;
+    type Frame = WireFrame;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("typesafeai").model(self.model.as_str())
     }
-    fn encode(&self, request: Request, _mode: Mode) -> Result<Encoded, EncodeError> {
+
+    fn encode(&self, request: DecisionRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
         if self.token.is_empty() || self.model.trim().is_empty() {
             return Err(EncodeError::request(
                 "credential and model must be nonempty",
             ));
         }
-        #[derive(Serialize)]
-        struct Payload<'a> {
-            model: &'a str,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            provider: Option<&'a ProviderPreferences>,
-            #[serde(flatten)]
-            request: Request,
+        if request.questions.is_empty() {
+            return Err(EncodeError::request("at least one question is required"));
         }
-        let body = Payload {
-            model: &self.model,
-            provider: self.provider.as_ref(),
-            request,
+        let state = match request.input {
+            DecisionInput::Text(text) => Value::String(text),
+            DecisionInput::Value(Value::Null) => {
+                return Err(EncodeError::request("evaluation state cannot be null"));
+            }
+            DecisionInput::Value(value) => value,
+            DecisionInput::Messages(_) => {
+                return Err(EncodeError::request(
+                    "Jev does not support multimodal message inputs",
+                ));
+            }
         };
+        let mut questions = BTreeMap::new();
+        for question in request.questions {
+            let (id, question) = convert_question(question)?;
+            if questions.insert(id, question).is_some() {
+                return Err(EncodeError::request(
+                    "question IDs must be nonempty and unique",
+                ));
+            }
+        }
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), Value::String(self.model.clone()));
+        if let Some(provider) = &self.provider {
+            body.insert("provider".into(), serde_json::to_value(provider)?);
+        }
+        body.insert("state".into(), state);
+        body.insert("questions".into(), serde_json::to_value(questions)?);
+        if let Some(extra) = request.extra {
+            let Value::Object(extra) = extra else {
+                return Err(EncodeError::request("Jev extra must be a JSON object"));
+            };
+            if extra.contains_key("questions") {
+                return Err(EncodeError::request(
+                    "Jev extra must not override questions",
+                ));
+            }
+            rig_core::json_utils::deep_merge(&mut body, extra);
+        }
         let mut authorization =
             http::HeaderValue::from_str(&format!("Bearer {}", self.token.expose()))
                 .map_err(EncodeError::request)?;
@@ -194,7 +234,190 @@ impl Wire for JevConfig {
             .with_request_id_header(Some("x-typesafe-request-id")))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        Json
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(JevDecoder)
+    }
+}
+
+/// The wire form of a valid question, and the name it goes under.
+fn convert_question(question: Question) -> Result<(String, types::Question), EncodeError> {
+    validate_question(&question).map_err(EncodeError::request)?;
+    let id = question.name().map(str::to_owned);
+    let id =
+        id.ok_or_else(|| EncodeError::request("Jev requires every question to have a name"))?;
+    let question = match question {
+        Question::Predicate {
+            instructions,
+            criteria,
+            ..
+        } => types::Question::Noul {
+            instructions,
+            criteria,
+        },
+        Question::Choice {
+            instructions,
+            choices,
+            ..
+        } => {
+            let mut criteria = BTreeMap::new();
+            for option in choices {
+                if criteria
+                    .insert(option.value.wire_key(), option.description)
+                    .is_some()
+                {
+                    return Err(EncodeError::request(
+                        "Jev choice wire labels must be unique",
+                    ));
+                }
+            }
+            types::Question::Choice {
+                instructions,
+                criteria,
+            }
+        }
+        Question::Score {
+            instructions,
+            levels,
+            ..
+        } => {
+            let mut criteria = Vec::with_capacity(levels.len());
+            for (index, level) in (0_i64..).zip(levels) {
+                if index != level.value {
+                    return Err(EncodeError::request(
+                        "Jev score levels must be zero-based consecutive indices",
+                    ));
+                }
+                if level.label.is_some() {
+                    return Err(EncodeError::request(
+                        "Jev score levels take no label: use the description",
+                    ));
+                }
+                criteria.push(level.description.unwrap_or_else(|| Value::from(index)));
+            }
+            types::Question::Score {
+                instructions,
+                criteria,
+            }
+        }
+    };
+    Ok((id, question))
+}
+
+/// A reply whose parts do not make sense, alone or together.
+fn malformed(detail: impl Into<Cow<'static, str>>) -> ProviderError {
+    ResponseFault::Malformed.because(detail)
+}
+
+// Jev rounds weights independently. Use the same rounding decision for mass and mean.
+fn check_mass(probabilities: &BTreeMap<String, f64>) -> Result<(f64, bool), ProviderError> {
+    let mut rounded = true;
+    let mut total = 0.0_f64;
+    for value in probabilities.values() {
+        total += value;
+        let cents = value * 100.0;
+        rounded &= (cents - cents.round()).abs() <= 1e-9;
+    }
+    let tolerance = if rounded {
+        (probabilities.len() as f64 * 0.005).min(0.02) + 1e-12
+    } else {
+        1e-3
+    };
+    if (total - 1.0).abs() > tolerance {
+        return Err(malformed("probabilities do not sum to one"));
+    }
+    Ok((total, rounded))
+}
+
+fn scrubbed_jev_json_error(error: serde_json::Error) -> ProviderError {
+    let category = rig_core::json_utils::json_error_category(&error);
+    malformed(format!(
+        "jev decode error ({category} at line {} column {})",
+        error.line(),
+        error.column()
+    ))
+}
+
+fn convert_answer((id, answer): (String, types::Answer)) -> Result<Answer, ProviderError> {
+    if id.is_empty() {
+        return Err(malformed("empty Jev answer ID"));
+    }
+    let name = Some(id);
+    match answer {
+        types::Answer::Noul { noul } => Ok(Answer::Predicate {
+            name,
+            extra: Default::default(),
+            probability: noul,
+            distribution: None,
+        }),
+        types::Answer::Choice {
+            choice,
+            probabilities,
+            confidence,
+        } => {
+            check_mass(&probabilities)?;
+            let selected = probabilities.get(&choice).copied().ok_or_else(|| {
+                ResponseFault::Missing.because("selected choice has no probability")
+            })?;
+            let mut distribution = BTreeMap::new();
+            for (key, p) in probabilities {
+                if p > selected + 1e-6 {
+                    return Err(malformed("selected choice is not a maximum"));
+                }
+                distribution.insert(ChoiceValue::String(key), p);
+            }
+            Ok(Answer::Choice {
+                name,
+                extra: Default::default(),
+                choice: ChoiceValue::String(choice),
+                confidence: Some(confidence),
+                distribution: Some(distribution),
+            })
+        }
+        types::Answer::Score {
+            score,
+            probabilities,
+            mut legend,
+            confidence,
+        } => {
+            let invalid_levels =
+                || ResponseFault::Mismatch.because("score levels differ from the requested rubric");
+            let count = probabilities.len();
+            if count < 2 || legend.len() != count {
+                return Err(invalid_levels());
+            }
+            let (total, rounded) = check_mass(&probabilities)?;
+            let mut dist = BTreeMap::new();
+            let mut parsed_legend = BTreeMap::new();
+            let mut mean = 0.0_f64;
+            for (level, idx) in (0_i64..).zip(0..count) {
+                let key = idx.to_string();
+                let &p = probabilities.get(&key).ok_or_else(invalid_levels)?;
+                let desc = legend.remove(&key).ok_or_else(invalid_levels)?;
+                mean += idx as f64 * p;
+                dist.insert(level, p);
+                parsed_legend.insert(idx, desc);
+            }
+            mean /= total;
+            let weight_error = if rounded {
+                (0..count)
+                    .map(|idx| (idx as f64 - mean).abs() * 0.005)
+                    .sum::<f64>()
+            } else {
+                0.0
+            };
+            if (score - mean).abs() > weight_error + 0.005 + 1e-12 {
+                return Err(malformed(
+                    "score differs from the probability-weighted mean",
+                ));
+            }
+            Ok(Answer::Score {
+                name,
+                extra: Default::default(),
+                score,
+                confidence: Some(confidence),
+                distribution: Some(dist),
+                legend: Some(parsed_legend),
+            })
+        }
     }
 }

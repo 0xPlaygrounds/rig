@@ -7,10 +7,14 @@ use ratatui_core::style::{Modifier, Stylize};
 use ratatui_core::text::{Line, Span};
 use unicode_width::UnicodeWidthStr;
 
+use crate::code::untabbed;
 use crate::wrap::wrap;
 
 /// A cell: its lines (a `<br>` starts another), each its spans.
-pub(super) type Cell = Vec<Vec<Span<'static>>>;
+#[derive(Default)]
+pub(super) struct Cell {
+    pub(super) lines: Vec<Vec<Span<'static>>>,
+}
 
 /// A table being written: its rows of cells, the header's first.
 #[derive(Default)]
@@ -39,22 +43,15 @@ pub(super) fn lines(
     let natural: Vec<usize> = (0..columns)
         .map(|at| column(&rows, at).map(cell_width).max().unwrap_or(0))
         .collect();
-    let indent = Line::from(first.clone()).width();
+    let indent: usize = first.iter().map(Span::width).sum();
+    let room = width.unwrap_or(usize::MAX).saturating_sub(indent);
     let gaps = GAP.len() * columns.saturating_sub(1);
-    let room = width.map(|width| width.saturating_sub(indent + gaps));
-    let fitted = match room {
-        None => Some(natural.clone()),
-        Some(room) => fit(&rows, &natural, room),
-    };
     let mut prefixes = std::iter::once(first).chain(std::iter::repeat(rest));
-    match fitted {
-        Some(widths) => grid(&rows, header_rows, &widths, &mut prefixes),
-        None if rows.len() > header_rows => {
-            let room = width.unwrap_or(0).saturating_sub(indent);
-            records(&rows, header_rows, room, &mut prefixes)
-        }
+    match fit(&rows, &natural, room.saturating_sub(gaps)) {
+        Some(widths) => grid(rows, header_rows, &widths, &mut prefixes),
         // A header alone has no records: its cells at their own width.
-        None => grid(&rows, header_rows, &natural, &mut prefixes),
+        None if rows.len() <= header_rows => grid(rows, header_rows, &natural, &mut prefixes),
+        None => records(rows, header_rows, room, &mut prefixes),
     }
 }
 
@@ -63,15 +60,21 @@ fn column(rows: &[Vec<Cell>], at: usize) -> impl Iterator<Item = &Cell> {
     rows.iter().filter_map(move |row| row.get(at))
 }
 
-/// The widest of `cell`'s lines.
+/// The widest of `cell`'s lines, as drawn.
 fn cell_width(cell: &Cell) -> usize {
-    let line = |spans: &Vec<Span<'static>>| spans.iter().map(|span| span.content.width()).sum();
-    cell.iter().map(line).max().unwrap_or(0)
+    let width = |span: &Span<'static>| {
+        let mut parts = span.content.split('\t');
+        let first = parts.next().unwrap_or_default().width();
+        parts.fold(first, |width, part| width + 4 + part.width())
+    };
+    let line = |spans: &Vec<Span<'static>>| spans.iter().map(width).sum();
+    cell.lines.iter().map(line).max().unwrap_or(0)
 }
 
 /// The widest word of `cell`, at most [`LONGEST_WORD`].
 fn longest_word(cell: &Cell) -> usize {
     let words = cell
+        .lines
         .iter()
         .flatten()
         .flat_map(|span| span.content.split_whitespace());
@@ -82,63 +85,58 @@ fn longest_word(cell: &Cell) -> usize {
 /// fit, else each its least plus a share of the rest by how much more it
 /// wants; `None` when the least do not fit.
 fn fit(rows: &[Vec<Cell>], natural: &[usize], room: usize) -> Option<Vec<usize>> {
-    if natural.iter().sum::<usize>() <= room {
+    let total = natural.iter().sum::<usize>();
+    if total <= room {
         return Some(natural.to_vec());
     }
-    let least: Vec<usize> = (0..natural.len())
-        .map(|at| {
+    let mut widths: Vec<usize> = natural
+        .iter()
+        .enumerate()
+        .map(|(at, &wide)| {
             let word = column(rows, at).map(longest_word).max().unwrap_or(0);
-            let wide = natural.get(at).copied().unwrap_or(0);
             word.max(NARROWEST).min(wide)
         })
         .collect();
-    let spare = room.checked_sub(least.iter().sum())?;
-    let wants: Vec<usize> = natural.iter().zip(&least).map(|(n, l)| n - l).collect();
-    let wanted: usize = wants.iter().sum();
-    let mut widths: Vec<usize> = least
-        .iter()
-        .zip(&wants)
-        .map(|(least, wants)| least + (wants * spare).checked_div(wanted).unwrap_or(0))
-        .collect();
-    // What the shares rounded down goes a cell at a time to those wanting.
-    let mut left = room.saturating_sub(widths.iter().sum());
-    while left > 0 {
-        let mut grew = false;
-        for (width, natural) in widths.iter_mut().zip(natural) {
-            if left > 0 && *width < *natural {
-                *width += 1;
-                left -= 1;
-                grew = true;
-            }
-        }
-        if !grew {
-            break;
-        }
+    let minimum = widths.iter().sum::<usize>();
+    let spare = room.checked_sub(minimum)?;
+    let wanted = total - minimum;
+    for (width, &wide) in widths.iter_mut().zip(natural) {
+        // The product can pass `usize` on 32 bits. Natural exceeds room,
+        // and minimum fits in room, so the denominator is positive.
+        *width += ((wide - *width) as u128 * spare as u128 / wanted as u128) as usize;
     }
+    // What the shares rounded down, less than a cell each, goes a cell
+    // apiece to the first columns still wanting.
+    let left = room.saturating_sub(widths.iter().sum());
+    let wanting = widths.iter_mut().zip(natural).filter(|(w, n)| **w < **n);
+    wanting.take(left).for_each(|(width, _)| *width += 1);
     Some(widths)
 }
 
 /// `cell`'s lines wrapped to `width`.
-fn wrapped(cell: Option<&Cell>, width: usize) -> Vec<Line<'static>> {
-    let lines = cell.into_iter().flatten();
-    let rows = lines.flat_map(|spans| wrap(&Line::from(spans.clone()), width));
-    rows.map(|(row, _)| row).collect()
+fn wrapped(cell: Cell, width: usize) -> Vec<Line<'static>> {
+    cell.lines
+        .into_iter()
+        .flat_map(|spans| wrap(&Line::from(spans), width))
+        .map(|(row, _)| row)
+        .collect()
 }
 
 /// The rows in columns of `widths`, the header's bold and underlined, a
 /// blank line between the body's rows when any of them wrapped.
 fn grid(
-    rows: &[Vec<Cell>],
+    rows: Vec<Vec<Cell>>,
     header_rows: usize,
     widths: &[usize],
     prefixes: &mut impl Iterator<Item = Vec<Span<'static>>>,
 ) -> Vec<Line<'static>> {
-    let laid: Vec<Vec<Vec<Line<'static>>>> = rows
-        .iter()
-        .map(|row| {
-            let cells = widths.iter().enumerate();
-            cells
-                .map(|(at, width)| wrapped(row.get(at), *width))
+    let laid: Vec<Vec<_>> = rows
+        .into_iter()
+        .map(|mut row| {
+            row.resize_with(widths.len(), Cell::default);
+            row.into_iter()
+                .zip(widths)
+                .map(|(cell, &width)| wrapped(cell, width))
                 .collect()
         })
         .collect();
@@ -147,7 +145,7 @@ fn grid(
         .skip(header_rows)
         .any(|row| row.iter().any(|cell| cell.len() > 1));
     let mut lines = Vec::new();
-    for (index, row) in laid.into_iter().enumerate() {
+    for (index, mut row) in laid.into_iter().enumerate() {
         let header = index < header_rows;
         if tall && index > header_rows {
             lines.push(Line::default());
@@ -155,23 +153,22 @@ fn grid(
         let height = row.iter().map(Vec::len).max().unwrap_or(0).max(1);
         for at in 0..height {
             let mut spans = prefixes.next().unwrap_or_default();
-            for (column, (cell, width)) in row.iter().zip(widths).enumerate() {
+            for (column, (cell, width)) in row.iter_mut().zip(widths).enumerate() {
                 if column > 0 {
                     spans.push(Span::from(GAP));
                 }
-                let line = cell.get(at);
-                for span in line.into_iter().flat_map(|line| line.spans.iter()) {
-                    let mut span = span.clone();
-                    if header {
+                let mut line = cell.get_mut(at).map(std::mem::take).unwrap_or_default();
+                let used = line.width();
+                if header {
+                    for span in &mut line.spans {
                         span.style = span
                             .style
                             .add_modifier(Modifier::BOLD | Modifier::UNDERLINED);
                     }
-                    spans.push(span);
                 }
+                spans.append(&mut line.spans);
                 if column + 1 < widths.len() {
-                    let used = line.map_or(0, Line::width);
-                    spans.push(Span::from(" ".repeat(width.saturating_sub(used))));
+                    spans.push(Span::from(crate::wrap::spaces(width.saturating_sub(used))));
                 }
             }
             lines.push(Line::from(spans));
@@ -184,60 +181,53 @@ fn grid(
 /// them: each cell after its column's header in bold, or under it when
 /// the two do not fit side by side.
 fn records(
-    rows: &[Vec<Cell>],
+    rows: Vec<Vec<Cell>>,
     header_rows: usize,
     room: usize,
     prefixes: &mut impl Iterator<Item = Vec<Span<'static>>>,
 ) -> Vec<Line<'static>> {
-    let labels: Vec<String> = rows
-        .first()
-        .filter(|_| header_rows > 0)
-        .map(|header| {
-            let text = |cell: &Cell| {
-                let lines = cell.iter().map(|spans| {
-                    spans
-                        .iter()
-                        .map(|span| span.content.as_ref())
-                        .collect::<String>()
-                });
-                lines.collect::<Vec<_>>().join(" ")
-            };
-            header.iter().map(text).collect()
-        })
-        .unwrap_or_default();
+    let header = rows.first().filter(|_| header_rows > 0);
+    let mut labels = Vec::new();
+    for cell in header.into_iter().flatten() {
+        let mut text = String::new();
+        for (at, spans) in cell.lines.iter().enumerate() {
+            if at != 0 {
+                text.push(' ');
+            }
+            text.extend(spans.iter().map(|span| &*span.content));
+        }
+        if text.contains('\t') {
+            text = untabbed(&text);
+        }
+        labels.push(text);
+    }
     let label_width = labels.iter().map(|label| label.width()).max().unwrap_or(0);
     let beside = label_width + 2 + 2 * NARROWEST <= room;
+    let indent = if beside { label_width + 2 } else { 2 };
+    let width = room.saturating_sub(indent).max(1);
     let mut lines = Vec::new();
-    for (index, row) in rows.iter().skip(header_rows).enumerate() {
+    for (index, row) in rows.into_iter().skip(header_rows).enumerate() {
         if index > 0 {
             lines.push(Line::default());
         }
-        for (at, cell) in row.iter().enumerate() {
+        for (at, cell) in row.into_iter().enumerate() {
             let label = labels.get(at).cloned().unwrap_or_default();
             let mut spans = prefixes.next().unwrap_or_default();
+            let mut value = wrapped(cell, width).into_iter();
+            let pad = indent.saturating_sub(label.width());
+            spans.push(Span::from(label).bold());
             if beside {
-                let value = wrapped(Some(cell), room - label_width - 2);
-                let pad = " ".repeat(label_width - label.width() + 2);
-                spans.push(Span::from(label).bold());
-                spans.push(Span::from(pad));
-                let mut value = value.into_iter();
-                spans.extend(value.next().map(|line| line.spans).unwrap_or_default());
-                lines.push(Line::from(spans));
-                for line in value {
-                    let mut spans = prefixes.next().unwrap_or_default();
-                    spans.push(Span::from(" ".repeat(label_width + 2)));
+                spans.push(Span::from(crate::wrap::spaces(pad)));
+                if let Some(line) = value.next() {
                     spans.extend(line.spans);
-                    lines.push(Line::from(spans));
                 }
-            } else {
-                spans.push(Span::from(label).bold());
+            }
+            lines.push(Line::from(spans));
+            for line in value {
+                let mut spans = prefixes.next().unwrap_or_default();
+                spans.push(Span::from(crate::wrap::spaces(indent)));
+                spans.extend(line.spans);
                 lines.push(Line::from(spans));
-                for line in wrapped(Some(cell), room.saturating_sub(2).max(1)) {
-                    let mut spans = prefixes.next().unwrap_or_default();
-                    spans.push(Span::from("  "));
-                    spans.extend(line.spans);
-                    lines.push(Line::from(spans));
-                }
             }
         }
     }

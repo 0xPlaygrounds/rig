@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 
 use crate::completion::{ModelRef, ProviderCapabilities};
-use crate::effect::{EffectFamily, EffectKind, FamilyDescriptor, HandlerDescriptor, family};
+use crate::effect::{EffectFamily, EffectKind, FamilyDescriptor, HandlerDescriptor};
 use crate::error::{ErrorKind, ErrorReport};
 use crate::serve::{Dispatch, Reply, Serve};
 
@@ -38,8 +38,6 @@ impl MockRelay {
 }
 
 impl Serve for MockRelay {
-    type Family = family::Completion;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: crate::effect::model_key(self.label.as_str()),
@@ -62,12 +60,7 @@ impl Serve for MockRelay {
                 ),
             )));
         }
-        let turn = self
-            .turns
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .pop_front();
-        let Some(turn) = turn else {
+        let Some(turn) = crate::lock(&self.turns).pop_front() else {
             return Reply::Outcome(Err(ErrorReport::new(
                 ErrorKind::Provider,
                 "mock relay has no scripted turn",

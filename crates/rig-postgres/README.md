@@ -23,8 +23,8 @@ Add the companion crate to your `Cargo.toml`, along with the rig-core crate:
 
 ```toml
 [dependencies]
-rig-core = "0.46.0"
-rig-postgres = "0.46.0"
+rig-core = "0.47.0"
+rig-postgres = "0.47.0"
 ```
 
 You can also run `cargo add rig-core rig-postgres` to add the most recent versions of the dependencies to your project.
@@ -35,11 +35,14 @@ With the `memory` feature, `PostgresSessionStore` keeps
 [rig-memory](../rig-memory) sessions in PostgreSQL, so a conversation survives
 a restart and every worker connected to the database shares it. It is a
 rig-memory `AsyncStore`: use it with `load_async` and `save_async`, or give it
-to an agent with `AgentBuilder::memory`. It needs no extension.
+to an agent with `AgentBuilder::memory`. Use `store.session("my-session")?` to
+isolate a multi-agent session's logs and files in the same database. Existing
+unscoped keys are unchanged. Use `rig_memory::Replica` to attach the store to a
+rig-ecs world. It needs no extension.
 
 ```toml
 [dependencies]
-rig-postgres = { version = "0.46.0", features = ["memory"] }
+rig-postgres = { version = "0.47.0", features = ["memory"] }
 ```
 
 `PostgresSessionStore::open(pool)` makes three tables in the connection's
@@ -51,10 +54,30 @@ made, for example by opening the store once as the owner. To keep apart the
 sessions of several applications in one database, give each its own schema
 first on the connection's `search_path`. A log is a head row holding its
 length plus one chunk per append, so a save writes only the turn it adds. Each
-write is one transaction whose first statement moves the length only if it is
+pool-backed append is a transaction that moves the length only if it is
 still what the writer read: of two workers that save a session at once, one
 saves and the other gets `SessionError::Changed` and loads again. A crash
-leaves the whole write or none of it.
+leaves the whole append or none of it.
+
+To persist a completed run alongside its conversation, finish model and tool
+calls before starting a `READ COMMITTED` transaction in the same database
+and schema. Disable automatic saving. Update the host checkpoint conditionally
+on the expected revision, then stage the session (including blobs) with
+`save_in_tx`. Rig uses a savepoint and never commits the host transaction.
+
+```rust
+let mut tx = pool.begin().await?;
+// Host SQL must update exactly one runnable row or return an error.
+finish_if_current(&mut tx, run_id, revision, &run).await?;
+let saved = store.save_in_tx(&mut tx, "chat", &conversation).await?;
+tx.commit().await?;
+conversation = saved;
+```
+
+On error or cancellation, roll back the transaction and discard any staged
+conversation. The original retains its pending changes. If commit was
+interrupted, check the persisted revision before retrying. Stronger isolation
+can produce a serialization failure rather than `SessionError::Changed`.
 
 ```sh
 export DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres

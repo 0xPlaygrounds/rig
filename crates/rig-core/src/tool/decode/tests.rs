@@ -94,12 +94,12 @@ fn a_fraction_a_negative_unsigned_and_an_overflow_are_refused_not_rounded() {
 
 #[test]
 fn a_whole_number_is_one_a_64_bit_integer_holds() {
-    let number = |value: Value| value.as_number().and_then(whole);
-    assert_eq!(number(json!(30.0)), Some(Whole::Unsigned(30)));
-    assert_eq!(number(json!(-0.0)), Some(Whole::Unsigned(0)));
-    assert_eq!(number(json!(-2.0)), Some(Whole::Signed(-2)));
-    assert_eq!(number(json!(u64::MAX)), Some(Whole::Unsigned(u64::MAX)));
-    assert_eq!(number(json!(i64::MIN)), Some(Whole::Signed(i64::MIN)));
+    let number = |value: Value| whole(value.as_number()?).ok();
+    assert_eq!(number(json!(30.0)), Some(30));
+    assert_eq!(number(json!(-0.0)), Some(0));
+    assert_eq!(number(json!(-2.0)), Some(-2));
+    assert_eq!(number(json!(u64::MAX)), Some(i128::from(u64::MAX)));
+    assert_eq!(number(json!(i64::MIN)), Some(i128::from(i64::MIN)));
     assert_eq!(number(json!(18_446_744_073_709_551_616.0)), None);
     assert_eq!(number(json!(-9_223_372_036_854_777_856.0)), None);
     assert_eq!(number(json!(1e30)), None);

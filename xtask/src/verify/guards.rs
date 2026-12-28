@@ -1,9 +1,10 @@
 //! The typed-options source guards, run by `verify --check source-guards`.
 //!
 //! `options-mapping` keeps every completion wire answering for every option:
-//! an `OptionFields` pattern names each field (no `..`, no `_` binding), an
-//! `OptionMap` literal has no `..base`, and no wire file builds or rewrites a
-//! request's options. `options-precedence` keeps the merge in
+//! a `match` on `SetOption` has no `_` or binding catch-all arm in any file
+//! under [`WIRE_ROOTS`], and no wire file builds or rewrites a request's
+//! options, or reads them outside a function from a `SetOption` to a
+//! `Mapping`. `options-precedence` keeps the merge in
 //! `request_params`: no wire file reads `additional_params` or
 //! `provider_options` as a field or through a pattern, sets a request's
 //! provider options, builds or opens request bytes but from
@@ -83,8 +84,10 @@ pub(super) const WIRE_ROOTS: &[&str] = &[
     "crates/rig-vertexai/src",
 ];
 
-/// Run both guards, and the `extras-off-decode-path` guard, over the
-/// workspace at `root`.
+/// What the guard says of a catch-all arm in a `match` on `SetOption`.
+const CATCH_ALL: &str = "a match on SetOption has a catch-all arm";
+
+/// Run the typed-options, extras and standalone type guards at `root`.
 pub(crate) fn check(root: &Path) -> Result<(), String> {
     let mut findings = Vec::new();
     for file in COMPLETION_WIRE_FILES {
@@ -108,6 +111,7 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
             }
             let source =
                 std::fs::read_to_string(&path).map_err(|error| format!("{relative}: {error}"))?;
+            findings.extend(catch_all_arms(&relative, &source)?);
             if holds_a_completion_wire(&source)? {
                 findings.push(format!(
                     "options-mapping: {relative}: holds a completion `Wire` or a `ReplayTarget` \
@@ -117,11 +121,63 @@ pub(crate) fn check(root: &Path) -> Result<(), String> {
         }
     }
     findings.extend(super::extras::check(root)?);
+    let files = super::execute::git_paths(
+        root,
+        &[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "*.rs",
+        ],
+    )
+    .map_err(|error| error.to_string())?;
+    for file in files {
+        let path = root.join(&file);
+        let source = match std::fs::read_to_string(path) {
+            Ok(source) => source,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("{file}: {error}")),
+        };
+        let aliases = standalone_types(&file, &source)
+            .map_err(|error| format!("{file}:{}: {error}", error.span().start().line))?;
+        findings.extend(aliases);
+    }
     if findings.is_empty() {
         Ok(())
     } else {
         Err(findings.join("\n"))
     }
+}
+
+/// Inspect source items, including local and cfg-gated ones. Associated
+/// types have separate syn nodes. Macro expansions are not source items.
+pub(super) fn standalone_types(file: &str, source: &str) -> syn::Result<Vec<String>> {
+    struct Aliases<'a> {
+        file: &'a str,
+        findings: Vec<String>,
+    }
+    impl<'ast> Visit<'ast> for Aliases<'_> {
+        fn visit_item_type(&mut self, item: &'ast syn::ItemType) {
+            let name = &item.ident;
+            let line = name.span().start().line;
+            self.findings.push(format!(
+                "standalone-type: {}:{line}: use the underlying type instead of `{name}`",
+                self.file
+            ));
+            visit::visit_item_type(self, item);
+        }
+    }
+    if source.starts_with("// @generated") {
+        return Ok(Vec::new());
+    }
+    let mut aliases = Aliases {
+        file,
+        findings: Vec::new(),
+    };
+    aliases.visit_file(&syn::parse_file(source)?);
+    Ok(aliases.findings)
 }
 
 pub(super) fn is_test_file(relative: &str) -> bool {
@@ -166,6 +222,14 @@ impl<'ast> Visit<'ast> for WireFinder {
             _ => {}
         }
     }
+}
+
+/// The findings in `source` that hold for a file no wire list names: a
+/// shared answer, such as a refusal, matches `SetOption` whole too.
+pub(super) fn catch_all_arms(file: &str, source: &str) -> Result<Vec<String>, String> {
+    let mut findings = offenders(file, source)?;
+    findings.retain(|finding| finding.ends_with(CATCH_ALL));
+    Ok(findings)
 }
 
 /// Every finding of both guards in `source`, the file at `file`.
@@ -283,10 +347,15 @@ fn last(path: &syn::Path) -> Option<String> {
 /// What one function in the guarded file has done so far.
 #[derive(Default)]
 struct Function {
-    /// Whether it destructures `OptionFields`.
-    destructures_fields: bool,
-    /// The lines it calls `options::param` on.
-    param_calls: Vec<usize>,
+    /// Whether it takes a `SetOption` and returns a `Mapping`, so its answer
+    /// may depend on the request's other options.
+    maps_option: bool,
+    /// Whether it names `SetOption`, so it must not read a raw key.
+    names_option: bool,
+    /// The lines it reads a request's `options` at.
+    option_reads: Vec<usize>,
+    /// The lines and names of pre-encode parameter readers it calls.
+    param_calls: Vec<(usize, &'static str)>,
     /// Its parameters typed `CompletionRequest` or a reference to one.
     request_bindings: Vec<String>,
 }
@@ -366,6 +435,14 @@ impl Guard<'_> {
             || self.segments_end_with(segments, &["Body", "Multipart"])
     }
 
+    /// Whether `path` names `SetOption` or one of its variants.
+    fn names_set_option(&self, path: &syn::Path) -> bool {
+        let segments = (path.segments.iter())
+            .map(|segment| segment.ident.to_string())
+            .collect();
+        (self.candidates(segments).iter().flatten()).any(|segment| segment == "SetOption")
+    }
+
     /// Whether `ty` is a path that resolves to `Body` itself.
     fn is_body(&self, ty: &syn::Type) -> bool {
         matches!(ty, syn::Type::Path(path) if self.ends_with(&path.path, &["Body"]))
@@ -404,50 +481,64 @@ impl Guard<'_> {
         });
     }
 
+    fn enter_signature(&mut self, sig: &syn::Signature) {
+        self.enter_function(sig.inputs.iter().filter_map(typed_input));
+        let is = |ty: &syn::Type, name: &str| match ty {
+            syn::Type::Path(path) => self.ends_with(&path.path, &[name]),
+            _ => false,
+        };
+        let takes_option = sig.inputs.iter().any(|input| match input {
+            syn::FnArg::Typed(typed) => is(&typed.ty, "SetOption"),
+            syn::FnArg::Receiver(_) => false,
+        });
+        let maps_option = match &sig.output {
+            syn::ReturnType::Type(_, ty) => takes_option && is(ty, "Mapping"),
+            syn::ReturnType::Default => false,
+        };
+        if let Some(function) = self.function.last_mut() {
+            function.maps_option = maps_option;
+        }
+    }
+
     fn leave_function(&mut self) {
-        if let Some(function) = self.function.pop()
-            && function.destructures_fields
-        {
-            for line in function.param_calls {
+        let Some(function) = self.function.pop() else {
+            return;
+        };
+        if function.names_option {
+            for (line, reader) in function.param_calls {
                 self.findings.push(format!(
-                    "options-mapping: {}:{line}: `options::param` in a function that maps \
-                     `OptionFields`: a mapping cannot defer to a raw key",
+                    "options-mapping: {}:{line}: `options::{reader}` in a function that maps a \
+                     `SetOption`: a mapping cannot defer to a raw key",
+                    self.file
+                ));
+            }
+        }
+        if !function.maps_option {
+            for line in function.option_reads {
+                self.findings.push(format!(
+                    "options-mapping: {}:{line}: reads a request's options outside a function \
+                     from a `SetOption` to a `Mapping`",
                     self.file
                 ));
             }
         }
     }
+}
 
-    fn check_fields_pattern(&mut self, pattern: &syn::PatStruct) {
-        let resolved = self.resolve(&pattern.path);
-        if resolved.last().map(String::as_str) != Some("OptionFields") {
-            return;
-        }
-        if let Some(function) = self.function.last_mut() {
-            function.destructures_fields = true;
-        }
-        if pattern.rest.is_some() {
-            self.report(
-                "options-mapping",
-                pattern.span(),
-                "an OptionFields pattern uses '..'",
-            );
-        }
-        for field in &pattern.fields {
-            match &*field.pat {
-                syn::Pat::Wild(_) => self.report(
-                    "options-mapping",
-                    field.span(),
-                    "an OptionFields pattern binds a field to '_'",
-                ),
-                syn::Pat::Ident(ident) if ident.ident.to_string().starts_with('_') => self.report(
-                    "options-mapping",
-                    field.span(),
-                    "an OptionFields pattern binds a field to a '_'-prefixed name",
-                ),
-                _ => {}
+/// The alternatives of `pattern`, read through `|`, `(..)` and `name @ ..`.
+fn pattern_alternatives<'p>(pattern: &'p syn::Pat, into: &mut Vec<&'p syn::Pat>) {
+    match pattern {
+        syn::Pat::Or(or) => {
+            for case in &or.cases {
+                pattern_alternatives(case, into);
             }
         }
+        syn::Pat::Paren(paren) => pattern_alternatives(&paren.pat, into),
+        syn::Pat::Ident(syn::PatIdent {
+            subpat: Some((_, pattern)),
+            ..
+        }) => pattern_alternatives(pattern, into),
+        pattern => into.push(pattern),
     }
 }
 
@@ -476,19 +567,54 @@ impl<'ast> Visit<'ast> for Guard<'_> {
         if is_cfg_test(&item.attrs) {
             return;
         }
-        self.enter_function(item.sig.inputs.iter().filter_map(typed_input));
+        self.enter_signature(&item.sig);
         visit::visit_impl_item_fn(self, item);
         self.leave_function();
     }
 
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
-        self.enter_function(item.sig.inputs.iter().filter_map(typed_input));
+        self.enter_signature(&item.sig);
         visit::visit_item_fn(self, item);
         self.leave_function();
     }
 
+    fn visit_expr_closure(&mut self, closure: &'ast syn::ExprClosure) {
+        // A closure outside any function, such as a static `OptionPolicy`, is
+        // a mapping entry point of its own. One inside a function belongs to it.
+        let outermost = self.function.is_empty();
+        if outermost {
+            self.enter_function(closure.inputs.iter().filter_map(|input| match input {
+                syn::Pat::Type(typed) => typed_input(&syn::FnArg::Typed(typed.clone())),
+                _ => None,
+            }));
+        }
+        visit::visit_expr_closure(self, closure);
+        if outermost {
+            self.leave_function();
+        }
+    }
+
+    fn visit_expr_match(&mut self, expr: &'ast syn::ExprMatch) {
+        let mut alternatives = Vec::new();
+        for arm in &expr.arms {
+            pattern_alternatives(&arm.pat, &mut alternatives);
+        }
+        let on_set_option = alternatives.iter().any(|pattern| match pattern {
+            syn::Pat::TupleStruct(pattern) => self.names_set_option(&pattern.path),
+            syn::Pat::Struct(pattern) => self.names_set_option(&pattern.path),
+            _ => false,
+        });
+        if on_set_option {
+            for pattern in alternatives {
+                if matches!(pattern, syn::Pat::Wild(_) | syn::Pat::Ident(_)) {
+                    self.report("options-mapping", pattern.span(), CATCH_ALL);
+                }
+            }
+        }
+        visit::visit_expr_match(self, expr);
+    }
+
     fn visit_pat_struct(&mut self, pattern: &'ast syn::PatStruct) {
-        self.check_fields_pattern(pattern);
         // A pattern has no receiver: the struct's type name, in snake case,
         // stands for it in the allowlist.
         let receiver = last(&pattern.path)
@@ -511,18 +637,15 @@ impl<'ast> Visit<'ast> for Guard<'_> {
 
     fn visit_expr_struct(&mut self, expr: &'ast syn::ExprStruct) {
         let resolved = self.resolve(&expr.path);
-        match resolved.last().map(String::as_str) {
-            Some("OptionMap") if expr.rest.is_some() => self.report(
-                "options-mapping",
-                expr.span(),
-                "an OptionMap literal takes its fields from '..'",
-            ),
-            Some("CompletionRequest") => self.report(
+        if resolved
+            .last()
+            .is_some_and(|name| name == "CompletionRequest")
+        {
+            self.report(
                 "options-mapping",
                 expr.span(),
                 "builds a CompletionRequest, whose options the wire would choose",
-            ),
-            _ => {}
+            );
         }
         visit::visit_expr_struct(self, expr);
     }
@@ -536,11 +659,14 @@ impl<'ast> Visit<'ast> for Guard<'_> {
                     "builds a CompletionRequest, whose options the wire would choose",
                 );
             }
-            if self.ends_with(&func.path, &["options", "param"]) {
-                let line = call.span().start().line;
-                if let Some(function) = self.function.last_mut() {
-                    function.param_calls.push(line);
-                }
+            if let Some(reader) = ["param", "any_param"]
+                .into_iter()
+                .find(|name| self.ends_with(&func.path, &["options", name]))
+                && let Some(function) = self.function.last_mut()
+            {
+                function
+                    .param_calls
+                    .push((call.span().start().line, reader));
             }
             let serializes = ["to_value", "to_vec", "to_string"]
                 .iter()
@@ -575,6 +701,11 @@ impl<'ast> Visit<'ast> for Guard<'_> {
             .iter()
             .map(|segment| segment.ident.to_string())
             .collect();
+        if self.names_set_option(path)
+            && let Some(function) = self.function.last_mut()
+        {
+            function.names_option = true;
+        }
         if self.names_a_body_constructor(segments) {
             self.report(
                 "options-precedence",
@@ -711,12 +842,10 @@ impl<'ast> Visit<'ast> for Guard<'_> {
                 let receiver = field.base.to_token_stream().to_string().replace(' ', "");
                 self.check_additional_params(&receiver, field.span());
             }
-            if name == "options" {
-                self.report(
-                    "options-mapping",
-                    field.span(),
-                    "reads a request's options outside OptionFields",
-                );
+            if name == "options"
+                && let Some(function) = self.function.last_mut()
+            {
+                function.option_reads.push(field.span().start().line);
             }
             if name == "provider_options" {
                 self.report(

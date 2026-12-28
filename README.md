@@ -1,104 +1,85 @@
 <p align="center">
 <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="img/rig-rebranded-logo-white.svg">
-    <source media="(prefers-color-scheme: light)" srcset="img/rig-rebranded-logo-black.svg">
-    <img src="img/rig-rebranded-logo-white.svg" style="width: 40%; height: 40%;" alt="Rig logo">
+  <source media="(prefers-color-scheme: dark) and (prefers-reduced-motion: reduce)" srcset="img/pixel-logo/blade-zoom-dark-still.webp">
+  <source media="(prefers-color-scheme: light) and (prefers-reduced-motion: reduce)" srcset="img/pixel-logo/blade-zoom-light-still.webp">
+  <source media="(prefers-color-scheme: dark)" srcset="img/pixel-logo/blade-zoom-dark.webp">
+  <source media="(prefers-color-scheme: light)" srcset="img/pixel-logo/blade-zoom-light.webp">
+  <img src="img/pixel-logo/blade-zoom-dark.webp" width="288" height="120" alt="Rig logo">
 </picture>
-<br>
-<br>
-<a href="https://rig.rs/docs"><img src="https://img.shields.io/badge/📖 docs-rig.rs-dca282.svg" /></a> &nbsp;
-<a href="https://docs.rs/rig/latest/rig/"><img src="https://img.shields.io/badge/docs-API Reference-dca282.svg" /></a> &nbsp;
-<a href="https://crates.io/crates/rig"><img src="https://img.shields.io/crates/v/rig.svg?color=dca282" /></a>
-&nbsp;
-<a href="https://crates.io/crates/rig"><img src="https://img.shields.io/crates/d/rig-core.svg?color=dca282" /></a>
-&nbsp;
-<a href="LICENSE"><img src="https://img.shields.io/crates/l/rig.svg?color=dca282" /></a>
-</br>
-<a href="https://discord.gg/playgrounds"><img src="https://img.shields.io/discord/511303648119226382?color=%236d82cc&label=Discord&logo=discord&logoColor=white" /></a>
-&nbsp;
-<a href=""><img src="https://img.shields.io/badge/built_with-Rust-dca282.svg?logo=rust" /></a>
-&nbsp;
-<a href="https://github.com/0xPlaygrounds/rig"><img src="https://img.shields.io/github/stars/0xPlaygrounds/rig?style=social" alt="stars - rig" /></a>
-<br>
-
-<br>
 </p>
-&nbsp;
 
+<p align="center">
+  Rig is a harness: a Rust library for writing AI agents, and a coding agent built on top of it.
+</p>
 
-<div align="center">
+<p align="center">
+  <a href="https://crates.io/crates/rig"><img src="https://img.shields.io/crates/v/rig.svg" alt="crates.io"></a>
+  <a href="https://crates.io/crates/rig"><img src="https://img.shields.io/crates/d/rig-core.svg?label=downloads" alt="rig-core downloads"></a>
+  <a href="https://docs.rs/rig"><img src="https://img.shields.io/docsrs/rig" alt="docs.rs"></a>
+  <a href="https://discord.gg/playgrounds"><img src="https://img.shields.io/discord/511303648119226382?label=Discord" alt="Discord"></a>
+  <a href="https://ryzome.ai"><img src="img/ryzome-badge.svg" alt="Ryzome"></a>
+</p>
 
-[📑 Docs](https://rig.rs/docs)
-<span>&nbsp;&nbsp;•&nbsp;&nbsp;</span>
-[🌐 Website](https://rig.rs)
-<span>&nbsp;&nbsp;•&nbsp;&nbsp;</span>
-[🤝 Contribute](https://github.com/0xPlaygrounds/rig/issues/new)
-<span>&nbsp;&nbsp;•&nbsp;&nbsp;</span>
-[✍🏽 Blogs](https://rig.rs/docs/guides)
-<span>&nbsp;&nbsp;•&nbsp;&nbsp;</span>
-<a href="https://ryzome.ai"><img src="img/ryzome-bg.png" height="32" align="absmiddle" alt="Ryzome" /></a>
-
-</div>
-
-Rig is a Rust library for building LLM applications, and `rig`, a terminal
-coding agent built on it that you extend with Bevy plugins.
+<p align="center">
+  <a href="https://rig.rs/docs">Guides</a> ·
+  <a href="https://docs.rs/rig">API reference</a> ·
+  <a href="https://github.com/0xPlaygrounds/rig/blob/main/examples/README.md">Examples</a> ·
+  <a href="https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md">Agent guide</a> ·
+  <a href="https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md">Plugin guide</a>
+</p>
 
 ## The coding agent
 
-`rig-cli` is not on crates.io yet. Until the next release, install the last
-release, 0.46.0, whose `rig` crate carries the launcher:
+A terminal coding agent you can take apart. Its tools, commands, sessions,
+sign-in and terminal view are each a Bevy plugin, so any of them can be
+turned off, replaced or added to. Change one, and `/reload` rebuilds the
+agent around you while the session carries on.
 
 ```bash
 cargo install rig
+rig
 ```
 
-This README describes `main`. 0.46.0 keeps its plugin list in
-`plugins.toml`, and [its guide](https://github.com/0xPlaygrounds/rig/blob/v0.46.0/docs/agent.md)
-is on its tag. Or install `main` from a checkout (`--force` replaces a `rig` installed by
-another crate):
+It runs on Linux and macOS with Rust 1.97.1 or newer.
+
+- `/plugins` lists the plugins and turns each one on or off.
+- `rig plugin enable rig_tui::WindowPlugin` lets you open the
+  same view with `rig --window`. With it enabled, bare `rig` in a desktop
+  terminal opens a window too. Use `rig --terminal` to stay in the terminal.
+- `/help` lists every command.
+- In the terminal, drag to copy text. Double-click a word, path or URL,
+  triple-click a logical line, or click four times to copy a transcript block.
+- `rig -p "fix the failing test"` answers one prompt and exits. Add `--json`
+  to get the run as JSON lines.
+- `rig --json` stays running for a script or another agent to drive: one
+  request per line on stdin, one event per line on stdout, until stdin
+  closes. `rig help-agents` prints the whole protocol.
+- Optional [native subagents](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent/tools.md#subagents) work in the same
+  session. Assign each an existing worktree with `task`'s `cwd` and use
+  `/agents` to see what it is doing or send it a follow-up.
+
+The [agent guide](https://github.com/0xPlaygrounds/rig/blob/main/docs/agent.md) covers the rest, and the
+[plugin guide](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-harness/PLUGINS.md) shows how to write a plugin.
+
+Already paying for another coding agent? The optional
+[`rig-bridge`](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-bridge/README.md) plugin uses Claude Code, Codex, Grok
+Build, Antigravity, Muse or Copilot CLI as a model provider, with that
+program's own sign-in and no API key. Rig keeps the conversation and tools.
 
 ```bash
-git clone https://github.com/0xPlaygrounds/rig && cd rig
-cargo install --locked --force --path crates/rig-cli
+rig plugin enable rig_bridge::BridgePlugin
+rig --model claude-code/claude-opus-5-5
 ```
-
-Then:
-
-1. `rig` builds the agent, which takes several minutes the first time, and opens it.
-2. `/login` signs in with a ChatGPT plan or saves a provider's API key. Or
-   export a key, such as `OPENAI_API_KEY`, before starting `rig`.
-3. `/model` picks a model. A local Ollama or llama.cpp server is listed once
-   `OLLAMA_API_BASE_URL` or `LLAMACPP_API_BASE_URL` names it, or its key
-   variable is set.
-4. Type a prompt and press Enter. `/help` lists the commands.
-5. `rig -p "fix the failing test"` answers one prompt without the terminal view.
-
-`rig update` updates rig ([how](docs/agent.md#update)). The agent guide also says what is
-[per home and what is per project](docs/agent.md#what-is-per-home-and-what-is-per-project).
-
-- **Everything is a plugin.** The agent is a [Bevy](https://bevy.org) app; its
-  tools, commands, sessions, sign-in and terminal view are each a plugin, turned
-  on or off in `settings.toml`, so any of them can be removed, replaced or
-  added to.
-- **It rebuilds itself.** `/reload` rebuilds the agent with your plugin
-  crates and restarts it in the same session, and keeps the old build running
-  if the new one does not compile. `rig update` reinstalls rig with cargo;
-  `/update` does it from the agent and restarts on it. Both arrive with the
-  next release: 0.46.0 updates by installing again.
-- **Scriptable.** `rig -p --json` and `rig --json` drive it over pipes;
-  `rig help-agents` is the protocol.
-- **More when you want it.** Subagents are an optional plugin, and the tools
-  work on remote hosts over ssh or any command.
-
-The [agent guide](docs/agent.md) covers the keys, sessions, compaction,
-plugins and files, and the [plugin guide](crates/rig-harness/PLUGINS.md) shows
-how to write a tool, command or panel. The agent needs Rust 1.97.1 or newer
-and runs on Linux and macOS.
 
 ## The library
 
+Start with a model. Ask one question directly, keep a transcript with
+`model.chat()`, or grant a Rust function as a tool with `model.with_tool`.
+Switch providers by changing the model line.
+
 ```bash
 cargo add rig
+cargo add tokio --features macros,rt-multi-thread
 ```
 
 ```rust
@@ -106,103 +87,82 @@ use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
 
 #[tokio::main]
-async fn main() -> Result<(), anyhow::Error> {
-    // The client reads `OPENAI_API_KEY` and builds the models it serves.
-    let model = OpenAI::from_env()?.completion(openai::GPT_6_1_SOL);
-    let comedian = AgentBuilder::new(model)
-        .preamble("You are a comedian here to entertain the user using humour and jokes.")
-        .build();
-
-    let response = comedian.prompt("Entertain me!").await?;
-    println!("{}", response.output());
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let model = OpenAI::from_env()?.completion(openai::GPT_6_2_SOL);
+    let answer = model.ask("What is a fixed point?").await?;
+    println!("{}", answer.output);
     Ok(())
 }
 ```
 
-The example also needs tokio, with the `macros` and `rt-multi-thread` features
-that `#[tokio::main]` uses, and anyhow
-(`cargo add tokio --features macros,rt-multi-thread` and `cargo add anyhow`).
+For tools, allow the model a second call to use the result:
 
-- 20+ model providers and 10+ vector stores, each under one interface
-- Agents with tools, multi-turn streaming and typed hooks
-- Live tool output in streamed runs: a returned JSON array arrives one element at a time, any other output at once
-- Completion, embedding, transcription, audio and image generation
-- [GenAI semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/) for OpenTelemetry
-- Recording and replay of an agent's effects ([`rig-cassette`](crates/rig-cassette/README.md))
-- Browser WASM (`wasm32-unknown-unknown`) for the core and the agent runtime ([target support](crates/rig-agent/README.md#target-support))
+```rust
+use rig::prelude::*;
+use rig::providers::openai::{self, OpenAI};
+use rig::tool::ToolExecutionError;
 
-More in [`examples/`](examples), the [docs](https://rig.rs/docs) and the
-[API reference](https://docs.rs/rig/latest/rig/).
+/// Add two numbers.
+#[rig::rig_tool]
+fn add(x: i64, y: i64) -> Result<i64, ToolExecutionError> {
+    Ok(x + y)
+}
 
-## Crates
-
-The `rig` crate re-exports `rig-core`, and each companion crate behind a
-feature.
-
-| Crate | Feature | What it is |
-| --- | --- | --- |
-| [`rig-core`](crates/rig-core) | always | Provider-neutral messages, completion and embedding models, tool contracts, the conversation type, vector-store contracts, and the providers |
-| [`rig-agent`](crates/rig-agent) | `agent` (default) | The agent builder, prompting and streaming, hooks, the tool registry and the serializable `AgentRun` |
-| [`rig-memory`](crates/rig-memory) | `memory` | Windows, compaction, and saving, resuming and forking conversations |
-| [`rig-cassette`](crates/rig-cassette) | `cassette` | Effect logs: recording, replay and checkpoints |
-
-The coding agent's crates are not facade features. Depend on them directly.
-
-| Crate | What it is |
-| --- | --- |
-| [`rig-cli`](crates/rig-cli) | The `rig` launcher |
-| [`rig-tools`](crates/rig-tools) | Coding tools any rig agent can use: read, write, edit, search, shell |
-| [`rig-ecs`](crates/rig-ecs), [`rig-harness`](crates/rig-harness) | The agent kernel on Bevy's ECS, and the harness the coding agent's plugins build on |
-| [`rig-tui`](plugins/rig-tui), [`rig-basics`](plugins/rig-basics) | The terminal view, and the coding agent's default plugins |
-| [`rig-markdown`](crates/rig-markdown) | Markdown drawn as styled lines and word-wrapped to a width, shared by the terminal view and `rig -p` |
-| [`rig-fold`](plugins/rig-fold) | Off by default: folds finished tool calls in the terminal view, with a key that shows them whole |
-| [`rig-traffic`](plugins/rig-traffic) | Opt-in provider HTTP recording in the session store, using the cassette engine |
-| [`rig-mcp-client`](plugins/rig-mcp-client) | The coding agent's MCP client, off by default: MCP servers' tools, with an opt-in plugin that asks before a project's server starts |
-| [`rig-acp`](plugins/rig-acp) | `rig acp`, off by default: the coding agent for ACP clients (editors such as Zed) |
-
-### Integrations
-
-```toml
-rig = { version = "0.46.0", features = ["lancedb", "fastembed"] }
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Reads OPENAI_API_KEY.
+    let model = OpenAI::from_env()?.completion(openai::GPT_6_2_SOL);
+    let response = model.with_tool(Add)
+        .preamble("Use your tools to answer.")
+        .max_turns(2)
+        .prompt("What is 1234 + 4321?")
+        .await?;
+    println!("{response}");
+    Ok(())
+}
 ```
 
-| Integration | Crate | Feature | Module path |
-| --- | --- | --- | --- |
-| AWS Bedrock | [`rig-bedrock`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-bedrock) | `bedrock` | `rig::bedrock` |
-| AWS S3Vectors | [`rig-s3vectors`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-s3vectors) | `s3vectors` | `rig::s3vectors` |
-| Candle (local Llama/SmolLM2/Qwen3 tools, YOLOv8 pose) | [`rig-candle`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-candle) | `candle` | `rig::candle` |
-| Cloudflare Vectorize | [`rig-vectorize`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-vectorize) | `vectorize` | `rig::vectorize` |
-| FastEmbed | [`rig-fastembed`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-fastembed) | `fastembed` | `rig::fastembed` |
-| Google Gemini gRPC | [`rig-gemini-grpc`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-gemini-grpc) | `gemini-grpc` | `rig::gemini_grpc` |
-| Google Vertex AI | [`rig-vertexai`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-vertexai) | `vertexai` | `rig::vertexai` |
-| HelixDB | [`rig-helixdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-helixdb) | `helixdb` | `rig::helixdb` |
-| LanceDB | [`rig-lancedb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-lancedb) | `lancedb` | `rig::lancedb` |
-| Conversations over time | [`rig-memory`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-memory) | `memory` | `rig::memory` |
-| Milvus | [`rig-milvus`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-milvus) | `milvus` | `rig::milvus` |
-| MongoDB | [`rig-mongodb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-mongodb) | `mongodb` | `rig::mongodb` |
-| Neo4j | [`rig-neo4j`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-neo4j) | `neo4j` | `rig::neo4j` |
-| PostgreSQL (vector store; with `memory`, a session store) | [`rig-postgres`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-postgres) | `postgres` | `rig::postgres` |
-| Qdrant | [`rig-qdrant`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-qdrant) | `qdrant` | `rig::qdrant` |
-| ScyllaDB | [`rig-scylladb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-scylladb) | `scylladb` | `rig::scylladb` |
-| SQLite (vector store; with `memory`, a session store) | [`rig-sqlite`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-sqlite) | `sqlite` | `rig::sqlite` |
-| SurrealDB | [`rig-surrealdb`](https://github.com/0xPlaygrounds/rig/tree/main/crates/rig-surrealdb) | `surrealdb` | `rig::surrealdb` |
-| TypeSafe Jev (experimental judgments) | [`rig-typesafeai`](crates/rig-typesafeai) | `typesafeai` | `rig::typesafeai` |
+For Claude, import `rig::providers::anthropic::{self, Anthropic}` and the
+model line becomes
+`Anthropic::from_env()?.completion(anthropic::CLAUDE_SONNET_5_5)`. The agent
+and the tool stay as they are.
+
+- Prepare documents with `EmbeddingBatch::new(documents)?`. Extraction errors are local and send no requests. Use `batch.in_memory_index(model).await?` for a searchable index with automatic IDs or `batch.in_memory_index_with_id(model, |doc| doc.id.clone()).await?` for custom IDs. Both reuse the model for queries. For separate document and query models or another store, get the vectors with `batch.embed(model).await?`.
+- A dozen vector stores behind one interface. Pass `rig::vector_store::VectorSearchRequest::new("guide", 5)` to `top_n_ids` for the five nearest matches.
+- `.tool(...)` queues typed tools, runtime callbacks or existing registrations. The builder registers them at `.build()` or `.prompt(...)`. [`DynamicTool::typed`](https://github.com/0xPlaygrounds/rig/blob/main/examples/agent_with_tools/src/main.rs) derives the parameter schema from the callback argument.
+- Import `rig::ModelExt` for direct `model.ask(input).await?` and `model.extract::<T>(input).await?` without an agent. Use `model.instruct(system).prompt(input).await?` for one agent run or `model.instruct(system).build()` for reuse. Use `.prompt(input).stream()` for tool events and retry boundaries.
+- Use `model.drive(&mut run, &spec, &definitions).await?` for [externally answered tool calls](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-agent/README.md#the-run-protocol). A definition advertises work without granting the model a local executor. A call marked as cut off never gets an execution ticket, even when its arguments parse.
+- Use `model.chat()` or `builder.build_chat()` for [local chat](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-agent/README.md#local-chat) across text, typed and streamed prompts. Explicit history takes precedence over automatic memory.
+- Use `.max_turns(n)` on either the builder or a prompt. [Shared settings](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-agent/README.md#reusable-settings) let one policy configure either stage.
+- Agents with tools, streaming and typed hooks. `rig::tool::Review` lets a supervisor answer once before a deadline, even when the agent is paused.
+- Completion, embedding, transcription, audio and image models. Build media requests directly, for example `rig::image_generation::ImageGenerationRequest::new("A lake").width(512).height(512)`.
+- `Streamed::partial()` keeps the latest usage published to an interrupted completion stream. Uncommitted attempts stay private. `Streamed::finish_with_omitted_retry_delay` reports when the driver skipped a retry because its delay would reach or exceed the total deadline.
+- In live voice sessions, pass both `reply` and `call` from `LiveEvent::ToolCall` to `LiveControl::ToolResult`. `LiveEvent::ToolCallEnded` reports when the result is queued locally or the call closes without one.
+- OpenTelemetry GenAI conventions.
+- `rig-core` and `rig-agent` build for browser WASM.
+
+Integrations such as vector stores, local models and saved conversations are
+Cargo features, for example `cargo add rig --features memory,fastembed`.
+[docs.rs lists every feature](https://docs.rs/crate/rig/latest/features).
+For Qdrant and other vector stores, see [rig-vector-stores](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-vector-stores/README.md).
+For scoped SQLite or PostgreSQL sessions, see [rig-memory](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-memory/README.md)
+and the [rig-ecs persistence guide](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-ecs/README.md#rig-ecs).
+
+On native targets, `websocket` exposes `rig::tungstenite::TungsteniteClient`
+with rustls. `websocket-native-tls` adds native TLS alongside rustls. For
+websockets without reqwest or with native TLS alone, use
+[rig-http](https://github.com/0xPlaygrounds/rig/blob/main/crates/rig-http/README.md#native-websockets) directly.
 
 ## Community
 
-Projects built on Rig are listed in
-[awesome-rig](https://github.com/0xPlaygrounds/awesome-rig); open a pull
-request there to add yours. Questions and ideas are welcome on
-[Discord](https://discord.gg/playgrounds), and [CONTRIBUTING.md](CONTRIBUTING.md)
-says how to contribute. Rig is MIT licensed.
+Ask questions on [Discord](https://discord.gg/playgrounds).
+[CONTRIBUTING.md](https://github.com/0xPlaygrounds/rig/blob/main/CONTRIBUTING.md) says how to contribute, and
+[awesome-rig](https://github.com/0xPlaygrounds/awesome-rig) lists projects
+built on Rig.
 
-> [!WARNING]
-> Rig is pre-1.0. Releases contain breaking changes; each release's
-> [changelog](CHANGELOG.md) and [migration notes](MIGRATING.md) say what
-> changed and how to move.
+Rig is pre-1.0, so releases break APIs. The [changelog](https://github.com/0xPlaygrounds/rig/blob/main/CHANGELOG.md) and
+[migration notes](https://github.com/0xPlaygrounds/rig/blob/main/MIGRATING.md) say what changed. Rig is MIT licensed.
 
 <p align="center">
-<br>
-<br>
-<img src="img/built-by-playgrounds.svg" alt="Build by Playgrounds" width="30%">
+<a href="https://playgrounds.network/"><img src="img/built-by-playgrounds.svg" alt="Built by Playgrounds" width="30%"></a>
 </p>

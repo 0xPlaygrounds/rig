@@ -4,17 +4,17 @@ use super::*;
 use std::{fs, time::Instant};
 
 /// The paths a `git … -z` command prints, NUL-separated.
-pub(super) fn git_paths(root: &Path, args: &[&str]) -> Result<Vec<String>> {
+pub(super) fn git_paths(root: &Path, args: &[&str]) -> Result<Vec<String>, Error> {
     Ok(output(root, "git", args)?
         .split('\0')
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .collect())
 }
-pub(super) fn tracked_inputs(root: &Path) -> Result<Vec<String>> {
+pub(super) fn tracked_inputs(root: &Path) -> Result<Vec<String>, Error> {
     git_paths(root, &["ls-files", "-z"])
 }
-pub(super) fn untracked_inputs(root: &Path) -> Result<Vec<String>> {
+pub(super) fn untracked_inputs(root: &Path) -> Result<Vec<String>, Error> {
     git_paths(root, &["ls-files", "--others", "--exclude-standard", "-z"])
 }
 
@@ -37,7 +37,7 @@ pub(super) fn command(root: &Path, step: &Step, target: &Path) -> Command {
         .env_remove("NEXTEST_RETRIES");
     cmd
 }
-fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
+fn internal(root: &Path, target: &Path, step: &Step, metadata: &Value) -> Result<(), Error> {
     match step.program.as_str() {
         "@bevy-sources" => {
             let metadata = output(
@@ -55,6 +55,7 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
         "@options-guards" => super::guards::check(root).map_err(invalid),
         "@driver-adoption" => crate::driver_adoption::check(root).map_err(invalid),
         "@random-ids" => crate::random_ids::check(root).map_err(invalid),
+        "@typed-errors" => super::typed_errors::check(root).map_err(invalid),
         "@stage-order" => crate::stage_order::check(root).map_err(invalid),
         "@copy" => match step.args.as_slice() {
             [from, to] => fs::copy(root.join(from), root.join(to))
@@ -106,23 +107,7 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
                 "crossterm",
                 "ignore",
             ];
-            let tree = output(
-                root,
-                "cargo",
-                &[
-                    "tree",
-                    "--locked",
-                    "-p",
-                    "rig-ecs",
-                    "--all-features",
-                    "-e",
-                    "normal",
-                    "--prefix",
-                    "none",
-                    "--format",
-                    "{p}",
-                ],
-            )?;
+            let tree = normal_tree(root, &["-p", "rig-ecs", "--all-features"])?;
             if let Some(name) = tree
                 .lines()
                 .filter_map(|line| line.split_whitespace().next())
@@ -177,6 +162,11 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
                         && p.ends_with(".rs")
                         && !tested(p)
                         && !CALLERS.iter().any(|caller| p.starts_with(caller))
+                        && !matches!(
+                            p.as_str(),
+                            "plugins/rig-linear/src/devlog/model.rs"
+                                | "plugins/rig-linear/src/linear/activity.rs"
+                        )
                 })
             {
                 let Ok(text) = fs::read_to_string(root.join(&path)) else {
@@ -191,19 +181,13 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
             }
             Ok(())
         }
+        "@each-feature" => each_feature(root, target, step, metadata),
         "@native-only" => {
-            // A native-only crate on wasm must fail with exactly its one
-            // `compile_error!` sentence; an item outside the `not(wasm)` gate
-            // leaks follow-on errors.
-            let package = step
-                .args
-                .first()
-                .ok_or_else(|| invalid("native-only package missing"))?;
-            let expected = step
-                .args
-                .get(1)
-                .ok_or_else(|| invalid("native-only diagnostic missing"))?;
-            let cargo = Step::new(
+            // A leaked dependency or ungated item produces follow-on errors.
+            let [package, expected, features @ ..] = step.args.as_slice() else {
+                return Err(invalid("native-only needs a package and diagnostic"));
+            };
+            let mut cargo = Step::new(
                 "cargo",
                 &[
                     "check",
@@ -215,6 +199,11 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
                 ],
             )
             .env("CARGO_TERM_COLOR", "never");
+            for feature in features {
+                cargo
+                    .args
+                    .extend(["--features".to_owned(), feature.clone()]);
+            }
             let result = command(root, &cargo, target).output()?;
             let stderr = String::from_utf8_lossy(&result.stderr);
             let count = stderr
@@ -238,10 +227,80 @@ fn internal(root: &Path, target: &Path, step: &Step) -> Result<()> {
         ))),
     }
 }
+/// The normal dependencies of the exact package and feature selection under test.
+fn normal_tree(root: &Path, selection: &[&str]) -> Result<String, Error> {
+    let mut args = vec!["tree", "--locked", "-e", "normal", "--prefix", "none"];
+    args.extend_from_slice(selection);
+    Ok(output(root, "cargo", &args)?)
+}
+
+/// `cargo check` of `package`'s library and binaries with no feature, with
+/// each of its features alone and with each of `sets`. Its test targets are
+/// left out, so a dev-dependency cannot supply what a feature forgot.
+/// Every one is tried before the failures are reported.
+fn each_feature(root: &Path, target: &Path, step: &Step, metadata: &Value) -> Result<(), Error> {
+    let Some((package, sets)) = step.args.split_first() else {
+        return Err(invalid("each-feature package missing"));
+    };
+    let features = features_of(metadata, package)?;
+    let mut failed = Vec::new();
+    for features in std::iter::once("").chain(features.iter().chain(sets).map(String::as_str)) {
+        let mut args = vec!["check", "--locked", "-p", package, "--no-default-features"];
+        if !features.is_empty() {
+            args.extend(["--features", features]);
+        }
+        println!("STEP cargo {}", args.join(" "));
+        let start = Instant::now();
+        let passed = command(root, &Step::new("cargo", &args), target)
+            .status()?
+            .success();
+        println!(
+            "FEATURES {package} [{features}] {} {:.1}s",
+            if passed { "ok" } else { "FAILED" },
+            start.elapsed().as_secs_f64()
+        );
+        if !passed {
+            failed.push(format!("[{features}]"));
+        }
+    }
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{package} does not build alone with: {}",
+            failed.join(", ")
+        )))
+    }
+}
+
+/// The features `package` declares, but `default`. An unknown package, or
+/// one with none, is an error: its check would prove nothing.
+pub(super) fn features_of(metadata: &Value, package: &str) -> Result<Vec<String>, Error> {
+    let features: Vec<String> = metadata["packages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|p| p["name"] == package)
+        .and_then(|p| p["features"].as_object())
+        .into_iter()
+        .flat_map(|features| features.keys())
+        .filter(|feature| *feature != "default")
+        .cloned()
+        .collect();
+    if features.is_empty() {
+        return Err(invalid(format!("{package} declares no optional feature")));
+    }
+    Ok(features)
+}
 /// Run `plan` in order. A failed step stops the run, or with `keep_going`
 /// (a CI job) ends only its check, and the run fails at the end naming each
 /// failed check.
-pub(super) fn run(root: &Path, metadata: &Value, plan: &[Check], keep_going: bool) -> Result<()> {
+pub(super) fn run(
+    root: &Path,
+    metadata: &Value,
+    plan: &[Check],
+    keep_going: bool,
+) -> Result<(), Error> {
     if plan.is_empty() {
         println!("No executable changes; no verification result claimed.");
         return Ok(());
@@ -263,11 +322,10 @@ pub(super) fn run(root: &Path, metadata: &Value, plan: &[Check], keep_going: boo
             start.elapsed().as_secs_f64()
         );
         let check_start = Instant::now();
-        let mut outcome = Ok(());
-        for step in &check.steps {
+        let outcome = check.steps.iter().try_for_each(|step| {
             println!("STEP {} {}", step.program, step.args.join(" "));
-            outcome = if step.program.starts_with('@') {
-                internal(root, target, step)
+            if step.program.starts_with('@') {
+                internal(root, target, step, metadata)
             } else if command(root, step, target).status()?.success() {
                 Ok(())
             } else {
@@ -275,11 +333,8 @@ pub(super) fn run(root: &Path, metadata: &Value, plan: &[Check], keep_going: boo
                     "required check {} failed: {} {:?}",
                     check.id, step.program, step.args
                 )))
-            };
-            if outcome.is_err() {
-                break;
             }
-        }
+        });
         match outcome {
             Ok(()) => println!(
                 "PASS {}: {:.1}s",

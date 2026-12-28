@@ -1,21 +1,10 @@
 //! Cassette-backed OpenRouter long-session and tool-contract regression tests.
-//!
-//! These scenarios stress OpenRouter's OpenAI-compatible chat-completions path
-//! with multi-turn tool loops, streamed tool-call deltas, complex JSON tool
-//! arguments, explicit tool choice, long caller-owned chat history, and usage
-//! surfaced from routed upstream providers.
 
 use anyhow::Result;
-use rig::message::ToolChoice;
-use rig::tool::Tool;
-
-use crate::matrix::agent_tool_sessions::{ComplexSession, InspectManifest};
-use crate::support::{
-    assert_raw_stream_tool_call_arguments_are_objects, collect_raw_stream_observation,
-};
 
 use super::super::{TOOL_MODEL, support::with_openrouter_cassette_result};
-use rig::completion::CompletionRequest;
+use crate::matrix::agent_tool_sessions::ComplexSession;
+use crate::smoke_suites::run_raw_stream_complex_tool_call_deltas;
 
 pub(super) const SESSION_MODEL: &str = TOOL_MODEL;
 const SESSION_MAX_TOKENS: Option<u64> = None;
@@ -51,35 +40,12 @@ async fn raw_stream_complex_tool_call_deltas_have_object_arguments() -> Result<(
     with_openrouter_cassette_result(
         "agent_tool_sessions/raw_stream_complex_tool_call_deltas_have_object_arguments",
         |client| async move {
-            let model = client.completion(SESSION_MODEL);
-            let tool = InspectManifest::default();
-            let request = CompletionRequest::new(
-                    "Call inspect_manifest exactly once for project rig-openrouter with critical=true, retries=2, \
-                     steps [{name: plan, weight: 1}, {name: verify, weight: 2}], and note `streamed nested JSON`. \
-                     Do not write normal text before the tool call.",
-                )
-                .preamble("Use the requested tool call and no prose before it.")
-                .tool(rig::tool::tool_definition(&tool))
-                .tool_choice(ToolChoice::Required);
-
-            let observation = collect_raw_stream_observation(model.stream(request)?).await;
-
-            assert_raw_stream_tool_call_arguments_are_objects(
-                &observation,
-                &[InspectManifest::NAME],
-            );
-            let tool_call = observation
-                .tool_calls
-                .iter()
-                .find(|tool_call| tool_call.function.name == InspectManifest::NAME)
-                .ok_or_else(|| anyhow::anyhow!("raw stream should emit inspect_manifest"))?;
-            anyhow::ensure!(tool_call.function.arguments["project"] == "rig-openrouter");
-            anyhow::ensure!(tool_call.function.arguments["flags"]["critical"] == true);
-            anyhow::ensure!(
-                tool_call.function.arguments["steps"].as_array().map(Vec::len) == Some(2)
-            );
-
-            Ok(())
+            run_raw_stream_complex_tool_call_deltas(
+                client.completion(SESSION_MODEL),
+                "rig-openrouter",
+                |req| req,
+            )
+            .await
         },
     )
     .await

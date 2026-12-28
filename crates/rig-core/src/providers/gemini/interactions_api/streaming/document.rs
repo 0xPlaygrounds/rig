@@ -26,12 +26,12 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-use super::{InteractionsEvent, SseEvent};
+use super::{Arguments, InteractionsEvent, extends_text};
 use crate::json_utils::Lenient;
 use crate::operation::completion::merge;
-use crate::wire::document::{Reassemble, slot};
+use crate::wire::document::{Reassemble, list, object_or_null};
 
 /// The interaction resource a stream of Interactions events adds up to.
 ///
@@ -50,84 +50,50 @@ pub struct Interaction {
     document: Map<String, Value>,
     steps: BTreeMap<usize, Value>,
     /// The argument JSON each call step streamed so far.
-    arguments: BTreeMap<usize, String>,
-    whole: Option<Map<String, Value>>,
+    arguments: BTreeMap<usize, Arguments>,
+    whole: Option<Value>,
 }
 
 impl Interaction {
-    /// Set the resource fields `interaction` states.
-    fn fields(&mut self, interaction: Map<String, Value>) {
-        for (key, value) in interaction {
-            if key == "steps" && value.as_array().is_none_or(Vec::is_empty) {
-                continue;
-            }
-            if !value.is_null() || !self.document.contains_key(&key) {
-                self.document.insert(key, value);
-            }
-        }
-    }
-
-    /// The step at `index`, opened as the kind `delta` implies when no
-    /// `step.start` stated it.
-    fn step(&mut self, index: usize, delta: &str) -> &mut Value {
-        self.steps.entry(index).or_insert_with(|| {
-            let kind = match delta {
-                "text" | "text_annotation_delta" | "image" | "audio" | "document" | "video" => {
-                    "model_output"
-                }
-                "thought_summary" | "thought_signature" => "thought",
-                "arguments_delta" => "function_call",
-                other => other,
-            };
-            json!({ "type": kind })
-        })
-    }
-
     /// Apply one delta to the step at `index`.
     fn delta(&mut self, index: usize, delta: &Map<String, Value>) {
         let kind = delta
             .get("type")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let step = self.step(index, kind);
-        let own = step.str("type").unwrap_or_default().to_owned();
-        match (own.as_str(), kind) {
+        let step = self
+            .steps
+            .entry(index)
+            .or_insert_with(|| super::implied_step(kind));
+        match (step.str("type").unwrap_or_default(), kind) {
             ("model_output", _) => {
                 let Some(content) = list(step, "content") else {
                     return;
                 };
                 match content.last_mut() {
-                    Some(item)
-                        if matches!(kind, "text" | "text_annotation_delta")
-                            && item.str("type") == Some("text") =>
-                    {
+                    Some(item) if extends_text(item, kind) => {
                         merge(item, delta);
                     }
                     _ => content.push(Value::Object(delta.clone())),
                 }
             }
             ("thought", "thought_summary") => {
-                let content = delta.get("content").cloned().unwrap_or_default();
+                let content = delta.get("content").unwrap_or(&Value::Null);
                 let Some(summary) = list(step, "summary") else {
                     return;
                 };
-                match (summary.last_mut(), content.as_object()) {
-                    (Some(item), Some(fields))
-                        if item.str("type") == Some("text")
-                            && content.str("type") == Some("text") =>
-                    {
-                        merge(item, fields);
-                    }
-                    _ => summary.push(content),
+                if let Some(item) = summary.last_mut()
+                    && item.str("type") == Some("text")
+                    && content.str("type") == Some("text")
+                    && let Some(fields) = content.as_object()
+                {
+                    merge(item, fields);
+                } else {
+                    summary.push(content.clone());
                 }
             }
             ("function_call", "arguments_delta") => {
-                let arguments = self.arguments.entry(index).or_default();
-                match delta.get("arguments") {
-                    Some(Value::String(fragment)) => arguments.push_str(fragment),
-                    Some(Value::Null) | None => {}
-                    Some(other) => arguments.push_str(&other.to_string()),
-                }
+                let _ = self.arguments.entry(index).or_default().push(delta);
             }
             // A delta that restates its step replaces the fields it names;
             // any other merges.
@@ -139,53 +105,40 @@ impl Interaction {
             _ => merge(step, delta),
         }
     }
-
-    /// The step at `index` is complete: its streamed arguments, when they
-    /// parse, supersede the ones its start announced.
-    fn stop(&mut self, index: usize) {
-        let Some(arguments) = self.arguments.remove(&index) else {
-            return;
-        };
-        if let (false, Ok(arguments), Some(Value::Object(step))) = (
-            arguments.is_empty(),
-            crate::json_utils::parse_tool_arguments(&arguments),
-            self.steps.get_mut(&index),
-        ) {
-            step.insert("arguments".to_owned(), arguments);
-        }
-    }
 }
-
-/// The list at `key` of `step`, made empty when it is absent or not a
-/// list. `None` when `step` is not an object.
-fn list<'a>(step: &'a mut Value, key: &str) -> Option<&'a mut Vec<Value>> {
-    slot(step.as_object_mut()?, key, Value::Array).as_array_mut()
-}
-
-impl crate::wire::document::Serves<crate::operation::Completion> for Interaction {}
 
 impl Reassemble<InteractionsEvent> for Interaction {
     fn absorb(&mut self, event: &InteractionsEvent) {
-        let SseEvent { event_type, fields } = match event {
-            InteractionsEvent::Whole(interaction) => {
-                self.whole = Some(interaction.clone());
-                return;
-            }
-            InteractionsEvent::Sse(event) => event,
+        let Some(fields) = event.0.as_object() else {
+            return;
+        };
+        let Some(event_type) = fields.get("event_type").and_then(Value::as_str) else {
+            self.whole = Some(event.0.clone());
+            return;
         };
         let index = fields
             .get("index")
             .and_then(Value::as_u64)
             .and_then(|index| usize::try_from(index).ok());
-        match (event_type.as_str(), index) {
+        let mut record = |key: &str, value: &Value| {
+            if !value.is_null() || !self.document.contains_key(key) {
+                self.document.insert(key.to_owned(), value.clone());
+            }
+        };
+        match (event_type, index) {
             ("interaction.created" | "interaction.completed", _) => {
                 if let Some(Value::Object(interaction)) = fields.get("interaction") {
-                    self.fields(interaction.clone());
+                    for (key, value) in interaction {
+                        if key == "steps" && value.as_array().is_none_or(Vec::is_empty) {
+                            continue;
+                        }
+                        record(key, value);
+                    }
                 }
             }
             ("interaction.status_update", _) => {
                 if let Some(status) = fields.get("status") {
-                    self.fields(Map::from_iter([("status".to_owned(), status.clone())]));
+                    record("status", status);
                 }
             }
             ("step.start", Some(index)) => {
@@ -198,25 +151,27 @@ impl Reassemble<InteractionsEvent> for Interaction {
                     self.delta(index, delta);
                 }
             }
-            ("step.stop", Some(index)) => self.stop(index),
+            ("step.stop", Some(index)) => {
+                if let Some(args) = self.arguments.remove(&index)
+                    && let Some(step) = self.steps.get_mut(&index)
+                {
+                    args.finish(step);
+                }
+            }
             _ => {}
         }
     }
 
     fn finish(mut self) -> Value {
         if let Some(whole) = self.whole {
-            return Value::Object(whole);
+            return whole;
         }
         if !self.steps.is_empty() && !self.document.contains_key("steps") {
-            let steps = std::mem::take(&mut self.steps).into_values().collect();
+            let steps = self.steps.into_values().collect();
             self.document
                 .insert("steps".to_owned(), Value::Array(steps));
         }
-        if self.document.is_empty() {
-            Value::Null
-        } else {
-            Value::Object(self.document)
-        }
+        object_or_null(self.document)
     }
 }
 

@@ -3,6 +3,7 @@
 
 use crate::completion::FinishReason;
 use crate::error::ProviderError;
+use crate::json_utils::Lenient;
 use crate::providers::openai::wire::Quirks;
 
 /// The wire's in-band provider error envelope, when `value`, the frame
@@ -16,20 +17,20 @@ pub(crate) fn provider_error_envelope(
     value: &serde_json::Value,
     data: &str,
 ) -> Option<ProviderError> {
-    let error = value
+    value
         .get("error")
         .filter(|error| error.is_object() || error.as_str().is_some_and(|s| !s.is_empty()))?;
-    if value
-        .get("choices")
-        .and_then(serde_json::Value::as_array)
-        .is_some_and(|choices| !choices.is_empty())
-    {
-        return None;
-    }
-    if let Some(message) = error.get("message").and_then(serde_json::Value::as_str) {
-        tracing::warn!(message, "provider returned a streaming error event");
-    }
-    Some(ProviderError::from_provider_body(data))
+    value
+        .arr("choices")
+        .is_empty()
+        .then(|| ProviderError::from_provider_body(data))
+}
+
+/// Keep the warning when the provider sent a message, never its text.
+pub(crate) fn envelope_message(error: &ProviderError) -> Option<String> {
+    let body = error.provider_response_json().ok()??;
+    body.get("error")?.str("message")?;
+    Some(error.to_string())
 }
 
 /// `reason` in the dialect's documented vocabulary

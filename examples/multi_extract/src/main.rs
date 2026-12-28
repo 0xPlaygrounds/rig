@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use futures::stream::{StreamExt, TryStreamExt};
-use rig::extractor::ExtractorBuilder;
+use rig::AgentBuilder;
 use rig::providers::openai::{self, OpenAI};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -38,18 +38,18 @@ fn sample_inputs() -> Vec<&'static str> {
 async fn main() -> Result<()> {
     let client = OpenAI::from_env()?;
     let model = client.completion(openai::GPT_4O_MINI).erase();
-    let names_extractor = ExtractorBuilder::<Names>::new(model.clone())
+    let names_extractor = AgentBuilder::new(model.clone())
+        .extractor::<Names>()
         .append_preamble("Extract names from the given text.")
-        .retries(2)
-        .build();
-    let topics_extractor = ExtractorBuilder::<Topics>::new(model.clone())
+        .retries(2);
+    let topics_extractor = AgentBuilder::new(model.clone())
+        .extractor::<Topics>()
         .append_preamble("Extract topics from the given text.")
-        .retries(2)
-        .build();
-    let sentiment_extractor = ExtractorBuilder::<Sentiment>::new(model)
+        .retries(2);
+    let sentiment_extractor = AgentBuilder::new(model)
+        .extractor::<Sentiment>()
         .append_preamble("Extract sentiment and confidence from the given text.")
-        .retries(2)
-        .build();
+        .retries(2);
 
     // Fan each input out to the three extractors concurrently (`try_join!`),
     // running up to four inputs at a time (`buffered`) — the same shape the

@@ -14,7 +14,7 @@ use super::*;
 fn random_nano_checkpoint() -> Vec<u8> {
     let varmap = VarMap::new();
     let vb = VarBuilder::from_varmap(&varmap, DType::F32, &Device::Cpu);
-    YoloV8Pose::load(vb, Multiples::N, 17).expect("the nano layout builds");
+    YoloV8Pose::load(vb, Multiples::N).expect("the nano layout builds");
     let tensors: Vec<(String, Tensor)> = varmap
         .data()
         .lock()
@@ -69,7 +69,7 @@ fn a_frame_must_hold_three_bytes_per_pixel() {
         assert!(
             matches!(
                 ImageFrame::from_rgb8(width, height, vec![0; bytes]),
-                Err(CandleError::InvalidImage(_))
+                Err(error) if error.fault() == Some(CandleFault::InvalidImage)
             ),
             "{width}x{height} with {bytes} bytes"
         );
@@ -79,7 +79,10 @@ fn a_frame_must_hold_three_bytes_per_pixel() {
 #[test]
 fn settings_out_of_range_are_refused_before_loading() {
     let refused = |builder: CandlePoseModelBuilder| {
-        matches!(builder.build(), Err(CandleError::InvalidPoseSetting(_)))
+        matches!(
+            builder.build(),
+            Err(error) if error.fault() == Some(CandleFault::InvalidPoseSetting)
+        )
     };
     assert!(refused(CandlePoseModel::builder(vec![]).input_size(100)));
     assert!(refused(CandlePoseModel::builder(vec![]).input_size(4096)));
@@ -96,9 +99,14 @@ fn settings_out_of_range_are_refused_before_loading() {
         Err(CandleError::InvalidConcurrencyLimit)
     ));
     #[cfg(not(target_family = "wasm"))]
-    assert!(refused(
-        CandlePoseModel::builder(vec![]).max_concurrent_requests(usize::MAX)
-    ));
+    for limit in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+        assert!(matches!(
+            CandlePoseModel::builder(vec![])
+                .max_concurrent_requests(limit)
+                .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+    }
 }
 
 #[test]
@@ -109,7 +117,7 @@ fn a_checkpoint_that_is_not_a_pose_checkpoint_is_refused() {
     ));
     assert!(matches!(
         detect_size(b"not safetensors"),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
 
     let tensor = |shape: &[usize]| Tensor::zeros(shape, DType::F32, &Device::Cpu).expect("zeros");
@@ -130,16 +138,16 @@ fn a_checkpoint_that_is_not_a_pose_checkpoint_is_refused() {
     );
     assert!(matches!(
         detect_size(&checkpoint(24, 51, 1)),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
     // A detection checkpoint has 80 classes; a hand checkpoint 21 keypoints.
     assert!(matches!(
         detect_size(&checkpoint(16, 51, 80)),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
     assert!(matches!(
         detect_size(&checkpoint(16, 63, 1)),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
     let without_head =
         safetensors::serialize([(STEM_TENSOR, tensor(&[16, 3, 3, 3]))], None).expect("serializes");
@@ -301,4 +309,79 @@ async fn a_request_without_frames_is_refused_before_anything_runs() {
     assert!(matches!(stream.next().await, Some(Err(_))));
     assert!(stream.next().await.is_none());
     assert!(model.call(PoseRequest::default()).await.is_err());
+}
+
+#[test]
+fn fused_rgb_to_chw_matches_candle_bilinear_upsample() {
+    let device = Device::Cpu;
+    for ((in_w, in_h), (out_w, out_h)) in
+        [((16, 12), (16, 12)), ((17, 13), (8, 6)), ((5, 7), (12, 10))]
+    {
+        let image = frame(in_w, in_h);
+        let fused = rgb_to_chw_f32(
+            image.pixels(),
+            in_w as usize,
+            in_h as usize,
+            out_w as usize,
+            out_h as usize,
+            &device,
+        )
+        .expect("fused preprocess")
+        .flatten_all()
+        .expect("flatten")
+        .to_vec1::<f32>()
+        .expect("vec");
+        let reference =
+            Tensor::from_slice(image.pixels(), (in_h as usize, in_w as usize, 3), &device)
+                .expect("slice")
+                .permute((2, 0, 1))
+                .expect("permute")
+                .to_dtype(DType::F32)
+                .expect("f32")
+                .affine(1. / 255., 0.)
+                .expect("affine")
+                .unsqueeze(0)
+                .expect("unsqueeze")
+                .contiguous()
+                .expect("contiguous");
+        let reference = if (in_w, in_h) == (out_w, out_h) {
+            reference
+        } else {
+            reference
+                .upsample_bilinear2d(out_h as usize, out_w as usize, false)
+                .expect("upsample")
+        }
+        .flatten_all()
+        .expect("flatten ref")
+        .to_vec1::<f32>()
+        .expect("vec ref");
+        assert_eq!(fused.len(), reference.len());
+        for (i, (a, b)) in fused.iter().zip(&reference).enumerate() {
+            assert!(
+                (a - b).abs() < 1e-5,
+                "mismatch at {i} for {in_w}x{in_h}->{out_w}x{out_h}: fused={a} ref={b}"
+            );
+        }
+    }
+}
+
+#[test]
+fn anchors_follow_each_rectangular_feature_map_in_row_order() {
+    let shapes = [(2, 3), (1, 2), (1, 1)];
+    let features = shapes
+        .map(|(h, w)| Tensor::zeros((1, 1, h, w), DType::F32, &Device::Cpu).expect("feature"));
+    let (anchors, strides) = network::anchor_grid(&features).expect("grid");
+    let points = anchors.to_vec3::<f32>().expect("coordinates");
+    let scales = strides.to_vec3::<f32>().expect("strides");
+    let mut anchor = 0;
+    for ((height, width), stride) in shapes.into_iter().zip([8., 16., 32.]) {
+        for cell in 0..height * width {
+            assert_eq!(points[0][0][anchor], (cell % width) as f32 + 0.5);
+            assert_eq!(points[0][1][anchor], (cell / width) as f32 + 0.5);
+            assert_eq!(scales[0][0][anchor], stride);
+            anchor += 1;
+        }
+    }
+    assert_eq!(anchors.dims(), &[1, 2, anchor]);
+    assert_eq!(strides.dims(), &[1, 1, anchor]);
 }

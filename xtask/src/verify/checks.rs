@@ -32,9 +32,17 @@ pub(crate) struct Check {
 fn cargo(args: &[&str]) -> Step {
     Step::new("cargo", args)
 }
-/// The rig agent's packages, none of them a default member: the kernel,
-/// the core and its libraries, the launcher, every plugin crate of
-/// `plugins/`, and their test support.
+
+/// One bench of `package`, compiled and not run.
+fn bench(package: &str, name: &str, features: Option<&str>) -> Step {
+    let mut args = vec!["check", "--locked", "-p", package];
+    if let Some(features) = features {
+        args.extend(["--features", features]);
+    }
+    args.extend(["--bench", name]);
+    cargo(&args)
+}
+/// The rig agent's packages outside `plugins/`, none of them a default member.
 pub(crate) const HARNESS_PACKAGES: &[&str] = &[
     "rig-ecs",
     "rig-tools",
@@ -42,57 +50,64 @@ pub(crate) const HARNESS_PACKAGES: &[&str] = &[
     "rig-harness",
     "rig-harness-protocol",
     "rig-cli",
-    "rig-basics",
-    "rig-inspect",
-    "rig-steel",
-    "rig-tui",
-    "rig-fold",
-    "rig-claude-cloak",
-    "rig-traffic",
-    "rig-mcp-client",
-    "rig-acp",
     "rig-harness-test-support",
     "rig-defaults-test-support",
+    "example_plugins",
 ];
-/// The plugin corpus (`corpus/*`), as one cargo package glob: plugins
-/// written against the harness's public API to shape and prove the kernel,
-/// one per module of a few `publish = false` packages named
-/// `corpus-<directory>`, so their tests link a few binaries, not one each.
-/// None is a default member; CI builds, lints and tests every one beside
-/// [`HARNESS_PACKAGES`], so a kernel change that breaks one fails CI.
-pub(crate) const CORPUS_PACKAGES: &str = "corpus-*";
-/// cargo with `head`, then `-p` for each of [`HARNESS_PACKAGES`] and
-/// [`CORPUS_PACKAGES`], then `tail`.
-fn harness(head: &[&str], tail: &[&str]) -> Step {
-    let mut args = head.to_vec();
-    for package in HARNESS_PACKAGES.iter().copied().chain([CORPUS_PACKAGES]) {
-        args.extend(["-p", package]);
-    }
-    args.extend(tail);
-    cargo(&args)
+/// The packages whose optional features must each build alone
+/// (`guard-each-feature`), and for each the sets of features that must also
+/// build together, such as `sqlite,memory`. A crate that merges several
+/// optional parts belongs here: with no default features, publishing it
+/// compiles none of them.
+pub(crate) const EACH_FEATURE: &[(&str, &[&str])] = &[
+    ("rig-http", &[]),
+    ("rig-plugins", &[]),
+    ("rig-linear", &[]),
+    ("rig-workspaces", &[]),
+    ("rig-mcp-client", &[]),
+    (
+        "rig-vector-stores",
+        &[
+            "helixdb,rustls",
+            "helixdb,native-tls",
+            "milvus,rustls",
+            "milvus,native-tls",
+            "vectorize,rustls",
+            "vectorize,native-tls",
+        ],
+    ),
+];
+/// How many seeds `kernel-laws` draws cases from, for about a minute of tests
+/// on CI's four cores. The nightly search
+/// (`.github/workflows/kernel-laws.yaml`) has a number of its own.
+const LAWS_SEEDS: &str = "10000";
+/// The voice plugin's manifest: a workspace of its own, built as a plugin
+/// copied out of the checkout is, so no workspace command reaches it.
+const VOICE: &str = "plugins/rig-voice/Cargo.toml";
+
+fn guard_step(package: &str, module: &str) -> Step {
+    let filter = format!("test(/^{module}/)");
+    cargo(&[
+        "nextest",
+        "run",
+        "--locked",
+        "-p",
+        package,
+        "--test",
+        "integration",
+        "--run-ignored",
+        "only",
+        "--no-tests",
+        "fail",
+        "-E",
+        &filter,
+    ])
 }
+
 /// The ignored tests of `package`'s integration binary under `module`, run
 /// alone.
 fn guard(id: &str, package: &str, module: &str) -> Check {
-    let filter = format!("test(/^{module}/)");
-    check(
-        id,
-        vec![cargo(&[
-            "nextest",
-            "run",
-            "--locked",
-            "-p",
-            package,
-            "--test",
-            "integration",
-            "--run-ignored",
-            "only",
-            "--no-tests",
-            "fail",
-            "-E",
-            &filter,
-        ])],
-    )
+    check(id, vec![guard_step(package, module)])
 }
 fn check(id: &str, steps: Vec<Step>) -> Check {
     Check {
@@ -103,7 +118,13 @@ fn check(id: &str, steps: Vec<Step>) -> Check {
 }
 pub(super) fn all() -> Vec<Check> {
     let mut checks = vec![
-        check("fmt", vec![cargo(&["fmt", "--all", "--", "--check"])]),
+        check(
+            "fmt",
+            vec![
+                cargo(&["fmt", "--all", "--", "--check"]),
+                cargo(&["fmt", "--manifest-path", VOICE, "--", "--check"]),
+            ],
+        ),
         check(
             "source-guards",
             vec![
@@ -117,6 +138,7 @@ pub(super) fn all() -> Vec<Check> {
                 Step::new("@options-guards", &[]),
                 Step::new("@driver-adoption", &[]),
                 Step::new("@random-ids", &[]),
+                Step::new("@typed-errors", &[]),
                 Step::new("@stage-order", &[]),
                 Step::new(
                     "node",
@@ -148,19 +170,6 @@ pub(super) fn all() -> Vec<Check> {
                         "test_dependency_floors.py",
                     ],
                 ),
-                Step::new(
-                    "python3",
-                    &[
-                        "-B",
-                        "-m",
-                        "unittest",
-                        "discover",
-                        "-s",
-                        "plugins/rig-claude-cloak/tests/acceptance",
-                        "-p",
-                        "test_*.py",
-                    ],
-                ),
                 cargo(&["test", "--locked", "-p", "xtask"]),
                 cargo(&[
                     "clippy",
@@ -176,28 +185,15 @@ pub(super) fn all() -> Vec<Check> {
         ),
         check(
             "clippy",
-            vec![
-                cargo(&[
-                    "clippy",
-                    "--locked",
-                    "--all-features",
-                    "--all-targets",
-                    "--",
-                    "-D",
-                    "warnings",
-                ]),
-                // The rig agent's packages and the plugin corpus are not
-                // default members.
-                harness(
-                    &["clippy", "--locked"],
-                    &["--all-targets", "--", "-D", "warnings"],
-                ),
-                // And their plugins without the terminal view (`tui`).
-                harness(
-                    &["clippy", "--locked", "--no-default-features"],
-                    &["--", "-D", "warnings"],
-                ),
-            ],
+            vec![cargo(&[
+                "clippy",
+                "--locked",
+                "--all-features",
+                "--all-targets",
+                "--",
+                "-D",
+                "warnings",
+            ])],
         ),
         check(
             "default-check",
@@ -213,46 +209,24 @@ pub(super) fn all() -> Vec<Check> {
                     "rig-test-support",
                     "--tests",
                 ]),
+                // `cargo install rig` installs the launcher: the facade has a
+                // `rig` binary, and its default features turn on every
+                // feature it requires, or cargo refuses `--bin rig`.
+                cargo(&["check", "--locked", "-p", "rig", "--bin", "rig"]),
                 // The divan benches compile here and run nowhere in CI.
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-cassette",
-                    "--features",
-                    "http,jsonl",
-                    "--bench",
-                    "wire",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-cassette",
-                    "--features",
-                    "http",
-                    "--bench",
-                    "agent",
-                ]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-memory",
-                    "--features",
-                    "fs",
-                    "--bench",
-                    "session",
-                ]),
-                cargo(&["check", "--locked", "-p", "rig-tools", "--bench", "tools"]),
-                cargo(&[
-                    "check",
-                    "--locked",
-                    "-p",
-                    "rig-core",
-                    "--bench",
-                    "vector_search",
-                ]),
+                bench("rig-candle", "inference_overhead", None),
+                bench("rig-cassette", "wire", Some("http,jsonl")),
+                bench("rig-sqlite", "sqlite", Some("memory")),
+                bench("rig-cassette", "agent", Some("http")),
+                bench("rig-bedrock", "streaming", None),
+                bench("rig-memory", "session", Some("fs")),
+                bench("rig-gemini-grpc", "rest", None),
+                bench("rig-tools", "tools", None),
+                bench("rig-markdown", "markdown", None),
+                bench("rig-core", "vector_search", None),
+                bench("rig-core", "stream_framing", None),
+                bench("rig-core", "live_latency", None),
+                bench("rig-webrtc", "audio", Some("opus")),
             ],
         ),
         // The agent's signals, closed-pipe check and process groups, and the
@@ -280,19 +254,26 @@ pub(super) fn all() -> Vec<Check> {
                 "fail",
                 "-E",
                 "test(/^process::tests::/) | test(/^host::(signals|launcher)::tests::/) \
-                 | (binary(rig) & test(/^(run|locks|run::stop)::tests::/)) \
+                 | (package(rig-cli) & test(/^(run|locks|run::stop)::tests::/)) \
                  | test(/^tests::a_group_whose_leader_left/)",
             ])],
         ),
+        // Exercise Darwin PTYs and socket shutdown without pulling the whole
+        // launcher suite into a holder-only change.
         check(
-            "rig-claude-cloak-tests",
+            "holder-process-tests",
             vec![cargo(&[
                 "nextest",
                 "run",
                 "--locked",
                 "-p",
-                "rig-claude-cloak",
-                "--lib",
+                "rig-workspaces",
+                "--no-default-features",
+                "--test",
+                "integration",
+                "--test",
+                "pressure",
+                "--no-fail-fast",
                 "--no-tests",
                 "fail",
             ])],
@@ -360,8 +341,6 @@ pub(super) fn all() -> Vec<Check> {
                 "rig-http",
                 "-p",
                 "rig-reqwest",
-                "-p",
-                "rig-tungstenite",
                 "-p",
                 "rig-agent",
                 "-p",
@@ -441,12 +420,78 @@ pub(super) fn all() -> Vec<Check> {
                 fixture(&["--all-features"]),
             ]
         }),
+        // Rig's data read by a consumer that turns on serde_json's
+        // `arbitrary_precision`, built alone so the feature reaches no other
+        // build: as a workspace member it would unify into every one.
+        check(
+            "guard-arbitrary-precision",
+            vec![
+                Step::new(
+                    "@copy",
+                    &[
+                        "Cargo.lock",
+                        "test-support/rig-arbitrary-precision/Cargo.lock",
+                    ],
+                ),
+                cargo(&[
+                    "nextest",
+                    "run",
+                    "--manifest-path",
+                    "test-support/rig-arbitrary-precision/Cargo.toml",
+                    "--target-dir",
+                    "target/arbitrary-precision-fixture",
+                    "--no-tests",
+                    "fail",
+                ]),
+            ],
+        ),
+        // Clippy's defaults and `plugins/clippy.toml`, not the workspace lints.
+        // The examples need a sound device or a key: they compile here and
+        // run nowhere in CI.
+        check("guard-voice", {
+            let voice = |head: &[&str], tail: &[&str]| {
+                let mut args = head.to_vec();
+                args.extend(["--manifest-path", VOICE, "--target-dir", "target/voice"]);
+                args.extend(tail);
+                cargo(&args)
+            };
+            vec![
+                Step::new("@copy", &["Cargo.lock", "plugins/rig-voice/Cargo.lock"]),
+                voice(&["clippy"], &["--all-targets", "--", "-D", "warnings"]),
+                voice(
+                    &["nextest", "run"],
+                    &["--retries", "2", "--no-tests", "fail"],
+                ),
+            ]
+        }),
         guard(
             "guard-middleware-features",
             "rig-reqwest",
             "middleware_features::",
         ),
-        guard("guard-agent-stepper", "rig", "core::agent_run_stepper::"),
+        // Seed the standalone fixture's gitignored lockfile from the root
+        // lockfile so release version bumps do not leave a stale lock behind.
+        check(
+            "guard-agent-stepper",
+            vec![
+                Step::new(
+                    "@copy",
+                    &["Cargo.lock", "tests/fixtures/agent_run_stepper/Cargo.lock"],
+                ),
+                guard_step("rig", "core::agent_run_stepper::"),
+            ],
+        ),
+        check(
+            "guard-each-feature",
+            EACH_FEATURE
+                .iter()
+                .map(|(package, sets)| {
+                    let args: Vec<&str> =
+                        [*package].into_iter().chain(sets.iter().copied()).collect();
+                    Step::new("@each-feature", &args)
+                })
+                .collect(),
+        ),
         guard("guard-macro-hygiene", "rig-core", "macro_hygiene::"),
         guard(
             "guard-dependency-rename",
@@ -514,6 +559,9 @@ pub(super) fn all() -> Vec<Check> {
                 cargo(&["test", "--locked", "-p", "rig-derive", "--doc"]),
             ],
         ),
+        // In full the planner runs both over `plan::scoped`'s packages:
+        // `doctests` in the test run's graph, `store-doctests` in the
+        // service suites' graph, in the services job.
         check(
             "doctests",
             vec![cargo(&[
@@ -523,6 +571,10 @@ pub(super) fn all() -> Vec<Check> {
                 "--workspace",
                 "--all-features",
             ])],
+        ),
+        check(
+            "store-doctests",
+            vec![cargo(&["test", "--locked", "--doc"])],
         ),
         check(
             "docs",
@@ -539,7 +591,9 @@ pub(super) fn all() -> Vec<Check> {
         ),
         // The runtime suite under all features: every workspace member's lib,
         // bin, test and example targets (Cargo's default `test` selection),
-        // but the packages with checks of their own.
+        // but the packages with checks of their own. In full the planner runs
+        // it over `plan::scoped`'s packages: no vector store, no store
+        // feature, no example without tests.
         check(
             "tests",
             vec![cargo(&[
@@ -553,12 +607,15 @@ pub(super) fn all() -> Vec<Check> {
                 "rig-derive",
                 "--exclude",
                 "rig-service-tests",
+                "--exclude",
+                "xtask",
                 "--all-features",
                 "--retries",
                 "2",
             ])],
         ),
-        // The Docker-backed storage suites, one feature per store.
+        // The Docker-backed storage suites, one feature per store. In full
+        // the planner adds the stores' own tests (`plan::STORES`).
         check(
             "service-tests",
             vec![cargo(&[
@@ -577,9 +634,9 @@ pub(super) fn all() -> Vec<Check> {
         // No separate `cargo check --workspace --all-features --all-targets`:
         // `tests` compiles workspace lib, bin, test and example targets
         // under the same feature set (Cargo's default `test` target selection),
-        // except the separately executed minimal replay runner. Clippy checks
-        // the default members' --all-targets, and every bench has an explicit
-        // locked compile-only owner, enforced by the verification planner tests.
+        // `service-tests` the stores', and Clippy the default members' and the
+        // test-less examples' --all-targets. Every bench has an explicit locked
+        // compile-only owner, enforced by the verification planner tests.
         // The dependency-floor checker is Python; new verification tooling is Rust.
         check(
             "dependency-floors",
@@ -691,21 +748,42 @@ pub(super) fn all() -> Vec<Check> {
             ]),
         ],
     ));
+    // The kernel's laws over many more seeds than `tests` plays, optimised.
+    // nextest gives each test a process, and so task pools, of its own. A
+    // failure is the same on every run, so there are no retries.
+    checks.push(check(
+        "kernel-laws",
+        vec![
+            cargo(&[
+                "nextest",
+                "run",
+                "--locked",
+                "--cargo-profile",
+                "laws",
+                "--package",
+                "rig-ecs",
+                "--test",
+                "laws",
+                "--no-fail-fast",
+                "--retries",
+                "0",
+                "--no-tests",
+                "fail",
+            ])
+            .env("RIG_LAWS_SEEDS", LAWS_SEEDS),
+        ],
+    ));
     for (package, message) in [
         ("rig-rmcp", "the `rmcp` feature is native-only"),
-        (
-            "rig-tungstenite",
-            "rig-tungstenite is a native websocket backend",
-        ),
-        (
-            "rig-acp",
-            "rig-acp runs sessions as processes: it needs a native target",
-        ),
+        ("rig-webrtc", "rig-webrtc is a native WebRTC edge"),
+        ("vad_marks", "vad_marks uses the native ONNX runtime"),
+        ("rig-mcp-client", "rig-mcp-client needs a native target"),
     ] {
-        checks.push(check(
-            &format!("native-only-{package}"),
-            vec![Step::new("@native-only", &[package, message])],
-        ));
+        let mut steps = vec![Step::new("@native-only", &[package, message])];
+        if package == "rig-mcp-client" {
+            steps.push(Step::new("@native-only", &[package, message, "acp"]));
+        }
+        checks.push(check(&format!("native-only-{package}"), steps));
     }
     checks
 }
@@ -714,7 +792,7 @@ pub(crate) fn job(id: &str) -> &'static str {
     match id {
         "fmt" | "source-guards" | "tooling" | "acceptance" | "bank" => "guards",
         "tests" => "test",
-        "service-tests" => "services",
+        "service-tests" | "store-doctests" => "services",
         "doctests" => "doctest",
         "docs" => "doc",
         "clippy" => "clippy",
@@ -722,8 +800,10 @@ pub(crate) fn job(id: &str) -> &'static str {
         "effect-corpus" => "effect-corpus",
         "default-check" => "check-default",
         "kernel-only" => "kernel-only",
+        "kernel-laws" => "kernel-laws",
         "dependency-floors" => "floors",
-        "rig-claude-cloak-tests" | "process-tests" => "macos",
+        "process-tests" | "holder-process-tests" => "macos",
+        "guard-each-feature" => "features",
         id if id.starts_with("guard-") => "compile-guards",
         _ => "wasm",
     }
@@ -742,7 +822,8 @@ pub(crate) fn scoped(id: &str, packages: &[String], names: &[&str]) -> Vec<Step>
         // A package may have no tests; a selected Docker suite that runs
         // none is a gap, not a pass.
         "tests" | "service-tests" => {
-            let none = if id == "tests" { "warn" } else { "fail" };
+            let suite = id == "service-tests" && names.contains(&"rig-service-tests");
+            let none = if suite { "fail" } else { "warn" };
             vec![with(
                 &[
                     "nextest",
@@ -756,30 +837,13 @@ pub(crate) fn scoped(id: &str, packages: &[String], names: &[&str]) -> Vec<Step>
                 &[],
             )]
         }
-        "doctests" => vec![with(&["test", "--locked", "--doc"], &[])],
+        "doctests" | "store-doctests" => vec![with(&["test", "--locked", "--doc"], &[])],
         "docs" => {
             vec![with(&["doc", "--locked", "--no-deps"], &[]).env("RUSTDOCFLAGS", "-D warnings")]
         }
-        _ => {
-            let mut steps = vec![with(
-                &["clippy", "--locked", "--all-targets"],
-                &["--", "-D", "warnings"],
-            )];
-            // The rig agent's plugins also build without the terminal view.
-            let prefix = CORPUS_PACKAGES.trim_end_matches('*');
-            let harness: Vec<&str> = names
-                .iter()
-                .copied()
-                .filter(|n| HARNESS_PACKAGES.contains(n) || n.starts_with(prefix))
-                .flat_map(|n| ["-p", n])
-                .collect();
-            if !harness.is_empty() {
-                let mut args = vec!["clippy", "--locked", "--no-default-features"];
-                args.extend(harness);
-                args.extend(["--", "-D", "warnings"]);
-                steps.push(cargo(&args));
-            }
-            steps
-        }
+        _ => vec![with(
+            &["clippy", "--locked", "--all-targets"],
+            &["--", "-D", "warnings"],
+        )],
     }
 }

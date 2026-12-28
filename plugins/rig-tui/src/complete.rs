@@ -11,9 +11,11 @@ use bevy_log::warn;
 use bevy_tasks::{IoTaskPool, TaskPool};
 
 use super::editor::{Editor, MainEditor};
+use super::keys::InputAction;
+use super::panel::PanelCanvas;
 use super::view::TuiView;
+use rig_ecs::commands::SlashCommand;
 use rig_ecs::tasks::{Running, Wake};
-use rig_harness::commands::SlashCommand;
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::services::{ProjectRoot, WorkDir};
 use rig_harness::watch::{FileChanges, FileWatch};
@@ -120,29 +122,18 @@ impl CompletionSource {
     /// `/`).
     fn is_for(&self, kind: CompletionKind, command: &str) -> bool {
         match (&self.trigger, kind) {
-            (CompletionTrigger::Marker(marker), CompletionKind::Marker(typed)) => *marker == typed,
+            (CompletionTrigger::Marker(m), CompletionKind::Marker(t)) => m == &t,
             (
                 CompletionTrigger::Arg {
-                    command: own,
+                    command: c,
                     position,
                 },
-                CompletionKind::Arg(typed),
-            ) => own.trim_start_matches('/') == command && *position == typed,
+                CompletionKind::Arg(t),
+            ) => c.trim_start_matches('/') == command && *position == t,
             _ => false,
         }
     }
-
-    /// The marker it adds to those [`token`] knows, if any.
-    fn marker_char(&self) -> Option<char> {
-        match self.trigger {
-            CompletionTrigger::Marker(marker) if !VIEW_MARKERS.contains(&marker) => Some(marker),
-            _ => None,
-        }
-    }
 }
-
-/// The markers the view completes itself: commands and paths.
-const VIEW_MARKERS: [char; 2] = ['/', '@'];
 
 /// What a [`Completion`] completes.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -180,13 +171,17 @@ pub struct Completion {
     pub query: String,
     /// What it lists, best first.
     pub items: Vec<Candidate>,
-    /// The position of the item Tab and Enter put in, among `items`.
+    /// The item Tab inserts. Enter submits the original line on a help match.
     pub selected: usize,
+    /// No command name matched. Only Tab accepts a suggestion from help.
+    pub(crate) by_help: bool,
     /// Whether the items came from a finished walk.
     complete: bool,
     /// Whether the token is a quoted path not closed yet, which Enter
     /// completes and closes before it sends.
     open: bool,
+    /// The input's text and cursor it was listed for.
+    listed_for: (String, usize),
 }
 
 impl Completion {
@@ -194,8 +189,18 @@ impl Completion {
     /// marker, the item, and a space unless it is a directory. A path is
     /// written as a [`Reference`] reads it back, a directory's left open
     /// for the path below it.
-    pub(crate) fn chosen(&self) -> Option<String> {
+    fn chosen(&self, sources: &Sources) -> Option<String> {
         let item = self.items.get(self.selected)?;
+        // A plugin can disappear before Tab. Don't substitute the next row
+        // or let Tab fall through to queue a message instead.
+        if self.kind == CompletionKind::Command
+            && !sources.commands().any(|(name, help)| {
+                name == item.text
+                    && (!self.by_help || match_at(&self.query.to_lowercase(), help).is_some())
+            })
+        {
+            return None;
+        }
         if self.kind == CompletionKind::Path {
             let reference = Reference::format(&item.text);
             return Some(match item.text.ends_with('/') {
@@ -211,23 +216,21 @@ impl Completion {
     /// Whether the token already is the selected item exactly, so Enter
     /// sends rather than completes: for a path, as its [`Reference`]
     /// writes it.
-    pub(crate) fn is_exact(&self) -> bool {
+    fn is_exact(&self) -> bool {
         let Some(item) = self.items.get(self.selected) else {
             return false;
         };
         match self.kind {
             CompletionKind::Path => {
-                !self.open && Reference::format(&item.text) == format!("@{}", self.query)
+                !self.open
+                    && Reference::format(&item.text).strip_prefix('@') == Some(self.query.as_str())
             }
             _ => item.text == self.query,
         }
     }
 
-    pub(crate) fn select(&mut self, step: isize) {
-        let count = self.items.len();
-        if count > 0 {
-            self.selected = self.selected.saturating_add_signed(step).min(count - 1);
-        }
+    fn applies(&self, input: &Editor) -> bool {
+        self.listed_for.0 == input.text() && self.listed_for.1 == input.cursor()
     }
 }
 
@@ -243,75 +246,152 @@ impl CompletionKind {
     }
 }
 
-/// The project's paths for `@` completion.
-#[derive(Resource, Default)]
-pub(crate) struct FileIndex {
-    paths: Arc<Vec<String>>,
-    /// Whether a walk runs, to end as [`WalkedPaths`].
-    walking: bool,
-    /// Whether the paths are the project's as its watch last saw it.
-    fresh: bool,
-    /// The watch of the root walked, from the first `@` on.
-    watch: Option<Entity>,
-    /// The root the paths are relative to.
-    root: Option<PathBuf>,
+/// The completion popup's state for the main editor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CompletionState {
+    #[default]
+    Idle,
+    /// Shared with the filter snapshot until navigation changes the selection.
+    Open(Arc<Completion>),
+    DismissedAt(usize),
+    /// No list until the text changes after a paste or a dismissed help match.
+    Suppressed(String),
 }
 
-/// The root a walk went through and the paths it found, none when it
-/// failed, on the walk's entity.
-#[derive(Component)]
-pub(crate) struct WalkedPaths(PathBuf, Option<Arc<Vec<String>>>);
+impl CompletionState {
+    pub(crate) fn open(&self) -> Option<&Arc<Completion>> {
+        match self {
+            Self::Open(c) => Some(c),
+            Self::Idle | Self::DismissedAt(_) | Self::Suppressed(_) => None,
+        }
+    }
 
-impl From<(PathBuf, Option<Vec<String>>)> for WalkedPaths {
-    fn from((root, paths): (PathBuf, Option<Vec<String>>)) -> Self {
-        Self(root, paths.map(Arc::new))
+    /// The open list, while `input` is still as it was listed for: text
+    /// typed or a cursor moved since leaves it for another input, which no
+    /// key acts on.
+    pub(crate) fn open_for(&self, input: &Editor) -> Option<&Arc<Completion>> {
+        self.open().filter(|open| open.applies(input))
+    }
+
+    /// Handles the main editor's action before it reaches a question or
+    /// the editor itself. Exact names and help matches pass Enter through.
+    pub(crate) fn handle(
+        &mut self,
+        action: InputAction,
+        input: &mut Editor,
+        sources: &Sources,
+    ) -> bool {
+        let Self::Open(list) = self else {
+            return false;
+        };
+        if !list.applies(input) || (list.by_help && !sources.room_for_help()) {
+            return false;
+        }
+        match action {
+            InputAction::Up | InputAction::Down => {
+                let step = if action == InputAction::Up { -1 } else { 1 };
+                let last = list.items.len().saturating_sub(1);
+                let selected = list.selected.saturating_add_signed(step).min(last);
+                if selected != list.selected {
+                    Arc::make_mut(list).selected = selected;
+                }
+            }
+            InputAction::Stop if list.by_help => *self = Self::Suppressed(input.text().to_owned()),
+            InputAction::Stop => *self = Self::DismissedAt(list.start),
+            InputAction::Send if list.by_help || list.is_exact() => return false,
+            InputAction::Tab | InputAction::Send => {
+                if let Some(text) = list.chosen(sources) {
+                    input.replace_before_cursor(list.start, &text);
+                    *self = Self::Idle;
+                } else {
+                    *self = Self::Suppressed(input.text().to_owned());
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(crate) fn close(&mut self) {
+        if self.open().is_some() {
+            *self = Self::Idle;
+        }
     }
 }
 
+/// The project's paths for `@` completion.
+#[derive(Resource, Default)]
+pub(crate) struct FileIndex(Option<IndexedRoot>);
+
+struct IndexedRoot {
+    root: PathBuf,
+    watch: Entity,
+    paths: Arc<Vec<String>>,
+    walk: Option<Entity>,
+    fresh: bool,
+}
+
+/// The paths a walk found, or `None` when it failed, on the walk's entity.
+#[derive(Component)]
+pub(crate) struct WalkedPaths(Option<Arc<Vec<String>>>);
+
 impl FileIndex {
+    pub(crate) fn paths(&self) -> &[String] {
+        self.0.as_ref().map_or(&[], |state| state.paths.as_slice())
+    }
+
+    pub(crate) fn root(&self) -> Option<&Path> {
+        self.0.as_ref().map(|state| state.root.as_path())
+    }
+
     /// Watches `root`, then starts a walk of it in `workspace` unless one
-    /// runs or nothing changed since the last.
+    /// runs or nothing changed since the last. Returns whether the root
+    /// changed.
     fn refresh(
         &mut self,
         wake: &Wake,
         (workspace, root): (Arc<dyn Workspace>, PathBuf),
         commands: &mut Commands,
-    ) {
-        if self.root.as_ref() != Some(&root) {
-            if let Some(watch) = self.watch.take() {
-                commands.entity(watch).despawn();
+    ) -> bool {
+        let switched = self.0.as_ref().is_some_and(|state| state.root != root);
+        if switched && let Some(old) = self.0.take() {
+            commands.entity(old.watch).try_despawn();
+            if let Some(walk) = old.walk {
+                commands.entity(walk).try_despawn();
             }
-            (self.paths, self.fresh) = (Arc::default(), false);
-            self.root = Some(root.clone());
         }
-        if self.watch.is_none() {
-            let watch = (Name::new("rig-tui: @ paths"), FileWatch::tree(&root));
-            self.watch = Some(commands.spawn(watch).id());
+        let state = self.0.get_or_insert_with(|| IndexedRoot {
+            watch: commands
+                .spawn((Name::new("rig-tui: @ paths"), FileWatch::tree(&root)))
+                .id(),
+            root: root.clone(),
+            paths: Arc::default(),
+            walk: None,
+            fresh: false,
+        });
+        if state.walk.is_some() || state.fresh {
+            return switched;
         }
-        if self.walking || self.fresh {
-            return;
-        }
-        let walked = root.clone();
-        let walk = blocking(move || Ok(walk(&*workspace, &root)));
+        let walk = blocking(move || {
+            walk(&*workspace, &root)
+                .map_err(|failure| rig_core::tool::ToolExecutionError::other(failure.to_string()))
+        });
         let walk = async move {
-            let paths = match walk.await {
-                Ok(Ok(paths)) => Some(paths),
-                Ok(Err(failure)) => {
-                    warn!("could not list the project's files: {failure}");
-                    None
-                }
-                Err(failure) => {
-                    warn!("could not list the project's files: {failure}");
-                    None
-                }
-            };
-            (walked, paths)
+            let paths = walk.await.inspect_err(|failure| {
+                warn!("could not list the project's files: {failure}");
+            });
+            WalkedPaths(paths.ok().map(Arc::new))
         };
         let pool = IoTaskPool::get_or_init(TaskPool::default);
         let walking = Running::spawn_into::<WalkedPaths, _>(pool, wake, walk);
-        commands.spawn((Name::new("rig-tui: @ paths walk"), walking));
+        state.walk = Some(
+            commands
+                .spawn((Name::new("rig-tui: @ paths walk"), walking))
+                .id(),
+        );
         // A change seen from here on makes the walk stale.
-        (self.walking, self.fresh) = (true, true);
+        state.fresh = true;
+        switched
     }
 }
 
@@ -346,12 +426,16 @@ fn walk(workspace: &dyn Workspace, root: &Path) -> std::io::Result<Vec<String>> 
         let Ok(relative) = file.strip_prefix(root) else {
             continue;
         };
-        let mut above: Vec<&Path> = relative.ancestors().skip(1).collect();
-        above.retain(|directory| !directory.as_os_str().is_empty());
-        for directory in above.into_iter().rev() {
-            if directories.insert(directory) {
-                paths.push(format!("{}/", text(directory)));
+        // A known directory already brought all its ancestors into the index.
+        let start = paths.len();
+        for directory in relative.ancestors().skip(1) {
+            if directory.as_os_str().is_empty() || !directories.insert(directory) {
+                break;
             }
+            paths.push(format!("{}/", text(directory)));
+        }
+        if let Some(added) = paths.get_mut(start..) {
+            added.reverse();
         }
         paths.push(text(relative));
     }
@@ -362,14 +446,19 @@ fn walk(workspace: &dyn Workspace, root: &Path) -> std::io::Result<Vec<String>> 
 /// cursor, if any, given the markers sources add; an argument's with the
 /// command's name and its position.
 fn token<'a>(
-    text: &'a str,
-    cursor: usize,
-    markers: &[char],
-) -> Option<(CompletionKind, usize, Cow<'a, str>, &'a str)> {
-    let before = text.get(..cursor)?;
+    input: &'a Editor,
+    sources: &Query<&CompletionSource>,
+) -> Option<(CompletionKind, usize, Cow<'a, str>, &'a str, bool)> {
+    let text = input.text();
+    let before = text.get(..input.cursor())?;
     if let Some(reference) = Reference::typing(before) {
-        let start = reference.span.start;
-        return Some((CompletionKind::Path, start, reference.path, ""));
+        return Some((
+            CompletionKind::Path,
+            reference.span.start,
+            reference.path,
+            "",
+            reference.quoted,
+        ));
     }
     let start = before
         .char_indices()
@@ -379,11 +468,17 @@ fn token<'a>(
     if let Some(query) = word.strip_prefix('/')
         && start == 0
     {
-        return Some((CompletionKind::Command, start, query.into(), ""));
+        return Some((CompletionKind::Command, start, query.into(), "", false));
     }
-    if let Some(marker) = word.chars().next().filter(|first| markers.contains(first)) {
+    if let Some(marker) = word.chars().next()
+        && !matches!(marker, '/' | '@')
+        && sources
+            .iter()
+            .any(|s| s.trigger == CompletionTrigger::Marker(marker))
+    {
         let query = word.get(marker.len_utf8()..)?;
-        return Some((CompletionKind::Marker(marker), start, query.into(), ""));
+        let kind = CompletionKind::Marker(marker);
+        return Some((kind, start, query.into(), "", false));
     }
     let command = text.strip_prefix('/')?.split_whitespace().next()?;
     let position = before
@@ -391,14 +486,16 @@ fn token<'a>(
         .split_whitespace()
         .count()
         .checked_sub(1)?;
-    Some((CompletionKind::Arg(position), start, word.into(), command))
+    let kind = CompletionKind::Arg(position);
+    Some((kind, start, word.into(), command, false))
 }
 
 /// What completion lists: the slash commands, and the candidates plugins
 /// add ([`CompletionSource`]).
 #[derive(SystemParam)]
 pub(crate) struct Sources<'w, 's> {
-    commands: Query<'w, 's, (&'static Name, &'static SlashCommand)>,
+    commands: Query<'w, 's, (Entity, Ref<'static, Name>, Ref<'static, SlashCommand>)>,
+    editor: Query<'w, 's, &'static PanelCanvas, With<MainEditor>>,
     added: Query<'w, 's, &'static CompletionSource>,
     workspace: Option<Res<'w, ProjectWorkspace>>,
     root: Option<Res<'w, ProjectRoot>>,
@@ -407,33 +504,40 @@ pub(crate) struct Sources<'w, 's> {
 }
 
 impl Sources<'_, '_> {
-    /// Where `@` paths are: the app's workspace, else this machine, and
-    /// where the shown agent's references resolve from, its [`WorkDir`],
+    fn commands(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.commands.iter().map(|(_, name, cmd)| {
+            let name = name.into_inner().as_str().trim_start_matches('/');
+            (name, cmd.into_inner().help.as_str())
+        })
+    }
+
+    fn room_for_help(&self) -> bool {
+        self.editor.single().is_ok_and(|canvas| {
+            let area = canvas.area();
+            area.y >= 3 && area.width >= 16 && area.height > 0
+        })
+    }
+
+    /// Where the shown agent's references resolve from: its [`WorkDir`],
     /// else the project's root, else the working directory.
+    fn project_root(&self) -> &Path {
+        let shown = self.shown.as_ref().and_then(|shown| shown.0);
+        let dir = shown.and_then(|agent| self.dirs.get(agent).ok());
+        match (dir, self.root.as_ref()) {
+            (Some(dir), _) => &dir.0,
+            (None, Some(root)) => &root.0,
+            (None, None) => Path::new("."),
+        }
+    }
+
+    /// Where `@` paths are: the app's workspace, else this machine, and
+    /// where the shown agent's references resolve from.
     fn project(&self) -> (Arc<dyn Workspace>, PathBuf) {
         let workspace = self.workspace.as_ref();
         let workspace =
             workspace.map_or_else(|| Arc::new(Local) as Arc<dyn Workspace>, |it| it.0.clone());
-        let shown = self.shown.as_ref().and_then(|shown| shown.0);
-        let dir = shown.and_then(|agent| self.dirs.get(agent).ok());
-        let root = match (dir, self.root.as_ref()) {
-            (Some(dir), _) => dir.0.clone(),
-            (None, Some(root)) => root.0.clone(),
-            (None, None) => PathBuf::from("."),
-        };
-        (workspace, root)
+        (workspace, self.project_root().to_path_buf())
     }
-}
-
-/// The markers `sources` add.
-fn markers(sources: &Query<&CompletionSource>) -> Vec<char> {
-    let mut markers: Vec<char> = sources
-        .iter()
-        .filter_map(CompletionSource::marker_char)
-        .collect();
-    markers.sort_unstable();
-    markers.dedup();
-    markers
 }
 
 /// The token at the cursor of `input` that completion completes, and what
@@ -442,14 +546,20 @@ pub(crate) fn typed(
     input: &Editor,
     sources: &Query<&CompletionSource>,
 ) -> Option<(CompletionKind, String)> {
-    let (kind, _, query, _) = token(input.text(), input.cursor(), &markers(sources))?;
+    let (kind, _, query, ..) = token(input, sources)?;
     Some((kind, query.into_owned()))
 }
 
 /// Opens, updates or closes the completion after the input, the paths or
 /// the sources changed (`renewed`: an open list is listed again). A list
-/// closed with Esc stays closed until the token moves, and a prompt of the
-/// history shown unchanged opens none, so Up and Down walk past it.
+/// closed with Esc stays closed until the token moves (for a help match,
+/// until the text changes). A recalled prompt opens no list while
+/// unchanged, so Up and Down walk past it. After a
+/// paste no list opens until the text changes, unless the word the paste
+/// ends in already names the selected item, so the next Enter sends what was
+/// pasted and at most closes its quote. A refused command put back in the
+/// input opens none until its text changes, so Esc goes to the turn. An
+/// open list notes the `input` it is for ([`CompletionState::open_for`]).
 pub(crate) fn update(
     view: &mut TuiView,
     input: &Editor,
@@ -458,88 +568,122 @@ pub(crate) fn update(
     wake: &Wake,
     commands: &mut Commands,
 ) {
-    if input.recalled() {
-        view.completion = None;
-        view.dismissed = None;
-        return;
-    }
-    let found = token(input.text(), input.cursor(), &markers(&sources.added));
-    let Some((kind, start, query, command)) = found else {
-        view.completion = None;
-        view.dismissed = None;
-        return;
-    };
-    let query = &*query;
-    let open = (input.text().get(..input.cursor()))
-        .and_then(Reference::typing)
-        .is_some_and(|reference| reference.quoted);
-    if view.dismissed == Some(start) {
-        view.completion = None;
-        return;
-    }
-    view.dismissed = None;
-    if kind == CompletionKind::Path {
-        index.refresh(wake, sources.project(), commands);
-    }
-    let complete = !index.walking;
-    if let Some(open) = &view.completion
-        && open.kind == kind
-        && open.start == start
-        && open.query == query
-        && (kind != CompletionKind::Path || open.complete == complete)
-        && !renewed
-    {
-        return;
-    }
-    let items = match kind {
-        CompletionKind::Command => {
-            let mut ranked: Vec<(usize, &str, &SlashCommand)> = sources
-                .commands
-                .iter()
-                .filter_map(|(name, command)| {
-                    let name = name.as_str().trim_start_matches('/');
-                    Some((match_at(query, name)?, name, command))
-                })
-                .collect();
-            ranked.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-            ranked
-                .into_iter()
-                .map(|(_, name, command)| Candidate {
-                    text: name.to_owned(),
-                    detail: command.help.clone(),
-                })
-                .collect()
+    let pasted = std::mem::take(&mut view.pasted);
+    let prev = std::mem::take(&mut view.completion);
+    view.completion = (|| {
+        if let CompletionState::Suppressed(ref text) = prev
+            && text == input.text()
+        {
+            return prev;
         }
-        CompletionKind::Arg(_) | CompletionKind::Marker(_) => {
-            let candidates = sources
-                .added
-                .iter()
-                .filter(|source| source.is_for(kind, command))
-                .flat_map(|source| &source.candidates);
-            let mut ranked: Vec<(usize, &Candidate)> = candidates
-                .filter_map(|item| Some((match_at(query, &item.text)?, item)))
-                .collect();
-            ranked.sort_by_key(|(at, _)| *at);
-            ranked.into_iter().map(|(_, item)| item.clone()).collect()
+        if input.recalled() || view.refused.as_deref() == Some(input.text()) {
+            return CompletionState::Idle;
         }
-        CompletionKind::Path => path_items(&index.paths, query),
-    };
-    let query = query.to_owned();
-    // A list listed again keeps the item selected, where it still is.
-    let selected = (view.completion.as_ref())
-        .filter(|open| open.kind == kind && open.start == start)
-        .and_then(|open| open.items.get(open.selected))
-        .and_then(|was| items.iter().position(|item| item == was))
-        .unwrap_or(0);
-    view.completion = (!items.is_empty()).then_some(Completion {
-        kind,
-        start,
-        query,
-        items,
-        selected,
-        complete,
-        open,
-    });
+        let Some((kind, start, query, command, open)) = token(input, &sources.added) else {
+            return CompletionState::Idle;
+        };
+        if prev == CompletionState::DismissedAt(start) {
+            return prev;
+        }
+        let switched =
+            kind == CompletionKind::Path && index.refresh(wake, sources.project(), commands);
+        let complete = index.0.as_ref().is_none_or(|state| state.walk.is_none());
+        // Only the list for this very input is kept: the same word after
+        // another command or an opened quote lists other items, and a
+        // paste is still to be judged.
+        let current = prev.open_for(input);
+        if let Some(current) = current
+            && (kind != CompletionKind::Path || current.complete == complete)
+            && !pasted
+            && !renewed
+            && !switched
+        {
+            return prev;
+        }
+        // An unedited exact command must not turn into a different command
+        // when the registry changes, whether typed or pasted.
+        let exact = kind == CompletionKind::Command && current.is_some_and(|c| c.is_exact());
+        let lower = query.to_lowercase();
+        let mut by_help = false;
+        let items = match kind {
+            CompletionKind::Command => {
+                let lower = lower.as_str();
+                let matches = |help: bool| {
+                    sources.commands().filter_map(move |(name, detail)| {
+                        let field = if help { detail } else { name };
+                        Some((match_at(lower, field)?, name, detail))
+                    })
+                };
+                let mut ranked: Vec<_> = matches(false).collect();
+                if ranked.is_empty()
+                    && sources.room_for_help()
+                    && !query.contains('/')
+                    && input.cursor() == input.text().len()
+                    && input.answering().is_none()
+                    && !pasted
+                {
+                    by_help = true;
+                    ranked.extend(matches(true));
+                }
+                ranked.sort_unstable();
+                ranked
+                    .into_iter()
+                    .map(|(_, text, detail)| Candidate {
+                        text: text.into(),
+                        detail: detail.into(),
+                    })
+                    .collect()
+            }
+            CompletionKind::Arg(_) | CompletionKind::Marker(_) => {
+                let mut ranked: Vec<_> = sources
+                    .added
+                    .iter()
+                    .filter(|s| s.is_for(kind, command))
+                    .flat_map(|s| &s.candidates)
+                    .filter_map(|item| Some((match_at(&lower, &item.text)?, item)))
+                    .collect();
+                ranked.sort_by_key(|(at, _)| *at);
+                ranked.into_iter().map(|(_, item)| item.clone()).collect()
+            }
+            CompletionKind::Path => path_items(index.paths(), &lower),
+        };
+        // A list listed again keeps the item selected, where it still is.
+        let selected = prev
+            .open()
+            .filter(|open| open.kind == kind && open.start == start && open.by_help == by_help)
+            .and_then(|open| open.items.get(open.selected))
+            .and_then(|was| {
+                items.iter().position(|item| match kind {
+                    CompletionKind::Command => item.text == was.text,
+                    _ => item == was,
+                })
+            })
+            .unwrap_or(0);
+        let completion = (!items.is_empty()).then(|| Completion {
+            kind,
+            start,
+            query: query.into_owned(),
+            items,
+            selected,
+            by_help,
+            complete,
+            open,
+            listed_for: Default::default(),
+        });
+        // Enter on these sends the paste, or only closes its quote.
+        let kept = |list: &Completion| {
+            list.is_exact()
+                || (list.open
+                    && (list.items.get(list.selected)).is_some_and(|item| item.text == list.query))
+        };
+        if (pasted || exact) && !completion.as_ref().is_some_and(kept) {
+            return CompletionState::Suppressed(input.text().to_owned());
+        }
+        completion.map_or(CompletionState::Idle, |mut list| {
+            list.listed_for = (input.text().to_owned(), input.cursor());
+            CompletionState::Open(Arc::new(list))
+        })
+    })();
 }
 
 /// The best [`SHOWN`] paths for `query`: those whose file name matches
@@ -558,10 +702,14 @@ fn path_items(paths: &[String], query: &str) -> Vec<Candidate> {
             Some(((in_directory, at, trimmed.matches('/').count()), path))
         })
         .collect();
-    ranked.sort();
+    // Equal keys include the entire path, so ties produce identical candidates.
+    if ranked.len() > SHOWN {
+        ranked.select_nth_unstable(SHOWN);
+        ranked.truncate(SHOWN);
+    }
+    ranked.sort_unstable();
     ranked
         .into_iter()
-        .take(SHOWN)
         .map(|(_, path)| Candidate {
             text: path.clone(),
             detail: String::new(),
@@ -574,7 +722,7 @@ fn path_items(paths: &[String], query: &str) -> Vec<Candidate> {
 pub(crate) fn receive_paths(
     mut index: ResMut<FileIndex>,
     mut changes: MessageReader<FileChanges>,
-    walked: Option<Single<(Entity, &WalkedPaths)>>,
+    walks: Query<(Entity, &WalkedPaths)>,
     mut view: ResMut<TuiView>,
     input: Query<&Editor, With<MainEditor>>,
     sources: Sources,
@@ -583,36 +731,39 @@ pub(crate) fn receive_paths(
     let Ok(input) = input.single() else {
         return;
     };
-    let watch = index.watch;
-    let changed = (changes.read())
-        .filter(|change| Some(change.watch) == watch && change.event.names_files())
+    let watch = index.0.as_ref().map(|state| state.watch);
+    let changed = changes
+        .read()
+        .filter(|c| Some(c.watch) == watch && c.event.names_files())
         .count()
         > 0;
-    if changed {
-        index.fresh = false;
+    if changed && let Some(state) = index.0.as_mut() {
+        state.fresh = false;
     }
-    let received = walked.map(|walked| walked.into_inner());
-    let mut walked = false;
-    if let Some((walk, WalkedPaths(root, paths))) = received {
-        // A walk of a root since left behind is stale. One that failed
-        // keeps the paths, and is tried again at the next change or key.
+    let (mut walked, mut stale) = (false, false);
+    for (walk, WalkedPaths(paths)) in &walks {
+        commands.entity(walk).try_despawn();
+        let Some(state) = index.0.as_mut().filter(|state| state.walk == Some(walk)) else {
+            continue;
+        };
+        state.walk = None;
+        // A failed walk stays fresh: only a change its watch sees, or
+        // another root, walks again, not each key typed. One a change
+        // overtook is walked again now.
         match paths {
-            Some(paths) if index.root.as_ref() == Some(root) => {
-                index.paths = paths.clone();
+            Some(paths) => {
+                state.paths = paths.clone();
                 walked = true;
             }
-            Some(_) => {}
-            None => index.fresh = false,
+            None => stale |= !state.fresh,
         }
-        index.walking = false;
-        commands.entity(walk).despawn();
     }
-    if changed || walked {
+    if changed || walked || stale {
         update(
             &mut view,
             input,
             &mut index,
-            (&sources, false),
+            (&sources, walked),
             &wake,
             &mut commands,
         );
@@ -636,6 +787,34 @@ pub(crate) fn follow_input(
     let Ok(input) = input.single() else {
         return;
     };
+    // Another root is walked while an `@` path is typed, with or without a
+    // list open: a walk that failed left none.
+    let root_changed = index
+        .root()
+        .is_some_and(|root| root != sources.project_root())
+        && matches!(
+            token(&input, &sources.added),
+            Some((CompletionKind::Path, ..))
+        );
+    if root_changed {
+        index.refresh(&wake, sources.project(), &mut commands);
+    }
+    let mut renewed = renewed || root_changed;
+    if input.text().starts_with('/') {
+        let versions = || {
+            sources
+                .commands
+                .iter()
+                .map(|(id, name, cmd)| (id, name.last_changed(), cmd.last_changed()))
+        };
+        let room = sources.room_for_help();
+        if room != view.help_fits || versions().ne(view.command_versions.iter().copied()) {
+            view.command_versions.clear();
+            view.command_versions.extend(versions());
+            view.help_fits = room;
+            renewed = true;
+        }
+    }
     if input.is_changed() || renewed {
         update(
             &mut view,
@@ -648,9 +827,9 @@ pub(crate) fn follow_input(
     }
 }
 
-/// Where `query` first appears in `text`, ignoring case, or `None`.
-fn match_at(query: &str, text: &str) -> Option<usize> {
-    text.to_lowercase().find(&query.to_lowercase())
+/// Where the lowercased query first appears in lowercased `text`.
+fn match_at(lower: &str, text: &str) -> Option<usize> {
+    text.to_lowercase().find(lower)
 }
 
 #[cfg(test)]

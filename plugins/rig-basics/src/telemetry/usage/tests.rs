@@ -2,19 +2,20 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
 use bevy_tasks::futures_lite::{StreamExt, stream};
+use rig_core::Model;
 use rig_core::catalog::Catalog;
 use rig_core::completion::{CompletionRequest, Message};
-use rig_core::effect::family::Dynamic;
 use rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
 use rig_core::error::ErrorReport;
 use rig_core::serve::{Dispatch, ErasedHandler, Reply, Serve};
 use rig_core::streaming::{Item, Part, Relayed, StreamEvent};
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::MockStreamEvent;
 use rig_ecs::effects::Handler;
 use rig_harness_test_support::MemoryStore;
 use rig_harness_test_support::{Ended, app_on, connect, log_ended, reply, run_until};
 
 use super::*;
+use crate::test_support::need;
 use rig_ecs::spawn::{AgentSpec, Origin, spawn};
 
 /// An app on `store` that counts spending, after its first frame.
@@ -34,21 +35,47 @@ fn notices(world: &mut World) -> Vec<String> {
     notices.drain().map(|notice| notice.text).collect()
 }
 
+fn agent_usage(world: &World, agent: Entity) -> AgentUsage {
+    world.get::<AgentUsage>(agent).cloned().unwrap_or_default()
+}
+
+fn run_usage(world: &mut World, agent: Entity) -> String {
+    notices(world);
+    world.trigger(RunCommand::new(agent, "usage".to_owned()));
+    world.flush();
+    notices(world).join("\n")
+}
+
+fn ask_turn(app: &mut App, wakes: &Receiver<()>, agent: Entity, text: &str, ended: usize) {
+    app.world_mut()
+        .trigger(Deliver::new(agent, text, DeliveryMode::Steer));
+    run_until(app, wakes, |world| {
+        world.resource::<Ended>().0.len() == ended
+    });
+}
+
+fn with_window(mut connection: Connection, window: u32) -> Connection {
+    connection.spec = Arc::new((*connection.spec).clone().with_context_window(window));
+    connection
+}
+
+#[cfg(feature = "tui")]
+fn context_meter(world: &World, agent: Entity) -> Option<String> {
+    world
+        .get::<rig_tui::StatusItems>(agent)
+        .and_then(|items| items.iter().find(|item| item.name == "context"))
+        .map(|item| item.text.clone())
+}
+
 #[test]
 fn spending_is_split_per_model_and_purpose_and_outlives_its_agent() {
-    let model = MockCompletionModel::from_stream_turns([reply("hi"), reply("a summary")]);
+    let model = Model::from_stream_turns([reply("hi"), reply("a summary")]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let Some(connection) = connect(&model) else {
-        return;
-    };
+    let connection = need!(connect(&model));
     let reference = connection.spec.reference();
-    let world = app.world_mut();
-    let agent = spawn_root(world).insert(connection).id();
-    world.trigger(Deliver::new(agent, "hello", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        world.resource::<Ended>().0.len() == 1
-    });
+    let agent = spawn_root(app.world_mut(), connection).id();
+    ask_turn(&mut app, &wakes, agent, "hello", 1);
     // A plugin's own call for the agent, outside any turn.
     let summary = (
         ModelRequest::new(CompletionRequest::new(Message::user("Summarize."))),
@@ -56,10 +83,11 @@ fn spending_is_split_per_model_and_purpose_and_outlives_its_agent() {
         ForAgent(agent),
     );
     app.world_mut().spawn(summary);
-    let spent = |world: &World| world.get::<AgentUsage>(agent).cloned().unwrap_or_default();
-    run_until(&mut app, &wakes, |world| spent(world).total.calls == 2);
+    run_until(&mut app, &wakes, |world| {
+        agent_usage(world, agent).total.calls == 2
+    });
 
-    let spending = spent(app.world());
+    let spending = agent_usage(app.world(), agent);
     let calls =
         |split: &BTreeMap<String, UsageTotals>, key: &str| split.get(key).map(|spent| spent.calls);
     assert_eq!(spending.total.calls, 2);
@@ -71,10 +99,7 @@ fn spending_is_split_per_model_and_purpose_and_outlives_its_agent() {
     // `/usage` splits the session per purpose and adds other plugins' rows.
     let world = app.world_mut();
     world.spawn(UsageRow::new("budget", "Budget: 2 of 10 calls."));
-    notices(world);
-    world.trigger(RunCommand::new(agent, "usage".to_owned()));
-    world.flush();
-    let shown = notices(world).join("\n");
+    let shown = run_usage(world, agent);
     assert!(shown.contains("  summary: "), "{shown}");
     assert!(shown.ends_with("Budget: 2 of 10 calls."), "{shown}");
 
@@ -101,7 +126,7 @@ fn usage_labels_catalog_costs_as_estimates_not_subscription_charges() {
     );
     let world = app.world_mut();
     world.resource_mut::<SessionUsage>().0 = spent.clone();
-    let agent = spawn_root(world).insert(spent).id();
+    let agent = spawn_root(world, spent).id();
     notices(world);
     world.trigger(RunCommand::new(agent, "usage".to_owned()));
     world.flush();
@@ -124,16 +149,16 @@ fn a_call_counts_below_every_agent_above_it_after_its_agent_is_gone() {
     let store = MemoryStore::default();
     let (mut app, _wakes) = start(&store);
     let world = app.world_mut();
-    let root = spawn_root(world).id();
+    let root = spawn_root(world, ()).id();
     let below = |world: &mut World, parent| {
         spawn(world, Origin::ChildOf(parent), AgentSpec::default()).ok()
     };
     let child = below(world, root);
-    let grandchild = child.and_then(|child| below(world, child));
-    assert!(grandchild.is_some(), "a child and a grandchild");
-    let (Some(child), Some(grandchild)) = (child, grandchild) else {
-        return;
-    };
+    let grandchild = need!(
+        child.and_then(|child| below(world, child)),
+        "a child and a grandchild"
+    );
+    let child = need!(child);
     let spent = |agent, tokens, purpose: &str| Spent {
         agent: Some(agent),
         turn: None,
@@ -162,10 +187,7 @@ fn a_call_counts_below_every_agent_above_it_after_its_agent_is_gone() {
 
     // `/usage` and `/agents` say what the root's tree spent.
     let world = app.world_mut();
-    notices(world);
-    world.trigger(RunCommand::new(root, "usage".to_owned()));
-    world.flush();
-    let shown = notices(world).join("\n");
+    let shown = run_usage(world, root);
     assert!(
         shown.contains("This agent: no model call yet.")
             && shown.contains("This agent and below: 2 model calls"),
@@ -182,19 +204,6 @@ fn a_call_counts_below_every_agent_above_it_after_its_agent_is_gone() {
         Some("110 tokens below"),
         "no call of its own"
     );
-
-    // A helper whose spend is not all known makes these a lower bound.
-    world.insert_resource(UnknownSpend(1));
-    world.trigger(RunCommand::new(root, "usage".to_owned()));
-    world.flush();
-    let shown = notices(world).join("\n");
-    assert!(
-        shown.contains(
-            "One helper's spend in this session is not all known: what was spent is \
-             at least these totals."
-        ),
-        "{shown}"
-    );
 }
 
 /// Sends each turn call to its connection instead of the agent's model, as
@@ -210,51 +219,31 @@ fn route(mut calls: Query<&mut ModelRequest, (With<TurnCall>, Added<Admitted>)>,
 
 #[test]
 fn the_context_is_against_the_window_of_the_model_a_call_went_to() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("hi"),
         MockStreamEvent::final_response_with_total_tokens(500),
     ]]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let Some(connection) = connect(&model) else {
-        return;
-    };
-    let routed = Connection {
-        spec: Arc::new((*connection.spec).clone().with_context_window(2_000)),
-        handler: connection.handler.clone(),
-    };
+    let connection = need!(connect(&model));
+    let routed = with_window(connection.clone(), 2_000);
     let reference = routed.spec.reference();
     app.insert_resource(RouteTo(routed))
         .add_systems(AgentPass, route.in_set(PrepareSystems::Edit));
+    let agent = spawn_root(app.world_mut(), connection).id();
+    ask_turn(&mut app, &wakes, agent, "hello", 1);
     let world = app.world_mut();
-    let agent = spawn_root(world).insert(connection).id();
-    world.trigger(Deliver::new(agent, "hello", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        world.resource::<Ended>().0.len() == 1
-    });
-    let world = app.world_mut();
-    let spent = world.get::<AgentUsage>(agent).cloned().unwrap_or_default();
+    let spent = agent_usage(world, agent);
     assert_eq!(spent.models.keys().collect::<Vec<_>>(), [&reference]);
-    notices(world);
-    world.trigger(RunCommand::new(agent, "usage".to_owned()));
-    world.flush();
-    let shown = notices(world).join("\n");
+    let shown = run_usage(world, agent);
     assert!(shown.contains("Context: 500/2.0k (25%) tokens."), "{shown}");
 
     // After `/model`, the next request goes to the new model: its window
     // stands until it replies.
-    let Some(other) = connect(&model) else {
-        return;
-    };
-    let other = Connection {
-        spec: Arc::new((*other.spec).clone().with_context_window(10_000)),
-        handler: other.handler,
-    };
+    let other = with_window(need!(connect(&model)), 10_000);
     world.entity_mut(agent).insert(other);
     world.flush();
-    world.trigger(RunCommand::new(agent, "usage".to_owned()));
-    world.flush();
-    let shown = notices(world).join("\n");
+    let shown = run_usage(world, agent);
     assert!(shown.contains("Context: 500/10k (5%) tokens."), "{shown}");
 }
 
@@ -262,15 +251,13 @@ fn the_context_is_against_the_window_of_the_model_a_call_went_to() {
 /// its CallUsage says, as a reply's usage counts.
 #[test]
 fn a_superseded_call_counts_its_call_usage_under_the_model_it_went_to() {
-    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
+    let model = Model::from_stream_turns([reply("unused")]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let Some(connection) = connect(&model) else {
-        return;
-    };
+    let connection = need!(connect(&model));
     let reference = connection.spec.reference();
     let world = app.world_mut();
-    let agent = spawn_root(world).id();
+    let agent = spawn_root(world, ()).id();
     let turn = world.spawn(TurnOf(agent)).id();
     let winner = world.spawn_empty().id();
     let mut used = Usage::default();
@@ -283,10 +270,11 @@ fn a_superseded_call_counts_its_call_usage_under_the_model_it_went_to() {
         SupersededBy(winner),
     ));
     let input = |spent: &UsageTotals| spent.tokens.input_tokens;
-    let spent = |world: &World| world.get::<AgentUsage>(agent).cloned().unwrap_or_default();
-    run_until(&mut app, &wakes, |world| spent(world).total.calls == 1);
+    run_until(&mut app, &wakes, |world| {
+        agent_usage(world, agent).total.calls == 1
+    });
 
-    let spending = spent(app.world());
+    let spending = agent_usage(app.world(), agent);
     assert_eq!(input(&spending.total), Some(100));
     assert_eq!(spending.models.get(&reference).and_then(input), Some(100));
     let session = &app.world().resource::<SessionUsage>().0;
@@ -306,19 +294,12 @@ fn stale_context_survives_restore_and_unreported_replies_for_each_agent() {
             MockStreamEvent::final_response_with_total_tokens(tokens),
         ]
     };
-    let model =
-        MockCompletionModel::from_stream_turns([reported(500), reply("no usage"), reported(700)]);
+    let model = Model::from_stream_turns([reported(500), reply("no usage"), reported(700)]);
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let Some(connection) = connect(&model) else {
-        return;
-    };
-    let agent = spawn_root(app.world_mut()).insert(connection).id();
-    app.world_mut()
-        .trigger(Deliver::new(agent, "hello", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        world.resource::<Ended>().0.len() == 1
-    });
+    let connection = need!(connect(&model));
+    let agent = spawn_root(app.world_mut(), connection).id();
+    ask_turn(&mut app, &wakes, agent, "hello", 1);
     assert_eq!(
         app.world()
             .get::<LastUsage>(agent)
@@ -346,21 +327,18 @@ fn stale_context_survives_restore_and_unreported_replies_for_each_agent() {
         AgentSpec::default(),
     );
     let child = child.unwrap_or(Entity::PLACEHOLDER);
-    app.world_mut().entity_mut(child).insert(ContextStale {});
+    app.world_mut()
+        .entity_mut(child)
+        .insert(ContextStale::default());
     for message in [Message::user("child task"), Message::assistant("done")] {
         assert!(rig_harness_test_support::commit_message(app.world_mut(), child, message).is_ok());
     }
-    app.world_mut().entity_mut(agent).insert(ContextStale {});
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ContextStale::default());
     app.update();
     let ids = [agent, child].map(|agent| app.world().get::<AgentId>(agent).cloned());
-    app.world_mut()
-        .trigger(RunCommand::new(agent, "usage".to_owned()));
-    app.world_mut().flush();
-    assert!(
-        notices(app.world_mut())
-            .join("\n")
-            .contains("unknown until the next reply")
-    );
+    assert!(run_usage(app.world_mut(), agent).contains("unknown until the next reply"));
     drop(app);
 
     let (mut app, wakes) = start(&store);
@@ -381,27 +359,13 @@ fn stale_context_survives_restore_and_unreported_replies_for_each_agent() {
         }),
         "agents: {ids:?}, restored: {restored:?}"
     );
-    let Some(agent) = restored.first().copied().flatten() else {
-        return;
-    };
-    let Some(child) = restored.get(1).copied().flatten() else {
-        return;
-    };
-    let Some(connection) = connect(&model) else {
-        return;
-    };
+    let agent = need!(restored.first().copied().flatten());
+    let child = need!(restored.get(1).copied().flatten());
+    let connection = need!(connect(&model));
     app.world_mut().entity_mut(agent).insert(connection);
-    app.world_mut()
-        .trigger(Deliver::new(agent, "unreported", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        world.resource::<Ended>().0.len() == 1
-    });
+    ask_turn(&mut app, &wakes, agent, "unreported", 1);
     assert!(app.world().get::<ContextStale>(agent).is_some());
-    app.world_mut()
-        .trigger(Deliver::new(agent, "reported", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        world.resource::<Ended>().0.len() == 2
-    });
+    ask_turn(&mut app, &wakes, agent, "reported", 2);
     assert!(app.world().get::<ContextStale>(agent).is_none());
     assert!(app.world().get::<ContextStale>(child).is_some());
     assert_eq!(
@@ -410,10 +374,7 @@ fn stale_context_survives_restore_and_unreported_replies_for_each_agent() {
             .and_then(LastUsage::context),
         Some(700)
     );
-    app.world_mut()
-        .trigger(RunCommand::new(agent, "usage".to_owned()));
-    app.world_mut().flush();
-    let shown = notices(app.world_mut()).join("\n");
+    let shown = run_usage(app.world_mut(), agent);
     assert!(shown.contains("Context: 700/"), "{shown}");
 }
 
@@ -421,31 +382,23 @@ fn stale_context_survives_restore_and_unreported_replies_for_each_agent() {
 fn a_context_change_after_a_reply_in_the_same_pass_stays_stale() {
     let store = MemoryStore::default();
     let (mut app, wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         MockStreamEvent::text("hi"),
         MockStreamEvent::final_response_with_total_tokens(500),
     ]]);
-    let Some(connection) = connect(&model) else {
-        return;
-    };
-    let agent = spawn_root(app.world_mut())
-        .insert((connection, ContextStale {}))
-        .id();
+    let connection = need!(connect(&model));
+    let agent = spawn_root(app.world_mut(), (connection, ContextStale::default())).id();
     app.add_systems(
         AgentPass,
         (|agents: Query<Entity, Changed<LastUsage>>, mut commands: Commands| {
             for agent in &agents {
-                commands.entity(agent).insert(ContextStale {});
+                commands.entity(agent).insert(ContextStale::default());
             }
         })
         .after(Stage::Commit)
         .before(Stage::Admit),
     );
-    app.world_mut()
-        .trigger(Deliver::new(agent, "hello", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        world.resource::<Ended>().0.len() == 1
-    });
+    ask_turn(&mut app, &wakes, agent, "hello", 1);
     assert_eq!(
         app.world()
             .get::<LastUsage>(agent)
@@ -460,18 +413,16 @@ fn a_context_change_after_a_reply_in_the_same_pass_stays_stale() {
 fn the_meter_shows_unknown_until_the_stale_marker_is_removed() {
     let store = MemoryStore::default();
     let (mut app, _wakes) = start(&store);
-    let model = MockCompletionModel::from_stream_turns([reply("unused")]);
-    let Some(mut connection) = connect(&model) else {
-        return;
-    };
-    connection.spec = Arc::new((*connection.spec).clone().with_context_window(2_000));
+    let model = Model::from_stream_turns([reply("unused")]);
+    let connection = with_window(need!(connect(&model)), 2_000);
     let usage = rig_core::completion::Usage::new()
         .input_tokens(400)
         .output_tokens(100);
     let mut spent = AgentUsage::default();
     spent.total.calls = 1;
-    let agent = spawn_root(app.world_mut())
-        .insert((
+    let agent = spawn_root(
+        app.world_mut(),
+        (
             connection,
             spent,
             LastUsage(Some(rig_memory::Anchor {
@@ -479,30 +430,37 @@ fn the_meter_shows_unknown_until_the_stale_marker_is_removed() {
                 through: MessageId::default(),
             })),
             rig_tui::StatusItems::default(),
-        ))
-        .id();
-    let context = |world: &World| {
-        world
-            .get::<rig_tui::StatusItems>(agent)
-            .and_then(|items| items.iter().find(|item| item.name == "context"))
-            .map(|item| item.text.clone())
-    };
+        ),
+    )
+    .id();
     app.update();
-    assert_eq!(context(app.world()).as_deref(), Some("ctx 500/2.0k (25%)"));
+    assert_eq!(
+        context_meter(app.world(), agent).as_deref(),
+        Some("ctx 500/2.0k (25%)")
+    );
     // The marker alone, with no usage changing, as after clearing outputs.
-    app.world_mut().entity_mut(agent).insert(ContextStale {});
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ContextStale::default());
     app.update();
-    assert_eq!(context(app.world()).as_deref(), Some("ctx ?/2.0k"));
+    assert_eq!(
+        context_meter(app.world(), agent).as_deref(),
+        Some("ctx ?/2.0k")
+    );
     app.world_mut().entity_mut(agent).remove::<ContextStale>();
     app.update();
-    assert_eq!(context(app.world()).as_deref(), Some("ctx 500/2.0k (25%)"));
+    assert_eq!(
+        context_meter(app.world(), agent).as_deref(),
+        Some("ctx 500/2.0k (25%)")
+    );
 }
 
-/// A fork's meter starts afresh: no calls of its own, and its context
+/// A fork's meter starts afresh with no calls of its own. A fork of the
+/// whole conversation has its source's context, and one cut earlier has it
 /// unknown until its first reply, in the status line and in `/usage`.
 #[cfg(feature = "tui")]
 #[test]
-fn a_fork_starts_with_no_calls_and_an_unknown_context() {
+fn a_fork_starts_with_no_calls_and_the_context_it_copied() {
     // Every agent has a status line, as in the terminal view.
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.add_plugins((AgentPlugin, SessionLogPlugin, UsagePlugin))
@@ -511,17 +469,12 @@ fn a_fork_starts_with_no_calls_and_an_unknown_context() {
         .add_observer(log_ended);
     app.finish();
     app.update();
-    let model = MockCompletionModel::from_stream_turns([reply("hi")]);
-    let Some(mut connection) = connect(&model) else {
-        return;
-    };
-    connection.spec = Arc::new((*connection.spec).clone().with_context_window(2_000));
-    let world = app.world_mut();
-    let source = spawn_root(world).insert(connection).id();
-    world.trigger(Deliver::new(source, "hello", DeliveryMode::Steer));
-    run_until(&mut app, &wakes, |world| {
-        world.resource::<Ended>().0.len() == 1
-    });
+    let model = Model::from_stream_turns([reply("hi"), reply("again")]);
+    let connection = with_window(need!(connect(&model)), 2_000);
+    let source = spawn_root(app.world_mut(), connection).id();
+    for (said, turns) in [("hello", 1), ("more", 2)] {
+        ask_turn(&mut app, &wakes, source, said, turns);
+    }
     let usage = rig_core::completion::Usage::new()
         .input_tokens(400)
         .output_tokens(100);
@@ -537,31 +490,43 @@ fn a_fork_starts_with_no_calls_and_an_unknown_context() {
     app.update();
     let world = app.world_mut();
     let mut forks = world.query_filtered::<Entity, With<rig_ecs::fork::ForkedFrom>>();
-    let fork = forks.iter(world).next();
-    assert!(fork.is_some(), "a fork is made");
-    let Some(fork) = fork else { return };
-    let context = |world: &World, agent| {
-        world
-            .get::<rig_tui::StatusItems>(agent)
-            .and_then(|items| items.iter().find(|item| item.name == "context"))
-            .map(|item| item.text.clone())
-    };
+    let fork = need!(forks.iter(world).next(), "a fork is made");
     assert_eq!(
-        context(app.world(), source).as_deref(),
+        context_meter(app.world(), source).as_deref(),
         Some("ctx 500/2.0k (25%)")
     );
-    assert_eq!(context(app.world(), fork).as_deref(), Some("ctx ?/2.0k"));
+    assert_eq!(
+        context_meter(app.world(), fork).as_deref(),
+        Some("ctx 500/2.0k (25%)")
+    );
     let calls = app
         .world()
         .get::<AgentUsage>(fork)
         .map(|spent| spent.total.calls);
     assert_eq!(calls, Some(0));
-    let world = app.world_mut();
-    notices(world);
-    world.trigger(RunCommand::new(fork, "usage".to_owned()));
-    world.flush();
-    let shown = notices(world).join("\n");
+    let shown = run_usage(app.world_mut(), fork);
     assert!(shown.contains("This agent: no model call yet."), "{shown}");
+    assert!(!shown.contains("Context: unknown"), "{shown}");
+
+    // Cut after the first turn, the fork's context is unknown.
+    let first = app
+        .world()
+        .get::<Conversation>(source)
+        .and_then(|conversation| conversation.id(1));
+    app.world_mut()
+        .spawn(rig_ecs::fork::ForkAgent::new(source, first));
+    app.update();
+    let world = app.world_mut();
+    let mut forks = world.query_filtered::<Entity, With<rig_ecs::fork::ForkedFrom>>();
+    let cut = need!(
+        forks.iter(world).find(|other| *other != fork),
+        "a second fork is made"
+    );
+    assert_eq!(
+        context_meter(app.world(), cut).as_deref(),
+        Some("ctx ?/2.0k")
+    );
+    let shown = run_usage(app.world_mut(), cut);
     assert!(
         shown.contains("Context: unknown until the next reply."),
         "{shown}"
@@ -573,8 +538,6 @@ fn a_fork_starts_with_no_calls_and_an_unknown_context() {
 struct Stalls(Vec<Relayed>);
 
 impl Serve for Stalls {
-    type Family = Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("stalls"),
@@ -632,7 +595,7 @@ fn stopped(items: Vec<Relayed>, streamed: Option<&str>) -> Option<(App, Entity, 
     let (mut app, wakes) = start(&store);
     let connection = stalling(items)?;
     let world = app.world_mut();
-    let agent = spawn_root(world).insert(connection).id();
+    let agent = spawn_root(world, connection).id();
     world.trigger(Deliver::new(agent, "hello", DeliveryMode::Steer));
     run_until(&mut app, &wakes, |world| streaming(world, agent, streamed));
     app.world_mut().trigger(StopTurn::new(agent));
@@ -640,12 +603,8 @@ fn stopped(items: Vec<Relayed>, streamed: Option<&str>) -> Option<(App, Entity, 
         world.resource::<Ended>().0.len() == 1
     });
     app.update();
-    let world = app.world_mut();
-    notices(world);
-    world.trigger(RunCommand::new(agent, "usage".to_owned()));
-    world.flush();
     // The line every priced `/usage` has, on list prices as estimates.
-    let shown: Vec<String> = (notices(world).join("\n").lines())
+    let shown: Vec<String> = (run_usage(app.world_mut(), agent).lines())
         .filter(|line| !line.contains("API list-price estimates"))
         .map(str::to_owned)
         .collect();
@@ -657,14 +616,8 @@ fn stopped(items: Vec<Relayed>, streamed: Option<&str>) -> Option<(App, Entity, 
 #[test]
 fn a_stopped_call_counts_the_usage_its_provider_reported() {
     let items = vec![text("The answer"), reported(1000, 7), text(" is")];
-    let Some((app, agent, shown)) = stopped(items, Some("The answer is")) else {
-        return;
-    };
-    let spent = app
-        .world()
-        .get::<AgentUsage>(agent)
-        .cloned()
-        .unwrap_or_default();
+    let (app, agent, shown) = need!(stopped(items, Some("The answer is")));
+    let spent = agent_usage(app.world(), agent);
     assert_eq!(spent.total.calls, 1, "{shown}");
     assert_eq!(spent.total.tokens.input_tokens, Some(1000), "{shown}");
     assert_eq!(spent.total.tokens.output_tokens, Some(7), "{shown}");
@@ -677,15 +630,8 @@ fn a_stopped_call_counts_the_usage_its_provider_reported() {
 /// it is an estimate.
 #[test]
 fn a_stopped_call_with_no_reported_usage_counts_an_estimate() {
-    let Some((app, agent, shown)) = stopped(vec![text("The answer is")], Some("The answer is"))
-    else {
-        return;
-    };
-    let spent = app
-        .world()
-        .get::<AgentUsage>(agent)
-        .cloned()
-        .unwrap_or_default();
+    let (app, agent, shown) = need!(stopped(vec![text("The answer is")], Some("The answer is")));
+    let spent = agent_usage(app.world(), agent);
     assert_eq!(spent.total.calls, 1, "{shown}");
     let tokens = spent.total.tokens;
     assert!(
@@ -704,14 +650,8 @@ fn a_stopped_call_with_no_reported_usage_counts_an_estimate() {
 /// known.
 #[test]
 fn a_call_stopped_before_anything_streamed_is_shown_as_unknown() {
-    let Some((app, agent, shown)) = stopped(Vec::new(), None) else {
-        return;
-    };
-    let spent = app
-        .world()
-        .get::<AgentUsage>(agent)
-        .cloned()
-        .unwrap_or_default();
+    let (app, agent, shown) = need!(stopped(Vec::new(), None));
+    let spent = agent_usage(app.world(), agent);
     let session = &app.world().resource::<SessionUsage>().0;
     for totals in [&spent.total, &session.total] {
         assert_eq!(totals.total_tokens(), 0, "{shown}");
@@ -728,14 +668,8 @@ fn a_call_stopped_before_anything_streamed_is_shown_as_unknown() {
 #[test]
 fn a_stopped_call_uses_the_latest_cumulative_report() {
     let items = vec![reported(1000, 3), reported(1000, 7), text("done")];
-    let Some((app, agent, shown)) = stopped(items, Some("done")) else {
-        return;
-    };
-    let spent = app
-        .world()
-        .get::<AgentUsage>(agent)
-        .cloned()
-        .unwrap_or_default();
+    let (app, agent, shown) = need!(stopped(items, Some("done")));
+    let spent = agent_usage(app.world(), agent);
     assert_eq!(spent.total.calls, 1, "{shown}");
     assert_eq!(spent.total.tokens.input_tokens, Some(1000), "{shown}");
     assert_eq!(spent.total.tokens.output_tokens, Some(7), "{shown}");

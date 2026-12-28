@@ -5,11 +5,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::spec::Modalities;
+use super::spec::{LongContext, Modalities};
 
-/// What models.dev records about a model that rig does not act on: its
-/// description, lifecycle dates, extra prices, request overrides and
-/// service modes. Each field is `None` or empty when the row does not say.
+/// What models.dev records about a model beyond the core request validation
+/// facts: its description, lifecycle dates, extra prices, request overrides
+/// and service modes. Each field is `None` or empty when the row does not say.
+/// Price schedules under `cost` and `modes.*.cost` also feed
+/// [`Pricing`](super::Pricing).
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -73,12 +75,52 @@ pub struct CostDetails {
     pub reasoning: Option<f64>,
     /// Audio input tokens, when billed apart.
     pub input_audio: Option<f64>,
+    /// Cached audio input tokens, when billed apart.
+    pub cache_read_audio: Option<f64>,
     /// Audio output tokens, when billed apart.
     pub output_audio: Option<f64>,
+    /// Active session price in USD per minute, when billed by duration.
+    pub session_per_minute: Option<f64>,
     /// Prices that apply past a size of request.
     pub tiers: Vec<CostTier>,
     /// Prices for a request of more than 200k tokens.
     pub context_over_200k: Option<Rates>,
+}
+
+impl CostDetails {
+    /// The long-context rates that apply to a request of `input_tokens`, or
+    /// `None` when the request stays within the base context tier.
+    ///
+    /// Inspects `tiers` entries whose `tier.kind == "context"` (choosing the
+    /// highest threshold strictly below `input_tokens`) and falls back to
+    /// `context_over_200k` (`input_tokens > 200_000`) when no context tier is
+    /// listed.
+    pub fn tier_for(&self, input_tokens: u64) -> Option<Rates> {
+        self.long_context()?.rates_for(input_tokens)
+    }
+
+    /// The long-context schedule represented by these details, if any.
+    pub(super) fn long_context(&self) -> Option<LongContext> {
+        // Stable sorting in reverse source order makes the last listed rate win.
+        let mut brackets: Vec<_> = self
+            .tiers
+            .iter()
+            .rev()
+            .filter(|entry| entry.tier.kind == "context")
+            .collect();
+        brackets.sort_by_key(|entry| entry.tier.size);
+        brackets.dedup_by_key(|entry| entry.tier.size);
+        let mut entries = brackets.into_iter();
+        let Some(first) = entries.next() else {
+            return self
+                .context_over_200k
+                .map(|rates| LongContext::new(200_000, rates));
+        };
+        let base = LongContext::new(first.tier.size, first.rates);
+        Some(entries.fold(base, |schedule, entry| {
+            schedule.with_bracket(entry.tier.size, entry.rates)
+        }))
+    }
 }
 
 /// One set of prices in USD per million tokens; each `None` when not
@@ -88,25 +130,52 @@ pub struct CostDetails {
 #[serde(default)]
 pub struct Rates {
     /// Uncached input.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub input: Option<f64>,
     /// Output.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub output: Option<f64>,
     /// Input read from the cache.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub cache_read: Option<f64>,
     /// Input written to the cache.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub cache_write: Option<f64>,
     /// Reasoning tokens.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub reasoning: Option<f64>,
     /// Audio input tokens.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub input_audio: Option<f64>,
+    /// Cached audio input tokens.
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
+    pub cache_read_audio: Option<f64>,
     /// Audio output tokens.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::json_utils::floats"
+    )]
     pub output_audio: Option<f64>,
 }
 

@@ -3,17 +3,15 @@
 //! blob as the file `blobs/<sha256>.<ext>` ([`BLOBS`]). A message is saved
 //! in a push or a splice.
 
-use std::borrow::Cow;
 use std::io;
-use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use rig_core::completion::Message;
-use rig_core::conversation::{Author, Change, ChangeRecord};
+use rig_core::conversation::Change;
 use rig_core::message::DocumentSourceKind::{Base64, Raw, Unknown, Url};
 use rig_core::message::{Image, ImageMediaType};
-use sha2::{Digest, Sha256};
+use rig_core::tool::content_hash;
 
 use crate::Files;
 
@@ -49,47 +47,27 @@ fn inline(image: &Image) -> bool {
     matches!(image.data, Base64(_) | Raw(_))
 }
 
-/// Where a save puts each blob it stores, by name.
-pub(crate) type PutBlob<'a> = dyn FnMut(String, Vec<u8>) -> io::Result<()> + 'a;
-
-/// `message` as it is saved: the data of each image in it given to
-/// `put` once per content, and named there instead. Borrowed when it has
-/// no image data to store; data that is not valid base64 stays inline.
-///
-/// # Errors
-///
-/// When `put` fails.
-pub(crate) fn store_images_with<'m>(
-    message: &'m Message,
-    put: &mut PutBlob<'_>,
-) -> io::Result<Cow<'m, Message>> {
-    if !message.images().any(inline) {
-        return Ok(Cow::Borrowed(message));
-    }
-    let mut message = message.clone();
+/// Names each inline image in a private copy of a message, passing the
+/// data to `put`. Invalid base64 stays inline. Discard the copy on error.
+pub(crate) fn store_images_with(
+    message: &mut Message,
+    put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
+) -> io::Result<()> {
     for image in message.images_mut() {
-        let bytes = match &image.data {
-            Base64(data) => STANDARD.decode(data).ok(),
-            Raw(bytes) => Some(bytes.clone()),
+        let bytes = match &mut image.data {
+            Base64(data) => STANDARD.decode(data.as_bytes()).ok(),
+            Raw(bytes) => Some(std::mem::take(bytes)),
             _ => None,
         };
         if let Some(bytes) = bytes {
             let extension = image.media_type.as_ref();
             let extension = extension.map_or("bin", ImageMediaType::extension);
-            let name = format!("{}.{extension}", sha256_hex(&bytes));
+            let name = format!("{}.{extension}", content_hash(&bytes).0);
             image.data = Url(format!("{BLOB}{name}"));
             put(name, bytes)?;
         }
     }
-    Ok(Cow::Owned(message))
-}
-
-/// The SHA-256 digest of `bytes` in lowercase hex.
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    Ok(())
 }
 
 /// Puts the data of each image `message` names back in place, from the
@@ -105,7 +83,7 @@ pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
 /// is gone, else the first that is gone.
 pub(crate) fn load_images_with(
     message: &mut Message,
-    blob: &dyn Fn(&str) -> io::Result<Vec<u8>>,
+    mut blob: impl FnMut(&str) -> io::Result<Vec<u8>>,
 ) -> io::Result<()> {
     let mut gone = None;
     for image in message.images_mut() {
@@ -153,37 +131,21 @@ pub(crate) fn messages_mut(
     change: &mut Change,
     f: &mut dyn FnMut(&mut Message) -> io::Result<()>,
 ) -> io::Result<()> {
-    match change {
-        Change::Push { entries } | Change::Splice { with: entries, .. } => entries
-            .iter_mut()
-            .try_for_each(|entry| f(Arc::make_mut(&mut entry.message))),
-        Change::Reset { state } => {
-            let (mut done, halted) = (Ok(()), state.halted());
-            state.edit_each(Author::rig(), |entry| {
-                done.as_ref().ok()?;
-                let mut message = entry.message.clone();
-                done = f(&mut message);
-                (done.is_ok() && message != *entry.message).then_some(message)
-            });
-            // A splice that reaches the end clears the halt the value keeps.
-            let halt = ChangeRecord {
-                change: Change::Halt { halt: halted },
-                by: None,
-                at: None,
-            };
-            let put_back = state.apply(&halt).map_err(io::Error::other);
-            // The edits are of the value itself, not changes of it to save.
-            **state = state.view();
-            done.and(put_back)
-        }
-        _ => Ok(()),
-    }
+    change.edit_stored(
+        |message| f(message).map(|()| true),
+        |_| Ok(false),
+        |_| Ok(false),
+    )?;
+    Ok(())
 }
 
 /// `change` as it is saved, its messages' images stored as blobs
 /// ([`store_images_with`], [`messages_mut`]); `None` when it has none to store.
 /// The whole value of a [`Change::Reset`] keeps its images inline.
-pub(crate) fn store_change(change: &Change, put: &mut PutBlob<'_>) -> io::Result<Option<Change>> {
+pub(crate) fn store_change(
+    change: &Change,
+    put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
+) -> io::Result<Option<Change>> {
     let has_inline = match change {
         Change::Push { entries } | Change::Splice { with: entries, .. } => entries
             .iter()
@@ -194,11 +156,6 @@ pub(crate) fn store_change(change: &Change, put: &mut PutBlob<'_>) -> io::Result
         return Ok(None);
     }
     let mut change = change.clone();
-    messages_mut(&mut change, &mut |message| {
-        if let Cow::Owned(stored) = store_images_with(message, put)? {
-            *message = stored;
-        }
-        Ok(())
-    })?;
+    messages_mut(&mut change, &mut |message| store_images_with(message, put))?;
     Ok(Some(change))
 }

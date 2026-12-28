@@ -7,10 +7,11 @@
 //! Scripted from the mock model: no live model in the corpus emits a call
 //! to a tool that is not in its request.
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::completion::PromptError;
 use rig::effect::EffectFamily;
-use rig::test_utils::{MockCompletionModel, MockTurn};
+use rig::test_utils::MockTurn;
 use rig_cassette::agent::AgentReplayExt;
 use serde_json::json;
 
@@ -20,7 +21,7 @@ use crate::goldens::families;
 #[tokio::test]
 async fn outcome_invalid_call_unhandled_effect_log_is_the_golden_fixture() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([MockTurn::tool_call(
+    let agent = AgentBuilder::new(Model::from_turns([MockTurn::tool_call(
         "call-1",
         "multiply",
         json!({"x": 2, "y": 3}),

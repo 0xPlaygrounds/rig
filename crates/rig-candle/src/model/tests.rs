@@ -1,5 +1,4 @@
 use candle_core::quantized::{GgmlDType, gguf_file};
-use candle_transformers::generation::Sampling;
 use candle_transformers::models::llama::LlamaConfig;
 #[cfg(not(target_family = "wasm"))]
 use futures::StreamExt;
@@ -43,9 +42,10 @@ impl Transport<Generation> for Scripted {
         let events = match self.0.lock() {
             Ok(mut events) => std::mem::take(&mut *events),
             Err(_) => {
-                return Opening::failed(ProviderError::Provider(
-                    "the script lock was poisoned".to_owned(),
-                ));
+                return Opening::failed(
+                    rig_core::test_utils::MockError::provider("the script lock was poisoned")
+                        .into(),
+                );
             }
         };
         Opening::ready(Opened::new(futures::stream::iter(
@@ -59,7 +59,7 @@ impl Transport<Generation> for Scripted {
 /// The stream the generation wire yields for scripted `events`.
 fn stream_from_events(
     events: Vec<GenerationEvent>,
-) -> Result<rig_core::streaming::CompletionStream, ProviderError> {
+) -> Result<rig_core::streaming::Streamed<rig_core::operation::Completion>, ProviderError> {
     rig_core::Model::new(
         scripted(),
         Scripted(Arc::new(std::sync::Mutex::new(events))),
@@ -75,9 +75,6 @@ async fn raw_completion(
     let response = generation(model).call(request).await?;
     Ok(serde_json::from_value(response.raw)?)
 }
-
-#[cfg(not(target_family = "wasm"))]
-type ControlledModel = (CandleModel, Arc<TestControl>, Arc<tokio::sync::Semaphore>);
 
 struct TestTensor {
     dtype: Dtype,
@@ -297,7 +294,7 @@ fn payload(request: CompletionRequest) -> Result<CandleRequest, CandleError> {
     use rig_core::wire::Wire as _;
     scripted()
         .encode(request, Mode::Unary)
-        .map_err(|error| CandleError::InvalidGeneration(error.to_string()))
+        .map_err(|error| CandleFault::InvalidGeneration.caused_by(error))
 }
 
 /// The generation settings `request` asks of a model with `defaults`.
@@ -337,7 +334,10 @@ fn controlled_model(
     blocked: bool,
     panic_after_gate: bool,
     max_tokens: u64,
-) -> Result<ControlledModel, Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<
+    (CandleModel, Arc<TestControl>, ConcurrencyGate),
+    Box<dyn std::error::Error + Send + Sync>,
+> {
     let generation = GenerationConfig {
         temperature: 0.0,
         max_tokens,
@@ -345,7 +345,7 @@ fn controlled_model(
     };
     let mut loaded = load_model(model_data()?, generation, 1)?;
     let control = Arc::new(TestControl::new(blocked, panic_after_gate));
-    let concurrency = Arc::clone(&loaded.concurrency);
+    let concurrency = loaded.concurrency.clone();
     loaded.test_control = Some(Arc::clone(&control));
     Ok((
         CandleModel {
@@ -396,19 +396,19 @@ fn rejects_empty_and_malformed_artifacts() -> Result<(), Box<dyn std::error::Err
     data.config = b"not json".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::Configuration(_))
+        Err(error) if error.fault() == Some(CandleFault::Configuration)
     ));
     let mut data = model_data()?;
     data.tokenizer = b"not json".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::TokenizerLoading(_))
+        Err(error) if error.fault() == Some(CandleFault::TokenizerLoading)
     ));
     let mut data = model_data()?;
     data.weights = b"not safetensors".to_vec();
     assert!(matches!(
         CandleModel::from_safetensors(data),
-        Err(CandleError::InvalidCheckpoint(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidCheckpoint)
     ));
     Ok(())
 }
@@ -666,7 +666,7 @@ fn validates_model_dimension_relationships() -> Result<(), Box<dyn std::error::E
 }
 
 #[test]
-fn context_limit_boundaries_clamp_and_detect_conversion_overflow() {
+fn context_limit_boundaries_clamp_before_narrowing() {
     assert!(matches!(
         effective_output_limit(9, 1, 8),
         Err(CandleError::PromptTooLong {
@@ -683,13 +683,7 @@ fn context_limit_boundaries_clamp_and_detect_conversion_overflow() {
     ));
     assert!(matches!(effective_output_limit(6, 10, 8), Ok(2)));
     assert!(matches!(effective_output_limit(6, 1, 8), Ok(1)));
-    assert!(matches!(
-        max_tokens_to_usize(256, 255),
-        Err(CandleError::NumericConversion {
-            field: "max_tokens",
-            value: 256
-        })
-    ));
+    assert!(matches!(effective_output_limit(6, u64::MAX, 8), Ok(2)));
 }
 
 #[test]
@@ -697,10 +691,6 @@ fn loads_entirely_from_owned_bytes() -> Result<(), Box<dyn std::error::Error + S
     let model = CandleModel::from_safetensors(model_data()?)?;
     let loaded = &model.state;
     assert!(loaded.runtime.is_consistent_cpu());
-    assert_eq!(
-        loaded.profile.definition.loader,
-        LoaderBackend::LlamaSafetensors
-    );
     assert_eq!(
         loaded.profile.definition.artifact_format,
         ArtifactFormat::Safetensors
@@ -794,7 +784,7 @@ fn typed_gguf_and_family_errors_preserve_the_failure_kind()
 
     assert!(matches!(
         CandleModel::from_gguf(model_data()?),
-        Err(CandleError::UnsupportedModelFamily(_))
+        Err(error) if error.fault() == Some(CandleFault::UnsupportedModelFamily)
     ));
     Ok(())
 }
@@ -830,8 +820,10 @@ fn gguf_metadata_shapes_and_tensor_encodings_are_validated_before_loading()
     );
     assert!(matches!(
         validate_gguf_tensors(&content, &config, definition),
-        Err(CandleError::InvalidQuantizedCheckpoint(message))
-            if message.contains("token_embd.weight") && message.contains("expected")
+        Err(error)
+            if error.fault() == Some(CandleFault::InvalidQuantizedCheckpoint)
+                && error.to_string().contains("token_embd.weight")
+                && error.to_string().contains("expected")
     ));
 
     content
@@ -841,8 +833,9 @@ fn gguf_metadata_shapes_and_tensor_encodings_are_validated_before_loading()
         .ggml_dtype = GgmlDType::Q2K;
     assert!(matches!(
         validate_gguf_tensors(&content, &config, definition),
-        Err(CandleError::UnsupportedQuantization(message))
-            if message.contains("token_embd.weight")
+        Err(error)
+            if error.fault() == Some(CandleFault::UnsupportedQuantization)
+                && error.to_string().contains("token_embd.weight")
     ));
     Ok(())
 }
@@ -891,39 +884,27 @@ fn incremental_decoder_waits_for_complete_unicode_bytes()
         .with_post_processor(Some(ByteLevel::default()))
         .build()?
         .into();
-    let mut decoder = IncrementalTextDecoder::new(&tokenizer);
-    assert!(decoder.push(1)?.is_none());
-    assert_eq!(decoder.push(2)?.as_deref(), Some("é"));
-    assert!(decoder.finish()?.is_none());
-    assert_eq!(decoder.text(), "é");
+    let mut decoder = tokenizer.decode_stream(true);
+    assert!(decoder.step(1)?.is_none());
+    let fragment = decoder.step(2)?;
+    assert_eq!(fragment.as_deref(), Some("é"));
+    let (text, suffix) = decode_turn(&tokenizer, &[1, 2], fragment.as_deref())?;
+    assert!(suffix.is_none());
+    assert_eq!(text, "é");
+    let (_, suffix) = decode_turn(&tokenizer, &[1, 2], Some(""))?;
+    assert_eq!(suffix.as_deref(), Some("é"));
+    assert!(matches!(
+        decode_turn(&tokenizer, &[1, 2], Some("e")),
+        Err(error) if error.fault() == Some(CandleFault::TokenizerDecoding)
+    ));
     Ok(())
 }
 
 #[test]
-fn sampling_modes_and_repeat_window_are_exact() {
-    let mut config = GenerationConfig {
-        temperature: 0.0,
-        ..GenerationConfig::default()
-    };
-    assert!(matches!(sampling(&config), Sampling::ArgMax));
-    config.temperature = 0.5;
-    config.top_k = Some(3);
-    config.top_p = None;
-    assert!(matches!(sampling(&config), Sampling::TopK { k: 3, .. }));
-    config.top_k = None;
-    config.top_p = Some(0.8);
-    assert!(matches!(sampling(&config), Sampling::TopP { p: 0.8, .. }));
-    config.top_k = Some(2);
-    assert!(matches!(
-        sampling(&config),
-        Sampling::TopKThenTopP { k: 2, p: 0.8, .. }
-    ));
+fn repeat_window_is_exact() {
     assert_eq!(recent_tokens(&[1, 2, 3, 4], 2), &[3, 4]);
     assert_eq!(recent_tokens(&[1, 2], 8), &[1, 2]);
     assert_eq!(recent_tokens(&[1, 2], 0), &[] as &[u32]);
-    assert!(matches!(next_cache_position(12, 0), Ok(12)));
-    assert!(matches!(next_cache_position(12, 1), Ok(13)));
-    assert!(next_cache_position(usize::MAX, 1).is_err());
 }
 
 #[test]
@@ -949,24 +930,87 @@ fn qwen3_4b_configuration_is_exactly_scoped() -> Result<(), CandleError> {
             "attention_bias":false
         }"#,
     )
-    .map_err(|error| CandleError::Configuration(error.to_string()))?;
+    .map_err(|error| CandleFault::Configuration.caused_by(error))?;
     let definition = definition_for(ConversationProtocol::Qwen3, ArtifactFormat::Gguf)?;
     validate_qwen3_config(&config, definition)?;
+    let empty = gguf_file::Content {
+        magic: gguf_file::VersionedMagic::GgufV3,
+        metadata: HashMap::new(),
+        tensor_infos: HashMap::new(),
+        tensor_data_offset: 0,
+    };
+    assert!(matches!(
+        validate_qwen3_gguf_tensors(&empty, &config, definition),
+        Err(error)
+            if error.fault() == Some(CandleFault::InvalidQuantizedCheckpoint)
+                && error.to_string().contains("expected exactly 398")
+    ));
 
     config.model_type = "qwen2".to_string();
     assert!(matches!(
         validate_qwen3_config(&config, definition),
-        Err(CandleError::UnsupportedModelFamily(_))
+        Err(error) if error.fault() == Some(CandleFault::UnsupportedModelFamily)
     ));
     config.model_type = "qwen3".to_string();
-    config.hidden_size = 4096;
-    assert!(matches!(
-        validate_qwen3_config(&config, definition),
-        Err(CandleError::ArtifactMismatch {
-            artifact: "config.json",
-            ..
-        })
-    ));
+    let changes: [fn(&mut Qwen3Config); 4] = [
+        |config| config.hidden_size = 4096,
+        |config| config.num_attention_heads = 30,
+        |config| config.num_key_value_heads = 7,
+        |config| config.head_dim = 127,
+    ];
+    for change in changes {
+        let mut config = config.clone();
+        change(&mut config);
+        assert!(matches!(
+            validate_qwen3_config(&config, definition),
+            Err(CandleError::ArtifactMismatch {
+                artifact: "config.json",
+                ..
+            })
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn concurrency_limit_above_semaphore_maximum_is_refused_without_panicking()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    for limit in [tokio::sync::Semaphore::MAX_PERMITS + 1, usize::MAX] {
+        assert!(matches!(
+            CandleModel::builder(model_data()?)
+                .max_concurrent_requests(limit)
+                .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+        assert!(matches!(
+            CandleModel::builder(ModelData {
+                config: Vec::new(),
+                tokenizer: Vec::new(),
+                weights: Vec::new(),
+            })
+            .max_concurrent_requests(limit)
+            .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+        assert!(matches!(
+            CandleModel::builder_from_gguf_bytes(GgufModelData {
+                config: &[],
+                tokenizer: &[],
+                weights: &[],
+            })
+            .max_concurrent_requests(limit)
+            .build(),
+            Err(CandleError::InvalidConcurrencyLimit)
+        ));
+    }
+    let at_max = CandleModel::builder(model_data()?)
+        .max_concurrent_requests(tokio::sync::Semaphore::MAX_PERMITS)
+        .build()?;
+    assert_eq!(
+        at_max.state.concurrency.available_permits(),
+        tokio::sync::Semaphore::MAX_PERMITS
+    );
     Ok(())
 }
 
@@ -982,14 +1026,14 @@ fn concurrency_limit_and_cancellation_are_deterministic()
     ));
 
     let loaded = load_model(model_data()?, GenerationConfig::default(), 1)?;
-    let permit = Arc::clone(&loaded.concurrency).try_acquire_owned()?;
-    assert!(Arc::clone(&loaded.concurrency).try_acquire_owned().is_err());
+    let permit = loaded.concurrency.try_acquire()?;
+    assert!(loaded.concurrency.try_acquire().is_err());
     drop(permit);
-    assert!(Arc::clone(&loaded.concurrency).try_acquire_owned().is_ok());
+    assert!(loaded.concurrency.try_acquire().is_ok());
 
     let signal = CancellationSignal::default();
     {
-        let _guard = CancelOnDrop::new(signal.clone());
+        let _guard = CancelOnDrop(signal.clone());
     }
     assert!(signal.is_cancelled());
 
@@ -1057,7 +1101,7 @@ async fn dropping_buffered_completion_retains_permit_until_worker_exits()
 
     first.abort();
     assert!(first.await.is_err());
-    assert!(Arc::clone(&concurrency).try_acquire_owned().is_err());
+    assert!(concurrency.try_acquire().is_err());
     control.release()?;
 
     let second = second.await?;
@@ -1083,8 +1127,30 @@ async fn streaming_channel_applies_bounded_backpressure()
     );
 
     drop(stream);
-    let permit = Arc::clone(&concurrency).acquire_owned().await?;
+    let permit = concurrency.acquire().await?;
     drop(permit);
+    Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test(flavor = "current_thread")]
+async fn closing_a_full_stream_signals_cancellation_before_releasing_the_sender()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let gate = ConcurrencyGate::new(1)?;
+    let (full, ready) = tokio::sync::oneshot::channel();
+    let (observed, cancelled) = tokio::sync::oneshot::channel();
+    let stream = spawn_stream(gate.acquire().await?, move |signal, emit| {
+        for _ in 0..STREAM_CHANNEL_CAPACITY {
+            emit(())?;
+        }
+        let _ = full.send(());
+        let result = emit(());
+        let _ = observed.send(signal.is_cancelled());
+        result
+    });
+    ready.await?;
+    drop(stream);
+    assert!(cancelled.await?);
     Ok(())
 }
 
@@ -1122,7 +1188,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .max_tokens(0)
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
     assert!(matches!(
         CandleModel::builder(ModelData {
@@ -1132,7 +1198,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .temperature(f64::INFINITY)
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
     assert!(matches!(
         CandleModel::builder(ModelData {
@@ -1142,7 +1208,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .top_p(Some(0.0))
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
     assert!(matches!(
         CandleModel::builder(ModelData {
@@ -1152,7 +1218,7 @@ fn builder_rejects_invalid_generation_defaults() {
         })
         .repeat_penalty(0.0)
         .build(),
-        Err(CandleError::InvalidGeneration(_))
+        Err(error) if error.fault() == Some(CandleFault::InvalidGeneration)
     ));
 }
 
@@ -1187,12 +1253,14 @@ fn rejects_unsupported_request_features() -> Result<(), Box<dyn std::error::Erro
             description: "tool".to_string(),
             parameters: serde_json::json!({}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         }
         .into(),
     );
-    assert!(
-        matches!(render_prompt(&tools), Err(CandleError::UnsupportedFeature(feature)) if feature.contains("Qwen3"))
-    );
+    assert!(matches!(render_prompt(&tools), Err(error)
+            if error.fault() == Some(CandleFault::UnsupportedFeature)
+                && error.to_string().contains("Qwen3")));
 
     let mut choice = request(vec![Message::user("hello")]);
     choice.tool_choice = Some(ToolChoice::Auto);
@@ -1203,18 +1271,6 @@ fn rejects_unsupported_request_features() -> Result<(), Box<dyn std::error::Erro
         serde_json::json!({"type": "string"}),
     )?);
     assert!(render_prompt(&schema).is_err());
-
-    let loaded = load_model(model_data()?, GenerationConfig::default(), 1)?;
-    let mut override_request = request(vec![Message::user("hello")]);
-    override_request.model = Some("other".to_string());
-    assert!(matches!(
-        infer(
-            &loaded,
-            &payload(override_request)?,
-            &CancellationSignal::default()
-        ),
-        Err(CandleError::UnsupportedFeature(feature)) if feature.contains("model override")
-    ));
 
     let tool_result = request(vec![Message::tool_result(
         rig_core::message::CallId::from_wire("id"),
@@ -1516,6 +1572,8 @@ fn another_models_tool_history_renders_for_a_plain_protocol()
         description: "add".to_owned(),
         parameters: serde_json::json!({"type": "object"}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
     for protocol in [ConversationProtocol::Llama3, ConversationProtocol::SmolLm2] {
         let wire = local(protocol);
@@ -1547,7 +1605,8 @@ fn another_models_tool_history_renders_for_a_plain_protocol()
 fn options_become_generation_overrides() -> Result<(), CandleError> {
     use rig_core::completion::ReplayTarget as _;
     use rig_core::completion::{
-        CacheRetention, GenerationOptions, Reasoning, ServiceTier, options::Mapping,
+        CacheRetention, Reasoning, ServiceTier,
+        options::{Mapping, SetOption},
     };
 
     let mut options_request = request(vec![Message::user("hello")])
@@ -1561,30 +1620,25 @@ fn options_become_generation_overrides() -> Result<(), CandleError> {
     // `additional_params` is above the mapped options.
     assert_eq!(generation.seed, 3);
 
-    let answers = |options: GenerationOptions| {
-        let request = request(vec![Message::user("hello")]).options(options);
-        scripted().map_options(&request, request.options.fields())
+    let answer = |option| {
+        let request = request(vec![Message::user("hello")]);
+        scripted().map_option(&request, option)
     };
     assert!(matches!(
-        answers(GenerationOptions::default().reasoning(Reasoning::Off)).reasoning,
+        answer(SetOption::Reasoning(&Reasoning::Off)),
         Mapping::Omit(_)
     ));
-    assert!(matches!(
-        answers(GenerationOptions::default().cache(CacheRetention::Short)).cache,
-        Mapping::Unsupported(_)
-    ));
-    assert!(matches!(
-        answers(GenerationOptions::default().service_tier(ServiceTier::Auto)).service_tier,
-        Mapping::Unsupported(_)
-    ));
-    assert!(matches!(
-        answers(GenerationOptions::default().stop(["END"])).stop,
-        Mapping::Unsupported(_)
-    ));
-    assert!(matches!(
-        answers(GenerationOptions::default().top_p(1.5)).top_p,
-        Mapping::Unsupported(_)
-    ));
+    for option in [
+        SetOption::Cache(&CacheRetention::Short),
+        SetOption::ServiceTier(&ServiceTier::Auto),
+        SetOption::Stop(&["END".to_owned()]),
+        SetOption::TopP(1.5),
+    ] {
+        assert!(
+            matches!(answer(option), Mapping::Unsupported(_)),
+            "{option:?}"
+        );
+    }
     Ok(())
 }
 

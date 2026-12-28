@@ -8,7 +8,7 @@
 //! other records, in order, in the last slot.
 //!
 //! `ErrorKind::Denied` holds under every consumer mapping: on a tool the
-//! model sees the skipped result, on a completion the run fails, and on a
+//! model sees the refused result, on a completion the run fails, and on a
 //! custom effect from a hook the hook sees `Denied`. No denial is a record,
 //! since the layer decided before any handler served the dispatch.
 
@@ -142,7 +142,7 @@ fn a_denial_is_never_a_record() {
             .unwrap_or_else(|| panic!("{}: `{key}` in the handler table", cell.fixture));
         assert_eq!(handler.layers, ["DenyAllLayer"]);
         assert!(
-            log.header.signature.get(&HandlerKey::from(key)).is_none(),
+            !log.header.signature.contains_key(&HandlerKey::from(key)),
             "{}: a key with no record is not in the signature",
             cell.fixture
         );
@@ -162,10 +162,9 @@ fn an_unserializable_effect_leaves_no_record() {
             .any(|handler| handler.key.as_str() == corpus::UNSERIALIZABLE_KEY)
     );
     assert!(
-        log.header
+        !log.header
             .signature
-            .get(&HandlerKey::from(corpus::UNSERIALIZABLE_KEY))
-            .is_none()
+            .contains_key(&HandlerKey::from(corpus::UNSERIALIZABLE_KEY))
     );
 }
 

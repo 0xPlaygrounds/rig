@@ -158,3 +158,99 @@ fn a_column_after_two_spaces_wraps_under_its_text() {
         .collect();
     assert_eq!(rows, ["/help List", "the commands"]);
 }
+
+/// A tab is four spaces in its span's style, and wraps as four spaces do.
+#[test]
+fn a_tab_is_four_spaces_in_its_spans_style() {
+    let (dim, bold) = (Style::new().dim(), Style::new().bold());
+    let line = Line::from(vec![
+        ratatui_core::text::Span::styled("one", dim),
+        ratatui_core::text::Span::styled("\t", bold),
+        ratatui_core::text::Span::styled("two", dim),
+    ]);
+    let rows = wrap(&line, 20);
+    let spans: Vec<(&str, Style)> = rows
+        .iter()
+        .flat_map(|(row, _)| row.spans.iter())
+        .map(|span| (span.content.as_ref(), span.style))
+        .collect();
+    assert_eq!(spans, [("one", dim), ("    ", bold), ("two", dim)]);
+    let rows = |line: &Line<'_>| {
+        let rows = wrap(line, 5).into_iter();
+        rows.map(|(row, joint)| (row.to_string(), joint))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(rows(&line), rows(&Line::from("one    two")));
+}
+
+/// The printable-ASCII fast path must match `wrap_unicode` span-for-span,
+/// style-for-style, and `RowWrap`-for-`RowWrap` across multi-span lines,
+/// line styles, list markers, numbered markers, columns, and tight widths.
+#[test]
+fn ascii_fast_path_matches_unicode_path_exactly() {
+    use ratatui_core::text::Span;
+
+    let styles = [
+        Style::default(),
+        Style::new().bold(),
+        Style::new().dim(),
+        Style::new().cyan(),
+    ];
+    let prefixes = [
+        "", " ", "  ", "- ", "  - ", "* ", "> ", "1. ", "12) ", "foo  ", "   4  ",
+    ];
+    let mut rng = fastrand::Rng::with_seed(9001);
+    for _ in 0..1000 {
+        let prefix = prefixes
+            .get(rng.usize(..prefixes.len()))
+            .copied()
+            .unwrap_or_default();
+        let mut text = String::from(prefix);
+        for w in 0..rng.usize(..12) {
+            if w > 0 {
+                text.push_str(&" ".repeat(rng.usize(1..=4)));
+            }
+            for _ in 0..rng.usize(1..=10) {
+                let ch = (b'a' + (rng.u8(..26))) as char;
+                text.push(ch);
+            }
+        }
+        if rng.bool() {
+            text.push_str(&" ".repeat(rng.usize(1..=3)));
+        }
+        // Split into 1..=5 spans (occasionally empty) with varied styles.
+        let span_count = rng.usize(1..=5);
+        let mut spans = Vec::with_capacity(span_count);
+        let mut at = 0;
+        for s in 0..span_count {
+            let end = if s + 1 == span_count {
+                text.len()
+            } else {
+                rng.usize(at..=text.len())
+            };
+            let style = styles
+                .get(rng.usize(..styles.len()))
+                .copied()
+                .unwrap_or_default();
+            spans.push(Span::styled(
+                text.get(at..end).unwrap_or_default().to_owned(),
+                style,
+            ));
+            at = end;
+        }
+        let line_style = styles
+            .get(rng.usize(..styles.len()))
+            .copied()
+            .unwrap_or_default();
+        let line = Line::from(spans).style(line_style);
+        let width = rng.usize(1..=40);
+        for columns in [true, false] {
+            let fast = super::wrap_hanging(&line, width, columns);
+            let reference = super::wrap_unicode(&line, width, columns);
+            assert_eq!(
+                fast, reference,
+                "line={line:?} width={width} columns={columns}"
+            );
+        }
+    }
+}

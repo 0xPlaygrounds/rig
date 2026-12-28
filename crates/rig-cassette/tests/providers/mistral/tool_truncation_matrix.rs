@@ -1,327 +1,71 @@
-//! Live Chat Completions matrix for the outer-reason truncation contract.
-//!
-//! `mistral-small-latest` and `ministral-3b-latest` share a deterministic budget
-//! boundary: cap 4 opens a call with an empty argument string and ends `length`,
-//! cap 16 ends `length` mid-string, and cap 48 carries the complete object and
-//! `tool_calls`. Smaller caps end before any call exists, so they never enter the
-//! deserializer or streaming tool assembler.
-//!
-//! The space is transport, model, output cap and surface (model or one-turn
-//! agent). The recorded cell is the streaming model cell at cap 4 on
-//! `ministral-3b-latest`: it drives the normalized stream and asserts its
-//! request, finish reason, and accumulated argument bytes from the fixture.
-//! Compound impossible shapes remain unit tests. Each test records
-//! `crates/rig-cassette/fixtures/cassettes/mistral/tool_truncation_matrix/<test-name>.yaml`.
+//! Mistral tool-call argument truncation matrix.
 
-use rig::streaming::Item;
-use rig_test_support::cassette_models::OpenAiModels;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
 use futures::StreamExt as _;
-use rig::completion::{AssistantContent, FinishReason};
-use rig::streaming::StreamEvent;
+use rig::completion::{CompletionRequest, FinishReason};
+use rig::message::AssistantContent;
+use rig::streaming::{Item, StreamEvent};
 use serde_json::{Value, json};
 
 use super::support::with_mistral_cassette_result;
-use rig::completion::CompletionRequest;
+use crate::chat_matrices::{
+    TRUNCATION_PREAMBLE, TRUNCATION_PROMPT, assert_recorded_truncated_tool_stream,
+    file_report_tool_definition,
+};
 
-const PREAMBLE: &str = "Call file_report exactly once. Copy the entire user incident verbatim into the required summary argument. Do not answer in prose.";
-const PROMPT: &str = "The cache warmer raced the artifact uploader, the retry storm saturated the queue, three regions were drained by hand, dashboards lagged nine minutes, and rollback took forty minutes.";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Transport {
-    Streaming,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Model {
-    Ministral3b,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Budget {
-    Low,
-    Complete,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Surface {
-    Model,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Cell {
-    transport: Transport,
-    model: Model,
-    budget: Budget,
-    surface: Surface,
-}
-
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Observation {
     finish_reason: Option<FinishReason>,
     arguments: Vec<Value>,
     errors: Vec<String>,
 }
 
-type SharedObservation = Arc<Mutex<Option<Observation>>>;
-
-fn cell(transport: Transport, model: Model, budget: Budget, surface: Surface) -> Cell {
-    Cell {
-        transport,
-        model,
-        budget,
-        surface,
-    }
-}
-
-fn model_name(model: Model) -> &'static str {
-    match model {
-        Model::Ministral3b => "ministral-3b-latest",
-    }
-}
-
-fn max_tokens(budget: Budget) -> u64 {
-    match budget {
-        Budget::Low => 4,
-        Budget::Complete => 48,
-    }
-}
-
-fn tool_definition() -> rig::completion::ToolDefinition {
-    rig::completion::ToolDefinition {
-        name: rig_core::message::ToolName::new("file_report").expect("tool name"),
-        description: "File an incident report".to_owned(),
-        parameters: json!({
-            "type": "object",
-            "properties": { "summary": { "type": "string" } },
-            "required": ["summary"]
-        }),
-        annotations: Default::default(),
-    }
-}
-
-fn request(cell: Cell) -> rig::completion::CompletionRequest {
-    CompletionRequest::new(PROMPT)
-        .preamble(PREAMBLE.to_owned())
-        .tool(tool_definition())
-        .additional_params(json!({ "tool_choice": "any" }))
-        .max_tokens(max_tokens(cell.budget))
-}
-
-async fn run_model(client: OpenAiModels, cell: Cell) -> Observation {
-    let model = client.completion(model_name(cell.model));
-    match cell.transport {
-        Transport::Streaming => {
-            let raw = match model.stream(request(cell)) {
-                Ok(raw) => raw,
-                Err(error) => {
-                    return Observation {
-                        errors: vec![error.to_string()],
-                        ..Default::default()
-                    };
-                }
-            };
-            let mut stream = raw;
-            let mut observation = Observation::default();
-            while let Some(item) = stream.next().await {
-                match item {
-                    Ok(Item::Event(StreamEvent::End {
-                        content: AssistantContent::ToolCall(tool_call),
-                        ..
-                    })) => {
-                        observation
-                            .arguments
-                            .push(tool_call.function.arguments_value());
-                    }
-                    Ok(_) => {}
-                    Err(error) => observation.errors.push(error.to_string()),
-                }
-            }
-            if let Ok(terminal) = stream.finish().await {
-                observation.finish_reason = terminal.finish_reason();
-            }
-            observation
-        }
-    }
-}
-
-async fn run_cell(client: OpenAiModels, cell: Cell, observed: SharedObservation) -> Result<()> {
-    let observation = match cell.surface {
-        Surface::Model => run_model(client, cell).await,
-    };
-    *observed.lock().expect("observation mutex poisoned") = Some(observation);
-    Ok(())
-}
-
-fn recorded_request(scenario: &str) -> Value {
-    crate::cassettes::recorded_json_request("mistral", scenario)
-}
-
-fn recorded_chunks(scenario: &str) -> Vec<Value> {
-    crate::cassettes::recorded_sse_json_frames("mistral", scenario)
-}
-
-fn recorded_finish_and_arguments(scenario: &str, transport: Transport) -> (String, Vec<String>) {
-    match transport {
-        Transport::Streaming => {
-            let mut finish = String::new();
-            let mut arguments = Vec::<String>::new();
-            for chunk in recorded_chunks(scenario) {
-                for choice in chunk["choices"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|choice| choice["index"].as_u64() == Some(0))
-                {
-                    if let Some(reason) = choice["finish_reason"].as_str() {
-                        finish = reason.to_owned();
-                    }
-                    for call in choice["delta"]["tool_calls"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                    {
-                        let index = call["index"].as_u64().unwrap_or(0) as usize;
-                        if arguments.len() <= index {
-                            arguments.resize(index + 1, String::new());
-                        }
-                        if let Some(fragment) = call["function"]["arguments"].as_str() {
-                            arguments[index].push_str(fragment);
-                        }
-                    }
-                }
-            }
-            (finish, arguments)
-        }
-    }
-}
-
-fn assert_cell(scenario: &str, cell: Cell, observed: SharedObservation) {
-    let request = recorded_request(scenario);
-    assert_eq!(
-        request["model"],
-        model_name(cell.model),
-        "{scenario}: model"
-    );
-    assert_eq!(
-        request["max_tokens"],
-        max_tokens(cell.budget),
-        "{scenario}: cap"
-    );
-    assert!(
-        request.get("max_completion_tokens").is_none(),
-        "{scenario}: these legacy Chat Completions models use max_tokens"
-    );
-    assert_eq!(request["tool_choice"], "any", "{scenario}: forced tool");
-    assert_eq!(
-        request["tools"].as_array().map(Vec::len),
-        Some(1),
-        "{scenario}: tool schema"
-    );
-    assert_eq!(
-        request["stream"].as_bool().unwrap_or(false),
-        cell.transport == Transport::Streaming,
-        "{scenario}: transport"
-    );
-
-    let (finish, wire_arguments) = recorded_finish_and_arguments(scenario, cell.transport);
-    assert_eq!(wire_arguments.len(), 1, "{scenario}: exactly one wire call");
-    let complete = cell.budget == Budget::Complete;
-    if complete {
-        assert_eq!(finish, "tool_calls", "{scenario}: completion control");
-        let value: Value =
-            serde_json::from_str(&wire_arguments[0]).expect("complete wire arguments");
-        assert_eq!(
-            value["summary"], PROMPT,
-            "{scenario}: exact complete arguments"
-        );
-    } else {
-        assert_eq!(finish, "length", "{scenario}: truncation premise");
-        assert_eq!(
-            wire_arguments[0].is_empty(),
-            cell.budget == Budget::Low,
-            "{scenario}: empty boundary premise"
-        );
-        assert!(
-            serde_json::from_str::<Value>(&wire_arguments[0]).is_err(),
-            "{scenario}: partial JSON premise"
-        );
-    }
-
-    let observation = observed
-        .lock()
-        .expect("observation mutex poisoned")
-        .take()
-        .expect("cell observation");
-    match cell.surface {
-        Surface::Model if complete => {
-            assert!(
-                observation.errors.is_empty(),
-                "{scenario}: {:?}",
-                observation.errors
-            );
-            assert_eq!(
-                observation.finish_reason,
-                Some(FinishReason::ToolCalls),
-                "{scenario}"
-            );
-            assert_eq!(observation.arguments.len(), 1, "{scenario}");
-            assert_eq!(observation.arguments[0]["summary"], PROMPT, "{scenario}");
-        }
-        Surface::Model => {
-            assert!(
-                observation.errors.is_empty(),
-                "{scenario}: truncated turn survives: {:?}",
-                observation.errors
-            );
-            assert_eq!(
-                observation.finish_reason,
-                Some(FinishReason::Length),
-                "{scenario}"
-            );
-            // A cut call is kept with what its arguments state, as pi's
-            // tolerant parse reads them; the agent never runs it.
-            assert_eq!(
-                observation.arguments.len(),
-                1,
-                "{scenario}: the cut call is kept"
-            );
-            let summary = observation.arguments[0]["summary"]
-                .as_str()
-                .unwrap_or_default();
-            assert!(
-                PROMPT.starts_with(summary) && summary != PROMPT,
-                "{scenario}: the cut call states a prefix: {:?}",
-                observation.arguments
-            );
-        }
-    }
-}
-
-async fn execute(scenario: &'static str, cell: Cell, observed: SharedObservation) {
-    assert_cell(scenario, cell, observed);
-}
-
-// The literal wrapper calls below are intentionally explicit: cassette safety
-// parses source rather than macro expansion.
-
 #[tokio::test]
 async fn streaming_ministral_3b_low_model() -> Result<()> {
     const S: &str = "tool_truncation_matrix/streaming_ministral_3b_low_model";
-    let c = cell(
-        Transport::Streaming,
-        Model::Ministral3b,
-        Budget::Low,
-        Surface::Model,
-    );
-    let o = SharedObservation::default();
+    let observed = Arc::new(Mutex::new(None));
     with_mistral_cassette_result("tool_truncation_matrix/streaming_ministral_3b_low_model", {
-        let o = Arc::clone(&o);
-        move |x| run_cell(x, c, o)
+        let observed = Arc::clone(&observed);
+        move |client| async move {
+            let model = client.completion("ministral-3b-latest");
+            let req = CompletionRequest::new(TRUNCATION_PROMPT)
+                .preamble(TRUNCATION_PREAMBLE.to_owned())
+                .tool(file_report_tool_definition())
+                .additional_params(json!({ "tool_choice": "any" }))
+                .max_tokens(4);
+            let mut obs = Observation::default();
+            match model.stream(req) {
+                Err(e) => obs.errors.push(e.to_string()),
+                Ok(mut stream) => {
+                    while let Some(item) = stream.next().await {
+                        match item {
+                            Ok(Item::Event(StreamEvent::End {
+                                content: AssistantContent::ToolCall(tc),
+                                ..
+                            })) => obs.arguments.push(tc.function.arguments_value()),
+                            Ok(_) => {}
+                            Err(e) => obs.errors.push(e.to_string()),
+                        }
+                    }
+                    if let Ok(terminal) = stream.finish().await {
+                        obs.finish_reason = terminal.finish_reason();
+                    }
+                }
+            }
+            *observed.lock().expect("mutex") = Some(obs);
+            Ok::<_, anyhow::Error>(())
+        }
     })
     .await?;
-    execute(S, c, o).await;
+
+    assert_recorded_truncated_tool_stream("mistral", S, "ministral-3b-latest", 4, "any", true);
+    let obs = observed.lock().expect("mutex").take().expect("observation");
+    anyhow::ensure!(obs.errors.is_empty(), "{S}: {:?}", obs.errors);
+    anyhow::ensure!(obs.finish_reason == Some(FinishReason::Length), "{S}");
+    anyhow::ensure!(obs.arguments.len() == 1, "{S}");
+    let summary = obs.arguments[0]["summary"].as_str().unwrap_or_default();
+    anyhow::ensure!(TRUNCATION_PROMPT.starts_with(summary) && summary != TRUNCATION_PROMPT);
     Ok(())
 }

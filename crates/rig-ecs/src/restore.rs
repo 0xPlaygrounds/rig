@@ -42,7 +42,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use bevy_ecs::prelude::*;
 use bevy_ecs::reflect::{AppTypeRegistry, ReflectComponent};
-use bevy_log::warn;
+use bevy_ecs::world::error::EntityMutableFetchError;
+use bevy_log::{info, warn};
 use bevy_reflect::prelude::ReflectDefault;
 use bevy_reflect::serde::TypedReflectDeserializer;
 use bevy_reflect::{Reflect, ReflectFromReflect, TypeRegistration, TypeRegistry};
@@ -51,23 +52,20 @@ use rig_core::conversation::{Aside, AsideId, Author, CallRef, Entry, StopCause};
 use rig_core::effect::Decider;
 use rig_core::message::{CallId, ToolCall};
 use rig_core::tool::{ToolResult, ToolResultContext};
-use rig_memory::Session;
-use serde::de::DeserializeSeed;
+use rig_memory::{SavedAgent, Session};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use web_time::SystemTime;
 
-use super::agent::{
-    Agent, AgentId, CallOf, Calls, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome,
-};
+use super::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome};
 use super::effects::Effects;
 use super::inbox::{Unsent, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Admitted, Decision, Effect, ForAgent, Holds, Outcome, Settled, Started};
-use super::tools::{Footprint, InReply, ToolRequest};
-use super::turn::{Stopper, TurnCall, not_finished};
+use super::stage::{Decision, ForAgent, PendingDecision, Started};
+use super::tools::{OriginalCall, ToolRequest};
+use super::turn::{Stopper, not_finished, turn_call};
 
 /// The kind of the aside that marks a call that may change something from
 /// its start, and any call once it settled, until its reply's results are
@@ -105,101 +103,141 @@ enum CallMark {
 pub(crate) struct KeptFacts(pub(crate) ToolResultContext);
 
 impl CallMark {
-    fn call(&self) -> &CallId {
+    fn slot(&self) -> (&CallId, Option<CallRef>) {
         match self {
-            Self::Started { call, .. } | Self::Settled { call, .. } => call,
-        }
-    }
-
-    fn at(&self) -> Option<CallRef> {
-        match self {
-            Self::Started { at, .. } | Self::Settled { at, .. } => *at,
+            Self::Started { call, at } | Self::Settled { call, at, .. } => (call, *at),
         }
     }
 }
 
 /// The `rig.call` marks of `conversation`.
-fn marks(conversation: &rig_core::conversation::Conversation) -> Vec<(AsideId, CallMark)> {
-    let marks = conversation
+fn marks(
+    conversation: &rig_core::conversation::Conversation,
+) -> impl Iterator<Item = (AsideId, CallMark)> {
+    conversation
         .asides()
-        .filter(|(_, aside)| aside.kind == CALL_MARK);
-    marks
-        .filter_map(|(id, aside)| Some((id, CallMark::deserialize(&aside.value).ok()?)))
-        .collect()
+        .filter_map(|(id, aside)| Some((id, aside.read(CALL_MARK)?)))
 }
 
-/// The mark of each of `calls`, the calls a reply still owes with their
-/// places, among `marks`, in call order: the mark saved at its place for
-/// its id, else, among the rest, the one [`placed`] pairs with it.
-fn marked<'m>(
-    calls: &[(CallRef, ToolCall)],
-    marks: &'m [(AsideId, CallMark)],
-) -> Vec<Option<&'m (AsideId, CallMark)>> {
-    let calls: Vec<_> = calls.iter().map(|(at, call)| (*at, &call.id)).collect();
-    let marks: Vec<_> = marks
-        .iter()
-        .map(|mark| (mark.1.call(), mark.1.at(), mark))
-        .collect();
-    placed(&calls, &marks)
-}
-
-/// Marks the call `call`, at its place `at`, started on `conversation`,
-/// after its last entry, in place of a mark it had, such as one a restart
-/// let run again.
-pub(crate) fn mark_started(
+/// Pairs pending calls with marks in reply order and removes marks no
+/// longer owed. An old mark without a position still pairs by call id.
+fn reconcile_marks(
     conversation: &mut rig_core::conversation::Conversation,
-    (call, at): (&CallId, CallRef),
+    pending: &[(CallRef, ToolCall)],
+) -> impl Iterator<Item = Option<CallMark>> + use<> {
+    let mut marks: Vec<_> = marks(conversation).map(Some).collect();
+    let calls: Vec<_> = pending.iter().map(|(at, call)| (*at, &call.id)).collect();
+    let mut items = Vec::with_capacity(marks.len());
+    for (i, (_, mark)) in marks.iter().flatten().enumerate() {
+        let (id, at) = mark.slot();
+        items.push((id, at, i));
+    }
+    let owed = placed(&calls, &items);
+    for (i, (id, _)) in marks.iter().flatten().enumerate() {
+        if !owed.contains(&Some(i)) {
+            conversation.remove_aside(*id);
+        }
+    }
+    // Each position is unique, so the restored entity can take its result and facts.
+    owed.into_iter()
+        .map(move |i| Some(marks.get_mut(i?)?.take()?.1))
+}
+
+/// Position, aside and settlement status of each valid positioned mark.
+fn positions(conversation: &Conversation) -> impl Iterator<Item = (CallRef, AsideId, bool)> {
+    marks(conversation).filter_map(|(id, mark)| {
+        Some((mark.slot().1?, id, matches!(mark, CallMark::Settled { .. })))
+    })
+}
+
+/// Writes starts or lazy settlements in caller order. For a batch, select the
+/// first valid mark per requested position before writing any new ones.
+pub(crate) fn mark_calls<'a, F: Fn() -> (ToolResult, ToolResultContext)>(
+    agents: &mut Query<&mut Conversation>,
+    calls: impl Iterator<Item = (Entity, &'a OriginalCall, Option<F>)> + Clone,
 ) {
-    let after = conversation.entries().next_back().map(|entry| entry.id);
-    let mark = CallMark::Started {
-        call: call.clone(),
-        at: Some(at),
+    let mut probe = calls.clone();
+    if probe.next().is_none() {
+        return;
+    }
+    let mut selected = HashMap::<Entity, HashMap<CallRef, _>>::new();
+    if probe.next().is_some() {
+        for (agent, call, _) in calls.clone() {
+            selected.entry(agent).or_default().insert(call.at, None);
+        }
+        for (&agent, slots) in &mut selected {
+            let Ok(conversation) = agents.get(agent) else {
+                continue;
+            };
+            let mut missing = slots.len();
+            for (at, id, settled) in positions(conversation) {
+                if let Some(slot) = slots.get_mut(&at).filter(|slot| slot.is_none()) {
+                    *slot = Some((id, settled));
+                    missing -= 1;
+                    if missing == 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    for (agent, original, answer) in calls {
+        let Ok(conversation) = agents.get_mut(agent) else {
+            continue;
+        };
+        let conversation = conversation.into_inner();
+        // Singles need no index. At saturation an earlier addition can
+        // overwrite the selected aside, so look it up live as well.
+        let had = selected
+            .get_mut(&agent)
+            .and_then(|slots| slots.remove(&original.at))
+            .filter(|had| had.is_none_or(|(id, _)| id.get() != u64::MAX))
+            .unwrap_or_else(|| {
+                positions(conversation)
+                    .find_map(|(at, id, done)| (at == original.at).then_some((id, done)))
+            });
+        if answer.is_some() && matches!(had, Some((_, true))) {
+            continue;
+        }
+        write_mark(conversation, original, answer, had.map(|(id, _)| id));
+    }
+}
+
+fn write_mark(
+    conversation: &mut rig_core::conversation::Conversation,
+    original: &OriginalCall,
+    settled: Option<impl Fn() -> (ToolResult, ToolResultContext)>,
+    had: Option<AsideId>,
+) {
+    let call = original.id.clone();
+    let at = Some(original.at);
+    let mark = match &settled {
+        Some(answer) => {
+            let (result, facts) = answer();
+            CallMark::Settled {
+                call,
+                at,
+                result,
+                facts,
+            }
+        }
+        None => CallMark::Started { call, at },
     };
     let value = serde_json::to_value(mark).unwrap_or_default();
+    if let Some(id) = had
+        && settled.is_some()
+    {
+        if let Some(aside) = conversation.aside(id).cloned() {
+            conversation.replace_aside(id, Aside { value, ..aside });
+        }
+        return;
+    }
+    let after = conversation.entries().next_back().map(|entry| entry.id);
     let aside = Aside::new(CALL_MARK, Author::rig(), value).after(after);
-    let had = marks(conversation)
-        .into_iter()
-        .find(|(_, mark)| mark.at() == Some(at));
-    if let Some((id, _)) = had {
+    if let Some(id) = had {
         conversation.replace_aside(id, aside);
     } else {
         conversation.add_aside(aside);
-    }
-}
-
-/// Marks the call `call`, at its place `at`, settled with `result` and the
-/// facts it published (`facts`, asked only for a new mark) on
-/// `conversation`: in place of its started mark, else after its last
-/// entry; a call marked settled already is left as it is.
-pub(crate) fn mark_settled(
-    conversation: &mut rig_core::conversation::Conversation,
-    (call, at): (&CallId, CallRef),
-    result: &ToolResult,
-    facts: impl FnOnce() -> ToolResultContext,
-) {
-    let had = marks(conversation)
-        .into_iter()
-        .find(|(_, mark)| mark.at() == Some(at));
-    if matches!(had, Some((_, CallMark::Settled { .. }))) {
-        return;
-    }
-    let mark = CallMark::Settled {
-        call: call.clone(),
-        at: Some(at),
-        result: result.clone(),
-        facts: facts(),
-    };
-    let value = serde_json::to_value(mark).unwrap_or_default();
-    match had {
-        Some((id, _)) => {
-            if let Some(aside) = conversation.aside(id).cloned() {
-                conversation.replace_aside(id, Aside { value, ..aside });
-            }
-        }
-        None => {
-            let after = conversation.entries().next_back().map(|entry| entry.id);
-            conversation.add_aside(Aside::new(CALL_MARK, Author::rig(), value).after(after));
-        }
     }
 }
 
@@ -211,14 +249,13 @@ pub(crate) fn commit_results(
     results: impl Into<Entry>,
 ) {
     conversation.push(results.into());
-    let pending = conversation.pending_calls();
-    let marks = marks(conversation);
-    let owed = marked(&pending, &marks);
-    let owed: Vec<AsideId> = owed.into_iter().flatten().map(|(id, _)| *id).collect();
-    for (id, _) in marks {
-        if !owed.contains(&id) {
-            conversation.remove_aside(id);
-        }
+    if conversation
+        .asides()
+        .rev()
+        .any(|(_, aside)| aside.kind == CALL_MARK)
+    {
+        let pending = conversation.pending_calls();
+        let _ = reconcile_marks(conversation, &pending);
     }
 }
 
@@ -252,7 +289,7 @@ pub(crate) fn commit_results(
 /// ```
 #[derive(Component, Clone, Debug)]
 pub enum Interrupted {
-    /// It started and had no result.
+    /// This call or its replacement may have changed something and left no result.
     Started,
     /// It settled with this result while its reply still ran.
     Settled(ToolResult),
@@ -270,8 +307,9 @@ pub enum Interrupted {
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct CarryOn;
 
-/// Decides each [`Restored`] turn in the pass its restored work is
-/// admitted, once every gate had its say, before
+/// Decides each [`Restored`] turn that has not failed or stopped, also one a
+/// plugin proposes an answer for, whatever took the place of its calls, once
+/// every gate had its say, before
 /// [`GateSystems::After`](super::stage::GateSystems::After), so no one is
 /// asked to approve its calls: one a plugin lets [`CarryOn`] goes on as an
 /// ordinary turn, both taken off it; any other is stopped as the user's
@@ -281,14 +319,13 @@ pub struct CarryOn;
 /// the session kept, if it settled, and is otherwise answered as not run
 /// or cut short.
 pub(crate) fn stop_restored(
-    turns: Query<(Entity, &TurnOf, &Calls, Has<CarryOn>), (With<Restored>, Without<TurnOutcome>)>,
-    admitted: Query<(), (With<Restored>, Added<Admitted>)>,
+    turns: Query<(Entity, &TurnOf, Has<CarryOn>, Option<&TurnOutcome>), With<Restored>>,
     mut stopper: Stopper,
     mut commands: Commands,
 ) {
     let mut stopping = Vec::new();
-    for (turn, &TurnOf(agent), calls, carried) in &turns {
-        if !calls.iter().any(|call| admitted.contains(call)) {
+    for (turn, &TurnOf(agent), carried, ending) in &turns {
+        if ending.is_some_and(TurnOutcome::is_stopping) {
             continue;
         }
         match carried {
@@ -303,26 +340,16 @@ pub(crate) fn stop_restored(
 
 /// Answers each restored call still [`Interrupted`], undecided and unheld,
 /// once every gate ran, as `rig-ecs`.
-pub(crate) fn answer_interrupted(
-    mut calls: Query<
-        (&Interrupted, Option<&Footprint>, &mut Decision),
-        (
-            With<Admitted>,
-            Without<Outcome>,
-            Without<Started>,
-            Without<Settled>,
-            Without<Holds>,
-        ),
-    >,
-) {
-    for (interrupted, footprint, mut decision) in &mut calls {
+pub(crate) fn answer_interrupted(mut calls: Query<(&Interrupted, &mut Decision), PendingDecision>) {
+    for (interrupted, mut decision) in &mut calls {
         if decision.is_decided() {
             continue;
         }
         let result = match interrupted {
             Interrupted::Settled(result) => result.clone(),
             Interrupted::Started => {
-                not_finished(&StopCause::Restarted.to_string(), true, footprint)
+                // The mark is for a possible write, even if the original only reads.
+                not_finished(&StopCause::Restarted.to_string(), true, None)
             }
         };
         decision.decide(Decider::plugin("rig-ecs"), result);
@@ -351,96 +378,46 @@ pub struct Restored;
 /// one [`open_session`] read, or, when only a [`SessionStore`] was
 /// inserted, the one this opens; a session it refuses is not restored nor
 /// logged to, with a notice. A saved value that does not load is skipped
-/// with a notice, and its next save replaces it; what reading repaired is
-/// shown as a notice too.
+/// with a notice, and its next save replaces it; one of a type no plugin of
+/// this build saves stays in the session for a build that does, which only
+/// the log says. What reading repaired is shown as a notice too.
 pub(crate) fn restore_session(world: &mut World) {
-    let session = match world.remove_resource::<Opened>() {
-        Some(Opened(session)) => session,
-        None => {
-            let Some(SessionStore(store)) = world.remove_resource::<SessionStore>() else {
-                return;
-            };
-            if let Err(failure) = open_session(world, store) {
-                let refused = format!(
-                    "The session cannot be resumed, so nothing of it is changed and this run is \
-                     not saved: {failure}."
-                );
-                world.write_message(Notice::error(None, refused));
-                return;
-            }
-            match world.remove_resource::<Opened>() {
-                Some(Opened(session)) => session,
-                None => return,
-            }
+    if !world.contains_resource::<Opened>() {
+        let Some(SessionStore(store)) = world.remove_resource::<SessionStore>() else {
+            return;
+        };
+        if let Err(failure) = open_session(world, store) {
+            let refused = format!(
+                "The session cannot be resumed, so nothing of it is changed and this run is \
+                 not saved: {failure}."
+            );
+            world.write_message(Notice::error(None, refused));
+            return;
         }
+    }
+    let Some(Opened(mut session)) = world.remove_resource::<Opened>() else {
+        return;
     };
     let Some(SessionLog(log)) = world.get_resource::<SessionLog>().cloned() else {
         return;
     };
-    let Session {
-        agents,
-        saved: state,
-        repairs,
-        ..
-    } = session;
-    let mut notices: Vec<Notice> = repairs
+    let mut notices: Vec<Notice> = session
+        .repairs
         .iter()
         .map(|repair| Notice::warn(None, format!("While resuming the session: {repair}.")))
         .collect();
-    let registry = world.get_resource::<AppTypeRegistry>().cloned();
-    let registry = registry.unwrap_or_default();
-    let registry = registry.read();
-    let reader = SavedReader::new(world);
-    let skipped = |what: &str, key: &str, failure: String| {
-        let skipped =
-            format!("Skipped saved {what} `{key}`: {failure}; its next save replaces it.");
-        Notice::error(None, skipped)
-    };
-    for (key, value) in &state {
-        let restored = reader
-            .read(&registry, key, value)
-            .and_then(|(component, value)| {
-                let mut resource = resource_entity(world, component)?;
-                component.insert(&mut resource, value.as_partial_reflect(), &registry);
-                Ok(())
-            });
-        if let Err(failure) = restored {
-            notices.push(skipped("resource", key, failure));
-        }
-    }
-    let mut entities = HashMap::new();
-    let mut links = Vec::new();
-    for agent in agents {
-        let conversation = Conversation(agent.conversation);
-        let id = AgentId(agent.id);
-        let mut read = Vec::new();
-        for (key, value) in &agent.saved {
-            match reader.read(&registry, key, value) {
-                Ok(value) => read.push(value),
-                Err(failure) => notices.push(skipped("component", key, failure)),
-            }
-        }
-        let mut spawned = world.spawn((Name::new("agent"), Agent::new(), id.clone(), conversation));
-        for (component, value) in read {
-            component.insert(&mut spawned, value.as_partial_reflect(), &registry);
-        }
-        let entity = spawned.id();
-        entities.insert(id.0, entity);
-        links.push((entity, agent.parent));
-    }
-    for (child, parent) in &links {
-        if let Some(&parent) = parent.as_ref().and_then(|parent| entities.get(parent))
-            && let Ok(mut child) = world.get_entity_mut(*child)
-        {
-            child.insert(SpawnedBy::new(parent));
-        }
-    }
+    // Writer::open already removed retired agents and their descendants.
+    let active = session.agents.iter_mut().map(|agent| {
+        let conversation = std::mem::take(&mut agent.conversation);
+        (&*agent, Conversation(conversation))
+    });
+    let agents = populate_world(world, &session.saved, active, &mut notices);
     let mut parents = world.query::<&SpawnedBy>();
     let parents = parents.query(world);
-    let bound = links.len();
-    let restored = links
+    let bound = agents.len();
+    let restored = agents
         .into_iter()
-        .map(|(entity, _)| {
+        .map(|entity| {
             // A loop cannot happen, but a bound costs nothing.
             let depth = parents.iter_ancestors(entity).take(bound).count();
             (depth, entity)
@@ -450,10 +427,96 @@ pub(crate) fn restore_session(world: &mut World) {
     world.flush();
     log.start();
     world.insert_resource(RestoredAgents(restored));
-    world.insert_resource(SessionRestored { repairs });
+    world.insert_resource(SessionRestored {
+        repairs: session.repairs,
+    });
+    world.write_message_batch(notices);
+}
+
+/// Projects active agents, conversations, saved components and resources into
+/// an inert inspection `World`. Register the saved types and keys there, but
+/// do not install `AgentPlugin` or other effectful insert observers.
+/// Unreadable saved values are skipped with a warning. No store is attached,
+/// no logger is started and no interrupted work is reconciled.
+///
+/// ```
+/// use rig_ecs::{prelude::World, restore::project_session};
+/// use rig_memory::{MemoryStore, Session};
+///
+/// let snapshot = Session::as_of(&MemoryStore::default(), 10)?;
+/// let agents = project_session(&mut World::new(), &snapshot);
+/// assert!(agents.is_empty());
+/// # Ok::<(), rig_memory::SessionError>(())
+/// ```
+pub fn project_session(world: &mut World, session: &Session) -> Vec<Entity> {
+    let mut notices = Vec::new();
+    let active = session
+        .active_agents()
+        .map(|a| (a, Conversation(a.conversation.clone())));
+    let agents = populate_world(world, &session.saved, active, &mut notices);
     for notice in notices {
-        world.write_message(notice);
+        warn!("{}", notice.text);
     }
+    agents
+}
+
+fn populate_world<'a>(
+    world: &mut World,
+    saved: &BTreeMap<String, Value>,
+    agents: impl Iterator<Item = (&'a SavedAgent, Conversation)>,
+    notices: &mut Vec<Notice>,
+) -> Vec<Entity> {
+    let registry = world.get_resource::<AppTypeRegistry>().cloned();
+    let registry = registry.unwrap_or_default();
+    let registry = registry.read();
+    let keys = world.get_resource::<SavedKeys>().cloned();
+    let keys = keys.unwrap_or_default();
+    let skipped = |what: &str, key: &str, unread: Unread| match unread {
+        Unread::Unsaved => {
+            info!("kept saved {what} `{key}` unread: no plugin saves it in this build");
+            None
+        }
+        failure => Some(Notice::error(
+            None,
+            format!("Skipped saved {what} `{key}`: {failure}; its next save replaces it."),
+        )),
+    };
+    for (key, value) in saved {
+        let restored = read_saved(&keys, &registry, key, value).and_then(|(component, value)| {
+            let mut resource = resource_entity(world, component)?;
+            component.insert(&mut resource, value.as_partial_reflect(), &registry);
+            Ok(())
+        });
+        if let Err(unread) = restored {
+            notices.extend(skipped("resource", key, unread));
+        }
+    }
+    let mut entities = HashMap::new();
+    let mut links = Vec::new();
+    for (agent, conversation) in agents {
+        let mut read = Vec::new();
+        for (key, value) in &agent.saved {
+            match read_saved(&keys, &registry, key, value) {
+                Ok(value) => read.push(value),
+                Err(unread) => notices.extend(skipped("component", key, unread)),
+            }
+        }
+        let mut spawned = world.spawn((Agent::new(), AgentId(agent.id.clone()), conversation));
+        for (component, value) in read {
+            component.insert(&mut spawned, value.as_partial_reflect(), &registry);
+        }
+        let entity = spawned.id();
+        entities.insert(agent.id.as_str(), entity);
+        links.push((entity, agent.parent.as_deref()));
+    }
+    for (child, parent) in &links {
+        if let Some(&parent) = parent.and_then(|parent| entities.get(parent))
+            && let Ok(mut child) = world.get_entity_mut(*child)
+        {
+            child.insert(SpawnedBy::new(parent));
+        }
+    }
+    links.into_iter().map(|(entity, _)| entity).collect()
 }
 
 /// The stable keys saved types are logged and restored under instead of
@@ -470,6 +533,27 @@ pub struct SavedKeys {
     listed: BTreeSet<String>,
 }
 
+/// Why [`SavedKeys::add`] recorded nothing.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SavedKeyTaken {
+    /// Another type has the key.
+    #[error("the saved key `{key}` is taken by `{by}`")]
+    Key {
+        /// The key asked for.
+        key: String,
+        /// The path of the type that has it.
+        by: String,
+    },
+    /// The type has another key.
+    #[error("`{path}` is saved under `{key}` already")]
+    Type {
+        /// The type's path.
+        path: String,
+        /// The key it has.
+        key: String,
+    },
+}
+
 impl SavedKeys {
     /// Saves the type of path `path` under `key`; again for the same pair
     /// it does nothing.
@@ -478,14 +562,16 @@ impl SavedKeys {
     ///
     /// Recording nothing, when another type has `key` or the type has
     /// another key.
-    pub fn add(&mut self, path: &str, key: &str) -> Result<(), String> {
+    pub fn add(&mut self, path: &str, key: &str) -> Result<(), SavedKeyTaken> {
         match (self.paths.get(key), self.keys.get(path)) {
-            (Some(taken), _) if taken != path => {
-                Err(format!("the saved key `{key}` is taken by `{taken}`"))
-            }
-            (_, Some(other)) if other != key => {
-                Err(format!("`{path}` is saved under `{other}` already"))
-            }
+            (Some(taken), _) if taken != path => Err(SavedKeyTaken::Key {
+                key: key.to_owned(),
+                by: taken.clone(),
+            }),
+            (_, Some(other)) if other != key => Err(SavedKeyTaken::Type {
+                path: path.to_owned(),
+                key: other.clone(),
+            }),
             _ => {
                 self.keys.insert(path.to_owned(), key.to_owned());
                 self.paths.insert(key.to_owned(), path.to_owned());
@@ -518,82 +604,63 @@ impl SavedKeys {
     pub fn listed(&self) -> &BTreeSet<String> {
         &self.listed
     }
-
-    /// Each stable key, with the path of the type saved under it, in key
-    /// order.
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        (self.paths.iter()).map(|(key, path)| (key.as_str(), path.as_str()))
-    }
 }
 
-/// The one reader of saved values, for a restore: each value is read under
-/// its key (a stable key, or a type path) and reflected as its type.
-pub(crate) struct SavedReader {
-    keys: SavedKeys,
-}
-
-impl SavedReader {
-    /// A reader with the saved keys of `world`.
-    pub(crate) fn new(world: &World) -> Self {
-        Self {
-            keys: world
-                .get_resource::<SavedKeys>()
-                .cloned()
-                .unwrap_or_default(),
-        }
-    }
-
-    /// The saved value `saved` of `key`, with the reflection that inserts
-    /// it.
-    ///
-    /// # Errors
-    ///
-    /// Why it is not read: it no longer fits its type, or no plugin saves
-    /// its type.
-    pub(crate) fn read<'r>(
-        &self,
-        registry: &'r TypeRegistry,
-        key: &str,
-        saved: &Value,
-    ) -> Result<(&'r ReflectComponent, Box<dyn Reflect>), String> {
-        let (registration, component) = saved_type(self.path(key), registry)?;
-        Ok((component, reflected(registration, saved, registry)?))
-    }
-
-    /// The type path of the values saved under `key`.
-    pub(crate) fn path<'k>(&'k self, key: &'k str) -> &'k str {
-        self.keys.path(key).unwrap_or(key)
-    }
-}
-
-/// `value` reflected as the type of `registration`.
-fn reflected(
-    registration: &TypeRegistration,
-    value: &Value,
-    registry: &TypeRegistry,
-) -> Result<Box<dyn Reflect>, String> {
-    let reflected = TypedReflectDeserializer::new(registration, registry)
-        .deserialize(value)
-        .map_err(|failure| format!("its saved value no longer fits: {failure}"))?;
-    registration
+/// The saved value `saved` of `key` (a stable key of `keys`, or a type
+/// path), reflected as its type, with the reflection that inserts it.
+///
+/// # Errors
+///
+/// Why it is not read ([`Unread`]).
+fn read_saved<'r>(
+    keys: &SavedKeys,
+    registry: &'r TypeRegistry,
+    key: &str,
+    saved: &Value,
+) -> Result<(&'r ReflectComponent, Box<dyn Reflect>), Unread> {
+    let (registration, component) = saved_type(Some(keys), key, registry)?;
+    let seed = TypedReflectDeserializer::new(registration, registry);
+    let reflected = rig_core::json_utils::from_value_seed(seed, saved).map_err(Unread::Json)?;
+    let value = registration
         .data::<ReflectFromReflect>()
         .and_then(|from| from.from_reflect(&*reflected))
-        .ok_or_else(|| "its saved value no longer fits".to_owned())
+        .ok_or(Unread::Unfit)?;
+    Ok((component, value))
 }
 
-/// The registration of the saved component of the type path
-/// `path`, with the reflection that inserts and removes it.
+/// Why a saved value is not restored.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum Unread {
+    /// No plugin of this build saves its type, such as one turned off.
+    #[error("no plugin saves it in this build")]
+    Unsaved,
+    /// It does not deserialize as its type.
+    #[error("its saved value no longer fits: {0}")]
+    Json(#[source] serde_json::Error),
+    /// Its type cannot be made from what it deserialized to.
+    #[error("its saved value no longer fits")]
+    Unfit,
+    /// Its type is saved, but does not reflect `Component`.
+    #[error("it is not a reflected component")]
+    NotComponent,
+    /// The entity of its resource cannot be changed.
+    #[error(transparent)]
+    Entity(#[from] EntityMutableFetchError),
+}
+
+/// Resolves a stable key or type path to a saved component.
 pub(crate) fn saved_type<'r>(
-    path: &str,
+    keys: Option<&SavedKeys>,
+    key: &str,
     registry: &'r TypeRegistry,
-) -> Result<(&'r TypeRegistration, &'r ReflectComponent), String> {
+) -> Result<(&'r TypeRegistration, &'r ReflectComponent), Unread> {
+    let path = keys.and_then(|keys| keys.path(key)).unwrap_or(key);
     let registration = registry
         .get_with_type_path(path)
         .filter(|registration| registration.data::<ReflectSaved>().is_some())
-        .ok_or("no plugin saves it in this build")?;
+        .ok_or(Unread::Unsaved)?;
     let component = registration.data::<ReflectComponent>();
-    let component = component.ok_or("it is not a reflected component")?;
-    Ok((registration, component))
+    Ok((registration, component.ok_or(Unread::NotComponent)?))
 }
 
 /// The entity of the resource `component` reflects: the one its plugin
@@ -601,15 +668,13 @@ pub(crate) fn saved_type<'r>(
 pub(crate) fn resource_entity<'w>(
     world: &'w mut World,
     component: &ReflectComponent,
-) -> Result<EntityWorldMut<'w>, String> {
+) -> Result<EntityWorldMut<'w>, EntityMutableFetchError> {
     let id = component.register_component(world);
     let entity = match world.resource_entities().get(id) {
         Some(entity) => entity,
         None => world.spawn_empty().id(),
     };
-    world
-        .get_entity_mut(entity)
-        .map_err(|failure| failure.to_string())
+    world.get_entity_mut(entity)
 }
 
 /// Spawns what the restored agents left half done, parents before the
@@ -644,13 +709,7 @@ fn carry_on_restored(
     };
     let pending = conversation.pending_calls();
     let idle = pending.is_empty() && !conversation.awaits_model();
-    let marks = marks(&conversation);
-    let owed = marked(&pending, &marks);
-    for (id, _) in &marks {
-        if !owed.iter().flatten().any(|(owed, _)| owed == id) {
-            conversation.remove_aside(*id);
-        }
-    }
+    let owed = reconcile_marks(&mut conversation, &pending);
     if !pending.is_empty() {
         let reply = effects.next_id();
         let state = Turn {
@@ -659,31 +718,20 @@ fn carry_on_restored(
         };
         let turn = commands.spawn((TurnOf(agent), state, Restored)).id();
         for ((at, call), mark) in pending.into_iter().zip(owed) {
-            let interrupted = mark.map(|(_, mark)| match mark {
-                CallMark::Started { .. } => (Interrupted::Started, None),
-                CallMark::Settled { result, facts, .. } => (
-                    Interrupted::Settled(result.clone()),
-                    Some(KeptFacts(facts.clone())),
-                ),
-            });
-            let mut restored = commands.spawn((
-                ToolRequest { call },
-                InReply::new(at),
-                Effect::with_parent_id(Some(reply)),
-                CallOf(turn),
-                ForAgent(agent),
-                Restored,
-            ));
-            if let Some((interrupted, facts)) = interrupted {
-                restored.insert(interrupted);
-                if let Some(facts) = facts {
-                    restored.insert(facts);
-                }
+            let call = ToolRequest { call }.in_reply(at, reply, turn, agent);
+            let mut restored = commands.spawn((call, Restored));
+            if let Some(mark) = mark {
+                match mark {
+                    CallMark::Started { .. } => restored.insert(Interrupted::Started),
+                    CallMark::Settled { result, facts, .. } => restored
+                        .insert(Interrupted::Settled(result))
+                        .insert(KeptFacts(facts)),
+                };
             }
         }
     } else if conversation.awaits_model() {
         let turn = commands.spawn((TurnOf(agent), Restored)).id();
-        commands.spawn((TurnCall, CallOf(turn), ForAgent(agent), Restored));
+        commands.spawn((turn_call(turn, agent), Restored));
     }
     let at = SystemTime::now();
     for (mark, message) in kept(&conversation) {

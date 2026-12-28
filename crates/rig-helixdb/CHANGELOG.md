@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.3](https://github.com/0xPlaygrounds/rig/compare/rig-helixdb-v0.48.0-rc.2...rig-helixdb-v0.48.0-rc.3) - 2026-12-21
+
+### Other
+
+- [**breaking**] simplify Rig across application and execution boundaries ([#3735](https://github.com/0xPlaygrounds/rig/pull/3735)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3735
+- [**breaking**] simplify production inference, execution and replay across Rig ([#3731](https://github.com/0xPlaygrounds/rig/pull/3731)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3731
+- [**breaking**] simplify Rig’s public type boundaries ([#3728](https://github.com/0xPlaygrounds/rig/pull/3728)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3728
+- [**breaking**] remove standalone Rust type aliases across Rig ([#3727](https://github.com/0xPlaygrounds/rig/pull/3727)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3727
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
+## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-helixdb-v0.47.0...rig-helixdb-v0.47.1) - 2026-11-25
+
+### Other
+
+- release v0.47.1 ([#3442](https://github.com/0xPlaygrounds/rig/pull/3442)) (by [github-actions[bot]](https://github.com/github-actions[bot])) - #3442
+
+### Contributors
+
+* [github-actions[bot]](https://github.com/github-actions[bot])
+## [0.47.0](https://github.com/0xPlaygrounds/rig/compare/rig-helixdb-v0.46.0...rig-helixdb-v0.47.0) - 2026-11-20
+
+### Fixed
+
+- *(helixdb)* follow no redirect to another origin with the API key ([#3129](https://github.com/0xPlaygrounds/rig/pull/3129)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(stores)* SQLite search snapshots, Vectorize same-field AND, HelixDB id filters, MongoDB filter fields, LanceDB map and binary rows ([#3093](https://github.com/0xPlaygrounds/rig/pull/3093)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.44.0](https://github.com/0xPlaygrounds/rig/compare/rig-helixdb-v0.43.0...rig-helixdb-v0.44.0) - 2026-10-07
 
 ### Other

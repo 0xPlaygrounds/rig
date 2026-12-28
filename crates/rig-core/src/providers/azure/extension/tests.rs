@@ -7,9 +7,11 @@
 use serde_json::{Value, json};
 
 use super::*;
+use crate::completion::{CompletionRequest, ProviderOptions};
+use crate::providers::openai::extension::{self as openai, OpenAiExt};
 use crate::providers::openai::wire::{AZURE, Chat, OpenAIConfig};
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, raw_reply, recorded_reply, reply_of,
 };
 
 fn chat_wire(api_version: &str) -> Chat {
@@ -19,8 +21,8 @@ fn chat_wire(api_version: &str) -> Chat {
         .chat(crate::providers::azure::GPT_4O_MINI)
 }
 
-fn body(options: &AzureOptions) -> Value {
-    body_with::<AzureExt, _>(&chat_wire("2025-04-01-preview"), options)
+fn body(options: ProviderOptions) -> Value {
+    body_of(&chat_wire("2025-04-01-preview"), options)
 }
 
 #[test]
@@ -29,24 +31,33 @@ fn data_sources_land_at_top_level() {
         "type": "azure_search",
         "parameters": {"endpoint": "https://search.example", "index_name": "docs"}
     });
-    let body = body(&AzureOptions::new().data_source(source.clone()));
+    let body = body(ProviderOptions::new().push(DATA_SOURCES, source.clone()));
     assert_eq!(body["data_sources"], json!([source]));
 }
 
+/// Azure sets OpenAI's own Chat keys, through its bound re-exports or
+/// `.on::<AzureExt>()`, and an unbound OpenAI key never reaches it.
 #[test]
-fn openai_chat_fields_land_on_azure() {
-    let body = body(&AzureOptions::new().chat(ChatOptions::new().logprobs(true).top_logprobs(2)));
+fn openai_chat_keys_land_on_azure() {
+    let request = CompletionRequest::new("hi")
+        .opt(LOGPROBS, true)
+        .opt(openai::chat::TOP_LOGPROBS.on::<AzureExt>(), 2)
+        .opt(openai::LOGPROBS, false);
+    let body = body(request.provider_options.clone());
     assert_eq!(body["logprobs"], true);
     assert_eq!(body["top_logprobs"], 2);
+    assert!(request.provider_options.contains::<OpenAiExt>());
 }
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let options = AzureOptions::new()
-        .chat(ChatOptions::new().logit_bias(1, 1).presence_penalty(0.2))
-        .data_source(json!({"type": "azure_search"}));
-    assert_no_reserved_leaf::<AzureExt, _>(
+    let options = ProviderOptions::new()
+        .insert(LOGIT_BIAS, 1, 1)
+        .set(PRESENCE_PENALTY, 0.2)
+        .push(DATA_SOURCES, json!({"type": "azure_search"}));
+    assert_keys_reserve_no_leaf(
         &[chat_wire("2024-10-21"), chat_wire("2025-04-01-preview")],
+        AzureExt::PROVIDER,
         &options,
     );
 }
@@ -58,78 +69,62 @@ async fn extras_from_a_recorded_content_filtered_reply() {
         recorded_reply("copilot", "agent/completion_smoke", 0),
     )
     .await;
-    let extras = reply
-        .extras::<AzureExt>()
-        .unwrap_or_else(|| panic!("an Azure reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    let prompt_filter = extras.prompt_filter_results.unwrap_or_default();
+    let prompt_filter = reply
+        .extra(reply::PROMPT_FILTER_RESULTS)
+        .unwrap_or_else(|error| panic!("{error}"))
+        .unwrap_or_default();
     assert_eq!(
         prompt_filter.first().map(|result| &result["prompt_index"]),
         Some(&json!(0))
     );
+    let content_filter = reply.extra(reply::CONTENT_FILTER_RESULTS).ok().flatten();
     assert_eq!(
-        extras
-            .content_filter_results
+        content_filter
             .as_ref()
             .and_then(|results| results.pointer("/hate/filtered")),
         Some(&json!(false))
     );
-    assert_eq!(extras.service_tier.as_deref(), Some("default"));
     assert_eq!(
-        extras
-            .completion_tokens_details
+        reply.extra(reply::SERVICE_TIER).ok().flatten().as_deref(),
+        Some("default")
+    );
+    assert_eq!(
+        reply
+            .extra(reply::COMPLETION_TOKENS_DETAILS)
+            .ok()
+            .flatten()
             .and_then(|details| details.rejected_prediction_tokens),
         Some(0)
     );
 }
 
-/// Each `AzureOptions` Chat field setter equals the `chat` form, as a value
-/// and as the JSON it serializes to.
+/// `SERVICE_TIER` reads on an Azure Responses reply too; the content filter
+/// keys read on Chat alone.
 #[test]
-fn field_setters_equal_the_section_form() {
-    let chat = |section: ChatOptions| AzureOptions::new().chat(section);
-    let pairs = [
-        (
-            AzureOptions::new().logprobs(true),
-            chat(ChatOptions::new().logprobs(true)),
-        ),
-        (
-            AzureOptions::new().top_logprobs(3),
-            chat(ChatOptions::new().top_logprobs(3)),
-        ),
-        (
-            AzureOptions::new().frequency_penalty(0.5),
-            chat(ChatOptions::new().frequency_penalty(0.5)),
-        ),
-        (
-            AzureOptions::new().presence_penalty(0.25),
-            chat(ChatOptions::new().presence_penalty(0.25)),
-        ),
-        (
-            AzureOptions::new().logit_bias(42, -100),
-            chat(ChatOptions::new().logit_bias(42, -100)),
-        ),
-        (
-            AzureOptions::new().prediction("draft"),
-            chat(ChatOptions::new().prediction("draft")),
-        ),
-        (
-            AzureOptions::new()
-                .data_source(json!({"type": "azure_search"}))
-                .logprobs(true)
-                .top_logprobs(2),
-            AzureOptions::new()
-                .data_source(json!({"type": "azure_search"}))
-                .chat(ChatOptions::new().logprobs(true).top_logprobs(2)),
-        ),
-    ];
-    for (short, long) in pairs {
-        assert_eq!(short, long);
-        let short = serde_json::to_value(&short).expect("options serialize");
-        assert_eq!(
-            short,
-            serde_json::to_value(&long).expect("options serialize")
-        );
-        assert_ne!(short["openai.chat"], json!({}));
-    }
+fn service_tier_reads_on_responses_and_filters_on_chat_alone() {
+    let raw = json!({
+        "service_tier": "default",
+        "prompt_filter_results": [{"prompt_index": 0}]
+    });
+    let responses = raw_reply("openai.responses", AzureExt::PROVIDER, raw.clone());
+    assert_eq!(
+        responses
+            .extra(reply::SERVICE_TIER)
+            .ok()
+            .flatten()
+            .as_deref(),
+        Some("default")
+    );
+    assert!(matches!(
+        responses.extra(reply::PROMPT_FILTER_RESULTS),
+        Ok(None)
+    ));
+    let chat = raw_reply("openai.chat", AzureExt::PROVIDER, raw);
+    assert_eq!(
+        chat.extra(reply::PROMPT_FILTER_RESULTS)
+            .ok()
+            .flatten()
+            .map(|results| results.len()),
+        Some(1)
+    );
 }

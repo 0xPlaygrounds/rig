@@ -376,3 +376,45 @@ fn tilde_is_the_home_directory() {
     let ran = ran.unwrap_or_default();
     assert_eq!(ran.lines().next(), home.to_str(), "{ran}");
 }
+
+/// The `target` rule of [`Listing::Visible`] takes only a directory: a file
+/// named `target` is listed, the files in a `target` directory are not.
+#[test]
+fn a_file_named_target_is_listed() {
+    let dir = std::env::temp_dir().join(format!("rig-tools-target-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("docs/target")).ok();
+    std::fs::write(dir.join("target"), "a plain file\n").ok();
+    std::fs::write(dir.join("docs/target/built.md"), "built\n").ok();
+    std::fs::write(dir.join("kept.txt"), "kept\n").ok();
+    let listed = super::Local.files(&dir, None, Listing::Visible);
+    let mut names: Vec<String> = listed
+        .map(|listed| listed.files)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|path| path.strip_prefix(&dir).ok())
+        .map(|path| path.display().to_string())
+        .collect();
+    names.sort();
+    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(names, ["kept.txt", "target"]);
+}
+
+/// A read is cut when bytes were left unread; only a character it split is dropped.
+#[test]
+fn a_read_is_cut_when_bytes_were_left_unread() {
+    let cases: [(&[u8], u64, &str, bool); 7] = [
+        (b"\xEF\xBB\xBFa", 4, "a", false),
+        (b"\xFFabc", 5, "\u{FFFD}abc", true),
+        (b"a\xE2\x82", 4, "a", true),
+        (b"a\xFF", 3, "a\u{FFFD}", true),
+        (b"a\xFF", 2, "a\u{FFFD}", false),
+        (b"a\xE2\x82", 3, "a\u{FFFD}", false),
+        (b"\xFFa\xE2\x82", 5, "\u{FFFD}a", true),
+    ];
+    for (bytes, size, text, cut) in cases {
+        let bytes = bytes.to_vec();
+        let read = Contents { bytes, size };
+        assert_eq!((read.text().as_str(), read.cut()), (text, cut), "{read:?}");
+    }
+}

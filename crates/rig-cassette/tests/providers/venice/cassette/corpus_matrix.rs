@@ -99,7 +99,7 @@ fn reasoning_wire(
 ) -> Wire<rig::Model<rig::providers::openai::wire::OpenAiWire>> {
     Wire {
         thinking: cells::ThinkingWire::Venice,
-        model: client.completion(rig::providers::venice::QWEN3_235B_A22B_THINKING),
+        model: client.completion("qwen3-235b-a22b-thinking-2507"),
         route: None,
         temperature: Some(0.0),
         additional_params: None,

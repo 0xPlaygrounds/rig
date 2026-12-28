@@ -13,14 +13,59 @@ pub mod fake_agent;
 pub mod fs;
 pub mod launch;
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
-use std::fmt;
+use std::fmt::{self, Write as _};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// What is wrong with words a run is started with.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UsageKind {
+    /// An option or a command that nobody here takes.
+    Unknown,
+    /// An option without the value it needs, or with one it does not take.
+    Value,
+    /// An option or a command that the launcher takes, not the agent.
+    Launcher,
+    /// A word that does not read, such as one that is no session id.
+    Malformed,
+    /// Words that do not go together.
+    Conflict,
+    /// Something this machine or this build cannot do.
+    Unavailable,
+}
+
+/// Why the words a run is started with, on the command line or in the
+/// environment, are refused: match [`kind`](Self::kind), show `Display`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UsageError {
+    /// What is wrong with them.
+    pub kind: UsageKind,
+    /// The same for a person.
+    pub detail: Cow<'static, str>,
+}
+
+impl UsageKind {
+    /// The words refused so, for the reason `detail`.
+    pub fn error(self, detail: impl Into<Cow<'static, str>>) -> UsageError {
+        let (kind, detail) = (self, detail.into());
+        UsageError { kind, detail }
+    }
+}
+
+impl fmt::Display for UsageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for UsageError {}
 
 /// The exit code of an agent that asks its launcher to restart it or run
 /// another session, which its [`end::AgentEnd`] record says.
@@ -42,14 +87,6 @@ pub const STOP_WAIT: Duration = Duration::from_secs(15);
 /// How long the launcher's own closing output may take after a signal: a
 /// terminal or pipe whose reader stopped would otherwise hold it.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(1);
-
-/// How long a launcher takes at most to end once told to (`SIGTERM`):
-/// [`STOP_WAIT`] for its agent, [`RunDir::STOP_GRACE`] for the process
-/// groups its agent left, and [`CLOSE_WAIT`] for its closing output. What
-/// stops a `rig` it started while it goes on running gives it this long
-/// before it kills it, so the `rig` stops its own children in turn.
-pub const STOP_WINDOW: Duration =
-    Duration::from_secs(STOP_WAIT.as_secs() + RunDir::STOP_GRACE.as_secs() + CLOSE_WAIT.as_secs());
 
 /// The version of rig: of the workspace, the launcher and the harness they
 /// build together. It stamps generated projects, so a new launcher
@@ -84,9 +121,8 @@ pub mod env {
     pub const NOTICE: &str = "RIG_NOTICE";
     /// What the agent warns of at startup, which a run nobody sits at
     /// shows too: what the launcher changed of what was asked, such as a
-    /// resumed session's directory that is gone, and the files of a rig
-    /// 0.46 home it no longer reads, as a TOML array of strings. Written
-    /// by [`Launch`](super::launch::Launch), read by
+    /// resumed session's directory that is gone, as a TOML array of strings.
+    /// Written by [`Launch`](super::launch::Launch), read by
     /// [`warnings`](super::warnings).
     pub const WARNING: &str = "RIG_WARNING";
     /// Why the build before this start failed, so an older build runs:
@@ -143,10 +179,6 @@ pub mod env {
     /// on it: the session its agent switched away from to the one the new
     /// launcher resumes.
     pub const SWITCHED_FROM: &str = "RIG_SWITCHED_FROM";
-    /// Set to `1` by a launcher on the launcher it starts in its place
-    /// once its run warned of a 0.46 home, which the new launcher then
-    /// does not warn of again.
-    pub const WARNED: &str = "RIG_WARNED";
 }
 
 /// The launcher that started this agent, if one did: it sets both
@@ -196,12 +228,16 @@ impl Stamp {
             .unwrap_or_default()
     }
 
-    /// The stamp [`Self::text`] wrote; none for text it did not write.
+    /// Parses a stamp in `secs.nanos:identity` form, accepting any `u64`
+    /// seconds, `u32` nanoseconds (`< 1_000_000_000`), and `u64` identity
+    /// that represent a valid `SystemTime` since [`UNIX_EPOCH`]; returns an
+    /// absent stamp otherwise.
     pub fn parse(text: &str) -> Self {
         let read = || {
             let (time, identity) = text.split_once(':')?;
             let (seconds, nanos) = time.split_once('.')?;
-            let since = Duration::new(seconds.parse().ok()?, nanos.parse().ok()?);
+            let nanos = nanos.parse::<u32>().ok().filter(|&n| n < 1_000_000_000)?;
+            let since = Duration::new(seconds.parse().ok()?, nanos);
             Some((UNIX_EPOCH.checked_add(since)?, identity.parse().ok()?))
         };
         Self(read())
@@ -306,15 +342,15 @@ impl SessionId {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_secs())
             .unwrap_or_default();
-        let id = format!("{seconds}-{}", std::process::id());
-        match MADE.fetch_add(1, Ordering::Relaxed) {
-            0 => Self(id),
-            made => Self(format!("{id}-{made}")),
-        }
+        let pid = std::process::id();
+        Self(match MADE.fetch_add(1, Ordering::Relaxed) {
+            0 => format!("{seconds}-{pid}"),
+            made => format!("{seconds}-{pid}-{made}"),
+        })
     }
 
     /// The id in [`env::SESSION`], or `None` when it is unset or empty.
-    pub fn from_env() -> Result<Option<Self>, String> {
+    pub fn from_env() -> Result<Option<Self>, UsageError> {
         let id = std::env::var_os(env::SESSION).filter(|id| !id.is_empty());
         id.map(|id| id.to_string_lossy().parse()).transpose()
     }
@@ -326,7 +362,7 @@ impl SessionId {
 }
 
 impl FromStr for SessionId {
-    type Err = String;
+    type Err = UsageError;
 
     fn from_str(id: &str) -> Result<Self, Self::Err> {
         let valid = id.starts_with(|c: char| c.is_ascii_digit())
@@ -334,9 +370,9 @@ impl FromStr for SessionId {
         if valid {
             Ok(Self(id.to_owned()))
         } else {
-            Err(format!(
+            Err(UsageKind::Malformed.error(format!(
                 "`{id}` is not a session id: it must be digits and dashes"
-            ))
+            )))
         }
     }
 }
@@ -384,13 +420,16 @@ impl StartReason {
 }
 
 impl FromStr for StartReason {
-    type Err = String;
+    type Err = UsageError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         [Self::New, Self::Resumed, Self::Reloaded, Self::Restarted]
             .into_iter()
             .find(|reason| reason.as_str() == text)
-            .ok_or_else(|| format!("`{text}` is not a start reason"))
+            .ok_or_else(|| {
+                let detail = format!("`{text}` is not a start reason");
+                UsageKind::Malformed.error(detail)
+            })
     }
 }
 
@@ -566,8 +605,8 @@ impl Home {
     pub fn new_session(&self) -> std::io::Result<(SessionId, SessionDir)> {
         fs::create_dir_all(self.sessions())?;
         self.keep_private();
-        let base = SessionId::generate();
-        let mut id = base.clone();
+        let mut id = SessionId::generate();
+        let base = id.as_str().len();
         let mut taken = 0u64;
         loop {
             let dir = self.session(&id);
@@ -579,25 +618,48 @@ impl Home {
                 Ok(()) => return Ok((id, dir)),
                 Err(failure) if failure.kind() == std::io::ErrorKind::AlreadyExists => {
                     taken += 1;
-                    id = SessionId(format!("{base}-{taken}"));
+                    id.0.truncate(base);
+                    let _ = write!(id.0, "-{taken}");
                 }
                 Err(failure) => return Err(failure),
             }
         }
     }
 
+    /// A new session ([`Self::new_session`]) with its launcher lock taken
+    /// ([`SessionDir::hold_existing`]). When the lock file cannot be opened
+    /// or locked, the directory is removed again if it is still empty, so a
+    /// failed start leaves nothing that no sweep would find.
+    ///
+    /// # Errors
+    ///
+    /// When the directory cannot be created, its lock file cannot be opened
+    /// or locked, or another process took the lock first
+    /// ([`std::io::ErrorKind::WouldBlock`]); the directory is then left to it.
+    pub fn claim_new_session(&self) -> std::io::Result<(SessionId, SessionLock)> {
+        let (id, dir) = self.new_session()?;
+        let lock = dir.hold_created()?.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                format!("session {id} is already running"),
+            )
+        })?;
+        Ok((id, lock))
+    }
+
     /// Every saved session of this home (not one being deleted), in no
     /// order, with its directory: what every listing and [`Self::find`]
     /// read.
     pub fn saved_sessions(&self) -> Vec<(SessionId, SessionDir)> {
-        let entries = fs::read_dir(self.sessions()).into_iter().flatten();
-        let ids = entries.filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok());
-        ids.map(|id| {
-            let dir = self.session(&id);
-            (id, dir)
-        })
-        .filter(|(_, dir)| dir.is_saved())
-        .collect()
+        fs::read_dir(self.sessions())
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                let dir = SessionDir::at(entry.ok()?.path());
+                let id = dir.id()?;
+                dir.is_saved().then_some((id, dir))
+            })
+            .collect()
     }
 
     /// The saved session `name_or_id` names: the one with that id when it
@@ -606,10 +668,14 @@ impl Home {
     ///
     /// # Errors
     ///
-    /// When no saved session has that id or name, or several have that
-    /// name: the error lists their ids. When a saved session's name cannot
-    /// be read, naming its file and saying to resume by id.
-    pub fn find(&self, name_or_id: &str) -> Result<SessionId, String> {
+    /// [`NotFound`](std::io::ErrorKind::NotFound) when no saved session has
+    /// that id or name, [`InvalidInput`](std::io::ErrorKind::InvalidInput)
+    /// when several have that name: the error lists their ids. When a saved
+    /// session's name cannot be read, that failure's kind, naming its file
+    /// and saying to resume by id.
+    pub fn find(&self, name_or_id: &str) -> std::io::Result<SessionId> {
+        use std::io::{Error, ErrorKind};
+
         let wanted = name_or_id.trim();
         if let Ok(id) = wanted.parse::<SessionId>()
             && self.session(&id).is_saved()
@@ -620,9 +686,10 @@ impl Home {
         for (id, dir) in self.saved_sessions() {
             // The name that cannot be read may be `wanted`, so no match is sure.
             let name = dir.name().map_err(|failure| {
-                format!(
+                let detail = format!(
                     "{failure}; that session may be named `{wanted}` too, so resume it by its id"
-                )
+                );
+                Error::new(failure.kind(), detail)
             })?;
             if name.as_deref() == Some(wanted) {
                 named.push(id);
@@ -631,15 +698,21 @@ impl Home {
         named.sort_by(|a, b| a.as_str().cmp(b.as_str()));
         match named.as_slice() {
             [id] => Ok(id.clone()),
-            [] => Err(format!("`{wanted}` names no saved session")),
-            several => Err(format!(
-                "`{wanted}` names {} saved sessions: {}; resume one by its id",
-                several.len(),
-                several
-                    .iter()
-                    .map(SessionId::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+            [] => Err(Error::new(
+                ErrorKind::NotFound,
+                format!("`{wanted}` names no saved session"),
+            )),
+            several => Err(Error::new(
+                ErrorKind::InvalidInput,
+                format!(
+                    "`{wanted}` names {} saved sessions: {}; resume one by its id",
+                    several.len(),
+                    several
+                        .iter()
+                        .map(SessionId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
             )),
         }
     }
@@ -799,13 +872,13 @@ impl RunDir {
             return Ok(Vec::new());
         };
         let ledger = self.groups();
-        Ok(String::from_utf8_lossy(&listed)
-            .lines()
-            .filter_map(|id| id.trim().parse::<i32>().ok())
+        Ok(listed
+            .split(|&byte| byte == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok()?.trim().parse::<i32>().ok())
             // A group id of 0 or 1 would name the caller's own group or
             // every process.
             .filter(|&id| id > 1)
-            .filter(|&id| members(id).into_iter().any(|pid| marked(pid, &ledger)))
+            .filter(|&id| owned_group(id, &ledger))
             .collect())
     }
 
@@ -894,38 +967,42 @@ fn exists(group: i32) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// The processes of the group `group`, its leader first: Linux reads each
-/// process's group in `/proc`, macOS through `ps`; elsewhere only the
-/// leader.
-fn members(group: i32) -> Vec<i32> {
-    let mut members = vec![group];
-    let of_group = |pid: i32, pgid: i32| (pgid == group && pid != group).then_some(pid);
+/// Checks the leader first. Only a group without a marked leader needs a
+/// search for surviving members, through `/proc` on Linux and `ps` on macOS.
+fn owned_group(group: i32, ledger: &Path) -> bool {
+    let mark = format!("{}={}", env::PROCESS_LEDGER, ledger.display());
+    if marked(group, &mark) {
+        return true;
+    }
+    let owned = |(pid, pgid): (i32, i32)| pgid == group && pid != group && marked(pid, &mark);
     if cfg!(target_os = "linux") {
         let entries = fs::read_dir("/proc").into_iter().flatten().flatten();
-        members.extend(entries.filter_map(|entry| {
+        let mut members = entries.filter_map(|entry| {
             let pid = entry.file_name().to_str()?.parse().ok()?;
             let stat = fs::read_to_string(entry.path().join("stat")).ok()?;
             // After the command's closing parenthesis: state, parent, group.
             let (_, fields) = stat.rsplit_once(')')?;
-            of_group(pid, fields.split_whitespace().nth(2)?.parse().ok()?)
-        }));
-    } else if cfg!(target_os = "macos") {
-        let listed = child("ps").args(["-A", "-o", "pid=,pgid="]).output();
-        let listed = listed.map(|listed| String::from_utf8_lossy(&listed.stdout).into_owned());
-        members.extend(listed.unwrap_or_default().lines().filter_map(|line| {
-            let mut ids = line.split_whitespace().map(str::parse::<i32>);
-            of_group(ids.next()?.ok()?, ids.next()?.ok()?)
-        }));
+            Some((pid, fields.split_whitespace().nth(2)?.parse().ok()?))
+        });
+        return members.any(owned);
     }
-    members
+    if cfg!(target_os = "macos")
+        && let Ok(listed) = child("ps").args(["-A", "-o", "pid=,pgid="]).output()
+    {
+        let lines = String::from_utf8_lossy(&listed.stdout);
+        let mut members = lines.lines().filter_map(|line| {
+            let mut ids = line.split_whitespace().map(str::parse::<i32>);
+            Some((ids.next()?.ok()?, ids.next()?.ok()?))
+        });
+        return members.any(owned);
+    }
+    false
 }
 
-/// Whether the process `id` carries [`env::PROCESS_LEDGER`] set to
-/// `ledger`: it is a process the agent started, or one of its children.
+/// Whether the process `id` carries the exact ledger assignment `mark`.
 /// Linux reads its environment in `/proc`, macOS through `ps -E`;
 /// elsewhere no process is.
-fn marked(id: i32, ledger: &Path) -> bool {
-    let mark = format!("{}={}", env::PROCESS_LEDGER, ledger.display());
+fn marked(id: i32, mark: &str) -> bool {
     if cfg!(target_os = "linux") {
         let environ = fs::read(format!("/proc/{id}/environ"));
         environ.is_ok_and(|environ| {
@@ -959,13 +1036,47 @@ fn child(program: &str) -> std::process::Command {
     command
 }
 
-/// Removes every [`secret_variables`] name from `command`'s environment,
-/// so a child process the user did not give a secret to never sees one.
+/// Removes every [`secret_variables`] name from `command`'s environment.
 pub fn without_secrets(command: &mut std::process::Command) -> &mut std::process::Command {
     for secret in secret_variables() {
         command.env_remove(secret);
     }
     command
+}
+
+/// Prefix of session directories detached from their live path while
+/// being removed. Listings ignore them and delete recovery removes any
+/// left behind by a crash.
+pub const DELETING_PREFIX: &str = ".deleting-";
+
+/// Whether `file` still refers to the file at `path`, confirming the
+/// session directory was not detached or replaced after `file` was opened:
+/// by device and inode on unix, and on Windows by creation time, which a
+/// lock file made later at that path does not share. Elsewhere std locks no
+/// file, so there is none to ask about.
+///
+/// # Errors
+///
+/// When either file cannot be looked at, as when none is at `path`
+/// ([`std::io::ErrorKind::NotFound`]).
+fn same_lock_file(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+    let on_disk = fs::metadata(path)?;
+    let opened = file.metadata().map_err(fs::named("look at", path))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(opened.dev() == on_disk.dev() && opened.ino() == on_disk.ino())
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Ok(opened.creation_time() == on_disk.creation_time())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (opened, on_disk);
+        Ok(false)
+    }
 }
 
 /// A session's directory. The agent keeps the session there through its
@@ -1048,6 +1159,27 @@ impl SessionDir {
         self.0.join("deleting")
     }
 
+    /// Whether this directory is a detached trash path created by
+    /// [`SessionLock::detach`].
+    pub fn is_deleting_trash(&self) -> bool {
+        self.0
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(DELETING_PREFIX))
+    }
+
+    /// The session id carried by a detached trash directory
+    /// ([`Self::is_deleting_trash`]), when its name parses as one.
+    pub fn deleting_trash_id(&self) -> Option<SessionId> {
+        let name = self
+            .0
+            .file_name()?
+            .to_str()?
+            .strip_prefix(DELETING_PREFIX)?;
+        let id = name.split_once('.').map_or(name, |(id, _)| id);
+        id.parse().ok()
+    }
+
     /// Marks the session saved, as the harness does once the session's log
     /// wrote and an agent's conversation has a user or assistant message.
     ///
@@ -1091,22 +1223,60 @@ impl SessionDir {
         self.0.join("launcher.lock")
     }
 
-    /// Takes [`Self::launcher_lock`], creating the directory, unless
-    /// another launcher holds it: the lock that marks the session as run,
-    /// held until the returned file is dropped or the process dies. A
-    /// launcher holds it while it runs the session, and a program that
-    /// changes a saved session holds it while it does, so no launcher
-    /// starts the session meanwhile. `None` when another holds it.
+    /// Takes [`Self::launcher_lock`], never creating the directory, and
+    /// verifies that the locked file still belongs to this directory's path:
+    /// the lock that marks the session as run, held until the returned
+    /// [`SessionLock`] is dropped or the process dies. A launcher holds it
+    /// while it runs the session, and a program that changes a saved session
+    /// holds it while it does, so no launcher starts the session meanwhile.
+    /// `None` when another holds it.
     ///
     /// # Errors
     ///
-    /// When the directory or the lock file cannot be made, or locking
-    /// fails otherwise.
-    pub fn hold(&self) -> std::io::Result<Option<std::fs::File>> {
-        fs::create_dir_all(&self.0)?;
-        let file = lock_file(&self.launcher_lock(), true)?;
+    /// When the directory does not exist or was detached
+    /// ([`std::io::ErrorKind::NotFound`]), or the lock file cannot be opened
+    /// or locked otherwise.
+    pub fn hold_existing(&self) -> std::io::Result<Option<SessionLock>> {
+        self.hold_lock(true)
+    }
+
+    /// Takes [`Self::launcher_lock`] as [`Self::hold_existing`] does, but
+    /// only when the lock file is already there, so looking at a directory
+    /// some other program is still writing leaves it as it is. `None` when
+    /// another holds it.
+    ///
+    /// # Errors
+    ///
+    /// When the lock file does not exist or was detached
+    /// ([`std::io::ErrorKind::NotFound`]), or cannot be opened or locked
+    /// otherwise.
+    pub fn hold_existing_lock(&self) -> std::io::Result<Option<SessionLock>> {
+        self.hold_lock(false)
+    }
+
+    /// [`Self::hold_existing`] for a directory [`Home::new_session`] just
+    /// created: when the lock file cannot be opened or locked, the
+    /// directory is removed again if it is still empty.
+    fn hold_created(&self) -> std::io::Result<Option<SessionLock>> {
+        self.hold_existing().inspect_err(|_| {
+            // Never recursive: a directory that holds anything, such as a
+            // lock file another process opened, stays for the sweep.
+            fs::remove_dir(&self.0).ok();
+        })
+    }
+
+    /// Takes [`Self::launcher_lock`], creating the file when `create`, and
+    /// verifies the locked file is still the one at that path.
+    fn hold_lock(&self, create: bool) -> std::io::Result<Option<SessionLock>> {
+        let path = self.launcher_lock();
+        let file = lock_file(&path, create)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(file)),
+            Ok(()) => {
+                let dir = self.clone();
+                let lock = SessionLock { dir, file };
+                lock.check_current()?;
+                Ok(Some(lock))
+            }
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(failure)) => Err(failure),
         }
@@ -1142,8 +1312,8 @@ impl SessionDir {
     }
 
     /// Names the session, or removes its name with `None` or a blank name.
-    /// The name is written beside the file and renamed over it, so a
-    /// reader sees the old name or the new one, never a part.
+    /// The name replaces the file whole by [`fs::replace`], so a reader
+    /// sees the old name or the new one, never a part.
     ///
     /// # Errors
     ///
@@ -1151,27 +1321,9 @@ impl SessionDir {
     pub fn set_name(&self, name: Option<&str>) -> std::io::Result<()> {
         let file = self.name_file();
         match name.map(str::trim).filter(|name| !name.is_empty()) {
-            Some(name) => {
-                let part = self.0.join("name.part");
-                fs::write(&part, name)?;
-                fs::rename(&part, &file)
-            }
+            Some(name) => fs::replace(&file, name.as_bytes()),
             None => fs::optional(fs::remove_file(&file)).map(drop),
         }
-    }
-
-    /// Writes `directory` as the one the session runs in
-    /// ([`Self::directory`]), beside the file and renamed over it, so a
-    /// reader sees the old one or the new one, never a part.
-    ///
-    /// # Errors
-    ///
-    /// When the file cannot be written.
-    pub fn set_working_directory(&self, directory: &Path) -> std::io::Result<()> {
-        fs::create_dir_all(&self.0)?;
-        let part = self.0.join("directory.part");
-        fs::write(&part, directory.to_string_lossy().as_bytes())?;
-        fs::rename(&part, self.directory())
     }
 
     /// The plain-text file of [`Self::name`].
@@ -1200,6 +1352,161 @@ impl SessionDir {
         Ok(self
             .saved_directory()?
             .filter(|directory| directory.is_dir()))
+    }
+}
+
+/// A session's launcher lock ([`SessionDir::launcher_lock`]), held until
+/// dropped or the process dies, and what only its holder does to the
+/// directory it was taken in. An agent may remove that directory while the
+/// lock is held, and another program make the session again at its path, so
+/// each change first looks that the locked file is still the one there.
+#[derive(Debug)]
+pub struct SessionLock {
+    dir: SessionDir,
+    file: std::fs::File,
+}
+
+impl SessionLock {
+    /// The directory the lock was taken in.
+    pub fn dir(&self) -> &SessionDir {
+        &self.dir
+    }
+
+    /// Refuses with [`std::io::ErrorKind::NotFound`] unless the locked file
+    /// is still the one at its path.
+    fn check_current(&self) -> std::io::Result<()> {
+        let path = self.dir.launcher_lock();
+        if same_lock_file(&self.file, &path)? {
+            return Ok(());
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} was removed", path.display()),
+        ))
+    }
+
+    /// Writes `directory` as the one the session runs in
+    /// ([`SessionDir::directory`]) by [`fs::replace`], so a reader sees the
+    /// old one or the new one, never a part. The session's directory is
+    /// never created.
+    ///
+    /// # Errors
+    ///
+    /// When the session was removed or replaced since the lock was taken
+    /// ([`std::io::ErrorKind::NotFound`]), the lock file cannot be looked at
+    /// or the file cannot be written.
+    pub fn set_working_directory(&self, directory: &Path) -> std::io::Result<()> {
+        self.check_current()?;
+        let text = directory.to_string_lossy();
+        fs::replace(&self.dir.directory(), text.as_bytes())
+    }
+
+    /// Atomically renames the session directory to a private sibling path
+    /// prefixed with [`DELETING_PREFIX`], detaching it from its live name so
+    /// no other process can lock or reopen it under that name while it is
+    /// removed, then lets the lock go. Where a directory with an open file
+    /// cannot be renamed, as on Windows, this fails; [`Self::remove`] covers
+    /// that.
+    ///
+    /// # Errors
+    ///
+    /// When the session was removed or replaced since the lock was taken
+    /// ([`std::io::ErrorKind::NotFound`]), the directory has no parent or
+    /// name, or the rename fails.
+    pub fn detach(self) -> std::io::Result<PathBuf> {
+        self.check_current()?;
+        let path = self.dir.path();
+        let missing = |what| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} has no {what}", path.display()),
+            )
+        };
+        let parent = path.parent().ok_or_else(|| missing("parent directory"))?;
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| missing("directory name"))?;
+        for attempt in 0u32..1024 {
+            let candidate = if attempt == 0 {
+                parent.join(format!("{DELETING_PREFIX}{name}"))
+            } else {
+                parent.join(format!("{DELETING_PREFIX}{name}.{attempt}"))
+            };
+            if fs::symlink_metadata(&candidate).is_ok() {
+                continue;
+            }
+            match fs::rename(path, &candidate) {
+                Ok(()) => return Ok(candidate),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::DirectoryNotEmpty
+                    ) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("could not allocate a deleting path for {}", path.display()),
+        ))
+    }
+
+    /// Removes the session directory: detaches it ([`Self::detach`]), which
+    /// lets the lock go, then removes the detached directory. Returns
+    /// `Ok(false)`, touching nothing, when the directory is already absent
+    /// or the session was made again by another program since the lock was
+    /// taken.
+    ///
+    /// Off unix, where a directory with an open file may refuse the rename,
+    /// a failed detach of a session marked deleting
+    /// ([`SessionDir::mark_deleting`]) falls back to letting the lock go and
+    /// removing the directory in place: the marker keeps other programs from
+    /// running it meanwhile. One not marked is left as it is, with the error.
+    ///
+    /// # Errors
+    ///
+    /// When the lock file cannot be looked at, or detaching or removing the
+    /// directory fails, with an error other than
+    /// [`std::io::ErrorKind::NotFound`].
+    pub fn remove(self) -> std::io::Result<bool> {
+        let marked = self.dir.is_deleting();
+        self.remove_as(marked)
+    }
+
+    /// [`Self::remove`], in place off unix only when `marked`.
+    fn remove_as(self, marked: bool) -> std::io::Result<bool> {
+        if fs::optional(self.check_current())?.is_none() {
+            return Ok(false);
+        }
+        let path = self.dir.0.clone();
+        let trash = match self.detach() {
+            Ok(trash) => trash,
+            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(_) if marked && cfg!(not(unix)) => path,
+            Err(failure) => return Err(failure),
+        };
+        fs::optional(fs::remove_dir_all(&trash))?;
+        Ok(true)
+    }
+
+    /// Removes the session directory when it is neither saved nor holding
+    /// conversation logs, as [`Self::remove`] does, but never in place: a
+    /// directory that cannot be detached while locked is left as it is.
+    /// Returns `Ok(true)` when removed and `Ok(false)` when kept, already
+    /// absent, or no longer the one the lock was taken in.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::remove`].
+    pub fn discard_unsaved(self) -> std::io::Result<bool> {
+        if self.dir.is_saved() || self.dir.holds_logs() {
+            return Ok(false);
+        }
+        self.remove_as(false)
     }
 }
 
@@ -1241,22 +1548,72 @@ pub const INVOCATION_USAGE: &str =
                          --<option>=<value>.
 ";
 
+/// The words of a command line as text.
+///
+/// # Errors
+///
+/// The first word that is not UTF-8.
+pub fn text_words(words: &[OsString]) -> Result<Vec<&str>, &OsStr> {
+    words
+        .iter()
+        .map(|word| word.to_str().ok_or(word.as_os_str()))
+        .collect()
+}
+
+/// The option of the window view's plugin (`rig_tui::WindowPlugin`), without
+/// its dashes: with it the view shows in a window instead of the terminal.
+/// Only a build with that plugin reports it ([`AgentDescription::flags`]).
+pub const WINDOW_FLAG: &str = "window";
+
+/// The launcher's own option that keeps the view in the terminal, in a
+/// build with the window view too. The agent never gets it: without
+/// `--window` its view is the terminal's.
+pub const TERMINAL_OPTION: &str = "--terminal";
+
+/// What a command line holds for the launcher alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Own {
+    /// The session `-r` names.
+    resume: Option<String>,
+    /// Whether [`TERMINAL_OPTION`] is given.
+    terminal: bool,
+}
+
 impl Invocation {
     /// Reads the agent's arguments in their canonical form, without the
     /// program name: a plugin option's value comes after `=`. Without
     /// `--print`, the first other word is a command, and every word after
     /// it is the command's.
-    pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, String> {
-        match read_args(args, |flag, _| plugin_flag(flag))? {
-            (invocation, None) => Ok(invocation),
-            (_, Some(_)) => Err("`--resume` is the launcher's".to_owned()),
+    pub fn parse<S: AsRef<str>>(args: &[S]) -> Result<Self, UsageError> {
+        match read_args(args, Options::Canonical)? {
+            (
+                _,
+                Own {
+                    resume: Some(_), ..
+                },
+            ) => Err(UsageKind::Launcher.error("`--resume` is the launcher's")),
+            (_, Own { terminal: true, .. }) => {
+                Err(UsageKind::Launcher.error(format!("`{TERMINAL_OPTION}` is the launcher's")))
+            }
+            (invocation, _) => Ok(invocation),
         }
     }
 
+    /// Whether `--name` is given as a switch, without a value.
+    pub fn has_flag(&self, name: &str) -> bool {
+        self.flags
+            .iter()
+            .any(|(flag, value)| flag == name && value.is_none())
+    }
+
     /// The agent's own arguments, from the process's.
-    pub fn from_env() -> Result<Self, String> {
-        let args: Vec<String> = std::env::args().skip(1).collect();
-        Self::parse(&args)
+    pub fn from_env() -> Result<Self, UsageError> {
+        let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+        let words = text_words(&args).map_err(|word| {
+            let detail = format!("`{}` is not UTF-8", word.to_string_lossy());
+            UsageKind::Malformed.error(detail)
+        })?;
+        Self::parse(&words)
     }
 
     /// Whether nobody sits at a terminal view, and the run ends by itself.
@@ -1289,81 +1646,106 @@ impl Invocation {
     }
 }
 
-/// Reads a command line left to right, as [`Invocation::parse`] and
-/// [`AgentDescription`] do, into the invocation and the session `-r` names; they
-/// differ in how a plugin option is read: `option` reads one, `--…`,
-/// given the words after it, from which it may take its value.
-fn read_args<'a, S: AsRef<str>>(
-    args: &'a [S],
-    mut option: impl FnMut(
-        &'a str,
-        &mut dyn Iterator<Item = &'a str>,
-    ) -> Result<(String, Option<String>), String>,
-) -> Result<(Invocation, Option<String>), String> {
-    let mut print = false;
-    let mut model = None;
-    let mut resume = None;
-    let mut flags = Vec::new();
-    let mut words: Vec<&str> = Vec::new();
-    let mut args = args.iter().map(AsRef::as_ref);
-    while let Some(arg) = args.next() {
-        match arg {
-            "-p" | "--print" => print = true,
-            "-m" | "--model" => {
-                let name = args.next().ok_or("--model needs a vendor/model")?;
-                model = Some(name.to_owned());
-            }
-            "--" => words.extend(args.by_ref()),
-            flag if flag.starts_with("--model=") => {
-                model = flag.strip_prefix("--model=").map(str::to_owned);
-            }
-            "-r" | "--resume" => {
-                let session = args.next().ok_or("--resume needs a session id or name")?;
-                resume = Some(session.to_owned());
-            }
-            flag if flag.starts_with("--resume=") => {
-                resume = flag.strip_prefix("--resume=").map(str::to_owned);
-            }
-            flag if flag.starts_with("--") => flags.push(option(flag, &mut args)?),
-            flag if flag.starts_with('-') && flag.len() > 1 => {
-                return Err(format!("unknown option `{flag}`"));
-            }
-            // A command takes every word after it as it is.
-            word if !print => {
-                words.push(word);
-                words.extend(args.by_ref());
-            }
-            word => words.push(word),
-        }
-    }
-    let mut words = words.into_iter().map(str::to_owned);
-    let (print, command) = if print {
-        (Some(words.by_ref().collect::<Vec<_>>().join(" ")), None)
-    } else {
-        (None, words.next())
-    };
-    let invocation = Invocation {
-        print,
-        model,
-        flags,
-        command,
-        arguments: words.collect(),
-    };
-    Ok((invocation, resume))
+/// The agent gets canonical options. The launcher validates against the
+/// selected build, but scans for a resume even with an incomplete report.
+#[derive(Clone, Copy)]
+enum Options<'a> {
+    Canonical,
+    Validate(&'a AgentDescription),
+    Resume(&'a AgentDescription),
 }
 
-/// A plugin's option, `--name` or `--name=value`: the name is lowercase
-/// ASCII letters, digits and dashes, starting with a letter.
-fn plugin_flag(flag: &str) -> Result<(String, Option<String>), String> {
-    let option = flag.strip_prefix("--").unwrap_or(flag);
-    let (name, value) = match option.split_once('=') {
-        Some((name, value)) => (name, Some(value.to_owned())),
-        None => (option, None),
-    };
-    if !is_name(name) {
-        return Err(format!("unknown option `{flag}`"));
+fn read_args<S: AsRef<str>>(
+    args: &[S],
+    options: Options<'_>,
+) -> Result<(Invocation, Own), UsageError> {
+    let unknown = |arg: &str| UsageKind::Unknown.error(format!("unknown option `{arg}`"));
+    let mut invocation = Invocation::default();
+    let mut own = Own::default();
+    let mut prompt = Vec::new();
+    let mut args = args.iter().map(AsRef::as_ref);
+    while let Some(arg) = args.next() {
+        let (key, mut value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(key, value)| (key, Some(value)));
+        match (key, value) {
+            ("-p" | "--print", None) => invocation.print = Some(String::new()),
+            ("-m", None) | ("--model", _) => {
+                let model = value
+                    .or_else(|| args.next())
+                    .ok_or(UsageKind::Value.error("--model needs a vendor/model"))?;
+                invocation.model = Some(model.to_owned());
+            }
+            ("-r", None) | ("--resume", _) => {
+                let session = value
+                    .or_else(|| args.next())
+                    .ok_or(UsageKind::Value.error("--resume needs a session id or name"))?;
+                own.resume = Some(session.to_owned());
+            }
+            (TERMINAL_OPTION, None) => own.terminal = true,
+            ("--", None) => break,
+            _ if key.starts_with("--") => {
+                let name = key.strip_prefix("--").unwrap_or(key);
+                if !is_name(name) {
+                    return Err(match options {
+                        Options::Validate(report) => report.unknown_option(arg),
+                        _ => unknown(arg),
+                    });
+                }
+                if let Options::Validate(report) | Options::Resume(report) = options {
+                    // A partial report may list a flag twice. Scan past a value
+                    // if either declaration takes one, but validate against the first.
+                    let scan = matches!(options, Options::Resume(_));
+                    let known = report
+                        .flags
+                        .iter()
+                        .find(|f| f.name == name && (!scan || f.value.is_some()));
+                    let takes = known.and_then(|f| f.value.as_deref());
+                    if takes.is_some() && value.is_none() {
+                        value = args.next();
+                    }
+                    if scan {
+                        continue;
+                    }
+                    match (known, takes, value) {
+                        (None, _, _) => return Err(report.unknown_option(arg)),
+                        (_, Some(what), None) => {
+                            return Err(UsageKind::Value
+                                .error(format!("--{name} needs a value: --{name} {what}")));
+                        }
+                        (_, None, Some(_)) => {
+                            return Err(UsageKind::Value.error(format!("--{name} takes no value")));
+                        }
+                        _ => {}
+                    }
+                }
+                invocation
+                    .flags
+                    .push((name.to_owned(), value.map(str::to_owned)));
+            }
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                return Err(unknown(arg));
+            }
+            _ if invocation.print.is_some() => prompt.push(arg),
+            _ => {
+                invocation.command = Some(arg.to_owned());
+                break;
+            }
+        }
     }
-    Ok((name.to_owned(), value))
+    if matches!(options, Options::Resume(_)) {
+        return Ok((invocation, own));
+    }
+    if let Some(text) = &mut invocation.print {
+        prompt.extend(args);
+        *text = prompt.join(" ");
+    } else {
+        if invocation.command.is_none() {
+            invocation.command = args.next().map(str::to_owned);
+        }
+        invocation.arguments = args.map(str::to_owned).collect();
+    }
+    Ok((invocation, own))
 }
 
 /// Opens the lock file at `path` for writing, creating it when `create`.
@@ -1399,6 +1781,10 @@ pub fn is_name(name: &str) -> bool {
 /// How `rig update` starts each line that says what it does, such as the
 /// command it runs; `/update` shows each.
 pub const UPDATE_SAYS: &str = "rig update: ";
+
+/// How `rig build` starts its closing error, after `error: `, when it knows
+/// the cause; `/reload` and `/update` show that line over cargo's errors.
+pub const BUILD_SAYS: &str = "rig build: ";
 
 /// The launcher's own first words, which no plugin's command may take.
 pub const RESERVED_COMMANDS: &[&str] = &["build", "update", "plugin", "help", "help-agents"];
@@ -1493,6 +1879,15 @@ pub struct DescribedFlag {
     pub help: String,
 }
 
+impl DescribedFlag {
+    fn option(&self) -> String {
+        match &self.value {
+            Some(value) => format!("--{} {value}", self.name),
+            None => format!("--{}", self.name),
+        }
+    }
+}
+
 /// A secret a plugin asks for, which reaches the agent as
 /// [`secret_variable`] of its name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1500,6 +1895,12 @@ pub struct DescribedSecret {
     pub name: String,
     /// What to ask for.
     pub help: String,
+}
+
+/// Whether a report field is a `-` after any number of `\`: the empty
+/// field's mark, or one escaped by a `\` more.
+fn is_dash(field: &str) -> bool {
+    field.trim_start_matches('\\') == "-"
 }
 
 impl AgentDescription {
@@ -1513,9 +1914,16 @@ impl AgentDescription {
         if lines.next() != Some(DESCRIBED_HEADER) {
             return described;
         }
-        let given = |field: &str| (field != "-").then(|| field.to_owned());
+        let given = |field: &str| match field {
+            "-" => None,
+            field if is_dash(field) => field.get(1..).map(str::to_owned),
+            field => Some(field.to_owned()),
+        };
+        let mut fields: Vec<&str> = Vec::new();
         for line in lines {
-            match line.split('\t').collect::<Vec<_>>().as_slice() {
+            fields.clear();
+            fields.extend(line.split('\t').take(6));
+            match fields.as_slice() {
                 ["command", name, usage, run, session, help, ..] => {
                     described.commands.push(DescribedCommand {
                         name: (*name).to_owned(),
@@ -1543,52 +1951,54 @@ impl AgentDescription {
     }
 
     /// The report as text, which [`Self::parse`] reads back. Tabs and line
-    /// breaks in a field become spaces.
+    /// breaks in a field become spaces. An empty usage or value name is
+    /// written `-`, so a `-` of its own gets a `\` before it.
     pub fn write(&self) -> String {
-        let clean = |field: &str| field.replace(['\t', '\n', '\r'], " ");
+        let mut report = format!("{DESCRIBED_HEADER}\n");
+        let mut record = |kind: &str, fields: &[&str]| {
+            report.push_str(kind);
+            for &field in fields {
+                report.push('\t');
+                report.extend(field.chars().map(|ch| match ch {
+                    '\t' | '\n' | '\r' => ' ',
+                    _ => ch,
+                }));
+            }
+            report.push('\n');
+        };
         let or_dash = |field: &str| match field {
             "" => "-".to_owned(),
-            field => clean(field),
+            field if is_dash(field) => format!("\\{field}"),
+            field => field.to_owned(),
         };
-        let mut lines = vec![DESCRIBED_HEADER.to_owned()];
         for command in &self.commands {
-            lines.push(format!(
-                "command\t{}\t{}\t{}\t{}\t{}",
-                clean(&command.name),
-                or_dash(&command.usage),
-                if command.terminal {
-                    "terminal"
-                } else {
-                    "headless"
-                },
-                if command.sessionless {
-                    "sessionless"
-                } else {
-                    "session"
-                },
-                clean(&command.help),
-            ));
+            let run = if command.terminal {
+                "terminal"
+            } else {
+                "headless"
+            };
+            let session = if command.sessionless {
+                "sessionless"
+            } else {
+                "session"
+            };
+            let usage = or_dash(&command.usage);
+            record(
+                "command",
+                &[&command.name, &usage, run, session, &command.help],
+            );
         }
         for flag in &self.flags {
-            lines.push(format!(
-                "flag\t{}\t{}\t{}",
-                clean(&flag.name),
-                or_dash(flag.value.as_deref().unwrap_or_default()),
-                clean(&flag.help),
-            ));
+            let value = or_dash(flag.value.as_deref().unwrap_or_default());
+            record("flag", &[&flag.name, &value, &flag.help]);
         }
         for secret in &self.secrets {
-            lines.push(format!(
-                "secret\t{}\t{}",
-                clean(&secret.name),
-                clean(&secret.help)
-            ));
+            record("secret", &[&secret.name, &secret.help]);
         }
         for conflict in &self.conflicts {
-            lines.push(format!("conflict\t{}", clean(conflict)));
+            record("conflict", &[conflict]);
         }
-        lines.push(String::new());
-        lines.join("\n")
+        report
     }
 
     /// The command `name`, if a plugin adds it.
@@ -1603,35 +2013,20 @@ impl AgentDescription {
     /// one (`--name VALUE`); without `-p`, the first other word is a
     /// command, and every later word is its argument. An option or command
     /// no plugin adds, and a launcher's word as a command, are refused.
-    pub fn invocation<S: AsRef<str>>(&self, args: &[S]) -> Result<Invocation, String> {
-        let invocation = read_args(args, |flag, rest| {
-            let (name, value) = plugin_flag(flag).map_err(|_| self.unknown_option(flag))?;
-            let Some(known) = self.flags.iter().find(|known| known.name == name) else {
-                return Err(self.unknown_option(flag));
-            };
-            match (&known.value, value) {
-                (Some(_), Some(value)) => Ok((name, Some(value))),
-                (Some(what), None) => match rest.next() {
-                    Some(value) => Ok((name, Some(value.to_owned()))),
-                    None => Err(format!("--{name} needs a value: --{name} {what}")),
-                },
-                (None, Some(_)) => Err(format!("--{name} takes no value")),
-                (None, None) => Ok((name, None)),
-            }
-        })?
-        .0;
+    pub fn invocation<S: AsRef<str>>(&self, args: &[S]) -> Result<Invocation, UsageError> {
+        let (invocation, _) = read_args(args, Options::Validate(self))?;
         if let Some(command) = &invocation.command {
             if RESERVED_COMMANDS.contains(&command.as_str()) {
                 let line = launcher_command_line(command, &invocation.arguments);
-                return Err(format!(
+                return Err(UsageKind::Launcher.error(format!(
                     "`{command}` is the launcher's own command; run it as `{line}`"
-                ));
+                )));
             }
             if self.command(command).is_none() {
-                return Err(format!(
+                return Err(UsageKind::Unknown.error(format!(
                     "unknown command `{command}`; commands: {}",
                     self.command_names().join(", ")
-                ));
+                )));
             }
         }
         Ok(invocation)
@@ -1644,23 +2039,21 @@ impl AgentDescription {
     /// option it does not know takes none. `None` without `-r`, or when
     /// the command line cannot be read.
     pub fn resume<S: AsRef<str>>(&self, args: &[S]) -> Option<String> {
-        let read = read_args(args, |flag, rest| {
-            let (name, value) = plugin_flag(flag)?;
-            let spaced = value.is_none()
-                && self
-                    .flags
-                    .iter()
-                    .any(|known| known.name == name && known.value.is_some());
-            Ok((
-                name,
-                if spaced {
-                    rest.next().map(str::to_owned)
-                } else {
-                    value
-                },
-            ))
-        });
-        read.ok().and_then(|(_, resume)| resume)
+        read_args(args, Options::Resume(self)).ok()?.1.resume
+    }
+
+    /// Whether the command line `args` holds [`TERMINAL_OPTION`], read as
+    /// [`Self::resume`] reads `-r`: wherever an option goes, so not after
+    /// `--` or among a command's words.
+    pub fn keeps_terminal<S: AsRef<str>>(&self, args: &[S]) -> bool {
+        read_args(args, Options::Resume(self)).is_ok_and(|(_, own)| own.terminal)
+    }
+
+    /// Whether this build has the window view ([`WINDOW_FLAG`]).
+    pub fn offers_window(&self) -> bool {
+        self.flags
+            .iter()
+            .any(|flag| flag.name == WINDOW_FLAG && flag.value.is_none())
     }
 
     /// What `rig help` lists of the build: the plugins' commands, their
@@ -1680,11 +2073,7 @@ impl AgentDescription {
             text.push_str("  (none)\n");
         }
         for flag in &self.flags {
-            let option = match &flag.value {
-                Some(value) => format!("--{} {value}", flag.name),
-                None => format!("--{}", flag.name),
-            };
-            text.push_str(&help_entry(&option, &flag.help));
+            text.push_str(&help_entry(&flag.option(), &flag.help));
         }
         if !self.secrets.is_empty() {
             text.push_str("\nPlugin secrets (of the last build), asked for when not set:\n");
@@ -1706,16 +2095,20 @@ impl AgentDescription {
     }
 
     /// Why `flag` is refused, with the options there are.
-    fn unknown_option(&self, flag: &str) -> String {
+    fn unknown_option(&self, flag: &str) -> UsageError {
         let options: Vec<String> = ["-p", "-m"]
             .into_iter()
             .map(str::to_owned)
-            .chain(self.flags.iter().map(|flag| match &flag.value {
-                Some(value) => format!("--{} {value}", flag.name),
-                None => format!("--{}", flag.name),
-            }))
+            .chain(self.flags.iter().map(DescribedFlag::option))
             .collect();
-        format!("unknown option {flag}; options: {}", options.join(", "))
+        let mut detail = format!("unknown option {flag}; options: {}", options.join(", "));
+        if flag.strip_prefix("--") == Some(WINDOW_FLAG) {
+            detail.push_str(
+                "\n--window needs the window view, which this build is without: `rig plugin \
+                 enable rig_tui::WindowPlugin` turns it on (Linux and macOS)",
+            );
+        }
+        UsageKind::Unknown.error(detail)
     }
 }
 

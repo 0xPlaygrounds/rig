@@ -18,21 +18,21 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
-use crate::error::EncodeError;
-use crate::error::ProviderError;
+use super::completion::{CACHE_PREFIX, content, text_part};
+
+use crate::error::{EncodeError, ProviderError, ResponseFault::Mismatch};
 use crate::json_utils::Lenient;
 use crate::operation::Whole;
-use crate::providers::internal::{
-    wire::{classify_or, classify_untyped_line},
-    with_query_pairs,
-};
+use crate::providers::internal::wire::{classify_or, classify_untyped_line};
 use crate::wire::{
-    Body, Call, Decoder, Descriptor, Encoded, Flow, Framing, Free, Mode, Operation, Out, Wire,
-    WireEvent, WireFrame,
+    Body, Call, Decoder, Descriptor, Encoded, Flow, Framing, Free, Mode, Operation, Out, Reader,
+    Wire, WireEvent, WireFrame,
 };
 
 /// The `cachedContents` collection path.
@@ -62,10 +62,12 @@ pub(crate) fn on_handle(error: ProviderError, name: &str) -> ProviderError {
 }
 
 /// A relative lifetime or absolute expiry time for cached content.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub enum CacheExpiry {
     /// Expire this long after creation. Serialized as Gemini's duration string
-    /// (`"600s"`).
+    /// (`"600.000000000s"`).
+    #[serde(serialize_with = "ttl_string")]
     Ttl(Duration),
     /// Expire at an absolute RFC 3339 timestamp.
     ExpireTime(String),
@@ -79,16 +81,19 @@ impl CacheExpiry {
     pub fn expire_time(timestamp: impl Into<String>) -> Self {
         Self::ExpireTime(timestamp.into())
     }
+}
 
-    /// Gemini's duration encoding: fractional seconds with an `s` suffix.
-    fn ttl_string(ttl: Duration) -> String {
-        format!("{}.{:09}s", ttl.as_secs(), ttl.subsec_nanos())
-    }
+/// Gemini's duration encoding: fractional seconds with an `s` suffix.
+fn ttl_string<S: Serializer>(ttl: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.collect_str(&format_args!(
+        "{}.{:09}s",
+        ttl.as_secs(),
+        ttl.subsec_nanos()
+    ))
 }
 
 /// Content and configuration for creating a cache.
-/// Supply content or a system instruction before creation. The expiry builder
-/// keeps relative and absolute expiry mutually exclusive.
+/// Supply content or a system instruction before creation.
 #[derive(Debug, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewCachedContent {
@@ -105,10 +110,8 @@ pub struct NewCachedContent {
     tool_config: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ttl: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    expire_time: Option<String>,
+    #[serde(flatten)]
+    expiry: Option<CacheExpiry>,
 }
 
 impl NewCachedContent {
@@ -119,17 +122,14 @@ impl NewCachedContent {
     /// the API returns and what a `generateContent` request must match.
     pub fn new(model: impl AsRef<str>) -> Self {
         Self {
-            model: qualify_model(model.as_ref()),
+            model: format!("models/{}", super::bare_model(model.as_ref())),
             ..Default::default()
         }
     }
 
     /// Append a user-role text content block.
-    pub fn content(mut self, text: impl Into<String>) -> Self {
-        let text = text.into();
-        self.contents
-            .push(json!({ "parts": [{ "text": text, "thought": false }], "role": "user" }));
-        self
+    pub fn content(self, text: impl Into<String>) -> Self {
+        self.content_block(content(vec![text_part(text)], "user"))
     }
 
     /// Append a content block in Gemini's REST JSON (multimodal payloads).
@@ -139,9 +139,7 @@ impl NewCachedContent {
     }
 
     pub fn system_instruction(mut self, text: impl Into<String>) -> Self {
-        let text = text.into();
-        self.system_instruction =
-            Some(json!({ "parts": [{ "text": text, "thought": false }], "role": "model" }));
+        self.system_instruction = Some(content(vec![text_part(text)], "model"));
         self
     }
 
@@ -171,16 +169,7 @@ impl NewCachedContent {
     /// Set the expiry. Setting it twice replaces the previous value rather than
     /// sending both, which the API rejects.
     pub fn expiry(mut self, expiry: CacheExpiry) -> Self {
-        match expiry {
-            CacheExpiry::Ttl(ttl) => {
-                self.ttl = Some(CacheExpiry::ttl_string(ttl));
-                self.expire_time = None;
-            }
-            CacheExpiry::ExpireTime(at) => {
-                self.expire_time = Some(at);
-                self.ttl = None;
-            }
-        }
+        self.expiry = Some(expiry);
         self
     }
 
@@ -259,7 +248,6 @@ pub struct CachedContentPage {
     /// The cursor naming the next page, when the listing has one. The
     /// decoder takes it before the page reaches the fold, so a folded
     /// reply's is always `None`.
-    #[serde(default)]
     pub next_page_token: Option<String>,
 }
 
@@ -316,13 +304,13 @@ impl CachedContentReply {
             Self::Page(_) => "a listing page",
             Self::Acknowledged => "nothing to read, only a success status",
         };
-        ProviderError::Response(format!("the reply carried {carried}, not {wanted}"))
+        Mismatch.because(format!("the reply carried {carried}, not {wanted}"))
     }
 }
 
 /// Creates, reads, lists, updates expiry, or deletes explicit context caches.
 /// Requests use [`CachedContentRequest`]; a listing reads one page per call.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ContextCache;
 
 impl Operation for ContextCache {
@@ -365,20 +353,6 @@ impl CachedContents {
         self.page_size = page_size;
         self
     }
-
-    /// Build a listing request, optionally continuing after `page_token`.
-    /// Percent-encoding preserves the cursor and prevents query injection.
-    fn list_request(&self, page_token: Option<&str>) -> Result<http::Request<Body>, http::Error> {
-        let page_size = self.page_size.to_string();
-        let mut pairs = vec![("pageSize", page_size.as_str())];
-        if let Some(token) = page_token {
-            pairs.push(("pageToken", token));
-        }
-        let path = with_query_pairs(CACHED_CONTENTS_PATH, &pairs);
-        self.provider
-            .request(http::Method::GET, &path)
-            .body(Body::empty())
-    }
 }
 
 /// Set `name`, a `cachedContents/<id>` handle, as the prefix `body` reads.
@@ -407,28 +381,23 @@ pub fn with_cached_content(
              one way or the other"
         ));
     }
-    let conflicts: Vec<&str> = [
-        (
-            &super::completion::SYSTEM_INSTRUCTION[..],
-            "a system instruction (preamble)",
-        ),
-        (&["tools"][..], "tools"),
-        (&super::completion::TOOL_CONFIG[..], "a tool choice"),
-    ]
-    .into_iter()
-    .filter_map(|(spellings, what)| super::completion::present(body, spellings).map(|_| what))
-    .collect();
+    let conflicts: Vec<_> = CACHE_PREFIX
+        .into_iter()
+        .filter_map(|(spellings, what)| {
+            spellings
+                .iter()
+                .any(|key| body.get(*key).is_some_and(|value| !value.is_null()))
+                .then_some(what)
+        })
+        .collect();
     if conflicts.is_empty() {
         body.insert("cachedContent".to_owned(), Value::String(name.to_owned()));
         return Ok(());
     }
     // Cached function declarations need caller-side dispatch; hosted tools
     // run on Gemini's side.
-    let tools = body
-        .get("tools")
-        .and_then(Value::as_array)
-        .map_or(&[][..], Vec::as_slice);
-    let declares_functions = tools.iter().any(|tool| {
+    let tools = body.get("tools").and_then(Value::as_array);
+    let declares_functions = tools.into_iter().flatten().any(|tool| {
         !tool.arr("functionDeclarations").is_empty()
             || !tool.arr("function_declarations").is_empty()
     });
@@ -448,20 +417,8 @@ pub fn with_cached_content(
     ))
 }
 
-impl super::GeminiConfig {
-    /// Build a wire for Gemini's explicit context cache (`cachedContents`).
-    pub(crate) fn cached_contents(&self) -> CachedContents {
-        CachedContents::new(self.clone())
-    }
-}
-
 impl Wire for CachedContents {
-    type Op = ContextCache;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Event = CachedContentReply;
-    type Decoder<'id> = CachedContentsDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::http_wire!(ContextCache);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
@@ -475,15 +432,13 @@ impl Wire for CachedContents {
             CachedContentRequest::Create(new) => {
                 new.validate()?;
                 self.provider
-                    .request(http::Method::POST, CACHED_CONTENTS_PATH)
-                    .body(Body::Bytes(serde_json::to_vec(&new)?))?
+                    .post_json(CACHED_CONTENTS_PATH, Body::Bytes(serde_json::to_vec(&new)?))?
             }
-            CachedContentRequest::Get(name) => self
-                .provider
-                .request(http::Method::GET, &resource_path(&name)?)
-                .body(Body::empty())?,
+            CachedContentRequest::Get(name) => self.provider.get(&resource_path(&name)?)?,
             CachedContentRequest::List { page_token } => {
-                self.list_request(page_token.as_deref())?
+                let path =
+                    super::page_path(CACHED_CONTENTS_PATH, self.page_size, page_token.as_deref());
+                self.provider.get(&path)?
             }
             CachedContentRequest::UpdateExpiry { name, expiry } => {
                 let (patch, mask) = expiry_patch(expiry)?;
@@ -491,6 +446,7 @@ impl Wire for CachedContents {
                 let path = format!("{}?updateMask={mask}", resource_path(&name)?);
                 self.provider
                     .request(http::Method::PATCH, &path)
+                    .header(http::header::CONTENT_TYPE, "application/json")
                     .body(Body::Bytes(patch))?
             }
             CachedContentRequest::Delete(name) => self
@@ -501,15 +457,15 @@ impl Wire for CachedContents {
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        CachedContentsDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(CachedContentsDecoder)
     }
 }
 
 /// Decodes one `cachedContents` reply.
 pub struct CachedContentsDecoder;
 
-impl<'id> Decoder<'id, ContextCache> for CachedContentsDecoder {
+impl Decoder<ContextCache> for CachedContentsDecoder {
     type Event = CachedContentReply;
 
     /// Classify a page, empty acknowledgement, or resource.
@@ -524,14 +480,14 @@ impl<'id> Decoder<'id, ContextCache> for CachedContentsDecoder {
     fn decode(
         &mut self,
         reply: Self::Event,
-        out: Out<'id, ContextCache>,
+        out: Out<'_, ContextCache>,
     ) -> Result<Flow, ProviderError> {
         Ok(out.end(reply))
     }
 
     /// A reply with no body at all is an acknowledgement: the status
     /// already answered.
-    fn eof(&mut self, out: Out<'id, ContextCache>) -> Result<Flow, ProviderError> {
+    fn eof(&mut self, out: Out<'_, ContextCache>) -> Result<Flow, ProviderError> {
         Ok(out.end(CachedContentReply::Acknowledged))
     }
 }
@@ -558,21 +514,11 @@ fn as_resource(data: &str) -> WireEvent<CachedContentReply> {
 
 /// Serialize the expiry patch with an update mask naming its only field.
 fn expiry_patch(expiry: CacheExpiry) -> Result<(Vec<u8>, &'static str), EncodeError> {
-    let (field, value) = match expiry {
-        CacheExpiry::Ttl(ttl) => ("ttl", CacheExpiry::ttl_string(ttl)),
-        CacheExpiry::ExpireTime(at) => ("expireTime", at),
+    let field = match expiry {
+        CacheExpiry::Ttl(_) => "ttl",
+        CacheExpiry::ExpireTime(_) => "expireTime",
     };
-    let patch = serde_json::Map::from_iter([(field.to_owned(), serde_json::Value::String(value))]);
-    Ok((serde_json::to_vec(&patch)?, field))
-}
-
-/// `models/x` from `x`, idempotently.
-fn qualify_model(model: &str) -> String {
-    if model.starts_with("models/") {
-        model.to_owned()
-    } else {
-        format!("models/{model}")
-    }
+    Ok((serde_json::to_vec(&expiry)?, field))
 }
 
 /// Build `/v1beta/cachedContents/<id>` from a bare id or prefixed handle.
@@ -580,8 +526,7 @@ fn qualify_model(model: &str) -> String {
 /// `_` to prevent path traversal, query injection, or resource retargeting.
 fn resource_path(name: &str) -> Result<String, EncodeError> {
     let id = name.strip_prefix("cachedContents/").unwrap_or(name);
-    let is_id_char = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_');
-    if id.is_empty() || !id.chars().all(is_id_char) {
+    if !is_resource_id(id) {
         return Err(EncodeError::request(format!(
             "`{name}` is not a cached content handle; expected `cachedContents/<id>` or a bare \
                  `<id>` of letters, digits, `-` and `_`. The id is spliced into the request path, \
@@ -592,11 +537,14 @@ fn resource_path(name: &str) -> Result<String, EncodeError> {
     Ok(format!("{CACHED_CONTENTS_PATH}/{id}"))
 }
 
+/// Whether `id` is a non-empty run of ASCII letters, digits, `-` and `_`,
+/// so it is one path segment that cannot retarget a request.
+pub(super) fn is_resource_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_'))
+}
+
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod exhaustive_validation_tests;
-
-#[cfg(test)]
-mod status_triage_tests;

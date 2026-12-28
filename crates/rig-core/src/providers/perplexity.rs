@@ -13,7 +13,7 @@
 //! # }
 //! ```
 
-pub const SONAR_PRO: &str = "sonar_pro";
+pub const SONAR_PRO: &str = "sonar-pro";
 pub const SONAR: &str = "sonar";
 
 pub mod extension;
@@ -22,4 +22,4 @@ pub mod extension;
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "perplexity";
 
-crate::client::macros::openai_vendor!(crate::providers::openai::wire::PERPLEXITY, "Perplexity");
+crate::client::macros::vendor!(crate::providers::openai::wire::PERPLEXITY, "Perplexity");

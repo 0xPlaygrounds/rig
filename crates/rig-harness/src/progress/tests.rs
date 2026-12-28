@@ -1,7 +1,7 @@
 use bevy_ecs::prelude::*;
+use rig_core::Model;
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ToolAdapter;
-use rig_core::test_utils::MockCompletionModel;
 use rig_core::tool::{Tool, ToolContext, ToolExecutionError};
 use rig_ecs::effects::Handler;
 use rig_ecs::prelude::*;
@@ -58,10 +58,8 @@ fn follow_builds(
 
 #[test]
 fn a_calls_reported_output_is_its_progress_and_what_it_answers_when_stopped() {
-    let model = MockCompletionModel::from_stream_turns([
-        calls("b1", "build", serde_json::json!({})),
-        reply("unused"),
-    ]);
+    let model =
+        Model::from_stream_turns([calls("b1", "build", serde_json::json!({})), reply("unused")]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.add_plugins((AgentPlugin, ProgressPlugin))
         .add_tool(Build(Live::new(|_| {})))
@@ -74,7 +72,7 @@ fn a_calls_reported_output_is_its_progress_and_what_it_answers_when_stopped() {
         return;
     };
     let world = app.world_mut();
-    let agent = spawn_root(world).insert(connection).id();
+    let agent = spawn_root(world, connection).id();
     world.trigger(Deliver::new(agent, "build it", DeliveryMode::Steer));
     let mut progress = world.query::<&ToolProgress>();
     run_until(&mut app, &wakes, |world| {

@@ -22,7 +22,7 @@
 
 use rig::message::AssistantContent;
 use rig::providers::gemini;
-use rig::transcription::TranscriptionRequestBuilder;
+use rig::transcription::TranscriptionRequest;
 use rig_test_support::cassette_models::GeminiModels;
 use serde_json::{Value, json};
 
@@ -31,7 +31,6 @@ use super::super::support::{
 };
 use crate::support::AUDIO_FIXTURE_PATH;
 use rig::completion::{CompletionRequest, GenerationOptions, ProviderOptions, Reasoning};
-use rig::providers::gemini::extension::GeminiOptions;
 
 /// The sentence spoken in `tests/data/en-us-natural-speech.mp3`, as recorded
 /// by this matrix's own fixtures.
@@ -51,19 +50,6 @@ const THOUGHT_MARKER: &[&str] = &["\"thought\""];
 /// completion surface).
 fn transcription_thinking(budget: u32, include: bool) -> Value {
     json!({ "thinkingConfig": { "thinkingBudget": budget, "includeThoughts": include } })
-}
-
-/// The text of a normalized choice, concatenated: the decoder's text blocks
-/// are the turn's text parts, and a part boundary is not a separator the
-/// provider sent.
-fn choice_text(choice: &[AssistantContent]) -> String {
-    choice
-        .iter()
-        .filter_map(|content| match content {
-            AssistantContent::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        })
-        .collect()
 }
 
 fn has_reasoning(choice: &[AssistantContent]) -> bool {
@@ -149,8 +135,8 @@ async fn transcription_body(
     expected_words: Option<&'static str>,
 ) {
     let model = client.transcription(model_id);
-    let mut request = TranscriptionRequestBuilder::from_file(AUDIO_FIXTURE_PATH)
-        .expect("audio fixture should load");
+    let mut request =
+        TranscriptionRequest::from_file(AUDIO_FIXTURE_PATH).expect("audio fixture should load");
     if let Some(params) = params {
         request = request.additional_params(params);
     }
@@ -159,7 +145,7 @@ async fn transcription_body(
     }
 
     let response = model
-        .call(request.build())
+        .call(request)
         .await
         .expect("transcription should succeed");
     let (visible, thoughts) = split_parts(generate_content_document(&response.raw));
@@ -287,7 +273,7 @@ async fn text_response_body(client: GeminiModels, scenario: &'static str, cell: 
 
     // The one reader: the normalized text of the turn is exactly its visible
     // text parts, and none of the chain-of-thought.
-    let text = choice_text(&response.choice);
+    let text = AssistantContent::concat_text(&response.choice);
     for thought in &recorded_thoughts {
         assert!(
             !text.contains(thought.as_str()),
@@ -347,7 +333,7 @@ async fn text_response_with_structured_output() {
                     })),
                     options: Some((
                         GenerationOptions::default().reasoning(Reasoning::Budget { tokens: 512 }),
-                        ProviderOptions::new().set(GeminiOptions::new().include_thoughts(true)),
+                        ProviderOptions::new().set(gemini::extension::INCLUDE_THOUGHTS, true),
                     )),
                     max_tokens: Some(2000),
                     thoughts_expected: true,
@@ -424,7 +410,7 @@ async fn text_response_across_two_candidates() {
                  {per_candidate:?}"
             );
 
-            let text = choice_text(&response.choice);
+            let text = AssistantContent::concat_text(&response.choice);
             for thought in &thoughts {
                 assert!(
                     !text.contains(thought.as_str()),

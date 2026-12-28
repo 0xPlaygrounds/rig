@@ -11,8 +11,14 @@
 //! a frame. [`ratatui`] and [`crossterm`] are re-exported so a plugin uses
 //! the same versions.
 //!
-//! [`TuiPlugin`] is [`TuiViewPlugin`] plus [`DefaultScreenPlugin`]. Where a
-//! plugin hooks in:
+//! Drag to copy text, double-click for a word, path or URL, triple-click
+//! for a logical line, or click four times for a nonblank transcript block.
+//!
+//! [`TuiPlugin`] is [`TuiViewPlugin`] plus [`DefaultScreenPlugin`];
+//! [`TuiPlugins`] adds it with the parts a user may leave out, such as
+//! the [`status`] line, the [`hints`], the terminal's title ([`title`])
+//! and the [`sticky`] prompt bar.
+//! Where a plugin hooks in:
 //!
 //! - **Panels:** [`TuiPanel`], drawn in [`TuiSystems::Draw`] ([`panel`]);
 //!   [`RequestRedraw`] for a frame, [`TerminalSize`] for the screen.
@@ -23,11 +29,12 @@
 //!   agent's conversation on screen.
 //! - **Looks:** [`TranscriptRender`] for tool calls, notes, content
 //!   blocks, asides, message text and decorations; [`BuildFailedLooks`].
-//! - **Status line:** [`StatusItems`], [`AppStatus`] ([`status`]).
-//! - **Keys:** [`KeyBinding`], [`KeyFocus`] ([`keys`]); [`PendingInput`]
-//!   in [`InputSystems::Filter`] for keys before any binding, with the
-//!   [`InputContext`].
-//! - **Input:** [`Editor`], [`MainInput`], [`PromptHistory`],
+//! - **Status line:** [`StatusItems`], [`AppStatus`] ([`status`]); the
+//!   [`StatusLinePlugin`](status::StatusLinePlugin) draws it under the input.
+//! - **Keys:** [`KeyBinding`], [`KeyFocus`] ([`keys`]); [`KeyHint`] over
+//!   the input ([`hints`]); [`PendingInput`] in [`InputSystems::Filter`]
+//!   for keys before any binding, with the [`InputContext`].
+//! - **Input:** [`Editor`], [`MainEditor`], [`PromptHistory`],
 //!   [`CompletionSource`].
 //! - **The terminal:** [`RunInTerminal`], [`TerminalWrite`],
 //!   [`CopyToClipboard`], [`TuiFrame`], [`TerminalFocus`]; a test draws to a
@@ -42,6 +49,7 @@ mod complete;
 pub mod diff;
 mod editor;
 pub mod highlight;
+pub mod hints;
 mod history;
 mod input;
 mod jsonl;
@@ -55,12 +63,30 @@ mod renderers;
 mod screen;
 mod selection;
 pub mod status;
+pub mod sticky;
+#[cfg(feature = "window")]
+mod surface;
 mod terminal;
 mod theme;
+pub mod title;
 mod transcript;
-mod turns;
 mod view;
+#[cfg(feature = "window")]
+mod window;
 pub use rig_markdown::wrap;
+
+/// Presents the shared Rig TUI screen in a direct `bevy_terminal_ratatui`
+/// graphical window.
+///
+/// Enable alongside [`crate::TuiPlugin`] and use [`rig_harness::run()`] so
+/// `--window` installs the graphical runner only for the interactive front.
+///
+/// By default the terminal fills and centers inside the primary window's camera
+/// viewport. Any plugin may host the same surface inside a constrained Bevy UI
+/// container by adding [`WindowPlugin::surface_slot`] to a UI [`bevy::prelude::Node`].
+#[cfg(feature = "window")]
+#[derive(Default)]
+pub struct WindowPlugin;
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -68,19 +94,25 @@ use bevy_ecs::schedule::common_conditions::any_match_filter;
 use rig_ecs::stage::AgentLoop;
 use rig_harness::prelude::launcher::{BUILD_ORIGIN, Refused};
 use rig_harness::prelude::{
-    Answerer, AppCliExt, AppKeepsExt, AppSettingsExt, Front, RigHome, ShownAgent,
+    Answerer, AppCliExt, AppKeepsExt, AppPluginExt, Front, RigHome, ShownAgent,
 };
 
+#[cfg(feature = "window")]
+pub use bevy_terminal_ratatui::prelude::{RatatuiTerminal, TerminalRenderConfig, TerminalSizing};
 pub use complete::{Candidate, Completion, CompletionKind, CompletionSource, CompletionTrigger};
 pub use crossterm;
-pub use editor::{Editor, MainEditor, MainInput};
+pub use editor::{Editor, MainEditor};
+pub use hints::{AppKeyHintsExt, HintWhen, KeyHint};
 pub use history::{HistorySystems, PromptHistory, Sent};
-pub use input::{InputContext, InputSystems, KeyInput, PendingInput, TuiKeys};
-pub use keys::{
-    AppKeyBindingsExt, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed, KeyScope, Keys,
-    run_command,
+pub use input::{
+    CommandPrefix, ForwardInput, InputBatch, InputContext, InputSystems, KeyInput, PendingInput,
+    PrepareInput, TuiKeys, cancel_key_sequence, dispatch_input, refresh_input,
 };
-pub use pane::{MainPane, MainTranscript, PaneKeys, TranscriptPane, TranscriptSource};
+pub use keys::{
+    AppKeyBindingsExt, EditorKeys, InputAction, KeyBinding, KeyFocus, KeyPress, KeyPressed,
+    KeyScope, Keys, run_command,
+};
+pub use pane::{MainPane, PaneKeys, TranscriptPane, TranscriptSource};
 pub use panel::{
     PanelCanvas, Placement, RedrawArea, RequestRedraw, TerminalSize, TuiPanel, TuiSystems,
 };
@@ -88,23 +120,28 @@ pub use pick::{ChoiceAction, ChoiceKeys, ChoiceSystems, InlineStrip, PickerInput
 pub use ratatui;
 pub use render::{TranscriptLayout, TuiFrame};
 pub use renderers::{
-    AsideRender, AsideView, CallState, ChildCall, ContentBlock, ContentKind, ContentRender,
-    ContentView, EntryRender, EntryView, LookLine, OUTPUT_INDENT, RenderBatch, RenderContent,
-    RenderInput, RenderKey, RenderOutput, RenderRequest, RenderRevision, RenderSystems,
-    ToolCallView, ToolRender, TranscriptRender, text_rows,
+    AsideRender, CallState, ChildCall, ContentKind, ContentRender, EntryRender, LookLine,
+    OUTPUT_INDENT, RenderBatch, RenderContent, RenderInput, RenderKey, RenderOutput, RenderRequest,
+    RenderRevision, RenderSystems, ToolRender, TranscriptRender, text_rows,
 };
 pub use screen::DefaultScreenPlugin;
-pub use status::{AppStatus, Side, StatusItem, StatusItems, StatusLine, StatusSystems, Tone};
+pub use status::{
+    AppStatus, AppStatusPartsExt, Side, StatusItem, StatusItems, StatusLine, StatusSystems, Tone,
+};
+#[cfg(feature = "window")]
+pub use surface::{SurfaceEvents, TuiSurface, TuiSurfacePlugin};
 pub use terminal::{
     CopyToClipboard, RunInTerminal, TerminalExit, TerminalFocus, TerminalWrite, TuiTestScreen,
 };
 pub use theme::Theme;
 pub use transcript::{PastEffects, Replaced};
+pub use view::positions::AgentPositions;
 pub use view::{
-    CallItem, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan, MarkIn, Notices,
-    RowWrap, ScrollTo, ShowAgent, ShownNotice, TextMark, TranscriptItem, TranscriptSlot,
-    TranscriptView,
+    CallItem, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan, MarkIn, RowWrap,
+    ScrollTo, ShowAgent, TextMark, TranscriptItem, TranscriptView,
 };
+#[cfg(feature = "window")]
+pub use window::{follow_winit, render_config, window_plugins};
 
 /// The terminal view's name as a front.
 pub const FRONT: &str = "tui";
@@ -121,6 +158,31 @@ impl Plugin for TuiPlugin {
     }
 }
 
+/// The terminal view ([`TuiPlugin`]) with the parts the agent adds as
+/// plugins of their own, each unless the app has it: the
+/// [`StatusLinePlugin`](status::StatusLinePlugin), the
+/// [`KeyHintsPlugin`](hints::KeyHintsPlugin), the
+/// [`TerminalTitlePlugin`](title::TerminalTitlePlugin) and the
+/// [`StickyPromptPlugin`](sticky::StickyPromptPlugin). For an app or a test
+/// that adds the view itself; the agent adds each from the settings.
+#[derive(Default)]
+pub struct TuiPlugins;
+
+impl Plugin for TuiPlugins {
+    fn build(&self, app: &mut App) {
+        app.ensure_plugin(TuiPlugin)
+            .ensure_plugin(status::StatusLinePlugin)
+            .ensure_plugin(hints::KeyHintsPlugin)
+            .ensure_plugin(title::TerminalTitlePlugin)
+            .ensure_plugin(sticky::StickyPromptPlugin);
+    }
+
+    // Each part is added once, so it is no harm to add this again.
+    fn is_unique(&self) -> bool {
+        false
+    }
+}
+
 /// The terminal view without a screen: the terminal, the keys, the frame
 /// and the widgets' systems, which draw whatever widgets are spawned. The
 /// [`TuiPlugin`] adds it with the [`DefaultScreenPlugin`]; an app that
@@ -133,6 +195,7 @@ impl Plugin for TuiViewPlugin {
         // What other plugins use is there in any run; without the
         // terminal, no frame is ever due.
         status::add(app);
+        app.add_status_part(&input::COPIED, "Copied lines");
         // Spawned in `build`, so a plugin's `finish` may disable one.
         keys::add_built_in(app);
         renderers::add(app);
@@ -144,16 +207,18 @@ impl Plugin for TuiViewPlugin {
         );
         // The notices shown and the unsent draft, in the session's files.
         app.keeps_files("tui");
-        app.add_setting::<turns::TuiSettings>("tui");
         app.init_resource::<render::FrameLayout>()
             .init_resource::<TuiFrame>()
-            .init_resource::<Notices>()
+            .init_resource::<view::Notices>()
             .init_resource::<transcript::CallFacts>()
             .init_resource::<TerminalSize>()
             .init_resource::<Theme>()
             .init_resource::<PromptHistory>()
             .init_resource::<TerminalFocus>()
             .init_resource::<PendingInput>()
+            .init_resource::<input::FrameKeys>()
+            .add_systems(First, input::reset_budget)
+            .init_resource::<selection::ClickClock>()
             .init_resource::<InputContext>()
             .add_message::<RequestRedraw>()
             .add_message::<RedrawArea>()
@@ -165,10 +230,19 @@ impl Plugin for TuiViewPlugin {
                 TuiKeys,
                 (
                     HistorySystems::Seed,
-                    InputSystems::Filter,
+                    PrepareInput,
+                    InputSystems::Filter.run_if(input::fresh_key),
+                    ForwardInput,
                     InputSystems::Dispatch,
                 )
                     .chain(),
+            )
+            .add_systems(
+                TuiKeys,
+                input::route_first
+                    .after(InputSystems::Filter)
+                    .before(ForwardInput)
+                    .run_if(not(resource_exists::<input::PasteGuard>)),
             )
             .add_systems(PreUpdate, input::run_keys)
             .add_systems(
@@ -203,8 +277,21 @@ impl Plugin for TuiViewPlugin {
         if !app.runs_front(FRONT) {
             return;
         }
+        #[cfg(feature = "window")]
+        if app
+            .world()
+            .contains_resource::<rig_harness::describe::WindowRunner>()
+        {
+            app.refuse_run("--window requires rig_harness::run instead of app.run()".into());
+            return;
+        }
         add_view(app);
-        app.add_systems(PreStartup, history::load)
+        app.add_systems(PreStartup, history::load);
+        #[cfg(feature = "window")]
+        if app.world().contains_resource::<window::Selected>() {
+            return;
+        }
+        app
             // A refused run exits after its first frame, its refusal on
             // stderr, which the full screen would hide.
             .add_systems(
@@ -232,10 +319,38 @@ pub fn add_view(app: &mut App) {
         .init_resource::<ShownAgent>()
         .init_resource::<view::TuiView>()
         .init_resource::<complete::FileIndex>()
-        .init_resource::<turns::Told>()
         .add_observer(clipboard::type_pasted)
+        .add_observer(clipboard::warn_copy_missed)
         .add_observer(render::redraw_on_remove)
-        .add_systems(Startup, (view::load_notices, view::load_draft))
+        .add_observer(render::redraw_on_hint::<Add<bevy_ecs::entity_disabling::Disabled>>)
+        .add_observer(render::redraw_on_hint::<Remove<bevy_ecs::entity_disabling::Disabled>>)
+        .add_systems(
+            Startup,
+            (
+                view::load_notices,
+                view::load_draft.run_if(not(resource_exists::<AgentPositions>)),
+                keys::tell_refused.after(view::load_notices),
+            ),
+        )
+        .add_systems(
+            PostStartup,
+            view::positions::load_draft.run_if(resource_exists::<AgentPositions>),
+        )
+        .add_systems(
+            PreUpdate,
+            view::positions::sync_position
+                .before(input::run_keys)
+                .run_if(resource_exists::<AgentPositions>),
+        )
+        .add_systems(
+            input::ReconcileInput,
+            (
+                pick::queue_choices,
+                pick::mark_highlighted,
+                input::note_input_context,
+            )
+                .chain(),
+        )
         .add_systems(TuiKeys, history::seed_shown.in_set(HistorySystems::Seed))
         .add_systems(
             PreUpdate,
@@ -254,8 +369,21 @@ pub fn add_view(app: &mut App) {
         .add_systems(
             TuiKeys,
             (
-                input::note_input_context.before(InputSystems::Filter),
+                input::note_input_context
+                    .after(PrepareInput)
+                    .before(InputSystems::Filter),
+                input::protect_paste
+                    .after(ForwardInput)
+                    .before(InputSystems::Dispatch)
+                    .run_if(resource_exists::<input::PasteGuard>),
                 input::read_input.in_set(InputSystems::Dispatch),
+                // The next key of the frame acts on the list for what this
+                // one typed.
+                complete::follow_input.after(InputSystems::Dispatch),
+                // A picker opened by a binding owns the rest of the input burst.
+                input::refresh_input
+                    .after(InputSystems::Dispatch)
+                    .run_if(any_match_filter::<Added<rig_harness::pick::Picker>>),
             ),
         )
         .add_systems(
@@ -265,9 +393,7 @@ pub fn add_view(app: &mut App) {
                 // its picker, its notices and a refusal come back in this
                 // frame, and so does a question asked there.
                 (
-                    (pick::queue_choices, pick::mark_highlighted)
-                        .chain()
-                        .in_set(ChoiceSystems),
+                    input::refresh_input.in_set(ChoiceSystems),
                     pick::follow_previews,
                     keys::arm_inline_keys,
                     view::collect_notices,
@@ -278,7 +404,7 @@ pub fn add_view(app: &mut App) {
                     .after(AgentLoop)
                     .after(view::collect_notices),
                 history::record.in_set(HistorySystems::Record),
-                history::save.in_set(HistorySystems::Save),
+                history::save_system(),
             ),
         )
         .add_systems(
@@ -296,10 +422,14 @@ pub fn add_view(app: &mut App) {
                     .run_if(any_match_filter::<(With<RunInTerminal>, Without<TerminalExit>)>)
                     .before(TuiSystems::Layout),
                 transcript::note_effects.in_set(TuiSystems::Prepare),
-                turns::tell_state,
-                input::note_input_context.in_set(TuiSystems::Prepare),
+                input::note_input_context
+                    .in_set(TuiSystems::Prepare)
+                    .after(PrepareInput),
+                input::show_copied
+                    .run_if(resource_exists_and_changed::<view::TuiView>)
+                    .in_set(StatusSystems::Show),
                 (
-                    pane::draw_panes,
+                    pane::draw_panes.in_set(pane::DrawPanes),
                     editor::draw_editors,
                     status::draw_status_lines,
                     pick::draw_inline_strips,
@@ -322,7 +452,17 @@ pub fn add_view(app: &mut App) {
         )
         .add_systems(
             Last,
-            view::keep_draft
+            (
+                view::keep_draft.run_if(not(resource_exists::<AgentPositions>)),
+                view::positions::keep_draft.run_if(resource_exists::<AgentPositions>),
+            )
+                .in_set(bevy_app::OnAppExitSystems)
+                .run_if(on_message::<AppExit>),
+        )
+        // One more try at the prompts a failed save left.
+        .add_systems(
+            Last,
+            history::save
                 .in_set(bevy_app::OnAppExitSystems)
                 .run_if(on_message::<AppExit>),
         )
@@ -335,14 +475,6 @@ pub fn add_view(app: &mut App) {
                 .after(rig_ecs::WriteLogs)
                 .run_if(on_message::<AppExit>),
         )
-        // After the frame, and after what runs on the way out, which may
-        // write to the terminal before the view lets it go.
-        .add_systems(
-            Last,
-            turns::restore_title
-                .run_if(on_message::<AppExit>)
-                .in_set(bevy_app::OnAppExitSystems),
-        )
         .add_systems(
             Last,
             (
@@ -354,9 +486,7 @@ pub fn add_view(app: &mut App) {
         .add_observer(keys::release_focus)
         .add_observer(view::on_focus)
         .add_observer(view::on_scroll_to)
-        .add_observer(transcript::note_agent_name)
-        .add_observer(turns::turn_started)
-        .add_observer(turns::turn_ended);
+        .add_observer(transcript::note_agent_name);
 }
 
 /// The system that draws a failed build's note, in
@@ -365,22 +495,16 @@ pub fn add_view(app: &mut App) {
 #[derive(SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BuildFailedLooks;
 
-/// The look of a failed build's note, which the model reads too.
-fn build_failed(entry: &EntryView<'_>) -> Vec<ratatui::text::Line<'static>> {
-    use ratatui::style::Style;
-    let mut lines = vec![ratatui::text::Line::styled(
-        "✗ build failed (noted for the agent)",
-        Style::new().red().bold(),
-    )];
-    lines.extend(text_rows(entry.text, Style::new().red().dim()));
-    lines
-}
-
 /// Draws the notes of failed builds.
 fn render_build_failed(mut batch: ResMut<RenderBatch>) {
+    use ratatui::style::Style;
     for (entry, output) in batch.entries_mut(BUILD_ORIGIN) {
-        output.lines = build_failed(&entry.view())
-            .into_iter()
+        let header = ratatui::text::Line::styled(
+            "✗ build failed (noted for the agent)",
+            Style::new().red().bold(),
+        );
+        output.lines = std::iter::once(header)
+            .chain(text_rows(&entry.text, Style::new().red().dim()))
             .map(LookLine::from)
             .collect();
     }

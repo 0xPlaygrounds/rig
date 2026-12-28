@@ -7,9 +7,11 @@
 //! `cargo xtask cassette record ollama/native/<scenario>.yaml`.
 
 use futures::StreamExt;
-use rig::completion::{CompletionRequest, CompletionResponse, FinishReason, Reasoning};
+use rig::completion::{
+    CompletionRequest, CompletionResponse, ExtraKey, FinishReason, KeyTarget, Reasoning,
+};
 use rig::message::AssistantContent;
-use rig::providers::ollama::extension::{KeepAlive, OllamaExt, OllamaOptions};
+use rig::providers::ollama::extension::{self as ollama, KeepAlive, reply};
 use rig::streaming::{Item, PartKind, StreamEvent};
 use serde_json::{Value, json};
 
@@ -49,17 +51,18 @@ fn recorded_content(scenario: &str) -> String {
         .collect()
 }
 
-/// The reason and counts a reply's typed extras read.
+/// The value `key` reads from `response`, an Ollama reply.
+fn read<V>(response: &CompletionResponse, key: ExtraKey<impl KeyTarget, V>) -> Option<V> {
+    response.extra(key).expect("the field reads")
+}
+
+/// The reason and counts a reply's typed reply keys read.
 fn counted(response: &CompletionResponse) -> (Option<String>, Option<u64>, Option<u64>) {
-    let extras = response
-        .extras::<OllamaExt>()
-        .expect("an Ollama reply")
-        .expect("the extras read");
-    assert_eq!(extras.model.as_deref(), Some("qwen3:4b"));
+    assert_eq!(read(response, reply::MODEL).as_deref(), Some("qwen3:4b"));
     (
-        extras.done_reason,
-        extras.prompt_eval_count,
-        extras.eval_count,
+        read(response, reply::DONE_REASON),
+        read(response, reply::PROMPT_EVAL_COUNT),
+        read(response, reply::EVAL_COUNT),
     )
 }
 
@@ -100,15 +103,11 @@ async fn options_reach_the_daemon() {
 }
 
 /// The same request as [`options_reach_the_daemon`] made with typed
-/// options sends the recorded body, and the typed extras read the reply's
+/// options sends the recorded body, and the reply keys read the reply's
 /// timings and counts.
 #[tokio::test]
 async fn typed_options_reach_the_daemon_and_extras_read_the_reply() {
     with_ollama_cassette("native/options_and_keep_alive", |client| async move {
-        let options = OllamaOptions::default()
-            .keep_alive(KeepAlive::duration("5m"))
-            .num_ctx(4096)
-            .top_k(20);
         let response = client
             .native_completion(CASSETTE_MODEL)
             .call(
@@ -117,25 +116,43 @@ async fn typed_options_reach_the_daemon_and_extras_read_the_reply() {
                     .max_tokens(64)
                     .reasoning(Reasoning::Off)
                     .seed(7)
-                    .provider_option(options),
+                    .opt(ollama::KEEP_ALIVE, KeepAlive::duration("5m"))
+                    .opt(ollama::NUM_CTX, 4096)
+                    .opt(ollama::TOP_K, 20),
             )
             .await
             .expect("the request succeeds");
-        let extras = response
-            .extras::<OllamaExt>()
-            .expect("an Ollama reply")
-            .expect("the extras read");
-        assert_eq!(extras.model.as_deref(), Some("qwen3:4b"));
-        assert_eq!(extras.created_at.as_deref(), Some("1970-01-01T00:00:00Z"));
-        assert_eq!(extras.done_reason.as_deref(), Some("length"));
-        assert_eq!(extras.total_duration, Some(5_497_823_250));
-        assert_eq!(extras.load_duration, Some(1_068_742));
-        assert_eq!(extras.prompt_eval_count, Some(18));
-        assert_eq!(extras.prompt_eval_cached_count, Some(1));
-        assert_eq!(extras.prompt_eval_duration, Some(76_722_000));
-        assert_eq!(extras.eval_count, Some(64));
-        assert_eq!(extras.eval_duration, Some(5_412_245_000));
-        assert_eq!(extras.logprobs, None);
+        assert_eq!(read(&response, reply::MODEL).as_deref(), Some("qwen3:4b"));
+        assert_eq!(
+            read(&response, reply::CREATED_AT).as_deref(),
+            Some("1970-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            read(&response, reply::DONE_REASON).as_deref(),
+            Some("length")
+        );
+        assert_eq!(
+            [
+                reply::TOTAL_DURATION,
+                reply::LOAD_DURATION,
+                reply::PROMPT_EVAL_COUNT,
+                reply::PROMPT_EVAL_CACHED_COUNT,
+                reply::PROMPT_EVAL_DURATION,
+                reply::EVAL_COUNT,
+                reply::EVAL_DURATION,
+            ]
+            .map(|key| read(&response, key)),
+            [
+                Some(5_497_823_250),
+                Some(1_068_742),
+                Some(18),
+                Some(1),
+                Some(76_722_000),
+                Some(64),
+                Some(5_412_245_000),
+            ]
+        );
+        assert_eq!(read(&response, reply::LOGPROBS), None);
     })
     .await;
 }
@@ -233,7 +250,7 @@ async fn reasoning_without_an_opening_tag_is_text_streamed() {
         assert_eq!(text, recorded_content(scenario));
         // Nothing is held: the first record's content streams on its own.
         assert_eq!(first.as_deref(), Some("Okay"));
-        // The streamed reply's extras read what the unary reply's do.
+        // The streamed reply's keys read what the unary reply's do.
         assert_eq!(
             counted(&response),
             (Some("stop".to_owned()), Some(23), Some(246))

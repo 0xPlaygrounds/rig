@@ -3,6 +3,7 @@ name = "agent"
 version.workspace = true
 edition.workspace = true
 publish = false
+default-run = "agent"
 
 [lints]
 workspace = true

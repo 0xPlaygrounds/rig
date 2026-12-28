@@ -9,12 +9,15 @@
 //! # }
 //! ```
 
-use serde_json::{Map, Value, json};
+#[cfg(test)]
+use serde_json::json;
 
 use crate::embeddings;
 use crate::error::EncodeError;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
-use crate::wire::{Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::wire::{
+    Body, Capabilities, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire,
+};
 
 /// `gemini-embedding-001` embedding model (3072 dimensions by default)
 pub const EMBEDDING_001: &str = "gemini-embedding-001";
@@ -27,7 +30,7 @@ pub const EMBEDDING_004: &str = "text-embedding-004";
 ///
 /// See <https://ai.google.dev/gemini-api/docs/models#gemini-embedding>
 pub fn default_ndims(model: &str) -> usize {
-    match model {
+    match super::bare_model(model) {
         EMBEDDING_001 => 3072,
         _ => 768,
     }
@@ -65,59 +68,61 @@ impl Embeddings {
 }
 
 impl Wire for Embeddings {
-    type Op = crate::operation::Embedding;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Event = gemini_api_types::EmbeddingResponse;
-    type Decoder<'id> = DocumentDecoder<Self::Op, Self::Event>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::http_wire!(crate::operation::Embedding);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(super::PROVIDER_NAME)
-            .model(self.model.as_str())
+            .model(super::bare_model(&self.model))
             // `batchEmbedContents` refuses more than 100 requests.
             .capabilities(Capabilities::embedding(100, self.ndims))
     }
 
     fn encode(&self, request: Vec<String>, _mode: Mode) -> Result<Encoded, EncodeError> {
-        let model = format!("models/{}", self.model);
-        let requests = request.iter().map(|doc| {
-            json!({
-                "model": model,
-                "content": { "parts": [{ "text": doc }] },
-                "output_dimensionality": self.ndims,
-            })
-        });
-        let body = Value::Object(Map::from_iter([(
-            "requests".to_owned(),
-            Value::Array(requests.collect()),
-        )]));
-
-        // Avoid allocating formatted batch JSON unless tracing consumes it.
-        if tracing::enabled!(target: "rig::embedding", tracing::Level::TRACE)
-            && let Ok(pretty_body) = serde_json::to_string_pretty(&body)
-        {
-            tracing::trace!(
-                target: "rig::embedding",
-                "Sending embedding request to Gemini API {pretty_body}"
-            );
+        #[derive(serde::Serialize)]
+        struct Request<'a> {
+            content: Content<'a>,
+            model: &'a str,
+            output_dimensionality: usize,
+        }
+        #[derive(serde::Serialize)]
+        struct Content<'a> {
+            parts: [Part<'a>; 1],
+        }
+        #[derive(serde::Serialize)]
+        struct Part<'a> {
+            text: &'a str,
+        }
+        #[derive(serde::Serialize)]
+        struct Batch<'a> {
+            requests: Vec<Request<'a>>,
         }
 
-        let path = format!("/v1beta/models/{}:batchEmbedContents", self.model);
+        let bare = super::model_id(&self.model)?;
+        let model = format!("models/{bare}");
+        let requests = request
+            .iter()
+            .map(|text| Request {
+                content: Content {
+                    parts: [Part { text }],
+                },
+                model: &model,
+                output_dimensionality: self.ndims,
+            })
+            .collect();
+        let body = Batch { requests };
+        let path = format!("/v1beta/models/{bare}:batchEmbedContents");
         let request = self
             .provider
-            .request(http::Method::POST, &path)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Body::Bytes(serde_json::to_vec(&body)?))?;
+            .post_json(&path, Body::Bytes(serde_json::to_vec(&body)?))?;
         // `batchEmbedContents` has no streaming variant, so a streamed call
         // sends the same bytes and reads the same whole reply.
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
             |body| classify_marker_keyed_frame(body, &["embeddings"]),
-            |reply| {
+            |reply: gemini_api_types::EmbeddingResponse| {
                 let vectors = reply
                     .embeddings
                     .into_iter()
@@ -125,7 +130,7 @@ impl Wire for Embeddings {
                 // Gemini supplies no usage or response id; the driver attaches the raw body.
                 Ok(embeddings::EmbeddingResponse::from_vectors(vectors))
             },
-        )
+        ))
     }
 }
 
@@ -148,14 +153,6 @@ pub mod gemini_api_types {
     pub struct EmbeddingValues {
         #[serde(default)]
         pub values: Vec<f64>,
-    }
-}
-
-impl super::GeminiConfig {
-    /// The `batchEmbedContents` embedding wire. `ndims` defaults from the
-    /// model identifier.
-    pub(crate) fn embedding(&self, model: impl Into<String>, ndims: Option<usize>) -> Embeddings {
-        Embeddings::new(self.clone(), model, ndims)
     }
 }
 

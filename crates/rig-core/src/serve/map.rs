@@ -3,68 +3,48 @@
 
 use std::sync::Arc;
 
-use futures::StreamExt;
+use futures::{StreamExt, future::Either, stream};
 
 use crate::{
-    effect::{Answered, EffectKind, HandlerDescriptor, family},
+    effect::{Answered, EffectKind},
     streaming::Relayed,
     tool::PublishedContext,
     wasm_compat::{WasmCompatSend, WasmCompatSync},
 };
 
-use super::{Dispatch, ErasedHandler, Reply, Serve};
+use super::{Dispatch, ErasedHandler, Reply, layer::Around};
+#[cfg(test)]
+use crate::{effect::HandlerDescriptor, serve::Serve};
 
-/// `inner`, its replies' items passed through a fresh `make(published)`
-/// each.
-pub(crate) struct MapStream<M> {
-    inner: ErasedHandler,
-    name: String,
-    make: M,
+/// A fresh stream rewrite per reply.
+pub(super) struct MapStream<M> {
+    pub(super) name: String,
+    pub(super) make: M,
 }
 
-impl<M> MapStream<M> {
-    pub(crate) fn new(inner: ErasedHandler, name: String, make: M) -> Self {
-        Self { inner, name, make }
-    }
-}
-
-impl<M, F> Serve for MapStream<M>
+impl<M, F> Around for MapStream<M>
 where
     M: Fn(Arc<PublishedContext>) -> F + WasmCompatSend + WasmCompatSync + 'static,
     F: FnMut(Relayed) -> Vec<Relayed> + WasmCompatSend + 'static,
 {
-    type Family = family::Dynamic;
-
-    fn descriptor(&self) -> HandlerDescriptor {
-        let mut descriptor = self.inner.descriptor();
-        descriptor.layers.insert(0, self.name.clone());
-        descriptor
+    fn layer_name(&self) -> String {
+        self.name.clone()
     }
 
-    fn key(&self) -> crate::effect::HandlerKey {
-        self.inner.key().clone()
-    }
-
-    fn check(&self, kind: &EffectKind) -> Vec<crate::completion::UnsupportedOption> {
-        self.inner.check(kind)
-    }
-
-    async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
+    async fn around(&self, inner: &ErasedHandler, kind: EffectKind, dispatch: Dispatch) -> Reply {
         // A driver that reads no facts attached none: they go nowhere.
         let published = dispatch.scope::<PublishedContext>().unwrap_or_default();
         // Recorded here, the outermost handler: the record keeps the
         // rewritten reply.
-        let events = match self.inner.handle(kind, dispatch).await {
+        let events = match inner.handle(kind, dispatch).await {
             Reply::Stream(events) => events,
             completion @ Reply::Outcome(Ok(Answered::Completion(_))) => completion.into_stream(),
             other => return other,
         };
         let mut map = (self.make)(published);
-        Reply::Stream(Box::pin(events.flat_map(move |item| {
-            futures::stream::iter(match item {
-                Ok(relayed) => map(relayed).into_iter().map(Ok).collect(),
-                Err(report) => vec![Err(report)],
-            })
+        Reply::Stream(Box::pin(events.flat_map(move |item| match item {
+            Ok(relayed) => Either::Left(stream::iter(map(relayed).into_iter().map(Ok))),
+            Err(report) => Either::Right(stream::iter([Err(report)])),
         })))
     }
 }

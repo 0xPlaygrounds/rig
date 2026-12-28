@@ -8,17 +8,17 @@
 //! models.
 
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, ModelStatus, Provide, Transport};
-use rig_core::providers::chatgpt::auth::{FileTokenStore, TokenStore};
+use rig_core::providers::auth::{FileTokenStore, TokenStore};
 use rig_core::providers::registry::{ConnectError, ConnectOptions, ProviderId};
 use rig_core::serve::ErasedHandler;
 use rig_ecs::agent::{ActiveTurn, Agent, Notice};
+use rig_ecs::commands::run_chosen;
 use rig_ecs::model::{ChoiceKind, Connection, ModelChoice, Models, SetModel};
-use rig_harness::commands::RunCommand;
 use rig_harness::harness_protocol::Home;
 use rig_harness::host::launcher::Invoked;
 use rig_harness::pick::{PickItem, Picked, Picker};
@@ -64,15 +64,17 @@ struct Saved {
     key: String,
 }
 
-/// Why a key could not be saved or removed.
-type StoreError = Box<dyn std::error::Error + Send + Sync>;
-
 impl Keys {
     /// The keys of `home`, in `auth/keys/`.
     pub(crate) fn at(home: &Home) -> Self {
         let dir = home.auth().join("keys");
         let store = FileTokenStore::new(&dir);
         Self { dir, store }
+    }
+
+    /// The directory the keys are saved in.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// The file `vendor`'s key is saved in.
@@ -87,12 +89,12 @@ impl Keys {
         let path = self.path(vendor);
         let unreadable = |why: &dyn std::fmt::Display| {
             let path = path.display();
-            ConnectError::Provider(format!("{UNREADABLE} {path}: {why}"))
+            ConnectError::Provider(format!("{UNREADABLE} {path}: {why}").into())
         };
         let record = match bevy_tasks::block_on(self.store.load(vendor)) {
             Ok(Some(record)) => record,
             Ok(None) => return Ok(None),
-            Err(why) => return Err(unreadable(&why)),
+            Err(why) => return Err(unreadable(&why.0)),
         };
         // serde's message may quote the file, which holds the key.
         let saved: Saved = serde_json::from_str(&record).map_err(|why| {
@@ -107,17 +109,24 @@ impl Keys {
 
     /// Saves `key` as `vendor`'s, replacing the file whole. One file holds
     /// one key, so no lock is needed: the last save wins.
-    pub(crate) fn save(&self, vendor: &str, key: &str) -> Result<(), StoreError> {
+    pub(crate) fn save(
+        &self,
+        vendor: &str,
+        key: &str,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let record = serde_json::to_string(&Saved {
             key: key.to_owned(),
         })?;
-        bevy_tasks::block_on(self.store.save(vendor, &record))
+        bevy_tasks::block_on(self.store.save(vendor, &record)).map_err(|error| error.0)
     }
 
     /// Removes `vendor`'s key; whether there was one.
-    pub(crate) fn remove(&self, vendor: &str) -> Result<bool, StoreError> {
+    pub(crate) fn remove(
+        &self,
+        vendor: &str,
+    ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let had = self.path(vendor).is_file();
-        bevy_tasks::block_on(self.store.delete(vendor))?;
+        bevy_tasks::block_on(self.store.delete(vendor)).map_err(|error| error.0)?;
         Ok(had)
     }
 
@@ -128,19 +137,17 @@ impl Keys {
             Err(why) if why.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
             entries => entries?,
         };
-        let paths = entries
-            .map(|entry| entry.map(|entry| entry.path()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        let mut vendors: Vec<String> = paths
-            .iter()
-            .filter_map(|path| {
-                let vendor = path.file_stem()?.to_str()?;
-                let json = path
-                    .extension()
-                    .is_some_and(|extension| extension == "json");
-                json.then(|| vendor.to_owned())
-            })
-            .collect();
+        let mut vendors = Vec::new();
+        for entry in entries {
+            let path = entry?.path();
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "json")
+                && let Some(vendor) = path.file_stem().and_then(|stem| stem.to_str())
+            {
+                vendors.push(vendor.to_owned());
+            }
+        }
         vendors.sort();
         Ok(vendors)
     }
@@ -174,8 +181,8 @@ pub(crate) fn unreadable_key(status: &ModelStatus) -> Option<String> {
     why.starts_with(UNREADABLE).then(|| why.clone())
 }
 
-/// Says once per run, naming the file and the model, when an automatic
-/// first pick lands where it does because a saved key cannot be read.
+/// Says once per run, naming the file and the model, when a saved key
+/// for a model listed before an automatic first pick cannot be read.
 fn say_key_passed_over(
     set: On<SetModel>,
     (models, invoked): (Res<Models>, Option<Res<Invoked>>),
@@ -248,19 +255,11 @@ fn key_envs(vendor: &str) -> String {
 
 /// `/login`'s picker: the ChatGPT plan, then each provider a key reaches.
 pub(super) fn login_picker(agent: Entity, connector: &Connector) -> Picker {
-    let plan = PickItem {
-        label: "ChatGPT plan".to_owned(),
-        command: format!("login {}", super::PROVIDER),
-        detail: Some("sign in in the browser".to_owned()),
-        more: None,
-        checked: false,
-    };
-    let keys = key_vendors(connector).into_iter().map(|vendor| PickItem {
-        label: vendor.to_owned(),
-        command: format!("login {vendor}"),
-        detail: Some(format!("API key, used before {}", key_envs(vendor))),
-        more: None,
-        checked: false,
+    let plan = PickItem::new("ChatGPT plan", format!("login {}", super::PROVIDER))
+        .detail("sign in in the browser");
+    let keys = key_vendors(connector).into_iter().map(|vendor| {
+        PickItem::new(vendor, format!("login {vendor}"))
+            .detail(format!("API key, used before {}", key_envs(vendor)))
     });
     Picker {
         items: std::iter::once(plan).chain(keys).collect(),
@@ -312,15 +311,8 @@ fn save_typed_key(
     entries: Query<&KeyEntry>,
     keys: Res<Keys>,
     mut models: ResMut<Models>,
-    agents: Query<
-        (
-            Entity,
-            Option<&Connection>,
-            Option<&ModelChoice>,
-            Has<ActiveTurn>,
-        ),
-        With<Agent>,
-    >,
+    agents: Query<(Has<Connection>, Option<&ModelChoice>), With<Agent>>,
+    idle: Query<(Entity, &Connection), (With<Agent>, Without<ActiveTurn>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -348,7 +340,7 @@ fn save_typed_key(
         return;
     }
     provide(&mut models.0, vendor, &keys);
-    reconnect(vendor, &agents, &mut commands);
+    reconnect(vendor, &idle, &mut commands);
     notices.write(Notice::info(
         agent,
         format!(
@@ -357,7 +349,7 @@ fn save_typed_key(
             key_envs(vendor)
         ),
     ));
-    let Ok((_, connected, choice, _)) = agents.get(agent) else {
+    let Ok((connected, choice)) = agents.get(agent) else {
         return;
     };
     let catalog = models.0.catalog();
@@ -365,8 +357,8 @@ fn save_typed_key(
         let found = catalog.resolve(&choice.0);
         found.is_ok_and(|found| found.spec.provider.vendor() == vendor)
     });
-    if connected.is_none() && !chose_vendor {
-        commands.trigger(RunCommand::new(agent, "model".to_owned()));
+    if !connected && !chose_vendor {
+        commands.queue(run_chosen(agent, "model"));
     }
 }
 
@@ -385,15 +377,7 @@ fn remove_key(
     remove: On<RemoveKey>,
     keys: Res<Keys>,
     mut models: ResMut<Models>,
-    agents: Query<
-        (
-            Entity,
-            Option<&Connection>,
-            Option<&ModelChoice>,
-            Has<ActiveTurn>,
-        ),
-        With<Agent>,
-    >,
+    idle: Query<(Entity, &Connection), (With<Agent>, Without<ActiveTurn>)>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -401,7 +385,7 @@ fn remove_key(
     notices.write(match keys.remove(vendor) {
         Ok(true) => {
             models.set_changed();
-            reconnect(vendor, &agents, &mut commands);
+            reconnect(vendor, &idle, &mut commands);
             Notice::info(
                 agent,
                 format!("Removed the API key for {vendor}. Environment variables are unchanged."),
@@ -426,52 +410,38 @@ fn remove_key(
 /// saved or none.
 fn reconnect(
     vendor: &str,
-    agents: &Query<
-        (
-            Entity,
-            Option<&Connection>,
-            Option<&ModelChoice>,
-            Has<ActiveTurn>,
-        ),
-        With<Agent>,
-    >,
+    idle: &Query<(Entity, &Connection), (With<Agent>, Without<ActiveTurn>)>,
     commands: &mut Commands,
 ) {
-    for (agent, connection, _, busy) in agents {
-        if !busy && connection.is_some_and(|connection| connection.spec.provider.vendor() == vendor)
-        {
+    for (agent, connection) in idle {
+        if connection.spec.provider.vendor() == vendor {
             commands.entity(agent).remove::<Connection>();
         }
     }
 }
 
 /// `/logout`'s picker: the ChatGPT sign-in when `signed_in` names it, then
-/// each saved key; `None` when nothing is stored.
+/// each saved key; `None` when nothing is stored. An error when the saved
+/// keys' directory cannot be listed.
 pub(super) fn logout_picker(
     agent: Entity,
     signed_in: Option<(&str, &str)>,
     keys: &Keys,
-) -> Option<Picker> {
-    let plan = signed_in.map(|(title, provider)| PickItem {
-        label: format!("{title} sign-in"),
-        command: format!("logout {provider}"),
-        detail: Some("revoked, then deleted".to_owned()),
-        more: None,
-        checked: false,
+) -> std::io::Result<Option<Picker>> {
+    let plan = signed_in.map(|(title, provider)| {
+        PickItem::new(format!("{title} sign-in"), format!("logout {provider}"))
+            .detail("revoked, then deleted")
     });
-    let saved = keys.vendors().unwrap_or_default();
-    let saved = saved.into_iter().map(|vendor| PickItem {
-        label: format!("API key for {vendor}"),
-        command: format!("logout {vendor}"),
-        detail: Some(keys.path(&vendor).display().to_string()),
-        more: None,
-        checked: false,
+    let saved = keys.vendors()?;
+    let saved = saved.into_iter().map(|vendor| {
+        PickItem::new(format!("API key for {vendor}"), format!("logout {vendor}"))
+            .detail(keys.path(&vendor).display().to_string())
     });
     let items: Vec<PickItem> = plan.into_iter().chain(saved).collect();
-    (!items.is_empty()).then(|| Picker {
+    Ok((!items.is_empty()).then(|| Picker {
         items,
         ..Picker::new("Remove a stored credential").for_agent(agent)
-    })
+    }))
 }
 
 #[cfg(test)]

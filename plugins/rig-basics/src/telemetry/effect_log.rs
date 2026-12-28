@@ -3,7 +3,7 @@
 //! session's [`SESSION_EFFECT_LOG`] ([`Files`]), in id order. Its header
 //! describes the tools and models and names each key the records use.
 //!
-//! A resumed session appends after the highest id. Plugins read it with [`EffectLog`] and an [`EffectFilter`].
+//! A resumed session appends after the highest id. Plugins read it with [`EffectLog`].
 //! With the `tui` feature, a restored session's log is read once, off the
 //! main thread, and sent to the view as `rig_tui::PastEffects`, so its
 //! tool calls show what they started.
@@ -15,7 +15,7 @@ use bevy_log::error;
 #[cfg(feature = "tui")]
 use bevy_tasks::{IoTaskPool, TaskPool};
 use rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG;
-use rig_cassette::effect_log::{EffectFilter, LogHeader, jsonl};
+use rig_cassette::effect_log::{LogHeader, jsonl};
 use rig_core::effect::{EffectRecord, HandlerDescriptor};
 use rig_ecs::effects::Effects;
 use rig_ecs::prelude::*;
@@ -50,7 +50,15 @@ impl Plugin for EffectLogPlugin {
                 Persist,
                 (describe_tools, write_effects).chain().in_set(WriteLogs),
             )
-            .add_observer(describe_model);
+            .add_observer(
+                |connected: On<Insert<Connection>>,
+                 agents: Query<&Connection>,
+                 mut log: ResMut<EffectLogFile>| {
+                    if let Ok(connection) = agents.get(connected.entity) {
+                        log.header.describe([connection.handler.0.descriptor()]);
+                    }
+                },
+            );
         #[cfg(feature = "tui")]
         if app.runs_front(rig_tui::FRONT) {
             app.add_systems(Update, read_past.run_if(resource_added::<SessionRestored>))
@@ -65,13 +73,6 @@ impl Plugin for EffectLogPlugin {
 #[derive(Component)]
 struct PastRead(Option<io::Result<rig_tui::PastEffects>>);
 
-#[cfg(feature = "tui")]
-impl From<io::Result<rig_tui::PastEffects>> for PastRead {
-    fn from(read: io::Result<rig_tui::PastEffects>) -> Self {
-        Self(Some(read))
-    }
-}
-
 /// Reads the log of the session just restored off the main thread, once,
 /// for the terminal view's call tree ([`rig_tui::PastEffects`]): a resumed
 /// session's calls show what they started and published, as this run's do.
@@ -81,7 +82,7 @@ impl From<io::Result<rig_tui::PastEffects>> for PastRead {
 fn read_past(log: Res<EffectLog>, wake: Res<Wake>, mut commands: Commands) {
     let log = log.clone();
     let pool = IoTaskPool::get_or_init(TaskPool::default);
-    let read = async move { log.read_outcomes().map(rig_tui::PastEffects::new) };
+    let read = async move { PastRead(Some(log.read_outcomes().map(rig_tui::PastEffects::new))) };
     commands.spawn((
         Name::new("effect log: past effects"),
         Running::spawn_into::<PastRead, _>(pool, &wake, read),
@@ -98,16 +99,15 @@ fn send_past(
     mut past: MessageWriter<rig_tui::PastEffects>,
     mut commands: Commands,
 ) {
-    match reads
-        .get_mut(read.entity)
-        .ok()
-        .and_then(|mut read| read.0.take())
+    if let Ok(mut read) = reads.get_mut(read.entity)
+        && let Some(result) = read.0.take()
     {
-        Some(Ok(effects)) => {
-            past.write(effects);
+        match result {
+            Ok(effects) => {
+                past.write(effects);
+            }
+            Err(failure) => error!("reading the effect log failed: {failure}"),
         }
-        Some(Err(failure)) => error!("reading the effect log failed: {failure}"),
-        None => {}
     }
     commands.entity(read.entity).despawn();
 }
@@ -136,13 +136,6 @@ impl EffectLog {
     pub fn read_outcomes(&self) -> io::Result<Vec<EffectRecord>> {
         jsonl::read_session_outcomes(&*self.store)
     }
-
-    /// The records `filter` matches, in the order written.
-    pub fn read_matching(&self, filter: &EffectFilter) -> io::Result<Vec<EffectRecord>> {
-        let mut records = self.read()?;
-        records.retain(|record| filter.matches(record));
-        Ok(records)
-    }
 }
 
 /// The log's header as it grows, and the file it is written to.
@@ -164,17 +157,6 @@ fn describe_tools(mut log: ResMut<EffectLogFile>, tools: Query<&ToolDef, Changed
             tool.parameters.clone(),
         )
     }));
-}
-
-/// Describes each model an agent connects to in the log's header.
-fn describe_model(
-    connected: On<Insert<Connection>>,
-    agents: Query<&Connection>,
-    mut log: ResMut<EffectLogFile>,
-) {
-    if let Ok(connection) = agents.get(connected.entity) {
-        log.header.describe([connection.handler.0.descriptor()]);
-    }
 }
 
 /// Writes the effects settled since the last frame, in id order. A failure

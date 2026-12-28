@@ -15,10 +15,14 @@
 //! ```
 
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Range;
 
-use serde_json::Value;
+use serde::de::{self, Deserialize, Deserializer, MapAccess, SeqAccess};
+use serde_json::{Map, Value};
+
+use crate::json_utils::{Field, JsonText};
 
 #[cfg(test)]
 mod tests;
@@ -110,6 +114,11 @@ pub struct SecretMatch {
     pub range: Range<usize>,
 }
 
+#[inline]
+fn is_word_keep_byte(byte: u8) -> bool {
+    is_token_byte(byte) || matches!(byte, b'.' | b'+' | b'/')
+}
+
 /// Every secret in `input`, in order and not overlapping.
 ///
 /// ```
@@ -135,21 +144,25 @@ pub fn find(input: &str) -> impl Iterator<Item = SecretMatch> + '_ {
                 continue;
             }
             let rest = bytes.get(at..).unwrap_or_default();
-            let len = rest
-                .iter()
-                .position(|&byte| !is_token_byte(byte))
-                .unwrap_or(rest.len());
-            let token = rest.get(..len).unwrap_or_default();
-            if may_be_secret(token)
-                && (starts_token(input, at) || at == ended)
-                && let Some(rest) = input.get(at..)
-            {
-                let found = secret_at(rest).map(|(kind, len)| (kind, 0..len));
-                let found = found.or_else(|| Some((Kind::Assigned, assigned(rest)?)));
-                if let Some((kind, range)) = found {
-                    let range = at + range.start..at + range.end;
-                    (at, ended) = (range.end, range.end);
-                    return Some(SecretMatch { kind, range });
+            let len = token_len(rest);
+            if len >= 5 {
+                let token = rest.get(..len).unwrap_or_default();
+                let next = bytes.get(at + len).copied();
+                let candidate = (len >= 10 && may_be_shaped(token))
+                    || (may_be_named(token)
+                        && matches!(next, Some(b'=' | b':' | b' ' | b'\t' | b'"' | b'\'')));
+                if candidate
+                    && (starts_token(input, at) || at == ended)
+                    && let Some(rest_str) = input.get(at..)
+                {
+                    let found = secret_at_with_len(rest_str, len).map(|(kind, len)| (kind, 0..len));
+                    let found =
+                        found.or_else(|| Some((Kind::Assigned, assigned_with_len(rest_str, len)?)));
+                    if let Some((kind, range)) = found {
+                        let range = at + range.start..at + range.end;
+                        (at, ended) = (range.end, range.end);
+                        return Some(SecretMatch { kind, range });
+                    }
                 }
             }
             // A token's tail starts no key, so skip to the token's end.
@@ -218,9 +231,22 @@ pub struct Streamed {
 impl Streamed {
     /// Takes `piece` and returns what no later piece can change.
     pub fn push(&mut self, piece: &str) -> String {
+        if self.held.is_empty() {
+            let (ready, held) = piece.split_at(settled(piece));
+            self.held.push_str(held);
+            return ready.to_owned();
+        }
         self.held.push_str(piece);
-        let rest = self.held.split_off(settled(&self.held));
-        std::mem::replace(&mut self.held, rest)
+        let cut = settled(&self.held);
+        if cut == 0 {
+            return String::new();
+        }
+        if cut == self.held.len() {
+            return std::mem::take(&mut self.held);
+        }
+        let out = self.held.get(..cut).unwrap_or_default().to_owned();
+        self.held.drain(..cut);
+        out
     }
 
     /// Returns what it still holds: the text ended.
@@ -234,10 +260,14 @@ impl Streamed {
 /// that names a secret, or the line of a secret that runs to the end, such
 /// as a private key block. At most [`HELD_MOST`] bytes stay held.
 fn settled(input: &str) -> usize {
+    // Every kept character (`is_token_char`, `.`, `+`, `/`) is ASCII, so the
+    // rightmost byte outside `is_word_keep_byte` is either ASCII or the last UTF-8
+    // continuation byte of a non-ASCII char; `at + 1` is always a char boundary.
     let word = input
-        .char_indices()
-        .rfind(|&(_, ch)| !is_token_char(ch) && !matches!(ch, '.' | '+' | '/'))
-        .map_or(0, |(at, ch)| at + ch.len_utf8());
+        .as_bytes()
+        .iter()
+        .rposition(|&b| !is_word_keep_byte(b))
+        .map_or(0, |at| at + 1);
     let line_of = |at: usize| {
         input
             .get(..at)
@@ -246,19 +276,23 @@ fn settled(input: &str) -> usize {
     };
     let line = line_of(input.len());
     let last = input.get(line..).unwrap_or_default();
-    // A run of key characters that ends as a secret name does, wherever in
-    // the run [`find`] may start a token.
     let named = SECRET_NAMES.iter().any(|name| {
         last.match_indices(name).any(|(at, _)| {
-            let after = last.get(at + name.len()..).unwrap_or_default();
-            !after.starts_with(is_token_char)
+            last.get(at + name.len()..)
+                .is_none_or(|after| !after.starts_with(is_token_char))
         })
     });
     let mut cut = word;
-    if named || last.contains("-----BEGIN ") {
-        cut = cut.min(line);
+    if cut > line && (named || last.contains("-----BEGIN ")) {
+        cut = line;
     }
-    let found: Vec<_> = find(input).collect();
+    let least = input.len().saturating_sub(HELD_MOST);
+    let mut found_iter = find(input);
+    let Some(first) = found_iter.next() else {
+        return input.ceil_char_boundary(cut.max(least));
+    };
+    let mut found = vec![first];
+    found.extend(found_iter);
     // A secret that reaches the end may still grow, as a block not yet ended.
     for found in found.iter().rev() {
         let past = cut < found.range.end || found.range.end == input.len();
@@ -266,10 +300,7 @@ fn settled(input: &str) -> usize {
             cut = line_of(found.range.start);
         }
     }
-    let least = input.len().saturating_sub(HELD_MOST);
-    let cut = (cut.max(least)..=input.len())
-        .find(|&at| input.is_char_boundary(at))
-        .unwrap_or(input.len());
+    let cut = input.ceil_char_boundary(cut.max(least));
     // A whole secret the bound cuts through goes out whole, so it is
     // redacted as in the whole text: an assigned value with its name before
     // it and its closing quote after it.
@@ -293,52 +324,492 @@ fn settled(input: &str) -> usize {
 }
 
 /// Every string in `value` redacted as [`text`] redacts it, and one that
-/// holds JSON, such as a provider's raw tool-call arguments, as that JSON
-/// too: an escape such as `\n` would hide where a secret starts. Whether
-/// any was. Object keys are left as they are.
+/// holds a JSON object or array (it starts with `{` or `[`), such as a
+/// provider's raw tool-call arguments, as that JSON too: an escape such as
+/// `\n` would hide where a secret starts. Such a string is written back as
+/// its redacted JSON, then redacted as text once more for a secret that
+/// spans its syntax, such as a number under a secret-named key; that pass
+/// may leave it no longer JSON. A string that holds a JSON scalar or no
+/// JSON is redacted as text only. Whether any was. Object keys are left as
+/// they are, but those of an object a string holds, which are text of that
+/// string; the string under a key named as a secret is redacted whole, as
+/// [`Kind::Assigned`] is in text.
 pub fn json(value: &mut Value) -> bool {
-    json_with(value, &mut |_| REDACTED.to_owned())
+    json_with(value, &mut Plain)
 }
 
-/// [`json`], each secret replaced by what `replace` gives for it.
-fn json_with(value: &mut Value, replace: &mut impl FnMut(&str) -> String) -> bool {
+/// How [`json_with`] redacts: what a secret becomes, how a string is
+/// redacted, and which values it leaves whole.
+///
+/// ```
+/// use rig_core::redact::{self, Redactor};
+/// use serde_json::json;
+///
+/// struct Numbered(Vec<String>);
+///
+/// impl Redactor for Numbered {
+///     fn replace(&mut self, secret: &str) -> String {
+///         self.0.push(secret.to_owned());
+///         format!("<{}>", self.0.len())
+///     }
+/// }
+///
+/// let mut value = json!({ "DB_PASSWORD": "correct-horse-battery" });
+/// assert!(redact::json_with(&mut value, &mut Numbered(Vec::new())));
+/// assert_eq!(value, json!({ "DB_PASSWORD": "<1>" }));
+/// ```
+pub trait Redactor {
+    /// What takes the place of `secret`: a secret [`find`] found, or the
+    /// whole string under a key named as a secret.
+    fn replace(&mut self, secret: &str) -> String;
+
+    /// `input` with each secret replaced; borrowed when it has none. By
+    /// default [`text_with`] and [`Self::replace`]; a redactor that also
+    /// knows secrets by their value finds them here.
+    fn text<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        text_with(input, |secret| self.replace(secret))
+    }
+
+    /// Whether the value under `key` in `object` is left whole, such as a
+    /// file's base64, which a key's shape could match by chance. None is,
+    /// by default.
+    fn keeps(&self, object: &Map<String, Value>, key: &str) -> bool {
+        let _ = (object, key);
+        false
+    }
+
+    /// The part of the string `text` left whole, such as a `data:` URL's
+    /// base64 after `;base64,`, in bytes on character boundaries; what is
+    /// before and after it is redacted on its own. None is, by default.
+    fn kept(&self, text: &str) -> Option<Range<usize>> {
+        let _ = text;
+        None
+    }
+}
+
+/// [`json`], each string redacted as `redactor` says: an object or array a
+/// string holds is redacted as that JSON, then as its text, and the string
+/// under a key named as a secret is given to [`Redactor::replace`] whole,
+/// but one with a part [`Redactor::kept`] leaves whole, which is redacted
+/// as text around it. What [`Redactor::keeps`] and [`Redactor::kept`] leave
+/// whole is never searched, in a string that holds JSON too, at any depth.
+/// Whether any was.
+pub fn json_with(value: &mut Value, redactor: &mut impl Redactor) -> bool {
+    value_with(value, redactor, None)
+}
+
+/// What one JSON value left whole, by where in it, so an enclosing JSON
+/// text leaves it whole too: the redactor alone cannot tell once strings
+/// changed, and an equal value elsewhere is not left whole by it.
+#[derive(Default)]
+struct Written {
+    /// Where the value being redacted is.
+    at: Vec<Step>,
+    /// The spans left whole of each string with any, such as JSON a string
+    /// holds or a `data:` URL whose header was redacted.
+    spans: HashMap<Vec<Step>, Vec<Range<usize>>>,
+    /// Each field [`Redactor::keeps`] left whole: a changed sibling may no
+    /// longer tell it.
+    fields: HashSet<Vec<Step>>,
+}
+
+/// A step from a JSON value to one in it: a field by its key, or an item.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Step {
+    Key(String),
+    Index(usize),
+}
+
+impl Written {
+    /// Notes `spans` of the string at [`Self::at`]; none is noted when empty.
+    fn keep(&mut self, spans: Vec<Range<usize>>) {
+        if !spans.is_empty() {
+            self.spans.insert(self.at.clone(), spans);
+        }
+    }
+
+    /// Moves what is noted under each field of the object at [`Self::at`]
+    /// that `moved` renames to its new key.
+    fn rename(&mut self, moved: &HashMap<String, String>) {
+        let depth = self.at.len();
+        let to = |mut path: Vec<Step>| {
+            if path.starts_with(&self.at)
+                && let Some(Step::Key(key)) = path.get_mut(depth)
+                && let Some(name) = moved.get(key.as_str())
+            {
+                key.clone_from(name);
+            }
+            path
+        };
+        let spans = std::mem::take(&mut self.spans);
+        self.spans = spans.into_iter().map(|(path, s)| (to(path), s)).collect();
+        let fields = std::mem::take(&mut self.fields);
+        self.fields = fields.into_iter().map(to).collect();
+    }
+}
+
+/// The [`Redactor`] of [`json`]: each secret becomes [`REDACTED`].
+struct Plain;
+
+impl Redactor for Plain {
+    fn replace(&mut self, _: &str) -> String {
+        REDACTED.to_owned()
+    }
+}
+
+/// When writing embedded JSON, redact its keys too and record exemptions
+/// so the enclosing text scan can skip them.
+fn value_with(
+    value: &mut Value,
+    redactor: &mut impl Redactor,
+    mut written: Option<&mut Written>,
+) -> bool {
     match value {
         Value::String(string) => {
-            let mut changed = match text_with(string, &mut *replace) {
-                Cow::Owned(redacted) => {
-                    *string = redacted;
-                    true
-                }
-                Cow::Borrowed(_) => false,
-            };
+            // A JSON object or array is redacted as the value it reads as,
+            // keys and all, and written back: a secret that runs to the end
+            // of its string, such as a cut-off private key, then ends with
+            // that string and not with the JSON around it. The value written
+            // back is searched as text again, but for what the redactor
+            // keeps, for a secret its syntax splits, such as a known number.
             if string.trim_start().starts_with(['{', '['])
                 && let Ok(mut inner) = serde_json::from_str::<Value>(string)
-                && json_with(&mut inner, replace)
             {
-                *string = inner.to_string();
-                changed = true;
+                let mut left = Written::default();
+                let changed = value_with(&mut inner, redactor, Some(&mut left));
+                let mut cleaned = String::with_capacity(string.len());
+                let mut kept = Vec::new();
+                encode(&inner, &left, &mut Vec::new(), &mut cleaned, &mut kept);
+                if let Some((rescanned, spans)) = text_around(&cleaned, &kept, redactor) {
+                    return write(string, rescanned, spans, written);
+                }
+                // The raw text stays when it is what was written, or reads as
+                // it with nothing kept, no key given twice (whose shadowed
+                // value only the raw text holds) and no secret in it. Where
+                // something is kept in another form, the cleaned text goes,
+                // so the raw text is never searched near it.
+                let raw = !changed
+                    && (cleaned == *string
+                        || (kept.is_empty()
+                            && !duplicated(string)
+                            && matches!(redactor.text(string), Cow::Borrowed(_))));
+                if !raw {
+                    return write(string, cleaned, kept, written);
+                }
+                if let Some(written) = written {
+                    written.keep(kept);
+                }
+                return false;
             }
-            changed
+            let kept = redactor.kept(string);
+            match text_around(string, kept.as_slice(), redactor) {
+                Some((redacted, spans)) => write(string, redacted, spans, written),
+                None => {
+                    if let Some(written) = written {
+                        written.keep(kept.into_iter().collect());
+                    }
+                    false
+                }
+            }
         }
-        Value::Array(items) => items
-            .iter_mut()
-            .fold(false, |any, item| json_with(item, replace) | any),
-        Value::Object(fields) => fields
-            .values_mut()
-            .fold(false, |any, field| json_with(field, replace) | any),
+        Value::Array(items) => items.iter_mut().enumerate().fold(false, |any, (at, item)| {
+            if let Some(written) = written.as_deref_mut() {
+                written.at.push(Step::Index(at));
+            }
+            let changed = value_with(item, redactor, written.as_deref_mut());
+            if let Some(written) = written.as_deref_mut() {
+                written.at.pop();
+            }
+            changed | any
+        }),
+        Value::Object(fields) => {
+            let exempt = fields
+                .keys()
+                .any(|key| redactor.keeps(fields, key))
+                .then(|| {
+                    fields
+                        .keys()
+                        .filter(|key| redactor.keeps(fields, key))
+                        .cloned()
+                        .collect::<HashSet<_>>()
+                });
+            let mut any = false;
+            for (key, field) in fields.iter_mut() {
+                if let Some(written) = written.as_deref_mut() {
+                    written.at.push(Step::Key(key.clone()));
+                }
+                if exempt.as_ref().is_some_and(|set| set.contains(key)) {
+                    if let Some(written) = written.as_deref_mut() {
+                        written.fields.insert(written.at.clone());
+                    }
+                } else if let Value::String(value) = field
+                    && secret_named(key)
+                    && plausible(value)
+                    && redactor.kept(value).is_none()
+                {
+                    let replaced = redactor.replace(value);
+                    any |= write(value, replaced, Vec::new(), written.as_deref_mut());
+                } else {
+                    any |= value_with(field, redactor, written.as_deref_mut());
+                }
+                if let Some(written) = written.as_deref_mut() {
+                    written.at.pop();
+                }
+            }
+            let Some(written) = written else {
+                return any;
+            };
+            let renames: Vec<_> = fields
+                .keys()
+                .map(|key| match redactor.text(key) {
+                    Cow::Owned(redacted) => Some(redacted),
+                    Cow::Borrowed(_) => None,
+                })
+                .collect();
+            if renames.iter().any(Option::is_some) {
+                // A key is redacted as the string it is, so a secret cut
+                // off in it ends with the key. A key with no secret keeps
+                // its name; a redacted one that would take a name in use
+                // gets a number after it, so no field is lost.
+                let mut used: HashSet<String> = fields
+                    .keys()
+                    .zip(&renames)
+                    .filter(|(_, renamed)| renamed.is_none())
+                    .map(|(key, _)| key.clone())
+                    .collect();
+                let mut moved = HashMap::new();
+                let renamed = std::mem::take(fields)
+                    .into_iter()
+                    .zip(renames)
+                    .map(|((key, field), redacted)| {
+                        let Some(redacted) = redacted else {
+                            return (key, field);
+                        };
+                        let mut name = redacted.clone();
+                        let mut n = 2;
+                        while !used.insert(name.clone()) {
+                            name = format!("{redacted}_{n}");
+                            n += 1;
+                        }
+                        moved.insert(key, name.clone());
+                        (name, field)
+                    })
+                    .collect();
+                *fields = renamed;
+                written.rename(&moved);
+                any = true;
+            }
+            any
+        }
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+/// Puts `redacted`, whose spans `spans` are left whole, in place of
+/// `string`, noting the spans in `written`; whether it changed.
+fn write(
+    string: &mut String,
+    redacted: String,
+    spans: Vec<Range<usize>>,
+    written: Option<&mut Written>,
+) -> bool {
+    if let Some(written) = written {
+        written.keep(spans);
+    }
+    let changed = redacted != *string;
+    *string = redacted;
+    changed
+}
+
+/// Appends JSON-escaped contents of `text` (without surrounding quotes) to `out`.
+fn push_json_escaped(text: &str, out: &mut String) {
+    if let Ok(quoted) = serde_json::to_string(text)
+        && let Some(inner) = quoted.get(1..quoted.len().saturating_sub(1))
+    {
+        out.push_str(inner);
+    }
+}
+
+/// Writes `value`, at `at`, to `out` as [`Value::to_string`] does, putting
+/// in `kept` where each field `written` leaves whole is, and each span of a
+/// string it leaves whole, escaped as it is written.
+fn encode(
+    value: &Value,
+    written: &Written,
+    at: &mut Vec<Step>,
+    out: &mut String,
+    kept: &mut Vec<Range<usize>>,
+) {
+    use fmt::Write as _;
+    if written.fields.contains(at.as_slice()) {
+        let start = out.len();
+        let _ = write!(out, "{value}");
+        kept.push(start..out.len());
+        return;
+    }
+    let track = !written.spans.is_empty() || !written.fields.is_empty();
+    match value {
+        Value::Array(items) if track => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                at.push(Step::Index(index));
+                encode(item, written, at, out, kept);
+                at.pop();
+            }
+            out.push(']');
+        }
+        Value::Object(fields) if track => {
+            out.push('{');
+            for (index, (key, field)) in fields.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                push_json_escaped(key, out);
+                out.push_str("\":");
+                at.push(Step::Key(key.clone()));
+                encode(field, written, at, out, kept);
+                at.pop();
+            }
+            out.push('}');
+        }
+        Value::String(string) => {
+            let Some(spans) = written.spans.get(at.as_slice()) else {
+                let _ = write!(out, "{value}");
+                return;
+            };
+            out.push('"');
+            let mut from = 0;
+            for span in valid(string, spans) {
+                push_json_escaped(string.get(from..span.start).unwrap_or_default(), out);
+                let start = out.len();
+                push_json_escaped(string.get(span.clone()).unwrap_or_default(), out);
+                kept.push(start..out.len());
+                from = span.end;
+            }
+            push_json_escaped(string.get(from..).unwrap_or_default(), out);
+            out.push('"');
+        }
+        _ => {
+            let _ = write!(out, "{value}");
+        }
+    }
+}
+
+/// The spans of `kept` that are ordered, apart, not empty, and on
+/// character boundaries of `text`: any other is searched.
+fn valid(text: &str, kept: &[Range<usize>]) -> Vec<Range<usize>> {
+    let mut from = 0;
+    kept.iter()
+        .filter(|span| {
+            let fits =
+                from <= span.start && !span.is_empty() && text.get((*span).clone()).is_some();
+            if fits {
+                from = span.end;
+            }
+            fits
+        })
+        .cloned()
+        .collect()
+}
+
+/// `text` redacted by `redactor` around `kept`, spans of it left whole,
+/// each stretch between them on its own, and where the kept spans are in
+/// it; `None` when none held a secret.
+fn text_around(
+    text: &str,
+    kept: &[Range<usize>],
+    redactor: &mut impl Redactor,
+) -> Option<(String, Vec<Range<usize>>)> {
+    let mut valid_spans = valid(text, kept);
+    if valid_spans.is_empty() {
+        return match redactor.text(text) {
+            Cow::Owned(redacted) => Some((redacted, Vec::new())),
+            Cow::Borrowed(_) => None,
+        };
+    }
+    let mut out: Option<String> = None;
+    let mut from = 0;
+    // An empty final span treats the suffix like every other gap.
+    let mut end = text.len()..text.len();
+    for span in valid_spans.iter_mut().chain([&mut end]) {
+        let gap = text.get(from..span.start).unwrap_or_default();
+        match redactor.text(gap) {
+            Cow::Owned(redacted) => out
+                .get_or_insert_with(|| {
+                    let mut buf = String::with_capacity(text.len());
+                    buf.push_str(text.get(..from).unwrap_or_default());
+                    buf
+                })
+                .push_str(&redacted),
+            Cow::Borrowed(_) => {
+                if let Some(buf) = &mut out {
+                    buf.push_str(gap);
+                }
+            }
+        }
+        from = span.end;
+        if let Some(buf) = &mut out {
+            let start = buf.len();
+            buf.push_str(text.get(span.clone()).unwrap_or_default());
+            *span = start..buf.len();
+        }
+    }
+    out.map(|buf| (buf, valid_spans))
+}
+
+/// Whether the JSON text `raw` gives a key twice in one object: the value
+/// it reads as holds the last only.
+fn duplicated(raw: &str) -> bool {
+    serde_json::from_str::<Unique>(raw).is_err()
+}
+
+/// JSON that gives no key twice in one object.
+#[derive(Default)]
+struct Unique;
+
+impl<'de> Deserialize<'de> for Unique {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::read(deserializer)
+    }
+}
+
+impl<'de> Field<'de> for Unique {
+    fn from_seq<A: SeqAccess<'de>>(mut items: A) -> Result<Unique, A::Error> {
+        while items.next_element::<Unique>()?.is_some() {}
+        Ok(Unique)
+    }
+
+    fn from_map<A: MapAccess<'de>>(mut fields: A) -> Result<Unique, A::Error> {
+        let mut seen = HashSet::new();
+        while let Some(JsonText(key)) = fields.next_key()? {
+            if !seen.insert(key) {
+                return Err(de::Error::custom("a key given twice"));
+            }
+            fields.next_value::<Unique>()?;
+        }
+        Ok(Unique)
     }
 }
 
 /// The secret `rest` starts with, and its length in bytes.
 fn secret_at(rest: &str) -> Option<(Kind, usize)> {
+    secret_at_with_len(rest, token_len(rest.as_bytes()))
+}
+
+fn secret_at_with_len(rest: &str, len: usize) -> Option<(Kind, usize)> {
     if rest.starts_with("-----BEGIN ") {
         return private_key(rest).map(|len| (Kind::PrivateKey, len));
     }
-    if let Some(len) = json_web_token(rest) {
+    if rest.starts_with("eyJ")
+        && let Some(len) = json_web_token(rest)
+    {
         return Some((Kind::JsonWebToken, len));
     }
-    let token = rest.get(..token_len(rest))?;
+    let token = rest.get(..len)?;
     if let Some(len) = aws_access_key(token) {
         return Some((Kind::AwsAccessKey, len));
     }
@@ -356,6 +827,7 @@ const TOKENS: &[(&str, usize, Kind)] = &[
     ("sk-proj-", 16, Kind::OpenAiApiKey),
     ("sk-svcacct-", 16, Kind::OpenAiApiKey),
     ("sk-", 32, Kind::OpenAiApiKey),
+    ("ek_", 16, Kind::OpenAiApiKey),
     ("AIza", 20, Kind::GoogleApiKey),
     ("github_pat_", 22, Kind::GitHubToken),
     ("ghp_", 30, Kind::GitHubToken),
@@ -392,19 +864,8 @@ const SECRET_NAMES: &[&str] = &[
 /// Where the secret value assigned to the secret-named variable `rest`
 /// starts with is, in `rest`: see [`Kind::Assigned`]. `None` when the value
 /// is a key of a known shape, which the scan finds as its own kind.
-fn assigned(rest: &str) -> Option<Range<usize>> {
-    let name = rest.get(..token_len(rest))?;
-    let upper_snake = name.starts_with(|ch: char| ch.is_ascii_uppercase())
-        && name
-            .chars()
-            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_');
-    let secret_named = SECRET_NAMES.iter().any(|end| {
-        name.strip_suffix(end)
-            .is_some_and(|head| head.is_empty() || head.ends_with('_'))
-    });
-    if !upper_snake || !secret_named {
-        return None;
-    }
+fn assigned_with_len(rest: &str, len: usize) -> Option<Range<usize>> {
+    let name = rest.get(..len).filter(|name| secret_named(name))?;
     // A quoted name's closing quote, then `=` or `:`, spaces around it.
     let after = rest.get(name.len()..)?;
     let after = after.strip_prefix(['"', '\'']).unwrap_or(after);
@@ -412,14 +873,6 @@ fn assigned(rest: &str) -> Option<Range<usize>> {
     let after = after.strip_prefix(['=', ':'])?;
     let after = after.trim_start_matches([' ', '\t']);
     let start = rest.len() - after.len();
-    let plausible = |value: &str| {
-        value.len() >= 8
-            && value.chars().all(|ch| ch.is_ascii_graphic() || ch == ' ')
-            && !value.starts_with('$')
-            && !value.chars().all(|ch| ch.is_ascii_digit())
-            && !value.contains(REDACTED)
-            && secret_at(value).is_none()
-    };
     let (from, value) = match after.chars().next()? {
         quote @ ('"' | '\'') => {
             let inner = after.get(1..)?;
@@ -434,6 +887,31 @@ fn assigned(rest: &str) -> Option<Range<usize>> {
         }
     };
     plausible(value).then(|| from..from + value.len())
+}
+
+/// Whether `name` is an upper-case variable name that is, or ends after a
+/// `_` in, one of [`SECRET_NAMES`].
+fn secret_named(name: &str) -> bool {
+    let upper_snake = name.starts_with(|ch: char| ch.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_uppercase() || ch.is_ascii_digit() || ch == '_');
+    upper_snake
+        && SECRET_NAMES.iter().any(|end| {
+            name.strip_suffix(end)
+                .is_some_and(|head| head.is_empty() || head.ends_with('_'))
+        })
+}
+
+/// Whether `value`, assigned to a secret name, reads as a secret and not a
+/// count, a reference, a short word, or a key of a known shape.
+fn plausible(value: &str) -> bool {
+    value.len() >= 8
+        && value.chars().all(|ch| ch.is_ascii_graphic() || ch == ' ')
+        && !value.starts_with('$')
+        && !value.chars().all(|ch| ch.is_ascii_digit())
+        && !value.contains(REDACTED)
+        && secret_at(value).is_none()
 }
 
 /// Whether `ch` ends an unquoted assigned value: whitespace, a quote, or a
@@ -470,38 +948,46 @@ fn json_web_token(rest: &str) -> Option<usize> {
     let mut len = 0;
     for _ in 0..2 {
         let part = rest.get(len..)?;
-        let segment = token_len(part);
+        let segment = token_len(part.as_bytes());
         if !part.starts_with("eyJ") || segment < 10 || !part.get(segment..)?.starts_with('.') {
             return None;
         }
         len += segment + 1;
     }
-    Some(len + token_len(rest.get(len..)?))
+    Some(len + token_len(rest.as_bytes().get(len..)?))
+}
+
+/// Whether `token` starts like a known key shape, private key header, or JWT.
+fn may_be_shaped(token: &[u8]) -> bool {
+    matches!(
+        token,
+        [b's' | b'r', b'k', ..]
+            | [b'A', b'I' | b'K' | b'S', ..]
+            | [b'g', b'h' | b'i' | b'l', ..]
+            | [b'x', b'o', ..]
+            | [b'h', b'f', ..]
+            | [b'e', b'y' | b'k', ..]
+            | [b'-', b'-', ..]
+    )
+}
+
+/// Whether `token` is uppercase and ends like a secret variable name.
+fn may_be_named(token: &[u8]) -> bool {
+    token.first().is_some_and(u8::is_ascii_uppercase)
+        && matches!(token.last(), Some(b'T' | b'N' | b'D' | b'Y'))
 }
 
 /// Whether a secret may start at `token`, a run of token characters: it
 /// starts as a key's prefix, a private key's header or a JSON Web Token
 /// does, or it is upper case and ends as a secret name does. A cheap test
 /// before the full one.
+#[cfg(test)]
 fn may_be_secret(token: &[u8]) -> bool {
-    let first = token.first().copied().unwrap_or_default();
-    let second = token.get(1).copied().unwrap_or_default();
-    let shaped = matches!(
-        (first, second),
-        (b's' | b'r', b'k')
-            | (b'A', b'I' | b'K' | b'S')
-            | (b'g', b'h' | b'i' | b'l')
-            | (b'x', b'o')
-            | (b'h', b'f')
-            | (b'e', b'y')
-            | (b'-', b'-')
-    );
-    let named =
-        first.is_ascii_uppercase() && matches!(token.last(), Some(b'T' | b'N' | b'D' | b'Y'));
-    shaped || named
+    may_be_shaped(token) || may_be_named(token)
 }
 
 /// Whether `byte` may be part of a key: [`is_token_char`] for bytes.
+#[inline]
 fn is_token_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')
 }
@@ -524,8 +1010,10 @@ fn private_key(rest: &str) -> Option<usize> {
 }
 
 /// The length of the run of token characters `rest` starts with.
-fn token_len(rest: &str) -> usize {
-    rest.find(|ch| !is_token_char(ch)).unwrap_or(rest.len())
+fn token_len(rest: &[u8]) -> usize {
+    rest.iter()
+        .position(|&byte| !is_token_byte(byte))
+        .unwrap_or(rest.len())
 }
 
 /// Whether `ch` may be part of a key.

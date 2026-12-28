@@ -12,18 +12,21 @@ use rig_agent::handlers::Handlers;
 use rig_agent::{
     Agent, AgentBuilder,
     agent::{
-        AgentHook, CompletionCallAction, CompletionCallEvent, DispatchAction, DispatchEvent,
-        HookContext, InvalidToolCallAction, InvalidToolCallContext, ModelSelection,
-        ModelSelectionAction, ModelTurnAction, ModelTurnFinished, ObservationAction, OutcomeAction,
-        OutcomeEvent, ReasoningDelta, RunSettled, RunStart, RunStartAction, StepEventKind,
-        TextDelta, ToolCallDelta,
+        AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction, HookContext,
+        InvalidToolCallAction, InvalidToolCallContext, ModelRef, ModelSelection, ModelTurnFinished,
+        MultiTurnStreamItem, OutcomeAction, OutcomeEvent, ReasoningDelta, RequestPatch,
+        RetryRequest, RunSettled, RunStart, StepEventKind, TextDelta, ToolCallDelta,
     },
+    completion::PromptError,
     tool::{Tool, ToolContext, ToolExecutionError, ToolSet},
 };
+use rig_core::Model;
 use rig_core::{
+    completion::Message,
     effect::{EffectFamily, EffectKind, HandlerKey},
     error::ErrorKind,
-    test_utils::{MockCompletionModel, MockTurn},
+    test_utils::{MockRuntime, MockScript, MockTurn},
+    wasm_compat::WasmBoxedStream,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -72,8 +75,8 @@ impl Tool for Slow {
     }
 }
 
-fn two_tool_calls_then_done() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn two_tool_calls_then_done() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::from_contents([
             rig_core::message::AssistantContent::ToolCall(rig_core::message::ToolCall::from_wire(
                 "tc-1",
@@ -128,12 +131,12 @@ impl AgentHook for Boundary {
             .push((event.id.as_u64(), event.kind.family()));
         match event.kind {
             EffectKind::ToolCall { name, .. } if name == "slow" => {
-                DispatchAction::patch(EffectKind::ToolCall {
+                DispatchAction::Patch(EffectKind::ToolCall {
                     name: name.clone(),
                     args: json!({"delay_ms": 0, "tag": "patched"}).to_string(),
                 })
             }
-            _ => DispatchAction::proceed(),
+            _ => DispatchAction::Proceed,
         }
     }
 
@@ -142,7 +145,7 @@ impl AgentHook for Boundary {
             .lock()
             .expect("lock")
             .push((event.id.as_u64(), event.outcome.is_ok()));
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
 }
 
@@ -150,7 +153,7 @@ impl AgentHook for Boundary {
 async fn dispatch_boundary_hooks_see_ids_and_patch_effects() {
     let tool = Slow::default();
     let boundary = Boundary::default();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("tc-1", "slow", json!({"delay_ms": 30, "tag": "original"})),
         MockTurn::text("done"),
     ]))
@@ -190,14 +193,14 @@ impl AgentHook for CancelCompletion {
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         match event.kind {
             EffectKind::Completion { .. } => DispatchAction::stop("halt before the model"),
-            _ => DispatchAction::proceed(),
+            _ => DispatchAction::Proceed,
         }
     }
 }
 
 #[tokio::test]
 async fn a_cancelled_completion_dispatch_cancels_the_run_before_the_model() {
-    let model = MockCompletionModel::text("never");
+    let model = Model::text("never");
     let agent = AgentBuilder::new(model.clone())
         .add_hook(CancelCompletion)
         .build();
@@ -219,11 +222,11 @@ async fn selecting_an_unregistered_model_label_fails_at_bind_time() {
             &self,
             _ctx: &HookContext,
             _event: rig_agent::agent::ModelSelection<'_>,
-        ) -> rig_agent::agent::ModelSelectionAction {
-            rig_agent::agent::ModelSelectionAction::select("nope")
+        ) -> HookAction<ModelRef> {
+            HookAction::select("nope")
         }
     }
-    let model = MockCompletionModel::text("never");
+    let model = Model::text("never");
     let agent = AgentBuilder::new(model.clone())
         .add_hook(SelectMissing)
         .build();
@@ -243,7 +246,9 @@ fn streamed_text(text: &str) -> Vec<rig_core::test_utils::MockStreamEvent> {
     ]
 }
 
-async fn drain(stream: &mut rig_agent::agent::StreamingResult) -> Option<String> {
+async fn drain(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> Option<String> {
     let mut output = None;
     while let Some(item) = within(stream.next()).await {
         if let rig_agent::agent::MultiTurnStreamItem::FinalResponse(response) = item.expect("item")
@@ -256,7 +261,7 @@ async fn drain(stream: &mut rig_agent::agent::StreamingResult) -> Option<String>
 
 #[tokio::test]
 async fn two_streams_polled_alternately_both_complete() {
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([
+    let agent = AgentBuilder::new(Model::from_stream_turns([
         streamed_text("one"),
         streamed_text("two"),
     ]))
@@ -339,7 +344,7 @@ async fn a_nested_agent_call_from_a_tool_is_served_by_the_driving_run() {
     // Script order: the outer turn calls the tool, the nested run takes the
     // next turn, the outer run's second turn ends it.
     let tool = Nested::default();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::from_contents([rig_core::message::AssistantContent::ToolCall(
             rig_core::message::ToolCall::from_wire(
                 "tc-1",
@@ -385,9 +390,9 @@ impl Sequence {
 }
 
 impl AgentHook for Sequence {
-    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
+    async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> HookAction<Message> {
         self.push("on_run_start");
-        RunStartAction::Continue
+        HookAction::Continue
     }
 
     async fn on_run_settled(&self, _ctx: &HookContext, _event: RunSettled<'_>) {
@@ -398,27 +403,27 @@ impl AgentHook for Sequence {
         &self,
         _ctx: &HookContext,
         _event: ModelSelection<'_>,
-    ) -> ModelSelectionAction {
+    ) -> HookAction<ModelRef> {
         self.push("on_model_select");
-        ModelSelectionAction::Continue
+        HookAction::Continue
     }
 
     async fn on_completion_call(
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         self.push("on_completion_call");
-        CompletionCallAction::Continue
+        HookAction::Continue
     }
 
     async fn on_model_turn_finished(
         &self,
         _ctx: &HookContext,
         _event: ModelTurnFinished<'_>,
-    ) -> ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.push("on_model_turn_finished");
-        ModelTurnAction::Continue
+        HookAction::Continue
     }
 
     async fn on_invalid_tool_call(
@@ -430,27 +435,27 @@ impl AgentHook for Sequence {
         None
     }
 
-    async fn on_text_delta(&self, _ctx: &HookContext, _event: TextDelta<'_>) -> ObservationAction {
+    async fn on_text_delta(&self, _ctx: &HookContext, _event: TextDelta<'_>) -> HookAction {
         self.push("on_text_delta");
-        ObservationAction::Continue
+        HookAction::Continue
     }
 
     async fn on_reasoning_delta(
         &self,
         _ctx: &HookContext,
         _event: ReasoningDelta<'_>,
-    ) -> ObservationAction {
+    ) -> HookAction {
         self.push("on_reasoning_delta");
-        ObservationAction::Continue
+        HookAction::Continue
     }
 
     async fn on_tool_call_delta(
         &self,
         _ctx: &HookContext,
         _event: ToolCallDelta<'_>,
-    ) -> ObservationAction {
+    ) -> HookAction {
         self.push("on_tool_call_delta");
-        ObservationAction::Continue
+        HookAction::Continue
     }
 
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
@@ -505,8 +510,8 @@ impl rig_core::vector_store::VectorStoreIndex for AlwaysSlow {
 #[tokio::test]
 async fn hook_sequence_with_tool_retrieval_when_a_hook_opts_in() {
     let sequence = Sequence::default();
-    let agent = AgentBuilder::new(MockCompletionModel::text("done"))
-        .retrieved_tools(1, AlwaysSlow, ToolSet::from_tools(vec![Slow::default()]))
+    let agent = AgentBuilder::new(Model::text("done"))
+        .retrieved_tools(1, AlwaysSlow, ToolSet::from_iter([Slow::default()]))
         .add_hook(sequence.clone())
         .build();
     let response = within(agent.prompt("go").run()).await.expect("run");
@@ -534,22 +539,20 @@ struct ReplaceAnswer;
 impl AgentHook for ReplaceAnswer {
     async fn on_outcome(&self, ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let Some(response) = event.completion() else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         assert!(ctx.is_streaming(), "this test streams");
         let mut replaced = response.clone();
         replaced.choice = vec![rig_core::message::AssistantContent::text("replaced")];
-        OutcomeAction::replace(Ok(rig_core::effect::Answered::Completion(replaced.into())))
+        OutcomeAction::Replace(Ok(rig_core::effect::Answered::Completion(replaced.into())))
     }
 }
 
 #[tokio::test]
 async fn a_replacement_on_a_streamed_completion_is_what_the_run_keeps() {
-    let agent = AgentBuilder::new(MockCompletionModel::from_stream_turns([streamed_text(
-        "streamed",
-    )]))
-    .add_hook(ReplaceAnswer)
-    .build();
+    let agent = AgentBuilder::new(Model::from_stream_turns([streamed_text("streamed")]))
+        .add_hook(ReplaceAnswer)
+        .build();
     let mut stream = agent.prompt("go").stream();
     assert_eq!(drain(&mut stream).await.as_deref(), Some("replaced"));
 }
@@ -572,8 +575,8 @@ fn attaching_a_table_preserves_the_latest_explicit_key_owner() {
             json!({"type": "object"}),
             |_| Box::pin(async { Ok(rig_core::tool::ToolOutput::text("answer")) }),
         );
-        server.add_registered_tool(
-            rig_agent::tool::RegisteredTool::from_dynamic(tool)
+        server.add_tool(
+            rig_agent::tool::RegisteredTool::from(tool)
                 .with_key(rig_core::effect::Key::new_unchecked(key.clone())),
         );
     }
@@ -612,7 +615,7 @@ async fn a_host_key_serving_a_tool_fails_the_run_before_any_call() {
 /// Binds a run-scoped view inside the hook body and dispatches through it
 /// (the `dynamic_context` shape): the view lives for the hook call only.
 struct AsksTheModel {
-    key: rig_core::effect::Key<rig_core::effect::family::Completion>,
+    key: rig_core::effect::Key<rig_core::completion::CompletionRequest>,
     seen: Arc<Mutex<Vec<String>>>,
 }
 
@@ -621,7 +624,7 @@ impl AgentHook for AsksTheModel {
         &self,
         ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let model = ctx.bind(&self.key).expect("bound for this run");
         let request = rig_core::completion::CompletionRequest::new("side question");
         let answer = model.call(request).await.expect("the side model answers");
@@ -636,15 +639,15 @@ impl AgentHook for AsksTheModel {
                 .collect::<Vec<_>>()
                 .join(""),
         );
-        CompletionCallAction::continue_run()
+        HookAction::Continue
     }
 }
 
 #[tokio::test]
 async fn a_hook_binds_a_run_scoped_view_and_dispatches_through_it() {
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let agent = AgentBuilder::new(MockCompletionModel::text("main answer"))
-        .model_route("side", MockCompletionModel::text("side answer"))
+    let agent = AgentBuilder::new(Model::text("main answer"))
+        .model_route("side", Model::text("side answer"))
         .build();
     let key = rig_core::effect::Key::new_unchecked(HandlerKey::from(format!(
         "{}/model:side",
@@ -686,7 +689,7 @@ async fn run_settled_fires_once_before_the_error_on_every_surface() {
     }
 
     let agent = |hook: Settles| {
-        let model = MockCompletionModel::from_turns([MockTurn::error("boom")]);
+        let model = Model::from_turns([MockTurn::error("boom")]);
         AgentBuilder::new(model).add_hook(hook).build()
     };
     // Blocking.
@@ -750,7 +753,7 @@ impl Tool for Boom {
 
 #[tokio::test]
 async fn a_tool_that_panics_fails_its_call_and_the_run_goes_on() {
-    let model = MockCompletionModel::from_turns([
+    let model = Model::from_turns([
         MockTurn::tool_call("tc-1", "boom", json!({})),
         MockTurn::text("recovered"),
     ]);
@@ -832,8 +835,6 @@ fn tagged_call(tool: &str, tag: &str) -> rig_core::message::AssistantContent {
 struct WholeReply(Vec<rig_core::message::AssistantContent>);
 
 impl rig_core::serve::Serve for WholeReply {
-    type Family = rig_core::effect::family::Completion;
-
     fn descriptor(&self) -> rig_core::effect::HandlerDescriptor {
         rig_core::effect::HandlerDescriptor {
             key: rig_core::effect::model_key("whole"),
@@ -915,7 +916,7 @@ async fn run_streamed(
     }
     let response = final_response.expect("a final response");
     let results = response
-        .messages()
+        .messages
         .iter()
         .filter_map(|message| match message {
             rig_core::message::Message::User { content } => Some(content.iter()),

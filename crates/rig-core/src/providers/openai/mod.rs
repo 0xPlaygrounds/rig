@@ -23,10 +23,20 @@
 /// the typed provider-options key.
 pub const PROVIDER_NAME: &str = "openai";
 
+/// OpenAI GPT Live 1 voice model (`gpt-live-1`).
+pub const GPT_LIVE_1: &str = "gpt-live-1";
+
+/// OpenAI GPT Live 1.1 voice model (`gpt-live-1.1`).
+pub const GPT_LIVE_1_1: &str = "gpt-live-1.1";
+
 pub mod completion;
+pub mod decisions;
 pub mod embedding;
 pub mod extension;
+pub mod gpt_live;
+pub mod live_api;
 pub(crate) mod options;
+pub mod realtime;
 pub mod responses_api;
 
 /// The OpenAI wires: the configuration, the chat-completions wire and one
@@ -36,20 +46,20 @@ pub mod wire;
 pub use crate::client::openai::OpenAI;
 pub use wire::{OpenAIConfig, Route};
 
-#[cfg(feature = "audio")]
-#[cfg_attr(docsrs, doc(cfg(feature = "audio")))]
 pub mod audio_generation;
 
-#[cfg(feature = "image")]
-#[cfg_attr(docsrs, doc(cfg(feature = "image")))]
 pub mod image_generation;
-#[cfg(feature = "image")]
 pub use image_generation::*;
 
 pub mod transcription;
 
 pub use completion::*;
 pub use embedding::*;
+
+/// The nonempty string `item` states under `key`, without trimming it.
+fn stated<'a>(item: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    item.get(key)?.as_str().filter(|s| !s.is_empty())
+}
 
 /// Sanitize nested schema definitions, properties, items, and combinators.
 /// Require all properties, supply missing object properties and
@@ -76,7 +86,7 @@ pub(crate) fn sanitize_schema(schema: &mut serde_json::Value) {
 pub(crate) fn sanitize_tool_schema(
     schema: &mut serde_json::Value,
     quirks: &wire::Quirks,
-) -> Result<(), &'static str> {
+) -> Result<(), crate::error::EncodeError> {
     match quirks.strict_schema {
         wire::StrictSchema::OpenAi => {
             sanitize_schema(schema);
@@ -86,22 +96,33 @@ pub(crate) fn sanitize_tool_schema(
     }
 }
 
-/// Return the schema title, or `response_schema` when absent, and a sanitized
-/// schema for either structured-output endpoint.
-pub(crate) fn structured_output_schema(schema: schemars::Schema) -> (String, serde_json::Value) {
-    let name = schema
-        .as_object()
-        .and_then(|object| object.get("title"))
-        .and_then(|title| title.as_str())
-        .unwrap_or("response_schema")
-        .to_string();
-    let mut value = schema.to_value();
-    sanitize_schema(&mut value);
+/// Return the resolved wire name and schema value (sanitized when
+/// `output.sanitize` is `true`, verbatim when `false`) for either
+/// structured-output endpoint.
+pub(crate) fn structured_output_schema(
+    output: &crate::completion::OutputSchema,
+) -> (String, serde_json::Value) {
+    let name = output.resolved_name();
+    let mut value = output.to_value();
+    if output.sanitize {
+        sanitize_schema(&mut value);
+    }
     (name, value)
 }
 
-#[cfg(feature = "audio")]
-pub use audio_generation::{TTS_1, TTS_1_HD};
+/// `format` as the OpenAI live wires name an audio format.
+pub(super) fn encode_audio_format(format: crate::live::AudioFormat) -> serde_json::Value {
+    use crate::live::AudioFormat;
+    match format {
+        AudioFormat::Pcm16 { rate } => {
+            serde_json::json!({"type": "audio/pcm", "rate": rate.get()})
+        }
+        AudioFormat::G711Mu => serde_json::json!({"type": "audio/pcmu"}),
+        AudioFormat::G711A => serde_json::json!({"type": "audio/pcma"}),
+    }
+}
+
+pub use audio_generation::{GPT_4O_MINI_TTS, TTS_1, TTS_1_HD};
 
 pub use transcription::*;
 

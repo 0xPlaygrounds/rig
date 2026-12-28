@@ -21,13 +21,6 @@
 //! let spec = CassetteSpec::new("chat").shape_matched();
 //! assert_eq!(spec.scenario(), "chat");
 //! ```
-#![deny(
-    clippy::expect_used,
-    clippy::unwrap_used,
-    clippy::indexing_slicing,
-    clippy::panic,
-    clippy::unreachable
-)]
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -118,21 +111,17 @@ pub(super) fn shape_key(view: &Value) -> Value {
 }
 
 /// The field names of a multipart view, sorted, or `None` for another view.
-fn multipart_names(view: &Value) -> Option<Vec<String>> {
-    let Value::Object(map) = view else {
-        return None;
-    };
-    let Some(Value::Array(parts)) = map.get("multipart") else {
-        return None;
-    };
+fn multipart_names(view: &Value) -> Option<Vec<&str>> {
+    let map = view.as_object()?;
+    let parts = map.get("multipart")?.as_array()?;
     if map.len() != 1 {
         return None;
     }
-    let names: BTreeSet<String> = parts
+    let names: BTreeSet<&str> = parts
         .iter()
         .map(|part| {
             let disposition = part.get("headers")?.get("content-disposition")?.as_str()?;
-            Some(field_name(disposition).unwrap_or_default().to_owned())
+            Some(field_name(disposition).unwrap_or_default())
         })
         .collect::<Option<_>>()?;
     Some(names.into_iter().collect())
@@ -184,17 +173,13 @@ fn coarse_field(key: &str, value: &Value) -> Value {
 
 /// Every string `name` inside `value`: the tools a content value calls or
 /// answers.
-fn tool_names(value: &Value, names: &mut BTreeSet<String>) {
+fn tool_names<'a>(value: &'a Value, names: &mut BTreeSet<&'a str>) {
     match value {
         Value::Object(map) => {
-            for (key, value) in map {
-                match value {
-                    Value::String(name) if key == "name" => {
-                        names.insert(name.clone());
-                    }
-                    value => tool_names(value, names),
-                }
+            if let Some(Value::String(name)) = map.get("name") {
+                names.insert(name);
             }
+            map.values().for_each(|item| tool_names(item, names));
         }
         Value::Array(items) => items.iter().for_each(|item| tool_names(item, names)),
         _ => {}

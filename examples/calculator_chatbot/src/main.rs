@@ -1,12 +1,8 @@
 use anyhow::Result;
-use rig::integrations::cli_chatbot::ChatBotBuilder;
+use rig::integrations::cli_chatbot::ChatBot;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
-use rig::{
-    embeddings::EmbeddingsBuilder,
-    tool::{Tool, ToolEmbedding, ToolSet},
-    vector_store::in_memory_store::InMemoryVectorStore,
-};
+use rig::tool::ToolEmbedding;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -20,10 +16,6 @@ struct OperationArgs {
 #[derive(Debug, thiserror::Error)]
 #[error("Math error")]
 struct MathError;
-
-#[derive(Debug, thiserror::Error)]
-#[error("Init error")]
-struct InitError;
 
 #[derive(Deserialize, Serialize)]
 struct Add;
@@ -66,13 +58,7 @@ impl Tool for Add {
 }
 
 impl ToolEmbedding for Add {
-    type InitError = InitError;
     type Context = ();
-    type State = ();
-
-    fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
-        Ok(Add)
-    }
 
     fn embedding_docs(&self) -> Vec<String> {
         vec!["Add x and y together".into()]
@@ -122,13 +108,7 @@ impl Tool for Subtract {
 }
 
 impl ToolEmbedding for Subtract {
-    type InitError = InitError;
     type Context = ();
-    type State = ();
-
-    fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
-        Ok(Subtract)
-    }
 
     fn embedding_docs(&self) -> Vec<String> {
         vec!["Subtract y from x (i.e.: x - y)".into()]
@@ -177,12 +157,7 @@ impl Tool for Multiply {
 }
 
 impl ToolEmbedding for Multiply {
-    type InitError = InitError;
     type Context = ();
-    type State = ();
-    fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
-        Ok(Multiply)
-    }
     fn embedding_docs(&self) -> Vec<String> {
         vec!["Compute the product of x and y (i.e.: x * y)".into()]
     }
@@ -227,13 +202,7 @@ impl Tool for Divide {
 }
 
 impl ToolEmbedding for Divide {
-    type InitError = InitError;
     type Context = ();
-    type State = ();
-
-    fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
-        Ok(Divide)
-    }
 
     fn embedding_docs(&self) -> Vec<String> {
         vec!["Compute the Quotient of x and y (i.e.: x / y). Useful for ratios.".into()]
@@ -253,20 +222,13 @@ async fn main() -> Result<(), anyhow::Error> {
     toolset.add_retrieved_tool(Subtract)?;
     toolset.add_retrieved_tool(Multiply)?;
     toolset.add_retrieved_tool(Divide)?;
-    let embedding_model = openai_client
-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
-        .erase();
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(toolset.schemas()?)?
-        .build()
+    let embedding_model = openai_client.embedding(openai::TEXT_EMBEDDING_ADA_002, None);
+    let index = EmbeddingBatch::new(toolset.schemas())?
+        .in_memory_tool_index(embedding_model)
         .await?;
 
-    let vector_store =
-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |tool| tool.name.clone());
-    let index = vector_store.index(embedding_model);
-
     // Create RAG agent with a single context prompt and a dynamic tool source
-    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4))
+    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4O))
         .preamble(
             "You are an assistant here to help the user select which tool is most appropriate to perform arithmetic operations.
             Follow these instructions closely.
@@ -285,10 +247,7 @@ async fn main() -> Result<(), anyhow::Error> {
         .build();
 
     // Create a CLI chatbot from the agent
-    let chatbot = ChatBotBuilder::new()
-        .agent(calculator_rag)
-        .max_turns(2)
-        .build();
+    let chatbot = ChatBot::new(calculator_rag).max_turns(2);
 
     chatbot.run().await?;
 

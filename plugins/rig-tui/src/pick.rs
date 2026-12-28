@@ -1,6 +1,6 @@
 //! Pickers and questions over the transcript.
 
-use std::io;
+use std::collections::{HashMap, VecDeque};
 
 use bevy_ecs::prelude::*;
 use bevy_ecs::system::SystemParam;
@@ -9,10 +9,11 @@ use ratatui::style::Stylize;
 use ratatui::text::{Line, Span};
 use rig_core::conversation::pairing::safe_start;
 use rig_core::conversation::{self, Aside, Author, MessageId, TURN, TurnEnd, TurnRecord};
+use rig_core::json_utils::json_len;
 use rig_core::message::{AssistantContent, Message, ToolResultContent, UserContent};
-use rig_ecs::stage::{Effect, Outcome, Settled, SupersededBy};
+use rig_ecs::stage::{Effect, ForAgent, Outcome, Settled, SupersededBy};
 use rig_harness::ask::Ask;
-use rig_harness::pick::{Chosen, Highlighted, PickPreview, Picker};
+use rig_harness::pick::{Chosen, Highlighted, PickPreview, Picker, TickBox, Ticked};
 use rig_tools::shorten;
 use unicode_width::UnicodeWidthStr;
 
@@ -71,22 +72,30 @@ pub enum ChoiceAction {
     Close,
 }
 
-/// What the user did in the [`Picker`] or [`Ask`] the view shows, on its
-/// entity while shown: the filter or answer typed, the row selected and
-/// what is ticked. The view shows every agent's and plugin's, one at a
-/// time, in the order they came. A new `Picker` on the entity refills the
-/// list and keeps all three (the selected row found again by its command,
-/// else its label). A question superseded by another (`SupersededBy`)
-/// hands them to its successor, by choice id. The item highlighted is
-/// [`Highlighted`] on the entity, and a [`PickPreview`] there is drawn
-/// beside the list.
+/// What the user did in the [`Picker`] or [`Ask`] shown over the transcript,
+/// on its entity while shown: the filter or answer typed, the row selected
+/// and what is ticked. Questions answered in an [`Editor`] do not carry
+/// `PickerInput`; the editor holds them ([`Editor::answering`]). The view
+/// shows every agent's and plugin's, one at a time, in the order they came.
+/// A new `Picker` on the entity refills the list and keeps all three (the
+/// selected row found again by its command, else its label). A question
+/// superseded by another (`SupersededBy`) hands them to its successor, by
+/// choice id. The item highlighted is [`Highlighted`] on the entity, and a
+/// [`PickPreview`] there is drawn beside the list.
 ///
 /// Keys:
 /// - **Tab** ticks the selected row in one that takes several (or the
 ///   choice a typed note goes with). Once anything is ticked, Enter
 ///   answers exactly the ticked rows.
 /// - **Right** and **Left** show and hide a choice's or an item's
-///   [`more`](rig_harness::ask::Choice::more).
+///   [`more`](rig_harness::ask::Choice::more). In a picker with a tree
+///   ([`PickItem::parent`](rig_harness::pick::PickItem::parent)) they open
+///   and close the selected branch instead, and Left on an item goes up to
+///   its branch. Branches start folded; what is typed finds items in folded
+///   ones and shows them under their branch.
+/// - Ticking a branch switches it over its items: one with every item on,
+///   or some (`[~]`), turns off, keeping its items' ticks; one off turns
+///   back on; one on whose items are all off turns each of them on.
 /// - **Shift+Up** and **Shift+Down** scroll a long body; **PageUp** and
 ///   **PageDown** page the list. A picker adds keys with [`ChoiceKeys`].
 /// - A question with initial text or a multi-line answer is answered in
@@ -104,37 +113,20 @@ pub struct PickerInput {
     pub(crate) ticked: Vec<usize>,
     /// The body's first row shown, which drawing keeps within the body.
     pub(crate) scroll: usize,
-    /// For a question answered in the input, what was typed there before,
-    /// which comes back once it is answered.
-    pub(crate) draft: Option<String>,
     /// Whether what the selected choice says beyond its label is shown in
     /// place of the body.
     pub(crate) more: bool,
     /// Whether ticks are in play: an item started ticked, or the user
     /// ticked or unticked one. Enter then answers exactly the ticked.
     pub(crate) touched: bool,
-    /// The item highlighted last, by its command (a choice's id) and its
-    /// label, which a picker filled again selects again.
-    pub(crate) picked: Option<(String, String)>,
-}
-
-impl PickerInput {
-    /// What is typed, which filters the items or answers.
-    pub fn filter(&self) -> &str {
-        &self.filter
-    }
-
-    /// The items ticked, by their position in the list, in a choice of
-    /// several.
-    pub fn ticked(&self) -> &[usize] {
-        &self.ticked
-    }
-
-    /// Whether it is a question answered in the input rather than over the
-    /// transcript.
-    pub fn in_input(&self) -> bool {
-        self.draft.is_some()
-    }
+    /// The item highlighted last, by its position, its command (a choice's
+    /// id) and its label, which a picker filled again selects again.
+    pub(crate) picked: Option<(usize, String, String)>,
+    /// The positions of the branches open, in a picker with a tree.
+    pub(crate) open: Vec<usize>,
+    /// Each item's id and label as listed last, by which a picker filled
+    /// again finds the ticked items and the open branches.
+    pub(crate) listed: Vec<(String, String)>,
 }
 
 /// A picker or a question, as the view lists it.
@@ -150,6 +142,7 @@ pub(crate) struct Listing<'a> {
     /// Whether several items may be ticked.
     pub(crate) multiple: bool,
     pub(crate) selected: usize,
+    pub(crate) open_all: bool,
     /// For a question answered in the input, the text it starts from.
     pub(crate) edit: Option<&'a str>,
     /// Its own keys ([`ChoiceKeys`]).
@@ -171,6 +164,8 @@ pub(crate) struct Item<'a> {
     pub(crate) checked: bool,
     /// What it says beyond its label, shown when the user asks.
     pub(crate) more: Option<&'a str>,
+    /// The position of the branch it sits under, in a picker with a tree.
+    pub(crate) parent: Option<usize>,
 }
 
 impl Item<'_> {
@@ -227,40 +222,153 @@ impl Listing<'_> {
         }
     }
 
-    /// What the selected row says beyond its label, when the user asked
-    /// for it.
-    pub(crate) fn more(&self, choosing: &PickerInput) -> Option<&str> {
-        let rows = self.rows(&choosing.filter);
-        match rows.get(choosing.selected) {
-            Some(Row::Item(index)) if choosing.more => self.items.get(*index)?.more,
-            _ => None,
-        }
+    pub(crate) fn selection(&self, choosing: &PickerInput) -> Option<usize> {
+        self.rows(choosing).get(choosing.selected)?.index()
     }
 
-    /// The rows that `filter` leaves: the items whose label, detail or, as
-    /// [`finds_more`](Self::finds_more) says, more holds every word of it,
-    /// ignoring case, those whose label does first; then, for free text, the
-    /// typed answer.
-    pub(crate) fn rows(&self, filter: &str) -> Vec<Row> {
-        let lower = filter.to_lowercase();
-        let holds = |said: &[Option<&str>]| {
-            let said = said.iter().flatten().copied().collect::<Vec<_>>();
-            let said = said.join("\n").to_lowercase();
-            lower.split_whitespace().all(|word| said.contains(word))
+    pub(crate) fn item(&self, row: &Row) -> Option<(usize, &Item<'_>)> {
+        let index = row.index()?;
+        Some((index, self.items.get(index)?))
+    }
+
+    fn picked(&self, index: usize) -> Option<(usize, String, String)> {
+        let item = self.items.get(index)?;
+        Some((index, item.id.to_owned(), item.label.to_owned()))
+    }
+
+    /// The rows that what `choosing` typed leaves: the items whose label,
+    /// detail or, as [`finds_more`](Self::finds_more) says, more holds every
+    /// word of it, ignoring case, those whose label does first; then, for
+    /// free text, the typed answer. In a tree they keep the list's order:
+    /// with nothing typed, the items whose branches are all open; else
+    /// those found, the branches above them, and what an open branch found
+    /// holds.
+    pub(crate) fn rows(&self, choosing: &PickerInput) -> Vec<Row> {
+        let lower = choosing.filter.to_lowercase();
+        let all = lower.trim().is_empty();
+        let finds = |item: &Item<'_>| self.finds(&lower, item);
+        let mut rows: Vec<Row> = if self.tree() {
+            let shown = self.shown(&choosing.open, (!all).then_some(&finds));
+            (shown.into_iter().enumerate())
+                .filter(|(_, shown)| *shown)
+                .map(|(index, _)| Row::Item(index))
+                .collect()
+        } else if all {
+            (0..self.items.len()).map(Row::Item).collect()
+        } else {
+            let found = (self.items.iter().enumerate()).filter(|(_, item)| finds(item));
+            let (named, beside): (Vec<_>, Vec<_>) =
+                found.partition(|(_, item)| holds(&lower, &[Some(item.label)]));
+            (named.into_iter().chain(beside))
+                .map(|(index, _)| Row::Item(index))
+                .collect()
         };
-        let found = (self.items.iter().enumerate()).filter(|(_, item)| {
-            let more = item.more.filter(|_| self.finds_more);
-            holds(&[Some(item.label), item.detail, more])
-        });
-        let (named, beside): (Vec<_>, Vec<_>) =
-            found.partition(|(_, item)| holds(&[Some(item.label)]));
-        let mut rows: Vec<Row> = (named.into_iter().chain(beside))
-            .map(|(index, _)| Row::Item(index))
-            .collect();
         if self.free_text {
             rows.push(Row::Typed);
         }
         rows
+    }
+
+    /// Whether `lower`, typed in lower case, finds `item`: its label,
+    /// detail or, as [`finds_more`](Self::finds_more) says, more holds
+    /// every word.
+    fn finds(&self, lower: &str, item: &Item<'_>) -> bool {
+        let more = item.more.filter(|_| self.finds_more);
+        holds(lower, &[Some(item.label), item.detail, more])
+    }
+
+    /// The row what `choosing` typed selects: in a tree, the
+    /// first item whose label or, as [`finds_more`](Self::finds_more)
+    /// says, more is what was typed; else the first item whose label holds
+    /// it and no such item under it follows; else the first item found
+    /// with no item found under it. So a search lands on what it names
+    /// rather than on what only mentions it. Without a tree, the first.
+    pub(crate) fn found_row(&self, choosing: &PickerInput) -> usize {
+        if !self.tree() || choosing.filter.trim().is_empty() {
+            return 0;
+        }
+        let lower = choosing.filter.trim().to_lowercase();
+        let rows = self.rows(choosing);
+        let item = |row: &Row| self.item(row);
+        let is = |said: &str| said.to_lowercase() == lower;
+        let named = |item: &Item<'_>| {
+            is(item.label) || item.more.filter(|_| self.finds_more).is_some_and(is)
+        };
+        let labelled = |item: &Item<'_>| holds(&lower, &[Some(item.label)]);
+        let found = |item: &Item<'_>| self.finds(&lower, item);
+        // The first row `matches` takes that no row it takes under it follows.
+        let deepest = |matches: &dyn Fn(&Item<'_>) -> bool| {
+            rows.iter().position(|row| {
+                item(row).is_some_and(|(index, shown)| {
+                    matches(shown)
+                        && !(rows.iter().filter_map(item)).any(|(other, below)| {
+                            matches(below) && self.branches(other).any(|branch| branch == index)
+                        })
+                })
+            })
+        };
+        (rows
+            .iter()
+            .position(|row| item(row).is_some_and(|(_, shown)| named(shown))))
+        .or_else(|| deepest(&labelled))
+        .or_else(|| deepest(&found))
+        .unwrap_or(0)
+    }
+
+    /// Whether it has a tree: an item sits under another.
+    pub(crate) fn tree(&self) -> bool {
+        self.items.iter().any(|item| item.parent.is_some())
+    }
+
+    /// Which items a tree shows with the branches `open`: with nothing
+    /// typed, those whose branches are all open; else those `finds` finds,
+    /// the branches above them, and those under an open branch found
+    /// through open branches.
+    fn shown(&self, open: &[usize], finds: Option<&dyn Fn(&Item<'_>) -> bool>) -> Vec<bool> {
+        // A parent always precedes its children. Propagate through open
+        // branches before revealing ancestors so siblings stay hidden.
+        let mut shown = Vec::with_capacity(self.items.len());
+        for (index, item) in self.items.iter().enumerate() {
+            let inherited = self.parent(index).map_or(finds.is_none(), |parent| {
+                shown.get(parent) == Some(&true) && open.contains(&parent)
+            });
+            shown.push(inherited || finds.is_some_and(|finds| finds(item)));
+        }
+        if finds.is_none() {
+            return shown;
+        }
+        for index in (0..self.items.len()).rev() {
+            if shown.get(index) == Some(&true)
+                && let Some(parent) = self.parent(index)
+                && let Some(above) = shown.get_mut(parent)
+            {
+                *above = true;
+            }
+        }
+        shown
+    }
+
+    /// The branch the item at `index` sits under, when it is listed before
+    /// it.
+    pub(crate) fn parent(&self, index: usize) -> Option<usize> {
+        let parent = self.items.get(index)?.parent?;
+        (parent < index).then_some(parent)
+    }
+
+    /// The branches above the item at `index`, nearest first.
+    pub(crate) fn branches(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.parent(index), |branch| self.parent(*branch))
+    }
+
+    /// Whether the item at `index` is a branch: another sits under it.
+    pub(crate) fn is_branch(&self, index: usize) -> bool {
+        (0..self.items.len()).any(|other| self.parent(other) == Some(index))
+    }
+
+    /// How the item at `index` shows with `ticked`.
+    pub(crate) fn tick(&self, index: usize, ticked: &[usize]) -> TickBox {
+        let parents: Vec<_> = self.items.iter().map(|item| item.parent).collect();
+        TickBox::of(&parents, index, ticked)
     }
 }
 
@@ -273,15 +381,34 @@ pub(crate) enum Row {
     Typed,
 }
 
+impl Row {
+    fn index(&self) -> Option<usize> {
+        match *self {
+            Self::Item(index) => Some(index),
+            Self::Typed => None,
+        }
+    }
+}
+
 /// The pickers and open questions the view can show.
 #[derive(SystemParam)]
 pub(crate) struct Choices<'w, 's> {
     pickers: Query<'w, 's, &'static Picker>,
     asks: Query<'w, 's, &'static Ask, (Without<Outcome>, Without<Settled>, Without<SupersededBy>)>,
     keys: Query<'w, 's, &'static ChoiceKeys>,
+    agents: Query<'w, 's, &'static ForAgent>,
 }
 
 impl Choices<'_, '_> {
+    /// Whether the open question `ask`, answered in the input, is one a
+    /// line sent to `agent` waits for: a question about it that takes
+    /// text, one first shown beside the work too.
+    pub(crate) fn takes_line_of(&self, ask: Entity, agent: Option<Entity>) -> bool {
+        let about = self.agents.get(ask).ok().map(|about| about.0);
+        let takes = |ask: &Ask| ask.free_text;
+        agent.is_some() && about == agent && self.asks.get(ask).is_ok_and(takes)
+    }
+
     /// How `entity` is shown, while it is an open picker or question.
     pub(crate) fn shown(&self, entity: Entity) -> Option<Listing<'_>> {
         let keys = self.keys.get(entity).map_or(&[][..], |keys| &keys.0);
@@ -298,6 +425,7 @@ impl Choices<'_, '_> {
                         detail: item.detail.as_deref(),
                         checked: item.checked,
                         more: item.more.as_deref().or(item.detail.as_deref()),
+                        parent: item.parent,
                     })
                     .collect(),
                 free_text: picker.free_text,
@@ -305,6 +433,7 @@ impl Choices<'_, '_> {
                 ticks: picker.multiple,
                 multiple: picker.multiple,
                 selected: picker.selected,
+                open_all: picker.open_all,
                 edit: None,
                 keys,
                 finds_more: true,
@@ -328,6 +457,7 @@ fn listing<'a>(ask: &'a Ask, keys: &'a [(KeyCode, ChoiceAction)]) -> Listing<'a>
                 detail: None,
                 checked: choice.checked,
                 more: choice.more.as_deref(),
+                parent: None,
             })
             .collect(),
         free_text: ask.free_text,
@@ -336,12 +466,12 @@ fn listing<'a>(ask: &'a Ask, keys: &'a [(KeyCode, ChoiceAction)]) -> Listing<'a>
         ticks: ask.multiple || (ask.free_text && !ask.choices.is_empty()),
         multiple: ask.multiple,
         selected: 0,
+        open_all: false,
         // One beside the work is answered in the input once the user
-        // chooses to type the answer.
-        edit: ask
-            .initial
-            .as_deref()
-            .or((ask.multiline || ask.inline).then_some("")),
+        // chooses to type the answer, which one of choices only never takes.
+        edit: (ask.initial.as_deref())
+            .or((ask.multiline || ask.inline).then_some(""))
+            .filter(|_| ask.free_text),
         keys,
         finds_more: false,
     }
@@ -360,8 +490,8 @@ fn carried(choosing: PickerInput, old: &Ask, new: &Ask) -> PickerInput {
         false => new.multiple && choice.checked,
     });
     let (old_rows, new_rows) = (
-        listing(old, &[]).rows(&choosing.filter),
-        listing(new, &[]).rows(&choosing.filter),
+        listing(old, &[]).rows(&choosing),
+        listing(new, &[]).rows(&choosing),
     );
     let row = match old_rows.get(choosing.selected) {
         Some(Row::Item(index)) => id_at(index)
@@ -370,16 +500,14 @@ fn carried(choosing: PickerInput, old: &Ask, new: &Ask) -> PickerInput {
         other => other.copied(),
     };
     let selected = row.and_then(|row| new_rows.iter().position(|known| *known == row));
+    let ticked: Vec<usize> = ticked.map(|(index, _)| index).collect();
     PickerInput {
-        ticked: ticked.map(|(index, _)| index).collect(),
+        touched: choosing.touched || !ticked.is_empty(),
+        ticked,
         selected: selected.unwrap_or_default(),
         ..choosing
     }
 }
-
-/// The pickers and questions shown, with what the user did in them: one at
-/// most.
-pub(crate) type Showing<'w, 's> = Query<'w, 's, (Entity, &'static mut PickerInput)>;
 
 /// Keeps the queue of pickers and questions in the order they came, and
 /// the first one shown: a new one waits, one closed or answered elsewhere
@@ -388,83 +516,118 @@ pub(crate) type Showing<'w, 's> = Query<'w, 's, (Entity, &'static mut PickerInpu
 /// the work waits in its own list.
 pub(crate) fn queue_choices(
     mut view: ResMut<TuiView>,
-    mut input: Query<&mut Editor, With<MainEditor>>,
+    mut editors: Query<(&mut Editor, Has<MainEditor>)>,
     (pickers, filled): (Query<Entity, Added<Picker>>, Query<(), Changed<Picker>>),
-    asks: Query<(Entity, &Effect, &Ask), Added<Ask>>,
+    asks: Query<
+        (Entity, &Effect, Ref<Ask>),
+        (Without<Outcome>, Without<Settled>, Without<SupersededBy>),
+    >,
+    positions: Option<Res<crate::AgentPositions>>,
+    selected: Res<rig_harness::main_agent::ShownAgent>,
+    parents: Query<&rig_ecs::agent::SpawnedBy>,
     (superseded, every_ask): (Query<(&Ask, &SupersededBy)>, Query<&Ask>),
-    mut showing: Showing,
+    mut showing: Query<(Entity, &mut PickerInput)>,
     choices: Choices,
     mut commands: Commands,
 ) {
-    // A question taken away while in the input, never closed, takes its
-    // answer with it and gives back the draft, as one refused does.
-    if showing.iter().all(|(_, shown)| shown.draft.is_none())
-        && let Ok(mut main) = input.single_mut()
-        && main.answering()
-    {
-        main.drop_question();
-    }
     let state = view.bypass_change_detection();
     // A changed question takes its place in the queue, and in front.
     let successor = |entity: &Entity| superseded.get(*entity).ok().map(|(_, by)| by.0);
     for slot in state.queue.iter_mut().chain(state.inline.iter_mut()) {
         *slot = successor(slot).unwrap_or(*slot);
     }
-    let mut seen = Vec::new();
-    state.queue.retain(|entity| {
-        let first = !seen.contains(entity);
-        seen.push(*entity);
-        first
-    });
-    let mut before = None;
-    for (entity, shown) in &showing {
-        before = Some(entity);
-        let old = superseded.get(entity).ok();
-        let new = old.and_then(|(_, by)| Some((by.0, every_ask.get(by.0).ok()?)));
-        if let (Some((old, _)), Some((next, new))) = (old, new)
-            && choices.shown(next).is_some()
-        {
-            commands
-                .entity(entity)
-                .try_remove::<(PickerInput, Highlighted)>();
-            commands
-                .entity(next)
-                .try_insert(carried(shown.clone(), old, new));
-            before = Some(next);
-        }
+    if state.queue.len() > 1 {
+        let mut seen = std::collections::HashSet::new();
+        state.queue.retain(|entity| seen.insert(*entity));
     }
     let inline_before = state.inline.clone();
-    let mut asked: Vec<(Entity, &Effect, &Ask)> = asks.iter().collect();
+    // A background Ask stays open without taking the keyboard. Reconsider it
+    // when its workspace comes to the front, even if it was added earlier.
+    let root = |agent| parents.iter_ancestors(agent).last().unwrap_or(agent);
+    let workspace = positions.and_then(|_| selected.0.map(root));
+    let visible = |entity| match (workspace, choices.agents.get(entity)) {
+        (Some(current), Ok(owner)) => root(owner.0) == current,
+        _ => true,
+    };
+    let mut asked: Vec<_> = asks
+        .iter()
+        .filter(|(entity, _, ask)| {
+            (ask.is_added() || (workspace.is_some() && selected.is_changed())) && visible(*entity)
+        })
+        .collect();
     asked.sort_by_key(|(_, effect, _)| effect.id());
-    let open = |entity: &Entity| choices.shown(*entity).is_some();
+    let open = |entity: &Entity| {
+        choices.pickers.contains(*entity) || (choices.asks.contains(*entity) && visible(*entity))
+    };
     state.queue.retain(open);
     state.inline.retain(open);
-    let (inline, asked): (Vec<_>, Vec<_>) = asked.into_iter().partition(|(.., ask)| ask.inline);
-    for (entity, ..) in inline {
-        if !state.inline.contains(&entity) && open(&entity) {
-            state.inline.push(entity);
-        }
-    }
-    for entity in pickers.iter().chain(asked.into_iter().map(|(ask, ..)| ask)) {
-        if !state.queue.contains(&entity) && open(&entity) {
-            state.queue.push(entity);
+    let added = asked
+        .into_iter()
+        .map(|(entity, _, ask)| (entity, ask.inline));
+    for (entity, inline) in pickers.iter().map(|entity| (entity, false)).chain(added) {
+        let queue = if inline {
+            &mut state.inline
+        } else {
+            &mut state.queue
+        };
+        if !queue.contains(&entity) && open(&entity) {
+            queue.push(entity);
         }
     }
     if state.inline != inline_before {
         view.set_changed();
     }
     let front = view.queue.first().copied();
+    let mut before = None;
+    for (entity, shown) in &showing {
+        before = Some(entity);
+        if let Ok((old, by)) = superseded.get(entity)
+            && Some(by.0) == front
+            && let Ok(new) = every_ask.get(by.0)
+            && choices
+                .shown(by.0)
+                .is_some_and(|listed| listed.edit.is_none())
+        {
+            take_down(entity, &mut commands);
+            commands
+                .entity(by.0)
+                .try_insert(carried(shown.clone(), old, new));
+            before = Some(by.0);
+        }
+    }
+    for (mut editor, _) in &mut editors {
+        let Some(entity) = editor.answering() else {
+            continue;
+        };
+        before = Some(entity);
+        if let Ok((_, by)) = superseded.get(entity)
+            && Some(by.0) == front
+            && choices
+                .shown(by.0)
+                .is_some_and(|listed| listed.edit.is_some())
+        {
+            editor.answer_instead(by.0);
+            before = Some(by.0);
+        }
+    }
     if front == before {
-        let refilled = front.filter(|front| filled.contains(*front));
-        let shown = refilled.and_then(|front| Some((showing.get_mut(front).ok()?, front)));
-        if let Some(((_, mut state), front)) = shown
+        if let Some(front) = front.filter(|front| filled.contains(*front))
+            && let Ok((_, mut state)) = showing.get_mut(front)
             && let Some(listing) = choices.shown(front)
         {
             refill(&mut state, &listing);
         }
         return;
     }
-    let mut main = input.single_mut().ok();
+    // No editor keeps the answer to one taken down, a panel's neither.
+    for (mut editor, _) in &mut editors {
+        if editor.answering().is_some() {
+            editor.drop_question();
+        }
+    }
+    let mut main = editors
+        .iter_mut()
+        .find_map(|(editor, main)| main.then_some(editor));
     let mut none = Editor::default();
     let input = main.as_deref_mut().unwrap_or(&mut none);
     show_first(&view, &choices, (&showing, input), &mut commands);
@@ -478,26 +641,77 @@ pub(crate) fn queue_choices(
 pub struct ChoiceSystems;
 
 /// Selects again, in `shown` filled again, the item `state` had selected,
-/// by its command, else its label, among the rows what is typed leaves;
-/// else the row it was on, as far as there are rows.
+/// at its place with its command and label, else by its command, else by
+/// its label, among the rows what is typed leaves; else the row it was on,
+/// as far as there are rows. The ticked items and the open branches are
+/// found again as [`moved`] finds them; one gone is dropped.
 fn refill(state: &mut PickerInput, shown: &Listing<'_>) {
-    let rows = shown.rows(&state.filter);
-    let item = |row: &Row| match row {
-        Row::Item(index) => shown.items.get(*index),
-        Row::Typed => None,
-    };
-    let picked = state.picked.as_ref();
-    let by = |same: &dyn Fn(&Item<'_>, &(String, String)) -> bool| {
-        picked.and_then(|picked| {
+    let was = std::mem::replace(&mut state.listed, listed(shown));
+    let moved = moved(&was, &state.listed);
+    for marked in [&mut state.open, &mut state.ticked] {
+        let now = |index: &usize| moved.get(*index).copied().flatten();
+        *marked = marked.iter().filter_map(now).collect();
+        marked.sort_unstable();
+        marked.dedup();
+    }
+    let rows = shown.rows(state);
+    let found = state.picked.as_ref().and_then(|(at, id, label)| {
+        let find = |matches: &dyn Fn(usize, &Item<'_>) -> bool| {
             rows.iter()
-                .position(|row| item(row).is_some_and(|item| same(item, picked)))
-        })
-    };
-    let found = by(&|item, (id, _)| !id.is_empty() && item.id == id)
-        .or_else(|| by(&|item, (_, label)| item.label == label));
+                .position(|row| shown.item(row).is_some_and(|(i, item)| matches(i, item)))
+        };
+        find(&|i, item| i == *at && item.id == id && item.label == label)
+            .or_else(|| find(&|_, item| !id.is_empty() && item.id == id))
+            .or_else(|| find(&|_, item| item.label == label))
+    });
     let selected = found.unwrap_or(state.selected);
     state.selected = selected.min(rows.len().saturating_sub(1));
-    state.ticked.retain(|index| *index < shown.items.len());
+}
+
+/// Each item's id and label, as [`PickerInput::listed`] notes them.
+fn listed(shown: &Listing<'_>) -> Vec<(String, String)> {
+    let named = |item: &Item<'_>| (item.id.to_owned(), item.label.to_owned());
+    shown.items.iter().map(named).collect()
+}
+
+/// Where each item of `was` is in `now`, both as ids and labels, each item
+/// of `now` being at most one of `was`: among those with its id and label,
+/// in their order; else, when it has an id, among those left with that id,
+/// its label changed. A label never stands for an id.
+fn moved(was: &[(String, String)], now: &[(String, String)]) -> Vec<Option<usize>> {
+    let mut alike: HashMap<(&str, &str), VecDeque<usize>> = HashMap::new();
+    for (index, (id, label)) in now.iter().enumerate() {
+        let alike = alike.entry((id.as_str(), label.as_str()));
+        alike.or_default().push_back(index);
+    }
+    let mut moved: Vec<_> = was
+        .iter()
+        .map(|(id, label)| alike.get_mut(&(id.as_str(), label.as_str()))?.pop_front())
+        .collect();
+    if moved.iter().all(Option::is_some) {
+        return moved;
+    }
+    let mut left: Vec<usize> = alike.into_values().flatten().collect();
+    left.sort_unstable();
+    let mut renamed: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for index in left {
+        if let Some((id, _)) = now.get(index).filter(|(id, _)| !id.is_empty()) {
+            renamed.entry(id.as_str()).or_default().push_back(index);
+        }
+    }
+    for ((id, _), to) in was.iter().zip(&mut moved) {
+        if to.is_none() {
+            *to = renamed.get_mut(id.as_str()).and_then(VecDeque::pop_front);
+        }
+    }
+    moved
+}
+
+/// Takes down the picker or question `shown`, closed.
+pub(crate) fn take_down(shown: Entity, commands: &mut Commands) {
+    commands
+        .entity(shown)
+        .try_remove::<(PickerInput, Highlighted, Ticked)>();
 }
 
 /// Shows the first of the queue still open, from the start, in place of
@@ -506,69 +720,82 @@ fn refill(state: &mut PickerInput, shown: &Listing<'_>) {
 pub(crate) fn show_first(
     view: &TuiView,
     choices: &Choices,
-    (showing, input): (&Showing, &mut Editor),
+    (showing, input): (&Query<(Entity, &mut PickerInput)>, &mut Editor),
     commands: &mut Commands,
 ) {
-    for (entity, shown) in showing {
-        if let Some(draft) = &shown.draft {
-            input.take_answer();
-            input.set(draft.clone());
-        }
-        commands
-            .entity(entity)
-            .try_remove::<(PickerInput, Highlighted)>();
+    for (entity, _) in showing {
+        take_down(entity, commands);
     }
-    let first = view.queue.iter().find_map(|&entity| {
-        let shown = choices.shown(entity)?;
-        let draft = shown.edit.map(|initial| input.answer(initial));
-        let items = shown.items.iter().enumerate();
-        let ticked: Vec<usize> = items
-            .filter(|(_, item)| shown.multiple && item.checked)
-            .map(|(index, _)| index)
-            .collect();
-        let selected = shown.selected.min(shown.items.len().saturating_sub(1));
-        // Noted at once, so a picker filled again before its first frame
-        // finds the item it opened on, not the row at that index.
-        let item = shown.items.get(selected).filter(|_| draft.is_none());
-        let picked = item.map(|item| (item.id.to_owned(), item.label.to_owned()));
-        let state = PickerInput {
-            filter: String::new(),
-            selected,
-            touched: !ticked.is_empty(),
-            ticked,
-            scroll: 0,
-            draft,
-            more: false,
-            picked,
-        };
-        Some((entity, state))
-    });
-    if let Some((entity, state)) = first {
-        commands.entity(entity).try_insert(state);
+    input.drop_question();
+    let Some((entity, shown)) = view
+        .queue
+        .iter()
+        .find_map(|&entity| Some((entity, choices.shown(entity)?)))
+    else {
+        return;
+    };
+    if let Some(initial) = shown.edit {
+        input.answer(entity, initial);
+        return;
     }
+    let items = shown.items.iter().enumerate();
+    let ticked: Vec<usize> = items
+        .filter(|(_, item)| shown.multiple && item.checked)
+        .map(|(index, _)| index)
+        .collect();
+    let selected = shown.selected.min(shown.items.len().saturating_sub(1));
+    // Noted at once, so a picker filled again before its first frame
+    // finds the item it opened on, not the row at that index.
+    let mut state = PickerInput {
+        selected,
+        touched: !ticked.is_empty(),
+        ticked,
+        picked: shown.picked(selected),
+        // The branches above the item selected at first are open.
+        open: if shown.open_all {
+            (0..shown.items.len())
+                .filter(|&index| shown.is_branch(index))
+                .collect()
+        } else {
+            shown.branches(selected).collect()
+        },
+        listed: listed(&shown),
+        ..Default::default()
+    };
+    let rows = shown.rows(&state);
+    if let Some(row) = rows.iter().position(|row| *row == Row::Item(selected)) {
+        state.selected = row;
+    }
+    commands.entity(entity).try_insert(state);
 }
 
 /// Keeps [`Highlighted`] on the picker or question shown over the
 /// transcript at the item its selected row is, and none on a typed answer,
-/// and notes that item for a picker filled again, unless it was filled
-/// since: its selection is found again first.
+/// and [`Ticked`] at its ticks in one of several; and notes that item for a
+/// picker filled again, unless it was filled since: its selection is found
+/// again first.
 pub(crate) fn mark_highlighted(
-    mut showing: Query<(Entity, &mut PickerInput, Option<&Highlighted>)>,
+    mut showing: Query<(
+        Entity,
+        &mut PickerInput,
+        Option<&Highlighted>,
+        Option<&Ticked>,
+    )>,
     filled: Query<(), Changed<Picker>>,
     choices: Choices,
     mut commands: Commands,
 ) {
-    for (entity, mut state, highlighted) in &mut showing {
-        let Some(shown) = choices.shown(entity).filter(|_| state.draft.is_none()) else {
+    for (entity, mut state, highlighted, ticked) in &mut showing {
+        let Some(shown) = choices.shown(entity) else {
             continue;
         };
-        let rows = shown.rows(&state.filter);
-        let index = match rows.get(state.selected) {
-            Some(Row::Item(index)) => Some(*index),
-            _ => None,
-        };
-        let item = index.and_then(|index| shown.items.get(index));
-        let picked = item.map(|item| (item.id.to_owned(), item.label.to_owned()));
+        if shown.multiple && ticked.is_none_or(|ticked| ticked.0 != state.ticked) {
+            commands
+                .entity(entity)
+                .try_insert(Ticked(state.ticked.clone()));
+        }
+        let index = shown.selection(&state);
+        let picked = index.and_then(|index| shown.picked(index));
         if state.picked != picked && !filled.contains(entity) {
             state.bypass_change_detection().picked = picked;
         }
@@ -592,93 +819,116 @@ pub(crate) fn choice_key(
     shown: &Listing<'_>,
 ) -> Option<Option<Chosen>> {
     let control = key.modifiers.contains(KeyModifiers::CONTROL);
-    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let alt = key
+        .modifiers
+        .intersects(KeyModifiers::ALT | KeyModifiers::SUPER);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-    let rows = shown.rows(&choosing.filter);
+    let rows = shown.rows(choosing);
     let last = rows.len().saturating_sub(1);
     let typing =
         !choosing.filter.is_empty() || matches!(rows.get(choosing.selected), Some(Row::Typed));
     let bound = shown.keys.iter().find(|(code, _)| {
         *code == key.code && !control && !alt && !(typing && matches!(code, KeyCode::Char(_)))
     });
-    if let Some((_, action)) = bound {
-        return choice_action(*action, choosing, shown, &rows);
-    }
-    match key.code {
-        KeyCode::Up if shift => choosing.scroll = choosing.scroll.saturating_sub(1),
-        KeyCode::Down if shift => choosing.scroll = choosing.scroll.saturating_add(1),
-        KeyCode::Esc => return Some(None),
-        KeyCode::Char('c') if control => return Some(None),
-        KeyCode::Char(_) if control || key.modifiers.contains(KeyModifiers::ALT) => {}
-        KeyCode::Char(character) => {
-            choosing.filter.push(character);
-            choosing.selected = 0;
+    match bound.map(|(_, action)| *action) {
+        Some(ChoiceAction::Tick) if shown.ticks => {
+            tick(choosing, shown, &rows);
         }
-        KeyCode::Backspace => {
-            choosing.filter.pop();
-            choosing.selected = 0;
-        }
-        KeyCode::Up => choosing.selected = choosing.selected.saturating_sub(1),
-        KeyCode::Down => choosing.selected = (choosing.selected + 1).min(last),
-        KeyCode::PageUp => choosing.selected = choosing.selected.saturating_sub(PAGE),
-        KeyCode::PageDown => choosing.selected = (choosing.selected + PAGE).min(last),
-        KeyCode::Right => choosing.more = true,
-        KeyCode::Left => choosing.more = false,
-        KeyCode::Tab if shown.ticks => {
-            if tick(choosing, shown, &rows) {
-                choosing.selected = (choosing.selected + 1).min(last);
-            }
-        }
-        KeyCode::Enter => return answer(choosing, shown, &rows),
-        _ => {}
-    }
-    None
-}
-
-/// Does `action` in the shown choice; returns what closes it, as
-/// [`choice_key`] does.
-fn choice_action(
-    action: ChoiceAction,
-    choosing: &mut PickerInput,
-    shown: &Listing<'_>,
-    rows: &[Row],
-) -> Option<Option<Chosen>> {
-    match action {
-        ChoiceAction::Tick if shown.ticks => {
-            tick(choosing, shown, rows);
-        }
-        ChoiceAction::TickAll if shown.multiple => {
-            let items = rows.iter().filter_map(|row| match row {
-                Row::Item(index) => Some(*index),
-                Row::Typed => None,
-            });
-            choosing.ticked = items.collect();
+        Some(ChoiceAction::TickAll) if shown.multiple => {
+            choosing.ticked = rows.iter().filter_map(Row::index).collect();
             choosing.ticked.sort_unstable();
             choosing.touched = true;
         }
-        ChoiceAction::TickNone if shown.ticks => {
+        Some(ChoiceAction::TickNone) if shown.ticks => {
             choosing.ticked.clear();
             choosing.touched = true;
         }
-        ChoiceAction::More => choosing.more = !choosing.more,
-        ChoiceAction::Answer => return answer(choosing, shown, rows),
-        ChoiceAction::Close => return Some(None),
-        ChoiceAction::Tick | ChoiceAction::TickAll | ChoiceAction::TickNone => {}
+        Some(ChoiceAction::More) => choosing.more = !choosing.more,
+        Some(ChoiceAction::Answer) => return answer(choosing, shown, &rows),
+        Some(ChoiceAction::Close) => return Some(None),
+        Some(_) => {}
+        None => match key.code {
+            KeyCode::Up if shift => choosing.scroll = choosing.scroll.saturating_sub(1),
+            KeyCode::Down if shift => choosing.scroll = choosing.scroll.saturating_add(1),
+            KeyCode::Esc => return Some(None),
+            KeyCode::Char('c') if control => return Some(None),
+            KeyCode::Char(_) if control || alt => {}
+            KeyCode::Char(_) | KeyCode::Backspace => {
+                if let KeyCode::Char(c) = key.code {
+                    choosing.filter.push(c);
+                } else {
+                    choosing.filter.pop();
+                }
+                choosing.selected = shown.found_row(choosing);
+            }
+            KeyCode::Up => choosing.selected = choosing.selected.saturating_sub(1),
+            KeyCode::Down => choosing.selected = (choosing.selected + 1).min(last),
+            KeyCode::PageUp => choosing.selected = choosing.selected.saturating_sub(PAGE),
+            KeyCode::PageDown => choosing.selected = (choosing.selected + PAGE).min(last),
+            KeyCode::Right if shown.tree() => unfold(choosing, shown, &rows, true),
+            KeyCode::Left if shown.tree() => unfold(choosing, shown, &rows, false),
+            KeyCode::Right => choosing.more = true,
+            KeyCode::Left => choosing.more = false,
+            KeyCode::Tab if shown.ticks => {
+                if tick(choosing, shown, &rows) {
+                    choosing.selected = (choosing.selected + 1).min(last);
+                }
+            }
+            KeyCode::Enter => return answer(choosing, shown, &rows),
+            _ => {}
+        },
     }
     None
 }
 
-/// Ticks or unticks the selected item; whether one is selected.
+/// In a tree, opens the selected branch or goes to its first item
+/// (`open`), else closes it or goes up to the selected item's branch.
+fn unfold(choosing: &mut PickerInput, shown: &Listing<'_>, rows: &[Row], open: bool) {
+    let Some(&Row::Item(index)) = rows.get(choosing.selected) else {
+        return;
+    };
+    match (open, shown.is_branch(index), choosing.open.contains(&index)) {
+        (true, true, false) => choosing.open.push(index),
+        (true, true, true) => choosing.selected = (choosing.selected + 1).min(rows.len() - 1),
+        (false, true, true) => choosing.open.retain(|branch| *branch != index),
+        (false, _, _) => {
+            if let Some(parent) = shown.parent(index)
+                && let Some(at) = rows.iter().position(|row| *row == Row::Item(parent))
+            {
+                choosing.selected = at;
+            }
+        }
+        (true, false, _) => {}
+    }
+}
+
+/// Ticks or unticks the selected item, switching a branch over its items
+/// as [`PickerInput`] says; whether one is selected.
 fn tick(choosing: &mut PickerInput, shown: &Listing<'_>, rows: &[Row]) -> bool {
     let Some(Row::Item(index)) = rows.get(choosing.selected) else {
         return false;
     };
-    match choosing.ticked.binary_search(index) {
-        Ok(at) => {
-            choosing.ticked.remove(at);
+    if shown.multiple && shown.is_branch(*index) {
+        let on = choosing.ticked.contains(index);
+        match shown.tick(*index, &choosing.ticked) {
+            TickBox::On | TickBox::Mixed => choosing.ticked.retain(|ticked| ticked != index),
+            TickBox::Off if !on => choosing.ticked.push(*index),
+            TickBox::Off => {
+                let under = (0..shown.items.len())
+                    .filter(|item| shown.branches(*item).any(|branch| branch == *index));
+                choosing.ticked.extend(under);
+            }
         }
-        Err(_) if !shown.multiple => choosing.ticked = vec![*index],
-        Err(at) => choosing.ticked.insert(at, *index),
+        choosing.ticked.sort_unstable();
+        choosing.ticked.dedup();
+    } else {
+        match choosing.ticked.binary_search(index) {
+            Ok(at) => {
+                choosing.ticked.remove(at);
+            }
+            Err(_) if !shown.multiple => choosing.ticked = vec![*index],
+            Err(at) => choosing.ticked.insert(at, *index),
+        }
     }
     choosing.touched = true;
     true
@@ -701,6 +951,13 @@ fn answer(choosing: &PickerInput, shown: &Listing<'_>, rows: &[Row]) -> Option<O
     }
 }
 
+/// Whether `said`, joined and in lower case, holds every word of `lower`.
+fn holds(lower: &str, said: &[Option<&str>]) -> bool {
+    let joined: String = said.iter().flatten().flat_map(|s| [s, "\n"]).collect();
+    let joined = joined.to_lowercase();
+    lower.split_whitespace().all(|word| joined.contains(word))
+}
+
 /// Marks the transcript pane that draws a picker's conversation preview.
 #[derive(Component)]
 pub(crate) struct PreviewPane;
@@ -710,26 +967,24 @@ pub(crate) struct PreviewPane;
 /// its keys, scrolled to its entry, and none once the picker is closed or
 /// previews something else.
 pub(crate) fn follow_previews(
-    showing: Query<(Entity, &PickerInput, Ref<PickPreview>)>,
+    showing: Query<(Entity, Ref<PickPreview>), With<PickerInput>>,
     panes: Query<(Entity, &ChildOf), With<PreviewPane>>,
     mut commands: Commands,
 ) {
-    let previewing = |picker: Entity| {
-        let shown = showing.get(picker).ok();
-        let shown = shown.filter(|(_, state, _)| !state.in_input());
-        shown.filter(|(.., preview)| matches!(**preview, PickPreview::Conversation { .. }))
-    };
     for (pane, of) in &panes {
-        if previewing(of.parent()).is_none() {
+        if !showing
+            .get(of.parent())
+            .is_ok_and(|(_, preview)| matches!(*preview, PickPreview::Conversation { .. }))
+        {
             commands.entity(pane).despawn();
         }
     }
-    for (picker, _, preview) in &showing {
+    for (picker, preview) in &showing {
         let PickPreview::Conversation { conversation, at } = &*preview else {
             continue;
         };
         let pane = panes.iter().find(|(_, of)| of.parent() == picker);
-        if previewing(picker).is_none() || pane.is_some() && !preview.is_changed() {
+        if pane.is_some() && !preview.is_changed() {
             continue;
         }
         let source = TranscriptSource::Value(window(conversation, *at));
@@ -816,7 +1071,7 @@ fn window(
         if aside.kind == TURN {
             continue;
         }
-        match TranscriptSlot::of_aside(aside, conversation) {
+        match TranscriptSlot::of_aside(aside, conversation, None) {
             TranscriptSlot::Top if start == 0 => {}
             TranscriptSlot::After(index) if index.saturating_add(1) == start => {
                 let top = Aside {
@@ -850,7 +1105,7 @@ fn drawn_size(message: &Message) -> usize {
                     .iter()
                     .map(|part| match part {
                         ToolResultContent::Text(text) => text.text.len(),
-                        ToolResultContent::Json { value } => json_size(value),
+                        ToolResultContent::Json { value } => json_len(value),
                         _ => 0,
                     })
                     .sum(),
@@ -863,27 +1118,11 @@ fn drawn_size(message: &Message) -> usize {
             .map(|item| match item {
                 AssistantContent::Text(text) => text.text.len(),
                 AssistantContent::Reasoning(reasoning) => reasoning.text.len(),
-                AssistantContent::ToolCall(call) => json_size(&call.function.arguments),
+                AssistantContent::ToolCall(call) => json_len(&call.function.arguments),
                 _ => 0,
             })
             .sum(),
     }
-}
-
-/// How many bytes `value` takes as JSON, counted without writing it.
-fn json_size(value: &impl serde::Serialize) -> usize {
-    struct Count(usize);
-    impl io::Write for Count {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.0 += bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut count = Count(0);
-    serde_json::to_writer(&mut count, value).map_or(0, |()| count.0)
 }
 
 /// The strip that shows the question asked beside the work, if any

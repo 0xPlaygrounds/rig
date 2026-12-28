@@ -57,19 +57,20 @@ pub enum VectorStoreError {
     #[error("Json error: {0}")]
     JsonError(#[from] serde_json::Error),
 
-    #[cfg(not(target_family = "wasm"))]
     /// Backend-specific datastore error.
     #[error("Datastore error: {0}")]
-    DatastoreError(#[from] Box<dyn std::error::Error + Send + Sync + 'static>),
+    DatastoreError(
+        #[cfg(not(target_family = "wasm"))]
+        #[from]
+        Box<dyn std::error::Error + Send + Sync>,
+        #[cfg(target_family = "wasm")]
+        #[from]
+        Box<dyn std::error::Error>,
+    ),
 
     /// Filter construction or translation failed.
     #[error("Filter error: {0}")]
     FilterError(#[from] FilterError),
-
-    #[cfg(target_family = "wasm")]
-    /// Backend-specific datastore error.
-    #[error("Datastore error: {0}")]
-    DatastoreError(#[from] Box<dyn std::error::Error + 'static>),
 
     /// A document was missing an ID required by the backend.
     #[error("Missing Id: {0}")]
@@ -104,14 +105,9 @@ impl VectorStoreError {
     ///
     /// Handles the wasm/non-wasm trait-bound split in one place; use as
     /// `.map_err(VectorStoreError::datastore)`.
-    #[cfg(not(target_family = "wasm"))]
-    pub fn datastore(e: impl std::error::Error + Send + Sync + 'static) -> Self {
-        Self::DatastoreError(Box::new(e))
-    }
-
-    /// Wraps a backend error as [`VectorStoreError::DatastoreError`].
-    #[cfg(target_family = "wasm")]
-    pub fn datastore(e: impl std::error::Error + 'static) -> Self {
+    pub fn datastore(
+        e: impl std::error::Error + WasmCompatSend + WasmCompatSync + 'static,
+    ) -> Self {
         Self::DatastoreError(Box::new(e))
     }
 }
@@ -188,17 +184,123 @@ pub struct VectorSearchIdResult {
     pub id: String,
 }
 
-impl<T, F> Tool for T
+impl<T> VectorSearchResult<T> {
+    /// Creates a match with its original score, ID and decoded document.
+    pub fn new(score: f64, id: String, document: T) -> Self {
+        Self {
+            score,
+            id,
+            document,
+        }
+    }
+}
+
+impl VectorSearchIdResult {
+    /// Creates a match with its original score and ID.
+    pub fn new(score: f64, id: String) -> Self {
+        Self { score, id }
+    }
+}
+
+/// An index that implements both [`VectorStoreIndex`] searches with one query.
+/// Select columns using [`SearchProjection::WITH_DOCUMENT`] and pass each
+/// result's document decoder to [`SearchProjection::project`].
+pub trait ProjectedIndex: WasmCompatSend + WasmCompatSync {
+    /// The backend's search filter.
+    type Filter: SearchFilter + WasmCompatSend + WasmCompatSync;
+
+    /// Runs the requested projection, preserving backend scores and order.
+    fn search<P: SearchProjection>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> impl std::future::Future<Output = Result<Vec<P>, VectorStoreError>> + WasmCompatSend;
+}
+
+mod sealed {
+    pub trait Projection {}
+    impl<T> Projection for super::VectorSearchResult<T> {}
+    impl Projection for super::VectorSearchIdResult {}
+}
+
+/// The fields needed by a vector search result. Only [`VectorSearchResult`]
+/// and [`VectorSearchIdResult`] select a projection.
+pub trait SearchProjection: sealed::Projection + Sized {
+    /// The type to decode when a document is requested.
+    type Document: DeserializeOwned;
+    /// Whether to request the document from the backend.
+    const WITH_DOCUMENT: bool;
+
+    /// Builds one hit. Only document projections invoke `decode`.
+    fn project(
+        score: f64,
+        id: String,
+        decode: impl FnOnce() -> Result<Self::Document, VectorStoreError>,
+    ) -> Result<Self, VectorStoreError>;
+
+    /// Decodes a JSON document with [`crate::json_utils::from_value`]. ID-only
+    /// searches invoke neither the metadata conversion nor the decoder.
+    fn project_json(
+        score: f64,
+        id: String,
+        metadata: impl FnOnce() -> Result<Value, VectorStoreError>,
+    ) -> Result<Self, VectorStoreError> {
+        Self::project(score, id, || {
+            Ok(crate::json_utils::from_value(&metadata()?)?)
+        })
+    }
+}
+
+impl<T: DeserializeOwned> SearchProjection for VectorSearchResult<T> {
+    type Document = T;
+    const WITH_DOCUMENT: bool = true;
+
+    fn project(
+        score: f64,
+        id: String,
+        decode: impl FnOnce() -> Result<T, VectorStoreError>,
+    ) -> Result<Self, VectorStoreError> {
+        Ok(Self::new(score, id, decode()?))
+    }
+}
+
+impl SearchProjection for VectorSearchIdResult {
+    type Document = ();
+    const WITH_DOCUMENT: bool = false;
+
+    fn project(
+        score: f64,
+        id: String,
+        _: impl FnOnce() -> Result<(), VectorStoreError>,
+    ) -> Result<Self, VectorStoreError> {
+        Ok(Self::new(score, id))
+    }
+}
+
+impl<I: ProjectedIndex> VectorStoreIndex for I {
+    type Filter = I::Filter;
+
+    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
+        self.search(req).await
+    }
+
+    async fn top_n_ids(
+        &self,
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
+        self.search(req).await
+    }
+}
+
+impl<T: VectorStoreIndex> Tool for T
 where
-    F: SearchFilter<Value = serde_json::Value>
-        + WasmCompatSend
-        + WasmCompatSync
-        + serde::de::DeserializeOwned,
-    T: VectorStoreIndex<Filter = F>,
+    T::Filter: SearchFilter<Value = Value> + DeserializeOwned,
 {
     const NAME: &'static str = "search_vector_store";
     type Error = VectorStoreError;
-    type Args = VectorSearchRequest<F>;
+    type Args = VectorSearchRequest<T::Filter>;
     type Output = Vec<VectorSearchResult<Value>>;
 
     fn description(&self) -> String {

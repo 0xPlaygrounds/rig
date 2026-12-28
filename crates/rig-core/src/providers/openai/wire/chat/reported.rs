@@ -10,18 +10,18 @@
 use serde_json::{Map, Value};
 
 use crate::completion::Cost;
-use crate::json_utils::Lenient;
+use crate::json_utils::{Lenient, value_to_json_string};
 use crate::message::{Source, SourceLocation};
+use crate::providers::openai::stated;
 use crate::wire::WireCitation;
 
 /// Top-level reply fields read at the end of a reply, each as last stated:
 /// a stream may restate them on every chunk.
-pub(super) const REPLY_FIELDS: [&str; 5] = [
+pub(super) const REPLY_FIELDS: [&str; 4] = [
     "citations",
     "search_results",
     "web_search",
     "venice_parameters",
-    "cost",
 ];
 
 /// xAI's cost unit: 10^10 ticks per USD.
@@ -33,12 +33,10 @@ fn url_source(url: &str, title: Option<&str>, quoted: Option<&str>) -> Source {
     let mut source = Source::new(SourceLocation::Url {
         url: url.to_owned(),
     });
-    if let Some(title) = title.filter(|title| !title.is_empty()) {
-        source = source.title(title);
-    }
-    if let Some(quoted) = quoted.filter(|quoted| !quoted.is_empty()) {
-        source = source.cited_text(quoted);
-    }
+    source.title = title.filter(|title| !title.is_empty()).map(str::to_owned);
+    source.cited_text = quoted
+        .filter(|quoted| !quoted.is_empty())
+        .map(str::to_owned);
     source
 }
 
@@ -51,7 +49,7 @@ pub(super) fn annotation(annotation: &Value) -> Option<WireCitation> {
         return None;
     }
     let cited = annotation.get("url_citation").unwrap_or(annotation);
-    let url = cited.str("url").filter(|url| !url.is_empty())?;
+    let url = stated(cited, "url")?;
     let source = url_source(url, cited.str("title"), cited.str("content"));
     Some(WireCitation::new(None, vec![source]))
 }
@@ -65,10 +63,7 @@ pub(super) fn reference(part: &Value) -> Option<WireCitation> {
     let sources: Vec<Source> = part
         .arr("reference_ids")
         .iter()
-        .map(|id| match id {
-            Value::String(id) => id.clone(),
-            id => id.to_string(),
-        })
+        .map(value_to_json_string)
         .map(|id| {
             Source::new(SourceLocation::Document {
                 index: None,
@@ -97,61 +92,57 @@ pub(super) fn listed(fields: &Map<String, Value>) -> Vec<WireCitation> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .filter(|url| !url.is_empty())
         .map(|url| url_source(url, title(url), None));
     let venice = fields
         .get("venice_parameters")
         .map_or(&[][..], |parameters| parameters.arr("web_search_citations"))
         .iter()
         .filter_map(|result| {
-            let url = result.str("url")?;
+            let url = stated(result, "url")?;
             Some(url_source(url, result.str("title"), result.str("content")))
         });
     let zai = field("web_search")
         .into_iter()
         .flatten()
         .filter_map(|result| {
-            let url = result.str("link")?;
+            let url = stated(result, "link")?;
             Some(url_source(url, result.str("title"), result.str("content")))
         });
     urls.chain(venice)
         .chain(zai)
-        .filter(|source| !matches!(&source.location, SourceLocation::Url { url } if url.is_empty()))
         .map(|source| WireCitation::new(None, vec![source]))
         .collect()
 }
 
-/// The cost a reply reports, in USD: OpenRouter's `usage.cost`,
-/// Perplexity's `usage.cost` parts, xAI's `usage.cost_in_usd_ticks`,
-/// Venice's top-level `cost.usd`, or a gateway's top-level `cost` as a
-/// number or a numeric string. `None` when it reports none.
-pub(super) fn cost(usage: Option<&Value>, fields: &Map<String, Value>) -> Option<Cost> {
-    let finite = |value: f64| value.is_finite().then_some(value);
-    let reported = usage.and_then(|usage| match usage.get("cost") {
+/// Cost in USD from OpenRouter's scalar or Perplexity's breakdown,
+/// falling back to xAI's ticks when neither reports a total.
+pub(in crate::providers::openai) fn usage_cost(usage: &Value) -> Option<Cost> {
+    let cost = match usage.get("cost") {
         Some(parts @ Value::Object(_)) => {
-            let part = |key: &str| parts.f64(key).and_then(finite);
-            let (input, output) = (part("input_tokens_cost"), part("output_tokens_cost"));
-            let total = part("total_cost")
-                .or_else(|| Some(input? + output? + part("request_cost").unwrap_or(0.0)))?;
-            Some(Cost::from_total(total).input(input).output(output))
+            let input = parts.f64("input_tokens_cost");
+            let output = parts.f64("output_tokens_cost");
+            parts
+                .f64("total_cost")
+                .or_else(|| Some(input? + output? + parts.f64("request_cost").unwrap_or(0.0)))
+                .map(|total| Cost::from_total(total).input(input).output(output))
         }
-        Some(_) => usage.f64("cost").and_then(finite).map(Cost::from_total),
-        None => None,
-    });
-    let ticks = || {
+        _ => usage.f64("cost").map(Cost::from_total),
+    };
+    cost.or_else(|| {
         usage
-            .and_then(|usage| usage.f64("cost_in_usd_ticks"))
-            .and_then(finite)
+            .f64("cost_in_usd_ticks")
             .map(|ticks| Cost::from_total(ticks / TICKS_PER_USD))
-    };
-    let top = || match fields.get("cost") {
-        Some(cost @ Value::Object(_)) => cost.f64("usd"),
-        Some(Value::Number(cost)) => cost.as_f64(),
-        Some(Value::String(cost)) => cost.trim().parse().ok(),
-        _ => None,
-    };
-    reported
-        .or_else(ticks)
-        .or_else(|| top().and_then(finite).map(Cost::from_total))
+    })
+}
+
+/// Venice's top-level `cost.usd` or a gateway's numeric `cost`.
+pub(super) fn reply_cost(frame: &Value) -> Option<Cost> {
+    frame
+        .get("cost")?
+        .f64("usd")
+        .or_else(|| frame.f64("cost"))
+        .map(Cost::from_total)
 }
 
 #[cfg(test)]

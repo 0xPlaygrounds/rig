@@ -1,6 +1,6 @@
 //! Scripted streams exercise response limits and stalls without provider I/O.
 
-use std::future::{Future, ready};
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
@@ -8,7 +8,7 @@ use std::task::Poll;
 use futures::executor::block_on;
 
 use super::*;
-use crate::http_client::{self, LazyBody, MultipartForm, Request, Response, StreamingResponse};
+use crate::http_client::{self, Error, Request, Response, ResponseBody};
 use crate::wasm_compat::WasmCompatSend;
 
 #[derive(Clone)]
@@ -17,7 +17,7 @@ struct Scripted {
     chunks: Vec<Bytes>,
     stall: bool,
     polls: Arc<AtomicUsize>,
-    requests: Arc<Mutex<Vec<Request<Bytes>>>>,
+    requests: Arc<Mutex<Vec<Request<RequestBody>>>>,
 }
 
 impl Scripted {
@@ -37,39 +37,16 @@ impl Scripted {
 }
 
 impl HttpClientExt for Scripted {
-    fn send<T, U>(
+    fn send(
         &self,
-        _: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_multipart<U>(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        request: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let mut chunks = self.chunks.clone().into_iter();
         let polls = self.polls.clone();
         let stall = self.stall;
         let stored = self.requests.lock().map(|mut requests| {
-            requests.push(request.map(Into::into));
+            requests.push(request);
         });
         let status = self.status;
         let recorded = stored.is_ok();
@@ -79,7 +56,7 @@ impl HttpClientExt for Scripted {
                     "request recorder poisoned",
                 )));
             }
-            let body: http_client::BoxedStream = Box::pin(futures::stream::poll_fn(move |_| {
+            let body = ResponseBody::stream(futures::stream::poll_fn(move |_| {
                 polls.fetch_add(1, Ordering::SeqCst);
                 match chunks.next() {
                     Some(chunk) => Poll::Ready(Some(Ok(chunk))),
@@ -106,7 +83,7 @@ impl crate::client::signed_in::CredentialSource for FixedContext {
     async fn auth_context(
         &self,
         _: &DynHttpClient,
-    ) -> Result<AuthContext, crate::providers::chatgpt::auth::AuthError> {
+    ) -> Result<AuthContext, crate::providers::auth::AuthError> {
         Ok(self.0.clone())
     }
 }
@@ -146,7 +123,7 @@ fn parses_slugs_in_order_and_sends_the_dialects_authenticated_request() {
     assert!(header("originator").is_some_and(|value| !value.is_empty()));
     assert!(header("user-agent").is_some_and(|value| !value.is_empty()));
     assert!(header("session-id").is_some_and(|value| !value.is_empty()));
-    assert!(request.body().is_empty());
+    assert!(matches!(request.body(), RequestBody::Bytes(body) if body.is_empty()));
 }
 
 #[test]
@@ -285,7 +262,7 @@ fn exactly_the_byte_limit_is_accepted_and_crossing_it_stops_polling() {
         LIST_TIMEOUT,
     ));
     assert!(matches!(result, Err(ProviderError::Response(ref why))
-        if why.contains("larger") && why.contains(&format!("{limit}-byte limit"))));
+        if why.detail.contains("larger") && why.detail.contains(&format!("{limit}-byte limit"))));
     assert_eq!(over.polls.load(Ordering::SeqCst), 2);
 }
 
@@ -339,7 +316,7 @@ fn non_success_preserves_status_and_a_bounded_body() {
     assert!(body.contains("larger than the 7-byte limit"));
     assert!(!body.contains("denied"));
 
-    let http = DynHttpClient::new(crate::test_utils::HttpErrorStreamingClient::new(
+    let http = DynHttpClient::new(crate::test_utils::MockHttpResponse::error(
         http::StatusCode::FORBIDDEN,
         "account denied",
     ));
@@ -361,6 +338,58 @@ fn non_success_preserves_status_and_a_bounded_body() {
     assert!(!body.contains("denied"));
 }
 
+/// A non-success reply whose body sends `partial`, then fails.
+struct CutShort(&'static [u8]);
+
+impl HttpClientExt for CutShort {
+    fn send(
+        &self,
+        _request: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        let partial = (!self.0.is_empty()).then_some(Ok(Bytes::from_static(self.0)));
+        let reset = http_client::Error::transient(std::io::Error::other("connection reset"));
+        let body = ResponseBody::stream(futures::stream::iter(
+            partial.into_iter().chain([Err(reset)]),
+        ));
+        let response = Response::builder()
+            .status(http::StatusCode::TOO_MANY_REQUESTS)
+            .header("retry-after", "9")
+            .body(body);
+        std::future::ready(response.map_err(http_client::Error::from))
+    }
+}
+
+#[test]
+fn a_cut_short_non_success_body_keeps_status_headers_and_what_arrived() {
+    for (partial, expected) in [
+        (&b"slow down"[..], "slow down"),
+        (&b""[..], "failed to read error response body"),
+    ] {
+        let http = DynHttpClient::new(CutShort(partial));
+        let Err(error) = block_on(account_models(&context(), &http)) else {
+            panic!("a non-success status is an error");
+        };
+        assert_eq!(
+            error.provider_response_status(),
+            Some(http::StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert_eq!(
+            error
+                .provider_response_headers()
+                .and_then(|headers| headers.get("retry-after"))
+                .and_then(|value| value.to_str().ok()),
+            Some("9")
+        );
+        assert!(
+            error
+                .provider_response_body()
+                .is_some_and(|body| body.starts_with(expected)),
+            "{error:?}"
+        );
+    }
+}
+
 #[test]
 fn malformed_lists_and_empty_slugs_are_refused() {
     for body in [
@@ -378,7 +407,9 @@ fn malformed_lists_and_empty_slugs_are_refused() {
     }
     let scripted = Scripted::new([Bytes::from_static(br#"{"models":[{"slug":""}]}"#)]);
     let result = block_on(account_models(&context(), &scripted.client()));
-    assert!(matches!(result, Err(ProviderError::Response(ref why)) if why.contains("empty slug")));
+    assert!(
+        matches!(result, Err(ProviderError::Response(ref why)) if why.detail.contains("empty slug"))
+    );
 }
 
 #[test]
@@ -393,7 +424,7 @@ fn at_most_1024_models_are_accepted() {
             assert_eq!(result.ok().map(|slugs| slugs.len()), Some(count));
         } else {
             assert!(
-                matches!(result, Err(ProviderError::Response(ref why)) if why.contains("1024"))
+                matches!(result, Err(ProviderError::Response(ref why)) if why.detail.contains("1024"))
             );
         }
     }

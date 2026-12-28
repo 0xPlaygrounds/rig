@@ -1,3 +1,5 @@
+pub(in crate::providers::openai) mod support;
+
 use super::sanitize_schema;
 use serde_json::json;
 

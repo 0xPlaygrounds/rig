@@ -1,5 +1,7 @@
 //! Test utilities for the classic runtime and its provider-facing acceptance tests.
 
+#[cfg(test)]
+pub(crate) mod harness;
 mod model_conformance;
 mod tools;
 
@@ -16,12 +18,6 @@ pub use model_conformance::{
 };
 pub use rig_core::test_utils::*;
 
-/// `builder` without a sampling temperature. The model-contract scenarios
-/// sample at temperature 0; a `configure` hook passes their builder through
-/// this for a model that rejects `temperature`.
-pub fn without_temperature(builder: crate::agent::AgentBuilder) -> crate::agent::AgentBuilder {
-    builder.clear_temperature()
-}
 #[cfg(test)]
 pub(crate) use tools::Counted;
 pub use tools::{

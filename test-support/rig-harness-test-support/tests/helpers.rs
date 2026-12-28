@@ -2,9 +2,9 @@
 
 use std::time::SystemTime;
 
+use rig_core::Model;
 use rig_core::catalog::{Catalog, ModelSpec};
 use rig_core::providers::registry::ConnectOptions;
-use rig_core::test_utils::MockCompletionModel;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::prelude::*;
 use rig_harness_test_support::{
@@ -21,10 +21,8 @@ fn look(called: On<ToolCalled<serde_json::Value>>, mut commands: Commands) {
 
 #[test]
 fn a_scripted_catalog_model_answers_in_a_session_directory_and_its_work_is_collected() {
-    let model = MockCompletionModel::from_stream_turns([
-        calls("c1", "look", serde_json::json!({})),
-        reply("done"),
-    ]);
+    let model =
+        Model::from_stream_turns([calls("c1", "look", serde_json::json!({})), reply("done")]);
     let home = scratch_home("helpers-home");
     let id = SessionId::generate();
     let (mut app, wakes) = app_in(&home, &id);
@@ -95,7 +93,7 @@ fn a_question_is_answered_later_and_the_clocks_move_on() {
 
 #[test]
 fn a_scripted_app_lists_only_its_models_and_sends_no_http() {
-    let model = MockCompletionModel::from_stream_turns([reply("done")]);
+    let model = Model::from_stream_turns([reply("done")]);
     let Models(mut connector) = scripted_models([("corpus-test/one", &model)]);
     let references = |specs: Vec<&ModelSpec>| -> Vec<String> {
         specs.into_iter().map(ModelSpec::reference).collect()
@@ -107,8 +105,8 @@ fn a_scripted_app_lists_only_its_models_and_sends_no_http() {
     assert_eq!(references(connector.reachable()), ["corpus-test/one"]);
     // A real provider's model a test adds itself, with a key, is refused
     // before it reaches the network.
-    let openai = Catalog::builtin().resolve("openai/gpt-5").ok();
-    assert!(openai.is_some(), "the catalog lists openai/gpt-5");
+    let openai = Catalog::builtin().resolve("openai/gpt-5.4").ok();
+    assert!(openai.is_some(), "the catalog lists openai/gpt-5.4");
     let Some(openai) = openai.map(|found| found.spec.clone()) else {
         return;
     };
@@ -134,7 +132,7 @@ fn a_scripted_app_lists_only_its_models_and_sends_no_http() {
     });
     let ended = &app.world().resource::<Ended>().0;
     assert!(
-        matches!(ended.as_slice(), [TurnOutcome::Failed(why)] if why.contains("sends no HTTP")),
+        matches!(ended.as_slice(), [TurnOutcome::Failed(why)] if why.why().contains("sends no HTTP")),
         "{ended:?}"
     );
     assert_eq!(model.request_count(), 0);
@@ -148,13 +146,14 @@ fn the_refusal_names_the_request_but_not_its_query() {
     use rig_harness_test_support::Offline;
 
     let request =
-        Request::post("https://example.test:8443/v1/models/m:generate?key=sentinel-secret")
-            .body(Vec::new());
+        Request::post("https://example.test:8443/v1/models/m:generate?key=sentinel-secret").body(
+            rig_core::http_client::RequestBody::Bytes(rig_core::http_client::Bytes::new()),
+        );
     assert!(request.is_ok());
     let Ok(request) = request else {
         return;
     };
-    let sent = std::pin::pin!(Offline.send::<_, Vec<u8>>(request));
+    let sent = std::pin::pin!(Offline.send(request));
     let why = match sent.poll(&mut Context::from_waker(Waker::noop())) {
         Poll::Ready(Err(error)) => error.to_string(),
         Poll::Ready(Ok(_)) | Poll::Pending => String::new(),
@@ -164,4 +163,38 @@ fn the_refusal_names_the_request_but_not_its_query() {
         "{why}"
     );
     assert!(!why.contains("sentinel-secret"), "{why}");
+}
+
+#[cfg(feature = "tui")]
+#[test]
+fn the_terminal_view_adds_only_what_the_app_lacks_of_it() {
+    use rig_harness_test_support::tui_view;
+    use rig_tui::TuiPlugin;
+    use rig_tui::title::TerminalTitlePlugin;
+
+    let adds: [fn(&mut App); 3] = [
+        |_| {},
+        |app| {
+            app.add_plugins(TerminalTitlePlugin);
+        },
+        |app| {
+            app.add_plugins(TuiPlugin);
+        },
+    ];
+    for (case, add) in adds.into_iter().enumerate() {
+        let (mut app, _wakes) = app_on(&MemoryStore::default());
+        app.add_plugins((AgentPlugin, SessionLogPlugin));
+        add(&mut app);
+        tui_view(&mut app);
+        app.finish();
+        app.update();
+        assert!(app.is_plugin_added::<TuiPlugin>(), "case {case}");
+        // The title comes with the view only when the app had no view.
+        let titled = case != 2;
+        assert_eq!(
+            app.is_plugin_added::<TerminalTitlePlugin>(),
+            titled,
+            "case {case}"
+        );
+    }
 }

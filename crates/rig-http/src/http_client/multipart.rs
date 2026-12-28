@@ -10,7 +10,6 @@
 
 use bytes::Bytes;
 use mime::Mime;
-use std::borrow::Cow;
 
 /// A generic multipart form part that can represent text or binary data
 #[derive(Clone, Debug)]
@@ -156,50 +155,37 @@ impl MultipartForm {
         format!("----boundary{timestamp}")
     }
 
-    /// Get or generate boundary
-    fn get_boundary(&self) -> Cow<'_, str> {
-        match &self.boundary {
-            Some(b) => Cow::Borrowed(b),
-            None => Cow::Owned(Self::generate_boundary()),
-        }
-    }
-
     /// Encodes parts in insertion order, returning the boundary and body bytes.
-    /// Uses the configured boundary or generates one for this call. Names,
-    /// filenames, and boundaries are inserted verbatim; callers must ensure they
-    /// are safe for multipart headers and that the boundary does not occur in data.
+    /// Uses the configured boundary or generates one for this call. Names and
+    /// filenames escape `"`, CR and LF as `%22`, `%0D` and `%0A`, as browsers
+    /// do. The boundary is inserted verbatim; callers must ensure it is safe
+    /// for multipart headers and does not occur in data.
     pub fn encode(&self) -> (String, Bytes) {
-        let boundary = self.get_boundary();
+        let boundary = self
+            .boundary
+            .clone()
+            .unwrap_or_else(Self::generate_boundary);
         let mut body = Vec::new();
 
         for part in &self.parts {
             body.extend_from_slice(b"--");
             body.extend_from_slice(boundary.as_bytes());
-            body.extend_from_slice(b"\r\n");
-
-            body.extend_from_slice(b"Content-Disposition: form-data; name=\"");
-            body.extend_from_slice(part.name.as_bytes());
-            body.extend_from_slice(b"\"");
-
+            body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=");
+            push_quoted(&mut body, &part.name);
             if let Some(filename) = &part.filename {
-                body.extend_from_slice(b"; filename=\"");
-                body.extend_from_slice(filename.as_bytes());
-                body.extend_from_slice(b"\"");
+                body.extend_from_slice(b"; filename=");
+                push_quoted(&mut body, filename);
             }
-            body.extend_from_slice(b"\r\n");
 
             if let Some(content_type) = &part.content_type {
-                body.extend_from_slice(b"Content-Type: ");
+                body.extend_from_slice(b"\r\nContent-Type: ");
                 body.extend_from_slice(content_type.as_ref().as_bytes());
-                body.extend_from_slice(b"\r\n");
             }
-
-            body.extend_from_slice(b"\r\n");
-
-            match &part.content {
-                PartContent::Text(text) => body.extend_from_slice(text.as_bytes()),
-                PartContent::Binary(bytes) => body.extend_from_slice(bytes),
-            }
+            body.extend_from_slice(b"\r\n\r\n");
+            body.extend_from_slice(match &part.content {
+                PartContent::Text(text) => text.as_bytes(),
+                PartContent::Binary(bytes) => bytes,
+            });
 
             body.extend_from_slice(b"\r\n");
         }
@@ -208,8 +194,23 @@ impl MultipartForm {
         body.extend_from_slice(boundary.as_bytes());
         body.extend_from_slice(b"--\r\n");
 
-        (boundary.into_owned(), Bytes::from(body))
+        (boundary, Bytes::from(body))
     }
+}
+
+/// Appends a quoted header parameter's value, escaping what would end the
+/// quote or the header line.
+fn push_quoted(body: &mut Vec<u8>, value: &str) {
+    body.push(b'"');
+    for byte in value.bytes() {
+        match byte {
+            b'"' => body.extend_from_slice(b"%22"),
+            b'\r' => body.extend_from_slice(b"%0D"),
+            b'\n' => body.extend_from_slice(b"%0A"),
+            byte => body.push(byte),
+        }
+    }
+    body.push(b'"');
 }
 
 #[cfg(test)]

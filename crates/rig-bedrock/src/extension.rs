@@ -1,168 +1,76 @@
-//! Bedrock Converse's typed request options and reply extras: the Converse
+//! Bedrock Converse's typed request options and reply keys: the Converse
 //! body fields with no portable [`GenerationOptions`] form, and the reply
-//! fields Rig does not normalize. Every route of Bedrock is Converse, so the
-//! options have the shared section only.
+//! fields Rig does not normalize. Every route of Bedrock is Converse, so
+//! each key is sent on unary and streamed Converse calls alike.
 //!
 //! [`GenerationOptions`]: rig_core::completion::GenerationOptions
 //!
 //! ```
-//! use rig_bedrock::extension::{BedrockOptions, Guardrail, GuardrailTrace};
+//! use rig_bedrock::extension::{self as bedrock, Guardrail, GuardrailTrace};
 //! use rig_core::completion::CompletionRequest;
 //!
-//! let options = BedrockOptions::default()
-//!     .guardrail(Guardrail::new("gr-1", "DRAFT").trace(GuardrailTrace::Enabled));
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi").opt(
+//!     bedrock::GUARDRAIL,
+//!     Guardrail::new("gr-1", "DRAFT").trace(GuardrailTrace::Enabled),
+//! );
+//! # let _ = request;
 //! ```
 
-use std::collections::BTreeMap;
+use rig_core::completion::{
+    MapOptionKey, OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports,
+};
+use serde::{Deserialize, Serialize};
 
-use rig_core::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use rig_core::message::Api;
-use serde::de::DeserializeOwned;
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Serialize, Serializer};
-use serde_json::Value;
-
-/// The `aws_bedrock` provider: its key, [`BedrockOptions`] and
-/// [`BedrockExtras`].
+/// The `aws_bedrock` provider: its key, which its options and [`reply`]
+/// keys name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct BedrockExt;
 
 impl ProviderExtension for BedrockExt {
     const PROVIDER: &'static str = crate::completion::PROVIDER_NAME;
-    type Options = BedrockOptions;
-    type Extras = BedrockExtras;
 }
 
-/// Bedrock's request options. Each field is sent on unary and streamed
-/// Converse calls alike.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct BedrockOptions {
-    /// The fields every Converse call reads.
-    #[serde(rename = "*")]
-    pub shared: BedrockShared,
+/// The Converse body keys every Bedrock call takes.
+#[derive(Clone, Copy, Debug)]
+pub struct BedrockShared(());
+const KEYS: Schema<BedrockShared> = Schema::new(BedrockShared(()));
+
+impl Supports<BedrockShared> for BedrockExt {
+    const SECTION: &'static str = SHARED;
 }
 
-impl ExtensionOptions for BedrockOptions {
-    type Ext = BedrockExt;
+impl OptionSchema for BedrockShared {
+    type Provider = BedrockExt;
 }
 
-impl BedrockOptions {
-    /// Apply `guardrail` to the request (`guardrailConfig`).
-    pub fn guardrail(mut self, guardrail: Guardrail) -> Self {
-        self.shared.guardrail = Some(guardrail);
-        self
-    }
-
-    /// Ask for the latency profile `latency` (`performanceConfig.latency`).
-    pub fn performance_latency(mut self, latency: PerformanceLatency) -> Self {
-        self.shared.performance_latency = Some(latency);
-        self
-    }
-
-    /// Tag the request with `key` = `value` (`requestMetadata`), for
-    /// invocation logs and cost allocation. Bedrock takes at most 16 pairs.
-    pub fn request_metadata(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
-        self.shared
-            .request_metadata
-            .insert(key.into(), value.into());
-        self
-    }
-
-    /// Ask for the model's own reply field at the JSON Pointer `path`
-    /// (`additionalModelResponseFieldPaths`). Bedrock takes at most 10.
-    pub fn additional_response_field_path(mut self, path: impl Into<String>) -> Self {
-        self.shared
-            .additional_response_field_paths
-            .push(path.into());
-        self
-    }
-
-    /// Enable the Anthropic beta `beta` for a Claude model
-    /// (`additionalModelRequestFields.anthropic_beta`).
-    pub fn anthropic_beta(mut self, beta: impl Into<String>) -> Self {
-        self.shared.anthropic_beta.push(beta.into());
-        self
-    }
-
-    /// Sample from the `top_k` most likely tokens
-    /// (`additionalModelRequestFields.top_k`), the spelling Claude models
-    /// read. Other model families reject it.
-    pub fn top_k(mut self, top_k: u32) -> Self {
-        self.shared.top_k = Some(top_k);
-        self
-    }
-}
-
-/// The fields every Converse call reads, serialized as the Converse body
-/// fragment they write.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BedrockShared {
-    /// `guardrailConfig`.
-    pub guardrail: Option<Guardrail>,
-    /// `performanceConfig.latency`.
-    pub performance_latency: Option<PerformanceLatency>,
-    /// `requestMetadata`, sent when not empty.
-    pub request_metadata: BTreeMap<String, String>,
-    /// `additionalModelResponseFieldPaths`, sent when not empty.
-    pub additional_response_field_paths: Vec<String>,
-    /// `additionalModelRequestFields.anthropic_beta`, sent when not empty.
-    pub anthropic_beta: Vec<String>,
-    /// `additionalModelRequestFields.top_k`.
-    pub top_k: Option<u32>,
-}
-
-/// The fields Bedrock passes to the model as they are.
-#[derive(Serialize)]
-struct ModelFields<'a> {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    top_k: Option<u32>,
-    #[serde(skip_serializing_if = "<[String]>::is_empty")]
-    anthropic_beta: &'a [String],
-}
-
-#[derive(Serialize)]
-struct Performance {
-    latency: PerformanceLatency,
-}
-
-impl Serialize for BedrockShared {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(None)?;
-        if let Some(guardrail) = &self.guardrail {
-            map.serialize_entry("guardrailConfig", guardrail)?;
-        }
-        if let Some(latency) = self.performance_latency {
-            map.serialize_entry("performanceConfig", &Performance { latency })?;
-        }
-        if !self.request_metadata.is_empty() {
-            map.serialize_entry("requestMetadata", &self.request_metadata)?;
-        }
-        if !self.additional_response_field_paths.is_empty() {
-            map.serialize_entry(
-                "additionalModelResponseFieldPaths",
-                &self.additional_response_field_paths,
-            )?;
-        }
-        if self.top_k.is_some() || !self.anthropic_beta.is_empty() {
-            map.serialize_entry(
-                "additionalModelRequestFields",
-                &ModelFields {
-                    top_k: self.top_k,
-                    anthropic_beta: &self.anthropic_beta,
-                },
-            )?;
-        }
-        map.end()
-    }
-}
+/// `guardrailConfig`: the guardrail applied to the request.
+pub const GUARDRAIL: OptionKey<Schema<BedrockShared>, Guardrail> =
+    KEYS.option(&["guardrailConfig"]);
+/// `performanceConfig.latency`: the latency profile asked for.
+pub const PERFORMANCE_LATENCY: OptionKey<Schema<BedrockShared>, PerformanceLatency> =
+    KEYS.option(&["performanceConfig", "latency"]);
+/// `requestMetadata`: tags for invocation logs and cost allocation, at
+/// most 16 pairs.
+pub const REQUEST_METADATA: MapOptionKey<Schema<BedrockShared>, String, String> =
+    KEYS.map(&["requestMetadata"]);
+/// `additionalModelResponseFieldPaths`: the JSON Pointers of the model's
+/// own reply fields to return, at most 10.
+pub const ADDITIONAL_RESPONSE_FIELD_PATHS: OptionKey<Schema<BedrockShared>, Vec<String>> =
+    KEYS.option(&["additionalModelResponseFieldPaths"]);
+/// `additionalModelRequestFields.anthropic_beta`: the Anthropic betas
+/// enabled for a Claude model.
+pub const ANTHROPIC_BETA: OptionKey<Schema<BedrockShared>, Vec<String>> =
+    KEYS.option(&["additionalModelRequestFields", "anthropic_beta"]);
+/// `additionalModelRequestFields.top_k`: sample from the `top_k` most
+/// likely tokens, the spelling Claude models read. Other model families
+/// reject it.
+pub const TOP_K: OptionKey<Schema<BedrockShared>, u32> =
+    KEYS.option(&["additionalModelRequestFields", "top_k"]);
 
 /// A [Bedrock guardrail](https://docs.aws.amazon.com/bedrock/latest/userguide/guardrails.html)
 /// to apply. An intervention ends the reply with
 /// [`FinishReason::ContentFilter`](rig_core::completion::FinishReason::ContentFilter),
-/// and [`BedrockExtras::trace`] holds the guardrail's trace when one was
+/// and [`reply::TRACE`] reads the guardrail's trace when one was
 /// asked for.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -221,28 +129,37 @@ pub enum PerformanceLatency {
     Optimized,
 }
 
-/// The fields of a unary Converse reply Rig does not normalize. A field
-/// the reply does not carry is `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct BedrockExtras {
+/// The fields of a Converse reply Rig does not normalize.
+pub mod reply {
+    use rig_core::completion::{ExtraKey, Schema};
+    use serde_json::Value;
+
+    use super::{BedrockShared, CacheDetail, KEYS};
+
     /// `stopReason`, as Bedrock spells it (`guardrail_intervened`, ...).
-    pub stop_reason: Option<String>,
+    pub const STOP_REASON: ExtraKey<Schema<BedrockShared>, String> = KEYS.extra(&["stopReason"]);
     /// `metrics.latencyMs`.
-    pub latency_ms: Option<u64>,
+    pub const LATENCY_MS: ExtraKey<Schema<BedrockShared>, u64> =
+        KEYS.extra(&["metrics", "latencyMs"]);
     /// `usage.cacheDetails`: the cache writes by TTL.
-    pub cache_details: Option<Vec<CacheDetail>>,
+    pub const CACHE_DETAILS: ExtraKey<Schema<BedrockShared>, Vec<CacheDetail>> =
+        KEYS.extra(&["usage", "cacheDetails"]);
     /// `serviceTier.type`, the tier that served the request.
-    pub service_tier: Option<String>,
+    pub const SERVICE_TIER: ExtraKey<Schema<BedrockShared>, String> =
+        KEYS.extra(&["serviceTier", "type"]);
     /// `performanceConfig.latency`, the latency profile that served it.
-    pub performance_latency: Option<String>,
+    pub const PERFORMANCE_LATENCY: ExtraKey<Schema<BedrockShared>, String> =
+        KEYS.extra(&["performanceConfig", "latency"]);
     /// `trace`: the guardrail and prompt-router traces, as Bedrock sent them.
-    pub trace: Option<Value>,
+    pub const TRACE: ExtraKey<Schema<BedrockShared>, Value> = KEYS.extra(&["trace"]);
     /// `trace.promptRouter.invokedModelId`: the model a prompt router chose.
-    pub invoked_model_id: Option<String>,
+    pub const INVOKED_MODEL_ID: ExtraKey<Schema<BedrockShared>, String> =
+        KEYS.extra(&["trace", "promptRouter", "invokedModelId"]);
     /// `additionalModelResponseFields`: the fields
-    /// [`BedrockOptions::additional_response_field_path`] asked for.
-    pub additional_model_response_fields: Option<Value>,
+    /// [`ADDITIONAL_RESPONSE_FIELD_PATHS`](super::ADDITIONAL_RESPONSE_FIELD_PATHS)
+    /// asked for.
+    pub const ADDITIONAL_MODEL_RESPONSE_FIELDS: ExtraKey<Schema<BedrockShared>, Value> =
+        KEYS.extra(&["additionalModelResponseFields"]);
 }
 
 /// One cache write of a reply.
@@ -254,29 +171,6 @@ pub struct CacheDetail {
     pub input_tokens: Option<u64>,
     /// `ttl` of the write (`5m`, `1h`).
     pub ttl: Option<String>,
-}
-
-/// The value at `pointer` in `raw`, or `None` when it is absent or `null`.
-fn at<T: DeserializeOwned>(raw: &Value, pointer: &str) -> Result<Option<T>, serde_json::Error> {
-    match raw.pointer(pointer) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => T::deserialize(value).map(Some),
-    }
-}
-
-impl ReplyExtras for BedrockExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            stop_reason: at(raw, "/stopReason")?,
-            latency_ms: at(raw, "/metrics/latencyMs")?,
-            cache_details: at(raw, "/usage/cacheDetails")?,
-            service_tier: at(raw, "/serviceTier/type")?,
-            performance_latency: at(raw, "/performanceConfig/latency")?,
-            trace: at(raw, "/trace")?,
-            invoked_model_id: at(raw, "/trace/promptRouter/invokedModelId")?,
-            additional_model_response_fields: at(raw, "/additionalModelResponseFields")?,
-        })
-    }
 }
 
 #[cfg(test)]

@@ -134,7 +134,7 @@ fn only_completion_encoders_are_banked() {
 
 #[test]
 fn scripts_read_back_and_name_unbanked_replies_with_a_dash() {
-    let mut scripts = Scripts::new();
+    let mut scripts = BTreeMap::new();
     scripts.insert(
         "openai/a.yaml".into(),
         vec![Some("POST /v1/responses;00ff;add".into()), None],
@@ -218,7 +218,7 @@ fn a_key_a_script_names_survives_its_source_being_re_recorded() {
     );
     let committed = vec![named.clone(), unnamed, given.clone()];
     let candidates = vec![given.clone()];
-    let scripts = Scripts::from([(
+    let scripts = BTreeMap::from([(
         "openai/pruned.yaml".to_owned(),
         vec![Some(named.script_key()), Some(given.script_key()), None],
     )]);

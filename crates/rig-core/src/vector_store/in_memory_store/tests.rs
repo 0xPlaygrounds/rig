@@ -92,12 +92,9 @@ async fn non_equality_documents_support_search_and_filters() -> anyhow::Result<(
     store.add_documents_with_ids([("sale", doc, embeddings)]);
     store.add_documents([product(4.5)]);
     let index = store.index(MockEmbeddings::model());
-    let request = VectorSearchRequest::builder()
-        .query("product")
-        .samples(2)
-        .threshold(0.9)
-        .filter(Filter::gt("price", serde_json::json!(2.0)))
-        .build();
+    let request = VectorSearchRequest::new("product", 2)
+        .with_threshold(0.9)
+        .with_filter(Filter::gt("price", serde_json::json!(2.0)));
     let documents = index.top_n::<Product>(request.clone()).await?;
     let ids = index.top_n_ids(request).await?;
     anyhow::ensure!(
@@ -117,6 +114,26 @@ async fn non_equality_documents_support_search_and_filters() -> anyhow::Result<(
             "scores differ"
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn projected_documents_can_be_local_to_the_task() -> anyhow::Result<()> {
+    use crate::test_utils::MockEmbeddings;
+    use crate::vector_store::{ProjectedIndex, VectorSearchRequest, VectorSearchResult};
+
+    #[derive(serde::Deserialize)]
+    struct LocalProduct {
+        price: f64,
+        #[serde(skip)]
+        _local: std::marker::PhantomData<std::rc::Rc<()>>,
+    }
+
+    let index = InMemoryVectorStore::from_documents([product(1.5)]).index(MockEmbeddings::model());
+    let rows = index
+        .search::<VectorSearchResult<LocalProduct>>(VectorSearchRequest::new("product", 1))
+        .await?;
+    anyhow::ensure!(rows.first().is_some_and(|row| row.document.price == 1.5));
     Ok(())
 }
 
@@ -492,7 +509,7 @@ async fn top_n_honors_filter_and_threshold() {
         }
     }
 
-    // `MockEmbeddingModel` embeds every query as this fixed 10-dim vector; give
+    // `MockEmbeddings::model()` embeds every query as this fixed 10-dim vector; give
     // every document the same embedding so all cosine similarities are 1.0 and
     // only the filter/threshold decide the result set.
     let vec = vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9];
@@ -523,38 +540,20 @@ async fn top_n_honors_filter_and_threshold() {
     };
 
     // No filter: every document is returned.
-    let all = ids(VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .build())
-    .await;
+    let all = ids(VectorSearchRequest::new("q", 10)).await;
     assert_eq!(all, vec!["a", "b", "c"]);
 
     // Metadata filter: only documents whose `category` field is `fruit`.
-    let fruit = ids(VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .filter(Filter::eq("category", json!("fruit")))
-        .build())
-    .await;
+    let category = Filter::eq("category", json!("fruit"));
+    let fruit = ids(VectorSearchRequest::new("q", 10).with_filter(category)).await;
     assert_eq!(fruit, vec!["a", "c"]);
 
     // Threshold above the maximum similarity (1.0): nothing qualifies.
-    let none = ids(VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .threshold(2.0)
-        .build())
-    .await;
+    let none = ids(VectorSearchRequest::new("q", 10).with_threshold(2.0)).await;
     assert!(none.is_empty());
 
     // Threshold at or below the similarity keeps all matches.
-    let kept = ids(VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .threshold(0.5)
-        .build())
-    .await;
+    let kept = ids(VectorSearchRequest::new("q", 10).with_threshold(0.5)).await;
     assert_eq!(kept, vec!["a", "b", "c"]);
 }
 
@@ -592,12 +591,7 @@ async fn top_n_excludes_non_finite_similarity() {
     .index(MockEmbeddings::model());
 
     let ids: Vec<String> = index
-        .top_n_ids(
-            VectorSearchRequest::builder()
-                .query("q")
-                .samples(10)
-                .build(),
-        )
+        .top_n_ids(VectorSearchRequest::new("q", 10))
         .await
         .unwrap()
         .into_iter()
@@ -608,7 +602,7 @@ async fn top_n_excludes_non_finite_similarity() {
 
 /// On a small clustered set, scoring only the LSH candidates finds the same
 /// top results as scoring every document, while scoring fewer of them. The
-/// strategy is set after the documents, so the builder indexes them then.
+/// strategy is set after the documents, so the store indexes them then.
 #[test]
 fn lsh_finds_the_exact_top_results_on_a_small_set() -> anyhow::Result<()> {
     use crate::vector_store::IndexStrategy;
@@ -636,23 +630,22 @@ fn lsh_finds_the_exact_top_results_on_a_small_set() -> anyhow::Result<()> {
         })
         .collect();
     let exact = InMemoryVectorStore::from_documents_with_ids(documents.clone());
-    let approximate = InMemoryVectorStore::builder()
-        .documents_with_ids(documents)
-        .index_strategy(IndexStrategy::LSH {
+    let approximate = InMemoryVectorStore::from_documents_with_ids(documents).index_strategy(
+        IndexStrategy::LSH {
             num_tables: 4,
             num_hyperplanes: 6,
-        })
-        .build();
+        },
+    );
     let lsh = approximate
         .lsh
         .as_ref()
-        .ok_or_else(|| anyhow::anyhow!("the builder made no LSH index"))?;
+        .ok_or_else(|| anyhow::anyhow!("the store made no LSH index"))?;
 
     let ids =
         |store: &InMemoryVectorStore<String>, query: &Embedding| -> anyhow::Result<Vec<String>> {
-            Ok(super::ranked(store.vector_search(query, 5, None, None)?)
-                .into_iter()
-                .map(|item| item.1.clone())
+            let ranking = store.vector_search(query, 5, None, None)?;
+            Ok((ranking.into_sorted_vec().into_iter())
+                .map(|Reverse(item)| item.1.clone())
                 .collect())
         };
     for center in &centers {
@@ -675,32 +668,27 @@ async fn lsh_with_zero_tables_scores_every_document() -> anyhow::Result<()> {
     use crate::vector_store::request::VectorSearchRequest;
     use crate::vector_store::{IndexStrategy, VectorStoreIndex};
 
-    let index = InMemoryVectorStore::builder()
-        .index_strategy(IndexStrategy::LSH {
-            num_tables: 0,
-            num_hyperplanes: 8,
-        })
-        .documents_with_ids(["a", "b", "c", "d"].into_iter().enumerate().map(|(i, id)| {
-            // Spread directions, which real hyperplanes would split into
-            // different buckets.
-            let vec = (0..10)
-                .map(|j| if (i + j) % 4 == 0 { 1.0 } else { -0.5 })
-                .collect();
-            (
-                id,
-                id.to_string(),
-                vec![Embedding {
-                    document: id.to_string(),
-                    vec,
-                }],
-            )
-        }))
-        .build()
-        .index(MockEmbeddings::model());
-    let request = VectorSearchRequest::builder()
-        .query("q")
-        .samples(10)
-        .build();
+    let mut store = InMemoryVectorStore::default().index_strategy(IndexStrategy::LSH {
+        num_tables: 0,
+        num_hyperplanes: 8,
+    });
+    store.add_documents_with_ids(["a", "b", "c", "d"].into_iter().enumerate().map(|(i, id)| {
+        // Spread directions, which real hyperplanes would split into
+        // different buckets.
+        let vec = (0..10)
+            .map(|j| if (i + j) % 4 == 0 { 1.0 } else { -0.5 })
+            .collect();
+        (
+            id,
+            id.to_string(),
+            vec![Embedding {
+                document: id.to_string(),
+                vec,
+            }],
+        )
+    }));
+    let index = store.index(MockEmbeddings::model());
+    let request = VectorSearchRequest::new("q", 10);
     let ids: Vec<String> = index
         .top_n_ids(request)
         .await?
@@ -711,4 +699,30 @@ async fn lsh_with_zero_tables_scores_every_document() -> anyhow::Result<()> {
     ids.sort();
     anyhow::ensure!(ids == ["a", "b", "c", "d"], "{ids:?}");
     Ok(())
+}
+
+/// A sample count the target cannot index is refused, never wrapped to a
+/// smaller count that returns fewer documents than the store holds.
+#[tokio::test]
+async fn a_sample_count_is_never_truncated() {
+    use crate::test_utils::MockEmbeddings;
+    use crate::vector_store::VectorStoreIndex;
+    use crate::vector_store::request::VectorSearchRequest;
+
+    let (doc, embeddings) = product(1.5);
+    let index = InMemoryVectorStore::from_documents_with_ids([("a", doc, embeddings)])
+        .index(MockEmbeddings::model());
+    let samples = u64::from(u32::MAX) + 1;
+    let request = || VectorSearchRequest::new("q", samples);
+    let ids = index.top_n_ids(request()).await;
+    let docs = index.top_n::<Product>(request()).await;
+
+    #[cfg(target_pointer_width = "32")]
+    {
+        use crate::vector_store::VectorStoreError::SamplesOutOfRange;
+        assert!(matches!(ids, Err(SamplesOutOfRange { requested, .. }) if requested == samples));
+        assert!(matches!(docs, Err(SamplesOutOfRange { requested, .. }) if requested == samples));
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    assert_eq!((ids.unwrap().len(), docs.unwrap().len()), (1, 1));
 }

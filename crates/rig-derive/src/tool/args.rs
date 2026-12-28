@@ -6,7 +6,7 @@
 //! signature is available.
 
 use syn::{
-    Expr, ExprLit, Ident, Lit, Meta, Token,
+    Expr, Ident, Meta, Token,
     parse::{Parse, ParseStream},
     punctuated::Punctuated,
 };
@@ -22,7 +22,7 @@ pub(crate) struct MacroArgs {
 }
 
 impl MacroArgs {
-    pub(crate) fn description_for(&self, param: &str) -> Option<&str> {
+    pub(crate) fn description_for(&self, param: &Ident) -> Option<&str> {
         self.param_descriptions
             .iter()
             .find(|(ident, _)| ident == param)
@@ -39,17 +39,10 @@ fn unsupported_argument(path: &syn::Path) -> syn::Error {
     syn::Error::new_spanned(path, message)
 }
 
-fn parse_string_literal(expr: &Expr, field_name: &str) -> syn::Result<String> {
-    match expr {
-        Expr::Lit(ExprLit {
-            lit: Lit::Str(lit_str),
-            ..
-        }) => Ok(lit_str.value()),
-        _ => Err(syn::Error::new_spanned(
-            expr,
-            format!("`{field_name}` must be a string literal"),
-        )),
-    }
+fn parse_string_literal(expr: &Expr, field: impl std::fmt::Display) -> syn::Result<String> {
+    crate::string_literal(expr)
+        .map(syn::LitStr::value)
+        .ok_or_else(|| syn::Error::new_spanned(expr, format!("`{field}` must be a string literal")))
 }
 
 fn validate_explicit_tool_name(name: &str, expr: &Expr) -> syn::Result<()> {
@@ -81,12 +74,8 @@ fn validate_explicit_tool_name(name: &str, expr: &Expr) -> syn::Result<()> {
     Ok(())
 }
 
-fn reject_duplicate<T>(
-    slot: Option<&T>,
-    spanned: impl quote::ToTokens,
-    what: &str,
-) -> syn::Result<()> {
-    if slot.is_some() {
+fn reject_duplicate(present: bool, spanned: &syn::Path, what: &str) -> syn::Result<()> {
+    if present {
         return Err(syn::Error::new_spanned(
             spanned,
             format!("duplicate `{what}` argument"),
@@ -105,101 +94,68 @@ impl Parse for MacroArgs {
         let meta_list: Punctuated<Meta, Token![,]> = Punctuated::parse_terminated(input)?;
 
         for meta in meta_list {
-            match meta {
-                Meta::NameValue(nv) => {
-                    let ident = nv
-                        .path
-                        .get_ident()
-                        .ok_or_else(|| unsupported_argument(&nv.path))?;
+            match &meta {
+                Meta::NameValue(nv) if nv.path.is_ident("name") => {
+                    reject_duplicate(name.is_some(), &nv.path, "name")?;
+                    let value = parse_string_literal(&nv.value, "name")?;
+                    validate_explicit_tool_name(&value, &nv.value)?;
+                    name = Some(value);
+                }
+                Meta::NameValue(nv) if nv.path.is_ident("description") => {
+                    reject_duplicate(description.is_some(), &nv.path, "description")?;
+                    description = Some(parse_string_literal(&nv.value, "description")?);
+                }
+                Meta::List(list) if list.path.is_ident("params") => {
+                    reject_duplicate(param_descriptions.is_some(), &list.path, "params(...)")?;
+                    let nested: Punctuated<Meta, Token![,]> =
+                        list.parse_args_with(Punctuated::parse_terminated)?;
 
-                    match ident.to_string().as_str() {
-                        "name" => {
-                            reject_duplicate(name.as_ref(), &nv.path, "name")?;
-                            let parsed_name = parse_string_literal(&nv.value, "name")?;
-                            validate_explicit_tool_name(&parsed_name, &nv.value)?;
-                            name = Some(parsed_name);
+                    let mut descriptions: Vec<(Ident, String)> = Vec::new();
+                    for meta in nested {
+                        let Meta::NameValue(nv) = meta else {
+                            return Err(syn::Error::new_spanned(
+                                meta,
+                                "`params(...)` entries must have the form `name = \"description\"`",
+                            ));
+                        };
+                        let Some(param_ident) = nv.path.get_ident().cloned() else {
+                            return Err(syn::Error::new_spanned(
+                                &nv.path,
+                                "parameter descriptions must use identifier keys",
+                            ));
+                        };
+                        let value = parse_string_literal(&nv.value, &param_ident)?;
+                        if descriptions
+                            .iter()
+                            .any(|(existing, _)| *existing == param_ident)
+                        {
+                            return Err(syn::Error::new_spanned(
+                                &param_ident,
+                                format!("duplicate `params(...)` entry for `{param_ident}`"),
+                            ));
                         }
-                        "description" => {
-                            reject_duplicate(description.as_ref(), &nv.path, "description")?;
-                            description = Some(parse_string_literal(&nv.value, "description")?);
-                        }
-                        _ => {
-                            return Err(unsupported_argument(&nv.path));
-                        }
+                        descriptions.push((param_ident, value));
                     }
+                    param_descriptions = Some(descriptions);
                 }
-                Meta::List(list) => {
-                    let ident = list
-                        .path
-                        .get_ident()
-                        .ok_or_else(|| unsupported_argument(&list.path))?;
+                Meta::List(list) if list.path.is_ident("required") => {
+                    reject_duplicate(required.is_some(), &list.path, "required(...)")?;
+                    let required_variables: Punctuated<Ident, Token![,]> =
+                        list.parse_args_with(Punctuated::parse_terminated)?;
 
-                    match ident.to_string().as_str() {
-                        "params" => {
-                            reject_duplicate(
-                                param_descriptions.as_ref(),
-                                &list.path,
-                                "params(...)",
-                            )?;
-                            let nested: Punctuated<Meta, Token![,]> =
-                                list.parse_args_with(Punctuated::parse_terminated)?;
-
-                            let mut descriptions = Vec::new();
-                            for meta in nested {
-                                let Meta::NameValue(nv) = meta else {
-                                    return Err(syn::Error::new_spanned(
-                                        meta,
-                                        "`params(...)` entries must have the form `name = \"description\"`",
-                                    ));
-                                };
-                                let Some(param_ident) = nv.path.get_ident().cloned() else {
-                                    return Err(syn::Error::new_spanned(
-                                        &nv.path,
-                                        "parameter descriptions must use identifier keys",
-                                    ));
-                                };
-                                let value =
-                                    parse_string_literal(&nv.value, &param_ident.to_string())?;
-                                if descriptions
-                                    .iter()
-                                    .any(|(existing, _): &(Ident, String)| *existing == param_ident)
-                                {
-                                    return Err(syn::Error::new_spanned(
-                                        &param_ident,
-                                        format!(
-                                            "duplicate `params(...)` entry for `{param_ident}`"
-                                        ),
-                                    ));
-                                }
-                                descriptions.push((param_ident, value));
-                            }
-                            param_descriptions = Some(descriptions);
+                    let mut names: Vec<Ident> = Vec::new();
+                    for ident in required_variables {
+                        if names.contains(&ident) {
+                            return Err(syn::Error::new_spanned(
+                                &ident,
+                                format!("duplicate `required(...)` entry for `{ident}`"),
+                            ));
                         }
-                        "required" => {
-                            reject_duplicate(required.as_ref(), &list.path, "required(...)")?;
-                            let required_variables: Punctuated<Ident, Token![,]> =
-                                list.parse_args_with(Punctuated::parse_terminated)?;
-
-                            let mut names: Vec<Ident> = Vec::new();
-                            for ident in required_variables {
-                                if names.contains(&ident) {
-                                    return Err(syn::Error::new_spanned(
-                                        &ident,
-                                        format!("duplicate `required(...)` entry for `{ident}`"),
-                                    ));
-                                }
-                                names.push(ident);
-                            }
-                            required = Some(names);
-                        }
-                        _ => {
-                            return Err(unsupported_argument(&list.path));
-                        }
+                        names.push(ident);
                     }
+                    required = Some(names);
                 }
-                Meta::Path(path) => {
-                    return Err(unsupported_argument(&path));
-                }
+                _ => return Err(unsupported_argument(meta.path())),
             }
         }
 

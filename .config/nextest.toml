@@ -31,3 +31,9 @@ retries = 0
 retries = 0
 fail-fast = true
 default-filter = 'not (package(rig-service-tests) | (binary_id(rig-derive::integration) & test(=ui::ui_cases)))'
+
+# The nightly search of the kernel laws (kernel-laws.yaml), whose tests each
+# play their share of the seeds for many minutes.
+[profile.laws]
+fail-fast = false
+slow-timeout = { period = "30m", terminate-after = 3 }

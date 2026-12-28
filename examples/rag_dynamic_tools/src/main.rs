@@ -1,11 +1,7 @@
 use anyhow::Result;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
-use rig::{
-    embeddings::EmbeddingsBuilder,
-    tool::{Tool, ToolEmbedding, ToolSet},
-    vector_store::in_memory_store::InMemoryVectorStore,
-};
+use rig::tool::ToolEmbedding;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
@@ -18,10 +14,6 @@ struct OperationArgs {
 #[derive(Debug, thiserror::Error)]
 #[error("Math error")]
 struct MathError;
-
-#[derive(Debug, thiserror::Error)]
-#[error("Math error")]
-struct InitError;
 
 #[derive(Deserialize, Serialize)]
 struct Add;
@@ -61,12 +53,7 @@ impl Tool for Add {
     }
 }
 impl ToolEmbedding for Add {
-    type InitError = InitError;
     type Context = ();
-    type State = ();
-    fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
-        Ok(Add)
-    }
     fn embedding_docs(&self) -> Vec<String> {
         vec!["Add x and y together".into()]
     }
@@ -110,13 +97,7 @@ impl Tool for Subtract {
 }
 
 impl ToolEmbedding for Subtract {
-    type InitError = InitError;
     type Context = ();
-    type State = ();
-
-    fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
-        Ok(Subtract)
-    }
 
     fn context(&self) -> Self::Context {}
 
@@ -136,31 +117,21 @@ async fn main() -> Result<(), anyhow::Error> {
     // One OpenAI config serves both: completions go to the Responses API,
     // embeddings to the shared REST surface.
     let openai_client = OpenAI::from_env()?;
-    let embedding_model = openai_client
-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
-        .erase();
+    let embedding_model = openai_client.embedding(openai::TEXT_EMBEDDING_ADA_002, None);
     let mut toolset = ToolSet::default();
     toolset.add_retrieved_tool(Add)?;
     toolset.add_retrieved_tool(Subtract)?;
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(toolset.schemas()?)?
-        .build()
+    let index = EmbeddingBatch::new(toolset.schemas())?
+        .in_memory_tool_index(embedding_model)
         .await?;
 
-    // Create vector store with the embeddings
-    let vector_store =
-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |tool| tool.name.clone());
-
-    // Create vector store index
-    let index = vector_store.index(embedding_model);
-
     // Create RAG agent with a single context prompt and a dynamic tool source
-    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4))
+    let calculator_rag = AgentBuilder::new(openai_client.completion(openai::GPT_4O))
         .preamble("You are a calculator here to help the user perform arithmetic operations.")
         // Add a dynamic tool source with a sample rate of 2 (i.e.: only
         // 2 additional tools will be added to prompts)
         .retrieved_tools(2, index, toolset)
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
 
     // Prompt the agent and print the response

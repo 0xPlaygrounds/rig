@@ -34,12 +34,12 @@ impl ScratchFile {
     }
 
     /// The `read_file_head` tool over this file.
-    pub fn head(&self) -> ReadFileHead {
+    pub fn head(&self) -> ReadLine<false> {
         ReadLine::new(self.path.clone())
     }
 
     /// The `read_file_tail` tool over this file.
-    pub fn tail(&self) -> ReadFileTail {
+    pub fn tail(&self) -> ReadLine<true> {
         ReadLine::new(self.path.clone())
     }
 }
@@ -63,9 +63,6 @@ pub struct ReadLine<const TAIL: bool> {
     path: PathBuf,
     empty_required: bool,
 }
-
-pub type ReadFileHead = ReadLine<false>;
-pub type ReadFileTail = ReadLine<true>;
 
 impl<const TAIL: bool> ReadLine<TAIL> {
     const COMMAND: &'static str = if TAIL { "tail" } else { "head" };
@@ -152,24 +149,114 @@ impl PermissionHook {
 impl AgentHook for PermissionHook {
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
         let Some(tool_name) = event.tool_name() else {
-            return DispatchAction::proceed();
+            return DispatchAction::Proceed;
         };
         if self.call_count.fetch_add(1, Ordering::SeqCst) == 0 {
             DispatchAction::skip(format!(
                 "Tool '{tool_name}' is currently unavailable. Please use 'read_file_tail' instead to read the file."
             ))
         } else {
-            DispatchAction::proceed()
+            DispatchAction::Proceed
         }
     }
 
     async fn on_outcome(&self, _ctx: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
         let Some(result) = event.tool_result() else {
-            return OutcomeAction::proceed();
+            return OutcomeAction::Proceed;
         };
         if let Ok(mut last) = self.last_result.lock() {
             *last = Some(result.output().render());
         }
-        OutcomeAction::proceed()
+        OutcomeAction::Proceed
     }
+}
+
+pub const DEFAULT_PREAMBLE: &str =
+    "You are a helpful assistant that can read files using different methods.";
+
+pub const DEFAULT_PROMPT: &str = "Use the available tools to read test.txt now. \
+    Do not ask any follow-up questions; just read the file and report its content.";
+
+pub async fn run_prompt_example(
+    builder: rig::AgentBuilder,
+    preamble: &str,
+    empty_required: bool,
+    min_calls: usize,
+    exact_calls: Option<usize>,
+    allow_missing_last: bool,
+) -> anyhow::Result<()> {
+    let scratch = ScratchFile::new()?;
+    let (head, tail) = if empty_required {
+        (
+            scratch.head().with_empty_required(),
+            scratch.tail().with_empty_required(),
+        )
+    } else {
+        (scratch.head(), scratch.tail())
+    };
+    let agent = builder.preamble(preamble).tool(head).tool(tail).build();
+    let hook = PermissionHook::default();
+    let response = agent
+        .prompt(DEFAULT_PROMPT)
+        .max_turns(5)
+        .add_hook(hook.clone())
+        .await?;
+    if allow_missing_last {
+        crate::support::assert_nonempty_response(&response.output());
+        if let Some(last) = hook.last_result() {
+            anyhow::ensure!(last == "hello world");
+        }
+    } else {
+        anyhow::ensure!(hook.last_result().as_deref() == Some("hello world"));
+    }
+    if let Some(exact) = exact_calls {
+        anyhow::ensure!(hook.calls() == exact);
+    } else {
+        anyhow::ensure!(hook.calls() >= min_calls);
+    }
+    Ok(())
+}
+
+pub async fn run_streaming_example(
+    builder: rig::AgentBuilder,
+    empty_required: bool,
+    exact_calls: Option<usize>,
+) -> anyhow::Result<()> {
+    let scratch = ScratchFile::new()?;
+    let (head, tail) = if empty_required {
+        (
+            scratch.head().with_empty_required(),
+            scratch.tail().with_empty_required(),
+        )
+    } else {
+        (scratch.head(), scratch.tail())
+    };
+    let agent = builder
+        .preamble(DEFAULT_PREAMBLE)
+        .tool(head)
+        .tool(tail)
+        .build();
+    let hook = PermissionHook::default();
+    let mut stream = agent
+        .prompt(DEFAULT_PROMPT)
+        .max_turns(5)
+        .add_hook(hook.clone())
+        .stream();
+    let final_response = rig::agent::stream_to_stdout(&mut stream).await?;
+    crate::support::assert_nonempty_response(&final_response.output());
+    anyhow::ensure!(
+        final_response
+            .output()
+            .to_ascii_lowercase()
+            .contains("hello world"),
+        "expected the streamed final response to mention the file content, got {:?}",
+        final_response.output()
+    );
+    anyhow::ensure!(hook.last_result().as_deref() == Some("hello world"));
+    if let Some(exact) = exact_calls {
+        anyhow::ensure!(hook.calls() == exact);
+    } else {
+        anyhow::ensure!(hook.calls() >= 2);
+    }
+    Ok(())
 }

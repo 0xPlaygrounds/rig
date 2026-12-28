@@ -66,3 +66,21 @@ fn several_blocks_render_as_their_list() {
         serde_json::to_string(&content).expect("blocks serialize")
     );
 }
+
+#[test]
+fn diagnostic_images_have_constant_size_and_preserve_neighboring_blocks() {
+    for size in [1, 256 * 1024] {
+        let data = "QUJD".repeat(size);
+        let image = ToolResultContent::image_base64(data.clone(), Some(ImageMediaType::PNG), None);
+        let output = ToolOutput::content(vec![
+            ToolResultContent::text("before"),
+            image.clone(),
+            ToolResultContent::json(serde_json::json!({"after": true})),
+        ])
+        .expect("ordered blocks");
+        let rendered = output.render();
+        assert!(!rendered.contains(&data));
+        assert_eq!(rendered, "before\n<image>\n{\"after\":true}");
+        assert_eq!(ToolOutput::one(image).render(), "<image>");
+    }
+}

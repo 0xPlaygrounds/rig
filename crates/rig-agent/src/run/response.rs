@@ -2,15 +2,17 @@
 //!
 //! ```
 //! use rig_agent::run::response::PromptResponse;
-//! let response = PromptResponse::empty();
-//! assert!(response.output().is_empty());
+//! let response = PromptResponse::new("done", Default::default());
+//! assert_eq!(response.output(), "done");
 //! ```
 
 use rig_core::completion::{FinishReason, ResponseIdentity, Usage};
-use rig_core::error::ProviderError;
-use rig_core::message::{AssistantContent, Message};
+use rig_core::error::{ProviderError, ResponseFault};
+use rig_core::message::{AssistantContent, Message, StopReason, ToolName};
 use rig_core::tool::validate::Problem;
 use serde::{Deserialize, Serialize};
+
+use super::policy::arguments_parse_error;
 
 /// One completion call of a run: what was asked and what came back.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -22,12 +24,9 @@ pub struct CompletionCall {
     /// A counter the provider did not report is `None`; a reported zero is
     /// `Some(0)`. Every counter is `None` when no usage was reported at all.
     pub usage: Usage,
-    /// Provider-assigned response-scoped ID for this call, when reported.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub response_id: Option<String>,
-    /// Transport request ID for this call, or `None` if the provider reported none.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub provider_request_id: Option<String>,
+    /// The response and transport request ids this call reported.
+    #[serde(flatten)]
+    pub identity: ResponseIdentity,
     /// Why this call stopped generating, or `None` if unreported.
     /// Retained per call so callers can identify which attempt was truncated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,37 +39,15 @@ pub struct CompletionCall {
 
 impl CompletionCall {
     /// Create details for one completion request in an agent run, carrying
-    /// the provider's own response `raw` (see [`Self::raw`]); identity
-    /// metadata starts unset and is attached with [`Self::with_identity`].
+    /// the provider's own response `raw` (see [`Self::raw`]); identity and
+    /// finish reason start unset.
     pub fn new(call_index: usize, usage: Usage, raw: serde_json::Value) -> Self {
         Self {
             call_index,
             usage,
-            response_id: None,
-            provider_request_id: None,
+            identity: ResponseIdentity::default(),
             finish_reason: None,
             raw,
-        }
-    }
-
-    /// Attach the response identity metadata this call's attempt reported.
-    pub fn with_identity(mut self, identity: ResponseIdentity) -> Self {
-        self.response_id = identity.response_id;
-        self.provider_request_id = identity.provider_request_id;
-        self
-    }
-
-    /// Attach the terminal finish reason reported by this attempt.
-    pub fn with_finish_reason(mut self, finish_reason: Option<FinishReason>) -> Self {
-        self.finish_reason = finish_reason;
-        self
-    }
-
-    /// This call's identity metadata as one [`ResponseIdentity`] carrier.
-    pub fn identity(&self) -> ResponseIdentity {
-        ResponseIdentity {
-            response_id: self.response_id.clone(),
-            provider_request_id: self.provider_request_id.clone(),
         }
     }
 }
@@ -106,7 +83,7 @@ pub struct PromptResponse {
     /// response. Kept crate-private because it is runner bookkeeping rather
     /// than provider-facing response content.
     #[serde(skip)]
-    output_tool_calls: usize,
+    pub(crate) output_tool_calls: usize,
 }
 
 impl std::fmt::Display for PromptResponse {
@@ -133,23 +110,6 @@ impl PromptResponse {
         }
     }
 
-    /// An empty run result (empty output, zero usage, no history).
-    pub fn empty() -> Self {
-        Self::new(String::new(), Usage::default())
-    }
-
-    /// Attach the run's transcript.
-    pub fn with_messages(mut self, messages: Vec<Message>) -> Self {
-        self.messages = messages;
-        self
-    }
-
-    /// Attach completion call details to this response.
-    pub fn with_completion_calls(mut self, completion_calls: Vec<CompletionCall>) -> Self {
-        self.completion_calls = completion_calls;
-        self
-    }
-
     /// Record how many times the output tool was called.
     pub(crate) fn with_output_tool_calls(mut self, count: usize) -> Self {
         self.output_tool_calls = count;
@@ -164,31 +124,7 @@ impl PromptResponse {
     /// The concatenated text parts of [`content`](Self::content). In
     /// output-tool mode this is the serialized structured output.
     pub fn output(&self) -> String {
-        super::transcript::choice_text(&self.content)
-    }
-
-    /// Aggregated token usage across the whole run.
-    pub fn usage(&self) -> Usage {
-        self.usage
-    }
-
-    /// The run's transcript (see the [field](Self::messages)).
-    pub fn messages(&self) -> &[Message] {
-        &self.messages
-    }
-
-    /// The structured assistant content for the final turn (see the
-    /// [field](Self::content)).
-    pub fn content(&self) -> &[AssistantContent] {
-        &self.content
-    }
-
-    /// Returns successfully completed completion requests made by this agent run.
-    ///
-    /// An entry whose counters are all `None` means the provider reported no
-    /// usage metrics for that request.
-    pub fn completion_calls(&self) -> &[CompletionCall] {
-        &self.completion_calls
+        AssistantContent::concat_text(&self.content)
     }
 
     /// Number of completion requests this agent run made.
@@ -197,32 +133,20 @@ impl PromptResponse {
     }
 }
 
-/// Replace calls and prose in a finished output-tool turn with final output text,
-/// retaining reasoning and images. Call only after finalization, when remaining
-/// calls are output-tool calls. Persisted history retains prose independently;
-/// returns `None` if no call is present.
-pub(crate) fn finalize_output_tool_choice(
-    choice: &[AssistantContent],
-    output: &str,
-) -> Option<Vec<AssistantContent>> {
-    let finalized_via_output_tool = choice
-        .iter()
-        .any(|item| matches!(item, AssistantContent::ToolCall(_)));
-    if !finalized_via_output_tool {
-        return None;
-    }
-    let mut items: Vec<AssistantContent> = choice
-        .iter()
-        .filter(|item| {
-            !matches!(
-                item,
-                AssistantContent::ToolCall(_) | AssistantContent::Text(_)
-            )
-        })
-        .cloned()
-        .collect();
-    items.push(AssistantContent::text(output.to_string()));
-    Some(items)
+/// Replace an output submission and its accompanying prose with the final
+/// answer, preserving reasoning, images and other non-text parts in order.
+pub(crate) fn output_content(
+    mut choice: Vec<AssistantContent>,
+    output: String,
+) -> Vec<AssistantContent> {
+    choice.retain(|item| {
+        !matches!(
+            item,
+            AssistantContent::ToolCall(_) | AssistantContent::Text(_)
+        )
+    });
+    choice.push(AssistantContent::text(output));
+    choice
 }
 
 use thiserror::Error;
@@ -248,10 +172,10 @@ pub enum PromptError {
     /// ([`AgentBuilder::memory`](crate::AgentBuilder::memory)). The run did
     /// not succeed. A failed save may already have set aside a torn last
     /// line the log ended in (to `recovered/` in the store) and stored the
-    /// blobs of the run's images; its own append stored nothing or, cut
-    /// short, a cut last line, which the next save sets aside. A remote
-    /// store that applied the append before failing to answer may hold all
-    /// of it.
+    /// blobs of the run's images. Its own append is ambiguously applied:
+    /// a short write can leave complete records before any torn tail (only
+    /// a torn tail is set aside on the next save), and a remote store that
+    /// applied the append before failing to answer may hold all of it.
     #[error("the conversation memory failed: {error}")]
     Memory {
         /// Why the store refused or failed, such as
@@ -286,9 +210,9 @@ pub enum PromptError {
 
     /// The final answer missed the run's output schema, as
     /// [`rig_core::tool::validate::validate`] checks it, once the
-    /// output-retry budget was spent. The message names the problems and the
-    /// answer's first 200 characters; the fields keep all of them.
-    #[error("{}", schema_mismatch_message(.output, .output_tool.as_deref(), .problems))]
+    /// output-retry budget was spent. `Display` counts problems; inspect the
+    /// fields for the answer, tool and potentially sensitive diagnostics.
+    #[error("the answer does not satisfy the output schema (problems: {})", .problems.len())]
     OutputSchemaMismatch {
         /// The whole answer: the text, or the output tool call's arguments,
         /// re-serialized from their parsed JSON (key order and spacing may
@@ -320,6 +244,46 @@ pub enum PromptError {
         /// Canonical history available at failure.
         chat_history: Vec<Message>,
     },
+
+    /// The model called a tool with arguments that are not a JSON object:
+    /// on more consecutive turns than the run retries, or once where nothing
+    /// answers such a call.
+    #[error(
+        "tool `{tool_name}` was called with arguments that are not a JSON object{}: {problem}",
+        past_retries(.turns, .retries)
+    )]
+    MalformedToolCall {
+        /// The tool the model named.
+        tool_name: String,
+        /// What the JSON parser rejects in the arguments.
+        problem: String,
+        /// How many turns in a row called a tool so, this one included.
+        turns: usize,
+        /// The retries the run allowed, all spent; `None` when the call was
+        /// not to be retried.
+        retries: Option<usize>,
+    },
+
+    /// The run's own reader of the answer, such as a custom deserializer,
+    /// refused what the model answered.
+    #[error("structured output rejected")]
+    OutputRejected,
+
+    /// An invariant of the run did not hold: a bug in Rig, or in a driver
+    /// that steps an [`AgentRun`](super::AgentRun) out of order. No model
+    /// caused it, and no retry mends it.
+    #[error("{detail}")]
+    Invariant {
+        /// What did not hold.
+        detail: &'static str,
+    },
+}
+
+/// The part of [`PromptError::MalformedToolCall`]'s text on the retries.
+fn past_retries(turns: &usize, retries: &Option<usize>) -> String {
+    retries.map_or_else(String::new, |retries| {
+        format!(" on {turns} consecutive turns, more than the {retries} retries allowed")
+    })
 }
 
 /// The problems as one line, `; `-separated.
@@ -329,23 +293,6 @@ pub(crate) fn join_problems(problems: &[Problem]) -> String {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join("; ")
-}
-
-fn schema_mismatch_message(
-    output: &str,
-    output_tool: Option<&str>,
-    problems: &[Problem],
-) -> String {
-    let problems = join_problems(problems);
-    let excerpt = match output.char_indices().nth(200) {
-        Some((end, _)) => format!("{}…", output.get(..end).unwrap_or_default()),
-        None => output.to_owned(),
-    };
-    let answer = match output_tool {
-        Some(name) => format!("the output tool `{name}` call"),
-        None => "the answer".to_owned(),
-    };
-    format!("{answer} does not satisfy the output schema ({problems}): {excerpt}")
 }
 
 /// A relayed failure is the report the origin sent.
@@ -358,67 +305,34 @@ impl From<ProviderError> for PromptError {
     }
 }
 
-/// Forward provider response accessors through wrapped errors and optional reports.
-macro_rules! forward_provider_response_helpers {
-    ($err:ident, $variant:ident, $inner:literal $(, report = $report:ident)?) => {
-        impl $err {
-            #[doc = concat!("Returns the provider response body exposed by a wrapped ", $inner, ".")]
-            pub fn provider_response_body(&self) -> Option<&str> {
-                match self {
-                    Self::$variant(error) => error.provider_response_body(),
-                    $(Self::$report(report) => report.provider_response_body(),)?
-                    _ => None,
-                }
-            }
-
-            #[doc = concat!("Parses the provider response body of a wrapped ", $inner, " as JSON when present.")]
-            pub fn provider_response_json(
-                &self,
-            ) -> Result<Option<serde_json::Value>, serde_json::Error> {
-                match self {
-                    Self::$variant(error) => error.provider_response_json(),
-                    $(Self::$report(report) => report.provider_response_json(),)?
-                    _ => Ok(None),
-                }
-            }
-
-            #[doc = concat!("Returns the provider transport request id exposed by a wrapped ", $inner, ", or carried by a wire report.")]
-            pub fn provider_request_id(&self) -> Option<&str> {
-                match self {
-                    Self::$variant(error) => error.provider_request_id(),
-                    $(Self::$report(report) => report.request_id.as_deref(),)?
-                    _ => None,
-                }
-            }
-
-            #[doc = concat!("Returns the HTTP status exposed by a wrapped ", $inner, ", or carried by a wire report.")]
-            pub fn provider_response_status(&self) -> Option<http::StatusCode> {
-                match self {
-                    Self::$variant(error) => error.provider_response_status(),
-                    $(Self::$report(report) => report
-                        .http_status
-                        .and_then(|status| http::StatusCode::from_u16(status).ok()),)?
-                    _ => None,
-                }
-            }
-
-            #[doc = concat!("Returns the response headers exposed by a wrapped ", $inner, " or report.")]
-            pub fn provider_response_headers(&self) -> Option<&http::HeaderMap> {
-                match self {
-                    Self::$variant(error) => error.provider_response_headers(),
-                    $(Self::$report(report) => report.provider_response_headers(),)?
-                    _ => None,
-                }
-            }
-        }
-    };
-}
-
-pub(crate) use forward_provider_response_helpers;
-
-forward_provider_response_helpers!(PromptError, Provider, "completion error", report = Report);
-
 impl PromptError {
+    /// A call of `tool` whose arguments `raw` are not a JSON object.
+    pub(crate) fn malformed_call(
+        tool: &ToolName,
+        raw: &str,
+        turns: usize,
+        retries: Option<usize>,
+    ) -> Self {
+        Self::MalformedToolCall {
+            tool_name: tool.to_string(),
+            problem: arguments_parse_error(raw),
+            turns,
+            retries,
+        }
+    }
+
+    /// The turn failed ([`turn_failure`](rig_core::message::turn_failure))
+    /// for `reason`: the provider ended it so at `stop`, or cut it before an
+    /// answer.
+    pub(crate) fn failed_turn(stop: Option<&StopReason>, reason: String) -> Self {
+        let fault = if stop.is_some_and(StopReason::is_failure) {
+            ResponseFault::Refused
+        } else {
+            ResponseFault::Missing
+        };
+        fault.because(reason).into()
+    }
+
     /// Build a [`PromptError::Cancelled`]. A driver gets the history from
     /// [`AgentRun::cancel_error`](super::AgentRun::cancel_error), or closes
     /// its own with [`repair`](rig_core::conversation::pairing::repair).
@@ -426,6 +340,35 @@ impl PromptError {
         Self::Cancelled {
             chat_history,
             reason: reason.into(),
+        }
+    }
+}
+
+impl From<&PromptError> for rig_core::error::OperationalError {
+    fn from(error: &PromptError) -> Self {
+        use rig_core::error::{ErrorKind, FailureClass};
+        use rig_core::tool::ToolErrorKind;
+
+        let (kind, class) = match error {
+            PromptError::Provider(provider) => return Self::from(provider),
+            PromptError::Report(report) => return Self::from(report),
+            PromptError::Memory { .. } | PromptError::MaxTurns { .. } => {
+                (ErrorKind::Other, FailureClass::Final)
+            }
+            PromptError::Cancelled { .. } => (ErrorKind::Cancelled, FailureClass::Cancelled),
+            PromptError::OutputSchemaMismatch { .. }
+            | PromptError::MalformedToolCall { .. }
+            | PromptError::OutputRejected => (ErrorKind::Response, FailureClass::Final),
+            PromptError::Invariant { .. } => (ErrorKind::Internal, FailureClass::Final),
+            PromptError::UnknownToolCall { .. } => (
+                ErrorKind::Tool(ToolErrorKind::NotFound),
+                FailureClass::Final,
+            ),
+        };
+        Self {
+            kind,
+            class,
+            http_status: None,
         }
     }
 }

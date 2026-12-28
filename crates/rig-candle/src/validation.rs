@@ -1,19 +1,16 @@
 //! Configuration, tokenizer, safetensors, and GGUF validation.
 
-use std::collections::HashSet;
-
 use candle_core::quantized::{GgmlDType, gguf_file};
 use candle_transformers::models::llama::{Config, Llama3RopeType, LlamaEosToks};
 use safetensors::{Dtype as SafeDtype, SafeTensors};
 use serde::Deserialize;
 use tokenizers::Tokenizer;
 
-use crate::CandleError;
 use crate::profile::{
-    BEGIN_OF_TEXT, ConfigValues, ConversationProtocol, END_HEADER, END_OF_TURN, IM_END, IM_START,
-    ProfileDefinition, START_HEADER, validate_config_requirements, validate_dimensions,
+    ArtifactFormat, ConversationProtocol, ProfileDefinition, ValidatedProfile, validate_token_id,
     validate_tokenizer_requirements,
 };
+use crate::{CandleError, CandleFault};
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct Qwen3Config {
@@ -54,30 +51,27 @@ pub(crate) fn validate_model_config(config: &Config) -> Result<(), CandleError> 
             });
         }
     }
-    if !config
-        .hidden_size
-        .is_multiple_of(config.num_attention_heads)
-    {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "hidden_size",
-            reason: format!(
-                "value {} must be divisible by num_attention_heads {}",
-                config.hidden_size, config.num_attention_heads
-            ),
-        });
-    }
-    if !config
-        .num_attention_heads
-        .is_multiple_of(config.num_key_value_heads)
-    {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "num_attention_heads",
-            reason: format!(
-                "value {} must be divisible by num_key_value_heads {}",
-                config.num_attention_heads, config.num_key_value_heads
-            ),
-        });
-    }
+    let divides = |field, value: usize, divisor_name: &str, divisor| {
+        if !value.is_multiple_of(divisor) {
+            return Err(CandleError::InvalidConfigurationValue {
+                field,
+                reason: format!("value {value} must be divisible by {divisor_name} {divisor}"),
+            });
+        }
+        Ok(())
+    };
+    divides(
+        "hidden_size",
+        config.hidden_size,
+        "num_attention_heads",
+        config.num_attention_heads,
+    )?;
+    divides(
+        "num_attention_heads",
+        config.num_attention_heads,
+        "num_key_value_heads",
+        config.num_key_value_heads,
+    )?;
     let head_dim = config.hidden_size / config.num_attention_heads;
     if !head_dim.is_multiple_of(2) {
         return Err(CandleError::InvalidConfigurationValue {
@@ -87,24 +81,8 @@ pub(crate) fn validate_model_config(config: &Config) -> Result<(), CandleError> 
             ),
         });
     }
-    if !config.rms_norm_eps.is_finite() || config.rms_norm_eps <= 0.0 {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "rms_norm_eps",
-            reason: format!(
-                "value {} must be finite and greater than zero",
-                config.rms_norm_eps
-            ),
-        });
-    }
-    if !config.rope_theta.is_finite() || config.rope_theta <= 0.0 {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "rope_theta",
-            reason: format!(
-                "value {} must be finite and greater than zero",
-                config.rope_theta
-            ),
-        });
-    }
+    validate_positive_finite("rms_norm_eps", config.rms_norm_eps)?;
+    validate_positive_finite("rope_theta", config.rope_theta)?;
     if config.max_position_embeddings > u32::MAX as usize {
         return Err(CandleError::InvalidConfigurationValue {
             field: "max_position_embeddings",
@@ -154,96 +132,141 @@ pub(crate) struct ModelIdentity {
     pub(crate) rope_interleaved: Option<bool>,
 }
 
-pub(crate) fn validate_family_config(
-    config_bytes: &[u8],
+fn validate_dimensions(
+    definition: &ProfileDefinition,
+    dimensions: &[(&str, usize, usize)],
+) -> Result<(), CandleError> {
+    for &(field, value, expected) in dimensions {
+        if value != expected {
+            return Err(CandleError::ArtifactMismatch {
+                artifact: "config.json",
+                reason: format!(
+                    "{} requires {field}={expected}, found {value}",
+                    definition.name
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn config_mismatch(definition: &ProfileDefinition) -> CandleError {
+    CandleError::ArtifactMismatch {
+        artifact: "config.json",
+        reason: format!(
+            "{} configuration invariants do not match its validated profile",
+            definition.name
+        ),
+    }
+}
+
+pub(crate) fn validate_llama_profile(
+    identity: &ModelIdentity,
     config: &Config,
     definition: &ProfileDefinition,
 ) -> Result<(), CandleError> {
-    let identity: ModelIdentity = serde_json::from_slice(config_bytes)
-        .map_err(|error| CandleError::Configuration(error.to_string()))?;
-    let actual = [
-        ("hidden_size", config.hidden_size),
-        ("intermediate_size", config.intermediate_size),
-        ("vocab_size", config.vocab_size),
-        ("num_hidden_layers", config.num_hidden_layers),
-        ("num_attention_heads", config.num_attention_heads),
-        ("num_key_value_heads", config.num_key_value_heads),
-        ("max_position_embeddings", config.max_position_embeddings),
-    ];
-    validate_dimensions(definition, &actual)?;
-    validate_config_requirements(
+    let expected = &definition.config_identity;
+    let model_matches = identity
+        .model_type
+        .as_deref()
+        .map_or(!expected.required, |kind| kind == expected.model_type);
+    let architecture_matches = if identity.architectures.is_empty() {
+        !expected.required
+    } else {
+        identity
+            .architectures
+            .iter()
+            .any(|name| name == expected.architecture)
+    };
+    if !model_matches || !architecture_matches {
+        return Err(CandleFault::UnsupportedModelFamily.because(format!(
+            "{} requires model_type `{}` and architecture `{}`",
+            definition.name, expected.model_type, expected.architecture
+        )));
+    }
+    let Some(expected) = &definition.gguf else {
+        return Ok(());
+    };
+    validate_dimensions(
         definition,
-        &ConfigValues {
-            hidden_act: identity.hidden_act.as_deref(),
-            attention_bias: identity.attention_bias,
-            mlp_bias: identity.mlp_bias,
-            rope_interleaved: identity.rope_interleaved,
-            tie_word_embeddings: config.tie_word_embeddings,
-            rms_norm_eps: config.rms_norm_eps,
-            rope_theta: config.rope_theta as f64,
-            bos_token_id: config.bos_token_id,
-            eos_token_id: None,
-        },
-    )
+        &[
+            ("hidden_size", config.hidden_size, 960),
+            ("intermediate_size", config.intermediate_size, 2560),
+            ("vocab_size", config.vocab_size, 49_152),
+            ("num_hidden_layers", config.num_hidden_layers, 32),
+            ("num_attention_heads", config.num_attention_heads, 15),
+            ("num_key_value_heads", config.num_key_value_heads, 5),
+            (
+                "max_position_embeddings",
+                config.max_position_embeddings,
+                8192,
+            ),
+        ],
+    )?;
+    if identity.hidden_act.as_deref() != Some("silu")
+        || identity.attention_bias != Some(false)
+        || identity.mlp_bias != Some(false)
+        || identity.rope_interleaved != Some(false)
+        || !config.tie_word_embeddings
+        || (config.rms_norm_eps - expected.rms_norm_eps).abs() > f64::EPSILON
+        || (f64::from(config.rope_theta) - expected.rope_theta).abs() > f64::EPSILON
+    {
+        return Err(config_mismatch(definition));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate_qwen3_config(
     config: &Qwen3Config,
     definition: &ProfileDefinition,
 ) -> Result<(), CandleError> {
-    if config.model_type != "qwen3"
+    if config.model_type != definition.config_identity.model_type
         || !config
             .architectures
             .iter()
-            .any(|architecture| architecture == "Qwen3ForCausalLM")
+            .any(|architecture| architecture == definition.config_identity.architecture)
     {
-        return Err(CandleError::UnsupportedModelFamily(
-            "configuration must declare Qwen3ForCausalLM with model_type `qwen3`".to_string(),
-        ));
+        return Err(CandleFault::UnsupportedModelFamily
+            .because("configuration must declare Qwen3ForCausalLM with model_type `qwen3`"));
     }
-    let actual = [
-        ("hidden_size", config.hidden_size),
-        ("intermediate_size", config.intermediate_size),
-        ("num_hidden_layers", config.num_hidden_layers),
-        ("num_attention_heads", config.num_attention_heads),
-        ("num_key_value_heads", config.num_key_value_heads),
-        ("head_dim", config.head_dim),
-        ("max_position_embeddings", config.max_position_embeddings),
-        ("vocab_size", config.vocab_size),
-    ];
-    validate_dimensions(definition, &actual)?;
-    if !config
-        .num_attention_heads
-        .is_multiple_of(config.num_key_value_heads)
-        || !config.head_dim.is_multiple_of(2)
-    {
-        return Err(CandleError::InvalidConfigurationValue {
-            field: "attention dimensions",
-            reason: "Qwen3 attention heads must divide KV heads and head_dim must be even"
-                .to_string(),
-        });
-    }
-    validate_config_requirements(
+    validate_dimensions(
         definition,
-        &ConfigValues {
-            hidden_act: Some(config.hidden_act.as_str()),
-            attention_bias: Some(config.attention_bias),
-            mlp_bias: None,
-            rope_interleaved: None,
-            tie_word_embeddings: config.tie_word_embeddings,
-            rms_norm_eps: config.rms_norm_eps,
-            rope_theta: config.rope_theta,
-            bos_token_id: Some(config.bos_token_id),
-            eos_token_id: Some(config.eos_token_id),
-        },
+        &[
+            ("hidden_size", config.hidden_size, 2560),
+            ("intermediate_size", config.intermediate_size, 9728),
+            ("num_hidden_layers", config.num_hidden_layers, 36),
+            ("num_attention_heads", config.num_attention_heads, 32),
+            ("num_key_value_heads", config.num_key_value_heads, 8),
+            ("head_dim", config.head_dim, 128),
+            (
+                "max_position_embeddings",
+                config.max_position_embeddings,
+                40_960,
+            ),
+            ("vocab_size", config.vocab_size, 151_936),
+        ],
     )?;
+    let expected = gguf_requirements(definition)?;
+    if config.hidden_act != "silu"
+        || config.attention_bias
+        || !config.tie_word_embeddings
+        || (config.rms_norm_eps - expected.rms_norm_eps).abs() > f64::EPSILON
+        || (config.rope_theta - expected.rope_theta).abs() > f64::EPSILON
+        || Some((config.bos_token_id, config.eos_token_id)) != expected.special_ids
+    {
+        return Err(config_mismatch(definition));
+    }
     validate_token_id("bos_token_id", config.bos_token_id, config.vocab_size)?;
     validate_token_id("eos_token_id", config.eos_token_id, config.vocab_size)?;
     Ok(())
 }
 
-pub(crate) fn validate_positive_finite(field: &'static str, value: f32) -> Result<(), CandleError> {
-    if !value.is_finite() || value <= 0.0 {
+fn validate_positive_finite(
+    field: &'static str,
+    value: impl Into<f64> + Copy + std::fmt::Display,
+) -> Result<(), CandleError> {
+    let number = value.into();
+    if !number.is_finite() || number <= 0.0 {
         return Err(CandleError::InvalidConfigurationValue {
             field,
             reason: format!("value {value} must be finite and greater than zero"),
@@ -255,98 +278,55 @@ pub(crate) fn validate_positive_finite(field: &'static str, value: f32) -> Resul
 pub(crate) fn detect_model_family(
     tokenizer: &Tokenizer,
 ) -> Result<ConversationProtocol, CandleError> {
-    let llama3 = [BEGIN_OF_TEXT, START_HEADER, END_HEADER, END_OF_TURN]
-        .iter()
-        .all(|token| tokenizer.token_to_id(token).is_some());
-    let smollm2 = [IM_START, IM_END]
-        .iter()
-        .all(|token| tokenizer.token_to_id(token).is_some());
+    let has_tokens = |protocol: ConversationProtocol| {
+        protocol
+            .definition()
+            .tokenizer_tokens
+            .iter()
+            .all(|token| tokenizer.token_to_id(token).is_some())
+    };
+    let llama3 = has_tokens(ConversationProtocol::Llama3);
+    let smollm2 = has_tokens(ConversationProtocol::SmolLm2);
     match (llama3, smollm2) {
         (true, false) => Ok(ConversationProtocol::Llama3),
         (false, true) => Ok(ConversationProtocol::SmolLm2),
-        (true, true) => Err(CandleError::UnsupportedModelFamily(
-            "tokenizer ambiguously contains both Llama 3 and SmolLM2 control tokens".to_string(),
-        )),
-        (false, false) => Err(CandleError::UnsupportedModelFamily(
-            "tokenizer contains neither the Llama 3 nor SmolLM2 control-token set".to_string(),
-        )),
+        (true, true) => Err(CandleFault::UnsupportedModelFamily
+            .because("tokenizer ambiguously contains both Llama 3 and SmolLM2 control tokens")),
+        (false, false) => Err(CandleFault::UnsupportedModelFamily
+            .because("tokenizer contains neither the Llama 3 nor SmolLM2 control-token set")),
     }
 }
 
 pub(crate) fn validate_tokenizer(
     config: &Config,
     tokenizer: &Tokenizer,
-    definition: &ProfileDefinition,
-) -> Result<(), CandleError> {
+    definition: &'static ProfileDefinition,
+) -> Result<ValidatedProfile, CandleError> {
     if let Some(token) = config.bos_token_id {
         validate_token_id("bos_token_id", token, config.vocab_size)?;
     }
     let configured_eos = match &config.eos_token_id {
-        Some(LlamaEosToks::Single(token)) => {
-            validate_token_id("eos_token_id", *token, config.vocab_size)?;
-            vec![*token]
+        Some(LlamaEosToks::Single(token)) => std::slice::from_ref(token),
+        Some(LlamaEosToks::Multiple(tokens)) if tokens.is_empty() => {
+            return Err(CandleError::InvalidConfigurationValue {
+                field: "eos_token_id",
+                reason: "must contain at least one token ID when present".to_string(),
+            });
         }
-        Some(LlamaEosToks::Multiple(tokens)) => {
-            if tokens.is_empty() {
-                return Err(CandleError::InvalidConfigurationValue {
-                    field: "eos_token_id",
-                    reason: "must contain at least one token ID when present".to_string(),
-                });
-            }
-            for token in tokens {
-                validate_token_id("eos_token_id", *token, config.vocab_size)?;
-            }
-            tokens.clone()
-        }
-        None => Vec::new(),
+        Some(LlamaEosToks::Multiple(tokens)) => tokens.as_slice(),
+        None => &[],
     };
+    for &token in configured_eos {
+        validate_token_id("eos_token_id", token, config.vocab_size)?;
+    }
     validate_tokenizer_requirements(
         definition,
         tokenizer,
         config.vocab_size,
+        config.max_position_embeddings,
         config.bos_token_id,
-        &configured_eos,
+        configured_eos,
     )
-}
-
-pub(crate) fn validate_token_id(
-    token: &str,
-    id: u32,
-    vocab_size: usize,
-) -> Result<(), CandleError> {
-    if (id as usize) >= vocab_size {
-        return Err(CandleError::TokenIdOutOfRange {
-            token: token.to_string(),
-            id,
-            vocab_size,
-        });
-    }
-    Ok(())
-}
-
-pub(crate) fn resolve_stop_tokens(
-    config: &Config,
-    tokenizer: &Tokenizer,
-    definition: &ProfileDefinition,
-) -> Result<HashSet<u32>, CandleError> {
-    let mut tokens = HashSet::new();
-    match &config.eos_token_id {
-        Some(LlamaEosToks::Single(token)) => {
-            tokens.insert(*token);
-        }
-        Some(LlamaEosToks::Multiple(items)) => {
-            tokens.extend(items.iter().copied());
-        }
-        None => {}
-    }
-    if let Some(token) = tokenizer.token_to_id(definition.end_token) {
-        tokens.insert(token);
-    }
-    if tokens.is_empty() {
-        Err(CandleError::MissingStopToken)
-    } else {
-        Ok(tokens)
-    }
 }
 
 pub(crate) fn validate_gguf_metadata(
@@ -414,8 +394,8 @@ fn validate_gguf_common(
         }
     }
     let requirements = gguf_requirements(definition)?;
-    for requirement in requirements.metadata_strings {
-        require_metadata_string(content, requirement.key, requirement.value)?;
+    for &(key, value) in requirements.metadata_strings {
+        require_metadata_string(content, key, value)?;
     }
     validate_gguf_tokenizer_vocabulary(content, vocab_size, tokenizer, allow_padding)?;
     for (key, token) in [
@@ -469,32 +449,27 @@ pub(crate) fn validate_qwen3_gguf_metadata(
         true,
     )?;
     let requirements = gguf_requirements(definition)?;
-    match content.metadata.get("tokenizer.chat_template") {
-        Some(gguf_file::Value::String(template))
+    match metadata(content, "tokenizer.chat_template")? {
+        gguf_file::Value::String(template)
             if requirements
                 .chat_template_markers
                 .iter()
                 .all(|required| template.contains(required)) => {}
-        Some(_) => {
+        _ => {
             return Err(CandleError::ArtifactMismatch {
                 artifact: "model.gguf",
                 reason: "Qwen3 tokenizer.chat_template does not contain the official Hermes tool and no-thinking protocol markers".to_string(),
             });
         }
-        None => {
-            return Err(CandleError::InvalidQuantizedCheckpoint(
-                "missing `tokenizer.chat_template` metadata".to_string(),
-            ));
-        }
     }
     Ok(())
 }
 
-fn gguf_requirements(
+pub(crate) fn gguf_requirements(
     definition: &ProfileDefinition,
 ) -> Result<&crate::profile::GgufRequirements, CandleError> {
     definition.gguf.as_ref().ok_or_else(|| {
-        CandleError::UnsupportedModelFamily(format!(
+        CandleFault::UnsupportedModelFamily.because(format!(
             "{} does not support GGUF artifacts",
             definition.name
         ))
@@ -507,17 +482,12 @@ pub(crate) fn validate_gguf_tokenizer_vocabulary(
     tokenizer: &Tokenizer,
     allow_padding: bool,
 ) -> Result<(), CandleError> {
-    let tokens = match content.metadata.get("tokenizer.ggml.tokens") {
-        Some(gguf_file::Value::Array(tokens)) => tokens,
-        Some(value) => {
-            return Err(CandleError::InvalidQuantizedCheckpoint(format!(
+    let tokens = match metadata(content, "tokenizer.ggml.tokens")? {
+        gguf_file::Value::Array(tokens) => tokens,
+        value => {
+            return Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
                 "metadata `tokenizer.ggml.tokens` must be an array, found {value:?}"
             )));
-        }
-        None => {
-            return Err(CandleError::InvalidQuantizedCheckpoint(
-                "missing `tokenizer.ggml.tokens` metadata".to_string(),
-            ));
         }
     };
     if tokens.len() != vocab_size {
@@ -533,15 +503,14 @@ pub(crate) fn validate_gguf_tokenizer_vocabulary(
         let gguf_token = match value {
             gguf_file::Value::String(token) => token,
             value => {
-                return Err(CandleError::InvalidQuantizedCheckpoint(format!(
+                return Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
                     "tokenizer.ggml.tokens[{id}] must be a string, found {value:?}"
                 )));
             }
         };
         let id = u32::try_from(id).map_err(|_| {
-            CandleError::InvalidQuantizedCheckpoint(
-                "GGUF tokenizer index does not fit in u32".to_string(),
-            )
+            CandleFault::InvalidQuantizedCheckpoint
+                .because("GGUF tokenizer index does not fit in u32")
         })?;
         let matches = tokenizer.id_to_token(id).map_or_else(
             || allow_padding && *gguf_token == format!("[PAD{id}]"),
@@ -564,35 +533,37 @@ pub(crate) fn validate_gguf_tokenizer_vocabulary(
     Ok(())
 }
 
+fn metadata<'a>(
+    content: &'a gguf_file::Content,
+    key: &str,
+) -> Result<&'a gguf_file::Value, CandleError> {
+    content.metadata.get(key).ok_or_else(|| {
+        CandleFault::InvalidQuantizedCheckpoint.because(format!("missing `{key}` metadata"))
+    })
+}
+
 pub(crate) fn metadata_usize(
     content: &gguf_file::Content,
     key: &str,
 ) -> Result<usize, CandleError> {
-    let value = content.metadata.get(key).ok_or_else(|| {
-        CandleError::InvalidQuantizedCheckpoint(format!("missing `{key}` metadata"))
-    })?;
-    match value {
+    match metadata(content, key)? {
         gguf_file::Value::U32(value) => Ok(*value as usize),
         gguf_file::Value::U64(value) => usize::try_from(*value).map_err(|_| {
-            CandleError::InvalidQuantizedCheckpoint(format!(
-                "metadata `{key}` does not fit in usize"
-            ))
+            CandleFault::InvalidQuantizedCheckpoint
+                .because(format!("metadata `{key}` does not fit in usize"))
         }),
-        value => Err(CandleError::InvalidQuantizedCheckpoint(format!(
+        value => Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
             "metadata `{key}` must be an unsigned integer, found {value:?}"
         ))),
     }
 }
 
 pub(crate) fn metadata_f64(content: &gguf_file::Content, key: &str) -> Result<f64, CandleError> {
-    match content.metadata.get(key) {
-        Some(gguf_file::Value::F32(value)) => Ok(f64::from(*value)),
-        Some(gguf_file::Value::F64(value)) => Ok(*value),
-        Some(value) => Err(CandleError::InvalidQuantizedCheckpoint(format!(
+    match metadata(content, key)? {
+        gguf_file::Value::F32(value) => Ok(f64::from(*value)),
+        gguf_file::Value::F64(value) => Ok(*value),
+        value => Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
             "metadata `{key}` must be floating point, found {value:?}"
-        ))),
-        None => Err(CandleError::InvalidQuantizedCheckpoint(format!(
-            "missing `{key}` metadata"
         ))),
     }
 }
@@ -602,67 +573,55 @@ pub(crate) fn require_metadata_string(
     key: &str,
     expected: &str,
 ) -> Result<(), CandleError> {
-    match content.metadata.get(key) {
-        Some(gguf_file::Value::String(actual)) if actual.eq_ignore_ascii_case(expected) => Ok(()),
-        Some(value) => Err(CandleError::ArtifactMismatch {
+    match metadata(content, key)? {
+        gguf_file::Value::String(actual) if actual.eq_ignore_ascii_case(expected) => Ok(()),
+        value => Err(CandleError::ArtifactMismatch {
             artifact: "model.gguf",
             reason: format!("metadata `{key}` must be `{expected}`, found {value:?}"),
         }),
-        None => Err(CandleError::InvalidQuantizedCheckpoint(format!(
-            "missing `{key}` metadata"
-        ))),
     }
 }
 
-/// Per-layer weight shapes shared by the Llama-architecture GGUF and
-/// safetensors layouts: (GGUF suffix, safetensors suffix, shape).
-fn llama_layer_shapes(config: &Config) -> [(&'static str, &'static str, Vec<usize>); 9] {
+fn validate_llama_tensors(
+    config: &Config,
+    format: ArtifactFormat,
+    has_output: bool,
+    check: impl Fn(&str, &[usize]) -> Result<(), CandleError>,
+) -> Result<(), CandleError> {
+    let name = |gguf, safetensors| match format {
+        ArtifactFormat::Gguf => gguf,
+        ArtifactFormat::Safetensors => safetensors,
+    };
     let hidden = config.hidden_size;
+    let embedding = [config.vocab_size, hidden];
+    check(
+        name("token_embd.weight", "model.embed_tokens.weight"),
+        &embedding,
+    )?;
+    check(name("output_norm.weight", "model.norm.weight"), &[hidden])?;
+    if !config.tie_word_embeddings || has_output {
+        check(name("output.weight", "lm_head.weight"), &embedding)?;
+    }
     let intermediate = config.intermediate_size;
     let kv_size = (hidden / config.num_attention_heads) * config.num_key_value_heads;
-    [
-        (
-            "attn_q.weight",
-            "self_attn.q_proj.weight",
-            vec![hidden, hidden],
-        ),
-        (
-            "attn_k.weight",
-            "self_attn.k_proj.weight",
-            vec![kv_size, hidden],
-        ),
-        (
-            "attn_v.weight",
-            "self_attn.v_proj.weight",
-            vec![kv_size, hidden],
-        ),
-        (
-            "attn_output.weight",
-            "self_attn.o_proj.weight",
-            vec![hidden, hidden],
-        ),
-        (
-            "ffn_gate.weight",
-            "mlp.gate_proj.weight",
-            vec![intermediate, hidden],
-        ),
-        (
-            "ffn_down.weight",
-            "mlp.down_proj.weight",
-            vec![hidden, intermediate],
-        ),
-        (
-            "ffn_up.weight",
-            "mlp.up_proj.weight",
-            vec![intermediate, hidden],
-        ),
-        ("attn_norm.weight", "input_layernorm.weight", vec![hidden]),
-        (
-            "ffn_norm.weight",
-            "post_attention_layernorm.weight",
-            vec![hidden],
-        ),
-    ]
+    let prefix = name("blk", "model.layers");
+    let layers: [(&str, &[usize]); 9] = [
+        (name("attn_q", "self_attn.q_proj"), &[hidden, hidden]),
+        (name("attn_k", "self_attn.k_proj"), &[kv_size, hidden]),
+        (name("attn_v", "self_attn.v_proj"), &[kv_size, hidden]),
+        (name("attn_output", "self_attn.o_proj"), &[hidden, hidden]),
+        (name("ffn_gate", "mlp.gate_proj"), &[intermediate, hidden]),
+        (name("ffn_down", "mlp.down_proj"), &[hidden, intermediate]),
+        (name("ffn_up", "mlp.up_proj"), &[intermediate, hidden]),
+        (name("attn_norm", "input_layernorm"), &[hidden]),
+        (name("ffn_norm", "post_attention_layernorm"), &[hidden]),
+    ];
+    for layer in 0..config.num_hidden_layers {
+        for &(suffix, shape) in &layers {
+            check(&format!("{prefix}.{layer}.{suffix}.weight"), shape)?;
+        }
+    }
+    Ok(())
 }
 
 fn reject_disallowed_dtypes(
@@ -676,7 +635,7 @@ fn reject_disallowed_dtypes(
             .allowed_tensor_dtypes
             .contains(&tensor.ggml_dtype)
         {
-            return Err(CandleError::UnsupportedQuantization(format!(
+            return Err(CandleFault::UnsupportedQuantization.because(format!(
                 "{prefix}tensor `{name}` uses unsupported {:?}{suffix}",
                 tensor.ggml_dtype
             )));
@@ -697,31 +656,16 @@ pub(crate) fn validate_gguf_tensors(
         .values()
         .any(|tensor| tensor.ggml_dtype == GgmlDType::Q4K)
     {
-        return Err(CandleError::UnsupportedQuantization(
-            "checkpoint contains no Q4_K tensors; rig-candle supports the Q4_K_M tensor mix"
-                .to_string(),
+        return Err(CandleFault::UnsupportedQuantization.because(
+            "checkpoint contains no Q4_K tensors; rig-candle supports the Q4_K_M tensor mix",
         ));
     }
-    validate_gguf_tensor(
-        content,
-        "token_embd.weight",
-        &[config.vocab_size, config.hidden_size],
-    )?;
-    validate_gguf_tensor(content, "output_norm.weight", &[config.hidden_size])?;
-    if !config.tie_word_embeddings || content.tensor_infos.contains_key("output.weight") {
-        validate_gguf_tensor(
-            content,
-            "output.weight",
-            &[config.vocab_size, config.hidden_size],
-        )?;
-    }
-    let layer_shapes = llama_layer_shapes(config);
-    for layer in 0..config.num_hidden_layers {
-        for (suffix, _, shape) in &layer_shapes {
-            validate_gguf_tensor(content, &format!("blk.{layer}.{suffix}"), shape)?;
-        }
-    }
-    Ok(())
+    validate_llama_tensors(
+        config,
+        ArtifactFormat::Gguf,
+        content.tensor_infos.contains_key("output.weight"),
+        |name, shape| validate_gguf_tensor(content, name, shape).map(|_| ()),
+    )
 }
 
 pub(crate) fn validate_qwen3_gguf_tensors(
@@ -736,133 +680,92 @@ pub(crate) fn validate_qwen3_gguf_tensors(
         "Qwen3 ",
         "; pinned Q4_K_M permits F32, Q4_K, and Q6_K",
     )?;
-    let tensors_per_layer = requirements.tensors_per_layer.ok_or_else(|| {
-        CandleError::Configuration(format!(
-            "{} does not define an exact GGUF tensor layout",
-            definition.name
-        ))
-    })?;
-    let expected_count = 2usize
-        .checked_add(
-            config
-                .num_hidden_layers
-                .checked_mul(tensors_per_layer)
-                .ok_or_else(|| {
-                    CandleError::InvalidQuantizedCheckpoint(
-                        "Qwen3 expected tensor count overflowed usize".to_string(),
-                    )
-                })?,
-        )
-        .ok_or_else(|| {
-            CandleError::InvalidQuantizedCheckpoint(
-                "Qwen3 expected tensor count overflowed usize".to_string(),
-            )
-        })?;
-    if content.tensor_infos.len() != expected_count {
-        return Err(CandleError::InvalidQuantizedCheckpoint(format!(
-            "Qwen3-4B Q4_K_M contains {} tensors, expected exactly {expected_count}",
-            content.tensor_infos.len()
-        )));
-    }
-    validate_gguf_tensor_dtype(
-        content,
-        "token_embd.weight",
-        &[config.vocab_size, config.hidden_size],
-        requirements.token_embedding_dtypes,
-    )?;
-    validate_gguf_tensor_dtype(
-        content,
-        "output_norm.weight",
-        &[config.hidden_size],
-        requirements.norm_dtypes,
-    )?;
     let (hidden, intermediate) = (config.hidden_size, config.intermediate_size);
     let query_size = config.num_attention_heads * config.head_dim;
     let kv_size = config.num_key_value_heads * config.head_dim;
     let (matrix, mixed, norm) = (
-        requirements.matrix_dtypes,
-        requirements.mixed_matrix_dtypes,
-        requirements.norm_dtypes,
+        &[GgmlDType::Q4K],
+        &[GgmlDType::Q4K, GgmlDType::Q6K],
+        &[GgmlDType::F32],
     );
+    let global: [(&str, &[usize], &[GgmlDType]); 2] = [
+        (
+            "token_embd.weight",
+            &[config.vocab_size, hidden],
+            &[GgmlDType::Q6K],
+        ),
+        ("output_norm.weight", &[hidden], norm),
+    ];
+    let layers: [(&str, &[usize], &[GgmlDType]); 11] = [
+        ("attn_q.weight", &[query_size, hidden], matrix),
+        ("attn_k.weight", &[kv_size, hidden], matrix),
+        ("attn_v.weight", &[kv_size, hidden], mixed),
+        ("attn_output.weight", &[hidden, query_size], matrix),
+        ("attn_q_norm.weight", &[config.head_dim], norm),
+        ("attn_k_norm.weight", &[config.head_dim], norm),
+        ("ffn_gate.weight", &[intermediate, hidden], matrix),
+        ("ffn_down.weight", &[hidden, intermediate], mixed),
+        ("ffn_up.weight", &[intermediate, hidden], matrix),
+        ("attn_norm.weight", &[hidden], norm),
+        ("ffn_norm.weight", &[hidden], norm),
+    ];
+    let expected_count = config
+        .num_hidden_layers
+        .checked_mul(layers.len())
+        .and_then(|count| count.checked_add(global.len()))
+        .ok_or_else(|| {
+            CandleFault::InvalidQuantizedCheckpoint
+                .because("Qwen3 expected tensor count overflowed usize")
+        })?;
+    if content.tensor_infos.len() != expected_count {
+        return Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
+            "Qwen3-4B Q4_K_M contains {} tensors, expected exactly {expected_count}",
+            content.tensor_infos.len()
+        )));
+    }
+    let check = |name: &str, shape: &[usize], allowed: &[GgmlDType]| {
+        let dtype = validate_gguf_tensor(content, name, shape)?;
+        if !allowed.contains(&dtype) {
+            return Err(CandleFault::UnsupportedQuantization.because(format!(
+                "tensor `{name}` uses {dtype:?}, expected one of {allowed:?}"
+            )));
+        }
+        Ok(())
+    };
+    for (name, shape, dtypes) in global {
+        check(name, shape, dtypes)?;
+    }
     for layer in 0..config.num_hidden_layers {
-        for (suffix, shape, dtypes) in [
-            ("attn_q.weight", vec![query_size, hidden], matrix),
-            ("attn_k.weight", vec![kv_size, hidden], matrix),
-            ("attn_v.weight", vec![kv_size, hidden], mixed),
-            ("attn_output.weight", vec![hidden, query_size], matrix),
-            ("attn_q_norm.weight", vec![config.head_dim], norm),
-            ("attn_k_norm.weight", vec![config.head_dim], norm),
-            ("ffn_gate.weight", vec![intermediate, hidden], matrix),
-            ("ffn_down.weight", vec![hidden, intermediate], mixed),
-            ("ffn_up.weight", vec![intermediate, hidden], matrix),
-            ("attn_norm.weight", vec![hidden], norm),
-            ("ffn_norm.weight", vec![hidden], norm),
-        ] {
-            validate_gguf_tensor_dtype(content, &format!("blk.{layer}.{suffix}"), &shape, dtypes)?;
+        for &(suffix, shape, dtypes) in &layers {
+            check(&format!("blk.{layer}.{suffix}"), shape, dtypes)?;
         }
     }
     Ok(())
 }
 
-pub(crate) fn validate_gguf_tensor_dtype(
-    content: &gguf_file::Content,
-    name: &str,
-    expected_shape: &[usize],
-    allowed_dtypes: &[GgmlDType],
-) -> Result<(), CandleError> {
-    validate_gguf_tensor(content, name, expected_shape)?;
-    let tensor = content.tensor_infos.get(name).ok_or_else(|| {
-        CandleError::InvalidQuantizedCheckpoint(format!("missing expected tensor `{name}`"))
-    })?;
-    if !allowed_dtypes.contains(&tensor.ggml_dtype) {
-        return Err(CandleError::UnsupportedQuantization(format!(
-            "tensor `{name}` uses {:?}, expected one of {allowed_dtypes:?}",
-            tensor.ggml_dtype
-        )));
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_gguf_tensor(
+fn validate_gguf_tensor(
     content: &gguf_file::Content,
     name: &str,
     expected: &[usize],
-) -> Result<(), CandleError> {
+) -> Result<GgmlDType, CandleError> {
     let tensor = content.tensor_infos.get(name).ok_or_else(|| {
-        CandleError::InvalidQuantizedCheckpoint(format!("missing expected tensor `{name}`"))
+        CandleFault::InvalidQuantizedCheckpoint.because(format!("missing expected tensor `{name}`"))
     })?;
     if tensor.shape.dims() != expected {
-        return Err(CandleError::InvalidQuantizedCheckpoint(format!(
+        return Err(CandleFault::InvalidQuantizedCheckpoint.because(format!(
             "tensor `{name}` has shape {:?}, expected {expected:?}",
             tensor.shape.dims()
         )));
     }
-    Ok(())
+    Ok(tensor.ggml_dtype)
 }
 
 pub(crate) fn validate_checkpoint(weights: &[u8], config: &Config) -> Result<(), CandleError> {
     let tensors = SafeTensors::deserialize(weights)
-        .map_err(|error| CandleError::InvalidCheckpoint(error.to_string()))?;
-    validate_tensor(
-        &tensors,
-        "model.embed_tokens.weight",
-        &[config.vocab_size, config.hidden_size],
-    )?;
-    validate_tensor(&tensors, "model.norm.weight", &[config.hidden_size])?;
-    if !config.tie_word_embeddings {
-        validate_tensor(
-            &tensors,
-            "lm_head.weight",
-            &[config.vocab_size, config.hidden_size],
-        )?;
-    }
-    let layer_shapes = llama_layer_shapes(config);
-    for layer in 0..config.num_hidden_layers {
-        for (_, suffix, shape) in &layer_shapes {
-            validate_tensor(&tensors, &format!("model.layers.{layer}.{suffix}"), shape)?;
-        }
-    }
-    Ok(())
+        .map_err(|error| CandleFault::InvalidCheckpoint.caused_by(error))?;
+    validate_llama_tensors(config, ArtifactFormat::Safetensors, false, |name, shape| {
+        validate_tensor(&tensors, name, shape)
+    })
 }
 
 pub(crate) fn validate_tensor(

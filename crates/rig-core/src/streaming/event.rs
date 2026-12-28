@@ -25,6 +25,8 @@
 //! # Ok::<(), rig_core::streaming::SequenceError>(())
 //! ```
 
+use std::collections::btree_map::Entry;
+
 use serde::{Deserialize, Serialize};
 
 use crate::message::{AssistantContent, ToolName};
@@ -135,6 +137,16 @@ impl StreamEvent {
         }
     }
 
+    pub(crate) fn kind(&self) -> PartKind {
+        match self {
+            Self::Start { kind, .. } => *kind,
+            Self::Text { .. } => PartKind::Text,
+            Self::Reasoning { .. } => PartKind::Reasoning,
+            Self::Arguments { .. } => PartKind::ToolCall,
+            Self::End { content, .. } => PartKind::of(content),
+        }
+    }
+
     /// A stable variant name that exposes no payload to logs.
     pub const fn name(&self) -> &'static str {
         match self {
@@ -162,24 +174,20 @@ impl StreamEvent {
     /// assert_eq!(names, ["Start", "Text", "End"]);
     /// ```
     pub fn whole(part: Part, content: &AssistantContent) -> Vec<Self> {
-        let name = match content {
-            AssistantContent::ToolCall(call) => Some(call.function.name.clone()),
-            _ => None,
-        };
+        Self::whole_owned(part, content.clone()).collect()
+    }
+
+    pub(crate) fn whole_owned(part: Part, content: AssistantContent) -> impl Iterator<Item = Self> {
         let start = Self::Start {
             part,
-            kind: PartKind::of(content),
-            name,
+            kind: PartKind::of(&content),
+            name: content
+                .as_tool_call()
+                .map(|call| call.function.name.clone()),
         };
-        let end = Self::End {
-            part,
-            content: content.clone(),
-        };
-        [start]
-            .into_iter()
-            .chain(Self::fragment(part, content))
-            .chain([end])
-            .collect()
+        std::iter::once(start)
+            .chain(Self::fragment(part, &content))
+            .chain(std::iter::once(Self::End { part, content }))
     }
 
     /// `content`'s whole text, reasoning or argument text as one fragment
@@ -236,34 +244,24 @@ pub enum Item<E> {
 /// kind of fragment, and ends once. Positions follow the order provider
 /// items opened, so a dropped item leaves a gap. Unmodeled payloads may come
 /// anywhere.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+#[serde(transparent)]
 pub struct StreamRecord {
     items: Vec<Item<StreamEvent>>,
-    /// Each started part's kind, and whether it ended.
-    parts: std::collections::BTreeMap<usize, (PartKind, bool)>,
-}
-
-impl PartialEq for StreamRecord {
-    fn eq(&self, other: &Self) -> bool {
-        self.items == other.items
-    }
-}
-
-impl Serialize for StreamRecord {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.items.serialize(serializer)
-    }
+    /// A started part's kind until its end. Keep ended positions reserved.
+    #[serde(skip)]
+    parts: std::collections::BTreeMap<usize, Option<PartKind>>,
 }
 
 /// Why a serialized event sequence is not one the writer could produce.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub enum SequenceError {
     /// The value is not a list of stream items.
     #[error("not a list of stream items: {0}")]
-    Shape(String),
+    Shape(#[from] serde_json::Error),
     /// An event names a part that has not started, or a start reuses a
     /// position.
-    #[error("item {0} names a part that has not started")]
+    #[error("item {0} names a part that has not started, or starts one twice")]
     UnknownPart(usize),
     /// A part ended twice, or grew after its end.
     #[error("item {0} touches a part that already ended")]
@@ -286,70 +284,65 @@ impl StreamRecord {
         Ok(transcript)
     }
 
+    fn check_closed(&self) -> Result<(), SequenceError> {
+        match self.parts.iter().find(|(_, kind)| kind.is_some()) {
+            Some((part, _)) => Err(SequenceError::Unclosed(*part)),
+            None => Ok(()),
+        }
+    }
+
     /// [`Self::parse`] for a stream that stopped early (an error or a
     /// cancellation): parts may still be open at its end.
     pub fn parse_prefix(value: serde_json::Value) -> Result<Self, SequenceError> {
-        let items: Vec<Item<StreamEvent>> = serde_json::from_value(value)
-            .map_err(|error| SequenceError::Shape(error.to_string()))?;
+        let items: Vec<Item<StreamEvent>> = crate::json_utils::from_value(&value)?;
         Self::from_items(items)
     }
 
     /// Append the next item a stream yielded, refusing one the writer could
     /// not have produced after the items so far.
     pub fn push(&mut self, item: Item<StreamEvent>) -> Result<(), SequenceError> {
-        let position = self.items.len();
-        if let Item::Event(event) = &item {
-            let index = event.part().index();
-            let kind = match event {
-                StreamEvent::Start { kind, name, .. } => {
-                    if (*kind == PartKind::ToolCall) != name.is_some() {
-                        return Err(SequenceError::WrongKind(position));
-                    }
-                    if self.parts.insert(index, (*kind, false)).is_some() {
-                        return Err(SequenceError::UnknownPart(position));
-                    }
-                    None
-                }
-                StreamEvent::Text { .. } => Some(PartKind::Text),
-                StreamEvent::Reasoning { .. } => Some(PartKind::Reasoning),
-                StreamEvent::Arguments { .. } => Some(PartKind::ToolCall),
-                StreamEvent::End { content, .. } => Some(match content {
-                    AssistantContent::Text(_) => PartKind::Text,
-                    AssistantContent::Reasoning(_) => PartKind::Reasoning,
-                    AssistantContent::ToolCall(_) => PartKind::ToolCall,
-                    AssistantContent::Image(_) => PartKind::Image,
-                    AssistantContent::Opaque(_) => PartKind::Opaque,
-                }),
-            };
-            if let Some(kind) = kind {
-                match self.parts.get_mut(&index) {
-                    None => return Err(SequenceError::UnknownPart(position)),
-                    Some((_, true)) => return Err(SequenceError::EndedTwice(position)),
-                    Some((open, false)) if *open != kind => {
-                        return Err(SequenceError::WrongKind(position));
-                    }
-                    Some((_, ended)) => *ended = matches!(event, StreamEvent::End { .. }),
-                }
-            }
-        }
+        self.check(&item, self.items.len())?;
         self.items.push(item);
         Ok(())
     }
 
-    fn check_closed(&self) -> Result<(), SequenceError> {
-        match self.parts.iter().find(|(_, (_, ended))| !ended) {
-            Some((part, _)) => Err(SequenceError::Unclosed(*part)),
-            None => Ok(()),
+    fn check(&mut self, item: &Item<StreamEvent>, position: usize) -> Result<(), SequenceError> {
+        let Item::Event(event) = item else {
+            return Ok(());
+        };
+        let part = self.parts.entry(event.part().index());
+        let kind = event.kind();
+        if let StreamEvent::Start { name, .. } = event {
+            if (kind == PartKind::ToolCall) != name.is_some() {
+                return Err(SequenceError::WrongKind(position));
+            }
+            let Entry::Vacant(part) = part else {
+                return Err(SequenceError::UnknownPart(position));
+            };
+            part.insert(Some(kind));
+        } else {
+            let Entry::Occupied(part) = part else {
+                return Err(SequenceError::UnknownPart(position));
+            };
+            let slot = part.into_mut();
+            if (*slot).ok_or(SequenceError::EndedTwice(position))? != kind {
+                return Err(SequenceError::WrongKind(position));
+            }
+            if matches!(event, StreamEvent::End { .. }) {
+                *slot = None;
+            }
         }
+        Ok(())
     }
 
     /// Items a stream yielded, checked as [`Self::push`] checks them: a
     /// stream that stopped early may leave parts open.
     pub fn from_items(items: Vec<Item<StreamEvent>>) -> Result<Self, SequenceError> {
         let mut transcript = Self::default();
-        for item in items {
-            transcript.push(item)?;
+        for (position, item) in items.iter().enumerate() {
+            transcript.check(item, position)?;
         }
+        transcript.items = items;
         Ok(transcript)
     }
 
@@ -382,18 +375,10 @@ impl StreamRecord {
     }
 }
 
-impl From<StreamRecord> for Vec<Item<StreamEvent>> {
-    fn from(transcript: StreamRecord) -> Self {
-        transcript.items
-    }
-}
-
 /// Read as the item list it is, with no `Value` tree between.
 impl<'de> Deserialize<'de> for StreamRecord {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let items = Vec::<Item<StreamEvent>>::deserialize(deserializer)
-            .map_err(|error| serde::de::Error::custom(SequenceError::Shape(error.to_string())))?;
-        Self::from_items(items).map_err(serde::de::Error::custom)
+        Self::from_items(Vec::deserialize(deserializer)?).map_err(serde::de::Error::custom)
     }
 }
 

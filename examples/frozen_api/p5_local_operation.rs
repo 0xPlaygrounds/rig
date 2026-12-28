@@ -5,6 +5,7 @@ use rig::streaming::Item;
 use rig::wire::{Call, Descriptor, Fold, Free, Operation, Reply};
 
 /// Pose estimation over a sequence of video frames.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PoseEstimation;
 
 #[derive(Clone)]

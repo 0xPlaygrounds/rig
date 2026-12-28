@@ -78,15 +78,13 @@ impl AsRef<OsStr> for AbsPath {
 #[derive(Debug)]
 pub struct LaunchError {
     what: &'static str,
-    why: String,
+    why: Box<dyn std::error::Error + Send + Sync>,
 }
 
 impl LaunchError {
-    fn new(what: &'static str, why: impl fmt::Display) -> Self {
-        Self {
-            what,
-            why: why.to_string(),
-        }
+    fn new(what: &'static str, why: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Self {
+        let why = why.into();
+        Self { what, why }
     }
 }
 
@@ -96,7 +94,11 @@ impl fmt::Display for LaunchError {
     }
 }
 
-impl std::error::Error for LaunchError {}
+impl std::error::Error for LaunchError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.why)
+    }
+}
 
 /// The state a launcher hands on: to its agent, and across a re-exec to
 /// the launcher that replaces it. Each field is one variable of [`env`](mod@crate::env).
@@ -111,9 +113,6 @@ pub struct Carry {
     /// Why the agent starts ([`env::START`]). A re-exec'd launcher's first
     /// start goes on with it instead of its claim's.
     pub reason: Option<StartReason>,
-    /// Whether the run warned of a 0.46 home already ([`env::WARNED`]).
-    /// Launchers only.
-    pub warned: bool,
     /// What the agent warns of at startup ([`env::WARNING`]).
     pub warnings: Vec<String>,
     /// A line the agent shows at startup ([`env::NOTICE`]).
@@ -126,103 +125,63 @@ impl Carry {
     /// The state `vars` hold; an unset or empty variable is none. A value
     /// that does not read is an error naming its variable.
     fn read(vars: &BTreeMap<&OsStr, &OsStr>) -> Result<Self, LaunchError> {
-        let text = |name: &'static str| {
-            vars.get(OsStr::new(name))
-                .filter(|value| !value.is_empty())
-                .map(|value| {
-                    value
-                        .to_str()
-                        .map(str::to_owned)
-                        .ok_or_else(|| LaunchError::new(name, "it is not UTF-8"))
-                })
-                .transpose()
-        };
-        let session = |name: &'static str| -> Result<Option<SessionId>, LaunchError> {
-            text(name)?
-                .map(|id| id.parse().map_err(|why| LaunchError::new(name, why)))
-                .transpose()
-        };
-        let reason = text(env::START)?
-            .map(|reason| {
-                reason
-                    .parse()
-                    .map_err(|why| LaunchError::new(env::START, why))
-            })
-            .transpose()?;
-        let warned = match text(env::WARNED)?.as_deref() {
-            None => false,
-            Some("1") => true,
-            Some(other) => {
-                return Err(LaunchError::new(env::WARNED, format!("`{other}` is not 1")));
-            }
-        };
+        fn variable<T: std::str::FromStr>(
+            vars: &BTreeMap<&OsStr, &OsStr>,
+            name: &'static str,
+        ) -> Result<Option<T>, LaunchError>
+        where
+            T::Err: std::error::Error + Send + Sync + 'static,
+        {
+            let Some(value) = vars.get(OsStr::new(name)).filter(|v| !v.is_empty()) else {
+                return Ok(None);
+            };
+            let text = value
+                .to_str()
+                .ok_or_else(|| LaunchError::new(name, "it is not UTF-8"))?;
+            text.parse()
+                .map(Some)
+                .map_err(|why| LaunchError::new(name, why))
+        }
         Ok(Self {
-            session: session(env::SESSION)?,
-            left: session(env::SWITCHED_FROM)?,
-            reason,
-            warned,
-            warnings: text(env::WARNING)?.map_or_else(Vec::new, |text| warnings(&text)),
-            notice: text(env::NOTICE)?,
-            build_failure: text(env::BUILD_FAILURE)?,
+            session: variable(vars, env::SESSION)?,
+            left: variable(vars, env::SWITCHED_FROM)?,
+            reason: variable(vars, env::START)?,
+            warnings: variable::<String>(vars, env::WARNING)?
+                .as_deref()
+                .map_or_else(Vec::new, warnings),
+            notice: variable(vars, env::NOTICE)?,
+            build_failure: variable(vars, env::BUILD_FAILURE)?,
         })
     }
 
-    /// Sets each of its variables on `command`, or removes it when none.
+    /// The state common to the agent and the replacing launcher.
     fn write(&self, command: &mut Command) {
-        let Self {
-            session,
-            left,
-            reason,
-            warned,
-            warnings,
-            notice,
-            build_failure,
-        } = self;
-        let set = |command: &mut Command, name: &str, value: Option<&str>| {
-            match value {
-                Some(value) => command.env(name, value),
-                None => command.env_remove(name),
-            };
-        };
-        set(
-            command,
-            env::SESSION,
-            session.as_ref().map(SessionId::as_str),
-        );
-        set(
-            command,
-            env::SWITCHED_FROM,
-            left.as_ref().map(SessionId::as_str),
-        );
-        set(command, env::START, reason.map(StartReason::as_str));
-        set(command, env::WARNED, warned.then_some("1"));
-        let warning = (!warnings.is_empty()).then(|| warning_text(warnings));
-        set(command, env::WARNING, warning.as_deref());
-        set(command, env::NOTICE, notice.as_deref());
-        set(command, env::BUILD_FAILURE, build_failure.as_deref());
+        if !self.warnings.is_empty() {
+            // A TOML array preserves line breaks within each warning.
+            let warnings: toml_edit::Array = self.warnings.iter().map(String::as_str).collect();
+            command.env(env::WARNING, warnings.to_string());
+        }
+        for (name, value) in [
+            (env::SESSION, self.session.as_ref().map(SessionId::as_str)),
+            (env::START, self.reason.map(StartReason::as_str)),
+            (env::NOTICE, self.notice.as_deref()),
+            (env::BUILD_FAILURE, self.build_failure.as_deref()),
+        ] {
+            if let Some(value) = value {
+                command.env(name, value);
+            }
+        }
     }
 }
 
-/// The text of [`env::WARNING`] for `warnings`: a TOML array of strings,
-/// so a line break in a warning stays in that warning. Read by
-/// [`warnings`](crate::warnings).
-fn warning_text(warnings: &[String]) -> String {
-    warnings
-        .iter()
-        .map(String::as_str)
-        .collect::<toml_edit::Array>()
-        .to_string()
-}
-
 /// Every variable a [`Launch`] command sets or drops, besides the secrets.
-const VARIABLES: [&str; 7] = [
+const VARIABLES: [&str; 6] = [
     env::HOME,
     env::LAUNCHER,
     env::SOURCE,
     env::DESCRIBE,
     env::DESCRIBE_SETTINGS,
     env::SWITCHED_FROM,
-    env::WARNED,
 ];
 
 /// One start of an agent ([`Launch::agent`]).
@@ -254,12 +213,40 @@ pub enum Purpose<'a> {
     /// `cargo install` of a new launcher, in `dir`, whose toolchain rustup
     /// picks: a checkout's own, or the install root's.
     Install(&'a Path),
+    /// git, in `dir`, which asks nobody for a password.
+    Git(&'a Path),
     /// The launcher at this launcher's path, as `cargo install` just put
     /// it there, building the agent: it gets the home, the source and the
     /// session, so a `/update`'s build stages for that session.
     Rebuild,
     /// `stty`, on the launcher's terminal.
     Stty,
+}
+
+/// Whether this runs in someone's session at the Mac's own screen. Over SSH windows would open there
+/// too, far from who asked for them. In a tmux it goes by where that was started.
+#[cfg(target_os = "macos")]
+pub fn at_screen() -> bool {
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        fn SessionGetInfo(session: u32, id: *mut u32, attributes: *mut u32) -> i32;
+    }
+    /// The session of the program that asks, and what one at the screen has.
+    const CALLER: u32 = u32::MAX;
+    const GRAPHIC: u32 = 0x10;
+    let (mut id, mut attributes) = (0, 0);
+    // SAFETY: as declared in AuthSession.h, with places to write to that outlive the call.
+    let failed = unsafe { SessionGetInfo(CALLER, &mut id, &mut attributes) };
+    failed == 0 && attributes & GRAPHIC != 0
+}
+
+/// The graphical display inherited by the agent, in winit's preference order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Display {
+    /// A Wayland socket, relative to the runtime directory when not absolute.
+    Wayland(PathBuf),
+    /// An X11 display name, possibly forwarded over SSH.
+    X11(String),
 }
 
 /// What a launcher process was told when it started, and what it hands
@@ -275,6 +262,8 @@ pub struct Launch {
     pub launcher: AbsPath,
     /// Whether its stdin is a terminal.
     pub terminal: bool,
+    /// The display named by its environment, without contacting it.
+    pub display: Option<Display>,
     /// A rig checkout to build the agent from ([`env::SOURCE`]).
     pub source: Option<AbsPath>,
     /// Its command line, after the program.
@@ -344,13 +333,23 @@ impl Launch {
         };
         let secrets = vars
             .iter()
-            .filter(|(name, _)| {
-                name.to_str()
-                    .is_some_and(|name| name.starts_with(env::SECRET_PREFIX))
-            })
+            .filter(|(name, _)| crate::is_secret_variable(name))
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
         let source = path(env::SOURCE)?;
+        let variable = |name: &str| {
+            vars.get(OsStr::new(name))
+                .copied()
+                .filter(|v| !v.is_empty())
+        };
+        let display = if let Some(name) = variable("WAYLAND_DISPLAY") {
+            let runtime = variable("XDG_RUNTIME_DIR").unwrap_or_default();
+            Some(Display::Wayland(Path::new(runtime).join(name)))
+        } else {
+            variable("DISPLAY")
+                .and_then(OsStr::to_str)
+                .map(|name| Display::X11(name.to_owned()))
+        };
         let launcher = AbsPath::within(here.as_ref(), launcher)
             .map_err(|why| LaunchError::new("its file", why))?;
         Ok(Self {
@@ -358,6 +357,7 @@ impl Launch {
             launcher,
             here,
             terminal,
+            display,
             source,
             args: args.into_iter().map(OsStr::to_owned).collect(),
             secrets,
@@ -390,19 +390,22 @@ impl Launch {
         }
     }
 
+    /// State shared by an agent and a replacement launcher.
+    fn carry_to(&self, command: &mut Command, dir: Option<&Path>) {
+        self.paths(command);
+        self.carry.write(command);
+        if let Some(dir) = dir {
+            command.current_dir(dir);
+        }
+    }
+
     /// The agent `agent` says, told [`Self::carry`] but what only a
     /// launcher reads, and given the secrets.
     pub fn agent(&self, agent: &Agent<'_>) -> Command {
         let mut command = self.bare(agent.program);
-        command.args(agent.args);
-        self.paths(&mut command);
-        Carry {
-            left: None,
-            warned: false,
-            ..self.carry.clone()
-        }
-        .write(&mut command);
+        self.carry_to(&mut command, agent.dir);
         command
+            .args(agent.args)
             .env(env::RUN, agent.run.path())
             .env(env::VERSION, agent.version)
             .envs(&self.secrets);
@@ -410,9 +413,6 @@ impl Launch {
             command
                 .env(env::LAUNCHER, &self.launcher)
                 .env(env::LAUNCHER_STAMP, stamp.text());
-        }
-        if let Some(dir) = agent.dir {
-            command.current_dir(dir);
         }
         command
     }
@@ -454,6 +454,11 @@ impl Launch {
                 command.current_dir(dir);
                 command
             }
+            Purpose::Git(dir) => {
+                let mut command = self.bare("git");
+                command.current_dir(dir).env("GIT_TERMINAL_PROMPT", "0");
+                command
+            }
             Purpose::Rebuild => {
                 let mut command = self.bare(&self.launcher);
                 command.arg("build");
@@ -473,10 +478,9 @@ impl Launch {
     pub fn reexec(&self) -> Command {
         let mut command = self.bare(&self.launcher);
         command.args(&self.args).envs(&self.secrets);
-        self.paths(&mut command);
-        self.carry.write(&mut command);
-        if let Some(here) = &self.here {
-            command.current_dir(here);
+        self.carry_to(&mut command, self.here.as_deref());
+        if let Some(left) = &self.carry.left {
+            command.env(env::SWITCHED_FROM, left.as_str());
         }
         command
     }

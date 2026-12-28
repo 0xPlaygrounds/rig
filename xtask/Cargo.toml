@@ -10,6 +10,7 @@ description = "Workspace maintenance tasks for rig. Not published."
 workspace = true
 
 [dependencies]
+base64 = { workspace = true }
 rig-harness-protocol = { path = "../crates/rig-harness-protocol" }
 syn = { workspace = true, features = ["full", "visit"] }
 quote = { workspace = true }
@@ -18,6 +19,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
 serde_yaml = { workspace = true }
 thiserror = { workspace = true }
+toml = { workspace = true }
 
 # Only for the test that the catalog guard reads rows as rig-core does;
 # `cargo xtask` itself does not build rig-core.

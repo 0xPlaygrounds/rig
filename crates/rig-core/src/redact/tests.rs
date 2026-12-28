@@ -14,6 +14,7 @@ fn every_kind_is_found_by_its_shape_and_redacted() {
             Kind::OpenAiApiKey,
         ),
         ("sk-svcacct-abcdefghijklmnop1234", Kind::OpenAiApiKey),
+        ("ek_68af296e8e408191a1120ab6383263c2", Kind::OpenAiApiKey),
         (
             "sk-abcdefghijklmnopqrstuvwxyz1234567890",
             Kind::OpenAiApiKey,
@@ -77,6 +78,7 @@ fn every_kind_is_found_by_its_shape_and_redacted() {
 fn only_a_whole_token_of_a_key_shape_is_a_key() {
     let harmless = [
         "the sk-etch marker is harmless",
+        "ek_short and week_68af296e8e408191a1120ab6383263c2 are no token",
         "sk-12345678901234567890123456789012345",
         "rig-file-id-page-two-verifier-8c27 file_011Cb1W1wnAxQP1a6AuVcPx5",
         "ErUBCkYIBRgCIkAIzaSyExampleSecretToken1234567890ABCDEFGHIJAKIA0123456789ABCDEFsk-proj-notakeyhereatall0123456789abcdef",
@@ -307,4 +309,423 @@ fn a_secret_right_after_another_is_found_too() {
     assert_eq!(text(glued), "[REDACTED][REDACTED]");
     let after_a_block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----TOKEN=abcdefgh12345678";
     assert_eq!(text(after_a_block), "[REDACTED]TOKEN=[REDACTED]");
+}
+
+/// A JSON object's secret-named key redacts its string value, as the same
+/// object written as text does; a known key under such a name keeps its kind.
+#[test]
+fn json_redacts_the_value_of_a_secret_named_key() {
+    let mut value = json!({ "API_KEY": "mysecretvalue123", "count": "12345678", "name": "plain" });
+    assert!(json(&mut value));
+    assert_eq!(
+        value,
+        json!({ "API_KEY": REDACTED, "count": "12345678", "name": "plain" })
+    );
+    let mut raw = json!({ "arguments": r#"{"env":{"DB_PASSWORD":"hunter2 hunter2"}}"# });
+    assert!(json(&mut raw));
+    assert_eq!(
+        raw,
+        json!({ "arguments": r#"{"env":{"DB_PASSWORD":"[REDACTED]"}}"# })
+    );
+    assert!(!json(
+        &mut json!({ "TOKEN": "1234567890", "PASSWORD": "$HOME/pw" })
+    ));
+}
+
+/// A private key cut off inside a string that holds JSON is redacted within
+/// that JSON, which stays JSON.
+#[test]
+fn json_keeps_embedded_json_whole_around_a_cut_off_private_key() {
+    let mut value = json!(r#"{"key":"-----BEGIN PRIVATE KEY-----\nMIIEow","n":1}"#);
+    assert!(json(&mut value));
+    assert_eq!(value, json!(r#"{"key":"[REDACTED]","n":1}"#));
+}
+
+/// The cheap test before the full one passes every shape and name the
+/// tables list, so an entry added to either is not skipped.
+#[test]
+fn the_cheap_test_passes_every_listed_shape_and_name() {
+    let shapes = TOKENS.iter().map(|(prefix, ..)| *prefix);
+    for start in shapes.chain(["AKIA", "ASIA", "eyJ", "-----BEGIN"]) {
+        assert!(may_be_secret(start.as_bytes()), "{start}");
+    }
+    for name in SECRET_NAMES {
+        assert!(may_be_secret(name.as_bytes()), "{name}");
+        assert!(may_be_secret(format!("MY_{name}").as_bytes()), "{name}");
+    }
+}
+
+/// A private key cut off inside a key of JSON a string holds is redacted
+/// within that key, so the JSON stays JSON and the rest of it is kept.
+#[test]
+fn json_keeps_embedded_json_whole_around_a_cut_off_private_key_in_a_key() {
+    let mut value = json!(r#"{"-----BEGIN PRIVATE KEY-----":"x","n":1}"#);
+    assert!(json(&mut value));
+    let text = value.as_str().expect("still a string");
+    assert!(!text.contains("-----BEGIN"), "{text}");
+    let inner: Value = serde_json::from_str(text).expect("still JSON");
+    assert_eq!(inner, json!({"[REDACTED]": "x", "n": 1}));
+    // A key of the value itself, not of JSON in a string, is left as it is.
+    let mut keyed = json!({"-----BEGIN PRIVATE KEY-----": "x"});
+    assert!(!json(&mut keyed));
+}
+
+/// A key of JSON a string holds that is given twice reads as its last
+/// value only; if an earlier shadowed entry holds a secret (including an
+/// unterminated PEM block), the secret is removed and the JSON stays valid.
+#[test]
+fn json_redacts_a_secret_a_duplicate_key_of_embedded_json_shadows() {
+    let cases = [
+        (
+            r#"{"x":"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890","x":"plain"}"#,
+            json!({"x": "plain"}),
+        ),
+        (
+            r#"{"x":"-----BEGIN PRIVATE KEY-----","x":"plain"}"#,
+            json!({"x": "plain"}),
+        ),
+        (
+            r#"{"x":"-----BEGIN PRIVATE KEY-----\nMIIEow","x":"plain","n":1}"#,
+            json!({"x": "plain", "n": 1}),
+        ),
+    ];
+    for (raw, expected) in cases {
+        let mut value = json!(raw);
+        assert!(json(&mut value), "{raw}");
+        let text = value.as_str().expect("still a string");
+        assert!(!text.contains("sk-proj-"), "{text}");
+        assert!(!text.contains("BEGIN PRIVATE KEY"), "{text}");
+        let inner: Value = serde_json::from_str(text).expect("still JSON");
+        assert_eq!(inner, expected, "{text}");
+    }
+}
+
+/// A redacted key of JSON a string holds takes a name no other key has, so
+/// a key already named as the redaction keeps its name and value, and no
+/// member is lost.
+#[test]
+fn json_keeps_every_member_when_a_redacted_key_collides() {
+    let cases = [
+        (
+            r#"{"-----BEGIN PRIVATE KEY-----":"x","[REDACTED]":"keep"}"#,
+            json!("keep"),
+            json!("x"),
+        ),
+        (
+            r#"{"[REDACTED]":1,"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890":2}"#,
+            json!(1),
+            json!(2),
+        ),
+    ];
+    for (raw, kept, other) in cases {
+        let mut value = json!(raw);
+        assert!(json(&mut value), "{raw}");
+        let text = value.as_str().expect("still a string");
+        assert!(!text.contains("BEGIN PRIVATE KEY"), "{text}");
+        assert!(!text.contains("sk-proj-"), "{text}");
+        let inner: Value = serde_json::from_str(text).expect("still JSON");
+        let fields = inner.as_object().expect("still an object");
+        assert_eq!(fields.len(), 2, "{text}");
+        assert_eq!(fields.get(REDACTED), Some(&kept), "{text}");
+        assert!(
+            fields
+                .iter()
+                .any(|(key, field)| key != REDACTED && *field == other),
+            "{text}"
+        );
+    }
+}
+
+/// A [`Redactor`] that numbers each secret, finds one more by its value,
+/// and keeps the field named `kept`.
+struct Numbered(Vec<String>);
+
+impl Redactor for Numbered {
+    fn replace(&mut self, secret: &str) -> String {
+        self.0.push(secret.to_owned());
+        format!("<{}>", self.0.len())
+    }
+
+    fn text<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        let shaped = text_with(input, |secret| self.replace(secret));
+        match shaped.contains("swordfish") {
+            true => Cow::Owned(shaped.replace("swordfish", "<known>")),
+            false => shaped,
+        }
+    }
+
+    fn keeps(&self, _: &Map<String, Value>, key: &str) -> bool {
+        key == "kept"
+    }
+}
+
+/// [`json_with`] gives each secret, and each value under a secret-named key,
+/// to its redactor, redacts each string by the redactor's text, JSON a
+/// string holds included and its keys, and leaves a kept field whole.
+#[test]
+fn json_with_redacts_as_its_redactor_says() {
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut value = json!({
+        "DB_PASSWORD": "correct-horse-battery",
+        "kept": token,
+        "said": "the swordfish",
+        "args": format!(r#"{{"{token}":"swordfish","n":1}}"#),
+    });
+    let mut redactor = Numbered(Vec::new());
+    assert!(json_with(&mut value, &mut redactor));
+    assert_eq!(redactor.0, ["correct-horse-battery", token]);
+    assert_eq!(
+        value,
+        json!({
+            "DB_PASSWORD": "<1>",
+            "kept": token,
+            "said": "the <known>",
+            "args": r#"{"<2>":"<known>","n":1}"#,
+        })
+    );
+    assert!(!json_with(&mut json!({ "kept": token }), &mut redactor));
+}
+
+/// A [`Redactor`] that knows one secret by its value, as a host that
+/// learned it does, keeps the field named `kept`, and keeps a `data:` URL's
+/// base64.
+struct Knowing(&'static str);
+
+impl Redactor for Knowing {
+    fn replace(&mut self, _: &str) -> String {
+        REDACTED.to_owned()
+    }
+
+    fn text<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        let shaped = text_with(input, |secret| self.replace(secret));
+        match shaped.contains(self.0) {
+            true => Cow::Owned(shaped.replace(self.0, "<known>")),
+            false => shaped,
+        }
+    }
+
+    fn keeps(&self, _: &Map<String, Value>, key: &str) -> bool {
+        key == "kept"
+    }
+
+    fn kept(&self, text: &str) -> Option<Range<usize>> {
+        let header = text.strip_prefix("data:")?.find(";base64,")?;
+        Some("data:".len() + header + ";base64,".len()..text.len())
+    }
+}
+
+/// A secret the redactor knows by its value is redacted in JSON a string
+/// holds where the JSON's syntax splits it, as a number, across values, or
+/// beside a string that was redacted.
+#[test]
+fn a_known_secret_bare_in_json_text_is_redacted() {
+    let cases = [
+        (
+            "1234.5678",
+            r#"{"total":1234.5678}"#,
+            r#"{"total":<known>}"#,
+        ),
+        ("null,true", "[null,true]", "[<known>]"),
+        (
+            "1234.5678",
+            r#"{"TOKEN":"abcdefghijk","n":1234.5678}"#,
+            r#"{"TOKEN":"[REDACTED]","n":<known>}"#,
+        ),
+    ];
+    for (known, raw, redacted) in cases {
+        let mut value = json!({ "args": raw });
+        assert!(json_with(&mut value, &mut Knowing(known)), "{raw}");
+        assert_eq!(value, json!({ "args": redacted }), "{raw}");
+    }
+}
+
+/// What a redactor keeps is never searched, in JSON a string holds too,
+/// though a key's shape matches it: a kept field, and a `data:` URL's
+/// base64, whose header is redacted.
+#[test]
+fn json_with_never_searches_what_its_redactor_keeps() {
+    let body = "AKIA0123456789ABCDEF";
+    let url = format!("data:text/plain;name=GITHUB_TOKEN=abcdefghijk;base64,{body}");
+    let shown = format!("data:text/plain;name=GITHUB_TOKEN={REDACTED};base64,{body}");
+    let alone = format!(r#"{{"kept":"{body}","said":"plain"}}"#);
+    let mut value = json!({ "args": alone, "url": url });
+    let mut embedded =
+        json!({ "args": json!({ "kept": body, "said": "swordfish", "url": url }).to_string() });
+    assert!(json_with(&mut value, &mut Knowing("swordfish")));
+    assert_eq!(value, json!({ "args": alone, "url": shown }));
+    assert!(json_with(&mut embedded, &mut Knowing("swordfish")));
+    let inner = embedded
+        .get("args")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let inner: Value = serde_json::from_str(inner).unwrap_or_default();
+    assert_eq!(
+        inner,
+        json!({ "kept": body, "said": "<known>", "url": shown })
+    );
+}
+
+/// A [`Redactor`] that knows one secret by its value, keeps a `data:` URL's
+/// base64, and notes every text it searches.
+struct Watching {
+    known: &'static str,
+    seen: Vec<String>,
+}
+
+impl Redactor for Watching {
+    fn replace(&mut self, _: &str) -> String {
+        REDACTED.to_owned()
+    }
+
+    fn text<'a>(&mut self, input: &'a str) -> Cow<'a, str> {
+        self.seen.push(input.to_owned());
+        match input.contains(self.known) {
+            true => Cow::Owned(input.replace(self.known, "<known>")),
+            false => text_with(input, |_| REDACTED.to_owned()),
+        }
+    }
+
+    fn keeps(&self, object: &Map<String, Value>, key: &str) -> bool {
+        key == "value" && object.get("type").and_then(Value::as_str) == Some("base64")
+    }
+
+    fn kept(&self, text: &str) -> Option<Range<usize>> {
+        Knowing("").kept(text)
+    }
+}
+
+/// A `data:` URL's base64 is never searched, however its JSON is written,
+/// however deep JSON in a string holds it, and under a key named as a
+/// secret, and where it is written in more than one form, as `/` and `\/`;
+/// only the base64 is kept, so a known secret across JSON's syntax and the
+/// URL's header is found. Where the raw JSON is not what is written, the
+/// written form goes.
+#[test]
+fn json_with_searches_only_around_the_kept_base64() {
+    let body = "AKIA0123456789ABCDEF";
+    let url = format!("data:text/plain;base64,{body}");
+    let spaced = format!(r#"{{ "url" : "{url}" }}"#);
+    let deep = json!({
+        "inner": json!({ "url": url, "said": "swordfish" }).to_string(),
+        "said": "swordfish",
+    })
+    .to_string();
+    let named = json!({ "API_KEY": url, "said": "swordfish" }).to_string();
+    let slashed = format!(r#"{{"a":"{url}/x","b":"{}\/x"}}"#, url.replace('/', r"\/"));
+    let mut value = json!({
+        "spaced": spaced,
+        "deep": deep,
+        "named": named,
+        "slashed": slashed,
+    });
+    let mut watching = Watching {
+        known: "swordfish",
+        seen: Vec::new(),
+    };
+    assert!(json_with(&mut value, &mut watching));
+    assert!(
+        watching.seen.iter().all(|seen| !seen.contains(body)),
+        "{:?}",
+        watching.seen
+    );
+    let read = |text: Option<&Value>| -> Value {
+        serde_json::from_str(text.and_then(Value::as_str).unwrap_or_default()).unwrap_or_default()
+    };
+    assert_eq!(
+        value.get("spaced"),
+        Some(&json!(json!({ "url": url }).to_string()))
+    );
+    let slashed = format!("{url}/x");
+    assert_eq!(
+        read(value.get("slashed")),
+        json!({ "a": slashed, "b": slashed })
+    );
+    let deep = read(value.get("deep"));
+    assert_eq!(deep.get("said"), Some(&json!("<known>")));
+    assert_eq!(
+        read(deep.get("inner")),
+        json!({ "url": url, "said": "<known>" })
+    );
+    assert_eq!(
+        read(value.get("named")),
+        json!({ "API_KEY": url, "said": "<known>" })
+    );
+
+    let mut across = json!({ "args": json!({ "url": url }).to_string() });
+    let mut watching = Watching {
+        known: r#"url":"data:text"#,
+        seen: Vec::new(),
+    };
+    assert!(json_with(&mut across, &mut watching));
+    let args = across
+        .get("args")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        !args.contains(r#"url":"data:text"#) && args.contains(body),
+        "{args}"
+    );
+}
+
+/// What the redactor keeps stays kept in the JSON text around it when what
+/// told it so is redacted: a field whose sibling `type` changed, and a
+/// `data:` URL's base64 whose header changed.
+#[test]
+fn what_is_kept_stays_kept_when_what_told_it_is_redacted() {
+    let body = "AKIA0123456789ABCDEF";
+    let media = json!({ "type": "base64", "value": body }).to_string();
+    let url = json!({ "url": format!("data:text/base64;base64,{body}") }).to_string();
+    let mut value = json!({ "media": media, "url": url });
+    let mut watching = Watching {
+        known: "base64",
+        seen: Vec::new(),
+    };
+    assert!(json_with(&mut value, &mut watching));
+    assert!(
+        watching.seen.iter().all(|seen| !seen.contains(body)),
+        "{:?}",
+        watching.seen
+    );
+    let read = |text: Option<&Value>| -> Value {
+        serde_json::from_str(text.and_then(Value::as_str).unwrap_or_default()).unwrap_or_default()
+    };
+    assert_eq!(
+        read(value.get("media")),
+        json!({ "type": "<known>", "value": body })
+    );
+    assert_eq!(
+        read(value.get("url")),
+        json!({ "url": format!("data:text/<known>;<known>,{body}") })
+    );
+}
+
+/// What the redactor keeps is kept where it is, not wherever an equal value
+/// is: a plain field beside a kept one of the same value is searched in the
+/// JSON text around it. A kept field whose key is redacted stays kept.
+#[test]
+fn what_is_kept_is_kept_where_it_is_and_under_a_new_key() {
+    let known = r#":"YWJjZGVm"}"#;
+    let media = json!({ "type": "base64", "value": "YWJjZGVm", "DB_PASSWORD": "correct-horse" });
+    let mut value = json!({ "args": json!([media, { "value": "YWJjZGVm" }]).to_string() });
+    let mut watching = Watching {
+        known,
+        seen: Vec::new(),
+    };
+    assert!(json_with(&mut value, &mut watching));
+    let args = value
+        .get("args")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(
+        args.matches("YWJjZGVm").count() == 1 && args.contains("<known>"),
+        "{args}"
+    );
+
+    let body = "AKIA0123456789ABCDEF";
+    let mut value = json!({ "args": json!({ "kept": body }).to_string() });
+    assert!(json_with(&mut value, &mut Knowing("kept")));
+    assert_eq!(
+        value,
+        json!({ "args": json!({ "<known>": body }).to_string() })
+    );
 }

@@ -43,15 +43,16 @@ use rig_core::catalog::closest_name;
 use rig_ecs::StopTurnsOnExit;
 use rig_ecs::agent::{RunTools, TurnOf};
 use rig_ecs::inbox::Incoming;
+use rig_ecs::nudge::NudgePlugin;
 use rig_ecs::restore::{CarryOn, Restored};
 use rig_ecs::retry::RetryPolicy;
 use rig_ecs::stage::{AgentLoop, Effect, Outcome, Settled, Started};
 use rig_ecs::tasks::{PollTasks, Running, Wake};
 use rig_ecs::tools::{ToolDef, UnavailableCalls};
 
-use crate::host::cli::{self, AppCliExt, Cli, Flag};
+use crate::host::cli::{self, AppCliExt, Flag};
 use crate::host::exit::{ExitReason, ExitRequest};
-use crate::host::launcher::{self, Invoked};
+use crate::host::launcher::{self, Invoked, Refused};
 use crate::settings::AppSettingsExt;
 
 /// The option that leaves the run only the tools named ([`RunTools`]):
@@ -77,22 +78,33 @@ pub struct KeepRunning;
 /// `--tools` names only registered tools, or refused for a name that is
 /// not one.
 #[derive(Resource, Debug, Default)]
-pub struct RunStart {
-    over: bool,
-    refused: Option<String>,
+pub struct RunStart(Phase);
+
+/// The phases of a run's start. A refused start stays refused once its
+/// reason is taken.
+#[derive(Debug, Default)]
+enum Phase {
+    #[default]
+    Pending,
+    /// Why `--tools` was refused, until a front or the harness takes it.
+    Refused(Option<String>),
+    Over,
 }
 
 impl RunStart {
     /// Whether the start is over and `--tools` passed.
     pub fn is_over(&self) -> bool {
-        self.over
+        matches!(self.0, Phase::Over)
     }
 
     /// Why `--tools` was refused, for a front that ends the run itself
     /// with it; the harness refuses a run whose refusal nobody took by
     /// `PostUpdate`.
     pub fn take_refusal(&mut self) -> Option<String> {
-        self.refused.take()
+        match &mut self.0 {
+            Phase::Refused(why) => why.take(),
+            Phase::Pending | Phase::Over => None,
+        }
     }
 }
 
@@ -177,12 +189,17 @@ impl Default for RetrySettings {
 struct ToolsSettings {
     /// Calls of one unavailable tool name in a turn that fail the turn.
     max_unavailable_calls: std::num::NonZeroU32,
+    /// Seconds a tool call may be unfinished before its agent is nudged:
+    /// its reply's unfinished calls then go on in the background
+    /// ([`NudgePlugin`]).
+    patience_secs: u64,
 }
 
 impl Default for ToolsSettings {
     fn default() -> Self {
         Self {
             max_unavailable_calls: UnavailableCalls::default().0,
+            patience_secs: 15,
         }
     }
 }
@@ -210,30 +227,31 @@ impl Plugin for RunPlugin {
             .world()
             .resource::<ToolsSettings>();
         app.insert_resource(UnavailableCalls(tools.max_unavailable_calls));
+        app.add_plugins(NudgePlugin {
+            after: std::time::Duration::from_secs(tools.patience_secs),
+        });
         start(app);
     }
 
     fn finish(&self, app: &mut App) {
-        cli::choose(app.world_mut());
-        if app
-            .world()
-            .get_resource::<Cli>()
-            .is_some_and(Cli::sessionless)
-        {
+        if cli::choose(app.world_mut()).is_some_and(|front| front.sessionless) {
             return;
         }
-        let Some(tools) = app.world().get_resource::<Invoked>().and_then(|invoked| {
-            let list = invoked.flag(TOOLS).then(|| invoked.flag_value(TOOLS));
-            list.map(|list| {
-                let items = list.unwrap_or_default().split(',').map(str::trim);
-                items
-                    .filter(|item| !item.is_empty())
-                    .map(str::to_owned)
-                    .collect()
-            })
-        }) else {
+        let Some(list) = app
+            .world()
+            .get_resource::<Invoked>()
+            .and_then(|invoked| invoked.option(TOOLS))
+        else {
             return;
         };
+        let tools = list
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(str::to_owned)
+            .collect();
         app.insert_resource(Tools(tools)).run_after_start();
     }
 }
@@ -255,8 +273,18 @@ impl AppRunExt for App {
         }
         start(self);
         self.insert_resource(LoopAfterStart)
-            .configure_sets(Update, AgentLoop.run_if(|start: Res<RunStart>| start.over))
-            .add_systems(PostUpdate, exit_unstarted.after(refuse_untaken))
+            .configure_sets(
+                Update,
+                AgentLoop.run_if(|start: Res<RunStart>| start.is_over()),
+            )
+            // A run refused at build exits through the launcher's own system.
+            .add_systems(
+                PostUpdate,
+                launcher::exit_held
+                    .after(refuse_untaken)
+                    .run_if(|start: Res<RunStart>| !start.is_over())
+                    .run_if(not(resource_exists::<Refused>)),
+            )
             .add_systems(
                 Last,
                 keep_restored
@@ -290,21 +318,6 @@ fn start(app: &mut App) {
 #[derive(Resource)]
 struct LoopAfterStart;
 
-/// Exits a run asked to exit before its start was over, such as on a
-/// signal or a refused `--tools`, as its exit effect would, without the
-/// agent loop.
-fn exit_unstarted(
-    start: Res<RunStart>,
-    reason: Option<Res<ExitReason>>,
-    mut exits: MessageWriter<AppExit>,
-    mut exited: Local<bool>,
-) {
-    if let Some(reason) = reason.filter(|_| !start.over && !*exited) {
-        *exited = true;
-        exits.write(reason.exit());
-    }
-}
-
 /// The `Last` system that, on a signal before the start was over, leaves
 /// each restored turn to carry on, before the exit stops the running turns
 /// ([`StopTurnsOnExit`]).
@@ -328,7 +341,7 @@ pub(crate) fn keep_restored(
 /// ends itself first, as on a refused `--tools`, stops its restored turns
 /// as any exit does.
 fn signalled_unstarted(start: Res<RunStart>, reason: Option<Res<ExitReason>>) -> bool {
-    !start.over && matches!(reason.as_deref(), Some(ExitReason::Signal))
+    !start.is_over() && matches!(reason.as_deref(), Some(ExitReason::Signal))
 }
 
 /// The names `--tools` gives, until the start checks them.
@@ -346,7 +359,7 @@ impl Tools {
             .0
             .iter()
             .map(String::as_str)
-            .filter(|name| !registered.contains(name))
+            .filter(|name| registered.binary_search(name).is_err())
             .collect();
         if unknown.is_empty() {
             return None;
@@ -382,14 +395,14 @@ fn check_start(
 ) {
     // A run asked to exit never starts, though its last start ended in the
     // same frame.
-    if start.over || start.refused.is_some() || !starting.is_empty() || exit.is_some() {
+    if !matches!(start.0, Phase::Pending) || !starting.is_empty() || exit.is_some() {
         return;
     }
     let names = defs.iter().map(|tool| tool.0.name.as_str());
     match tools.as_ref().and_then(|tools| tools.unknown(names)) {
-        Some(why) => start.refused = Some(why),
+        Some(why) => start.0 = Phase::Refused(Some(why)),
         None => {
-            start.over = true;
+            start.0 = Phase::Over;
             if let Some(tools) = tools {
                 commands.insert_resource(RunTools::new(tools.0.iter().map(String::as_str)));
             }
@@ -401,7 +414,7 @@ fn check_start(
 /// Refuses the run whose `--tools` was refused when no front took the
 /// refusal.
 fn refuse_untaken(mut start: ResMut<RunStart>, mut commands: Commands) {
-    if let Some(why) = start.refused.take() {
+    if let Some(why) = start.take_refusal() {
         commands.queue(move |world: &mut World| launcher::refuse_running(world, &why));
     }
 }

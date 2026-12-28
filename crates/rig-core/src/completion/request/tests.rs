@@ -6,8 +6,9 @@ use crate::message::AssistantContent;
 /// rejects it by role and index. An empty tool result is the adapter's to
 /// fill, as pi says `(no tool output)`.
 mod empty_lists_parse_and_are_rejected_when_sent {
+    use crate::Model;
     use crate::message::Message;
-    use crate::test_utils::{MockCompletionModel, MockTurn};
+    use crate::test_utils::MockTurn;
     use serde_json::json;
 
     #[test]
@@ -28,7 +29,7 @@ mod empty_lists_parse_and_are_rejected_when_sent {
         let message = serde_json::from_value::<Message>(json.clone()).expect("parses");
         assert_eq!(serde_json::to_value(&message).expect("serializes"), json);
 
-        let model = MockCompletionModel::from_turns([MockTurn::text("unreachable")]);
+        let model = Model::from_turns([MockTurn::text("unreachable")]);
         let error = model
             .call(super::CompletionRequest::new(message))
             .await
@@ -270,17 +271,18 @@ fn documents_join_the_first_user_message_so_roles_alternate() {
 /// stops normally, and the turn replays: the response's stop, the run rule
 /// and replay read the one answer.
 mod unknown_finish_reasons {
+    use crate::Model;
     use crate::completion::message::turn_failure;
     use crate::completion::{CompletionRequest, FinishReason};
     use crate::message::{AssistantContent, Message, StopReason};
-    use crate::test_utils::{MockCompletionModel, MockTurn};
+    use crate::test_utils::MockTurn;
 
     fn weird(turn: MockTurn) -> MockTurn {
         turn.with_finish_reason(FinishReason::Other("weird".to_owned()))
     }
 
     async fn turn(accept: bool, turn: MockTurn) -> (Message, Option<String>, bool) {
-        let model = MockCompletionModel::from_turns([turn, MockTurn::text("next")]);
+        let model = Model::from_turns([turn, MockTurn::text("next")]);
         let response = model
             .call(CompletionRequest::new("hi").accept_unknown_finish_reasons(accept))
             .await
@@ -587,11 +589,10 @@ mod generation_option_shortcuts {
 
     #[test]
     fn each_shortcut_equals_its_long_form() {
-        type Pair = (
+        let pairs: [(
             fn(CompletionRequest) -> CompletionRequest,
             fn(GenerationOptions) -> GenerationOptions,
-        );
-        let pairs: [Pair; 10] = [
+        ); 10] = [
             (|r| r.reasoning(Effort::High), |o| o.reasoning(Effort::High)),
             (
                 |r| r.reasoning(Reasoning::Budget { tokens: 512 }),
@@ -791,8 +792,13 @@ mod usage_totals {
         for (count, label) in [
             (999, "999"),
             (1_234, "1.2k"),
+            (9_949, "9.9k"),
+            (9_999, "10k"),
             (45_000, "45k"),
+            (999_499, "999k"),
+            (999_999, "1.0M"),
             (1_234_567, "1.2M"),
+            (9_999_999, "10M"),
             (12_000_000, "12M"),
         ] {
             assert_eq!(tokens_label(count), label);
@@ -927,4 +933,12 @@ fn only_a_truncated_reply_cuts_off_its_unfinished_calls() {
     assert!(cut_off(Some(FinishReason::Stop)).is_empty());
     assert!(cut_off(None).is_empty());
     assert_eq!(reply.unfinished_calls().count(), 1);
+}
+
+/// A request written as an array that stops before its temperature is
+/// refused.
+#[test]
+fn a_request_array_without_its_temperature_is_refused() {
+    let read = serde_json::from_str::<CompletionRequest>(r#"[null, [], [], []]"#);
+    assert!(read.is_err(), "{read:?}");
 }

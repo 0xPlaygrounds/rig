@@ -2,9 +2,8 @@ use super::*;
 use crate::completion::CompletionRequest;
 use crate::effect::EffectId;
 use crate::http_client;
-use crate::providers::chatgpt::auth::{
-    AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore, TokenStore,
-};
+use crate::providers::auth::{DeviceCodeHandler, MemoryTokenStore, SignInFault, TokenStore};
+use crate::providers::chatgpt::auth::{AuthSource, Authenticator};
 use crate::test_utils::{MockHttpResponse, SequencedHttpClient};
 use http::StatusCode;
 use std::time::{Duration, SystemTime};
@@ -18,8 +17,7 @@ async fn refreshed_with(reply: MockHttpResponse) -> anyhow::Result<ErrorReport> 
             chatgpt::PROVIDER_NAME,
             r#"{"refresh_token":"synthetic-refresh","expires_at":0}"#,
         )
-        .await
-        .map_err(anyhow::Error::from_boxed)?;
+        .await?;
     let auth = Authenticator::new(
         AuthSource::OAuth,
         store,
@@ -101,7 +99,7 @@ fn a_failed_sign_in_without_a_reply_keeps_its_class() -> anyhow::Result<()> {
             false,
         ),
         (
-            AuthError::Message("ChatGPT sign-in required.".into()),
+            AuthError::sign_in(SignInFault::Required, "ChatGPT sign-in required."),
             false,
         ),
     ] {

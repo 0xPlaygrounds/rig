@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -10,7 +10,7 @@ use rig_core::completion::{CompletionRequest, CompletionResponse, Message, Usage
 use rig_core::conversation::{CallRef, StopCause, TurnEnd};
 use rig_core::effect::{self, EffectId, EffectKind, EffectRecord};
 use rig_core::message::{
-    AssistantContent, AssistantMessage, Image, Reasoning, ToolCall, ToolFunction, ToolName,
+    AssistantContent, AssistantMessage, Image, Reasoning, ToolCall, ToolName,
     ToolResult as ToolResultMessage, ToolResultContent,
 };
 use rig_core::streaming::{PartKind, StreamEvent};
@@ -29,36 +29,139 @@ use rig_harness::rig_core::conversation::Note;
 use serde_json::json;
 
 use super::{
-    Below, CallFacts, ChildCalls, Look, Part, Pass, Renderers, Scroll, ShownEntries, Stops,
-    Transcript,
+    Below, CallFacts, ChildCalls, Look, Part, Renderers, Scroll, ShownEntries, Stops, Transcript,
 };
 use crate::render::CallStates;
-use crate::tests::{drawn_rows, line_of, on_screen, press, say, view_app};
+use crate::tests::{
+    add_render_system, drawn_rows, line_of, need, need_ok, on_screen, press, say, screen_rows,
+    tool_call, view_app,
+};
 use crate::{
-    CallItem, CallState, ContentKind, DrawnRow, DrawnTranscript, Highlight, ItemRow, LineSpan,
-    LookLine, MarkIn, PastEffects, ScrollTo, TextMark, TranscriptItem, TranscriptLayout,
-    TranscriptView,
+    CallItem, CallState, ContentKind, DrawnLine, DrawnRow, DrawnTranscript, Highlight, ItemRow,
+    LineSpan, LookLine, MarkIn, PastEffects, RenderBatch, RenderSystems, ScrollTo, TextMark,
+    TranscriptItem, TranscriptLayout, TranscriptView,
 };
 
-use crate::{RenderBatch, RenderSystems, TranscriptRender};
-
 const WIDTH: u16 = 80;
+
+fn on_render<M>(
+    app: &mut App,
+    system: impl IntoScheduleConfigs<bevy_ecs::system::ScheduleSystem, M>,
+) {
+    add_render_system(app, RenderSystems::Render, system);
+}
+
+fn on_decorate<M>(
+    app: &mut App,
+    system: impl IntoScheduleConfigs<bevy_ecs::system::ScheduleSystem, M>,
+) {
+    add_render_system(app, RenderSystems::Decorate, system);
+}
+
+fn drawn_app() -> (App, Entity) {
+    let (mut app, agent) = view_app();
+    crate::tests::keep_drawn(&mut app);
+    (app, agent)
+}
+
+fn scroll_to(app: &mut App, pane: Entity, item: Option<TranscriptItem>, row: ItemRow) {
+    app.world_mut().trigger(ScrollTo { pane, item, row });
+}
+
+fn place(scroll: &mut Scroll, counts: &[usize]) -> (usize, Below) {
+    scroll.place(counts, 10, WIDTH, (None, None))
+}
+
+fn notice_part(name: &str, rows: usize, notice: usize, marked: usize) -> Part {
+    let lines = (0..rows)
+        .map(|row| Line::from(format!("{name}-{row}")).into())
+        .collect();
+    Part::rows(
+        lines,
+        vec![(TranscriptItem::Notice(notice), 0..marked)],
+        usize::from(WIDTH),
+    )
+}
+
+fn call_reply(calls: impl IntoIterator<Item = ToolCall>) -> Message {
+    let content = calls.into_iter().map(AssistantContent::ToolCall).collect();
+    Message::Assistant(AssistantMessage::new(content))
+}
+
+fn tool_result(call: &ToolCall, text: impl Into<String>) -> Message {
+    Message::tool_result(call.id.clone(), call.function.name.clone(), text)
+}
+
+fn open_turn(app: &mut App, agent: Entity) {
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
+        conversation.open_turn();
+    }
+}
+
+fn assert_order(lines: &[String], expected: &[&str]) {
+    let at: Vec<Option<usize>> = expected.iter().map(|text| line_of(lines, text)).collect();
+    assert!(at.iter().all(Option::is_some), "{lines:#?}");
+    assert!(at.is_sorted(), "{lines:#?}");
+}
+
+fn assert_screen_order(app: &mut App, agent: Entity, expected: &[&str]) {
+    assert_order(&on_screen(app, agent, 100), expected);
+}
+
+fn highlight_text(app: &mut App, text: &str, style: Style) {
+    let text = text.to_owned();
+    crate::tests::steer(app, move |view| {
+        view.highlights = vec![Highlight {
+            text,
+            style,
+            ..Highlight::default()
+        }];
+    });
+}
+
+fn lit_spans<'a>(rows: &'a [Line<'_>], bg: Option<ratatui::style::Color>) -> Vec<&'a str> {
+    rows.iter()
+        .flat_map(|row| row.spans.iter())
+        .filter(|span| span.style.bg == bg)
+        .map(|span| span.content.as_ref())
+        .collect()
+}
+
+fn spawn_partial(app: &mut App, agent: Entity, text: &str) -> Entity {
+    let world = app.world_mut();
+    let turn = world.spawn(TurnOf(agent)).id();
+    let partial = Partial {
+        text: text.to_owned(),
+        reasoning: String::new(),
+        calls: Vec::new(),
+    };
+    world.spawn((CallOf(turn), partial)).id()
+}
+
+fn fork_agent(app: &mut App, agent: Entity, parent: &str, since: MessageId) {
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(ForkedFrom(vec![Ancestor {
+            agent: parent.into(),
+            since,
+        }]));
+}
 
 #[test]
 fn a_new_view_follows_the_bottom() {
     let mut scroll = Scroll::default();
-    assert_eq!(scroll.place(&[30, 20], 10, WIDTH), (40, Below::Nothing));
-    assert_eq!(scroll.place(&[30, 25], 10, WIDTH), (45, Below::Nothing));
+    assert_eq!(place(&mut scroll, &[30, 20]), (40, Below::Nothing));
+    assert_eq!(place(&mut scroll, &[30, 25]), (45, Below::Nothing));
 }
 
 #[test]
 fn a_view_scrolled_up_stays_put_while_rows_arrive() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[30, 20], 10, WIDTH), (30, Below::More));
+    assert_eq!(place(&mut scroll, &[30, 20]), (30, Below::More));
     // The streaming reply grows, and becomes a message of its own.
-    assert_eq!(scroll.place(&[30, 28], 10, WIDTH), (30, Below::New));
-    assert_eq!(scroll.place(&[30, 28, 5], 10, WIDTH), (30, Below::New));
+    assert_eq!(place(&mut scroll, &[30, 28]), (30, Below::New));
+    assert_eq!(place(&mut scroll, &[30, 28, 5]), (30, Below::New));
 }
 
 #[test]
@@ -66,10 +169,10 @@ fn a_view_scrolled_up_leaves_its_last_row_to_the_marker() {
     let lines: Vec<LookLine> = (1..=30)
         .map(|n| Line::from(format!("row-{n}")).into())
         .collect();
-    let parts = [Part::rows(&lines, &[], usize::from(WIDTH))];
-    let transcript = Transcript::default();
+    let mut transcript = Transcript::default();
+    transcript.commit(vec![Part::rows(lines, vec![], usize::from(WIDTH))]);
     let shown = |scroll: &mut Scroll, height| {
-        let visible = transcript.visible(&parts, (WIDTH, height), scroll, &[]);
+        let visible = transcript.visible((WIDTH, height), scroll, &[]);
         let rows: Vec<String> = visible.rows.iter().map(ToString::to_string).collect();
         (rows, visible.below)
     };
@@ -90,19 +193,19 @@ fn a_view_scrolled_up_leaves_its_last_row_to_the_marker() {
 fn scrolling_back_to_the_bottom_follows_again() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[50], 10, WIDTH), (30, Below::More));
+    assert_eq!(place(&mut scroll, &[50]), (30, Below::More));
     scroll.down(4);
-    assert_eq!(scroll.place(&[60], 10, WIDTH), (34, Below::New));
+    assert_eq!(place(&mut scroll, &[60]), (34, Below::New));
     scroll.down(100);
-    assert_eq!(scroll.place(&[60], 10, WIDTH), (50, Below::Nothing));
-    assert_eq!(scroll.place(&[70], 10, WIDTH), (60, Below::Nothing));
+    assert_eq!(place(&mut scroll, &[60]), (50, Below::Nothing));
+    assert_eq!(place(&mut scroll, &[70]), (60, Below::Nothing));
 }
 
 #[test]
 fn scrolling_up_stops_at_the_top() {
     let mut scroll = Scroll::default();
     scroll.up(100);
-    assert_eq!(scroll.place(&[50], 10, WIDTH), (0, Below::More));
+    assert_eq!(place(&mut scroll, &[50]), (0, Below::More));
 }
 
 #[test]
@@ -110,21 +213,95 @@ fn a_resize_keeps_the_same_part_on_top() {
     let mut scroll = Scroll::default();
     scroll.up(25);
     // Row 5 of the second part.
-    assert_eq!(scroll.place(&[20, 10, 30], 10, WIDTH), (25, Below::More));
+    assert_eq!(place(&mut scroll, &[20, 10, 30]), (25, Below::More));
     // At half the width every part takes twice the rows.
     assert_eq!(
-        scroll.place(&[40, 20, 60], 10, WIDTH / 2),
+        scroll.place(&[40, 20, 60], 10, WIDTH / 2, (None, None)),
         (50, Below::More)
     );
+}
+
+/// A view held in an item stays on it while rows come above it, such as an
+/// earlier call's output, and takes only rows below it for new output.
+#[test]
+fn a_view_held_in_an_item_stays_on_it_while_rows_come_above_it() {
+    let mut transcript = Transcript::default();
+    let mut shown = |scroll: &mut Scroll, earlier: usize, later: usize| {
+        transcript.commit(vec![
+            notice_part("earlier", earlier, 0, earlier),
+            notice_part("later", later, 1, later),
+        ]);
+        let visible = transcript.visible((WIDTH, 10), scroll, &[]);
+        (
+            visible
+                .rows
+                .first()
+                .map(ToString::to_string)
+                .unwrap_or_default(),
+            visible.below,
+        )
+    };
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    let held = ("later-5".to_owned(), Below::More);
+    assert_eq!(shown(&mut scroll, 20, 30), held);
+    assert_eq!(shown(&mut scroll, 24, 30), held);
+    assert_eq!(shown(&mut scroll, 21, 30), held);
+    assert_eq!(
+        shown(&mut scroll, 21, 33),
+        ("later-5".to_owned(), Below::New)
+    );
+}
+
+/// A view held in an item that is left with no rows stays at the row it
+/// was at, not at a row of the item's neighbour.
+#[test]
+fn a_view_held_in_an_item_left_with_no_rows_stays_where_it_is() {
+    let mut transcript = Transcript::default();
+    let mut top = |scroll: &mut Scroll, earlier: usize, marked: usize| {
+        transcript.commit(vec![
+            notice_part("0", earlier, 0, earlier),
+            notice_part("1", 30, 1, marked),
+        ]);
+        transcript.visible((WIDTH, 10), scroll, &[]).first
+    };
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    assert_eq!(top(&mut scroll, 20, 30), 25);
+    assert_eq!(top(&mut scroll, 24, 0), 25);
+}
+
+/// A resize finds the item held again too: a part that comes above it at
+/// the same time does not leave the view in the part before it.
+#[test]
+fn a_resize_keeps_the_item_held_on_top_while_a_part_comes_above_it() {
+    let mut transcript = Transcript::default();
+    let top = |transcript: &Transcript, scroll: &mut Scroll, width| {
+        transcript
+            .visible((width, 10), scroll, &[])
+            .rows
+            .first()
+            .map(ToString::to_string)
+    };
+    transcript.commit(vec![
+        notice_part("earlier", 20, 0, 20),
+        notice_part("later", 30, 1, 30),
+    ]);
+    let mut scroll = Scroll::default();
+    scroll.up(15);
+    let held = Some("later-5".to_owned());
+    assert_eq!(top(&transcript, &mut scroll, WIDTH), held);
+    transcript.parts.insert(0, notice_part("new", 7, 2, 7));
+    assert_eq!(top(&transcript, &mut scroll, WIDTH - 1), held);
 }
 
 #[test]
 fn following_again_drops_the_held_row() {
     let mut scroll = Scroll::default();
     scroll.up(10);
-    assert_eq!(scroll.place(&[50], 10, WIDTH), (30, Below::More));
+    assert_eq!(place(&mut scroll, &[50]), (30, Below::More));
     scroll.follow();
-    assert_eq!(scroll.place(&[55], 10, WIDTH), (45, Below::Nothing));
+    assert_eq!(place(&mut scroll, &[55]), (45, Below::Nothing));
 }
 
 /// The rows `transcript` draws of `conversation`'s first message with the
@@ -133,22 +310,10 @@ fn following_again_drops_the_held_row() {
 fn drawn(
     transcript: &mut Transcript,
     conversation: &Conversation,
-    states: (&BTreeMap<CallRef, CallState>, &BTreeMap<CallRef, String>),
-    renderers: &Renderers,
-) -> String {
-    drawn_at(transcript, conversation, states, renderers, WIDTH)
-}
-
-/// [`drawn`] at `width`.
-fn drawn_at(
-    transcript: &mut Transcript,
-    conversation: &Conversation,
     (calls, outputs): (&BTreeMap<CallRef, CallState>, &BTreeMap<CallRef, String>),
     renderers: &Renderers,
-    width: u16,
 ) -> String {
     let (facts, theme) = (CallFacts::default(), crate::Theme::default());
-    // The conversation is the same each time.
     let entries = ShownEntries::new(conversation, None);
     let look = Look {
         renderers,
@@ -156,39 +321,32 @@ fn drawn_at(
         forked_from: None,
         calls,
         outputs,
-        inside: HashMap::new(),
+        inside: BTreeMap::new(),
         facts: &facts,
         theme: &theme,
+        width: usize::from(WIDTH),
         children: &ChildCalls::default(),
         marks: &[],
         stops: &Stops::of(conversation, &entries),
     };
-    transcript.update(Entity::PLACEHOLDER, &entries, false, &look, width);
-    let parts = [Part::Message(0)];
-    let visible = transcript.visible(&parts, (width, 10), &mut Scroll::default(), &[]);
+    transcript.update(&entries, false, &look);
+    transcript.commit(vec![Part::Message(0)]);
+    let visible = transcript.visible((WIDTH, 10), &mut Scroll::default(), &[]);
     let rows: Vec<String> = visible.rows.iter().map(ToString::to_string).collect();
     rows.join("\n")
 }
 
 /// A conversation of one reply that calls `call`.
-fn calling(call: &ToolCall) -> Option<Conversation> {
-    let reply = AssistantMessage::new(vec![AssistantContent::ToolCall(call.clone())]);
-    let conversation =
-        rig_core::conversation::Conversation::from_messages([Message::Assistant(reply)]);
-    Some(Conversation(conversation))
+fn calling(call: &ToolCall) -> Conversation {
+    Conversation(rig_core::conversation::Conversation::from_messages([
+        call_reply([call.clone()]),
+    ]))
 }
 
 #[test]
 fn a_call_is_drawn_again_as_its_holds_go_and_its_progress_moves() {
-    let Ok(name) = ToolName::new("edit") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, json!({ "path": "src/a.rs" })));
+    let call = need!(tool_call("c1", "edit", json!({ "path": "src/a.rs" })));
     let conversation = calling(&call);
-    assert!(conversation.is_some());
-    let Some(conversation) = conversation else {
-        return;
-    };
     let mut world = World::new();
     let effect = world.spawn(ToolRequest { call: call.clone() }).id();
     let lease = "waiting for lease on src/a.rs";
@@ -207,13 +365,16 @@ fn a_call_is_drawn_again_as_its_holds_go_and_its_progress_moves() {
     assert_eq!(first(&held), Some(CallState::Held(names)));
     let mut transcript = Transcript::default();
     let none = (BTreeMap::new(), Renderers::default());
-    let shown = drawn(&mut transcript, &conversation, (&held, &none.0), &none.1);
+    let mut draw = |s: &BTreeMap<CallRef, CallState>| {
+        drawn(&mut transcript, &conversation, (s, &none.0), &none.1)
+    };
+    let shown = draw(&held);
     assert!(shown.contains(&format!("held: {lease}")), "{shown}");
 
     world.despawn(hold);
     let waiting = states(&mut world);
     assert_eq!(first(&waiting), Some(CallState::Waiting));
-    let shown = drawn(&mut transcript, &conversation, (&waiting, &none.0), &none.1);
+    let shown = draw(&waiting);
     assert!(!shown.contains("held:"), "{shown}");
 
     let started = Started {
@@ -224,13 +385,13 @@ fn a_call_is_drawn_again_as_its_holds_go_and_its_progress_moves() {
     let running = states(&mut world);
     let line = Some("12 of 40 files".to_owned());
     assert_eq!(first(&running), Some(CallState::Running(line)));
-    let shown = drawn(&mut transcript, &conversation, (&running, &none.0), &none.1);
+    let shown = draw(&running);
     assert!(shown.contains("   12 of 40 files"), "{shown}");
     world
         .entity_mut(effect)
         .insert(ToolProgress("13 of 40 files".to_owned()));
     let states = states(&mut world);
-    let shown = drawn(&mut transcript, &conversation, (&states, &none.0), &none.1);
+    let shown = draw(&states);
     assert!(shown.contains("   13 of 40 files"), "{shown}");
 }
 
@@ -240,88 +401,61 @@ fn a_call_is_drawn_again_as_its_holds_go_and_its_progress_moves() {
 fn a_table_in_reasoning_is_laid_out_again_when_the_width_changes() {
     let table = "| Tool | What it did |\n| --- | --- |\n| read | Read the first five lines of the \
                  workspace manifest, which name the package and its edition |\n";
-    let reasoning = AssistantContent::Reasoning(Reasoning::new(table));
-    let reply = Message::Assistant(AssistantMessage::new(vec![reasoning]));
-    let conversation = Conversation(rig_core::conversation::Conversation::from_messages([reply]));
-    let none = (BTreeMap::new(), BTreeMap::new(), Renderers::default());
-    let drawn = |transcript: &mut Transcript, width| {
-        drawn_at(
-            transcript,
-            &conversation,
-            (&none.0, &none.1),
-            &none.2,
-            width,
-        )
+    // A pane's rows at the last of `widths`, laid out at each in turn.
+    let rows = |widths: &[u16]| {
+        let (mut app, agent) = view_app();
+        let reasoning = AssistantContent::Reasoning(Reasoning::new(table));
+        let reply = AssistantMessage::new(vec![reasoning]);
+        say(&mut app, agent, Message::Assistant(reply));
+        let laid_out = widths.iter().map(|width| rows_at(&mut app, agent, *width));
+        laid_out.last().unwrap_or_default()
     };
-    let mut resized = Transcript::default();
-    drawn(&mut resized, 100);
-    assert_eq!(
-        drawn(&mut resized, 50),
-        drawn(&mut Transcript::default(), 50)
+    let resized = rows(&[100, 50]);
+    assert!(
+        resized.iter().any(|row| row.contains("Tool")),
+        "{resized:#?}"
     );
+    assert_eq!(resized, rows(&[50]));
 }
 
 #[test]
 fn a_running_calls_renderer_gets_all_its_output_so_far() {
-    let Ok(name) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, json!({ "command": "make" })));
+    let call = need!(tool_call("c1", "shell", json!({ "command": "make" })));
     let conversation = calling(&call);
-    assert!(conversation.is_some());
-    let Some(conversation) = conversation else {
-        return;
-    };
     let mut app = App::new();
     crate::renderers::add(&mut app);
-    app.add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.tools_mut("shell") {
-                output.lines = input
-                    .output
-                    .as_deref()
-                    .unwrap_or("no output")
-                    .lines()
-                    .map(|line| Line::from(format!("> {line}")).into())
-                    .collect();
-            }
-        })
-        .in_set(RenderSystems::Render),
-    );
+    on_render(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (input, output) in batch.tools_mut("shell") {
+            output.lines = input
+                .output
+                .as_deref()
+                .unwrap_or("no output")
+                .lines()
+                .map(|line| Line::from(format!("> {line}")).into())
+                .collect();
+        }
+    });
     let mut renderers = Renderers::default();
-    let Some(reply) = conversation.entries().next().map(|entry| entry.id) else {
-        return;
-    };
+    let reply = need!(conversation.entries().next().map(|entry| entry.id));
     let at = CallRef { reply, index: 0 };
     let calls = BTreeMap::from([(at, CallState::Running(None))]);
     let mut transcript = Transcript::default();
-    let mut outputs = BTreeMap::new();
+    let mut outputs: BTreeMap<CallRef, String> = BTreeMap::new();
+    let mut draw = |outputs: &BTreeMap<CallRef, String>, renderers: &Renderers| {
+        drawn(&mut transcript, &conversation, (&calls, outputs), renderers)
+    };
     for line in ["cc a.c", "cc b.c", "ld app"] {
-        let text = outputs.entry(at).or_insert_with(String::new);
-        text.push_str(&format!("{line}\n"));
-        renderers.pass = Pass::Collect;
-        drawn(
-            &mut transcript,
-            &conversation,
-            (&calls, &outputs),
-            &renderers,
-        );
+        outputs
+            .entry(at)
+            .or_default()
+            .push_str(&format!("{line}\n"));
+        renderers.finish = None;
+        draw(&outputs, &renderers);
         renderers.run(app.world_mut());
-        let shown = drawn(
-            &mut transcript,
-            &conversation,
-            (&calls, &outputs),
-            &renderers,
-        );
+        let shown = draw(&outputs, &renderers);
         assert!(shown.ends_with(&format!("> {line}")), "{shown}");
     }
-    let shown = drawn(
-        &mut transcript,
-        &conversation,
-        (&calls, &outputs),
-        &renderers,
-    );
+    let shown = draw(&outputs, &renderers);
     assert_eq!(shown, "> cc a.c\n> cc b.c\n> ld app");
 }
 
@@ -350,58 +484,45 @@ fn call_item(app: &App, agent: Entity, message: usize, index: u32) -> Option<Tra
 #[test]
 fn an_aside_is_drawn_by_its_look() {
     let (mut app, agent) = view_app();
-    app.add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.asides_mut("test.mark") {
-                let view = input.view();
-                output.lines = {
-                    let text = view.aside.value.as_str().unwrap_or_default();
-                    vec![Line::from(format!("↳ {text}")).into()]
-                };
-            }
-        })
-        .in_set(RenderSystems::Render),
-    );
+    on_render(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (view, output) in batch.asides_mut("test.mark") {
+            let text = view.aside.value.as_str().unwrap_or_default();
+            output.lines = vec![Line::from(format!("↳ {text}")).into()];
+        }
+    });
     say(&mut app, agent, Message::user("first question"));
     say(&mut app, agent, Message::assistant("first answer"));
-    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
-        let after = conversation.id(1);
-        let mark = Aside::new("test.mark", Author::user(), "marked".into()).after(after);
-        conversation.add_aside(mark);
-    }
+    let after = message_id(&app, agent, 1);
+    add_aside(
+        &mut app,
+        agent,
+        Aside::new("test.mark", Author::user(), "marked".into()).after(after),
+    );
     say(&mut app, agent, Message::user("second question"));
     app.update();
-    let lines = on_screen(&mut app, agent, 100);
-    let order = [
-        "first question",
-        "first answer",
-        "↳ marked",
-        "second question",
-    ];
-    let order = order.map(|text| line_of(&lines, text));
-    assert!(order.iter().all(Option::is_some), "{lines:#?}");
-    assert!(order.is_sorted(), "{lines:#?}");
+    assert_screen_order(
+        &mut app,
+        agent,
+        &[
+            "first question",
+            "first answer",
+            "↳ marked",
+            "second question",
+        ],
+    );
 }
 
 #[test]
 fn a_plugin_note_is_drawn_after_its_message_by_its_plugins_look() {
     let (mut app, agent) = view_app();
-    app.add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.entries_mut("btw") {
-                let entry = input.view();
-                output.lines = {
-                    vec![
-                        Line::from(format!("btw: {}", entry.title)).into(),
-                        Line::from(format!("btw: {}", entry.text)).into(),
-                    ]
-                };
-            }
-        })
-        .in_set(RenderSystems::Render),
-    );
+    on_render(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (entry, output) in batch.entries_mut("btw") {
+            output.lines = vec![
+                Line::from(format!("btw: {}", entry.title)).into(),
+                Line::from(format!("btw: {}", entry.text)).into(),
+            ];
+        }
+    });
     say(&mut app, agent, Message::user("first question"));
     say(&mut app, agent, Message::assistant("first answer"));
     say(&mut app, agent, Message::user("second question"));
@@ -409,15 +530,17 @@ fn a_plugin_note_is_drawn_after_its_message_by_its_plugins_look() {
     let note = Note::new("Why tabs?", "The style says so.").aside(Author::plugin("btw"), after);
     let note = add_aside(&mut app, agent, note);
     app.update();
-    let lines = on_screen(&mut app, agent, 100);
-    let order = ["first answer", "btw: Why tabs?", "second question"];
-    let order = order.map(|text| line_of(&lines, text));
-    assert!(order.iter().all(Option::is_some), "{lines:#?}");
-    assert!(order.is_sorted(), "{lines:#?}");
+    assert_screen_order(
+        &mut app,
+        agent,
+        &["first answer", "btw: Why tabs?", "second question"],
+    );
     // Alt+Up selects the newest item, the last message; again, the note.
     press(&mut app, "alt+up alt+up");
-    let selected = crate::tests::main_view(&app).selected.clone();
-    assert_eq!(selected, note.map(TranscriptItem::Aside));
+    assert_eq!(
+        crate::tests::main_view(&app).selected,
+        note.map(TranscriptItem::Aside)
+    );
 }
 
 #[test]
@@ -433,74 +556,49 @@ fn an_image_the_assistant_made_is_drawn() {
 #[test]
 fn content_renderers_draw_both_sides_blocks_and_decorators_every_call() {
     use rig_core::message::UserContent;
-    let (mut app, agent) = view_app();
-    crate::tests::keep_drawn(&mut app);
+    let (mut app, agent) = drawn_app();
     // An image look that reserves a row under its label, as a plugin
     // placing images does.
-    app.add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.contents_mut(ContentKind::Image) {
-                let view = input.view();
-                output.lines = {
-                    let by = if view.assistant { "model" } else { "user" };
-                    vec![
-                        Line::from(format!("img {} by {by}", view.index)).into(),
-                        Line::default().into(),
-                    ]
-                };
-            }
-        })
-        .in_set(RenderSystems::Render),
-    )
-    .add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.tools_mut("shell") {
-                let call = input.view();
-                output.lines = vec![call.header("shell", "").into()];
-            }
-        })
-        .in_set(RenderSystems::Render),
-    )
-    .add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.calls_mut() {
-                let call = input.view();
-                output.decorate("names", {
-                    vec![Line::from(format!("  ~ {}", call.name()))]
-                });
-            }
-        })
-        .in_set(RenderSystems::Decorate),
-    );
-    let image = UserContent::Image(Image::default());
-    let asked = Message::User {
-        content: vec![UserContent::text("look"), image],
-    };
-    say(&mut app, agent, asked);
-    let reply = AssistantMessage::new(vec![AssistantContent::Image(Image::default())]);
-    say(&mut app, agent, Message::Assistant(reply));
-    let (Ok(shell), Ok(read)) = (ToolName::new("shell"), ToolName::new("read")) else {
-        return;
-    };
-    let calls = [("c1", shell), ("c2", read)]
-        .map(|(id, name)| ToolCall::from_wire(id, ToolFunction::new(name, json!({}))));
-    let reply = calls.clone().map(AssistantContent::ToolCall);
+    on_render(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (view, output) in batch.contents_mut(ContentKind::Image) {
+            let by = if view.assistant { "model" } else { "user" };
+            output.lines = vec![
+                Line::from(format!("img {} by {by}", view.index)).into(),
+                Line::default().into(),
+            ];
+        }
+        for (call, output) in batch.tools_mut("shell") {
+            output.lines = vec![call.header("shell", "").into()];
+        }
+    });
+    on_decorate(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (call, output) in batch.calls_mut() {
+            output.decorate("names", vec![Line::from(format!("  ~ {}", call.name()))]);
+        }
+    });
     say(
         &mut app,
         agent,
-        Message::Assistant(AssistantMessage::new(reply.to_vec())),
+        Message::User {
+            content: vec![
+                UserContent::text("look"),
+                UserContent::Image(Image::default()),
+            ],
+        },
     );
+    let reply = AssistantMessage::new(vec![AssistantContent::Image(Image::default())]);
+    say(&mut app, agent, Message::Assistant(reply));
+    let calls = [
+        need!(tool_call("c1", "shell", json!({}))),
+        need!(tool_call("c2", "read", json!({}))),
+    ];
+    say(&mut app, agent, call_reply(calls));
     let lines = on_screen(&mut app, agent, 100);
     for text in ["img 1 by user", "img 0 by model", "~ shell", "~ read"] {
         assert!(line_of(&lines, text).is_some(), "{text}: {lines:#?}");
     }
     // The user's image is an item with its rows, the reserved one too.
-    let Some(asked) = message_id(&app, agent, 0) else {
-        return;
-    };
+    let asked = need!(message_id(&app, agent, 0));
     let drawn = crate::tests::drawn(&app);
     let rows = drawn.rows_of(&TranscriptItem::Content(asked, 1));
     let texts: Vec<&str> = (rows.unwrap_or_default().map(|row| drawn.rows().get(row)))
@@ -526,11 +624,11 @@ fn a_note_whose_message_was_summarized_is_drawn_right_after_the_summary() {
         conversation.splice(..2, [summary], compaction);
     }
     app.update();
-    let lines = on_screen(&mut app, agent, 100);
-    let order = ["the summary", "marked", "kept prompt", "kept answer"];
-    let order = order.map(|text| line_of(&lines, text));
-    assert!(order.iter().all(Option::is_some), "{lines:#?}");
-    assert!(order.is_sorted(), "{lines:#?}");
+    assert_screen_order(
+        &mut app,
+        agent,
+        &["the summary", "marked", "kept prompt", "kept answer"],
+    );
 }
 
 /// Ends the turn `agent` runs as a stop does: the request halted, the
@@ -585,25 +683,21 @@ fn count_of(lines: &[String], text: &str) -> usize {
 fn a_stopped_reply_ends_in_a_stop_at_once_and_after_a_reload() {
     let (mut app, agent) = view_app();
     say(&mut app, agent, Message::user("write an essay"));
-    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
-        conversation.open_turn();
-    }
+    open_turn(&mut app, agent);
     let text = vec![AssistantContent::text("half an essay")];
     let aborted = AssistantMessage::aborted(None, text, "stopped");
     say(&mut app, agent, Message::Assistant(aborted));
     stop(&mut app, agent, &[]);
-    let order = ["write an essay", "half an essay", "[stopped]"];
-    let lines = on_screen(&mut app, agent, 100);
-    let at = order.map(|text| line_of(&lines, text));
-    assert!(at.iter().all(Option::is_some), "{lines:#?}");
-    assert!(at.is_sorted(), "{lines:#?}");
+    assert_screen_order(
+        &mut app,
+        agent,
+        &["write an essay", "half an essay", "[stopped]"],
+    );
     // The note the next message brings draws nothing; the stop stays put.
     say(&mut app, agent, Message::user("go on"));
     for _ in 0..2 {
         let lines = on_screen(&mut app, agent, 100);
-        let at = ["half an essay", "[stopped]", "go on"].map(|text| line_of(&lines, text));
-        assert!(at.iter().all(Option::is_some), "{lines:#?}");
-        assert!(at.is_sorted(), "{lines:#?}");
+        assert_order(&lines, &["half an essay", "[stopped]", "go on"]);
         assert_eq!(count_of(&lines, "[stopped"), 1, "{lines:#?}");
         assert_eq!(count_of(&lines, "Do not carry it out"), 0, "{lines:#?}");
         assert!(reload(&mut app, agent));
@@ -613,22 +707,18 @@ fn a_stopped_reply_ends_in_a_stop_at_once_and_after_a_reload() {
 #[test]
 fn a_call_a_stop_cut_while_it_streamed_says_it_never_ran_at_once_and_after_a_reload() {
     let (mut app, agent) = view_app();
-    let (Ok(read), Ok(write)) = (ToolName::new("read"), ToolName::new("write")) else {
-        return;
-    };
+    let done = need!(tool_call("r1", "read", json!({ "path": "a.md" })));
+    let write = need_ok!(ToolName::new("write"));
     say(&mut app, agent, Message::user("write big.py"));
-    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
-        conversation.open_turn();
-    }
+    open_turn(&mut app, agent);
     // A call whose arguments ended, then one still streaming them.
     let mut cut = Partial::default();
     let ended = rig_core::streaming::Part::new(1);
     cut.follow(&StreamEvent::Start {
         part: ended,
         kind: PartKind::ToolCall,
-        name: Some(read.clone()),
+        name: Some(done.function.name.clone()),
     });
-    let done = ToolCall::from_wire("r1", ToolFunction::new(read, json!({ "path": "a.md" })));
     let content = AssistantContent::ToolCall(done);
     cut.follow(&StreamEvent::End {
         part: ended,
@@ -668,36 +758,22 @@ fn a_call_a_stop_cut_while_it_streamed_says_it_never_ran_at_once_and_after_a_rel
 #[test]
 fn a_stop_during_calls_marks_the_calls_it_answered_stopped() {
     let (mut app, agent) = view_app();
-    let (Ok(look), Ok(shell), Ok(read)) = (
-        ToolName::new("look"),
-        ToolName::new("shell"),
-        ToolName::new("read"),
-    ) else {
-        return;
-    };
-    let call = |id: &str, name: &ToolName| {
-        ToolCall::from_wire(id, ToolFunction::new(name.clone(), json!({})))
-    };
-    let reply = |calls: Vec<ToolCall>| {
-        let calls = calls.into_iter().map(AssistantContent::ToolCall).collect();
-        Message::Assistant(AssistantMessage::new(calls))
-    };
     // An earlier turn's call shares an id with a call the stop answered.
     say(&mut app, agent, Message::user("first"));
-    let earlier = call("a", &look);
-    say(&mut app, agent, reply(vec![earlier.clone()]));
+    let earlier = need!(tool_call("a", "look", json!({})));
+    say(&mut app, agent, call_reply([earlier.clone()]));
     let looked = earlier.result(vec![ToolResultContent::text("seen")]);
     say(&mut app, agent, Message::tool_results(vec![looked]));
     say(&mut app, agent, Message::assistant("done"));
     say(&mut app, agent, Message::user("second"));
-    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
-        conversation.open_turn();
-    }
-    let (running, held, failed) = (call("a", &shell), call("b", &shell), call("c", &read));
+    open_turn(&mut app, agent);
+    let running = need!(tool_call("a", "shell", json!({})));
+    let held = need!(tool_call("b", "shell", json!({})));
+    let failed = need!(tool_call("c", "read", json!({})));
     say(
         &mut app,
         agent,
-        reply(vec![running.clone(), held.clone(), failed.clone()]),
+        call_reply([running.clone(), held.clone(), failed.clone()]),
     );
     let results = [
         (running, "partial output", true),
@@ -753,20 +829,14 @@ fn a_stop_during_calls_marks_the_calls_it_answered_stopped() {
 
 #[test]
 fn each_call_of_a_reply_shows_its_own_result_even_when_two_share_an_id() {
-    let (mut app, agent) = view_app();
-    crate::tests::keep_drawn(&mut app);
-    let (Ok(look), Ok(probe)) = (ToolName::new("look"), ToolName::new("probe")) else {
-        return;
-    };
+    let (mut app, agent) = drawn_app();
     // Two calls of one reply with one id, as a provider may send them.
     let both = [
-        ToolCall::from_wire("c9", ToolFunction::new(look, json!({}))),
-        ToolCall::from_wire("c9", ToolFunction::new(probe, json!({}))),
+        need!(tool_call("c9", "look", json!({}))),
+        need!(tool_call("c9", "probe", json!({}))),
     ];
     say(&mut app, agent, Message::user("look and probe"));
-    let asked = both.iter().cloned().map(AssistantContent::ToolCall);
-    let reply = AssistantMessage::new(asked.collect());
-    say(&mut app, agent, Message::Assistant(reply));
+    say(&mut app, agent, call_reply(both.clone()));
     let results = both
         .iter()
         .zip(["looked four", "probed five"])
@@ -777,10 +847,8 @@ fn each_call_of_a_reply_shows_its_own_result_even_when_two_share_an_id() {
     assert_eq!(shown, [1, 1], "{lines:#?}");
     // Each is its own item: they draw apart, and selecting steps from the
     // first to the second and past it.
-    let (Some(first), Some(second)) = (call_item(&app, agent, 1, 0), call_item(&app, agent, 1, 1))
-    else {
-        return;
-    };
+    let first = need!(call_item(&app, agent, 1, 0));
+    let second = need!(call_item(&app, agent, 1, 1));
     let drawn = crate::tests::drawn(&app);
     assert_ne!(drawn.rows_of(&first), drawn.rows_of(&second));
     let selected = |app: &App| crate::tests::main_view(app).selected.clone();
@@ -795,23 +863,13 @@ fn each_call_of_a_reply_shows_its_own_result_even_when_two_share_an_id() {
 #[test]
 fn a_stop_draws_stopped_only_the_call_it_cut_of_two_that_share_an_id() {
     let (mut app, agent) = view_app();
-    let (Ok(look), Ok(shell)) = (ToolName::new("look"), ToolName::new("shell")) else {
-        return;
-    };
     let both = [
-        ToolCall::from_wire("c9", ToolFunction::new(look, json!({}))),
-        ToolCall::from_wire("c9", ToolFunction::new(shell, json!({}))),
+        need!(tool_call("c9", "look", json!({}))),
+        need!(tool_call("c9", "shell", json!({}))),
     ];
     say(&mut app, agent, Message::user("look, then run"));
-    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
-        conversation.open_turn();
-    }
-    let asked = both.iter().cloned().map(AssistantContent::ToolCall);
-    say(
-        &mut app,
-        agent,
-        Message::Assistant(AssistantMessage::new(asked.collect())),
-    );
+    open_turn(&mut app, agent);
+    say(&mut app, agent, call_reply(both.clone()));
     // The look finished; the stop cut the shell.
     let results = both
         .iter()
@@ -844,14 +902,10 @@ fn a_stop_draws_stopped_only_the_call_it_cut_of_two_that_share_an_id() {
 /// has.
 #[test]
 fn a_stopped_call_wins_over_its_live_state() {
-    let Ok(name) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name, json!({ "command": "make" })));
+    let call = need!(tool_call("c1", "shell", json!({ "command": "make" })));
     let mut conversation = Conversation::default();
     conversation.open_turn();
-    let reply = AssistantMessage::new(vec![AssistantContent::ToolCall(call.clone())]);
-    let at = conversation.push(Message::Assistant(reply));
+    let at = conversation.push(call_reply([call]));
     let call = CallRef {
         reply: at,
         index: 0,
@@ -887,26 +941,16 @@ fn scroll_to_puts_an_item_at_the_top_and_top_reads_it_back() {
             Message::assistant(format!("answer {index}")),
         );
     }
-    let Some(hit) = message_id(&app, agent, 21) else {
-        return;
-    };
+    let hit = need!(message_id(&app, agent, 21));
     let item = TranscriptItem::Message(hit);
-    app.world_mut().trigger(ScrollTo {
-        pane,
-        item: Some(item.clone()),
-        row: ItemRow::Top(1),
-    });
+    scroll_to(&mut app, pane, Some(item.clone()), ItemRow::Top(1));
     let lines = on_screen(&mut app, agent, 10);
     // The answer's first row is blank; its second, the text.
     assert_eq!(lines.first().map(String::as_str), Some("answer 10"));
     let top = crate::tests::main_view(&app).top().cloned();
     assert_eq!(top, Some((item, 1)));
     // `None` follows the newest output again.
-    app.world_mut().trigger(ScrollTo {
-        pane,
-        item: None,
-        row: ItemRow::Top(0),
-    });
+    scroll_to(&mut app, pane, None, ItemRow::Top(0));
     let lines = on_screen(&mut app, agent, 10);
     assert_eq!(lines.last().map(String::as_str), Some("answer 29"));
     assert_eq!(crate::tests::main_view(&app).top(), None);
@@ -924,20 +968,14 @@ fn scroll_to_finds_the_row_a_highlight_lights() {
         };
         say(&mut app, agent, Message::assistant(answer));
     }
-    let Some(hit) = message_id(&app, agent, 21) else {
-        return;
-    };
-    crate::tests::steer(&mut app, |view| {
-        view.highlights = vec![Highlight {
-            text: "FLAKY".to_owned(),
-            ..Highlight::default()
-        }]
-    });
+    let hit = need!(message_id(&app, agent, 21));
+    highlight_text(&mut app, "FLAKY", Style::default());
     let mut top_after = |row: ItemRow| {
-        let item = Some(TranscriptItem::Message(hit));
-        app.world_mut().trigger(ScrollTo { pane, item, row });
-        let lines = on_screen(&mut app, agent, 10);
-        lines.first().cloned().unwrap_or_default()
+        scroll_to(&mut app, pane, Some(TranscriptItem::Message(hit)), row);
+        on_screen(&mut app, agent, 10)
+            .into_iter()
+            .next()
+            .unwrap_or_default()
     };
     assert_eq!(top_after(ItemRow::Lit(1)), "gamma flaky");
     assert_eq!(top_after(ItemRow::Lit(0)), "alpha flaky");
@@ -950,30 +988,14 @@ fn scroll_to_finds_the_row_a_highlight_lights() {
 
 #[test]
 fn the_drawn_transcript_has_the_rows_drawn_and_the_matches_lit() {
-    let (mut app, agent) = view_app();
-    crate::tests::keep_drawn(&mut app);
-    let Ok(name) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire(
-        "c1",
-        ToolFunction::new(name.clone(), json!({ "command": "cargo test" })),
-    );
+    let (mut app, agent) = drawn_app();
+    let call = need!(tool_call("c1", "shell", json!({ "command": "cargo test" })));
     say(&mut app, agent, Message::user("why is it flaky?"));
-    let reply = AssistantMessage::new(vec![AssistantContent::ToolCall(call.clone())]);
-    say(&mut app, agent, Message::Assistant(reply));
+    say(&mut app, agent, call_reply([call.clone()]));
     let output: Vec<String> = (0..10).map(|test| format!("test {test} flaky")).collect();
-    let result = Message::tool_result(call.id.clone(), name, output.join("\n"));
-    say(&mut app, agent, result);
-    crate::tests::steer(&mut app, |view| {
-        view.highlights = vec![Highlight {
-            text: "flaky".to_owned(),
-            ..Highlight::default()
-        }]
-    });
-    let Some(item) = call_item(&app, agent, 1, 0) else {
-        return;
-    };
+    say(&mut app, agent, tool_result(&call, output.join("\n")));
+    highlight_text(&mut app, "flaky", Style::default());
+    let item = need!(call_item(&app, agent, 1, 0));
     let drawn = |app: &mut App| {
         on_screen(app, agent, 5);
         crate::tests::drawn(app).clone()
@@ -992,8 +1014,7 @@ fn the_drawn_transcript_has_the_rows_drawn_and_the_matches_lit() {
 
 #[test]
 fn a_match_a_wrap_splits_is_lit_and_counted() {
-    let (mut app, agent) = view_app();
-    crate::tests::keep_drawn(&mut app);
+    let (mut app, agent) = drawn_app();
     // Words that fill the 80 columns so "cannot find" wraps after "cannot".
     let filler = "word ".repeat(14);
     say(
@@ -1002,26 +1023,14 @@ fn a_match_a_wrap_splits_is_lit_and_counted() {
         Message::user(format!("{filler}cannot find foo")),
     );
     let lit = Style::new().on_yellow();
-    crate::tests::steer(&mut app, |view| {
-        view.highlights = vec![Highlight {
-            text: "cannot find".to_owned(),
-            style: lit,
-            match_case: false,
-            spans: Vec::new(),
-        }]
-    });
+    highlight_text(&mut app, "cannot find", lit);
     let rows = drawn_rows(&mut app, agent, 10, Vec::new());
     let texts: Vec<String> = rows.iter().map(ToString::to_string).collect();
     let split = texts.windows(2).any(|pair| {
         matches!(pair, [above, below] if above.ends_with("cannot") && below.trim_start().starts_with("find"))
     });
     assert!(split, "{texts:#?}");
-    let spans = rows.iter().flat_map(|row| row.spans.iter());
-    let lit: Vec<&str> = spans
-        .filter(|span| span.style.bg == lit.bg)
-        .map(|span| span.content.as_ref())
-        .collect();
-    assert_eq!(lit, ["cannot", "find"]);
+    assert_eq!(lit_spans(&rows, lit.bg), ["cannot", "find"]);
     let drawn = crate::tests::drawn(&app).clone();
     let question = message_id(&app, agent, 0).map(TranscriptItem::Message);
     assert_eq!(question.map(|item| drawn.lit_in(&item)), Some(1));
@@ -1029,9 +1038,8 @@ fn a_match_a_wrap_splits_is_lit_and_counted() {
 
 #[test]
 fn a_plugins_own_spans_are_lit_and_counted_and_no_other_text() {
-    let (mut app, agent) = view_app();
+    let (mut app, agent) = drawn_app();
     let pane = crate::tests::main_pane(app.world());
-    crate::tests::keep_drawn(&mut app);
     // Words that fill the 80 columns so "cannot find" wraps after "cannot".
     let filler = "word ".repeat(14);
     let asked = format!("{filler}cannot find foo foobar foo");
@@ -1043,15 +1051,15 @@ fn a_plugins_own_spans_are_lit_and_counted_and_no_other_text() {
             Message::assistant(format!("answer {index}")),
         );
     }
-    let Some(item) = message_id(&app, agent, 0).map(TranscriptItem::Message) else {
-        return;
-    };
+    let item = need!(message_id(&app, agent, 0).map(TranscriptItem::Message));
     // A search of its own, as a regular expression's `cannot find|\bfoo\b`:
     // the foo in foobar is no match.
-    let laid = laid_out(&mut app, agent);
-    let lines = laid.and_then(|laid| laid.item(&item)).unwrap_or_default();
+    let laid = laid_out(&mut app, agent).unwrap_or_default();
+    let rows = laid.rows_of(&item).unwrap_or_default();
+    let lines = laid.lines().filter(|line| rows.contains(&line.rows.start));
+    let lines: Vec<DrawnLine> = lines.collect();
     let mut spans = Vec::new();
-    for (line, drawn) in lines.lines().enumerate() {
+    for (line, drawn) in lines.iter().enumerate() {
         let text = drawn.text.as_str();
         let words = text
             .match_indices("cannot find")
@@ -1076,12 +1084,12 @@ fn a_plugins_own_spans_are_lit_and_counted_and_no_other_text() {
         }]
     });
     let mut lit_after = |row: ItemRow| {
-        let item = Some(item.clone());
-        app.world_mut().trigger(ScrollTo { pane, item, row });
+        scroll_to(&mut app, pane, Some(item.clone()), row);
         let rows = drawn_rows(&mut app, agent, 10, Vec::new());
-        let spans = rows.iter().flat_map(|row| row.spans.iter());
-        let lit = spans.filter(|span| span.style.bg == lit.bg);
-        let lit: Vec<String> = lit.map(|span| span.content.to_string()).collect();
+        let lit = lit_spans(&rows, lit.bg)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let top = rows.first().map(ToString::to_string).unwrap_or_default();
         (top, lit)
     };
@@ -1115,117 +1123,64 @@ fn laid_out(app: &mut App, agent: Entity) -> Option<DrawnTranscript> {
 
 #[test]
 fn a_layout_is_the_drawn_transcript_on_no_screen() {
-    let (mut app, agent) = view_app();
-    crate::tests::keep_drawn(&mut app);
-    let Ok(name) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name.clone(), json!({})));
-    say(&mut app, agent, Message::user("why does it panic?"));
-    let reply = AssistantMessage::new(vec![AssistantContent::ToolCall(call.clone())]);
-    say(&mut app, agent, Message::Assistant(reply));
+    let (mut app, agent) = drawn_app();
+    let call = need!(tool_call("c1", "shell", json!({})));
     let output = ["panicked at a.rs", "two", "three", "panicked at b.rs"];
-    let result = Message::tool_result(call.id.clone(), name, output.join("\n"));
-    say(&mut app, agent, result);
-    crate::tests::steer(&mut app, |view| {
-        view.highlights = vec![Highlight {
-            text: "panicked".to_owned(),
-            ..Highlight::default()
-        }]
-    });
-    let Some(item) = call_item(&app, agent, 1, 0) else {
-        return;
-    };
+    say(&mut app, agent, Message::user("why does it panic?"));
+    say(&mut app, agent, call_reply([call.clone()]));
+    say(&mut app, agent, tool_result(&call, output.join("\n")));
+    highlight_text(&mut app, "panicked", Style::default());
+    let item = need!(call_item(&app, agent, 1, 0));
     on_screen(&mut app, agent, 5);
     let drawn = crate::tests::drawn(&app).clone();
-    let Some(laid) = laid_out(&mut app, agent) else {
-        return;
-    };
+    let laid = need!(laid_out(&mut app, agent));
     assert_eq!(laid.rows(), drawn.rows());
     assert_eq!(laid.on_screen(), 0..0);
     // The call alone: its header and every line of its output.
-    let call_rows = laid.item(&item).unwrap_or_default();
-    let lit: Vec<usize> = call_rows.rows().iter().map(DrawnRow::lit_total).collect();
+    let call_rows = laid.rows_of(&item).unwrap_or_default();
+    let call_rows = laid.rows().get(call_rows).unwrap_or_default();
+    let lit: Vec<usize> = call_rows.iter().map(DrawnRow::lit_total).collect();
     assert_eq!(lit, [0, 1, 0, 0, 1]);
-    assert_eq!(call_rows.items().first(), Some(&(item, 0..5)));
 }
 
 #[test]
 fn a_highlight_lights_a_renderers_text_and_draws_again() {
     let (mut app, agent) = view_app();
-    app.add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.tools_mut("shell") {
-                let call = input.view();
-                output.lines = vec![
-                    call.header("shell", call.argument("command").unwrap_or_default())
-                        .into(),
-                ];
-            }
-        })
-        .in_set(RenderSystems::Render),
-    );
-    let Ok(name) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire(
-        "c1",
-        ToolFunction::new(name, json!({ "command": "cargo test" })),
-    );
-    let reply = AssistantMessage::new(vec![AssistantContent::ToolCall(call)]);
-    say(&mut app, agent, Message::Assistant(reply));
+    on_render(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (call, output) in batch.tools_mut("shell") {
+            output.lines = vec![
+                call.header("shell", call.argument("command").unwrap_or_default())
+                    .into(),
+            ];
+        }
+    });
+    let call = need!(tool_call("c1", "shell", json!({ "command": "cargo test" })));
+    say(&mut app, agent, call_reply([call]));
     let redraw = |app: &mut App| {
-        let due = app
-            .world_mut()
-            .run_system_cached(crate::render::needs_redraw);
-        due.unwrap_or(false)
+        app.world_mut()
+            .run_system_cached(crate::render::needs_redraw)
+            .unwrap_or(false)
     };
     redraw(&mut app);
     assert!(!redraw(&mut app));
     let lit = Style::new().on_yellow();
-    crate::tests::steer(&mut app, |view| {
-        view.highlights = vec![Highlight {
-            text: "TEST".to_owned(),
-            style: lit,
-            match_case: false,
-            spans: Vec::new(),
-        }]
-    });
+    highlight_text(&mut app, "TEST", lit);
     assert!(redraw(&mut app));
     let rows = drawn_rows(&mut app, agent, 100, Vec::new());
-    let spans = rows.iter().flat_map(|row| row.spans.iter());
-    let lit: Vec<&str> = spans
-        .filter(|span| span.style.bg == lit.bg)
-        .map(|span| span.content.as_ref())
-        .collect();
-    assert_eq!(lit, ["test"]);
+    assert_eq!(lit_spans(&rows, lit.bg), ["test"]);
 }
 
 #[test]
 fn a_tool_call_is_drawn_while_its_arguments_stream() {
     let (mut app, agent) = view_app();
-    app.add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.tools_mut("write") {
-                let call = input.view();
-                output.lines = {
-                    let path = call.argument("path").unwrap_or("…");
-                    vec![Line::from(format!("{:?} write {path}", call.state)).into()]
-                };
-            }
-        })
-        .in_set(RenderSystems::Render),
-    );
-    let Ok(name) = ToolName::new("write") else {
-        return;
-    };
-    let turn = app.world_mut().spawn(TurnOf(agent)).id();
-    let effect = app
-        .world_mut()
-        .spawn((CallOf(turn), Partial::default()))
-        .id();
+    on_render(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (call, output) in batch.tools_mut("write") {
+            let path = call.argument("path").unwrap_or("…");
+            output.lines = vec![Line::from(format!("{:?} write {path}", call.state)).into()];
+        }
+    });
+    let name = need_ok!(ToolName::new("write"));
+    let effect = spawn_partial(&mut app, agent, "");
     let part = rig_core::streaming::Part::new(1);
     let stream = |app: &mut App, event: StreamEvent| {
         if let Some(mut partial) = app.world_mut().get_mut::<Partial>(effect) {
@@ -1240,7 +1195,7 @@ fn a_tool_call_is_drawn_while_its_arguments_stream() {
     let opened = StreamEvent::Start {
         part,
         kind: PartKind::ToolCall,
-        name: Some(name.clone()),
+        name: Some(name),
     };
     let lines = stream(&mut app, opened);
     assert!(line_of(&lines, "Streaming write …").is_some(), "{lines:#?}");
@@ -1250,8 +1205,8 @@ fn a_tool_call_is_drawn_while_its_arguments_stream() {
         line_of(&lines, "Streaming write notes.md").is_some(),
         "{lines:#?}"
     );
-    let done = ToolCall::from_wire("call-7", ToolFunction::new(name, json!({ "path": "a.md" })));
-    let content = AssistantContent::ToolCall(done.clone());
+    let done = need!(tool_call("call-7", "write", json!({ "path": "a.md" })));
+    let content = AssistantContent::ToolCall(done);
     let lines = stream(&mut app, StreamEvent::End { part, content });
     assert!(
         line_of(&lines, "Streaming write a.md").is_some(),
@@ -1270,7 +1225,7 @@ fn a_tool_call_is_drawn_while_its_arguments_stream() {
 fn layout_app() -> (App, Entity) {
     let mut app = App::new();
     app.init_resource::<CallFacts>()
-        .init_resource::<crate::Notices>()
+        .init_resource::<crate::view::Notices>()
         .init_resource::<crate::Theme>()
         .init_resource::<rig_ecs::effects::Effects>()
         .add_message::<EffectRecorded>()
@@ -1356,14 +1311,14 @@ fn plain(kind: &str) -> (EffectRequest, Outcome) {
     (request, Outcome::custom(json!(null)))
 }
 
-/// The rows a `consult` renderer draws of `agent`'s transcript: one per
-/// call under its call, with its depth, name, agent, state and first line,
-/// each after a `↳ `.
-fn consult_rows(app: &mut App, agent: Entity) -> Vec<String> {
-    let rows = laid_out(app, agent);
-    let rows = rows.iter().flat_map(DrawnTranscript::rows);
-    let rows = rows.filter_map(|row| row.text.strip_prefix("↳ "));
-    rows.map(str::to_owned).collect()
+/// The rows of `agent`'s transcript starting with `prefix`, stripped.
+fn prefixed_rows(app: &mut App, agent: Entity, prefix: &str) -> Vec<String> {
+    laid_out(app, agent)
+        .iter()
+        .flat_map(DrawnTranscript::rows)
+        .filter_map(|row| row.text.strip_prefix(prefix))
+        .map(str::to_owned)
+        .collect()
 }
 
 #[test]
@@ -1376,30 +1331,25 @@ fn a_renderer_sees_the_calls_under_its_call_through_any_effect_and_after_a_resum
     };
     app.init_resource::<Records>().add_systems(Last, keep);
     let looks = |app: &mut App| {
-        app.add_systems(
-            TranscriptRender,
-            (|mut batch: ResMut<RenderBatch>| {
-                for (input, output) in batch.tools_mut("consult") {
-                    let view = input.view();
-                    output.lines = {
-                        let children = view.children.iter().map(|child| {
-                            let agent = child.agent.as_deref().unwrap_or("-");
-                            let line = child.answer.as_deref().unwrap_or("-");
-                            let (depth, name, state) = (child.depth, &child.name, &child.state);
-                            Line::from(format!("↳ {depth} {name} {agent} {state:?} {line}"))
-                        });
-                        children.map(LookLine::from).collect()
-                    };
-                }
-            })
-            .in_set(RenderSystems::Render),
-        );
+        on_render(app, |mut batch: ResMut<RenderBatch>| {
+            for (view, output) in batch.tools_mut("consult") {
+                output.lines = view
+                    .children
+                    .iter()
+                    .map(|child| {
+                        let agent = child.agent.as_deref().unwrap_or("-");
+                        let line = child.answer.as_deref().unwrap_or("-");
+                        let (depth, name, state) = (child.depth, &child.name, &child.state);
+                        LookLine::from(Line::from(format!(
+                            "↳ {depth} {name} {agent} {state:?} {line}"
+                        )))
+                    })
+                    .collect();
+            }
+        });
     };
     looks(&mut app);
-    let (Ok(consult), Ok(read)) = (ToolName::new("consult"), ToolName::new("read")) else {
-        return;
-    };
-    let consulting = ToolCall::from_wire("c1", ToolFunction::new(consult, json!({})));
+    let consulting = need!(tool_call("c1", "consult", json!({})));
     let id = app.world().get::<AgentId>(agent).cloned();
     let helper = (Name::new("helper"), AgentId("helper".to_owned()));
     let helper = app.world_mut().spawn(helper).id();
@@ -1419,12 +1369,10 @@ fn a_renderer_sees_the_calls_under_its_call_through_any_effect_and_after_a_resum
     });
     let asked = app.world().get::<Conversation>(agent);
     let asked = asked.and_then(|conversation| conversation.messages().first().cloned());
-    let Some(asked) = asked.map(|asked| (*asked).clone()) else {
-        return;
-    };
+    let asked = need!(asked.map(|asked| (*asked).clone()));
     let spawned = settle(&mut app, consulted, plain("subagent"));
     let briefed = settle(&mut app, spawned, (plain("message"), ForAgent(helper)));
-    let reading = ToolCall::from_wire("r1", ToolFunction::new(read, json!({ "path": "a.rs" })));
+    let reading = need!(tool_call("r1", "read", json!({ "path": "a.rs" })));
     let asking = (model("look"), ForAgent(helper));
     let asking = (asking, reply("looking", vec![reading.clone()]));
     let asking = settle(&mut app, briefed, asking);
@@ -1435,7 +1383,7 @@ fn a_renderer_sees_the_calls_under_its_call_through_any_effect_and_after_a_resum
         "0 model helper Done looking",
         "1 read helper Done fn main() {}",
     ];
-    assert_eq!(consult_rows(&mut app, agent), expected);
+    assert_eq!(prefixed_rows(&mut app, agent, "↳ "), expected);
 
     // Resumed: the same records, read back, and no effect left.
     let records = std::mem::take(&mut app.world_mut().resource_mut::<Records>().0);
@@ -1448,31 +1396,23 @@ fn a_renderer_sees_the_calls_under_its_call_through_any_effect_and_after_a_resum
     world.spawn((Name::new("helper"), AgentId("helper".to_owned())));
     world.write_message(PastEffects::new(records));
     say(&mut resumed, agent, asked);
-    assert_eq!(consult_rows(&mut resumed, agent), expected);
+    assert_eq!(prefixed_rows(&mut resumed, agent, "↳ "), expected);
 }
 
 /// Adds a `wait` renderer: one row per call, how long it ran and how many
 /// calls it started, after a `⏱ `.
 fn timing(app: &mut App) {
-    app.add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.tools_mut("wait") {
-                let view = input.view();
-                let line = format!("⏱ {:?} {}", view.took, view.children.len());
-                output.lines = vec![LookLine::from(Line::from(line))];
-            }
-        })
-        .in_set(RenderSystems::Render),
-    );
+    on_render(app, |mut batch: ResMut<RenderBatch>| {
+        for (view, output) in batch.tools_mut("wait") {
+            let line = format!("⏱ {:?} {}", view.took, view.children.len());
+            output.lines = vec![LookLine::from(Line::from(line))];
+        }
+    });
 }
 
 /// The rows [`timing`] draws of `agent`'s transcript, without the `⏱ `.
 fn timed_rows(app: &mut App, agent: Entity) -> Vec<String> {
-    let rows = laid_out(app, agent);
-    let rows = rows.iter().flat_map(DrawnTranscript::rows);
-    let rows = rows.filter_map(|row| row.text.strip_prefix("⏱ "));
-    rows.map(str::to_owned).collect()
+    prefixed_rows(app, agent, "⏱ ")
 }
 
 /// The record of the `main` agent's `wait` effect `id`, under `parent`,
@@ -1491,6 +1431,259 @@ fn waited(id: u64, parent: Option<u64>, call: Option<CallRef>, took: u64) -> Eff
     record
 }
 
+/// Compare the two passes of incremental layout with a fresh cache. The
+/// second tool never gets a decoration, so it need not run in finish.
+#[test]
+fn incremental_layout_tracks_the_calls_source_and_only_finishes_custom_rows() {
+    use crate::render::{Showing, lay_out_rendered};
+
+    #[derive(Resource, Default)]
+    struct Requests(usize);
+
+    let (mut app, agent) = layout_app();
+    let first = need!(tool_call("first", "wait", json!({})));
+    let last = need!(tool_call("last", "wait", json!({})));
+    let asking = |call| {
+        Message::Assistant(AssistantMessage::new(vec![
+            AssistantContent::text("before the call"),
+            AssistantContent::ToolCall(call),
+        ]))
+    };
+    let answering = |text: &str| tool_result(&first, text);
+    say(&mut app, agent, asking(first.clone()));
+    say(&mut app, agent, answering("old"));
+    say(&mut app, agent, asking(last));
+    let reply = need!(message_id(&app, agent, 0));
+    let since = need!(message_id(&app, agent, 2));
+    let at = CallRef { reply, index: 0 };
+    app.init_resource::<Requests>();
+    on_render(
+        &mut app,
+        move |mut batch: ResMut<RenderBatch>, mut count: ResMut<Requests>| {
+            for (input, output) in batch.calls_mut() {
+                count.0 += 1;
+                if input.item == Some(CallItem::Reply(at)) {
+                    let answer = input
+                        .children
+                        .first()
+                        .and_then(|child| child.answer.as_deref());
+                    output.decorate(
+                        "child",
+                        vec![Line::from(format!("{:?} {answer:?}", input.took))],
+                    );
+                }
+            }
+        },
+    );
+    let records = |answer: &str| {
+        let mut parent = waited(1, None, Some(at), 300);
+        parent.scope = Some(Arc::from("parent"));
+        let mut child = waited(2, Some(1), None, 50);
+        let Outcome(outcome) = Outcome::from(ToolResult::success(answer.to_owned().into()));
+        child.outcome = outcome;
+        PastEffects::new([parent, child])
+    };
+    app.world_mut().write_message(records("before"));
+    app.update();
+    let mut warm = Transcript::default();
+    let mut view = TranscriptView::default();
+    let mut held = (Scroll::default(), Scroll::default());
+    let mut compare = |app: &mut App, view: &TranscriptView, changed, width, requests, visits| {
+        if width != WIDTH {
+            warm.clear();
+        }
+        let mut cold = Transcript::default();
+        let world = app.world_mut();
+        world.resource_mut::<Requests>().0 = 0;
+        warm.visits = 0;
+        let showing = Showing::Agent(agent, changed);
+        assert!(lay_out_rendered(
+            world, &mut warm, None, view, &showing, width
+        ));
+        assert_eq!(world.resource::<Requests>().0, requests);
+        assert_eq!(warm.visits, visits);
+        assert!(lay_out_rendered(
+            world, &mut cold, None, view, &showing, width
+        ));
+        let drawn = |cache: &Transcript| cache.laid_out(Some(agent), &view.highlights, 0..0);
+        assert_eq!(drawn(&warm), drawn(&cold));
+        let visible = |cache: &Transcript, scroll: &mut Scroll| {
+            let shown = cache.visible((width, 4), scroll, &view.highlights);
+            (shown.rows, shown.top, shown.first, shown.below)
+        };
+        assert_eq!(visible(&warm, &mut held.0), visible(&cold, &mut held.1));
+        held.0.up(1);
+        held.1.up(1);
+        let saved = warm.messages.first().and_then(|row| {
+            let (_, facts) = row.adjacent.as_ref()?;
+            facts
+                .of([(at, &first.id)])
+                .into_iter()
+                .next()
+                .flatten()
+                .map(std::ptr::from_ref)
+        });
+        (drawn(&warm), saved)
+    };
+    compare(&mut app, &view, true, WIDTH, 2, 4);
+    compare(&mut app, &view, false, WIDTH, 0, 0);
+    fork_agent(&mut app, agent, "parent", since);
+    compare(&mut app, &view, false, WIDTH, 1, 4);
+    app.world_mut().write_message(records("after"));
+    app.update();
+    let (updated, _) = compare(&mut app, &view, false, WIDTH, 1, 4);
+    assert!(updated.rows().iter().any(|row| row.text.contains("after")));
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
+        conversation.edit_each(Author::plugin("test"), |entry| {
+            (entry.index == 1).then(|| answering("new"))
+        });
+    }
+    compare(&mut app, &view, true, WIDTH, 1, 4);
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent)
+        && let Some(mut answer) = conversation.entry(1)
+    {
+        let mut context = rig_core::tool::ToolContext::new();
+        assert!(
+            context
+                .insert_result(rig_core::tool::ExitStatus::Exited(2))
+                .is_ok()
+        );
+        answer.facts = [(first.id.clone(), context.result_context().with_at(at))]
+            .into_iter()
+            .collect();
+        conversation.splice(1..2, [answer], Author::plugin("test"));
+    }
+    let (_, saved) = compare(&mut app, &view, true, WIDTH, 1, 4);
+    assert!(saved.is_some());
+    view.marks.push(TextMark {
+        r#in: MarkIn::Message {
+            id: reply,
+            block: 0,
+        },
+        at: 6,
+        label: "!".into(),
+        style: Style::new(),
+    });
+    let (_, redrawn) = compare(&mut app, &view, false, WIDTH, 1, 4);
+    assert_eq!(saved, redrawn, "a mark should reuse the result facts");
+    open_turn(&mut app, agent);
+    stop(&mut app, agent, &[0]);
+    compare(&mut app, &view, true, WIDTH, 1, 3);
+    assert!(compact(&mut app, agent, 2, "summary").is_some());
+    let (archived, _) = compare(&mut app, &view, true, WIDTH, 2, 5);
+    assert!(archived.rows_of(&TranscriptItem::Message(reply)).is_none());
+    let stream = spawn_partial(&mut app, agent, "streaming");
+    app.world_mut().flush();
+    view.marks.push(TextMark {
+        r#in: MarkIn::Streaming(stream),
+        at: 9,
+        label: "!".into(),
+        style: Style::new(),
+    });
+    let (streaming, _) = compare(&mut app, &view, false, WIDTH, 0, 0);
+    assert!(
+        streaming
+            .rows()
+            .iter()
+            .any(|row| row.text.contains("streaming!"))
+    );
+    app.world_mut().resource_mut::<crate::Theme>().tool = ratatui::style::Color::Blue;
+    compare(&mut app, &view, false, 12, 2, 5);
+}
+
+/// Neither the conversation nor the effect log changes when the same
+/// branch learns which prefix came from its parent.
+#[test]
+fn a_new_fork_boundary_changes_rows_at_the_same_effect_revision() {
+    use crate::render::{Showing, lay_out_rendered};
+
+    let (mut app, agent) = layout_app();
+    timing(&mut app);
+    let call = need!(tool_call("wait", "wait", json!({})));
+    let conversation = calling(&call);
+    let reply = need!(conversation.id(0));
+    let since = conversation.next_id();
+    app.world_mut().entity_mut(agent).insert(conversation);
+    let mut parent = waited(1, None, Some(CallRef { reply, index: 0 }), 500);
+    parent.scope = Some(Arc::from("parent"));
+    app.world_mut().write_message(PastEffects::new([parent]));
+    app.update();
+    let mut cache = Transcript::default();
+    let view = TranscriptView::default();
+    let mut layout = |world: &mut World| {
+        let showing = Showing::Agent(agent, false);
+        assert!(lay_out_rendered(
+            world, &mut cache, None, &view, &showing, WIDTH
+        ));
+        cache.laid_out(Some(agent), &[], 0..0)
+    };
+    let before = layout(app.world_mut());
+    let revision = app.world().resource::<CallFacts>().changes;
+    fork_agent(&mut app, agent, "parent", since);
+    let cold = TranscriptLayout::lay_out(app.world_mut(), &view, agent, WIDTH);
+    assert_eq!(app.world().resource::<CallFacts>().changes, revision);
+    assert_ne!(cold.as_ref(), Some(&before));
+    assert_eq!(Some(layout(app.world_mut())), cold);
+}
+
+/// Exercise the frame gate as well as the row cache. Only the lineage
+/// changes between settled frames, never the conversation or effect log.
+#[test]
+fn the_screen_follows_lineage_insertion_edits_and_removal() {
+    #[derive(Resource, Default)]
+    struct Frames(usize);
+
+    let (mut app, agent) = crate::tests::view_screen(WIDTH, 24);
+    timing(&mut app);
+    app.init_resource::<Frames>().add_systems(
+        bevy_app::PostUpdate,
+        (|mut frames: ResMut<Frames>| frames.0 += 1).in_set(crate::TuiSystems::Draw),
+    );
+    let call = need!(tool_call("wait", "wait", json!({})));
+    let mut conversation = calling(&call);
+    let reply = need!(conversation.id(0));
+    conversation.push(tool_result(&call, "done"));
+    conversation.push(Message::assistant("finished"));
+    let since = conversation.next_id();
+    app.world_mut().entity_mut(agent).insert(conversation);
+    let mut parent = waited(1, None, Some(CallRef { reply, index: 0 }), 500);
+    parent.scope = Some(Arc::from("parent"));
+    app.world_mut().write_message(PastEffects::new([parent]));
+    app.update();
+    app.update();
+    let revision = app.world().resource::<CallFacts>().changes;
+    let frames = |app: &App| app.world().resource::<Frames>().0;
+    let check = |app: &mut App, expected_frames| {
+        let before = frames(app);
+        app.update();
+        assert_eq!(frames(app) - before, expected_frames);
+        assert_eq!(app.world().resource::<CallFacts>().changes, revision);
+        let screen = screen_rows(app);
+        let cold = timed_rows(app, agent);
+        assert_eq!(cold.len(), 1);
+        assert!(
+            cold.iter().all(|line| line_of(&screen, line).is_some()),
+            "{cold:?} missing from {screen:?}"
+        );
+        cold
+    };
+    let own = check(&mut app, 0);
+    fork_agent(&mut app, agent, "parent", since);
+    let inherited = check(&mut app, 1);
+    assert_ne!(inherited, own);
+    for (boundary, expected) in [(reply, &own), (since, &inherited)] {
+        if let Some(mut lineage) = app.world_mut().get_mut::<ForkedFrom>(agent)
+            && let Some(parent) = lineage.0.first_mut()
+        {
+            parent.since = boundary;
+        }
+        assert_eq!(&check(&mut app, 1), expected);
+    }
+    app.world_mut().entity_mut(agent).remove::<ForkedFrom>();
+    assert_eq!(check(&mut app, 1), own);
+    assert_eq!(check(&mut app, 0), own);
+}
+
 /// A call a fork took over shows how long it ran and the calls it started,
 /// as the records of the agent that made it say, live and once resumed,
 /// even with a fork between them gone; a fork's own call at the place of
@@ -1498,15 +1691,6 @@ fn waited(id: u64, parent: Option<u64>, call: Option<CallRef>, took: u64) -> Eff
 /// none.
 #[test]
 fn a_fork_shows_how_the_calls_it_took_over_ran_and_after_a_resume() {
-    let Ok(wait) = ToolName::new("wait") else {
-        return;
-    };
-    let call = |id: &str| ToolCall::from_wire(id, ToolFunction::new(wait.clone(), json!({})));
-    let asking = |call: &ToolCall| {
-        let reply = AssistantMessage::new(vec![AssistantContent::ToolCall(call.clone())]);
-        Message::Assistant(reply)
-    };
-    let answering = |call: &ToolCall| Message::tool_result(call.id.clone(), wait.clone(), "done");
     // A fork of `from` called `id`, made now, as `ForkAgent` makes one.
     let fork_of = |world: &mut World, from: Entity, id: &str| {
         let copy = world.get::<Conversation>(from)?.clone();
@@ -1517,25 +1701,23 @@ fn a_fork_shows_how_the_calls_it_took_over_ran_and_after_a_resume() {
         let fork = (Name::new("agent"), AgentId(id.to_owned()), copy);
         Some(world.spawn((fork, ForkedFrom(lineage.collect()))).id())
     };
-    let (c1, c2, c3) = (call("c1"), call("c2"), call("c3"));
+    let c1 = need!(tool_call("c1", "wait", json!({})));
+    let c2 = need!(tool_call("c2", "wait", json!({})));
+    let c3 = need!(tool_call("c3", "wait", json!({})));
     // The fork's own `c3` with a record of its own, then with none.
     for (recorded, own) in [(true, "Some(3s) 0"), (false, "None 0")] {
         let (mut app, source) = layout_app();
         timing(&mut app);
-        say(&mut app, source, asking(&c1));
-        say(&mut app, source, answering(&c1));
-        let Some(middle) = fork_of(app.world_mut(), source, "fork") else {
-            return;
-        };
+        say(&mut app, source, call_reply([c1.clone()]));
+        say(&mut app, source, tool_result(&c1, "done"));
+        let middle = need!(fork_of(app.world_mut(), source, "fork"));
         // Both go on from the same message count.
-        say(&mut app, source, asking(&c2));
-        say(&mut app, source, answering(&c2));
-        say(&mut app, middle, asking(&c3));
-        say(&mut app, middle, answering(&c3));
+        say(&mut app, source, call_reply([c2.clone()]));
+        say(&mut app, source, tool_result(&c2, "done"));
+        say(&mut app, middle, call_reply([c3.clone()]));
+        say(&mut app, middle, tool_result(&c3, "done"));
         assert_eq!(message_id(&app, middle, 2), message_id(&app, source, 2));
-        let Some(last) = fork_of(app.world_mut(), middle, "last") else {
-            return;
-        };
+        let last = need!(fork_of(app.world_mut(), middle, "last"));
         let at = |agent, message| {
             Some(CallRef {
                 reply: message_id(&app, agent, message)?,
@@ -1572,11 +1754,9 @@ fn a_fork_shows_how_the_calls_it_took_over_ran_and_after_a_resume() {
                 world.get::<ForkedFrom>(agent).cloned(),
             ))
         };
-        let (Some((source_conversation, _)), Some((last_conversation, Some(lineage)))) =
-            (kept(source), kept(last))
-        else {
-            return;
-        };
+        let (source_conversation, _) = need!(kept(source));
+        let (last_conversation, lineage) = need!(kept(last));
+        let lineage = need!(lineage);
         let (mut resumed, source) = layout_app();
         timing(&mut resumed);
         let world = resumed.world_mut();
@@ -1606,9 +1786,7 @@ fn a_mark_is_drawn_inside_a_replys_text_with_its_markdown_kept() {
         agent,
         Message::assistant("**first part** and **second part**"),
     );
-    let Some(id) = message_id(&app, agent, 1) else {
-        return;
-    };
+    let id = need!(message_id(&app, agent, 1));
     // Byte 18: after "**first part** and".
     crate::tests::steer(&mut app, |view| {
         view.marks = vec![TextMark {
@@ -1638,14 +1816,7 @@ fn a_mark_is_drawn_inside_a_replys_text_with_its_markdown_kept() {
 fn a_mark_on_a_streaming_reply_is_drawn_until_cleared() {
     let (mut app, agent) = view_app();
     say(&mut app, agent, Message::user("Go on."));
-    let world = app.world_mut();
-    let turn = world.spawn(TurnOf(agent)).id();
-    let partial = Partial {
-        text: "so far more".to_owned(),
-        reasoning: String::new(),
-        calls: Vec::new(),
-    };
-    let call = world.spawn((CallOf(turn), partial)).id();
+    let call = spawn_partial(&mut app, agent, "so far more");
     crate::tests::steer(&mut app, |view| {
         view.marks = vec![TextMark {
             r#in: MarkIn::Streaming(call),
@@ -1673,46 +1844,27 @@ fn a_mark_on_a_streaming_reply_is_drawn_until_cleared() {
 /// systems own the names of their contributions.
 #[test]
 fn each_decorators_rows_are_an_item_inside_its_call() {
-    let (mut app, agent) = view_app();
-    crate::tests::keep_drawn(&mut app);
-    app.add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.tools_mut("shell") {
-                let call = input.view();
-                output.lines = vec![call.header("shell", "").into()];
-            }
-        })
-        .in_set(RenderSystems::Render),
-    )
-    .add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.calls_mut() {
-                let _ = input.view();
-                output.decorate("late", {
-                    vec![Line::from("  late one"), Line::from("  late two")]
-                });
-            }
-        })
-        .in_set(RenderSystems::Decorate),
-    )
-    .add_systems(
-        TranscriptRender,
-        (|mut batch: ResMut<RenderBatch>| {
-            for (input, output) in batch.calls_mut() {
-                let _ = input.view();
-                output.decorate("early", vec![Line::from("  early")]);
-            }
-        })
-        .in_set(RenderSystems::Decorate),
-    );
-    let Ok(shell) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(shell, json!({})));
-    let reply = AssistantMessage::new(vec![AssistantContent::ToolCall(call)]);
-    say(&mut app, agent, Message::Assistant(reply));
+    let (mut app, agent) = drawn_app();
+    on_render(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (call, output) in batch.tools_mut("shell") {
+            output.lines = vec![call.header("shell", "").into()];
+        }
+    });
+    on_decorate(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (_, output) in batch.calls_mut() {
+            output.decorate(
+                "late",
+                vec![Line::from("  late one"), Line::from("  late two")],
+            );
+        }
+    });
+    on_decorate(&mut app, |mut batch: ResMut<RenderBatch>| {
+        for (_, output) in batch.calls_mut() {
+            output.decorate("early", vec![Line::from("  early")]);
+        }
+    });
+    let call = need!(tool_call("c1", "shell", json!({})));
+    say(&mut app, agent, call_reply([call]));
     let lines = on_screen(&mut app, agent, 40);
     assert!(line_of(&lines, "never").is_none(), "{lines:#?}");
     let drawn = crate::tests::drawn(&app);
@@ -1721,8 +1873,12 @@ fn each_decorators_rows_are_an_item_inside_its_call() {
         let rows = rows.filter_map(|row| drawn.rows().get(row));
         rows.map(|row| row.text.trim().to_owned()).collect()
     };
-    let Some(TranscriptItem::Call(id)) = call_item(&app, agent, 0, 0) else {
-        return;
+    let id = match need!(call_item(&app, agent, 0, 0)) {
+        TranscriptItem::Call(id) => id,
+        other => {
+            assert!(matches!(other, TranscriptItem::Call(_)), "{other:?}");
+            return;
+        }
     };
     let decoration = |name: &str| TranscriptItem::Decoration(id, name.to_owned());
     assert_eq!(texts(decoration("late")), ["late one", "late two"]);
@@ -1755,6 +1911,31 @@ fn compact(app: &mut App, agent: Entity, count: usize, text: &str) -> Option<Mes
     Some(summary)
 }
 
+#[test]
+fn sticky_prompt_follows_the_displayed_history_across_compactions() {
+    let (mut app, agent) = crate::tests::view_app_with(|app| {
+        app.add_plugins(crate::sticky::StickyPromptPlugin);
+    });
+    app.insert_resource(crate::TuiTestScreen::new(60, 12));
+    let pinned = |app: &App| {
+        screen_rows(app)
+            .first()
+            .is_some_and(|row| row.trim_end() == "› keep me")
+    };
+    say(&mut app, agent, Message::user("keep me"));
+    say(&mut app, agent, Message::assistant("detail\n\n".repeat(30)));
+    assert!(pinned(&app));
+    for summary in ["first summary", "nested summary"] {
+        assert!(compact(&mut app, agent, 1, summary).is_some());
+        assert!(pinned(&app));
+    }
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(crate::Replaced::default());
+    app.update();
+    assert!(!pinned(&app));
+}
+
 /// The rows of `agent`'s transcript in the main pane at `width` columns.
 fn rows_at(app: &mut App, agent: Entity, width: u16) -> Vec<String> {
     use crate::pane::{PaneState, lay_out_panes};
@@ -1780,43 +1961,34 @@ fn rows_at(app: &mut App, agent: Entity, width: u16) -> Vec<String> {
 /// from.
 #[test]
 fn what_a_summary_replaced_is_drawn_above_it_with_no_items() {
-    let (mut app, agent) = view_app();
-    crate::tests::keep_drawn(&mut app);
-    let Ok(name) = ToolName::new("shell") else {
-        return;
-    };
-    let call = ToolCall::from_wire("c1", ToolFunction::new(name.clone(), json!({})));
+    let (mut app, agent) = drawn_app();
+    let call = need!(tool_call("c1", "shell", json!({})));
     let long = "a long old question ".repeat(6);
     say(
         &mut app,
         agent,
         Message::user(format!("old question: {long}")),
     );
-    let reply = AssistantMessage::new(vec![AssistantContent::ToolCall(call.clone())]);
-    say(&mut app, agent, Message::Assistant(reply));
-    say(
-        &mut app,
-        agent,
-        Message::tool_result(call.id.clone(), name, "old output"),
-    );
+    say(&mut app, agent, call_reply([call.clone()]));
+    say(&mut app, agent, tool_result(&call, "old output"));
     say(&mut app, agent, Message::assistant("old answer"));
     say(&mut app, agent, Message::user("kept prompt"));
     let old: Vec<MessageId> = (0..4)
         .filter_map(|at| message_id(&app, agent, at))
         .collect();
     let summary = compact(&mut app, agent, 4, "the summary");
-    let lines = on_screen(&mut app, agent, 100);
-    let order = [
-        "old question",
-        "old output",
-        "old answer",
-        "── 4 messages above were compacted ──",
-        "the summary",
-        "kept prompt",
-    ];
-    let order = order.map(|text| line_of(&lines, text));
-    assert!(order.iter().all(Option::is_some), "{lines:#?}");
-    assert!(order.is_sorted(), "{lines:#?}");
+    assert_screen_order(
+        &mut app,
+        agent,
+        &[
+            "old question",
+            "old output",
+            "old answer",
+            "── 4 messages above were compacted ──",
+            "the summary",
+            "kept prompt",
+        ],
+    );
 
     let drawn = crate::tests::drawn(&app);
     let items: Vec<&TranscriptItem> = drawn.items().iter().map(|(item, _)| item).collect();
@@ -1853,20 +2025,20 @@ fn each_summary_draws_what_it_replaced_while_it_is_in_the_conversation() {
     }
     compact(&mut app, agent, 2, "summary one");
     compact(&mut app, agent, 2, "summary two");
-    let lines = on_screen(&mut app, agent, 100);
-    let order = [
-        "first",
-        "second",
-        "── 2 messages above were compacted ──",
-        "summary one",
-        "third",
-        "── 3 messages above were compacted ──",
-        "summary two",
-        "fourth",
-    ];
-    let order = order.map(|text| line_of(&lines, text));
-    assert!(order.iter().all(Option::is_some), "{lines:#?}");
-    assert!(order.is_sorted(), "{lines:#?}");
+    assert_screen_order(
+        &mut app,
+        agent,
+        &[
+            "first",
+            "second",
+            "── 2 messages above were compacted ──",
+            "summary one",
+            "third",
+            "── 3 messages above were compacted ──",
+            "summary two",
+            "fourth",
+        ],
+    );
 
     // A rewind past both summaries.
     if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
@@ -1886,18 +2058,16 @@ fn each_summary_draws_what_it_replaced_while_it_is_in_the_conversation() {
 /// at the next frame.
 #[test]
 fn filling_what_a_summary_replaced_draws_a_frame() {
-    let (mut app, agent) = view_app();
-    app.insert_resource(crate::TuiTestScreen::new(80, 30));
+    let (mut app, agent) = crate::tests::view_screen(80, 30);
     say(&mut app, agent, Message::user("old question"));
     say(&mut app, agent, Message::user("kept prompt"));
     let summary = compact(&mut app, agent, 1, "the summary");
-    let screen = |app: &App| app.world().resource::<crate::TuiTestScreen>().rows();
     let taken = app
         .world_mut()
         .get_mut::<crate::Replaced>(agent)
         .and_then(|mut replaced| replaced.0.remove(&summary?));
     app.update();
-    assert!(line_of(&screen(&app), "old question").is_none());
+    assert!(line_of(&screen_rows(&app), "old question").is_none());
     if let (Some(mut replaced), Some(summary), Some(taken)) = (
         app.world_mut().get_mut::<crate::Replaced>(agent),
         summary,
@@ -1906,6 +2076,41 @@ fn filling_what_a_summary_replaced_draws_a_frame() {
         replaced.0.insert(summary, taken);
     }
     app.update();
-    let rows = screen(&app);
+    let rows = screen_rows(&app);
     assert!(line_of(&rows, "old question").is_some(), "{rows:#?}");
+}
+
+/// A note for the model that a path the message named is not attached is
+/// not drawn, neither as an attached file nor again beside the notice
+/// that told the user.
+#[test]
+fn a_note_for_the_model_on_a_path_not_attached_is_not_drawn() {
+    let (mut app, agent) = view_app();
+    let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let typed = "compare @gone/x.rs";
+    let attached = rig_tools::attach::attachments(typed, &base, &rig_tools::workspace::Local);
+    let content = std::iter::once(rig_core::message::UserContent::text(typed))
+        .chain(
+            attached
+                .unattached
+                .into_iter()
+                .map(rig_core::message::UserContent::text),
+        )
+        .collect();
+    say(&mut app, agent, Message::User { content });
+    let lines = super::super::tests::transcript(&mut app, agent);
+    assert!(line_of(&lines, "lines]").is_none(), "{lines:?}");
+    assert!(line_of(&lines, "no such file").is_none(), "{lines:?}");
+    assert!(line_of(&lines, "compare @gone/x.rs").is_some(), "{lines:?}");
+}
+
+#[test]
+fn a_relayed_provider_failure_never_prints_its_legacy_body() {
+    use rig_core::error::{ErrorKind, ErrorReport};
+    let report = ErrorReport::new(ErrorKind::ProviderResponse, "SYNTHETIC_BODY");
+    for tool in [false, true] {
+        let (failed, text) = super::answer(Some(&Err(report.clone())), tool);
+        assert!(failed);
+        assert!(text.is_some_and(|text| !text.contains("SYNTHETIC_BODY")));
+    }
 }

@@ -15,7 +15,7 @@ use rig_core::completion::ToolDefinition;
 use rig_core::conversation::CallRef;
 use rig_core::effect::{EffectId, EffectKind};
 use rig_core::error::{ErrorKind, ErrorReport};
-use rig_core::message::{ToolCall, ToolName};
+use rig_core::message::{CallId, ToolCall, ToolName};
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ToolAdapter;
 use rig_core::tool::feedback::{arguments_refusal, unknown_tool_feedback};
@@ -27,13 +27,20 @@ use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-use super::agent::{AgentId, CallOf, Notice, RunTools, SpawnedBy, ToolAccess};
+use super::agent::{AgentId, CallOf, Notice, RunTools, SpawnedBy, ToolAccess, TurnFailure};
 use super::effects::Handler;
-use super::stage::{Admitted, Decision, Effect, ForAgent, Outcome, Settled, Started, SupersededBy};
+use super::restore::Interrupted;
+use super::stage::{
+    Admitted, CallCancel, Decision, Effect, ForAgent, Outcome, Settled, Started, SupersededBy,
+};
+use super::tasks::Wake;
 use super::turn::fail;
 
 /// What the model is told about a tool. A call naming an argument its
-/// parameters do not declare is refused before the tool runs.
+/// parameters do not declare is refused before the tool runs. Another
+/// plugin may edit it, in `finish` or later, such as to add a property to
+/// `parameters`; that plugin then takes the property out of the call's
+/// `ToolRequest` in Prepare if the tool's own arguments would refuse it.
 #[derive(Component, Reflect, Clone, Serialize, Deserialize)]
 #[reflect(opaque, Component, Clone, Serialize, Deserialize)]
 #[require(Footprint)]
@@ -45,18 +52,13 @@ pub struct ToolDef(pub Arc<ToolDefinition>);
 pub(crate) enum Serves {
     /// An ordinary tool: its effect handler runs each call.
     Handler(Handler),
-    /// An open tool: starts its calls ([`Open`]).
-    Open(Open),
+    /// An open tool: starts its calls with [`open`].
+    Open(fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>),
 }
 
-/// Starts the call `call` of the open tool `tool`, read from the call's
-/// own components: its arguments parsed into the tool's arguments type, it
-/// is [`Started`] and its [`ToolCalled`] triggered. Why it cannot start,
-/// such as arguments that do not fit, and it is not started.
-pub(crate) type Open = fn(&mut World, Entity, Entity, Started) -> Result<(), ErrorReport>;
-
-/// [`Open`] for the arguments type `A`. A call gone, or no tool call any
-/// more, is left alone.
+/// Parses the arguments of `call` as `A`, marks it [`Started`] and triggers
+/// [`ToolCalled`] for `tool`. Invalid arguments fail before the call starts.
+/// A call gone, or no longer a tool call, is left alone.
 fn open<A: DeserializeOwned + Send + Sync + 'static>(
     world: &mut World,
     tool: Entity,
@@ -95,7 +97,8 @@ fn open<A: DeserializeOwned + Send + Sync + 'static>(
         tool_call: tool_call.clone(),
         args,
     };
-    world.entity_mut(call).insert(started);
+    let cancel = CallCancel::new(world.get_resource::<Wake>());
+    world.entity_mut(call).insert((started, cancel));
     world.trigger(called);
     Ok(())
 }
@@ -139,6 +142,15 @@ pub struct ToolRequest {
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct InReply(CallRef);
 
+/// The debt to the model, independent of edits to the request. Only the
+/// original has it. Successors inherit `InReply` for attribution, not this.
+#[derive(Component, Clone)]
+#[component(immutable, clone_behavior = Ignore)]
+pub(crate) struct OriginalCall {
+    pub at: CallRef,
+    pub id: CallId,
+}
+
 /// What the kernel passes a tool call's answer through when it commits it
 /// though the call never settled, as a stop or the exit does: an answer
 /// that came this pass, a gate's decision not yet applied, or what the call
@@ -149,11 +161,31 @@ pub struct InReply(CallRef);
 #[derive(Resource, Clone)]
 pub struct ResultFilter(pub Arc<dyn Fn(&Outcome) -> Option<Outcome> + Send + Sync>);
 
-impl InReply {
-    pub(crate) fn new(at: CallRef) -> Self {
-        Self(at)
+impl ToolRequest {
+    /// A call in a live or restored reply, identified by position even
+    /// when the provider reused a call id.
+    pub(crate) fn in_reply(
+        self,
+        at: CallRef,
+        reply: EffectId,
+        turn: Entity,
+        agent: Entity,
+    ) -> impl Bundle {
+        (
+            OriginalCall {
+                at,
+                id: self.call.id.clone(),
+            },
+            self,
+            InReply(at),
+            Effect::with_parent_id(Some(reply)),
+            CallOf(turn),
+            ForAgent(agent),
+        )
     }
+}
 
+impl InReply {
     /// The call it is.
     pub fn at(&self) -> CallRef {
         self.0
@@ -171,7 +203,8 @@ pub struct CallHandler(pub Handler);
 /// registered handles it. The call stays open until its
 /// [`Decision`] is decided, such as with
 /// `Outcome::from(ToolResult::success("Done.".into()))`; despawning it, as
-/// a [`StopTurn`](super::agent::StopTurn) does, cancels it.
+/// a [`StopTurn`](super::agent::StopTurn) does, cancels it. The call
+/// carries its [`CallCancel`] by then, for the work to observe.
 #[derive(EntityEvent, Clone)]
 pub struct ToolCalled<A: Send + Sync + 'static> {
     /// The tool.
@@ -217,6 +250,26 @@ pub struct Footprint(pub Touches);
 /// [`normalized`](Touches::normalized)) instead of asking the call's
 /// handler, so a plugin that knows what a call touches, such as a shell
 /// command that only reads, lets the reply's other calls run beside it.
+///
+/// ```
+/// use std::path::PathBuf;
+///
+/// use rig_ecs::prelude::*;
+///
+/// /// A `touch /work/build.stamp` call writes only that file, so a held
+/// /// one does not hold back a read of `/work/docs`.
+/// fn stamps(calls: Query<(Entity, &ToolRequest), (Added<Admitted>, ToolCalls)>, mut commands: Commands) {
+///     for (call, request) in &calls {
+///         let command = request.call.function.arguments.get("command").and_then(|c| c.as_str());
+///         if command == Some("touch /work/build.stamp") {
+///             let stamp = Touches::Writes(Scope::Paths(vec![PathBuf::from("/work/build.stamp")]));
+///             commands.entity(call).insert((Footprint(stamp), DeclaredFootprint));
+///         }
+///     }
+/// }
+///
+/// App::new().add_systems(AgentPass, stamps.in_set(PrepareSystems::Edit));
+/// ```
 #[derive(Component, Clone, Copy, Debug, Default)]
 pub struct DeclaredFootprint;
 
@@ -290,7 +343,6 @@ impl AppToolsExt for App {
     where
         A: DeserializeOwned + JsonSchema + Send + Sync + 'static,
     {
-        let world = self.world_mut();
         let Ok(tool_name) = ToolName::new(name) else {
             warn!("tool not registered: `{name}` is not a valid tool name");
             return self;
@@ -298,6 +350,7 @@ impl AppToolsExt for App {
         let definition = ToolDefinition::new(tool_name, description, args_schema::<A>());
         let serves = Serves::Open(open::<A>);
         let changes = Touches::default();
+        let world = self.world_mut();
         if let Some(tool) = register_tool(world, definition, serves, options, changes) {
             world.entity_mut(tool).observe(observer);
         }
@@ -351,7 +404,7 @@ fn register_tool(
     options: ToolOptions,
     default: Touches,
 ) -> Option<Entity> {
-    let name = definition.name.as_str().to_owned();
+    let name = definition.name.as_str();
     if world
         .query::<&ToolDef>()
         .iter(world)
@@ -448,27 +501,13 @@ pub(crate) fn compute_footprints(
     }
 }
 
-/// How Start starts a tool call.
-pub(crate) enum ToolStart {
-    /// The kernel runs `kind` through the handler.
-    Run(Handler, EffectKind),
-    /// The open call is started by its tool, the entity.
-    Open(Open, Entity),
-    /// Refused before it started.
-    Refused(ErrorReport),
-}
-
-/// The tools a model working for an agent with `access` is offered: every
-/// registered one it allows, sorted by name so the prompt cache keeps them.
+/// Every allowed definition. Requests and refusal feedback each sort their
+/// own projection by name.
 pub(crate) fn offered<'a>(
-    tools: impl IntoIterator<Item = &'a ToolDef>,
-    access: &ToolAccess,
-) -> Vec<&'a ToolDef> {
-    let mut offered: Vec<&ToolDef> = (tools.into_iter())
-        .filter(|def| access.allows(def.0.name.as_str()))
-        .collect();
-    offered.sort_by(|a, b| a.0.name.as_str().cmp(b.0.name.as_str()));
-    offered
+    tools: impl Iterator<Item = &'a ToolDef>,
+    access: &'a ToolAccess,
+) -> impl Iterator<Item = &'a ToolDef> {
+    tools.filter(move |def| access.allows(def.0.name.as_str()))
 }
 
 /// Keeps each agent's access within this run's tools ([`RunTools`]) and
@@ -477,37 +516,37 @@ pub(crate) fn offered<'a>(
 /// however its access was made or restored. An agent that so loses a
 /// registered tool gets a warning naming it, but for the run's tools as
 /// the run started, which the user gave. Looks only when an access, a
-/// parent or the run's tools changed.
+/// parent or the run's tools changed, or the run's tools were removed.
 pub(crate) fn keep_within_parents(
     agents: Query<(Entity, Ref<ToolAccess>, Option<Ref<SpawnedBy>>)>,
     tools: Query<&ToolDef>,
     run: Option<Res<RunTools>>,
+    mut had_run: Local<bool>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
     let changed = (agents.iter())
         .any(|(_, access, parent)| access.is_changed() || parent.is_some_and(|it| it.is_changed()));
-    if !changed && !run.as_ref().is_some_and(Res::is_changed) {
+    let removed = std::mem::replace(&mut *had_run, run.is_some()) && run.is_none();
+    if !changed && !removed && !run.as_ref().is_some_and(Res::is_changed) {
         return;
     }
-    let above: HashMap<Entity, (ToolAccess, Option<Entity>)> = (agents.iter())
-        .map(|(agent, access, parent)| (agent, ((*access).clone(), parent.map(|it| it.parent()))))
-        .collect();
+    // Writes are deferred, so the query itself is the snapshot for every walk.
+    let limit = agents.iter().len();
     let run_changed = run
         .as_ref()
         .is_some_and(|run| run.is_changed() && !run.is_added());
     let names: Vec<&str> = tools.iter().map(|def| def.0.name.as_str()).collect();
     for (agent, access, parent) in &agents {
-        let in_run = access.for_run(run.as_deref());
-        let mut within = in_run.clone();
-        let mut next = parent.map(|it| it.parent());
+        let mut within = access.for_run(run.as_deref());
+        let mut next = parent;
         // A cycle of parents ends once every agent was passed.
-        for _ in 0..above.len() {
-            let Some((upper, parent)) = next.and_then(|up| above.get(&up)) else {
+        for _ in 0..limit {
+            let Some((_, upper, parent)) = next.and_then(|up| agents.get(up.parent()).ok()) else {
                 break;
             };
-            within = within.within(upper);
-            next = *parent;
+            within.inherit(&upper);
+            next = parent;
         }
         // Inserted, so what follows an agent's access sees it change.
         if within != *access {
@@ -526,6 +565,7 @@ pub(crate) fn keep_within_parents(
                 }
             };
             // The run's tools as it started were the user's to give.
+            let in_run = access.for_run(run.as_deref());
             if run_changed {
                 warn(
                     lost(&access, &in_run),
@@ -558,7 +598,7 @@ impl ToolStarts<'_, '_> {
     /// use it (a refusal, `Denied`), or its arguments do not fit the tool's
     /// parameters; with the refusal, whether the agent's request offers a
     /// tool of that name, served or not.
-    fn tool(
+    pub(crate) fn tool(
         &self,
         call: &ToolCall,
         agent: Option<Entity>,
@@ -570,14 +610,14 @@ impl ToolStarts<'_, '_> {
             return Err((tool_error(ToolErrorKind::NotFound, why), false));
         };
         let missing = |kind| {
-            let offered = access.map(|access| offered(self.defs.iter(), access));
-            let offered = offered.unwrap_or_default();
-            let named = offered.iter().any(|def| def.0.name.as_str() == name);
-            let names = offered.iter().map(|def| def.0.name.as_str());
-            (
-                ErrorReport::new(kind, unknown_tool_feedback(name, names)),
-                named,
-            )
+            let names: Vec<_> = access
+                .into_iter()
+                .flat_map(|access| offered(self.defs.iter(), access))
+                .map(|def| def.0.name.as_str())
+                .collect();
+            let named = names.contains(&name);
+            let why = unknown_tool_feedback(name, names);
+            (ErrorReport::new(kind, why), named)
         };
         let Some((tool, def, serves)) = self
             .tools
@@ -594,24 +634,6 @@ impl ToolStarts<'_, '_> {
             return Err((tool_error(ToolErrorKind::InvalidArgs, why), false));
         }
         Ok((tool, serves))
-    }
-
-    /// How `call`, with `handler`, starts for `agent`: run through
-    /// `handler`, or opened for an open tool; refused as
-    /// [`refuse_calls`] refuses it, should it have changed since.
-    pub(crate) fn start(
-        &self,
-        call: &ToolCall,
-        handler: Option<&CallHandler>,
-        agent: Option<Entity>,
-    ) -> ToolStart {
-        match (self.tool(call, agent), handler) {
-            (Err((report, _)), _) => ToolStart::Refused(report),
-            (Ok(_), Some(CallHandler(handler))) | (Ok((_, Serves::Handler(handler))), None) => {
-                ToolStart::Run(handler.clone(), EffectKind::from(call))
-            }
-            (Ok((tool, Serves::Open(open))), None) => ToolStart::Open(*open, tool),
-        }
     }
 }
 
@@ -635,7 +657,9 @@ pub(crate) struct MissingTools(HashMap<String, u32>);
 /// that the kernel refuses ([`ToolStarts`]), unless it is decided: after
 /// the answers from a record and before every gate, so no gate sees it,
 /// and one after the gates reads its [`Outcome`]. Run on every pass, so
-/// what changed since, such as the agent's [`ToolAccess`], counts.
+/// what changed since, such as the agent's [`ToolAccess`], counts. A call a
+/// restart [`Interrupted`] is not one to start: it is answered with the
+/// result it has, or as cut short, whatever tools there are now.
 pub(crate) fn refuse_calls(
     calls: Query<
         (
@@ -651,6 +675,7 @@ pub(crate) fn refuse_calls(
             Without<Outcome>,
             Without<Settled>,
             Without<SupersededBy>,
+            Without<Interrupted>,
         ),
     >,
     tools: ToolStarts,
@@ -682,7 +707,7 @@ pub(crate) fn refuse_calls(
                          (`[tools] max_unavailable_calls` is {})",
                         most.0
                     );
-                    fail(&mut commands, turn, why);
+                    fail(&mut commands, turn, TurnFailure::final_failure(why));
                 }
             }
             commands

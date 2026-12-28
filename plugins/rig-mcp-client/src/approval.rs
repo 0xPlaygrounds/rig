@@ -19,7 +19,7 @@ use rig_harness::rig_memory::Files;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{McpCorePlugin, McpHold, McpServer, McpState, McpStatus, Scope};
+use crate::mcp::{McpHold, McpPlugin, McpServer, McpStatus, Scope};
 
 #[cfg(test)]
 mod tests;
@@ -28,25 +28,29 @@ mod tests;
 const FILE: &str = "mcp/approvals.json";
 
 /// Holds each server of the project's `.rig/mcp.json` until the user
-/// approves it as written: `/mcp approve` and `/mcp deny`.
+/// approves it as written: `/mcp approve` and `/mcp deny`. It adds nothing
+/// unless [`McpPlugin`] is added too, in any order.
 #[derive(Default)]
 pub struct McpApprovalPlugin;
 
 impl Plugin for McpApprovalPlugin {
-    fn build(&self, app: &mut App) {
-        if !app.is_plugin_added::<McpCorePlugin>() {
-            app.add_plugins(McpCorePlugin);
+    fn build(&self, _app: &mut App) {}
+
+    /// Asks once every plugin is built, so [`McpPlugin`] may be added after.
+    fn finish(&self, app: &mut App) {
+        if !app.is_plugin_added::<McpPlugin>() {
+            return;
         }
         app.add_systems(PreStartup, read_approvals)
             .add_observer(hold_unapproved)
             .add_command(
                 "mcp-approve",
-                "Start a project's MCP server as written: `/mcp approve <name>`",
+                "Start a project's MCP server as written: `/mcp-approve <name>`",
                 approve,
             )
             .add_command(
                 "mcp-deny",
-                "Stop asking about a project's MCP server: `/mcp deny <name>`",
+                "Stop asking about a project's MCP server: `/mcp-deny <name>`",
                 deny,
             );
     }
@@ -84,7 +88,15 @@ impl Approvals {
     /// The answers about `project` kept in `data`, if any, each change
     /// holding `lock`; a file that does not read, or is about another
     /// project, is no answers.
+    #[cfg(test)]
     fn read(data: Option<&PluginData>, project: &Path, lock: PathBuf) -> Self {
+        Self::load(data, project, lock).0
+    }
+
+    /// Reads the answers about `project` kept in `data`, returning any read
+    /// or parse error alongside empty in-memory answers so unapproved servers
+    /// stay held.
+    fn load(data: Option<&PluginData>, project: &Path, lock: PathBuf) -> (Self, Option<String>) {
         let files = data.filter(|_| project.to_str().is_some());
         let mut approvals = Self {
             files: files.map(|data| data.project.clone()),
@@ -92,19 +104,31 @@ impl Approvals {
             lock,
             answers: BTreeMap::new(),
         };
-        approvals.answers = approvals.kept();
-        approvals
+        let error = approvals
+            .kept()
+            .map(|answers| approvals.answers = answers)
+            .err();
+        (approvals, error)
     }
 
-    /// The answers the file holds now.
-    fn kept(&self) -> BTreeMap<String, Answer> {
-        let kept = self
-            .files
-            .as_ref()
-            .and_then(|files| files.read_file(FILE).ok())
-            .and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok())
-            .filter(|kept| kept.project == self.project);
-        kept.map(|kept| kept.servers).unwrap_or_default()
+    /// The answers for this project. Missing files are empty, unreadable ones fail.
+    fn kept(&self) -> Result<BTreeMap<String, Answer>, String> {
+        let Some(files) = self.files.as_ref() else {
+            return Ok(BTreeMap::new());
+        };
+        let bytes = match files.read_file(FILE) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeMap::new());
+            }
+            Err(error) => return Err(format!("could not read {FILE}: {error}")),
+        };
+        let kept: Kept = serde_json::from_slice(&bytes)
+            .map_err(|error| format!("could not read {FILE}: {error}"))?;
+        if kept.project != self.project {
+            return Ok(BTreeMap::new());
+        }
+        Ok(kept.servers)
     }
 
     /// Whether the server `name`, written as `server`, was approved
@@ -120,24 +144,26 @@ impl Approvals {
     ///
     /// # Errors
     ///
-    /// When the answers cannot be written.
+    /// When the existing file cannot be read or parsed, or when the answers
+    /// cannot be written.
     fn set(&mut self, name: &str, server: Value, approved: bool) -> Result<(), String> {
         let answer = Answer { approved, server };
-        let Some(files) = self.files.clone() else {
+        let Some(files) = &self.files else {
             self.answers.insert(name.to_owned(), answer);
             return Ok(());
         };
         let _lock = crate::config::lock(&self.lock)?;
-        self.answers = self.kept();
-        self.answers.insert(name.to_owned(), answer);
-        let kept = Kept {
+        let mut kept = Kept {
             project: self.project.clone(),
-            servers: self.answers.clone(),
+            servers: self.kept()?,
         };
+        kept.servers.insert(name.to_owned(), answer);
         let bytes = serde_json::to_vec_pretty(&kept).map_err(|error| error.to_string())?;
         files
             .write_file(FILE, &bytes)
-            .map_err(|error| format!("could not keep the approval: {error}"))
+            .map_err(|error| format!("could not keep the approval: {error}"))?;
+        self.answers = kept.servers;
+        Ok(())
     }
 }
 
@@ -145,7 +171,10 @@ impl Approvals {
 fn read_approvals(world: &mut World) {
     let project = world.get_resource_or_init::<Project>().root.clone();
     let lock = RigHome::of(world).root().join("mcp-approvals.lock");
-    let approvals = Approvals::read(world.get_resource::<PluginData>(), &project, lock);
+    let (approvals, error) = Approvals::load(world.get_resource::<PluginData>(), &project, lock);
+    if let Some(why) = error {
+        world.write_message(Notice::warn(None, why));
+    }
     world.insert_resource(approvals);
 }
 
@@ -167,21 +196,15 @@ fn hold_unapproved(
     mut notices: MessageWriter<Notice>,
     mut commands: Commands,
 ) {
-    let Ok((
-        McpServer {
-            name,
-            scope: Scope::Project,
-            written,
-        },
-        status,
-    )) = servers.get(added.entity)
-    else {
+    let Ok((server, status)) = servers.get(added.entity) else {
         return;
     };
-    // A disabled or invalid entry never starts anyway.
-    if matches!(status.state, McpState::Disabled | McpState::Invalid) {
+    if server.scope != Scope::Project
+        || matches!(status, McpStatus::Disabled | McpStatus::Invalid(_))
+    {
         return;
     }
+    let McpServer { name, written, .. } = server;
     let answer = approvals.and_then(|approvals| approvals.answer(name, written));
     if answer == Some(true) {
         return;
@@ -235,14 +258,14 @@ impl Answering<'_, '_> {
         let Some(approvals) = self.approvals.as_mut() else {
             return Err("The approvals are not read yet.".to_owned());
         };
-        let written = server.written.clone();
+        let written = &server.written;
         approvals.set(name, written.clone(), approved)?;
         let mut entity = self.commands.entity(entity);
         if approved {
             entity.remove::<McpHold>();
             Ok(format!("Approved `{name}` as written: {written}."))
         } else {
-            entity.insert(hold(name, &written, true));
+            entity.insert(hold(name, written, true));
             Ok(format!(
                 "Denied `{name}`: it does not run until /mcp approve {name}."
             ))

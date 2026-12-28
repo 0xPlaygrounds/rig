@@ -7,13 +7,25 @@
 //! # Ok::<(), rig_core::embeddings::EmbedError>(())
 //! ```
 
+use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
+
 /// Failure extracting text for embedding.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
-pub struct EmbedError(#[from] Box<dyn std::error::Error + Send + Sync>);
+pub struct EmbedError(
+    #[cfg(not(target_family = "wasm"))]
+    #[from]
+    Box<dyn std::error::Error + Send + Sync>,
+    #[cfg(target_family = "wasm")]
+    #[from]
+    Box<dyn std::error::Error>,
+);
 
 impl EmbedError {
-    pub fn new<E: std::error::Error + Send + Sync + 'static>(error: E) -> Self {
+    pub fn new<E>(error: E) -> Self
+    where
+        E: std::error::Error + WasmCompatSend + WasmCompatSync + 'static,
+    {
         EmbedError(Box::new(error))
     }
 }
@@ -62,13 +74,6 @@ pub fn to_texts(item: impl Embed) -> Result<Vec<String>, EmbedError> {
     Ok(embedder.texts)
 }
 
-impl Embed for String {
-    fn embed(&self, embedder: &mut TextEmbedder) -> Result<(), EmbedError> {
-        embedder.embed(self.clone());
-        Ok(())
-    }
-}
-
 /// Embeds each type as its `Display` text.
 macro_rules! embed_as_text {
     ($($type:ty),*) => {$(
@@ -81,7 +86,7 @@ macro_rules! embed_as_text {
     )*};
 }
 
-embed_as_text!(&str, i8, i16, i32, i64, i128, f32, f64, bool, char);
+embed_as_text!(String, &str, i8, i16, i32, i64, i128, f32, f64, bool, char);
 
 impl Embed for serde_json::Value {
     fn embed(&self, embedder: &mut TextEmbedder) -> Result<(), EmbedError> {

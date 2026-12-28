@@ -11,81 +11,42 @@
 //! # }
 //! ```
 
+use super::wire::Route;
+use crate::completion;
 use crate::completion::history::Replay;
-use crate::completion::options::{
-    BaseInput, CacheRetention, FinalBody, RawAt, Rewrite, request_params,
-};
+use crate::completion::options::{BaseInput, CacheRetention, FinalBody, RawAt, Rewrite};
 use crate::error::EncodeError;
 use crate::json_utils;
 use crate::json_utils::Lenient;
-use crate::message::{
-    AssistantContent, DocumentContent, DocumentData, DocumentMediaType, DocumentSourceKind,
-    Message, MimeType, ToolResultContent, UserContent,
-};
-use crate::providers::internal::object;
+use crate::message::{AssistantContent, Message, UserContent};
+#[cfg(test)]
+use crate::message::{DocumentSourceKind, ToolResultContent};
+use crate::providers::internal::chat::nonempty;
 use crate::providers::internal::wire_ids::WireIds;
+use crate::providers::internal::{object, set_fields};
 use crate::wire::Mode;
-use crate::{completion, message};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
 pub mod streaming;
-#[cfg(feature = "websocket")]
-#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
 pub mod websocket;
 pub mod wire;
-
-/// The `input_image` part `image` goes as: a data URL for typed base64
-/// data, its URL, or its file id. `None` for any other source, which
-/// [`wire::Responses`] tells the adapter it does not carry.
-fn image_part(image: &message::Image) -> Option<Value> {
-    let (key, source) = match &image.data {
-        DocumentSourceKind::Base64(data) => (
-            "image_url",
-            format!(
-                "data:{};base64,{data}",
-                image.media_type.as_ref()?.to_mime_type()
-            ),
-        ),
-        DocumentSourceKind::Url(url) => ("image_url", url.clone()),
-        DocumentSourceKind::FileId(file_id) => ("file_id", file_id.clone()),
-        _ => return None,
-    };
-    let mut part =
-        json!({"type": "input_image", "detail": image.detail.clone().unwrap_or_default()});
-    set(&mut part, key, Value::String(source));
-    Some(part)
-}
-
-/// The content part `document` goes as: an `input_file` for a file id, a URL
-/// or base64 PDF data, and its text for a text document. `None` for any other
-/// form; the adapter sends a text document's text instead.
-fn document_part(document: &DocumentContent) -> Option<Value> {
-    let source = match &document.data {
-        DocumentData::Text(text) => return Some(json!({"type": "input_text", "text": text})),
-        DocumentData::File(source) => source,
-    };
-    Some(match source {
-        DocumentSourceKind::FileId(file_id) => json!({"type": "input_file", "file_id": file_id}),
-        // `input_file` reads the type of a file it fetches itself.
-        DocumentSourceKind::Url(url) => json!({"type": "input_file", "file_url": url}),
-        DocumentSourceKind::Base64(data) if document.media_type == Some(DocumentMediaType::PDF) => {
-            object! {
-                "type": "input_file",
-                "file_data": format!("data:application/pdf;base64,{data}"),
-                "filename": "document.pdf",
-            }
-        }
-        _ => return None,
-    })
-}
 
 /// `value` with `key` set to `field`, when `value` is an object.
 fn set(value: &mut Value, key: &str, field: Value) {
     if let Some(fields) = value.as_object_mut() {
         fields.insert(key.to_owned(), field);
     }
+}
+
+/// A replayed output part needs an annotations list even when it cites nothing.
+fn output_text(text: String) -> Value {
+    object! {"type": "output_text", "text": text, "annotations": Value::Array(Vec::new())}
+}
+
+fn summary_text(text: String) -> Value {
+    object! {"type": "summary_text", "text": text}
 }
 
 /// The refusal for a part a request was not prepared to carry.
@@ -95,37 +56,35 @@ fn unsendable(part: &str) -> EncodeError {
     ))
 }
 
-/// A tool result's `output`: one text as a string, anything else as its
-/// ordered parts.
-fn result_output(content: &[ToolResultContent]) -> Result<Value, EncodeError> {
-    let mut parts = content
-        .iter()
-        .map(|part| match part {
-            ToolResultContent::Text(text) => Ok(json!({"type": "input_text", "text": text.text})),
-            ToolResultContent::Json { value } => {
-                Ok(json!({"type": "input_text", "text": value.to_string()}))
-            }
-            ToolResultContent::Image(image) => {
-                image_part(image).ok_or_else(|| unsendable("tool-result image"))
-            }
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(match parts.as_mut_slice() {
-        [part] if part.str("type") == Some("input_text") => {
-            part.get_mut("text").map(Value::take).unwrap_or_default()
-        }
-        _ => Value::Array(parts),
-    })
-}
-
 /// The custom tools of a request: a call to one is a `custom_tool_call`,
 /// answered by a `custom_tool_call_output`, decided by name. A result
 /// answering a call the request sends takes that call's kind.
-struct Custom {
+#[derive(Default)]
+struct Custom<'a> {
     /// The custom tools the request declares.
-    tools: std::collections::HashSet<String>,
+    tools: std::collections::HashSet<&'a str>,
     /// Whether each call id the request sends is a custom call.
     calls: std::collections::HashMap<String, bool>,
+}
+
+impl Custom<'_> {
+    fn record(&mut self, item: &Value) {
+        if let (Some(kind @ ("function_call" | "custom_tool_call")), Some(call_id)) =
+            (item.str("type"), item.str("call_id"))
+        {
+            self.calls
+                .insert(call_id.to_owned(), kind == "custom_tool_call");
+        }
+    }
+}
+
+/// A Responses `input` message item carrying system or developer text.
+fn system_item(role: &str, text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": role,
+        "content": [{"type": "input_text", "text": text}],
+    })
 }
 
 /// The input items of `history` for `target`, which addresses `model`. A
@@ -143,35 +102,84 @@ fn input(
     history: &[Arc<Message>],
     target: &wire::Responses,
     model: &str,
-    custom: &mut Custom,
+    custom: &mut Custom<'_>,
     stateless: bool,
-) -> Result<(Vec<Value>, Layout), EncodeError> {
+    (placement, system_role): (SystemInstructionsPlacement, &str),
+    points: &[completion::CachePoint],
+) -> Result<Vec<Value>, EncodeError> {
+    use completion::CachePoint::{Messages, System, SystemPrefix, Within};
+    // Index only requested boundaries, not every content item. Zero items
+    // and a whole-message boundary refer to the same cut.
+    let mut cuts = std::collections::BTreeSet::new();
+    let mut prefixes = std::collections::BTreeSet::new();
+    for &point in points {
+        match point {
+            completion::CachePoint::Tools => continue,
+            SystemPrefix(n) => prefixes.insert(n),
+            System => cuts.insert((0, 0)),
+            Messages(n) => cuts.insert((n, 0)),
+            Within { message, items } => cuts.insert((message, items)),
+        };
+    }
     let ids = WireIds::for_target(history, target, model);
-    let mut items = Vec::new();
-    let mut layout = Layout::default();
-    for (position, message) in history.iter().enumerate() {
-        if layout.after.is_empty() && !matches!(&**message, Message::System { .. }) {
-            layout.after.push(items.len());
+    let responses = &target.provider.dialect.quirks.responses;
+    // Leading instructions, if lifted, have no earlier input to mark.
+    // When all instructions lift, a later one must be skipped as well.
+    let all = placement == SystemInstructionsPlacement::AllInstructions;
+    let mark_prefix = |items: &mut [Value]| {
+        for item in items.iter_mut().rev() {
+            if all && item.str("role") == Some(system_role) {
+                continue;
+            }
+            if mark(item) {
+                break;
+            }
         }
-        let mut parts = Vec::new();
-        match &**message {
-            Message::System { content } => items.push(json!({
-                "type": "message",
-                "role": target.provider.dialect.quirks.responses.system_role,
-                "content": [{"type": "input_text", "text": content}],
-            })),
+    };
+    let mut items = Vec::new();
+    let mut turns = 0;
+    for (position, message) in history.iter().enumerate() {
+        // A part can disappear, so mark at the boundary in the source,
+        // before converting the next part. Zero is the previous turn end.
+        let before = |index: usize, prefix: &mut [Value]| {
+            if index != 0 && cuts.contains(&(turns, index)) {
+                mark_prefix(prefix);
+            }
+        };
+        let count = match &**message {
+            Message::System { content } => {
+                if placement != SystemInstructionsPlacement::InputSystemMessages
+                    || !content.trim().is_empty()
+                {
+                    items.push(system_item(system_role, content));
+                }
+                if turns == 0 && prefixes.contains(&(position + 1)) {
+                    mark_prefix(&mut items);
+                }
+                if turns != 0
+                    || matches!(
+                        history.get(position + 1).map(Arc::as_ref),
+                        Some(Message::System { .. })
+                    )
+                {
+                    continue;
+                }
+                None
+            }
             Message::User { content } => {
-                for part in content {
-                    parts.push(items.len());
+                for (index, part) in content.iter().enumerate() {
+                    before(index, &mut items);
                     let part = match part {
                         // Blank text says nothing, and some backends reject it.
                         UserContent::Text(text) if text.text.trim().is_empty() => continue,
-                        UserContent::Text(text) => json!({"type": "input_text", "text": text.text}),
+                        UserContent::Text(text) => Route::Responses.text_part(text.text.clone()),
                         // A function output has no error field: a failed
                         // result says so in its text.
                         UserContent::ToolResult(result) => {
                             let call_id = ids.spell(&result.call);
-                            let output = result_output(&result.content)?;
+                            let output = Route::Responses
+                                .result_output(&result.content, false)
+                                .ok_or_else(|| unsendable("tool-result image"))?;
                             items.push(
                                 if custom.calls.get(&call_id).copied().unwrap_or_else(|| {
                                     custom.tools.contains(result.name.as_str())
@@ -183,138 +191,111 @@ fn input(
                             );
                             continue;
                         }
-                        UserContent::Image(image) => {
-                            image_part(image).ok_or_else(|| unsendable("image"))?
-                        }
-                        UserContent::Document(document) => {
-                            document_part(document).ok_or_else(|| unsendable("document"))?
-                        }
+                        UserContent::Image(image) => Route::Responses
+                            .image(image, true)
+                            .ok_or_else(|| unsendable("image"))?,
+                        UserContent::Document(document) => Route::Responses
+                            .document_part(document)
+                            .ok_or_else(|| unsendable("document"))?,
                         UserContent::Audio(_) => return Err(unsendable("audio")),
                         UserContent::Video(_) => return Err(unsendable("video")),
                     };
                     items.push(object! {"type": "message", "role": "user", "content": vec![part]});
                 }
+                Some(content.len())
             }
             Message::Assistant(turn) => {
                 let mut texts = 0usize;
                 let mut unpaired = false;
-                for block in &turn.content {
-                    parts.push(items.len());
-                    let mut replay = block.replay(target, &ids);
-                    if unpaired && !matches!(block, AssistantContent::Reasoning(_)) {
+                for (index, block) in turn.content.iter().enumerate() {
+                    before(index, &mut items);
+                    let reasoning = matches!(block, AssistantContent::Reasoning(_));
+                    let replay = if unpaired && !reasoning {
                         unpaired = false;
-                        replay = Replay::Rebuild;
-                    }
-                    let ciphertext = |item: &Map<String, Value>| {
-                        item.get("encrypted_content")
-                            .and_then(Value::as_str)
-                            .is_some_and(|cipher| !cipher.is_empty())
+                        Replay::Rebuild
+                    } else {
+                        block.replay(target, &ids)
                     };
-                    let unresolvable = stateless
-                        && target
-                            .provider
-                            .dialect
-                            .quirks
-                            .responses
-                            .reasoning_ciphertext
-                        && matches!(block, AssistantContent::Reasoning(_))
-                        && match &replay {
-                            Replay::Item(item) => !item.as_object().is_some_and(ciphertext),
-                            Replay::Identity(identity) => !ciphertext(identity),
-                            Replay::Rebuild => false,
-                        };
-                    if unresolvable {
-                        unpaired = true;
-                        continue;
-                    }
-                    let identity = match replay {
-                        Replay::Item(item) => {
-                            if let Some(call_id) = item.str("call_id") {
-                                let kind = item.str("type");
-                                if matches!(kind, Some("custom_tool_call" | "function_call")) {
-                                    custom.calls.insert(
-                                        call_id.to_owned(),
-                                        kind == Some("custom_tool_call"),
-                                    );
-                                }
+                    if stateless && responses.reasoning_ciphertext && reasoning {
+                        let cipher = match &replay {
+                            Replay::Item(item) => item.str("encrypted_content"),
+                            Replay::Identity(fields) => {
+                                fields.get("encrypted_content").and_then(Value::as_str)
                             }
+                            Replay::Rebuild => continue,
+                        };
+                        if cipher.is_none_or(str::is_empty) {
+                            unpaired = true;
+                            continue;
+                        }
+                    }
+                    let mut identity = match replay {
+                        Replay::Item(item) => {
+                            custom.record(&item);
                             items.push(item.into_owned());
                             continue;
                         }
                         Replay::Identity(identity) => identity,
                         Replay::Rebuild => Map::new(),
                     };
-                    let id = |prefix: &str| {
-                        identity
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .filter(|id| !id.is_empty() && id.starts_with(prefix) && id.len() <= 64)
-                            .map(str::to_owned)
-                    };
+                    let mut take = |key: &str| identity.get_mut(key).map(Value::take);
+                    let id = take("id").and_then(|id| match id {
+                        Value::String(id) if !id.is_empty() && id.len() <= 64 => Some(id),
+                        _ => None,
+                    });
                     let item = match block {
                         AssistantContent::Text(text) => {
-                            let synthetic = match texts {
+                            let id = id.unwrap_or_else(|| match texts {
                                 0 => format!("msg_rig_{position}"),
                                 n => format!("msg_rig_{position}_{n}"),
-                            };
-                            texts += 1;
-                            let mut item = json!({
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [{"type": "output_text", "text": text.text, "annotations": []}],
-                                "status": "completed",
-                                "id": id("").unwrap_or(synthetic),
                             });
-                            if let Some(phase) =
-                                identity.get("phase").filter(|phase| phase.is_string())
-                            {
-                                set(&mut item, "phase", phase.clone());
-                            }
-                            items.push(item);
-                            continue;
+                            texts += 1;
+                            let part = output_text(text.text.clone());
+                            Value::Object(set_fields([
+                                ("type", Some("message".into())),
+                                ("role", Some("assistant".into())),
+                                ("content", Some(Value::Array(vec![part]))),
+                                ("status", Some("completed".into())),
+                                ("id", Some(id.into())),
+                                ("phase", take("phase").filter(Value::is_string)),
+                            ]))
                         }
                         AssistantContent::ToolCall(call) => {
                             let call_id = ids.spell(&call.id);
                             let name = call.function.name.as_str();
-                            let kind = identity.get("type").and_then(Value::as_str);
-                            let arguments = || {
-                                serde_json::to_string(&call.function.arguments).unwrap_or_default()
-                            };
+                            let kind = take("type");
+                            let kind = kind.as_ref().and_then(Value::as_str);
+                            let arguments = || call.function.arguments_json();
                             let (kind, key, payload, prefix) = if kind == Some("custom_tool_call")
                                 || (kind.is_none() && custom.tools.contains(name))
                             {
-                                custom.calls.insert(call_id.clone(), true);
                                 let input =
                                     call.function.arguments.get("input").and_then(Value::as_str);
                                 let input = input.map_or_else(arguments, str::to_owned);
                                 ("custom_tool_call", "input", input, "ctc_")
                             } else {
-                                custom.calls.insert(call_id.clone(), false);
                                 ("function_call", "arguments", arguments(), "fc_")
                             };
-                            let mut item = json!({"type": kind, "call_id": call_id, "name": name});
+                            let mut item = object! {"type": kind, "call_id": call_id, "name": name};
+                            custom.record(&item);
                             set(&mut item, key, Value::String(payload));
-                            if let Some(id) = id(prefix) {
-                                set(&mut item, "id", json!(id));
+                            if let Some(id) = id.filter(|id| id.starts_with(prefix)) {
+                                set(&mut item, "id", Value::String(id));
                             }
                             item
                         }
                         // An edited reasoning block keeps its item's id and
                         // ciphertext, so the items after it stay paired.
                         AssistantContent::Reasoning(reasoning) => {
-                            let Some(rs) = id("") else {
-                                continue;
-                            };
-                            let summary: Vec<Value> = (!reasoning.text.is_empty())
-                                .then(|| json!({"type": "summary_text", "text": reasoning.text}))
-                                .into_iter()
-                                .collect();
-                            let mut item =
-                                object! {"type": "reasoning", "id": rs, "summary": summary};
-                            if let Some(ciphertext) = identity.get("encrypted_content") {
-                                set(&mut item, "encrypted_content", ciphertext.clone());
-                            }
-                            item
+                            let Some(rs) = id else { continue };
+                            let summary = (!reasoning.text.is_empty())
+                                .then(|| summary_text(reasoning.text.clone()));
+                            Value::Object(set_fields([
+                                ("type", Some("reasoning".into())),
+                                ("id", Some(rs.into())),
+                                ("summary", Some(Value::Array(summary.into_iter().collect()))),
+                                ("encrypted_content", take("encrypted_content")),
+                            ]))
                         }
                         AssistantContent::Opaque(opaque) if opaque.replay => opaque.item.clone(),
                         AssistantContent::Opaque(_) => continue,
@@ -322,84 +303,29 @@ fn input(
                     };
                     items.push(item);
                 }
+                Some(turn.content.len())
             }
-        }
-        if !matches!(&**message, Message::System { .. }) {
-            layout.after.push(items.len());
-            layout.parts.push(parts);
-        }
-    }
-    if layout.after.is_empty() {
-        layout.after.push(items.len());
-    }
-    Ok((items, layout))
-}
-
-/// Where the request's user and assistant messages (system messages not
-/// counted) fall among the input items, for its cache points.
-#[derive(Default)]
-struct Layout {
-    /// The item count after the first `n` messages, at `n`. At 0, the
-    /// count before the first message.
-    after: Vec<usize>,
-    /// For each message, the item count before each of its content items.
-    parts: Vec<Vec<usize>>,
-}
-
-impl Layout {
-    /// The item count the prefix `point` ends after, if the request has one.
-    fn boundary(&self, point: completion::CachePoint) -> Option<usize> {
-        use completion::CachePoint;
-        match point {
-            CachePoint::Tools => None,
-            CachePoint::System => self.after.first().copied(),
-            CachePoint::Messages(turns) => self.after.get(turns).copied(),
-            CachePoint::Within { message, items: 0 } => self.after.get(message).copied(),
-            CachePoint::Within { message, items } => self
-                .parts
-                .get(message)
-                .and_then(|parts| parts.get(items))
-                .or_else(|| self.after.get(message.checked_add(1)?))
-                .copied(),
+        };
+        // A cut past the last part and the next turn's zero cut coincide.
+        let from = (turns, count.map_or(0, |len| len.max(1)));
+        turns += usize::from(count.is_some());
+        if cuts.range(from..=(turns, 0)).next().is_some() {
+            mark_prefix(&mut items);
         }
     }
-}
-
-/// The JSON of a tool choice.
-fn tool_choice(choice: message::ToolChoice) -> Result<Value, EncodeError> {
-    Ok(match choice {
-        message::ToolChoice::Auto => json!("auto"),
-        message::ToolChoice::None => json!("none"),
-        message::ToolChoice::Required => json!("required"),
-        message::ToolChoice::Specific { function_names } => match function_names.as_slice() {
-            [] => {
-                return Err(EncodeError::request(
-                    "ToolChoice::Specific requires at least one function name",
-                ));
-            }
-            [name] => json!({"type": "function", "name": name}),
-            names => json!({
-                "type": "allowed_tools",
-                "mode": "required",
-                "tools": names.iter().map(|name| json!({"type": "function", "name": name})).collect::<Vec<_>>(),
-            }),
-        },
-    })
+    Ok(items)
 }
 
 /// Ask for the reasoning ciphertext, without which reasoning replays only
 /// from stored state.
 pub(crate) fn include_ciphertext(body: &mut Map<String, Value>) {
     const CIPHERTEXT: &str = "reasoning.encrypted_content";
-    let mut include = body
-        .get("include")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    if !include.iter().any(|item| item == CIPHERTEXT) {
-        include.push(json!(CIPHERTEXT));
+    let include = body.entry("include").or_insert(Value::Null);
+    match include {
+        Value::Array(items) if items.iter().any(|item| item == CIPHERTEXT) => {}
+        Value::Array(items) => items.push(Value::from(CIPHERTEXT)),
+        value => *value = json!([CIPHERTEXT]),
     }
-    body.insert("include".to_owned(), Value::Array(include));
 }
 
 /// Where a Responses body goes: the HTTP endpoint in a mode, or a WebSocket
@@ -415,7 +341,7 @@ pub(crate) enum Delivery {
 impl wire::Responses {
     /// The Responses request body this wire sends: its encoding of the
     /// request, then the mapped options, then the provider options, then
-    /// `additional_params`, merged by [`request_params`], then the post-merge
+    /// `additional_params`, merged by [`crate::completion::options::request_params`], then the post-merge
     /// rewrites. The WebSocket session calls it too, so both transports send
     /// one body.
     pub(crate) fn responses_request(
@@ -446,19 +372,12 @@ impl wire::Responses {
         // of the one before, as the provider reads its prompt.
         rewrites.push(Rewrite::MoveLast("input"));
         rewrites.push(Rewrite::MoveLast("max_output_tokens"));
-        let body = request_params(
+        Route::Responses.request_body(
             self,
             request,
             |layers| self.base(request, codex, layers),
             RawAt::Top,
             &rewrites,
-        )?;
-        crate::providers::openai::options::check_body(
-            self,
-            &self.facts,
-            request,
-            body,
-            crate::providers::openai::options::Endpoint::Responses,
         )
     }
 
@@ -472,41 +391,27 @@ impl wire::Responses {
         codex: bool,
         layers: &mut BaseInput<'_>,
     ) -> Result<Map<String, Value>, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let mut tools: Vec<ResponsesToolDefinition> = request
-            .tools
-            .iter()
-            .map(|tool| ResponsesToolDefinition::from(completion::ToolDefinition::clone(tool)))
-            .collect();
+        let model = self.model.clone();
         let extra = layers.raw_tools()?;
-        if !extra.is_empty() {
-            tools.extend(
-                serde_json::from_value::<Vec<ResponsesToolDefinition>>(Value::Array(extra))
-                    .map_err(|err| {
-                        EncodeError::request(format!(
-                            "Invalid OpenAI Responses tools payload in additional_params: {err}"
-                        ))
-                    })?,
-            );
-        }
-        tools.extend(self.tools.iter().cloned());
-        if self.strict_tools {
-            tools = tools
-                .into_iter()
-                .map(ResponsesToolDefinition::with_strict)
-                .collect();
-        }
+        let extra =
+            crate::json_utils::from_value::<Vec<ResponsesToolDefinition>>(&Value::Array(extra))
+                .map_err(|err| {
+                    EncodeError::request(format!(
+                        "Invalid OpenAI Responses tools payload in additional_params: {err}"
+                    ))
+                })?;
         let mut custom = Custom {
-            tools: tools
+            tools: extra
                 .iter()
+                .chain(&self.tools)
                 .filter(|tool| tool.kind == "custom")
-                .map(|tool| tool.name.clone())
+                .map(|tool| tool.name.as_str())
                 .collect(),
-            calls: Default::default(),
+            ..Custom::default()
         };
         let store = self.store.map(Value::Bool);
         let stateless = codex || layers.param("store").or(store.as_ref()) == Some(&json!(false));
-        let caller = match layers.claim("input") {
+        let mut caller = match layers.claim("input") {
             None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(items)) => items,
             Some(other) => {
@@ -517,102 +422,144 @@ impl wire::Responses {
         };
         // A result answering a held call takes that call's kind.
         for item in &caller {
-            if let (Some(kind @ ("function_call" | "custom_tool_call")), Some(call_id)) =
-                (item.str("type"), item.str("call_id"))
-            {
-                custom
-                    .calls
-                    .insert(call_id.to_owned(), kind == "custom_tool_call");
-            }
+            custom.record(item);
         }
-        let (items, layout) = input(&request.chat_history, self, &model, &mut custom, stateless)?;
-
-        let system = |item: &Value| {
-            (item.str("role") == Some(self.provider.dialect.quirks.responses.system_role)).then(
-                || {
-                    item.at("/content/0/text")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned()
-                },
-            )
-        };
-        let lift: Vec<bool> = match self.system_instructions {
-            // The leading run of system messages, unless it is the whole
-            // request, which then keeps them in `input` so it is not empty.
-            SystemInstructionsPlacement::Instructions => {
-                let leading = items
-                    .iter()
-                    .take_while(|item| system(item).is_some())
-                    .count();
-                let leading = if leading < items.len() || !caller.is_empty() {
-                    leading
-                } else {
-                    0
-                };
-                (0..items.len()).map(|at| at < leading).collect()
-            }
-            SystemInstructionsPlacement::AllInstructions => {
-                items.iter().map(|item| system(item).is_some()).collect()
-            }
-            SystemInstructionsPlacement::InputSystemMessages => vec![false; items.len()],
-        };
-        let mut lifted = Vec::new();
-        let mut sent = caller;
-        let offset = sent.len();
-        for (item, lift) in items.into_iter().zip(&lift) {
-            if *lift {
-                lifted.extend(system(&item));
+        let points =
+            if self.marks_cache_points(&model) && layers.cache() != Some(CacheRetention::None) {
+                request.cache_points.as_slice()
             } else {
-                sent.push(item);
+                &[]
+            };
+        let (placement, system_role, developer_system) = self.system_placement(&model, codex);
+        let mut items = input(
+            &request.chat_history,
+            self,
+            &model,
+            &mut custom,
+            stateless,
+            (placement, system_role),
+            points,
+        )?;
+        drop(custom);
+        let system = |item: &Value| item.str("role") == Some(system_role);
+        let leading = items.iter().take_while(|item| system(item)).count();
+        let keep_prefix = points.iter().any(|point| {
+            matches!(point, completion::CachePoint::SystemPrefix(n) if (1..=leading).contains(n))
+        });
+        // A marked prefix needs its parts, and a system-only request must
+        // retain some input. Never lift caller-supplied items.
+        let end = match placement {
+            SystemInstructionsPlacement::AllInstructions if keep_prefix => {
+                return Err(EncodeError::request(
+                    "CachePoint::SystemPrefix cannot be placed when \
+                     SystemInstructionsPlacement::AllInstructions lifts all system \
+                     messages out of `input`",
+                ));
+            }
+            SystemInstructionsPlacement::AllInstructions => items.len(),
+            SystemInstructionsPlacement::Instructions
+                if !keep_prefix && (leading < items.len() || !caller.is_empty()) =>
+            {
+                leading
+            }
+            SystemInstructionsPlacement::Instructions
+            | SystemInstructionsPlacement::InputSystemMessages => 0,
+        };
+        let empty = items.is_empty();
+        let mut lifted = String::new();
+        for item in items.extract_if(..end, |item| system(item)) {
+            let text = item
+                .at("/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim();
+            if !text.is_empty() {
+                if !lifted.is_empty() {
+                    lifted.push_str("\n\n");
+                }
+                lifted.push_str(text);
             }
         }
-        if sent.is_empty() {
-            return Err(EncodeError::request(if lifted.is_empty() {
+        if !caller.is_empty() {
+            if developer_system && leading > 0 {
+                let tail = items.split_off(leading);
+                items.extend(caller);
+                items.extend(tail);
+            } else {
+                caller.extend(items);
+                items = caller;
+            }
+        }
+        if developer_system
+            && let Some(gateway) = self.provider.instructions.as_deref()
+            && !gateway.trim().is_empty()
+            && Some(gateway) != self.provider.dialect.quirks.default_instructions
+        {
+            let carried = items.first().is_some_and(|item| {
+                item.str("role") == Some("developer")
+                    && item
+                        .at("/content/0/text")
+                        .and_then(Value::as_str)
+                        .is_some_and(|text| text.contains(gateway))
+            });
+            if !carried {
+                items.insert(0, system_item("developer", gateway));
+            }
+        }
+        if items.is_empty() {
+            return Err(EncodeError::request(if empty {
                 "OpenAI Responses request input must contain at least one item"
             } else {
                 "OpenAI Responses request input must contain at least one non-system item \
              (system messages were lifted into the top-level `instructions` field)"
             }));
         }
-        if self.marks_cache_points(&model) && layers.cache() != Some(CacheRetention::None) {
-            // An item count of the request's own encoding, as one of `sent`.
-            let at =
-                |count: usize| offset + lift.iter().take(count).filter(|lifted| !**lifted).count();
-            let points = request
-                .cache_points
-                .iter()
-                .filter_map(|point| layout.boundary(*point))
-                .map(at);
-            mark_cache_points(&mut sent, offset, points);
-        }
-        let lifted: Vec<&str> = lifted
-            .iter()
-            .map(|text| text.trim())
-            .filter(|text| !text.is_empty())
-            .collect();
-        let lifted = lifted.join("\n\n");
         // A gateway's own instructions go ahead of the caller's, once.
-        let instructions = match &self.provider.instructions {
-            Some(gateway) if lifted.is_empty() => Some(gateway.clone()),
-            Some(gateway) if !lifted.contains(gateway.as_str()) => {
-                Some(format!("{gateway}\n\n{lifted}"))
+        let instructions = if developer_system {
+            None
+        } else {
+            match &self.provider.instructions {
+                Some(gateway) if lifted.is_empty() => Some(gateway.clone()),
+                Some(gateway) if !lifted.contains(gateway.as_str()) => {
+                    Some(format!("{gateway}\n\n{lifted}"))
+                }
+                _ => (!lifted.is_empty()).then_some(lifted),
             }
-            _ => (!lifted.is_empty()).then_some(lifted),
         };
+        let functions = request.tools.iter().map(|tool| {
+            ResponsesToolDefinition::function(
+                tool.name.as_str(),
+                &tool.description,
+                tool.parameters.clone(),
+            )
+            .with_strictness(tool.strict.unwrap_or(self.tool_strictness))
+        });
+        let additional = extra
+            .into_iter()
+            .chain(self.tools.iter().cloned())
+            .map(|tool| {
+                if self.tool_strictness == completion::Strictness::On {
+                    tool.with_strict()
+                } else {
+                    tool
+                }
+            });
+        let tools: Vec<Value> = functions
+            .chain(additional)
+            .map(|tool| json!(tool))
+            .collect();
         let text = request
             .output_schema
-            .clone()
-            .filter(|_| !codex)
+            .as_ref()
             .map(|schema| {
                 let (name, schema) = super::structured_output_schema(schema);
-                json!({"format": {"type": "json_schema", "name": name, "schema": schema, "strict": true}})
+                object! {"format": object! {"type": "json_schema", "name": name, "schema": schema, "strict": true}}
             });
 
-        Ok(crate::providers::internal::set_fields([
+        Ok(set_fields([
             ("model", Some(Value::String(model))),
             ("store", store),
-            ("input", Some(Value::Array(sent))),
+            ("input", Some(Value::Array(items))),
             ("instructions", instructions.map(Value::from)),
             (
                 "max_output_tokens",
@@ -624,9 +571,13 @@ impl wire::Responses {
             ),
             (
                 "tool_choice",
-                request.tool_choice.clone().map(tool_choice).transpose()?,
+                request
+                    .tool_choice
+                    .as_ref()
+                    .map(|choice| Route::Responses.tool_choice(choice))
+                    .transpose()?,
             ),
-            ("tools", (!tools.is_empty()).then(|| json!(tools))),
+            ("tools", nonempty(tools)),
             ("text", text),
         ]))
     }
@@ -639,75 +590,59 @@ impl wire::Responses {
         self.provider.dialect.name == super::wire::OPENAI.name
             && super::options::caches_by_options(&self.facts, model)
     }
-}
 
-/// Mark the end of each prefix in `ends` (item counts of `items`) with a
-/// `prompt_cache_breakpoint` on the last input part at or before it. The
-/// first `held` items are the caller's and are never changed. Every point
-/// is marked: the provider writes the latest few and looks up the rest.
-fn mark_cache_points(items: &mut [Value], held: usize, ends: impl Iterator<Item = usize>) {
-    for end in ends {
-        let last = (held..end.min(items.len()))
-            .rev()
-            .find(|at| items.get(*at).is_some_and(markable));
-        if let Some(item) = last.and_then(|at| items.get_mut(at)) {
-            mark(item);
+    /// Effective `(placement, system_role, developer_system)` for `model`.
+    /// GPT-6.2 and later on OpenAI Responses and ChatGPT Codex keep system
+    /// prompts in leading `developer` input items (and omit top-level
+    /// `instructions`), unless placement was overridden explicitly.
+    fn system_placement(
+        &self,
+        model: &str,
+        codex: bool,
+    ) -> (SystemInstructionsPlacement, &'static str, bool) {
+        let default = self.provider.dialect.quirks.responses;
+        let developer_system = (codex || self.provider.dialect.name == super::wire::OPENAI.name)
+            && self.provider.system_instructions.is_none()
+            && self.system_instructions == default.system_instructions
+            && super::options::gpt_version(model).is_some_and(|version| version >= (6, 2));
+        if developer_system {
+            (
+                SystemInstructionsPlacement::InputSystemMessages,
+                "developer",
+                true,
+            )
+        } else {
+            (self.system_instructions, default.system_role, false)
         }
     }
 }
 
-/// The field of `item` holding input parts that can carry a breakpoint: a
-/// user, system or developer message's content, or a tool's output.
-fn parts_field(item: &Value) -> Option<&'static str> {
-    match item.str("type") {
-        Some("message") if item.str("role") != Some("assistant") => Some("content"),
-        Some("function_call_output" | "custom_tool_call_output") => Some("output"),
-        _ => None,
+/// Mark the last eligible part. A single tool output string becomes the
+/// equivalent input text part, since strings cannot carry a breakpoint.
+fn mark(item: &mut Value) -> bool {
+    let field = match item.str("type") {
+        Some("message") if item.str("role") != Some("assistant") => "content",
+        Some("function_call_output" | "custom_tool_call_output") => "output",
+        _ => return false,
+    };
+    let Some(content) = item.get_mut(field) else {
+        return false;
+    };
+    if field == "output" && content.is_string() {
+        *content = Value::Array(vec![object! {"type": "input_text", "text": content.take()}]);
     }
-}
-
-/// Whether `part` is an input part that takes a breakpoint.
-fn takes_breakpoint(part: &Value) -> bool {
-    part.str("type")
-        .is_some_and(|kind| ["input_text", "input_image", "input_file"].contains(&kind))
-}
-
-/// The parts of `item` that take a breakpoint. A string `content` has none.
-fn breakpoint_parts(item: &Value) -> impl Iterator<Item = &Value> {
-    parts_field(item)
-        .and_then(|field| item.get(field))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|part| takes_breakpoint(part))
-}
-
-/// Whether `item` can carry a breakpoint: it has a part that takes one, or
-/// is a tool output given as one text.
-fn markable(item: &Value) -> bool {
-    breakpoint_parts(item).next().is_some()
-        || (parts_field(item) == Some("output") && item.str("output").is_some())
-}
-
-/// Put a breakpoint on the last part of `item` that takes one. A tool output
-/// given as one text becomes that text's part, which the provider caches as
-/// the same prefix.
-fn mark(item: &mut Value) {
-    if parts_field(item) == Some("output")
-        && let Some(text) = item.str("output").map(str::to_owned)
-    {
-        set(
-            item,
-            "output",
-            json!([{"type": "input_text", "text": text}]),
-        );
-    }
-    parts_field(item)
-        .and_then(|field| item.get_mut(field))
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .filter_map(|parts| parts.iter_mut().rev().find(|part| takes_breakpoint(part)))
-        .for_each(|part| set(part, "prompt_cache_breakpoint", json!({"mode": "explicit"})));
+    let Some(part) = content.as_array_mut().and_then(|parts| {
+        parts.iter_mut().rev().find(|part| {
+            matches!(
+                part.str("type"),
+                Some("input_text" | "input_image" | "input_file")
+            )
+        })
+    }) else {
+        return false;
+    };
+    set(part, "prompt_cache_breakpoint", json!({"mode": "explicit"}));
+    true
 }
 
 /// A function or hosted tool available to a Responses request.
@@ -723,15 +658,13 @@ pub struct ResponsesToolDefinition {
     /// strict schema subset.
     #[serde(default)]
     pub parameters: serde_json::Value,
-    /// Whether to use strict mode. Disabled by default; opt in with [`Self::with_strict`]
-    /// or [`wire::Responses::with_strict_tools`].
+    /// Strict mode setting for a function tool: `Some(true)` sends
+    /// `strict: true`, `Some(false)` sends `strict: false`, and `None` omits
+    /// `strict` so the provider applies its default schema policy.
     ///
-    /// Always serialized on a function tool: the Responses API treats an omitted `strict`
-    /// as "attempt strict mode", so `false` must reach the wire for non-strict tools to
-    /// actually be non-strict. Never serialized on a hosted tool, which answers the field
-    /// with a 400 (`Unknown parameter: 'tools[0].strict'`).
-    #[serde(default, deserialize_with = "json_utils::null_or_default")]
-    pub strict: bool,
+    /// Never serialized on a hosted tool, which rejects the field with a 400.
+    #[serde(default)]
+    pub strict: Option<bool>,
     /// Tool description.
     #[serde(default, deserialize_with = "json_utils::null_or_default")]
     pub description: String,
@@ -755,13 +688,18 @@ impl Serialize for ResponsesToolDefinition {
         if !self.parameters.is_null() {
             map.serialize_entry("parameters", &self.parameters)?;
         }
-        if self.kind == "function" {
-            map.serialize_entry("strict", &self.strict)?;
+        if self.kind == "function"
+            && let Some(strict) = self.strict
+        {
+            map.serialize_entry("strict", &strict)?;
         }
         if !self.description.is_empty() {
             map.serialize_entry("description", &self.description)?;
         }
         for (key, value) in &self.config {
+            if key == "strict" && (self.kind != "function" || self.strict.is_some()) {
+                continue;
+            }
             map.serialize_entry(key, value)?;
         }
         map.end()
@@ -769,7 +707,7 @@ impl Serialize for ResponsesToolDefinition {
 }
 
 impl ResponsesToolDefinition {
-    /// Creates a function tool definition with strict mode disabled.
+    /// Creates a function tool definition with strict mode disabled (`strict: false`).
     pub fn function(
         name: impl Into<String>,
         description: impl Into<String>,
@@ -779,34 +717,30 @@ impl ResponsesToolDefinition {
             kind: "function".to_string(),
             name: name.into(),
             parameters,
-            strict: false,
+            strict: Some(false),
             description: description.into(),
             config: Map::new(),
         }
     }
 
-    /// Creates a strict function tool definition.
-    ///
-    /// The schema is sanitized to OpenAI's strict subset (`additionalProperties: false`
-    /// added and every property forced into `required`).
-    pub fn strict_function(
-        name: impl Into<String>,
-        description: impl Into<String>,
-        parameters: serde_json::Value,
-    ) -> Self {
-        Self::function(name, description, parameters).with_strict()
+    /// Apply a three-state [`Strictness`](completion::Strictness) setting to
+    /// this function tool. Hosted tools are returned unchanged.
+    pub fn with_strictness(mut self, strictness: completion::Strictness) -> Self {
+        if self.kind == "function" {
+            self.strict = super::wire::route::strict_flag(strictness);
+            if self.strict == Some(true) {
+                super::sanitize_schema(&mut self.parameters);
+            }
+        }
+        self
     }
 
     /// Enables strict mode for this function tool.
     ///
     /// Function schemas are sanitized to OpenAI's strict subset. Hosted tools are
     /// returned unchanged because strict mode only applies to function tools.
-    pub fn with_strict(mut self) -> Self {
-        if self.kind == "function" {
-            super::sanitize_schema(&mut self.parameters);
-            self.strict = true;
-        }
-        self
+    pub fn with_strict(self) -> Self {
+        self.with_strictness(completion::Strictness::On)
     }
 
     /// Creates a hosted tool definition for an arbitrary hosted tool type.
@@ -815,7 +749,7 @@ impl ResponsesToolDefinition {
             kind: kind.into(),
             name: String::new(),
             parameters: Value::Null,
-            strict: false,
+            strict: None,
             description: String::new(),
             config: Map::new(),
         }
@@ -845,15 +779,18 @@ impl ResponsesToolDefinition {
 
 impl From<completion::ToolDefinition> for ResponsesToolDefinition {
     fn from(value: completion::ToolDefinition) -> Self {
-        // The annotations are the host's: never sent.
+        // Annotations and provenance are host-only: never sent.
         let completion::ToolDefinition {
             name,
             parameters,
             description,
             annotations: _,
+            strict,
+            provenance: _,
         } = value;
 
         Self::function(name, description, parameters)
+            .with_strictness(strict.unwrap_or(completion::Strictness::Off))
     }
 }
 

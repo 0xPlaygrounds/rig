@@ -32,16 +32,104 @@ fn lines<'a, T: Serialize + 'a>(values: impl IntoIterator<Item = &'a T>) -> Stri
         .collect()
 }
 
-/// Appends `values` to `file`, one per line.
+/// What `file` holds, a missing one holding nothing.
+fn read(file: &Kept) -> io::Result<Vec<u8>> {
+    match file.0.read_file(file.1) {
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        read => read,
+    }
+}
+
+/// What a failed append to a JSONL file left behind, so a retry can
+/// reconcile only the exact byte range that attempt wrote without
+/// overwriting lines another session appended in between.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FailedAppend {
+    from: usize,
+    left: Vec<u8>,
+}
+
+/// Append the current values. A retry owns only a verified prefix of its
+/// previous attempt. Complete that prefix in place or remove it, preserving
+/// any bytes another session has since appended.
 pub(crate) fn append<'a, T: Serialize + 'a>(
     file: &Kept,
     values: impl IntoIterator<Item = &'a T>,
+    failed: &mut Option<FailedAppend>,
 ) -> io::Result<()> {
-    let lines = lines(values);
-    if lines.is_empty() {
+    let mut sent = lines(values).into_bytes();
+    if sent.is_empty() && failed.is_none() {
         return Ok(());
     }
-    file.0.append_file(file.1, lines.as_bytes())
+    let had = read(file)?;
+    if let Some(previous) = failed
+        && !previous.left.is_empty()
+        && let Some((before, tail)) = had.split_at_checked(previous.from)
+        && let Some(after) = tail.strip_prefix(previous.left.as_slice())
+    {
+        let payload = sent.as_slice();
+        if after.is_empty()
+            && !unfinished(before)
+            && let Some(rest) = payload.strip_prefix(previous.left.as_slice())
+        {
+            if rest.is_empty() {
+                return Ok(());
+            }
+            return file.0.append_file(file.1, rest).inspect_err(|_| {
+                previous.observe(file, payload, 0);
+            });
+        }
+        let next = if after.is_empty() { payload } else { after };
+        let first = separator(before, next);
+        let last = separator(after, payload);
+        return file
+            .0
+            .write_file(file.1, &[before, first, after, last, payload].concat());
+    }
+    if sent.is_empty() {
+        return Ok(());
+    }
+    // Only retries repair a missing line ending.
+    let gap = failed.is_some() && unfinished(&had);
+    if gap {
+        sent.insert(0, b'\n');
+    }
+    let from = had.len();
+    drop(had);
+    file.0.append_file(file.1, &sent).inspect_err(|_| {
+        let mut attempt = FailedAppend {
+            from,
+            left: Vec::new(),
+        };
+        attempt.observe(file, &sent, usize::from(gap));
+        *failed = Some(attempt);
+    })
+}
+
+impl FailedAppend {
+    /// Never claim the separating newline as part of the payload.
+    fn observe(&mut self, file: &Kept, sent: &[u8], gap: usize) {
+        if let Ok(now) = read(file)
+            && let Some(tail) = now.get(self.from..)
+            && sent.starts_with(tail)
+            && let Some(payload) = tail.get(gap..)
+        {
+            self.from += gap;
+            self.left = payload.to_vec();
+        }
+    }
+}
+
+fn unfinished(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && !bytes.ends_with(b"\n")
+}
+
+fn separator(before: &[u8], after: &[u8]) -> &'static [u8] {
+    if unfinished(before) && !after.is_empty() && !after.starts_with(b"\n") {
+        b"\n"
+    } else {
+        b""
+    }
 }
 
 /// Replaces `file` with `values`, one per line.

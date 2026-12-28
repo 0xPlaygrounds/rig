@@ -1,6 +1,11 @@
 use std::collections::BTreeSet;
 
-use super::{Dependency, derives_into, docs_rs_gaps, indent, names};
+use serde_json::json;
+
+use super::{
+    Dependency, derives_into, docs_rs_gaps, indent, metadata, names,
+    one_package_owns_the_rig_binary,
+};
 
 #[test]
 fn a_crate_name_matches_only_as_a_whole_word() {
@@ -40,11 +45,6 @@ fn a_renamed_dependency_is_looked_up_by_its_rust_name() {
         rename: None,
     };
     assert_eq!(plain.identifier(), "rig_derive");
-    let library = Dependency {
-        name: "steel-core".to_owned(),
-        rename: None,
-    };
-    assert_eq!(library.identifier(), "steel");
 }
 
 #[test]
@@ -95,4 +95,109 @@ fn docs_rs_must_list_every_feature_but_the_exclusions() {
 fn docs_rs_may_build_all_features_once_nothing_is_excluded() {
     let features: BTreeSet<&str> = ["default", "agent", "surrealdb"].into();
     assert!(docs_rs_gaps(&features, &BTreeSet::new(), true, &BTreeSet::new()).is_empty());
+}
+
+/// One package's metadata with the targets `targets`, each `(name, kind)`.
+fn package(name: &str, targets: &[(&str, &str)]) -> serde_json::Value {
+    let targets: Vec<_> = targets
+        .iter()
+        .map(|(name, kind)| json!({"name": name, "kind": [kind]}))
+        .collect();
+    json!({"name": name, "targets": targets})
+}
+
+#[test]
+fn only_the_root_package_may_have_a_rig_binary() {
+    let alone = json!({"packages": [
+        package("rig", &[("rig", "lib"), ("rig", "bin")]),
+        package("rig-cli", &[("rig_cli", "lib")]),
+    ]});
+    assert!(one_package_owns_the_rig_binary(&alone).is_empty());
+    let two = json!({"packages": [
+        package("rig", &[("rig", "bin")]),
+        package("rig-cli", &[("rig", "bin")]),
+    ]});
+    let failures = one_package_owns_the_rig_binary(&two);
+    assert!(
+        failures
+            .iter()
+            .any(|failure| failure.contains("[rig, rig-cli]"))
+    );
+    let elsewhere = json!({"packages": [
+        package("rig", &[("rig", "lib")]),
+        package("rig-cli", &[("rig", "bin")]),
+    ]});
+    assert!(!one_package_owns_the_rig_binary(&elsewhere).is_empty());
+}
+
+#[test]
+fn the_workspace_has_one_rig_binary_in_the_root_package() {
+    let workspace = metadata(&crate::workspace_root(), &["--no-deps"]);
+    assert!(workspace.is_ok(), "{workspace:?}");
+    let Ok(workspace) = workspace else { return };
+    assert_eq!(
+        one_package_owns_the_rig_binary(&workspace),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_bundle_rejects_unused_drivers_unconditional_drivers_and_sibling_features() {
+    let manifest = crate::workspace_root().join("plugins/rig-plugins/Cargo.toml");
+    let check = |optional: bool, edges: &[&str]| {
+        let metadata = json!({"packages": [{
+            "name": "rig-plugins",
+            "manifest_path": manifest,
+            "dependencies": [
+                {"name": "rig-tui", "optional": optional, "target": "cfg(unix)"},
+                {"name": "rig-tui", "kind": "dev", "optional": false}
+            ],
+            "features": {"fold": if optional { vec!["dep:rig-tui"] } else { vec![] }, "watch": edges}
+        }]});
+        super::features_name_their_own_dependencies(&super::packages(&metadata)?)
+    };
+    assert_eq!(check(true, &[]), Ok(vec![]));
+    assert_eq!(
+        check(true, &["dep:rig-tui"]),
+        Ok(vec![
+            "rig-plugins/watch: module does not use `dep:rig-tui`".into()
+        ])
+    );
+    assert_eq!(
+        check(false, &[]),
+        Ok(vec!["rig-plugins: `rig-tui` must be optional".into()])
+    );
+    assert_eq!(
+        check(true, &["fold"]),
+        Ok(vec!["rig-plugins/watch: module does not use `fold`".into()])
+    );
+}
+
+#[test]
+fn module_dependencies_need_a_crate_path_or_derive() {
+    let sources = ["// settings.toml uses url::Url
+let url = http_url::parse(x);"
+        .to_owned()];
+    assert!(!super::uses(&sources, "url"));
+    assert!(!super::uses(&sources, "toml"));
+    assert!(super::uses(&sources, "http-url"));
+    assert!(super::uses(&["#[derive(Resource)]".to_owned()], "bevy_ecs"));
+}
+
+#[test]
+fn the_holder_must_not_require_viewer_dependencies() {
+    let manifest = crate::workspace_root().join("plugins/rig-workspaces/Cargo.toml");
+    let metadata = json!({"packages": [{
+        "name": "rig-workspaces", "manifest_path": manifest,
+        "features": {"default": ["plugin"], "plugin": ["dep:rig-tui"]},
+        "dependencies": [{"name": "libc", "optional": false}, {"name": "rig-harness", "optional": false}]
+    }]});
+    let failures = super::packages(&metadata)
+        .and_then(|packages| super::features_name_their_own_dependencies(&packages));
+    assert_eq!(
+        failures,
+        Ok(vec![
+            "rig-workspaces: `rig-harness` must be optional".into()
+        ])
+    );
 }

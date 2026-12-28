@@ -27,6 +27,14 @@ mod cassette_safety;
 #[allow(dead_code, reason = "each suite uses a different subset of the corpus")]
 #[path = "corpus/mod.rs"]
 mod corpus;
+// Declared before the recorded voice cells, whose person is one of its scenes.
+#[cfg(all(feature = "http", feature = "agent"))]
+#[allow(
+    dead_code,
+    reason = "each provider uses part of the shared chat matrices"
+)]
+#[path = "common/chat_matrices.rs"]
+mod chat_matrices;
 #[cfg(all(feature = "http", feature = "agent"))]
 #[allow(
     dead_code,
@@ -35,18 +43,48 @@ mod corpus;
 #[path = "common/corpus_matrix.rs"]
 mod corpus_matrix;
 #[cfg(all(feature = "http", feature = "agent"))]
+#[path = "common/document_ordering.rs"]
+mod document_ordering;
+#[cfg(all(feature = "http", feature = "agent"))]
 #[allow(dead_code, reason = "each provider uses part of the shared driver")]
 #[path = "common/image_inputs.rs"]
 mod image_inputs;
+mod live_calls;
+#[cfg(all(feature = "http", feature = "agent"))]
+#[path = "common/peer.rs"]
+mod peer;
 #[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/permission_control.rs"]
 mod permission_control;
+#[cfg(all(feature = "http", feature = "agent"))]
+#[allow(
+    dead_code,
+    reason = "each provider uses part of the shared runner plumbing"
+)]
+#[path = "common/provider_support.rs"]
+mod provider_support;
+#[cfg(all(feature = "http", feature = "agent"))]
+#[allow(
+    dead_code,
+    reason = "each provider uses part of the shared raw capture suites"
+)]
+#[path = "common/raw_capture_suites.rs"]
+mod raw_capture_suites;
 #[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/request_identity.rs"]
 mod request_identity;
 #[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/responses_route.rs"]
 mod responses_route;
+#[cfg(all(feature = "http", feature = "agent"))]
+#[allow(
+    dead_code,
+    reason = "each provider uses part of the shared smoke runners"
+)]
+#[path = "common/smoke_suites.rs"]
+mod smoke_suites;
+#[path = "common/voice.rs"]
+mod voice;
 #[cfg(all(feature = "http", feature = "agent"))]
 #[path = "common/weather_tool.rs"]
 mod weather_tool;

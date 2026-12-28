@@ -18,17 +18,19 @@
 
 use bevy_ecs::prelude::*;
 use bevy_ecs::reflect::{AppTypeRegistry, ReflectComponent};
-use bevy_reflect::PartialReflect;
 use bevy_reflect::prelude::*;
-use rig_core::conversation::MessageId;
+use bevy_reflect::{PartialReflect, TypePath};
+use rig_core::conversation::{Lineage, MessageId};
 use rig_memory::SessionError;
+use rig_memory::fork::ForkPoint;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-use super::agent::{Agent, AgentId, CacheKey, ContextStale, Conversation};
+use super::agent::{Agent, AgentId, CacheKey, ContextStale, Conversation, LastUsage};
 use super::model::Connection;
 use super::requests::RequestOf;
-use super::restore::SavedKeys;
-use super::session_log::{Fork, ReflectSaved, SessionLog, save_conversation};
+use super::restore::{SavedKeys, saved_type};
+use super::session_log::{Fork, Never, ReflectSaved, SessionLog, save_conversation};
 
 /// A request to fork the agent `agent`: a new agent in the same session
 /// whose log is a copy of `agent`'s up to a turn boundary at or before
@@ -36,7 +38,8 @@ use super::session_log::{Fork, ReflectSaved, SessionLog, save_conversation};
 /// message that asked for a turn is at no boundary, so a fork through it
 /// ends just before it. The fork has `agent`'s saved components as their
 /// fork rules say ([`ReflectSaved`]), its connection and prompt cache
-/// ([`CacheKey`]), a [`ForkedFrom`], and no parent. Its context is
+/// ([`CacheKey`]), a [`ForkedFrom`], and no parent. A fork of `agent`'s
+/// whole conversation has its [`LastUsage`]; one cut earlier is
 /// [`ContextStale`] until its first reply. The kernel makes it as the pass
 /// enters [`Stage::Arrive`](super::stage::Stage::Arrive), after `agent`'s
 /// unsaved changes are saved, announces it ([`AgentForked`]), inserts the
@@ -58,13 +61,21 @@ impl ForkAgent {
     /// Forks `agent` through `through`, its last message the fork may keep
     /// (`None` for its end).
     pub fn new(agent: Entity, through: Option<MessageId>) -> Self {
-        Self(RequestOf(agent), Forking(through))
+        Self(RequestOf(agent), Forking(ForkPoint::Through(through)))
+    }
+
+    /// Forks at an exact resting checkpoint in the source log.
+    pub fn checkpoint(agent: Entity, lineage: Lineage, seq: u64) -> Self {
+        Self(
+            RequestOf(agent),
+            Forking(ForkPoint::Checkpoint { lineage, seq }),
+        )
     }
 }
 
-/// On a [`ForkAgent`] request not made yet: the message it is through.
+/// On a pending fork request: the cut to copy.
 #[derive(Component)]
-pub(crate) struct Forking(Option<MessageId>);
+pub(crate) struct Forking(ForkPoint);
 
 /// On a [`ForkAgent`] request, once the kernel tried it: the new agent, or
 /// why there is none.
@@ -72,37 +83,21 @@ pub(crate) struct Forking(Option<MessageId>);
 pub struct ForkResult(pub Result<Entity, ForkError>);
 
 /// Why a [`ForkAgent`] made no fork.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ForkError {
     /// The entity forked is no agent.
+    #[error("it is no agent")]
     NoAgent,
     /// The session is not logged.
+    #[error("the session is not logged")]
     NoLog,
     /// The app has no type registry.
+    #[error("the app has no type registry")]
     NoRegistry,
     /// The log could not be copied, such as through a message the agent
     /// never had.
-    Session(SessionError),
-}
-
-impl std::fmt::Display for ForkError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NoAgent => f.write_str("it is no agent"),
-            Self::NoLog => f.write_str("the session is not logged"),
-            Self::NoRegistry => f.write_str("the app has no type registry"),
-            Self::Session(failure) => failure.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for ForkError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Session(failure) => Some(failure),
-            _ => None,
-        }
-    }
+    #[error("{0}")]
+    Session(#[source] SessionError),
 }
 
 /// On an agent made by a [`ForkAgent`]: the agents its conversation came
@@ -135,6 +130,20 @@ impl std::error::Error for ForkError {
     Deserialize
 )]
 pub struct ForkedFrom(pub Vec<Ancestor>);
+
+/// The exact prefix copied into this branch. A different lineage invalidates the edge.
+#[derive(Component, Reflect, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[reflect(opaque, Component, Saved(Never), Clone, Serialize, Deserialize)]
+pub struct ForkBase {
+    /// The child log lineage.
+    pub child_lineage: Lineage,
+    /// The immediate source.
+    pub source_agent: AgentId,
+    /// The source log lineage.
+    pub source_lineage: Lineage,
+    /// The last included record in the source.
+    pub last_included_seq: u64,
+}
 
 /// An agent a fork's conversation came from ([`ForkedFrom`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,16 +189,20 @@ pub(crate) fn make_forks(
     world: &mut World,
     asked: &mut QueryState<(Entity, &RequestOf, &Forking)>,
 ) {
-    let asked: Vec<(Entity, Entity, Option<MessageId>)> = asked
+    let asked: Vec<(Entity, Entity, ForkPoint)> = asked
         .iter(world)
         .map(|(request, &RequestOf(from), fork)| (request, from, fork.0))
         .collect();
-    for (request, from, through) in asked {
+    for (request, from, point) in asked {
         // The observer of an earlier result may have ended it.
         if world.get::<Forking>(request).is_none() {
             continue;
         }
-        let made = fork_now(world, from, through);
+        let made = fork_now(world, from, point);
+        let through = match point {
+            ForkPoint::Through(through) => through,
+            ForkPoint::Checkpoint { .. } => None,
+        };
         if let Ok(fork) = made {
             world.trigger(AgentForked {
                 from,
@@ -205,11 +218,7 @@ pub(crate) fn make_forks(
 }
 
 /// Forks `from` through `through`; the new agent.
-fn fork_now(
-    world: &mut World,
-    from: Entity,
-    through: Option<MessageId>,
-) -> Result<Entity, ForkError> {
+fn fork_now(world: &mut World, from: Entity, point: ForkPoint) -> Result<Entity, ForkError> {
     let id = world
         .get::<AgentId>(from)
         .cloned()
@@ -224,14 +233,42 @@ fn fork_now(
         .cloned()
         .ok_or(ForkError::NoRegistry)?;
     if let Some(mut conversation) = world.get_mut::<Conversation>(from) {
-        let saved = save_conversation(&log, from, &id, conversation.bypass_change_detection());
+        let saved = save_conversation(&log, from, &id, &mut conversation);
         world.write_message_batch(saved);
     }
     let to = AgentId::default();
+    let keys = world.get_resource::<SavedKeys>();
+    let older = world.get::<ForkedFrom>(from).cloned();
+    let mut metadata = None;
     let copy = log
         .0
-        .fork_log(&id.0, &to.0, through)
+        .fork_with_state(
+            &id.0,
+            &to.0,
+            point,
+            |child_lineage, source_lineage, last_included_seq, conversation| {
+                let base = ForkBase {
+                    child_lineage,
+                    source_agent: id.clone(),
+                    source_lineage,
+                    last_included_seq,
+                };
+                let lineage = ForkedFrom(
+                    std::iter::once(Ancestor {
+                        agent: id.0.clone(),
+                        since: conversation.next_id(),
+                    })
+                    .chain(older.into_iter().flat_map(|older| older.0))
+                    .collect(),
+                );
+                let state =
+                    BTreeMap::from([saved_entry(keys, &base)?, saved_entry(keys, &lineage)?]);
+                metadata = Some((base, lineage));
+                Ok(state)
+            },
+        )
         .map_err(ForkError::Session)?;
+    let (base, lineage) = metadata.ok_or(ForkError::NoLog)?;
     let registry = registry.read();
     let (mut resets, mut removals) = (Vec::new(), Vec::new());
     let saved: Vec<(&ReflectComponent, Box<dyn PartialReflect>)> = registry
@@ -257,31 +294,25 @@ fn fork_now(
             Some((component, value))
         })
         .collect();
-    let source = Ancestor {
-        agent: id.0.clone(),
-        since: copy.conversation.next_id(),
-    };
-    let older = world
-        .get::<ForkedFrom>(from)
-        .map(|from| from.0.iter().cloned());
-    let lineage = ForkedFrom(
-        std::iter::once(source)
-            .chain(older.into_iter().flatten())
-            .collect(),
-    );
+    // The source's context figure measures the fork's conversation only
+    // when the fork has the source's conversation as it is now: the same
+    // entries, not only as many.
+    let whole = world.get::<Conversation>(from).is_some_and(|conversation| {
+        conversation.entries().len() == copy.conversation.entries().len()
+            && (conversation.entries().zip(copy.conversation.entries())).all(|(own, copied)| {
+                own.id == copied.id && own.made == copied.made && own.message == copied.message
+            })
+    });
+    let measured = world.get::<LastUsage>(from).filter(|_| whole).cloned();
     let key = CacheKey(CacheKey::of(world.get::<CacheKey>(from), &id).to_owned());
     let connection = world.get::<Connection>(from).cloned();
     let conversation = Conversation(copy.conversation);
     let empty = conversation.messages().is_empty();
-    let mut spawned = world.spawn((Name::new("agent"), Agent::new(), to.clone(), conversation));
+    let mut spawned = world.spawn((Agent::new(), to.clone(), conversation));
     for (component, value) in &saved {
         component.insert(&mut spawned, value.as_ref(), &registry);
     }
     spawned.insert((key, lineage));
-    // No reply of the fork measured the conversation it starts with.
-    if !empty {
-        spawned.insert(ContextStale {});
-    }
     if let Some(connection) = connection {
         spawned.insert(connection);
     }
@@ -290,24 +321,41 @@ fn fork_now(
     for rule in resets.into_iter().chain(removals) {
         rule(&mut spawned);
     }
+    spawned.insert(base);
+    match measured {
+        Some(measured) => {
+            spawned.insert(measured);
+        }
+        // No reply measured the conversation it starts with.
+        None if !empty => {
+            spawned.insert(ContextStale::default());
+        }
+        None => {}
+    }
     let fork = spawned.id();
     // A value the copied log holds that the source has no more is gone in
     // the fork too.
     let keys = world.get_resource::<SavedKeys>();
     for key in copy.saved.keys() {
-        let path = keys.and_then(|keys| keys.path(key)).unwrap_or(key);
-        let registered = registry.get_with_type_path(path);
-        let component = registered.filter(|it| it.data::<ReflectSaved>().is_some());
-        let component = component.and_then(|it| it.data::<ReflectComponent>());
-        let held = |component: &ReflectComponent| {
-            let entity = world.get_entity(fork).ok();
-            entity.is_some_and(|entity| component.contains(entity))
-        };
-        if component.is_some_and(|component| !held(component)) {
+        if let Ok((_, component)) = saved_type(keys, key, &registry)
+            && !world
+                .get_entity(fork)
+                .is_ok_and(|entity| component.contains(entity))
+        {
             log.0.save_value(&to.0, key, None, false);
         }
     }
     Ok(fork)
+}
+
+/// Keeps each branch record under the key of its own saved type.
+fn saved_entry<T: TypePath + Serialize>(
+    keys: Option<&SavedKeys>,
+    value: &T,
+) -> std::io::Result<(String, serde_json::Value)> {
+    let path = T::type_path();
+    let key = keys.and_then(|keys| keys.key(path)).unwrap_or(path);
+    Ok((key.to_owned(), serde_json::to_value(value)?))
 }
 
 #[cfg(test)]

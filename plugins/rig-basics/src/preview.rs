@@ -11,12 +11,10 @@
 //! ([`add_tool_per_call`](rig_harness::per_call::AppPerCallExt::add_tool_per_call))
 //! can be previewed, as [`PerCallTools`] builds its call on the overlay;
 //! another gets `Previewed(Err(..))`. The tool runs for
-//! real on the overlay: it reads every file, its writes stay in the overlay,
-//! and it cannot start a process (so `shell` cannot be previewed). What it
-//! does other than through its [`CallPlace`](rig_harness::per_call::CallPlace)'s workspace, such as a network
-//! request, it does in the preview too. The plugin guide's
-//! [gating section](rig_harness::plugin_guide#gating-and-reviewing-tool-calls) has
-//! an example.
+//! real on the overlay ([`CallPlace::overlaid`]): it reads every file, its
+//! writes stay in the overlay, and it cannot start a process (so `shell` cannot be previewed). What it
+//! does other than through its [`CallPlace`]'s workspace, such as a network
+//! request, it does in the preview too.
 
 use std::sync::Arc;
 
@@ -34,7 +32,7 @@ use rig_ecs::prelude::{
 };
 use rig_tools::overlay::Overlay;
 
-use rig_harness::per_call::PerCallTools;
+use rig_harness::per_call::{CallPlace, PerCallTools};
 use rig_harness::services::ProjectRoot;
 use rig_harness::workspace::ProjectWorkspace;
 
@@ -60,8 +58,8 @@ pub struct Preview;
 pub struct Previewed(pub Result<Vec<FileChange>, ErrorReport>);
 
 /// Previews the tool calls that ask for it ([`Preview`]), after every gate,
-/// before Start. A plugin that puts [`Preview`] on calls adds it, unless
-/// `app.is_plugin_added::<PreviewPlugin>()`.
+/// before Start. A plugin that puts [`Preview`] on calls loads it
+/// ([`rig_harness::load`]).
 #[derive(Default)]
 pub struct PreviewPlugin;
 
@@ -85,15 +83,9 @@ impl Plugin for PreviewPlugin {
     }
 }
 
-/// What a preview's run found, on its hold.
+/// The hold owns the changes until the observer moves them onto the call.
 #[derive(Component)]
-struct Ran(Result<Vec<FileChange>, ErrorReport>);
-
-impl From<Result<Vec<FileChange>, ErrorReport>> for Ran {
-    fn from(ran: Result<Vec<FileChange>, ErrorReport>) -> Self {
-        Self(ran)
-    }
-}
+struct Ran(Option<Previewed>);
 
 /// Holds each call that asks for a preview and runs its tool on an overlay
 /// of the workspace; a call no registered tool can build is answered at
@@ -110,7 +102,10 @@ fn preview(
 ) {
     for (call, request, agent) in &calls {
         let overlay = Arc::new(Overlay::new(workspace.0.clone()));
-        let place = tools.place(agent.map(|agent| agent.0), overlay.clone());
+        let place = CallPlace {
+            overlaid: true,
+            ..tools.place(agent.map(|agent| agent.0), overlay.clone())
+        };
         let name = request.call.function.name.as_str();
         let Some(CallHandler(Handler(handler))) = tools.build(name, place) else {
             let report = ErrorReport::new(
@@ -131,17 +126,23 @@ fn preview(
         commands.spawn((
             Name::new("preview"),
             HoldOf(call),
-            Running::spawn_into::<Ran, _>(pool, &wake, work),
+            Running::spawn_into::<Ran, _>(
+                pool,
+                &wake,
+                async move { Ran(Some(Previewed(work.await))) },
+            ),
         ));
     }
 }
 
 /// Puts what a preview found on its call, and releases the call.
-fn previewed(ran: On<Insert<Ran>>, holds: Query<(&HoldOf, &Ran)>, mut commands: Commands) {
-    let Ok((&HoldOf(call), Ran(found))) = holds.get(ran.entity) else {
+fn previewed(ran: On<Insert<Ran>>, mut holds: Query<(&HoldOf, &mut Ran)>, mut commands: Commands) {
+    let Ok((&HoldOf(call), mut found)) = holds.get_mut(ran.entity) else {
         return;
     };
-    commands.entity(call).try_insert(Previewed(found.clone()));
+    if let Some(preview) = found.0.take() {
+        commands.entity(call).try_insert(preview);
+    }
     commands.entity(ran.entity).despawn();
 }
 

@@ -17,8 +17,7 @@ use rig::completion::{CompletionRequest, CompletionResponse};
 use rig::message::{AssistantContent, SourceLocation};
 use rig::providers::gemini::Gemini;
 use rig::providers::gemini::extension::{
-    DeepResearchConfig, GeminiExt, GeminiOptions, InteractionStatus, InteractionsOptions,
-    ThinkingSummaries, Visualization,
+    self as gemini, DeepResearchConfig, InteractionStatus, ThinkingSummaries, Visualization, reply,
 };
 use rig::providers::gemini::interactions_api::streaming::StreamCursor;
 use rig::providers::gemini::interactions_api::{
@@ -45,12 +44,10 @@ async fn main() -> Result<()> {
         .thinking_summaries(ThinkingSummaries::Auto)
         .visualization(Visualization::Off)
         .collaborative_planning(flag("--plan"));
-    let options = InteractionsOptions::new()
-        .agent(agent)
-        .background(true)
-        .agent_config(config.into());
-    let start =
-        CompletionRequest::new(PROMPT).provider_option(GeminiOptions::new().interactions(options));
+    let start = CompletionRequest::new(PROMPT)
+        .opt(gemini::AGENT, agent)
+        .opt(gemini::BACKGROUND, true)
+        .opt(gemini::AGENT_CONFIG, config);
     let started = gemini.interactions(agent).call(start).await?;
     let Some(id) = started.response_id().map(str::to_owned) else {
         bail!("the interaction names no id");
@@ -113,10 +110,7 @@ async fn stream(gemini: &Gemini, id: &str) -> Result<()> {
 async fn poll(gemini: &Gemini, id: &str) -> Result<CompletionResponse> {
     loop {
         let interaction = gemini.interaction(id).call(read()).await?;
-        let status = interaction
-            .extras::<GeminiExt>()
-            .transpose()?
-            .and_then(|extras| extras.status);
+        let status = interaction.extra(reply::STATUS)?;
         match status {
             Some(InteractionStatus::InProgress | InteractionStatus::Queued) => {
                 println!("Still researching; polling again in {POLL_INTERVAL:?}");

@@ -4,12 +4,14 @@ use rig::driver::Model;
 use rig::error::EncodeError;
 use rig::operation::Whole;
 use rig::wire::{
-    Body, Call, Descriptor, Encoded, Framing, Free, Json, Mode, Operation, Secret, Wire, WireFrame,
+    Body, Call, Descriptor, Encoded, Framing, Free, Json, Mode, Operation, Reader, Secret, Wire,
+    WireFrame,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 /// A batch of questions about one state, answered in one JSON document.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Evaluation;
 
 #[derive(Debug, Clone, Serialize)]
@@ -69,10 +71,6 @@ impl Wire for Jev {
     type Op = Evaluation;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = (EvalResponse, serde_json::Value);
-    // One JSON document in, the reply's end out, the document kept as `raw`.
-    type Decoder<'id> = Json;
-    type Reassembler = rig::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("typesafeai")
@@ -91,8 +89,9 @@ impl Wire for Jev {
             .with_request_id_header(Some("x-typesafe-request-id")))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        Json
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        // One JSON document in, the reply's end out, the document kept as `raw`.
+        Reader::free(Json)
     }
 }
 

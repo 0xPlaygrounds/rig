@@ -13,18 +13,19 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use bevy_time::TimeUpdateStrategy;
+use rig_core::Model;
 use rig_core::catalog::{Catalog, Connector, ModelSpec, Transport};
 use rig_core::effect::EffectId;
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, LazyBody, Method, MultipartForm, Request, Response,
-    StreamingResponse, Uri,
+    self, DynHttpClient, Error, HttpClientExt, Method, Request, RequestBody, Response,
+    ResponseBody, Uri,
 };
-use rig_core::message::{Message as ChatMessage, ToolFunction, ToolName};
+use rig_core::message::{Message as ChatMessage, ToolFunction, ToolName, UserContent};
 use rig_core::operation::Completion;
 use rig_core::providers::registry::{ConnectError, ProviderId};
 use rig_core::serve::ErasedHandler;
 use rig_core::serve::adapters::ModelAdapter;
-use rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_core::wasm_compat::WasmCompatSend;
 use rig_ecs::effects::Handler;
 use rig_ecs::prelude::*;
@@ -110,6 +111,28 @@ pub fn first_agent(world: &mut World) -> Option<Entity> {
     agents.iter(world).next()
 }
 
+/// The text of the last message of the last request `model` got, if it is
+/// the user's.
+pub fn last_user_text(model: &Model<MockScript, MockRuntime>) -> Option<String> {
+    let requests = model.requests();
+    let Some(ChatMessage::User { content }) = requests
+        .last()?
+        .chat_history
+        .last()
+        .map(|message| (**message).clone())
+    else {
+        return None;
+    };
+    let texts: Vec<String> = content
+        .iter()
+        .filter_map(|item| match item {
+            UserContent::Text(text) => Some(text.text.clone()),
+            _ => None,
+        })
+        .collect();
+    Some(texts.join("\n"))
+}
+
 /// Adds `message` to the conversation of `agent`, such as an earlier
 /// exchange a test starts from.
 ///
@@ -151,7 +174,7 @@ pub fn hold_turn_calls(
 }
 
 /// `model` as the catalog's DeepSeek model.
-pub fn connect(model: &MockCompletionModel) -> Option<Connection> {
+pub fn connect(model: &Model<MockScript, MockRuntime>) -> Option<Connection> {
     let spec = Catalog::builtin()
         .resolve("deepseek/deepseek-flash")
         .ok()?
@@ -171,11 +194,11 @@ pub fn connect(model: &MockCompletionModel) -> Option<Connection> {
 /// so a model a test adds itself reaches no network either. A test that
 /// fakes HTTP wraps the connector's client again with its own.
 pub fn scripted_models<'a>(
-    served: impl IntoIterator<Item = (&'a str, &'a MockCompletionModel)>,
+    served: impl IntoIterator<Item = (&'a str, &'a Model<MockScript, MockRuntime>)>,
 ) -> Models {
     let mut connector = Connector::new(Catalog::default());
     connector.wrap_http(|_| DynHttpClient::new(Offline));
-    let mut vendors: HashMap<&str, (ProviderId, Vec<(String, MockCompletionModel)>)> =
+    let mut vendors: HashMap<&str, (ProviderId, Vec<(String, Model<MockScript, MockRuntime>)>)> =
         HashMap::new();
     for (reference, model) in served {
         let Some((vendor, name)) = reference.split_once('/') else {
@@ -194,10 +217,8 @@ pub fn scripted_models<'a>(
         connector.provide(id, move |spec: &ModelSpec, _: &Catalog, _: &Transport| {
             let model = models.iter().find(|(name, _)| *name == spec.id);
             let Some((_, model)) = model else {
-                return Err(ConnectError::Provider(format!(
-                    "{} is not scripted",
-                    spec.id
-                )));
+                let why = format!("{} is not scripted", spec.id);
+                return Err(ConnectError::Provider(why.into()));
             };
             let model = ModelAdapter::<Completion>::new(spec.reference(), model.clone());
             Ok(ErasedHandler::new(model))
@@ -215,7 +236,7 @@ pub struct Offline;
 impl Offline {
     /// The refusal of a request to `uri` with `method`. The query is left
     /// out, as some providers put the key there.
-    fn refuse<T>(method: &Method, uri: &Uri) -> http_client::Result<T> {
+    fn refuse<T>(method: &Method, uri: &Uri) -> Result<T, Error> {
         let host = uri.host().unwrap_or_default();
         let port = uri
             .port_u16()
@@ -228,33 +249,10 @@ impl Offline {
 }
 
 impl HttpClientExt for Offline {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        std::future::ready(Self::refuse(req.method(), req.uri()))
-    }
-
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        std::future::ready(Self::refuse(req.method(), req.uri()))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         std::future::ready(Self::refuse(req.method(), req.uri()))
     }
@@ -402,6 +400,25 @@ pub fn reply(text: &str) -> Vec<MockStreamEvent> {
     ]
 }
 
+/// A model reply that reads the file `path` in call `{id}-read`, then
+/// writes `content` to it in call `id`, as a model replaces a file: `write`
+/// replaces only a file read as it is now.
+pub fn rewrites(id: &str, path: &str, content: &str) -> Vec<MockStreamEvent> {
+    vec![
+        MockStreamEvent::tool_call(
+            format!("{id}-read"),
+            "read",
+            serde_json::json!({ "path": path }),
+        ),
+        MockStreamEvent::tool_call(
+            id,
+            "write",
+            serde_json::json!({ "path": path, "content": content }),
+        ),
+        MockStreamEvent::final_response_with_default_usage(),
+    ]
+}
+
 /// A model reply that calls `tool` with `args` in call `id`.
 pub fn calls(id: &str, tool: &str, args: serde_json::Value) -> Vec<MockStreamEvent> {
     vec![
@@ -487,11 +504,14 @@ fn answer_asks(
 /// The terminal view on `app`, as in a run at the terminal but with no
 /// terminal: its input, key bindings, completion, pickers and questions,
 /// and the transcript it lays out, driven by the keys [`press`] puts in.
-/// Adds the [`TuiPlugin`](rig_tui::TuiPlugin) when the app has none.
+/// Adds the [`TuiPlugins`](rig_tui::TuiPlugins) the app does not have.
 #[cfg(feature = "tui")]
 pub fn tui_view(app: &mut App) -> &mut App {
     if !app.is_plugin_added::<rig_tui::TuiPlugin>() {
-        app.add_plugins(rig_tui::TuiPlugin);
+        app.add_plugins(rig_tui::TuiPlugins);
+    }
+    if !app.is_plugin_added::<rig_tui::status::StatusLinePlugin>() {
+        app.add_plugins(rig_tui::status::StatusLinePlugin);
     }
     rig_tui::add_view(app);
     app
@@ -504,7 +524,7 @@ pub fn press(app: &mut App, keys: &str) {
     use rig_tui::crossterm::event::{Event, KeyEvent};
     use rig_tui::{KeyInput, Keys, PendingInput};
 
-    let parsed: Result<Keys, String> = keys.parse();
+    let parsed = keys.parse::<Keys>();
     assert!(parsed.is_ok(), "{keys}: {parsed:?}");
     let mut events = app.world_mut().resource_mut::<PendingInput>();
     for press in parsed.iter().flat_map(Keys::presses) {

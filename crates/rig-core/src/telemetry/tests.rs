@@ -26,11 +26,14 @@ fn embedding_seam_and_vector_search_record_on_the_span() {
     let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
     tracing::subscriber::with_default(capture.subscriber(), || {
         let model = crate::driver::Model::new(
-            crate::providers::openai::wire::OpenAIConfig::with_key(
-                &crate::providers::openai::wire::OPENAI,
-                "test-key",
-            )
-            .embedding("text-embedding-3-small", Some(2)),
+            crate::providers::openai::wire::Embeddings::new(
+                crate::providers::openai::wire::OpenAIConfig::with_key(
+                    &crate::providers::openai::wire::OPENAI,
+                    "test-key",
+                ),
+                "text-embedding-3-small",
+                Some(2),
+            ),
             crate::test_utils::RecordingHttpClient::new(BODY),
         );
 
@@ -53,10 +56,7 @@ fn embedding_seam_and_vector_search_record_on_the_span() {
                 }],
             )]);
             let index = store.index(model);
-            let request = VectorSearchRequest::builder()
-                .query("hello")
-                .samples(1)
-                .build();
+            let request = VectorSearchRequest::new("hello", 1);
             let hits: Vec<crate::vector_store::VectorSearchResult<String>> =
                 index.top_n(request).await.expect("search succeeds");
             assert_eq!(hits.len(), 1);
@@ -179,7 +179,7 @@ fn near_miss_completion_parent_warns_once_per_callsite() {
     // touches.
     reset_near_miss_warnings();
     tracing::subscriber::with_default(capture.subscriber(), || {
-        // The `warn!` callsite lives in `warn_once_on_completion_parent_verdict`
+        // The `warn!` callsite lives in `warn_once_on_missing_fields`
         // and is shared with every other near-miss test, so its interest may
         // already be cached as `never` from a run under a different
         // subscriber. Same hazard `test_utils::scoped_tracing_subscriber_guard`
@@ -279,7 +279,7 @@ fn user_parts_keep_a_document_text_apart_from_media_sources() {
         VideoMediaType,
     };
 
-    let parts = user_parts(&[
+    let content = [
         UserContent::Document(DocumentContent {
             data: DocumentData::Text("notes".to_owned()),
             media_type: Some(DocumentMediaType::TXT),
@@ -308,7 +308,8 @@ fn user_parts_keep_a_document_text_apart_from_media_sources() {
             data: DocumentSourceKind::Unknown,
             ..Default::default()
         }),
-    ]);
+    ];
+    let parts = user_parts(&content);
 
     assert_eq!(
         serde_json::to_value(&parts).ok(),
@@ -319,5 +320,34 @@ fn user_parts_keep_a_document_text_apart_from_media_sources() {
             {"type": "blob", "mime_type": "audio/mp3", "modality": "audio", "content": "AQID"},
             {"type": "file", "mime_type": "video/mp4", "modality": "video", "file_id": "file-1"},
         ]))
+    );
+}
+
+/// Every canonical completion span declares `gen_ai.tool.definitions`, so
+/// the tools record on a span the builder made, not only on an agent's.
+#[test]
+fn tool_definitions_record_on_a_span_the_builder_made() {
+    let request = crate::completion::CompletionRequest {
+        tools: vec![std::sync::Arc::new(crate::completion::ToolDefinition::new(
+            crate::message::ToolName::new("lookup").expect("a tool name"),
+            "looks things up",
+            json!({ "type": "object" }),
+        ))],
+        ..crate::completion::CompletionRequest::new("q")
+    };
+    let capture = TraceCapture::default();
+    let _isolation = crate::test_utils::scoped_tracing_subscriber_guard_blocking();
+    tracing::subscriber::with_default(capture.subscriber(), || {
+        let span = SpanBuilder::new("prov", "model", GenAiOperation::Chat).build();
+        record_tool_definitions(&span, &request, true);
+    });
+    let recorded = capture
+        .last_span()
+        .and_then(|span| span.text("gen_ai.tool.definitions"));
+    assert!(
+        recorded
+            .as_deref()
+            .is_some_and(|text| text.contains("lookup")),
+        "{recorded:?}"
     );
 }

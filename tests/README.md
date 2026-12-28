@@ -10,7 +10,11 @@ sit beside it) declares one module per suite. A suite's tests are named after
 its module (`kernel_only::...`), so select one with
 `cargo nextest run -p <package> -E 'test(/^<suite>::/)'` or a `cargo test
 --test integration <suite>::` name filter. rig-core's `websocket_off_runtime`
-stays a binary of its own: it asserts the calling thread has no tokio runtime.
+and rig-http's `off_runtime_ownership` each stay in their own binary: they
+assert the calling thread has no Tokio runtime.
+So does `check_allocation`: it installs a counting allocator for its process.
+rig-ecs's `laws` sets up its process's task pools without threads (see
+[the kernel laws](../DEVELOPING.md#the-kernel-laws)).
 Tests that start a nested Cargo build are `#[ignore]`d and run only by their
 `guard-*` check (`cargo xtask verify --check guard-facade-features`).
 
@@ -27,7 +31,15 @@ Provider suites have two owners:
 - The facade's `core` suite (`tests/core/`) contains provider-agnostic core
   behavior tests and the guards that scan the source tree, which need the
   repository root.
-- `test-support/service-tests/integrations.rs` runs the vector-store suites from `tests/integrations/` as the unpublished `rig-service-tests` package. The facade's `integrations` suite (`tests/integration/integrations.rs`) retains the root Bedrock integrations.
+- The scripted live voice servers are `test-support/rig-live-fakes`. After
+  changing one, or when a provider changes, compare them with the real
+  providers, which costs money and which no test run or CI job does by itself. See
+  [the README of `live_calls`](../crates/rig-cassette/tests/live_calls/README.md).
+- The example plugins (`examples/plugins`) are tested as another crate's plugins
+  are: each drives a whole turn on a scripted model, through public API alone. A
+  change they do not compile with breaks plugin authors, so it needs migration
+  notes.
+- `test-support/service-tests/integrations.rs` runs the vector-store suites from `tests/integrations/` as the unpublished `rig-service-tests` package. The `service-tests` check runs it beside the vector-store crates' own unit tests; the main `tests` run compiles no store. The facade's `integrations` suite (`tests/integration/integrations.rs`) retains the root Bedrock integrations.
 
 Cassette suites require a checkout of this repository: `rig-cassette` excludes
 its fixtures and integration tests from the published package. The unpublished
@@ -117,7 +129,7 @@ existing assertion style.
 
 ### Core feature isolation
 
-The core crate's dev-dependency on itself enables `test-utils`, `websocket`,
+The core crate's dev-dependency on itself enables `test-utils`, `reqwest`
 and its default features. Consequently, a core unit-test run with
 `--no-default-features` does not prove those features are absent. For an actual
 feature-disabled library check, select core alone without test targets:
@@ -189,6 +201,83 @@ The recorder refuses to write a fixture, and panics, in two cases:
 - An OpenAI or xAI Responses request stored a response the same session never
   deleted. Send `store: false` unless the cell is a chain that deletes its
   own state.
+
+#### Link cells
+
+A cell that holds a two-way session (a WebSocket) records the connection as a
+link: the dial is the interaction, and its reply holds the tape of every
+message both ways (`crates/rig-cassette/README.md`, "Links"). Its wrapper
+takes the provider's `LinkRules`, hands the body the cassette's links, and
+runs the body inside `links.drive(..)`, as `with_openai_links_cassette` does.
+The body opens its sessions on the links, which are their websocket backend
+and their clock, keeps every session and wait in its one future, and makes no HTTP call.
+Record one like any fixture:
+
+```bash
+cargo xtask cassette record openai/responses_websocket/two_turns_and_an_orderly_close.yaml
+```
+
+A recording that changed or names a fixture holding a link is accepted only
+after its test replayed once with every `*_API_KEY` removed, whether or not
+the fixture's bytes changed. The engine writes a link fixture for that runner
+only: `RIG_PROVIDER_TEST_MODE=record` by hand refuses it. The recorder
+refuses a message its rules do not keep, so a provider's new event kind costs
+a refused recording and a new line in the rules. A failed or refused pass
+that dialled a link keeps no exchange under the attempt root, only each
+entry's number, direction and kind and which of the engine's checks refused
+one. The record command keeps the test's own output in its log, so a link
+cell's assertions name the step that failed and print no error text, id or
+answer. A wrapper is listed in `PROVIDER_CASSETTE_SUITES`, or its fixture is
+an orphan, and its name contains `cassette`, or `cargo xtask cassette record`
+does not find the fixture's test.
+
+A voice cell is a link cell whose messages hold audio. Its rules list each
+audio field as `Kind::Media` in a `Layout::Fields`, so the tape holds the
+field's length and whether it is silence, and no audio; a long
+base64 string no layout declared refuses the recording. Its microphone is a
+clip from `crates/rig-cassette/fixtures/clips`, made from text by the recipe
+in that folder's `README.md` and listed in `clips.toml`; never record a
+person. `voice::two_turns_a_cut_and_a_tool` (`tests/common/voice.rs`) is the
+shared scenario: one driver for any `rig::live::LiveMachine<Link = LiveSocket>` machine. Record one
+as any link cell, with the provider's key in the environment:
+
+```bash
+cargo xtask cassette record openai/realtime_websocket/two_voice_turns_a_cut_and_a_tool_call.yaml
+```
+
+Then review the fixture as "Cassette Safety" asks. The microphone is paced by the link clock while events arrive on their
+own, so a send the session makes because of an event can fall on the other
+side of a microphone frame on replay than it did while recording. Such a
+fixture fails its replay every time, and is recorded again: with
+`LinkFault::Mismatch` or `LinkFault::Unexpected` where the send met another entry, with
+`LinkFault::Early` where it met its own entry before the event that entry needs was
+read, and with the driver's deadline or `LinkFault::Stalled` where an event waits
+for a send the session never makes. The same failures on a fixture that
+replayed before mean the session changed, not the tape: each wrapper's cell
+has a test that makes a session wrong on purpose and expects them.
+
+A cell on a peer connection records three links in one cassette: the data
+channel and each track, dialled with `peer::dial` (`tests/common/peer.rs`).
+The channel's dial is the request line of the offer exchange; a track's is a
+`GET` of that path with `track=up` or `track=down`. While recording,
+`peer::Peers` makes the real connection and runs the exchange outside the
+cassette, so the offer, the answer and their ICE and DTLS credentials never
+reach the recorder: only the id the answer came with does, as a reply
+header. A fixture that holds an ICE credential, a certificate fingerprint,
+a media key or an address of a session description is refused. A track's frames cross as runs of up to
+five, their audio a media field, and a run read from a track is all silence
+or holds none, so that a machine which tells replies apart by silence hears
+in replay what it heard live. Replay makes no connection.
+`voice::two_turns_a_cut_and_a_tool_on_a_call` is the scenario, and takes a
+session on a socket attached to the call. A replay does not reproduce when a
+frame arrived or which were lost: a cell asserts that audio was placed only
+in a reply that had begun and not ended, and none after its cut. The rules
+of the channel and of an attached socket declare the wire's causes and
+needs, pinned per tape; nothing orders two tapes but the clock.
+
+```bash
+cargo xtask cassette record openai/realtime_webrtc/two_voice_turns_a_cut_and_a_tool_call.yaml
+```
 
 Fixtures older than the stored-state rule are listed in
 `crates/rig-cassette/tests/common/stored_state_grandfathered.txt`. When you
@@ -424,7 +513,12 @@ re-recorded. Still review every cassette diff for:
 - no API keys, bearer tokens, cookies, or provider account identifiers;
 - expected request paths, methods, and bodies;
 - expected provider responses for the scenario;
-- no unrelated cassette churn.
+- no unrelated cassette churn;
+- in a link fixture, no credential in the dial: its headers, its query and
+  any subprotocol;
+- in a link fixture, the events are the scenario's, and each direction ends
+  with a close;
+- a link fixture's size, which the safety test caps at 262,144 bytes.
 
 ### History survival and portability
 
@@ -571,8 +665,8 @@ with caching off as the baseline.
   the smallest per-call share from the first read on, cache accuracy (reads over cacheable
   tokens, where a call's cacheable tokens are its conversation's previous prompt), where the
   reads fell short of that, writes over prompt tokens, input dollars with and without caching
-  through `rig_core::completion::CacheCost` at the provider's rates, and the same for the first
-  30 turns alone, to set beside the baseline.
+  through `rig_test_support::cache_cost::CacheCost` at the provider's rates, and the same for
+  the first 30 turns alone, to set beside the baseline.
 - The checks `check` runs on every run: rig's `Usage` matches the wire on every call (input,
   cached reads, cache writes, output and total); the input saving, counting every write, read
   and stored token-hour, is at least the run's floor; from each conversation's first read on,

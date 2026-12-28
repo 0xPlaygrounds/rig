@@ -18,17 +18,17 @@
 //! after.
 
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write as _};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{
     Child, ChildStderr, ChildStdin, ChildStdout, Command, ExitStatus, Output, Stdio,
 };
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -96,6 +96,14 @@ impl Launcher {
     /// A detached command that runs `program` under this launcher's policy;
     /// add the program's arguments to it.
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {
+        let mut command = self.command_in(program, self.cwd.as_deref());
+        detach(&mut command);
+        command
+    }
+
+    /// Apply the launcher policy with a workspace-selected directory.
+    /// The process owner detaches the command when it spawns it.
+    fn command_in(&self, program: impl AsRef<OsStr>, dir: Option<&Path>) -> Command {
         let mut command = match self.prefix.split_first() {
             Some((wrapper, arguments)) => {
                 let mut command = Command::new(wrapper);
@@ -104,14 +112,13 @@ impl Launcher {
             }
             None => Command::new(program),
         };
-        if let Some(dir) = &self.cwd {
+        if let Some(dir) = dir {
             command.current_dir(dir);
         }
         for name in &self.unset_env {
             command.env_remove(name);
         }
         command.envs(self.env.iter().map(|(name, value)| (name, value)));
-        detach(&mut command);
         command
     }
 
@@ -138,21 +145,20 @@ impl Launcher {
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         how: Spawn,
     ) -> io::Result<Process> {
-        self.spawn_holding(program, args, how, false)
+        self.spawn_in(self.cwd.as_deref(), program, args, how, false)
     }
 
-    /// [`spawn`](Self::spawn), and with `hold` and no input, a stdin that
-    /// stays open, with nothing written to it, until the process is
-    /// stopped or dropped: so a transport's end on the other machine sees
-    /// it close when this end goes, however it goes.
-    pub(crate) fn spawn_holding(
+    /// [`spawn`](Self::spawn) in `dir` instead of the launcher's directory.
+    /// A transport with `hold` keeps an empty stdin open until stopped.
+    pub(crate) fn spawn_in(
         &self,
+        dir: Option<&Path>,
         program: impl AsRef<OsStr>,
         args: impl IntoIterator<Item = impl AsRef<OsStr>>,
         how: Spawn,
         hold: bool,
     ) -> io::Result<Process> {
-        let mut command = self.command(program);
+        let mut command = self.command_in(program, dir);
         command.args(args);
         Process::start_holding(command, how, hold)
     }
@@ -200,8 +206,6 @@ impl OutputLine {
     }
 }
 
-type Tag = fn(Vec<u8>) -> OutputLine;
-
 /// How often a waiting [`Process`] is checked.
 const POLL: Duration = Duration::from_millis(10);
 
@@ -216,6 +220,12 @@ pub const STOP_GRACE: Duration = Duration::from_secs(2);
 
 /// The longest piece of a line [`forward`] hands over at once.
 const MAX_PIECE: usize = 64 * 1024;
+
+fn remaining(deadline: Option<Instant>) -> Duration {
+    deadline.map_or(Duration::MAX, |end| {
+        end.saturating_duration_since(Instant::now())
+    })
+}
 
 impl Process {
     /// Starts `command` as the agent's own: in a session and process group
@@ -248,51 +258,43 @@ impl Process {
     /// stays open, with nothing written to it, until the process is
     /// stopped or dropped: so a transport's end on the other machine sees
     /// it close when this end goes, however it goes.
-    pub(crate) fn start_holding(mut command: Command, how: Spawn, hold: bool) -> io::Result<Self> {
-        command.stdin(match how.stdin {
-            Some(_) => Stdio::piped(),
-            None if hold => Stdio::piped(),
-            None => Stdio::null(),
+    fn start_holding(mut command: Command, how: Spawn, hold: bool) -> io::Result<Self> {
+        command.stdin(if hold || how.stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
         });
-        let mut pipes: Vec<(Box<dyn Read + Send>, Tag)> = Vec::new();
-        if how.merge_stderr {
-            // One pipe for both keeps their order.
+        let merged = if how.merge_stderr {
             let (reader, writer) = io::pipe()?;
             command.stdout(writer.try_clone()?).stderr(writer);
-            pipes.push((Box::new(reader), OutputLine::Out));
+            Some(reader)
         } else {
             command.stdout(Stdio::piped()).stderr(Stdio::piped());
-        }
-        // From here on, an error drops the process, which kills it.
-        let grace = how.grace.map_or(STOP_GRACE, |grace| grace.max(STOP_GRACE));
-        let (mut process, sender) = Self::owned(command, grace)?;
-        let (stdout, stderr) = (process.child.stdout.take(), process.child.stderr.take());
-        #[cfg(unix)]
-        let (stdout, stderr) = match (stdout, stderr) {
-            (Some(stdout), Some(stderr)) => {
-                let sender = sender.clone();
-                thread::Builder::new()
-                    .name("rig-process-output".to_owned())
-                    .spawn(reading(process.reading.clone(), move || {
-                        forward_both(stdout, stderr, &sender);
-                    }))?;
-                (None, None)
-            }
-            apart => apart,
+            None
         };
-        if let Some(stdout) = stdout {
-            pipes.push((Box::new(stdout), OutputLine::Out));
-        }
-        if let Some(stderr) = stderr {
-            pipes.push((Box::new(stderr), OutputLine::Err));
-        }
-        for (pipe, tag) in pipes {
-            let sender = sender.clone();
-            thread::Builder::new()
-                .name("rig-process-output".to_owned())
-                .spawn(reading(process.reading.clone(), move || {
-                    forward(pipe, tag, &sender)
-                }))?;
+        // From here on, an error drops the process, which kills it.
+        let grace = how.grace.unwrap_or_default().max(STOP_GRACE);
+        let (mut process, sender) = Self::owned(command, grace)?;
+        if let Some(pipe) = merged {
+            read_output(move || forward(pipe, OutputLine::Out, &sender))?;
+        } else {
+            let pipes = (process.take_stdout(), process.take_stderr());
+            #[cfg(unix)]
+            let pipes = match pipes {
+                (Some(out), Some(err)) => {
+                    let lines = sender.clone();
+                    read_output(move || forward_both(out, err, &lines))?;
+                    (None, None)
+                }
+                apart => apart,
+            };
+            if let Some(pipe) = pipes.0 {
+                let lines = sender.clone();
+                read_output(move || forward(pipe, OutputLine::Out, &lines))?;
+            }
+            if let Some(pipe) = pipes.1 {
+                read_output(move || forward(pipe, OutputLine::Err, &sender))?;
+            }
         }
         if let Some(bytes) = how.stdin
             && let Some(mut stdin) = process.child.stdin.take()
@@ -318,33 +320,38 @@ impl Process {
 /// process writes again or exits; its next write then finds the receiver
 /// gone, the read end is dropped, and the process gets `EPIPE` or
 /// `SIGPIPE`, as after any closed pipe.
-fn forward(mut pipe: impl Read, tag: Tag, lines: &Sender<OutputLine>) {
+fn forward(mut pipe: impl Read, tag: fn(Vec<u8>) -> OutputLine, lines: &Sender<OutputLine>) {
     let mut pending = Vec::new();
+    while matches!(read_piece(&mut pipe, &mut pending, tag, lines), Ok(true)) {}
+}
+
+/// One read, keeping an unfinished line until EOF or a read error.
+/// `false` closes this pipe; a send error stops the whole reader.
+fn read_piece(
+    pipe: &mut dyn Read,
+    pending: &mut Vec<u8>,
+    tag: fn(Vec<u8>) -> OutputLine,
+    lines: &Sender<OutputLine>,
+) -> Result<bool, std::sync::mpsc::SendError<OutputLine>> {
     let mut buffer = [0; 8192];
-    loop {
-        let read = match pipe.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(read) => read,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                lines.send(tag(lost(pending, &error))).ok();
-                return;
+    match pipe.read(&mut buffer) {
+        Ok(0) if pending.is_empty() => return Ok(false),
+        Ok(0) => lines.send(tag(std::mem::take(pending)))?,
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(true),
+        Err(error) => lines.send(tag(lost(std::mem::take(pending), &error)))?,
+        Ok(read) => {
+            pending.extend_from_slice(buffer.get(..read).unwrap_or_default());
+            let mut start = 0;
+            while let Some(end) = pending.get(start..).and_then(piece_end) {
+                let piece = pending.get(start..start + end).unwrap_or_default();
+                lines.send(tag(piece.to_vec()))?;
+                start += end;
             }
-        };
-        pending.extend_from_slice(buffer.get(..read).unwrap_or_default());
-        let mut start = 0;
-        while let Some(end) = pending.get(start..).and_then(piece_end) {
-            let piece = pending.get(start..start + end).unwrap_or_default();
-            if lines.send(tag(piece.to_vec())).is_err() {
-                return;
-            }
-            start += end;
+            pending.drain(..start);
+            return Ok(true);
         }
-        pending.drain(..start);
     }
-    if !pending.is_empty() {
-        lines.send(tag(pending)).ok();
-    }
+    Ok(false)
 }
 
 /// Reads a process's stdout and stderr on one thread, whichever has data
@@ -353,30 +360,19 @@ fn forward(mut pipe: impl Read, tag: Tag, lines: &Sender<OutputLine>) {
 /// written in, as far as one reader can tell, and a line one writes in
 /// pieces is never split by the other's.
 #[cfg(unix)]
-fn forward_both(
-    stdout: std::process::ChildStdout,
-    stderr: std::process::ChildStderr,
-    lines: &Sender<OutputLine>,
-) {
+fn forward_both(mut stdout: ChildStdout, mut stderr: ChildStderr, lines: &Sender<OutputLine>) {
     use std::os::fd::AsRawFd;
 
-    let fds = [stdout.as_raw_fd(), stderr.as_raw_fd()];
-    let mut pipes: [(Box<dyn Read>, Tag, Vec<u8>, bool); 2] = [
-        (Box::new(stdout), OutputLine::Out, Vec::new(), true),
-        (Box::new(stderr), OutputLine::Err, Vec::new(), true),
+    let mut polled = [stdout.as_raw_fd(), stderr.as_raw_fd()].map(|fd| libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    });
+    let mut pipes: [(&mut dyn Read, fn(Vec<u8>) -> OutputLine, Vec<u8>); 2] = [
+        (&mut stdout, OutputLine::Out, Vec::new()),
+        (&mut stderr, OutputLine::Err, Vec::new()),
     ];
-    let mut buffer = [0; 8192];
-    while pipes.iter().any(|(.., open)| *open) {
-        let mut polled = fds.map(|fd| libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        });
-        for (poll, (.., open)) in polled.iter_mut().zip(&pipes) {
-            if !*open {
-                poll.fd = -1;
-            }
-        }
+    while polled.iter().any(|poll| poll.fd >= 0) {
         // SAFETY: `polled` is an array of two initialized `pollfd`s that
         // outlives the call, and its length is passed with it.
         let ready = unsafe { libc::poll(polled.as_mut_ptr(), 2, -1) };
@@ -385,40 +381,21 @@ fn forward_both(
             if error.kind() == io::ErrorKind::Interrupted {
                 continue;
             }
-            for (_, tag, pending, _) in pipes.iter_mut().filter(|(.., open)| *open) {
-                lines.send(tag(lost(std::mem::take(pending), &error))).ok();
+            for (poll, (_, tag, pending)) in polled.iter().zip(pipes) {
+                if poll.fd >= 0 {
+                    lines.send(tag(lost(pending, &error))).ok();
+                }
             }
             return;
         }
-        for (poll, (pipe, tag, pending, open)) in polled.iter().zip(&mut pipes) {
-            if !*open || poll.revents == 0 {
-                continue;
-            }
-            let ended = match pipe.read(&mut buffer) {
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Ok(0) => Some(std::mem::take(pending)),
-                Err(error) => Some(lost(std::mem::take(pending), &error)),
-                Ok(read) => {
-                    pending.extend_from_slice(buffer.get(..read).unwrap_or_default());
-                    None
+        for (poll, (pipe, tag, pending)) in polled.iter_mut().zip(&mut pipes) {
+            if poll.revents != 0 {
+                match read_piece(*pipe, pending, *tag, lines) {
+                    Ok(true) => {}
+                    Ok(false) => poll.fd = -1,
+                    Err(_) => return,
                 }
-            };
-            if let Some(rest) = ended {
-                *open = false;
-                if !rest.is_empty() && lines.send(tag(rest)).is_err() {
-                    return;
-                }
-                continue;
             }
-            let mut start = 0;
-            while let Some(end) = pending.get(start..).and_then(piece_end) {
-                let piece = pending.get(start..start + end).unwrap_or_default();
-                if lines.send(tag(piece.to_vec())).is_err() {
-                    return;
-                }
-                start += end;
-            }
-            pending.drain(..start);
         }
     }
 }
@@ -437,7 +414,7 @@ fn lost(mut pending: Vec<u8>, error: &io::Error) -> Vec<u8> {
 /// Where the first piece of `bytes` ends: after its first `\n`, else after
 /// [`MAX_PIECE`] bytes, not inside a character; `None` while it is shorter.
 fn piece_end(bytes: &[u8]) -> Option<usize> {
-    if let Some(at) = bytes.iter().position(|&byte| byte == b'\n') {
+    if let Some(at) = memchr::memchr(b'\n', bytes) {
         return Some(at + 1);
     }
     let head = bytes.get(..MAX_PIECE)?;
@@ -449,13 +426,11 @@ fn piece_end(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-/// `read`, counted in `reading` while it runs.
-fn reading(reading: Arc<AtomicUsize>, read: impl FnOnce()) -> impl FnOnce() {
-    reading.fetch_add(1, Ordering::SeqCst);
-    move || {
-        read();
-        reading.fetch_sub(1, Ordering::SeqCst);
-    }
+fn read_output(read: impl FnOnce() + Send + 'static) -> io::Result<()> {
+    thread::Builder::new()
+        .name("rig-process-output".to_owned())
+        .spawn(read)?;
+    Ok(())
 }
 
 /// A process [`Process::start`] started, the leader of a process group of
@@ -466,13 +441,11 @@ pub struct Process {
     group: Group,
     /// The machine it is the local end of a transport to, if it is one.
     remote: Option<String>,
-    /// Whether it was [handed over](Self::release).
-    released: bool,
     /// How long a stop gives it to end before it is killed.
     grace: Duration,
-    /// How many threads still read its pipes: none once every process
-    /// holding them closed them.
-    reading: Arc<AtomicUsize>,
+    /// Only readers own senders. Once gone, all queued output can be drained
+    /// without a deadline, even if the sink itself takes longer than the grace.
+    reading: Weak<Sender<OutputLine>>,
 }
 
 impl Process {
@@ -492,7 +465,7 @@ impl Process {
     /// gives it, and adds it to the current scope, all while the scope
     /// cannot stop, so no process is ever outside both; also the sender of
     /// its lines.
-    fn owned(mut command: Command, grace: Duration) -> io::Result<(Self, Sender<OutputLine>)> {
+    fn owned(mut command: Command, grace: Duration) -> io::Result<(Self, Arc<Sender<OutputLine>>)> {
         detach(&mut command);
         let scope = Scope::current();
         let mut calls = scope.as_ref().map(Scope::calls);
@@ -509,21 +482,21 @@ impl Process {
         // reading never ends.
         drop(command);
         let child = spawned?;
-        list(child.id(), grace);
-        let group = Group(Arc::new(AtomicU32::new(child.id())));
+        let Key(id, generation) = ledger().list(child.id(), grace);
+        let group = Group(Arc::new(AtomicU32::new(id)), generation);
         if let Some(calls) = &mut calls {
             calls.groups.retain(Group::running);
             calls.groups.push(group.clone());
         }
         let (sender, lines) = channel();
+        let sender = Arc::new(sender);
         let process = Self {
             child,
             lines,
             group,
             remote: None,
-            released: false,
             grace,
-            reading: Arc::default(),
+            reading: Arc::downgrade(&sender),
         };
         Ok((process, sender))
     }
@@ -531,6 +504,11 @@ impl Process {
     /// The process's id, which is also its group's.
     pub fn id(&self) -> u32 {
         self.child.id()
+    }
+
+    /// What the ledger lists its group under.
+    fn key(&self) -> Key {
+        Key(self.child.id(), self.group.1)
     }
 
     /// Its stdin, for a process [started with its own
@@ -556,9 +534,8 @@ impl Process {
     /// URL opener that may wait for the browser it starts. It can still be
     /// waited for, which reaps it.
     pub fn release(&mut self) {
-        self.released = true;
         self.group.0.store(0, Ordering::SeqCst);
-        unlist(self.child.id());
+        unlist(self.key());
     }
 
     /// The same process, marked as the local end of a transport that runs
@@ -594,9 +571,7 @@ impl Process {
         if !matches!(status, Ok(None)) && self.group.running() {
             // Reaped, or about to be: its id may be reused.
             self.group.0.store(0, Ordering::SeqCst);
-            if !self.released {
-                reaped(self.child.id(), false);
-            }
+            reaped(self.key(), false);
         }
         status
     }
@@ -614,9 +589,7 @@ impl Process {
             if let Some(status) = self.try_wait()? {
                 return Ok(Some(status));
             }
-            let left = deadline.map_or(POLL, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
+            let left = remaining(deadline);
             if left.is_zero() {
                 return Ok(None);
             }
@@ -646,43 +619,34 @@ impl Process {
     /// ```
     pub fn output(mut self, timeout: Option<Duration>) -> io::Result<Output> {
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        let timed_out = || {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "the process ran past its timeout and was killed",
-            )
-        };
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        // Every byte, to the pipes' end, as `wait_with_output` reads.
+        // Unlike `run`, wait for every writer to close its pipe.
         loop {
-            let left = deadline.map_or(POLL, |deadline| {
-                deadline.saturating_duration_since(Instant::now())
-            });
+            let left = remaining(deadline);
             if left.is_zero() {
-                self.stop(self.grace).ok();
-                return Err(timed_out());
+                break;
             }
             match self.lines.recv_timeout(left.min(POLL)) {
                 Ok(OutputLine::Out(bytes)) => stdout.extend(bytes),
                 Ok(OutputLine::Err(bytes)) => stderr.extend(bytes),
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    if let Some(status) = self.wait_for(remaining(deadline))? {
+                        return Ok(Output {
+                            status,
+                            stdout,
+                            stderr,
+                        });
+                    }
+                    break;
+                }
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
-        let left = deadline.map_or(Duration::MAX, |deadline| {
-            deadline.saturating_duration_since(Instant::now())
-        });
-        match self.wait_for(left)? {
-            Some(status) => Ok(Output {
-                status,
-                stdout,
-                stderr,
-            }),
-            None => {
-                self.stop(self.grace).ok();
-                Err(timed_out())
-            }
-        }
+        self.stop(self.grace).ok();
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "the process ran past its timeout and was killed",
+        ))
     }
 
     /// Waits for it to end, at most until `deadline` (`None` waits as long
@@ -694,7 +658,8 @@ impl Process {
     /// it exited. A process that exited in time has all it printed before
     /// taken, however long `sink` takes. After an exit, something it left
     /// running that still holds its output gets a moment (100 ms) to
-    /// finish, then the rest of its group is killed, as it is when `sink`
+    /// finish, then the rest of its group is killed (which ends the wait as
+    /// [`Ended::EndedJobs`]), as it is when `sink`
     /// stops taking output then (which ends the wait as [`Ended::Stopped`]); past the deadline or
     /// stopped while it runs, the group is [stopped](Self::stop) with its
     /// grace ([`Spawn::grace`]). Output that came before a kill is still
@@ -726,41 +691,43 @@ impl Process {
                 }
             }
         };
-        if !matches!(ended, Ended::Exited(_)) {
+        let Ended::Exited(status) = ended else {
             self.stop(self.grace).ok();
-            self.read_rest(&mut drop);
+            self.read_rest(&mut sink, &mut false);
             return Ok(ended);
-        }
+        };
         // It exited in time: what it printed before is taken, however long
         // the sink takes.
-        let more = Cell::new(more);
-        let mut take = |line| {
-            if more.get() {
-                more.set(sink(line));
-            }
-        };
-        if !self.read_rest(&mut take) || !more.get() {
+        let held = !self.read_rest(&mut sink, &mut more);
+        // Only a job still in its group is ended by the kill.
+        let left = held && has_members(self.child.id());
+        if held || !more {
             self.kill().ok();
-            self.read_rest(&mut take);
+            self.read_rest(&mut sink, &mut more);
         }
-        Ok(if more.get() { ended } else { Ended::Stopped })
+        Ok(match (more, left) {
+            (false, _) => Ended::Stopped,
+            (true, true) => Ended::EndedJobs(status),
+            (true, false) => ended,
+        })
     }
 
     /// Hands its output to `take` until the pipes' end: all of it once
     /// every process holding them closed them within [`PIPE_GRACE`],
     /// however long `take` takes; else what came within that moment, while
-    /// something still writes. Whether the end came.
-    fn read_rest(&self, take: &mut impl FnMut(OutputLine)) -> bool {
+    /// something still writes. Once `more` is false, drain without delivery.
+    /// Returns whether the end came.
+    fn read_rest(&self, take: &mut impl FnMut(OutputLine) -> bool, more: &mut bool) -> bool {
         let end = Instant::now() + PIPE_GRACE;
         loop {
-            let open = self.reading.load(Ordering::SeqCst) > 0;
+            let open = self.reading.strong_count() > 0;
             let left = end.saturating_duration_since(Instant::now());
             if open && left.is_zero() {
                 return false;
             }
             let wait = if open { left.min(POLL) } else { PIPE_GRACE };
             match self.lines.recv_timeout(wait) {
-                Ok(line) => take(line),
+                Ok(line) => *more = *more && take(line),
                 Err(RecvTimeoutError::Disconnected) => return true,
                 Err(RecvTimeoutError::Timeout) if open => {}
                 Err(RecvTimeoutError::Timeout) => return false,
@@ -786,24 +753,18 @@ impl Process {
 
     /// Kills its group (`SIGKILL`), also what is left of it after the
     /// process itself ended while the ledger still lists it, and says how
-    /// the process ended. A group taken off the list is empty, and its id
-    /// may name another group, so it is left alone.
+    /// the process ended. A group taken off the list is empty, killed or
+    /// handed over, and its id may name another group, so it is left alone.
     pub fn kill(&mut self) -> io::Result<ExitStatus> {
-        #[cfg(unix)]
-        let running = self.group.running();
         self.group.0.store(0, Ordering::SeqCst);
         #[cfg(unix)]
-        if running || ledger().listed.contains(&self.child.id()) {
-            kill_group_of(self.child.id());
-        }
+        signal_listed(&[self.key()], Signal::Kill);
         #[cfg(not(unix))]
         if self.child.try_wait()?.is_none() {
             self.child.kill()?;
         }
         // Off the ledger before the reap frees its id.
-        if !self.released {
-            reaped(self.child.id(), true);
-        }
+        reaped(self.key(), true);
         self.child.wait()
     }
 }
@@ -813,6 +774,9 @@ impl Process {
 pub enum Ended {
     /// It exited.
     Exited(ExitStatus),
+    /// It exited, and a job it left running in its group still held its
+    /// output, so that job was killed.
+    EndedJobs(ExitStatus),
     /// It ran past the deadline, and its group was stopped.
     TimedOut,
     /// The sink stopped the wait, and its group was stopped.
@@ -821,7 +785,7 @@ pub enum Ended {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if self.group.0.load(Ordering::SeqCst) != 0 {
+        if self.group.running() {
             self.kill().ok();
         }
     }
@@ -830,7 +794,12 @@ impl Drop for Process {
 /// A [`Process`]'s group, to stop from another thread. It acts only while
 /// the process runs: once it was reaped, its id may name another process.
 #[derive(Clone, Debug)]
-pub struct Group(Arc<AtomicU32>);
+pub struct Group(Arc<AtomicU32>, u64);
+
+/// A group's id and the generation the ledger listed it under: the id of
+/// a group taken off the list may name another, the pair never does.
+#[derive(Clone, Copy)]
+struct Key(u32, u64);
 
 impl Group {
     /// Kills the group (`SIGKILL`); elsewhere than unix, nothing.
@@ -846,22 +815,19 @@ impl Group {
     /// Whether its process still runs, unreaped: once it does not, the
     /// group is no longer this handle's to signal.
     pub fn running(&self) -> bool {
-        self.leader().is_some()
+        self.key().is_some()
     }
 
-    /// The id of its process, while it runs.
-    fn leader(&self) -> Option<u32> {
-        Some(self.0.load(Ordering::SeqCst)).filter(|&id| id != 0)
+    /// What the ledger lists it under, while its process runs.
+    fn key(&self) -> Option<Key> {
+        let id = self.0.load(Ordering::SeqCst);
+        (id != 0).then_some(Key(id, self.1))
     }
 
     fn signal(&self, signal: Signal) {
-        let leader = self.0.load(Ordering::SeqCst);
-        #[cfg(unix)]
-        if leader != 0 {
-            signal_group(leader, signal);
+        if let Some(key) = self.key() {
+            signal_listed(&[key], signal);
         }
-        #[cfg(not(unix))]
-        let _ = (leader, signal);
     }
 }
 
@@ -876,23 +842,19 @@ pub struct KillOnDrop(pub Group);
 
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
-        stop_groups(self.0.leader().into_iter().collect());
+        stop_groups(self.0.key().into_iter().collect());
     }
 }
 
 /// Asks each of the groups `ids` to stop (`SIGTERM`) and kills those still
 /// listed once the longest grace of theirs passed: so one whose leader
 /// ended on the request while a member ignores it is killed all the same.
-fn stop_groups(ids: Vec<u32>) {
+fn stop_groups(ids: Vec<Key>) {
     if ids.is_empty() {
         return;
     }
     signal_listed(&ids, Signal::Terminate);
-    let grace = {
-        let mut ledger = ledger();
-        ledger.stopping.extend(&ids);
-        ledger.grace(&ids)
-    };
+    let grace = ledger().mark_stopping(&ids, true);
     let later = ids.clone();
     let spawned = thread::Builder::new()
         .name("rig-process-stop".to_owned())
@@ -907,23 +869,32 @@ fn stop_groups(ids: Vec<u32>) {
 
 /// Kills the groups `ids` asked to stop, while listed, and forgets that
 /// they were.
-fn killed(ids: &[u32]) {
+fn killed(ids: &[Key]) {
     signal_listed(ids, Signal::Kill);
-    let mut ledger = ledger();
-    for id in ids {
-        ledger.stopping.remove(id);
-    }
+    ledger().mark_stopping(ids, false);
 }
 
 /// Sends `signal` to each of the groups `ids` the ledger still lists: one
 /// it took off is empty or killed, and its id may name another group.
-fn signal_listed(ids: &[u32], signal: Signal) {
-    let ledger = ledger();
-    for id in ids.iter().filter(|id| ledger.listed.contains(id)) {
+fn signal_listed(ids: &[Key], signal: Signal) {
+    send_listed(&mut ledger(), ids, signal, |id, sig| {
         #[cfg(unix)]
-        signal_group(*id, signal);
+        signal_group(id, sig);
         #[cfg(not(unix))]
-        let _ = (id, signal);
+        let _ = (id, sig);
+    });
+}
+
+fn send_listed(
+    ledger: &mut Ledger,
+    ids: &[Key],
+    signal: Signal,
+    mut send: impl FnMut(u32, Signal),
+) {
+    for &key in ids {
+        if ledger.get(key).is_some() {
+            send(key.0, signal);
+        }
     }
 }
 
@@ -995,7 +966,7 @@ impl Scope {
         calls.stopped = true;
         let groups = std::mem::take(&mut calls.groups);
         drop(calls);
-        stop_groups(groups.iter().filter_map(Group::leader).collect());
+        stop_groups(groups.iter().filter_map(Group::key).collect());
     }
 
     fn calls(&self) -> MutexGuard<'_, Calls> {
@@ -1011,27 +982,31 @@ pub const LEDGER_VARIABLE: &str = "RIG_PROCESS_LEDGER";
 const SWEEP: Duration = Duration::from_secs(1);
 
 /// The groups the agent owns. A group is listed from its start until it is
-/// killed or found empty; `left` holds the listed ones whose leader exited
-/// with members still in them, checked every [`SWEEP`].
+/// killed or found empty.
 struct Ledger {
-    /// The file [`record_groups`] mirrors `listed` in.
+    /// The file [`record_groups`] mirrors the listed groups in.
     path: Option<PathBuf>,
-    listed: BTreeSet<u32>,
-    left: BTreeSet<u32>,
-    /// Groups asked to stop and killed after their grace if they still
-    /// run ([`stop_groups`]).
-    stopping: BTreeSet<u32>,
-    /// The grace of each listed group ([`Spawn::grace`]).
-    graces: BTreeMap<u32, Duration>,
+    groups: BTreeMap<u32, Listed>,
+    /// How many groups were listed so far.
+    listed: u64,
     sweeping: bool,
+}
+
+/// A listed group: its grace ([`Spawn::grace`]), its generation, whether
+/// its leader exited with members still in it, which is checked every
+/// [`SWEEP`], and whether it was asked to stop, to be killed after its
+/// grace ([`stop_groups`]).
+struct Listed {
+    grace: Duration,
+    generation: u64,
+    left: bool,
+    stopping: bool,
 }
 
 static LEDGER: Mutex<Ledger> = Mutex::new(Ledger {
     path: None,
-    listed: BTreeSet::new(),
-    left: BTreeSet::new(),
-    stopping: BTreeSet::new(),
-    graces: BTreeMap::new(),
+    groups: BTreeMap::new(),
+    listed: 0,
     sweeping: false,
 });
 
@@ -1040,10 +1015,51 @@ fn ledger() -> MutexGuard<'static, Ledger> {
 }
 
 impl Ledger {
-    /// The longest grace of the groups `ids`, at least [`STOP_GRACE`].
-    fn grace(&self, ids: &[u32]) -> Duration {
-        let graces = ids.iter().filter_map(|id| self.graces.get(id)).copied();
-        graces.fold(STOP_GRACE, Duration::max)
+    /// The group listed under `key`: none once it was taken off, also
+    /// while its id lists a later group.
+    fn get(&mut self, Key(id, generation): Key) -> Option<&mut Listed> {
+        let group = self.groups.get_mut(&id)?;
+        (group.generation == generation).then_some(group)
+    }
+
+    /// Lists the group `id` under a generation of its own, with the
+    /// `grace` a stop gives it, in place of a group its id named before.
+    fn list(&mut self, id: u32, grace: Duration) -> Key {
+        if self.insert(id, grace, false) {
+            self.write();
+        }
+        Key(id, self.listed)
+    }
+
+    /// Whether the ledger file gains an id.
+    fn insert(&mut self, id: u32, grace: Duration, left: bool) -> bool {
+        self.listed += 1;
+        let group = Listed {
+            grace,
+            generation: self.listed,
+            left,
+            stopping: false,
+        };
+        self.groups.insert(id, group).is_none()
+    }
+
+    /// The listed groups `pick` picks.
+    fn ids(&self, pick: impl Fn(&Listed) -> bool) -> Vec<Key> {
+        let picked = self.groups.iter().filter(|(_, group)| pick(group));
+        picked
+            .map(|(&id, group)| Key(id, group.generation))
+            .collect()
+    }
+
+    /// Marks those of `ids` listed as asked to stop, or no more.
+    /// Returns their longest grace, at least [`STOP_GRACE`].
+    fn mark_stopping(&mut self, ids: &[Key], stopping: bool) -> Duration {
+        ids.iter().fold(STOP_GRACE, |grace, &key| {
+            self.get(key).map_or(grace, |group| {
+                group.stopping = stopping;
+                grace.max(group.grace)
+            })
+        })
     }
 
     /// Mirrors the list in the file, if one is kept; a file that cannot be
@@ -1052,25 +1068,19 @@ impl Ledger {
         let Some(path) = &self.path else {
             return;
         };
-        let text: String = self.listed.iter().map(|id| format!("{id}\n")).collect();
+        let text: String = self.groups.keys().map(|id| format!("{id}\n")).collect();
         let written = path.with_extension("tmp");
         std::fs::write(&written, text)
             .and_then(|()| std::fs::rename(&written, path))
             .ok();
     }
 
-    /// Lists `id` as a group left behind by its leader, and checks it
-    /// from now on until it is empty.
-    fn keep_left(&mut self, id: u32) {
-        self.listed.insert(id);
-        self.left.insert(id);
-        if !std::mem::replace(&mut self.sweeping, true) {
-            let swept = thread::Builder::new()
+    fn start_sweeping(&mut self) {
+        if !self.sweeping {
+            self.sweeping = thread::Builder::new()
                 .name("rig-process-sweep".to_owned())
-                .spawn(sweep);
-            if swept.is_err() {
-                self.sweeping = false;
-            }
+                .spawn(sweep)
+                .is_ok();
         }
     }
 }
@@ -1087,8 +1097,11 @@ impl Ledger {
 pub fn record_groups(path: impl Into<PathBuf>, adopted: impl IntoIterator<Item = u32>) {
     let mut ledger = ledger();
     ledger.path = Some(path.into());
-    for id in adopted.into_iter().filter(|&id| has_members(id)) {
-        ledger.keep_left(id);
+    for id in adopted {
+        if !ledger.groups.contains_key(&id) && has_members(id) {
+            ledger.insert(id, STOP_GRACE, true);
+            ledger.start_sweeping();
+        }
     }
     ledger.write();
 }
@@ -1100,10 +1113,7 @@ pub fn record_groups(path: impl Into<PathBuf>, adopted: impl IntoIterator<Item =
 /// kills it as it is dropped. A job started with `setsid` is in a session
 /// of its own and is not owned. A blocking call.
 pub fn end_left() {
-    let ids: Vec<u32> = {
-        let ledger = ledger();
-        ledger.left.union(&ledger.stopping).copied().collect()
-    };
+    let ids = ledger().ids(|group| group.left || group.stopping);
     end(&ids);
 }
 
@@ -1112,7 +1122,7 @@ pub fn end_left() {
 /// stop (`SIGTERM`), waits at most [`STOP_GRACE`] for them to empty, then
 /// kills what is left (`SIGKILL`). A blocking call.
 pub fn end_stopping() {
-    let ids: Vec<u32> = ledger().stopping.iter().copied().collect();
+    let ids = ledger().ids(|group| group.stopping);
     end(&ids);
 }
 
@@ -1120,52 +1130,39 @@ pub fn end_stopping() {
 /// to empty, kills what is left and lists none of them. As the agent exits,
 /// a longer grace is not given: its launcher kills an agent that takes
 /// longer than a few seconds, then ends what it left.
-fn end(ids: &[u32]) {
+fn end(ids: &[Key]) {
     signal_listed(ids, Signal::Terminate);
     let deadline = Instant::now() + STOP_GRACE;
-    while ids.iter().any(|&id| has_members(id)) && Instant::now() < deadline {
+    while ids.iter().any(|key| has_members(key.0)) && Instant::now() < deadline {
         thread::sleep(POLL);
     }
     signal_listed(ids, Signal::Kill);
-    for &id in ids {
-        unlist(id);
+    for &key in ids {
+        unlist(key);
     }
 }
 
-/// The ledger's path, while [`record_groups`] keeps one.
-fn ledger_path() -> Option<PathBuf> {
-    ledger().path.clone()
-}
-
-/// Lists the group a process just started leads, with the `grace` a stop
-/// gives it.
-fn list(id: u32, grace: Duration) {
+/// Takes the group `key` off the list, while it is the one listed.
+fn unlist(key: Key) {
     let mut ledger = ledger();
-    ledger.graces.insert(id, grace);
-    if ledger.listed.insert(id) {
+    if ledger.get(key).is_some() {
+        ledger.groups.remove(&key.0);
         ledger.write();
     }
 }
 
-/// Takes the group `id` off the list.
-fn unlist(id: u32) {
-    let mut ledger = ledger();
-    ledger.left.remove(&id);
-    ledger.stopping.remove(&id);
-    ledger.graces.remove(&id);
-    if ledger.listed.remove(&id) {
-        ledger.write();
-    }
-}
-
-/// Takes the group of `id`, whose leader is reaped, off the list once it
+/// Takes the group `key`, whose leader is reaped, off the list once it
 /// is empty: now when it was `killed` or has no member left, else as soon
 /// as a sweep finds it empty.
-fn reaped(id: u32, killed: bool) {
-    if killed || !has_members(id) {
-        unlist(id);
+fn reaped(key: Key, killed: bool) {
+    if killed || !has_members(key.0) {
+        unlist(key);
     } else {
-        ledger().keep_left(id);
+        let mut ledger = ledger();
+        if let Some(group) = ledger.get(key) {
+            group.left = true;
+            ledger.start_sweeping();
+        }
     }
 }
 
@@ -1175,22 +1172,14 @@ fn sweep() {
     loop {
         thread::sleep(SWEEP);
         let mut ledger = ledger();
-        let empty: Vec<u32> = ledger
-            .left
-            .iter()
-            .copied()
-            .filter(|&id| !has_members(id))
-            .collect();
-        for id in &empty {
-            ledger.left.remove(id);
-            ledger.listed.remove(id);
-            ledger.stopping.remove(id);
-            ledger.graces.remove(id);
-        }
-        if !empty.is_empty() {
+        let before = ledger.groups.len();
+        ledger
+            .groups
+            .retain(|&id, group| !group.left || has_members(id));
+        if ledger.groups.len() != before {
             ledger.write();
         }
-        if ledger.left.is_empty() {
+        if !ledger.groups.values().any(|group| group.left) {
             ledger.sweeping = false;
             return;
         }
@@ -1240,17 +1229,13 @@ const NO_EDITOR: &str = "false || echo 'no editor here: pass -m or --no-edit' >&
 /// already sets keeps its value. It also carries [`LEDGER_VARIABLE`] while
 /// a ledger is kept. Detaching twice is detaching once.
 pub fn detach(command: &mut Command) {
-    let set: BTreeSet<OsString> = command
-        .get_envs()
-        .map(|(name, _)| name.to_os_string())
-        .collect();
     for (name, value) in NON_INTERACTIVE {
-        if !set.contains(OsStr::new(name)) {
+        if !command.get_envs().any(|(set, _)| set == name) {
             command.env(name, value);
         }
     }
-    if let Some(ledger) = ledger_path() {
-        command.env(LEDGER_VARIABLE, ledger);
+    if let Some(path) = &ledger().path {
+        command.env(LEDGER_VARIABLE, path);
     }
     #[cfg(unix)]
     {

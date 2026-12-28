@@ -22,11 +22,12 @@
 //! assert_eq!(created[0].delete_url, "https://api.openai.com/v1/responses/resp_1");
 //! ```
 
+use std::collections::HashSet;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rig_core::http_client::framing::{Framing, NdjsonFramer, SseEvent, SseFramer};
+use rig_core::http_client::framing::{Framing, NdjsonFramer, SseFramer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -118,12 +119,12 @@ pub fn append(path: &Path, entries: &[LedgerEntry]) {
             .create(true)
             .append(true)
             .open(path)?;
-        let mut lines = String::new();
+        let mut lines = Vec::new();
         for entry in entries {
-            lines.push_str(&serde_json::to_string(entry).map_err(std::io::Error::other)?);
-            lines.push('\n');
+            serde_json::to_writer(&mut lines, entry).map_err(std::io::Error::other)?;
+            lines.push(b'\n');
         }
-        file.write_all(lines.as_bytes())?;
+        file.write_all(&lines)?;
         file.sync_data()
     })();
     if let Err(error) = result {
@@ -148,20 +149,6 @@ pub(crate) struct Sent<'a> {
     pub(crate) body: &'a [u8],
 }
 
-/// Append a line to `target` for each resource a whole reply with `status`
-/// and `body` to `request` created; nothing for a reply that is not a
-/// success.
-pub(crate) fn record_created(
-    target: &Arc<LedgerTarget>,
-    request: Sent<'_>,
-    status: u16,
-    body: &[u8],
-) {
-    if let Some(ledger) = ReplyLedger::start(target.clone(), request, status, None) {
-        ledger.finish(body);
-    }
-}
-
 /// The ledger of one successful reply to a request that can create a
 /// resource. A framed stream is read frame by frame as its chunks arrive
 /// ([`push`](Self::push)), an event stream by event and JSON lines by record,
@@ -170,11 +157,8 @@ pub(crate) fn record_created(
 /// ([`finish`](Self::finish)). Each resource is written once.
 pub(crate) struct ReplyLedger {
     target: Arc<LedgerTarget>,
-    kind: ResourceKind,
-    path: String,
-    /// The stream's framer; `None` for a body read whole.
-    frames: Option<Frames>,
-    written: Vec<String>,
+    resources: Creations,
+    frames: Frames,
 }
 
 impl ReplyLedger {
@@ -190,100 +174,72 @@ impl ReplyLedger {
             return None;
         }
         let path = super::uri_path(request.uri);
-        let kind = creates(&target.provider, request.method, &path, request.body)?;
         Some(Self {
+            resources: Creations::for_request(
+                &target.provider,
+                request.method,
+                &path,
+                request.body,
+            )?,
             target,
-            kind,
-            path: request_path(&path).to_owned(),
-            frames: framing.and_then(Frames::of),
-            written: Vec::new(),
+            frames: match framing {
+                Some(Framing::Sse) => Frames::Events(SseFramer::new()),
+                Some(Framing::Ndjson) => Frames::Lines(NdjsonFramer::new()),
+                Some(Framing::Chunks | Framing::Whole) | None => Frames::Whole,
+            },
         })
     }
 
     /// Write what the frames `chunk` completes created.
     pub(crate) fn push(&mut self, chunk: &[u8]) {
-        let documents = match &mut self.frames {
-            // A frame too large for the reader fails the reply itself.
-            Some(Frames::Events(framer)) => event_documents(framer.push(chunk).flatten()),
-            Some(Frames::Lines(framer)) => line_documents(framer.push(chunk).flatten()),
-            None => return,
+        let write = |document| self.resources.entry(&self.target, document);
+        let entries: Vec<_> = match &mut self.frames {
+            Frames::Whole => return,
+            Frames::Events(framer) => framer
+                .push(chunk)
+                .flatten()
+                .filter_map(|event| serde_json::from_str(&event.data).ok())
+                .filter_map(write)
+                .collect(),
+            Frames::Lines(framer) => framer
+                .push(chunk)
+                .flatten()
+                .filter_map(|line| serde_json::from_slice(&line).ok())
+                .filter_map(write)
+                .collect(),
         };
-        self.write(&documents);
+        append(&self.target.path, &entries);
     }
 
     /// The reply ended with `body`: write what a body read whole created, or
     /// what a stream's last frame created when the stream ended before that
     /// frame's end; its other frames were written as they completed.
-    pub(crate) fn finish(mut self, body: &[u8]) {
-        let documents = match &mut self.frames {
-            Some(Frames::Events(framer)) => event_documents(
-                framer
-                    .finish_recording()
-                    .events
-                    .into_iter()
-                    .map(|recorded| recorded.event),
-            ),
-            Some(Frames::Lines(framer)) => line_documents(framer.finish()),
-            None => response_documents(body),
+    pub(crate) fn finish<'a>(mut self, body: impl FnOnce() -> &'a [u8]) {
+        let write = |document| self.resources.entry(&self.target, document);
+        let entries: Vec<_> = match &mut self.frames {
+            Frames::Whole => documents(body()).filter_map(write).collect(),
+            Frames::Events(framer) => framer
+                .finish_recording()
+                .events
+                .into_iter()
+                .filter_map(|(event, _)| serde_json::from_str(&event.data).ok())
+                .filter_map(write)
+                .collect(),
+            Frames::Lines(framer) => framer
+                .finish()
+                .and_then(|line| serde_json::from_slice(&line).ok())
+                .and_then(write)
+                .into_iter()
+                .collect(),
         };
-        self.write(&documents);
-    }
-
-    fn write(&mut self, documents: &[Value]) {
-        let target = &self.target;
-        let entries: Vec<LedgerEntry> = new_resources(
-            &target.provider,
-            &target.origin,
-            self.kind,
-            &self.path,
-            documents,
-            &mut self.written,
-        )
-        .into_iter()
-        .map(|resource| {
-            LedgerEntry::Created(CreatedResource {
-                scenario: target.scenario.clone(),
-                ..resource
-            })
-        })
-        .collect();
-        append(&target.path, &entries);
+        append(&self.target.path, &entries);
     }
 }
 
-/// A framed stream's framer.
 enum Frames {
+    Whole,
     Events(SseFramer),
     Lines(NdjsonFramer),
-}
-
-impl Frames {
-    /// The framer of `framing`; `None` for a body read whole.
-    fn of(framing: Framing) -> Option<Self> {
-        match framing {
-            Framing::Sse => Some(Self::Events(SseFramer::new())),
-            Framing::Ndjson => Some(Self::Lines(NdjsonFramer::new())),
-            Framing::Whole => None,
-        }
-    }
-}
-
-/// The JSON documents `lines` hold, one per line that parses.
-fn line_documents(lines: impl IntoIterator<Item = Vec<u8>>) -> Vec<Value> {
-    lines
-        .into_iter()
-        .filter_map(|line| serde_json::from_slice(&line).ok())
-        .collect()
-}
-
-/// The JSON documents `events` hold; a heartbeat, with only whitespace for
-/// data, holds none.
-fn event_documents(events: impl IntoIterator<Item = SseEvent>) -> Vec<Value> {
-    events
-        .into_iter()
-        .filter(|event| !event.data.trim().is_empty())
-        .filter_map(|event| serde_json::from_str(&event.data).ok())
-        .collect()
 }
 
 /// The resources a successful reply created. `origin` is the provider's
@@ -298,70 +254,62 @@ pub fn created_resources(
     request_body: &[u8],
     response_body: &[u8],
 ) -> Vec<CreatedResource> {
-    let Some(kind) = creates(provider, method, path, request_body) else {
+    let Some(mut resources) = Creations::for_request(provider, method, path, request_body) else {
         return Vec::new();
     };
-    new_resources(
-        provider,
-        origin,
-        kind,
-        request_path(path),
-        &response_documents(response_body),
-        &mut Vec::new(),
-    )
+    documents(response_body)
+        .filter_map(|document| resources.take(provider, origin, "", document))
+        .collect()
 }
 
-/// The `kind` resources `documents` name on `provider` at `origin` for a
-/// request to `path`, each once and none whose id `seen` holds; `seen` gains
-/// their ids, so a reader of a stream keeps it across chunks. Their
-/// `scenario` is the caller's to set.
-fn new_resources(
-    provider: &str,
-    origin: &str,
+/// One creating route and the ids already reported for this reply.
+struct Creations {
     kind: ResourceKind,
-    path: &str,
-    documents: &[Value],
-    seen: &mut Vec<String>,
-) -> Vec<CreatedResource> {
-    let mut created = Vec::new();
-    for id in documents
-        .iter()
-        .filter_map(|document| created_id(kind, document))
-    {
-        if seen.contains(&id) {
-            continue;
+    path: String,
+    seen: HashSet<String>,
+}
+
+impl Creations {
+    fn for_request(provider: &str, method: &str, path: &str, body: &[u8]) -> Option<Self> {
+        if !method.eq_ignore_ascii_case("POST") {
+            return None;
         }
-        seen.push(id.clone());
-        created.push(CreatedResource {
-            provider: provider.to_owned(),
-            scenario: String::new(),
+        let path = path.split('?').next()?.trim_end_matches('/');
+        let kind = resource_kind(provider, path)?;
+        if matches!(kind, ResourceKind::Response | ResourceKind::Interaction)
+            && serde_json::from_slice::<Value>(body)
+                .is_ok_and(|request| request.get("store") == Some(&Value::Bool(false)))
+        {
+            return None;
+        }
+        Some(Self {
             kind,
-            delete_url: delete_url(kind, origin, path, &id),
-            id,
-        });
+            path: path.to_owned(),
+            seen: HashSet::new(),
+        })
     }
-    created
-}
 
-/// `path` without its query or a trailing slash.
-fn request_path(path: &str) -> &str {
-    path.split('?').next().unwrap_or(path).trim_end_matches('/')
-}
-
-/// The kind of resource a `method path` request with `request_body` creates
-/// on `provider`: a `POST` to a creating route, unless a Responses or
-/// Interactions request sets `store: false`.
-fn creates(provider: &str, method: &str, path: &str, request_body: &[u8]) -> Option<ResourceKind> {
-    if !method.eq_ignore_ascii_case("POST") {
-        return None;
+    fn entry(&mut self, target: &LedgerTarget, document: Value) -> Option<LedgerEntry> {
+        self.take(&target.provider, &target.origin, &target.scenario, document)
+            .map(LedgerEntry::Created)
     }
-    let kind = resource_kind(provider, request_path(path))?;
-    let stores = serde_json::from_slice::<Value>(request_body)
-        .ok()
-        .and_then(|request| request.get("store").and_then(Value::as_bool))
-        .unwrap_or(true);
-    let opted_out = matches!(kind, ResourceKind::Response | ResourceKind::Interaction) && !stores;
-    (!opted_out).then_some(kind)
+
+    fn take(
+        &mut self,
+        provider: &str,
+        origin: &str,
+        scenario: &str,
+        document: Value,
+    ) -> Option<CreatedResource> {
+        let id = created_id(self.kind, &document)?;
+        self.seen.insert(id.to_owned()).then(|| CreatedResource {
+            provider: provider.to_owned(),
+            scenario: scenario.to_owned(),
+            kind: self.kind,
+            delete_url: delete_url(self.kind, origin, &self.path, id),
+            id: id.to_owned(),
+        })
+    }
 }
 
 fn resource_kind(provider: &str, path: &str) -> Option<ResourceKind> {
@@ -383,7 +331,7 @@ fn resource_kind(provider: &str, path: &str) -> Option<ResourceKind> {
 
 /// The id a creation reply names: the object's `id`, or a Gemini resource
 /// `name`. A stream names it on its creation event.
-fn created_id(kind: ResourceKind, document: &Value) -> Option<String> {
+fn created_id(kind: ResourceKind, document: &Value) -> Option<&str> {
     let owner = match kind {
         ResourceKind::Response => document.get("response").unwrap_or(document),
         ResourceKind::Interaction => document.get("interaction").unwrap_or(document),
@@ -399,7 +347,6 @@ fn created_id(kind: ResourceKind, document: &Value) -> Option<String> {
         .get(field)
         .and_then(Value::as_str)
         .filter(|id| !id.is_empty())
-        .map(str::to_owned)
 }
 
 fn delete_url(kind: ResourceKind, origin: &str, path: &str, id: &str) -> String {
@@ -410,7 +357,9 @@ fn delete_url(kind: ResourceKind, origin: &str, path: &str, id: &str) -> String 
             let version = path
                 .split('/')
                 .find(|segment| {
-                    segment.starts_with('v') && segment[1..].starts_with(char::is_numeric)
+                    segment
+                        .strip_prefix('v')
+                        .is_some_and(|rest| rest.starts_with(char::is_numeric))
                 })
                 .unwrap_or("v1beta");
             format!("{origin}/{version}/{id}")
@@ -422,26 +371,30 @@ fn delete_url(kind: ResourceKind, origin: &str, path: &str, id: &str) -> String 
 /// The JSON documents of a recorded reply body: the body itself, each line
 /// of an NDJSON stream, or each SSE event's data.
 pub fn response_documents(body: &[u8]) -> Vec<Value> {
-    if let Ok(value) = serde_json::from_slice(body) {
-        return vec![value];
-    }
-    let framing = match body.trim_ascii_start().first() {
-        Some(b'{' | b'[') => Framing::Ndjson,
-        _ => Framing::Sse,
-    };
-    let frames = framing.split(body);
-    frames
-        .iter()
-        .filter_map(|frame| serde_json::from_slice(frame.as_bytes()).ok())
-        .collect()
+    documents(body).collect()
 }
 
-/// Headers that authorize a cleanup `DELETE` for one provider.
-pub type Credential = Vec<(String, String)>;
+/// Inspect each document without retaining the decoded trees of earlier frames.
+pub(super) fn documents(body: &[u8]) -> impl Iterator<Item = Value> {
+    let whole = serde_json::from_slice(body).ok();
+    let frames = whole.is_none().then(|| {
+        let framing = match body.trim_ascii_start().first() {
+            Some(b'{' | b'[') => Framing::Ndjson,
+            _ => Framing::Sse,
+        };
+        framing.split(body)
+    });
+    whole.into_iter().chain(
+        frames
+            .into_iter()
+            .flatten()
+            .filter_map(|frame| serde_json::from_slice(frame.as_bytes()).ok()),
+    )
+}
 
 /// The credential for `provider` from its usual environment variable, with
 /// the headers its delete endpoints need.
-pub fn credential_from_env(provider: &str) -> Option<Credential> {
+pub fn credential_from_env(provider: &str) -> Option<Vec<(String, String)>> {
     let key = |name: &str| std::env::var(name).ok().filter(|key| !key.is_empty());
     match provider {
         "openai" => {
@@ -475,40 +428,36 @@ pub struct CleanupReport {
     pub no_credential: usize,
 }
 
-/// The resources the ledger at `path` holds that no earlier pass deleted or
+/// The resources the ledger at `path` holds that no later pass deleted or
 /// found gone, in creation order.
 pub fn outstanding(path: &Path) -> Vec<CreatedResource> {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let entries: Vec<LedgerEntry> = contents
+    let mut live: Vec<CreatedResource> = Vec::new();
+    for entry in contents
         .lines()
-        .filter_map(|line| serde_json::from_str(line).ok())
-        .collect();
-    let settled: std::collections::BTreeSet<&str> = entries
-        .iter()
-        .filter_map(|entry| match entry {
+        .filter_map(|line| serde_json::from_str::<LedgerEntry>(line).ok())
+    {
+        match entry {
+            LedgerEntry::Created(resource)
+                if !live
+                    .iter()
+                    .any(|held| held.delete_url == resource.delete_url) =>
+            {
+                live.push(resource);
+            }
             LedgerEntry::Cleanup {
                 delete_url,
                 outcome: CleanupOutcome::Deleted | CleanupOutcome::Gone,
                 ..
-            } => Some(delete_url.as_str()),
-            _ => None,
-        })
-        .collect();
-    let mut seen = std::collections::BTreeSet::new();
-    entries
-        .iter()
-        .filter_map(|entry| match entry {
-            LedgerEntry::Created(resource)
-                if !settled.contains(resource.delete_url.as_str())
-                    && seen.insert(resource.delete_url.clone()) =>
-            {
-                Some(resource.clone())
+            } => {
+                live.retain(|held| held.delete_url != delete_url);
             }
-            _ => None,
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    live
 }
 
 /// Delete every outstanding resource in the ledger at `path`, appending each
@@ -516,7 +465,7 @@ pub fn outstanding(path: &Path) -> Vec<CreatedResource> {
 /// provider without one is left for a later pass.
 pub async fn clean_up(
     path: &Path,
-    credential: impl Fn(&str) -> Option<Credential>,
+    credential: impl Fn(&str) -> Option<Vec<(String, String)>>,
 ) -> CleanupReport {
     let client = rig_reqwest::reqwest::Client::builder()
         .no_proxy()

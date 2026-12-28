@@ -4,11 +4,12 @@
 
 use serde_json::{Value, json};
 
-use super::super::Chat;
+use super::super::{Chat, ChatDecoder};
+use super::ChatCompletion;
 use crate::providers::openai::wire::{
     DEEPSEEK, Dialect, MIRA, OPENAI, OPENROUTER, OpenAIConfig, PERPLEXITY,
 };
-use crate::wire::{Wire, WireFrame};
+use crate::wire::WireFrame;
 
 fn chat(dialect: &'static Dialect) -> Chat {
     OpenAIConfig::new("key").with_dialect(dialect).chat("model")
@@ -22,7 +23,11 @@ fn rebuilt(wire: &Chat, frames: &[Value]) -> Value {
             other => other.to_string(),
         })
     });
-    crate::wire::document::rebuild(&wire.decoder(), wire.reassembler(), frames)
+    crate::wire::document::rebuild(
+        &ChatDecoder::new(wire.provider.dialect.quirks),
+        ChatCompletion::default(),
+        frames,
+    )
 }
 
 /// A chunk of reply `chatcmpl-1` whose one choice carries `delta`, with
@@ -425,4 +430,24 @@ fn deepseek_reasoning_and_cache_counters_land_where_the_unary_body_has_them() {
     );
     assert_eq!(document.pointer("/choices/0/logprobs"), Some(&Value::Null));
     assert_eq!(document.get("usage"), Some(&usage));
+}
+
+/// Mistral streams a reasoning model's content as lists of parts.
+#[test]
+fn content_parts_append() {
+    let thought = json!({"type": "thinking", "thinking": [{"type": "text", "text": "hm"}]});
+    let text = json!({"type": "text", "text": "answer"});
+    let document = rebuilt(
+        &chat(&crate::providers::openai::wire::MISTRAL),
+        &[
+            chunk(
+                json!({"role": "assistant", "content": [thought]}),
+                json!({}),
+            ),
+            chunk(json!({"content": [text]}), json!({"finish_reason": "stop"})),
+            json!("[DONE]"),
+        ],
+    );
+    let content = &document["choices"][0]["message"]["content"];
+    assert_eq!(content, &json!([thought, text]));
 }

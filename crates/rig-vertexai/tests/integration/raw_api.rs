@@ -4,7 +4,7 @@ use rig_core::completion::{CompletionRequest, CompletionResponse};
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::ProviderError;
 use rig_core::message::AssistantContent;
-use rig_vertexai::completion::{GEMINI_2_5_FLASH, GenerateContent, rest_chunk};
+use rig_vertexai::completion::{GEMINI_3_8_FLASH, GenerateContent, rest_chunk};
 
 /// Answers with one stored reply instead of calling Vertex AI.
 #[derive(Clone)]
@@ -22,7 +22,7 @@ impl Transport<GenerateContent> for Stored {
 
 fn complete(reply: GenerateContentResponse) -> Result<CompletionResponse, ProviderError> {
     futures::executor::block_on(
-        Model::new(GenerateContent::new(GEMINI_2_5_FLASH), Stored(reply))
+        Model::new(GenerateContent::new(GEMINI_3_8_FLASH), Stored(reply))
             .call(CompletionRequest::new("hello")),
     )
 }

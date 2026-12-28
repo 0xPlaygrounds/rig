@@ -1,13 +1,20 @@
-//! The Vertex AI `GenerateContent` completion wire and model identifiers.
-//! A streamed call re-emits the unary reply: this integration has no
-//! streaming RPC.
+//! The Vertex AI `GenerateContent` completion wire and model identifiers:
+//! `GenerateContent` for unary calls and `StreamGenerateContent` for streamed
+//! calls.
+//!
+//! Credentialed clients stream over Vertex AI REST
+//! (`:streamGenerateContent?alt=sse`) and use REST when HTTP options
+//! (`with_headers`, `with_http_client`, `with_base_url`) are configured.
+//! Unconfigured unary calls and clients built around a host-supplied SDK
+//! `PredictionService` (`with_prediction_service`) call the SDK service
+//! directly (`generate_content` / `stream_generate_content`).
 //!
 //! ```no_run
 //! use rig_core::Model;
-//! use rig_vertexai::{VertexAi, completion::{GEMINI_2_5_FLASH, GenerateContent}};
+//! use rig_vertexai::{VertexAi, completion::{GEMINI_3_8_FLASH, GenerateContent}};
 //!
 //! # async fn example() -> Result<(), rig_vertexai::client::VertexAiClientError> {
-//! let model = VertexAi::from_env()?.completion(GEMINI_2_5_FLASH);
+//! let model = VertexAi::from_env()?.completion(GEMINI_3_8_FLASH);
 //! # let _ = model;
 //! # Ok(())
 //! # }
@@ -23,12 +30,13 @@ use rig_core::completion::CompletionRequest;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
 use rig_core::error::{EncodeError, ProviderError};
 use rig_core::operation::Completion;
-use rig_core::providers::gemini::completion as rest;
 use rig_core::providers::gemini::streaming::document::GenerateContentResponse;
 use rig_core::providers::gemini::streaming::{GenerateContentChunk, GenerateContentDecoder};
-use rig_core::wire::{Descriptor, Mode, Wire};
+use rig_core::providers::gemini::{bare_model, completion as rest};
+use rig_core::wire::{Descriptor, Mode, Reader, Wire};
+use serde_json::{Map, Value};
 
-pub use rig_core::providers::gemini::completion::GEMINI_2_5_FLASH;
+pub use rig_core::providers::gemini::completion::GEMINI_3_8_FLASH;
 
 /// The `GenerateContent` endpoint for one model.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,15 +70,9 @@ impl Wire for GenerateContent {
     /// Each reply's REST chunk, transcoded once by the transport
     /// ([`rest_chunk`]) and read by the Gemini API's decoder.
     type Frame = GenerateContentChunk;
-    type Event = GenerateContentChunk;
-    type Decoder<'id> = GenerateContentDecoder;
-    type Reassembler = GenerateContentResponse;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(PROVIDER_NAME)
-            .model(self.model.as_str())
-            .facts(&self.facts)
-            .replay(self)
+        rest::GenerateContentWire::descriptor(self)
     }
 
     /// The REST wire's request, read into the SDK's types: every field the
@@ -82,199 +84,137 @@ impl Wire for GenerateContent {
         request: CompletionRequest,
         _mode: Mode,
     ) -> Result<vertexai::model::GenerateContentRequest, EncodeError> {
-        let model = request.model.clone().unwrap_or_else(|| self.model.clone());
-        let body = rest::request_body(&request, self, &model, None, |body| {
-            let contents = body
-                .get_mut("contents")
-                .and_then(serde_json::Value::as_array_mut);
-            let mut images = 0;
-            for content in contents.into_iter().flatten() {
-                standard_signatures(content);
-                referenced_media(content, &mut images);
+        let model = bare_model(&self.model);
+        crate::client::validate_resource_segment("model", model).map_err(EncodeError::request)?;
+        let body = rest::request_body(&request, self, model, None, |body| {
+            if let Some(contents) = body.get_mut("contents").and_then(Value::as_array_mut) {
+                vertex_parts(contents);
             }
-            body.insert("model".to_owned(), model.clone().into());
+            body.insert("model".to_owned(), model.into());
         })?;
         Ok(body.deserialize()?)
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        GenerateContentDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            GenerateContentDecoder::default(),
+            GenerateContentResponse::default,
+        )
     }
 }
 
-/// Respell every thought signature in `content` in standard base64, the
-/// only alphabet the SDK's byte fields read. Google's placeholder signature
-/// is URL-safe base64; Vertex AI reads the bytes either spelling decodes
-/// to, so both name the same signature.
-fn standard_signatures(content: &mut serde_json::Value) {
-    let parts = content
-        .get_mut("parts")
-        .and_then(serde_json::Value::as_array_mut);
-    for part in parts.into_iter().flatten() {
-        if let Some(signature) = part.get_mut("thoughtSignature")
-            && let Some(text) = signature.as_str()
-            && BASE64.decode(text).is_err()
-            && let Ok(bytes) = URL_SAFE.decode(text)
+/// Adapt each Gemini part to the SDK, numbering media across the request.
+fn vertex_parts(contents: &mut [Value]) {
+    let field = |key: &str, value| Value::Object(Map::from_iter([(key.to_owned(), value)]));
+    let mut images = 0usize;
+    let parts = contents
+        .iter_mut()
+        .filter_map(|content| content.get_mut("parts")?.as_array_mut());
+    for part in parts.flatten() {
+        // Google's placeholder signature uses URL-safe base64. The SDK requires standard base64.
+        if let Some(Value::String(signature)) = part.get_mut("thoughtSignature")
+            && signature.contains(['-', '_'])
+            && let Ok(bytes) = URL_SAFE.decode(signature.as_bytes())
         {
-            *signature = serde_json::Value::String(BASE64.encode(bytes));
+            signature.clear();
+            BASE64.encode_string(bytes, signature);
         }
-    }
-}
-
-/// Give every function response in `content` that states no `response` one
-/// naming its media parts, which Vertex AI requires: each part gets a
-/// `displayName` and the response refers to it by `$ref`, as Google's
-/// multimodal function responses spell it. `images` numbers the names
-/// across the request.
-fn referenced_media(content: &mut serde_json::Value, images: &mut usize) {
-    let parts = content
-        .get_mut("parts")
-        .and_then(serde_json::Value::as_array_mut);
-    for part in parts.into_iter().flatten() {
-        let Some(response) = part
-            .get_mut("functionResponse")
-            .and_then(serde_json::Value::as_object_mut)
-        else {
+        // A media-only function result needs a response referring to each blob by display name.
+        let Some(Value::Object(response)) = part.get_mut("functionResponse") else {
             continue;
         };
         if response.contains_key("response") {
             continue;
         }
         let mut refs = Vec::new();
-        let media = response
-            .get_mut("parts")
-            .and_then(serde_json::Value::as_array_mut);
+        let media = response.get_mut("parts").and_then(Value::as_array_mut);
         for media in media.into_iter().flatten() {
-            let key = ["inlineData", "fileData"]
-                .into_iter()
-                .find(|key| media.get(*key).is_some());
-            let blob = key
-                .and_then(|key| media.get_mut(key))
-                .and_then(serde_json::Value::as_object_mut);
-            if let Some(blob) = blob {
+            let key = if media.get("inlineData").is_some() {
+                "inlineData"
+            } else {
+                "fileData"
+            };
+            if let Some(Value::Object(blob)) = media.get_mut(key) {
                 let name = format!("rig_tool_result_image_{images}");
-                *images += 1;
+                images += 1;
                 blob.insert("displayName".to_owned(), name.clone().into());
-                refs.push(serde_json::json!({ "$ref": name }));
+                refs.push(field("$ref", name.into()));
             }
         }
         let output = match refs.len() {
             1 => refs.pop().unwrap_or_default(),
-            _ => serde_json::Value::Array(refs),
+            _ => Value::Array(refs),
         };
-        response.insert(
-            "response".to_owned(),
-            serde_json::json!({ "output": output }),
-        );
+        response.insert("response".to_owned(), field("output", output));
     }
 }
 
-impl rig_core::completion::ReplayTarget for GenerateContent {
-    /// The GenerateContent mapping, for Vertex AI's tiers.
-    fn map_options(
-        &self,
-        request: &rig_core::completion::CompletionRequest,
-        fields: rig_core::completion::options::OptionFields<'_>,
-    ) -> rig_core::completion::options::OptionMap {
-        let model = request.model.as_deref().unwrap_or(&self.model);
-        rest::generate_content_options(&self.facts, model, rest::Route::Vertex, fields)
-    }
+impl rest::GenerateContentWire for GenerateContent {
+    const ROUTE: rest::Route = rest::Route::Vertex;
 
-    fn facts(&self) -> Option<&rig_core::catalog::ModelFacts> {
-        Some(&self.facts)
-    }
-
-    fn api(&self) -> rig_core::message::Api {
-        rig_core::message::Api::from_static("vertexai.generate_content")
-    }
-
-    fn provider(&self) -> &str {
-        PROVIDER_NAME
-    }
-
-    fn model(&self) -> &str {
-        &self.model
-    }
-
-    /// What the model reads, as on every GenerateContent wire.
-    fn accepts(&self, model: &str) -> rig_core::completion::Accepts {
-        rest::accepts(model)
-    }
-
-    /// The media Vertex AI takes: what the Gemini API takes, and image URLs inside
-    /// function responses too.
-    fn encodes(&self, _model: &str, media: rig_core::completion::Media<'_>) -> bool {
-        rest::encodes(media, true)
-    }
-
-    fn normalize_tool_call_id(
-        &self,
-        id: &str,
-        model: &str,
-        _source: Option<&rig_core::message::Origin>,
-    ) -> String {
-        rest::normalize_tool_call_id(model, id)
-    }
-
-    /// Gemini takes system text only in `systemInstruction`: later system
-    /// messages fold into the leading one, as pi's `collapseSystemMessages`.
-    fn later_system(&self, _model: &str) -> rig_core::completion::LaterSystem {
-        rig_core::completion::LaterSystem::Leading
-    }
-
-    fn call_id_slot(&self) -> Option<&'static str> {
-        rest::CALL_ID_SLOT
-    }
-
-    fn blob_slots(&self) -> &'static [&'static str] {
-        rest::BLOB_SLOTS
-    }
-
-    /// Tools in `additional_params` or a cached content count, as on the
-    /// REST wire.
-    fn declares_tools(&self, request: &rig_core::completion::CompletionRequest) -> bool {
-        rest::declares_tools(self, request)
+    fn wire_identity(&self) -> (&'static str, &str, &rig_core::catalog::ModelFacts) {
+        (PROVIDER_NAME, bare_model(&self.model), &self.facts)
     }
 }
 
-/// Both modes send the unary RPC; a streamed call re-emits its reply.
+/// Sends `GenerateContent` over Vertex AI REST (`:generateContent` unary and
+/// `:streamGenerateContent?alt=sse` streaming) when streaming or when HTTP
+/// options are configured on a credential-owning client, or via the SDK
+/// `PredictionService` otherwise.
 impl Transport<GenerateContent> for VertexAi {
     fn send(
         &self,
         mut request: vertexai::model::GenerateContentRequest,
-        _exchange: Exchange,
+        exchange: Exchange,
     ) -> Opening<GenerateContentChunk> {
+        if self.credentials().is_some()
+            && (matches!(exchange.mode, Mode::Streaming) || self.prefers_rest())
+        {
+            return self.send_generate_content_rest(request, exchange);
+        }
+
+        let mode = exchange.mode;
         request.model = format!(
             "projects/{}/locations/{}/publishers/google/models/{}",
             self.project(),
             self.location(),
-            request.model
+            request.model,
         );
         let client = self.clone();
         Opening::new(async move {
-            let service = match client.inner().await {
-                Ok(service) => service,
-                Err(error) => return Err(ProviderError::request(error)),
-            };
-            match service
-                .generate_content()
-                .with_request(request)
-                .send()
-                .await
-            {
-                Ok(response) => {
-                    tracing::debug!(
-                        target: "rig_core::vertexai",
-                        "Vertex AI completion response: {response:?}"
-                    );
-                    // The reply's REST JSON is the response's `raw`, in both
-                    // modes, and the one frame. One that does not transcode
-                    // fails the call.
-                    let chunk = rest_chunk(&response)?;
-                    let document = serde_json::Value::Object(chunk.0.clone());
-                    Ok(Opened::new(futures::stream::iter([Ok(chunk)])).with_document(document))
-                }
-                Err(error) => Ok(Opened::failed(rpc_error(&error))),
+            let service = client.inner().await.map_err(ProviderError::request)?;
+            match mode {
+                Mode::Unary => match service
+                    .generate_content()
+                    .with_request(request)
+                    .send()
+                    .await
+                {
+                    Ok(response) => {
+                        let chunk = rest_chunk(&response)?;
+                        let document = Value::Object(chunk.0.clone());
+                        Ok(Opened::once(Ok(chunk)).with_document(document))
+                    }
+                    Err(error) => Ok(Opened::failed(rpc_error(&error))),
+                },
+                Mode::Streaming => match service
+                    .stream_generate_content()
+                    .with_request(request)
+                    .send()
+                    .await
+                {
+                    Ok(stream) => Ok(Opened::new(futures::stream::try_unfold(
+                        stream,
+                        |mut chunks| async move {
+                            let Some(response) = chunks.next().await else {
+                                return Ok(None);
+                            };
+                            let response = response.map_err(|error| rpc_error(&error))?;
+                            Ok(Some((rest_chunk(&response)?, chunks)))
+                        },
+                    ))),
+                    Err(error) => Ok(Opened::failed(rpc_error(&error))),
+                },
             }
         })
     }

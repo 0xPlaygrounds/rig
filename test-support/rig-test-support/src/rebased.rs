@@ -3,10 +3,8 @@
 //! by reference (`Catalog::connect_with`) addresses the provider's real host,
 //! and this is how its replay reaches the recording.
 
-use bytes::Bytes;
 use rig_core::http_client::{
-    DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response, Result,
-    StreamingResponse,
+    DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
 use rig_core::wasm_compat::WasmCompatSend;
 
@@ -41,37 +39,11 @@ impl Rebased {
 }
 
 impl HttpClientExt for Rebased {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes>,
-        T: WasmCompatSend,
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         self.inner.send(self.rebase(req))
-    }
-
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes>,
-        U: WasmCompatSend + 'static,
-    {
-        self.inner.send_multipart(self.rebase(req))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        self.inner.send_streaming(self.rebase(req))
     }
 }

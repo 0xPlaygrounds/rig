@@ -4,7 +4,8 @@
 use rig::agent::AgentBuilder;
 use rig::completion::{Message, Usage};
 use rig::message::{AssistantContent, UserContent};
-use rig_agent::test_utils::{MockAddTool, MockCompletionModel, MockTurn};
+use rig_agent::test_utils::{MockAddTool, MockRuntime, MockScript, MockTurn};
+use rig_core::Model;
 
 // ---------------------------------------------------------------------------
 // Mock model infrastructure
@@ -19,12 +20,12 @@ fn simple_text_turn() -> MockTurn {
     )
 }
 
-fn simple_text_model(turns: usize) -> MockCompletionModel {
-    MockCompletionModel::from_turns((0..turns).map(|_| simple_text_turn()))
+fn simple_text_model(turns: usize) -> Model<MockScript, MockRuntime> {
+    Model::from_turns((0..turns).map(|_| simple_text_turn()))
 }
 
-fn tool_then_text_model() -> MockCompletionModel {
-    MockCompletionModel::from_turns([
+fn tool_then_text_model() -> Model<MockScript, MockRuntime> {
+    Model::from_turns([
         MockTurn::tool_call("tc_1", "add", serde_json::json!({"x": 2, "y": 3})).with_usage(
             Usage::new()
                 .input_tokens(15)
@@ -75,7 +76,7 @@ async fn prompt_response_display_shows_output() {
 async fn chat_appends_tool_roundtrip_to_history() {
     let agent = AgentBuilder::new(tool_then_text_model())
         .tool(MockAddTool)
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
     let mut history = Vec::<Message>::new();
 

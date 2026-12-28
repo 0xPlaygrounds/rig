@@ -15,86 +15,14 @@
 //! property that matters downstream: parallel calls stay distinct — by
 //! daemon id and by structure — and assemble with uncorrupted arguments.
 
-use futures::StreamExt;
-use rig::completion::CompletionResponse;
-use rig::completion::FinishReason;
-use rig::message::{AssistantContent, Reasoning, ToolCall};
-use rig::streaming::Item;
-use rig::streaming::StreamEvent;
+use rig::completion::{CompletionRequest, FinishReason};
+use rig::message::AssistantContent;
 
 use super::super::support::with_ollama_cassette;
+use crate::provider_support::{assert_terminal_usage as assert_terminal, drain_stream};
 use crate::support::{AlphaSignal, ORDERED_TOOL_STREAM_PREAMBLE, ORDERED_TOOL_STREAM_PROMPT};
-use rig::completion::CompletionRequest;
 
 const MODEL: &str = "qwen3:4b";
-
-struct StreamRun {
-    text: String,
-    reasoning_blocks: Vec<Reasoning>,
-    reasoning_delta: String,
-    tool_calls: Vec<ToolCall>,
-    choice: Vec<AssistantContent>,
-    response: Option<CompletionResponse>,
-}
-
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> StreamRun {
-    let mut run = StreamRun {
-        text: String::new(),
-        reasoning_blocks: Vec::new(),
-        reasoning_delta: String::new(),
-        tool_calls: Vec::new(),
-        choice: vec![AssistantContent::text("")],
-        response: None,
-    };
-
-    let mut raw_items = Vec::new();
-    while let Some(item) = stream.next().await {
-        let item = item.expect("stream item should be ok");
-        raw_items.push(Ok(item.clone()));
-        match item {
-            Item::Event(StreamEvent::Text { text, .. }) => run.text.push_str(&text),
-            Item::Event(StreamEvent::End {
-                content: AssistantContent::Reasoning(reasoning),
-                ..
-            }) => {
-                run.reasoning_blocks.push(reasoning);
-            }
-            Item::Event(StreamEvent::Reasoning { text, .. }) => {
-                run.reasoning_delta.push_str(&text);
-            }
-            Item::Event(StreamEvent::End {
-                content: AssistantContent::ToolCall(tool_call),
-                ..
-            }) => run.tool_calls.push(tool_call),
-            _ => {}
-        }
-    }
-    let response = stream.finish().await.expect("the stream ends");
-
-    run.choice = response.choice.clone();
-    // The shared lifecycle validator runs over every recorded turn this
-    // suite drains.
-    rig_core::test_utils::streaming_conformance::assert_valid_event_stream(&raw_items, &run.choice);
-    run.response = Some(response.clone());
-    run
-}
-
-fn assert_terminal(run: &StreamRun, expected_finish: FinishReason) {
-    let terminal = run
-        .response
-        .as_ref()
-        .expect("aggregated stream should retain the terminal record");
-    assert_eq!(
-        terminal.finish_reason(),
-        Some(expected_finish),
-        "unexpected finish reason"
-    );
-    assert!(
-        terminal.usage.total_tokens.is_some_and(|n| n > 0),
-        "terminal record should carry non-zero usage, got {:?}",
-        terminal.usage
-    );
-}
 
 /// Thinking and a tool call in ONE stream (thinking is the daemon's default
 /// for this model): the reasoning part

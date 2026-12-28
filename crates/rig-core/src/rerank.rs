@@ -32,12 +32,13 @@ pub struct RerankResult {
     /// Relevance score, with higher values more relevant within this response.
     /// The range is provider-specific and may include negative values. Do not
     /// interpret it as a probability or compare scores across responses.
+    #[serde(deserialize_with = "crate::json_utils::floats")]
     pub relevance_score: f64,
 }
 
 /// Ranked documents and normalized provider metadata.
 /// Provider-specific response data is available through [`Self::raw`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RerankResponse {
     /// Reranked results sorted by relevance (highest first).
     pub results: Vec<RerankResult>,
@@ -69,12 +70,7 @@ impl RerankResponse {
     pub fn new(results: Vec<RerankResult>) -> Self {
         Self {
             results,
-            model: None,
-            usage: Usage::default(),
-            provider: String::new(),
-            response_id: None,
-            provider_request_id: None,
-            raw: serde_json::Value::Null,
+            ..Self::default()
         }
     }
 }

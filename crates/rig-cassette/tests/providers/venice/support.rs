@@ -1,72 +1,52 @@
-use futures::FutureExt;
+use std::future::Future;
+
 use rig::providers::openai::wire::{OpenAIConfig, VENICE};
 use rig::providers::venice;
 use rig_test_support::cassette_models::OpenAiModels;
-use std::future::Future;
-use std::panic::AssertUnwindSafe;
 
-use crate::cassettes::{CassetteSpec, ProviderCassette};
+use crate::cassettes::CassetteSpec;
+use crate::provider_support::{
+    run_direct_cassette, run_openai_cassette, run_openai_cassette_result,
+};
 
 const VENICE_BASE_URL: &str = venice::VENICE_API_BASE_URL;
-
-/// The Venice config pointed at `cassette`.
-fn venice_config(cassette: &ProviderCassette) -> OpenAIConfig {
-    OpenAIConfig::with_key(&VENICE, cassette.api_key("VENICE_API_KEY"))
-        .with_base_url(cassette.base_url())
-}
-
-async fn venice_cassette(spec: impl Into<CassetteSpec>) -> (ProviderCassette, OpenAIConfig) {
-    let cassette = ProviderCassette::start(
-        &crate::cassettes::cassette_root(),
-        "venice",
-        spec,
-        VENICE_BASE_URL,
-    )
-    .await;
-    let venice = venice_config(&cassette);
-
-    (cassette, venice)
-}
 
 pub(super) async fn with_venice_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let spec = spec.into();
-    let (cassette, client) = venice_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
+    run_openai_cassette(
+        "venice",
+        spec,
+        VENICE_BASE_URL,
+        &VENICE,
+        "VENICE_API_KEY",
+        true,
+        test_body,
+    )
     .await;
-    crate::cassettes::checkpoint_attempt(&cassette, "venice", spec.scenario()).await;
-    cassette.finish_after_test(result).await;
 }
 
-/// Cassette wrapper for scenarios whose response body is binary; see
-/// [`ProviderCassette::direct_http`].
 pub(super) async fn with_venice_direct_cassette<F, Fut>(spec: impl Into<CassetteSpec>, test_body: F)
 where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = ()>,
 {
-    let cassette = ProviderCassette::start_via(
-        rig_cassette::http::RecordVia::Direct,
-        &crate::cassettes::cassette_root(),
+    run_direct_cassette(
         "venice",
         spec,
         VENICE_BASE_URL,
+        |c| {
+            OpenAiModels::new(
+                OpenAIConfig::with_key(&VENICE, c.api_key("VENICE_API_KEY"))
+                    .with_base_url(c.base_url()),
+                c.direct_http(),
+            )
+        },
+        test_body,
     )
     .await;
-    let provider = venice_config(&cassette);
-    let http = cassette.direct_http();
-
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(provider, http)))
-        .catch_unwind()
-        .await;
-    cassette.finish_after_test(result).await;
 }
 
 pub(super) async fn with_venice_cassette_result<F, Fut, E>(
@@ -77,12 +57,14 @@ where
     F: FnOnce(OpenAiModels) -> Fut,
     Fut: Future<Output = Result<(), E>>,
 {
-    let (cassette, client) = venice_cassette(spec).await;
-    let result = AssertUnwindSafe(test_body(OpenAiModels::new(
-        client,
-        rig_test_support::cassettes::local_http(),
-    )))
-    .catch_unwind()
-    .await;
-    cassette.finish_after_test_result(result).await
+    run_openai_cassette_result(
+        "venice",
+        spec,
+        VENICE_BASE_URL,
+        &VENICE,
+        "VENICE_API_KEY",
+        false,
+        test_body,
+    )
+    .await
 }

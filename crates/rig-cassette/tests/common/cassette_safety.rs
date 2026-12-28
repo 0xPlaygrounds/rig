@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CASSETTE_ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/cassettes");
 
@@ -26,13 +27,14 @@ const PROVIDER_CASSETTE_SUITES: &[ProviderCassetteSuite] = &[
             "with_openai_cassette_result",
             "with_openai_completions_cassette_result",
             "with_openai_vllm_cassette",
-            "with_local_reasoning_content_cassette",
-            "with_local_dual_reasoning_keys_cassette",
+            "with_openai_local_server_cassette",
             "with_openai_truncation_cassette",
             "with_openai_audio_cassette",
             "with_openai_websocket_cassette",
+            "with_openai_links_cassette",
+            "with_openai_voice_cassette",
+            "with_openai_call_cassette",
             "with_openai_long_run_cassette",
-            "with_openai_model_session_cassette",
         ],
     },
     ProviderCassetteSuite {
@@ -110,6 +112,7 @@ const PROVIDER_CASSETTE_SUITES: &[ProviderCassetteSuite] = &[
             "with_gemini_cassette_bogus_key",
             "with_gemini_stream_terminal_cassette",
             "with_gemini_auto_caching_cassette",
+            "with_gemini_voice_cassette",
         ],
     },
     ProviderCassetteSuite {
@@ -239,11 +242,50 @@ fn cassettes_do_not_contain_obvious_secrets() {
             ));
         }
     }
+    let mut files = Vec::new();
     for suite in PROVIDER_CASSETTE_SUITES {
         let dir = root.join(suite.provider);
         if dir.is_dir() {
-            scan_dir(&dir, &mut failures);
+            collect_scan_files(&dir, &mut files);
         }
+    }
+    // Longest processing time first avoids a single-file tail on multi-MB fixtures.
+    files.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let workers = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1)
+        .min(files.len().max(1));
+    let next = AtomicUsize::new(0);
+    let files_ref = &files;
+    let mut scanned = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut found = Vec::new();
+                    while let Some((path, _)) = files_ref.get(next.fetch_add(1, Ordering::Relaxed))
+                    {
+                        let mut file_failures = Vec::new();
+                        scan_file(path, &mut file_failures);
+                        if !file_failures.is_empty() {
+                            found.push((path.clone(), file_failures));
+                        }
+                    }
+                    found
+                })
+            })
+            .collect();
+        let mut all = Vec::new();
+        for handle in handles {
+            match handle.join() {
+                Ok(worker_failures) => all.extend(worker_failures),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        all
+    });
+    scanned.sort_by(|a, b| a.0.cmp(&b.0));
+    for (_, file_failures) in scanned {
+        failures.extend(file_failures);
     }
 
     assert!(
@@ -251,6 +293,70 @@ fn cassettes_do_not_contain_obvious_secrets() {
         "cassette secret scan failed:\n{}",
         failures.join("\n")
     );
+}
+
+/// All committed speech clips together.
+const CLIPS_CEILING: usize = 262_144;
+
+/// The clips folder holds its two documents and the clips `clips.toml`
+/// admits, and nothing else. An admitted clip has a text, the listed length
+/// and sum, and is PCM 16-bit mono at 8 kHz in one `data` chunk. This checks
+/// what is admitted and its format, not where the speech came from.
+#[test]
+fn every_clip_is_admitted_by_its_text() {
+    let clips = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/clips");
+    let manifest = fs::read_to_string(clips.join("clips.toml")).expect("the manifest");
+    let field = |entry: &str, key: &str| {
+        let line = entry
+            .lines()
+            .find_map(|line| line.strip_prefix(&format!("{key} = ")));
+        line.map(|value| value.trim_matches('"').to_owned())
+    };
+    let mut admitted = BTreeSet::from(["README.md".to_owned(), "clips.toml".to_owned()]);
+    let mut total = 0;
+    for entry in manifest.split("[[clip]]").skip(1) {
+        let name = field(entry, "name").expect("a name");
+        assert!(
+            field(entry, "text").is_some_and(|text| !text.trim().is_empty()),
+            "{name} has no text"
+        );
+        assert!(
+            admitted.insert(format!("{name}.wav")),
+            "{name} is listed twice"
+        );
+        let file = fs::read(clips.join(format!("{name}.wav"))).expect("an entry has its clip");
+        let sum = file.iter().fold(0xcbf2_9ce4_8422_2325_u64, |sum, byte| {
+            (sum ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let listed = (field(entry, "bytes"), field(entry, "sum"));
+        let found = (Some(file.len().to_string()), Some(format!("{sum:016x}")));
+        assert_eq!(listed, found, "{name}");
+        // RIFF of the whole file, WAVE, a 16-byte PCM format, one channel, 8 kHz,
+        // 16,000 bytes a second, 2 a sample, 16 bits, and a `data` chunk that is the rest.
+        let size = |less: usize| {
+            u32::try_from(file.len() - less)
+                .expect("small")
+                .to_le_bytes()
+        };
+        let header = [
+            &b"RIFF"[..],
+            &size(8),
+            b"WAVEfmt ",
+            &[16, 0, 0, 0, 1, 0, 1, 0],
+            &[0x40, 0x1f, 0, 0, 0x80, 0x3e, 0, 0, 2, 0, 16, 0],
+            b"data",
+            &size(44),
+        ];
+        assert_eq!(file.get(..44), Some(&header.concat()[..]), "{name}");
+        assert_eq!(file.len() % 2, 0, "{name}: whole samples");
+        total += file.len();
+    }
+    let found = fs::read_dir(&clips).expect("the folder").flatten();
+    let found: BTreeSet<_> = found
+        .map(|file| file.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(found, admitted, "the folder holds what is admitted, only");
+    assert!(total <= CLIPS_CEILING, "{total} bytes of clips");
 }
 
 #[test]
@@ -502,41 +608,53 @@ fn volatile_keys_are_not_compared_exactly_outside_replay() {
     );
 }
 
-fn scan_dir(dir: &Path, failures: &mut Vec<String>) {
+fn collect_scan_files(dir: &Path, files: &mut Vec<(PathBuf, u64)>) {
     for entry in fs::read_dir(dir).expect("cassette directory should be readable") {
         let entry = entry.expect("cassette directory entry should be readable");
         let path = entry.path();
 
         if path.is_dir() {
-            scan_dir(&path, failures);
+            collect_scan_files(&path, files);
             continue;
         }
 
-        if let Some(stem) = path
+        let is_snapshot = path
             .file_name()
             .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_suffix(".requests.json"))
-        {
-            // A request snapshot describes its fixture's recorded requests.
-            if !path.with_file_name(format!("{stem}.yaml")).is_file() {
-                failures.push(format!(
-                    "{} is a request snapshot with no fixture beside it; run \
-                     `cargo xtask cassette snapshots`",
-                    display_repo_path(&path)
-                ));
-            }
-            let contents = fs::read_to_string(&path).expect("snapshot should be readable as UTF-8");
-            failures.extend(crate::cassettes::artifact_safety_failures(&path, &contents));
-            continue;
+            .is_some_and(|name| name.ends_with(".requests.json"));
+        let is_yaml = path.extension().and_then(|ext| ext.to_str()) == Some("yaml");
+        if is_snapshot || is_yaml {
+            let len = entry.metadata().map_or(0, |meta| meta.len());
+            files.push((path, len));
         }
-
-        if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
-            continue;
-        }
-
-        let contents = fs::read_to_string(&path).expect("cassette should be readable as UTF-8");
-        failures.extend(crate::cassettes::cassette_safety_failures(&path, &contents));
     }
+}
+
+fn scan_file(path: &Path, failures: &mut Vec<String>) {
+    if let Some(stem) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".requests.json"))
+    {
+        // A request snapshot describes its fixture's recorded requests.
+        if !path.with_file_name(format!("{stem}.yaml")).is_file() {
+            failures.push(format!(
+                "{} is a request snapshot with no fixture beside it; run \
+                 `cargo xtask cassette snapshots`",
+                display_repo_path(path)
+            ));
+        }
+        let contents = fs::read_to_string(path).expect("snapshot should be readable as UTF-8");
+        failures.extend(crate::cassettes::artifact_safety_failures(path, &contents));
+        return;
+    }
+
+    if path.extension().and_then(|ext| ext.to_str()) != Some("yaml") {
+        return;
+    }
+
+    let contents = fs::read_to_string(path).expect("cassette should be readable as UTF-8");
+    failures.extend(crate::cassettes::cassette_safety_failures(path, &contents));
 }
 
 fn collect_yaml_files(root: &Path) -> BTreeSet<PathBuf> {

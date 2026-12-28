@@ -116,10 +116,8 @@ fn a_fold_of_the_outbox_equals_the_live_value() {
         u64::try_from(read.len()).unwrap_or(u64::MAX)
     );
     assert!(live.aside(scratch).is_some() && folded.aside(scratch).is_none());
-    assert_eq!(
-        folded.aside_position(folded.aside(note).expect("the note")),
-        3
-    );
+    let after = folded.aside(note).and_then(|aside| aside.after);
+    assert_eq!(after.and_then(|after| folded.index_of(after)), Some(2));
 
     let mut wrong = folded.clone();
     let stale = ChangeRecord {
@@ -173,6 +171,44 @@ fn a_reset_replaces_the_value_and_the_fold_numbers_as_the_live_one() {
     assert!(serde_json::from_value::<Conversation>(saved).is_err());
 }
 
+#[test]
+fn stored_edits_stop_at_the_first_error_without_recording_a_splice() {
+    let mut original = Conversation::from_messages([Message::user("a"), Message::user("b")]);
+    assert!(original.halt(Halt::Kept));
+    original.add_aside(Aside::new("note", Author::rig(), serde_json::Value::Null));
+    let mut change = Change::Reset {
+        state: Box::new(original.view()),
+    };
+    let result = change.edit_stored(
+        |message| {
+            if *message == Message::user("b") {
+                return Err("second");
+            }
+            *message = Message::user("edited");
+            Ok(true)
+        },
+        |_| Err("empty facts"),
+        |_| Err("aside"),
+    );
+    assert_eq!(result, Err("second"));
+    let Change::Reset { state } = change else {
+        panic!("the reset changed kind");
+    };
+    assert_eq!(
+        state.messages().first().map(Arc::as_ref),
+        Some(&Message::user("edited"))
+    );
+    assert_eq!(
+        original.messages().first().map(Arc::as_ref),
+        Some(&Message::user("a"))
+    );
+    assert_eq!(ids(&state), ids(&original));
+    assert_eq!(state.halted(), original.halted());
+    assert_eq!(state.revision(), original.revision());
+    assert_eq!(state.lineage(), original.lineage());
+    assert!(state.unsaved().is_empty());
+}
+
 /// A view is the same value with nothing to save, and editing it leaves
 /// the original alone.
 #[test]
@@ -187,8 +223,9 @@ fn a_view_has_an_empty_outbox() {
 }
 
 /// After a stopped request the next push puts the stopped note, by rig,
-/// first, in the same change; a kept halt adds none; a splice reaching the
-/// end clears the halt and one short of it does not.
+/// first, in the same change, which clears the halt with no record of its
+/// own; a kept halt adds none; a splice reaching the end clears the halt and
+/// one short of it does not.
 #[test]
 fn a_stopped_request_gets_its_note_and_halts_clear() {
     let mut conversation = Conversation::from_messages([Message::user("delete it all")]);
@@ -206,11 +243,7 @@ fn a_stopped_request_gets_its_note_and_halts_clear() {
         .iter()
         .filter(|recorded| matches!(recorded.change, Change::Push { .. }));
     assert_eq!(pushed.count(), 1, "the note and the message are one push");
-    assert!(
-        changes
-            .iter()
-            .any(|recorded| recorded.change == Change::Halt { halt: None })
-    );
+    assert_eq!(changes.len(), 1, "the push clears the halt itself");
     assert_eq!(
         conversation.turn_start(),
         conversation.id(0).expect("first")
@@ -397,7 +430,14 @@ fn restore_puts_entries_back_with_their_ids_and_the_fold_accepts_them() {
     let originals: Vec<Entry> = (1..3).filter_map(|at| live.entry(at)).collect();
     let summary = Entry::new(Message::user("summary"));
     live.splice(1..3, [summary], Author::plugin("compact"));
-    assert_eq!(live.aside_position(live.aside(note).expect("the note")), 1);
+    let after = live.aside(note).and_then(|aside| aside.after);
+    assert_eq!(after, before.get(2).map(|key| key.id), "the note follows c");
+    let after = after.expect("the note follows c");
+    assert_eq!(
+        (live.index_of(after), live.start_of(after)),
+        (None, 0),
+        "an edit took c out"
+    );
 
     let copies = live
         .clone()
@@ -420,7 +460,12 @@ fn restore_puts_entries_back_with_their_ids_and_the_fold_accepts_them() {
         (MessageId(5), 2_000),
         "the outsider is new"
     );
-    assert_eq!(live.aside_position(live.aside(note).expect("the note")), 3);
+    let after = live.aside(note).and_then(|aside| aside.after);
+    assert_eq!(
+        after.and_then(|after| live.index_of(after)),
+        Some(2),
+        "the note follows c again"
+    );
 
     let lines: Vec<String> = live
         .unsaved()
@@ -506,37 +551,36 @@ fn normalize_keeps_ids_and_reanchors_asides() {
     assert_eq!(fold(&all), live);
 }
 
-/// `reread` takes what the log holds, lineage and revision too, and keeps
-/// the value's unsaved asides with their ids; it is refused while the
-/// value has unsaved changes.
+/// A failed turn's record keeps what the failure means, and one saved
+/// before that was recorded reads back without it.
 #[test]
-fn reread_takes_the_log_and_keeps_unsaved_asides() {
-    let mut live = Conversation::from_messages([Message::user("my secret")]);
-    let note = Aside::new("note", Author::plugin("n"), serde_json::json!("secret"));
-    let note = live.add_aside(note);
-    let scratch = Aside::new("scratch", Author::rig(), serde_json::Value::Null).unsaved();
-    let scratch = live.add_aside(scratch);
-    let mut log = fold(live.unsaved());
-    log.edit_each(Author::plugin("redact"), |_| {
-        Some(Message::user("my [redacted]"))
-    });
-    let redacted = Aside::new("note", Author::plugin("n"), serde_json::json!("[redacted]"));
-    log.replace_aside(note, redacted.clone());
-    let changes = u64::try_from(log.take_unsaved().len()).unwrap_or_default();
-    log.continue_log(Lineage::fresh(), changes);
-
-    assert!(live.reread(log.clone()).is_err(), "unsaved changes");
-    live.take_unsaved();
-    live.reread(log.clone()).expect("reread");
-    assert_eq!(live, log);
+fn a_failed_turn_record_reads_with_or_without_its_class() {
+    let legacy: Result<TurnEnd, _> = serde_json::from_str(r#"{"how":"failed","why":"boom"}"#);
+    let expected = TurnEnd::Failed {
+        why: "boom".into(),
+        class: None,
+        code: None,
+        http_status: None,
+    };
+    assert_eq!(legacy.ok(), Some(expected));
+    let classed = TurnEnd::Failed {
+        why: "spent".into(),
+        class: Some(crate::error::FailureClass::Final),
+        code: Some("insufficient_quota".into()),
+        http_status: Some(429),
+    };
+    let wire = serde_json::to_value(&classed).unwrap_or_default();
     assert_eq!(
-        (live.lineage(), live.revision()),
-        (log.lineage(), log.revision())
+        wire,
+        serde_json::json!({
+            "how": "failed",
+            "why": "spent",
+            "class": "final",
+            "code": "insufficient_quota",
+            "http_status": 429,
+        })
     );
-    assert_eq!(live.aside(note), Some(&redacted));
-    assert!(live.aside(scratch).is_some_and(|aside| !aside.saved));
-    let next = live.add_aside(Aside::new("next", Author::rig(), serde_json::Value::Null));
-    assert!(next > scratch);
+    assert_eq!(serde_json::from_value::<TurnEnd>(wire).ok(), Some(classed));
 }
 
 /// A turn record opens after the last entry, numbered after the last one,
@@ -552,7 +596,12 @@ fn turn_records_open_numbered_and_end_once() {
     assert!(conversation.end_turn(TurnEnd::Answered {
         answer: Some(answer)
     }));
-    assert!(!conversation.end_turn(TurnEnd::Failed { why: "late".into() }));
+    assert!(!conversation.end_turn(TurnEnd::Failed {
+        why: "late".into(),
+        class: None,
+        code: None,
+        http_status: None,
+    }));
     conversation.push(Message::user("and?"));
     assert_eq!(conversation.open_turn().index, 1);
     let stopped = TurnEnd::Stopped {

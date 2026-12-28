@@ -5,9 +5,7 @@
 use rig::operation::Completion;
 use rig::prelude::*;
 use rig::providers::openai::{self, OpenAI};
-use rig::vector_store::request::VectorSearchRequest;
-use rig::vector_store::{VectorSearchResult, VectorStoreIndex};
-use rig::{embeddings::EmbeddingsBuilder, vector_store::in_memory_store::InMemoryVectorStore};
+use rig::vector_store::VectorSearchResult;
 
 const QUERY: &str = "What does \"glarb-glarb\" mean?";
 
@@ -44,26 +42,16 @@ fn lookup_context(docs: Vec<VectorSearchResult<String>>, prompt: &str) -> String
 async fn main() -> Result<(), anyhow::Error> {
     tracing_subscriber::fmt().init();
     let client = OpenAI::from_env()?;
-    let embedding_model = client
-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
-        .erase();
-
-    let mut builder = EmbeddingsBuilder::new(embedding_model.clone());
-    for definition in sample_definitions() {
-        builder = builder.document(definition)?;
-    }
-    let vector_store = InMemoryVectorStore::from_documents(builder.build().await?);
-    let index = vector_store.index(embedding_model);
-    let agent = build_dictionary_agent(client.completion(openai::GPT_4));
+    let index = EmbeddingBatch::new(sample_definitions())?
+        .in_memory_index(client.embedding(openai::TEXT_EMBEDDING_ADA_002, None))
+        .await?;
+    let agent = build_dictionary_agent(client.completion(openai::GPT_4O));
 
     // Retrieve the most relevant definition, fold it into the prompt, then
     // prompt the agent. (The old pipeline ran the lookup "in parallel" with a
     // passthrough of the query; since the passthrough is instant, a plain
     // sequential lookup is equivalent and clearer.)
-    let req = VectorSearchRequest::builder()
-        .query(QUERY)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(QUERY, 1);
     let prompt = match index.top_n::<String>(req).await {
         Ok(docs) => lookup_context(docs, QUERY),
         Err(err) => {

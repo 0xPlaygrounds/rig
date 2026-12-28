@@ -4,38 +4,6 @@ use http::StatusCode;
 #[cfg(not(target_family = "wasm"))]
 mod error_body;
 
-/// rig#2210: the bundled transport's own error constructor is where the
-/// headers are captured, so drive it with a real `reqwest::Response`.
-#[tokio::test]
-async fn non_success_status_error_preserves_response_headers() {
-    let response = http::Response::builder()
-        .status(StatusCode::TOO_MANY_REQUESTS)
-        .header("retry-after", "20")
-        .header("x-ratelimit-remaining", "0")
-        .body(r#"{"error":{"message":"rate limited"}}"#)
-        .expect("valid response");
-
-    let error = non_success_status_error(reqwest::Response::from(response)).await;
-
-    assert!(matches!(
-        &error,
-        Error::InvalidStatusCodeWithDetails { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS
-    ));
-    let headers = error
-        .non_success_headers()
-        .expect("headers captured at error construction");
-    assert_eq!(
-        headers.get("retry-after").and_then(|v| v.to_str().ok()),
-        Some("20")
-    );
-    assert_eq!(
-        headers
-            .get("x-ratelimit-remaining")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
-    );
-}
-
 /// Every `default()` is a clone of the one process-wide client.
 #[test]
 fn default_hands_out_clones_of_one_client() {
@@ -61,11 +29,11 @@ async fn an_unbuilt_client_reports_its_build_error_on_every_send() {
     let request = || {
         Request::builder()
             .uri("https://example.test/")
-            .body(Bytes::new())
+            .body(RequestBody::Bytes(Bytes::new()))
             .expect("a request")
     };
     for _ in 0..2 {
-        let Err(error) = client.send::<_, Bytes>(request()).await else {
+        let Err(error) = client.send(request()).await else {
             panic!("an unbuilt client sent a request");
         };
         assert!(
@@ -75,7 +43,6 @@ async fn an_unbuilt_client_reports_its_build_error_on_every_send() {
             "{error}"
         );
         assert!(matches!(error, Error::Permanent(_)), "{error:?}");
-        assert!(client.send_streaming(request()).await.is_err());
     }
 }
 
@@ -153,9 +120,11 @@ async fn only_a_redirect_on_the_same_origin_keeps_the_keys() {
         for name in KEY_HEADERS {
             request = request.header(name, "secret-key");
         }
-        let request = request.body(Bytes::from("the-body")).expect("a request");
+        let request = request
+            .body(RequestBody::Bytes(Bytes::from("the-body")))
+            .expect("a request");
         ReqwestClient::default()
-            .send::<_, Bytes>(request)
+            .send(request)
             .await
             .expect("the redirect is followed");
         landed.recv().await.expect("a request landed")
@@ -199,10 +168,10 @@ async fn only_a_redirect_on_the_same_origin_keeps_the_keys() {
         .uri(format!(
             "http://%FF:url-secret@127.0.0.1:{first}/to/{first}"
         ))
-        .body(Bytes::new())
+        .body(RequestBody::Bytes(Bytes::new()))
         .expect("a request");
     ReqwestClient::default()
-        .send::<_, Bytes>(undecodable)
+        .send(undecodable)
         .await
         .expect("the redirect is followed");
     let landed = landed_on_first.recv().await.expect("a request landed");
@@ -277,6 +246,12 @@ fn a_middleware_error_keeps_the_class_of_what_it_passed_on() {
         ),
         (anyhow::Error::new(sent(StatusCode::BAD_REQUEST)), false),
         (
+            anyhow::Error::new(reqwest_middleware::Error::Middleware(
+                anyhow::Error::new(sent(StatusCode::BAD_REQUEST)).context("nested client"),
+            )),
+            false,
+        ),
+        (
             anyhow::Error::new(GaveUp(sent(StatusCode::BAD_REQUEST))),
             true,
         ),
@@ -293,4 +268,152 @@ fn a_middleware_error_keeps_the_class_of_what_it_passed_on() {
         assert_eq!(error.is_transient(), transient, "{error:?}");
         assert!(error.to_string().contains("refreshing the key"), "{error}");
     }
+}
+
+/// A text part sends its filename and content type, as Rig's own encoder does.
+#[tokio::test]
+async fn a_text_part_keeps_its_filename_and_content_type() {
+    use rig_http::http_client::multipart::Part;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let url = format!("http://{}/", listener.local_addr().expect("an address"));
+    let received = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("a connection");
+        let mut request = Vec::new();
+        let mut chunk = [0; 4096];
+        while !request.ends_with(b"--\r\n") {
+            let read = socket.read(&mut chunk).await.expect("a read");
+            match chunk.get(..read) {
+                Some(bytes) if read > 0 => request.extend_from_slice(bytes),
+                _ => break,
+            }
+        }
+        let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+        socket.write_all(reply).await.expect("a reply");
+        String::from_utf8_lossy(&request).into_owned()
+    });
+    let typed = Part::text("metadata", "{}")
+        .filename("metadata.json")
+        .content_type("application/json".parse().expect("a MIME type"));
+    let plain = Part::text("note", "hello");
+    let form = multipart_form(MultipartForm::new().part(typed).part(plain)).expect("a form");
+    reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("a client")
+        .post(url)
+        .multipart(form)
+        .send()
+        .await
+        .expect("sent");
+    let request = received.await.expect("the server ran").to_ascii_lowercase();
+    assert!(request.contains("filename=\"metadata.json\""), "{request}");
+    assert!(
+        request.contains("content-type: application/json"),
+        "{request}"
+    );
+    assert!(request.contains("name=\"note\"\r\n\r\nhello"), "{request}");
+}
+
+/// `NoRedirects` suppresses all 5 HTTP redirect statuses before sending a hop
+/// on the shared client, leaves unmarked requests on the same shared client
+/// following redirects, and fails closed when a wrapped custom client follows.
+#[cfg(not(target_family = "wasm"))]
+#[tokio::test]
+async fn no_redirects_blocks_all_redirect_statuses_and_leaves_unmarked_alone() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let target = TcpListener::bind("127.0.0.1:0").await.expect("bind target");
+    let target_addr = target.local_addr().expect("target addr");
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_hits_bg = Arc::clone(&target_hits);
+    let target_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = target.accept().await else {
+                break;
+            };
+            target_hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let reply = b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok";
+            let _ = socket.write_all(reply).await;
+        }
+    });
+
+    let redirector = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirector");
+    let redir_addr = redirector.local_addr().expect("redir addr");
+    let redir_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = redirector.accept().await else {
+                break;
+            };
+            let mut buf = [0_u8; 2048];
+            let read = socket.read(&mut buf).await.unwrap_or(0);
+            let head = String::from_utf8_lossy(buf.get(..read).unwrap_or(&[]));
+            let code = head
+                .split_whitespace()
+                .nth(1)
+                .and_then(|p| p.trim_start_matches('/').parse::<u16>().ok())
+                .unwrap_or(302);
+            let reply = format!(
+                "HTTP/1.1 {code} Redirect\r\nlocation: http://{target_addr}/dest\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(reply.as_bytes()).await;
+        }
+    });
+
+    let shared = ReqwestClient::default();
+    for code in [301_u16, 302, 303, 307, 308] {
+        let mut req = Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("http://{redir_addr}/{code}"))
+            .body(RequestBody::Bytes(Bytes::from_static(b"payload")))
+            .expect("build req");
+        req.extensions_mut()
+            .insert(rig_http::http_client::NoRedirects);
+        let resp = shared.send(req).await.expect("shared returns 3xx");
+        assert_eq!(resp.status().as_u16(), code);
+    }
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "target must receive zero requests when NoRedirects is set"
+    );
+
+    // Same shared client WITHOUT NoRedirects still follows redirects.
+    let unmarked = Request::builder()
+        .method(http::Method::GET)
+        .uri(format!("http://{redir_addr}/302"))
+        .body(RequestBody::Bytes(Bytes::new()))
+        .expect("build unmarked");
+    let followed = shared.send(unmarked).await.expect("unmarked follows");
+    assert_eq!(followed.status(), StatusCode::OK);
+    assert_eq!(target_hits.load(Ordering::SeqCst), 1);
+
+    // Wrapped custom reqwest::Client with default redirect policy fails when NoRedirects is set.
+    let custom = ReqwestClient::from(reqwest::Client::builder().no_proxy().build().expect("c"));
+    let mut custom_req = Request::builder()
+        .method(http::Method::GET)
+        .uri(format!("http://{redir_addr}/302"))
+        .body(RequestBody::Bytes(Bytes::new()))
+        .expect("build custom");
+    custom_req
+        .extensions_mut()
+        .insert(rig_http::http_client::NoRedirects);
+    let err = custom
+        .send(custom_req)
+        .await
+        .err()
+        .expect("custom client must reject followed redirect");
+    assert!(matches!(err, Error::Permanent(_)), "{err:?}");
+
+    redir_task.abort();
+    target_task.abort();
 }

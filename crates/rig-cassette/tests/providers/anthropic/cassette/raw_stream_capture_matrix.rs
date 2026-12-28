@@ -1,174 +1,43 @@
-//! Matrix for raw provider response capture on the streaming path:
-//! `CompletionResponse::raw` beside the normalized terminal fields.
-//!
-//! Capture is always on. The wire's reassembler rebuilds the `Message` a unary
-//! reply would have been from the stream's frames, and the driver records it
-//! as the terminal `CompletionResponse::raw`. So `raw` is the unary document,
-//! not the frames: `message_start.message` with each content block placed at
-//! its index, the deltas applied, and the closing `message_delta`
-//! (`stop_reason`, `stop_sequence`, usage) folded over it. The transport
-//! `request-id` header is stamped on the normalized terminal, never on `raw`.
-//! `raw` is `Value::Null` only on a `CompletionResponse` built by hand.
-//!
-//! The cells pin the document's shape, a terminal-only field, and that reading
-//! `raw` back reproduces the normalized terminal delivered beside it, on text,
-//! extended-thinking and forced tool-call streams. Every cell re-derives its
-//! premise from its own SSE frames, so a recording that lost the block or
-//! terminal it reads fails the cell.
-
-use rig::completion::CompletionResponse;
-use rig::message::AssistantContent;
-use rig_test_support::cassette_models::AnthropicModels;
+//! Matrix for raw provider response capture on Anthropic's streaming path.
 
 use futures::StreamExt;
-use rig::completion::{FinishReason, ToolDefinition};
-use rig::message::ToolChoice;
+use rig::completion::{CompletionRequest, CompletionResponse, FinishReason};
+use rig::message::AssistantContent;
 use rig::providers::anthropic;
-use rig::streaming::StreamEvent;
+use rig::streaming::{Item, StreamEvent};
+use rig_test_support::cassette_models::AnthropicModels;
 use serde_json::{Value, json};
 
 use super::super::support::{
-    assert_ids_match_recording, recorded_request_id_headers, with_anthropic_cassette,
+    assert_ids_match_recording, canonical_without_raw, recorded_request_id_headers,
+    with_anthropic_cassette,
 };
-
-use super::super::support::canonical_without_raw;
+use super::raw_capture_matrix::{
+    IMMEDIATE_PROMPT, assert_raw_round_trips, thinking_request, tool_request,
+};
 use crate::raw_capture::capture_terminal;
+use crate::raw_capture_suites::json_contains_string;
 use crate::support::Observed;
-use rig::completion::CompletionRequest;
 
-const ANTHROPIC_PROVIDER: &str = "anthropic";
-const PROMPT: &str = "Reply with exactly: raw stream capture probe";
-/// From `empty_stop_sequence_matrix.rs`: one word, so the `alpha` sequence
-/// matches and Anthropic names it on the terminal `message_delta`.
-const IMMEDIATE_PROMPT: &str = "Reply with exactly this one word and nothing else: alpha";
-/// From `reasoning_usage_matrix.rs`: costs a few thinking tokens without a
-/// long answer.
-const THINKING_PROMPT: &str = "What is 17 * 23? Reply with just the number.";
-/// A question the forced tool answers, so the `tool_use` block's `input`
-/// carries a real `city`.
-const TOOL_PROMPT: &str = "What is the weather in Paris right now?";
-
-const ROUND_TRIP_SCENARIO: &str =
-    "raw_stream_capture_matrix/terminal_raw_round_trips_into_provider_type";
-const STOP_SEQUENCE_SCENARIO: &str = "raw_stream_capture_matrix/raw_exposes_stop_sequence";
-const RENORMALIZED_SCENARIO: &str =
-    "raw_stream_capture_matrix/normalized_terminal_matches_raw_renormalized";
-const THINKING_SCENARIO: &str =
-    "raw_stream_capture_matrix/terminal_raw_round_trips_for_thinking_stream";
-const TOOL_USE_SCENARIO: &str =
-    "raw_stream_capture_matrix/terminal_raw_round_trips_for_tool_use_stream";
-
-fn probe_request() -> rig::completion::CompletionRequest {
-    CompletionRequest::new(PROMPT).max_tokens(32)
+fn probe_request() -> CompletionRequest {
+    CompletionRequest::new("Reply with exactly: raw stream capture probe").max_tokens(32)
 }
 
-/// From `reasoning_usage_matrix.rs`: extended thinking on, minimum budget,
-/// `max_tokens` above it as Anthropic requires.
-fn thinking_request() -> rig::completion::CompletionRequest {
-    CompletionRequest::new(THINKING_PROMPT)
-        .max_tokens(2048)
-        .additional_params(json!({ "thinking": { "type": "enabled", "budget_tokens": 1024 } }))
-}
-
-/// From `empty_stop_sequence_matrix.rs`.
-fn weather_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: rig_core::message::ToolName::new("get_weather").expect("tool name"),
-        description: "Get the current weather for a city.".to_string(),
-        parameters: json!({
-            "type": "object",
-            "properties": { "city": { "type": "string" } },
-            "required": ["city"]
-        }),
-        annotations: Default::default(),
-    }
-}
-
-/// `tool_choice: required` (Anthropic `any`) so the turn is a `tool_use`
-/// terminal by construction, not by the model's mood.
-fn tool_request() -> rig::completion::CompletionRequest {
-    CompletionRequest::new(TOOL_PROMPT)
-        .max_tokens(256)
-        .tool(weather_tool())
-        .tool_choice(ToolChoice::Required)
-}
-
-/// What a cell observed on the stream: every non-terminal item, and the
-/// terminal record.
-struct Streamed {
-    items: Vec<rig::streaming::Item<StreamEvent>>,
-    terminal: CompletionResponse,
-}
-
-async fn drain_stream(mut stream: rig::streaming::CompletionStream) -> Streamed {
-    let mut items = Vec::new();
-    while let Some(item) = stream.next().await {
-        items.push(item.expect("stream item should succeed"));
-    }
-    Streamed {
-        items,
-        terminal: stream.finish().await.expect("the stream ends"),
-    }
-}
-
-/// The body of cells 4 and 5: open the stream the cell's request describes on
-/// the model the cell names, keeping the streamed items as well as the
-/// terminal.
-///
-/// Cells 1–3 want only the terminal and use the shared
-/// [`capture_terminal`]; these two assert on the non-terminal items too, so
-/// the drain stays local.
 async fn streamed_body(
     client: AnthropicModels,
-    model_name: &str,
-    request: rig::completion::CompletionRequest,
-    sink: Observed<Streamed>,
+    model: &str,
+    request: CompletionRequest,
+    sink: Observed<(Vec<Item<StreamEvent>>, CompletionResponse)>,
 ) {
-    let model = client.completion(model_name);
-    let stream = model.stream(request).expect("stream should open");
-    sink.put(drain_stream(stream).await);
-}
-
-/// Cells 4 and 5 share this: terminal `raw` is populated, and is
-/// Anthropic's `Message`, with its usage and stop reason.
-fn assert_raw_round_trips(raw: &Value) -> &Value {
-    assert!(
-        !raw.is_null(),
-        "every terminal `stream()` yields carries `raw`"
-    );
-    assert!(
-        raw["type"] == "message" && raw["usage"].is_object() && raw["stop_reason"].is_string(),
-        "{raw}"
-    );
-    raw
-}
-
-/// Every string a JSON value contains — object keys and string leaves — so a
-/// cell can prove a wire spelling (`"thinking"`, `"tool_use"`) is absent from
-/// the normalized terminal *anywhere*, not just at one path.
-fn collect_strings<'a>(value: &'a Value, out: &mut Vec<&'a str>) {
-    match value {
-        Value::String(text) => out.push(text.as_str()),
-        Value::Array(items) => items.iter().for_each(|item| collect_strings(item, out)),
-        Value::Object(fields) => {
-            for (key, field) in fields {
-                out.push(key.as_str());
-                collect_strings(field, out);
-            }
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    let mut stream = client.completion(model).stream(request).expect("stream");
+    let mut items = Vec::new();
+    while let Some(item) = stream.next().await {
+        items.push(item.expect("stream item"));
     }
+    let terminal = stream.finish().await.expect("terminal response");
+    sink.put((items, terminal));
 }
 
-fn contains_string(value: &Value, needle: &str) -> bool {
-    let mut strings = Vec::new();
-    collect_strings(value, &mut strings);
-    strings.contains(&needle)
-}
-
-/// The premise every cell rests on, read from its own frames: `message_start`
-/// names the id and model, the terminal `message_delta` names the stop reason
-/// and carries the final usage, and the response carried a `request-id`.
 struct RecordedStream {
     response_id: Option<String>,
     model: Option<String>,
@@ -181,21 +50,21 @@ struct RecordedStream {
 }
 
 fn recorded_frames(scenario: &str) -> Vec<Value> {
-    crate::cassettes::recorded_sse_json_frames(ANTHROPIC_PROVIDER, scenario)
+    crate::cassettes::recorded_sse_json_frames("anthropic", scenario)
 }
 
 fn recorded_stream(scenario: &str) -> RecordedStream {
     let frames = recorded_frames(scenario);
     let start = frames
         .iter()
-        .find(|frame| frame["type"] == "message_start")
-        .unwrap_or_else(|| panic!("{scenario}: premise — the stream opens with message_start"));
+        .find(|f| f["type"] == "message_start")
+        .expect("message_start");
     let delta = frames
         .iter()
-        .find(|frame| frame["type"] == "message_delta")
-        .unwrap_or_else(|| panic!("{scenario}: premise — the stream closes with message_delta"));
+        .find(|f| f["type"] == "message_delta")
+        .expect("message_delta");
     let request_ids = recorded_request_id_headers(scenario);
-    assert_eq!(request_ids.len(), 1, "{scenario}: one recorded interaction");
+    assert_eq!(request_ids.len(), 1);
     RecordedStream {
         response_id: start["message"]["id"].as_str().map(str::to_string),
         model: start["message"]["model"].as_str().map(str::to_string),
@@ -203,88 +72,70 @@ fn recorded_stream(scenario: &str) -> RecordedStream {
         stop_sequence: delta["delta"]["stop_sequence"].as_str().map(str::to_string),
         output_tokens: delta["usage"]["output_tokens"]
             .as_u64()
-            .unwrap_or_else(|| panic!("{scenario}: premise — terminal frame carries usage")),
+            .expect("output_tokens"),
         input_tokens: delta["usage"]["input_tokens"]
             .as_u64()
-            .unwrap_or_else(|| panic!("{scenario}: premise — terminal frame carries usage")),
+            .expect("input_tokens"),
         request_id: request_ids[0].clone(),
         frame_types: frames
             .iter()
-            .filter_map(|frame| frame["type"].as_str().map(str::to_string))
+            .filter_map(|f| f["type"].as_str().map(str::to_string))
             .collect(),
     }
 }
 
-/// The normalized terminal reports what its own recording says.
 fn assert_terminal_matches_fixture(
     scenario: &str,
     terminal: &CompletionResponse,
-    recorded: &RecordedStream,
+    rec: &RecordedStream,
 ) {
     assert!(
-        recorded
-            .response_id
+        rec.response_id
             .as_deref()
-            .is_some_and(|id| id.starts_with("msg_")),
-        "{scenario}: premise — message_start names a msg_ id"
+            .is_some_and(|id| id.starts_with("msg_"))
     );
-    assert!(
-        recorded.request_id.is_some(),
-        "{scenario}: premise — the response carries a request-id header"
-    );
+    assert!(rec.request_id.is_some());
     assert_ids_match_recording(
         &[terminal.response_id().map(str::to_owned)],
-        std::slice::from_ref(&recorded.response_id),
+        std::slice::from_ref(&rec.response_id),
         scenario,
     );
     assert_ids_match_recording(
         std::slice::from_ref(&terminal.provider_request_id),
-        std::slice::from_ref(&recorded.request_id),
+        std::slice::from_ref(&rec.request_id),
         scenario,
     );
-    assert_eq!(terminal.model(), recorded.model.as_deref());
-    assert_eq!(terminal.usage.input_tokens, Some(recorded.input_tokens));
-    assert_eq!(terminal.usage.output_tokens, Some(recorded.output_tokens));
-    assert_eq!(terminal.provider(), ANTHROPIC_PROVIDER);
+    assert_eq!(terminal.model(), rec.model.as_deref());
+    assert_eq!(terminal.usage.input_tokens, Some(rec.input_tokens));
+    assert_eq!(terminal.usage.output_tokens, Some(rec.output_tokens));
+    assert_eq!(terminal.provider(), "anthropic");
 }
-
-// ---------------------------------------------------------------------------
-// 1: typed round trip, terminal-only shape
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn terminal_raw_round_trips_into_provider_type() {
+    const SCENARIO: &str = "raw_stream_capture_matrix/terminal_raw_round_trips_into_provider_type";
     let sink = Observed::default();
     with_anthropic_cassette(
         "raw_stream_capture_matrix/terminal_raw_round_trips_into_provider_type",
         {
             let sink = sink.clone();
-            move |client| async move {
+            move |c| async move {
                 capture_terminal(
-                    client.completion(anthropic::completion::CLAUDE_HAIKU_4_5),
+                    c.completion(anthropic::completion::CLAUDE_HAIKU_4_5),
                     probe_request(),
                     sink,
                 )
                 .await
-                .expect("stream should open");
+                .expect("stream");
             }
         },
     )
     .await;
     let terminal = sink.take();
-    let raw: &Value = &terminal.raw;
-    assert!(
-        !raw.is_null(),
-        "every terminal `stream()` yields carries `raw`"
-    );
-
-    // The unary document. Pin the exact key set: the fields a unary
-    // `Message` carries (no `provider_request_id`: the transport stamps
-    // that onto the normalized record, not the provider's), and nothing
-    // frame-shaped.
+    let raw = assert_raw_round_trips(&terminal.raw);
     let mut keys: Vec<&str> = raw
         .as_object()
-        .expect("terminal raw is an object")
+        .expect("obj")
         .keys()
         .map(String::as_str)
         .collect();
@@ -302,201 +153,126 @@ async fn terminal_raw_round_trips_into_provider_type() {
             "stop_sequence",
             "type",
             "usage"
-        ],
-        "the unary `Message`'s fields, and only those"
+        ]
     );
-    assert_eq!(raw["type"], "message");
     for frame_key in [
         "content_block_delta",
         "content_block_start",
         "delta",
         "index",
     ] {
-        assert!(
-            raw.get(frame_key).is_none(),
-            "`raw` is the unary document, not the frames: found `{frame_key}`"
-        );
+        assert!(raw.get(frame_key).is_none());
     }
-    let recorded_text: String = recorded_frames(ROUND_TRIP_SCENARIO)
+    let rec_text: String = recorded_frames(SCENARIO)
         .iter()
-        .filter(|frame| frame["delta"]["type"] == "text_delta")
-        .filter_map(|frame| frame["delta"]["text"].as_str())
+        .filter(|f| f["delta"]["type"] == "text_delta")
+        .filter_map(|f| f["delta"]["text"].as_str())
         .collect();
     assert_eq!(
         raw["content"],
-        json!([{ "type": "text", "text": recorded_text }]),
-        "the streamed text is the document's one text block"
+        json!([{ "type": "text", "text": rec_text }])
     );
-
-    // Wire-derived fields equal what the recorded frames say; the transport
-    // id is the header the driver stamped.
-    let recorded = recorded_stream(ROUND_TRIP_SCENARIO);
-    assert!(
-        recorded
-            .frame_types
-            .iter()
-            .any(|kind| kind == "content_block_delta"),
-        "premise: the recorded stream did carry frames `raw` must not contain"
-    );
+    let rec = recorded_stream(SCENARIO);
+    assert!(rec.frame_types.iter().any(|k| k == "content_block_delta"));
     assert_ids_match_recording(
         &[raw["id"].as_str().map(str::to_string)],
-        std::slice::from_ref(&recorded.response_id),
-        ROUND_TRIP_SCENARIO,
+        std::slice::from_ref(&rec.response_id),
+        SCENARIO,
     );
-    // The transport id is stamped on the normalized terminal, never on the
-    // native record inside `raw`.
     assert!(raw.get("provider_request_id").is_none());
     assert_ids_match_recording(
         std::slice::from_ref(&terminal.provider_request_id),
-        std::slice::from_ref(&recorded.request_id),
-        ROUND_TRIP_SCENARIO,
+        std::slice::from_ref(&rec.request_id),
+        SCENARIO,
     );
-    assert_eq!(raw["model"].as_str(), recorded.model.as_deref());
-    assert_eq!(raw["stop_reason"].as_str(), recorded.stop_reason.as_deref());
-    assert_eq!(recorded.stop_reason.as_deref(), Some("end_turn"));
-    assert_eq!(raw["usage"]["output_tokens"], json!(recorded.output_tokens));
-    assert_eq!(raw["usage"]["input_tokens"], json!(recorded.input_tokens));
-
-    // The normalized view beside it reports what the fixture recorded.
+    assert_eq!(raw["model"].as_str(), rec.model.as_deref());
+    assert_eq!(raw["stop_reason"].as_str(), rec.stop_reason.as_deref());
+    assert_eq!(rec.stop_reason.as_deref(), Some("end_turn"));
+    assert_eq!(raw["usage"]["output_tokens"], json!(rec.output_tokens));
+    assert_eq!(raw["usage"]["input_tokens"], json!(rec.input_tokens));
     assert_eq!(terminal.finish_reason(), Some(FinishReason::Stop));
-    assert_terminal_matches_fixture(ROUND_TRIP_SCENARIO, &terminal, &recorded);
+    assert_terminal_matches_fixture(SCENARIO, &terminal, &rec);
 }
-
-// ---------------------------------------------------------------------------
-// 2: a terminal-only field, verbatim
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn raw_exposes_stop_sequence() {
+    const SCENARIO: &str = "raw_stream_capture_matrix/raw_exposes_stop_sequence";
     let sink = Observed::default();
     with_anthropic_cassette("raw_stream_capture_matrix/raw_exposes_stop_sequence", {
         let sink = sink.clone();
-        move |client| async move {
+        move |c| async move {
+            let req = CompletionRequest::new(IMMEDIATE_PROMPT)
+                .max_tokens(32)
+                .additional_params(json!({ "stop_sequences": ["alpha"] }));
             capture_terminal(
-                client.completion(anthropic::completion::CLAUDE_HAIKU_4_5),
-                CompletionRequest::new(IMMEDIATE_PROMPT)
-                    .max_tokens(32)
-                    .additional_params(json!({ "stop_sequences": ["alpha"] })),
+                c.completion(anthropic::completion::CLAUDE_HAIKU_4_5),
+                req,
                 sink,
             )
             .await
-            .expect("stream should open");
+            .expect("stream");
         }
     })
     .await;
     let terminal = sink.take();
-    let raw: &Value = &terminal.raw;
-    assert!(
-        !raw.is_null(),
-        "every terminal `stream()` yields carries `raw`"
-    );
-
-    // Premise from the frames: the terminal `message_delta` stopped on the
-    // sequence and named it.
-    let recorded = recorded_stream(STOP_SEQUENCE_SCENARIO);
-    assert_eq!(
-        recorded.stop_reason.as_deref(),
-        Some("stop_sequence"),
-        "premise: the recorded stream stopped on a sequence"
-    );
-    assert_eq!(
-        recorded.stop_sequence.as_deref(),
-        Some("alpha"),
-        "premise: the recorded terminal names the sequence"
-    );
-
-    // Normalized: folded into `Stop`; the provider's spelling and the
-    // sequence itself are only on `raw`.
+    let raw = assert_raw_round_trips(&terminal.raw);
+    let rec = recorded_stream(SCENARIO);
+    assert_eq!(rec.stop_reason.as_deref(), Some("stop_sequence"));
+    assert_eq!(rec.stop_sequence.as_deref(), Some("alpha"));
     assert_eq!(terminal.finish_reason(), Some(FinishReason::Stop));
-    let normalized = canonical_without_raw(terminal.clone());
-    let normalized_keys: Vec<&str> = normalized
-        .as_object()
-        .expect("object")
-        .keys()
-        .map(String::as_str)
-        .collect();
-    assert!(
-        !normalized_keys.contains(&"stop_sequence") && !normalized_keys.contains(&"stop_reason"),
-        "the normalized terminal has neither `stop_sequence` nor a verbatim `stop_reason` \
-         ({normalized_keys:?}) — `raw` is the only way to read them"
-    );
+    let norm = canonical_without_raw(terminal.clone());
+    let obj = norm.as_object().expect("obj");
+    assert!(!obj.contains_key("stop_sequence") && !obj.contains_key("stop_reason"));
     assert_eq!(raw["stop_reason"], "stop_sequence");
     assert_eq!(raw["stop_sequence"], "alpha");
-    assert_terminal_matches_fixture(STOP_SEQUENCE_SCENARIO, &terminal, &recorded);
+    assert_terminal_matches_fixture(SCENARIO, &terminal, &rec);
 }
 
-// ---------------------------------------------------------------------------
-// 3: raw and the normalized terminal tell one story
-// ---------------------------------------------------------------------------
-
-/// The normalized terminal and `raw` describe the same stream: `raw`
-/// carries every normalized field delivered beside it: identity, finish reason, model, usage. And each of
-/// those is what the fixture recorded.
 #[tokio::test]
 async fn normalized_terminal_matches_raw_renormalized() {
+    const SCENARIO: &str = "raw_stream_capture_matrix/normalized_terminal_matches_raw_renormalized";
     let sink = Observed::default();
     with_anthropic_cassette(
         "raw_stream_capture_matrix/normalized_terminal_matches_raw_renormalized",
         {
             let sink = sink.clone();
-            move |client| async move {
+            move |c| async move {
                 capture_terminal(
-                    client.completion(anthropic::completion::CLAUDE_HAIKU_4_5),
+                    c.completion(anthropic::completion::CLAUDE_HAIKU_4_5),
                     probe_request(),
                     sink,
                 )
                 .await
-                .expect("stream should open");
+                .expect("stream");
             }
         },
     )
     .await;
     let terminal = sink.take();
-    let raw: &Value = &terminal.raw;
-    assert!(
-        !raw.is_null(),
-        "every terminal `stream()` yields carries `raw`"
-    );
-
+    assert!(!terminal.raw.is_null());
+    assert_eq!(terminal.raw["id"].as_str(), terminal.response_id());
+    assert_eq!(terminal.raw["model"].as_str(), terminal.model());
     assert_eq!(
-        raw["id"].as_str(),
-        terminal.response_id(),
-        "the message id is the record's"
-    );
-    assert_eq!(raw["model"].as_str(), terminal.model());
-    assert_eq!(
-        raw["usage"]["input_tokens"].as_u64(),
+        terminal.raw["usage"]["input_tokens"].as_u64(),
         terminal.usage.input_tokens
     );
-
-    // …and none of that is vacuous: the normalized terminal is the fixture's.
-    let recorded = recorded_stream(RENORMALIZED_SCENARIO);
-    assert_eq!(recorded.stop_reason.as_deref(), Some("end_turn"));
+    let rec = recorded_stream(SCENARIO);
+    assert_eq!(rec.stop_reason.as_deref(), Some("end_turn"));
     assert_eq!(terminal.finish_reason(), Some(FinishReason::Stop));
-    assert_terminal_matches_fixture(RENORMALIZED_SCENARIO, &terminal, &recorded);
+    assert_terminal_matches_fixture(SCENARIO, &terminal, &rec);
 }
 
-// ---------------------------------------------------------------------------
-// 4: an extended-thinking stream — terminal round trip beside a thinking block
-// ---------------------------------------------------------------------------
-
-/// The streamed twin of `raw_capture_matrix::raw_exposes_thinking_block_and_signature`.
-/// `raw` is the unary document, so it carries the thinking block rebuilt
-/// from its deltas, text and signature, as the unary twin does, and the
-/// usage bucket in the provider's spelling:
-/// `usage.output_tokens_details.thinking_tokens`, verbatim from the
-/// terminal `message_delta`. The normalized terminal folds it into
-/// `reasoning_tokens` and never spells `thinking`.
 #[tokio::test]
 async fn terminal_raw_round_trips_for_thinking_stream() {
+    const SCENARIO: &str = "raw_stream_capture_matrix/terminal_raw_round_trips_for_thinking_stream";
     let sink = Observed::default();
     with_anthropic_cassette(
         "raw_stream_capture_matrix/terminal_raw_round_trips_for_thinking_stream",
         {
             let sink = sink.clone();
-            move |client| {
+            move |c| {
                 streamed_body(
-                    client,
+                    c,
                     anthropic::completion::CLAUDE_SONNET_4_6,
                     thinking_request(),
                     sink,
@@ -505,132 +281,72 @@ async fn terminal_raw_round_trips_for_thinking_stream() {
         },
     )
     .await;
-    let Streamed { items, terminal } = sink.take();
-    let raw: &Value = &terminal.raw;
-    let typed = assert_raw_round_trips(raw);
-
-    // Premise, from the frames: the stream opened a `thinking` content block,
-    // signed it, and its terminal `message_delta` reports the thinking bucket.
-    let frames = recorded_frames(THINKING_SCENARIO);
-    assert!(
-        frames.iter().any(|frame| {
-            frame["type"] == "content_block_start" && frame["content_block"]["type"] == "thinking"
-        }),
-        "premise: the recorded stream opened a `thinking` content block"
-    );
-    let recorded_thinking_text = frames
+    let (items, terminal) = sink.take();
+    let raw = assert_raw_round_trips(&terminal.raw);
+    let frames = recorded_frames(SCENARIO);
+    assert!(frames.iter().any(|f| f["type"] == "content_block_start" && f["content_block"]["type"] == "thinking"));
+    let rec_text: String = frames
         .iter()
-        .filter(|frame| {
-            frame["type"] == "content_block_delta" && frame["delta"]["type"] == "thinking_delta"
-        })
-        .filter_map(|frame| frame["delta"]["thinking"].as_str())
-        .collect::<String>();
-    assert!(
-        !recorded_thinking_text.is_empty(),
-        "premise: the recorded stream carried `thinking_delta` text"
-    );
-    let recorded_signature = frames
+        .filter(|f| f["type"] == "content_block_delta" && f["delta"]["type"] == "thinking_delta")
+        .filter_map(|f| f["delta"]["thinking"].as_str())
+        .collect();
+    assert!(!rec_text.is_empty());
+    let rec_sig = frames
         .iter()
-        .find(|frame| {
-            frame["type"] == "content_block_delta" && frame["delta"]["type"] == "signature_delta"
-        })
-        .and_then(|frame| frame["delta"]["signature"].as_str())
+        .find(|f| f["type"] == "content_block_delta" && f["delta"]["type"] == "signature_delta")
+        .and_then(|f| f["delta"]["signature"].as_str())
         .map(str::to_string);
-    assert!(
-        recorded_signature
-            .as_deref()
-            .is_some_and(|sig| !sig.is_empty()),
-        "premise: the recorded stream signed the thinking block (`signature_delta`)"
-    );
-    let recorded = recorded_stream(THINKING_SCENARIO);
-    let recorded_thinking_tokens = frames
+    assert!(rec_sig.as_deref().is_some_and(|s| !s.is_empty()));
+    let rec = recorded_stream(SCENARIO);
+    let rec_tokens = frames
         .iter()
-        .find(|frame| frame["type"] == "message_delta")
-        .and_then(|frame| frame["usage"]["output_tokens_details"]["thinking_tokens"].as_u64())
-        .expect(
-            "premise: the terminal `message_delta` carries `output_tokens_details.thinking_tokens`",
-        );
-    assert!(
-        recorded_thinking_tokens > 0,
-        "premise: the recorded turn actually spent thinking tokens"
-    );
-    assert_eq!(recorded.stop_reason.as_deref(), Some("end_turn"), "premise");
+        .find(|f| f["type"] == "message_delta")
+        .and_then(|f| f["usage"]["output_tokens_details"]["thinking_tokens"].as_u64())
+        .expect("thinking_tokens");
+    assert!(rec_tokens > 0);
+    assert_eq!(rec.stop_reason.as_deref(), Some("end_turn"));
 
-    // `raw` carries the thinking block as the unary reply states it.
     assert_eq!(raw["content"][0]["type"], "thinking");
-    assert_eq!(raw["content"][0]["thinking"], json!(recorded_thinking_text));
-    assert_eq!(
-        raw["content"][0]["signature"].as_str(),
-        recorded_signature.as_deref()
-    );
-
-    // `raw` carries the provider's usage breakdown, verbatim.
+    assert_eq!(raw["content"][0]["thinking"], json!(rec_text));
+    assert_eq!(raw["content"][0]["signature"].as_str(), rec_sig.as_deref());
     assert_eq!(
         raw["usage"]["output_tokens_details"]["thinking_tokens"],
-        json!(recorded_thinking_tokens),
-        "the terminal `raw` carries `thinking_tokens` as the wire spelled it"
-    );
-    assert_eq!(
-        typed["usage"]["output_tokens_details"]["thinking_tokens"].as_u64(),
-        Some(recorded_thinking_tokens)
+        json!(rec_tokens)
     );
     assert_eq!(raw["stop_reason"], "end_turn");
-
-    // The normalized terminal folds it into `reasoning_tokens` and never
-    // spells `thinking` — only `raw` does.
     assert_eq!(terminal.finish_reason(), Some(FinishReason::Stop));
-    assert_eq!(
-        terminal.usage.reasoning_tokens,
-        Some(recorded_thinking_tokens)
-    );
-    let normalized = canonical_without_raw(terminal.clone());
+    assert_eq!(terminal.usage.reasoning_tokens, Some(rec_tokens));
+    let norm = canonical_without_raw(terminal.clone());
     assert!(
-        !contains_string(&normalized, "thinking")
-            && !contains_string(&normalized, "thinking_tokens")
-            && !contains_string(&normalized, "output_tokens_details"),
-        "the normalized terminal never spells `thinking` / `output_tokens_details`: {normalized}"
+        !json_contains_string(&norm, "thinking")
+            && !json_contains_string(&norm, "thinking_tokens")
+            && !json_contains_string(&norm, "output_tokens_details")
     );
-    assert_terminal_matches_fixture(THINKING_SCENARIO, &terminal, &recorded);
-
-    // And the block was delivered as normalized items too: the stream's
-    // `Reasoning` text is the frames' `thinking_delta` text.
-    let streamed_reasoning = items
+    assert_terminal_matches_fixture(SCENARIO, &terminal, &rec);
+    let streamed_reasoning: String = items
         .iter()
-        .filter_map(|item| match item {
-            rig::streaming::Item::Event(StreamEvent::End {
-                content: AssistantContent::Reasoning(reasoning),
+        .filter_map(|i| match i {
+            Item::Event(StreamEvent::End {
+                content: AssistantContent::Reasoning(r),
                 ..
-            }) => Some(reasoning),
+            }) => Some(r.text.as_str()),
             _ => None,
         })
-        .map(|reasoning| reasoning.text.as_str())
-        .collect::<String>();
-    assert_eq!(
-        streamed_reasoning, recorded_thinking_text,
-        "the stream delivered the thinking block as `Reasoning`"
-    );
+        .collect();
+    assert_eq!(streamed_reasoning, rec_text);
 }
 
-// ---------------------------------------------------------------------------
-// 5: a forced tool-call stream — terminal round trip beside a tool_use block
-// ---------------------------------------------------------------------------
-
-/// The streamed twin of `raw_capture_matrix::raw_exposes_tool_use_block`. The
-/// terminal `raw` round-trips, carries the `tool_use` block with its input
-/// assembled from the streamed fragments, and names the stop reason as the
-/// wire spelled it — `tool_use` — while the normalized terminal reports
-/// `FinishReason::ToolCalls`; the block was also delivered as a `ToolCall`
-/// item whose provider id is the frame's.
 #[tokio::test]
 async fn terminal_raw_round_trips_for_tool_use_stream() {
+    const SCENARIO: &str = "raw_stream_capture_matrix/terminal_raw_round_trips_for_tool_use_stream";
     let sink = Observed::default();
     with_anthropic_cassette(
         "raw_stream_capture_matrix/terminal_raw_round_trips_for_tool_use_stream",
         {
             let sink = sink.clone();
-            move |client| {
+            move |c| {
                 streamed_body(
-                    client,
+                    c,
                     anthropic::completion::CLAUDE_HAIKU_4_5,
                     tool_request(),
                     sink,
@@ -639,102 +355,67 @@ async fn terminal_raw_round_trips_for_tool_use_stream() {
         },
     )
     .await;
-    let Streamed { items, terminal } = sink.take();
-    let raw: &Value = &terminal.raw;
-    let typed = assert_raw_round_trips(raw);
-
-    // Premise, from the frames: the stream opened a `tool_use` block for the
-    // forced tool and its terminal `message_delta` stopped on `tool_use`.
-    let frames = recorded_frames(TOOL_USE_SCENARIO);
-    let recorded_tool_use = frames
+    let (items, terminal) = sink.take();
+    let raw = assert_raw_round_trips(&terminal.raw);
+    let frames = recorded_frames(SCENARIO);
+    let rec_tool = frames
         .iter()
-        .find(|frame| {
-            frame["type"] == "content_block_start" && frame["content_block"]["type"] == "tool_use"
-        })
-        .map(|frame| &frame["content_block"])
-        .expect("premise: the recorded stream opened a `tool_use` content block");
-    assert_eq!(recorded_tool_use["name"], "get_weather", "premise");
-    let recorded_tool_id = recorded_tool_use["id"].as_str().map(str::to_string);
-    assert!(
-        recorded_tool_id
-            .as_deref()
-            .is_some_and(|id| id.starts_with("toolu_")),
-        "premise: the recorded `tool_use` block has a `toolu_…` id"
-    );
-    let recorded_input: Value = serde_json::from_str(
+        .find(|f| f["type"] == "content_block_start" && f["content_block"]["type"] == "tool_use")
+        .map(|f| &f["content_block"])
+        .expect("tool_use");
+    assert_eq!(rec_tool["name"], "get_weather");
+    let rec_id = rec_tool["id"].as_str().map(str::to_string);
+    assert!(rec_id.as_deref().is_some_and(|id| id.starts_with("toolu_")));
+    let rec_input: Value = serde_json::from_str(
         &frames
             .iter()
-            .filter(|frame| {
-                frame["type"] == "content_block_delta"
-                    && frame["delta"]["type"] == "input_json_delta"
+            .filter(|f| {
+                f["type"] == "content_block_delta" && f["delta"]["type"] == "input_json_delta"
             })
-            .filter_map(|frame| frame["delta"]["partial_json"].as_str())
+            .filter_map(|f| f["delta"]["partial_json"].as_str())
             .collect::<String>(),
     )
-    .expect("premise: the recorded `input_json_delta` frames assemble into JSON");
-    assert!(
-        recorded_input["city"].is_string(),
-        "premise: the recorded input names a `city`: {recorded_input}"
-    );
-    let recorded = recorded_stream(TOOL_USE_SCENARIO);
-    assert_eq!(
-        recorded.stop_reason.as_deref(),
-        Some("tool_use"),
-        "premise: the recorded stream stopped to call a tool"
-    );
+    .expect("input_json_delta JSON");
+    assert!(rec_input["city"].is_string());
+    let rec = recorded_stream(SCENARIO);
+    assert_eq!(rec.stop_reason.as_deref(), Some("tool_use"));
 
-    // `raw` carries the call as the unary reply states it: the block the
-    // stream opened, its `input` the assembled fragments.
     assert_eq!(raw["content"][0]["type"], "tool_use");
     assert_eq!(raw["content"][0]["name"], "get_weather");
-    assert_eq!(raw["content"][0]["input"], recorded_input);
+    assert_eq!(raw["content"][0]["input"], rec_input);
     assert_ids_match_recording(
         &[raw["content"][0]["id"].as_str().map(str::to_string)],
-        std::slice::from_ref(&recorded_tool_id),
-        TOOL_USE_SCENARIO,
+        std::slice::from_ref(&rec_id),
+        SCENARIO,
     );
-
-    // `raw` names the stop reason as the wire spelled it; the normalized
-    // terminal maps it onto `ToolCalls` and never spells `tool_use`.
     assert_eq!(raw["stop_reason"], "tool_use");
-    assert_eq!(typed["stop_reason"], "tool_use");
     assert_eq!(terminal.finish_reason(), Some(FinishReason::ToolCalls));
-    let normalized = canonical_without_raw(terminal.clone());
+    let norm = canonical_without_raw(terminal.clone());
     assert!(
-        !contains_string(&normalized, "tool_use") && !contains_string(&normalized, "stop_reason"),
-        "the normalized terminal has neither the spelling `tool_use` nor a verbatim \
-         `stop_reason` — `raw` is the only way to read them: {normalized}"
+        !json_contains_string(&norm, "tool_use") && !json_contains_string(&norm, "stop_reason")
     );
-    assert_terminal_matches_fixture(TOOL_USE_SCENARIO, &terminal, &recorded);
+    assert_terminal_matches_fixture(SCENARIO, &terminal, &rec);
 
-    // And the block was delivered as a normalized item too: one `ToolCall`
-    // for the forced tool, its arguments the assembled input, its provider
-    // id the frame's `toolu_…`.
-    let streamed_calls = items
+    let streamed_calls: Vec<_> = items
         .iter()
-        .filter_map(|item| match item {
-            rig::streaming::Item::Event(StreamEvent::End {
-                content: AssistantContent::ToolCall(tool_call),
+        .filter_map(|i| match i {
+            Item::Event(StreamEvent::End {
+                content: AssistantContent::ToolCall(tc),
                 ..
-            }) => Some(tool_call),
+            }) => Some(tc),
             _ => None,
         })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        streamed_calls.len(),
-        1,
-        "the stream delivered exactly one tool call: {streamed_calls:?}"
-    );
-    let call = streamed_calls[0];
-    assert_eq!(call.function.name, "get_weather");
-    assert_eq!(call.function.arguments_value(), recorded_input);
+        .collect();
+    assert_eq!(streamed_calls.len(), 1);
+    assert_eq!(streamed_calls[0].function.name, "get_weather");
+    assert_eq!(streamed_calls[0].function.arguments_value(), rec_input);
     assert_ids_match_recording(
-        &[call
+        &[streamed_calls[0]
             .id
             .provider()
             .as_ref()
-            .map(|provider| provider.as_str().to_owned())],
-        std::slice::from_ref(&recorded_tool_id),
-        TOOL_USE_SCENARIO,
+            .map(|p| p.as_str().to_owned())],
+        std::slice::from_ref(&rec_id),
+        SCENARIO,
     );
 }

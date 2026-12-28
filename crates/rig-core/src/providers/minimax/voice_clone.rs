@@ -3,7 +3,7 @@
 //! deletes a cloned voice that goes unused for 7 days.
 //!
 //! ```no_run
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_core::providers::minimax::{self, voice_clone::{CloneAudio, VoiceClone}};
 //!
 //! # async fn run(sample: Vec<u8>) -> Result<(), Box<dyn std::error::Error>> {
@@ -11,7 +11,7 @@
 //! let cloning = minimax::voice_cloning(&client);
 //! let file = cloning.upload(CloneAudio::sample("sample.mp3", sample)).await?;
 //! let voice = cloning.clone_voice(VoiceClone::new(file.file_id, "MyVoice001")).await?;
-//! let request = AudioGenerationRequestBuilder::new("Hello", voice.voice_id).build();
+//! let request = AudioGenerationRequest::new("Hello", voice.voice_id);
 //! let audio = client.audio_generation(minimax::SPEECH_2_8_HD).call(request).await?;
 //! # let _ = audio;
 //! # Ok(())
@@ -27,8 +27,8 @@ use crate::operation::Whole;
 use crate::providers::openai::OpenAI;
 use crate::providers::openai::wire::OpenAIConfig;
 use crate::wire::{
-    Body, Call, Decoder, Descriptor, Encoded, Flow, Free, Mode, Operation, Out, Wire, WireEvent,
-    WireFrame,
+    Body, Call, Decoder, Descriptor, Encoded, Flow, Free, Mode, Operation, Out, Reader, Wire,
+    WireEvent, WireFrame,
 };
 
 const FILES_UPLOAD_PATH: &str = "/files/upload";
@@ -97,16 +97,12 @@ pub struct UploadedFile {
     /// The id a clone request names the file by.
     pub file_id: i64,
     /// Size in bytes.
-    #[serde(default)]
     pub bytes: Option<u64>,
     /// Unix time of the upload, in seconds.
-    #[serde(default)]
     pub created_at: Option<u64>,
     /// The uploaded file name.
-    #[serde(default)]
     pub filename: Option<String>,
     /// The `purpose` it was uploaded for.
-    #[serde(default)]
     pub purpose: Option<String>,
 }
 
@@ -217,10 +213,8 @@ pub enum VoiceCloneRequest {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct VoiceCloneReply {
     /// The stored file.
-    #[serde(default)]
     pub file: Option<UploadedFile>,
     /// A URL of the preview audio, empty when none was asked for.
-    #[serde(default)]
     pub demo_audio: Option<String>,
     /// The preview's length, size and billed characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -228,7 +222,7 @@ pub struct VoiceCloneReply {
 }
 
 /// The voice-cloning operation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VoiceCloning;
 
 impl Operation for VoiceCloning {
@@ -260,12 +254,7 @@ impl VoiceClones {
 }
 
 impl Wire for VoiceClones {
-    type Op = VoiceCloning;
-    type Event = Vec<u8>;
-    type Payload = Encoded;
-    type Frame = WireFrame;
-    type Decoder<'id> = VoiceClonesDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::http_wire!(VoiceCloning);
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(self.provider.dialect.name)
@@ -312,29 +301,22 @@ impl Wire for VoiceClones {
         }
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        VoiceClonesDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(VoiceClonesDecoder)
     }
 }
 
 /// Decodes either voice-cloning reply after checking its status envelope.
 pub struct VoiceClonesDecoder;
 
-impl<'id> Decoder<'id, VoiceCloning> for VoiceClonesDecoder {
+impl Decoder<VoiceCloning> for VoiceClonesDecoder {
     type Event = Vec<u8>;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        WireEvent::Known(match frame {
-            WireFrame::Text(text) => text.into_bytes(),
-            WireFrame::Bytes(bytes) => bytes,
-        })
+        WireEvent::Known(frame.into_bytes())
     }
 
-    fn decode(
-        &mut self,
-        body: Vec<u8>,
-        out: Out<'id, VoiceCloning>,
-    ) -> Result<Flow, ProviderError> {
+    fn decode(&mut self, body: Vec<u8>, out: Out<'_, VoiceCloning>) -> Result<Flow, ProviderError> {
         Ok(out.end(super::decode_reply(&body)?))
     }
 }

@@ -1,19 +1,19 @@
 //! Rewriting a session's saved history in place ([`rewrite`]) through a
 //! [`Rewrite`]: [`Strings`] maps every string, [`Messages`] only messages.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::io;
-use std::sync::Arc;
 
 use rig_core::completion::Message;
-use rig_core::conversation::{Aside, Author, Change, Conversation, Lineage, ResultFacts};
+use rig_core::conversation::{Aside, Author, Change, Lineage, ResultFacts};
+use rig_core::json_utils::from_value;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::blobs::{BLOBS, blob_names, named_blobs, put_blob, read_blob, store_change};
-use crate::format::{Body, Header, LogLines, LogRewrite, Meta, parse, write_change, write_meta};
-use crate::session::{Fold, Folded, fold_lines, read_header, read_logs};
+use crate::format::{Body, LogLines, LogRewrite, Meta, Out, parse, write};
+use crate::session::{Fold, read_header, read_logs, torn};
 use crate::writer::{refused, set_aside_tail};
 use crate::{Files, MemoryStore, SessionError, Stamp, Store};
 use rig_core::now_ms;
@@ -160,31 +160,41 @@ pub fn map_strings(value: &mut Value, f: &dyn Fn(&mut String) -> bool) -> bool {
             .iter_mut()
             .fold(false, |changed, item| map_strings(item, f) | changed),
         Value::Object(map) => {
-            let mut changed = map
+            let changed = map
                 .values_mut()
                 .fold(false, |changed, item| map_strings(item, f) | changed);
-            let renamed: Vec<(String, String)> = map
-                .keys()
-                .filter_map(|key| {
-                    let mut new = key.clone();
-                    f(&mut new).then(|| (key.clone(), new))
-                })
-                .collect();
-            if !renamed.is_empty() {
-                let renamed: HashMap<String, String> = renamed.into_iter().collect();
-                *map = std::mem::take(map)
-                    .into_iter()
-                    .map(|(key, item)| match renamed.get(&key) {
-                        Some(new) => (new.clone(), item),
-                        None => (key, item),
-                    })
-                    .collect();
-                changed = true;
-            }
-            changed
+            rename_keys(map, |key| {
+                let mut new = key.to_owned();
+                f(&mut new).then_some(new)
+            }) | changed
         }
         Value::Null | Value::Bool(_) | Value::Number(_) => false,
     }
+}
+
+/// Apply renames simultaneously, preserving iteration order even with ordered JSON maps.
+fn rename_keys(
+    map: &mut serde_json::Map<String, Value>,
+    rename: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let edits: Vec<_> = map
+        .keys()
+        .enumerate()
+        .filter_map(|(i, key)| rename(key).map(|new| (i, new)))
+        .collect();
+    if edits.is_empty() {
+        return false;
+    }
+    let mut edits = edits.into_iter().peekable();
+    *map = std::mem::take(map)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (key, value))| {
+            let edit = edits.next_if(|(at, _)| *at == i);
+            (edit.map_or(key, |(_, new)| new), value)
+        })
+        .collect();
+    true
 }
 
 /// Maps every string of `item`'s serde form through `f`, keys included,
@@ -201,7 +211,7 @@ fn map_serde<T: Serialize + DeserializeOwned>(
     if !map_strings(&mut value, f) {
         return false;
     }
-    if let Ok(read) = T::deserialize(&value) {
+    if let Ok(read) = from_value(&value) {
         *item = read;
         return true;
     }
@@ -209,13 +219,21 @@ fn map_serde<T: Serialize + DeserializeOwned>(
         return false;
     };
     let mut leaves = Vec::new();
-    strings_of(&kept, &mut Vec::new(), f, &mut leaves);
+    strings_of(&kept, &mut String::new(), f, &mut leaves);
     let mut changed = false;
-    for leaf in leaves {
+    for (path, key) in leaves {
         let mut trial = kept.clone();
-        if map_leaf(&mut trial, &leaf, f)
-            && let Ok(read) = T::deserialize(&trial)
-        {
+        let edited = match (trial.pointer_mut(&path), key) {
+            (Some(Value::String(text)), None) => f(text),
+            (Some(Value::Object(map)), Some(key)) => {
+                let mut new = key.clone();
+                f(&mut new)
+                    && !map.contains_key(&new)
+                    && rename_keys(map, |old| (old == key).then(|| new.clone()))
+            }
+            _ => false,
+        };
+        if edited && let Ok(read) = from_value(&trial) {
             *item = read;
             kept = trial;
             changed = true;
@@ -224,92 +242,38 @@ fn map_serde<T: Serialize + DeserializeOwned>(
     changed
 }
 
-/// A step from a JSON value to one inside it.
-#[derive(Clone)]
-enum Step {
-    Index(usize),
-    Key(String),
-}
-
-/// A string of a JSON value: the value at `path`, or with `key`, the name
-/// of the last step of `path`.
-struct Leaf {
-    path: Vec<Step>,
-    key: bool,
-}
-
-/// Every string of `value` that `f` changes, each after the strings inside
-/// it, so changing one leaves the paths of the rest.
+/// JSON pointers to changed strings or to the objects holding changed keys.
+/// Visit children before their keys so a rename cannot invalidate a later pointer.
 fn strings_of(
     value: &Value,
-    path: &mut Vec<Step>,
+    path: &mut String,
     f: &dyn Fn(&mut String) -> bool,
-    leaves: &mut Vec<Leaf>,
+    leaves: &mut Vec<(String, Option<String>)>,
 ) {
+    let parent = path.len();
     let changes = |text: &str| f(&mut text.to_owned());
     match value {
-        Value::String(text) if changes(text) => leaves.push(Leaf {
-            path: path.clone(),
-            key: false,
-        }),
+        Value::String(text) if changes(text) => leaves.push((path.clone(), None)),
         Value::Array(items) => {
             for (at, item) in items.iter().enumerate() {
-                path.push(Step::Index(at));
+                path.push('/');
+                path.push_str(&at.to_string());
                 strings_of(item, path, f, leaves);
-                path.pop();
+                path.truncate(parent);
             }
         }
         Value::Object(map) => {
             for (key, item) in map {
-                path.push(Step::Key(key.clone()));
+                path.push('/');
+                path.push_str(&key.replace('~', "~0").replace('/', "~1"));
                 strings_of(item, path, f, leaves);
+                path.truncate(parent);
                 if changes(key) {
-                    leaves.push(Leaf {
-                        path: path.clone(),
-                        key: true,
-                    });
+                    leaves.push((path.clone(), Some(key.clone())));
                 }
-                path.pop();
             }
         }
         _ => {}
-    }
-}
-
-/// Maps the string `leaf` names in `value` through `f`; whether it changed.
-fn map_leaf(value: &mut Value, leaf: &Leaf, f: &dyn Fn(&mut String) -> bool) -> bool {
-    let (last, parent) = match leaf.path.split_last() {
-        Some((last, parent)) if leaf.key => (Some(last), parent),
-        _ => (None, leaf.path.as_slice()),
-    };
-    let mut at = value;
-    for step in parent {
-        let next = match step {
-            Step::Index(index) => at.get_mut(*index),
-            Step::Key(key) => at.get_mut(key.as_str()),
-        };
-        let Some(next) = next else {
-            return false;
-        };
-        at = next;
-    }
-    match (last, at) {
-        (None, Value::String(text)) => f(text),
-        (Some(Step::Key(key)), Value::Object(map)) => {
-            let mut new = key.clone();
-            if !f(&mut new) || map.contains_key(&new) || !map.contains_key(key) {
-                return false;
-            }
-            *map = std::mem::take(map)
-                .into_iter()
-                .map(|(old, item)| match old == *key {
-                    true => (new.clone(), item),
-                    false => (old, item),
-                })
-                .collect();
-            true
-        }
-        _ => false,
     }
 }
 
@@ -359,20 +323,22 @@ fn map_file<R: Rewrite + ?Sized>(with: &R, name: &str, bytes: &mut Vec<u8>) -> b
     let Ok(text) = std::str::from_utf8(bytes) else {
         return false;
     };
-    let lines: Vec<(&str, &str, Option<Value>)> = text
-        .split_inclusive('\n')
-        .map(|line| {
-            let (body, end) = line
-                .strip_suffix('\n')
-                .map_or((line, ""), |body| (body, "\n"));
-            (body, end, serde_json::from_str(body).ok())
-        })
-        .collect();
-    let complete: Vec<_> = lines
-        .iter()
-        .filter(|(body, end, _)| !end.is_empty() && !body.trim().is_empty())
-        .collect();
-    let json_lines = !complete.is_empty() && complete.iter().all(|line| line.2.is_some());
+    let mut lines = Vec::new();
+    let mut json_lines = false;
+    for line in text.split_inclusive('\n') {
+        let (body, end) = line
+            .strip_suffix('\n')
+            .map_or((line, ""), |body| (body, "\n"));
+        let value = serde_json::from_str(body).ok();
+        // A torn last line does not disqualify an otherwise valid JSON-lines file.
+        if !end.is_empty() && !body.trim().is_empty() {
+            json_lines = value.is_some();
+            if !json_lines {
+                break;
+            }
+        }
+        lines.push((body, end, value));
+    }
     if !json_lines {
         let mut text = text.to_owned();
         let changed = with.text(&at, &mut text);
@@ -384,22 +350,17 @@ fn map_file<R: Rewrite + ?Sized>(with: &R, name: &str, bytes: &mut Vec<u8>) -> b
     let mut out = String::with_capacity(text.len());
     let mut changed = false;
     for (body, end, value) in lines {
-        match value {
-            Some(mut value) => match with.value(&at, name, &mut value) {
-                true => {
-                    match serde_json::to_string(&value) {
-                        Ok(line) => out.push_str(&line),
-                        Err(_) => out.push_str(body),
-                    }
-                    changed = true;
-                }
-                false => out.push_str(body),
-            },
-            None => {
-                let mut line = body.to_owned();
-                changed |= with.text(&at, &mut line);
-                out.push_str(&line);
+        if let Some(mut value) = value {
+            if with.value(&at, name, &mut value) {
+                changed = true;
+                out.push_str(serde_json::to_string(&value).as_deref().unwrap_or(body));
+            } else {
+                out.push_str(body);
             }
+        } else {
+            let mut line = body.to_owned();
+            changed |= with.text(&at, &mut line);
+            out.push_str(&line);
         }
         out.push_str(end);
     }
@@ -429,165 +390,95 @@ pub struct RewrittenLog {
     pub records: usize,
 }
 
-/// A log's records after its header, mapped through a [`Rewrite`].
-pub(crate) struct Mapped {
-    /// Its header and the header's stamp.
-    pub header: (Stamp, Header),
-    /// Each record after the header, a line each: those unchanged as they
-    /// were, byte for byte.
-    pub body: Vec<u8>,
-    /// How many records changed.
-    pub records: usize,
-}
-
-/// Maps the records of `lines`, the log `name`, through `with`. Images put
-/// inline in a push or a splice are stored in `blobs`. `None` when it holds
-/// no line.
-pub(crate) fn map_log(
+/// Encode changed records in place of their originals, leaving all other lines verbatim.
+fn map_log(
     name: &str,
-    lines: &LogLines,
+    lines: &mut LogLines,
     with: &dyn Rewrite,
     blobs: &dyn Store,
-) -> Result<Option<Mapped>, SessionError> {
-    let refuse = |line, why| SessionError::Record {
-        log: name.to_owned(),
-        line,
-        why,
+    rewrite: &LogRewrite,
+) -> Result<usize, SessionError> {
+    let mut records = lines.iter();
+    let Some((_, _, first)) = records.next() else {
+        return Ok(0);
     };
-    let Some((_, _, first)) = lines.iter().next() else {
-        return Ok(None);
-    };
-    let (stamp, header) = read_header(name, first)?;
-    let mut mapped = Mapped {
-        header: (stamp, header),
-        body: Vec::new(),
-        records: 0,
-    };
-    for (line, _, bytes) in lines.iter().skip(1) {
-        let (stamp, body) = parse(bytes).map_err(|why| refuse(line, why))?;
-        match map_record(name, stamp, body, with, blobs).map_err(|why| refuse(line, why))? {
-            Some(record) => {
-                mapped.body.extend_from_slice(&record);
-                mapped.records += 1;
-            }
-            None => {
-                mapped.body.extend_from_slice(bytes);
-                mapped.body.push(b'\n');
-            }
+    let (started, mut header) = read_header(name, first)?;
+    let mut body = Vec::new();
+    let mut changed = 0;
+    for (line, _, bytes) in records {
+        let (stamp, record) = parse(bytes).map_err(|why| SessionError::record(name, line, why))?;
+        if map_record(name, stamp, record, with, blobs, &mut body)
+            .map_err(|why| SessionError::record(name, line, why))?
+        {
+            changed += 1;
+        } else {
+            body.extend_from_slice(bytes);
+            body.push(b'\n');
         }
     }
-    Ok(Some(mapped))
+    if changed == 0 {
+        return Ok(0);
+    }
+    header.lineage = Lineage::fresh();
+    header.rewrites.push(rewrite.clone());
+    let mut bytes = Vec::with_capacity(body.len() + 256);
+    write(&mut bytes, started, None, Out::Meta(&Meta::Header(header))).map_err(io::Error::from)?;
+    bytes.extend_from_slice(&body);
+    *lines = LogLines::split(bytes);
+    Ok(changed)
 }
 
-/// The record `body` of the log `log`, stamped `stamp`, mapped through
-/// `with`, as a line; `None` when it did not change.
-pub(crate) fn map_record(
+/// Append a replacement to `out` only if the record changed.
+fn map_record(
     log: &str,
     stamp: Stamp,
     body: Body,
     with: &dyn Rewrite,
     blobs: &dyn Store,
-) -> Result<Option<Vec<u8>>, String> {
-    let mut line = Vec::new();
+    out: &mut Vec<u8>,
+) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
+    let place = |by| Place::Record { log, stamp, by };
     match body {
-        Body::Meta(Meta::State {
-            key,
-            value: Some(mut value),
-        }) if !value.is_null() => {
-            let at = Place::Record {
-                log,
-                stamp,
-                by: None,
-            };
-            if !with.value(&at, &key, &mut value) {
-                return Ok(None);
-            }
-            let state = Meta::State {
+        Body::Meta(mut meta) => {
+            let Meta::State {
                 key,
                 value: Some(value),
+            } = &mut meta
+            else {
+                return Ok(false);
             };
-            write_meta(&mut line, stamp, &state).map_err(|failure| failure.to_string())?;
+            if value.is_null() || !with.value(&place(None), key, value) {
+                return Ok(false);
+            }
+            write(out, stamp, None, Out::Meta(&meta))
         }
-        Body::Meta(_) => return Ok(None),
         Body::Change(mut recorded) => {
-            let at = Place::Record {
-                log,
-                stamp,
-                by: recorded.by.as_ref(),
-            };
-            if !map_change(&mut recorded.change, &at, with)? {
-                return Ok(None);
+            let by = recorded.by.as_ref();
+            let at = place(by);
+            if !recorded.change.edit_stored(
+                |message| Ok::<_, std::convert::Infallible>(with.message(&at, message)),
+                |facts| Ok(with.facts(&at, facts)),
+                |aside| Ok(with.aside(&at, aside)),
+            )? {
+                return Ok(false);
             }
-            let put = &mut |name: String, bytes: Vec<u8>| put_blob(blobs, &name, &bytes);
-            let stored = store_change(&recorded.change, put)
-                .map_err(|failure| format!("storing an image failed: {failure}"))?;
-            let change = stored.as_ref().unwrap_or(&recorded.change);
-            write_change(&mut line, stamp, recorded.by.as_ref(), change)
-                .map_err(|failure| failure.to_string())?;
-        }
-    }
-    Ok(Some(line))
-}
-
-/// Maps the messages, facts and asides of `change` through `with`;
-/// whether any changed.
-pub(crate) fn map_change(
-    change: &mut Change,
-    at: &Place<'_>,
-    with: &dyn Rewrite,
-) -> Result<bool, String> {
-    Ok(match change {
-        Change::Push { entries } | Change::Splice { with: entries, .. } => {
-            entries.iter_mut().fold(false, |changed, entry| {
-                let message = with.message(at, Arc::make_mut(&mut entry.message));
-                message | with.facts(at, &mut entry.facts) | changed
+            // A reset stores the checked value. Reading back drops, for
+            // instance, citations whose spans no longer fit edited text.
+            if let Change::Reset { state } = &mut recorded.change {
+                *state = serde_json::to_value(&*state).and_then(|value| from_value(&value))?;
+            }
+            let stored = store_change(&recorded.change, &mut |name, bytes| {
+                put_blob(blobs, &name, &bytes)
             })
+            .map_err(|failure| {
+                let why = format!("storing an image failed: {failure}");
+                io::Error::new(failure.kind(), why)
+            })?;
+            let change = stored.as_ref().unwrap_or(&recorded.change);
+            write(out, stamp, by, Out::Change(change))
         }
-        Change::Aside {
-            aside: Some(aside), ..
-        } => with.aside(at, aside),
-        Change::Reset { state } => map_state(state, at, with)?,
-        Change::Aside { aside: None, .. } | Change::Halt { .. } => false,
-    })
-}
-
-/// Maps the messages, facts and saved asides of a reset's `state` through
-/// `with`, by its serde form; whether any changed.
-fn map_state(state: &mut Conversation, at: &Place<'_>, with: &dyn Rewrite) -> Result<bool, String> {
-    let fail = |failure: serde_json::Error| failure.to_string();
-    let mut value = serde_json::to_value(&*state).map_err(fail)?;
-    let mut changed = false;
-    if let Some(Value::Array(messages)) = value.get_mut("messages") {
-        for message in messages {
-            let mut typed = Message::deserialize(&*message).map_err(fail)?;
-            if with.message(at, &mut typed) {
-                *message = serde_json::to_value(&typed).map_err(fail)?;
-                changed = true;
-            }
-        }
-    }
-    if let Some(Value::Array(metas)) = value.get_mut("meta") {
-        for facts in metas.iter_mut().filter_map(|meta| meta.get_mut("facts")) {
-            let mut typed = ResultFacts::deserialize(&*facts).map_err(fail)?;
-            if with.facts(at, &mut typed) {
-                *facts = serde_json::to_value(&typed).map_err(fail)?;
-                changed = true;
-            }
-        }
-    }
-    if let Some(Value::Array(asides)) = value.get_mut("asides") {
-        for aside in asides.iter_mut().filter_map(|pair| pair.get_mut(1)) {
-            let mut typed = Aside::deserialize(&*aside).map_err(fail)?;
-            if with.aside(at, &mut typed) {
-                *aside = serde_json::to_value(&typed).map_err(fail)?;
-                changed = true;
-            }
-        }
-    }
-    if changed {
-        *state = Conversation::deserialize(&value).map_err(fail)?;
-    }
-    Ok(changed)
+    }?;
+    Ok(true)
 }
 
 /// Rewrites the session in `store` through `with`, as done by `by`, in
@@ -630,59 +521,45 @@ pub fn rewrite(
     by: Author,
     with: &dyn Rewrite,
 ) -> Result<Rewritten, SessionError> {
-    let mut logs: Vec<(String, LogLines, Folded)> = Vec::new();
-    for (name, lines) in read_logs(store)? {
-        if let Some(folded) = fold_lines(&name, &lines, Fold::default(), &|_| {
-            Err(io::ErrorKind::NotFound.into())
-        })? {
-            logs.push((name, lines, folded));
-        }
+    let mut logs = read_logs(store)?;
+    for (name, lines) in &mut logs {
+        Fold::Whole.lines(name, lines, None)?;
     }
     logs.sort_by(|a, b| a.0.cmp(&b.0));
-    let t = now_ms();
+    let attribution = LogRewrite { t: now_ms(), by };
     let blobs = MemoryStore::default();
     let blob = |name: &str| read_blob(&blobs, name).or_else(|_| read_blob(store, name));
-    let mut rewritten = Rewritten::default();
-    let mut replaced: Vec<(u64, Vec<u8>)> = Vec::new();
-    for (name, lines, _) in &logs {
-        let Some(mapped) = map_log(name, lines, with, &blobs)? else {
-            continue;
-        };
-        if mapped.records == 0 {
-            continue;
+    let mut named = BTreeSet::new();
+    let mut replacements = Vec::new();
+    let mut repairs = Vec::new();
+    for (name, mut lines) in logs {
+        repairs.extend(torn(&name, &lines));
+        let len = lines.len();
+        let records = map_log(&name, &mut lines, with, &blobs, &attribution)?;
+        if records > 0 {
+            // A replacement always starts with the freshly encoded header.
+            Fold::Whole.lines(&name, &mut lines, Some(&blob))?;
         }
-        let (stamp, mut header) = mapped.header;
-        header.lineage = Lineage::fresh();
-        header.rewrites.push(LogRewrite { t, by: by.clone() });
-        let mut bytes = Vec::with_capacity(mapped.body.len() + 256);
-        write_meta(&mut bytes, stamp, &Meta::Header(header)).map_err(io::Error::from)?;
-        bytes.extend_from_slice(&mapped.body);
-        let new = LogLines::parse(bytes);
-        if fold_lines(name, &new, Fold::WHOLE, &blob)?.is_none() {
-            return Err(SessionError::Record {
-                log: name.clone(),
-                line: 1,
-                why: "the rewritten log is empty".to_owned(),
-            });
+        named_blobs(lines.prefix(u64::MAX), &mut named);
+        if records > 0 {
+            replacements.push((RewrittenLog { log: name, records }, len, lines));
         }
-        rewritten.logs.push(RewrittenLog {
-            log: name.clone(),
-            records: mapped.records,
-        });
-        replaced.push((lines.len(), new.prefix(u64::MAX).to_vec()));
     }
 
     // Nothing was written so far.
-    for (name, _, old) in &logs {
-        if let Some((kept, cut)) = old.torn {
-            set_aside_tail(store, name, kept, cut)?;
-        }
+    for repair in &mut repairs {
+        set_aside_tail(store, repair)?;
     }
     for name in blob_names(&blobs)? {
         put_blob(store, &name, &read_blob(&blobs, &name)?)?;
     }
-    for (log, (len, bytes)) in rewritten.logs.iter().zip(&replaced) {
-        refused(&log.log, store.replace_log(&log.log, *len, bytes))?;
+    let mut rewritten = Rewritten::default();
+    for (log, len, new) in replacements {
+        refused(
+            &log.log,
+            store.replace_log(&log.log, len, new.prefix(u64::MAX)),
+        )?;
+        rewritten.logs.push(log);
     }
     for name in store.files()? {
         if !name.starts_with(BLOBS) && rewrite_file(store, &name, with)? {
@@ -690,15 +567,6 @@ pub fn rewrite(
         }
     }
     rewritten.files.sort();
-    let mut named = BTreeSet::new();
-    for (name, lines, _) in &logs {
-        let log = rewritten.logs.iter().position(|log| &log.log == name);
-        let bytes = match log.and_then(|at| replaced.get(at)) {
-            Some((_, bytes)) => bytes.as_slice(),
-            None => lines.prefix(u64::MAX),
-        };
-        named_blobs(bytes, &mut named);
-    }
     let mut stored = blob_names(store)?;
     stored.sort();
     for name in stored {

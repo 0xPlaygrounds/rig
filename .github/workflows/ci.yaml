@@ -7,8 +7,15 @@
 # in xtask/src/verify/checks.rs) that the plan selected, and is skipped when
 # it selected none. `stable / required` is the one context to require: it
 # fails unless every planned job succeeded and every other job was skipped.
-# Each job restores its warm entry and saves only on a trusted push (cd.yaml
-# on main), so fork PRs never write shared caches.
+# Jobs that cache restore their warm entry and save only on a trusted push
+# (cd.yaml on main), so fork PRs never write shared caches. Every rust-cache
+# entry also carries the whole lockfile's registry (about 280 MB), and the
+# repository has 10 GB, so only the jobs on or near the full gate's slowest
+# path cache: guards (shared with plan), test (shared with doctest),
+# services, test guards, compile guards, doc and clippy. On the full gate the
+# others measured under eight minutes cold, beside a test job of twenty or more.
+# Together their entries take about 8 GB, so a new generation pushes the
+# old one out by least-recently-accessed eviction.
 name: Lint & Test
 
 on:
@@ -50,7 +57,8 @@ concurrency:
 jobs:
   # `schedule` fires on forks too; the repository guard keeps a fork from
   # running a suite it did not ask for. The output `jobs` lists the jobs
-  # below that must succeed; `plan` holds each selected check's scope.
+  # below that must succeed; `plan` holds each selected check's scope;
+  # `shards` lists the test job's shards.
   plan:
     name: stable / plan
     runs-on: ubuntu-latest
@@ -58,14 +66,19 @@ jobs:
     outputs:
       plan: ${{ steps.plan.outputs.plan }}
       jobs: ${{ steps.plan.outputs.jobs }}
+      shards: ${{ steps.plan.outputs.shards }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: ${{ (github.event_name == 'pull_request' || inputs.base != '') && '0' || '1' }}
       - uses: ./.github/actions/rust-setup
+      # The entry `stable / guards` saves: it holds this job's registry and
+      # xtask build, and an entry of its own would spend another 280 MB of
+      # registry to save seconds.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
+          shared-key: guards
+          save-if: "false"
       # `shell: bash` gives pipefail: a planner failure fails this job, and
       # `stable / required` then fails too.
       - id: plan
@@ -79,7 +92,15 @@ jobs:
           else
             cargo xtask verify --plan --full | tee "$RUNNER_TEMP/plan.txt"
           fi
+          # Exactly one shard list, and only a complete one, reaches the matrix:
+          # a missing, partial or repeated `shards=` line fails here.
+          shards=$(grep '^shards=' "$RUNNER_TEMP/plan.txt" || true)
+          case "$shards" in
+            'shards=["1/1"]' | 'shards=["1/3","2/3","3/3"]') ;;
+            *) echo "::error::unexpected shard list: $shards"; exit 1 ;;
+          esac
           grep -E '^(plan|jobs)=' "$RUNNER_TEMP/plan.txt" >> "$GITHUB_OUTPUT"
+          echo "$shards" >> "$GITHUB_OUTPUT"
 
   # CHANGELOG.md, crates/*/CHANGELOG.md, MIGRATING.md and docs/migrations/ are
   # written on the release PR only; the script exempts release PRs (a
@@ -115,22 +136,32 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           components: rustfmt, clippy
+      # Saved by this job on push to main and restored by the plan, which
+      # every other job waits on.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
+          shared-key: guards
           save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job guards
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
 
   # The runtime suite under all features: in full, every workspace package
-  # but the Docker suites and the two packages with their own checks. No
+  # but the Docker suites and the packages with checks of their own. No
   # provider keys anywhere in CI: cassettes replay with a dummy key and live
-  # tests are `#[ignore]`.
+  # tests are `#[ignore]`. A run over the facade or rig-cassette splits into
+  # three nextest hash partitions, each building the same scope; xtask fails a
+  # leg whose shard the plan does not list. `required` sees the matrix as one
+  # result, which fails when any shard does.
   test:
-    name: stable / test
+    name: stable / test ${{ matrix.shard }}
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'test')
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust-setup
@@ -140,15 +171,22 @@ jobs:
           # The repository-repair tests format proposed patches.
           components: rustfmt
           alsa: "true"
-      # The all-features dependency graph, saved by this job on push to
-      # main and shared with the doctests.
+          target: wasm32-unknown-unknown
+      - name: Install the Rust code-mode compiler sandbox
+        run: |
+          sudo apt-get install -y bubblewrap
+          # Ubuntu 24.04 restricts unprivileged user namespaces via AppArmor.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+      # The all-features dependency graph, saved by the first shard on push
+      # to main and shared with the other shards and the doctests.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           shared-key: all-features
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
+          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' && startsWith(matrix.shard, '1/') }}
       - run: cargo xtask verify --job test
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
+          RIG_CI_SHARD: ${{ matrix.shard }}
 
   # The Docker-backed storage suites (`test-support/service-tests`), each
   # store behind its own feature: their dependency graph (lancedb, mongodb,
@@ -202,20 +240,25 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # No cache: about seven minutes cold on the full gate, off its slowest path.
       - uses: ./.github/actions/rust-setup
         with:
           nextest: "true"
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job effect-corpus
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
+      # Every other run replays. These two record from a server the test
+      # starts itself, so they need no key, and overwrite only this checkout.
+      - name: Record from a local server
+        env:
+          RIG_PROVIDER_TEST_MODE: record
+        run: cargo nextest run --locked --features bedrock --no-tests fail -E 'package(rig-cassette) and test(/::openai_compatible_(dual_reasoning_keys|reasoning_content)::/)'
 
-  # Builds that start a nested Cargo: facade feature forwarding, the
-  # middleware TLS selectors, the runtime-free agent stepper, the telemetry
-  # macro's hygiene and derive's dependency renames. Each guard keeps its own
-  # target directory under `target/`.
+  # Builds that start a nested Cargo: facade feature forwarding, rig's data
+  # under serde_json's arbitrary_precision, the middleware TLS selectors, the
+  # runtime-free agent stepper, the telemetry macro's hygiene and derive's
+  # dependency renames; and the voice plugin, a workspace of its own, linted
+  # and tested. Each guard keeps its own target directory under `target/`.
   compile-guards:
     name: stable / compile guards
     needs: plan
@@ -225,6 +268,7 @@ jobs:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/rust-setup
         with:
+          components: clippy
           nextest: "true"
           protoc: "true"
           alsa: "true"
@@ -235,8 +279,27 @@ jobs:
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
 
-  # nextest does not run doctests. All features of each selected package, so
-  # feature-gated examples compile.
+  # The crates that merge optional parts, built with each feature alone and
+  # without dev-dependencies: publishing one compiles only its defaults. No
+  # cache: only changes to those crates and what they build select it.
+  features:
+    name: stable / each feature alone
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'features')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: ./.github/actions/rust-setup
+        with:
+          protoc: "true"
+          alsa: "true"
+      - run: cargo xtask verify --job features
+        env:
+          RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
+
+  # nextest does not run doctests. All features of each selected package but
+  # the store ones, the graph `stable / test` caches; the stores' doctests
+  # run in `stable / services`.
   doctest:
     name: stable / doctest
     needs: plan
@@ -248,7 +311,7 @@ jobs:
         with:
           protoc: "true"
           alsa: "true"
-      # The all-features entry `stable / test` saves.
+      # The all-features entry the first `stable / test` shard saves.
       - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
           shared-key: all-features
@@ -304,10 +367,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+      # No cache: about three minutes cold on the full gate, off its slowest path.
       - uses: ./.github/actions/rust-setup
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job check-default
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
@@ -326,9 +387,7 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           target: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
+      # No cache: about three minutes cold on the full gate, off its slowest path.
       - run: cargo xtask verify --job wasm
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
@@ -346,17 +405,35 @@ jobs:
         with:
           nextest: "true"
           target: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
+      # No cache: about three minutes cold on the full gate, off its slowest path.
       - run: cargo xtask verify --job kernel-only
+        env:
+          RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
+
+  # The kernel's laws, held in cases drawn from thousands of seeds on an
+  # optimised build. `stable / test` plays a small slice of them, and
+  # kernel-laws.yaml a large one with fresh seeds each night.
+  kernel-laws:
+    name: stable / kernel laws
+    needs: plan
+    if: contains(fromJSON(needs.plan.outputs.jobs), 'kernel-laws')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # No cache: one crate's tests, off the full gate's slowest path.
+      - uses: ./.github/actions/rust-setup
+        with:
+          nextest: "true"
+      - run: cargo xtask verify --job kernel-laws
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
 
   # Declared requirements are floors, not pins; the workspace must build at
   # the lowest versions it declares (#2195). Selected when a manifest changes;
   # a source-only change that starts using a newer API is caught on the merge
-  # queue, the schedule or the release gate instead of on its own PR.
+  # queue, the schedule or the release gate instead of on its own PR. No
+  # cache: few runs select it, and each restore would keep its entry in the
+  # 10 GB budget.
   floors:
     name: stable / dependency floors
     needs: plan
@@ -368,28 +445,22 @@ jobs:
         with:
           protoc: "true"
           alsa: "true"
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job floors
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
 
-  # Native macOS coverage for the subscription plugin, and for the agent's
-  # signal and process handling.
+  # Native macOS coverage for the agent's signal and process handling.
   macos:
-    name: stable / rig-claude-cloak macOS
+    name: stable / macOS
     needs: plan
     if: contains(fromJSON(needs.plan.outputs.jobs), 'macos')
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v5
+      # No cache: about six minutes cold on the full gate, off its slowest path.
       - uses: ./.github/actions/rust-setup
         with:
           nextest: "true"
-      - uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
-        with:
-          save-if: ${{ github.repository == '0xPlaygrounds/rig' && github.event_name == 'push' }}
       - run: cargo xtask verify --job macos
         env:
           RIG_CI_PLAN: ${{ needs.plan.outputs.plan }}
@@ -409,12 +480,14 @@ jobs:
       - test-guards
       - effect-corpus
       - compile-guards
+      - features
       - doctest
       - doc
       - clippy
       - check-default
       - wasm
       - kernel-only
+      - kernel-laws
       - floors
       - macos
     runs-on: ubuntu-latest

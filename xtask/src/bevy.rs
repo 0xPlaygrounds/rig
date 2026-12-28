@@ -12,8 +12,8 @@ pub(crate) enum Error {
     Metadata(&'static str),
     #[error("{0} must depend on Bevy from crates.io: {1}")]
     Source(String, String),
-    #[error("{0} must declare {1} with requirement ={BEVY_VERSION}, got {2}")]
-    Requirement(String, String, String),
+    #[error("{0} must declare {1} with requirement ={2}, got {3}")]
+    Requirement(String, String, &'static str, String),
 }
 
 pub(crate) fn check(metadata: &Value) -> Result<(), Error> {
@@ -49,10 +49,16 @@ pub(crate) fn check(metadata: &Value) -> Result<(), Error> {
                 // Cargo expands workspace inheritance and normalizes bare
                 // version strings to caret requirements in this field.
                 let pin = dependency["req"].as_str().and_then(|r| r.strip_prefix('='));
-                if is_member && pin != Some(BEVY_VERSION) {
+                // The third-party adapter has its own release series.
+                let expected = match dependency_name {
+                    "bevy_terminal_ratatui" => "0.12.2",
+                    _ => BEVY_VERSION,
+                };
+                if is_member && pin != Some(expected) {
                     return Err(Error::Requirement(
                         name.into(),
                         dependency_name.into(),
+                        expected,
                         dependency["req"].to_string(),
                     ));
                 }

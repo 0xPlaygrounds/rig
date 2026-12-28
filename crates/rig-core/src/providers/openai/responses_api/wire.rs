@@ -6,13 +6,14 @@
 //! ```
 
 use crate::catalog::ModelFacts;
-use crate::completion::{self, ProviderCapabilities};
+use crate::completion;
 use crate::error::EncodeError;
 use crate::json_utils::Lenient;
 use crate::operation::Completion;
-use crate::providers::openai::wire::OpenAIConfig;
 pub(crate) use crate::providers::openai::wire::ResponsesContract;
-use crate::wire::{Capabilities, Descriptor, Encoded, Framing, Mode, Wire};
+use crate::providers::openai::wire::route::completion_descriptor;
+use crate::providers::openai::wire::{Dialect, OpenAIConfig, Route};
+use crate::wire::{Descriptor, Encoded, Mode, Reader, Wire};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -28,8 +29,9 @@ pub struct Responses {
     pub model: String,
     /// Tools added to every request from this wire.
     pub tools: Vec<ResponsesToolDefinition>,
-    /// Whether Rig-generated tools request OpenAI's strict validation.
-    pub strict_tools: bool,
+    /// Default strictness for Rig function tools on this wire.
+    #[serde(default = "default_tool_strictness")]
+    pub tool_strictness: completion::Strictness,
     /// The `store` every request from this wire sends unless the request
     /// sets its own. `None` sends none, so the provider's default applies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,13 +44,22 @@ pub struct Responses {
     pub facts: ModelFacts,
 }
 
+fn default_tool_strictness() -> completion::Strictness {
+    completion::Strictness::Off
+}
+
 impl Responses {
     /// Create a wire with the provider's instruction placement and dialect's
     /// strict-tool default, without additional tools.
     pub fn new(provider: OpenAIConfig, model: impl Into<String>) -> Self {
+        let tool_strictness = if provider.dialect.quirks.responses.strict_tools_by_default {
+            completion::Strictness::On
+        } else {
+            completion::Strictness::Off
+        };
         Self {
             system_instructions: provider.system_instructions_placement(),
-            strict_tools: provider.dialect.quirks.responses.strict_tools_by_default,
+            tool_strictness,
             provider,
             model: model.into(),
             tools: Vec::new(),
@@ -64,10 +75,17 @@ impl Responses {
         self
     }
 
-    /// Sanitize function schemas for strict mode and send `strict: true`.
-    pub fn with_strict_tools(mut self) -> Self {
-        self.strict_tools = true;
+    /// Set the default [`Strictness`](completion::Strictness) for function
+    /// tools sent on this wire. Individual [`ToolDefinition`](completion::ToolDefinition)
+    /// entries with an explicit `strict` override take precedence.
+    pub fn with_tool_strictness(mut self, strictness: completion::Strictness) -> Self {
+        self.tool_strictness = strictness;
         self
+    }
+
+    /// Sanitize function schemas for strict mode and send `strict: true`.
+    pub fn with_strict_tools(self) -> Self {
+        self.with_tool_strictness(completion::Strictness::On)
     }
 
     /// Send `store` on every request from this wire. A request that sets
@@ -116,21 +134,13 @@ impl Wire for Responses {
     type Op = Completion;
     type Payload = crate::wire::Encoded;
     type Frame = crate::wire::WireFrame;
-    type Event = super::streaming::ResponsesEvent;
-    type Decoder<'id> = ResponsesDecoder;
-    type Reassembler = super::streaming::document::Response;
 
     /// The xAI contract does not compose native structured output with tools.
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(self.provider.dialect.name)
-            .model(self.model.as_str())
-            .facts(&self.facts)
-            .capabilities(Capabilities::completion(
-                ProviderCapabilities::default().with_native_output_tool_composition(
-                    self.provider.dialect.quirks.responses.contract != ResponsesContract::Xai,
-                ),
-            ))
-            .replay(self)
+        completion_descriptor(
+            self,
+            self.provider.dialect.quirks.responses.contract != ResponsesContract::Xai,
+        )
     }
 
     fn encode(
@@ -144,33 +154,14 @@ impl Wire for Responses {
         // caller wanted: the reply is framed the same way either way, and
         // the driver folds it.
         let codex = quirks.contract == ResponsesContract::Codex;
-        let streaming = matches!(mode, Mode::Streaming) || codex;
+        let mode = if codex { Mode::Streaming } else { mode };
         let builder = self.provider.completion_headers(
             &request,
             http::Request::post(self.provider.uri(quirks.path, None)),
         );
-        let mode = if streaming {
-            Mode::Streaming
-        } else {
-            Mode::Unary
-        };
         let body = self.responses_request(&request, super::Delivery::Http(mode))?;
-        crate::providers::internal::trace_json(
-            crate::providers::internal::LogTarget::Completions,
-            "Responses completion request",
-            &body,
-        );
-        let request = builder
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(body.into_body())?;
-
-        let framing = if streaming {
-            Framing::Sse
-        } else {
-            Framing::Whole
-        };
-        let encoded = Encoded::new(request, framing)
-            .with_request_id_header(self.provider.dialect.request_id_header);
+        let builder = builder.header(http::header::CONTENT_TYPE, "application/json");
+        let encoded = self.provider.completion_post(builder, body, mode)?;
         Ok(if codex {
             encoded.with_relaxed_content_type()
         } else {
@@ -178,8 +169,11 @@ impl Wire for Responses {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        ResponsesDecoder::new()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(
+            ResponsesDecoder::new(),
+            super::streaming::document::Response::default,
+        )
     }
 }
 
@@ -191,12 +185,12 @@ impl crate::completion::ReplayTarget for Responses {
     }
 
     /// Section 6.3 of the typed-options design, by dialect.
-    fn map_options(
+    fn map_option(
         &self,
         request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::providers::openai::options::responses_options(self, request, fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::providers::openai::options::responses_option(self, request, option)
     }
 
     fn facts(&self) -> Option<&ModelFacts> {
@@ -251,14 +245,15 @@ impl crate::completion::ReplayTarget for Responses {
 
     /// Responses reads images in user input and in function outputs, never
     /// in assistant messages, and only on a model with vision input. Every
-    /// documented model calls tools except `o1-mini` and `o1-preview`.
+    /// documented model calls tools except `o1-mini` and `o1-preview`, past
+    /// a `vendor/` prefix.
     fn accepts(&self, model: &str) -> crate::completion::Accepts {
-        let images = reads_images(
-            &self.facts,
-            self.provider.dialect.quirks.responses.contract,
-            model,
-        );
-        let model = model.to_ascii_lowercase();
+        let images = reads_images(&self.facts, &self.provider.dialect, model);
+        let model = model
+            .rsplit('/')
+            .next()
+            .unwrap_or(model)
+            .to_ascii_lowercase();
         crate::completion::Accepts {
             user_images: images,
             assistant_images: false,
@@ -269,27 +264,8 @@ impl crate::completion::ReplayTarget for Responses {
         }
     }
 
-    /// Responses carries user and tool-result images as data URLs, URLs or
-    /// file ids, documents as files or text, and no audio, video or
-    /// assistant image. File ids need a dialect that resolves them, and
-    /// xAI's `input_image` takes none.
     fn encodes(&self, _model: &str, media: crate::completion::Media<'_>) -> bool {
-        use crate::completion::{Media, Place};
-        use crate::message::{DocumentData, DocumentSourceKind as Source};
-        let quirks = &self.provider.dialect.quirks;
-        let file_ids = quirks.accepts_file_ids;
-        match media {
-            Media::Image(_, Place::Assistant) | Media::Audio(_) | Media::Video(_) => false,
-            Media::Image(image, _) => {
-                super::image_part(image).is_some()
-                    && (!matches!(image.data, Source::FileId(_))
-                        || file_ids && quirks.responses.contract != ResponsesContract::Xai)
-            }
-            Media::Document(document) => {
-                super::document_part(document).is_some()
-                    && (file_ids || !matches!(document.data, DocumentData::File(Source::FileId(_))))
-            }
-        }
+        Route::Responses.encodes(&self.provider.dialect, media, false)
     }
 
     /// A request naming `previous_response_id` or a `conversation`
@@ -297,12 +273,11 @@ impl crate::completion::ReplayTarget for Responses {
     /// `input` items state the caller holds. Either holds the calls its
     /// first results answer.
     fn continues_stored(&self, request: &completion::CompletionRequest) -> bool {
-        ["previous_response_id", "conversation", "input"]
-            .iter()
-            .any(|key| {
-                crate::completion::options::param(self, request, key)
-                    .is_some_and(|value| !value.is_null())
-            })
+        crate::completion::options::any_param(
+            self,
+            request,
+            ["previous_response_id", "conversation", "input"],
+        )
     }
 
     /// Characters outside `[a-zA-Z0-9_-]` become `_`, and the id is cut to
@@ -314,32 +289,32 @@ impl crate::completion::ReplayTarget for Responses {
         _source: Option<&crate::message::Origin>,
     ) -> String {
         use crate::providers::internal::wire_ids::{legal_call_id, short_hash};
-        let legal = legal_call_id(id, 64);
-        match legal.trim_end_matches('_') {
-            // An id with nothing legal in it still names its call.
-            "" => short_hash(id),
-            trimmed => trimmed.to_owned(),
+        let mut legal = legal_call_id(id, 64);
+        legal.truncate(legal.trim_end_matches('_').len());
+        if legal.is_empty() {
+            short_hash(id)
+        } else {
+            legal
         }
     }
 }
 
-/// Whether `model` reads images, past a `vendor/` prefix: its catalog
-/// entry's input, or for a model the catalog does not list its vendor's
-/// documented text-only models. An unknown model reads them.
-fn reads_images(facts: &ModelFacts, contract: ResponsesContract, model: &str) -> bool {
-    let model = model.rsplit('/').next().unwrap_or_default();
-    match contract {
-        ResponsesContract::Xai => facts.reads_images_or(
-            crate::providers::xai::DIALECT.name,
-            model,
-            crate::providers::xai::reads_images,
-        ),
-        ResponsesContract::OpenAi | ResponsesContract::Codex => facts.reads_images_or(
-            crate::providers::openai::wire::OPENAI.name,
-            model,
-            crate::providers::openai::reads_images,
-        ),
-    }
+/// Whether `model` reads images: what the dialect's own catalog entry
+/// lists, else, past a `vendor/` prefix, what the entry or the naming rule
+/// of the vendor whose contract it speaks says. An unknown model reads them.
+fn reads_images(facts: &ModelFacts, dialect: &Dialect, model: &str) -> bool {
+    use crate::providers::{openai, xai};
+    facts.reads_images_or(dialect.name, model, |model| {
+        let model = model.rsplit('/').next().unwrap_or_default();
+        match dialect.quirks.responses.contract {
+            ResponsesContract::Xai => {
+                facts.reads_images_or(xai::DIALECT.name, model, xai::reads_images)
+            }
+            ResponsesContract::OpenAi | ResponsesContract::Codex => {
+                facts.reads_images_or(openai::wire::OPENAI.name, model, openai::reads_images)
+            }
+        }
+    })
 }
 
 #[cfg(test)]

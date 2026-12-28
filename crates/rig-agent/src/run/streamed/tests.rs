@@ -81,7 +81,7 @@ fn items(events: impl IntoIterator<Item = Vec<serde_json::Value>>) -> Vec<Item<S
 
 fn ingest_all(asm: &mut StreamedTurnAssembler, items: &[Item<StreamEvent>]) {
     for item in items {
-        asm.ingest(item).expect("ingest");
+        let _ = asm.ingest(item.clone()).expect("ingest");
     }
 }
 
@@ -243,7 +243,7 @@ fn decode_outcome_matrix_is_total_and_no_shape_is_silent() {
     for (shape, payload) in cases {
         let item = Item::Unknown(payload.clone().into());
         let mut asm = assembler();
-        asm.ingest(&item).expect("ingest");
+        let _ = asm.ingest(item).expect("ingest");
         match expected(shape) {
             ExpectedOutcome::ExcludedAndCounted => {
                 assert_eq!(
@@ -269,10 +269,7 @@ fn an_ignored_call_stays_out_of_the_turn_after_a_checkpoint() {
     let multiply = tool_call("c1", "multiply");
     let mut asm = assembler();
     surface_invalid(&mut asm, &items([call(0, &multiply)]));
-    assert!(
-        asm.resolve_pending_invalid(&StreamedResolution::Ignored)
-            .is_none()
-    );
+    ignore_pending(&mut asm);
     let asm: StreamedTurnAssembler =
         serde_json::from_str(&serde_json::to_string(&asm).unwrap()).unwrap();
     let turn = asm.finish(&response(vec![AssistantContent::ToolCall(multiply)]));
@@ -287,10 +284,7 @@ fn an_ignored_call_leaves_a_peer_with_its_id_in_the_turn() {
     let stream = items([call(0, &multiply), call(1, &add)]);
     let mut asm = assembler();
     surface_invalid(&mut asm, &stream[..3]);
-    assert!(
-        asm.resolve_pending_invalid(&StreamedResolution::Ignored)
-            .is_none()
-    );
+    ignore_pending(&mut asm);
     ingest_all(&mut asm, &stream[3..]);
     let turn = asm.finish(&response(vec![
         AssistantContent::ToolCall(multiply),
@@ -299,39 +293,249 @@ fn an_ignored_call_leaves_a_peer_with_its_id_in_the_turn() {
     assert_eq!(turn.choice, vec![AssistantContent::ToolCall(add)]);
 }
 
+#[test]
+fn ignoring_the_first_to_end_keeps_the_first_to_start_even_for_identical_calls() {
+    let typo = tool_call("dup", "typo");
+    let mut events = call(0, &typo);
+    let end = events.pop().expect("end");
+    events.extend(text(1, "between"));
+    events.extend(call(2, &typo));
+    events.push(end);
+    let stream = StreamRecord::parse(serde_json::Value::Array(events))
+        .expect("overlapping calls")
+        .into_items();
+    let (last, prefix) = stream.split_last().expect("first call ends last");
+    let mut asm = assembler();
+    surface_invalid(&mut asm, prefix);
+    ignore_pending(&mut asm);
+    assert!(asm.ingest(last.clone()).unwrap().is_break());
+    let reply = response(rig_core::streaming::delivered(&stream));
+    let expected = vec![
+        AssistantContent::ToolCall(typo),
+        AssistantContent::text("between"),
+    ];
+    let partial = asm.partial_turn(&reply);
+    assert_eq!(partial.content, expected);
+    let mut run = AgentRun::new("repair");
+    run.next_step().expect("call model");
+    assert!(matches!(
+        run.resolve_streamed_invalid_tool_call(
+            &mut asm,
+            &partial,
+            Some(InvalidToolCallAction::repair("add")),
+        ),
+        Ok(StreamedResolution::Repaired { .. })
+    ));
+    assert_eq!(
+        asm.finish(&reply).choice,
+        [
+            AssistantContent::ToolCall(tool_call("dup", "add")),
+            AssistantContent::text("between"),
+        ]
+    );
+}
+
+#[test]
+fn an_invalid_end_in_read_ahead_still_reserves_its_earlier_peer() {
+    let typo = AssistantContent::ToolCall(tool_call("dup", "typo"));
+    let middle = AssistantContent::text("between");
+    let end = |index| {
+        Item::Event(StreamEvent::End {
+            part: Part::new(index),
+            content: typo.clone(),
+        })
+    };
+    let later = AssistantContent::text("later");
+    let reply = response(vec![
+        typo.clone(),
+        middle.clone(),
+        typo.clone(),
+        later.clone(),
+        typo.clone(),
+    ]);
+    let mut asm = assembler();
+    let mut ahead = VecDeque::from([end(5), end(1)]);
+    assert!(asm.ingest(end(u32::MAX)).expect("last end").is_break());
+    let first = asm.partial_with_buffered(Cow::Owned(reply.clone()), ahead.iter());
+    assert_eq!(first.content, [middle.clone(), later.clone(), typo.clone()]);
+    ignore_pending(&mut asm);
+    assert!(
+        asm.ingest(ahead.pop_front().expect("next"))
+            .expect("second end")
+            .is_break()
+    );
+    let second = asm.partial_with_buffered(Cow::Owned(reply.clone()), ahead.iter());
+    assert_eq!(second.head, reply.continued(Vec::new()));
+    assert_eq!(second.content, [middle, typo, later]);
+    assert!(second.pending_tool_calls.is_empty());
+}
+
+#[test]
+fn a_partial_literal_can_rename_a_singleton_and_append_missing_calls() {
+    let repaired = tool_call("one", "add");
+    let other = tool_call("two", "add");
+    let invalid = tool_call("three", "typo");
+    let text = AssistantContent::text("after");
+    let partial = PartialStreamedTurn {
+        head: AssistantMessage::default(),
+        content: vec![
+            AssistantContent::ToolCall(tool_call("one", "typo")),
+            text.clone(),
+        ],
+        pending_tool_calls: vec![other.clone(), repaired.clone()],
+    };
+    let (content, current) = partial.content_with(Some(invalid.clone()));
+    assert_eq!(
+        content,
+        [
+            AssistantContent::ToolCall(repaired),
+            text,
+            AssistantContent::ToolCall(other),
+            AssistantContent::ToolCall(invalid),
+        ]
+    );
+    assert_eq!(current, Some(3));
+}
+
+#[test]
+fn ignoring_a_reordered_wire_call_follows_its_id_not_its_part() {
+    let ignored = tool_call("ignored", "typo");
+    let kept = tool_call("kept", "add");
+    let stream = items([call(0, &ignored), call(1, &kept)]);
+    let mut asm = assembler();
+    surface_invalid(&mut asm, &stream[..3]);
+    ignore_pending(&mut asm);
+    ingest_all(&mut asm, &stream[3..]);
+    let reply = response(vec![
+        AssistantContent::ToolCall(kept.clone()),
+        AssistantContent::ToolCall(ignored),
+    ]);
+    assert_eq!(
+        asm.finish(&reply).choice,
+        [AssistantContent::ToolCall(kept)]
+    );
+}
+
+#[test]
+fn a_cut_call_keeps_its_position_after_an_ignored_call_is_removed() {
+    let ignored = tool_call("ignored", "multiply");
+    let cut = tool_call("cut", "add");
+    let mut asm = assembler();
+    surface_invalid(&mut asm, &items([call(0, &ignored)]));
+    ignore_pending(&mut asm);
+    let id = cut.id.clone();
+    let reply = response(vec![
+        AssistantContent::ToolCall(ignored),
+        AssistantContent::text("working"),
+        AssistantContent::ToolCall(cut),
+        AssistantContent::ToolCall(tool_call("done", "add")),
+    ])
+    .with_unfinished_calls([id])
+    .with_finish_reason(rig_core::completion::FinishReason::Length);
+    let turn = asm.finish(&reply);
+    assert_eq!(turn.cut_off, [1]);
+}
+
 /// Nothing is ingested while an invalid call awaits its resolution.
 #[test]
 fn ingest_refuses_items_while_an_invalid_call_awaits_resolution() {
     let mut asm = assembler();
     let stream = items([call(0, &tool_call("c1", "multiply")), text(1, "after")]);
     surface_invalid(&mut asm, &stream[..3]);
-    assert!(asm.ingest(&stream[3]).is_err());
+    assert!(asm.ingest(stream[3].clone()).is_err());
 }
 
-/// Ingest `stream`, returning what its last item asks of the driver.
-fn asm_ingest_to(
-    asm: &mut StreamedTurnAssembler,
-    stream: &[Item<StreamEvent>],
-) -> StreamedTurnEvent {
-    let (last, before) = stream.split_last().expect("a stream");
-    ingest_all(asm, before);
-    asm.ingest(last).expect("ingest should succeed")
+fn surface_invalid(asm: &mut StreamedTurnAssembler, stream: &[Item<StreamEvent>]) {
+    ingest_all(asm, stream);
+    assert!(asm.pending_invalid().is_some());
 }
 
-fn expect_invalid(event: StreamedTurnEvent) -> StreamedInvalidToolCall {
-    match event {
-        StreamedTurnEvent::InvalidToolCall(invalid) => invalid,
-        other => panic!("expected InvalidToolCall, got {other:?}"),
+fn ignore_pending(asm: &mut StreamedTurnAssembler) {
+    let mut run = AgentRun::new("ignore");
+    run.next_step().expect("call model");
+    assert!(matches!(
+        run.ignore_streamed_invalid_tool_call(asm),
+        Ok(StreamedResolution::Ignored)
+    ));
+}
+
+#[test]
+fn a_checkpoint_keeps_held_arguments_until_their_name_is_repaired() {
+    let policy = TurnPolicy::new(["add".to_owned(), "sub".to_owned()].into(), None, None).unwrap();
+    let mut asm = StreamedTurnAssembler::new(policy);
+    let mut held = items([call(0, &tool_call("c", "typo"))]);
+    let end = held.pop().expect("end");
+    for item in held {
+        let ControlFlow::Continue(mut released) = asm.ingest(item).unwrap() else {
+            panic!("premature resolution")
+        };
+        assert!(released.next().is_none());
     }
-}
-
-/// Ingest a stream whose last item is an invalid call's end, and return
-/// the call surfaced for resolution.
-fn surface_invalid(
-    asm: &mut StreamedTurnAssembler,
-    stream: &[Item<StreamEvent>],
-) -> StreamedInvalidToolCall {
-    expect_invalid(asm_ingest_to(asm, stream))
+    let mut peer = tool_call("c", "sub");
+    peer.function.arguments.insert("x".into(), json!(2));
+    for item in items([call(1, &peer)]) {
+        let ControlFlow::Continue(mut released) = asm.ingest(item.clone()).unwrap() else {
+            panic!("unexpected invalid call")
+        };
+        assert_eq!(
+            released
+                .next()
+                .map(|(item, name)| (item, name.map(ToolName::as_str))),
+            Some((item, Some("sub")))
+        );
+        assert!(released.next().is_none());
+    }
+    assert!(asm.ingest(end).unwrap().is_break());
+    let mut restored: StreamedTurnAssembler =
+        serde_json::from_value(serde_json::to_value(&asm).unwrap()).unwrap();
+    assert!(restored.pending_invalid().is_some());
+    let mut run = AgentRun::new("repair");
+    run.next_step().expect("call model");
+    let invalid = tool_call("c", "typo");
+    let reply = response(vec![
+        AssistantContent::ToolCall(invalid.clone()),
+        AssistantContent::ToolCall(peer.clone()),
+    ]);
+    let partial = restored.partial_turn(&reply);
+    assert_eq!(
+        partial.content_with(Some(invalid)),
+        (reply.choice.clone(), Some(0))
+    );
+    assert_eq!(
+        partial.content_with(None),
+        (vec![AssistantContent::ToolCall(peer.clone())], None)
+    );
+    let StreamedResolution::Repaired {
+        items: released, ..
+    } = run
+        .resolve_streamed_invalid_tool_call(
+            &mut restored,
+            &partial,
+            Some(InvalidToolCallAction::repair("add")),
+        )
+        .expect("repair")
+    else {
+        panic!("expected a repair")
+    };
+    let observed = released
+        .map(|(item, name)| {
+            assert_eq!(name.map(ToolName::as_str), Some("add"));
+            item
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(observed, items([call(0, &tool_call("c", "add"))]));
+    assert!(
+        run.ignore_streamed_invalid_tool_call(&mut restored)
+            .is_err()
+    );
+    let turn = restored.finish(&reply);
+    assert_eq!(
+        turn.choice,
+        vec![
+            AssistantContent::ToolCall(tool_call("c", "add")),
+            AssistantContent::ToolCall(peer),
+        ]
+    );
 }
 
 #[test]
@@ -402,7 +606,7 @@ fn streamed_invalid_tool_call_stop_leaves_run_terminal() {
     run.next_step().expect("next_step");
 
     let mut asm = assembler();
-    let invalid = surface_invalid(
+    surface_invalid(
         &mut asm,
         &items([call(0, &tool_call("tc_1", "default_api"))]),
     );
@@ -410,9 +614,9 @@ fn streamed_invalid_tool_call_stop_leaves_run_terminal() {
 
     let err = run
         .resolve_streamed_invalid_tool_call(
+            &mut asm,
             &partial,
-            &invalid,
-            InvalidToolCallAction::stop("operator stop"),
+            Some(InvalidToolCallAction::stop("operator stop")),
         )
         .expect_err("stop should cancel the run");
     assert!(matches!(
@@ -440,7 +644,6 @@ fn streamed_turn_rejects_unknown_tool_calls_fail_fast() {
         head: AssistantMessage::default(),
         choice: vec![AssistantContent::ToolCall(tool_call("tc_1", "unknown"))],
         policy: add_policy(),
-        finish_reason: None,
         cut_off: Vec::new(),
     };
     let err = run

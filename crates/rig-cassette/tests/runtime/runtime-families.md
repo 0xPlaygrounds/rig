@@ -108,7 +108,7 @@ when an assertion reads what the reply says.
 
 `verify` (the `corpus_*` targets, `durable_execution`, `golden_refusal`,
 `golden_replay`, `interpreters_agree`, `log_header`, `record_replay`)
-replays effect goldens or runs `MockCompletionModel`; it reads no cassette.
+replays effect goldens or runs `Model<MockScript, MockRuntime>`; it reads no cassette.
 
 ## Decode
 

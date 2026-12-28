@@ -21,7 +21,7 @@
 
 use std::io;
 
-use rig_memory::{AsyncStore, LogWriteError, check_log_name, check_name};
+use rig_memory::{AsyncStore, LogWriteError, check_log_name, check_name, session_prefix};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use tokio_rusqlite::Connection;
 
@@ -45,6 +45,27 @@ CREATE TABLE IF NOT EXISTS rig_memory_files (
 );
 ";
 
+fn log_length(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<Option<i64>> {
+    conn.prepare_cached("SELECT len FROM rig_memory_logs WHERE name = ?1")?
+        .query_row([name], |row| row.get(0))
+        .optional()
+}
+
+fn file(conn: &rusqlite::Connection, name: &str) -> rusqlite::Result<Option<Vec<u8>>> {
+    conn.prepare_cached("SELECT bytes FROM rig_memory_files WHERE name = ?1")?
+        .query_row([name], |row| row.get(0))
+        .optional()
+}
+
+fn put_file(conn: &rusqlite::Connection, name: &str, bytes: &[u8]) -> rusqlite::Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO rig_memory_files (name, bytes) VALUES (?1, ?2)
+         ON CONFLICT (name) DO UPDATE SET bytes = excluded.bytes",
+    )?
+    .execute(params![name, bytes])?;
+    Ok(())
+}
+
 /// rig-memory sessions in a SQLite database: one log per conversation and
 /// the files, such as image blobs, they name. Cloning shares the
 /// connection.
@@ -59,6 +80,7 @@ CREATE TABLE IF NOT EXISTS rig_memory_files (
 /// 5 seconds unless the caller set another.
 #[derive(Clone, Debug)]
 pub struct SqliteSessionStore {
+    prefix: Option<String>,
     conn: Connection,
 }
 
@@ -73,7 +95,74 @@ impl SqliteSessionStore {
         conn.call(|conn| Ok(conn.execute_batch(SCHEMA)?))
             .await
             .map_err(io::Error::other)?;
-        Ok(Self { conn })
+        Ok(Self { conn, prefix: None })
+    }
+
+    /// Shares this database connection but selects the named session instead.
+    /// Calling this on a scoped store selects a sibling, not a nested scope.
+    /// The unscoped store retains the original, unprefixed keys.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` if the session ID is not a log name or contains NUL.
+    pub fn session(&self, session_id: impl Into<String>) -> io::Result<Self> {
+        Ok(Self {
+            prefix: Some(session_prefix(session_id)?),
+            conn: self.conn.clone(),
+        })
+    }
+
+    /// Removes every log and file of this store's session in one
+    /// transaction, leaving every other session and the unscoped keys
+    /// alone. Removing a session that holds nothing succeeds, so a delete
+    /// cut short is finished by running it again.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` on a store that selects no session ([`Self::session`]),
+    /// so the whole database is never removed; else when the database fails.
+    pub async fn destroy_async(&self) -> io::Result<()> {
+        let prefix = scope(self.prefix.as_deref())?;
+        self.conn
+            .call(move |conn| {
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                for delete in [
+                    "DELETE FROM rig_memory_log_chunks WHERE instr(name, ?1) = 1",
+                    "DELETE FROM rig_memory_logs WHERE instr(name, ?1) = 1",
+                    "DELETE FROM rig_memory_files WHERE instr(name, ?1) = 1",
+                ] {
+                    tx.prepare_cached(delete)?.execute([&prefix])?;
+                }
+                Ok(tx.commit()?)
+            })
+            .await
+            .map_err(io::Error::other)
+    }
+
+    fn key(&self, name: &str) -> String {
+        match &self.prefix {
+            Some(prefix) => format!("{prefix}{name}"),
+            None => name.to_owned(),
+        }
+    }
+
+    async fn names(&self, sql: &'static str) -> io::Result<Vec<String>> {
+        let prefix = self.prefix.clone();
+        self.conn
+            .call(move |conn| {
+                let mut query = conn.prepare_cached(sql)?;
+                let names = query.query_map([prefix.as_deref()], |row| row.get::<_, String>(0))?;
+                let names = names.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(match prefix {
+                    Some(prefix) => names
+                        .into_iter()
+                        .filter_map(|key| key.strip_prefix(&prefix).map(str::to_owned))
+                        .collect(),
+                    None => names,
+                })
+            })
+            .await
+            .map_err(io::Error::other)
     }
 
     /// Writes `bytes` to the log `name` if it is `len` bytes long, after
@@ -96,34 +185,28 @@ impl SqliteSessionStore {
         ) else {
             return Err(LogWriteError::Changed);
         };
-        let (name, bytes) = (name.to_owned(), bytes.to_vec());
+        let (name, bytes) = (self.key(name), bytes.to_vec());
         let wrote = self
             .conn
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-                let now: Option<i64> = tx
-                    .query_row(
-                        "SELECT len FROM rig_memory_logs WHERE name = ?1",
-                        [&name],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                if now.unwrap_or(0) != held {
+                if log_length(&tx, &name)?.unwrap_or(0) != held {
                     return Ok(false);
                 }
                 if replace {
-                    tx.execute("DELETE FROM rig_memory_log_chunks WHERE name = ?1", [&name])?;
+                    tx.prepare_cached("DELETE FROM rig_memory_log_chunks WHERE name = ?1")?
+                        .execute([&name])?;
                 }
-                tx.execute(
+                tx.prepare_cached(
                     "INSERT INTO rig_memory_logs (name, len) VALUES (?1, ?2)
                      ON CONFLICT (name) DO UPDATE SET len = excluded.len",
-                    params![name, end],
-                )?;
+                )?
+                .execute(params![name, end])?;
                 if !bytes.is_empty() {
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT INTO rig_memory_log_chunks (name, start, bytes) VALUES (?1, ?2, ?3)",
-                        params![name, start, bytes],
-                    )?;
+                    )?
+                    .execute(params![name, start, bytes])?;
                 }
                 tx.commit()?;
                 Ok(true)
@@ -138,32 +221,57 @@ impl SqliteSessionStore {
     }
 }
 
+/// The session prefix of a scoped store; `InvalidInput` for an unscoped one.
+fn scope(prefix: Option<&str>) -> io::Result<String> {
+    match prefix {
+        Some(prefix) if !prefix.is_empty() => Ok(prefix.to_owned()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only a store scoped to one session can be destroyed",
+        )),
+    }
+}
+
 impl AsyncStore for SqliteSessionStore {
+    async fn logs_async(&self) -> io::Result<Vec<String>> {
+        self.names("SELECT name FROM rig_memory_logs
+                    WHERE CASE WHEN ?1 IS NULL THEN instr(name, char(92)) <> 1 ELSE instr(name, ?1) = 1 END").await
+    }
+
+    async fn files_async(&self) -> io::Result<Vec<String>> {
+        self.names("SELECT name FROM rig_memory_files
+                    WHERE CASE WHEN ?1 IS NULL THEN instr(name, char(92)) <> 1 ELSE instr(name, ?1) = 1 END").await
+    }
+
     /// The head and the chunks are read in one transaction, so a log is
     /// read as one write left it.
     async fn read_log_async(&self, name: &str) -> io::Result<Vec<u8>> {
+        // Cap pre-allocation so a corrupted `len` row cannot force an OOM.
+        const MAX_PREALLOC: usize = 16 * 1024 * 1024;
         check_log_name(name)?;
-        let name = name.to_owned();
+        let name = self.key(name);
         let log = self
             .conn
             .call(move |conn| {
                 let tx = conn.transaction()?;
-                let len: Option<i64> = tx
-                    .query_row(
-                        "SELECT len FROM rig_memory_logs WHERE name = ?1",
-                        [&name],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let Some(len) = len else {
+                let Some(len) = log_length(&tx, &name)? else {
                     return Ok(None);
                 };
-                let mut chunks = tx.prepare(
+                let mut chunks = tx.prepare_cached(
                     "SELECT bytes FROM rig_memory_log_chunks WHERE name = ?1 ORDER BY start",
                 )?;
-                let mut log = Vec::new();
-                for chunk in chunks.query_map([&name], |row| row.get::<_, Vec<u8>>(0))? {
-                    log.extend_from_slice(&chunk?);
+                let mut log =
+                    Vec::with_capacity(usize::try_from(len).unwrap_or(0).min(MAX_PREALLOC));
+                let mut rows = chunks.query([&name])?;
+                while let Some(row) = rows.next()? {
+                    let bytes = row.get_ref(0)?.as_blob().map_err(|err| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Blob,
+                            Box::new(err),
+                        )
+                    })?;
+                    log.extend_from_slice(bytes);
                 }
                 Ok(Some((len, log)))
             })
@@ -199,17 +307,9 @@ impl AsyncStore for SqliteSessionStore {
 
     async fn read_file_async(&self, name: &str) -> io::Result<Vec<u8>> {
         check_name(name)?;
-        let name = name.to_owned();
+        let name = self.key(name);
         self.conn
-            .call(move |conn| {
-                Ok(conn
-                    .query_row(
-                        "SELECT bytes FROM rig_memory_files WHERE name = ?1",
-                        [&name],
-                        |row| row.get::<_, Vec<u8>>(0),
-                    )
-                    .optional()?)
-            })
+            .call(move |conn| Ok(file(conn, &name)?))
             .await
             .map_err(io::Error::other)?
             .ok_or_else(|| io::ErrorKind::NotFound.into())
@@ -217,14 +317,37 @@ impl AsyncStore for SqliteSessionStore {
 
     async fn write_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         check_name(name)?;
-        let (name, bytes) = (name.to_owned(), bytes.to_vec());
+        let (name, bytes) = (self.key(name), bytes.to_vec());
+        self.conn
+            .call(move |conn| Ok(put_file(conn, &name, &bytes)?))
+            .await
+            .map_err(io::Error::other)
+    }
+
+    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        check_name(name)?;
+        let (name, mut bytes) = (self.key(name), bytes.to_vec());
         self.conn
             .call(move |conn| {
-                conn.execute(
-                    "INSERT INTO rig_memory_files (name, bytes) VALUES (?1, ?2)
-                     ON CONFLICT (name) DO UPDATE SET bytes = excluded.bytes",
-                    params![name, bytes],
-                )?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                if let Some(mut prior) = file(&tx, &name)? {
+                    prior.append(&mut bytes);
+                    bytes = prior;
+                }
+                put_file(&tx, &name, &bytes)?;
+                Ok(tx.commit()?)
+            })
+            .await
+            .map_err(io::Error::other)
+    }
+
+    async fn remove_file_async(&self, name: &str) -> io::Result<()> {
+        check_name(name)?;
+        let name = self.key(name);
+        self.conn
+            .call(move |conn| {
+                conn.prepare_cached("DELETE FROM rig_memory_files WHERE name = ?1")?
+                    .execute([&name])?;
                 Ok(())
             })
             .await

@@ -21,19 +21,17 @@ const STEP_DELAY: std::time::Duration = std::time::Duration::from_secs(1);
 fn build_counter_extractor(
     model: impl Into<DynModel<Completion>>,
 ) -> rig::extractor::Extractor<Counter> {
-    rig::extractor::ExtractorBuilder::new(model)
-        .append_preamble(
-            "
+    rig::AgentBuilder::new(model).extractor().append_preamble(
+        "
             Add a random whole number between 1 and 64 to the number you receive.
             Return only the updated number.
         ",
-        )
-        .build()
+    )
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let extractor = build_counter_extractor(OpenAI::from_env()?.completion(openai::GPT_4));
+    let extractor = build_counter_extractor(OpenAI::from_env()?.completion(openai::GPT_4O));
     let mut current_number = 0;
     let mut step = 1;
     let mut interval = tokio::time::interval(STEP_DELAY);

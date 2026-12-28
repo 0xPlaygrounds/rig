@@ -1,6 +1,6 @@
 use super::*;
 use crate::{support::output, verify::checks};
-use std::path::PathBuf;
+use std::{path::PathBuf, sync::OnceLock};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -10,30 +10,43 @@ fn root() -> PathBuf {
 }
 
 /// The plan for `paths` over this checkout.
-fn planned(paths: &[&str]) -> Plan {
-    let root = root();
-    let metadata: serde_json::Value = serde_json::from_str(
-        &output(
-            &root,
-            "cargo",
-            &["metadata", "--locked", "--no-deps", "--format-version", "1"],
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    let graph = Graph::from_metadata(&metadata).unwrap();
-    let files: Vec<String> = output(&root, "git", &["ls-files"])
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    let paths = paths.iter().map(|p| (*p).to_owned()).collect();
-    plan(&root, &graph, &checks::all(), &files, &paths)
-        .unwrap()
-        .0
+fn planned(paths: &[&str]) -> BTreeMap<String, Scope> {
+    planned_with(paths, |_| Err(invalid("unexpected comparison"))).0
 }
 
-fn packages<'a>(plan: &'a Plan, id: &str) -> &'a BTreeMap<String, Features> {
+fn planned_with(
+    paths: &[&str],
+    read_pair: impl Fn(&str) -> Result<(String, String), Error>,
+) -> (BTreeMap<String, Scope>, Vec<String>) {
+    let (graph, files) = checkout();
+    let paths = paths.iter().map(|p| (*p).to_owned()).collect();
+    plan(&root(), graph, &checks::all(), files, &paths, read_pair).unwrap()
+}
+
+/// This checkout's graph and tracked files, read once per test process.
+fn checkout() -> &'static (Graph, Vec<String>) {
+    static CHECKOUT: OnceLock<(Graph, Vec<String>)> = OnceLock::new();
+    CHECKOUT.get_or_init(|| {
+        let root = root();
+        let metadata: serde_json::Value = serde_json::from_str(
+            &output(
+                &root,
+                "cargo",
+                &["metadata", "--locked", "--no-deps", "--format-version", "1"],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let files = output(&root, "git", &["ls-files"])
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        (Graph::from_metadata(&metadata).unwrap(), files)
+    })
+}
+
+fn packages<'a>(plan: &'a BTreeMap<String, Scope>, id: &str) -> &'a BTreeMap<String, Features> {
     match plan.get(id) {
         Some(Scope::Packages(packages)) => packages,
         other => panic!("{id}: {other:?}"),
@@ -45,18 +58,43 @@ fn with(features: &[&str]) -> Features {
 }
 
 #[test]
-fn a_store_change_runs_the_store_its_facade_feature_and_its_docker_suite_only() {
-    let plan = planned(&["crates/rig-qdrant/src/lib.rs"]);
-    let tests = packages(&plan, "tests");
-    assert_eq!(tests.get("rig-qdrant"), Some(&Features::All));
-    assert_eq!(tests.get("rig"), Some(&with(&["qdrant"])));
-    for unrelated in ["rig-core", "rig-cassette", "rig-harness", "rig-lancedb"] {
-        assert!(!tests.contains_key(unrelated), "{unrelated}: {tests:?}");
+fn the_harness_and_each_bundle_select_the_merged_features() {
+    let harness = planned(&["crates/rig-harness/src/lib.rs"]);
+    for (package, module) in [
+        ("rig-plugins", "watch/mod.rs"),
+        ("rig-linear", "linear/mod.rs"),
+        ("rig-workspaces", "plugin/mod.rs"),
+        ("rig-mcp-client", "acp.rs"),
+    ] {
+        let plugin = planned(&[&format!("plugins/{package}/src/{module}")]);
+        for plan in [&harness, &plugin] {
+            assert_eq!(packages(plan, "tests").get(package), Some(&Features::All));
+            assert_eq!(packages(plan, "clippy").get(package), Some(&Features::All));
+            assert_eq!(plan.get("guard-each-feature"), Some(&Scope::Full));
+        }
     }
     assert_eq!(
-        packages(&plan, "service-tests").get("rig-service-tests"),
-        Some(&with(&["qdrant"]))
+        harness.get("native-only-rig-mcp-client"),
+        Some(&Scope::Full)
     );
+}
+
+#[test]
+fn a_store_change_runs_the_store_and_its_docker_suite_in_the_service_check() {
+    let plan = planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]);
+    let services = packages(&plan, "service-tests");
+    assert_eq!(services.get("rig-vector-stores"), Some(&with(&["qdrant"])));
+    assert_eq!(services.get("rig-service-tests"), Some(&with(&["qdrant"])));
+    assert_eq!(services.len(), 2, "{services:?}");
+    // A store change beside a launcher change keeps the facade's default
+    // tests, and alone runs them too (over-selected), without the store.
+    let both = planned(&[
+        "crates/rig-cli/src/run.rs",
+        "crates/rig-vector-stores/src/qdrant/mod.rs",
+    ]);
+    assert_eq!(packages(&both, "tests").get("rig"), Some(&with(&[])));
+    let tests = BTreeMap::from([("rig".to_owned(), with(&[]))]);
+    assert_eq!(packages(&plan, "tests"), &tests);
     for skipped in [
         "core-all",
         "conformance",
@@ -73,14 +111,69 @@ fn a_store_change_runs_the_store_its_facade_feature_and_its_docker_suite_only() 
 }
 
 #[test]
+fn single_store_edits_select_their_own_suites_and_doctests() {
+    for module in [
+        "helixdb",
+        "milvus",
+        "mongodb",
+        "neo4j",
+        "qdrant",
+        "s3vectors",
+        "scylladb",
+        "vectorize",
+    ] {
+        let plan = planned(&[&format!("crates/rig-vector-stores/src/{module}/tests.rs")]);
+        let services = packages(&plan, "service-tests");
+        assert_eq!(services.get("rig-vector-stores"), Some(&with(&[module])));
+        let suite = !matches!(module, "helixdb" | "milvus" | "s3vectors");
+        assert_eq!(
+            services.get("rig-service-tests").cloned(),
+            suite.then(|| with(&[module]))
+        );
+        assert_eq!(packages(&plan, "store-doctests"), services);
+        assert_eq!(plan.get("guard-each-feature"), Some(&Scope::Full));
+    }
+}
+
+#[test]
+fn shared_and_mixed_store_edits_keep_all_merged_stores() {
+    for other in [
+        "crates/rig-vector-stores/src/lib.rs",
+        "crates/rig-vector-stores/Cargo.toml",
+        "crates/rig-vector-stores/src/neo4j/mod.rs",
+        "crates/rig-core/src/lib.rs",
+    ] {
+        let plan = planned(&["crates/rig-vector-stores/src/qdrant/mod.rs", other]);
+        let services = packages(&plan, "service-tests");
+        assert_eq!(services.get("rig-vector-stores"), Some(&Features::All));
+        assert!(
+            matches!(services.get("rig-service-tests"), Some(Features::Default(features)) if features.contains("qdrant") && features.contains("neo4j")),
+            "{services:?}"
+        );
+    }
+}
+
+/// A core change's doctests build what the test run builds, and its store
+/// doctests what the service suites build, so each reuses that build.
+#[test]
+fn a_core_change_leaves_the_store_doctests_to_the_services_job() {
+    let plan = planned(&["crates/rig-core/src/lib.rs"]);
+    let tests = packages(&plan, "tests");
+    assert!(tests.contains_key("rig-core"));
+    assert_eq!(packages(&plan, "doctests"), tests);
+    let services = packages(&plan, "service-tests");
+    assert!(services.contains_key("rig-lancedb"));
+    assert_eq!(packages(&plan, "store-doctests"), services);
+}
+
+#[test]
 fn a_shared_input_or_a_path_in_no_package_runs_everything() {
     let full = full(&checks::all());
     for path in [
-        "Cargo.lock",
         ".github/workflows/ci.yaml",
         ".config/nextest.toml",
         "xtask/src/main.rs",
-        "test-support/rig-test-support/src/lib.rs",
+        "test-support/unowned.txt",
         "LICENSE",
     ] {
         assert_eq!(planned(&[path]), full, "{path}");
@@ -99,7 +192,7 @@ fn documentation_outside_the_packages_runs_only_the_tree_guards() {
 
 #[test]
 fn a_member_manifest_runs_the_floors_and_the_compile_guards() {
-    let plan = planned(&["crates/rig-qdrant/Cargo.toml"]);
+    let plan = planned(&["crates/rig-vector-stores/Cargo.toml"]);
     for id in [
         "dependency-floors",
         "guard-facade-features",
@@ -116,15 +209,31 @@ fn a_file_read_from_another_package_runs_the_readers_own_tests_only() {
     let tests = packages(&plan, "tests");
     assert_eq!(tests.get("rig-core"), Some(&Features::All));
     assert_eq!(tests.get("rig-cassette"), Some(&Features::All));
-    assert!(!tests.contains_key("rig-qdrant"), "{tests:?}");
+    assert!(!tests.contains_key("rig-vector-stores"), "{tests:?}");
 }
 
 #[test]
 fn the_kernel_alone_runs_its_own_checks() {
     let kernel = planned(&["crates/rig-ecs/src/lib.rs"]);
-    assert!(kernel.contains_key("kernel-only"));
     assert!(!kernel.contains_key("core-all"));
-    assert!(!planned(&["crates/rig-qdrant/src/lib.rs"]).contains_key("kernel-only"));
+    let built_from = planned(&["crates/rig-memory/src/lib.rs"]);
+    let store = planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]);
+    for id in ["kernel-only", "kernel-laws"] {
+        assert!(kernel.contains_key(id), "{id}");
+        assert!(built_from.contains_key(id), "{id}");
+        assert!(!store.contains_key(id), "{id}");
+    }
+}
+
+/// The browser build of a wasm example runs when its package changes.
+#[test]
+fn the_browser_builds_run_for_their_packages() {
+    let candle = planned(&["examples/candle_wasm_chat/src/lib.rs"]);
+    assert!(candle.contains_key("wasm-candle_wasm_chat"));
+    assert!(
+        !planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"])
+            .contains_key("wasm-candle_wasm_chat")
+    );
 }
 
 #[test]
@@ -134,11 +243,14 @@ fn a_core_change_runs_the_isolated_graphs_and_every_store() {
         "core-all",
         "conformance",
         "effect-corpus",
+        "guard-arbitrary-precision",
         "guard-macro-hygiene",
         "wasm-rig-core",
     ] {
         assert!(plan.contains_key(id), "{id}");
     }
+    // xtask dev-depends on rig-core; its tests run once, in `tooling`.
+    assert!(!packages(&plan, "tests").contains_key("xtask"));
     let Features::Default(stores) = packages(&plan, "service-tests")
         .get("rig-service-tests")
         .unwrap()
@@ -146,33 +258,68 @@ fn a_core_change_runs_the_isolated_graphs_and_every_store() {
     else {
         panic!("the service suite runs with its store features");
     };
-    for store in ["mongodb", "neo4j", "postgres", "qdrant", "sqlite"] {
+    let services = packages(&plan, "service-tests");
+    assert_eq!(services.get("rig-vector-stores"), Some(&Features::All));
+    for store in STORES {
+        assert!(services.contains_key(store), "{store}: {services:?}");
+    }
+    for store in [
+        "lancedb",
+        "mongodb",
+        "neo4j",
+        "postgres",
+        "qdrant",
+        "scylladb",
+        "sqlite",
+        "vectorize",
+    ] {
         assert!(stores.contains(store), "{store}: {stores:?}");
     }
 }
 
 /// Every service suite sits behind a store feature, so a change no store
-/// observes leaves the service check out instead of running zero tests.
+/// feature observes leaves the suites out instead of running zero tests; a
+/// store whose own tests observe it (rig-lancedb's dev-dependency on
+/// rig-agent) still runs them there, not in `tests`.
 #[test]
 fn a_change_no_store_observes_skips_the_service_suite() {
     let plan = planned(&["crates/rig-agent/src/lib.rs"]);
-    assert!(
-        !plan.contains_key("service-tests"),
-        "{:?}",
-        plan.get("service-tests")
-    );
+    let services = packages(&plan, "service-tests");
+    assert!(!services.contains_key("rig-service-tests"), "{services:?}");
+    assert!(services.keys().all(|name| STORES.contains(&name.as_str())));
+    assert!(!packages(&plan, "tests").contains_key("rig-lancedb"));
 }
 
 /// The launcher's process tests run on macOS whenever the launcher changes.
 #[test]
 fn a_launcher_change_runs_the_process_tests() {
     assert!(planned(&["crates/rig-cli/src/run.rs"]).contains_key("process-tests"));
-    assert!(!planned(&["crates/rig-qdrant/src/lib.rs"]).contains_key("process-tests"));
+    assert!(
+        !planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]).contains_key("process-tests")
+    );
+}
+
+#[test]
+fn holder_process_tests_run_on_macos_beside_the_normal_linux_suite() {
+    let id = "holder-process-tests";
+    assert_eq!(checks::job(id), "macos");
+    for path in [
+        "plugins/rig-workspaces/src/hold/pty.rs",
+        "plugins/rig-workspaces/tests/pressure.rs",
+    ] {
+        let plan = planned(&[path]);
+        assert!(plan.contains_key(id));
+        assert!(packages(&plan, "tests").contains_key("rig-workspaces"));
+        assert!(!plan.contains_key("process-tests"));
+    }
+    assert!(!planned(&["plugins/rig-tui/src/lib.rs"]).contains_key(id));
+    assert!(!planned(&["crates/rig-cli/src/run.rs"]).contains_key(id));
+    assert!(!planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]).contains_key(id));
 }
 
 #[test]
 fn the_plan_round_trips_through_its_ci_encoding() {
-    let plan = planned(&["crates/rig-qdrant/src/lib.rs"]);
+    let plan = planned(&["crates/rig-vector-stores/src/qdrant/mod.rs"]);
     assert_eq!(decode(&encode(&plan)).unwrap(), plan);
 }
 
@@ -221,4 +368,281 @@ fn a_file_library_code_compiles_in_changes_that_package_and_its_dependents() {
     let tests = packages(&plan, "tests");
     assert_eq!(tests.get("rig-test-support"), Some(&Features::All));
     assert!(tests.contains_key("rig-cassette"), "{tests:?}");
+    // A read names a path, not a string prefix of one.
+    let sibling = planned(&["tests/data/red_square.png.orig"]);
+    let tests = packages(&sibling, "tests");
+    assert!(!tests.contains_key("rig-test-support"), "{tests:?}");
+}
+
+fn lock_plan(lockfiles: Result<(String, String), Error>) -> (BTreeMap<String, Scope>, Vec<String>) {
+    let root = Path::new("/repo");
+    let graph = Graph::from_metadata(&serde_json::json!({"packages": [
+        {"name": "member", "manifest_path": "/repo/member/Cargo.toml"},
+        {"name": "observer", "manifest_path": "/repo/observer/Cargo.toml",
+         "dependencies": [{"name": "member", "path": "/repo/member"}]},
+        {"name": "unrelated", "manifest_path": "/repo/unrelated/Cargo.toml"}
+    ]}));
+    let Ok(graph) = graph else {
+        panic!("invalid test graph")
+    };
+    let result = plan(
+        root,
+        &graph,
+        &checks::all(),
+        &[],
+        &BTreeSet::from(["Cargo.lock".into()]),
+        |_| match &lockfiles {
+            Ok(pair) => Ok(pair.clone()),
+            Err(error) => Err(invalid(error.to_string())),
+        },
+    );
+    let Ok(result) = result else {
+        panic!("could not plan lockfile change")
+    };
+    result
+}
+
+#[test]
+fn a_lockfile_member_bump_runs_its_observers() {
+    let base = r#"version = 4
+[[package]]
+name = 'middle'
+version = '0.1.0'
+source = 'registry+https://example.com'
+[[package]]
+name = 'member'
+version = '1.0.0'
+"#;
+    for (current, detail) in [
+        (base.replace("1.0.0", "1.0.1"), "1.0.0 -> 1.0.1"),
+        (
+            format!("{base}dependencies = ['middle']\n"),
+            "(dependencies changed)",
+        ),
+    ] {
+        let (plan, why) = lock_plan(Ok((base.into(), current)));
+        let tests = packages(&plan, "tests");
+        assert_eq!(tests.get("member"), Some(&Features::All));
+        assert_eq!(tests.get("observer"), Some(&with(&[])));
+        assert!(!tests.contains_key("unrelated"));
+        assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
+        let reason = format!("member {detail} (affects member)");
+        assert!(why.iter().any(|line| line.contains(&reason)), "{why:?}");
+    }
+}
+
+#[test]
+fn a_lockfile_external_bump_reaches_members_through_external_edges() {
+    let base = r#"version = 4
+[[package]]
+name = 'member'
+version = '0.1.0'
+dependencies = ['middle']
+[[package]]
+name = 'middle'
+version = '0.1.0'
+source = 'registry+https://example.com'
+dependencies = ['leaf 1.0.0', 'leaf 2.0.0']
+[[package]]
+name = 'leaf'
+version = '1.0.0'
+source = 'registry+https://example.com'
+checksum = 'aaa'
+[[package]]
+name = 'leaf'
+version = '2.0.0'
+source = 'git+https://example.com/leaf#bbb'
+"#;
+    for (current, detail) in [
+        (base.replace("1.0.0", "1.0.1"), "1.0.0 -> 1.0.1"),
+        (base.replace("'aaa'", "'ccc'"), "(checksum changed)"),
+        (base.replace("#bbb", "#ccc"), "(source changed)"),
+        (
+            base.replace("dependencies = ['middle']\n", "")
+                .replace("'aaa'", "'ccc'"),
+            "(checksum changed)",
+        ),
+    ] {
+        let (plan, why) = lock_plan(Ok((base.into(), current)));
+        let tests = packages(&plan, "tests");
+        assert_eq!(tests.get("member"), Some(&Features::All));
+        assert!(tests.contains_key("observer"));
+        assert!(!tests.contains_key("unrelated"));
+        // Dropping middle also changes the member entry, so pin leaf's own reach.
+        let reason = format!("leaf {detail} (affects member)");
+        assert!(why.iter().any(|line| line.contains(&reason)), "{why:?}");
+    }
+}
+
+#[test]
+fn an_unusable_lockfile_comparison_runs_every_check_in_full() {
+    let valid = "version = 4\n[[package]]\nname = 'member'\nversion = '1.0.0'\n";
+    for (lockfiles, reason) in [
+        (
+            Err(invalid("missing base lockfile")),
+            "missing base lockfile",
+        ),
+        (
+            Ok(("not TOML".into(), valid.into())),
+            "cannot parse base lockfile",
+        ),
+        (
+            Ok((valid.into(), "not TOML".into())),
+            "cannot parse working tree lockfile",
+        ),
+        (
+            Ok((valid.replace("version = 4", "version = 3"), valid.into())),
+            "format version changed from 3 to 4",
+        ),
+    ] {
+        let (plan, why) = lock_plan(lockfiles);
+        assert_eq!(plan, full(&checks::all()));
+        assert!(
+            why.iter().any(|line| line.contains("Cargo.lock:")
+                && line.contains(reason)
+                && line.contains("every check in full")),
+            "{reason}: {why:?}"
+        );
+    }
+}
+
+fn root_manifest(base: &str, current: &str) -> (BTreeMap<String, Scope>, Vec<String>) {
+    planned_with(&["Cargo.toml"], |_| {
+        Ok((base.to_owned(), current.to_owned()))
+    })
+}
+
+#[test]
+fn workspace_dependency_edits_change_only_inheritors() {
+    for (base, current) in [
+        ("candle-core = '0.11'", "candle-core = '0.11.1'"),
+        (
+            "candle-core = { version = '0.11', features = [] }",
+            "candle-core = { version = '0.11', features = ['cuda'] }",
+        ),
+        ("", "candle-core = '0.11'"),
+        ("candle-core = '0.11'", ""),
+    ] {
+        let (plan, why) = root_manifest(
+            &format!("[workspace.dependencies]\n{base}"),
+            &format!("[workspace.dependencies]\n{current}"),
+        );
+        assert!(
+            why.iter()
+                .any(|line| line.starts_with("changed packages [\"rig-candle\"]")),
+            "{why:?}"
+        );
+        assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
+        assert_eq!(plan.get("guard-dependency-rename"), Some(&Scope::Full));
+    }
+    let doc: toml::Table =
+        "[target.'cfg(unix)'.build-dependencies]\nalias = { workspace = true }\nother = '1'"
+            .parse()
+            .unwrap();
+    assert!(manifest::inherits(&doc, &BTreeSet::from(["alias"])));
+    assert!(!manifest::inherits(&doc, &BTreeSet::from(["other"])));
+}
+
+#[test]
+fn facade_table_edits_act_like_a_member_manifest() {
+    let (plan, why) = root_manifest("[features]\nfoo = []", "[features]\nfoo = ['bar']");
+    assert!(
+        why.iter()
+            .any(|line| line.starts_with("changed packages [\"rig\"]")),
+        "{why:?}"
+    );
+    assert_eq!(packages(&plan, "clippy").get("rig"), Some(&Features::All));
+    assert_eq!(plan.get("dependency-floors"), Some(&Scope::Full));
+    assert_eq!(plan.get("guard-dependency-rename"), Some(&Scope::Full));
+    assert_eq!(
+        root_manifest("[features]\nfoo=[]", "[features] # comment\nfoo = []\n").0,
+        planned(&[])
+    );
+}
+
+#[test]
+fn global_or_unusable_manifest_edits_run_every_check_in_full() {
+    for (base, current, reason) in [
+        (
+            "[workspace]\nmembers=[]",
+            "[workspace]\nmembers=['new']",
+            "workspace.members",
+        ),
+        ("", "[profile.dev]\nopt-level=1", "profile"),
+        ("", "[patch.crates-io]\nfoo={path='foo'}", "patch"),
+        (
+            "",
+            "[workspace.lints.rust]\nunsafe_code='deny'",
+            "workspace.lints",
+        ),
+        (
+            "",
+            "[workspace.package]\nedition='2024'",
+            "workspace.package",
+        ),
+        (
+            "[package]\nversion='1'",
+            "[package]\nversion='2'",
+            "package.version",
+        ),
+        ("[", "", "cannot parse base manifest"),
+        ("", "[", "cannot parse working tree manifest"),
+    ] {
+        let (plan, why) = root_manifest(base, current);
+        assert_eq!(plan, full(&checks::all()), "{reason}");
+        assert!(why.iter().any(|line| line.contains(reason)), "{why:?}");
+    }
+    assert_eq!(planned(&["Cargo.toml"]), full(&checks::all()));
+}
+
+#[test]
+fn test_support_members_select_observers_and_a_standalone_crate_selects_its_guard() {
+    let plan = planned(&["test-support/rig-test-support/src/lib.rs"]);
+    let tests = packages(&plan, "tests");
+    assert_eq!(tests.get("rig-test-support"), Some(&Features::All));
+    assert!(tests.contains_key("rig-cassette"), "{tests:?}");
+    assert!(!tests.contains_key("rig-core"), "{tests:?}");
+    for (dir, check) in STANDALONE {
+        let mut expected = planned(&[]);
+        expected.insert(check.into(), Scope::Full);
+        assert_eq!(planned(&[&format!("{dir}src/lib.rs")]), expected, "{dir}");
+    }
+    assert!(planned(&["plugins/rig-tui/src/lib.rs"]).contains_key("guard-voice"));
+    let fixture_manifest = planned(&["test-support/rig-arbitrary-precision/Cargo.toml"]);
+    assert_eq!(
+        fixture_manifest.get("dependency-floors"),
+        Some(&Scope::Full)
+    );
+    assert_eq!(
+        fixture_manifest.get("guard-arbitrary-precision"),
+        Some(&Scope::Full)
+    );
+    assert_ne!(fixture_manifest, full(&checks::all()));
+}
+
+#[test]
+fn a_facade_or_cassette_test_run_is_split_in_three_shards() {
+    let tests_of = |name: &str| {
+        BTreeMap::from([(
+            "tests".to_owned(),
+            Scope::Packages(BTreeMap::from([(name.to_owned(), Features::All)])),
+        )])
+    };
+    assert_eq!(Shards::of(&tests_of("rig")), Shards::Three);
+    assert_eq!(Shards::of(&tests_of("rig-cassette")), Shards::Three);
+    assert_eq!(Shards::of(&full(&checks::all())), Shards::Three);
+    assert_eq!(Shards::of(&BTreeMap::new()), Shards::One);
+    let plugin = planned(&["plugins/rig-linear/src/linear/mod.rs"]);
+    assert!(plugin.contains_key("tests"), "{plugin:?}");
+    assert_eq!(Shards::of(&plugin), Shards::One);
+    assert_eq!(Shards::Three.names(), ["1/3", "2/3", "3/3"]);
+    assert_eq!(Shards::One.names(), ["1/1"]);
+    assert_eq!(
+        serde_json::to_string(Shards::Three.names()).ok().as_deref(),
+        Some(r#"["1/3","2/3","3/3"]"#)
+    );
+    assert_eq!(
+        serde_json::to_string(Shards::One.names()).ok().as_deref(),
+        Some(r#"["1/1"]"#)
+    );
 }

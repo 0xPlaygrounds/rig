@@ -1,22 +1,15 @@
 //! Doubleword prompt-caching cassette suite.
-//!
-//! Doubleword serves an OpenAI-compatible wire and reports cache hits in
-//! `prompt_tokens_details.cached_tokens`, and the probes assert the full conformance suite. The
-//! recorded probes read cached tokens from turn one, because the probe's prefix was already warm
-//! from an earlier run.
 
 use rig::providers::doubleword;
 
-use crate::cache_conformance::{
-    CacheProbe, CacheSupport, assert_cache_conformance, assert_prefix_stable, run_cache_probe,
-    run_cache_probe_streaming,
+use super::super::support::with_doubleword_cassette;
+use crate::cache_conformance::{CacheProbe, CacheSupport};
+use crate::smoke_suites::{
+    CacheExpect, assert_cache_prefix, run_cache_probe_blocking, run_cache_probe_stream,
 };
 
-use super::super::support::with_doubleword_cassette;
-
 const CACHE_MODEL: &str = doubleword::QWEN3_5_9B;
-
-const DOUBLEWORD_CACHE_SUPPORT: CacheSupport = CacheSupport {
+const SUPPORT: CacheSupport = CacheSupport {
     provider: "doubleword",
     explicit_breakpoints: false,
     reports_writes: false,
@@ -32,28 +25,32 @@ fn probe() -> CacheProbe {
 #[tokio::test]
 #[ignore = "stale cassette: its third request predates the merge of the user messages around a reasoning-only turn, and Doubleword cached none of a byte-identical second turn in all six re-record attempts"]
 async fn blocking_probe_hits_and_keeps_hitting_as_the_prefix_grows() {
-    const SCENARIO: &str = "prompt_caching/blocking_probe";
-
-    with_doubleword_cassette("prompt_caching/blocking_probe", |client| async move {
-        let model = client.completion(CACHE_MODEL);
-        let observation = run_cache_probe(model, &probe()).await;
-        assert_cache_conformance(&observation, &DOUBLEWORD_CACHE_SUPPORT, "blocking probe");
+    with_doubleword_cassette("prompt_caching/blocking_probe", |c| async move {
+        run_cache_probe_blocking(
+            c.completion(CACHE_MODEL),
+            &probe(),
+            &SUPPORT,
+            CacheExpect::Conformance,
+            "blocking probe",
+        )
+        .await;
     })
     .await;
-
-    assert_prefix_stable("doubleword", SCENARIO);
+    assert_cache_prefix("doubleword", "prompt_caching/blocking_probe", None);
 }
 
 #[tokio::test]
 async fn streaming_probe_survives_the_streaming_accumulator() {
-    const SCENARIO: &str = "prompt_caching/streaming_probe";
-
-    with_doubleword_cassette("prompt_caching/streaming_probe", |client| async move {
-        let model = client.completion(CACHE_MODEL);
-        let observation = run_cache_probe_streaming(model, &probe()).await;
-        assert_cache_conformance(&observation, &DOUBLEWORD_CACHE_SUPPORT, "streaming probe");
+    with_doubleword_cassette("prompt_caching/streaming_probe", |c| async move {
+        run_cache_probe_stream(
+            c.completion(CACHE_MODEL),
+            &probe(),
+            &SUPPORT,
+            CacheExpect::Conformance,
+            "streaming probe",
+        )
+        .await;
     })
     .await;
-
-    assert_prefix_stable("doubleword", SCENARIO);
+    assert_cache_prefix("doubleword", "prompt_caching/streaming_probe", None);
 }

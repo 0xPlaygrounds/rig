@@ -3,22 +3,12 @@
 use rig::providers::openai;
 
 use super::super::support::with_openai_cassette;
-use crate::support::{BASIC_PREAMBLE, BASIC_PROMPT, assert_nonempty_response};
+use crate::smoke_suites::run_agent_smoke;
 
 #[tokio::test]
 async fn completion_smoke() {
     with_openai_cassette("agent/completion_smoke", |client| async move {
-        let agent = rig::AgentBuilder::new(client.openai.completion(openai::GPT_4O))
-            .preamble(BASIC_PREAMBLE)
-            .build();
-
-        let response = agent
-            .prompt(BASIC_PROMPT)
-            .await
-            .expect("completion should succeed")
-            .output();
-
-        assert_nonempty_response(&response);
+        run_agent_smoke(client.openai.completion(openai::GPT_4O)).await;
     })
     .await;
 }

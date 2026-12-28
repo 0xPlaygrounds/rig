@@ -103,7 +103,7 @@ pub struct ApprovalSystems;
 struct Approving;
 
 /// Asks the user to approve each effect that [`NeedsApproval`]. A plugin
-/// that asks adds it, unless `app.is_plugin_added::<ApprovalPlugin>()`.
+/// that asks loads it ([`rig_harness::load`]).
 #[derive(Default)]
 pub struct ApprovalPlugin;
 
@@ -138,39 +138,39 @@ fn ask(
     mut commands: Commands,
 ) {
     for (effect, needs, agent, tool, request, mut decision) in &mut effects {
-        if decision.is_decided() || needs.reasons.is_empty() {
+        let Some(first) = needs.reasons.first() else {
+            continue;
+        };
+        if decision.is_decided() {
             continue;
         }
-        let agent = agent.map(|&ForAgent(agent)| agent);
-        let reasons: Vec<&str> = needs
-            .reasons
-            .iter()
-            .map(|reason| reason.text.as_str())
-            .collect();
+        let agent = agent.map(|agent| agent.0);
+        let reasons = needs.reasons.iter().map(|reason| reason.text.as_str());
         if !answerers.can_answer(agent) {
-            let by = needs.reasons.first().map(|reason| reason.by.clone());
             decision.decide(
-                Decider::plugin(by.unwrap_or_default()),
+                Decider::plugin(first.by.clone()),
                 Outcome::refused(format!(
                     "Needs the user's approval, and nobody can answer: {}",
-                    reasons.join(" ")
+                    reasons.collect::<Vec<_>>().join(" ")
                 )),
             );
             continue;
         }
-        let (title, mut body) = match (tool, request) {
-            (Some(ToolRequest { call }), _) => (
-                format!("Allow `{}`?", call.function.name),
-                format!(
-                    "{}\n\n",
-                    serde_json::to_string(&call.function.arguments).unwrap_or_default()
-                ),
-            ),
-            (None, Some(request)) => (format!("Allow `{}`?", request.kind.name()), String::new()),
-            (None, None) => ("Allow this?".to_owned(), String::new()),
+        let mut body = String::new();
+        let title = if let Some(ToolRequest { call }) = tool {
+            body = serde_json::to_string(&call.function.arguments).unwrap_or_default();
+            body.push_str("\n\n");
+            format!("Allow `{}`?", call.function.name)
+        } else if let Some(request) = request {
+            format!("Allow `{}`?", request.kind.name())
+        } else {
+            "Allow this?".to_owned()
         };
-        body.push_str(&reasons.join("\n"));
-        body.push_str("\nType a reason to deny it with.");
+        for reason in reasons {
+            body.push_str(reason);
+            body.push('\n');
+        }
+        body.push_str("Type a reason to deny it with.");
         let ask = Ask::new(title)
             .body(body)
             .choice(DENY, "Deny")

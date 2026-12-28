@@ -2,7 +2,7 @@
 //!
 //! [`ApprovalHook`] pauses on each tool call's [`DispatchEvent`], shows its name
 //! and arguments, and awaits a decision. Approve returns
-//! [`DispatchAction::proceed`], deny returns [`DispatchAction::skip`] with the
+//! [`DispatchAction::Proceed`], deny returns [`DispatchAction::skip`] with the
 //! reason as the tool result, edit returns [`DispatchAction::rewrite_tool_args`],
 //! and abort returns [`DispatchAction::stop`]. Because `on_dispatch` is async, the
 //! hook awaits input inline, and it works unchanged with `prompt(..).stream()`.
@@ -21,10 +21,6 @@ use serde_json::json;
 // Two side-effecting tools worth gating behind human approval.
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, thiserror::Error)]
-#[error("tool failed: {0}")]
-struct ToolError(String);
-
 #[derive(Deserialize)]
 struct SendEmailArgs {
     to: String,
@@ -36,7 +32,7 @@ struct SendEmail;
 
 impl Tool for SendEmail {
     const NAME: &'static str = "send_email";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = SendEmailArgs;
     type Output = String;
 
@@ -81,7 +77,7 @@ struct DeleteFile;
 
 impl Tool for DeleteFile {
     const NAME: &'static str = "delete_file";
-    type Error = ToolError;
+    type Error = std::convert::Infallible;
     type Args = DeleteFileArgs;
     type Output = String;
 
@@ -150,7 +146,7 @@ impl AgentHook for ApprovalHook {
         // `on_dispatch` fires for every effect family (completions included);
         // only tool calls need approval.
         let (Some(tool_name), Some(args)) = (event.tool_name(), event.tool_args()) else {
-            return DispatchAction::proceed();
+            return DispatchAction::Proceed;
         };
 
         println!("\n⏸  The agent wants to run a tool — your approval is required:");
@@ -169,7 +165,7 @@ impl AgentHook for ApprovalHook {
         match choice.to_ascii_lowercase().as_str() {
             "a" | "approve" => {
                 println!("     → approved");
-                DispatchAction::proceed()
+                DispatchAction::Proceed
             }
             // Deny: the tool does not run; the reason is fed back to the model as
             // the tool result so it can choose another course of action.

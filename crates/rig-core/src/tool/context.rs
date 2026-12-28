@@ -12,7 +12,9 @@
 //! ```
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -53,7 +55,7 @@ pub struct ToolContext {
     /// Live runtime scopes, excluded from serialization and equality.
     /// Publication clears them before the result is resolved.
     #[serde(skip)]
-    scopes: Vec<std::sync::Arc<dyn Any + Send + Sync>>,
+    scopes: Vec<Arc<dyn Any + Send + Sync>>,
 }
 
 /// Explicitly published, durable tool-result metadata. Unlike [`ToolContext`],
@@ -89,7 +91,7 @@ impl ToolResultContext {
     /// ([`with_at`](Self::with_at)); `None` when no call was recorded, as
     /// in a session saved before calls were.
     pub fn at(&self) -> Option<CallRef> {
-        CallRef::deserialize(self.0.get(AT)?).ok()
+        crate::json_utils::from_value(self.0.get(AT)?).ok()
     }
 
     /// These values, kept for the call `at`, so a reply that repeats a
@@ -128,31 +130,37 @@ impl ToolResultContext {
     /// [`FileChange::before_text`]: super::FileChange::before_text
     #[must_use]
     pub fn kept(&self, max_bytes: usize) -> Self {
-        let mut kept = self.0.clone();
-        if let Ok(Some(mut changed)) = get_slot::<super::FilesChanged>(&kept) {
-            for change in &mut changed.0 {
-                change.before_text = None;
-            }
-            // A value that decoded encodes again; one that did not stays.
-            insert_slot(&mut kept, changed).ok();
-        }
-        // Each entry's JSON with its `:` and a `,`; the map's braces first.
-        let mut sized: Vec<(usize, String, serde_json::Value)> = kept
-            .into_iter()
-            .filter_map(|(key, value)| {
-                let key_size = serde_json::to_vec(&key).ok()?.len();
-                let size = serde_json::to_vec(&value).ok()?.len();
-                Some((key_size.saturating_add(size).saturating_add(2), key, value))
+        // Borrow even oversized values until we know which ones fit. Only a
+        // decodable change set needs a different representation for storage.
+        let mut sized: Vec<_> = self
+            .0
+            .iter()
+            .map(|(key, value)| {
+                let mut value = Cow::Borrowed(value);
+                if key == super::FilesChanged::KEY
+                    && let Ok(mut changed) = decode::<super::FilesChanged>(&value)
+                {
+                    for change in &mut changed.0 {
+                        change.before_text = None;
+                    }
+                    if let Ok(encoded) = encode(&changed) {
+                        value = Cow::Owned(encoded);
+                    }
+                }
+                let size = crate::json_utils::json_len(key) + crate::json_utils::json_len(&value);
+                (size.saturating_add(2), key, value)
             })
             .collect();
         sized.sort_by_key(|(size, ..)| *size);
-        let mut room = max_bytes.saturating_sub(2);
+        // Two braces, a colon for each entry and a comma for each but one.
+        let mut room = max_bytes.saturating_sub(1);
         let mut fits = BTreeMap::new();
         for (size, key, value) in sized {
-            if size <= room {
-                room = room.saturating_sub(size);
-                fits.insert(key, value);
+            if size > room {
+                break;
             }
+            room -= size;
+            fits.insert(key.clone(), value.into_owned());
         }
         Self(fits)
     }
@@ -187,7 +195,7 @@ fn encode<T: ContextValue>(value: &T) -> Result<serde_json::Value, ToolContextEr
 }
 
 fn decode<T: ContextValue>(value: &serde_json::Value) -> Result<T, ToolContextError> {
-    T::deserialize(value).map_err(|error| ToolContextError::Decode {
+    crate::json_utils::from_value(value).map_err(|error| ToolContextError::Decode {
         key: T::KEY,
         source: error,
     })
@@ -211,6 +219,14 @@ fn get_slot<T: ContextValue>(
     map: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Option<T>, ToolContextError> {
     map.get(T::KEY).map(decode).transpose()
+}
+
+/// Only the innermost matching scope needs another owner.
+pub(crate) fn find_scope<T: Any + Send + Sync>(
+    scopes: &[Arc<dyn Any + Send + Sync>],
+) -> Option<Arc<T>> {
+    let scope = scopes.iter().rfind(|scope| scope.is::<T>())?;
+    Arc::downcast(scope.clone()).ok()
 }
 
 impl ToolContext {
@@ -287,22 +303,26 @@ impl ToolContext {
     }
 
     /// Attach one of the driver's scopes for the call (see the field).
-    pub fn with_scope(mut self, scope: std::sync::Arc<dyn Any + Send + Sync>) -> Self {
+    pub fn with_scope(mut self, scope: Arc<dyn Any + Send + Sync>) -> Self {
         self.scopes.push(scope);
         self
     }
 
     /// Attach the driver's scopes for the call, as the sink carries them.
-    pub fn with_scopes(mut self, scopes: Vec<std::sync::Arc<dyn Any + Send + Sync>>) -> Self {
-        self.scopes.extend(scopes);
+    pub fn with_scopes(mut self, scopes: Vec<Arc<dyn Any + Send + Sync>>) -> Self {
+        if self.scopes.is_empty() {
+            self.scopes = scopes;
+        } else {
+            self.scopes.extend(scopes);
+        }
         self
     }
 
-    /// Returns the first attached scope of type `T`, or `None` if absent.
-    pub fn scope<T: Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
-        self.scopes
-            .iter()
-            .find_map(|scope| std::sync::Arc::downcast::<T>(scope.clone()).ok())
+    /// Returns the innermost attached scope of type `T`, the one attached
+    /// last, or `None` if absent: a dispatch nested in a tool's call sees
+    /// its own scope over the call's.
+    pub fn scope<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        find_scope(&self.scopes)
     }
 
     /// Drop the scopes: the call is over and the context is data again.
@@ -358,16 +378,14 @@ pub struct PublishedContext(std::sync::Mutex<Option<ToolContext>>);
 
 impl PublishedContext {
     /// An empty one, shared between the driver and the sink.
-    pub fn new() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self::default())
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
     }
 
     /// The recorder's non-consuming snapshot. Publish before resolving the
     /// sink; values published after resolution are not part of that outcome.
     pub fn result_context(&self) -> Option<ToolResultContext> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock(&self.0)
             .as_ref()
             .map(ToolContext::result_context)
     }
@@ -378,10 +396,7 @@ impl PublishedContext {
     /// observe different versions. The slot does not enforce this ordering.
     pub fn publish(&self, mut context: ToolContext) {
         context.clear_scope();
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(context);
+        *crate::lock(&self.0) = Some(context);
     }
 
     /// Adds `value` to what is published, beside what is there, as
@@ -393,20 +408,51 @@ impl PublishedContext {
     ///
     /// When `value` cannot be encoded; nothing changes then.
     pub fn insert<T: ContextValue>(&self, value: T) -> Result<Option<T>, ToolContextError> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::lock(&self.0)
             .get_or_insert_with(ToolContext::new)
             .insert_result(value)
     }
 
     /// The driver's read: what was published, if anything, leaving nothing.
     pub fn take(&self) -> Option<ToolContext> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
+        crate::lock(&self.0).take()
     }
+}
+
+/// Durable host-only provenance describing the declared input or origin that
+/// produced a tool result. Published via [`ToolContext::insert_result`] and
+/// read by outcome hooks; never sent to the model.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Produced(pub serde_json::Value);
+
+impl Produced {
+    /// Wrap `value` as a [`Produced`] context entry.
+    pub fn new(value: impl Into<serde_json::Value>) -> Self {
+        Self(value.into())
+    }
+}
+
+impl ContextValue for Produced {
+    const KEY: &'static str = "rig.produced";
+}
+
+/// Durable host-only identities of effects caused by a tool call. Published
+/// via [`ToolContext::insert_result`] and read by outcome hooks; never sent to
+/// the model.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Caused(pub Vec<String>);
+
+impl Caused {
+    /// Wrap `ids` as a [`Caused`] context entry.
+    pub fn new(ids: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self(ids.into_iter().map(Into::into).collect())
+    }
+}
+
+impl ContextValue for Caused {
+    const KEY: &'static str = "rig.caused";
 }
 
 /// A [`ToolContext`] slot could not be read or written.

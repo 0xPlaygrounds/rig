@@ -23,8 +23,14 @@ use crate::providers::openai::wire::{
 };
 
 const CHATGPT_API_BASE_URL: &str = "https://chatgpt.com/backend-api/codex";
-const DEFAULT_ORIGINATOR: &str = "rig";
 const DEFAULT_INSTRUCTIONS: &str = "You are ChatGPT, a helpful AI assistant.";
+
+/// The originator and user agent the dialect sends, and their overrides.
+pub(crate) const IDENTITY: Identity = Identity {
+    originator: "rig",
+    originator_env: "CHATGPT_ORIGINATOR",
+    user_agent_env: "CHATGPT_USER_AGENT",
+};
 
 /// Stable descriptor name reported on normalized ChatGPT responses.
 pub const PROVIDER_NAME: &str = "chatgpt";
@@ -33,7 +39,7 @@ pub const PROVIDER_NAME: &str = "chatgpt";
 pub const PLAN_TITLE: &str = "ChatGPT";
 
 /// The model a fresh sign-in switches to: the plan's latest frontier model.
-pub const DEFAULT_MODEL: &str = crate::providers::openai::GPT_6_1_SOL;
+pub const DEFAULT_MODEL: &str = crate::providers::openai::GPT_6_2_SOL;
 
 /// Subscription-backend dialect with SSE replies, Codex parameters, and caller identity.
 /// All system messages become top-level instructions; replayed frames omit envelope metadata.
@@ -41,6 +47,7 @@ pub const DIALECT: Dialect = Dialect {
     base_url_env: Some("CHATGPT_API_BASE"),
     request_id_header: Some("x-request-id"),
     quirks: Quirks {
+        option_policy: &crate::providers::openai::options::GATEWAY,
         completion_route: Route::Responses,
         output_cap: OutputCap::OpenAiReasoningFamilies,
         base_url_env_alias: Some("OPENAI_CHATGPT_API_BASE"),
@@ -52,11 +59,7 @@ pub const DIALECT: Dialect = Dialect {
         accepts_file_ids: false,
         // ChatGPT bills a subscription, not the catalog's API rates.
         catalog_priced: false,
-        identity: Some(Identity {
-            originator: DEFAULT_ORIGINATOR,
-            originator_env: "CHATGPT_ORIGINATOR",
-            user_agent_env: "CHATGPT_USER_AGENT",
-        }),
+        identity: Some(IDENTITY),
         // The backend routes its prompt cache by this header, over
         // `prompt_cache_key`.
         session_header: Some("session-id"),
@@ -70,7 +73,7 @@ pub const DIALECT: Dialect = Dialect {
     ..Dialect::gateway(PROVIDER_NAME, CHATGPT_API_BASE_URL, "CHATGPT_ACCESS_TOKEN")
 };
 
-crate::client::macros::openai_vendor!(DIALECT, "ChatGPT");
+crate::client::macros::vendor!(DIALECT, "ChatGPT");
 
 /// The model a completion `request` sends in place of its connected one,
 /// when it names one, as this dialect's wire resolves it: a raw `model`
@@ -81,19 +84,18 @@ pub fn requested_model(request: &crate::completion::CompletionRequest) -> Option
     use crate::completion::provider_options::SHARED;
     let raw = request.additional_params.as_ref();
     let raw = raw.and_then(|params| params.get("model")?.as_str());
-    let sections = request.provider_options.sections(PROVIDER_NAME);
-    let section = |name: &str| sections.and_then(|it| it.get(name)?.get("model")?.as_str());
-    // An empty override is dropped when the request is prepared.
-    let own = request.model.as_deref().filter(|model| !model.is_empty());
+    let section = |name: &str| {
+        let model = request.provider_options.leaf(PROVIDER_NAME, name, "/model");
+        model?.as_str()
+    };
     raw.or_else(|| section("openai.responses"))
         .or_else(|| section(SHARED))
-        .or(own)
 }
 
 /// The dialect's environment settings with the signed-in credential,
 /// account, and endpoint taking precedence.
 pub(crate) fn signed_in_config(
-    context: &auth::AuthContext,
+    context: &crate::providers::auth::AuthContext,
 ) -> Result<crate::providers::openai::OpenAIConfig, crate::client::env::EnvError> {
     let mut config = crate::providers::openai::OpenAIConfig::from_env_with_credential(
         &DIALECT,

@@ -10,20 +10,14 @@ use std::{
 use bytes::Bytes;
 
 use crate::{
-    http_client::{
-        self, HttpClientExt, LazyBody, MultipartForm, Request, Response, StreamingResponse,
-    },
+    http_client::{self, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody},
     wasm_compat::WasmCompatSend,
 };
 
-/// The reply a double gives on a surface it does not script: the request
-/// reached a transport that has no answer for it.
-fn not_implemented() -> http_client::Error {
-    http_client::Error::non_success_with_details(
-        http::StatusCode::NOT_IMPLEMENTED,
-        http::HeaderMap::new(),
-        String::new(),
-    )
+/// The reply a double gives when it has none scripted: the request reached a
+/// transport that has no answer for it.
+fn not_implemented() -> MockHttpResponse {
+    MockHttpResponse::error(http::StatusCode::NOT_IMPLEMENTED, "")
 }
 
 /// `mutex`'s value, also after a panic poisoned it.
@@ -31,38 +25,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The unary half of a streaming-only double.
-///
-/// Four doubles below script `send_streaming` and nothing else; that they
-/// have no unary surface is one fact about streaming-only doubles, so it is
-/// written here once and each impl states it by name.
-macro_rules! no_unary_surface {
-    () => {
-        fn send<T, U>(
-            &self,
-            _req: Request<T>,
-        ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>>
-        + WasmCompatSend
-        + 'static
-        where
-            T: Into<Bytes> + WasmCompatSend,
-            U: From<Bytes> + WasmCompatSend + 'static,
-        {
-            future::ready(Err(not_implemented()))
-        }
+/// A reply with `status`, `headers` and `body`.
+fn reply(
+    status: http::StatusCode,
+    headers: http::HeaderMap,
+    body: ResponseBody,
+) -> Result<Response<ResponseBody>, Error> {
+    let mut response = Response::builder()
+        .status(status)
+        .body(body)
+        .map_err(http_client::Error::Protocol)?;
+    *response.headers_mut() = headers;
+    Ok(response)
+}
 
-        fn send_multipart<U>(
-            &self,
-            _req: Request<MultipartForm>,
-        ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>>
-        + WasmCompatSend
-        + 'static
-        where
-            U: From<Bytes> + WasmCompatSend + 'static,
-        {
-            future::ready(Err(not_implemented()))
-        }
-    };
+/// An event-stream reply whose body is `body`.
+fn event_stream(body: ResponseBody) -> Result<Response<ResponseBody>, Error> {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/event-stream"),
+    );
+    reply(http::StatusCode::OK, headers, body)
+}
+
+/// The bytes `body` sends: a multipart form encoded with a fixed boundary.
+fn body_bytes(body: RequestBody) -> Bytes {
+    match body {
+        RequestBody::Bytes(bytes) => bytes,
+        RequestBody::Multipart(form) => form.boundary("recording-http-client").encode().1,
+    }
 }
 
 /// Request data captured by [`RecordingHttpClient`].
@@ -76,29 +68,34 @@ pub struct CapturedHttpRequest {
     pub body: Bytes,
 }
 
-/// Response scripted for [`RecordingHttpClient`].
-#[derive(Clone, Debug)]
-pub enum MockHttpResponse {
-    /// Return this body with a successful HTTP status and no headers.
-    Success(Bytes),
-    /// Return this body with a successful HTTP status and these headers —
-    /// the reply whose `Content-Type` decides how it may be framed.
-    SuccessWithHeaders(Bytes, http::HeaderMap),
-    /// Return an HTTP response with the given (typically non-success) status
-    /// and body, instead of a transport-level error.
-    ErrorResponse(http::StatusCode, Bytes),
-    /// Return a status-code error that preserved the failed response's
-    /// headers, exactly as the bundled reqwest transport does (rig#2210).
-    ErrorWithHeaders(http::StatusCode, String, http::HeaderMap),
-    /// Return an HTTP response with the given (typically non-success) status,
-    /// body, and response headers, instead of a transport-level error.
-    ErrorResponseWithHeaders(http::StatusCode, Bytes, http::HeaderMap),
+/// A fixed HTTP reply. Used alone as a client, it does not record requests.
+/// The default is an empty 200 response.
+#[derive(Clone, Debug, Default)]
+pub struct MockHttpResponse {
+    /// HTTP status returned verbatim.
+    pub status: http::StatusCode,
+    /// Response headers, including any repeated values.
+    pub headers: http::HeaderMap,
+    /// The complete response body.
+    pub body: Bytes,
 }
 
 impl MockHttpResponse {
+    /// Return `body` with the given status and headers.
+    pub fn new(status: http::StatusCode, body: Bytes, headers: http::HeaderMap) -> Self {
+        Self {
+            status,
+            headers,
+            body,
+        }
+    }
+
     /// Create a successful response from bytes.
     pub fn success(body: impl Into<Bytes>) -> Self {
-        Self::Success(body.into())
+        Self {
+            body: body.into(),
+            ..Self::default()
+        }
     }
 
     /// Create a successful response carrying `content_type`.
@@ -108,50 +105,35 @@ impl MockHttpResponse {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static(content_type),
         );
-        Self::SuccessWithHeaders(body.into(), headers)
+        Self::new(http::StatusCode::OK, body.into(), headers)
     }
 
-    /// Create a transport-level status error whose reply carried no headers
-    /// of interest: the same shape as [`Self::error_with_headers`] with an
-    /// empty map, since a rejection always comes with its headers.
+    /// Create a non-success reply with no headers of interest.
     pub fn error(status: http::StatusCode, message: impl Into<String>) -> Self {
         Self::error_with_headers(status, message, http::HeaderMap::new())
     }
 
-    /// Create a transport-level status error that preserved the failed
-    /// response's headers, as the bundled reqwest transport does.
+    /// Create a non-success reply carrying `headers`.
     pub fn error_with_headers(
         status: http::StatusCode,
         message: impl Into<String>,
         headers: http::HeaderMap,
     ) -> Self {
-        Self::ErrorWithHeaders(status, message.into(), headers)
+        Self::new(status, message.into().into(), headers)
+    }
+
+    fn into_response(self) -> Result<Response<ResponseBody>, Error> {
+        reply(self.status, self.headers, ResponseBody::Complete(self.body))
     }
 }
 
-impl MockHttpResponse {
-    /// The status, body and headers this reply has, or the transport error
-    /// it is.
-    fn into_parts(self) -> http_client::Result<(http::StatusCode, Bytes, Option<http::HeaderMap>)> {
-        Ok(match self {
-            Self::Success(body) => (http::StatusCode::OK, body, None),
-            Self::SuccessWithHeaders(body, headers) => (http::StatusCode::OK, body, Some(headers)),
-            Self::ErrorWithHeaders(status, body, headers) => {
-                return Err(http_client::Error::InvalidStatusCodeWithDetails {
-                    status,
-                    body,
-                    headers,
-                });
-            }
-            Self::ErrorResponse(status, body) => (status, body, None),
-            Self::ErrorResponseWithHeaders(status, body, headers) => (status, body, Some(headers)),
-        })
-    }
-}
-
-impl Default for MockHttpResponse {
-    fn default() -> Self {
-        Self::Success(Bytes::new())
+impl HttpClientExt for MockHttpResponse {
+    fn send(
+        &self,
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        future::ready(self.clone().into_response())
     }
 }
 
@@ -165,7 +147,7 @@ pub struct RecordingHttpClient {
 
 impl RecordingHttpClient {
     /// A client that answers every unary request with `response`.
-    fn scripted(response: MockHttpResponse) -> Self {
+    pub fn scripted(response: MockHttpResponse) -> Self {
         Self {
             requests: Arc::default(),
             response: Arc::new(Mutex::new(response)),
@@ -177,20 +159,13 @@ impl RecordingHttpClient {
         Self::scripted(MockHttpResponse::success(response_body))
     }
 
-    /// Create a client that returns an HTTP status error for unary requests.
+    /// Create a client that answers every request with a non-success reply.
     pub fn with_error(status: http::StatusCode, message: impl Into<String>) -> Self {
         Self::scripted(MockHttpResponse::error(status, message))
     }
 
-    /// Create a client that returns a non-success HTTP response (status and body)
-    /// for unary requests, instead of a transport-level error.
-    pub fn with_error_response(status: http::StatusCode, body: impl Into<Bytes>) -> Self {
-        Self::scripted(MockHttpResponse::ErrorResponse(status, body.into()))
-    }
-
-    /// Create a client whose transport reports a non-success status *and*
-    /// preserves the failed response's headers, as the bundled reqwest client
-    /// does (rig#2210).
+    /// Create a client that answers every request with a non-success reply
+    /// carrying `headers`.
     pub fn with_error_headers(
         status: http::StatusCode,
         message: impl Into<String>,
@@ -198,20 +173,6 @@ impl RecordingHttpClient {
     ) -> Self {
         Self::scripted(MockHttpResponse::error_with_headers(
             status, message, headers,
-        ))
-    }
-
-    /// Create a client that hands back a non-success HTTP response carrying
-    /// `headers`, instead of a transport-level error.
-    pub fn with_error_response_headers(
-        status: http::StatusCode,
-        body: impl Into<Bytes>,
-        headers: http::HeaderMap,
-    ) -> Self {
-        Self::scripted(MockHttpResponse::ErrorResponseWithHeaders(
-            status,
-            body.into(),
-            headers,
         ))
     }
 
@@ -223,70 +184,23 @@ impl RecordingHttpClient {
     fn record_request(&self, uri: String, headers: http::HeaderMap, body: Bytes) {
         lock(&self.requests).push(CapturedHttpRequest { uri, headers, body });
     }
-
-    fn build_unary_response<U>(
-        response: MockHttpResponse,
-    ) -> http_client::Result<Response<LazyBody<U>>>
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let (status, response_body, response_headers) = response.into_parts()?;
-        let body: LazyBody<U> = Box::pin(async move { Ok(U::from(response_body)) });
-        let mut builder = Response::builder().status(status);
-        if let Some(headers) = response_headers
-            && let Some(slot) = builder.headers_mut()
-        {
-            *slot = headers;
-        }
-        builder.body(body).map_err(http_client::Error::Protocol)
-    }
 }
 
 impl HttpClientExt for RecordingHttpClient {
-    fn send<T, U>(
+    fn send(
         &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let response = lock(&self.response).clone();
         let (parts, body) = req.into_parts();
-        self.record_request(parts.uri.to_string(), parts.headers, body.into());
-
-        async move { Self::build_unary_response(response) }
-    }
-
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let response = lock(&self.response).clone();
-        let (parts, body) = req.into_parts();
-        let (_, body) = body.boundary("recording-http-client").encode();
-        self.record_request(parts.uri.to_string(), parts.headers, body);
-
-        async move { Self::build_unary_response(response) }
-    }
-
-    fn send_streaming<T>(
-        &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        future::ready(Err(not_implemented()))
+        self.record_request(parts.uri.to_string(), parts.headers, body_bytes(body));
+        future::ready(response.into_response())
     }
 }
 
 /// An [`HttpClientExt`] implementation that records requests and returns one
-/// scripted response per request. A streamed request's reply body arrives as
-/// one chunk.
+/// scripted response per request, its body as one chunk.
 ///
 /// This is useful for testing retry and recovery paths through real provider
 /// request/response conversion without live credentials.
@@ -314,82 +228,30 @@ impl SequencedHttpClient {
     pub fn remaining_responses(&self) -> usize {
         lock(&self.responses).len()
     }
+}
 
-    /// Records the request `parts` and `body` and takes the next scripted
-    /// reply.
-    fn answer(&self, parts: http::request::Parts, body: Bytes) -> Option<MockHttpResponse> {
+impl HttpClientExt for SequencedHttpClient {
+    fn send(
+        &self,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+    {
+        let (parts, body) = req.into_parts();
+        let body = match body {
+            RequestBody::Bytes(bytes) => bytes,
+            RequestBody::Multipart(_) => Bytes::new(),
+        };
         lock(&self.requests).push(CapturedHttpRequest {
             uri: parts.uri.to_string(),
             headers: parts.headers,
             body,
         });
-        lock(&self.responses).pop_front()
+        let response = lock(&self.responses).pop_front();
+        future::ready(response.unwrap_or_else(not_implemented).into_response())
     }
 }
 
-impl HttpClientExt for SequencedHttpClient {
-    fn send<T, U>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let (parts, body) = req.into_parts();
-        let response = self.answer(parts, body.into());
-        async move { RecordingHttpClient::build_unary_response(response.ok_or_else(not_implemented)?) }
-    }
-
-    fn send_multipart<U>(
-        &self,
-        req: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        let (parts, _body) = req.into_parts();
-        let response = self.answer(parts, Bytes::new());
-        async move { RecordingHttpClient::build_unary_response(response.ok_or_else(not_implemented)?) }
-    }
-
-    fn send_streaming<T>(
-        &self,
-        req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        let (parts, body) = req.into_parts();
-        let response = self.answer(parts, body.into());
-        future::ready(
-            response
-                .ok_or_else(not_implemented)
-                .and_then(streaming_response),
-        )
-    }
-}
-
-/// `response` as a streamed reply whose body is one chunk.
-fn streaming_response(response: MockHttpResponse) -> http_client::Result<StreamingResponse> {
-    let (status, body, headers) = response.into_parts()?;
-    let chunks: http_client::BoxedStream = Box::pin(futures::stream::iter([Ok::<
-        Bytes,
-        http_client::Error,
-    >(body)]));
-    let mut response = Response::builder()
-        .status(status)
-        .body(chunks)
-        .map_err(http_client::Error::Protocol)?;
-    if let Some(headers) = headers {
-        *response.headers_mut() = headers;
-    }
-    Ok(response)
-}
-
-/// A mock HTTP client that returns pre-built SSE bytes from `send_streaming`.
-///
-/// `send` and `send_multipart` always return `NOT_IMPLEMENTED`.
+/// A mock HTTP client that answers every request with pre-built SSE bytes.
 #[derive(Clone, Debug, Default)]
 pub struct MockStreamingClient {
     /// Bytes returned as a single streaming response chunk.
@@ -397,51 +259,32 @@ pub struct MockStreamingClient {
 }
 
 impl HttpClientExt for MockStreamingClient {
-    no_unary_surface!();
-
-    fn send_streaming<T>(
+    fn send(
         &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
-        let sse_bytes = self.sse_bytes.clone();
-        async move {
-            let byte_stream =
-                futures::stream::iter(vec![Ok::<Bytes, http_client::Error>(sse_bytes)]);
-            let boxed_stream: http_client::BoxedStream = Box::pin(byte_stream);
-
-            Response::builder()
-                .status(http::StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "text/event-stream")
-                .body(boxed_stream)
-                .map_err(http_client::Error::Protocol)
-        }
+        future::ready(event_stream(ResponseBody::Complete(self.sse_bytes.clone())))
     }
 }
 
-/// A mock HTTP client whose `send_streaming` never answers, as a provider
-/// that accepts a request and then sends nothing.
+/// A mock HTTP client that never answers, as a provider that accepts a
+/// request and then sends nothing.
 #[derive(Clone, Debug, Default)]
 pub struct SilentStreamingClient;
 
 impl HttpClientExt for SilentStreamingClient {
-    no_unary_surface!();
-
-    fn send_streaming<T>(
+    fn send(
         &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
-        std::future::pending()
+        future::pending()
     }
 }
 
-/// A mock HTTP client whose `send_streaming` answers at once, then sends
-/// each of `chunks` `gap` after the last, then holds the body open.
+/// A mock HTTP client that answers at once, then sends each of `chunks`
+/// `gap` after the last, then holds the body open.
 #[derive(Clone, Debug, Default)]
 pub struct PacedStreamingClient {
     /// The body's chunks, in order.
@@ -451,127 +294,32 @@ pub struct PacedStreamingClient {
 }
 
 impl HttpClientExt for PacedStreamingClient {
-    no_unary_surface!();
-
-    fn send_streaming<T>(
+    fn send(
         &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         let (chunks, gap) = (self.chunks.clone(), self.gap);
-        async move {
-            let byte_stream =
-                futures::StreamExt::then(futures::stream::iter(chunks), move |chunk| async move {
-                    crate::wasm_compat::sleep(gap).await;
-                    Ok::<Bytes, http_client::Error>(Bytes::from_static(chunk.as_bytes()))
-                });
-            let byte_stream = futures::StreamExt::chain(byte_stream, futures::stream::pending());
-            let boxed_stream: http_client::BoxedStream = Box::pin(byte_stream);
-            Response::builder()
-                .status(http::StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "text/event-stream")
-                .body(boxed_stream)
-                .map_err(http_client::Error::Protocol)
-        }
-    }
-}
-
-/// An [`HttpClientExt`] implementation whose `send_streaming` fails immediately
-/// with a non-success HTTP status and response body.
-#[derive(Debug, Clone)]
-pub struct HttpErrorStreamingClient {
-    pub status: http::StatusCode,
-    pub body: String,
-}
-
-impl HttpErrorStreamingClient {
-    /// Create a streaming client that fails `send_streaming` with the given status and body.
-    pub fn new(status: http::StatusCode, body: impl Into<String>) -> Self {
-        Self {
-            status,
-            body: body.into(),
-        }
-    }
-}
-
-impl Default for HttpErrorStreamingClient {
-    /// The completion-model client bound requires `H: Default`; this lets the
-    /// streaming error client back a real model in tests.
-    fn default() -> Self {
-        Self::new(http::StatusCode::INTERNAL_SERVER_ERROR, String::new())
-    }
-}
-
-impl HttpClientExt for HttpErrorStreamingClient {
-    no_unary_surface!();
-
-    fn send_streaming<T>(
-        &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        let status = self.status;
-        let body = self.body.clone();
-        async move {
-            Err(http_client::Error::non_success_with_details(
-                status,
-                http::HeaderMap::new(),
-                body,
-            ))
-        }
-    }
-}
-
-/// An [`HttpClientExt`] whose `send_streaming` hands a non-success reply back
-/// as an `Ok` response — the fourth non-success cell: a custom transport that
-/// does not reject on status, so the driver must.
-#[derive(Debug, Clone)]
-pub struct NonSuccessStreamingClient {
-    pub status: http::StatusCode,
-    pub headers: http::HeaderMap,
-    pub body: Bytes,
-}
-
-impl HttpClientExt for NonSuccessStreamingClient {
-    no_unary_surface!();
-
-    fn send_streaming<T>(
-        &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
-        let status = self.status;
-        let headers = self.headers.clone();
-        let body = self.body.clone();
-        async move {
-            let byte_stream = futures::stream::iter(vec![Ok::<Bytes, http_client::Error>(body)]);
-            let boxed_stream: http_client::BoxedStream = Box::pin(byte_stream);
-            let mut response = Response::builder()
-                .status(status)
-                .body(boxed_stream)
-                .map_err(http_client::Error::Protocol)?;
-            *response.headers_mut() = headers;
-            Ok(response)
-        }
+        let byte_stream =
+            futures::StreamExt::then(futures::stream::iter(chunks), move |chunk| async move {
+                crate::wasm_compat::sleep(gap).await;
+                Ok::<Bytes, http_client::Error>(Bytes::from_static(chunk.as_bytes()))
+            });
+        let byte_stream = futures::StreamExt::chain(byte_stream, futures::stream::pending());
+        future::ready(event_stream(ResponseBody::stream(byte_stream)))
     }
 }
 
 /// An [`HttpClientExt`] implementation that returns one scripted stream of byte
-/// chunks from `send_streaming`.
+/// chunks, once.
 #[derive(Debug, Clone, Default)]
 pub struct SequencedStreamingHttpClient {
-    chunks: Arc<Mutex<Option<Vec<http_client::Result<Bytes>>>>>,
+    chunks: Arc<Mutex<Option<Vec<Result<Bytes, Error>>>>>,
 }
 
 impl SequencedStreamingHttpClient {
     /// Create a streaming client from the chunks it should yield.
-    pub fn new(chunks: Vec<http_client::Result<Bytes>>) -> Self {
+    pub fn new(chunks: Vec<Result<Bytes, Error>>) -> Self {
         Self {
             chunks: Arc::new(Mutex::new(Some(chunks))),
         }
@@ -579,34 +327,20 @@ impl SequencedStreamingHttpClient {
 }
 
 impl HttpClientExt for SequencedStreamingHttpClient {
-    no_unary_surface!();
-
-    fn send_streaming<T>(
+    fn send(
         &self,
-        _req: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
+        _req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
-        let chunks = lock(&self.chunks).take();
-
-        async move {
-            let Some(chunks) = chunks else {
-                return Err(http_client::Error::non_success_with_details(
-                    http::StatusCode::INTERNAL_SERVER_ERROR,
-                    http::HeaderMap::new(),
-                    "streaming chunks should only be consumed once".to_string(),
-                ));
-            };
-
-            let byte_stream = futures::stream::iter(chunks);
-            let boxed_stream: http_client::BoxedStream = Box::pin(byte_stream);
-
-            Response::builder()
-                .status(http::StatusCode::OK)
-                .header(http::header::CONTENT_TYPE, "text/event-stream")
-                .body(boxed_stream)
-                .map_err(http_client::Error::Protocol)
-        }
+        future::ready(match lock(&self.chunks).take() {
+            Some(chunks) => event_stream(ResponseBody::stream(futures::stream::iter(chunks))),
+            None => reply(
+                http::StatusCode::INTERNAL_SERVER_ERROR,
+                http::HeaderMap::new(),
+                ResponseBody::Complete(Bytes::from_static(
+                    b"streaming chunks should only be consumed once",
+                )),
+            ),
+        })
     }
 }

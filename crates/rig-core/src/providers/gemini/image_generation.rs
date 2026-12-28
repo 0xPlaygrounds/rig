@@ -1,21 +1,20 @@
 //! Image generation through Gemini's `generateContent` endpoint. The
 //! request's width and height pick the aspect ratio, its images are
-//! references the model draws from, and [`ImageOptions`] sets the size and
+//! references the model draws from, and [`ImageConfig`] sets the size and
 //! asks for text beside the images. [`parts_of`] reads every image and text
 //! part of a reply.
 //!
 //! ```no_run
-//! use rig_core::image_generation::ImageGenerationRequestBuilder;
+//! use rig_core::image_generation::ImageGenerationRequest;
 //! use rig_core::providers::gemini::{Gemini, ImageSize};
-//! use rig_core::providers::gemini::image_generation::{GEMINI_3_1_FLASH_IMAGE, ImageOptions};
+//! use rig_core::providers::gemini::image_generation::{GEMINI_3_1_FLASH_IMAGE, ImageConfig};
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = Gemini::from_env()?.image_generation(GEMINI_3_1_FLASH_IMAGE);
-//! let request = ImageGenerationRequestBuilder::new("A banana in a tuxedo")
+//! let request = ImageGenerationRequest::new("A banana in a tuxedo")
 //!     .width(16)
 //!     .height(9)
-//!     .additional_params(ImageOptions::new().image_size(ImageSize::TwoK).params())
-//!     .build();
+//!     .additional_params(ImageConfig::new().image_size(ImageSize::TwoK).params());
 //! let image = model.call(request).await?.image;
 //! # let _ = image;
 //! # Ok(())
@@ -23,14 +22,16 @@
 //! ```
 
 use super::ImageSize;
-use super::completion::usage_of;
-use crate::error::{EncodeError, ProviderError};
+use super::completion::{generate_content, usage_of};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Missing};
 use crate::image_generation;
 use crate::image_generation::ImageGenerationRequest;
 use crate::json_utils::Lenient;
-use crate::message::{DocumentSourceKind, Image};
+use crate::message::{DocumentSourceKind, Image, MimeType};
 use crate::operation::ImageGeneration;
-use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Framing, Mode, Wire};
+use crate::providers::internal::object;
+use crate::providers::openai::wire::decode_base64;
+use crate::wire::{Body, Descriptor, DocumentDecoder, Encoded, Mode, Reader, Wire};
 use base64::Engine;
 use base64::prelude::BASE64_STANDARD;
 use serde_json::{Value, json};
@@ -64,55 +65,48 @@ const ASPECT_RATIOS: [(u32, u32); 14] = [
     (21, 9),
 ];
 
-/// Gemini's image options, sent as the request's `additional_params`
-/// through [`params`](Self::params).
+/// How generated images are shaped.
+#[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct ImageOptions {
+pub struct ImageConfig {
+    /// `aspectRatio`, such as `"16:9"`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    aspect_ratio: Option<String>,
+    pub aspect_ratio: Option<String>,
+    /// `imageSize`.
     #[serde(skip_serializing_if = "Option::is_none")]
-    image_size: Option<ImageSize>,
-    #[serde(skip)]
-    text: bool,
+    pub image_size: Option<ImageSize>,
 }
 
-impl ImageOptions {
-    /// No option set: the aspect ratio follows the request's width and
-    /// height, the size is the model's default, and the reply is images
-    /// only.
+impl ImageConfig {
+    /// Use the request's aspect ratio and the model's default size.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// `imageConfig.aspectRatio`, such as `"21:9"`, in place of the one the
-    /// width and height pick.
+    /// `aspectRatio`.
     pub fn aspect_ratio(mut self, ratio: impl Into<String>) -> Self {
         self.aspect_ratio = Some(ratio.into());
         self
     }
 
-    /// `imageConfig.imageSize`.
+    /// `imageSize`.
     pub fn image_size(mut self, size: ImageSize) -> Self {
         self.image_size = Some(size);
         self
     }
 
-    /// Ask for text parts beside the images, which [`parts_of`] reads.
-    pub fn with_text(mut self) -> Self {
-        self.text = true;
-        self
+    /// Image-only `additional_params` merged over the request's generation config.
+    pub fn params(self) -> Value {
+        json!({"generationConfig": {"imageConfig": self}})
     }
 
-    /// The options as `additional_params`: a `generationConfig` the wire
-    /// merges over its own.
-    pub fn params(self) -> Value {
-        let modalities = self.text.then(|| json!(["TEXT", "IMAGE"]));
-        let mut config = json!({ "imageConfig": self });
-        if let (Some(modalities), Some(config)) = (modalities, config.as_object_mut()) {
-            config.insert("responseModalities".to_owned(), modalities);
-        }
-        json!({ "generationConfig": config })
+    /// Ask for text parts beside the images, which [`parts_of`] reads.
+    pub fn params_with_text(self) -> Value {
+        json!({"generationConfig": {
+            "imageConfig": self,
+            "responseModalities": ["TEXT", "IMAGE"]
+        }})
     }
 }
 
@@ -138,36 +132,30 @@ pub enum ImagePart {
 ///
 /// When an image's data is not base64.
 pub fn parts_of(reply: &Value) -> Result<Vec<ImagePart>, ProviderError> {
-    let parts = reply
-        .arr("candidates")
-        .first()
-        .and_then(|candidate| candidate.get("content"))
-        .map(|content| content.arr("parts"))
-        .unwrap_or_default();
     let mut out = Vec::new();
-    for part in parts
-        .iter()
-        .filter(|part| part.bool("thought") != Some(true))
-    {
+    for part in super::completion::visible_parts(reply) {
         if let Some(text) = part.str("text") {
             out.push(ImagePart::Text(text.to_owned()));
         }
-        let Some(blob) = part.get("inlineData") else {
-            continue;
-        };
-        let mime_type = blob.str("mimeType").unwrap_or_default();
-        let Some(data) = blob.str("data").filter(|_| mime_type.starts_with("image/")) else {
-            continue;
-        };
-        let data = BASE64_STANDARD.decode(data).map_err(|err| {
-            ProviderError::Response(format!("Gemini image data was not valid base64: {err}"))
-        })?;
-        out.push(ImagePart::Image {
-            mime_type: mime_type.to_owned(),
-            data,
-        });
+        if let Some((mime_type, data)) = inline_image(part)? {
+            out.push(ImagePart::Image {
+                mime_type: mime_type.to_owned(),
+                data,
+            });
+        }
     }
     Ok(out)
+}
+
+fn inline_image(part: &Value) -> Result<Option<(&str, Vec<u8>)>, ProviderError> {
+    let Some(blob) = part.get("inlineData") else {
+        return Ok(None);
+    };
+    let mime = blob.str("mimeType").unwrap_or_default();
+    blob.str("data")
+        .filter(|_| mime.starts_with("image/"))
+        .map(|data| Ok((mime, decode_base64(data)?)))
+        .transpose()
 }
 
 /// The first image in `reply`, with its usage and identity.
@@ -176,58 +164,53 @@ pub fn parts_of(reply: &Value) -> Result<Vec<ImagePart>, ProviderError> {
 ///
 /// When `reply` holds no image, or data that is not base64.
 pub fn image_of(reply: &Value) -> Result<image_generation::ImageGenerationResponse, ProviderError> {
-    let image = parts_of(reply)?
-        .into_iter()
-        .find_map(|part| match part {
-            ImagePart::Image { data, .. } => Some(data),
-            ImagePart::Text(_) => None,
-        })
-        .ok_or_else(|| {
-            ProviderError::Response(
-                "Gemini image generation response did not include image data".into(),
-            )
-        })?;
+    // Validate later images too, but retain only the requested one.
+    let mut first = None;
+    for part in super::completion::visible_parts(reply) {
+        if let Some((_, data)) = inline_image(part)? {
+            first.get_or_insert(data);
+        }
+    }
+    let image = first.ok_or_else(|| {
+        Missing.because("Gemini image generation response did not include image data")
+    })?;
     Ok(image_generation::ImageGenerationResponse {
         model: reply.str("modelVersion").map(str::to_owned),
-        response_id: Some(reply.str("responseId").unwrap_or_default().to_owned()),
+        response_id: reply.str("responseId").map(str::to_owned),
         usage: reply.get("usageMetadata").map(usage_of).unwrap_or_default(),
         ..image_generation::ImageGenerationResponse::new(image)
     })
 }
 
 fn create_request_body(request: ImageGenerationRequest) -> Result<Value, EncodeError> {
-    let mut parts = vec![json!({ "text": request.prompt })];
+    let mut parts = vec![object! { "text": request.prompt }];
     for image in request.images {
         parts.push(reference(image)?);
     }
-    let mut image_config = serde_json::Map::new();
-    if let Some(ratio) = aspect_ratio(request.width, request.height) {
-        image_config.insert("aspectRatio".to_owned(), json!(ratio));
-    }
-    let mut body = json!({
-        "contents": [{ "role": "user", "parts": parts }],
-        "toolConfig": null,
-        "generationConfig": { "responseModalities": ["IMAGE"], "imageConfig": image_config },
-        "safetySettings": null,
-        "systemInstruction": null,
-    });
-    match (&mut body, request.additional_params) {
-        (Value::Object(body), Some(Value::Object(params))) => {
-            crate::completion::options::deep_merge(body, params);
-        }
-        (body, Some(params)) => *body = params,
-        (_, None) => {}
+    let mut config = ImageConfig::new();
+    config.aspect_ratio = aspect_ratio(request.width, request.height);
+    let mut body = object! {
+        "contents": vec![object! { "role": "user", "parts": parts }],
+        "toolConfig": Value::Null,
+        "generationConfig": json!({ "responseModalities": ["IMAGE"], "imageConfig": config }),
+        "safetySettings": Value::Null,
+        "systemInstruction": Value::Null,
+    };
+    if let Some(params) = request.additional_params {
+        crate::json_utils::merge_value(&mut body, params);
     }
     Ok(body)
 }
 
 /// A reference image as a part: a URL by reference, and data inline.
 fn reference(image: Image) -> Result<Value, EncodeError> {
-    let source = match image.data {
-        DocumentSourceKind::Raw(bytes) => DocumentSourceKind::Base64(BASE64_STANDARD.encode(bytes)),
-        source => source,
+    let mime = image.media_type.as_ref();
+    let data = match image.data {
+        DocumentSourceKind::Raw(bytes) => BASE64_STANDARD.encode(bytes),
+        DocumentSourceKind::Base64(data) => data,
+        source => return super::completion::media(mime, &source, false),
     };
-    super::completion::media(super::completion::mime(image.media_type), &source, false)
+    super::completion::inline_data(mime.map(|kind| kind.to_mime_type().to_owned()), data, false)
 }
 
 /// The aspect ratio the API takes that `width` by `height` has; `None` for
@@ -252,51 +235,25 @@ pub struct Images {
     pub model: String,
 }
 
-impl Images {
-    /// The image generation wire for `model`.
-    pub fn new(provider: super::GeminiConfig, model: impl Into<String>) -> Self {
-        Self {
-            provider,
-            model: model.into(),
-        }
-    }
-}
-
 impl Wire for Images {
-    type Op = ImageGeneration;
-    type Payload = crate::wire::Encoded;
-    type Frame = crate::wire::WireFrame;
-    type Event = Value;
-    type Decoder<'id> = DocumentDecoder<ImageGeneration, Value>;
-    type Reassembler = crate::wire::document::Unreassembled;
+    crate::wire::http_wire!(ImageGeneration);
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(super::PROVIDER_NAME).model(self.model.as_str())
+        Descriptor::new(super::PROVIDER_NAME).model(super::bare_model(&self.model))
     }
 
     fn encode(&self, request: ImageGenerationRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
         let body = serde_json::to_vec(&create_request_body(request)?)?;
-        let path = format!("/v1beta/models/{}:generateContent", self.model);
-        let request = self
-            .provider
-            .request(http::Method::POST, &path)
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(Body::Bytes(body))?;
-        // Gemini reports no transport request-id header.
-        Ok(Encoded::new(request, Framing::Whole))
+        generate_content(&self.provider, &self.model, Mode::Unary, Body::Bytes(body))
     }
 
     /// The first non-thought image; missing image data and invalid base64
     /// are response errors.
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        DocumentDecoder::new(super::completion::classify_reply, |reply| image_of(&reply))
-    }
-}
-
-impl super::GeminiConfig {
-    /// The image generation wire.
-    pub(crate) fn image_generation(&self, model: impl Into<String>) -> Images {
-        Images::new(self.clone(), model)
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
+            super::completion::classify_reply,
+            |reply| image_of(&reply),
+        ))
     }
 }
 

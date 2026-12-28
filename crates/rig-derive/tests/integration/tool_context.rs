@@ -70,14 +70,12 @@ fn domain_context_is_an_ordinary_argument(
     Ok(context.label)
 }
 
-type RuntimeContextAlias = rig_agent::tool::ToolContext;
-
-#[rig_tool(description = "An explicitly marked alias receives runtime context")]
-fn marked_context_alias(
-    #[rig(context)] context: &mut RuntimeContextAlias,
+#[rig_tool(description = "An explicitly marked projection receives runtime context")]
+fn marked_context_projection(
+    #[rig(context)] context: &mut <Box<ToolContext> as std::ops::Deref>::Target,
     value: String,
 ) -> Result<String, rig_core::tool::ToolExecutionError> {
-    context.insert_result(Invocation("alias".into()))?;
+    context.insert_result(Invocation("projection".into()))?;
     Ok(value)
 }
 
@@ -164,17 +162,17 @@ async fn same_named_domain_type_remains_a_model_argument() {
 }
 
 #[tokio::test]
-async fn explicit_marker_supports_imported_aliases() {
-    let definition = rig_agent::tool::tool_definition(&MarkedContextAlias);
+async fn explicit_marker_supports_associated_type_projections() {
+    let definition = rig_agent::tool::tool_definition(&MarkedContextProjection);
     let properties = definition.parameters["properties"].as_object().unwrap();
     assert_eq!(properties.len(), 1);
     assert!(properties.contains_key("value"));
 
     let mut context = ToolContext::new();
-    let output = MarkedContextAlias
+    let output = MarkedContextProjection
         .call(
             &mut context,
-            MarkedContextAliasParameters {
+            MarkedContextProjectionParameters {
                 value: "ok".to_string(),
             },
         )
@@ -183,6 +181,6 @@ async fn explicit_marker_supports_imported_aliases() {
     assert_eq!(output, "ok");
     assert_eq!(
         context.result::<Invocation>().unwrap(),
-        Some(Invocation("alias".into()))
+        Some(Invocation("projection".into()))
     );
 }

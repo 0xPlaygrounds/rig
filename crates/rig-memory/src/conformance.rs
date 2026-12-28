@@ -158,6 +158,7 @@ async fn appends<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> 
     let check = "an empty append at 0 starts an empty log";
     wrote(check, a.append_log_async("empty", 0, b"").await)?;
     reads(check, b.read_log_async("empty").await, b"")?;
+    lists("an empty log is listed", b.logs_async().await, "empty")?;
     wrote(check, b.append_log_async("empty", 0, b"after\n").await)?;
     wrote(check, a.append_log_async("empty", 6, b"").await)?;
     reads(check, a.read_log_async("empty").await, b"after\n")
@@ -191,6 +192,16 @@ async fn replaces<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation>
     reads(check, b.read_log_async("started").await, b"fresh\n")
 }
 
+fn lists(check: &'static str, names: io::Result<Vec<String>>, name: &str) -> Result<(), Violation> {
+    ensure(
+        names
+            .as_ref()
+            .is_ok_and(|names| names.iter().any(|listed| listed == name)),
+        check,
+        || format!("expected {name:?} in {names:?}"),
+    )
+}
+
 /// A file write replaces the whole file, under a nested name too.
 async fn files<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> {
     let check = "a file write replaces the whole file";
@@ -201,6 +212,26 @@ async fn files<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> {
     reads(check, a.read_file_async(name).await, b"short")?;
     wrote(check, a.write_file_async("top", b"").await)?;
     reads(check, b.read_file_async("top").await, b"")?;
+    lists("written files are listed", b.files_async().await, name)?;
+    let name = "plugins/append";
+    let check = "file append creates and extends a file with verbatim bytes";
+    wrote(check, a.append_file_async(name, b"first\0\xff").await)?;
+    reads(check, b.read_file_async(name).await, b"first\0\xff")?;
+    wrote(check, b.append_file_async(name, b"\0\xfe").await)?;
+    reads(check, a.read_file_async(name).await, b"first\0\xff\0\xfe")?;
+    let check = "file removal is idempotent";
+    wrote(check, a.remove_file_async(name).await)?;
+    wrote(check, b.remove_file_async(name).await)?;
+    let read = a.read_file_async(name).await;
+    ensure(is_kind(&read, io::ErrorKind::NotFound), check, || {
+        format!("removed file read {read:?}")
+    })?;
+    let remaining = b.files_async().await;
+    ensure(
+        matches!(&remaining, Ok(found) if !found.iter().any(|it| it == name)),
+        check,
+        || format!("removed file `{name}` still listed in {remaining:?}"),
+    )?;
     let check = "a file and a log of one name are apart";
     let read = a.read_file_async("appends").await;
     ensure(is_kind(&read, io::ErrorKind::NotFound), check, || {
@@ -215,29 +246,33 @@ async fn files<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> {
 /// Names that [`check_name`](crate::check_name) refuses, and log names in
 /// more than one part, are refused with [`io::ErrorKind::InvalidInput`].
 async fn names<S: AsyncStore + ?Sized>(a: &S) -> Result<(), Violation> {
-    let check = "a name that is no name in a session is refused";
-    let invalid = |result: &Result<(), LogWriteError>| matches!(result, Err(LogWriteError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput);
-    for name in ["", ".", "..", "../up", "/root", "a//b", "a\\b", "a/./b"] {
-        let read = a.read_file_async(name).await;
-        ensure(is_kind(&read, io::ErrorKind::InvalidInput), check, || {
-            format!("read_file_async({name:?}) gave {read:?}")
-        })?;
-        let write = a.write_file_async(name, b"x").await;
-        ensure(is_kind(&write, io::ErrorKind::InvalidInput), check, || {
-            format!("write_file_async({name:?}) gave {write:?}")
-        })?;
+    const CHECK: &str = "a name that is no name in a session is refused";
+    fn invalid<T: std::fmt::Debug>(
+        method: &str,
+        name: &str,
+        result: io::Result<T>,
+    ) -> Result<(), Violation> {
+        ensure(is_kind(&result, io::ErrorKind::InvalidInput), CHECK, || {
+            format!("{method}({name:?}) gave {result:?}")
+        })
     }
+    for name in ["", ".", "..", "../up", "/root", "a//b", "a\\b", "a/./b"] {
+        invalid("read_file_async", name, a.read_file_async(name).await)?;
+        let write = a.write_file_async(name, b"x").await;
+        invalid("write_file_async", name, write)?;
+        let append = a.append_file_async(name, b"x").await;
+        invalid("append_file_async", name, append)?;
+        invalid("remove_file_async", name, a.remove_file_async(name).await)?;
+    }
+    let refused = |result: &Result<(), LogWriteError>| matches!(result, Err(LogWriteError::Io(error)) if error.kind() == io::ErrorKind::InvalidInput);
     for name in ["", "..", "../up", "/root", "a\\b", "nested/log"] {
-        let read = a.read_log_async(name).await;
-        ensure(is_kind(&read, io::ErrorKind::InvalidInput), check, || {
-            format!("read_log_async({name:?}) gave {read:?}")
-        })?;
+        invalid("read_log_async", name, a.read_log_async(name).await)?;
         let append = a.append_log_async(name, 0, b"x").await;
-        ensure(invalid(&append), check, || {
+        ensure(refused(&append), CHECK, || {
             format!("append_log_async({name:?}) gave {append:?}")
         })?;
         let replace = a.replace_log_async(name, 0, b"x").await;
-        ensure(invalid(&replace), check, || {
+        ensure(refused(&replace), CHECK, || {
             format!("replace_log_async({name:?}) gave {replace:?}")
         })?;
     }
@@ -348,17 +383,21 @@ async fn races<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> {
 /// until it loads again.
 async fn sessions<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation> {
     let check = "a saved conversation loads through the other handle";
-    let failed = |error: SessionError| Violation {
-        check,
-        detail: error.to_string(),
+    let failed = |check| {
+        move |error: SessionError| Violation {
+            check,
+            detail: error.to_string(),
+        }
     };
-    let mut first = load_async(a, "chat").await.map_err(failed)?;
+    let mut first = load_async(a, "chat").await.map_err(failed(check))?;
     first.extend([
         Message::user("My name is Alice."),
         Message::assistant("Hi Alice!"),
     ]);
-    save_async(a, "chat", &mut first).await.map_err(failed)?;
-    let mut second = load_async(b, "chat").await.map_err(failed)?;
+    save_async(a, "chat", &mut first)
+        .await
+        .map_err(failed(check))?;
+    let mut second = load_async(b, "chat").await.map_err(failed(check))?;
     ensure(second == first, check, || {
         format!("loaded {second:?}, not {first:?}")
     })?;
@@ -367,10 +406,7 @@ async fn sessions<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation>
     first.push(Message::user("What is my name?"));
     save_async(a, "chat", &mut first)
         .await
-        .map_err(|error| Violation {
-            check,
-            detail: error.to_string(),
-        })?;
+        .map_err(failed(check))?;
     second.push(Message::user("Forget my name."));
     let refused = save_async(b, "chat", &mut second).await;
     ensure(
@@ -378,10 +414,7 @@ async fn sessions<S: AsyncStore + ?Sized>(a: &S, b: &S) -> Result<(), Violation>
         check,
         || format!("the second save gave {refused:?}"),
     )?;
-    let loaded = load_async(b, "chat").await.map_err(|error| Violation {
-        check,
-        detail: error.to_string(),
-    })?;
+    let loaded = load_async(b, "chat").await.map_err(failed(check))?;
     ensure(loaded == first, check, || {
         format!("loaded {loaded:?}, not the first save's {first:?}")
     })

@@ -7,6 +7,7 @@
 use std::time::{Duration, SystemTime};
 
 use bevy_ecs::prelude::Resource;
+use rig_core::driver::Backoff;
 use rig_core::error::{ErrorKind, ErrorReport};
 
 /// How often and how long a failed call is retried: a resource the kernel
@@ -82,8 +83,7 @@ impl RetryPolicy {
     /// capped at `max_backoff`, less up to a quarter at random so that
     /// callers failing together do not retry together.
     pub fn backoff(&self, retries: u32) -> Duration {
-        let doubled = self.first_backoff.saturating_mul(1 << retries.min(16));
-        let wait = doubled.min(self.max_backoff);
+        let wait = Backoff::exponential(self.first_backoff, self.max_backoff).delay(retries);
         wait.saturating_sub(wait * fastrand::u32(0..250) / 1000)
     }
 }

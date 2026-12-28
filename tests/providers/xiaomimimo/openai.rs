@@ -10,7 +10,7 @@ async fn openai_compatible_completion_smoke() {
     assert_completion_smoke(
         xiaomimimo::from_env()
             .expect("XIAOMI_MIMO_API_KEY should be set")
-            .completion(xiaomimimo::MIMO_V2_5_PRO),
+            .completion(xiaomimimo::MIMO_V2_6_PRO),
     )
     .await;
 }

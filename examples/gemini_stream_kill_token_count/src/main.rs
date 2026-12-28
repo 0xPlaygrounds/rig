@@ -17,12 +17,12 @@ use std::time::Duration;
 use futures::{Stream, StreamExt};
 use rig::completion::Usage;
 use rig::completion::{CompletionRequest, Reasoning};
-use rig::error::ErrorReport;
-use rig::error::ProviderError;
+use rig::error::{ErrorKind, ErrorReport};
 use rig::message::AssistantContent;
 use rig::providers::gemini::Gemini;
-use rig::providers::gemini::extension::GeminiOptions;
-use rig::streaming::{Item, Relayed, StreamEvent, StreamEvents};
+use rig::providers::gemini::extension as gemini;
+use rig::streaming::{Item, Relayed, StreamEvent};
+use rig::wasm_compat::WasmBoxedStream;
 
 const MODEL: &str = "gemini-2.5-flash";
 /// Inject the disruption once this many output chars have streamed, so there is
@@ -50,7 +50,7 @@ enum Disruption {
 /// disruption shape against a genuine Gemini stream's partial output.
 struct Disrupt {
     /// The live stream, until a manual kill drops it.
-    inner: Option<StreamEvents>,
+    inner: Option<WasmBoxedStream<'static, Result<Relayed, ErrorReport>>>,
     mode: Disruption,
     after_chars: usize,
     seen_chars: usize,
@@ -58,7 +58,11 @@ struct Disrupt {
 }
 
 impl Disrupt {
-    fn new(inner: StreamEvents, mode: Disruption, after_chars: usize) -> Self {
+    fn new(
+        inner: WasmBoxedStream<'static, Result<Relayed, ErrorReport>>,
+        mode: Disruption,
+        after_chars: usize,
+    ) -> Self {
         // For `None`, make the trigger unreachable so it never fires.
         let after_chars = match mode {
             Disruption::None => usize::MAX,
@@ -99,10 +103,11 @@ impl Stream for Disrupt {
                 }
                 Disruption::TransportError => {
                     // The same in-band shape a real transport failure takes:
-                    // the provider's error, mapped to the stream's report.
-                    return Poll::Ready(Some(Err(ErrorReport::from(&ProviderError::Provider(
-                        "injected mid-stream transport drop".to_string(),
-                    )))));
+                    // the stream's report of it.
+                    return Poll::Ready(Some(Err(ErrorReport::new(
+                        ErrorKind::Http,
+                        "injected mid-stream transport drop",
+                    ))));
                 }
                 Disruption::Stall => {
                     // Park forever without scheduling a wake: the consumer's
@@ -287,7 +292,7 @@ async fn count_tokens(http: &reqwest::Client, api_key: &str, text: &str) -> anyh
 fn no_thinking(request: CompletionRequest) -> CompletionRequest {
     request
         .reasoning(Reasoning::Off)
-        .provider_option(GeminiOptions::new().include_thoughts(false))
+        .opt(gemini::INCLUDE_THOUGHTS, false)
 }
 
 async fn run_scenario(

@@ -16,7 +16,10 @@ fn append(store: &dyn Store, log: &str, bytes: &[u8]) -> Result<(), LogWriteErro
 
 /// The file a torn tail `tail` of the log `log` is set aside in.
 fn part(log: &str, tail: &[u8]) -> String {
-    format!("recovered/{log}-{}.part", crate::blobs::sha256_hex(tail))
+    format!(
+        "recovered/{log}-{}.part",
+        rig_core::tool::content_hash(tail).0
+    )
 }
 
 /// A conversation with an image, an authored entry, a splice that keeps an
@@ -122,6 +125,40 @@ fn a_writer_saves_a_replaced_conversation_as_one_reset() {
     assert_eq!(session.agent("main").expect("agent").conversation, replaced);
 }
 
+#[test]
+fn a_failed_blob_write_still_announces_every_change() {
+    let store = Arc::new(Gate::default());
+    let (writer, _) = Writer::open(store.clone()).expect("opened");
+    writer.start();
+    let mut conversation = Conversation::from_messages([Message::user("before")]);
+    writer.save("main", &mut conversation);
+    writer.flush().expect("initial append");
+    conversation.push(Message::user("first"));
+    conversation.push(Message::User {
+        content: vec![UserContent::image_base64(
+            "cG5n",
+            Some(ImageMediaType::PNG),
+            None,
+        )],
+    });
+    conversation.push(Message::assistant("last"));
+    let revision = conversation.revision();
+    store
+        .unwritable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let changes = writer.save("main", &mut conversation);
+    assert_eq!(changes.len(), 3);
+    assert!(changes.iter().all(|change| change.at.is_some()));
+    assert!(conversation.unsaved().is_empty());
+    assert_eq!(conversation.revision(), revision);
+    assert!(!writer.is_live());
+    assert!(writer.flush().is_err());
+    assert_eq!(
+        load(&*store, "main").expect("unchanged").messages().len(),
+        1
+    );
+}
+
 /// A reset whose last entry names a blob reads with the image put back
 /// and keeps its halt.
 #[test]
@@ -135,7 +172,8 @@ fn a_halted_reset_naming_a_blob_reads_halted() -> Result<(), Box<dyn std::error:
         )],
     };
     let put = &mut |name: String, bytes: Vec<u8>| crate::blobs::put_blob(&*store, &name, &bytes);
-    let stored = crate::blobs::store_images_with(&image, put)?.into_owned();
+    let mut stored = image.clone();
+    crate::blobs::store_images_with(&mut stored, put)?;
     if stored == image {
         return Err("the image was not stored as a blob".into());
     }
@@ -470,6 +508,8 @@ struct Remote {
     held: std::sync::atomic::AtomicBool,
     /// The next append fails.
     fail_once: std::sync::atomic::AtomicBool,
+    /// The next file append commits locally on the remote, then returns an I/O error.
+    fail_append_file_after_commit: std::sync::atomic::AtomicBool,
 }
 
 impl Remote {
@@ -488,6 +528,29 @@ impl Remote {
 }
 
 impl crate::AsyncStore for Remote {
+    async fn logs_async(&self) -> std::io::Result<Vec<String>> {
+        self.call(Store::logs).await
+    }
+
+    async fn files_async(&self) -> std::io::Result<Vec<String>> {
+        self.call(Files::files).await
+    }
+
+    async fn append_file_async(&self, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+        self.call(|store| store.append_file(name, bytes)).await?;
+        if self
+            .fail_append_file_after_commit
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::other("connection dropped after commit"));
+        }
+        Ok(())
+    }
+
+    async fn remove_file_async(&self, name: &str) -> std::io::Result<()> {
+        self.call(|store| store.remove_file(name)).await
+    }
+
     async fn read_log_async(&self, name: &str) -> std::io::Result<Vec<u8>> {
         self.call(|store| store.read_log(name)).await
     }
@@ -539,9 +602,155 @@ fn poll<T>(work: impl Future<Output = T>, polls: usize) -> Option<T> {
 }
 
 #[test]
+fn a_replica_drains_a_fifo_and_stops_at_remote_divergence() -> Result<(), Box<dyn std::error::Error>>
+{
+    use crate::Replica;
+
+    let remote = Remote::default();
+    let replica = Replica::default();
+    replica.append_log("main", 0, b"abc")?;
+    if !matches!(
+        replica.append_log("main", 0, b"refused"),
+        Err(LogWriteError::Changed)
+    ) {
+        return Err("local stale write was not refused".into());
+    }
+    replica.replace_log("main", 3, b"x")?;
+    replica.append_log("main", 1, b"y")?;
+    replica.write_file("plugin/file", b"old")?;
+    replica.remove_file("plugin/file")?;
+    replica.append_file("plugin/file", b"\0\xff")?;
+    let count = poll(replica.drain(&remote), 100).ok_or("drain stalled")??;
+    let hydrated = poll(Replica::hydrate(&remote), 100).ok_or("hydrate stalled")??;
+    if count != 6
+        || replica.pending() != 0
+        || hydrated.pending() != 0
+        || hydrated.read_log("main")? != b"xy"
+        || hydrated.read_file("plugin/file")? != b"\0\xff"
+    {
+        return Err("drain or hydration lost FIFO ordering".into());
+    }
+
+    remote.store.append_log("main", 2, b"remote")?;
+    replica.write_file("before", b"acknowledged")?;
+    replica.append_log("main", 2, b"local")?;
+    replica.write_file("after", b"blocked")?;
+    let result = poll(replica.drain(&remote), 100).ok_or("drain stalled")?;
+    if !matches!(result, Err(SessionError::Changed { ref log }) if log == "main")
+        || replica.failure()
+            != Some(crate::ReplicaFailure::Conflict {
+                log: "main".to_owned(),
+            })
+        || replica.pending() != 2
+        || remote.store.read_file("before")? != b"acknowledged"
+        || remote.store.read_log("main")? != b"xyremote"
+        || remote.store.read_file("after").is_ok()
+        || replica.remove_file("before").is_ok()
+        || !matches!(
+            replica.append_log("other", 0, b"blocked"),
+            Err(LogWriteError::Io(ref err)) if err.to_string().contains("main")
+        )
+        || replica.read_log("other").is_ok()
+        || !matches!(
+            replica.append_log("main", 7, b"blocked"),
+            Err(LogWriteError::Io(ref err)) if err.to_string().contains("main")
+        )
+        || replica.pending() != 2
+        || !matches!(
+            poll(replica.drain(&remote), 100),
+            Some(Err(SessionError::Changed { log })) if log == "main"
+        )
+    {
+        return Err(
+            "remote conflict did not preserve typed conflict or stop subsequent writes".into(),
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cancelling_an_in_flight_drain_poisons_the_unacknowledged_head()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::pin::pin;
+    use std::sync::atomic::Ordering;
+    use std::task::{Context, Poll, Waker};
+
+    let remote = Remote::default();
+    remote.held.store(true, Ordering::SeqCst);
+    let replica = crate::Replica::default();
+    replica.append_log("main", 0, b"held")?;
+    {
+        let mut drain = pin!(replica.drain(&remote));
+        if !matches!(
+            drain.as_mut().poll(&mut Context::from_waker(Waker::noop())),
+            Poll::Pending
+        ) {
+            return Err("held write was not pending".into());
+        }
+        replica.append_file("queued", b"later")?;
+        let second = poll(replica.drain(&remote), 1);
+        if !matches!(second, Some(Err(SessionError::Io(error))) if error.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            return Err("overlapping drain was not rejected".into());
+        }
+    }
+    remote.held.store(false, Ordering::SeqCst);
+    if replica.pending() != 2
+        || replica.failure() != Some(crate::ReplicaFailure::Cancelled)
+        || !matches!(
+            poll(replica.drain(&remote), 1),
+            Some(Err(SessionError::Io(_)))
+        )
+        || remote.store.read_log("main").is_ok()
+        || remote.store.read_file("queued").is_ok()
+    {
+        return Err("cancelled write could be retried or overtaken".into());
+    }
+    Ok(())
+}
+
+#[test]
+fn remote_failure_after_commit_never_replays_file_append() -> Result<(), Box<dyn std::error::Error>>
+{
+    use std::sync::atomic::Ordering;
+
+    let remote = Remote::default();
+    remote
+        .fail_append_file_after_commit
+        .store(true, Ordering::SeqCst);
+    let replica = crate::Replica::default();
+    replica.append_file("events", b"once\n")?;
+    replica.write_file("after", b"never")?;
+
+    let first = poll(replica.drain(&remote), 100).ok_or("drain stalled")?;
+    let second = poll(replica.drain(&remote), 100).ok_or("second drain stalled")?;
+    if !matches!(first, Err(SessionError::Io(_)))
+        || !matches!(second, Err(SessionError::Io(_)))
+        || !matches!(
+            replica.failure(),
+            Some(crate::ReplicaFailure::Remote { .. })
+        )
+        || replica.pending() != 2
+        || remote.store.read_file("events")? != b"once\n"
+        || remote.store.read_file("after").is_ok()
+    {
+        return Err("ambiguous remote append failure was retried or leaked suffix".into());
+    }
+    Ok(())
+}
+
+#[test]
 fn an_async_store_keeps_a_conversation_as_a_local_one_does() {
     let remote = Remote::default();
     let mut conversation = edited();
+    // The earlier image was spliced out. Keep a distinct one in the projection.
+    conversation.push(Message::User {
+        content: vec![UserContent::image_base64(
+            "AAECA/7/BAU=",
+            Some(ImageMediaType::PNG),
+            None,
+        )],
+    });
     poll(super::save_async(&remote, "agent", &mut conversation), 100)
         .expect("finished")
         .expect("saved");
@@ -550,12 +759,60 @@ fn an_async_store_keeps_a_conversation_as_a_local_one_does() {
         .expect("loaded");
     assert_eq!(loaded, conversation);
     assert_eq!(load(&remote.store, "agent").expect("read locally"), loaded);
+    let session = poll(Session::read_async(&remote), 100)
+        .expect("finished")
+        .expect("session");
+    assert!(session.repairs.is_empty());
+    assert_eq!(
+        session.agent("agent").expect("agent").conversation,
+        conversation
+    );
     assert_eq!(
         crate::blobs::blob_names(&remote.store)
             .expect("blobs")
             .len(),
-        1
+        2
     );
+}
+
+#[test]
+fn a_session_confirms_outboxes_only_after_the_remote_drain() {
+    use std::sync::atomic::Ordering::SeqCst;
+
+    let remote = Remote::default();
+    let mut session = Session::default();
+    session.agents.push(SavedAgent {
+        id: "main".to_owned(),
+        conversation: edited(),
+        ..SavedAgent::default()
+    });
+    let before = session.clone();
+    remote.held.store(true, SeqCst);
+    assert!(poll(session.save_async(&remote), 100).is_none());
+    assert_eq!(session, before);
+    remote.held.store(false, SeqCst);
+    remote.fail_once.store(true, SeqCst);
+    assert!(matches!(
+        poll(session.save_async(&remote), 100),
+        Some(Err(SessionError::Io(_)))
+    ));
+    assert_eq!(session, before);
+    let pending = |session: &Session| {
+        session
+            .agent("main")
+            .map(|agent| agent.conversation.unsaved().len())
+    };
+    assert_eq!(pending(&session), pending(&before));
+    assert!(matches!(
+        poll(session.save_async(&remote), 100),
+        Some(Ok(()))
+    ));
+    assert_eq!(pending(&session), Some(0));
+    assert!(load(&remote.store, "main").is_ok_and(|stored| {
+        session
+            .agent("main")
+            .is_some_and(|main| stored == main.conversation)
+    }));
 }
 
 #[test]
@@ -659,6 +916,20 @@ impl Store for Gate {
     }
 }
 
+#[test]
+fn async_projection_checks_unrelated_files_before_decoding_logs() {
+    let gate = Gate::default();
+    gate.append_log("broken", 0, b"{}\n").expect("bad header");
+    gate.write_file("plugins/note", b"data").expect("note");
+    gate.unreadable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let read = || poll(Session::read_async(&gate), 1).expect("local store");
+    assert!(matches!(read(), Err(SessionError::Io(_))));
+    gate.unreadable
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    assert!(matches!(read(), Err(SessionError::Format { .. })));
+}
+
 /// Two saves that read the log at the same moment: the store appends the
 /// first and refuses the second, whose conversation keeps its change.
 #[test]
@@ -754,10 +1025,16 @@ fn a_failed_image_read_fails_the_load() {
     assert!(matches!(load(&gate, "agent"), Err(SessionError::Io(_))));
     let loaded = poll(super::load_async(&gate, "agent"), 1).expect("finished");
     assert!(matches!(loaded, Err(SessionError::Io(_))), "{loaded:?}");
+    let read = || poll(Session::read_async(&gate), 1).expect("local store");
+    assert!(matches!(read(), Err(SessionError::Io(_))));
     for agent in [Some("agent"), None] {
         let read = crate::read_conversation(&gate, agent);
         assert!(matches!(read, Err(SessionError::Io(_))), "{read:?}");
     }
+    let records = crate::history(&gate, "agent");
+    assert!(matches!(records, Err(SessionError::Io(_))), "{records:?}");
+    let replaced = crate::compaction::summarized_in_log(&gate, "agent");
+    assert!(matches!(replaced, Err(SessionError::Io(_))), "{replaced:?}");
 
     gate.unreadable
         .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -766,6 +1043,12 @@ fn a_failed_image_read_fails_the_load() {
             .remove_file(&format!("{}{blob}", crate::BLOBS))
             .expect("removed");
     }
+    let session = read().expect("a missing blob is recoverable");
+    assert!(
+        matches!(session.repairs.as_slice(), [Repair::LostImage { log, .. }] if log == "agent")
+    );
+    let records = crate::history(&gate, "agent").expect("a missing blob is a placeholder");
+    assert!(!records.is_empty());
     let loaded = load(&gate, "agent").expect("a missing blob is a placeholder");
     assert_eq!(loaded.messages().len(), conversation.messages().len());
 }
@@ -780,7 +1063,7 @@ fn a_missing_blob_does_not_hide_a_failed_read() {
             UserContent::image_url("blob:unread.png", Some(ImageMediaType::PNG), None),
         ],
     };
-    let failed = crate::blobs::load_images_with(&mut message, &|name| {
+    let failed = crate::blobs::load_images_with(&mut message, |name| {
         Err(match name {
             "gone.png" => std::io::ErrorKind::NotFound.into(),
             _ => std::io::Error::other("the disk is unplugged"),
@@ -941,4 +1224,23 @@ fn a_session_a_writer_opened_saves() {
     assert!(opened.agent("old").is_none());
     opened.saved.insert("more".into(), json!(1));
     opened.save(&*store).expect("an opened session saves");
+}
+
+/// Saving refuses a log with a second header, as loading does, rather than
+/// appending to it.
+#[test]
+fn saving_refuses_a_log_with_a_second_header() {
+    let store = MemoryStore::default();
+    let mut conversation = load(&store, "agent").expect("an empty log");
+    conversation.push(Message::user("first"));
+    save(&store, "agent", &mut conversation).expect("saved");
+    let log = store.read_log("agent").expect("a log");
+    let end = log.iter().position(|byte| *byte == b'\n').expect("a line") + 1;
+    let header = log.get(..end).expect("a header").to_vec();
+    append(&store, "agent", &header).expect("a second header appended");
+    let refused = load(&store, "agent").expect_err("loading refuses it");
+    assert!(refused.to_string().contains("a second header"), "{refused}");
+    conversation.push(Message::user("second"));
+    let saved = save(&store, "agent", &mut conversation);
+    assert!(saved.is_err(), "save appended to a log that load refuses");
 }

@@ -58,12 +58,12 @@ async fn extractor_accepts_nullable_strict_in_echoed_tool_definition() {
     let http_client = RecordingHttpClient::new(response.to_string());
     let client = OpenAIConfig::new("test-key").with_base_url("http://localhost:8000/v1");
 
-    let extracted = rig::extractor::ExtractorBuilder::<KeywordPayload>::new(
+    let extracted = rig::AgentBuilder::new(
         client
             .connect(http_client.clone())
             .completion("gpt-oss-120b"),
     )
-    .build()
+    .extractor::<KeywordPayload>()
     .extract("What fruit is mentioned in the database?")
     .await
     .expect("nullable strict should not prevent extraction")

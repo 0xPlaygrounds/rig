@@ -12,10 +12,13 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use rig_core::completion::Message;
-use rig_core::conversation::{Conversation, EntryRef, FILE_CLOSE, FILE_OPEN, attached_file};
+use rig_core::conversation::{
+    Conversation, EntryRef, FILE_CLOSE, FILE_OPEN, UNATTACHED_CLOSE, UNATTACHED_OPEN,
+    is_attachment_text,
+};
 use rig_core::message::{ImageMediaType, UserContent};
 
-use crate::workspace::{Observation, Stat, Workspace};
+use crate::workspace::{Stat, Workspace};
 use crate::{MAX_LINES, show_lines};
 
 /// The largest image attached: providers refuse one whose base64 is over
@@ -73,57 +76,19 @@ impl<'a> Reference<'a> {
     /// The references in `text`, in order. A quote that is not closed
     /// runs to the end of the text.
     pub fn parse(text: &'a str) -> impl Iterator<Item = Reference<'a>> {
-        let mut from = 0;
-        std::iter::from_fn(move || {
-            loop {
-                let at = next_start(text, from)?;
-                let after = text.get(at + 1..)?;
-                if let Some(rest) = after.strip_prefix('"') {
-                    let (path, len) = quoted(rest).unwrap_or_else(|| unclosed(rest));
-                    from = at + 2 + len;
-                    if !path.is_empty() {
-                        return Some(Self::quoted(at..from, path));
-                    }
-                    continue;
-                }
-                let token = after.split(char::is_whitespace).next().unwrap_or_default();
-                from = at + 1 + token.len();
-                let path = token.trim_end_matches(TRAILING);
-                if !path.is_empty() {
-                    return Some(Self {
-                        span: at..from,
-                        path: Cow::Borrowed(path),
-                        quoted: false,
-                    });
-                }
+        tokens(text).filter_map(|(mut found, _)| {
+            if let (false, &Cow::Borrowed(word)) = (found.quoted, &found.path) {
+                found.path = Cow::Borrowed(word.trim_end_matches(TRAILING));
+                found.span.end = found.span.start + 1 + found.path.len();
             }
+            (!found.path.is_empty()).then_some(found)
         })
     }
 
     /// The reference being typed at the end of `text`, for completion: an
     /// unquoted one with its punctuation, or a quoted one not yet closed.
     pub fn typing(text: &'a str) -> Option<Reference<'a>> {
-        let mut from = 0;
-        loop {
-            let at = next_start(text, from)?;
-            let after = text.get(at + 1..)?;
-            if let Some(rest) = after.strip_prefix('"') {
-                match quoted(rest) {
-                    Some((_, len)) => from = at + 2 + len,
-                    None => return Some(Self::quoted(at..text.len(), unclosed(rest).0)),
-                }
-                continue;
-            }
-            let token = after.split(char::is_whitespace).next().unwrap_or_default();
-            from = at + 1 + token.len();
-            if from == text.len() {
-                return Some(Self {
-                    span: at..from,
-                    path: Cow::Borrowed(token),
-                    quoted: false,
-                });
-            }
-        }
+        tokens(text).find_map(|(found, open)| open.then_some(found))
     }
 
     /// `path` written as a reference: `@path`, quoted when it is empty,
@@ -156,14 +121,6 @@ impl<'a> Reference<'a> {
             false => joined.display().to_string(),
         }
     }
-
-    fn quoted(span: Range<usize>, path: Cow<'a, str>) -> Self {
-        Self {
-            span,
-            path,
-            quoted: true,
-        }
-    }
 }
 
 /// Where the next `@` that starts a word is, from byte `from` of `text` on.
@@ -178,30 +135,44 @@ fn next_start(text: &str, from: usize) -> Option<usize> {
         })
 }
 
-/// The quoted path at the start of `rest`, the text after an opening
-/// quote, with `""` read as `"`, and its length with the closing quote;
-/// `None` when no quote closes it.
-fn quoted(rest: &str) -> Option<(Cow<'_, str>, usize)> {
-    let mut at = 0;
-    loop {
-        let close = at + rest.get(at..)?.find('"')?;
-        if rest.get(close + 1..)?.starts_with('"') {
-            at = close + 2;
-            continue;
-        }
-        let inside = rest.get(..close)?;
-        let path = match inside.contains("\"\"") {
-            true => Cow::Owned(inside.replace("\"\"", "\"")),
-            false => Cow::Borrowed(inside),
+/// References as written, before trimming punctuation, and whether the
+/// cursor at the end of `text` is still inside the reference.
+fn tokens(text: &str) -> impl Iterator<Item = (Reference<'_>, bool)> {
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let at = next_start(text, from)?;
+        let after = text.get(at + 1..)?;
+        let quoted = after.strip_prefix('"');
+        let (path, open) = if let Some(rest) = quoted {
+            // Skip doubled quotes, which spell a literal quote in the path.
+            let mut quotes = rest.match_indices('"').peekable();
+            let mut end = None;
+            while let Some((pos, _)) = quotes.next() {
+                if quotes.next_if(|(next, _)| *next == pos + 1).is_none() {
+                    end = Some(pos);
+                    break;
+                }
+            }
+            let inside = rest.get(..end.unwrap_or(rest.len()))?;
+            from = at + 2 + inside.len() + usize::from(end.is_some());
+            let path = if end.is_none() || inside.contains('"') {
+                Cow::Owned(inside.replace("\"\"", "\""))
+            } else {
+                Cow::Borrowed(inside)
+            };
+            (path, end.is_none())
+        } else {
+            let word = after.split(char::is_whitespace).next()?;
+            from = at + 1 + word.len();
+            (Cow::Borrowed(word), from == text.len())
         };
-        return Some((path, close + 1));
-    }
-}
-
-/// The path of a quote that is not closed: all of `rest`, with `""` read
-/// as `"`, and its length.
-fn unclosed(rest: &str) -> (Cow<'_, str>, usize) {
-    (Cow::Owned(rest.replace("\"\"", "\"")), rest.len())
+        let reference = Reference {
+            span: at..from,
+            path,
+            quoted: quoted.is_some(),
+        };
+        Some((reference, open))
+    })
 }
 
 /// What a message's `@path` references came to.
@@ -217,6 +188,30 @@ pub struct Attached {
     /// A line for the user about each reference that names a path with no
     /// file there, or one that could not be looked at, and why.
     pub warnings: Vec<String>,
+    /// For the model, each of the [`notes`](Self::notes) and
+    /// [`warnings`](Self::warnings) as an
+    /// [`unattached`](rig_core::conversation::unattached) note labelled
+    /// with its path, which what the user typed ([`typed`]) leaves out.
+    pub unattached: Vec<String>,
+}
+
+impl Attached {
+    /// Adds `line` about `label`, which is not attached, to `lines` and
+    /// [`unattached`](Self::unattached), once.
+    fn not_attached(&mut self, warning: bool, label: &str, line: String) {
+        let lines = if warning {
+            &mut self.warnings
+        } else {
+            &mut self.notes
+        };
+        if lines.contains(&line) {
+            return;
+        }
+        self.unattached.push(format!(
+            "{UNATTACHED_OPEN}{label}\">\n{line}\n{UNATTACHED_CLOSE}"
+        ));
+        lines.push(line);
+    }
 }
 
 /// The files `text` names ([`Reference::parse`]), each once, resolved from
@@ -239,62 +234,44 @@ pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attach
         let named = &*reference.path;
         let label = reference.label(base, workspace);
         let path = workspace.resolve(Some(base), named);
-        let warn = is_path_reference(named);
-        match look(workspace, &path) {
-            Observation::Found(()) => {}
-            Observation::Missing if warn => {
+        let read = match workspace.stat(&path) {
+            Ok(Stat::File { .. }) => {
+                if seen.contains(&path) {
+                    continue;
+                }
+                let read = if is_image_path(Path::new(named)) {
+                    read_image(workspace, &path)
+                } else {
+                    read_file(workspace, &path, &label)
+                };
+                seen.push(path);
+                read
+            }
+            _ if !is_path_reference(named) => continue,
+            Ok(Stat::Dir | Stat::Other) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "it is not a file",
+            )),
+            Ok(Stat::Missing) => {
                 let missing = format!("{}: no such file", Reference::format(named));
-                if !attached.warnings.contains(&missing) {
-                    attached.warnings.push(missing);
-                }
+                attached.not_attached(true, &label, missing);
                 continue;
             }
-            Observation::Excluded if warn => {
-                let note = format!("{label} is not attached: it is not a file.");
-                if !attached.notes.contains(&note) {
-                    attached.notes.push(note);
-                }
-                continue;
-            }
-            Observation::Failed(failure) if warn => {
+            Err(failure) => {
                 let failed = format!("could not read {label}: {failure}");
-                if !attached.warnings.contains(&failed) {
-                    attached.warnings.push(failed);
-                }
+                attached.not_attached(true, &label, failed);
                 continue;
             }
-            Observation::Missing | Observation::Excluded | Observation::Failed(_) => continue,
-        }
-        if seen.contains(&path) {
-            continue;
-        }
-        let read = if is_image_path(Path::new(named)) {
-            read_image(workspace, &path)
-        } else {
-            read_file(workspace, &path, &label)
         };
         match read {
             Ok(content) => attached.files.push((label, content)),
-            Err(why) => attached
-                .notes
-                .push(format!("{label} is not attached: {why}.")),
+            Err(why) => {
+                let note = format!("{label} is not attached: {why}.");
+                attached.not_attached(false, &label, note);
+            }
         }
-        seen.push(path);
     }
     attached
-}
-
-/// What `path` in `workspace` is to an attachment: a regular file is
-/// found; a directory or anything else is left out; a look that failed,
-/// such as one under a directory that may not be searched, is never taken
-/// for nothing there.
-fn look(workspace: &dyn Workspace, path: &Path) -> Observation<()> {
-    match workspace.stat(path) {
-        Ok(Stat::File { .. }) => Observation::Found(()),
-        Ok(Stat::Missing) => Observation::Missing,
-        Ok(Stat::Dir | Stat::Other) => Observation::Excluded,
-        Err(failure) => Observation::Failed(failure),
-    }
 }
 
 /// Whether `reference`, an `@` token without its `@`, looks like a path by
@@ -321,10 +298,14 @@ pub fn is_path_reference(reference: &str) -> bool {
 }
 
 /// The image at `path` in `workspace` as message content, its type told
-/// by its first bytes; why not, for a file that cannot be read, is not a
-/// PNG, JPEG, GIF or WebP image, or is larger than a provider takes.
-pub fn read_image(workspace: &dyn Workspace, path: &Path) -> Result<UserContent, String> {
-    let image = image(workspace, path).map_err(|failure| failure.to_string())?;
+/// by its first bytes.
+///
+/// # Errors
+///
+/// When the file cannot be read, or, as [`io::ErrorKind::InvalidData`], is
+/// not a PNG, JPEG, GIF or WebP image or is larger than a provider takes.
+pub fn read_image(workspace: &dyn Workspace, path: &Path) -> io::Result<UserContent> {
+    let image = image(workspace, path)?;
     Ok(UserContent::image_base64(
         image.base64(),
         Some(image.media_type),
@@ -373,6 +354,17 @@ impl fmt::Display for NoImage {
     }
 }
 
+impl std::error::Error for NoImage {}
+
+impl From<NoImage> for io::Error {
+    fn from(why: NoImage) -> Self {
+        match why {
+            NoImage::Read(failure) => failure,
+            why => Self::new(io::ErrorKind::InvalidData, why),
+        }
+    }
+}
+
 /// The image at `path` in `workspace`, whose first bytes tell its type.
 pub(crate) fn image(workspace: &dyn Workspace, path: &Path) -> Result<Image, NoImage> {
     let contents = workspace.read(path, MOST_BYTES).map_err(NoImage::Read)?;
@@ -389,12 +381,13 @@ pub(crate) fn image(workspace: &dyn Workspace, path: &Path) -> Result<Image, NoI
 /// The text file at `path` as message content: its lines the way `read`
 /// shows them, at most [`MOST_TEXT_BYTES`], with a line saying how
 /// many were left out, between a `<file path="label">` line and `</file>`.
-fn read_file(workspace: &dyn Workspace, path: &Path, label: &str) -> Result<UserContent, String> {
-    let text = workspace
-        .read_text(path)
-        .map_err(|failure| failure.to_string())?;
+fn read_file(workspace: &dyn Workspace, path: &Path, label: &str) -> io::Result<UserContent> {
+    let text = workspace.read_text(path).map_err(io::Error::other)?;
     if text.contains('\0') {
-        return Err("it is not a text file".to_owned());
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "it is not a text file",
+        ));
     }
     let lines = show_lines(&text, 1, MAX_LINES, MOST_TEXT_BYTES);
     Ok(UserContent::text(format!(
@@ -428,12 +421,9 @@ fn typed_in(entry: EntryRef<'_>) -> Option<String> {
     }
     let typed: Vec<&str> = content
         .iter()
-        .filter_map(|content| match content {
-            UserContent::Text(text) if attached_file(&text.text).is_none() => {
-                Some(text.text.trim())
-            }
-            _ => None,
-        })
+        .filter_map(UserContent::as_text)
+        .filter(|text| !is_attachment_text(text))
+        .map(str::trim)
         .filter(|text| !text.is_empty())
         .collect();
     (!typed.is_empty()).then(|| typed.join("\n\n"))
@@ -441,7 +431,7 @@ fn typed_in(entry: EntryRef<'_>) -> Option<String> {
 
 /// What the user typed first in `conversation` ([`typed`]).
 pub fn first_typed(conversation: &Conversation) -> Option<String> {
-    (0..conversation.messages().len()).find_map(|at| typed(conversation, at))
+    typed_prompts(conversation).next()
 }
 
 #[cfg(test)]

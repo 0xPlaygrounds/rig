@@ -2,6 +2,7 @@
 //! driver serves, the replayer answers it back. Also compiled by the minimal
 //! verification runner without the native HTTP engine.
 
+use rig_agent::handlers::Handle;
 use rig_core::serve::Dispatch;
 use std::{
     sync::{
@@ -24,13 +25,14 @@ use rig_core::serve::{
     adapters::{ModelAdapter, ToolAdapter},
 };
 
+use rig_core::Model;
 use rig_core::{
     completion::{CompletionRequest, Message},
     effect::{Answered, EffectFamily, EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey},
     error::{ErrorKind, ErrorReport},
     message::AssistantContent,
     streaming::{Item, Relayed, StreamEvent, StreamRecord},
-    test_utils::{MockCompletionModel, MockStreamEvent},
+    test_utils::MockStreamEvent,
     tool::{Tool, ToolContext, ToolExecutionError},
 };
 
@@ -53,15 +55,12 @@ async fn stored_float_calls_replay_with_their_native_items() {
     handlers
         .register(
             "model",
-            ModelAdapter::new(
-                "mock",
-                MockCompletionModel::from_turns([MockTurn::from_content(block)]),
-            ),
+            ModelAdapter::new("mock", Model::from_turns([MockTurn::from_content(block)])),
         )
         .expect("register");
     let recorder = EffectLogRecorder::new();
     handlers.record_to(recorder.clone());
-    within(handlers.dispatch(&HandlerKey::from("model"), completion_kind(false)))
+    within(handlers.dispatch(&HandlerKey::from("model"), completion_kind()))
         .await
         .expect("record completion");
     let mut log = recorder.take();
@@ -70,7 +69,7 @@ async fn stored_float_calls_replay_with_their_native_items() {
             .expect("load log");
         let replay = Handlers::default();
         super::register_all(&log, &replay).expect("register replay");
-        let answer = within(replay.dispatch(&HandlerKey::from("model"), completion_kind(false)))
+        let answer = within(replay.dispatch(&HandlerKey::from("model"), completion_kind()))
             .await
             .expect("replay completion");
         let Answered::Completion(response) = answer else {
@@ -91,7 +90,6 @@ async fn stored_float_calls_replay_with_their_native_items() {
 async fn kept_stream_replay_preserves_every_error_item_and_its_position() {
     struct Items(Vec<Result<Relayed, ErrorReport>>);
     impl Serve for Items {
-        type Family = rig_core::effect::family::Completion;
         fn descriptor(&self) -> HandlerDescriptor {
             HandlerDescriptor {
                 key: "model".into(),
@@ -129,7 +127,7 @@ async fn kept_stream_replay_preserves_every_error_item_and_its_position() {
         handlers.record_to(recorder.clone());
         let live = within(
             handlers
-                .dispatch_stream(&key, completion_kind(true))
+                .dispatch_stream(&key, completion_request())
                 .collect::<Vec<_>>(),
         )
         .await;
@@ -140,7 +138,7 @@ async fn kept_stream_replay_preserves_every_error_item_and_its_position() {
         super::register_all(&log, &handlers).unwrap();
         let replay = within(
             handlers
-                .dispatch_stream(&key, completion_kind(true))
+                .dispatch_stream(&key, completion_request())
                 .collect::<Vec<_>>(),
         )
         .await;
@@ -161,7 +159,6 @@ async fn kept_stream_replay_preserves_every_error_item_and_its_position() {
 async fn replayed_model_handle_retains_live_capabilities_and_model_identity() {
     struct Composing;
     impl Serve for Composing {
-        type Family = rig_core::effect::family::Completion;
         fn descriptor(&self) -> HandlerDescriptor {
             HandlerDescriptor {
                 key: HandlerKey::from("model"),
@@ -189,16 +186,16 @@ async fn replayed_model_handle_retains_live_capabilities_and_model_identity() {
     handlers.register("model", Composing).unwrap();
     let recorder = EffectLogRecorder::new();
     handlers.record_to(recorder.clone());
-    let live_model: rig_agent::handlers::ModelHandle =
+    let live_model: Handle<CompletionRequest> =
         handlers.handle(&HandlerKey::from("model")).unwrap();
-    within(handlers.dispatch(&HandlerKey::from("model"), completion_kind(false)))
+    within(handlers.dispatch(&HandlerKey::from("model"), completion_kind()))
         .await
         .unwrap();
     let log: EffectLog =
         serde_json::from_str(&serde_json::to_string(&recorder.log()).unwrap()).unwrap();
     let handlers = Handlers::default();
     super::register_all(&log, &handlers).unwrap();
-    let replay_model: rig_agent::handlers::ModelHandle =
+    let replay_model: Handle<CompletionRequest> =
         handlers.handle(&HandlerKey::from("model")).unwrap();
     assert_eq!(replay_model.capabilities(), live_model.capabilities());
     assert_eq!(replay_model.label(), live_model.label());
@@ -208,7 +205,7 @@ async fn replayed_model_handle_retains_live_capabilities_and_model_identity() {
             .composes_native_output_with_tools
     );
     assert!(
-        within(handlers.dispatch(&HandlerKey::from("model"), completion_kind(false)))
+        within(handlers.dispatch(&HandlerKey::from("model"), completion_kind()))
             .await
             .is_ok()
     );
@@ -226,7 +223,6 @@ async fn raw_tool_dispatch_records_and_replays_published_output() {
     }
     struct Publisher;
     impl Serve for Publisher {
-        type Family = rig_core::effect::family::Tool;
         fn descriptor(&self) -> HandlerDescriptor {
             HandlerDescriptor {
                 key: HandlerKey::from("tool:publish"),
@@ -258,7 +254,7 @@ async fn raw_tool_dispatch_records_and_replays_published_output() {
     let handlers = Handlers::default();
     handlers.register(key.clone(), Publisher).expect("fresh");
     handlers.record_to(recorder.clone());
-    let tool: rig_agent::handlers::ToolHandle = handlers.handle(&key).expect("a tool");
+    let tool: Handle<rig_core::effect::ToolCallRequest> = handlers.handle(&key).expect("a tool");
     let original = within(tool.call("publish", "{}", ToolContext::new()))
         .await
         .expect("answer");
@@ -270,7 +266,7 @@ async fn raw_tool_dispatch_records_and_replays_published_output() {
     let log = serde_json::from_str(&json).expect("deserializes");
     let handlers = Handlers::default();
     super::register_all(&log, &handlers).expect("replayers");
-    let tool: rig_agent::handlers::ToolHandle = handlers.handle(&key).expect("a tool");
+    let tool: Handle<rig_core::effect::ToolCallRequest> = handlers.handle(&key).expect("a tool");
     let replayed = within(tool.call("publish", "{}", ToolContext::new()))
         .await
         .expect("answer");
@@ -297,10 +293,14 @@ fn custom(payload: serde_json::Value) -> EffectKind {
     }
 }
 
-fn completion_kind(stream: bool) -> EffectKind {
+fn completion_request() -> Arc<CompletionRequest> {
+    CompletionRequest::from(vec![Message::user("hi")]).into()
+}
+
+fn completion_kind() -> EffectKind {
     EffectKind::Completion {
-        request: CompletionRequest::from(vec![Message::user("hi")]).into(),
-        stream,
+        request: completion_request(),
+        stream: false,
     }
 }
 
@@ -324,8 +324,6 @@ impl Echo {
 }
 
 impl Serve for Echo {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("echo"),
@@ -362,13 +360,11 @@ struct Ordered {
 }
 
 impl Serve for Ordered {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("ordered"),
             family: FamilyDescriptor::Custom {
-                kind: "test:ordered".into(),
+                kind: "test:echo".into(),
             },
             layers: Vec::new(),
         }
@@ -421,8 +417,6 @@ impl Tool for Add {
 struct CutShort;
 
 impl Serve for CutShort {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("cut"),
@@ -449,8 +443,6 @@ impl Serve for CutShort {
 struct WrongFamilyAnswer;
 
 impl Serve for WrongFamilyAnswer {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("wrong"),
@@ -482,7 +474,7 @@ async fn recorder_captures_every_dispatch_and_the_replayer_answers_from_it() {
                 "model",
                 ModelAdapter::new(
                     "mock",
-                    MockCompletionModel::from_stream_turns([vec![
+                    Model::from_stream_turns([vec![
                         MockStreamEvent::text("streamed"),
                         MockStreamEvent::final_response_with_total_tokens(2),
                     ]]),
@@ -502,7 +494,7 @@ async fn recorder_captures_every_dispatch_and_the_replayer_answers_from_it() {
         .expect("served");
         let events: Vec<_> = within(
             handlers
-                .dispatch_stream(&HandlerKey::from("model"), completion_kind(true))
+                .dispatch_stream(&HandlerKey::from("model"), completion_request())
                 .collect(),
         )
         .await;
@@ -553,7 +545,7 @@ async fn recorder_captures_every_dispatch_and_the_replayer_answers_from_it() {
     // response.
     let items: Vec<_> = within(
         handlers
-            .dispatch_stream(&HandlerKey::from("model"), completion_kind(true))
+            .dispatch_stream(&HandlerKey::from("model"), completion_request())
             .collect(),
     )
     .await;
@@ -648,6 +640,21 @@ async fn replaying_a_changed_payload_is_a_divergence_not_a_guess() {
     assert_eq!(report.kind, ErrorKind::Divergence);
     assert!(report.message.contains("replay divergence"), "{report:?}");
     assert!(report.message.contains("differs"), "{report:?}");
+
+    let replay_handlers = Handlers::default();
+    super::register_all(&log, &replay_handlers).expect("fresh keys");
+    let relabelled = EffectKind::Custom {
+        kind: Arc::from("test:other"),
+        payload: json!("recorded"),
+    };
+    let report = within(replay_handlers.dispatch(&key, relabelled))
+        .await
+        .expect_err("another kind does not replay the recorded answer");
+    assert_eq!(report.kind, ErrorKind::Divergence, "{report:?}");
+    let report = within(replay_handlers.dispatch(&key, custom(json!("recorded"))))
+        .await
+        .expect_err("the diverging dispatch took the record");
+    assert!(report.message.contains("ran out"), "{report:?}");
 }
 
 #[tokio::test]
@@ -656,7 +663,7 @@ async fn a_stream_that_ends_without_final_is_reported_and_recorded() {
     let handlers = Handlers::default();
     handlers.register("cut", CutShort).expect("register");
     handlers.record_to(recorder.clone());
-    let mut stream = handlers.dispatch_stream(&HandlerKey::from("cut"), completion_kind(true));
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("cut"), completion_request());
     let mut items = Vec::new();
     while let Some(item) = within(stream.next()).await {
         items.push(item);
@@ -694,7 +701,7 @@ async fn the_tap_records_what_the_consumer_receives() {
         .register("wrong", WrongFamilyAnswer)
         .expect("register");
     handlers.record_to(recorder.clone());
-    let mut stream = handlers.dispatch_stream(&HandlerKey::from("wrong"), completion_kind(true));
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("wrong"), completion_request());
     let mut items = Vec::new();
     while let Some(item) = within(stream.next()).await {
         items.push(item);
@@ -777,12 +784,11 @@ async fn a_stream_recorded_verbatim_replays_its_own_events() {
         handlers
             .register(
                 "model",
-                ModelAdapter::new("mock", MockCompletionModel::from_stream_turns([events()])),
+                ModelAdapter::new("mock", Model::from_stream_turns([events()])),
             )
             .expect("register");
         handlers.record_to(recorder.clone());
-        let mut stream =
-            handlers.dispatch_stream(&HandlerKey::from("model"), completion_kind(true));
+        let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_request());
         let mut seen = 0;
         while let Some(item) = within(stream.next()).await {
             item.expect("clean");
@@ -818,8 +824,7 @@ async fn a_stream_recorded_verbatim_replays_its_own_events() {
     let replay = |log: EffectLog| async move {
         let handlers = Handlers::default();
         super::register_all(&log, &handlers).expect("fresh keys");
-        let mut stream =
-            handlers.dispatch_stream(&HandlerKey::from("model"), completion_kind(true));
+        let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_request());
         let mut items = Vec::new();
         while let Some(item) = within(stream.next()).await {
             items.push(item.expect("clean"));
@@ -849,8 +854,6 @@ async fn a_stream_recorded_verbatim_replays_its_own_events() {
 struct Held(FamilyDescriptor);
 
 impl Serve for Held {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("held"),
@@ -903,7 +906,7 @@ async fn a_dispatch_cancelled_in_flight_is_recorded_as_cancelled_and_replays_as_
     assert_eq!(recorder.in_flight(), 0);
     // Stream: the same, through a key described as a completion handler.
     let mut stream =
-        handlers.dispatch_stream(&HandlerKey::from("held-stream"), completion_kind(true));
+        handlers.dispatch_stream(&HandlerKey::from("held-stream"), completion_request());
     assert!(stream.poll_next_unpin(&mut cx).is_pending());
     assert!(stream.poll_next_unpin(&mut cx).is_pending());
     assert_eq!(recorder.in_flight(), 1);
@@ -930,7 +933,7 @@ async fn a_dispatch_cancelled_in_flight_is_recorded_as_cancelled_and_replays_as_
         .expect_err("replayed as the recorded failure");
     assert_eq!(report.kind, ErrorKind::Cancelled, "{report:?}");
     let mut stream =
-        handlers.dispatch_stream(&HandlerKey::from("held-stream"), completion_kind(true));
+        handlers.dispatch_stream(&HandlerKey::from("held-stream"), completion_request());
     let report = within(stream.next())
         .await
         .expect("terminal item")
@@ -975,7 +978,7 @@ async fn a_tool_call_under_a_different_context_is_the_same_record() {
     other_context
         .insert(Tag("arrived".into()))
         .expect("context value");
-    let tool: rig_agent::handlers::ToolHandle = handlers.handle(&key).expect("a tool");
+    let tool: Handle<rig_core::effect::ToolCallRequest> = handlers.handle(&key).expect("a tool");
     let answer = within(tool.call("echo", "{}", other_context))
         .await
         .expect("the context is not the effect: the record answers");
@@ -998,7 +1001,7 @@ async fn a_streamed_error_record_replays_its_events_and_then_its_error() {
             "model",
             ModelAdapter::new(
                 "mock",
-                MockCompletionModel::from_stream_turns([vec![
+                Model::from_stream_turns([vec![
                     MockStreamEvent::text("hel"),
                     MockStreamEvent::text("lo"),
                     MockStreamEvent::final_response_with_default_usage(),
@@ -1007,7 +1010,7 @@ async fn a_streamed_error_record_replays_its_events_and_then_its_error() {
         )
         .expect("register");
     handlers.record_to(recorder.clone());
-    let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_kind(true));
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_request());
     while let Some(item) = within(stream.next()).await {
         item.expect("clean");
     }
@@ -1020,7 +1023,7 @@ async fn a_streamed_error_record_replays_its_events_and_then_its_error() {
 
     let handlers = Handlers::default();
     super::register_all(&log, &handlers).expect("fresh keys");
-    let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_kind(true));
+    let mut stream = handlers.dispatch_stream(&HandlerKey::from("model"), completion_request());
     let origin = within(stream.next()).await.expect("the stream's origin");
     assert!(matches!(origin, Ok(Relayed::Origin(_))), "{origin:?}");
     let replayed = within(stream.next()).await.expect("the recorded event");
@@ -1059,7 +1062,7 @@ async fn a_custom_effect_that_does_not_serialize_never_reaches_a_handler() {
     handlers.register("echo", echo).expect("a fresh key");
     let recorder = EffectLogRecorder::new();
     handlers.record_to(recorder.clone());
-    let key: rig_core::effect::Key<rig_core::effect::family::Custom<Unserializable>> =
+    let key: rig_core::effect::Key<Unserializable> =
         rig_core::effect::Key::new_unchecked(HandlerKey::from("echo"));
     let handle = handlers.bind(&key).expect("bound by family");
     let report = within(handle.dispatch(Unserializable))
@@ -1078,13 +1081,11 @@ async fn a_custom_effect_that_does_not_serialize_never_reaches_a_handler() {
 struct Nesting;
 
 impl Serve for Nesting {
-    type Family = rig_core::effect::family::Dynamic;
-
     fn descriptor(&self) -> HandlerDescriptor {
         HandlerDescriptor {
             key: HandlerKey::from("nesting"),
             family: FamilyDescriptor::Custom {
-                kind: "test:nesting".into(),
+                kind: "test:echo".into(),
             },
             layers: Vec::new(),
         }
@@ -1145,9 +1146,7 @@ async fn a_record_names_the_dispatch_it_was_made_from() {
 /// through a translation.
 #[test]
 fn a_log_recorded_before_typed_streams_does_not_decode() {
-    let EffectKind::Completion { request, .. } = completion_kind(true) else {
-        panic!("a completion kind");
-    };
+    let request = completion_request();
     let events: serde_json::Value = serde_json::from_str(LEGACY_EVENTS).expect("legacy events");
     let outcome: serde_json::Value = serde_json::from_str(LEGACY_OUTCOME).expect("legacy outcome");
     let log = serde_json::from_value::<EffectLog>(json!({

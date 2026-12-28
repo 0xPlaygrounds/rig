@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rig_agent::agent::{
-    Agent, AgentHook, CompletionCallAction, CompletionCallEvent, HookContext, RequestPatch,
+    Agent, AgentHook, CompletionCallEvent, HookAction, HookContext, RequestPatch,
 };
 use rig_cassette::http::CassetteClock;
 use rig_core::completion::Message;
@@ -404,9 +404,9 @@ impl AgentHook for ToolSchedule {
         &self,
         _ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let tools = self.tools_for(self.turn.load(Ordering::SeqCst)).to_vec();
-        CompletionCallAction::patch(RequestPatch::new().active_tools(tools))
+        HookAction::Apply(RequestPatch::new().active_tools(tools))
     }
 }
 

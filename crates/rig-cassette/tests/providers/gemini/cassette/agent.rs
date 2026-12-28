@@ -3,21 +3,12 @@
 use rig::providers::gemini;
 
 use super::super::support::with_gemini_cassette;
-use crate::support::{BASIC_PREAMBLE, BASIC_PROMPT, assert_nonempty_response};
+use crate::smoke_suites::run_agent_smoke;
 
 #[tokio::test]
 async fn completion_smoke() {
     with_gemini_cassette("agent/completion_smoke", |client| async move {
-        let agent = rig::AgentBuilder::new(client.completion(gemini::completion::GEMINI_2_5_FLASH))
-            .preamble(BASIC_PREAMBLE)
-            .build();
-
-        let response = agent
-            .prompt(BASIC_PROMPT)
-            .await
-            .expect("completion should succeed");
-
-        assert_nonempty_response(&response.output());
+        run_agent_smoke(client.completion(gemini::completion::GEMINI_2_5_FLASH)).await;
     })
     .await;
 }

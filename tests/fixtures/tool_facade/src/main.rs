@@ -3,6 +3,14 @@ use std::convert::Infallible;
 use rig::tool::{Tool, ToolContext, ToolEmbedding};
 use serde::{Deserialize, Serialize};
 
+// Keep the public store paths covered even for stores with no service suite.
+#[cfg(feature = "all_root")]
+pub use rig::{
+    helixdb::HelixDBVectorStore, milvus::MilvusVectorStore, mongodb::MongoDbVectorIndex,
+    neo4j::Neo4jClient, qdrant::QdrantVectorStore, s3vectors::S3VectorsVectorStore,
+    scylladb::ScyllaDbVectorStore, vectorize::VectorizeVectorStore,
+};
+
 #[derive(Deserialize)]
 struct Arguments {
     value: String,
@@ -47,9 +55,7 @@ impl rig::tool::ContextValue for StableContext {
 }
 
 impl ToolEmbedding for StableTool {
-    type InitError = Infallible;
     type Context = StableContext;
-    type State = ();
 
     fn embedding_docs(&self) -> Vec<String> {
         vec!["stable portable document".to_string()]
@@ -59,10 +65,6 @@ impl ToolEmbedding for StableTool {
         StableContext {
             label: "stable".to_string(),
         }
-    }
-
-    fn init(_state: Self::State, _context: Self::Context) -> Result<Self, Self::InitError> {
-        Ok(Self)
     }
 }
 

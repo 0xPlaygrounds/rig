@@ -138,6 +138,8 @@ pub fn tool_definition(name: &str) -> ToolDefinition {
         description: format!("Matrix tool {name}"),
         parameters,
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -151,8 +153,6 @@ fn expected_arguments(shape: Shape) -> Vec<Value> {
         Shape::Parallel => vec![json!({ "value": "red" }), json!({ "value": "blue" })],
     }
 }
-
-type InvocationLog = Arc<Mutex<Vec<String>>>;
 
 #[derive(Debug, thiserror::Error)]
 #[error("matrix tool failed")]
@@ -181,7 +181,7 @@ struct ValueArgs {
 macro_rules! impl_matrix_tool {
     ($ty:ident, $name:literal, $args:ty) => {
         #[derive(Clone)]
-        struct $ty(InvocationLog);
+        struct $ty(Arc<Mutex<Vec<String>>>);
 
         impl Tool for $ty {
             const NAME: &'static str = $name;
@@ -229,13 +229,13 @@ impl LifecycleWire {
     /// Run `cell` as a one-turn agent on `builder`, which holds the cell's
     /// model and any wire-specific options.
     pub async fn run_agent(&self, builder: AgentBuilder, cell: Cell) -> Observation {
-        let invocations = InvocationLog::default();
+        let invocations = Arc::new(Mutex::new(Vec::new()));
         let builder = builder
             .preamble(PREAMBLE)
             .parallel_tool_calls(cell.shape == Shape::Parallel)
             .additional_params(json!({ "tool_choice": self.tool_choice }))
             .max_tokens(128)
-            .default_max_turns(1);
+            .max_turns(1);
         let agent = match cell.shape {
             Shape::Zero => builder.tool(Ping(Arc::clone(&invocations))).build(),
             Shape::Nested => builder

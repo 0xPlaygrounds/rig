@@ -3,7 +3,7 @@
 //! ```no_run
 //! use rig_core::http_client::DynHttpClient;
 //! use rig_core::client::chatgpt_models::account_models;
-//! use rig_core::providers::chatgpt::auth::AuthContext;
+//! use rig_core::providers::auth::AuthContext;
 //!
 //! # async fn example(context: &AuthContext, http: &DynHttpClient)
 //! # -> Result<(), rig_core::error::ProviderError> {
@@ -16,17 +16,19 @@
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures::StreamExt;
 use serde::Deserialize;
 
-use crate::error::ProviderError;
-use crate::http_client::{DynHttpClient, HttpClientExt};
-use crate::providers::chatgpt::auth::AuthContext;
+use crate::error::{
+    ProviderError,
+    ResponseFault::{Malformed, TooMuch},
+};
+use crate::http_client::{BodyEnd, DynHttpClient, HttpClientExt, RequestBody};
+use crate::providers::auth::AuthContext;
 use crate::providers::chatgpt::signed_in_config;
 
-/// The Codex release whose request contract the ChatGPT dialect follows.
-/// The backend lists only the models a client this new may use.
-pub const CLIENT_VERSION: &str = "0.161.0";
+/// The Codex version the model list is requested as. The backend lists
+/// only the models a client this new may use.
+pub const CLIENT_VERSION: &str = "0.177.3";
 /// The largest model-list response body read, in bytes.
 pub const LIST_LIMIT: usize = 8 << 20;
 /// How long the complete model-list request may take.
@@ -54,64 +56,39 @@ pub(crate) async fn account_models_with_limits(
     crate::wasm_compat::timeout(timeout, async {
         let config = signed_in_config(context).map_err(ProviderError::request)?;
         let uri = config.uri(&format!("/models?client_version={CLIENT_VERSION}"), None);
-        let request = config
+        let mut request = config
             .headers_in_session(http::Request::get(uri), None)
-            .body(Bytes::new())?;
-        let response = http
-            .send_streaming(request)
-            .await
-            .map_err(|error| match error {
-                crate::http_client::Error::InvalidStatusCodeWithDetails {
-                    status,
-                    mut body,
-                    headers,
-                } => {
-                    if body.len() > limit {
-                        body.truncate(body.floor_char_boundary(limit));
-                        body.push_str(&format!(
-                            "\nChatGPT model list is larger than the {limit}-byte limit"
-                        ));
-                    }
-                    ProviderError::from_http_response(status, body)
-                        .with_response_headers(Some(headers))
-                }
-                other => other.into(),
-            })?;
-        let (parts, mut stream) = response.into_parts();
-        let mut body = Vec::new();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            if chunk.len() > limit - body.len() {
-                let why = format!("ChatGPT model list is larger than the {limit}-byte limit");
-                if !parts.status.is_success() {
-                    body.extend(chunk.iter().take(limit - body.len()));
-                    return Err(ProviderError::from_http_response(
-                        parts.status,
-                        format!("{}\n{why}", String::from_utf8_lossy(&body)),
-                    )
-                    .with_response_headers(Some(parts.headers)));
-                }
-                return Err(ProviderError::Response(why));
-            }
-            body.extend_from_slice(&chunk);
-        }
+            .body(RequestBody::Bytes(Bytes::new()))?;
+        // Stream a successful reply as it arrives, so direct cassette
+        // recording does not buffer a large model list past `limit` first;
+        // non-success replies are still drained by `ReadWhole` so error
+        // fixtures record byte-for-byte.
+        request
+            .extensions_mut()
+            .insert(crate::wire::Mode::Streaming);
+        let response = http.send(request).await?;
+        let (parts, body) = response.into_parts();
+        let read = body.read_bounded(limit).await;
+        let why = format!("ChatGPT model list is larger than the {limit}-byte limit");
         if !parts.status.is_success() {
-            return Err(ProviderError::from_http_response(
-                parts.status,
-                String::from_utf8_lossy(&body),
-            )
-            .with_response_headers(Some(parts.headers)));
+            let mut text = read.diagnostic();
+            if matches!(read.end, BodyEnd::Truncated) {
+                text = format!("{text}\n{why}");
+            }
+            return Err(ProviderError::from_http_response(parts.status, text)
+                .with_response_headers(Some(parts.headers)));
         }
+        let body = match read.end {
+            BodyEnd::Complete => read.bytes,
+            BodyEnd::Truncated => return Err(TooMuch.because(why)),
+            BodyEnd::Failed(error) => return Err(error.into()),
+        };
         let list: ModelList = serde_json::from_slice(&body)?;
         if list.models.len() > 1024 {
-            return Err(ProviderError::Response(
-                "ChatGPT model list contains more than 1024 entries".to_owned(),
-            ));
+            return Err(TooMuch.because("ChatGPT model list contains more than 1024 entries"));
         }
         if list.models.iter().any(|model| model.slug.is_empty()) {
-            return Err(ProviderError::Response(
-                "ChatGPT model list contains an empty slug".to_owned(),
-            ));
+            return Err(Malformed.because("ChatGPT model list contains an empty slug"));
         }
         Ok(list.models.into_iter().map(|model| model.slug).collect())
     })

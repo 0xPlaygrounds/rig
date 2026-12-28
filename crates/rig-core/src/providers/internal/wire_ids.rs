@@ -8,7 +8,7 @@
 use std::borrow::{Borrow, Cow};
 use std::collections::{HashMap, HashSet};
 
-use crate::message::{AssistantContent, CallId, Message, UserContent};
+use crate::message::{AssistantContent, CallId, Message};
 
 /// The wire spelling of every tool call and result of one request's
 /// history, borrowed from it: only an alias is allocated.
@@ -30,53 +30,61 @@ impl<'h> WireIds<'h> {
         target: &dyn crate::completion::ReplayTarget,
         model: &str,
     ) -> Self {
-        let mut ids: Vec<&CallId> = Vec::new();
-        let mut used: HashSet<Cow<'h, str>> = HashSet::new();
-        for message in history {
-            match message.borrow() {
-                Message::Assistant(turn) => {
-                    for block in &turn.content {
-                        match block {
-                            AssistantContent::ToolCall(call) => ids.push(&call.id),
-                            AssistantContent::Opaque(opaque) => used.extend(
-                                target
-                                    .hosted_pair(&opaque.item)
-                                    .map(|(_, id)| Cow::Owned(id)),
-                            ),
-                            _ => {}
-                        }
-                    }
-                }
-                Message::User { content } => {
-                    ids.extend(content.iter().filter_map(|part| match part {
-                        UserContent::ToolResult(result) => Some(&result.call),
-                        _ => None,
-                    }))
-                }
-                Message::System { .. } => {}
+        fn blocks(message: &Message) -> &[AssistantContent] {
+            match message {
+                Message::Assistant(turn) => &turn.content,
+                _ => &[],
             }
         }
-        used.extend(
-            ids.iter()
-                .filter_map(|id| id.provider().map(|id| Cow::Borrowed(id.as_str()))),
-        );
-        let mut by_call = HashMap::new();
-        let mut next = 0usize;
-        for id in ids {
-            if by_call.contains_key(id) {
-                continue;
+        let ids = || {
+            history.iter().flat_map(|message| {
+                let message = message.borrow();
+                blocks(message)
+                    .iter()
+                    .filter_map(AssistantContent::as_tool_call)
+                    .map(|call| &call.id)
+                    .chain(message.results().map(|result| &result.call))
+            })
+        };
+        let count = ids().count();
+        if count == 0 {
+            return Self::default();
+        }
+        let mut by_call = HashMap::with_capacity(count / 2 + 1);
+        let mut local = Vec::new();
+        for id in ids() {
+            match id {
+                CallId::Provider(provider) => {
+                    by_call
+                        .entry(id)
+                        .or_insert_with(|| Cow::Borrowed(provider.as_str()));
+                }
+                CallId::Local(_) => local.push(id),
             }
-            let spelled = match id {
-                CallId::Provider(provider) => Cow::Borrowed(provider.as_str()),
-                CallId::Local(_) => loop {
+        }
+        if local.is_empty() {
+            return Self { by_call };
+        }
+        // Even provider and hosted ids after the first local call are reserved.
+        let mut used: HashSet<_> = by_call.values().cloned().collect();
+        for block in history.iter().flat_map(|message| blocks(message.borrow())) {
+            if let AssistantContent::Opaque(opaque) = block
+                && let Some((_, id)) = target.hosted_pair(&opaque.item)
+            {
+                used.insert(Cow::Owned(id));
+            }
+        }
+        let mut next = 0usize;
+        for id in local {
+            by_call.entry(id).or_insert_with(|| {
+                loop {
                     let alias = target.normalize_tool_call_id(&format!("tool-{next}"), model, None);
                     next += 1;
                     if used.insert(Cow::Owned(alias.clone())) {
                         break Cow::Owned(alias);
                     }
-                },
-            };
-            by_call.insert(id, spelled);
+                }
+            });
         }
         Self { by_call }
     }

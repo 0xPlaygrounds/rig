@@ -8,8 +8,8 @@ readme = "README.md"
 description = "An opinionated library for building LLM powered applications."
 repository = "https://github.com/0xPlaygrounds/rig"
 exclude = [
-    "tests/macro_hygiene.rs",
-    "tests/fixtures/telemetry_macro_consumer",
+    "benches/**",
+    "tests/**",
 ]
 
 [package.metadata.docs.rs]
@@ -25,7 +25,6 @@ path = "src/lib.rs"
 doctest = true
 
 [dependencies]
-async-stream = { workspace = true }
 base64 = { workspace = true }
 bytes = { workspace = true }
 epub = { workspace = true, optional = true }
@@ -37,7 +36,7 @@ lopdf = { workspace = true, optional = true }
 mime_guess = { workspace = true }
 ordered-float = { workspace = true }
 quick-xml = { workspace = true, optional = true }
-rig-derive = { version = "0.46.0", path = "../rig-derive", optional = true }
+rig-derive = { version = "0.48.0-rc.3", path = "../rig-derive", optional = true }
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -58,16 +57,17 @@ fastrand = { workspace = true }
 mime = { workspace = true }
 # The transport contracts, re-exported at `http_client`, `ws_client` and
 # `wasm_compat`.
-rig-http = { path = "../rig-http", version = "0.46.0" }
+rig-http = { path = "../rig-http", version = "0.48.0-rc.3" }
 # The bundled HTTP transport, the default a provider client sends through
 # under the `reqwest` feature. Its TLS stack is chosen by `rustls` (default)
 # or `native-tls` below.
-rig-reqwest = { path = "../rig-reqwest", version = "0.46.0", optional = true, default-features = false }
+rig-reqwest = { path = "../rig-reqwest", version = "0.48.0-rc.3", optional = true, default-features = false }
 
-# The bundled websocket backend is native-only: on wasm the `tungstenite`
-# feature degrades to the websocket contract alone.
+# Forward TLS only when core selects the backend. Forwarding through the
+# unconditional rig-http dependency would add core's default rustls to a
+# downstream native-tls-only socket even when core uses no sockets.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
-rig-tungstenite = { path = "../rig-tungstenite", version = "0.46.0", optional = true, default-features = false }
+tokio-tungstenite = { workspace = true, optional = true }
 
 [target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
 # `lopdf` pulls `getrandom` through its PDF encryption support. Browser WASM
@@ -79,11 +79,12 @@ uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
 anyhow = { workspace = true }
+async-stream = { workspace = true }
 # Self-dependency: feature unification compiles the lib with `test-utils`
 # for every rig-core test target (unit, integration, doctest), so the
 # sequence laws panic in ALL of rig's own suites while staying log-only in
 # downstream builds. `reqwest` gives the doc examples their clients.
-rig-core = { path = ".", features = ["reqwest", "test-utils", "websocket"] }
+rig-core = { path = ".", features = ["reqwest", "test-utils"] }
 # streaming identity/merge law property tests
 proptest = "1"
 assert_fs = { workspace = true }
@@ -100,36 +101,44 @@ opentelemetry_sdk = { workspace = true, features = ["rt-tokio"] }
 opentelemetry-otlp = { workspace = true }
 tracing-opentelemetry = { workspace = true }
 
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+rig-core = { path = ".", features = ["tungstenite"] }
+rig-live-fakes = { path = "../../test-support/rig-live-fakes" }
+
 
 [features]
 # `rustls` adds no dependency by itself: it selects the TLS stack of the
 # transports the `reqwest` and `tungstenite` features bring in.
 default = ["derive", "rustls"]
-audio = []
-image = []
 derive = ["dep:rig-derive"]
 test-utils = ["rig-http/test-utils", "dep:tracing-subscriber"]
+# The link contract's test kit: a memory link, a manual clock, seeded interleavings.
+kit = []
 pdf = ["dep:lopdf"]
 epub = ["dep:epub", "dep:quick-xml"]
-# The transport-agnostic websocket contract (`ws_client`) and the provider
-# websocket sessions written against it. Adds no dependency, but stays gated
-# so the surface is opt-in, matching `audio`/`image`.
-websocket = ["rig-http/websocket"]
 # Provider clients default to the bundled reqwest transport: `OpenAI::from_env()`
 # and every other client constructor that names no transport.
 reqwest = ["dep:rig-reqwest"]
 # The bundled tungstenite websocket backend: a Responses WebSocket session
 # opened with `connect()` and no backend. Native-only.
-tungstenite = ["websocket", "dep:rig-tungstenite"]
+tungstenite = ["rig-http/tungstenite", "dep:tokio-tungstenite"]
 # TLS for the bundled transports. Enable exactly one; `rustls` is the default.
-rustls = ["rig-reqwest?/rustls", "rig-tungstenite?/rustls"]
-native-tls = ["rig-reqwest?/native-tls", "rig-tungstenite?/native-tls"]
+rustls = ["rig-reqwest?/rustls", "tokio-tungstenite?/rustls-tls-webpki-roots"]
+native-tls = ["rig-reqwest?/native-tls", "tokio-tungstenite?/native-tls"]
 
 # The in-memory vector store's exact and approximate search and the vector
 # distances (`cargo bench -p rig-core --bench vector_search`). CI only
 # compiles it.
 [[bench]]
 name = "vector_search"
+harness = false
+
+[[bench]]
+name = "stream_framing"
+harness = false
+
+[[bench]]
+name = "live_latency"
 harness = false
 
 # Its own process even under `cargo test`: it asserts the calling thread has

@@ -2,13 +2,14 @@
 
 use futures::StreamExt;
 
-use rig_agent::agent::MultiTurnStreamItem;
+use rig_agent::agent::{
+    HookAction, MultiTurnStreamItem, RequestPatch, RetryRequest, TypedPromptResponse,
+};
+use rig_agent::extractor::Extractor;
 
-use rig_agent::completion::PromptError;
+use rig_agent::completion::{Message, PromptError};
 
-use rig_agent::agent::StreamingResult;
-
-use rig_agent::completion::AssistantContent;
+use rig_agent::completion::{AssistantContent, FinishReason};
 
 use rig_agent::completion::ToolDefinition;
 
@@ -16,11 +17,11 @@ use rig_core::embeddings::Embedding;
 
 use rig_core::completion::CompletionResponse;
 
-use rig_core::streaming::{Item, StreamEvent};
-
-use rig_core::streaming::CompletionStream;
+use rig_core::operation::Completion;
+use rig_core::streaming::{Item, StreamEvent, Streamed};
 
 use rig_core::tool::Tool;
+use rig_core::wasm_compat::WasmBoxedStream;
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -309,6 +310,8 @@ pub fn zero_arg_tool_definition(name: &str) -> ToolDefinition {
             "required": [],
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -325,6 +328,51 @@ pub async fn assert_completion_smoke(
         .expect("completion should succeed")
         .output();
     assert_nonempty_response(&response);
+}
+
+/// Extracts a person from [`EXTRACTOR_TEXT`] and asserts every field and the
+/// usage with [`assert_person`].
+pub async fn assert_extractor_smoke(extractor: Extractor<SmokePerson>) {
+    let response = extractor
+        .extract(EXTRACTOR_TEXT)
+        .await
+        .expect("extractor request should succeed");
+    assert_person(&response);
+}
+
+/// Assert an extraction holds a first name, a last name, a job and its usage.
+#[track_caller]
+pub fn assert_person(response: &TypedPromptResponse<SmokePerson>) {
+    assert_person_name(response);
+    let job = response
+        .output
+        .job
+        .as_deref()
+        .expect("job should be present");
+    assert_nonempty_response(job);
+}
+
+/// Assert an extraction holds a first name, a last name and its usage. The
+/// job is not checked.
+#[track_caller]
+pub fn assert_person_name(response: &TypedPromptResponse<SmokePerson>) {
+    let first_name = response
+        .output
+        .first_name
+        .as_deref()
+        .expect("first_name should be present");
+    let last_name = response
+        .output
+        .last_name
+        .as_deref()
+        .expect("last_name should be present");
+
+    assert_nonempty_response(first_name);
+    assert_nonempty_response(last_name);
+    assert!(
+        response.usage.total_tokens.is_some_and(|n| n > 0),
+        "usage should be populated"
+    );
 }
 
 /// Assert that a response contains non-whitespace text.
@@ -512,20 +560,16 @@ pub fn assert_embeddings_nonempty_and_consistent(embeddings: &[Embedding], expec
 // the metadata would not be provider-neutral.
 // ---------------------------------------------------------------------------
 
-/// One turn's termination as a hook sees it: why it stopped, and the effective
-/// output-token cap that attempt ran under.
-pub type ObservedTermination = (Option<rig_agent::completion::FinishReason>, Option<u64>);
-
 /// Records `ModelTurnFinished`'s normalized termination metadata for every
 /// accepted turn, naming no provider and touching no raw response type.
 #[derive(Clone, Debug, Default)]
 pub struct TurnTerminationProbe {
-    observations: std::sync::Arc<std::sync::Mutex<Vec<ObservedTermination>>>,
+    observations: std::sync::Arc<std::sync::Mutex<Vec<(Option<FinishReason>, Option<u64>)>>>,
 }
 
 impl TurnTerminationProbe {
-    /// Return a snapshot of the observed model-turn termination metadata.
-    pub fn observations(&self) -> Vec<ObservedTermination> {
+    /// Return each accepted turn's finish reason and effective output-token cap.
+    pub fn observations(&self) -> Vec<(Option<FinishReason>, Option<u64>)> {
         self.observations.lock().expect("observations").clone()
     }
 
@@ -547,12 +591,12 @@ impl rig_agent::agent::AgentHook for TurnTerminationProbe {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.observations
             .lock()
             .expect("observations")
             .push((event.finish_reason.cloned(), event.max_tokens));
-        rig_agent::agent::ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -603,10 +647,9 @@ impl rig_agent::agent::AgentHook for EscalateCapOnTruncation {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
-        rig_agent::agent::CompletionCallAction::patch(
-            rig_agent::agent::RequestPatch::new()
-                .max_tokens(self.cap.load(std::sync::atomic::Ordering::SeqCst)),
+    ) -> HookAction<RequestPatch> {
+        HookAction::Apply(
+            RequestPatch::new().max_tokens(self.cap.load(std::sync::atomic::Ordering::SeqCst)),
         )
     }
 
@@ -614,7 +657,7 @@ impl rig_agent::agent::AgentHook for EscalateCapOnTruncation {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         let truncated = event
             .finish_reason
             .is_some_and(rig_agent::completion::FinishReason::truncated_output);
@@ -637,15 +680,15 @@ impl rig_agent::agent::AgentHook for EscalateCapOnTruncation {
                 .lock()
                 .expect("escalated_to")
                 .push(self.grown_cap);
-            return rig_agent::agent::ModelTurnAction::repeat();
+            return HookAction::repeat();
         }
-        rig_agent::agent::ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
 /// Drain the stream, propagating errors and requiring an agent final response.
 pub async fn collect_stream_final_response(
-    stream: &mut StreamingResult,
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> Result<String, PromptError> {
     let mut final_response = None;
 
@@ -661,7 +704,7 @@ pub async fn collect_stream_final_response(
 /// Drain the stream, propagating errors and requiring the agent's final
 /// response and a recorded provider completion call.
 pub async fn collect_stream_final_response_and_provider_final(
-    stream: &mut StreamingResult,
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> Result<(String, rig_agent::run::response::CompletionCall), PromptError> {
     let mut final_response = None;
     let mut provider_final = None;
@@ -686,7 +729,7 @@ pub async fn collect_stream_final_response_and_provider_final(
 
 /// Assert a successful raw stream contains the named empty-argument call and, optionally, a final event.
 pub async fn assert_stream_contains_zero_arg_tool_call_named(
-    mut stream: CompletionStream,
+    mut stream: Streamed<Completion>,
     expected_name: &str,
     expect_final_response: bool,
 ) {
@@ -791,7 +834,9 @@ impl RawStreamObservation {
 }
 
 /// Drain an agent stream into text, tool, error, and final-response observations.
-pub async fn collect_stream_observation(stream: &mut StreamingResult) -> StreamObservation {
+pub async fn collect_stream_observation(
+    stream: &mut WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
+) -> StreamObservation {
     let mut observation = StreamObservation::new();
 
     while let Some(item) = stream.next().await {
@@ -858,7 +903,7 @@ pub async fn collect_stream_observation(stream: &mut StreamingResult) -> StreamO
 /// Drive a raw provider stream to exhaustion, keeping both the visible text
 /// and the response it finished with (`None` when it did not finish).
 pub async fn collect_text_and_terminal(
-    mut stream: CompletionStream,
+    mut stream: Streamed<Completion>,
 ) -> (String, Option<CompletionResponse>) {
     let mut text = String::new();
     while let Some(item) = stream.next().await {
@@ -873,7 +918,7 @@ pub async fn collect_text_and_terminal(
 
 /// Drive a raw provider stream to exhaustion and return the response it
 /// must have finished with, discarding the visible text.
-pub async fn collect_required_terminal(stream: CompletionStream) -> CompletionResponse {
+pub async fn collect_required_terminal(stream: Streamed<Completion>) -> CompletionResponse {
     let (_, terminal) = collect_text_and_terminal(stream).await;
     terminal.expect("stream should finish with a response")
 }
@@ -1151,9 +1196,9 @@ pub fn assert_matches_recorded_token(actual: Option<&str>, recorded: Option<&str
 }
 
 /// Drain a raw provider stream into text, tool, error, and final-event observations.
-pub async fn collect_raw_stream_observation(mut stream: CompletionStream) -> RawStreamObservation
-where
-{
+pub async fn collect_raw_stream_observation(
+    mut stream: Streamed<Completion>,
+) -> RawStreamObservation {
     let mut observation = RawStreamObservation::new();
 
     while let Some(item) = stream.next().await {
@@ -1594,19 +1639,19 @@ impl rig_agent::agent::AgentHook for IdentityProbe {
                 .expect("response identities")
                 .push(response.identity());
         }
-        rig_agent::agent::OutcomeAction::proceed()
+        rig_agent::agent::OutcomeAction::Proceed
     }
 
     async fn on_model_turn_finished(
         &self,
         _ctx: &rig_agent::agent::HookContext,
         event: rig_agent::agent::ModelTurnFinished<'_>,
-    ) -> rig_agent::agent::ModelTurnAction {
+    ) -> HookAction<RetryRequest> {
         self.turns
             .lock()
             .expect("turn identities")
             .push(event.identity.clone());
-        rig_agent::agent::ModelTurnAction::continue_run()
+        HookAction::Continue
     }
 }
 
@@ -1705,7 +1750,7 @@ impl rig_core::http_client::HttpMiddleware for WireProbe {
         &'a self,
         _exchange: rig_core::http_client::Exchange<'a>,
         headers: &'a mut rig_core::http_client::HeaderMap,
-    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, rig_core::http_client::Result<()>> {
+    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, Result<(), rig_core::http_client::Error>> {
         Box::pin(async move {
             self.header_phases
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1722,8 +1767,10 @@ impl rig_core::http_client::HttpMiddleware for WireProbe {
         _exchange: rig_core::http_client::Exchange<'a>,
         headers: &'a rig_core::http_client::HeaderMap,
         body: bytes::Bytes,
-    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, rig_core::http_client::Result<bytes::Bytes>>
-    {
+    ) -> rig_core::wasm_compat::WasmBoxedFuture<
+        'a,
+        Result<bytes::Bytes, rig_core::http_client::Error>,
+    > {
         Box::pin(async move {
             self.body_phases
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1743,7 +1790,7 @@ impl rig_core::http_client::HttpMiddleware for WireProbe {
         _exchange: rig_core::http_client::Exchange<'a>,
         status: rig_core::http_client::StatusCode,
         _headers: &'a rig_core::http_client::HeaderMap,
-    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, rig_core::http_client::Result<()>> {
+    ) -> rig_core::wasm_compat::WasmBoxedFuture<'a, Result<(), rig_core::http_client::Error>> {
         Box::pin(async move {
             self.response_phases
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -1828,20 +1875,20 @@ impl rig_agent::agent::AgentHook for EntryLogProbe {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         ctx.append_entry("phase", &(ctx.turn(), "run_start"))
             .expect("a str serializes");
-        rig_agent::agent::RunStartAction::Continue
+        HookAction::Continue
     }
 
     async fn on_completion_call(
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         ctx.append_entry("phase", &(ctx.turn(), "completion_call"))
             .expect("a str serializes");
-        rig_agent::agent::CompletionCallAction::Continue
+        HookAction::Continue
     }
 
     async fn on_run_settled(
@@ -1903,14 +1950,12 @@ impl rig_agent::agent::AgentHook for LifecycleHookProbe {
         &self,
         _ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::RunStart<'_>,
-    ) -> rig_agent::agent::RunStartAction {
+    ) -> HookAction<Message> {
         self.starts
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         match &self.rewrite_to {
-            Some(prompt) => rig_agent::agent::RunStartAction::rewrite(
-                rig_agent::completion::Message::user(prompt),
-            ),
-            None => rig_agent::agent::RunStartAction::Continue,
+            Some(prompt) => HookAction::rewrite(Message::user(prompt)),
+            None => HookAction::Continue,
         }
     }
 
@@ -1918,7 +1963,7 @@ impl rig_agent::agent::AgentHook for LifecycleHookProbe {
         &self,
         ctx: &rig_agent::agent::HookContext,
         _event: rig_agent::agent::CompletionCallEvent<'_>,
-    ) -> rig_agent::agent::CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         // Snapshot + last-wins: append the running count per model call; the
         // settle-time read takes the most recent snapshot. Entries land in
         // the run's serializable record — and never on the wire, which the
@@ -1931,7 +1976,7 @@ impl rig_agent::agent::AgentHook for LifecycleHookProbe {
             + 1;
         ctx.append_entry("completion_calls", &calls)
             .expect("a u64 serializes");
-        rig_agent::agent::CompletionCallAction::Continue
+        HookAction::Continue
     }
 
     async fn on_run_settled(

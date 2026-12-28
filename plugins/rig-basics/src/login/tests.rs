@@ -1,17 +1,16 @@
 use std::collections::VecDeque;
-use std::future::{Future, ready};
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex};
 
 use rig_core::catalog::{Catalog, Connector, ModelStatus};
 use rig_core::http_client::{
-    self, Bytes, DynHttpClient, HttpClientExt, LazyBody, MultipartForm, Request, Response,
-    StreamingResponse,
+    self, Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
 use rig_core::wasm_compat::WasmCompatSend;
+use rig_ecs::commands::RunCommand;
 use rig_ecs::prelude::*;
-use rig_harness::commands::RunCommand;
 use rig_harness::harness_protocol::SessionId;
 use rig_harness::host::launcher::Invoked;
 use rig_harness_test_support::{
@@ -19,7 +18,8 @@ use rig_harness_test_support::{
 };
 
 use super::*;
-use crate::models::FirstPick;
+use crate::models::{FirstPick, ModelLabel};
+use crate::test_support::need;
 
 /// The ChatGPT backend as a test scripts it: each `GET /models` answers
 /// the next of its lists, with its status, once it is let go; every other
@@ -45,6 +45,14 @@ impl Backend {
         }
         release
     }
+
+    fn listed_count(&self) -> usize {
+        self.listed.load(Ordering::SeqCst)
+    }
+
+    fn sent_count(&self) -> usize {
+        self.sent.load(Ordering::SeqCst)
+    }
 }
 
 /// What the backend says to a model it does not serve, as it said it to
@@ -52,43 +60,17 @@ impl Backend {
 const NOT_FOUND: &str = r#"{"detail":"The 'gpt-5.3-chat-latest' model is not supported when using Codex with a ChatGPT account.","error":{"type":"invalid_request_error","code":"model_not_found","message":"The 'gpt-5.3-chat-latest' model is not supported when using Codex with a ChatGPT account."}}"#;
 
 impl HttpClientExt for Backend {
-    fn send<T, U>(
+    fn send(
         &self,
-        _: Request<T>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        T: Into<Bytes> + WasmCompatSend,
-        U: From<Bytes> + WasmCompatSend + 'static,
+        request: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
     {
         // A credential refresh.
+        let refresh = request.uri().host() == Some("auth.openai.com");
         let stalls = self.stalls;
-        async move {
-            if stalls {
-                std::future::pending::<()>().await;
-            }
-            Err(http_client::Error::StreamEnded)
-        }
-    }
-
-    fn send_multipart<U>(
-        &self,
-        _: Request<MultipartForm>,
-    ) -> impl Future<Output = http_client::Result<Response<LazyBody<U>>>> + WasmCompatSend + 'static
-    where
-        U: From<Bytes> + WasmCompatSend + 'static,
-    {
-        ready(Err(http_client::Error::StreamEnded))
-    }
-
-    fn send_streaming<T>(
-        &self,
-        request: Request<T>,
-    ) -> impl Future<Output = http_client::Result<StreamingResponse>> + WasmCompatSend
-    where
-        T: Into<Bytes> + WasmCompatSend,
-    {
         let listing = request.uri().path().ends_with("/models");
         let (status, body) = match listing {
+            _ if refresh => (500, ""),
             true => {
                 self.listed.fetch_add(1, Ordering::SeqCst);
                 let next = self
@@ -107,15 +89,17 @@ impl HttpClientExt for Backend {
             .and_then(|held| held.clone())
             .filter(|_| listing);
         async move {
+            if refresh {
+                if stalls {
+                    std::future::pending::<()>().await;
+                }
+                return Err(http_client::Error::StreamEnded);
+            }
             if let Some(held) = held {
                 held.recv().await.ok();
             }
-            let (sender, chunks) = async_channel::bounded(1);
-            sender
-                .try_send(Ok(Bytes::from_static(body.as_bytes())))
-                .ok();
-            let chunks: http_client::BoxedStream = Box::pin(chunks);
-            Ok(Response::builder().status(status).body(chunks)?)
+            let body = ResponseBody::Complete(Bytes::from_static(body.as_bytes()));
+            Ok(Response::builder().status(status).body(body)?)
         }
     }
 }
@@ -134,6 +118,26 @@ fn signed_in(
     expires: i64,
     setup: impl FnOnce(&mut App),
 ) -> (App, Receiver<()>, Entity) {
+    signed_in_with(name, (backend, lists), (expires, &[]), setup)
+}
+
+fn signed_in_lists(
+    name: &str,
+    lists: &[(u16, &'static str)],
+) -> (App, Receiver<()>, Entity, Backend) {
+    let backend = Backend::default();
+    let (app, wakes, agent) = signed_in(name, (&backend, lists), NEVER, |_| {});
+    (app, wakes, agent, backend)
+}
+
+/// [`signed_in`] with a saved key for each of `keyed` too, and their
+/// built-in models in the catalog, in the built-in catalog's order.
+fn signed_in_with(
+    name: &str,
+    (backend, lists): (&Backend, &[(u16, &'static str)]),
+    (expires, keyed): (i64, &[&str]),
+    setup: impl FnOnce(&mut App),
+) -> (App, Receiver<()>, Entity) {
     if let Ok(mut held) = backend.lists.lock() {
         held.extend(lists.iter().copied());
     }
@@ -143,10 +147,13 @@ fn signed_in(
     );
     std::fs::create_dir_all(home.auth()).ok();
     std::fs::write(home.auth().join("chatgpt.json"), credential).ok();
+    for vendor in keyed {
+        assert!(keys::Keys::at(&home).save(vendor, "sk-rig-test").is_ok());
+    }
     let mut catalog = Catalog::default();
-    let plan = Catalog::builtin()
-        .iter()
-        .filter(|spec| spec.provider.vendor() == PROVIDER);
+    let plan = Catalog::builtin().iter().filter(|spec| {
+        spec.provider.vendor() == PROVIDER || keyed.contains(&spec.provider.vendor())
+    });
     for spec in plan {
         catalog.insert(spec.clone());
     }
@@ -175,15 +182,7 @@ fn status(world: &World, name: &str) -> Option<ModelStatus> {
         .next()
 }
 
-/// Sends `text` to `agent` and runs `app` until the turn ended.
-fn ask(app: &mut App, wakes: &Receiver<()>, agent: Entity, text: &str) {
-    let ended = app.world().resource::<Ended>().0.len();
-    let world = app.world_mut();
-    world.trigger(Deliver::new(agent, text, DeliveryMode::Steer));
-    run_until(app, wakes, |world| {
-        world.resource::<Ended>().0.len() > ended
-    });
-}
+use crate::test_support::ask_turn as ask;
 
 /// Puts `agent` on the plan's Sol.
 fn on_sol(app: &mut App, agent: Entity) {
@@ -226,7 +225,7 @@ fn the_plans_models_are_those_the_backend_lists_for_the_account() {
         .map(|spec| spec.reference())
         .collect();
     assert_eq!(reachable, ["chatgpt/gpt-6.1-sol"]);
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.listed_count(), 1);
 }
 
 #[cfg(feature = "tui")]
@@ -306,11 +305,192 @@ fn a_headless_run_with_no_model_waits_for_the_list_and_takes_an_offered_one() {
     assert_eq!(chosen.as_deref(), Some("chatgpt/gpt-6.1-sol"));
 }
 
+/// What the backend lists for an account offering the plan's default
+/// model and GPT-6.1 Sol.
+const DEFAULT_AND_SOL: &str = r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"},{"slug":"gpt-6.1-sol","visibility":"list"}]}"#;
+
+/// The first Anthropic model of the built-in catalog that calls tools.
+fn anthropic_model() -> Option<String> {
+    let mut specs = Catalog::builtin().iter();
+    let spec = specs.find(|spec| spec.tools && spec.provider.vendor() == "anthropic");
+    spec.map(|spec| spec.reference())
+}
+
+/// An app signed in to ChatGPT through `backend`, whose account offers
+/// [`DEFAULT_AND_SOL`], with a saved Anthropic key, the built-in models
+/// of both in catalog order, the run's start, the session's log, the
+/// model plugins and what `setup` adds; its first frame ran.
+fn signed_in_with_a_key(
+    name: &str,
+    backend: &Backend,
+    setup: impl FnOnce(&mut App),
+) -> (App, Receiver<()>, Entity) {
+    assert!(DEFAULT_AND_SOL.contains(&format!(r#""{}""#, chatgpt::DEFAULT_MODEL)));
+    let lists = [(200, DEFAULT_AND_SOL)];
+    signed_in_with(name, (backend, &lists), (NEVER, &["anthropic"]), |app| {
+        app.add_plugins((
+            rig_harness::run::RunPlugin,
+            SessionLogPlugin,
+            crate::models::ModelsPlugin,
+        ))
+        .init_resource::<Taken>()
+        .add_observer(|taken: On<ChoiceTaken>, mut kept: ResMut<Taken>| {
+            kept.0.push((taken.kind, taken.model.clone()));
+        });
+        collect::<Notice>(app);
+        setup(app);
+    })
+}
+
+/// Whether `world`'s ChatGPT sign-in knows what the account offers.
+fn answered(world: &World) -> bool {
+    status(world, chatgpt::DEFAULT_MODEL).is_some_and(|status| status != ModelStatus::Checking)
+}
+
+/// With a usable ChatGPT sign-in and a key that reaches a model listed
+/// before the plan's, the first pick is the plan's default model.
+#[test]
+fn a_usable_sign_in_is_picked_first_on_its_default_model_over_a_key() {
+    let backend = Backend::default();
+    let (mut app, wakes, _) = signed_in_with_a_key("login-pick-default", &backend, |_| {});
+    run_until(&mut app, &wakes, answered);
+    let models = app.world().resource::<Models>();
+    let default = format!("{PROVIDER}/{}", chatgpt::DEFAULT_MODEL);
+    let reachable: Vec<String> = (models.0.reachable().iter())
+        .map(|spec| spec.reference())
+        .collect();
+    let first = reachable.first();
+    assert!(
+        first.is_some_and(|first| *first != default),
+        "{reachable:?}"
+    );
+    assert!(anthropic_model().is_some_and(|key| reachable.contains(&key)));
+    assert_eq!(FirstPick::of(models), FirstPick::Model(default));
+}
+
+/// A terminal view started with nothing saved or named waits for the
+/// sign-in to know what the account offers, then starts on the plan's
+/// default model for this run only.
+#[test]
+fn a_start_with_nothing_chosen_takes_the_first_pick_once_the_sign_in_answers() {
+    let backend = Backend::default();
+    let release = backend.hold();
+    let (mut app, wakes, agent) = signed_in_with_a_key("login-pick-start", &backend, |_| {});
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(app.world().get::<ModelChoice>(agent), None);
+    drop(release);
+    run_until(&mut app, &wakes, |world| {
+        world.get::<ModelChoice>(agent).is_some()
+    });
+    let default = ModelChoice(format!("{PROVIDER}/{}", chatgpt::DEFAULT_MODEL));
+    let taken = &app.world().resource::<Taken>().0;
+    assert_eq!(taken, &[(ChoiceKind::ForThisRun, Some(default))]);
+}
+
+/// `--model`, a saved default and a model the user chose while the
+/// sign-in was checking each stand: the first pick never replaces them.
+#[test]
+fn a_named_saved_or_chosen_model_is_kept_over_the_first_pick() {
+    let anthropic = need!(anthropic_model(), "the catalog lists an Anthropic model");
+    let named = anthropic.clone();
+    let invoked = move |app: &mut App| {
+        app.insert_resource(Invoked {
+            args: rig_harness::harness_protocol::Invocation {
+                model: Some(named.clone()),
+                ..Default::default()
+            },
+            terminal: true,
+        });
+    };
+    let saved = anthropic.clone();
+    let remembered = move |app: &mut App| {
+        let home = app.world().resource::<RigHome>().0.clone();
+        let text = format!("[model]\ndefault = \"{saved}\"\n");
+        assert!(std::fs::write(home.settings(), text).is_ok());
+        app.add_plugins(crate::models::defaults::DefaultsPlugin);
+    };
+    let setups: [(&str, Box<dyn FnOnce(&mut App)>); 3] = [
+        ("login-keep-named", Box::new(invoked)),
+        ("login-keep-saved", Box::new(remembered)),
+        ("login-keep-chosen", Box::new(|_: &mut App| {})),
+    ];
+    for (name, setup) in setups {
+        let backend = Backend::default();
+        let release = backend.hold();
+        let (mut app, wakes, agent) = signed_in_with_a_key(name, &backend, setup);
+        app.update();
+        if name == "login-keep-chosen" {
+            app.world_mut().trigger(SetModel {
+                entity: agent,
+                model: anthropic.clone(),
+                kind: ChoiceKind::ByUser,
+            });
+        }
+        drop(release);
+        run_until(&mut app, &wakes, answered);
+        app.update();
+        let chosen = app.world().get::<ModelChoice>(agent).map(|it| it.0.clone());
+        let told = &app.world().resource::<Collected<Notice>>().0;
+        assert_eq!(
+            chosen.as_deref(),
+            Some(anthropic.as_str()),
+            "{name}: {told:?}"
+        );
+    }
+}
+
+/// A model a plugin labels instead of choosing, such as a router, set
+/// while the sign-in was checking, stands once it answers.
+#[test]
+fn a_labelled_model_set_while_the_sign_in_checks_is_kept() {
+    let backend = Backend::default();
+    let release = backend.hold();
+    let (mut app, wakes, agent) = signed_in_with_a_key("login-keep-labelled", &backend, |_| {});
+    app.update();
+    let label = ModelLabel("router".to_owned());
+    app.world_mut().entity_mut(agent).insert(label.clone());
+    drop(release);
+    run_until(&mut app, &wakes, answered);
+    app.update();
+    let world = app.world();
+    assert_eq!(world.get::<ModelChoice>(agent), None);
+    assert_eq!(world.get::<ModelLabel>(agent), Some(&label));
+    assert!(world.resource::<Taken>().0.is_empty());
+}
+
+/// A saved key that cannot be read is told about when the first pick is
+/// the sign-in's default, as when it is a model listed after the key's.
+#[test]
+fn an_unreadable_saved_key_is_told_about_when_the_sign_in_is_picked() {
+    let backend = Backend::default();
+    let (mut app, wakes, agent) = signed_in_with_a_key("login-pick-broken-key", &backend, |app| {
+        let home = app.world().resource::<RigHome>().0.clone();
+        let path = keys::Keys::at(&home).path("anthropic");
+        assert!(std::fs::write(&path, "\"x\"").is_ok());
+    });
+    run_until(&mut app, &wakes, |world| {
+        world.get::<ModelChoice>(agent).is_some()
+    });
+    let default = format!("{PROVIDER}/{}", chatgpt::DEFAULT_MODEL);
+    let chosen = app.world().get::<ModelChoice>(agent).map(|it| it.0.clone());
+    assert_eq!(chosen.as_deref(), Some(default.as_str()));
+    let home = app.world().resource::<RigHome>().0.clone();
+    let shown = keys::Keys::at(&home)
+        .path("anthropic")
+        .display()
+        .to_string();
+    let told = &app.world().resource::<Collected<Notice>>().0;
+    let warned = told.iter().filter(|notice| {
+        notice.text.starts_with(&format!("Using {default}:")) && notice.text.contains(&shown)
+    });
+    assert_eq!(warned.count(), 1, "{told:?}");
+}
+
 #[test]
 fn a_list_that_cannot_be_had_refuses_the_plans_models_and_says_why() {
-    let backend = Backend::default();
-    let lists = [(400, "bad request")];
-    let (mut app, wakes, _) = signed_in("login-unlisted", (&backend, &lists), NEVER, |_| {});
+    let (mut app, wakes, _, backend) = signed_in_lists("login-unlisted", &[(400, "bad request")]);
     run_until(&mut app, &wakes, |world| {
         status(world, "gpt-6.1-sol") != Some(ModelStatus::Checking)
     });
@@ -320,7 +500,7 @@ fn a_list_that_cannot_be_had_refuses_the_plans_models_and_says_why() {
         _ => false,
     };
     assert!(said, "{pick:?}");
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.listed_count(), 1);
 }
 
 /// A gate on the plan's GPT-6.1 Sol in `app`, whose backend is `backend`.
@@ -381,20 +561,16 @@ fn pace(retries: u32, cooldown: std::time::Duration) -> offered::Pace {
 
 #[test]
 fn a_list_nobody_waits_for_retries_a_transient_failure_itself() {
-    let backend = Backend::default();
-    let lists = [(503, "busy"), (200, SOL)];
-    let (app, _, _) = signed_in("login-retried", (&backend, &lists), NEVER, |_| {});
+    let (app, _, _, backend) = signed_in_lists("login-retried", &[(503, "busy"), (200, SOL)]);
     // A cooldown no listing outlasts: only the fetch's own retry asks again.
     let (_offered, status) = paced(&app, &backend, pace(1, std::time::Duration::from_secs(600)));
     assert_eq!(status(), ModelStatus::Usable);
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.listed_count(), 2);
 }
 
 #[test]
 fn a_sign_in_during_a_retrys_wait_stops_the_old_fetch() {
-    let backend = Backend::default();
-    let lists = [(503, "busy"), (200, SOL)];
-    let (app, _, _) = signed_in("login-reset", (&backend, &lists), NEVER, |_| {});
+    let (app, _, _, backend) = signed_in_lists("login-reset", &[(503, "busy"), (200, SOL)]);
     let session = app.world().resource::<super::Session>();
     let wait = std::time::Duration::from_millis(300);
     let retry = rig_ecs::retry::RetryPolicy {
@@ -408,9 +584,10 @@ fn a_sign_in_during_a_retrys_wait_stops_the_old_fetch() {
         cooldown: std::time::Duration::from_secs(600),
     }));
     let http = DynHttpClient::new(backend.clone());
-    let sol = Catalog::builtin().resolve("chatgpt/gpt-6.1-sol").ok();
-    assert!(sol.is_some(), "the catalog lists GPT-6.1 Sol");
-    let Some(sol) = sol else { return };
+    let sol = need!(
+        Catalog::builtin().resolve("chatgpt/gpt-6.1-sol").ok(),
+        "the catalog lists GPT-6.1 Sol"
+    );
     // The 503 is held until after the sign-in, so its retry's wait starts
     // with the fetch already forgotten.
     let release = backend.hold();
@@ -422,25 +599,21 @@ fn a_sign_in_during_a_retrys_wait_stops_the_old_fetch() {
     offered.forget();
     drop(release);
     std::thread::sleep(wait * 2);
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.listed_count(), 1);
 }
 
 /// Waits, at most 10 s, until `backend` was asked for `lists` lists.
 fn until_listed(backend: &Backend, lists: usize) {
     let started = std::time::Instant::now();
-    while backend.listed.load(Ordering::SeqCst) < lists && started.elapsed().as_secs() < 10 {
+    while backend.listed_count() < lists && started.elapsed().as_secs() < 10 {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
 #[test]
 fn a_request_waiting_on_a_list_a_sign_in_dropped_asks_again() {
-    let backend = Backend::default();
-    let lists = [(200, SOL), (200, SOL)];
-    let (app, _, _) = signed_in("login-dropped", (&backend, &lists), NEVER, |_| {});
-    let gate = gate_on_sol(&app, &backend);
-    assert!(gate.is_some(), "the catalog lists GPT-6.1 Sol");
-    let Some(gate) = gate else { return };
+    let (app, _, _, backend) = signed_in_lists("login-dropped", &[(200, SOL), (200, SOL)]);
+    let gate = need!(gate_on_sol(&app, &backend), "the catalog lists GPT-6.1 Sol");
     let offered = Arc::clone(&app.world().resource::<super::Session>().offered);
     let release = backend.hold();
     let proceeded = std::thread::scope(|scope| {
@@ -452,17 +625,16 @@ fn a_request_waiting_on_a_list_a_sign_in_dropped_asks_again() {
     });
     let proceeded = matches!(proceeded, Some(rig_core::serve::BeforeServe::Proceed));
     assert!(proceeded);
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.listed_count(), 2);
 }
 
 #[test]
 fn a_request_waiting_out_a_wait_asks_again_after_a_sign_in() {
-    let backend = Backend::default();
-    let lists = [(429, "Rate limited: try again in 30s."), (200, SOL)];
-    let (app, _, _) = signed_in("login-wait-reset", (&backend, &lists), NEVER, |_| {});
-    let gate = gate_on_sol(&app, &backend);
-    assert!(gate.is_some(), "the catalog lists GPT-6.1 Sol");
-    let Some(gate) = gate else { return };
+    let (app, _, _, backend) = signed_in_lists(
+        "login-wait-reset",
+        &[(429, "Rate limited: try again in 30s."), (200, SOL)],
+    );
+    let gate = need!(gate_on_sol(&app, &backend), "the catalog lists GPT-6.1 Sol");
     let offered = Arc::clone(&app.world().resource::<super::Session>().offered);
     assert!(denied(&gate).is_some());
     let started = std::time::Instant::now();
@@ -476,24 +648,22 @@ fn a_request_waiting_out_a_wait_asks_again_after_a_sign_in() {
     assert!(proceeded);
     // Not the 30 s the old account's backend asked for.
     assert!(started.elapsed() < std::time::Duration::from_secs(10));
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.listed_count(), 2);
 }
 
 #[test]
 fn a_listing_asks_again_once_the_cooldown_after_a_failure_passed() {
-    let backend = Backend::default();
-    let lists = [(503, "busy"), (200, SOL)];
-    let (app, _, _) = signed_in("login-relisted", (&backend, &lists), NEVER, |_| {});
+    let (app, _, _, backend) = signed_in_lists("login-relisted", &[(503, "busy"), (200, SOL)]);
     let cooldown = std::time::Duration::from_secs(1);
     let (_, status) = paced(&app, &backend, pace(0, cooldown));
     // Within the cooldown, listing says why and does not ask again.
     assert!(matches!(status(), ModelStatus::Unavailable(_)));
     assert!(matches!(status(), ModelStatus::Unavailable(_)));
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.listed_count(), 1);
     // After it, as when a session with no model opens `/model` again.
     std::thread::sleep(cooldown);
     assert_eq!(status(), ModelStatus::Usable);
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.listed_count(), 2);
 }
 
 /// What `gate` does with a request for its model.
@@ -518,12 +688,9 @@ fn denied(gate: &offered::Gate) -> Option<rig_core::error::ErrorReport> {
 
 #[test]
 fn a_list_that_could_not_be_had_is_asked_again_by_the_next_request() {
-    let backend = Backend::default();
-    let lists = [(503, "busy"), (200, SOL)];
-    let (mut app, wakes, agent) = signed_in("login-failed", (&backend, &lists), NEVER, |_| {});
-    let gate = gate_on_sol(&app, &backend);
-    assert!(gate.is_some(), "the catalog lists GPT-6.1 Sol");
-    let Some(gate) = gate else { return };
+    let (mut app, wakes, agent, backend) =
+        signed_in_lists("login-failed", &[(503, "busy"), (200, SOL)]);
+    let gate = need!(gate_on_sol(&app, &backend), "the catalog lists GPT-6.1 Sol");
     // The busy backend's refusal, with its class: it may be retried.
     let refused = denied(&gate);
     assert!(
@@ -539,23 +706,22 @@ fn a_list_that_could_not_be_had_is_asked_again_by_the_next_request() {
     for _ in 0..3 {
         app.update();
     }
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.listed_count(), 1);
     assert!(app.world().get::<Connection>(agent).is_some());
     assert!(matches!(
         before(&gate),
         rig_core::serve::BeforeServe::Proceed
     ));
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.listed_count(), 2);
 }
 
 #[test]
 fn a_list_refused_with_a_wait_is_asked_again_once_it_is_over() {
-    let backend = Backend::default();
-    let lists = [(429, "Rate limited: try again in 1s."), (200, SOL)];
-    let (app, _, _) = signed_in("login-wait", (&backend, &lists), NEVER, |_| {});
-    let gate = gate_on_sol(&app, &backend);
-    assert!(gate.is_some(), "the catalog lists GPT-6.1 Sol");
-    let Some(gate) = gate else { return };
+    let (app, _, _, backend) = signed_in_lists(
+        "login-wait",
+        &[(429, "Rate limited: try again in 1s."), (200, SOL)],
+    );
+    let gate = need!(gate_on_sol(&app, &backend), "the catalog lists GPT-6.1 Sol");
     let started = std::time::Instant::now();
     let first = denied(&gate);
     let asked = first
@@ -568,22 +734,21 @@ fn a_list_refused_with_a_wait_is_asked_again_once_it_is_over() {
         rig_core::serve::BeforeServe::Proceed
     ));
     assert!(started.elapsed() >= std::time::Duration::from_secs(1));
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.listed_count(), 2);
 }
 
 #[test]
 fn a_list_refused_with_a_long_wait_refuses_the_next_request_at_once() {
-    let backend = Backend::default();
-    let lists = [(429, "Rate limited: try again in 120s."), (200, SOL)];
-    let (app, _, _) = signed_in("login-long-wait", (&backend, &lists), NEVER, |_| {});
-    let gate = gate_on_sol(&app, &backend);
-    assert!(gate.is_some(), "the catalog lists GPT-6.1 Sol");
-    let Some(gate) = gate else { return };
+    let (app, _, _, backend) = signed_in_lists(
+        "login-long-wait",
+        &[(429, "Rate limited: try again in 120s."), (200, SOL)],
+    );
+    let gate = need!(gate_on_sol(&app, &backend), "the catalog lists GPT-6.1 Sol");
     assert!(denied(&gate).is_some());
     let again = denied(&gate);
     let waits = again.and_then(|report| report.retry_after(std::time::SystemTime::now()));
     assert_eq!(waits, Some(std::time::Duration::from_secs(120)));
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.listed_count(), 1);
 }
 
 #[test]
@@ -594,27 +759,29 @@ fn a_credential_refresh_that_never_answers_ends_with_the_lists_deadline() {
     };
     let lists = [(200, SOL)];
     // Expired: asking first refreshes it, which the backend never answers.
-    let (app, _, _) = signed_in("login-stalled", (&backend, &lists), 0, |_| {});
-    let gate = gate_on_sol(&app, &backend);
-    assert!(gate.is_some(), "the catalog lists GPT-6.1 Sol");
-    let Some(gate) = gate else { return };
+    let (app, _, _) = signed_in("login-stalled", (&backend, &lists), 0, |app| {
+        let offered = &app.world().resource::<super::Session>().offered;
+        assert_eq!(offered.deadline_secs.load(Ordering::Relaxed), 0);
+        offered.deadline_secs.store(1, Ordering::Release);
+    });
+    let gate = need!(gate_on_sol(&app, &backend), "the catalog lists GPT-6.1 Sol");
     let started = std::time::Instant::now();
     let refused = denied(&gate);
-    assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
     // A timeout, which may be retried and which signing in again would not
     // mend.
     let timed_out = refused.as_ref().is_some_and(|report| {
         report.kind == rig_core::error::ErrorKind::Timeout
             && report.retryable
-            && report.message.contains("no answer in 10 s")
+            && report.message.contains("no answer in 1 s")
             && !report.message.contains("sign in")
     });
     assert!(timed_out, "{refused:?}");
     let sol = status(app.world(), "gpt-6.1-sol");
     let said = matches!(&sol, Some(ModelStatus::Unavailable(why))
-        if why.contains("no answer in 10 s") && !why.contains("sign in"));
+        if why.contains("no answer in 1 s") && !why.contains("sign in"));
     assert!(said, "{sol:?}");
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.listed_count(), 0);
 }
 
 #[test]
@@ -626,7 +793,7 @@ fn a_model_the_list_asked_again_leaves_out_is_refused_and_so_is_choosing_it_agai
     });
     on_sol(&mut app, agent);
     ask(&mut app, &wakes, agent, "Hello.");
-    assert_eq!(backend.sent.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.sent_count(), 1);
     // The second list leaves Sol out: the agent's connection is refused.
     run_until(&mut app, &wakes, |world| {
         world.get::<ModelRefused>(agent).is_some()
@@ -650,7 +817,7 @@ fn a_model_the_list_asked_again_leaves_out_is_refused_and_so_is_choosing_it_agai
     app.update();
     assert!(app.world().get::<Connection>(agent).is_none());
     assert_eq!(said(&app), before + 1);
-    assert_eq!(backend.sent.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.sent_count(), 1);
 }
 
 #[test]
@@ -660,23 +827,10 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
     use rig_core::serve::{BeforeServe, Intercept};
     use serde_json::json;
 
-    let backend = Backend::default();
-    let lists = [(200, SOL)];
-    let (app, _, _) = signed_in("login-override", (&backend, &lists), NEVER, |_| {});
-    let session = app.world().resource::<super::Session>();
-    let sol = Catalog::builtin().resolve("chatgpt/gpt-6.1-sol").ok();
-    assert!(sol.is_some(), "the catalog lists GPT-6.1 Sol");
-    let Some(sol) = sol else { return };
-    let gate = offered::Gate {
-        offered: Arc::clone(&session.offered),
-        spec: sol.spec.clone(),
-        auth: session.auth.clone(),
-        http: DynHttpClient::new(backend.clone()),
-    };
-    let asking = |model: Option<&str>| EffectKind::Completion {
-        request: Arc::new(
-            CompletionRequest::new("Hello.").model::<String>(model.map(str::to_owned)),
-        ),
+    let (app, _, _, backend) = signed_in_lists("login-override", &[(200, SOL)]);
+    let gate = need!(gate_on_sol(&app, &backend), "the catalog lists GPT-6.1 Sol");
+    let plain = EffectKind::Completion {
+        request: Arc::new(CompletionRequest::new("Hello.")),
         stream: true,
     };
     // A raw `model` among the additional parameters, which the wire sends.
@@ -687,9 +841,9 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         stream: true,
     };
     let before = |kind: &EffectKind| bevy_tasks::block_on(gate.before(EffectId::from_raw(1), kind));
-    assert!(matches!(before(&asking(None)), BeforeServe::Proceed));
-    let terra = before(&asking(Some("gpt-6.1-terra")));
-    let said = match &terra {
+    assert!(matches!(before(&plain), BeforeServe::Proceed));
+    let raw = before(&raw);
+    let said = match &raw {
         BeforeServe::Deny(report) => report.message.clone(),
         _ => String::new(),
     };
@@ -697,8 +851,6 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         said,
         "chatgpt/gpt-6.1-terra is not offered to this ChatGPT account"
     );
-    let raw = before(&raw);
-    assert!(matches!(raw, BeforeServe::Deny(_)), "{raw:?}");
     // A provider's options, which the wire merges over the model: only
     // ChatGPT's Responses and shared sections are sent, the route over the
     // shared one.
@@ -712,8 +864,8 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
         };
         matches!(before(&kind), BeforeServe::Proceed)
     };
-    let terra = json!({ "model": "gpt-6.1-terra" });
-    let sol = json!({ "model": "gpt-6.1-sol" });
+    let terra = json!({ "/model": "gpt-6.1-terra" });
+    let sol = json!({ "/model": "gpt-6.1-sol" });
     assert!(!optioned(
         json!({ "chatgpt": { "openai.responses": terra } })
     ));
@@ -723,37 +875,31 @@ fn a_request_for_another_model_than_the_connected_one_is_checked_too() {
     ));
     assert!(optioned(json!({ "chatgpt": { "openai.chat": terra } })));
     assert!(optioned(json!({ "openai": { "openai.responses": terra } })));
-    // An empty override, which preparing the request drops.
-    assert!(matches!(before(&asking(Some(""))), BeforeServe::Proceed));
-    assert_eq!(backend.sent.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.sent_count(), 0);
 }
 
 #[test]
 fn the_list_is_asked_again_once_a_run() {
-    let backend = Backend::default();
     // Were the list asked a third time, the third request would be refused
     // unsent: the third list leaves Sol out.
-    let lists = [(200, SOL), (200, SOL), (200, NONE)];
-    let (mut app, wakes, agent) = signed_in("login-once", (&backend, &lists), NEVER, |_| {});
+    let (mut app, wakes, agent, backend) =
+        signed_in_lists("login-once", &[(200, SOL), (200, SOL), (200, NONE)]);
     on_sol(&mut app, agent);
     ask(&mut app, &wakes, agent, "Hello.");
-    run_until(&mut app, &wakes, |_| {
-        backend.listed.load(Ordering::SeqCst) == 2
-    });
+    run_until(&mut app, &wakes, |_| backend.listed_count() == 2);
     run_until(&mut app, &wakes, |world| {
         status(world, "gpt-6.1-sol") == Some(ModelStatus::Usable)
     });
     ask(&mut app, &wakes, agent, "Again.");
     ask(&mut app, &wakes, agent, "Once more.");
-    assert_eq!(backend.sent.load(Ordering::SeqCst), 3);
-    assert_eq!(backend.listed.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.sent_count(), 3);
+    assert_eq!(backend.listed_count(), 2);
 }
 
 #[test]
 fn choosing_the_connected_model_in_the_frame_the_list_refuses_it_is_refused() {
-    let backend = Backend::default();
-    let lists = [(200, SOL), (200, NONE)];
-    let (mut app, wakes, agent) = signed_in("login-same-frame", (&backend, &lists), NEVER, |_| {});
+    let (mut app, wakes, agent, backend) =
+        signed_in_lists("login-same-frame", &[(200, SOL), (200, NONE)]);
     on_sol(&mut app, agent);
     run_until(&mut app, &wakes, |world| {
         status(world, "gpt-6.1-sol") == Some(ModelStatus::Usable)
@@ -811,8 +957,11 @@ fn a_plugin_ending_a_turn_alone_keeps_a_waiting_sign_in_and_the_users_stop_cance
 
 #[test]
 fn a_sign_in_switches_the_agent_for_that_run_only() {
+    // The account offers the plan's default, so the switch is not refused.
+    const OFFERS_DEFAULT: &str = r#"{"models":[{"slug":"gpt-6.2-sol","visibility":"list"}]}"#;
+    assert!(OFFERS_DEFAULT.contains(&format!(r#""{}""#, chatgpt::DEFAULT_MODEL)));
     let backend = Backend::default();
-    let lists = [(200, SOL)];
+    let lists = [(200, OFFERS_DEFAULT)];
     let (mut app, _, agent) = signed_in("login-switch", (&backend, &lists), NEVER, |app| {
         let keep = |taken: On<ChoiceTaken>, mut kept: ResMut<Taken>| {
             kept.0.push((taken.kind, taken.model.clone()));
@@ -897,6 +1046,13 @@ fn with_settings(name: &str, settings: &str) -> App {
     app
 }
 
+fn settings_problems(app: &App) -> String {
+    app.world()
+        .resource::<rig_harness::settings::Settings>()
+        .problems()
+        .join("\n")
+}
+
 /// The value of `key` in `url`'s query, with the `:` and `/` of a URL in
 /// it decoded.
 fn query_value(url: &str, key: &str) -> Option<String> {
@@ -932,11 +1088,7 @@ fn denied_page(authorize_url: &str) -> Option<String> {
 #[test]
 fn the_sign_in_pages_name_the_app_the_settings_name() {
     let app = with_settings("login-app-name", "[login]\napp_name = \"Acme & Co\"\n");
-    let problems = app
-        .world()
-        .resource::<rig_harness::settings::Settings>()
-        .problems()
-        .join("\n");
+    let problems = settings_problems(&app);
     assert!(problems.is_empty(), "{problems}");
     let (landed, page) = std::sync::mpsc::channel();
     let auth = app
@@ -952,7 +1104,7 @@ fn the_sign_in_pages_name_the_app_the_settings_name() {
         });
     let signed_in = bevy_tasks::block_on(auth.sign_in_with_browser(&Backend::default(), |_| {}));
     assert!(
-        matches!(&signed_in, Err(AuthError::Message(why)) if why.contains("access_denied")),
+        matches!(&signed_in, Err(AuthError::SignIn { detail, .. }) if detail.contains("access_denied")),
         "{signed_in:?}"
     );
     let page = page
@@ -968,11 +1120,7 @@ fn the_sign_in_pages_name_the_app_the_settings_name() {
 #[test]
 fn an_empty_app_name_is_refused() {
     let app = with_settings("login-empty-app-name", "[login]\napp_name = \" \"\n");
-    let problems = app
-        .world()
-        .resource::<rig_harness::settings::Settings>()
-        .problems()
-        .join("\n");
+    let problems = settings_problems(&app);
     assert!(problems.contains("[login]"), "{problems}");
     assert!(problems.contains("app_name"), "{problems}");
 }

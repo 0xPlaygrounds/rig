@@ -1,11 +1,9 @@
 //! The `shell` tool.
 
-use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Write as _;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -142,7 +140,7 @@ impl Shell {
         }
         let timeout = args.timeout_secs.map(Duration::from_secs);
         let shell = self.clone();
-        blocking(move || shell.finish(shell.start(&args)?, timeout)).await
+        blocking(move || shell.run_blocking(args, timeout)).await
     }
 }
 
@@ -155,19 +153,18 @@ impl Tool for Shell {
     fn description(&self) -> String {
         let kept = match self.cut {
             Some(cut) => format!(
-                "; past {} lines or {} KB, its first and last lines and the lines with errors \
-                 or failures from between",
+                "; past {} lines or {} KB, keeps the head, tail, and error lines",
                 cut.lines,
                 cut.bytes / 1024
             ),
             None => String::new(),
         };
         format!(
-            "Run a shell command with `sh -c` in the current directory, or in cwd, and wait \
-             until it ends, however long it takes; set timeout_secs only for a command that may \
-             hang. Returns the exit code and stdout and stderr interleaved line by line{kept}. Each call starts a fresh `sh` with an \
-             empty stdin. Do not run what never ends, such as a server, in the foreground, and \
-             do not assume a git repository."
+            "Run a command with `sh -c` in the working directory (or `cwd`). Each call uses a \
+             fresh shell with empty stdin and waits until the command exits; set `timeout_secs` \
+             only if it may hang, and do not run never-ending commands such as servers. Returns \
+             the exit code with interleaved stdout and stderr{kept}. Do not assume a git \
+             repository."
         )
     }
 
@@ -185,71 +182,61 @@ impl Tool for Shell {
         args: ShellArgs,
     ) -> Result<String, ToolExecutionError> {
         let (ran, cut) = self.execute(args).await?;
-        context.insert_result(ran.status)?;
-        if let Some(cut) = cut {
-            context.insert_result(cut)?;
-        }
-        Ok(ran.output)
+        crate::publish(context, ran.output, ran.status, cut)
     }
 }
 
 impl Shell {
-    /// Starts the command `args` names in the workspace, as this shell's
-    /// launcher starts processes, its stdout and stderr in pipes of their
-    /// own.
-    fn start(&self, args: &ShellArgs) -> Result<Process, ToolExecutionError> {
-        let base = self.launcher.cwd.as_deref();
-        let dir = match &args.cwd {
-            Some(dir) => {
-                if self.confine {
-                    self.workspace.place(base, true, dir)?;
-                }
-                Some(
-                    self.workspace
-                        .join(base.unwrap_or(Path::new("")), Path::new(dir)),
-                )
-            }
-            None => base.map(Path::to_path_buf),
-        };
-        let how = Spawn {
-            stdin: None,
-            merge_stderr: false,
-            ..Spawn::default()
-        };
-        let line = [OsString::from("-c"), OsString::from(&args.command)];
-        self.workspace
-            .spawn(&self.launcher, dir.as_deref(), OsStr::new("sh"), &line, how)
-            .map_err(|error| ToolExecutionError::other(format!("could not run sh: {error}")))
-    }
-
-    /// Waits for `process` to end, at most `timeout`, keeping its output as
-    /// the cut says.
-    fn finish(
-        &self,
-        mut process: Process,
+    /// Starts the command in the workspace with separate output pipes and
+    /// waits at most `timeout`, keeping the output as the cut says.
+    fn run_blocking(
+        self,
+        args: ShellArgs,
         timeout: Option<Duration>,
     ) -> Result<(ShellRun, Option<OutputCut>), ToolExecutionError> {
+        let base = self.launcher.cwd.as_deref();
+        if self.confine
+            && let Some(dir) = &args.cwd
+        {
+            self.workspace.place(base, true, dir)?;
+        }
+        let joined = args.cwd.as_deref().map(|dir| {
+            self.workspace
+                .join(base.unwrap_or(Path::new("")), Path::new(dir))
+        });
+        let dir = joined.as_deref().or(base);
+        let line = [OsString::from("-c"), OsString::from(args.command)];
+        let how = Spawn::default();
+        let mut process = self
+            .workspace
+            .spawn(&self.launcher, dir, OsStr::new("sh"), &line, how)
+            .map_err(|error| ToolExecutionError::other(format!("could not run sh: {error}")))?;
+        drop(line);
         let mut kept = Kept {
-            spill: self.spill.clone(),
+            spill: self.spill,
             cut: self.cut,
-            live: self.live.clone(),
-            filter: self.filter.clone(),
+            live: self.live,
+            filter: self.filter,
             local: process.remote().is_none(),
             ..Kept::default()
         };
         let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
         let end = process
             .run(deadline, |line| {
-                kept.push(&line);
+                kept.push(line);
                 true
             })
             .map_err(|error| {
                 ToolExecutionError::other(format!("waiting for the command failed: {error}"))
             })?;
-        let silent = kept.written == 0;
+        let silent = !kept.written;
         let (mut output, cut) = kept.text();
+        if matches!(end, Ended::EndedJobs(_)) {
+            output.push_str(JOBS_ENDED);
+            output.push('\n');
+        }
         let status = match end {
-            Ended::Exited(status) => match status.code() {
+            Ended::Exited(status) | Ended::EndedJobs(status) => match status.code() {
                 Some(code) => {
                     output.push_str(&format!("{EXIT_PREFIX}{code}]"));
                     ExitStatus::Exited(code)
@@ -295,6 +282,13 @@ fn there(process: &Process) -> String {
         None => String::new(),
     }
 }
+
+/// The line before the status line when a job the command left in the
+/// background still held the call's output and was ended with it.
+pub(crate) const JOBS_ENDED: &str = "A job this command left in the background still held this \
+     call's output open, so it was ended with the call. To keep one running between calls, \
+     send its output elsewhere (`server > log 2>&1 &`); `setsid server > log 2>&1 &` keeps it \
+     running after rig too.";
 
 /// How the status line of a command that exited begins.
 const EXIT_PREFIX: &str = "[exit code ";
@@ -407,42 +401,32 @@ const FAILURES: [&str; 8] = [
 /// test runners, scripts and git print them. Warnings are not kept, so a
 /// flood of them never crowds out an error.
 fn matters(line: &str) -> Option<Failure> {
-    let start = line.len() - line.trim_start().len();
-    let rest = line.get(start..).unwrap_or_default();
-    if let Some(word) = ["error", "Error"]
-        .into_iter()
-        .find(|word| rest.starts_with(word))
-    {
-        return Some(Failure {
-            word,
-            span: start..start + word.len(),
-        });
+    let rest = line.trim_start();
+    let at = line.len() - rest.len();
+    for word in ["error", "Error"] {
+        if rest.starts_with(word) {
+            return Some(Failure { word, at });
+        }
     }
     FAILURES
         .into_iter()
-        .filter_map(|word| {
-            let at = line.find(word)?;
-            Some(Failure {
-                word,
-                span: at..at + word.len(),
-            })
-        })
-        .min_by_key(|failure| failure.span.start)
+        .filter_map(|word| line.find(word).map(|at| Failure { word, at }))
+        .min_by_key(|failure| failure.at)
 }
 
-/// A word that makes a line [`matter`](matters), and where it is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A word that makes a line [`matter`](matters), and where it starts.
+#[derive(Clone, Copy)]
 struct Failure {
     word: &'static str,
-    span: Range<usize>,
+    at: usize,
 }
 
 /// `line` without the terminal escape sequences in it, such as the colours
 /// a program prints even when its output is no terminal, or a link's or a
 /// window title's markup: the text between them stays.
-fn plain(line: &str) -> Cow<'_, str> {
+fn plain(line: String) -> String {
     if !line.contains('\x1b') {
-        return Cow::Borrowed(line);
+        return line;
     }
     let mut text = String::with_capacity(line.len());
     let mut chars = line.chars().peekable();
@@ -471,7 +455,7 @@ fn plain(line: &str) -> Cow<'_, str> {
             _ => {}
         }
     }
-    Cow::Owned(text)
+    text
 }
 
 /// A line of the output [`Kept`] holds whole, or cut short once the
@@ -479,10 +463,10 @@ fn plain(line: &str) -> Cow<'_, str> {
 struct Line {
     /// Its number, from 0.
     at: usize,
-    /// Its text, or the start of it kept, without its line end.
-    body: String,
-    /// What marks its cut, once it was cut short.
-    mark: String,
+    /// The displayed line, including any cut mark and the final newline.
+    text: String,
+    /// End of the original text, before the mark and newline.
+    kept: usize,
     /// Its length, without its line end.
     bytes: usize,
     /// The word that makes it [`matter`](matters), when the output may be
@@ -491,19 +475,13 @@ struct Line {
 }
 
 impl Line {
-    /// The line as kept, ending in `\n`.
-    fn text(&self) -> String {
-        format!("{}{}\n", self.body, self.mark)
-    }
-
-    /// The bytes of [`text`](Self::text).
     fn len(&self) -> usize {
-        self.body.len() + self.mark.len() + 1
+        self.text.len()
     }
 
     /// Whether it was cut short.
     fn long(&self) -> bool {
-        !self.mark.is_empty()
+        self.kept < self.bytes
     }
 
     /// Cuts the line at `chars` characters, marked, when it is longer: a
@@ -511,12 +489,13 @@ impl Line {
     /// is, with the command that shows it in the file `spill` (quoted for
     /// `sh`) that has the whole output, when there is one.
     fn shorten(&mut self, chars: usize, spill: Option<&str>) {
-        let span = self.matters.as_ref().map(|failure| failure.span.clone());
-        let cut = Excerpt::within(&self.body, self.bytes, span, chars);
+        let span = self.matters.map(|Failure { at, word }| at..at + word.len());
+        let (body, _) = self.text.split_at(self.kept);
+        let cut = Excerpt::within(body, self.bytes, span, chars);
         if !cut.is_cut() {
             return;
         }
-        let what = match &self.matters {
+        let what = match self.matters {
             Some(failure) => format!("`{}`", failure.word),
             None => String::new(),
         };
@@ -524,9 +503,31 @@ impl Line {
             path,
             line: self.at + 1,
         });
-        let (kept, mark) = (cut.kept().len(), cut.mark(&what, source));
-        self.body.truncate(kept);
-        self.mark = mark;
+        self.kept = cut.kept().len();
+        let mark = cut.mark(&what, source);
+        self.text.truncate(self.kept);
+        self.text.push_str(&mark);
+        self.text.push('\n');
+        self.text.shrink_to_fit();
+    }
+}
+
+impl OutputLimit {
+    fn fraction(self, divisor: usize) -> Self {
+        Self {
+            lines: self.lines / divisor,
+            bytes: self.bytes / divisor,
+        }
+    }
+
+    /// Spends room for a whole line, or leaves the budget unchanged.
+    fn reserve(&mut self, line: &Line) -> bool {
+        if self.lines == 0 || self.bytes < line.len() {
+            return false;
+        }
+        self.lines -= 1;
+        self.bytes -= line.len();
+        true
     }
 }
 
@@ -539,8 +540,8 @@ impl Line {
 /// the first cut on.
 #[derive(Default)]
 struct Kept {
-    /// Every byte received.
-    written: u64,
+    /// Whether any bytes arrived before filtering.
+    written: bool,
     /// How much is kept; `None` keeps everything.
     cut: Option<OutputLimit>,
     /// The start of each stream's line still being written: stdout's,
@@ -548,16 +549,13 @@ struct Kept {
     held: [String; 2],
     /// How many lines came.
     lines: usize,
-    /// The first lines, once the output was cut.
-    head: Vec<Line>,
-    /// The bytes of `head`.
-    head_bytes: usize,
-    /// The first lines that matter from the middle.
-    picked: Vec<Line>,
-    /// The bytes of `picked`.
-    picked_bytes: usize,
-    /// The last lines that matter from the middle once `picked` is full,
-    /// with the lines after them.
+    /// The displayed bytes of all kept lines.
+    bytes: usize,
+    /// Lines kept for good: the head, then the first errors and context.
+    fixed: Vec<Line>,
+    /// Room for more errors in `fixed`. None until the first cut.
+    room: Option<OutputLimit>,
+    /// The last errors and context once the first ones no longer fit.
     later: VecDeque<Line>,
     /// The bytes of `later`.
     later_bytes: usize,
@@ -567,17 +565,11 @@ struct Kept {
     context: usize,
     /// The last lines: all of them before the first cut.
     tail: VecDeque<Line>,
-    /// The bytes of `tail`.
-    tail_bytes: usize,
-    /// Whether some output was cut, and `head` is final.
-    cutting: bool,
     /// Where the whole output goes once some is cut.
     spill: Option<Spill>,
-    /// The file it goes to, from the first cut on, and its path.
-    spilled: Option<(PathBuf, File)>,
-    /// Why the whole output is not in a file, once making or writing it
-    /// failed.
-    unspilled: Option<String>,
+    /// The file it goes to, from the first cut on, and its path; or why
+    /// it is in none, once making or writing the file failed.
+    spilled: Option<Result<(PathBuf, File), ToolExecutionError>>,
     /// Where each line is reported as it comes.
     live: Option<Live>,
     /// What each line goes through first.
@@ -590,16 +582,19 @@ impl Kept {
     /// Takes `piece` of the output: a whole line goes in at once, one
     /// still being written waits for its end, so a line of one stream is
     /// never split by the other's.
-    fn push(&mut self, piece: &OutputLine) {
-        self.written += piece.text().len() as u64;
-        let held = match piece {
-            OutputLine::Out(_) => 0,
-            OutputLine::Err(_) => 1,
+    fn push(&mut self, piece: OutputLine) {
+        let [stdout, stderr] = &mut self.held;
+        let (line, bytes) = match piece {
+            OutputLine::Out(bytes) => (stdout, bytes),
+            OutputLine::Err(bytes) => (stderr, bytes),
         };
-        let Some(line) = self.held.get_mut(held) else {
-            return;
-        };
-        line.push_str(&piece.text());
+        self.written |= !bytes.is_empty();
+        if line.is_empty() {
+            *line = String::from_utf8(bytes)
+                .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        } else {
+            line.push_str(&String::from_utf8_lossy(&bytes));
+        }
         if line.ends_with('\n') || line.len() >= MAX_HELD {
             let line = std::mem::take(line);
             self.line(line);
@@ -609,10 +604,8 @@ impl Kept {
     /// Takes the lines both streams were still writing, once the output
     /// ended.
     fn flush(&mut self) {
-        for held in 0..self.held.len() {
-            if let Some(line) = self.held.get_mut(held).map(std::mem::take)
-                && !line.is_empty()
-            {
+        for line in std::mem::take(&mut self.held) {
+            if !line.is_empty() {
                 self.line(line);
             }
         }
@@ -622,10 +615,10 @@ impl Kept {
     /// ([`plain`]) and passed through the filter, reporting it live and
     /// spilling it, and cuts what no longer fits.
     fn line(&mut self, line: String) {
-        let line = plain(&line);
+        let line = plain(line);
         let mut line = match &self.filter {
             Some(filter) => filter.apply(&line),
-            None => line.into_owned(),
+            None => line,
         };
         if line.is_empty() {
             return;
@@ -636,68 +629,54 @@ impl Kept {
         if let Some(live) = &self.live {
             live.line(&line);
         }
-        if let Some((path, file)) = &mut self.spilled
+        if let Some(Ok((path, file))) = &mut self.spilled
             && let Err(error) = file.write_all(line.as_bytes())
         {
-            self.unspilled = Some(format!("writing {} failed: {error}", path.display()));
-            self.spilled = None;
+            let why = format!("writing {} failed: {error}", path.display());
+            self.spilled = Some(Err(ToolExecutionError::other(why).with_source(error)));
         }
+        // A filter or a long escape sequence may leave a tiny visible line
+        // backed by a large allocation. Only keep the displayed bytes.
+        line.shrink_to_fit();
         let body = line.strip_suffix('\n').unwrap_or(&line);
         let mut line = Line {
             at: self.lines,
             matters: self.cut.and_then(|_| matters(body)),
             bytes: body.trim_end_matches('\r').len(),
-            body: body.to_owned(),
-            mark: String::new(),
+            kept: body.len(),
+            text: line,
         };
-        let spill = self.spill_path();
-        if self.cutting {
+        let mut spill = self.spill_path();
+        if self.room.is_some() {
             line.shorten(MAX_LINE_CHARS, spill.as_deref());
         }
-        self.tail_bytes += line.len();
+        self.bytes += line.len();
         self.tail.push_back(line);
         self.lines += 1;
         let Some(limit) = self.cut else {
             return;
         };
-        if !self.cutting {
-            if self.tail.len() <= limit.lines && self.tail_bytes <= limit.bytes {
+        if self.room.is_none() {
+            if self.tail.len() <= limit.lines && self.bytes <= limit.bytes {
                 return;
             }
-            self.cutting = true;
             self.spill();
-            let spill = self.spill_path();
+            spill = self.spill_path();
             for line in &mut self.tail {
                 line.shorten(MAX_LINE_CHARS, spill.as_deref());
             }
-            self.tail_bytes = self.tail.iter().map(Line::len).sum();
-            while self.head.len() < limit.lines / 2
-                && let Some(line) = self.tail.pop_front()
-            {
-                if self.head_bytes + line.len() > limit.bytes / 2 {
-                    self.tail.push_front(line);
-                    break;
-                }
-                self.head_bytes += line.len();
-                self.tail_bytes -= line.len();
-                self.head.push(line);
+            self.bytes = self.tail.iter().map(Line::len).sum();
+            let mut head = limit.fraction(2);
+            while let Some(line) = self.tail.pop_front_if(|line| head.reserve(line)) {
+                self.fixed.push(line);
             }
+            self.room = Some(limit.fraction(8));
         }
-        // The last lines take what the first and the picked ones leave.
-        let spill = self.spill_path();
-        while self.tail.len()
-            > limit
-                .lines
-                .saturating_sub(self.head.len() + self.picked.len() + self.later.len())
-            || self.tail_bytes
-                > limit
-                    .bytes
-                    .saturating_sub(self.head_bytes + self.picked_bytes + self.later_bytes)
-        {
+        while self.kept_lines() > limit.lines || self.bytes > limit.bytes {
             let Some(mut line) = self.tail.pop_front() else {
                 break;
             };
-            self.tail_bytes -= line.len();
+            self.bytes -= line.len();
             if line.matters.is_some() {
                 self.context = CONTEXT + 1;
             }
@@ -709,24 +688,25 @@ impl Kept {
         }
     }
 
-    /// Keeps `line` from the middle: in `picked` while it has room, then
-    /// in `later`, which drops its oldest lines that matter, with the lines
-    /// after them, to make room for new ones.
+    fn kept_lines(&self) -> usize {
+        self.fixed.len() + self.later.len() + self.tail.len()
+    }
+
+    /// Keeps `line` from the middle for good while it fits, then in
+    /// `later`, which drops its oldest errors with their context.
     fn pick(&mut self, limit: OutputLimit, line: Line) {
-        let (lines, bytes) = (limit.lines / 8, limit.bytes / 8);
-        if self.later.is_empty()
-            && self.picked.len() < lines
-            && self.picked_bytes + line.len() <= bytes
-        {
-            self.picked_bytes += line.len();
-            self.picked.push(line);
+        self.bytes += line.len();
+        if self.later.is_empty() && self.room.as_mut().is_some_and(|room| room.reserve(&line)) {
+            self.fixed.push(line);
             return;
         }
         self.later_bytes += line.len();
         self.later.push_back(line);
-        while self.later.len() > lines || self.later_bytes > bytes {
+        let limit = limit.fraction(8);
+        while self.later.len() > limit.lines || self.later_bytes > limit.bytes {
             self.missed = true;
             while let Some(line) = self.later.pop_front() {
+                self.bytes -= line.len();
                 self.later_bytes -= line.len();
                 if self.later.front().is_none_or(|line| line.matters.is_some()) {
                     break;
@@ -743,21 +723,21 @@ impl Kept {
         };
         let spilled = spill.create("shell").and_then(|(path, mut file)| {
             (self.tail.iter())
-                .try_for_each(|line| file.write_all(line.text().as_bytes()))
+                .try_for_each(|line| file.write_all(line.text.as_bytes()))
                 .map(|()| (path, file))
         });
-        match spilled {
-            Ok(spilled) => self.spilled = Some(spilled),
-            Err(error) => self.unspilled = Some(format!("making its file failed: {error}")),
-        }
+        self.spilled = Some(spilled.map_err(|error| {
+            let why = format!("making its file failed: {error}");
+            ToolExecutionError::other(why).with_source(error)
+        }));
     }
 
     /// The file that has the whole output, quoted for `sh`, when a command
     /// run in `shell` would find it: it is written on this machine, so only
     /// when the commands run here too.
     fn spill_path(&self) -> Option<String> {
-        let (path, _) = self.spilled.as_ref().filter(|_| self.local)?;
-        shell_path(&path.to_string_lossy())
+        let (path, _) = self.spilled.as_ref()?.as_ref().ok()?;
+        shell_path(&path.to_string_lossy()).filter(|_| self.local)
     }
 
     /// The kept output: after a cut, a line saying how much was cut and
@@ -766,24 +746,19 @@ impl Kept {
     /// numbered as in that file; and that cut as a fact.
     fn text(mut self) -> (String, Option<OutputCut>) {
         self.flush();
-        let kept_lines = self.head.len() + self.picked.len() + self.later.len() + self.tail.len();
+        let kept_lines = self.kept_lines();
         let errors = match self.missed {
             true => "the first and last lines with errors or failures",
             false => "lines with errors or failures",
         };
         let cut = self.lines - kept_lines;
-        let kept: Vec<&Line> = (self.head.iter().chain(&self.picked))
-            .chain(&self.later)
-            .chain(&self.tail)
-            .collect();
-        let long: Vec<usize> = kept
-            .iter()
-            .filter(|line| line.long())
-            .map(|line| line.at)
-            .collect();
+        let kept = self.fixed.iter().chain(&self.later).chain(&self.tail);
+        let mut shortened = kept.clone().filter(|line| line.long());
+        let first_long = shortened.next();
+        let long = usize::from(first_long.is_some()) + shortened.count();
         let mut text = String::new();
         let mut fact = None;
-        if cut > 0 || !long.is_empty() {
+        if cut > 0 || long > 0 {
             let mut what = Vec::new();
             if cut > 0 {
                 what.push(format!(
@@ -791,27 +766,26 @@ impl Kept {
                     self.lines
                 ));
             }
-            if !long.is_empty() {
+            if long > 0 {
                 what.push(format!(
                     "{} long {} cut short",
-                    long.len(),
-                    if long.len() == 1 { "line" } else { "lines" }
+                    long,
+                    if long == 1 { "line" } else { "lines" }
                 ));
             }
             let what = what.join(", and ");
+            let mut spill = None;
             match &self.spilled {
-                Some((path, _)) => {
+                Some(Ok((path, _))) => {
                     // The first line cut, from 1, and how many follow it.
-                    let mut next = 0;
                     let (first, gap) = kept
-                        .iter()
-                        .find_map(|line| {
-                            let gap = (line.at > next).then(|| (next + 1, line.at - next));
-                            next = line.at + 1;
-                            gap
-                        })
-                        .unwrap_or((next + 1, cut));
-                    let read = match long.first() {
+                        .clone()
+                        .enumerate()
+                        .find(|(index, line)| line.at > *index)
+                        .map_or((kept_lines + 1, cut), |(index, line)| {
+                            (index + 1, line.at - index)
+                        });
+                    let read = match first_long.map(|line| line.at) {
                         Some(at) if cut == 0 => format!(
                             "with offset {} and limit 1 for the first long line, whose note says \
                              how to read on in it",
@@ -827,22 +801,18 @@ impl Kept {
                          than running the command again]\n",
                         path.display(),
                     ));
+                    spill = Some(path.to_string_lossy().into_owned());
                 }
-                None => match &self.unspilled {
-                    Some(why) => text.push_str(&format!(
-                        "[{what}; the whole output could not be kept, as {why}]\n"
-                    )),
-                    None => text.push_str(&format!("[{what}]\n")),
-                },
+                Some(Err(why)) => text.push_str(&format!(
+                    "[{what}; the whole output could not be kept, as {why}]\n"
+                )),
+                None => text.push_str(&format!("[{what}]\n")),
             }
             fact = Some(OutputCut {
                 kept: KeptEnd::Ends,
                 kept_lines,
                 total_lines: self.lines,
-                spill: self
-                    .spilled
-                    .as_ref()
-                    .map(|(path, _)| path.to_string_lossy().into_owned()),
+                spill,
             });
         }
         let mut next = 0;
@@ -855,7 +825,7 @@ impl Kept {
                     line.at
                 ));
             }
-            text.push_str(&line.text());
+            text.push_str(&line.text);
             next = line.at + 1;
         }
         (text, fact)

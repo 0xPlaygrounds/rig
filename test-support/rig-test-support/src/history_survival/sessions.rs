@@ -44,6 +44,8 @@ fn tool() -> ToolDefinition {
             "required": ["record"]
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 

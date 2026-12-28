@@ -6,12 +6,16 @@
 
 use serde_json::{Value, json};
 
+use super::super::tests::{
+    block, block_delta as delta, block_start as start, block_stop as stop, json_delta,
+    message_delta, message_start, text_block, text_delta, tool_block,
+};
 use super::Message;
 use crate::completion::{CompletionRequest, CompletionResponse};
-use crate::providers::anthropic::extension::AnthropicExt;
+use crate::providers::anthropic::extension::reply;
 use crate::providers::anthropic::streaming::MessagesDecoder;
 use crate::providers::anthropic::wire::{
-    ANTHROPIC, AnthropicConfig, Dialect, MINIMAX, MOONSHOT, Messages, XIAOMIMIMO, ZAI,
+    ANTHROPIC, AnthropicConfig, Dialect, MINIMAX, MOONSHOT, Messages, Quirks, XIAOMIMIMO, ZAI,
 };
 use crate::wire::document::rebuild;
 use crate::wire::{Mode, WireFrame};
@@ -23,29 +27,10 @@ fn frame(event: &Value) -> WireFrame {
 /// The document `events` rebuild.
 fn rebuilt(events: &[Value]) -> Value {
     rebuild(
-        &MessagesDecoder::default(),
+        &MessagesDecoder::new(Quirks::anthropic()),
         Message::default(),
         events.iter().map(frame),
     )
-}
-
-fn start(index: usize, block: Value) -> Value {
-    json!({"type": "content_block_start", "index": index, "content_block": block})
-}
-
-fn delta(index: usize, delta: Value) -> Value {
-    json!({"type": "content_block_delta", "index": index, "delta": delta})
-}
-
-fn stop(index: usize) -> Value {
-    json!({"type": "content_block_stop", "index": index})
-}
-
-fn message_start(model: &str, usage: Value) -> Value {
-    json!({"type": "message_start", "message": {
-        "id": "msg_1", "type": "message", "role": "assistant", "model": model,
-        "content": [], "stop_reason": null, "stop_sequence": null, "usage": usage
-    }})
 }
 
 /// A turn that thinks, answers with a citation and calls a tool, streamed.
@@ -54,7 +39,7 @@ fn thinking_text_and_call(model: &str) -> Vec<Value> {
         "type": "char_location", "cited_text": "Paris", "document_index": 0,
         "start_char_index": 0, "end_char_index": 5
     });
-    vec![
+    let mut events = vec![
         message_start(
             model,
             json!({"input_tokens": 20, "output_tokens": 1, "cache_creation_input_tokens": 0,
@@ -69,30 +54,27 @@ fn thinking_text_and_call(model: &str) -> Vec<Value> {
         delta(0, json!({"type": "thinking_delta", "thinking": "think."})),
         delta(0, json!({"type": "signature_delta", "signature": "sig"})),
         stop(0),
-        start(1, json!({"type": "text", "text": ""})),
-        delta(1, json!({"type": "text_delta", "text": "Paris"})),
-        delta(1, json!({"type": "citations_delta", "citation": citation})),
-        delta(1, json!({"type": "text_delta", "text": " it is."})),
-        stop(1),
-        start(
-            2,
-            json!({"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}),
-        ),
-        delta(2, json!({"type": "input_json_delta", "partial_json": ""})),
-        delta(
-            2,
-            json!({"type": "input_json_delta", "partial_json": "{\"q\": "}),
-        ),
-        delta(
-            2,
-            json!({"type": "input_json_delta", "partial_json": "\"x\"}"}),
-        ),
-        stop(2),
-        json!({"type": "message_delta",
-               "delta": {"stop_reason": "tool_use", "stop_sequence": null},
+    ];
+    events.extend(block(
+        1,
+        text_block(""),
+        &[
+            text_delta("Paris"),
+            json!({"type": "citations_delta", "citation": citation}),
+            text_delta(" it is."),
+        ],
+    ));
+    events.extend(block(
+        2,
+        tool_block("toolu_1", "lookup", json!({})),
+        &[json_delta(""), json_delta("{\"q\": "), json_delta("\"x\"}")],
+    ));
+    events.extend([
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null},
                "usage": {"output_tokens": 42}}),
         json!({"type": "message_stop"}),
-    ]
+    ]);
+    events
 }
 
 /// The unary body of the turn [`thinking_text_and_call`] streams.
@@ -176,46 +158,22 @@ fn server_tools() -> Vec<Value> {
         "type": "web_search_result_location", "url": "https://www.rust-lang.org",
         "title": "Rust", "encrypted_index": "idx", "cited_text": "Rust"
     });
-    vec![
-        message_start(
+    [
+        vec![message_start(
             "claude-opus-5-5",
             json!({"input_tokens": 5, "output_tokens": 1, "service_tier": "standard",
                    "cache_creation": {"ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 0}}),
-        ),
-        start(
-            0,
-            json!({"type": "fallback", "from": {"model": "claude-opus-5-5"},
-                   "to": {"model": "claude-opus-4-8"}}),
-        ),
-        stop(0),
-        start(
-            1,
-            json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}),
-        ),
-        delta(
-            1,
-            json!({"type": "input_json_delta", "partial_json": "{\"query\": \"rust\"}"}),
-        ),
-        stop(1),
-        start(
-            2,
-            json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [
-                {"type": "web_search_result", "url": "https://www.rust-lang.org",
-                 "title": "Rust", "encrypted_content": "enc"}
-            ]}),
-        ),
-        stop(2),
-        start(3, json!({"type": "text", "text": ""})),
-        delta(3, json!({"type": "citations_delta", "citation": location})),
-        delta(3, json!({"type": "text_delta", "text": "Rust."})),
-        stop(3),
-        json!({"type": "message_delta",
-               "delta": {"stop_reason": "end_turn", "stop_sequence": null, "stop_details": null,
-                         "container": {"id": "cont_1", "expires_at": "2026-10-06T00:00:00Z"}},
-               "usage": {"output_tokens": 9, "speed": "fast",
-                         "server_tool_use": {"web_search_requests": 1}}}),
-        json!({"type": "message_stop"}),
+        )],
+        block(0, json!({"type": "fallback", "from": {"model": "claude-opus-5-5"}, "to": {"model": "claude-opus-4-8"}}), &[]),
+        block(1, json!({"type": "server_tool_use", "id": "srvtoolu_1", "name": "web_search", "input": {}}), &[json_delta("{\"query\": \"rust\"}")]),
+        block(2, json!({"type": "web_search_tool_result", "tool_use_id": "srvtoolu_1", "content": [{"type": "web_search_result", "url": "https://www.rust-lang.org", "title": "Rust", "encrypted_content": "enc"}]}), &[]),
+        block(3, text_block(""), &[json!({"type": "citations_delta", "citation": location}), text_delta("Rust.")]),
+        vec![
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": null, "stop_details": null, "container": {"id": "cont_1", "expires_at": "2026-10-06T00:00:00Z"}}, "usage": {"output_tokens": 9, "speed": "fast", "server_tool_use": {"web_search_requests": 1}}}),
+            json!({"type": "message_stop"}),
+        ],
     ]
+    .concat()
 }
 
 fn server_tools_unary() -> Value {
@@ -244,49 +202,64 @@ fn server_tools_unary() -> Value {
 }
 
 /// Server-tool blocks and a `fallback` arrive whole and are kept, and every
-/// field `AnthropicExtras` reads is read the same from both replies.
+/// Anthropic reply key reads the same from both replies.
 #[test]
 fn server_tools_a_fallback_and_the_container_read_the_same_both_ways() {
     let wire = AnthropicConfig::new("sk-test").completion("claude-opus-5-5");
     assert_eq!(rebuilt(&server_tools()), server_tools_unary());
     let unary = server_tools_unary();
-    let extras = |mode, frames, raw| {
-        decoded(&wire, mode, frames, raw)
-            .extras::<AnthropicExt>()
-            .expect("an Anthropic reply")
-            .expect("the extras read")
-    };
-    let from_body = extras(
+    let from_body = decoded(
+        &wire,
         Mode::Unary,
         vec![WireFrame::Text(unary.to_string())],
         unary.clone(),
     );
-    let from_stream = extras(
+    let from_stream = decoded(
+        &wire,
         Mode::Streaming,
         server_tools().iter().map(frame).collect(),
         Value::Null,
     );
-    assert_eq!(from_stream, from_body);
+    let fields = |response: &CompletionResponse| {
+        let text = [
+            reply::STOP_REASON,
+            reply::STOP_SEQUENCE,
+            reply::SERVICE_TIER,
+            reply::INFERENCE_GEO,
+            reply::SPEED,
+            reply::FALLBACK_MODEL,
+        ]
+        .map(|key| response.extra(key).expect("the field reads"));
+        let typed = (
+            response
+                .extra(reply::STOP_DETAILS)
+                .expect("the field reads"),
+            response
+                .extra(reply::CACHE_CREATION)
+                .expect("the field reads"),
+            response
+                .extra(reply::SERVER_TOOL_USE)
+                .expect("the field reads"),
+            response.extra(reply::CONTAINER).expect("the field reads"),
+        );
+        (text, typed)
+    };
+    let (text, (_, cache_creation, server_tool_use, container)) = fields(&from_stream);
+    assert_eq!(fields(&from_stream), fields(&from_body));
+    let [stop_reason, _, _, _, speed, fallback_model] = text;
+    assert_eq!(fallback_model.as_deref(), Some("claude-opus-4-8"));
+    assert_eq!(speed.as_deref(), Some("fast"));
+    assert_eq!(stop_reason.as_deref(), Some("end_turn"));
     assert_eq!(
-        from_stream.fallback_model.as_deref(),
-        Some("claude-opus-4-8")
-    );
-    assert_eq!(from_stream.speed.as_deref(), Some("fast"));
-    assert_eq!(from_stream.stop_reason.as_deref(), Some("end_turn"));
-    assert_eq!(
-        from_stream.container.map(|container| container.id),
+        container.map(|container| container.id),
         Some("cont_1".to_owned())
     );
     assert_eq!(
-        from_stream
-            .server_tool_use
-            .map(|used| used.web_search_requests),
+        server_tool_use.map(|used| used.web_search_requests),
         Some(1)
     );
     assert_eq!(
-        from_stream
-            .cache_creation
-            .map(|cache| cache.ephemeral_5m_input_tokens),
+        cache_creation.map(|cache| cache.ephemeral_5m_input_tokens),
         Some(2)
     );
 }
@@ -303,8 +276,10 @@ fn the_terminal_usage_folds_over_the_start_usage() {
             json!({"input_tokens": 10, "output_tokens": 0, "cache_creation_input_tokens": 4,
                    "cache_read_input_tokens": 6, "cache_creation": split}),
         ),
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-               "usage": {"input_tokens": 0, "output_tokens": 3, "cache_read_input_tokens": null}}),
+        message_delta(
+            Some("end_turn"),
+            Some(json!({"input_tokens": 0, "output_tokens": 3, "cache_read_input_tokens": null})),
+        ),
     ]);
     assert_eq!(
         document["usage"],
@@ -318,32 +293,22 @@ fn the_terminal_usage_folds_over_the_start_usage() {
 /// a call cut short keeps its streamed input only when it parses.
 #[test]
 fn a_failed_or_cut_reply_keeps_the_message_so_far() {
-    let opened = [
+    let failed = [
         message_start("claude-sonnet-4-6", json!({"input_tokens": 3})),
-        start(0, json!({"type": "text", "text": ""})),
-        delta(0, json!({"type": "text_delta", "text": "Par"})),
+        start(0, text_block("")),
+        delta(0, text_delta("Par")),
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
     ];
-    let mut failed = opened.to_vec();
-    failed.push(json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}));
     let document = rebuilt(&failed);
-    assert_eq!(
-        document["content"],
-        json!([{"type": "text", "text": "Par"}])
-    );
+    assert_eq!(document["content"], json!([text_block("Par")]));
     assert_eq!(document["stop_reason"], Value::Null);
     assert!(document.get("error").is_none(), "{document}");
 
     let call = |input: &str| {
         rebuilt(&[
             message_start("claude-sonnet-4-6", json!({"input_tokens": 3})),
-            start(
-                0,
-                json!({"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}),
-            ),
-            delta(
-                0,
-                json!({"type": "input_json_delta", "partial_json": input}),
-            ),
+            start(0, tool_block("toolu_1", "lookup", json!({}))),
+            delta(0, json_delta(input)),
         ])
     };
     assert_eq!(
@@ -373,9 +338,8 @@ fn a_whole_message_frame_is_the_document() {
 fn a_gateway_without_block_starts_still_rebuilds_its_text() {
     let document = rebuilt(&[
         delta(0, json!({"type": "thinking_delta", "thinking": "hm"})),
-        delta(1, json!({"type": "text_delta", "text": "hi"})),
-        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
-               "usage": {"output_tokens": 1}}),
+        delta(1, text_delta("hi")),
+        message_delta(Some("end_turn"), Some(json!({"output_tokens": 1}))),
     ]);
     assert_eq!(
         document,
@@ -392,11 +356,36 @@ fn a_gateway_without_block_starts_still_rebuilds_its_text() {
 #[test]
 fn a_huge_block_index_sizes_nothing() {
     let huge = usize::MAX;
+    let document = rebuilt(
+        &[
+            vec![message_start(
+                "claude-x",
+                json!({"input_tokens": 1, "output_tokens": 1}),
+            )],
+            block(huge, text_block(""), &[text_delta("hi")]),
+        ]
+        .concat(),
+    );
+    assert_eq!(
+        document.pointer("/content"),
+        Some(&json!([{"type": "text", "text": "hi"}]))
+    );
+}
+
+/// A block left open when a whole `message` replaced the document starts
+/// again after a repeated envelope: its index never closed, so the start is
+/// the block's own, not a replay to skip with its deltas.
+#[test]
+fn a_block_restarted_after_a_whole_message_is_kept() {
+    let usage = json!({"input_tokens": 1, "output_tokens": 1});
     let document = rebuilt(&[
-        message_start("claude-x", json!({"input_tokens": 1, "output_tokens": 1})),
-        start(huge, json!({"type": "text", "text": ""})),
-        delta(huge, json!({"type": "text_delta", "text": "hi"})),
-        stop(huge),
+        message_start("claude-x", usage.clone()),
+        start(0, text_block("")),
+        json!({"type": "message", "role": "assistant", "content": []}),
+        message_start("claude-x", usage),
+        start(0, text_block("")),
+        delta(0, text_delta("hi")),
+        stop(0),
     ]);
     assert_eq!(
         document.pointer("/content"),

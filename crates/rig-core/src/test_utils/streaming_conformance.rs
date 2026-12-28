@@ -2,7 +2,7 @@
 //!
 //! Each scenario drives raw wire bytes (SSE or NDJSON) through a provider's
 //! complete streaming path, from decode through the writer's parts and
-//! [`CompletionStream`](crate::streaming::CompletionStream) to its response,
+//! [`Streamed<Completion>`](crate::streaming::Streamed) to its response,
 //! and asserts the streaming contract: an error is the stream's last item, a
 //! reply the provider did not end has no response, and every part the stream
 //! emits reaches the response exactly once. A per-provider
@@ -45,20 +45,14 @@ pub enum ConformanceError {
         /// Actionable observation explaining the failure.
         details: String,
     },
-}
-
-impl ConformanceError {
-    fn contract(
-        scenario: &'static str,
-        provider: &'static str,
-        details: impl Into<String>,
-    ) -> Self {
-        Self::Contract {
-            scenario,
-            provider,
-            details: details.into(),
-        }
-    }
+    /// The suite's capability manifest and what it does disagree.
+    #[error("{scenario} {details}")]
+    Manifest {
+        /// The scenario, or the capability name nothing declares.
+        scenario: String,
+        /// How they disagree.
+        details: &'static str,
+    },
 }
 
 /// What a capability-gated scenario did: ran its assertions, or skipped
@@ -124,7 +118,7 @@ impl SuiteCapabilities {
     /// error so a typo in a suite's `manifest:` list fails loudly rather
     /// than silently asserting an empty flag; the macro-expanded test
     /// asserts on it.
-    pub fn from_names(names: &[&str]) -> Result<Self, String> {
+    pub fn from_names(names: &[&str]) -> Result<Self, ConformanceError> {
         let mut caps = Self::default();
         for name in names {
             match *name {
@@ -138,9 +132,10 @@ impl SuiteCapabilities {
                 "refusal" => caps.refusal = true,
                 "interleaved_reasoning" => caps.interleaved_reasoning = true,
                 other => {
-                    return Err(format!(
-                        "unknown capability name in suite manifest: {other}"
-                    ));
+                    return Err(ConformanceError::Manifest {
+                        scenario: other.to_owned(),
+                        details: "is no capability a suite manifest can name",
+                    });
                 }
             }
         }
@@ -177,6 +172,7 @@ pub const WIRE_FAMILIES: &[&str] = &[
     "gemini_rest",
     "gemini_interactions",
     "gemini_grpc",
+    "vertexai",
     "xai",
     "copilot",
     "bedrock",
@@ -194,37 +190,31 @@ pub fn check_gated_outcome(
     scenario: &'static str,
     capability: bool,
     outcome: Result<ScenarioOutcome, ConformanceError>,
-) -> Result<(), String> {
-    match outcome {
-        Err(error) => Err(format!("{scenario} failed: {error}")),
-        Ok(ScenarioOutcome::Ran) => {
-            if capability {
-                Ok(())
-            } else {
-                Err(format!(
-                    "{scenario} ran but the suite disclaims the capability; set the flag to true"
-                ))
-            }
+) -> Result<(), ConformanceError> {
+    let details = match (outcome?, capability) {
+        (ScenarioOutcome::Ran, true) => return Ok(()),
+        (ScenarioOutcome::Ran, false) => {
+            "ran but the suite disclaims the capability; set the flag to true"
         }
-        Ok(ScenarioOutcome::Skipped { reason, .. }) => {
-            if capability {
-                Err(format!(
-                    "{scenario} skipped ({reason}) but the suite declares the capability; \
-                     a declared capability's scenario must run"
-                ))
-            } else {
-                eprintln!("skipped {scenario}: {reason}");
-                Ok(())
+        (ScenarioOutcome::Skipped { reason, .. }, declared) => {
+            eprintln!("skipped {scenario}: {reason}");
+            if !declared {
+                return Ok(());
             }
+            "skipped but the suite declares the capability; a declared capability's scenario must run"
         }
-    }
+    };
+    Err(ConformanceError::Manifest {
+        scenario: scenario.to_owned(),
+        details,
+    })
 }
 
 /// Enforce an always-runnable scenario's result.
 pub fn check_ungated_outcome(
     scenario: &'static str,
     result: Result<(), ConformanceError>,
-) -> Result<(), String> {
+) -> Result<(), ConformanceError> {
     // A run always declares its capability.
     check_gated_outcome(scenario, true, result.map(|()| ScenarioOutcome::Ran))
 }
@@ -281,18 +271,16 @@ pub fn event_frame<T: Send + Sync + 'static>(event: T) -> WireInput {
     WireInput::Event(std::sync::Arc::new(event))
 }
 
-/// The wire frames a driver feeds into the provider's pipeline. An `Err`
-/// chunk models a mid-stream transport failure.
-pub type WireChunks = Vec<http_client::Result<WireInput>>;
-
 /// Build the chunk list for an all-delivered frame sequence.
-pub fn ok_chunks(frames: impl IntoIterator<Item = impl Into<WireInput>>) -> WireChunks {
+pub fn ok_chunks(
+    frames: impl IntoIterator<Item = impl Into<WireInput>>,
+) -> Vec<Result<WireInput, http_client::Error>> {
     frames.into_iter().map(|frame| Ok(frame.into())).collect()
 }
 
 /// A scripted mid-stream transport failure chunk: the connection dropped,
 /// so there is no reply and no status.
-pub fn transport_error_chunk() -> http_client::Result<WireInput> {
+pub fn transport_error_chunk() -> Result<WireInput, http_client::Error> {
     Err(http_client::Error::transient(std::io::Error::new(
         std::io::ErrorKind::ConnectionReset,
         "connection reset",
@@ -520,10 +508,6 @@ impl DrainedStream {
     }
 }
 
-type DriveFn = Box<
-    dyn Fn(WireChunks) -> BoxFuture<'static, Result<DrainedStream, ProviderError>> + Send + Sync,
->;
-
 /// One provider's full streaming pipeline over scripted wire chunks.
 ///
 /// The closure builds a fresh provider client over a scripted HTTP double
@@ -532,14 +516,22 @@ type DriveFn = Box<
 pub struct WireDriver {
     /// Stable descriptor name of the provider under test.
     pub provider: &'static str,
-    drive: DriveFn,
+    drive: Box<
+        dyn Fn(
+                Vec<Result<WireInput, http_client::Error>>,
+            ) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
+            + Send
+            + Sync,
+    >,
 }
 
 impl WireDriver {
     /// Wrap a provider pipeline closure.
     pub fn new(
         provider: &'static str,
-        drive: impl Fn(WireChunks) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
+        drive: impl Fn(
+            Vec<Result<WireInput, http_client::Error>>,
+        ) -> BoxFuture<'static, Result<DrainedStream, ProviderError>>
         + Send
         + Sync
         + 'static,
@@ -551,7 +543,11 @@ impl WireDriver {
     }
 
     /// Run the provider's full pipeline over `chunks` and drain it.
-    pub async fn drive(&self, chunks: WireChunks) -> Result<DrainedStream, ProviderError> {
+    /// An `Err` chunk models a mid-stream transport failure.
+    pub async fn drive(
+        &self,
+        chunks: Vec<Result<WireInput, http_client::Error>>,
+    ) -> Result<DrainedStream, ProviderError> {
         (self.drive)(chunks).await
     }
 }
@@ -579,18 +575,16 @@ pub struct InterleavedReasoningFixture {
     pub second_reasoning: &'static str,
 }
 
-type BufferedDriveFn = Box<
-    dyn Fn(String) -> BoxFuture<'static, Result<Vec<AssistantContent>, ProviderError>>
-        + Send
-        + Sync,
->;
-
 /// A buffered-body pipeline (the ChatGPT backend shape): the full SSE body is
 /// re-parsed after the fact and merged with the terminal response body.
 pub struct BufferedBodyDriver {
     /// Stable descriptor name of the provider under test.
     pub provider: &'static str,
-    drive: BufferedDriveFn,
+    drive: Box<
+        dyn Fn(String) -> BoxFuture<'static, Result<Vec<AssistantContent>, ProviderError>>
+            + Send
+            + Sync,
+    >,
 }
 
 impl BufferedBodyDriver {
@@ -707,7 +701,11 @@ impl Checks {
 
     /// This scenario's contract violation, for the `ok_or_else` shape.
     fn fail(&self, details: impl Into<String>) -> ConformanceError {
-        ConformanceError::contract(self.name, self.provider, details)
+        ConformanceError::Contract {
+            scenario: self.name,
+            provider: self.provider,
+            details: details.into(),
+        }
     }
 
     /// Require a contract to hold. `details` names the violation and is
@@ -1392,7 +1390,7 @@ pub mod fixtures {
     /// Drain a full normalized stream into everything the consumer observed.
     /// Public so provider-crate conformance suites (the typed-event wires)
     /// can reuse it in their drivers.
-    pub async fn drain(mut stream: crate::streaming::CompletionStream) -> DrainedStream {
+    pub async fn drain(mut stream: crate::streaming::Streamed<Completion>) -> DrainedStream {
         let mut items = Vec::new();
         while let Some(item) = stream.next().await {
             items.push(item.map_err(|error| ErrorReport::from(&error)));
@@ -1415,14 +1413,17 @@ pub mod fixtures {
     /// Lower fixture frames onto the byte transport a `SequencedStreamingHttpClient`
     /// replays. Only byte frames are valid here — an event frame in a
     /// byte-driver fixture is a fixture authoring error.
-    fn byte_chunks(chunks: WireChunks) -> Result<Vec<http_client::Result<Bytes>>, ProviderError> {
+    fn byte_chunks(
+        chunks: Vec<Result<WireInput, http_client::Error>>,
+    ) -> Result<Vec<Result<Bytes, http_client::Error>>, ProviderError> {
         chunks
             .into_iter()
             .map(|chunk| match chunk {
                 Ok(WireInput::Bytes(bytes)) => Ok(Ok(bytes)),
-                Ok(WireInput::Event(_)) => Err(ProviderError::Provider(
-                    "typed-event frame fed to a byte-transport driver".to_string(),
-                )),
+                Ok(WireInput::Event(_)) => Err(crate::test_utils::MockError::provider(
+                    "typed-event frame fed to a byte-transport driver",
+                )
+                .into()),
                 Err(error) => Ok(Err(error)),
             })
             .collect()
@@ -1632,10 +1633,36 @@ pub mod fixtures {
             }))
         }
 
-        fn tool_call_done() -> WireInput {
+        fn tool_call_added(name: &str) -> WireInput {
+            sse(&json!({
+                "type": "response.output_item.added",
+                "output_index": 0,
+                "sequence_number": 1,
+                "item": {
+                    "type": "function_call",
+                    "id": "fc_1",
+                    "arguments": "",
+                    "call_id": "call_1",
+                    "name": name,
+                    "status": "in_progress",
+                },
+            }))
+        }
+
+        fn tool_arguments_delta(sequence_number: u64, delta: &str) -> WireInput {
+            sse(&json!({
+                "type": "response.function_call_arguments.delta",
+                "item_id": "fc_1",
+                "output_index": 0,
+                "sequence_number": sequence_number,
+                "delta": delta,
+            }))
+        }
+
+        fn tool_call_done(output_index: u64) -> WireInput {
             sse(&json!({
                 "type": "response.output_item.done",
-                "output_index": 0,
+                "output_index": output_index,
                 "sequence_number": 2,
                 "item": {
                     "type": "function_call",
@@ -1656,33 +1683,9 @@ pub mod fixtures {
         /// ends with a genuine `response.incomplete` terminal.
         pub fn incomplete_mid_tool_call_frames() -> Vec<WireInput> {
             vec![
-                sse(&json!({
-                    "type": "response.output_item.added",
-                    "output_index": 0,
-                    "sequence_number": 1,
-                    "item": {
-                        "type": "function_call",
-                        "id": "fc_1",
-                        "arguments": "",
-                        "call_id": "call_1",
-                        "name": "add",
-                        "status": "in_progress",
-                    },
-                })),
-                sse(&json!({
-                    "type": "response.function_call_arguments.delta",
-                    "item_id": "fc_1",
-                    "output_index": 0,
-                    "sequence_number": 2,
-                    "delta": "{\"x",
-                })),
-                sse(&json!({
-                    "type": "response.function_call_arguments.delta",
-                    "item_id": "fc_1",
-                    "output_index": 0,
-                    "sequence_number": 3,
-                    "delta": "\":48151",
-                })),
+                tool_call_added("add"),
+                tool_arguments_delta(2, "{\"x"),
+                tool_arguments_delta(3, "\":48151"),
                 sse(&json!({
                     "type": "response.function_call_arguments.done",
                     "item_id": "fc_1",
@@ -1758,29 +1761,11 @@ pub mod fixtures {
                 driver: driver(),
                 text_frames: vec![text_delta("hi")],
                 expected_texts: vec!["hi"],
-                tool_call_frames: vec![tool_call_done()],
+                tool_call_frames: vec![tool_call_done(0)],
                 expected_tool_name: "get_weather",
                 partial_tool_call_frames: Some(vec![
-                    sse(&json!({
-                        "type": "response.output_item.added",
-                        "output_index": 0,
-                        "sequence_number": 1,
-                        "item": {
-                            "type": "function_call",
-                            "id": "fc_1",
-                            "arguments": "",
-                            "call_id": "call_1",
-                            "name": "get_weather",
-                            "status": "in_progress",
-                        },
-                    })),
-                    sse(&json!({
-                        "type": "response.function_call_arguments.delta",
-                        "item_id": "fc_1",
-                        "output_index": 0,
-                        "sequence_number": 2,
-                        "delta": "{\"cit",
-                    })),
+                    tool_call_added("get_weather"),
+                    tool_arguments_delta(2, "{\"cit"),
                 ]),
                 terminal_frames: vec![terminal(Some(&usage_json()), &json!([]))],
                 expected_usage_total: 15,
@@ -1950,19 +1935,7 @@ pub mod fixtures {
                     "delta": "full ",
                 })),
                 // The call is the reply's next output item.
-                sse(&json!({
-                    "type": "response.output_item.done",
-                    "output_index": 1,
-                    "sequence_number": 2,
-                    "item": {
-                        "type": "function_call",
-                        "id": "fc_1",
-                        "arguments": "{\"city\":\"Tokyo\"}",
-                        "call_id": "call_1",
-                        "name": "get_weather",
-                        "status": "completed",
-                    },
-                })),
+                tool_call_done(1),
                 reasoning_done_item(
                     "rs_2",
                     &json!([]),
@@ -1982,7 +1955,8 @@ pub mod fixtures {
         fn driver() -> WireDriver {
             byte_driver("gemini", |transport| {
                 crate::driver::Model::new(
-                    crate::providers::gemini::GeminiConfig::new("test-key").completion(
+                    crate::providers::gemini::completion::GenerateContent::new(
+                        crate::providers::gemini::GeminiConfig::new("test-key"),
                         crate::providers::gemini::completion::GEMINI_2_5_PRO_PREVIEW_06_05,
                     ),
                     transport,
@@ -2115,8 +2089,10 @@ pub mod fixtures {
         fn driver() -> WireDriver {
             byte_driver("gemini", |transport| {
                 crate::driver::Model::new(
-                    crate::providers::gemini::GeminiConfig::new("test-key")
-                        .interactions("gemini-2.5-pro"),
+                    crate::providers::gemini::interactions_api::Interactions::new(
+                        crate::providers::gemini::GeminiConfig::new("test-key"),
+                        "gemini-2.5-pro",
+                    ),
                     transport,
                 )
             })
@@ -2260,6 +2236,27 @@ pub mod fixtures {
             }))
         }
 
+        fn tool_start() -> WireInput {
+            sse(&json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": {
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "get_weather",
+                    "input": {},
+                },
+            }))
+        }
+
+        fn tool_delta(partial_json: &str) -> WireInput {
+            sse(&json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": {"type": "input_json_delta", "partial_json": partial_json},
+            }))
+        }
+
         /// The Anthropic fixture.
         pub fn fixture() -> ProviderWireFixture {
             ProviderWireFixture {
@@ -2279,43 +2276,14 @@ pub mod fixtures {
                 ],
                 expected_texts: vec!["hi"],
                 tool_call_frames: vec![
-                    sse(&json!({
-                        "type": "content_block_start",
-                        "index": 0,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": "toolu_1",
-                            "name": "get_weather",
-                            "input": {},
-                        },
-                    })),
-                    sse(&json!({
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "input_json_delta", "partial_json": "{\"city\":\"Tokyo\"}"},
-                    })),
+                    tool_start(),
+                    tool_delta("{\"city\":\"Tokyo\"}"),
                     // `content_block_stop` completes the call; the stream
                     // terminal (`message_delta`) is deliberately absent.
                     sse(&json!({"type": "content_block_stop", "index": 0})),
                 ],
                 expected_tool_name: "get_weather",
-                partial_tool_call_frames: Some(vec![
-                    sse(&json!({
-                        "type": "content_block_start",
-                        "index": 0,
-                        "content_block": {
-                            "type": "tool_use",
-                            "id": "toolu_1",
-                            "name": "get_weather",
-                            "input": {},
-                        },
-                    })),
-                    sse(&json!({
-                        "type": "content_block_delta",
-                        "index": 0,
-                        "delta": {"type": "input_json_delta", "partial_json": "{\"cit"},
-                    })),
-                ]),
+                partial_tool_call_frames: Some(vec![tool_start(), tool_delta("{\"cit")]),
                 terminal_frames: vec![sse(&json!({
                     "type": "message_delta",
                     "delta": {"stop_reason": "end_turn", "stop_sequence": null},

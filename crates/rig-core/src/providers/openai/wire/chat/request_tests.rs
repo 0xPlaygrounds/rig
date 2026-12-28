@@ -180,11 +180,9 @@ fn user_parts_take_their_wire_shapes() {
 #[test]
 fn the_output_cap_is_spelled_for_the_model() {
     let request = |model: &str, max_tokens: Option<u64>, params: Option<Value>| {
-        let mut request = CompletionRequest::new("Hello")
-            .model(model.to_owned())
-            .max_tokens(max_tokens);
+        let mut request = CompletionRequest::new("Hello").max_tokens(max_tokens);
         request.additional_params = params;
-        body(request)
+        body_on(&OpenAIConfig::new("key").chat(model), request)
     };
     let legacy = request("gpt-4o-mini", Some(4096), None);
     assert_eq!(legacy["max_tokens"], 4096);
@@ -279,7 +277,7 @@ fn the_response_format_waits_for_a_tool_result() {
             content: vec![result("call_1", vec![ToolResultContent::text("fire")])],
         },
     ]);
-    later.output_schema = Some(schema);
+    later.output_schema = Some(schema.into());
     let later = body(later);
     assert_eq!(
         later["response_format"]["json_schema"]["name"],

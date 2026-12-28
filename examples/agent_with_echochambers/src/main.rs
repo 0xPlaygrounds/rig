@@ -1,8 +1,9 @@
 use anyhow::Result;
-use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue};
+use reqwest::StatusCode;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, InvalidHeaderValue};
 use rig::prelude::*;
 use rig::{
-    integrations::cli_chatbot::ChatBotBuilder,
+    integrations::cli_chatbot::ChatBot,
     providers::openai::{self, OpenAI},
     tool::Tool,
 };
@@ -12,8 +13,14 @@ use std::env;
 
 // Common error types
 #[derive(Debug, thiserror::Error)]
-#[error("EchoChambers API error: {0}")]
-struct EchoChamberError(String);
+enum EchoChamberError {
+    #[error("EchoChambers API error: {0}")]
+    Http(#[from] reqwest::Error),
+    #[error("EchoChambers API error: {0}")]
+    Key(#[from] InvalidHeaderValue),
+    #[error("EchoChambers API error: {status}: {body}")]
+    Status { status: StatusCode, body: String },
+}
 
 // Common types for API requests
 #[derive(Deserialize, Serialize)]
@@ -92,10 +99,7 @@ impl Tool for SendMessage {
         let client = reqwest::Client::new();
         let mut headers = HeaderMap::new();
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        headers.insert(
-            "x-api-key",
-            HeaderValue::from_str(&self.api_key).map_err(|e| EchoChamberError(e.to_string()))?,
-        );
+        headers.insert("x-api-key", HeaderValue::from_str(&self.api_key)?);
 
         // Format content with quotes as shown in the JavaScript example
         let content = format!("\"{}\"", args.content);
@@ -113,21 +117,15 @@ impl Tool for SendMessage {
                 }
             }))
             .send()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
+            .await?;
 
         if !response.status().is_success() {
-            let error_text = response
-                .text()
-                .await
-                .map_err(|e| EchoChamberError(e.to_string()))?;
-            return Err(EchoChamberError(format!("API error: {error_text}")));
+            let status = response.status();
+            let body = response.text().await?;
+            return Err(EchoChamberError::Status { status, body });
         }
 
-        let data = response
-            .json()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
+        let data = response.json().await?;
         Ok(data)
     }
 }
@@ -171,15 +169,8 @@ impl Tool for GetHistory {
         if let Some(limit) = args.limit {
             url = format!("{url}?limit={limit}");
         }
-        let response = client
-            .get(&url)
-            .send()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
-        let data = response
-            .json()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
+        let response = client.get(&url).send().await?;
+        let data = response.json().await?;
         Ok(data)
     }
 }
@@ -222,12 +213,8 @@ impl Tool for GetRoomMetrics {
                 args.room_id
             ))
             .send()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
-        let data = response
-            .json()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
+            .await?;
+        let data = response.json().await?;
         Ok(data)
     }
 }
@@ -266,12 +253,8 @@ impl Tool for GetAgentMetrics {
                 args.room_id
             ))
             .send()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
-        let data = response
-            .json()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
+            .await?;
+        let data = response.json().await?;
         Ok(data)
     }
 }
@@ -310,12 +293,8 @@ impl Tool for GetMetricsHistory {
                 args.room_id
             ))
             .send()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
-        let data = response
-            .json()
-            .await
-            .map_err(|e| EchoChamberError(e.to_string()))?;
+            .await?;
+        let data = response.json().await?;
         Ok(data)
     }
 }
@@ -378,10 +357,7 @@ async fn main() -> Result<(), anyhow::Error> {
         .build();
 
     // Build a CLI chatbot from the agent, with multi-turn enabled
-    let chatbot = ChatBotBuilder::new()
-        .agent(echochambers_agent)
-        .max_turns(10)
-        .build();
+    let chatbot = ChatBot::new(echochambers_agent).max_turns(10);
 
     // Run the agent
     chatbot.run().await?;

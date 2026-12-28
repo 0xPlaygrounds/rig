@@ -21,7 +21,6 @@
 //! its Fastembed features is enabled.
 
 use std::sync::Arc;
-use std::{error::Error as StdError, fmt};
 
 pub use fastembed::EmbeddingModel as FastembedModel;
 #[cfg(feature = "hf-hub")]
@@ -34,31 +33,15 @@ use rig_core::operation::Embedding;
 use rig_core::wire::Capabilities;
 
 /// Errors raised while resolving or initializing a Fastembed model.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum FastembedError {
     /// `fastembed` has no metadata for the requested model.
+    #[error("Failed to resolve FastEmbed model metadata for {0:?}")]
     UnknownModel(FastembedModel),
     /// The model failed to load, download, or initialize.
-    Initialization(String),
+    #[error("Failed to initialize FastEmbed model: {0}")]
+    Initialization(#[source] Arc<fastembed::Error>),
 }
-
-impl fmt::Display for FastembedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            FastembedError::UnknownModel(model) => {
-                write!(
-                    f,
-                    "Failed to resolve FastEmbed model metadata for {model:?}"
-                )
-            }
-            FastembedError::Initialization(message) => {
-                write!(f, "Failed to initialize FastEmbed model: {message}")
-            }
-        }
-    }
-}
-
-impl StdError for FastembedError {}
 
 /// The local embedding wire of `model` at `ndims` dimensions, named
 /// `fastembed` and addressing the model by its `fastembed` name. `None`
@@ -98,7 +81,7 @@ impl Fastembed {
         let embedder = TextEmbedding::try_new(
             InitOptions::new(model.to_owned()).with_show_download_progress(true),
         )
-        .map_err(|err| FastembedError::Initialization(err.to_string()))?;
+        .map_err(|err| FastembedError::Initialization(Arc::new(err)))?;
         Ok(Self {
             embedder: Arc::new(embedder),
         })
@@ -125,7 +108,7 @@ impl Fastembed {
             user_defined_model,
             InitOptionsUserDefined::default(),
         )
-        .map_err(|err| FastembedError::Initialization(err.to_string()))?;
+        .map_err(|err| FastembedError::Initialization(Arc::new(err)))?;
         Ok(Self {
             embedder: Arc::new(embedder),
         })
@@ -137,23 +120,20 @@ impl Transport<Local<Embedding>> for Fastembed {
         let embedder = Arc::clone(&self.embedder);
         Opening::new(async move {
             let embedded = embedder
-                .embed(texts.iter().map(String::as_str).collect(), None)
+                .embed(texts, None)
                 .map(|vectors| {
-                    let embeddings = texts
-                        .into_iter()
-                        .zip(vectors)
-                        .map(|(document, vector)| embeddings::Embedding {
-                            document,
-                            vec: vector.into_iter().map(f64::from).collect(),
-                        })
-                        .collect();
-                    embeddings::EmbeddingResponse::new(embeddings)
+                    embeddings::EmbeddingResponse::from_vectors(
+                        vectors
+                            .into_iter()
+                            .map(|vector| vector.into_iter().map(f64::from).collect()),
+                    )
                 })
-                .map_err(|err| ProviderError::Provider(err.to_string()));
+                .map_err(|err| {
+                    let cause: Box<dyn std::error::Error + Send + Sync> = err.into();
+                    ProviderError::Provider(cause.into())
+                });
             // A failed embed fails the reply, as a transport failure does.
-            Ok(Opened::new(futures::stream::iter(
-                [embedded.map(Step::End)],
-            )))
+            Ok(Opened::once(embedded.map(Step::End)))
         })
     }
 }

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
-use super::shapes::{self, DISCRIMINATORS, Exchange, Fact, Facts, Fixture, facts};
+use super::shapes::{self, DISCRIMINATORS, Exchange, Fact, Fixture, facts};
 
 const CASSETTES: &str = "crates/rig-cassette/fixtures/cassettes";
 /// The index, relative to the workspace root.
@@ -42,9 +42,6 @@ const UNRECORDED: &str = "\
 # Recordings whose request body the proxy recorder dropped, each with the
 # fixture hash it was indexed at and the facts its snapshot then showed.
 ";
-
-/// Where a fact is sent or recorded: a provider, an encoder and the fact.
-pub(crate) type Cell = (String, String, Fact);
 
 /// One index entry: a fact and the interaction that recorded it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -81,9 +78,9 @@ pub(crate) struct Observed {
     /// The fixture's length in bytes.
     pub(crate) size: usize,
     /// The recorded request's facts; `None` when the body was not recorded.
-    pub(crate) recorded: Option<Facts>,
+    pub(crate) recorded: Option<BTreeSet<Fact>>,
     /// The facts of the request Rig sends.
-    pub(crate) sent: Facts,
+    pub(crate) sent: BTreeSet<Fact>,
 }
 
 /// A fact Rig sends with no live recording, and the smallest cassette
@@ -132,6 +129,15 @@ pub(crate) fn run(root: &Path, args: &[String]) -> Result<(), String> {
         })
         .collect();
     let text = render(&index);
+    // The index copies request lines out of fixtures, so it is scanned as they are.
+    let hits = super::scan::scan(&text, &super::scan::exported_secrets());
+    if let Some(hit) = hits.first() {
+        return Err(format!(
+            "the index would hold {} hit(s) of the fixture scan, the first a {}; it is not written",
+            hits.len(),
+            hit.kind
+        ));
+    }
     if check {
         if committed.as_ref() != Some(&index) {
             failures.push(format!(
@@ -348,9 +354,9 @@ pub(crate) fn apply(view: &mut Value, change: &Change) -> Result<(), String> {
 
 /// The facts of a body in its snapshot form, as
 /// [`shapes::request_facts`] reads the recorded one.
-pub(crate) fn view_facts(view: &Value) -> Facts {
+pub(crate) fn view_facts(view: &Value) -> BTreeSet<Fact> {
     let root = |object: String| {
-        Facts::from([Fact {
+        BTreeSet::from([Fact {
             path: "$".to_owned(),
             object,
         }])
@@ -383,18 +389,18 @@ pub(crate) fn view_facts(view: &Value) -> Facts {
 /// `committed` contributes only its pins: a bodyless recording keeps the
 /// facts it was indexed with while its fixture is unchanged.
 pub(crate) fn build(observed: &[Observed], committed: &Index) -> (Index, Vec<Missing>) {
-    let mut old_pins: BTreeMap<&str, (&str, Facts)> = BTreeMap::new();
+    let mut old_pins: BTreeMap<&str, (&str, BTreeSet<Fact>)> = BTreeMap::new();
     for pin in &committed.unrecorded {
         old_pins
             .entry(pin.recording.as_str())
-            .or_insert_with(|| (pin.fixture.as_str(), Facts::new()))
+            .or_insert_with(|| (pin.fixture.as_str(), BTreeSet::new()))
             .1
             .insert(pin.fact.clone());
     }
     let mut pins = Vec::new();
     // Per cell: the recordings that hold it, with those whose request Rig
     // still sends with the fact first.
-    let mut live: BTreeMap<Cell, BTreeSet<(bool, &str)>> = BTreeMap::new();
+    let mut live: BTreeMap<(String, String, Fact), BTreeSet<(bool, &str)>> = BTreeMap::new();
     for item in observed {
         let recorded = match &item.recorded {
             Some(recorded) => recorded.clone(),
@@ -419,7 +425,7 @@ pub(crate) fn build(observed: &[Observed], committed: &Index) -> (Index, Vec<Mis
         }
     }
     // Per cell Rig sends: the smallest fixture that sends it.
-    let mut sent: BTreeMap<Cell, (usize, &str)> = BTreeMap::new();
+    let mut sent: BTreeMap<(String, String, Fact), (usize, &str)> = BTreeMap::new();
     for item in observed {
         for fact in &item.sent {
             let candidate = (item.size, item.recording.as_str());
@@ -485,81 +491,70 @@ pub(crate) fn render(index: &Index) -> String {
     out
 }
 
+/// `text` as a TOML basic string, which may hold no raw control character.
 fn quote(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '\\' | '"' => write!(out, "\\{c}"),
+            c if c.is_control() => write!(out, "\\u{:04X}", u32::from(c)),
+            c => write!(out, "{c}"),
+        }
+        .ok();
+    }
+    out.push('"');
+    out
 }
 
 /// Parse an index written by [`render`].
 pub(crate) fn parse(text: &str) -> Result<Index, String> {
-    let mut index = Index::default();
-    let mut section = None;
-    for (number, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line == "]" {
-            continue;
-        }
-        if let Some(name) = line.strip_suffix(" = [") {
-            section = Some(name.to_owned());
-            continue;
-        }
-        let at = |reason: &str| format!("{INDEX} line {}: {reason}: {line}", number + 1);
-        let fields = inline_table(line).ok_or_else(|| at("not an inline table"))?;
-        let field = |name: &str| {
-            fields
-                .get(name)
-                .cloned()
-                .ok_or_else(|| at(&format!("no `{name}`")))
-        };
-        let fact = || -> Result<Fact, String> {
-            Ok(Fact {
+    let mut table: toml::Table = text.parse().map_err(|error| format!("{INDEX}: {error}"))?;
+    let mut rows = |name: &str| match table.remove(name) {
+        None => Ok(Vec::new()),
+        Some(toml::Value::Array(rows)) => Ok(rows),
+        Some(_) => Err(format!("{INDEX}: `{name}` is not an array")),
+    };
+    let (facts, unrecorded) = (rows("facts")?, rows("unrecorded")?);
+    if let Some(key) = table.keys().next() {
+        return Err(format!(
+            "{INDEX}: `{key}` is outside `facts` and `unrecorded`"
+        ));
+    }
+    let facts = facts.iter().enumerate().map(|(number, row)| {
+        let field = |name| string("facts", number, row, name);
+        Ok(Entry {
+            provider: field("provider")?,
+            encoder: field("encoder")?,
+            fact: Fact {
                 path: field("path")?,
                 object: field("fact")?,
-            })
-        };
-        match section.as_deref() {
-            Some("facts") => index.facts.push(Entry {
-                provider: field("provider")?,
-                encoder: field("encoder")?,
-                fact: fact()?,
-                recording: field("recording")?,
-            }),
-            Some("unrecorded") => index.unrecorded.push(Pin {
-                recording: field("recording")?,
-                fixture: field("fixture")?,
-                fact: fact()?,
-            }),
-            _ => return Err(at("outside `facts` and `unrecorded`")),
-        }
-    }
-    Ok(index)
+            },
+            recording: field("recording")?,
+        })
+    });
+    let unrecorded = unrecorded.iter().enumerate().map(|(number, row)| {
+        let field = |name| string("unrecorded", number, row, name);
+        Ok(Pin {
+            recording: field("recording")?,
+            fixture: field("fixture")?,
+            fact: Fact {
+                path: field("path")?,
+                object: field("fact")?,
+            },
+        })
+    });
+    Ok(Index {
+        facts: facts.collect::<Result<_, String>>()?,
+        unrecorded: unrecorded.collect::<Result<_, String>>()?,
+    })
 }
 
-/// The string fields of `{ key = "value", ... },`.
-fn inline_table(line: &str) -> Option<BTreeMap<String, String>> {
-    let body = line
-        .strip_suffix(',')
-        .unwrap_or(line)
-        .strip_prefix('{')?
-        .strip_suffix('}')?;
-    let mut fields = BTreeMap::new();
-    let mut rest = body.trim_start();
-    while !rest.is_empty() {
-        let (key, after) = rest.split_once('=')?;
-        let after = after.trim_start().strip_prefix('"')?;
-        let mut value = String::new();
-        let mut chars = after.char_indices();
-        let end = loop {
-            match chars.next()? {
-                (_, '\\') => value.push(chars.next()?.1),
-                (offset, '"') => break offset,
-                (_, ch) => value.push(ch),
-            }
-        };
-        fields.insert(key.trim().to_owned(), value);
-        rest = after.get(end + 1..)?.trim_start();
-        rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
-    }
-    Some(fields)
+/// The string field `name` of row `number` of `section`.
+fn string(section: &str, number: usize, row: &toml::Value, name: &str) -> Result<String, String> {
+    row.get(name)
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{INDEX}: {section} row {}: no `{name}`", number + 1))
 }
 
 #[cfg(test)]

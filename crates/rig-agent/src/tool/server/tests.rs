@@ -23,13 +23,12 @@ async fn sync_snapshot_matches_async_prompt_less_read() {
         .tool(MockSubtractTool)
         .run();
 
-    let sync_defs = handle.snapshot().take_definitions();
+    let snapshot = handle.snapshot();
+    let sync_defs = snapshot.definitions();
     let async_defs = handle.tool_defs(None).await.unwrap();
     assert_eq!(sync_defs.len(), 2);
     assert_eq!(sync_defs, async_defs);
 
-    let snapshot = handle.snapshot();
-    assert_eq!(snapshot.definitions(), sync_defs.as_slice());
     assert_eq!(
         snapshot.names().collect::<Vec<_>>(),
         vec!["add", "subtract"]
@@ -102,5 +101,43 @@ async fn execute_classifies_a_missing_tool_as_not_found() {
         error
             .model_feedback()
             .is_some_and(|feedback| feedback.contains("does_not_exist"))
+    );
+}
+
+#[tokio::test]
+async fn inline_and_pinned_retrieval_agree_on_first_occurrence_and_identity() {
+    let registry = ToolServer::new()
+        .tool(MockAddTool)
+        .retrieved_tools(
+            2,
+            MockToolIndex::new(["missing", "subtract"]),
+            ToolSet::from_iter([MockSubtractTool]),
+        )
+        .retrieved_tools(
+            2,
+            MockToolIndex::new(["subtract", "add"]),
+            ToolSet::default(),
+        )
+        .run();
+    let snapshot = registry.snapshot_with_dynamic(&["subtract".into(), "add".into()]);
+    let defs = registry.tool_defs(Some("math".into())).await;
+    assert!(defs.is_ok());
+    let Ok(defs) = defs else { return };
+    assert_eq!(defs.len(), 2);
+    assert!(
+        defs.iter()
+            .zip(snapshot.definitions())
+            .all(|(a, b)| std::sync::Arc::ptr_eq(a, &b))
+    );
+    assert_eq!(registry.snapshot().names().collect::<Vec<_>>(), ["add"]);
+}
+
+#[test]
+fn an_empty_document_batch_cannot_answer_an_ids_query() {
+    use rig_core::effect::{Answered, RetrievedDocuments};
+    let batch = Answered::Documents(RetrievedDocuments::Scored(Vec::new()));
+    assert!(
+        super::retrieved_ids(batch)
+            .is_err_and(|report| report.kind == rig_core::error::ErrorKind::Internal)
     );
 }

@@ -2,7 +2,8 @@
 
 use anyhow::{Result, bail};
 use rig::typesafeai::{
-    Choice, ChoiceAnswer, Evaluate, Jev, Noul, NoulAnswer, Query, Score, ScoreAnswer,
+    Answer, Choice, ChoiceAnswer, Evaluate, Jev, Predicate, PredicateAnswer, Query, Question,
+    Score, ScoreAnswer,
 };
 use rig::{completion::Message, error::ProviderError, prelude::*, providers::openai::OpenAI};
 use serde::{Deserialize, Serialize};
@@ -31,16 +32,14 @@ enum Urgency {
     Critical,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct Assessment<R = ChoiceAnswer<Route>, U = ScoreAnswer<Urgency>, C = NoulAnswer> {
+#[derive(Debug)]
+struct Assessment<R = ChoiceAnswer<Route>, U = ScoreAnswer<Urgency>, C = PredicateAnswer> {
     route: R,
     urgency: U,
     clarification: C,
 }
 
-type AssessmentQuery = Assessment<Choice<Route>, Score<Urgency>, Noul>;
-
-impl AssessmentQuery {
+impl Assessment<Choice<Route>, Score<Urgency>, Predicate> {
     fn new() -> Result<Self, ProviderError> {
         Ok(Self {
             route: Choice::<Route>::new(
@@ -78,7 +77,7 @@ impl AssessmentQuery {
                     ),
                 ],
             )?,
-            clarification: Noul::new(
+            clarification: Predicate::new(
                 "A focused clarifying question is needed before useful support advice can be given.",
             )?,
         })
@@ -86,15 +85,29 @@ impl AssessmentQuery {
 }
 
 impl<R: Query, U: Query, C: Query> Query for Assessment<R, U, C> {
-    type Response = Assessment<R::Response, U::Response, C::Response>;
     type Output = Assessment<R::Output, U::Output, C::Output>;
 
-    fn decode(&self, response: Self::Response) -> Result<Self::Output, ProviderError> {
-        Ok(Assessment {
-            route: self.route.decode(response.route)?,
-            urgency: self.urgency.decode(response.urgency)?,
-            clarification: self.clarification.decode(response.clarification)?,
-        })
+    fn collect(&self, _name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
+        self.route.collect(Some("route"), out)?;
+        self.urgency.collect(Some("urgency"), out)?;
+        self.clarification.collect(Some("clarification"), out)
+    }
+
+    fn decode<'a>(
+        &self,
+        answers: &'a [Answer],
+    ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
+        let (route, answers) = self.route.decode(answers)?;
+        let (urgency, answers) = self.urgency.decode(answers)?;
+        let (clarification, answers) = self.clarification.decode(answers)?;
+        Ok((
+            Assessment {
+                route,
+                urgency,
+                clarification,
+            },
+            answers,
+        ))
     }
 }
 
@@ -136,7 +149,7 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let questions = AssessmentQuery::new()?;
+    let questions = Assessment::new()?;
     let mut history = VecDeque::<Turn>::new();
     println!("Hosted workspace support demo. /reset clears history; /quit exits.");
     println!("Jev reports decisions and distributions; --agent adds gpt-5.6-sol replies.");
@@ -184,14 +197,16 @@ async fn main() -> Result<()> {
         } = evaluation.answers;
         println!(
             "jev> {:?}; concentration {:.3}; probabilities {:?}",
-            route.choice, route.confidence, route.probabilities
+            route.choice,
+            route.confidence.unwrap_or_default(),
+            route.probabilities
         );
         println!(
             "     urgency {:.3}/3; probabilities {:?}; P(clarify) {:.3}",
-            urgency.score, urgency.probabilities, clarification.noul
+            urgency.score, urgency.probabilities, clarification.probability
         );
 
-        let policy = next_action(&route, clarification.noul);
+        let policy = next_action(&route, clarification.probability);
         let reply = if let Some(model) = &assistant {
             let agent = AgentBuilder::new(model.clone())
                 .preamble(format!(
@@ -236,7 +251,7 @@ async fn main() -> Result<()> {
 
 fn next_action(route: &ChoiceAnswer<Route>, clarification: f64) -> &'static str {
     // Demo policy: concentration and thresholds need tuning on representative data.
-    if clarification >= 0.7 || route.confidence < 0.6 {
+    if clarification >= 0.7 || route.confidence.unwrap_or(0.0) < 0.6 {
         return "Ask one focused question about the user's goal or missing evidence.";
     }
     match route.choice {

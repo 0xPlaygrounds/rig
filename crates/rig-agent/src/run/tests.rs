@@ -1,5 +1,8 @@
 use super::*;
+use crate::test_utils::harness::usage;
 use rig_core::conversation::Author;
+use rig_core::conversation::pairing::validate;
+use rig_core::error::{ProviderError, ResponseFault};
 use rig_core::json_utils::remove_preserving_order;
 use rig_core::message::ToolChoice;
 use rig_core::message::{StopReason, ToolFunction, ToolResultContent};
@@ -51,20 +54,17 @@ fn entries_round_trip_through_serialization_in_append_order() {
     run.append_entry(entry("counter", json!(1)));
     run.append_entry(entry("counter", json!(2)));
 
-    let serialized = serde_json::to_string(&run).expect("run serializes");
-    let restored: AgentRun = serde_json::from_str(&serialized).expect("run deserializes");
+    let restored = round_trip(&run);
     assert_eq!(restored.entries(), run.entries());
-    assert_eq!(
-        restored.entries_of("counter").count(),
-        2,
-        "kind filter sees both counter snapshots"
-    );
+    let counters = || {
+        restored
+            .entries()
+            .iter()
+            .filter(|entry| entry.kind == "counter")
+    };
+    assert_eq!(counters().count(), 2, "both counter snapshots survive");
     // Last-wins: the snapshot pattern reads the most recent entry.
-    assert_eq!(
-        restored.last_entry_of("counter"),
-        Some(&entry("counter", json!(2)))
-    );
-    assert_eq!(restored.last_entry_of("absent"), None);
+    assert_eq!(counters().next_back(), Some(&entry("counter", json!(2))));
 
     // A cloned ("forked") run carries the entries verbatim.
     assert_eq!(restored.entries(), run.entries());
@@ -92,19 +92,14 @@ fn run_step_and_outcome_round_trip_through_serde() {
         history: vec![Message::assistant("prior").into()],
         turn: 1,
     };
-    let json = serde_json::to_string(&step).expect("serialize step");
-    let restored: AgentRunStep = serde_json::from_str(&json).expect("deserialize step");
-    let AgentRunStep::CallModel { turn, .. } = restored else {
+    let AgentRunStep::CallModel { turn, .. } = round_trip(&step) else {
         panic!("wrong variant");
     };
     assert_eq!(turn, 1);
-
-    let outcome = ModelTurnOutcome::Continue {
-        response_hook_suppressed: true,
-    };
-    let json = serde_json::to_string(&outcome).expect("serialize outcome");
     assert!(matches!(
-        serde_json::from_str::<ModelTurnOutcome>(&json).expect("deserialize outcome"),
+        round_trip(&ModelTurnOutcome::Continue {
+            response_hook_suppressed: true
+        }),
         ModelTurnOutcome::Continue {
             response_hook_suppressed: true
         }
@@ -120,17 +115,35 @@ fn policy(names: &[&str]) -> TurnPolicy {
     TurnPolicy::new(tool_names(names), None, None).expect("policy")
 }
 
-fn usage(input_tokens: u64, output_tokens: u64) -> Usage {
-    Usage::new()
-        .input_tokens(input_tokens)
-        .output_tokens(output_tokens)
-        .total_tokens(input_tokens + output_tokens)
+fn round_trip<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> T {
+    let json = serde_json::to_string(value).expect("serialize");
+    serde_json::from_str(&json).expect("deserialize")
 }
 
-/// The provider document of a turn these tests build by hand: there is no
-/// provider behind it, so the document names the test as its origin.
 fn hand_raw() -> serde_json::Value {
     json!({"origin": "hand-built test turn"})
+}
+
+fn turn_with(content: Vec<AssistantContent>, policy: TurnPolicy) -> ModelTurn {
+    ModelTurn::new(
+        AssistantMessage::default(),
+        content,
+        Usage::default(),
+        policy,
+        hand_raw(),
+    )
+}
+
+fn respond(run: &mut AgentRun, turn: ModelTurn) -> bool {
+    expect_continue(
+        run.model_response(turn)
+            .expect("model_response should succeed"),
+    )
+}
+
+fn step_turn(run: &mut AgentRun, turn: ModelTurn) -> bool {
+    expect_call_model(run);
+    respond(run, turn)
 }
 
 fn text_turn(text: &str) -> ModelTurn {
@@ -139,7 +152,7 @@ fn text_turn(text: &str) -> ModelTurn {
 
 fn text_turn_with_raw(text: &str, raw: serde_json::Value) -> ModelTurn {
     ModelTurn::new(
-        rig_core::message::AssistantMessage::default(),
+        AssistantMessage::default(),
         vec![AssistantContent::text(text)],
         Usage::default(),
         policy(&["add"]),
@@ -148,9 +161,6 @@ fn text_turn_with_raw(text: &str, raw: serde_json::Value) -> ModelTurn {
 }
 
 fn tool_call(id: &str, name: &str) -> AssistantContent {
-    // The provider-boundary shape: a non-empty wire id becomes both the
-    // durable id and the provider correlator; an empty wire id takes the
-    // deterministic `tool-0` handle (`provider` records the absence).
     AssistantContent::ToolCall(ToolCall::from_wire(
         id,
         ToolFunction::new(
@@ -166,7 +176,7 @@ fn tool_call_turn(id: &str, name: &str) -> ModelTurn {
 
 fn tool_call_turn_with_raw(id: &str, name: &str, raw: serde_json::Value) -> ModelTurn {
     ModelTurn::new(
-        rig_core::message::AssistantMessage::default(),
+        AssistantMessage::default(),
         vec![tool_call(id, name)],
         Usage::default(),
         policy(&["add"]),
@@ -260,6 +270,61 @@ fn expect_needs_resolution(outcome: ModelTurnOutcome) -> InvalidToolCallContext 
 }
 
 #[test]
+fn terminal_ownership_does_not_change_the_receipt_or_checkpoint() {
+    let mut ready = AgentRun::new("question").max_turns(2);
+    step_turn(&mut ready, tool_call_turn("q", "add"));
+    answer_calls(&mut ready, "five").expect("result");
+    step_turn(
+        &mut ready,
+        text_turn("accepted").with_usage_for_test(usage(3, 4)),
+    );
+
+    let mut checkpoint = ready.clone();
+    let expected = expect_done(&mut checkpoint);
+    let saved = serde_json::to_value(&checkpoint).expect("save");
+    let receipt = serde_json::to_value(&expected).expect("receipt");
+    assert_eq!(
+        saved.get("state").and_then(|state| state.get("Done")),
+        Some(&receipt)
+    );
+    let mut restored: AgentRun = serde_json::from_value(saved).expect("reload");
+    for run in [&mut checkpoint, &mut restored] {
+        assert!(run.is_done());
+        assert_eq!(run.completion_calls(), expected.completion_calls.as_slice());
+        assert_eq!(run.full_history(), expected.messages);
+        assert_eq!(
+            serde_json::to_value(expect_done(run)).expect("repeat"),
+            receipt
+        );
+    }
+
+    for settlement in [Settlement::Consume, Settlement::Observe] {
+        // Clone through serde so no other run shares this one's prompt.
+        let mut run: AgentRun =
+            serde_json::from_value(serde_json::to_value(&ready).expect("save ready"))
+                .expect("reload ready");
+        let calls = run.completion_calls().as_ptr();
+        let Message::User { content } = run.messages().first().expect("prompt").as_ref() else {
+            panic!("expected user prompt");
+        };
+        let prompt = content.as_ptr();
+        let AgentRunStep::Done(answer) = run.advance(settlement).expect("terminal step") else {
+            panic!("expected completion");
+        };
+        assert_eq!(serde_json::to_value(&answer).expect("one-shot"), receipt);
+        assert_eq!(answer.completion_calls.as_ptr(), calls);
+        if settlement == Settlement::Observe {
+            assert_eq!(run.full_history(), expected.messages);
+        } else {
+            let Some(Message::User { content }) = answer.messages.first() else {
+                panic!("missing prompt");
+            };
+            assert_eq!(content.as_ptr(), prompt);
+        }
+    }
+}
+
+#[test]
 fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
     let first_usage = usage(10, 3);
     let second_usage = usage(7, 2);
@@ -269,9 +334,9 @@ fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
     assert_eq!(*first_prompt, Message::user("question"));
     assert!(first_history.is_empty());
     assert_eq!(first_turn, 1);
-    expect_continue(
-        run.model_response(text_turn("rejected").with_usage_for_test(first_usage))
-            .expect("first response"),
+    respond(
+        &mut run,
+        text_turn("rejected").with_usage_for_test(first_usage),
     );
 
     run.retry_model_turn(RetryRequest::Repeat)
@@ -282,9 +347,9 @@ fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
     assert_eq!(second_turn, 2);
     assert_eq!(run.messages(), &[Arc::new(Message::user("question"))]);
 
-    expect_continue(
-        run.model_response(text_turn("accepted").with_usage_for_test(second_usage))
-            .expect("second response"),
+    respond(
+        &mut run,
+        text_turn("accepted").with_usage_for_test(second_usage),
     );
     let response = expect_done(&mut run);
     assert_eq!(response.output(), "accepted");
@@ -299,11 +364,7 @@ fn repeated_model_turn_reuses_prompt_without_recording_rejected_response() {
 fn model_turn_retry_rejects_tool_calls_without_advancing_to_execution() {
     let mut run = AgentRun::new("add things").max_turns(2);
 
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("call_1", "add"))
-            .expect("tool response"),
-    );
+    step_turn(&mut run, tool_call_turn("call_1", "add"));
     let err = run
         .retry_model_turn(RetryRequest::Feedback("do not call tools".to_string()))
         .expect_err("tool-bearing retries must fail closed");
@@ -325,10 +386,9 @@ fn model_turn_retry_rejects_tool_calls_without_advancing_to_execution() {
 fn tool_roundtrip_threads_history_and_usage() {
     let mut run = AgentRun::new("add things").max_turns(2);
 
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("call_1", "add").with_usage_for_test(usage(10, 5)))
-            .expect("model_response should succeed"),
+    step_turn(
+        &mut run,
+        tool_call_turn("call_1", "add").with_usage_for_test(usage(10, 5)),
     );
 
     let calls = expect_call_tools(&mut run);
@@ -344,9 +404,9 @@ fn tool_roundtrip_threads_history_and_usage() {
     assert!(matches!(*prompt, Message::User { .. }));
     assert_eq!(history.len(), 2);
 
-    expect_continue(
-        run.model_response(text_turn("the answer is 2").with_usage_for_test(usage(20, 7)))
-            .expect("model_response should succeed"),
+    respond(
+        &mut run,
+        text_turn("the answer is 2").with_usage_for_test(usage(20, 7)),
     );
 
     let response = expect_done(&mut run);
@@ -362,17 +422,19 @@ fn tool_roundtrip_threads_history_and_usage() {
 
 /// A turn that calls `add` and ends with `stop` at `finish`.
 fn ended_call_turn(stop: StopReason, finish: FinishReason) -> ModelTurn {
-    ModelTurn::new(
-        AssistantMessage::default().with_stop(stop),
-        vec![
-            AssistantContent::text("checking"),
-            tool_call("call_1", "add"),
-        ],
-        Usage::default(),
-        policy(&["add"]),
-        hand_raw(),
-    )
-    .with_finish_reason(Some(finish))
+    ModelTurn {
+        finish_reason: Some(finish),
+        ..ModelTurn::new(
+            AssistantMessage::default().with_stop(stop),
+            vec![
+                AssistantContent::text("checking"),
+                tool_call("call_1", "add"),
+            ],
+            Usage::default(),
+            policy(&["add"]),
+            hand_raw(),
+        )
+    }
 }
 
 /// A turn that ends in an error runs none of its tool calls: the run ends
@@ -382,17 +444,19 @@ fn a_failed_turn_runs_no_tools_and_ends_the_run() {
     let mut run = AgentRun::new("add things").max_turns(2);
     expect_call_model(&mut run);
     let reason = "Provider finish_reason: pause_turn_unmapped";
-    expect_continue(
-        run.model_response(ended_call_turn(
+    respond(
+        &mut run,
+        ended_call_turn(
             StopReason::Error(reason.to_owned()),
             FinishReason::Other("pause_turn_unmapped".to_owned()),
-        ))
-        .expect("model_response should succeed"),
+        ),
     );
     let error = run.next_step().expect_err("the failed turn ends the run");
     assert!(
-        matches!(&error, PromptError::Provider(ProviderError::Response(message))
-            if message.contains("none of its tool calls ran") && message.contains(reason)),
+        matches!(&error, PromptError::Provider(ProviderError::Response(error))
+            if error.fault == ResponseFault::Refused
+                && error.detail.contains("none of its tool calls ran")
+                && error.detail.contains(reason)),
         "{error}"
     );
     let kept = run.messages().last().expect("the failed turn is kept");
@@ -408,14 +472,121 @@ fn a_failed_turn_runs_no_tools_and_ends_the_run() {
 #[test]
 fn a_length_turn_with_a_complete_call_runs_it() {
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(ended_call_turn(StopReason::Length, FinishReason::Length))
-            .expect("model_response should succeed"),
+    step_turn(
+        &mut run,
+        ended_call_turn(StopReason::Length, FinishReason::Length),
     );
     let calls = expect_call_tools(&mut run);
     assert_eq!(calls.len(), 1);
     assert_eq!(pending(&calls[0]).function.name, "add");
+}
+
+fn cut_reply(choice: Vec<AssistantContent>) -> CompletionResponse {
+    let mut reply = CompletionResponse::new(
+        choice,
+        usage(5, 3),
+        rig_core::message::Origin::new("test.api", "mock", "model"),
+        hand_raw(),
+    )
+    .with_unfinished_calls([CallId::from_wire("cut")])
+    .with_finish_reason(FinishReason::Length);
+    reply.origin.response_id = Some("reply".into());
+    reply.provider_request_id = Some("request".into());
+    reply
+}
+
+#[test]
+fn cuts_follow_repeated_ids_across_reordering_ignores_and_checkpoints() {
+    let reply = cut_reply(vec![
+        tool_call("cut", "add"),
+        tool_call("second", "unknown"),
+        AssistantContent::text("working"),
+        tool_call("cut", "unknown"),
+        tool_call("done", "add"),
+        tool_call("first", "unknown"),
+    ]);
+    let mut turn = ModelTurn::from_policy(&reply, policy(&["add"]));
+    turn.choice.rotate_right(1);
+    let turn = serde_json::from_value(serde_json::to_value(turn).expect("save turn"))
+        .expect("restore turn");
+    let mut run = AgentRun::new("go").max_turns(2);
+    expect_call_model(&mut run);
+    let mut outcome = run.model_response(turn).expect("admit");
+    for id in ["first", "second"] {
+        let invalid = expect_needs_resolution(outcome);
+        assert_eq!(invalid.tool_call_id, Some(CallId::from_wire(id)));
+        run = persist_and_resume(run);
+        outcome = run.ignore_invalid_tool_call().expect("ignore");
+    }
+    expect_continue(outcome);
+    let mut run = persist_and_resume(run);
+    let calls = expect_call_tools(&mut run);
+    assert!(
+        matches!(calls.as_slice(), [PendingToolCall::Execute(call)] if call.tool_call().id == CallId::from_wire("done"))
+    );
+    let mut run = persist_and_resume(run);
+    answer_calls(&mut run, "ok").expect("only the complete sibling runs");
+    let answers = last_result_texts(&run.full_history());
+    assert!(matches!(answers.as_slice(), [known, unknown, done]
+        if known.contains("output limit") && unknown.contains("output limit") && done == "ok"));
+    let [call] = run.completion_calls() else {
+        panic!("one attempt")
+    };
+    assert_eq!(call.identity, reply.identity());
+    assert_eq!(call.finish_reason, reply.finish_reason());
+    assert_eq!(call.usage, reply.usage);
+    assert_eq!(call.raw, reply.raw);
+    assert!(
+        matches!(run.messages().get(1).map(AsRef::as_ref), Some(Message::Assistant(message))
+        if message.stop == Some(StopReason::Length) && message.origin.as_ref() == Some(&reply.origin))
+    );
+}
+
+#[test]
+fn a_cut_output_submission_reprompts_instead_of_accepting_valid_json() {
+    let reply = cut_reply(vec![
+        tool_call("cut", "final_result"),
+        tool_call("done", "add"),
+    ]);
+    let policy =
+        TurnPolicy::new(tool_names(&["add"]), None, Some("final_result".into())).expect("policy");
+    let mut run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_validation(None, 1);
+    step_turn(&mut run, ModelTurn::from_response(reply, policy));
+    expect_call_model(&mut run);
+    let answers = last_result_texts(&run.full_history());
+    assert!(
+        matches!(answers.as_slice(), [cut, peer] if cut.contains("output limit")
+        && peer == rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER)
+    );
+}
+
+#[test]
+fn rollback_closes_a_cut_peer_without_carrying_its_id_into_the_retry() {
+    let reply = cut_reply(vec![tool_call("cut", "add"), tool_call("bad", "unknown")]);
+    let mut run = AgentRun::new("go")
+        .max_turns(2)
+        .max_invalid_tool_call_retries(1);
+    expect_call_model(&mut run);
+    let turn = ModelTurn::from_response(reply, policy(&["add"]));
+    expect_needs_resolution(run.model_response(turn).expect("admit"));
+    assert!(matches!(
+        run.resolve_invalid_tool_call(InvalidToolCallAction::retry("fix")),
+        Ok(ModelTurnOutcome::TurnRetried)
+    ));
+    assert_eq!(
+        last_result_texts(&run.full_history()),
+        [
+            rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER,
+            "fix"
+        ]
+    );
+    step_turn(&mut run, tool_call_turn("cut", "add"));
+    assert!(matches!(
+        expect_call_tools(&mut run).as_slice(),
+        [PendingToolCall::Execute(_)]
+    ));
 }
 
 #[test]
@@ -434,7 +605,7 @@ fn invalid_tool_call_fail_returns_unknown_tool_call() {
     assert_eq!(context.chat_history.len(), 2);
 
     let err = run
-        .resolve_invalid_tool_call(InvalidToolCallAction::fail())
+        .resolve_invalid_tool_call(InvalidToolCallAction::Fail)
         .expect_err("fail action should error");
     assert!(matches!(
         err,
@@ -442,15 +613,33 @@ fn invalid_tool_call_fail_returns_unknown_tool_call() {
     ));
 }
 
+/// A repair naming no tool is refused, though the turn allows an empty
+/// name, rather than recovering the call under its invalid name.
+#[test]
+fn invalid_tool_call_repair_to_an_empty_name_is_refused() {
+    let mut run = AgentRun::new("call something");
+
+    expect_call_model(&mut run);
+    let turn = turn_with(vec![tool_call("call_1", "unknown")], policy(&["add", ""]));
+    expect_needs_resolution(
+        run.model_response(turn)
+            .expect("model_response should succeed"),
+    );
+
+    let err = run
+        .resolve_invalid_tool_call(InvalidToolCallAction::repair(""))
+        .expect_err("an empty repair name should error");
+    assert!(matches!(
+        err,
+        PromptError::UnknownToolCall { tool_name, .. } if tool_name.is_empty()
+    ));
+}
+
 #[test]
 fn no_answers_leave_the_calls_open() {
     let mut run = AgentRun::new("call something").max_turns(2);
 
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("call_1", "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, tool_call_turn("call_1", "add"));
     expect_call_tools(&mut run);
 
     run.answer_all([]).expect("no answers commit nothing");
@@ -460,12 +649,7 @@ fn no_answers_leave_the_calls_open() {
 /// An executable call from another run at the `CallTools` step.
 fn call_from_another_run(id: &str) -> ExecCall {
     let mut other = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut other);
-    expect_continue(
-        other
-            .model_response(tool_call_turn(id, "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut other, tool_call_turn(id, "add"));
     exec_call(expect_call_tools(&mut other).remove(0))
 }
 
@@ -482,10 +666,7 @@ fn out_of_protocol_calls_are_rejected_without_corrupting_state() {
     // next_step while a model response is pending re-issues the call.
     let issued = expect_call_model(&mut run);
     assert_eq!(expect_call_model(&mut run), issued);
-    expect_continue(
-        run.model_response(text_turn("hi"))
-            .expect("model_response should still succeed"),
-    );
+    respond(&mut run, text_turn("hi"));
     assert_eq!(expect_done(&mut run).output(), "hi");
 }
 
@@ -512,11 +693,7 @@ fn model_response_rejected_after_streamed_completion_call_record() {
 #[test]
 fn done_step_is_idempotent() {
     let mut run = AgentRun::new("hello");
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(text_turn("hi"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, text_turn("hi"));
     assert_eq!(expect_done(&mut run).output(), "hi");
     assert_eq!(expect_done(&mut run).output(), "hi");
 }
@@ -524,19 +701,12 @@ fn done_step_is_idempotent() {
 #[test]
 fn serialized_run_alone_carries_pending_tool_calls() {
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("call_1", "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, tool_call_turn("call_1", "add"));
     expect_call_tools(&mut run);
 
     // A fresh process receives only the serialized run: the pending tool
     // calls must be recoverable from the state itself.
-    let serialized = serde_json::to_string(&run).expect("mid-run state should serialize");
-    drop(run);
-    let mut resumed: AgentRun =
-        serde_json::from_str(&serialized).expect("mid-run state should deserialize");
+    let mut resumed = round_trip(&run);
 
     let calls = expect_call_tools(&mut resumed);
     assert_eq!(calls.len(), 1);
@@ -549,12 +719,7 @@ fn serialized_run_alone_carries_pending_tool_calls() {
     resumed
         .answer_all(calls.into_iter().map(|call| answer_open(call, "2")))
         .expect("the answers should be accepted");
-    expect_call_model(&mut resumed);
-    expect_continue(
-        resumed
-            .model_response(text_turn("done"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut resumed, text_turn("done"));
     assert_eq!(expect_done(&mut resumed).output(), "done");
 }
 
@@ -562,11 +727,7 @@ fn serialized_run_alone_carries_pending_tool_calls() {
 fn answers_validate_against_pending_calls() {
     let drive_to_pending_tools = || {
         let mut run = AgentRun::new("add things").max_turns(2);
-        expect_call_model(&mut run);
-        expect_continue(
-            run.model_response(tool_call_turn("call_1", "add"))
-                .expect("model_response should succeed"),
-        );
+        step_turn(&mut run, tool_call_turn("call_1", "add"));
         let call = exec_call(expect_call_tools(&mut run).remove(0));
         (run, call)
     };
@@ -595,23 +756,13 @@ fn answers_validate_against_pending_calls() {
 #[test]
 fn an_answer_from_an_earlier_turn_is_refused_when_ids_repeat() {
     let mut run = AgentRun::new("add things").max_turns(3);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("c1", "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, tool_call_turn("c1", "add"));
     let first = exec_call(expect_call_tools(&mut run).remove(0));
-    let saved: ExecCall =
-        serde_json::from_str(&serde_json::to_string(&first).expect("serialize the call"))
-            .expect("deserialize the call");
+    let saved = round_trip(&first);
     run.answer(first.answer(success("turn 1")))
         .expect("the turn-1 answer should be accepted");
 
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("c1", "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, tool_call_turn("c1", "add"));
     expect_call_tools(&mut run);
     let messages = run.full_history().len();
     let err = run
@@ -633,11 +784,7 @@ fn an_answer_from_an_earlier_turn_is_refused_when_ids_repeat() {
 fn projection_start_reprojects_only_a_pending_tool_batch() {
     let mut run = AgentRun::new("add things").max_turns(2);
     assert_eq!(run.projection_start(), run.messages().len());
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("call_1", "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, tool_call_turn("call_1", "add"));
     let calls = expect_call_tools(&mut run);
     let start = run.projection_start();
     assert!(
@@ -662,12 +809,7 @@ fn agent_run_deserializes_suspended_state() {
     // the recorded call's usage loads, the pending tool call is re-issued,
     // and the run advances to the next model call after results arrive.
     let mut suspended = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut suspended);
-    expect_continue(
-        suspended
-            .model_response(tool_call_turn("call_1", "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut suspended, tool_call_turn("call_1", "add"));
     expect_call_tools(&mut suspended);
     let fixture = serde_json::to_string(&suspended).expect("suspended run should serialize");
 
@@ -696,17 +838,11 @@ fn agent_run_deserializes_suspended_state() {
 #[test]
 fn serde_round_trip_at_exhausted_budget_preserves_boundary() {
     let mut run = AgentRun::new("add things").max_turns(1);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("call_1", "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, tool_call_turn("call_1", "add"));
     expect_call_tools(&mut run);
     answer_calls(&mut run, "2").expect("the answer should be accepted");
 
-    let serialized = serde_json::to_string(&run).expect("exhausted run should serialize");
-    let mut restored: AgentRun =
-        serde_json::from_str(&serialized).expect("exhausted run should deserialize");
+    let mut restored = round_trip(&run);
     assert_eq!(restored.completion_calls().len(), 1);
     let err = restored
         .next_step()
@@ -719,10 +855,9 @@ fn serde_round_trip_at_exhausted_budget_preserves_boundary() {
 fn serde_round_trip_mid_run_resumes_identically() {
     let drive_to_pending_tools = || {
         let mut run = AgentRun::new("add things").max_turns(2);
-        expect_call_model(&mut run);
-        expect_continue(
-            run.model_response(tool_call_turn("call_1", "add").with_usage_for_test(usage(10, 5)))
-                .expect("model_response should succeed"),
+        step_turn(
+            &mut run,
+            tool_call_turn("call_1", "add").with_usage_for_test(usage(10, 5)),
         );
         expect_call_tools(&mut run);
         run
@@ -730,11 +865,7 @@ fn serde_round_trip_mid_run_resumes_identically() {
 
     let finish = |mut run: AgentRun| {
         answer_calls(&mut run, "2").expect("the answer should be accepted");
-        expect_call_model(&mut run);
-        expect_continue(
-            run.model_response(text_turn("done").with_usage_for_test(usage(3, 4)))
-                .expect("model_response should succeed"),
-        );
+        step_turn(&mut run, text_turn("done").with_usage_for_test(usage(3, 4)));
         expect_done(&mut run)
     };
 
@@ -770,8 +901,7 @@ fn pending_invalid_tool_call_survives_serde_round_trip() {
             .expect("model_response should succeed"),
     );
 
-    let serialized = serde_json::to_string(&run).expect("state should serialize");
-    let restored: AgentRun = serde_json::from_str(&serialized).expect("state should deserialize");
+    let restored = round_trip(&run);
     let restored_context = restored
         .pending_invalid_tool_call()
         .expect("pending resolution should survive serialization");
@@ -849,15 +979,14 @@ fn output_tool_turn(arguments: &str) -> ModelTurn {
 #[test]
 fn a_malformed_output_tool_call_is_not_the_runs_output() {
     let mut run = AgentRun::new("summarize").with_output_tool_name("final_result");
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(malformed_output_tool_turn())
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, malformed_output_tool_turn());
     let error = run
         .next_step()
         .expect_err("malformed output arguments fail the run");
-    assert!(error.to_string().contains("not a JSON object"), "{error}");
+    assert!(matches!(
+        &error, PromptError::OutputSchemaMismatch { problems, output, .. }
+            if output == "{\"x\":" && problems.iter().any(|p| p.what.contains("not a JSON object"))
+    ));
 }
 
 #[test]
@@ -867,11 +996,7 @@ fn tool_mode_reprompts_when_output_args_are_not_a_json_object() {
         .with_output_tool_name("final_result")
         .with_output_validation(None, 1);
 
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(malformed_output_tool_turn())
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, malformed_output_tool_turn());
 
     let (prompt, mut history, turn) = expect_call_model(&mut run);
     assert_eq!(turn, 2);
@@ -892,11 +1017,7 @@ fn a_text_answer_is_not_reprompted_for_an_output_tool_the_turn_did_not_advertise
         .max_turns(2)
         .with_output_tool_name("final_result")
         .with_output_validation(None, 1);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(text_turn("plain prose"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, text_turn("plain prose"));
     let response = expect_done(&mut run);
     assert_eq!(response.output(), "plain prose");
 }
@@ -945,20 +1066,13 @@ fn durable_human_in_the_loop_approval_survives_serialize_resume() {
     // Turn 1: the model emits two tool calls.
     let two_calls = vec![tool_call("c1", "add"), tool_call("c2", "add")];
     let outcome = run
-        .model_response(ModelTurn::new(
-            rig_core::message::AssistantMessage::default(),
-            two_calls,
-            Usage::default(),
-            policy(&["add"]),
-            hand_raw(),
-        ))
+        .model_response(turn_with(two_calls, policy(&["add"])))
         .expect("model_response");
     expect_continue(outcome);
 
     // CallTools is now pending. Serialize the run (a durable checkpoint) and
     // reconstruct it from the bytes — nothing live crosses this boundary.
-    let checkpoint = serde_json::to_string(&run).expect("serialize suspended run");
-    let mut resumed: AgentRun = serde_json::from_str(&checkpoint).expect("deserialize run");
+    let mut resumed = round_trip(&run);
 
     // The resumed run re-emits the pending calls purely from its own state.
     let calls = expect_call_tools(&mut resumed);
@@ -1007,11 +1121,7 @@ fn durable_human_in_the_loop_approval_survives_serialize_resume() {
     // Turn 2: the model wraps up; the run completes from the resumed state.
     let (_, _, turn2) = expect_call_model(&mut resumed);
     assert_eq!(turn2, 2);
-    expect_continue(
-        resumed
-            .model_response(text_turn("done"))
-            .expect("model_response 2"),
-    );
+    respond(&mut resumed, text_turn("done"));
     let response = expect_done(&mut resumed);
     assert_eq!(response.output(), "done");
 }
@@ -1039,16 +1149,13 @@ fn raw_payload(attempt: &str) -> serde_json::Value {
 fn recorded_raw_survives_serde_round_trip() {
     let raw = raw_payload("suspended");
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn_with_raw("call_1", "add", raw.clone()))
-            .expect("model_response should succeed"),
+    step_turn(
+        &mut run,
+        tool_call_turn_with_raw("call_1", "add", raw.clone()),
     );
     expect_call_tools(&mut run);
 
-    let serialized = serde_json::to_string(&run).expect("mid-run state should serialize");
-    let restored: AgentRun =
-        serde_json::from_str(&serialized).expect("mid-run state should deserialize");
+    let restored = round_trip(&run);
     assert_eq!(restored.completion_calls().len(), 1);
     assert_eq!(restored.completion_calls()[0].raw, raw);
     assert_eq!(restored.completion_calls(), run.completion_calls());
@@ -1122,24 +1229,6 @@ fn a_run_of_another_format_or_with_an_unknown_key_is_refused() {
     assert!(error.to_string().contains("retired_field"), "{error}");
 }
 
-fn assistant(content: Vec<AssistantContent>) -> Message {
-    Message::Assistant(rig_core::message::AssistantMessage::new(content))
-}
-
-#[test]
-fn with_validated_history_gates_construction() {
-    let bad = vec![
-        assistant(vec![AssistantContent::text("a")]),
-        assistant(vec![AssistantContent::text("b")]),
-    ];
-    assert!(AgentRun::new("x").with_validated_history(bad).is_err());
-    assert!(
-        AgentRun::new("x")
-            .with_validated_history(vec![Message::user("ok")])
-            .is_ok()
-    );
-}
-
 /// The model a run last asked survives a suspension: a resumed run's
 /// selection hook is shown it as `previous_model`, as a fresh run's is.
 #[test]
@@ -1147,8 +1236,7 @@ fn serde_round_trip_keeps_the_previous_model() {
     let mut run = AgentRun::new("add things").max_turns(3);
     assert!(run.previous_model().is_none());
     run.set_previous_model(rig_core::completion::ModelRef::new("fast"));
-    let state = serde_json::to_string(&run).expect("the run serializes");
-    let restored: AgentRun = serde_json::from_str(&state).expect("the run restores");
+    let restored = round_trip(&run);
     assert_eq!(
         restored.previous_model().map(|model| model.as_str()),
         Some("fast")
@@ -1161,21 +1249,17 @@ fn serde_round_trip_keeps_the_previous_model() {
 fn a_truncated_reasoning_only_turn_commits_nothing() {
     let mut run = AgentRun::new("solve this");
     let _ = expect_call_model(&mut run);
-    let turn = ModelTurn::new(
-        rig_core::message::AssistantMessage::default(),
-        vec![AssistantContent::Reasoning(
-            rig_core::message::Reasoning::new("thinking, never answering"),
-        )],
-        Usage::default(),
-        policy(&["add"]),
-        hand_raw(),
-    )
-    .with_finish_reason(Some(FinishReason::Length));
+    let turn = ModelTurn {
+        finish_reason: Some(FinishReason::Length),
+        ..turn_with(
+            vec![AssistantContent::Reasoning(
+                rig_core::message::Reasoning::new("thinking, never answering"),
+            )],
+            policy(&["add"]),
+        )
+    };
     // The turn is accepted into resolution; the run fails when it is read.
-    expect_continue(
-        run.model_response(turn)
-            .expect("the turn is taken into resolution"),
-    );
+    respond(&mut run, turn);
     let error = run
         .next_step()
         .expect_err("an answerless truncated turn fails the run");
@@ -1189,8 +1273,7 @@ fn a_truncated_reasoning_only_turn_commits_nothing() {
     );
 }
 
-/// An empty choice, or a retry with no tool calls to answer, builds no
-/// message, so nothing empty is appended to history.
+/// An empty choice builds no message, so nothing empty is appended to history.
 #[test]
 fn transcript_helpers_build_no_message_from_nothing() {
     assert_eq!(
@@ -1199,14 +1282,6 @@ fn transcript_helpers_build_no_message_from_nothing() {
     );
     assert_eq!(
         transcript::assistant_turn(rig_core::message::AssistantMessage::default(), Vec::new()),
-        None
-    );
-    assert_eq!(
-        transcript::invalid_tool_retry_user_message(
-            &[AssistantContent::text("no calls here")],
-            &rig_core::message::CallId::from_wire("call_1"),
-            "feedback",
-        ),
         None
     );
 }
@@ -1301,19 +1376,14 @@ fn the_malformed_count_survives_serde() {
         .max_turns(10)
         .max_consecutive_malformed_tool_calls(1);
     tool_step(&mut run, malformed_call_turn("c1")).expect("malformed");
-    let saved = serde_json::to_string(&run).expect("serialize");
-    let mut restored: AgentRun = serde_json::from_str(&saved).expect("deserialize");
+    let mut restored = round_trip(&run);
     tool_step(&mut restored, malformed_call_turn("c2")).expect_err("past the limit");
 }
 
 #[test]
 fn a_malformed_call_has_a_context_naming_its_tools() {
     let mut run = AgentRun::new("go").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(malformed_call_turn("c1"))
-            .expect("model_response"),
-    );
+    step_turn(&mut run, malformed_call_turn("c1"));
     let calls = expect_call_tools(&mut run);
     let [PendingToolCall::Malformed(call)] = calls.as_slice() else {
         panic!("one malformed call: {calls:?}");
@@ -1333,11 +1403,7 @@ fn a_malformed_call_has_a_context_naming_its_tools() {
 #[test]
 fn a_malformed_call_context_history_ends_at_the_turn_carrying_the_call() {
     let mut run = AgentRun::new("go").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(malformed_call_turn("c1"))
-            .expect("model_response"),
-    );
+    step_turn(&mut run, malformed_call_turn("c1"));
     let Some(PendingToolCall::Malformed(call)) = expect_call_tools(&mut run).pop() else {
         panic!("the call is malformed");
     };
@@ -1411,29 +1477,20 @@ fn the_first_turn_policy_pins_the_output_tool() {
     let mut run = AgentRun::new("go").max_turns(3);
     assert_eq!(run.output_tool_name(), None);
 
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(output_policy_turn("c1", "add", "final_result"))
-            .expect("model_response"),
-    );
+    step_turn(&mut run, output_policy_turn("c1", "add", "final_result"));
     assert_eq!(run.output_tool_name(), Some("final_result"));
     expect_call_tools(&mut run);
     answer_calls(&mut run, "2").expect("tool results");
 
     // A later turn naming another output tool never unpins the first.
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(output_policy_turn("c2", "add", "other_result"))
-            .expect("model_response"),
-    );
+    step_turn(&mut run, output_policy_turn("c2", "add", "other_result"));
     assert_eq!(run.output_tool_name(), Some("final_result"));
     expect_call_tools(&mut run);
     answer_calls(&mut run, "2").expect("tool results");
 
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(output_policy_turn("c3", "final_result", "final_result"))
-            .expect("model_response"),
+    step_turn(
+        &mut run,
+        output_policy_turn("c3", "final_result", "final_result"),
     );
     let AgentRunStep::Done(response) = run.next_step().expect("next_step") else {
         panic!("the pinned output tool's call finalizes the run");
@@ -1447,11 +1504,14 @@ fn the_first_turn_policy_pins_the_output_tool() {
 #[test]
 fn a_provider_error_retry_still_pins_and_intercepts_the_output_tool() {
     let spec = RunSpec {
-        output_schema: Some(rig_core::schemars::json_schema!({
-            "type": "object",
-            "properties": {"x": {"type": "integer"}},
-            "required": ["x"],
-        })),
+        output_schema: Some(
+            rig_core::schemars::json_schema!({
+                "type": "object",
+                "properties": {"x": {"type": "integer"}},
+                "required": ["x"],
+            })
+            .into(),
+        ),
         max_turns: Some(2),
         ..RunSpec::new()
     };
@@ -1460,6 +1520,8 @@ fn a_provider_error_retry_still_pins_and_intercepts_the_output_tool() {
         description: "adds".to_string(),
         parameters: json!({"type": "object"}),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     })];
     let mut run = AgentRun::from_spec(&spec, "go", None);
     let (_, history, _) = expect_call_model(&mut run);
@@ -1468,6 +1530,7 @@ fn a_provider_error_retry_still_pins_and_intercepts_the_output_tool() {
         prepare_request(
             &spec,
             &Default::default(),
+            "go",
             &history,
             tools.clone(),
             run.output_tool_name(),
@@ -1486,15 +1549,9 @@ fn a_provider_error_retry_still_pins_and_intercepts_the_output_tool() {
         .output_tool()
         .expect("Tool output mode")
         .to_string();
-    expect_continue(
-        run.model_response(ModelTurn::new(
-            rig_core::message::AssistantMessage::default(),
-            vec![tool_call("c1", &output_tool)],
-            Usage::default(),
-            prepared.policy.clone(),
-            hand_raw(),
-        ))
-        .expect("model_response"),
+    respond(
+        &mut run,
+        turn_with(vec![tool_call("c1", &output_tool)], prepared.policy.clone()),
     );
     assert_eq!(run.output_tool_name(), Some(output_tool.as_str()));
     let AgentRunStep::Done(response) = run.next_step().expect("next_step") else {
@@ -1525,10 +1582,10 @@ fn an_older_format_run_is_refused_by_name() {
 }
 
 /// Transcript well-formedness has one meaning: whatever a run commits to
-/// its own history must be accepted by `with_validated_history`, the
-/// documented way to resume a run in another process (a `/reload`).
+/// its own history must pass `pairing::validate`, which a host resuming a
+/// run in another process (a `/reload`) runs before `with_history`.
 fn assert_resumable(history: Vec<Message>) {
-    let result = AgentRun::new("continue").with_validated_history(history.clone());
+    let result = validate(&history);
     assert!(
         result.is_ok(),
         "a history the run produced is refused on resume: {:?}\nhistory: {history:#?}",
@@ -1542,13 +1599,12 @@ fn assert_resumable(history: Vec<Message>) {
 #[test]
 fn a_history_with_a_failed_tool_turn_can_be_resumed() {
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(ended_call_turn(
+    step_turn(
+        &mut run,
+        ended_call_turn(
             StopReason::Error("boom".to_owned()),
             FinishReason::Other("boom".to_owned()),
-        ))
-        .expect("model_response should succeed"),
+        ),
     );
     run.next_step().expect_err("the failed turn ends the run");
     assert_resumable(run.full_history());
@@ -1559,26 +1615,18 @@ fn a_history_with_a_failed_tool_turn_can_be_resumed() {
 #[test]
 fn a_history_with_duplicate_call_ids_can_be_resumed() {
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(ModelTurn::new(
-            AssistantMessage::default(),
+    step_turn(
+        &mut run,
+        turn_with(
             vec![tool_call("call_1", "add"), tool_call("call_1", "add")],
-            Usage::default(),
             policy(&["add"]),
-            hand_raw(),
-        ))
-        .expect("model_response should succeed"),
+        ),
     );
     let calls = expect_call_tools(&mut run);
     assert_eq!(calls.len(), 2);
     run.answer_all(calls.into_iter().map(|call| answer_open(call, "2")))
         .expect("the run accepts one answer per occurrence");
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(text_turn("done"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, text_turn("done"));
     let response = expect_done(&mut run);
     assert_resumable(response.messages);
 }
@@ -1589,11 +1637,7 @@ fn a_history_with_duplicate_call_ids_can_be_resumed() {
 #[test]
 fn a_history_cancelled_while_tools_run_can_be_resumed() {
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("call_1", "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, tool_call_turn("call_1", "add"));
     expect_call_tools(&mut run);
     let PromptError::Cancelled { chat_history, .. } = run.cancel_error("reload") else {
         panic!("cancel_error returns Cancelled");
@@ -1623,16 +1667,7 @@ fn every_step_of_a_run_leaves_a_canonical_full_history() {
         check(&run);
         expect_call_model(&mut run);
         check(&run);
-        expect_continue(
-            run.model_response(ModelTurn::new(
-                AssistantMessage::default(),
-                calls,
-                Usage::default(),
-                policy(&["add"]),
-                hand_raw(),
-            ))
-            .expect("model_response should succeed"),
-        );
+        respond(&mut run, turn_with(calls, policy(&["add"])));
         check(&run);
         expect_call_tools(&mut run);
         check(&run);
@@ -1652,10 +1687,7 @@ fn every_step_of_a_run_leaves_a_canonical_full_history() {
     check(&run);
     expect_call_model(&mut run);
     check(&run);
-    expect_continue(
-        run.model_response(tool_call_turn("call_3", "add"))
-            .expect("model_response should succeed"),
-    );
+    respond(&mut run, tool_call_turn("call_3", "add"));
     expect_call_tools(&mut run);
     check(&run);
     check_error(run.cancel_error("reload"));
@@ -1672,13 +1704,12 @@ fn every_step_of_a_run_leaves_a_canonical_full_history() {
 
     // A failed tool-bearing turn stays in history, answered by nothing.
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(ended_call_turn(
+    step_turn(
+        &mut run,
+        ended_call_turn(
             StopReason::Aborted("stopped".to_owned()),
             FinishReason::Other("stopped".to_owned()),
-        ))
-        .expect("model_response should succeed"),
+        ),
     );
     run.next_step().expect_err("the failed turn ends the run");
     check(&run);
@@ -1708,16 +1739,12 @@ fn every_step_of_a_run_leaves_a_canonical_full_history() {
 #[test]
 fn full_history_closes_pending_calls_as_replay_does() {
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(ModelTurn::new(
-            AssistantMessage::default(),
+    step_turn(
+        &mut run,
+        turn_with(
             vec![tool_call("call_1", "add"), tool_call("call_1", "add")],
-            Usage::default(),
             policy(&["add"]),
-            hand_raw(),
-        ))
-        .expect("model_response should succeed"),
+        ),
     );
     let calls = expect_call_tools(&mut run);
     assert_eq!(run.messages().len(), 2);
@@ -1751,9 +1778,7 @@ fn run_persisted_mid_model_call_resumes_by_reissuing_the_call() {
     let (prompt, history, turn) = expect_call_model(&mut run);
     assert_eq!(turn, 1);
 
-    let persisted = serde_json::to_string(&run).expect("in-flight run should serialize");
-    let mut restored: AgentRun =
-        serde_json::from_str(&persisted).expect("in-flight run should deserialize");
+    let mut restored = round_trip(&run);
 
     let step = restored.next_step();
     let Ok(AgentRunStep::CallModel {
@@ -1787,9 +1812,7 @@ fn run_persisted_mid_stream_resumes_by_reissuing_the_call() {
     )
     .expect("record should succeed");
 
-    let persisted = serde_json::to_string(&run).expect("mid-stream run should serialize");
-    let mut restored: AgentRun =
-        serde_json::from_str(&persisted).expect("mid-stream run should deserialize");
+    let mut restored = round_trip(&run);
 
     let step = restored.next_step();
     let Ok(AgentRunStep::CallModel {
@@ -1810,11 +1833,7 @@ fn cancel_mid_tool_batch_yields_canonical_history() {
     // cancel_error. PromptError::Cancelled documents its history as
     // canonical; it must not end in an unanswered tool call.
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(tool_call_turn("call_1", "add"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, tool_call_turn("call_1", "add"));
     expect_call_tools(&mut run);
 
     let PromptError::Cancelled { chat_history, .. } = run.cancel_error("interrupted") else {
@@ -1828,22 +1847,15 @@ fn cancel_mid_tool_batch_yields_canonical_history() {
 }
 
 fn two_call_turn() -> ModelTurn {
-    ModelTurn::new(
-        rig_core::message::AssistantMessage::default(),
+    turn_with(
         vec![tool_call("call_1", "add"), tool_call("call_2", "add")],
-        Usage::default(),
         policy(&["add"]),
-        hand_raw(),
     )
 }
 
 fn drive_to_two_pending_calls() -> AgentRun {
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(two_call_turn())
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, two_call_turn());
     assert_eq!(expect_call_tools(&mut run).len(), 2);
     run
 }
@@ -1856,15 +1868,58 @@ fn call_ids(calls: &[PendingToolCall]) -> Vec<String> {
 }
 
 #[test]
+fn a_saved_ticket_for_a_different_name_rejects_the_whole_submission() {
+    let mut run = persist_and_resume(drive_to_two_pending_calls());
+    let first = exec_call(expect_call_tools(&mut run).remove(0));
+    let saved = |name: &str| {
+        serde_json::from_value::<ExecCall>(json!({
+            "turn": 1, "index": 1,
+            "tool_call": {
+                "id": {"provider": "call_2"},
+                "function": {"name": name, "arguments": {"x": 1}}
+            }
+        }))
+        .expect("saved executable ticket")
+    };
+    run.answer_all([
+        first.clone().answer(success("2")),
+        saved("subtract").answer(success("0")),
+    ])
+    .expect_err("same position, id and arguments but a different tool");
+    assert!(!run.effect_committed());
+    assert_eq!(call_ids(&expect_call_tools(&mut run)), ["call_1", "call_2"]);
+    run.answer_all([
+        first.answer(success("2")),
+        saved("add").answer(success("2")),
+    ])
+    .expect("the original tickets still close both calls");
+}
+
+#[test]
+fn a_malformed_answer_must_match_the_raw_text_not_just_the_salvaged_object() {
+    let mut run = AgentRun::new("add").max_turns(2);
+    step_turn(&mut run, malformed_call_turn("c1"));
+    let ticket = expect_call_tools(&mut run).remove(0);
+    let mut saved = serde_json::to_value(&ticket).expect("save malformed ticket");
+    saved["Malformed"]["tool_call"]["function"]["invalid_arguments"] =
+        json!(r#"{"private-marker":"#);
+    let wrong = serde_json::from_value(saved).expect("restore malformed ticket");
+    let answer = answer_open(wrong, "unused");
+    assert!(!format!("{answer:?}").contains("private-marker"));
+    let err = run.answer(answer).expect_err("different malformed text");
+    assert!(!format!("{err:?}").contains("private-marker"));
+    run.answer(answer_open(ticket, "unused"))
+        .expect("original text");
+}
+
+#[test]
 fn a_run_persisted_mid_batch_resumes_with_only_the_unanswered_calls() {
     let mut run = drive_to_two_pending_calls();
     let second = expect_call_tools(&mut run).remove(1);
     run.answer(answer_open(second, "3"))
         .expect("one answer is accepted on its own");
 
-    let persisted = serde_json::to_string(&run).expect("mid-batch run should serialize");
-    let mut restored: AgentRun =
-        serde_json::from_str(&persisted).expect("mid-batch run should deserialize");
+    let mut restored = round_trip(&run);
 
     let pending = expect_call_tools(&mut restored);
     assert_eq!(call_ids(&pending), ["call_1"]);
@@ -1890,10 +1945,7 @@ fn reissuing_a_pending_model_call_consumes_no_turn() {
     let issued = expect_call_model(&mut run);
     assert_eq!(expect_call_model(&mut run), issued);
     assert_eq!(run.turn(), 1);
-    expect_continue(
-        run.model_response(text_turn("hello"))
-            .expect("the single budgeted turn is still answerable"),
-    );
+    respond(&mut run, text_turn("hello"));
     assert_eq!(expect_done(&mut run).output(), "hello");
 }
 
@@ -1963,11 +2015,7 @@ fn a_failed_malformed_limit_leaves_a_canonical_cancel_history() {
     let mut run = AgentRun::new("go")
         .max_turns(10)
         .max_consecutive_malformed_tool_calls(0);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(malformed_call_turn("c1"))
-            .expect("model_response"),
-    );
+    step_turn(&mut run, malformed_call_turn("c1"));
     run.next_step().expect_err("past the limit");
     let PromptError::Cancelled { chat_history, .. } = run.cancel_error("after failure") else {
         panic!("cancel_error builds a Cancelled error");
@@ -1980,13 +2028,12 @@ fn a_failed_malformed_limit_leaves_a_canonical_cancel_history() {
 #[test]
 fn a_failed_turn_leaves_a_canonical_cancel_history() {
     let mut run = AgentRun::new("add things").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(ended_call_turn(
+    step_turn(
+        &mut run,
+        ended_call_turn(
             StopReason::Error("x".to_owned()),
             FinishReason::Other("x".to_owned()),
-        ))
-        .expect("model_response"),
+        ),
     );
     run.next_step().expect_err("failed turn");
     let error = run
@@ -2021,20 +2068,22 @@ fn a_canonical_history_closes_an_unchecked_input_history() {
 /// A cut-off `write_file` call: the provider stopped at the token limit in
 /// the middle of the `content` string.
 fn truncated_write_turn(id: &str) -> ModelTurn {
-    ModelTurn::new(
-        AssistantMessage::default().with_stop(StopReason::Length),
-        vec![AssistantContent::ToolCall(ToolCall::from_wire(
-            id,
-            ToolFunction::parse(
-                rig_core::message::ToolName::new("write_file").expect("tool name"),
-                r#"{"path":"a.rs","content":"fn ma"#,
-            ),
-        ))],
-        Usage::default(),
-        policy(&["write_file"]),
-        hand_raw(),
-    )
-    .with_finish_reason(Some(FinishReason::Length))
+    ModelTurn {
+        finish_reason: Some(FinishReason::Length),
+        ..ModelTurn::new(
+            AssistantMessage::default().with_stop(StopReason::Length),
+            vec![AssistantContent::ToolCall(ToolCall::from_wire(
+                id,
+                ToolFunction::parse(
+                    rig_core::message::ToolName::new("write_file").expect("tool name"),
+                    r#"{"path":"a.rs","content":"fn ma"#,
+                ),
+            ))],
+            Usage::default(),
+            policy(&["write_file"]),
+            hand_raw(),
+        )
+    }
 }
 
 /// Persist a run mid-step and resume it from bytes, as a host does across a
@@ -2079,11 +2128,7 @@ fn forge_exec_call(step: &AgentRunStep) -> ExecCall {
 #[test]
 fn a_resumed_truncated_call_is_not_offered_as_executable() {
     let mut run = AgentRun::new("write a.rs").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(truncated_write_turn("c1"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, truncated_write_turn("c1"));
     let mut resumed = persist_and_resume(run);
     let calls = expect_call_tools(&mut resumed);
     assert_eq!(calls.len(), 1);
@@ -2105,11 +2150,7 @@ fn a_resumed_truncated_call_is_not_offered_as_executable() {
 #[test]
 fn an_executed_answer_for_a_malformed_call_is_rejected() {
     let mut run = AgentRun::new("write a.rs").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(truncated_write_turn("c1"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, truncated_write_turn("c1"));
     let mut resumed = persist_and_resume(run);
     let step = resumed.next_step().expect("the CallTools step");
     let messages = resumed.messages().len();
@@ -2193,8 +2234,7 @@ fn a_skipped_call_is_never_offered_and_cannot_be_answered() {
 #[test]
 fn answer_all_stores_nothing_when_one_answer_is_refused() {
     let mut run = AgentRun::new("add twice").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(run.model_response(two_call_turn()).expect("model_response"));
+    step_turn(&mut run, two_call_turn());
     let first = exec_call(expect_call_tools(&mut run).remove(0));
     run.answer_all([
         first.answer(success("first")),
@@ -2209,11 +2249,7 @@ fn answer_all_stores_nothing_when_one_answer_is_refused() {
 #[test]
 fn a_malformed_call_answered_with_stop_cancels_the_run() {
     let mut run = AgentRun::new("write a.rs").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(truncated_write_turn("c1"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, truncated_write_turn("c1"));
     let Some(PendingToolCall::Malformed(call)) = expect_call_tools(&mut run).pop() else {
         panic!("one malformed call");
     };
@@ -2306,15 +2342,9 @@ fn a_batch_ends_on_the_first_terminating_answer_in_call_order() {
             ),
         ))
     };
-    expect_continue(
-        run.model_response(ModelTurn::new(
-            AssistantMessage::default(),
-            vec![malformed("c1"), malformed("c2")],
-            Usage::default(),
-            policy(&["add"]),
-            hand_raw(),
-        ))
-        .expect("model_response"),
+    respond(
+        &mut run,
+        turn_with(vec![malformed("c1"), malformed("c2")], policy(&["add"])),
     );
     let calls = expect_call_tools(&mut run);
     let [
@@ -2343,11 +2373,7 @@ fn a_batch_ends_on_the_first_terminating_answer_in_call_order() {
 #[test]
 fn a_terminating_answer_does_not_skip_checking_the_rest_of_its_batch() {
     let mut run = AgentRun::new("write a.rs").max_turns(2);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(truncated_write_turn("c1"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, truncated_write_turn("c1"));
     let Some(PendingToolCall::Malformed(call)) = expect_call_tools(&mut run).pop() else {
         panic!("one malformed call");
     };
@@ -2381,114 +2407,453 @@ fn a_schema_run_fails_on_an_answer_that_misses_the_schema() {
         at: at.to_owned(),
         what: what.to_owned(),
     };
+    let expect_mismatch = |err: PromptError| match err {
+        PromptError::OutputSchemaMismatch {
+            output,
+            output_tool,
+            problems,
+            chat_history,
+        } => (output, output_tool, problems, chat_history),
+        other => panic!("expected OutputSchemaMismatch, got {other:?}"),
+    };
+
     let schema = json!({"type": "object", "required": ["answer"]});
     let mut run = AgentRun::new("summarize")
         .max_turns(3)
         .with_output_validation(Some(schema), 1);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(text_turn("plain prose"))
-            .expect("model_response should succeed"),
-    );
+    step_turn(&mut run, text_turn("plain prose"));
     let (prompt, _, turn) = expect_call_model(&mut run);
     assert_eq!(turn, 2);
-    let prompt = serde_json::to_string(&prompt).expect("prompt should serialize");
-    assert!(prompt.contains("answer"), "{prompt}");
-    assert!(!prompt.contains("tool"), "{prompt}");
-    expect_continue(
-        run.model_response(text_turn(r#"{"other": 1}"#))
-            .expect("model_response should succeed"),
+    let prompt = serde_json::to_string(&prompt).expect("prompt");
+    assert!(
+        prompt.contains("answer") && !prompt.contains("tool"),
+        "{prompt}"
     );
-    let error = run.next_step().expect_err("the mismatch fails the run");
-    let PromptError::OutputSchemaMismatch {
-        output,
-        output_tool,
-        problems,
-        chat_history,
-    } = error
-    else {
-        panic!("expected OutputSchemaMismatch, got {error:?}");
-    };
-    assert_eq!(output, r#"{"other": 1}"#);
-    assert_eq!(output_tool, None);
+    respond(&mut run, text_turn(r#"{"other": 1}"#));
+    let (output, output_tool, problems, chat_history) =
+        expect_mismatch(run.next_step().expect_err("mismatch"));
+    assert_eq!((output.as_str(), output_tool), (r#"{"other": 1}"#, None));
     assert_eq!(problems, [problem("/answer", "missing")]);
-    let history = serde_json::to_string(&chat_history).expect("history should serialize");
+    let history = serde_json::to_string(&chat_history).expect("history");
     assert!(
         history.contains("plain prose") && !history.contains("other"),
-        "the history keeps the reprompted answer, not the refused one: {history}"
+        "{history}"
     );
 
-    let typed = json!({
-        "type": "object",
-        "properties": {"answer": {"type": "integer"}},
-        "required": ["answer"],
-    });
-    let mut run = AgentRun::new("summarize").with_output_validation(Some(typed.clone()), 0);
-    expect_call_model(&mut run);
+    let typed = json!({"type": "object", "properties": {"answer": {"type": "integer"}}, "required": ["answer"]});
     let long_answer = format!(r#"{{"answer": "wrong", "note": "{}"}}"#, "x".repeat(1000));
-    expect_continue(
-        run.model_response(text_turn(&long_answer))
-            .expect("model_response should succeed"),
-    );
-    let error = run.next_step().expect_err("a mistyped field fails the run");
+    let expected_problem = [problem("/answer", "expected an integer, got a string")];
+
+    let mut run = AgentRun::new("summarize").with_output_validation(Some(typed.clone()), 0);
+    step_turn(&mut run, text_turn(&long_answer));
+    let error = run.next_step().expect_err("mistyped field");
     let message = error.to_string();
-    assert!(
-        message.ends_with('…') && message.chars().count() < 400,
-        "the message cuts the answer short: {message}"
-    );
-    let PromptError::OutputSchemaMismatch {
-        output,
-        problems,
-        chat_history,
-        ..
-    } = error
-    else {
-        panic!("expected OutputSchemaMismatch, got {error:?}");
-    };
-    assert_eq!(output, long_answer, "the field keeps the whole answer");
     assert_eq!(
-        chat_history,
-        [Message::user("summarize")],
-        "without the answer"
+        message,
+        "the answer does not satisfy the output schema (problems: 1)"
     );
-    assert_eq!(
-        problems,
-        [problem("/answer", "expected an integer, got a string")]
-    );
+    let (output, _, problems, chat_history) = expect_mismatch(error);
+    assert_eq!(output, long_answer);
+    assert_eq!(chat_history, [Message::user("summarize")]);
+    assert_eq!(problems, expected_problem);
 
     let mut run = AgentRun::new("summarize")
         .with_output_tool_name("final_result")
         .with_output_validation(Some(typed), 0);
-    expect_call_model(&mut run);
-    expect_continue(
-        run.model_response(output_tool_turn(&long_answer))
-            .expect("model_response should succeed"),
-    );
-    let error = run
-        .next_step()
-        .expect_err("mistyped arguments fail the run");
-    let PromptError::OutputSchemaMismatch {
-        output,
-        output_tool,
-        problems,
-        chat_history,
-    } = error
-    else {
-        panic!("expected OutputSchemaMismatch, got {error:?}");
-    };
+    step_turn(&mut run, output_tool_turn(&long_answer));
+    let (output, output_tool, problems, chat_history) =
+        expect_mismatch(run.next_step().expect_err("mistyped args"));
     assert_eq!(
         serde_json::from_str::<serde_json::Value>(&output).ok(),
-        serde_json::from_str::<serde_json::Value>(&long_answer).ok(),
-        "the field keeps the whole arguments"
+        serde_json::from_str::<serde_json::Value>(&long_answer).ok()
     );
     assert_eq!(output_tool.as_deref(), Some("final_result"));
-    assert_eq!(
-        chat_history,
-        [Message::user("summarize")],
-        "without the call"
+    assert_eq!(chat_history, [Message::user("summarize")]);
+    assert_eq!(problems, expected_problem);
+}
+
+/// The tool-result texts of the last message in `history` that answers
+/// tool calls, in order.
+fn last_result_texts(history: &[Message]) -> Vec<String> {
+    let texts = |content: &[UserContent]| -> Vec<String> {
+        content
+            .iter()
+            .filter_map(|item| match item {
+                UserContent::ToolResult(result) => Some(
+                    result
+                        .content
+                        .iter()
+                        .filter_map(|part| match part {
+                            ToolResultContent::Text(text) => Some(text.text.clone()),
+                            _ => None,
+                        })
+                        .collect::<String>(),
+                ),
+                _ => None,
+            })
+            .collect()
+    };
+    history
+        .iter()
+        .rev()
+        .find_map(|message| match message {
+            Message::User { content } => Some(texts(content)).filter(|t| !t.is_empty()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn recording_before_or_after_stream_rollback_matches_a_buffered_retry() {
+    let mut pending = AgentRun::new("go")
+        .max_turns(2)
+        .max_invalid_tool_call_retries(1);
+    expect_call_model(&mut pending);
+    let mut turn = tool_call_turn("c1", "ghost");
+    let billed = usage(5, 3);
+    turn.usage = billed;
+    let Some(AssistantContent::ToolCall(call)) = turn.choice.first() else {
+        panic!("expected a tool call");
+    };
+    use rig_core::streaming::{Item, Part, StreamEvent};
+    let mut assembler = StreamedTurnAssembler::new(turn.policy.clone());
+    let _ = assembler
+        .ingest(Item::Event(StreamEvent::End {
+            part: Part::new(0),
+            content: AssistantContent::ToolCall(call.clone()),
+        }))
+        .expect("invalid end");
+    let partial = PartialStreamedTurn {
+        head: turn.head.clone(),
+        content: turn.choice.clone(),
+        pending_tool_calls: Vec::new(),
+    };
+    let record = |run: &mut AgentRun| {
+        run.record_streamed_completion_call(billed, Default::default(), None, hand_raw())
+    };
+    let retry = || InvalidToolCallAction::retry("fix");
+    let mut buffered = pending.clone();
+    assert!(matches!(
+        buffered.model_response(turn),
+        Ok(ModelTurnOutcome::NeedsResolution(_))
+    ));
+    assert!(matches!(
+        buffered.resolve_invalid_tool_call(retry()),
+        Ok(ModelTurnOutcome::TurnRetried)
+    ));
+    let next = expect_call_model(&mut buffered);
+
+    for recorded in [false, true] {
+        let mut run = pending.clone();
+        if recorded {
+            assert!(record(&mut run).is_ok());
+        }
+        assert!(matches!(
+            run.resolve_streamed_invalid_tool_call(&mut assembler.clone(), &partial, Some(retry())),
+            Ok(StreamedResolution::TurnAbandoned)
+        ));
+        let mut run = persist_and_resume(run);
+        if !recorded {
+            assert!(record(&mut run).is_ok());
+        }
+        assert!(record(&mut run).is_err());
+        assert_eq!(run.usage(), buffered.usage());
+        assert_eq!(run.completion_calls(), buffered.completion_calls());
+        assert_eq!(expect_call_model(&mut run), next);
+    }
+}
+
+/// A retry's feedback answers the invalid call by position, so a valid peer
+/// that shares its id is told it did not run, and an ignored call before it
+/// does not shift the position.
+#[test]
+fn retry_feedback_answers_the_invalid_call_when_a_peer_shares_its_id() {
+    let not_run = rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER;
+    let turn = |calls| turn_with(calls, policy(&["add"]));
+
+    let mut run = AgentRun::new("add things")
+        .max_turns(2)
+        .max_invalid_tool_call_retries(1);
+    expect_call_model(&mut run);
+    expect_needs_resolution(
+        run.model_response(turn(vec![tool_call("c1", "ghost"), tool_call("c1", "add")]))
+            .expect("model_response should succeed"),
     );
+    run.resolve_invalid_tool_call(InvalidToolCallAction::retry("FIX"))
+        .expect("the retry is accepted");
+    assert_eq!(last_result_texts(&run.full_history()), ["FIX", not_run]);
+
+    let mut run = AgentRun::new("add things")
+        .max_turns(2)
+        .max_invalid_tool_call_retries(1);
+    expect_call_model(&mut run);
+    let calls = vec![
+        tool_call("c1", "ghost"),
+        tool_call("c1", "ghost"),
+        tool_call("c1", "add"),
+    ];
+    expect_needs_resolution(
+        run.model_response(turn(calls))
+            .expect("model_response should succeed"),
+    );
+    expect_needs_resolution(
+        run.ignore_invalid_tool_call()
+            .expect("the ignore is accepted"),
+    );
+    run.resolve_invalid_tool_call(InvalidToolCallAction::retry("FIX"))
+        .expect("the retry is accepted");
     assert_eq!(
-        problems,
-        [problem("/answer", "expected an integer, got a string")]
+        last_result_texts(&run.full_history()),
+        [not_run, "FIX", not_run]
+    );
+}
+
+/// An output-tool reprompt answers the refused output call by position, so a
+/// peer that shares its id is told it did not run.
+#[test]
+fn output_reprompt_feedback_answers_the_output_call_when_a_peer_shares_its_id() {
+    let mut run = AgentRun::new("summarize")
+        .max_turns(2)
+        .with_output_tool_name("final_result")
+        .with_output_validation(None, 1);
+    expect_call_model(&mut run);
+    let output_call = AssistantContent::ToolCall(ToolCall::from_wire(
+        "call_1",
+        ToolFunction::parse(
+            rig_core::message::ToolName::new("final_result").expect("tool name"),
+            "{\"x\":",
+        ),
+    ));
+    respond(
+        &mut run,
+        ModelTurn::new(
+            AssistantMessage::default(),
+            vec![tool_call("call_1", "add"), output_call],
+            Usage::default(),
+            TurnPolicy::new(tool_names(&["add"]), None, Some("final_result".to_string()))
+                .expect("policy"),
+            hand_raw(),
+        ),
+    );
+    expect_call_model(&mut run);
+
+    let texts = last_result_texts(&run.full_history());
+    let [peer, output] = texts.as_slice() else {
+        panic!("two tool results expected: {texts:?}");
+    };
+    assert_eq!(
+        peer,
+        rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER
+    );
+    assert!(output.contains("not a JSON object"), "{output}");
+}
+
+/// Clean-room #3592: `retry_model_turn` allows retrying a turn that finalizes
+/// through the synthetic output tool (both `Repeat` and `Feedback`, closing
+/// sibling tool calls cleanly), while continuing to refuse executable tool
+/// turns.
+#[test]
+fn retry_model_turn_allows_output_tool_turns_and_refuses_executable_turns() {
+    let policy = TurnPolicy::new(tool_names(&["add"]), None, Some("final_result".to_string()))
+        .expect("policy");
+    let output_call = tool_call("out_1", "final_result");
+
+    // 1. Repeat on an output-tool turn discards the turn without committing it.
+    let mut repeat_run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+    step_turn(
+        &mut repeat_run,
+        turn_with(vec![output_call.clone()], policy.clone()),
+    );
+    repeat_run
+        .retry_model_turn(RetryRequest::Repeat)
+        .expect("repeat on output tool turn");
+    assert_eq!(repeat_run.messages().len(), 1);
+    expect_call_model(&mut repeat_run);
+
+    // 2. Feedback on an output-tool turn with a sibling call commits the
+    //    assistant turn and a single user message pairing both tool calls.
+    let mut feedback_run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+    step_turn(
+        &mut feedback_run,
+        turn_with(vec![tool_call("sib_1", "add"), output_call], policy.clone()),
+    );
+    feedback_run
+        .retry_model_turn(RetryRequest::Feedback("include units".to_owned()))
+        .expect("feedback on output tool turn");
+    assert_eq!(
+        last_result_texts(&feedback_run.full_history()),
+        [
+            rig_core::tool::feedback::TOOL_NOT_EXECUTED_DUE_TO_INVALID_PEER,
+            "include units"
+        ]
+    );
+    expect_call_model(&mut feedback_run);
+
+    // 3. Executable tool turn without an output tool call still fails closed.
+    let mut exec_run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+    step_turn(
+        &mut exec_run,
+        turn_with(vec![tool_call("exec_1", "add")], policy),
+    );
+    assert!(exec_run.retry_model_turn(RetryRequest::Repeat).is_err());
+}
+
+/// `RunSpec::max_output_retries` omits default value in JSON (preserving
+/// run_spec hashes) and configures `AgentRun::from_spec` when overridden.
+#[test]
+fn run_spec_max_output_retries_defaults_and_overrides() {
+    let default_spec = RunSpec::new();
+    let default_json = serde_json::to_value(&default_spec).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        default_json.get("max_output_retries").is_none(),
+        "default max_output_retries must be omitted from JSON: {default_json}"
+    );
+
+    let mut custom_spec = RunSpec::new();
+    custom_spec.max_output_retries = 0;
+    custom_spec.output_schema = Some(
+        rig_core::schemars::json_schema!({
+            "type": "object",
+            "properties": {"n": {"type": "integer"}},
+            "required": ["n"],
+        })
+        .into(),
+    );
+    custom_spec.max_turns = Some(3);
+    let mut run = AgentRun::from_spec(&custom_spec, "go", None);
+    expect_call_model(&mut run);
+    expect_continue(
+        run.model_response(turn_with(
+            vec![AssistantContent::text("not json")],
+            TurnPolicy::new(Default::default(), None, None).unwrap_or_else(|e| panic!("{e}")),
+        ))
+        .unwrap_or_else(|e| panic!("{e}")),
+    );
+    let err = run
+        .next_step()
+        .err()
+        .unwrap_or_else(|| panic!("expected mismatch error"));
+    assert!(
+        matches!(err, PromptError::OutputSchemaMismatch { .. }),
+        "expected OutputSchemaMismatch with 0 output retries, got {err:?}"
+    );
+}
+
+/// Regression (B3): `retry_model_turn(Feedback)` on an output-tool turn whose
+/// stop reason is non-replayable (`StopReason::Error`) commits user feedback
+/// directly so history replay never silently drops the correction.
+#[test]
+fn retry_model_turn_feedback_preserves_correction_on_failed_output_tool_turn() {
+    let policy = TurnPolicy::new(Default::default(), None, Some("final_result".to_string()))
+        .expect("policy");
+    let mut head = AssistantMessage::default();
+    head.stop = Some(rig_core::message::StopReason::Error(
+        "content_filter".into(),
+    ));
+    let mut run = AgentRun::new("go")
+        .max_turns(2)
+        .with_output_tool_name("final_result");
+    step_turn(
+        &mut run,
+        ModelTurn::new(
+            head,
+            vec![tool_call("out_err", "final_result")],
+            Usage::default(),
+            policy,
+            hand_raw(),
+        ),
+    );
+    run.retry_model_turn(RetryRequest::Feedback("rephrase safely".to_owned()))
+        .expect("feedback retry");
+    let history = run.full_history();
+    assert!(
+        history
+            .iter()
+            .any(|msg| matches!(msg, Message::User { content } if content.iter().any(|c| matches!(c, UserContent::Text(t) if t.text == "rephrase safely")))),
+        "user feedback must remain in history: {history:?}"
+    );
+    assert!(
+        !history
+            .iter()
+            .any(|msg| matches!(msg, Message::Assistant(_))),
+        "failed assistant tool turn must not enter history with feedback: {history:?}"
+    );
+    expect_call_model(&mut run);
+}
+
+#[test]
+fn a_result_for_different_arguments_cannot_close_the_same_position() {
+    let mut run = AgentRun::new("add").max_turns(2);
+    step_turn(&mut run, tool_call_turn("same", "add"));
+    let correct = exec_call(expect_call_tools(&mut run).remove(0));
+    let mut changed = serde_json::to_value(&correct).expect("save ticket");
+    *changed
+        .pointer_mut("/tool_call/function/arguments/x")
+        .expect("argument") = json!(2);
+    let wrong: ExecCall = serde_json::from_value(changed).expect("restore changed ticket");
+    let mut restored = persist_and_resume(run);
+    assert_eq!(wrong.id(), correct.id());
+    assert_ne!(wrong.arguments(), correct.arguments());
+    assert!(restored.answer(wrong.answer(success("ok"))).is_err());
+    assert!(!restored.effect_committed());
+    assert_eq!(expect_call_tools(&mut restored).len(), 1);
+    restored
+        .answer(correct.answer(success("ok")))
+        .expect("correct call after rejection");
+}
+
+#[test]
+fn reissuing_a_model_step_does_not_retarget_an_old_tool_answer() {
+    let mut run = AgentRun::new("add").max_turns(2);
+    let issued = expect_call_model(&mut run);
+    let checkpoint = round_trip(&run);
+    let issue = |run: &mut AgentRun, x| {
+        let call = ToolCall::from_wire(
+            "reused",
+            ToolFunction::new("add".try_into().expect("name"), json!({"x": x})),
+        );
+        respond(
+            run,
+            turn_with(vec![AssistantContent::ToolCall(call)], policy(&["add"])),
+        );
+        exec_call(expect_call_tools(run).remove(0))
+    };
+    let stale = round_trip(&issue(&mut run, 1));
+    let mut retry = checkpoint;
+    assert_eq!(expect_call_model(&mut retry), issued);
+    let current = issue(&mut retry, 2);
+    assert_eq!(stale.id(), current.id());
+    assert_ne!(stale.arguments(), current.arguments());
+
+    let mut restored = persist_and_resume(retry);
+    let before = restored.full_history();
+    assert!(restored.answer(stale.answer(success("old"))).is_err());
+    assert_eq!(restored.full_history(), before);
+    assert!(!restored.effect_committed());
+    assert_eq!(
+        calls_a_driver_executes(&expect_call_tools(&mut restored)),
+        [("add".into(), json!({"x":2}))]
+    );
+    restored
+        .answer(current.clone().answer(success("new")))
+        .expect("still open");
+    assert!(
+        restored
+            .answer(current.answer(success("duplicate")))
+            .is_err()
+    );
+    let (prompt, _, turn) = expect_call_model(&mut restored);
+    assert_eq!(turn, 2);
+    assert_eq!(
+        *prompt,
+        Message::User {
+            content: vec![tool_result("reused", "new")]
+        }
     );
 }

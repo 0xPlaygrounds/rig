@@ -1,64 +1,22 @@
-//! Raw provider response capture on OpenAI's unary seams
-//! (`CompletionResponse::raw`).
-//!
-//! Every `completion()` on either OpenAI route carries `raw`: the provider's
-//! verbatim reply document, parsed as JSON. `raw` is `Value::Null` only on a
-//! response constructed without a provider response behind it. Capture is
-//! unconditional, so it must be an escape hatch, not a second source of truth:
-//! every field rig normalizes is the field `raw` carries under the provider's
-//! own name. Both routes are covered because a Chat Completions body and a
-//! Responses object are shaped differently.
-//!
-//! The provider-specific field cells read fields rig does not normalize (Chat
-//! `service_tier` and `system_fingerprint`, Responses `service_tier` and
-//! `store`) off `raw` and prove the normalized response has no such key. The
-//! tool-call and structured-output cells cover the shapes the route rewrites
-//! on the way in: `function.arguments` stays a JSON string on `raw`, and the
-//! raw `finish_reason` keeps OpenAI's own spelling. Each cell re-derives its
-//! premise from its own fixture after the wrapper returns, so a recording
-//! that lost the field it reads fails the cell.
+//! Raw provider response capture on OpenAI's blocking seams.
 
-use rig::completion::{
-    AssistantContent, CompletionRequest, CompletionResponse, FinishReason, ToolDefinition,
-};
-use rig::message::ToolChoice;
-use rig::providers::openai;
+use rig::completion::{CompletionRequest, CompletionResponse, FinishReason};
+use rig::message::AssistantContent;
 use schemars::JsonSchema;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::super::support::with_openai_cassette_result;
 use crate::raw_capture::{assert_normalized_lacks, capture_completion, chat, responses};
+use crate::raw_capture_suites::{
+    assert_transport_id_is_header_only, ping_tool_request, pong_request,
+};
 use crate::support::{Observed, assert_matches_recorded_token, normalized_without_raw};
 
 const PROVIDER: &str = "openai";
-const MODEL: &str = openai::GPT_4_1_NANO;
-const PROMPT: &str = "Reply with exactly the single word: pong";
-const TOOL_PROMPT: &str = "Call ping exactly once with no arguments.";
-const STRUCTURED_PROMPT: &str = "Put the single word pong in the `word` field.";
+const MODEL: &str = "gpt-4.1-nano";
 
 fn request() -> CompletionRequest {
-    CompletionRequest::new(PROMPT)
-        .temperature(0.0)
-        .max_tokens(16)
-}
-
-fn ping_tool() -> ToolDefinition {
-    ToolDefinition {
-        name: rig_core::message::ToolName::new("ping").expect("tool name"),
-        description: "Matrix tool ping".to_owned(),
-        parameters: json!({ "type": "object", "properties": {}, "additionalProperties": false }),
-        annotations: Default::default(),
-    }
-}
-
-/// The forced tool call `raw_completion_parity_matrix` records: `required`
-/// leaves the model no text-only exit.
-fn tool_request() -> CompletionRequest {
-    CompletionRequest::new(TOOL_PROMPT)
-        .tool(ping_tool())
-        .tool_choice(ToolChoice::Required)
-        .temperature(0.0)
-        .max_tokens(64)
+    pong_request(16).temperature(0.0)
 }
 
 /// The structured-output schema: one required string field, so the chat
@@ -68,17 +26,6 @@ struct Answer {
     word: String,
 }
 
-fn structured_request() -> CompletionRequest {
-    CompletionRequest::new(STRUCTURED_PROMPT)
-        .output_schema(schemars::schema_for!(Answer))
-        .temperature(0.0)
-        .max_tokens(32)
-}
-
-/// The premise shared by every chat cell: the recorded turn completed the way
-/// the cell expects — `wire_finish` is OpenAI's own spelling in the fixture,
-/// `finish` the normalized reading of it — and the normalized response
-/// reflects that fixture.
 fn assert_chat_fixture_premise(
     scenario: &str,
     response: &CompletionResponse,
@@ -87,137 +34,38 @@ fn assert_chat_fixture_premise(
     finish: FinishReason,
 ) {
     assert_eq!(body["object"], "chat.completion", "{scenario}: chat body");
-    assert_eq!(
-        body["choices"][0]["finish_reason"], wire_finish,
-        "{scenario}: the recorded turn finished as the cell expects"
-    );
-    assert_matches_recorded_token(
-        response.response_id(),
-        body["id"].as_str(),
-        &format!("{scenario}: response_id"),
-    );
-    assert_eq!(
-        response.finish_reason(),
-        Some(finish),
-        "{scenario}: normalized finish reason"
-    );
+    assert_eq!(body["choices"][0]["finish_reason"], wire_finish);
+    assert_matches_recorded_token(response.response_id(), body["id"].as_str(), scenario);
+    assert_eq!(response.finish_reason(), Some(finish));
     assert_eq!(
         response.usage.input_tokens,
         body["usage"]["prompt_tokens"].as_u64()
     );
 }
 
-/// The premise shared by every Responses cell: the recorded turn is a
-/// completed Responses envelope, and the normalized response reproduces it.
-///
-/// The field comparison is the shared Responses contract, which reads the
-/// finish reason off `status` and so carries the "this turn completed"
-/// premise itself; `object` is the one claim left here.
-fn assert_responses_fixture_premise(scenario: &str, response: &CompletionResponse, body: &Value) {
-    assert_eq!(body["object"], "response", "{scenario}: responses body");
-    responses::assert_reproduces_body(response, PROVIDER, body, scenario);
-}
-
-/// The `raw` a wire response must carry — `Value::Null` is reserved for
-/// values built without a provider response behind them, which a
-/// `completion()` result never is.
-fn captured_raw<'a>(scenario: &str, response: &'a CompletionResponse) -> &'a Value {
-    assert!(
-        !response.raw.is_null(),
-        "{scenario}: a response off the wire always carries `raw`"
-    );
-    &response.raw
-}
-
-/// `raw` and the normalized response are two views of one reply — for the
-/// forced tool-call turn: the field the provider named is the field rig
-/// reports, under rig's name. The transport id is the one exception by
-/// construction — it lives in a response header, not the body `raw` holds —
-/// so the body-derived view has none while the response does.
-///
-/// The text turns make this claim with
-/// [`chat::assert_native_matches_normalized`], whose hand-written
-/// finish-reason mapping spells `stop` and `length` only. A turn finishing
-/// on `tool_calls` needs the rest of the claim without that one, which is
-/// why this stays here rather than passing a word the shared mapping would
-/// reject.
-fn assert_chat_raw_agrees(scenario: &str, typed: &Value, response: &CompletionResponse) {
-    assert_eq!(
-        response.response_id(),
-        typed["id"].as_str(),
-        "{scenario}: the response id is the provider's `id`"
-    );
-    assert_eq!(
-        response.model(),
-        typed["model"].as_str(),
-        "{scenario}: model"
-    );
-    let usage = &typed["usage"];
-    assert!(
-        usage.is_object(),
-        "{scenario}: the recorded chat body reports usage"
-    );
-    assert_eq!(
-        response.usage.input_tokens,
-        usage["prompt_tokens"].as_u64(),
-        "{scenario}: input tokens are the provider's `prompt_tokens`"
-    );
-    assert_eq!(
-        response.usage.total_tokens,
-        usage["total_tokens"].as_u64(),
-        "{scenario}: total tokens"
-    );
-    assert_transport_id_is_header_only(scenario, response);
-}
-
-/// The transport id reaches the caller and is not in the document `raw`
-/// holds — it is an `x-request-id` response header.
-fn assert_transport_id_is_header_only(scenario: &str, response: &CompletionResponse) {
-    assert!(
-        response.provider_request_id.is_some(),
-        "{scenario}: the response reports the transport id"
-    );
-    assert!(
-        response.raw.get("provider_request_id").is_none(),
-        "{scenario}: the transport id is a header, so the reply document has none"
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Chat Completions
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn chat_raw_round_trips_typed() {
     const SCENARIO: &str = "raw_capture_matrix/chat_raw_round_trips_typed";
-    let observed = Observed::default();
-    with_openai_cassette_result("raw_capture_matrix/chat_raw_round_trips_typed", |client| {
-        capture_completion(client.openai.chat(MODEL), request(), observed.clone())
+    let obs = Observed::default();
+    with_openai_cassette_result("raw_capture_matrix/chat_raw_round_trips_typed", |c| {
+        capture_completion(c.openai.chat(MODEL), request(), obs.clone())
     })
     .await
-    .expect("chat_raw_round_trips_typed should replay from its cassette");
-    let response = observed.take();
+    .expect("chat_raw_round_trips_typed");
+    let response = obs.take();
     let body = crate::cassettes::recorded_json_response(PROVIDER, SCENARIO);
     assert_chat_fixture_premise(SCENARIO, &response, &body, "stop", FinishReason::Stop);
-
-    let raw = captured_raw(SCENARIO, &response);
-    let typed = raw;
-    // The captured value is *this* response: id, model, content, usage.
-    assert_matches_recorded_token(
-        typed["id"].as_str(),
-        body["id"].as_str(),
-        &format!("{SCENARIO}: raw id"),
-    );
-    assert_eq!(typed["model"].as_str(), body["model"].as_str());
+    let raw = &response.raw;
+    assert!(!raw.is_null());
+    assert_matches_recorded_token(raw["id"].as_str(), body["id"].as_str(), SCENARIO);
+    assert_eq!(raw["model"].as_str(), body["model"].as_str());
     assert_eq!(
         raw["choices"][0]["finish_reason"],
         body["choices"][0]["finish_reason"]
     );
-    // `raw` is the reply document, so its content is the wire's own string.
     assert_eq!(
         raw["choices"][0]["message"]["content"].as_str(),
-        body["choices"][0]["message"]["content"].as_str(),
-        "{SCENARIO}: raw content text equals the fixture's"
+        body["choices"][0]["message"]["content"].as_str()
     );
     assert_eq!(
         raw["usage"]["prompt_tokens"],
@@ -227,71 +75,51 @@ async fn chat_raw_round_trips_typed() {
         raw["usage"]["completion_tokens"],
         body["usage"]["completion_tokens"]
     );
-    // Two views of one reply: the provider's field names, then rig's.
-    chat::assert_native_matches_normalized(&response, typed, SCENARIO);
+    chat::assert_native_matches_normalized(&response, raw, SCENARIO);
     assert_transport_id_is_header_only(SCENARIO, &response);
 }
-
-// ---------------------------------------------------------------------------
-// Responses
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 async fn responses_raw_exposes_service_tier_and_store() {
     const SCENARIO: &str = "raw_capture_matrix/responses_raw_exposes_service_tier_and_store";
-    let observed = Observed::default();
+    let obs = Observed::default();
     with_openai_cassette_result(
         "raw_capture_matrix/responses_raw_exposes_service_tier_and_store",
-        |client| capture_completion(client.openai.completion(MODEL), request(), observed.clone()),
+        |c| capture_completion(c.openai.completion(MODEL), request(), obs.clone()),
     )
     .await
-    .expect("responses_raw_exposes_service_tier_and_store should replay from its cassette");
-    let response = observed.take();
+    .expect("responses_raw_exposes_service_tier_and_store");
+    let response = obs.take();
     let body = crate::cassettes::recorded_json_response(PROVIDER, SCENARIO);
-    assert_responses_fixture_premise(SCENARIO, &response, &body);
-    let recorded_tier = body["service_tier"].as_str().unwrap_or_else(|| {
-        panic!("{SCENARIO}: the recorded Responses body must carry a string `service_tier`")
-    });
-    let recorded_store = body["store"].as_bool().unwrap_or_else(|| {
-        panic!("{SCENARIO}: the recorded Responses body must carry a boolean `store`")
-    });
-
-    let raw = captured_raw(SCENARIO, &response);
+    assert_eq!(body["object"], "response");
+    responses::assert_reproduces_body(&response, PROVIDER, &body, SCENARIO);
+    let raw = &response.raw;
+    assert!(!raw.is_null());
     assert_eq!(
         raw["service_tier"].as_str(),
-        Some(recorded_tier),
-        "{SCENARIO}: `service_tier` is readable off raw and equals the fixture"
+        Some(body["service_tier"].as_str().expect("tier"))
     );
     assert_eq!(
         raw["store"].as_bool(),
-        Some(recorded_store),
-        "{SCENARIO}: `store` is readable off raw and equals the fixture"
+        Some(body["store"].as_bool().expect("store"))
     );
     assert_normalized_lacks(
-        &normalized_without_raw(response.clone()),
+        &normalized_without_raw(response),
         &["service_tier", "store"],
     );
 }
 
-// ---------------------------------------------------------------------------
-// Reasoning, tool-call and structured-output turns
-// ---------------------------------------------------------------------------
-
-/// A forced Chat tool call: `raw` keeps the wire's representation — a
-/// `tool_calls` entry whose `function.arguments` is a JSON *string* and a
-/// `finish_reason` spelled `"tool_calls"` — while the normalized response
-/// reports `FinishReason::ToolCalls` and a parsed tool call.
 #[tokio::test]
 async fn chat_tool_call_raw_round_trips_typed() {
     const SCENARIO: &str = "raw_capture_matrix/chat_tool_call_raw_round_trips_typed";
-    let observed = Observed::default();
+    let obs = Observed::default();
     with_openai_cassette_result(
         "raw_capture_matrix/chat_tool_call_raw_round_trips_typed",
-        |client| capture_completion(client.openai.chat(MODEL), tool_request(), observed.clone()),
+        |c| capture_completion(c.openai.chat(MODEL), ping_tool_request(), obs.clone()),
     )
     .await
-    .expect("chat_tool_call_raw_round_trips_typed should replay from its cassette");
-    let response = observed.take();
+    .expect("chat_tool_call_raw_round_trips_typed");
+    let response = obs.take();
     let body = crate::cassettes::recorded_json_response(PROVIDER, SCENARIO);
     assert_chat_fixture_premise(
         SCENARIO,
@@ -300,65 +128,46 @@ async fn chat_tool_call_raw_round_trips_typed() {
         "tool_calls",
         FinishReason::ToolCalls,
     );
-    // Premise: the recorded request forced the tool and the recorded body
-    // carries exactly one call to it, with string arguments.
-    let request = crate::cassettes::recorded_json_request(PROVIDER, SCENARIO);
-    assert_eq!(
-        request["tool_choice"], "required",
-        "{SCENARIO}: forced tool call"
-    );
-    assert_eq!(request["tools"][0]["function"]["name"], "ping");
-    let recorded_calls = body["choices"][0]["message"]["tool_calls"]
+    let req = crate::cassettes::recorded_json_request(PROVIDER, SCENARIO);
+    assert_eq!(req["tool_choice"], "required");
+    assert_eq!(req["tools"][0]["function"]["name"], "ping");
+    let rec_calls = body["choices"][0]["message"]["tool_calls"]
         .as_array()
-        .unwrap_or_else(|| panic!("{SCENARIO}: the recorded body must carry `tool_calls`"));
-    assert_eq!(
-        recorded_calls.len(),
-        1,
-        "{SCENARIO}: one recorded tool call"
-    );
-    let recorded_arguments = recorded_calls[0]["function"]["arguments"]
+        .expect("tool_calls");
+    assert_eq!(rec_calls.len(), 1);
+    let rec_args = rec_calls[0]["function"]["arguments"]
         .as_str()
-        .unwrap_or_else(|| {
-            panic!("{SCENARIO}: the wire spells `function.arguments` as a JSON string")
-        });
-    assert_eq!(recorded_calls[0]["function"]["name"], "ping");
+        .expect("arguments str");
+    assert_eq!(rec_calls[0]["function"]["name"], "ping");
 
-    let raw = captured_raw(SCENARIO, &response);
-    let typed = raw;
-    // The wire's tool-call representation survives on raw: arguments as a
-    // JSON string (equal to the fixture's, as JSON), the provider's own
-    // finish-reason spelling.
+    let raw = &response.raw;
+    assert!(!raw.is_null());
     let raw_calls = raw["choices"][0]["message"]["tool_calls"]
         .as_array()
-        .unwrap_or_else(|| panic!("{SCENARIO}: raw must carry `tool_calls`"));
-    assert_eq!(raw_calls.len(), 1, "{SCENARIO}: one tool call on raw");
-    let raw_arguments = raw_calls[0]["function"]["arguments"]
+        .expect("raw tool_calls");
+    assert_eq!(raw_calls.len(), 1);
+    let raw_args = raw_calls[0]["function"]["arguments"]
         .as_str()
-        .unwrap_or_else(|| panic!("{SCENARIO}: `function.arguments` stays a JSON string on raw"));
+        .expect("raw arguments str");
     assert_eq!(
-        serde_json::from_str::<Value>(raw_arguments).expect("raw arguments are JSON"),
-        serde_json::from_str::<Value>(recorded_arguments).expect("recorded arguments are JSON"),
-        "{SCENARIO}: raw arguments equal the fixture's"
+        serde_json::from_str::<Value>(raw_args).expect("raw json"),
+        serde_json::from_str::<Value>(rec_args).expect("rec json")
     );
     assert_eq!(raw_calls[0]["function"]["name"], "ping");
     assert_matches_recorded_token(
         raw_calls[0]["id"].as_str(),
-        recorded_calls[0]["id"].as_str(),
-        &format!("{SCENARIO}: tool call id off raw vs the fixture"),
+        rec_calls[0]["id"].as_str(),
+        SCENARIO,
     );
-    assert_eq!(
-        raw["choices"][0]["finish_reason"], "tool_calls",
-        "{SCENARIO}: raw keeps OpenAI's own spelling"
-    );
+    assert_eq!(raw["choices"][0]["finish_reason"], "tool_calls");
     assert_eq!(
         raw["choices"][0]["finish_reason"],
         body["choices"][0]["finish_reason"]
     );
-    // The normalized side parsed the same call.
     let normalized_calls: Vec<(&str, Value)> = response
         .choice
         .iter()
-        .filter_map(|content| match content {
+        .filter_map(|c| match c {
             AssistantContent::ToolCall(call) => {
                 Some((call.function.name.as_str(), call.function.arguments_value()))
             }
@@ -369,107 +178,72 @@ async fn chat_tool_call_raw_round_trips_typed() {
         normalized_calls,
         vec![(
             "ping",
-            serde_json::from_str::<Value>(raw_arguments).expect("raw arguments are JSON")
-        )],
-        "{SCENARIO}: the normalized tool call is raw's, parsed"
+            serde_json::from_str::<Value>(raw_args).expect("raw json")
+        )]
     );
-    // Two views of one reply: the provider's field names, then rig's.
-    assert_chat_raw_agrees(SCENARIO, typed, &response);
+    assert_eq!(response.response_id(), raw["id"].as_str());
+    assert_eq!(response.model(), raw["model"].as_str());
+    assert!(raw["usage"].is_object());
+    assert_eq!(
+        response.usage.input_tokens,
+        raw["usage"]["prompt_tokens"].as_u64()
+    );
+    assert_eq!(
+        response.usage.total_tokens,
+        raw["usage"]["total_tokens"].as_u64()
+    );
+    assert_transport_id_is_header_only(SCENARIO, &response);
 }
 
-/// A Chat structured-output turn (`response_format: json_schema` via the
-/// builder's `output_schema`): `raw` is the chat reply document, its
-/// message content is the schema-shaped JSON the fixture carries, and
-/// `system_fingerprint` — which the normalized response does not model — is
-/// readable off `raw` and equals the fixture's. The wire's `refusal` sibling
-/// on the message is on `raw` too (`null` on a compliant turn), because
-/// `raw` is the reply document rather than a re-serialization of the parse.
 #[tokio::test]
 async fn chat_structured_output_raw_exposes_system_fingerprint() {
     const SCENARIO: &str =
         "raw_capture_matrix/chat_structured_output_raw_exposes_system_fingerprint";
-    let observed = Observed::default();
+    let obs = Observed::default();
     with_openai_cassette_result(
         "raw_capture_matrix/chat_structured_output_raw_exposes_system_fingerprint",
-        |client| {
-            capture_completion(
-                client.openai.chat(MODEL),
-                structured_request(),
-                observed.clone(),
-            )
+        |c| {
+            let req = CompletionRequest::new("Put the single word pong in the `word` field.")
+                .output_schema(schemars::schema_for!(Answer))
+                .temperature(0.0)
+                .max_tokens(32);
+            capture_completion(c.openai.chat(MODEL), req, obs.clone())
         },
     )
     .await
-    .expect("chat_structured_output_raw_exposes_system_fingerprint should replay from cassette");
-    let response = observed.take();
+    .expect("chat_structured_output_raw_exposes_system_fingerprint");
+    let response = obs.take();
     let body = crate::cassettes::recorded_json_response(PROVIDER, SCENARIO);
     assert_chat_fixture_premise(SCENARIO, &response, &body, "stop", FinishReason::Stop);
-    // Premise: the recorded request asked for a strict JSON schema, and the
-    // recorded body carries the fields the cell reads.
-    let request = crate::cassettes::recorded_json_request(PROVIDER, SCENARIO);
-    assert_eq!(
-        request["response_format"]["type"], "json_schema",
-        "{SCENARIO}: the recorded request carries `response_format: json_schema`"
-    );
-    assert_eq!(request["response_format"]["json_schema"]["name"], "Answer");
-    assert_eq!(request["response_format"]["json_schema"]["strict"], true);
-    let recorded_fingerprint = body["system_fingerprint"].as_str().unwrap_or_else(|| {
-        panic!("{SCENARIO}: the recorded chat body must carry a string `system_fingerprint`")
-    });
-    let recorded_message = body["choices"][0]["message"]
-        .as_object()
-        .unwrap_or_else(|| panic!("{SCENARIO}: the recorded body carries a message object"));
-    assert!(
-        recorded_message.contains_key("refusal"),
-        "{SCENARIO}: the wire's structured-output message carries a `refusal` sibling"
-    );
-    assert_eq!(
-        recorded_message["refusal"],
-        Value::Null,
-        "{SCENARIO}: a compliant turn's `refusal` is null"
-    );
-    let recorded_content = recorded_message["content"]
+    let req = crate::cassettes::recorded_json_request(PROVIDER, SCENARIO);
+    assert_eq!(req["response_format"]["type"], "json_schema");
+    assert_eq!(req["response_format"]["json_schema"]["name"], "Answer");
+    assert_eq!(req["response_format"]["json_schema"]["strict"], true);
+    let rec_fp = body["system_fingerprint"]
         .as_str()
-        .unwrap_or_else(|| panic!("{SCENARIO}: the recorded content is a JSON string"));
-    let recorded_answer: Answer = serde_json::from_str(recorded_content).unwrap_or_else(|err| {
-        panic!("{SCENARIO}: recorded content parses under the schema: {err}")
-    });
+        .expect("system_fingerprint");
+    let rec_msg = body["choices"][0]["message"]
+        .as_object()
+        .expect("message obj");
+    assert!(rec_msg.contains_key("refusal") && rec_msg["refusal"] == Value::Null);
+    let rec_content = rec_msg["content"].as_str().expect("content str");
+    let rec_answer: Answer = serde_json::from_str(rec_content).expect("recorded Answer");
 
-    let raw = captured_raw(SCENARIO, &response);
-    let typed = raw;
-    assert_eq!(
-        raw["choices"][0]["message"]["refusal"],
-        Value::Null,
-        "{SCENARIO}: the `refusal` sibling reaches the caller through `raw`"
-    );
-    // The fingerprint is a scrubbed token in the fixture (`fp_REDACTED_n`),
-    // so replay compares it exactly and record mode compares presence.
-    assert_matches_recorded_token(
-        raw["system_fingerprint"].as_str(),
-        Some(recorded_fingerprint),
-        &format!("{SCENARIO}: `system_fingerprint` is readable off raw and equals the fixture"),
-    );
+    let raw = &response.raw;
+    assert!(!raw.is_null());
+    assert_eq!(raw["choices"][0]["message"]["refusal"], Value::Null);
+    assert_matches_recorded_token(raw["system_fingerprint"].as_str(), Some(rec_fp), SCENARIO);
     assert_normalized_lacks(
         &normalized_without_raw(response.clone()),
         &["system_fingerprint"],
     );
-    // `raw` is the reply document, so the structured content is the wire's
-    // own JSON string.
     let raw_text = raw["choices"][0]["message"]["content"]
         .as_str()
-        .unwrap_or_else(|| panic!("{SCENARIO}: raw content is a JSON string"));
-    assert_eq!(
-        raw_text, recorded_content,
-        "{SCENARIO}: raw content text equals the fixture's"
-    );
-    let raw_answer: Answer = serde_json::from_str(raw_text)
-        .unwrap_or_else(|err| panic!("{SCENARIO}: raw content parses under the schema: {err}"));
-    assert_eq!(raw_answer.word, recorded_answer.word);
-    assert!(
-        !raw_answer.word.trim().is_empty(),
-        "{SCENARIO}: the schema's `word` field is filled"
-    );
-    // Two views of one reply: the provider's field names, then rig's.
-    chat::assert_native_matches_normalized(&response, typed, SCENARIO);
+        .expect("raw content");
+    assert_eq!(raw_text, rec_content);
+    let raw_answer: Answer = serde_json::from_str(raw_text).expect("raw Answer");
+    assert_eq!(raw_answer.word, rec_answer.word);
+    assert!(!raw_answer.word.trim().is_empty());
+    chat::assert_native_matches_normalized(&response, raw, SCENARIO);
     assert_transport_id_is_header_only(SCENARIO, &response);
 }

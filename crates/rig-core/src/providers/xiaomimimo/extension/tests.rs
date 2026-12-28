@@ -5,12 +5,12 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::completion::{CompletionRequest, CompletionResponse};
-use crate::providers::anthropic::extension::AnthropicExt;
+use crate::providers::anthropic::extension::reply as anthropic;
 use crate::providers::anthropic::wire::{
     AnthropicConfig, Messages, XIAOMIMIMO as MESSAGES_XIAOMIMIMO,
 };
 use crate::providers::openai::wire::{OpenAIConfig, XIAOMIMIMO};
-use crate::test_utils::provider_extensions::{chat_reply, reply_of};
+use crate::test_utils::provider_extensions::{chat_reply, extra_of, reply_of};
 use crate::wire::{Mode, WireFrame};
 
 #[tokio::test]
@@ -20,15 +20,13 @@ async fn extras_from_a_built_reply() {
         "url_citation": {"url": "https://www.rust-lang.org", "title": "Rust"}
     });
     let reply = reply_of(
-        OpenAIConfig::with_key(&XIAOMIMIMO, "key").chat(crate::providers::xiaomimimo::MIMO_V2_5),
+        OpenAIConfig::with_key(&XIAOMIMIMO, "key")
+            .chat(crate::providers::xiaomimimo::MIMO_V2_6_FLASH),
         chat_reply(json!({"choices": [{"message": {"annotations": [annotation.clone()]}}]})),
     )
     .await;
-    let extras = reply
-        .extras::<XiaomiMimoExt>()
-        .unwrap_or_else(|| panic!("a MiMo reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.annotations, Some(vec![annotation]));
+    assert_eq!(extra_of(&reply, reply::ANNOTATIONS), Some(vec![annotation]));
+    assert_eq!(extra_of(&reply, reply::STOP_REASON), None);
 }
 
 fn messages_wire() -> Messages {
@@ -58,11 +56,14 @@ fn extras_read_the_messages_stop_fields() {
         "usage": {"input_tokens": 1, "output_tokens": 1}
     });
     let response = folded(&reply);
-    let extras = response
-        .extras::<XiaomiMimoExt>()
-        .expect("a Xiaomi MiMo reply")
-        .expect("the extras read");
-    assert_eq!(extras.stop_reason.as_deref(), Some("stop_sequence"));
-    assert_eq!(extras.stop_sequence.as_deref(), Some("alpha"));
-    assert!(response.extras::<AnthropicExt>().is_none());
+    assert_eq!(
+        extra_of(&response, reply::STOP_REASON).as_deref(),
+        Some("stop_sequence")
+    );
+    assert_eq!(
+        extra_of(&response, reply::STOP_SEQUENCE).as_deref(),
+        Some("alpha")
+    );
+    assert_eq!(extra_of(&response, reply::ANNOTATIONS), None);
+    assert!(matches!(response.extra(anthropic::STOP_REASON), Ok(None)));
 }

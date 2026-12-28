@@ -18,7 +18,8 @@ use crate::support::{
     STREAMING_PROMPT, STREAMING_TOOLS_PREAMBLE, STREAMING_TOOLS_PROMPT, SmokePerson,
     SmokeStructuredOutput, Subtract, TOOLS_PREAMBLE, TOOLS_PROMPT,
     assert_contains_any_case_insensitive, assert_mentions_expected_number,
-    assert_nonempty_response, assert_smoke_structured_output, collect_stream_final_response,
+    assert_nonempty_response, assert_person_name, assert_smoke_structured_output,
+    collect_stream_final_response,
 };
 use rig::completion::CompletionRequest;
 
@@ -137,32 +138,14 @@ async fn responses_structured_output_smoke() {
 async fn responses_extractor_smoke() {
     let client = OpenAiModels::from_env().expect("config should build from env");
     let extractor =
-        rig::extractor::ExtractorBuilder::<SmokePerson>::new(client.completion(openai::GPT_5_5))
-            .build();
+        rig::AgentBuilder::new(client.completion(openai::GPT_5_5)).extractor::<SmokePerson>();
 
     let response = extractor
         .extract(EXTRACTOR_TEXT)
         .await
         .expect("extractor request should succeed");
 
-    assert_nonempty_response(
-        response
-            .output
-            .first_name
-            .as_deref()
-            .expect("first name should be present"),
-    );
-    assert_nonempty_response(
-        response
-            .output
-            .last_name
-            .as_deref()
-            .expect("last name should be present"),
-    );
-    assert!(
-        response.usage.total_tokens.is_some_and(|n| n > 0),
-        "usage should be populated"
-    );
+    assert_person_name(&response);
 }
 
 #[tokio::test]
@@ -361,32 +344,14 @@ async fn chat_completions_extractor_smoke() {
         .expect("config should build from env")
         .map_config(|config| config.with_route(Route::Chat));
     let extractor =
-        rig::extractor::ExtractorBuilder::<SmokePerson>::new(client.completion(openai::GPT_5_5))
-            .build();
+        rig::AgentBuilder::new(client.completion(openai::GPT_5_5)).extractor::<SmokePerson>();
 
     let response = extractor
         .extract(EXTRACTOR_TEXT)
         .await
         .expect("chat completions extractor request should succeed");
 
-    assert_nonempty_response(
-        response
-            .output
-            .first_name
-            .as_deref()
-            .expect("first name should be present"),
-    );
-    assert_nonempty_response(
-        response
-            .output
-            .last_name
-            .as_deref()
-            .expect("last name should be present"),
-    );
-    assert!(
-        response.usage.total_tokens.is_some_and(|n| n > 0),
-        "usage should be populated"
-    );
+    assert_person_name(&response);
 }
 
 #[tokio::test]

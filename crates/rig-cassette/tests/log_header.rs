@@ -7,7 +7,7 @@ use rig_cassette::agent::AgentReplayExt;
 use std::time::Duration;
 
 use rig_agent::AgentBuilder;
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(5), future)
@@ -18,7 +18,7 @@ async fn within<T>(future: impl Future<Output = T>) -> T {
 #[test]
 fn a_named_agent_mints_the_same_keys_every_time() {
     let keys = |name: Option<&str>| {
-        let mut builder = AgentBuilder::new(MockCompletionModel::text("hi"));
+        let mut builder = AgentBuilder::new(Model::text("hi"));
         if let Some(name) = name {
             builder = builder.name(name);
         }
@@ -44,7 +44,7 @@ fn a_named_agent_mints_the_same_keys_every_time() {
 #[tokio::test]
 async fn an_agents_log_carries_its_spec_and_the_agent_checks_it() {
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::text("hi"))
+    let agent = AgentBuilder::new(Model::text("hi"))
         .name("planner")
         .record_to(recorder.clone())
         .build();
@@ -59,9 +59,9 @@ async fn an_agents_log_carries_its_spec_and_the_agent_checks_it() {
 
     // Another agent, another spec (max turns), same name: refused up front,
     // with both hashes in the message.
-    let other = AgentBuilder::new(MockCompletionModel::text("hi"))
+    let other = AgentBuilder::new(Model::text("hi"))
         .name("planner")
-        .default_max_turns(7)
+        .max_turns(7)
         .build();
     let report = other.check_replayable(&log).expect_err("a different spec");
     assert!(
@@ -71,7 +71,7 @@ async fn an_agents_log_carries_its_spec_and_the_agent_checks_it() {
     );
 
     // Same spec, a different name: the key the log needs is not on this bus.
-    let renamed = AgentBuilder::new(MockCompletionModel::text("hi"))
+    let renamed = AgentBuilder::new(Model::text("hi"))
         .name("reviewer")
         .build();
     let report = renamed
@@ -88,7 +88,8 @@ async fn an_agents_log_carries_its_spec_and_the_agent_checks_it() {
 /// row. Each is a refusal with both sides in the message.
 #[tokio::test]
 async fn the_header_names_the_program_and_the_agent_refuses_another() {
-    use rig_agent::agent::{AgentHook, HookContext, RunStart, RunStartAction};
+    use rig_agent::agent::{AgentHook, HookAction, HookContext, RunStart};
+    use rig_agent::completion::Message;
     use rig_core::effect::EffectFamily;
 
     #[derive(serde::Deserialize)]
@@ -116,13 +117,17 @@ async fn the_header_names_the_program_and_the_agent_refuses_another() {
 
     struct Tagger;
     impl AgentHook for Tagger {
-        async fn on_run_start(&self, _ctx: &HookContext, _event: RunStart<'_>) -> RunStartAction {
-            RunStartAction::Continue
+        async fn on_run_start(
+            &self,
+            _ctx: &HookContext,
+            _event: RunStart<'_>,
+        ) -> HookAction<Message> {
+            HookAction::Continue
         }
     }
 
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let recorded = AgentBuilder::new(MockCompletionModel::text("hi"))
+    let recorded = AgentBuilder::new(Model::text("hi"))
         .name("planner")
         .add_hook(Tagger)
         .record_to(recorder.clone())
@@ -145,9 +150,7 @@ async fn the_header_names_the_program_and_the_agent_refuses_another() {
         .expect("its own log replays");
 
     // Another hook stack, same spec: another program.
-    let other_hooks = AgentBuilder::new(MockCompletionModel::text("hi"))
-        .name("planner")
-        .build();
+    let other_hooks = AgentBuilder::new(Model::text("hi")).name("planner").build();
     let refusal = other_hooks
         .check_replayable(&log)
         .expect_err("a different hook stack is a different program");
@@ -163,7 +166,7 @@ async fn the_header_names_the_program_and_the_agent_refuses_another() {
     );
 
     // A program that needs a tool the log never served.
-    let needs_a_tool = AgentBuilder::new(MockCompletionModel::text("hi"))
+    let needs_a_tool = AgentBuilder::new(Model::text("hi"))
         .name("planner")
         .add_hook(Tagger)
         .tool(Add)

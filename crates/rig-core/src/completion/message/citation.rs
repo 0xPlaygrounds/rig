@@ -27,6 +27,7 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 
 use super::{Fingerprint, Text};
+use crate::error::ResponseFault;
 use crate::wire::{SpanUnit, WireCitation, WireSpan};
 
 /// A claim in a text and the sources that support it.
@@ -195,16 +196,8 @@ pub(super) struct Citations {
     list: Vec<Citation>,
 }
 
-/// A stored `citations` value, or `None` when it cannot be read.
-pub(super) fn lenient<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<Citations>, D::Error> {
-    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
-    Ok(value.and_then(|value| Citations::deserialize(value).ok()))
-}
-
 fn fingerprint(text: &str) -> Fingerprint {
-    Fingerprint::of(&text)
+    Fingerprint::of_canonical(&text)
 }
 
 /// Whether `citation`'s span lies on character boundaries of `text`.
@@ -289,79 +282,170 @@ impl Text {
 /// Attach `wire` to `text`, the block the provider's item at `index` became:
 /// each span resolved to bytes of the text, after `kept`, the citations the
 /// block holds already. A span that does not resolve, or covers other text
-/// than the provider quoted, drops its citation with a warning; a citation
-/// never fails a reply. The completion fold is the only caller.
+/// than the provider quoted, drops its citation; a citation never fails a
+/// reply. Returns why each dropped citation was dropped, for the caller to
+/// report.
+#[cfg(test)]
 pub(crate) fn attach(
     text: &mut Text,
     kept: Vec<Citation>,
     wire: Vec<WireCitation>,
-    provider: &str,
-    index: usize,
-) {
+) -> Vec<&'static str> {
     let mut list = kept;
+    let dropped = resolve_into(&text.text, wire, &mut list);
+    text.bind(list);
+    dropped
+}
+
+/// Resolves `wire` against `text` and appends to (or replaces) `text.citations`
+/// in place without re-cloning existing citations or recomputing the text's
+/// fingerprint on every appended citation. The completion fold is the only
+/// caller, and never edits `text.text` after closing the block.
+pub(crate) fn attach_in_place(
+    text: &mut Text,
+    replace: bool,
+    wire: Vec<WireCitation>,
+) -> Vec<&'static str> {
+    if wire.is_empty() && !replace {
+        return Vec::new();
+    }
+    if !replace && let Some(existing) = &mut text.citations {
+        return resolve_into(&text.text, wire, &mut existing.list);
+    }
+    let mut list = Vec::with_capacity(wire.len());
+    let dropped = resolve_into(&text.text, wire, &mut list);
+    text.bind(list);
+    dropped
+}
+
+/// Each entry records the UTF-16 and byte offsets after another stride of
+/// Unicode scalar values. Both units share one pass and one sparse table.
+const CHECKPOINT_STRIDE: usize = 64;
+
+enum SpanIndex {
+    Ascii,
+    Single,
+    Checkpoints(Vec<(usize, usize)>),
+}
+
+impl SpanIndex {
+    fn build(text: &str, wire: &[WireCitation]) -> Self {
+        if text.is_ascii() {
+            return Self::Ascii;
+        }
+        let mut spans = wire.iter().filter_map(|citation| citation.span.as_ref());
+        if wire.len() <= 1 || spans.all(|span| span.unit == SpanUnit::Bytes) {
+            return Self::Single;
+        }
+        let mut table = Vec::with_capacity(text.len() / CHECKPOINT_STRIDE);
+        let mut utf16 = 0;
+        for (i, (byte, ch)) in text.char_indices().enumerate() {
+            utf16 += ch.len_utf16();
+            if (i + 1).is_multiple_of(CHECKPOINT_STRIDE) {
+                table.push((utf16, byte + ch.len_utf8()));
+            }
+        }
+        Self::Checkpoints(table)
+    }
+
+    fn resolve_pair(
+        &self,
+        text: &str,
+        unit: SpanUnit,
+        start: usize,
+        end: usize,
+    ) -> Option<(usize, usize)> {
+        if start > end || end > text.len() {
+            return None;
+        }
+        let utf16 = match (self, unit) {
+            (Self::Ascii, _) | (_, SpanUnit::Bytes) => return Some((start, end)),
+            (_, SpanUnit::Chars) => false,
+            (_, SpanUnit::Utf16) => true,
+        };
+        let (mut seen, mut byte) = (0, 0);
+        let mut advance = |target| {
+            // Skip whole strides even for a long span. Without a table the
+            // second lookup continues where the first stopped.
+            if let Self::Checkpoints(table) = self {
+                let strides = if utf16 {
+                    table.partition_point(|&(offset, _)| offset <= target)
+                } else {
+                    target / CHECKPOINT_STRIDE
+                };
+                if strides > 0 {
+                    let &(offset, at) = table.get(strides - 1)?;
+                    seen = if utf16 {
+                        offset
+                    } else {
+                        strides * CHECKPOINT_STRIDE
+                    };
+                    byte = at;
+                }
+            }
+            let mut chars = text.get(byte..)?.chars();
+            while seen < target {
+                let ch = chars.next()?;
+                byte += ch.len_utf8();
+                seen += if utf16 { ch.len_utf16() } else { 1 };
+            }
+            (seen == target).then_some(byte)
+        };
+        Some((advance(start)?, advance(end)?))
+    }
+}
+
+fn resolve_into(text: &str, wire: Vec<WireCitation>, out: &mut Vec<Citation>) -> Vec<&'static str> {
+    let index = SpanIndex::build(text, &wire);
+    let mut dropped = Vec::new();
+    out.reserve(wire.len());
     for citation in wire {
         let WireCitation { span, sources } = citation;
-        let span = match span.map(|span| resolve(&text.text, &span)).transpose() {
-            Ok(span) => span,
-            Err(reason) => {
-                tracing::warn!(provider, index, reason, "dropped a citation");
-                continue;
+        match span
+            .map(|span| resolve_with(text, &span, &index))
+            .transpose()
+        {
+            Ok(span) => out.push(Citation { span, sources }),
+            Err(ResponseFault::Mismatch) => {
+                dropped.push("the span covers other text than the provider quoted");
             }
-        };
-        list.push(Citation { span, sources });
+            Err(_) => {
+                dropped.push("the span is reversed, past the end of the text or splits a character")
+            }
+        }
     }
-    text.bind(list);
+    dropped
 }
 
 /// The byte span `span` names in `text`.
-fn resolve(text: &str, span: &WireSpan) -> Result<Span, &'static str> {
+#[cfg(test)]
+fn resolve(text: &str, span: &WireSpan) -> Result<Span, ResponseFault> {
+    let index = if text.is_ascii() {
+        SpanIndex::Ascii
+    } else {
+        SpanIndex::Single
+    };
+    resolve_with(text, span, &index)
+}
+
+/// The span `span` names, or whether its offsets fail
+/// ([`ResponseFault::Malformed`]) or the text there is not what the provider
+/// quoted ([`ResponseFault::Mismatch`]).
+fn resolve_with(text: &str, span: &WireSpan, index: &SpanIndex) -> Result<Span, ResponseFault> {
     let wire = |offset: u64| usize::try_from(offset).ok();
-    let (Some(start), Some(end)) = (wire(span.start), wire(span.end)) else {
-        return Err("the span is past the end of the text");
-    };
-    let byte = |offset: usize| match span.unit {
-        SpanUnit::Bytes => Some(offset),
-        SpanUnit::Chars => char_offset(text, offset),
-        SpanUnit::Utf16 => utf16_offset(text, offset),
-    };
-    let (Some(start), Some(end)) = (byte(start), byte(end)) else {
-        return Err("the span is past the end of the text or splits a character");
-    };
-    let Some(covered) = text.get(start..end) else {
-        return Err("the span is reversed, past the end of the text or splits a character");
-    };
+    let (start, end) = wire(span.start)
+        .zip(wire(span.end))
+        .and_then(|(start, end)| index.resolve_pair(text, span.unit, start, end))
+        .ok_or(ResponseFault::Malformed)?;
+    let covered = text.get(start..end).ok_or(ResponseFault::Malformed)?;
     if span
         .quoted
         .as_deref()
         .is_some_and(|quoted| quoted != covered)
     {
-        return Err("the span covers other text than the provider quoted");
+        return Err(ResponseFault::Mismatch);
     }
     Ok(Span { start, end })
-}
-
-/// The byte offset of the `chars`th character of `text`.
-fn char_offset(text: &str, chars: usize) -> Option<usize> {
-    text.char_indices()
-        .map(|(at, _)| at)
-        .chain(std::iter::once(text.len()))
-        .nth(chars)
-}
-
-/// The byte offset of the `units`th UTF-16 code unit of `text`, if it
-/// starts a character.
-fn utf16_offset(text: &str, units: usize) -> Option<usize> {
-    let mut seen = 0;
-    for (at, character) in text.char_indices() {
-        if seen == units {
-            return Some(at);
-        }
-        if seen > units {
-            return None;
-        }
-        seen += character.len_utf16();
-    }
-    (seen == units).then_some(text.len())
 }
 
 #[cfg(test)]

@@ -15,10 +15,10 @@ fn image_generation_request(prompt: &str) -> ImageGenerationRequest {
 fn request_body_uses_gemini_image_generation_shape() {
     let body = create_request_body(image_generation_request("Generate an image of an axolotl"))
         .expect("the body builds");
-    let wire = Images::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        GEMINI_2_5_FLASH_IMAGE,
-    );
+    let wire = Images {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_2_5_FLASH_IMAGE.to_owned(),
+    };
     let encoded = wire
         .encode(
             image_generation_request("Generate an image of an axolotl"),
@@ -77,11 +77,10 @@ fn request_body_allows_additional_params_to_override_image_config() {
 fn image_options_set_size_ratio_and_text() {
     let mut request = image_generation_request("a banana");
     request.additional_params = Some(
-        ImageOptions::new()
+        ImageConfig::new()
             .image_size(ImageSize::FiveTwelve)
             .aspect_ratio("21:9")
-            .with_text()
-            .params(),
+            .params_with_text(),
     );
     let body = create_request_body(request).expect("the body builds");
     assert_eq!(
@@ -92,7 +91,7 @@ fn image_options_set_size_ratio_and_text() {
         })
     );
     assert_eq!(
-        ImageOptions::new().image_size(ImageSize::FourK).params(),
+        ImageConfig::new().image_size(ImageSize::FourK).params(),
         json!({"generationConfig": {"imageConfig": {"imageSize": "4K"}}}),
         "without text, the modalities stay the wire's own"
     );
@@ -196,6 +195,14 @@ fn parts_of_reads_text_and_images_in_order() {
         {"inlineData": {"mimeType": "image/png", "data": "not base64!"}}
     ]}}]});
     assert!(parts_of(&corrupt).is_err());
+    let later_corrupt = json!({"candidates": [{"content": {"parts": [
+        {"inlineData": {"mimeType": "image/png", "data": "AA=="}},
+        {"inlineData": {"mimeType": "image/png", "data": "not base64!"}}
+    ]}}]});
+    assert!(
+        image_of(&later_corrupt).is_err(),
+        "later images are validated"
+    );
 }
 
 #[test]
@@ -219,10 +226,10 @@ fn response_parsing_rejects_text_only_response() {
 /// reports a response error, instead of failing to read it.
 #[test]
 fn a_blocked_prompt_reply_decodes_to_a_response_error() {
-    let wire = Images::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        GEMINI_2_5_FLASH_IMAGE,
-    );
+    let wire = Images {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_2_5_FLASH_IMAGE.to_owned(),
+    };
 
     let err = crate::test_utils::decode_reply(
         &wire,
@@ -236,7 +243,7 @@ fn a_blocked_prompt_reply_decodes_to_a_response_error() {
     .expect_err("a blocked prompt carries no image");
 
     assert!(
-        matches!(&err, ProviderError::Response(message) if message.contains("did not include image data")),
+        matches!(&err, ProviderError::Response(message) if message.detail.contains("did not include image data")),
         "{err:?}"
     );
 }
@@ -250,10 +257,10 @@ const RECORDED_IMAGE_REPLY: &str = r#"{"candidates":[{"content":{"parts":[{"inli
 
 #[test]
 fn the_wire_decodes_a_recorded_image_reply() {
-    let wire = Images::new(
-        crate::providers::gemini::GeminiConfig::new("test-key"),
-        GEMINI_2_5_FLASH_IMAGE,
-    );
+    let wire = Images {
+        provider: crate::providers::gemini::GeminiConfig::new("test-key"),
+        model: GEMINI_2_5_FLASH_IMAGE.to_owned(),
+    };
 
     let response = crate::test_utils::decode_reply(
         &wire,
@@ -299,4 +306,13 @@ fn the_aspect_ratio_names_the_width_first() {
             "{width}x{height}"
         );
     }
+}
+
+#[test]
+fn image_without_response_id_reports_none() {
+    let reply = serde_json::json!({
+        "candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "aGk="}}]}}]
+    });
+    let image = image_of(&reply).expect("an image");
+    assert_eq!(image.response_id, None);
 }

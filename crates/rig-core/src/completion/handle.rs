@@ -51,19 +51,19 @@ impl fmt::Display for ModelRef {
 
 impl From<&str> for ModelRef {
     fn from(label: &str) -> Self {
-        Self(Arc::from(label))
+        Self::new(label)
     }
 }
 
 impl From<String> for ModelRef {
     fn from(label: String) -> Self {
-        Self(Arc::from(label))
+        Self::new(label)
     }
 }
 
 impl From<Arc<str>> for ModelRef {
     fn from(label: Arc<str>) -> Self {
-        Self(label)
+        Self::new(label)
     }
 }
 
@@ -75,12 +75,12 @@ impl From<ModelRef> for String {
 
 impl PartialEq<str> for ModelRef {
     fn eq(&self, other: &str) -> bool {
-        &*self.0 == other
+        self.as_str() == other
     }
 }
 
 impl PartialEq<&str> for ModelRef {
     fn eq(&self, other: &&str) -> bool {
-        &*self.0 == *other
+        self.as_str() == *other
     }
 }

@@ -6,13 +6,14 @@ use serde_json::json;
 use super::*;
 use crate::completion::{CompletionRequest, ToolDefinition};
 use crate::message::ToolChoice;
-use crate::providers::anthropic::AnthropicConfig;
+use crate::providers::anthropic::{self, AnthropicConfig};
 use crate::providers::cohere::CohereConfig;
-use crate::providers::gemini::GeminiConfig;
+use crate::providers::gemini::{GeminiConfig, VerifyKey, completion::GenerateContent};
 use crate::providers::ollama::OllamaConfig;
 use crate::providers::openai::OpenAIConfig;
-use crate::providers::openai::embedding::EncodingFormat;
-use crate::providers::openai::wire::{GROQ, LLAMACPP, MISTRAL, OPENAI, PERPLEXITY, TOGETHER};
+use crate::providers::openai::wire::{
+    Embeddings, GROQ, LLAMACPP, OPENAI, PERPLEXITY, Rerank, Verify,
+};
 use crate::providers::voyageai::VoyageAiConfig;
 use crate::wire::{Mode, Wire};
 
@@ -49,6 +50,9 @@ fn assert_request_building(case: &str, error: &ProviderError) {
         | ProviderError::MismatchedDimensions { .. }
         | ProviderError::Truncated
         | ProviderError::Stalled(_)
+        | ProviderError::TimedOut(_)
+        | ProviderError::TooLarge { .. }
+        | ProviderError::Link(_)
         | ProviderError::Relayed(_) => {
             panic!("{case}: an encode failure must not classify as {error:?}")
         }
@@ -62,14 +66,15 @@ fn every_encode_error_constructor_classifies_as_request_building() {
         .uri("http://bad host")
         .body(())
         .expect_err("bad uri");
-    let boxed: BoxError = Box::new(std::io::Error::other("io"));
-    let message = crate::message::MessageError::ConversionError("nope".into());
+    #[cfg(not(target_family = "wasm"))]
+    let boxed: Box<dyn std::error::Error + Send + Sync> = Box::new(std::io::Error::other("io"));
+    #[cfg(target_family = "wasm")]
+    let boxed: Box<dyn std::error::Error> = Box::new(std::io::Error::other("io"));
     let cases: Vec<(&str, EncodeError)> = vec![
         ("request", EncodeError::request("no endpoint")),
         ("from json", json.into()),
         ("from http", http.into()),
-        ("from boxed", boxed.into()),
-        ("from message", message.into()),
+        ("from boxed", EncodeError::request(boxed)),
         (
             "unsupported option",
             EncodeError::unsupported(crate::completion::UnsupportedOption::new(
@@ -93,7 +98,11 @@ fn every_encode_error_constructor_classifies_as_request_building() {
 fn provider_encode_failures_classify_as_request_building() {
     let openai = OpenAIConfig::with_key(&OPENAI, "k").with_base_url(BAD);
     let perplexity = OpenAIConfig::with_key(&PERPLEXITY, "k");
-    let anthropic = AnthropicConfig::new("k").with_base_url(BAD);
+    let provider = AnthropicConfig::new("k").with_base_url(BAD);
+    let messages = provider.completion("claude-sonnet-4-5");
+    let verify = anthropic::Verify {
+        provider: provider.clone(),
+    };
     let gemini = GeminiConfig::new("k").with_base_url(BAD);
     let specific_tool = CompletionRequest::new("hi")
         .tool(ToolDefinition {
@@ -101,6 +110,8 @@ fn provider_encode_failures_classify_as_request_building() {
             description: "d".into(),
             parameters: json!({"type": "object"}),
             annotations: Default::default(),
+            strict: None,
+            provenance: None,
         })
         .tool_choice(ToolChoice::Specific {
             function_names: vec![crate::message::ToolName::new("f").expect("tool name")],
@@ -124,45 +135,14 @@ fn provider_encode_failures_classify_as_request_building() {
         (
             "openai embeddings",
             failure(
-                openai
-                    .embedding("text-embedding-3-small", None)
+                Embeddings::new(openai, "text-embedding-3-small", None)
                     .encode(vec!["a".into()], Mode::Unary),
             ),
             "RequestError: invalid uri character",
         ),
         (
-            "openai embeddings, base64",
-            failure(
-                OpenAIConfig::with_key(&OPENAI, "k")
-                    .embedding("text-embedding-3-small", None)
-                    .with_encoding_format(EncodingFormat::Base64)
-                    .encode(vec!["a".into()], Mode::Unary),
-            ),
-            "RequestError: Rig cannot decode openai embedding responses encoded as `base64`",
-        ),
-        (
-            "openai-compatible embeddings, unsupported encoding format",
-            failure(
-                OpenAIConfig::with_key(&TOGETHER, "k")
-                    .embedding("m", None)
-                    .with_encoding_format(EncodingFormat::Float)
-                    .encode(vec!["a".into()], Mode::Unary),
-            ),
-            "RequestError: together embeddings do not support the `encoding_format` parameter",
-        ),
-        (
-            "openai-compatible embeddings, unsupported user",
-            failure(
-                OpenAIConfig::with_key(&MISTRAL, "k")
-                    .embedding("mistral-embed", None)
-                    .with_user("u")
-                    .encode(vec!["a".into()], Mode::Unary),
-            ),
-            "RequestError: mistral embeddings do not support the `user` parameter",
-        ),
-        (
             "openai rerank without the endpoint",
-            failure(perplexity.rerank("m").encode(
+            failure(Rerank::new(perplexity.clone(), "m").encode(
                 crate::operation::RerankRequest {
                     query: "q".into(),
                     documents: vec!["d".into()],
@@ -173,7 +153,7 @@ fn provider_encode_failures_classify_as_request_building() {
         ),
         (
             "openai verify without the endpoint",
-            failure(perplexity.verify().encode((), Mode::Unary)),
+            failure(Verify::new(perplexity).encode((), Mode::Unary)),
             "RequestError: perplexity offers no endpoint that checks a credential without \
              consuming tokens",
         ),
@@ -191,35 +171,30 @@ fn provider_encode_failures_classify_as_request_building() {
         ),
         (
             "anthropic messages",
-            failure(
-                anthropic
-                    .completion("claude-sonnet-4-5")
-                    .encode(request(), Mode::Unary),
-            ),
+            failure(messages.encode(request(), Mode::Unary)),
             "RequestError: invalid uri character",
         ),
         (
             "anthropic verify",
-            failure(anthropic.verify().encode((), Mode::Unary)),
+            failure(verify.encode((), Mode::Unary)),
             "RequestError: invalid uri character",
         ),
         (
             "anthropic models",
-            failure(anthropic.models().encode(None, Mode::Unary)),
+            failure(anthropic::Models { provider }.encode(None, Mode::Unary)),
             "RequestError: invalid uri character",
         ),
         (
             "gemini generateContent",
             failure(
-                gemini
-                    .completion("gemini-2.5-flash")
+                GenerateContent::new(gemini.clone(), "gemini-2.5-flash")
                     .encode(request(), Mode::Unary),
             ),
             "RequestError: invalid uri character",
         ),
         (
             "gemini verify",
-            failure(gemini.verify().encode((), Mode::Unary)),
+            failure(VerifyKey { provider: gemini }.encode((), Mode::Unary)),
             "RequestError: invalid uri character",
         ),
         (

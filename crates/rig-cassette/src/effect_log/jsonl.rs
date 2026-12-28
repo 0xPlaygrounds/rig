@@ -58,15 +58,14 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, BufRead};
 use std::sync::{Arc, OnceLock};
 
-use rig_core::completion::{CompletionRequest, Message};
-use rig_core::effect::{EffectId, EffectKind, EffectRecord, EffectRow};
-use rig_core::json_utils::remove_preserving_order;
+use rig_core::completion::{CompletionRequest, Message, ToolDefinition};
+use rig_core::effect::{EffectFamily, EffectId, EffectKind, EffectRecord, HandlerKey};
+use rig_core::json_utils::{from_value, json_len, remove_preserving_order};
 use rig_memory::Files;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -83,8 +82,6 @@ pub const SESSION_EFFECT_LOG: &str = "effects.jsonl";
 pub struct Writer {
     store: Arc<dyn Files>,
     name: String,
-    /// The header last appended, to tell whether the next one changed.
-    given: Option<LogHeader>,
     /// What a reader knows after the file's lines: `None` until they are
     /// read and after a failed append, so it never holds what the file
     /// lacks.
@@ -105,7 +102,6 @@ impl Writer {
         Self {
             store,
             name: name.into(),
-            given: None,
             known: None,
         }
     }
@@ -130,15 +126,19 @@ impl Writer {
             return Ok(());
         }
         let mut known = self.fold()?;
-        let header_due = self.given.as_ref() != Some(header);
+        // A line the file does not end is ended first, never continued.
         let mut lines = Vec::new();
-        if header_due {
+        if known.unterminated {
+            lines.push(b'\n');
+        }
+        if known.given.as_ref() != Some(header) {
             let delta = delta(&known.header, header);
             if !known.has_lines || delta != LogHeader::default() {
                 serde_json::to_writer(&mut lines, &HeaderLine { header: &delta })?;
                 lines.push(b'\n');
                 merge(&mut known.header, delta);
             }
+            known.given = Some(header.clone());
         }
         for record in records {
             Self::encode(&mut known, record, &mut lines)?;
@@ -146,11 +146,8 @@ impl Writer {
             lines.push(b'\n');
         }
         self.store.append_file(&self.name, &lines)?;
-        known.has_lines = true;
+        (known.has_lines, known.unterminated) = (true, false);
         self.known = Some(known);
-        if header_due {
-            self.given = Some(header.clone());
-        }
         Ok(())
     }
 
@@ -172,7 +169,10 @@ impl Writer {
         match self.known.take() {
             Some(known) => Ok(known),
             None => match self.store.read_file(&self.name) {
-                Ok(bytes) => Known::of(&bytes[..]),
+                Ok(bytes) => Known::of(&bytes[..]).map(|known| Known {
+                    unterminated: bytes.last().is_some_and(|last| *last != b'\n'),
+                    ..known
+                }),
                 Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(Known::default()),
                 Err(failure) => Err(failure),
             },
@@ -217,55 +217,56 @@ impl Writer {
             .chains
             .get(&chain)
             .and_then(|heads| heads.iter().rev().find(|head| head.sent.is_some()));
-        let history = request
+        let mut history = request
             .chat_history
             .iter()
             .enumerate()
-            .map(
-                |(at, message)| match latest.and_then(|head| head.text_of(message, at)) {
-                    Some(text) => Ok(Sent {
-                        message: message.as_ref(),
-                        text: text.clone(),
-                        value: None,
-                    }),
-                    None => {
-                        let value = serde_json::to_value(&**message)?;
-                        let text = Text::of(&value);
-                        Ok(Sent {
-                            message: message.as_ref(),
-                            text,
-                            value: Some(value),
-                        })
-                    }
-                },
-            )
+            .map(|(at, message)| {
+                let cached = latest.and_then(|head| head.text_of(message, at));
+                let (text, value) = Text::reuse(cached, message)?;
+                Ok(Sent {
+                    message,
+                    text,
+                    value,
+                    piece: None,
+                })
+            })
             .collect::<serde_json::Result<Vec<_>>>()?;
-        let (tools, mut stated) =
-            match latest.and_then(|head| head.sent.as_ref().zip(head.tools.as_ref())) {
-                Some((sent, tools)) if sent.tools == request.tools => (tools.clone(), None),
-                _ => {
-                    let value = serde_json::to_value(&request.tools)?;
-                    (Text::of(&value), Some(value))
-                }
-            };
+        let cached = latest.and_then(|head| {
+            let sent = head.sent.as_ref()?;
+            head.tools
+                .as_ref()
+                .filter(|_| same_tools(&sent.tools, &request.tools))
+        });
+        let (tools, stated) = Text::reuse(cached, &request.tools)?;
         let mut plan: Option<Plan> = None;
         for base in known.bases(&chain) {
-            let keep = shared(base, &history);
             let under = plan.as_ref().map(|plan| plan.cost);
-            if let Some(cheaper) = Plan::of(base, keep, &history, &tools, known, under)? {
+            if let Some(cheaper) = Plan::of(base, &mut history, &tools, known, under)? {
                 plan = Some(cheaper);
             }
         }
-        for sent in history.iter().filter(|sent| sent.value.is_some()) {
-            known.seen.entry(sent.text.hash).or_insert(known.noted);
+        // A reply or result alone suffices for a plan. With no plan the
+        // messages are still whole. Only the winner takes the values.
+        let selected = plan
+            .iter()
+            .flat_map(Plan::writes)
+            .chain(std::iter::repeat(true));
+        let mut written = Vec::new();
+        let mut texts = Vec::with_capacity(history.len());
+        for (sent, write) in history.into_iter().zip(selected) {
+            if sent.value.is_some() {
+                known.seen.entry(sent.text.hash).or_insert(known.noted);
+            }
+            texts.push(sent.text);
+            if !write {
+                continue;
+            }
+            written.push(match sent.value {
+                Some(value) => value,
+                None => serde_json::to_value(sent.message)?,
+            });
         }
-        let written = match &mut plan {
-            Some(plan) => std::mem::take(&mut plan.written),
-            None => history
-                .iter()
-                .map(|sent| sent.value().map(Cow::into_owned))
-                .collect::<serde_json::Result<_>>()?,
-        };
         if let Some(fields) = value
             .pointer_mut("/kind/request")
             .and_then(Value::as_object_mut)
@@ -274,14 +275,13 @@ impl Writer {
             if plan.as_ref().is_some_and(|plan| plan.same_tools) {
                 remove_preserving_order(fields, "tools");
             } else {
-                let stated = match stated.take() {
+                let stated = match stated {
                     Some(value) => value,
                     None => serde_json::to_value(&request.tools)?,
                 };
                 fields.insert("tools".to_owned(), stated);
             }
         }
-        let texts = history.into_iter().map(|sent| sent.text).collect();
         known.note(&value, Some((texts, Some(tools))), Some(request))?;
         let Some(plan) = plan else {
             return Ok(serde_json::to_writer(out, &value)?);
@@ -328,16 +328,18 @@ struct Known {
     highest: Option<EffectId>,
     /// Whether there is a line that is not blank.
     has_lines: bool,
+    /// Whether the file's last line has no `\n`, such as one torn by a crash.
+    unterminated: bool,
+    /// The header this writer last appended, to tell whether the next one
+    /// changed; `None` after a reading of the file, which may lack it.
+    given: Option<LogHeader>,
 }
-
-/// A completion request's history and tools as JSON text.
-type Texts = (Vec<Text>, Option<Text>);
 
 /// A message's (or the tools') JSON text and a hash of it, to compare and
 /// index by.
 #[derive(Clone, Debug)]
 struct Text {
-    text: Arc<str>,
+    text: Arc<String>,
     hash: u64,
 }
 
@@ -349,8 +351,20 @@ impl Text {
         hasher.write(text.as_bytes());
         Self {
             hash: hasher.finish(),
-            text: text.into(),
+            text: Arc::new(text),
         }
+    }
+
+    /// Keep the value only when serialization was necessary anyway.
+    fn reuse(
+        cached: Option<&Self>,
+        item: &impl Serialize,
+    ) -> serde_json::Result<(Self, Option<Value>)> {
+        if let Some(text) = cached {
+            return Ok((text.clone(), None));
+        }
+        let value = serde_json::to_value(item)?;
+        Ok((Self::of(&value), Some(value)))
     }
 
     fn len(&self) -> usize {
@@ -406,20 +420,35 @@ impl Head {
     }
 }
 
-/// A message of the request being written: its text, and its JSON value
-/// when the text was made from it.
+/// A message's full text and its one representation outside any base.
+/// The latter is computed only if a candidate cannot reuse the text.
 struct Sent<'a> {
     message: &'a Message,
     text: Text,
     value: Option<Value>,
+    piece: Option<(Piece, usize)>,
 }
 
 impl Sent<'_> {
-    fn value(&self) -> serde_json::Result<Cow<'_, Value>> {
-        match &self.value {
-            Some(value) => Ok(Cow::Borrowed(value)),
-            None => serde_json::to_value(self.message).map(Cow::Owned),
+    fn outside_base(&mut self, known: &Known) -> serde_json::Result<(Piece, usize)> {
+        if let Some(piece) = &self.piece {
+            return Ok(piece.clone());
         }
+        // A losing base should not keep a shared message re-serialized in full.
+        let fresh = self.value.is_some();
+        let mut value = match self.value.take() {
+            Some(value) => value,
+            None => serde_json::to_value(self.message)?,
+        };
+        let piece = match known.shorten(&mut value) {
+            Some(piece) => (piece, json_len(&value)),
+            None => (Piece::New(1), self.text.len()),
+        };
+        if fresh || !matches!(piece.0, Piece::New(_)) {
+            self.value = Some(value);
+        }
+        self.piece = Some(piece.clone());
+        Ok(piece)
     }
 }
 
@@ -452,6 +481,15 @@ impl Reply {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    /// Continue appending without materializing shared messages.
+    Bases,
+    Whole,
+    /// Skip continuation references and keep no bases.
+    Outcomes,
+}
+
 impl Known {
     /// What the lines `file` reads establish. From a line that cannot be
     /// read back on, only ids are read, so a writer continues with whole
@@ -470,7 +508,7 @@ impl Known {
             whole = whole
                 && std::str::from_utf8(&line)
                     .map_err(io::Error::other)
-                    .and_then(|line| known.line(line, false))
+                    .and_then(|line| known.line(line, Read::Bases))
                     .is_ok();
             if !whole {
                 known = Self {
@@ -487,25 +525,43 @@ impl Known {
         Ok(known)
     }
 
-    /// Folds one line in: a header merges into the header, a record comes
-    /// back, whole when `whole`. A blank line is neither.
-    fn line(&mut self, line: &str, whole: bool) -> io::Result<Option<Value>> {
+    /// All views validate the same envelopes, even when skipping their contents.
+    fn line(&mut self, line: &str, read: Read) -> io::Result<Option<Value>> {
         if line.trim().is_empty() {
             return Ok(None);
         }
         self.has_lines = true;
         let value: Value = serde_json::from_str(line)?;
         if value.get("header").is_some() {
-            let HeaderLine { header } = serde_json::from_value::<HeaderLine<LogHeader>>(value)?;
-            merge(&mut self.header, header);
+            let HeaderLine { header } = from_value::<HeaderLine<LogHeader>>(&value)?;
+            if read != Read::Outcomes {
+                merge(&mut self.header, header);
+            }
             return Ok(None);
         }
-        if value.get("after").is_none() {
-            self.note(&value, None, None)?;
-            return Ok(Some(value));
+        let (mut record, texts) = if value.get("after").is_some() {
+            let mut line: DeltaLine = from_value(&value)?;
+            let texts = (read != Read::Outcomes)
+                .then(|| self.restore(&mut line, read == Read::Whole))
+                .transpose()?;
+            if let Some(fields) = line.record.as_object_mut() {
+                fields.insert("id".to_owned(), serde_json::to_value(line.id)?);
+            }
+            (line.record, texts)
+        } else {
+            (value, None)
+        };
+        if read != Read::Outcomes {
+            self.note(&record, texts, None)?;
+        } else if record.pointer("/kind/effect").and_then(Value::as_str) == Some("completion")
+            && let Some(request) = record
+                .pointer_mut("/kind/request")
+                .and_then(Value::as_object_mut)
+        {
+            for key in ["chat_history", "tools"] {
+                request.insert(key.to_owned(), Value::Array(Vec::new()));
+            }
         }
-        let (record, texts) = self.restore(serde_json::from_value(value)?, whole)?;
-        self.note(&record, Some(texts), None)?;
         Ok(Some(record))
     }
 
@@ -517,7 +573,7 @@ impl Known {
     fn note(
         &mut self,
         record: &Value,
-        texts: Option<Texts>,
+        texts: Option<(Vec<Text>, Option<Text>)>,
         sent: Option<&Arc<CompletionRequest>>,
     ) -> io::Result<()> {
         let id: EffectId = serde_json::from_value(record.get("id").cloned().unwrap_or_default())?;
@@ -602,40 +658,35 @@ impl Known {
         own.chain(others)
     }
 
-    /// The recent completion whose reply `message` repeats, and `message`
-    /// without the content and origin it repeats.
-    fn reply_in(&self, message: &Value) -> Option<(EffectId, Value)> {
-        let fields = message.as_object()?;
-        let origin = fields.get("origin")?.to_string();
-        let content = fields.get("content")?.to_string();
-        let id = self
-            .chains
-            .values()
-            .flat_map(VecDeque::iter)
-            .find(|head| {
-                head.reply
-                    .as_ref()
-                    .is_some_and(|reply| reply.origin == origin && reply.content == content)
-            })?
-            .id;
-        let mut rest = fields.clone();
-        remove_preserving_order(&mut rest, "content");
-        remove_preserving_order(&mut rest, "origin");
-        Some((id, Value::Object(rest)))
-    }
-
-    /// The recent tool calls whose results `message`'s tool results repeat,
-    /// in order, and `message` with those results' content left out.
-    fn results_in(&self, message: &Value) -> Option<(Vec<EffectId>, Value)> {
-        let mut fields = message.as_object()?.clone();
+    /// Omit repeated data in place, in the same order as restoration.
+    fn shorten(&self, message: &mut Value) -> Option<Piece> {
+        let fields = message.as_object_mut()?;
+        if let Some(origin) = fields.get("origin") {
+            let origin = origin.to_string();
+            let content = OnceLock::new();
+            let held = fields.get("content")?;
+            let mut replies = self.chains.values().flatten();
+            if let Some(id) = replies.find_map(|head| {
+                let reply = head.reply.as_ref()?;
+                (reply.origin == origin
+                    && &reply.content == content.get_or_init(|| held.to_string()))
+                .then_some(head.id)
+            }) {
+                remove_preserving_order(fields, "content");
+                remove_preserving_order(fields, "origin");
+                return Some(Piece::Reply(id));
+            }
+        }
+        if self.results.is_empty() {
+            return None;
+        }
         let mut ids = Vec::new();
-        for item in fields.get_mut("content")?.as_array_mut()? {
-            let Some(item) = item
-                .as_object_mut()
-                .filter(|item| item.get("type").and_then(Value::as_str) == Some(TOOL_RESULT))
-            else {
-                continue;
-            };
+        for item in fields
+            .get_mut("content")?
+            .as_array_mut()?
+            .iter_mut()
+            .filter_map(tool_result)
+        {
             let Some(content) = item.get("content").map(Value::to_string) else {
                 continue;
             };
@@ -649,7 +700,7 @@ impl Known {
                 remove_preserving_order(item, "content");
             }
         }
-        (!ids.is_empty()).then(|| (ids, Value::Object(fields)))
+        (!ids.is_empty()).then_some(Piece::Results(ids))
     }
 
     /// `message`, written without the content of its tool results that
@@ -661,13 +712,10 @@ impl Known {
             .get_mut("content")
             .and_then(Value::as_array_mut)
             .ok_or_else(|| invalid("a message repeating tool results has no content".to_owned()))?;
-        for item in items {
-            let Some(fields) = item.as_object_mut().filter(|item| {
-                item.get("type").and_then(Value::as_str) == Some(TOOL_RESULT)
-                    && !item.contains_key("content")
-            }) else {
+        for fields in items.iter_mut().filter_map(tool_result) {
+            if fields.contains_key("content") {
                 continue;
-            };
+            }
             let id = ids.next().ok_or_else(|| {
                 invalid("a message leaves out more tool results than it names".to_owned())
             })?;
@@ -704,19 +752,11 @@ impl Known {
         Ok(message)
     }
 
-    /// The record a continuation line stands for, from its base and the
-    /// replies it refers to, and its request's history and tools as text,
-    /// which the record holds too only when `whole`: a fold needs the text.
-    fn restore(&self, line: DeltaLine<Value>, whole: bool) -> io::Result<(Value, Texts)> {
+    /// Recover the history and tools as text. Only a full reader also
+    /// materializes them in the returned record.
+    fn restore(&self, line: &mut DeltaLine, whole: bool) -> io::Result<(Vec<Text>, Option<Text>)> {
         let invalid = |what: String| io::Error::new(io::ErrorKind::InvalidData, what);
-        let DeltaLine {
-            id,
-            after,
-            keep,
-            then,
-            same_tools,
-            mut record,
-        } = line;
+        let (id, after) = (line.id, line.after);
         let base = self.head(after).ok_or_else(|| {
             invalid(format!(
                 "record {id} continues completion {after}, which is not a recent request"
@@ -731,7 +771,8 @@ impl Known {
             })
         };
         let short = || invalid(format!("record {id} places more messages than it holds"));
-        let request = record
+        let request = line
+            .record
             .pointer_mut("/kind/request")
             .and_then(Value::as_object_mut)
             .ok_or_else(|| invalid(format!("record {id} continues a request but has none")))?;
@@ -740,11 +781,11 @@ impl Known {
             _ => Vec::new(),
         }
         .into_iter();
-        let mut history = messages(0, keep)?.to_vec();
-        if then.is_empty() {
+        let mut history = messages(0, line.keep)?.to_vec();
+        if line.then.is_empty() {
             history.extend(held.by_ref().map(|message| Text::of(&message)));
         }
-        for piece in then {
+        for piece in line.then.drain(..) {
             match piece {
                 Piece::Base(from, to) => history.extend_from_slice(messages(from, to)?),
                 Piece::New(count) => {
@@ -774,7 +815,7 @@ impl Known {
                 "record {id} holds messages its pieces do not place"
             )));
         }
-        let tools = if same_tools {
+        let tools = if line.same_tools {
             let tools = base.tools.as_ref().ok_or_else(|| {
                 invalid(format!(
                     "record {id} reuses the tools of completion {after}, which has none"
@@ -790,14 +831,13 @@ impl Known {
                 .map(|message| serde_json::from_str(&message.text));
             let messages = messages.collect::<Result<_, _>>()?;
             request.insert("chat_history".to_owned(), Value::Array(messages));
-            if same_tools && let Some(tools) = &tools {
+            if line.same_tools
+                && let Some(tools) = &tools
+            {
                 request.insert("tools".to_owned(), serde_json::from_str(&tools.text)?);
             }
         }
-        if let Some(fields) = record.as_object_mut() {
-            fields.insert("id".to_owned(), serde_json::to_value(id)?);
-        }
-        Ok((record, (history, tools)))
+        Ok((history, tools))
     }
 }
 
@@ -808,30 +848,36 @@ struct Plan {
     keep: usize,
     /// Where its later messages come from; empty when all are written.
     then: Vec<Piece>,
-    /// The messages written in the record.
-    written: Vec<Value>,
     same_tools: bool,
     /// About the bytes written: what the choice of base minimizes.
     cost: usize,
 }
 
 impl Plan {
+    /// Which messages the record supplies. An implicit tail is all new.
+    fn writes(&self) -> impl Iterator<Item = bool> {
+        use std::iter::repeat_n;
+        repeat_n(false, self.keep).chain(self.then.iter().flat_map(|piece| match piece {
+            Piece::Base(from, to) => repeat_n(false, to - from),
+            Piece::New(n) => repeat_n(true, *n),
+            Piece::Reply(_) | Piece::Results(_) => repeat_n(true, 1),
+        }))
+    }
+
     /// How `history` and `tools` are written against `base`, or `None`
     /// when they share nothing with it or it costs `under` or more.
     fn of(
         base: &Head,
-        keep: usize,
-        history: &[Sent<'_>],
+        history: &mut [Sent<'_>],
         tools: &Text,
         known: &Known,
         under: Option<usize>,
     ) -> io::Result<Option<Self>> {
-        let mut reused = keep > 0;
+        let keep = shared(&base.history, history);
         let mut then = Vec::new();
-        let mut written = Vec::new();
         let mut cost = 0;
         let mut at = keep;
-        while let Some(sent) = history.get(at) {
+        while let Some([sent, tail @ ..]) = history.get_mut(at..) {
             if under.is_some_and(|under| cost >= under) {
                 return Ok(None);
             }
@@ -840,62 +886,37 @@ impl Plan {
                 .then(|| base.starts(sent.text.hash))
                 .into_iter()
                 .flatten()
-                .map(|from| {
-                    let kept = base.history.get(from..).unwrap_or_default();
-                    let sent = history.get(at..).unwrap_or_default();
-                    let len = kept
-                        .iter()
-                        .zip(sent)
-                        .take_while(|(kept, sent)| **kept == sent.text)
-                        .count();
-                    (from, len)
+                .filter_map(|from| {
+                    let (first, rest) = base.history.get(from..)?.split_first()?;
+                    (first == &sent.text).then(|| (from, 1 + shared(rest, tail)))
                 })
                 .max_by_key(|&(_, len)| len);
-            if let Some((from, len)) = run.filter(|&(_, len)| len > 0) {
+            if let Some((from, len)) = run {
                 match then.last_mut() {
                     Some(Piece::Base(_, to)) if *to == from => *to += len,
                     _ => then.push(Piece::Base(from, from + len)),
                 }
-                reused = true;
                 at += len;
                 continue;
             }
-            let message = sent.value()?;
-            let repeated = known
-                .reply_in(&message)
-                .map(|(id, rest)| (Piece::Reply(id), rest))
-                .or_else(|| {
-                    known
-                        .results_in(&message)
-                        .map(|(ids, rest)| (Piece::Results(ids), rest))
-                });
-            match repeated {
-                Some((piece, rest)) => {
-                    cost += rest.to_string().len();
-                    then.push(piece);
-                    written.push(rest);
-                    reused = true;
-                }
-                None => {
-                    cost += sent.text.len();
-                    match then.last_mut() {
-                        Some(Piece::New(count)) => *count += 1,
-                        _ => then.push(Piece::New(1)),
-                    }
-                    written.push(message.into_owned());
-                }
+            let (piece, size) = sent.outside_base(known)?;
+            cost += size;
+            match (then.last_mut(), piece) {
+                (Some(Piece::New(count)), Piece::New(_)) => *count += 1,
+                (_, piece) => then.push(piece),
             }
             at += 1;
         }
-        if !reused {
-            return Ok(None);
+        // Adjacent new pieces coalesce, so an all-new tail is implicit.
+        if matches!(then.as_slice(), [] | [Piece::New(_)]) {
+            if keep == 0 {
+                return Ok(None);
+            }
+            then.clear();
         }
         let same_tools = base.tools.as_ref() == Some(tools);
         if !same_tools {
             cost += tools.len();
-        }
-        if then.iter().all(|piece| matches!(piece, Piece::New(_))) {
-            then.clear();
         }
         // About the bytes of a piece.
         cost += then.len() * 16;
@@ -906,16 +927,24 @@ impl Plan {
             after: base.id,
             keep,
             then,
-            written,
             same_tools,
             cost,
         }))
     }
 }
 
+/// Whether two tool slices are identical, short-circuiting on shared pointers.
+fn same_tools(left: &[Arc<ToolDefinition>], right: &[Arc<ToolDefinition>]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)
+}
+
 /// How many of `base`'s first messages `history` starts with.
-fn shared(base: &Head, history: &[Sent<'_>]) -> usize {
-    (base.history.iter().zip(history))
+fn shared(base: &[Text], history: &[Sent<'_>]) -> usize {
+    (base.iter().zip(history))
         .take_while(|(kept, sent)| **kept == sent.text)
         .count()
 }
@@ -948,11 +977,15 @@ fn chain_of(record: &Value) -> String {
 /// nor a record, or a continuation that refers to a request that is not
 /// recent or places messages it does not have.
 pub fn read_from(lines: impl BufRead) -> io::Result<EffectLog> {
+    read_log(lines, Read::Whole)
+}
+
+fn read_log(lines: impl BufRead, read: Read) -> io::Result<EffectLog> {
     let mut known = Known::default();
     let mut records = Vec::new();
     for line in lines.lines() {
-        if let Some(record) = known.line(&line?, true)? {
-            records.push(serde_json::from_value(record)?);
+        if let Some(record) = known.line(&line?, read)? {
+            records.push(from_value(&record)?);
         }
     }
     Ok(EffectLog {
@@ -1004,48 +1037,26 @@ fn session_bytes(files: &dyn Files) -> io::Result<Vec<u8>> {
 /// When `lines` cannot be read, or holds a line that is neither a header
 /// nor a record.
 pub fn read_outcomes_from(lines: impl BufRead) -> io::Result<Vec<EffectRecord>> {
-    let mut records = Vec::new();
-    for line in lines.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut record: Value = serde_json::from_str(&line)?;
-        if record.get("header").is_some() {
-            continue;
-        }
-        if record.get("after").is_some() {
-            let DeltaLine {
-                id, record: held, ..
-            } = serde_json::from_value::<DeltaLine<Value>>(record)?;
-            record = held;
-            if let Some(fields) = record.as_object_mut() {
-                fields.insert("id".to_owned(), serde_json::to_value(id)?);
-            }
-        }
-        if record.pointer("/kind/effect").and_then(Value::as_str) == Some("completion")
-            && let Some(request) = record
-                .pointer_mut("/kind/request")
-                .and_then(Value::as_object_mut)
-        {
-            request.insert("chat_history".to_owned(), Value::Array(Vec::new()));
-            request.insert("tools".to_owned(), Value::Array(Vec::new()));
-        }
-        records.push(serde_json::from_value(record)?);
-    }
-    Ok(records)
+    Ok(read_log(lines, Read::Outcomes)?.records)
 }
 
 /// Folds a later header into the merged one.
 fn merge(into: &mut LogHeader, header: LogHeader) {
     into.describe(header.handlers);
-    for (key, family) in header.signature.iter() {
-        into.signature.insert_if_absent(key.clone(), *family);
+    for (key, family) in header.signature {
+        into.signature.entry(key).or_insert(family);
     }
-    for (key, family) in header.required.iter() {
-        into.required.insert_if_absent(key.clone(), *family);
+    for (key, family) in header.required {
+        into.required.entry(key).or_insert(family);
     }
-    into.stream_errors.extend(header.stream_errors);
+    // A header with no errors cannot revoke an earlier record's error frames.
+    for (id, errors) in header.stream_errors {
+        if errors.is_empty() {
+            into.stream_errors.entry(id).or_default();
+        } else {
+            into.stream_errors.insert(id, errors);
+        }
+    }
     if !header.hooks.is_empty() {
         into.hooks = header.hooks;
     }
@@ -1056,19 +1067,24 @@ fn merge(into: &mut LogHeader, header: LogHeader) {
 /// What a header line must state for a reader that merged `merged` to
 /// merge `header`: the parts of `header` that [`merge`] would change.
 fn delta(merged: &LogHeader, header: &LogHeader) -> LogHeader {
-    let unknown = |row: &EffectRow, known: &EffectRow| -> EffectRow {
+    let unknown = |row: &BTreeMap<HandlerKey, EffectFamily>,
+                   known: &BTreeMap<HandlerKey, EffectFamily>| {
         row.iter()
-            .filter(|(key, _)| !known.contains_key(key))
+            .filter(|(key, _)| !known.contains_key(*key))
             .map(|(key, family)| (key.clone(), *family))
             .collect()
     };
+    fn diff_map<K: Ord + Clone, V: PartialEq + Clone>(
+        new: &BTreeMap<K, V>,
+        old: &BTreeMap<K, V>,
+    ) -> BTreeMap<K, V> {
+        new.iter()
+            .filter(|(k, v)| old.get(*k) != Some(*v))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
     LogHeader {
-        stream_errors: header
-            .stream_errors
-            .iter()
-            .filter(|(id, errors)| merged.stream_errors.get(*id) != Some(*errors))
-            .map(|(id, errors)| (*id, errors.clone()))
-            .collect(),
+        stream_errors: diff_map(&header.stream_errors, &merged.stream_errors),
         run_spec: header
             .run_spec
             .filter(|spec| merged.run_spec != Some(*spec)),
@@ -1085,12 +1101,7 @@ fn delta(merged: &LogHeader, header: &LogHeader) -> LogHeader {
             header.hooks.clone()
         },
         required: unknown(&header.required, &merged.required),
-        programs: header
-            .programs
-            .iter()
-            .filter(|(scope, program)| merged.programs.get(*scope) != Some(*program))
-            .map(|(scope, program)| (scope.clone(), program.clone()))
-            .collect(),
+        programs: diff_map(&header.programs, &merged.programs),
     }
 }
 
@@ -1107,7 +1118,7 @@ struct HeaderLine<H> {
 /// `after`, then `then`'s pieces, or without them every held message.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct DeltaLine<R> {
+struct DeltaLine {
     id: EffectId,
     after: EffectId,
     keep: usize,
@@ -1115,7 +1126,7 @@ struct DeltaLine<R> {
     then: Vec<Piece>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     same_tools: bool,
-    record: R,
+    record: Value,
 }
 
 /// Where a continued request's next messages come from.
@@ -1134,8 +1145,10 @@ enum Piece {
     Results(Vec<EffectId>),
 }
 
-/// The `type` of a tool result in a message's content.
-const TOOL_RESULT: &str = "toolresult";
+fn tool_result(item: &mut Value) -> Option<&mut serde_json::Map<String, Value>> {
+    item.as_object_mut()
+        .filter(|fields| fields.get("type").and_then(Value::as_str) == Some("toolresult"))
+}
 
 #[cfg(test)]
 mod tests;

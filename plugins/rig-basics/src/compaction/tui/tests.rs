@@ -1,5 +1,4 @@
 use super::*;
-use rig_memory::TrackedSet;
 use rig_tui::{EntryRender, RenderInput, RenderKey, RenderOutput, RenderRequest};
 
 fn app() -> App {
@@ -7,16 +6,6 @@ fn app() -> App {
     app.init_resource::<Theme>().init_resource::<RenderBatch>();
     add(&mut app);
     app
-}
-
-fn state(summary: &str, read: &str) -> SummaryState {
-    SummaryState {
-        summary: summary.to_owned(),
-        tracked: vec![TrackedSet {
-            name: "read-files".to_owned(),
-            values: [read.to_owned()].into(),
-        }],
-    }
 }
 
 /// What `agent`'s summary entry `id`, saying `text`, draws as.
@@ -27,7 +16,7 @@ fn drawn(app: &mut App, agent: Entity, id: Option<MessageId>, text: String) -> S
         title: "compaction".to_owned(),
         text,
     };
-    assert_eq!(input.view().id, id);
+    assert_eq!(input.id, id);
     let key = RenderKey::Entry(0, 0);
     let mut batch = app.world_mut().resource_mut::<RenderBatch>();
     batch.agent = Some(agent);
@@ -59,70 +48,69 @@ fn the_saved_summary_is_drawn_as_markdown_through_the_owned_render_path() {
     let mut app = app();
     let mut conversation = rig_core::conversation::Conversation::default();
     conversation.push(rig_core::completion::Message::user("old question"));
-    let state = state("## Goal\n**Explain** the crate.", "a.rs");
-    let change = rig_memory::apply_summary(&mut conversation, None, &state);
+    let read = conversation.messages().to_vec();
+    let change =
+        rig_memory::apply_summary(&mut conversation, &read, "## Goal\n**Explain** the crate.");
     assert!(change.is_some());
     let id = conversation.id(0);
+    let stored = conversation
+        .messages()
+        .first()
+        .and_then(|m| m.rag_text())
+        .unwrap_or_default();
     let agent = app.world_mut().spawn(Conversation(conversation)).id();
-    let text = drawn(&mut app, agent, id, state.message().unwrap_or_default());
+    let text = drawn(&mut app, agent, id, stored);
+    assert!(text.contains("Goal") && text.contains("Explain"), "{text}");
     assert!(
-        text.contains("Goal") && text.contains("Read: a.rs"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("##") && !text.contains("<summary>") && !text.contains("<read-files>"),
+        !text.contains("##") && !text.contains("<summary>"),
         "{text}"
     );
 }
 
 #[test]
-fn a_summary_a_later_compaction_took_out_is_still_drawn_from_its_state() {
+fn a_summary_a_later_compaction_took_out_is_still_drawn_from_its_entry() {
     let mut app = app();
     let mut conversation = rig_core::conversation::Conversation::default();
     conversation.push(rig_core::completion::Message::user("old question"));
-    let first = state("## Goal\nThe **first** goal.", "a.rs");
-    assert!(rig_memory::apply_summary(&mut conversation, None, &first).is_some());
+    let read = conversation.messages().to_vec();
+    assert!(
+        rig_memory::apply_summary(&mut conversation, &read, "## Goal\nThe **first** goal.")
+            .is_some()
+    );
+    let first_stored = conversation
+        .messages()
+        .first()
+        .and_then(|m| m.rag_text())
+        .unwrap_or_default();
     let summary = conversation.id(0);
     conversation.push(rig_core::completion::Message::user("next question"));
-    let before = Before::of(&conversation, 2);
-    let second = state("## Goal\nThe second goal.", "b.rs");
-    let spliced = rig_memory::apply_summary(&mut conversation, None, &second);
+    let taken = (0..2).filter_map(|at| conversation.entry(at)).collect();
+    let read = conversation.messages().to_vec();
+    let spliced = rig_memory::apply_summary(&mut conversation, &read, "## Goal\nThe second goal.");
     let agent = app.world_mut().spawn(Conversation(conversation)).id();
     assert!(spliced.is_some());
     let Some(spliced) = spliced else {
         return;
     };
-    before.keep(&mut app.world_mut().commands(), agent, &spliced);
+    keep(&mut app.world_mut().commands(), agent, &spliced, taken);
     app.world_mut().flush();
     let replaced = app.world().get::<Replaced>(agent);
     let second_id = spliced.changed.first();
     let replaced = replaced.and_then(|replaced| replaced.0.get(second_id?));
     assert!(replaced.is_some_and(|entries| entries.iter().any(|entry| entry.id == summary)));
-    let text = drawn(
-        &mut app,
-        agent,
-        summary,
-        first.message().unwrap_or_default(),
-    );
-    assert!(
-        text.contains("The first goal.") && text.contains("Read: a.rs"),
-        "{text}"
-    );
+    let text = drawn(&mut app, agent, summary, first_stored);
+    assert!(text.contains("The first goal."), "{text}");
     assert!(!text.contains("<summary>"), "{text}");
 }
 
+/// An entry by the summary's author that is no summary of rig's is drawn whole.
 #[test]
-fn a_summary_without_a_record_keeps_its_plain_text() {
-    let entry = EntryView {
-        id: None,
-        plugin: "compaction",
-        title: "compaction",
-        text: "<summary>old</summary>",
-    };
-    let lines = summary_lines(&entry, None, &Theme::default(), 80);
-    assert!(
-        lines
-            .iter()
-            .any(|line| line.to_string().contains(entry.text))
+fn a_summary_of_another_shape_is_drawn_whole() {
+    let lines = summary_lines(
+        summary_body("a plugin's own summary"),
+        &Theme::default(),
+        80,
     );
+    let drawn = |text: &str| lines.iter().any(|line| line.to_string().contains(text));
+    assert!(drawn("a plugin's own summary"));
 }

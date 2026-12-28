@@ -1,11 +1,8 @@
 use anyhow::{Context, Result};
-use rig::integrations::cli_chatbot::ChatBotBuilder;
+use rig::integrations::cli_chatbot::ChatBot;
+use rig::loaders::PdfFileLoader;
 use rig::prelude::*;
 use rig::providers::ollama::OllamaConfig;
-use rig::{
-    Embed, embeddings::EmbeddingsBuilder, loaders::PdfFileLoader,
-    vector_store::in_memory_store::InMemoryVectorStore,
-};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -67,26 +64,19 @@ async fn main() -> Result<()> {
     println!("Successfully loaded and chunked PDF documents");
 
     // Create embedding model
-    let model = client.embedding("bge-m3", None).erase();
+    let model = client.embedding("bge-m3", None);
 
-    // Create embeddings builder
-    let mut builder = EmbeddingsBuilder::new(model.clone());
-
-    // Add chunks from pdf documents
-    for (i, chunk) in pdf_chunks.into_iter().enumerate() {
-        builder = builder.document(Document {
+    let documents = pdf_chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, content)| Document {
             id: format!("pdf_document_{i}"),
-            content: chunk,
-        })?;
-    }
-
-    // Build embeddings
-    let embeddings = builder.build().await?;
+            content,
+        });
+    let index = EmbeddingBatch::new(documents)?
+        .in_memory_index(model)
+        .await?;
     println!("Successfully generated embeddings");
-
-    // Create vector store and index
-    let vector_store = InMemoryVectorStore::from_documents(embeddings);
-    let index = vector_store.index(model);
     println!("Successfully created vector store and index");
 
     // Create RAG agent
@@ -98,7 +88,7 @@ async fn main() -> Result<()> {
     println!("Starting CLI chatbot...");
 
     // Start interactive CLI
-    let chatbot = ChatBotBuilder::new().agent(rag_agent).max_turns(10).build();
+    let chatbot = ChatBot::new(rag_agent).max_turns(10);
 
     chatbot.run().await?;
 

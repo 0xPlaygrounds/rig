@@ -13,7 +13,11 @@
 //! starts. A gate decides in the effect's [`Decision`] (the first decision
 //! wins), a reviewer edits the [`Outcome`] in place, and any entity
 //! [`HoldOf`] an effect keeps it where it is. A failing Prepare, Gate or
-//! Review system closes its stage for that pass. From a frame's second pass
+//! Review system closes its stage for that pass, a panic included: a failed
+//! Prepare system has what that pass admitted answered with an error, a
+//! failed Gate system starts nothing, a failed Review system settles
+//! nothing, and a [`Notice`] names the system once. The app's error handler
+//! still gets the error, so one that panics ends the app. From a frame's second pass
 //! on, Bevy's clocks advance by zero, so timers count each frame once.
 //!
 //! ```
@@ -40,13 +44,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bevy_app::prelude::*;
+use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler};
 use bevy_ecs::lifecycle::HookContext;
 use bevy_ecs::prelude::*;
-use bevy_ecs::query::QueryData;
-use bevy_ecs::schedule::{
-    InternedSystemSet, LogLevel, ScheduleBuildSettings, ScheduleLabel, SingleThreadedExecutor,
-};
+use bevy_ecs::query::{ArchetypeFilter, QueryData, QueryFilter};
+use bevy_ecs::schedule::{InternedSystemSet, LogLevel, ScheduleBuildSettings, ScheduleLabel};
 use bevy_ecs::world::DeferredWorld;
 use bevy_log::tracing::Instrument;
 use bevy_log::{info_span, warn};
@@ -55,31 +58,31 @@ use bevy_tasks::{AsyncComputeTaskPool, TaskPool};
 use bevy_time::{Real, Time, Virtual};
 use rig_core::completion::CompletionResponse;
 use rig_core::effect::{
-    self, Decider, Disposition, EffectId, EffectKind, EffectRecord, HandlerKey, tool_key,
+    self, Decider, Disposition, EffectId, EffectKind, EffectRecord, Family, HandlerKey, tool_key,
 };
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::serve::{DispatchContext, Recorder, Reply, cancelled};
-use rig_core::tool::{ToolExecutionError, ToolResult, ToolResultContext};
+use rig_core::tool::{CancelReason, CancelScope, CancelToken, ToolResult, ToolResultContext};
 use rig_core::{millis, now_ms};
 use web_time::SystemTime;
 
-use super::agent::{AgentId, CallOf, Conversation, Notice, Turn, TurnOutcome};
-use super::effects::{Effects, Handler, Ran};
+use super::agent::{AgentId, CallOf, Calls, Conversation, Notice, Turn, TurnOf, TurnOutcome};
+use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
 use super::inbox::{Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
-use super::restore::{Interrupted, answer_interrupted, mark_started, stop_restored};
+use super::restore::{Interrupted, answer_interrupted, mark_calls, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
-use super::tasks::{Running, Wake, arrive};
+use super::tasks::{Running, Wake, drain_or_drop, finish};
 use super::tools::{
-    CallHandler, Footprint, InReply, ToolRequest, ToolStart, ToolStarts, complete_calls,
+    CallHandler, Footprint, InReply, OriginalCall, Serves, ToolRequest, ToolStarts, complete_calls,
     compute_footprints, refuse_calls,
 };
 use super::turn::{
-    Adapted, DroppedOptions, ModelRequest, NO_MODEL, SentTo, StreamDelta, TurnCall, back_off,
+    Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
     build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
-    judge_failures, keeps_settled, model_pool, route_calls, stop_calls, stream_partials,
-    stream_reply, wait_in_order, write_unstreamed,
+    judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, report_detached,
+    route_calls, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
 };
 
 /// One pass over the stages. Plugins add their systems to it in a
@@ -97,12 +100,22 @@ pub struct BetweenStages;
 /// The system in `Update` that runs [`AgentPass`] until nothing moves. Work
 /// done after it in a frame, such as an effect spawned in `PostUpdate`, waits
 /// for the next frame: a system that spawns, answers or releases effects
-/// runs `.before(AgentLoop)`.
+/// runs `.before(AgentLoop)`. A system that reacts to what the loop did in
+/// the frame, such as an agent it started or a call it settled, runs
+/// `.after(AgentLoop)`.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AgentLoop;
 
 /// The stages of a pass, run in this order. The kernel's own work in each
 /// is in the [module](self) doc and the plugin guide.
+///
+/// Every stage but Arrive runs only in a pass where something moved. The
+/// kernel's stages (Arrive, Commit, Admit and Start) take plugin systems
+/// too, in no order against the kernel's own, so such a system writes only
+/// its own data, never an [`Outcome`], a [`Decision`] or a request. Arrive
+/// suits following running work. In Commit, Admit and Start a plugin
+/// reacts to what the pass did in order with the other stage systems, such
+/// as by spawning a successor agent once a turn settled.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Stage {
     /// Finished tasks become their effects' [`Outcome`]s, streamed text is
@@ -118,15 +131,16 @@ pub enum Stage {
     /// turns nothing holds.
     Commit,
     /// The kernel admits what was spawned since the last pass, builds the
-    /// requests of [`TurnCall`]s and [`SideCall`](super::turn::SideCall)s,
-    /// and marks the calls that wait for an earlier one [`Waiting`].
+    /// requests of [`TurnCall`](super::turn::TurnCall)s and
+    /// [`SideCall`](super::turn::SideCall)s.
     Admit,
     /// Plugins edit the requests admitted this pass (`Added<Admitted>`), in
     /// the [`PrepareSystems`] phases.
     Prepare,
     /// Plugins hold ([`HoldOf`]) or decide ([`Decision`]) what is about to
     /// start ([`ReadyToStart`]), once the kernel answered the tool calls it
-    /// refuses ([`ToolRequest`]).
+    /// refuses ([`ToolRequest`]), gave each tool call its [`Footprint`] and
+    /// marked [`Waiting`] a call behind a conflicting one.
     Gate,
     /// The kernel applies the decisions made since the last pass as
     /// [`Outcome`]s, then starts what is admitted, unheld and unanswered: it
@@ -216,8 +230,9 @@ pub enum GateSystems {
     /// answered with an error, else releases its holds.
     After,
     /// The kernel's own answers once every plugin had its say, such as an
-    /// [`Interrupted`] call's or an [`Unsent`](super::inbox::Unsent)
-    /// message's. A default plugin's fallback goes between
+    /// [`Interrupted`] call's, an unstarted tool call skipped when the user
+    /// steers, or an [`Unsent`](super::inbox::Unsent) message's. A default
+    /// plugin's fallback goes between
     /// (`.after(GateSystems::After).before(GateSystems::Fallback)`), so it
     /// sees what every plugin decided or held and the kernel has not
     /// answered yet.
@@ -241,10 +256,9 @@ pub struct Effect {
     pub parent: Option<EffectId>,
     /// What it is for, such as `"summary"`, in the record.
     pub purpose: Option<Cow<'static, str>>,
-    /// How its first answer came.
-    answered: Option<Disposition>,
-    /// The first answer, which a reviewer may edit.
-    raw: Option<Result<effect::Answered, ErrorReport>>,
+    /// How its first answer came, and that answer, which a reviewer may
+    /// edit.
+    first_answer: Option<(Disposition, Result<effect::Answered, ErrorReport>)>,
     /// Who decided the answer, when the kernel applied a decision.
     decided_by: Option<Decider>,
 }
@@ -263,8 +277,7 @@ impl Effect {
             id: EffectId::from_raw(0),
             parent,
             purpose: None,
-            answered: None,
-            raw: None,
+            first_answer: None,
             decided_by: None,
         }
     }
@@ -283,7 +296,7 @@ impl Effect {
 
     /// Whether its first answer came from its handler, which ran.
     pub(crate) fn ran(&self) -> bool {
-        self.answered == Some(Disposition::Ran)
+        matches!(self.first_answer, Some((Disposition::Ran, _)))
     }
 }
 
@@ -292,7 +305,8 @@ impl Effect {
 /// handler it is open: Start marks it [`Started`], and it waits for any
 /// system to answer it. One that may change something carries a
 /// [`Footprint`] that says so, and then does not start once the session
-/// can no longer be saved.
+/// can no longer be saved; one without a `Footprint` changes nothing, so it
+/// still starts, as an exit or a question for the user must.
 #[derive(Component, Clone)]
 #[require(Effect)]
 pub struct EffectRequest {
@@ -357,14 +371,10 @@ impl Outcome {
     /// What a tool call answered this way returns to the model: its
     /// result, or the failure as an error result.
     pub fn tool_result(&self) -> ToolResult {
-        match &self.0 {
-            Ok(effect::Answered::ToolResult { result }) => result.clone(),
-            Ok(other) => ToolResult::failed(ToolExecutionError::other(format!(
-                "the tool answered with a {} outcome",
-                other.family()
-            ))),
-            Err(report) => ToolResult::failed(report.clone().into()),
-        }
+        self.0
+            .clone()
+            .and_then(effect::ToolCallRequest::unwrap)
+            .unwrap_or_else(|report| ToolResult::failed(report.into()))
     }
 
     /// An answer of a kind of its own, rig-core's custom outcome with
@@ -438,6 +448,38 @@ impl Decision {
 #[derive(Component, Clone, Debug)]
 pub struct IfStopped(pub Outcome);
 
+/// The cancellation of an effect's work, on each effect Start runs with a
+/// handler, whose handler finds its [`CancelToken`] among its scopes, and
+/// on each open tool's call, whose work reads [`token`](Self::token). The
+/// kernel fires it before it drops the work: for the stop's
+/// [`CancelReason`] when a stop or a cancellation settles the effect or
+/// its stopped turn answers it, for [`CancelReason::ParentEnded`] when the
+/// effect it is a `ChildOf` settles ([`despawn_open_children`]) or its
+/// failed turn answers it, and for the exit's reason on every effect at
+/// exit. Work that holds a [`CleanupGuard`](rig_core::tool::CleanupGuard)
+/// then runs on as [`Draining`](super::tasks::Draining); other work is
+/// dropped at once. The work of an effect that settles answered otherwise,
+/// or superseded, is dropped without a cancel, so its guard grants no
+/// cleanup.
+#[derive(Component, Debug)]
+pub struct CallCancel(pub(crate) CancelScope);
+
+impl CallCancel {
+    /// A scope that wakes the loop when its work drops its last cleanup
+    /// guard.
+    pub(crate) fn new(wake: Option<&Wake>) -> Self {
+        match wake.cloned() {
+            Some(wake) => Self(CancelScope::notifying(move || wake.wake())),
+            None => Self(CancelScope::new()),
+        }
+    }
+
+    /// The token the effect's work observes.
+    pub fn token(&self) -> CancelToken {
+        self.0.token()
+    }
+}
+
 /// What a handler published beside its answer, on its effect once
 /// answered, and recorded with it: a tool's facts, such as rig-core's
 /// `FilesChanged` and `ExitStatus`, or a fact a layer of a model call's
@@ -465,7 +507,8 @@ impl Published {
 /// Keeps the effect it names where it is: not started, or not settled. Any
 /// entity can be a hold; despawn it, or remove this, to release it. Holds
 /// add up: releasing one never releases another's, and every release wakes
-/// the loop.
+/// the loop. A hold's `Name` says why it holds, such as `waiting for lease
+/// on src/a.rs`, and the fronts show it.
 #[derive(Component, Reflect, Debug)]
 #[component(on_remove = moved::<HoldOf>)]
 #[reflect(Component)]
@@ -486,8 +529,10 @@ pub struct Holds(Vec<Entity>);
 /// effects may name one successor: a retry is
 /// `commands.spawn(retry).add_related::<SupersededBy>(&[call])`, and each
 /// loser of a race gets `insert(SupersededBy(winner))`. A successor without
-/// an [`InReply`] takes that of the call it supersedes, so it answers in
-/// the call's place. With several, it takes the first one's.
+/// an [`InReply`] inherits the first predecessor's position for attribution.
+/// A tool that may make changes marks each original reply position it
+/// answers at Start. Link replacements before dispatch and keep their
+/// ordering constraints acyclic. An unlinked tool can need another Gate pass.
 #[derive(Component, Reflect, Debug)]
 #[component(on_add = superseded)]
 #[reflect(Component)]
@@ -561,7 +606,9 @@ pub fn follow_successor<M: Component>(
 /// When an effect settles, despawns its `ChildOf` children carrying `M`
 /// that are still open, such as a request a gate holds when a stop ends
 /// the call that made it: each is recorded as cancelled, which ends
-/// whatever held it. `app.add_observer(despawn_open_children::<TaskCall>)`.
+/// whatever held it. First each one's [`CallCancel`], and that of every
+/// open effect below it, fires for [`CancelReason::ParentEnded`].
+/// `app.add_observer(despawn_open_children::<TaskCall>)`.
 pub fn despawn_open_children<M: Component>(
     settled: On<Add<Settled>>,
     children: Query<&Children>,
@@ -570,79 +617,175 @@ pub fn despawn_open_children<M: Component>(
 ) {
     let children = children.get(settled.entity).into_iter().flatten();
     for &child in children.filter(|&&child| open.contains(child)) {
-        commands.entity(child).despawn();
+        commands.queue(move |world: &mut World| end_open(world, child));
+    }
+}
+
+/// Cancels the work of `child` and of every open effect below it for
+/// [`CancelReason::ParentEnded`], then despawns `child`, and with it those
+/// below, unless `child` settled since its parent did. Each entity is
+/// visited once, so `ChildOf` edges that loop end.
+fn end_open(world: &mut World, child: Entity) {
+    if world.get::<Settled>(child).is_some() {
+        return;
+    }
+    let mut seen = HashSet::new();
+    let mut below = vec![child];
+    while let Some(entity) = below.pop() {
+        if !seen.insert(entity) {
+            continue;
+        }
+        let Ok(effect) = world.get_entity(entity) else {
+            continue;
+        };
+        below.extend(effect.get::<Children>().into_iter().flatten().copied());
+        if effect.contains::<Effect>() && !effect.contains::<Settled>() {
+            stop_running(world, entity, Some(CancelReason::ParentEnded));
+        }
+    }
+    if let Ok(child) = world.get_entity_mut(child) {
+        child.despawn();
     }
 }
 
 /// The record of every effect that settled or was cancelled, in settle
 /// order, and of the dispatches nested in their handlers. Only effects of a
 /// kind the kernel knows, such as an [`EffectRequest`], have a record.
+///
+/// A record holds what its effect really carried, such as tool output and
+/// the request as sent, and a log writer in [`Persist`](crate::Persist)
+/// writes it as given. A plugin changes records before they are written
+/// with a `MessageMutator<EffectRecorded>` system in `Last`, after
+/// [`StopTurnsOnExit`](crate::StopTurnsOnExit) so it also sees the records
+/// of turns the exit stops.
 #[derive(Message, Clone, Debug)]
 pub struct EffectRecorded(pub EffectRecord);
 
 /// On a call of a model's reply that waits for an earlier call of that
 /// reply it must not run beside ([`Footprint`]) to settle. The kernel sets
-/// and clears it when [`Stage::Gate`] opens, from the calls as they stand
-/// then, so Gate sees each call when it is about to run.
+/// and clears its waits when [`Stage::Gate`] opens. Link changes can add
+/// waits at [`Stage::Start`]. Removing a tool's wait after Gate opens
+/// gives it another Gate pass before it can start.
 #[derive(Component, Reflect, Debug, Default)]
-#[component(storage = "SparseSet", on_remove = moved::<Waiting>)]
+#[component(storage = "SparseSet", on_discard = released_wait, on_remove = wait_removed)]
 #[reflect(Component, Default)]
 pub struct Waiting;
 
-/// Effects about to start: admitted, not waiting, not started, unanswered,
-/// unheld, not superseded and not a restored call the kernel answers
-/// ([`Interrupted`]). A gate's filter.
-pub type ReadyToStart = (
-    With<Admitted>,
-    Without<Waiting>,
-    Without<Started>,
-    Without<Outcome>,
-    Without<Holds>,
-    Without<Settled>,
-    Without<SupersededBy>,
-    Without<Interrupted>,
-);
+/// Identifies waits the kernel can release even after a replacement loses
+/// its last reply position. A plugin can put `Waiting` on its own effect.
+#[derive(Component)]
+#[component(storage = "SparseSet")]
+pub(crate) struct ReplyWait;
 
-/// Answered effects nothing holds, not settled yet. A reviewer's filter;
+fn released_wait(mut world: DeferredWorld, context: HookContext) {
+    if world.get::<ReplyWait>(context.entity).is_some() {
+        world
+            .commands()
+            .entity(context.entity)
+            .try_remove::<ReplyWait>();
+    }
+}
+
+fn wait_removed(mut world: DeferredWorld, context: HookContext) {
+    if let Some(mut passes) = world.get_resource_mut::<Passes>() {
+        passes.released.insert(context.entity);
+        passes.moved::<Waiting>(context.entity);
+    }
+}
+
+/// Calls eligible for a gate decision, including the kernel's fallbacks
+/// for interrupted and waiting calls.
+#[derive(QueryFilter)]
+pub(crate) struct PendingDecision {
+    _admitted: With<Admitted>,
+    _started: Without<Started>,
+    _outcome: Without<Outcome>,
+    _holds: Without<Holds>,
+    _settled: Without<Settled>,
+}
+
+/// A gate's filter. Matches [`Admitted`] effects without [`Waiting`],
+/// [`Started`], [`Outcome`], [`Holds`], [`Settled`], [`SupersededBy`] or
+/// [`Interrupted`].
+#[derive(QueryFilter)]
+pub struct ReadyToStart {
+    _pending: PendingDecision,
+    _waiting: Without<Waiting>,
+    _superseded_by: Without<SupersededBy>,
+    _interrupted: Without<Interrupted>,
+}
+
+/// A reviewer's filter. Matches [`Outcome`] without [`Holds`] or [`Settled`];
 /// it matches on every pass until Commit settles the effect, so a reviewer
 /// edits once, keeping a marker on what it edited.
-pub type ReadyToSettle = (With<Outcome>, Without<Holds>, Without<Settled>);
+#[derive(QueryFilter)]
+pub struct ReadyToSettle {
+    _outcome: With<Outcome>,
+    _holds: Without<Holds>,
+    _settled: Without<Settled>,
+}
 
-/// Tool calls ([`ToolRequest`]), so Bevy can see they are no other kind of
-/// effect: two queries of different kinds never conflict. Two queries in
-/// one system that write the same component must rule each other out like
-/// this, or the system panics when it is initialized.
-pub type ToolCalls = (
-    With<ToolRequest>,
-    Without<ModelRequest>,
-    Without<Incoming>,
-    Without<EffectRequest>,
-);
+/// Matches [`ToolRequest`] without [`ModelRequest`], [`Incoming`] or
+/// [`EffectRequest`]. These exclusions let Bevy prove that queries for
+/// different kinds of effects can write the same component in one system.
+#[derive(QueryFilter)]
+pub struct ToolCalls {
+    _tool_request: With<ToolRequest>,
+    _model_request: Without<ModelRequest>,
+    _incoming: Without<Incoming>,
+    _effect_request: Without<EffectRequest>,
+}
 
-/// Model calls whose request is built ([`ModelRequest`]).
-pub type ModelCalls = (
-    With<ModelRequest>,
-    Without<ToolRequest>,
-    Without<Incoming>,
-    Without<EffectRequest>,
-);
+/// Model calls whose request is built. Matches [`ModelRequest`] without
+/// [`ToolRequest`], [`Incoming`] or [`EffectRequest`].
+#[derive(QueryFilter)]
+pub struct ModelCalls {
+    _model_request: With<ModelRequest>,
+    _tool_request: Without<ToolRequest>,
+    _incoming: Without<Incoming>,
+    _effect_request: Without<EffectRequest>,
+}
 
-/// Messages on their way to an agent ([`Incoming`]).
-pub type IncomingMessages = (
-    With<Incoming>,
-    Without<ToolRequest>,
-    Without<ModelRequest>,
-    Without<EffectRequest>,
-);
+/// Messages on their way to an agent. Matches [`Incoming`] without
+/// [`ToolRequest`], [`ModelRequest`] or [`EffectRequest`].
+#[derive(QueryFilter)]
+pub struct IncomingMessages {
+    _incoming: With<Incoming>,
+    _tool_request: Without<ToolRequest>,
+    _model_request: Without<ModelRequest>,
+    _effect_request: Without<EffectRequest>,
+}
 
-/// Plugins' own effects ([`EffectRequest`]), such as a question. A system
-/// over one of them names its marker too, such as `With<Ask>`.
-pub type PluginEffects = (
-    With<EffectRequest>,
-    Without<ToolRequest>,
-    Without<ModelRequest>,
-    Without<Incoming>,
-);
+/// Plugins' own effects. Matches [`EffectRequest`] without [`ToolRequest`],
+/// [`ModelRequest`] or [`Incoming`]. A system for one kind of plugin effect
+/// also names its marker, such as `With<Ask>`.
+#[derive(QueryFilter)]
+pub struct PluginEffects {
+    _effect_request: With<EffectRequest>,
+    _tool_request: Without<ToolRequest>,
+    _model_request: Without<ModelRequest>,
+    _incoming: Without<Incoming>,
+}
+
+// Deriving QueryFilter computes IS_ARCHETYPAL but does not implement the
+// marker Bevy requires for exact iterator lengths. Check its precondition.
+const _: () = {
+    assert!(ReadyToStart::IS_ARCHETYPAL);
+    assert!(ReadyToSettle::IS_ARCHETYPAL);
+    assert!(ToolCalls::IS_ARCHETYPAL);
+    assert!(ModelCalls::IS_ARCHETYPAL);
+    assert!(IncomingMessages::IS_ARCHETYPAL);
+    assert!(PluginEffects::IS_ARCHETYPAL);
+    assert!(Due::IS_ARCHETYPAL);
+};
+
+impl ArchetypeFilter for ReadyToStart {}
+impl ArchetypeFilter for ReadyToSettle {}
+impl ArchetypeFilter for ToolCalls {}
+impl ArchetypeFilter for ModelCalls {}
+impl ArchetypeFilter for IncomingMessages {}
+impl ArchetypeFilter for PluginEffects {}
+impl ArchetypeFilter for Due {}
 
 /// How many passes a frame runs at most.
 const MAX_PASSES: usize = 16;
@@ -654,8 +797,13 @@ struct Passes {
     moved: u64,
     /// `moved` when the loop last ended quiet.
     quiet_at: u64,
+    /// Whether the final pass of the last frame had a stage failure, so the
+    /// next frame retries blocked work without waiting for another move.
+    blocked: bool,
     /// What moved last, for the warning when the loop does not settle.
     last: Option<(&'static str, Entity)>,
+    /// Waits removed since the gates could first see this pass's candidates.
+    released: EntityHashSet,
     /// The failed systems already named in a notice.
     noticed: HashSet<String>,
 }
@@ -674,11 +822,9 @@ pub(crate) fn build(app: &mut App) {
     app.init_resource::<Passes>()
         .add_message::<EffectRecorded>()
         .add_message::<StreamDelta>()
-        .edit_schedule(BetweenStages, |between| {
-            between.set_executor(SingleThreadedExecutor::new());
-        })
+        .edit_schedule(BetweenStages, super::single_threaded)
         .edit_schedule(AgentPass, |pass| {
-            pass.set_executor(SingleThreadedExecutor::new());
+            super::single_threaded(pass);
             if cfg!(debug_assertions) {
                 // Unordered systems writing the same data in one stage are
                 // reported, as their order is meaningless: two deciders, two
@@ -761,7 +907,7 @@ pub(crate) fn build(app: &mut App) {
         .add_systems(
             AgentPass,
             (
-                (arrive, stream_partials, judge_failures)
+                (finish::<With<Effect>>, stream_partials, judge_failures)
                     .chain()
                     .in_set(Stage::Arrive),
                 (
@@ -769,6 +915,7 @@ pub(crate) fn build(app: &mut App) {
                     back_off.run_if(passed(Stage::Review)),
                     write_unstreamed.run_if(passed(Stage::Review)),
                     settle,
+                    report_detached,
                     commit_replies,
                     end_turns.run_if(passed(Stage::Review)),
                     commit_turn_calls,
@@ -786,6 +933,7 @@ pub(crate) fn build(app: &mut App) {
                     answer_unprepared,
                     compute_footprints.run_if(moved_since_quiet),
                     wait_in_order.run_if(moved_since_quiet),
+                    |mut passes: ResMut<Passes>| passes.released.clear(),
                 )
                     .chain()
                     .in_set(Enter(Stage::Gate)),
@@ -847,14 +995,15 @@ fn save_in_pass(world: &mut World) {
     if let Some(agent) = save_now(world)
         && let Some(mut passes) = world.get_resource_mut::<Passes>()
     {
-        saved_some(&mut passes, agent);
+        passes.moved::<Conversation>(agent);
     }
 }
 
-/// Counts the save of `agent`'s conversation as a move.
-fn saved_some(passes: &mut Passes, agent: Entity) {
-    passes.moved = passes.moved.wrapping_add(1);
-    passes.last = Some((std::any::type_name::<Conversation>(), agent));
+impl Passes {
+    fn moved<C: Component>(&mut self, entity: Entity) {
+        self.moved = self.moved.wrapping_add(1);
+        self.last = Some((std::any::type_name::<C>(), entity));
+    }
 }
 
 /// The marker system that opens `stage`.
@@ -862,10 +1011,11 @@ fn entering(stage: Stage) -> impl Fn() + Clone + Send + Sync + 'static {
     move || STAGE.set(Some(stage))
 }
 
-/// Whether anything moved since the loop last ended quiet: the stages after
-/// Arrive have nothing to do otherwise.
+/// Whether anything moved since the loop last ended quiet, or the last frame
+/// ended blocked by a stage failure: the stages after Arrive have nothing to
+/// do otherwise.
 fn moved_since_quiet(passes: Res<Passes>) -> bool {
-    passes.moved != passes.quiet_at
+    passes.moved != passes.quiet_at || passes.blocked
 }
 
 /// Despawns what settled last frame, but the calls of a reply still
@@ -884,6 +1034,7 @@ fn run_passes(world: &mut World, settled: &mut QueryState<Entity, With<Settled>>
     let app_handler = world.get_resource::<FallbackErrorHandler>().copied();
     APP_HANDLER.set(Some(world.fallback_error_handler()));
     world.insert_resource(FallbackErrorHandler(fail_closed));
+    let mut blocked = false;
     let quiet = world.try_schedule_scope(AgentPass, |world, pass| {
         (0..MAX_PASSES).any(|n| {
             if n == 1 {
@@ -896,6 +1047,7 @@ fn run_passes(world: &mut World, settled: &mut QueryState<Entity, With<Settled>>
             FAILED.with_borrow_mut(Vec::clear);
             let before = moves(world);
             pass.run(world);
+            blocked = FAILED.with_borrow(|failed| !failed.is_empty());
             moves(world) == before
         })
     });
@@ -916,6 +1068,7 @@ fn run_passes(world: &mut World, settled: &mut QueryState<Entity, With<Settled>>
     let Some(mut passes) = world.get_resource_mut::<Passes>() else {
         return;
     };
+    passes.blocked = blocked;
     match quiet {
         Ok(true) => passes.quiet_at = passes.moved,
         Ok(false) => match passes.last {
@@ -1015,8 +1168,7 @@ fn closed(passes: &mut Passes, failure: Failure, what: &str) -> Option<Notice> {
 /// Counts a move of a stage entity, by the component `C`.
 pub(crate) fn moved<C: Component>(mut world: DeferredWorld, context: HookContext) {
     if let Some(mut passes) = world.get_resource_mut::<Passes>() {
-        passes.moved = passes.moved.wrapping_add(1);
-        passes.last = Some((std::any::type_name::<C>(), context.entity));
+        passes.moved::<C>(context.entity);
     }
 }
 
@@ -1083,16 +1235,16 @@ fn answered(mut world: DeferredWorld, context: HookContext) {
     let running = world.get::<Running>(entity).is_some();
     let first = world
         .get::<Effect>(entity)
-        .filter(|effect| effect.answered.is_none())
+        .filter(|effect| effect.first_answer.is_none())
         .and_then(|_| world.get::<Outcome>(entity))
         .map(|outcome| outcome.0.clone());
     if let (Some(first), Some(mut effect)) = (first, world.get_mut::<Effect>(entity)) {
-        effect.answered = Some(match (started, running) {
+        let how = match (started, running) {
             (false, _) => Disposition::AnsweredBeforeStart,
             (true, true) => Disposition::AnsweredWhileRunning,
             (true, false) => Disposition::Ran,
-        });
-        effect.raw = Some(first);
+        };
+        effect.first_answer = Some((how, first));
     }
     moved::<Outcome>(world, context);
 }
@@ -1101,33 +1253,32 @@ fn answered(mut world: DeferredWorld, context: HookContext) {
 /// effects were spawned, unless it was answered meanwhile. The decision
 /// stays, so it still reads as decided.
 fn apply_decisions(
-    mut decided: Query<
-        (Entity, &mut Effect, &Decision),
+    decided: Query<
+        (Entity, &Effect, &Decision),
         (Changed<Decision>, Without<Outcome>, Without<Settled>),
     >,
     mut commands: Commands,
 ) {
-    let mut decided: Vec<_> = decided
-        .iter_mut()
-        .filter_map(|(entity, effect, decision)| Some((entity, effect, decision.0.as_ref()?)))
+    let mut decided: Vec<(EffectId, Entity)> = decided
+        .iter()
+        .filter(|(_, _, decision)| decision.is_decided())
+        .map(|(entity, effect, _)| (effect.id(), entity))
         .collect();
-    decided.sort_unstable_by_key(|(_, effect, _)| effect.id());
-    for (entity, mut effect, (outcome, by)) in decided {
-        effect.decided_by = Some(by.clone());
-        commands.entity(entity).try_insert(outcome.clone());
+    decided.sort_unstable();
+    for (_, entity) in decided {
+        commands.entity(entity).queue_silenced(apply_decision);
     }
 }
 
-/// Applies `entity`'s decision as its [`Outcome`] at once, as Start
-/// would, unless it was answered or nobody decided it.
-pub(crate) fn apply_decision(world: &mut World, entity: Entity) {
-    let Ok(mut effect) = world.get_entity_mut(entity) else {
+/// Applies the effect's decision unless it was answered or settled meanwhile.
+pub(crate) fn apply_decision(mut effect: EntityWorldMut) {
+    if effect.contains::<Settled>() || effect.contains::<Outcome>() {
         return;
-    };
+    }
     let decided = effect
         .get::<Decision>()
         .and_then(|decision| decision.0.clone());
-    let Some((outcome, by)) = decided.filter(|_| !effect.contains::<Outcome>()) else {
+    let Some((outcome, by)) = decided else {
         return;
     };
     if let Some(mut record) = effect.get_mut::<Effect>() {
@@ -1168,16 +1319,6 @@ fn answer_unprepared(
     notices.write_batch(closed(&mut passes, failure, what));
 }
 
-/// The agents' conversations as Start marks calls on them, and saves them.
-type Saving<'w, 's> = ParamSet<
-    'w,
-    's,
-    (
-        Drain<'static, 'static>,
-        Query<'static, 'static, &'static mut Conversation>,
-    ),
->;
-
 /// Starts every admitted, unheld, unanswered, undecided effect, unless a
 /// Gate system failed this pass: an effect request with a handler is
 /// dispatched on the kernel's recorded path, a model call and a tool call
@@ -1186,11 +1327,29 @@ type Saving<'w, 's> = ParamSet<
 fn start(
     mut ready: Query<StartItem, ReadyToStart>,
     agents: Query<&AgentId>,
-    turns: Query<&TurnOutcome>,
+    (turns, replies): (
+        Query<(&TurnOf, &Turn, &Calls, Option<&TurnOutcome>)>,
+        Query<ReplyCall, With<Decision>>,
+    ),
+    (changed, mut removed, waiting): (
+        Query<(), Changed<SupersededBy>>,
+        RemovedComponents<SupersededBy>,
+        Query<
+            (Entity, &Decision, Option<&CallOf>),
+            (
+                WaitingCall,
+                With<Admitted>,
+                Without<Holds>,
+                Without<Interrupted>,
+                Without<Incoming>,
+            ),
+        >,
+    ),
     tools: ToolStarts,
     effects: Res<Effects>,
     wake: Res<Wake>,
-    (log, mut saving): (Res<SessionLog>, Saving),
+    log: Res<SessionLog>,
+    mut saving: ParamSet<(Drain, Query<&mut Conversation>)>,
     mut passes: ResMut<Passes>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -1202,64 +1361,97 @@ fn start(
         }
         return;
     }
-    let at = SystemTime::now();
-    let stopping = |item: &StartItemReadOnlyItem| {
-        let ending = item.of.and_then(|of| turns.get(of.0).ok());
-        ending.and_then(TurnOutcome::stops).is_some()
+    let stopping = |of: Option<&CallOf>| {
+        of.and_then(|of| turns.get(of.0).ok())
+            .is_some_and(|(_, _, _, ending)| ending.is_some_and(TurnOutcome::is_stopping))
     };
-    // Before an effect that may change something starts, the reply that
-    // asked for it and, for a call of a reply, the call's mark are written
+    let at = SystemTime::now();
+    // In the order they were spawned, such as a reply's calls in call order.
+    // Messages are accepted before. An effect decided since the decisions
+    // were applied, such as by an observer of an answer they applied, is
+    // answered by the next pass's.
+    let unlinked: EntityHashSet = removed.read().collect();
+    let mut ready: Vec<_> = ready
+        .iter_mut()
+        .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item.of))
+        .filter(|item| {
+            // A link or wait can hide a call from every gate. Releasing a
+            // hold, by contrast, can be a coordinator's approval.
+            if item.tool.is_some() && unlinked.contains(&item.entity) {
+                passes.moved::<SupersededBy>(item.entity);
+                return false;
+            }
+            item.tool.is_none() || !passes.released.contains(&item.entity)
+        })
+        .collect();
+    // Changing an earlier slot or releasing a plugin's wait can expose a
+    // conflict. Filter before writing any start marks, not via deferred commands.
+    let recheck = !passes.released.is_empty() || !unlinked.is_empty() || !changed.is_empty();
+    let replacements = ready
+        .iter()
+        .filter(|item| item.supersedes && item.tool.is_some() && changes(true, item.footprint))
+        .map(|item| item.entity);
+    let mut order = reply_order(&turns, &replies, recheck, replacements, &mut commands);
+    if recheck || ready.iter().any(|item| item.tool.is_some()) {
+        order
+            .blocked
+            .extend(reply_calls_if(&turns, &replies, |_, ending| {
+                ending.is_some_and(TurnOutcome::is_stopping)
+            }));
+        ready.retain(|item| !order.blocked.contains(&item.entity));
+    }
+    // Replacing a link need not fire its add hook. Give a newly free
+    // call a Gate pass instead of starting it unseen.
+    if recheck
+        && let Some((entity, ..)) = waiting.iter().find(|(entity, decision, of)| {
+            !decision.is_decided() && !stopping(*of) && !order.blocked.contains(entity)
+        })
+    {
+        passes.moved::<Waiting>(entity);
+    }
+    ready.sort_unstable_by_key(|item| item.effect.id());
+    // Before an effect that may change something starts, the reply and
+    // a mark for each original call this effect answers are written
     // to the store (not yet synced to disk). When they cannot be, no such
     // effect starts: a restart could not tell that it may have run. An
     // effect of no reply has no place to mark, but it too waits for that
     // write.
-    let mut changing = false;
-    let mut marks = Vec::new();
-    let starting = ready
+    let mut changing = ready
         .iter()
-        .filter(|item| !item.message && !item.decision.is_decided() && !stopping(item));
-    for item in starting.filter(|item| changes(item.tool.is_some(), item.footprint)) {
-        changing = true;
-        if let (Some(agent), Some(tool)) = (item.agent, item.tool) {
-            marks.push((
-                agent.0,
-                tool.call.id.clone(),
-                item.in_reply.map(InReply::at),
-            ));
-        }
-    }
+        .filter(|item| changes(item.tool.is_some(), item.footprint))
+        .peekable();
     let mut unsaved = None;
-    if changing {
-        let mut conversations = saving.p1();
-        for (agent, call, at) in &marks {
-            if let (Ok(mut conversation), Some(at)) = (conversations.get_mut(*agent), at) {
-                mark_started(&mut conversation, (call, *at));
-            }
-        }
+    if changing.peek().is_some() {
+        // Keep effect order even when one winner answers several slots.
+        let starts = changing
+            .filter(|item| item.tool.is_some())
+            .flat_map(|item| {
+                let slots = order.replacements.get(&item.entity);
+                let direct = item
+                    .original
+                    .filter(|_| slots.is_none())
+                    .and_then(|original| {
+                        let (&TurnOf(agent), state, ..) = turns.get(item.of?.0).ok()?;
+                        (state.reply.is_some() && state.reply == item.effect.parent)
+                            .then_some((agent, original))
+                    });
+                slots.into_iter().flatten().copied().chain(direct)
+            })
+            .map(|(agent, original)| (agent, original, None));
+        mark_calls::<fn() -> (ToolResult, ToolResultContext)>(&mut saving.p1(), starts);
         if let Some(agent) = saving.p0().save() {
-            saved_some(&mut passes, agent);
+            passes.moved::<Conversation>(agent);
         }
         unsaved = log.flush().err().map(|failure| {
-            let why = format!(
-                "Not run: the session can no longer be saved ({failure}). Nothing changed."
-            );
+            let why = if log.0.is_live() {
+                format!("Not run: session logging paused ({failure}). Logging will retry automatically. Nothing changed.")
+            } else {
+                format!("Not run: the session can no longer be saved (logging stopped after a previous failure: {failure}). Nothing changed.")
+            };
             ErrorReport::new(ErrorKind::Internal, why)
         });
     }
-    // In the order they were spawned, such as a reply's calls in call order.
-    let mut ready: Vec<_> = ready.iter_mut().collect();
-    ready.sort_unstable_by_key(|item| item.effect.id());
     for item in ready {
-        // Messages are accepted before. An effect decided since the
-        // decisions were applied, such as by an observer of an answer
-        // they applied, is answered by the next pass's.
-        if item.message || item.decision.is_decided() {
-            continue;
-        }
-        let ending = item.of.and_then(|of| turns.get(of.0).ok());
-        if ending.and_then(TurnOutcome::stops).is_some() {
-            continue;
-        }
         let (entity, effect) = (item.entity, item.effect);
         let changes = changes(item.tool.is_some(), item.footprint);
         if let Some(unsaved) = unsaved.as_ref().filter(|_| changes) {
@@ -1271,7 +1463,7 @@ fn start(
         let agent = item.agent.map(|agent| agent.0);
         let caller = agent.and_then(|agent| agents.get(agent).ok());
         let scope = caller.map(|id| id.0.as_str()).unwrap_or_default();
-        let origin = DispatchContext {
+        let origin = || DispatchContext {
             parent: effect.parent,
             scope: caller.map(|id| Arc::from(id.0.as_str())),
             purpose: effect.purpose.clone(),
@@ -1283,13 +1475,12 @@ fn start(
                 started.try_insert_if_new(Outcome(Err(report)));
                 continue;
             };
-            let mut dropped = adapted.start(&mut model);
+            adapted.start(&mut model);
             let connection = adapted.0.clone();
             let kind = EffectKind::Completion {
                 request: model.request.clone(),
                 stream: true,
             };
-            dropped.extend(connection.handler.0.check(&kind));
             let reference = connection.spec.reference();
             let span =
                 info_span!("model_call", agent = scope, effect = %effect.id, model = reference);
@@ -1297,14 +1488,15 @@ fn start(
             let wake_up = wake.clone();
             let consume = move |reply| stream_reply(reply, sender, wake_up);
             let handler = connection.handler.0.clone();
-            let work = effects.run(effect.id, origin, handler, kind, consume);
+            let cancel = CallCancel::new(Some(&wake));
+            let work = effects.run(effect.id, origin(), handler, kind, cancel.token(), consume);
             let running = Running::finishing(model_pool(), &wake, work.instrument(span), answer);
             started.try_remove::<Adapted>().try_insert((
                 Started { at },
                 running,
+                cancel,
                 feed,
                 SentTo(connection),
-                DroppedOptions(dropped),
             ));
             continue;
         }
@@ -1316,23 +1508,30 @@ fn start(
                 }),
                 _,
             ) => (handler.clone(), kind.clone()),
-            (_, Some(ToolRequest { call })) => match tools.start(call, item.handler, agent) {
-                ToolStart::Run(handler, kind) => (handler, kind),
-                ToolStart::Open(open, tool) => {
-                    commands.queue(move |world: &mut World| {
-                        if let Err(report) = open(world, tool, entity, Started { at })
-                            && let Ok(mut call) = world.get_entity_mut(entity)
-                        {
-                            call.insert_if_new(Outcome(Err(report)));
-                        }
-                    });
-                    continue;
+            (_, Some(ToolRequest { call })) => {
+                // Recheck access at Start, even for a handler replaced in Prepare.
+                match (tools.tool(call, agent), item.handler) {
+                    (Ok(_), Some(CallHandler(handler)))
+                    | (Ok((_, Serves::Handler(handler))), None) => {
+                        (handler.clone(), EffectKind::from(call))
+                    }
+                    (Ok((tool, Serves::Open(open))), None) => {
+                        let open = *open;
+                        commands.queue(move |world: &mut World| {
+                            if let Err(report) = open(world, tool, entity, Started { at })
+                                && let Ok(mut call) = world.get_entity_mut(entity)
+                            {
+                                call.insert_if_new(Outcome(Err(report)));
+                            }
+                        });
+                        continue;
+                    }
+                    (Err((report, _)), _) => {
+                        started.try_insert_if_new(Outcome(Err(report)));
+                        continue;
+                    }
                 }
-                ToolStart::Refused(report) => {
-                    started.try_insert_if_new(Outcome(Err(report)));
-                    continue;
-                }
-            },
+            }
             _ => {
                 started.try_insert(Started { at });
                 continue;
@@ -1344,9 +1543,17 @@ fn start(
             }
             other => info_span!("effect", kind = other.name()),
         };
-        let work = effects.run(effect.id, origin, handler.0, kind, Reply::into_outcome);
+        let cancel = CallCancel::new(Some(&wake));
+        let work = effects.run(
+            effect.id,
+            origin(),
+            handler.0,
+            kind,
+            cancel.token(),
+            Reply::into_outcome,
+        );
         let running = Running::finishing(effect_pool(), &wake, work.instrument(span), answer);
-        started.try_insert((Started { at }, running));
+        started.try_insert((Started { at }, running, cancel));
     }
 }
 
@@ -1359,14 +1566,14 @@ fn changes(tool: bool, footprint: Option<&Footprint>) -> bool {
 
 /// Puts what a handler's run left on its effect, unless it was answered
 /// meanwhile: what a tool published, then the outcome.
-fn answer(mut entity: EntityWorldMut, (outcome, published): Ran) {
+fn answer(mut entity: EntityWorldMut, output: HandlerOutput) {
     if entity.contains::<Outcome>() {
         return;
     }
-    if let Some(published) = published {
+    if let Some(published) = output.published {
         entity.insert(Published(published));
     }
-    entity.insert(Outcome(outcome));
+    entity.insert(Outcome(output.outcome));
 }
 
 /// An effect as Start finds it.
@@ -1378,10 +1585,10 @@ struct StartItem {
     decision: &'static Decision,
     request: Option<&'static EffectRequest>,
     tool: Option<&'static ToolRequest>,
-    in_reply: Option<&'static InReply>,
+    original: Option<&'static OriginalCall>,
+    supersedes: Has<Supersedes>,
     model: Option<&'static mut ModelRequest>,
     adapted: Option<&'static Adapted>,
-    turn_call: Has<TurnCall>,
     message: Has<Incoming>,
     handler: Option<&'static CallHandler>,
     footprint: Option<&'static Footprint>,
@@ -1395,11 +1602,12 @@ fn effect_pool() -> &'static AsyncComputeTaskPool {
 }
 
 /// The effects Commit settles: answered and unheld, or superseded.
-type Due = (
-    With<Effect>,
-    Without<Settled>,
-    Or<((With<Outcome>, Without<Holds>), With<SupersededBy>)>,
-);
+#[derive(QueryFilter)]
+struct Due {
+    _effect: With<Effect>,
+    _settled: Without<Settled>,
+    _answered_or_superseded: Or<((With<Outcome>, Without<Holds>), With<SupersededBy>)>,
+}
 
 /// Settles the answered effects nothing holds, and the superseded ones, in
 /// id order, unless a Review system failed this pass: cancels a handler
@@ -1410,39 +1618,65 @@ fn settle(
     due: &mut QueryState<(Entity, &Effect), Due>,
     live: &mut QueryState<&Effect, Without<Settled>>,
 ) {
-    let mut settling: Vec<(EffectId, Entity)> = due
-        .iter(world)
-        .map(|(entity, effect)| (effect.id, entity))
-        .collect();
     if let Some(failure) = failed_in(Stage::Review) {
-        let what = "nothing settled this pass";
-        let notice = world
-            .get_resource_mut::<Passes>()
-            .filter(|_| !settling.is_empty())
-            .and_then(|mut passes| closed(&mut passes, failure, what));
-        if let Some(notice) = notice {
+        if due.iter(world).next().is_some()
+            && let Some(mut passes) = world.get_resource_mut::<Passes>()
+            && let Some(notice) = closed(&mut passes, failure, "nothing settled this pass")
+        {
             world.write_message(notice);
         }
         return;
     }
+    let mut settling: Vec<_> = due
+        .iter(world)
+        .map(|(entity, effect)| (effect.id, entity))
+        .collect();
     settling.sort_unstable();
     for (_, entity) in settling {
-        let superseded = world.get::<SupersededBy>(entity).is_some();
-        settle_now(world, entity, superseded.then_some(Disposition::Superseded));
+        let disposition = world
+            .get::<SupersededBy>(entity)
+            .map(|_| Disposition::Superseded);
+        settle_now(world, entity, disposition, None);
     }
     record_nested(world, live);
 }
 
 /// Settles `entity` now, its record's disposition overridden by
-/// `disposition`: a task still running is dropped, which cancels it, it is
-/// [`Settled`], and its record is written.
-fn settle_now(world: &mut World, entity: Entity, disposition: Option<Disposition>) {
+/// `disposition`: its work is stopped ([`stop_running`]) for `reason`, it
+/// is [`Settled`], and its record is written.
+fn settle_now(
+    world: &mut World,
+    entity: Entity,
+    disposition: Option<Disposition>,
+    reason: Option<CancelReason>,
+) {
     let record = assemble(world, entity, disposition);
+    stop_running(world, entity, reason);
     if let Ok(mut effect) = world.get_entity_mut(entity) {
-        effect.remove::<Running>().insert(Settled);
+        effect.insert(Settled);
     }
     if let Some(record) = record {
         world.write_message(EffectRecorded(record));
+    }
+}
+
+/// Fires `entity`'s [`CallCancel`] for `reason`, if any, then takes its
+/// running task: dropped at once, which cancels it, unless the cancel
+/// fired and the work holds a cleanup guard, when it drains instead
+/// ([`drain_or_drop`]).
+pub(crate) fn stop_running(world: &mut World, entity: Entity, reason: Option<CancelReason>) {
+    let Ok(mut effect) = world.get_entity_mut(entity) else {
+        return;
+    };
+    let running = effect.take::<Running>();
+    let agent = effect.get::<ForAgent>().map(|agent| agent.0);
+    let scope = reason.and_then(|reason| {
+        let scope = effect.get::<CallCancel>()?.0.clone();
+        scope.cancel(reason);
+        Some(scope)
+    });
+    if let (Some(running), Some(scope)) = (running, scope) {
+        drain_or_drop(world, agent, running, scope);
     }
 }
 
@@ -1456,17 +1690,15 @@ pub(crate) fn release(commands: &mut Commands, holds: Option<&Holds>) {
 /// Settles `entity` at once, cancelled, if it is an unsettled effect, such
 /// as a call of a turn being interrupted: whatever holds it is despawned,
 /// it is answered with its [`IfStopped`], else `why`, unless it has an
-/// answer, its task is cancelled, and its record is written.
-pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str) {
-    let unsettled = world
-        .get_entity(entity)
-        .is_ok_and(|effect| effect.contains::<Effect>() && !effect.contains::<Settled>());
-    if !unsettled {
+/// answer, its work is cancelled for `reason`, and its record is written.
+pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str, reason: CancelReason) {
+    let Ok(mut effect) = world.get_entity_mut(entity) else {
+        return;
+    };
+    if !effect.contains::<Effect>() || effect.contains::<Settled>() {
         return;
     }
-    if let Ok(mut effect) = world.get_entity_mut(entity) {
-        effect.despawn_related::<Holds>();
-    }
+    effect.despawn_related::<Holds>();
     let Ok(mut effect) = world.get_entity_mut(entity) else {
         return;
     };
@@ -1477,16 +1709,13 @@ pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str) {
         };
         effect.insert(stopped);
     }
-    settle_now(world, entity, Some(Disposition::Cancelled));
+    settle_now(world, entity, Some(Disposition::Cancelled), Some(reason));
 }
 
 /// Writes the resolved records that belong to no unsettled effect: the
 /// dispatches nested in handlers.
 fn record_nested(world: &mut World, live: &mut QueryState<&Effect, Without<Settled>>) {
-    let Some(buffer) = world
-        .get_resource::<Effects>()
-        .map(|effects| effects.buffer().clone())
-    else {
+    let Some(buffer) = world.get_resource::<Effects>().map(Effects::buffer) else {
         return;
     };
     if buffer.resolved() == 0 {
@@ -1507,83 +1736,86 @@ fn assemble(
     disposition: Option<Disposition>,
 ) -> Option<EffectRecord> {
     let buffer = world.get_resource::<Effects>()?.buffer();
-    let effect = world.get::<Effect>(entity)?;
-    let current = world
-        .get::<Outcome>(entity)
-        .map(|outcome| outcome.0.clone());
+    let entity = world.get_entity(entity).ok()?;
+    let effect = entity.get::<Effect>()?;
+    let current = entity.get::<Outcome>().map(|outcome| &outcome.0);
     // Applied, an outcome's ticks are equal; a review moves only `changed`.
-    let reviewed = world
-        .get_entity(entity)
-        .ok()
-        .and_then(|entity| entity.get_change_ticks::<Outcome>())
+    let reviewed = entity
+        .get_change_ticks::<Outcome>()
         .is_some_and(|ticks| ticks.changed != ticks.added);
-    let (outcome, reviewed) = match (reviewed, &effect.raw, current) {
-        (true, Some(raw), current) => (Some(raw.clone()), current),
-        (_, _, current) => (current, None),
+    let (raw, reviewed) = match (&effect.first_answer, reviewed) {
+        (Some((_, raw)), true) => (Some(raw), current.cloned()),
+        _ => (current, None),
     };
+    let answered = effect.first_answer.as_ref().map(|(how, _)| *how);
     let disposition = disposition
-        .or(effect.answered.filter(|_| outcome.is_some()))
+        .or(answered.filter(|_| raw.is_some()))
         .unwrap_or(Disposition::Cancelled);
-    let outcome = outcome.unwrap_or_else(|| match disposition {
-        Disposition::Superseded => Err(ErrorReport::new(
-            ErrorKind::Cancelled,
-            "superseded before it was answered",
-        )),
-        _ => Err(cancelled()),
-    });
+    // A completed dispatch already owns its raw outcome in the buffer.
+    let outcome = || {
+        raw.cloned().unwrap_or_else(|| match disposition {
+            Disposition::Superseded => Err(ErrorReport::new(
+                ErrorKind::Cancelled,
+                "superseded before it was answered",
+            )),
+            _ => Err(cancelled()),
+        })
+    };
     let id = effect.id;
     let handled = buffer.take(id).or_else(|| {
         // Still in flight: its answer came from elsewhere, or none did.
-        buffer.contains(id).then(|| {
-            buffer.resolve(id, outcome.clone());
-            buffer.take(id)
-        })?
+        if !buffer.contains(id) {
+            return None;
+        }
+        buffer.resolve(id, outcome());
+        buffer.take(id)
     });
     let mut record = match handled {
         Some(mut record) => {
             if disposition != Disposition::Ran {
-                record.outcome = outcome;
+                record.outcome = outcome();
             }
             record
         }
         None => {
-            let (key, kind) = kind_of(world, entity)?;
+            let (key, kind) = kind_of(&entity)?;
+            let agent = entity
+                .get::<ForAgent>()
+                .and_then(|agent| world.get::<AgentId>(agent.0));
             EffectRecord {
-                published: world
-                    .get::<Published>(entity)
+                published: entity
+                    .get::<Published>()
                     .map(|published| published.0.clone()),
                 parent: effect.parent,
-                scope: scope_of(world, entity),
+                scope: agent.map(|id| Arc::from(id.0.as_str())),
                 purpose: effect.purpose.clone(),
-                started_ms: world
-                    .get::<Started>(entity)
-                    .map(|started| millis(started.at)),
+                started_ms: entity.get::<Started>().map(|started| millis(started.at)),
                 finished_ms: Some(now_ms()),
-                ..EffectRecord::new(id, key, kind, outcome)
+                ..EffectRecord::new(id, key, kind, outcome())
             }
         }
     };
     record.reviewed = reviewed;
     record.disposition = disposition;
     record.decided_by.clone_from(&effect.decided_by);
-    record.turn = world
-        .get::<CallOf>(entity)
+    record.turn = entity
+        .get::<CallOf>()
         .and_then(|call| world.get::<Turn>(call.0))
         .map(|turn| turn.index);
-    record.call = world.get::<InReply>(entity).map(InReply::at);
+    record.call = entity.get::<InReply>().map(InReply::at);
     Some(record)
 }
 
 /// The handler key and kind of an effect the kernel knows.
-fn kind_of(world: &World, entity: Entity) -> Option<(HandlerKey, EffectKind)> {
-    if let Some(ToolRequest { call }) = world.get::<ToolRequest>(entity) {
+fn kind_of(entity: &EntityRef) -> Option<(HandlerKey, EffectKind)> {
+    if let Some(ToolRequest { call }) = entity.get::<ToolRequest>() {
         let name = call.function.name.as_str();
-        let key = world
-            .get::<CallHandler>(entity)
+        let key = entity
+            .get::<CallHandler>()
             .map_or_else(|| tool_key(name), |handler| handler.0.0.key().clone());
         return Some((key, EffectKind::from(call)));
     }
-    if let Some(model) = world.get::<ModelRequest>(entity) {
+    if let Some(model) = entity.get::<ModelRequest>() {
         let key = model.connection.as_ref().map_or_else(
             || HandlerKey::new("completion"),
             |connection| connection.handler.0.key().clone(),
@@ -1594,10 +1826,10 @@ fn kind_of(world: &World, entity: Entity) -> Option<(HandlerKey, EffectKind)> {
         };
         return Some((key, kind));
     }
-    if let Some(message) = world.get::<Incoming>(entity) {
+    if let Some(message) = entity.get::<Incoming>() {
         return Some(message_kind(message));
     }
-    let request = world.get::<EffectRequest>(entity)?;
+    let request = entity.get::<EffectRequest>()?;
     let key = match &request.handler {
         Some(handler) => handler.0.key().clone(),
         None => match &request.kind {
@@ -1608,10 +1840,5 @@ fn kind_of(world: &World, entity: Entity) -> Option<(HandlerKey, EffectKind)> {
     Some((key, request.kind.clone()))
 }
 
-/// The stable id of the agent the effect works for.
-fn scope_of(world: &World, entity: Entity) -> Option<Arc<str>> {
-    let agent = world.get::<ForAgent>(entity)?.0;
-    world
-        .get::<AgentId>(agent)
-        .map(|id| Arc::from(id.0.as_str()))
-}
+#[cfg(test)]
+mod tests;

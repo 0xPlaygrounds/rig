@@ -1,16 +1,26 @@
 //! The HTTP transport: any [`HttpClientExt`] sends [`Encoded`] requests and
 //! delivers their replies as [`WireFrame`]s. It owns every HTTP concern:
 //! headers, framing, status and content-type checks, and request ids.
+//! The wire's error scrubbing applies to failed chunks even after a
+//! successful status and earlier frames.
 
-use bytes::Bytes;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::task::{Poll, ready};
+
 use futures::StreamExt;
 
-use super::{Exchange, Opened, Opening, Transport};
-use crate::error::ProviderError;
+use super::{Exchange, Frames, Opened, Opening, Transport};
+use crate::error::{FailureClass, ProviderError, ResponseFault::TooMuch};
 use crate::http_client::framing::{Framer, Framing};
-use crate::http_client::{self, HttpClientExt};
+use crate::http_client::{self, BodyEnd, HttpClientExt, ResponseBody};
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::{Body, Encoded, Mode, Wire, WireFrame};
+
+/// Request extension carrying an incremental byte limit on the response body
+/// (both unary and streamed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MaxResponseBytes(pub(crate) usize);
 
 impl<W, H> Transport<W> for H
 where
@@ -23,256 +33,244 @@ where
             framing,
             request_id_header,
             relaxed_content_type,
+            scrub_error_body,
         } = payload;
-        let Exchange { mode, extensions } = exchange;
-        request.extensions_mut().extend(extensions);
-        // A whole reply has nothing to stream: it is read as a unary one is,
-        // so its document is a fact of the reply in both modes.
-        let streamed = framing.framer().filter(|_| mode == Mode::Streaming);
-        if streamed.is_some() && matches!(request.body(), Body::Multipart(_)) {
+        request.extensions_mut().extend(exchange.extensions);
+        // Record the actual read mode. A whole reply has a document in both modes.
+        let mode = if framing == Framing::Whole {
+            Mode::Unary
+        } else {
+            exchange.mode
+        };
+        request.extensions_mut().insert(mode);
+        if mode == Mode::Streaming && matches!(request.body(), Body::Multipart(_)) {
             return Opening::failed(ProviderError::request(
                 "a multipart request cannot open a streamed reply",
             ));
         }
-        accept_header(&mut request, framing);
+        let max_response_bytes = request
+            .extensions()
+            .get::<MaxResponseBytes>()
+            .map(|limit| limit.0);
+        default_headers(&mut request, framing);
+        let path = request.uri().path().to_owned();
+        let request = request.map(Body::into_request);
+        let provisional = exchange.provisional;
         let exchange = HttpExchange {
             framing,
             request_id_header,
             relaxed_content_type,
-            path: request.uri().path().to_owned(),
+            scrub_error_body,
+            max_response_bytes,
         };
         let http = self.clone();
         Opening::new(async move {
-            Ok(match streamed {
-                Some(framer) => match byte_request(request) {
-                    Ok(request) => exchange.streaming(&http, request, framer).await,
-                    Err(error) => Opened::failed(error),
-                },
-                None => exchange.unary(&http, request).await,
-            })
+            let opened = match HttpClientExt::send(&http, request).await {
+                Ok(response) => exchange.reply(response, mode, provisional).await,
+                Err(error) => Opened::failed(exchange.rejection(error)),
+            };
+            Ok(opened.with_route(path))
         })
     }
 }
 
-/// What one request's exchange needs besides the client.
+/// A transport failure that keeps its class and none of its text.
+pub(crate) fn scrubbed(class: FailureClass) -> http_client::Error {
+    let detail = format!("HTTP transport error ({class})");
+    if class.is_transient() {
+        http_client::Error::transient(detail)
+    } else {
+        http_client::Error::permanent(detail)
+    }
+}
+
 struct HttpExchange {
     framing: Framing,
     request_id_header: Option<&'static str>,
     relaxed_content_type: bool,
-    path: String,
+    scrub_error_body: bool,
+    max_response_bytes: Option<usize>,
 }
 
 impl HttpExchange {
-    fn failed(self, error: ProviderError, request_id: Option<String>) -> Opened<WireFrame> {
-        Opened::failed(error)
-            .with_request_id(request_id)
-            .with_route(self.path)
-    }
-
-    /// Send a buffered request and frame its whole body.
-    async fn unary<H: HttpClientExt>(
+    async fn reply(
         self,
-        http: &H,
-        request: http::Request<Body>,
+        response: http::Response<ResponseBody>,
+        mode: Mode,
+        provisional: Option<Arc<Mutex<Option<Box<ProviderError>>>>>,
     ) -> Opened<WireFrame> {
-        let sent = match send(http, request, self.request_id_header).await {
-            Ok(sent) => sent,
-            Err(error) => return self.failed(error, None),
-        };
-        // The status said success, but an SSE framer over a body that is not
-        // an event stream yields no frames at all, which would fold to a
-        // contentless success. The reply the provider actually sent is the
-        // error.
-        if let Some(rejected) =
-            wrong_content_type(&sent.headers, self.framing, self.relaxed_content_type)
-        {
-            let error = ProviderError::from_transport_error(rejected)
-                .with_provider_status(Some(sent.status))
-                .with_provider_request_id(sent.provider_request_id.clone())
-                .with_response_headers(Some(sent.headers.clone()));
-            return self.failed(error, sent.provider_request_id);
-        }
-        // Frame the reply the way a stream is framed: a wire whose unary
-        // reply is an event stream would otherwise hand its decoder a
-        // document it cannot parse.
-        let document = serde_json::from_slice(&sent.body).ok();
-        let frames = self.framing.split(&sent.body);
-        let frames = futures::stream::iter(frames.into_iter().map(Ok));
-        Opened {
-            document,
-            ..Opened::new(frames)
-                .with_request_id(sent.provider_request_id)
-                .with_http(sent.status, sent.headers)
-                .with_route(self.path)
-        }
-    }
-
-    /// Open a streamed reply and frame its body as it arrives.
-    async fn streaming<H: HttpClientExt>(
-        self,
-        http: &H,
-        request: http::Request<Vec<u8>>,
-        mut framer: Framer,
-    ) -> Opened<WireFrame> {
-        let response = match http.send_streaming(request).await {
-            // Custom transports may return rejected responses directly; preserve
-            // their status, headers, and bounded body in the error.
-            Ok(response) if response.status() != http::StatusCode::OK => {
-                Err(reject_response(response).await)
-            }
-            Ok(response) => {
-                match wrong_content_type(
-                    response.headers(),
-                    self.framing,
-                    self.relaxed_content_type,
-                ) {
-                    Some(error) => Err(error),
-                    None => Ok(response),
+        let (parts, body) = response.into_parts();
+        let status = parts.status;
+        let mut headers = parts.headers;
+        let scrub = self.scrub_error_body;
+        let id_header = self.request_id_header;
+        let result = if !status.is_success() {
+            // Only a pending read needs a witness. Retire it before a wrapper
+            // can recover and open another request on this attempt.
+            let details = http_client::Error::non_success_with_details;
+            if let Some(slot) = &provisional {
+                let mut head = self.rejection(details(status, headers.clone(), String::new()));
+                if let ProviderError::ProviderResponse(response) = &mut head {
+                    response.body_stalled = true;
                 }
+                *crate::lock(slot) = Some(Box::new(head));
             }
-            other => other,
-        };
-        let response = match response {
-            Ok(response) => response,
-            Err(error) => {
-                let request_id = error
-                    .non_success_headers()
-                    .and_then(|headers| request_id_from(headers, self.request_id_header));
-                let error = ProviderError::from_transport_error(error)
-                    .with_provider_request_id(request_id.clone());
-                return self.failed(error, request_id);
-            }
-        };
-        let request_id = request_id_from(response.headers(), self.request_id_header);
-        let status = response.status();
-        let headers = response.headers().clone();
-        let mut body = response.into_body();
-        let frames = async_stream::stream! {
-            while let Some(chunk) = body.next().await {
-                let chunk = match chunk {
-                    Ok(chunk) => chunk,
-                    Err(error) => {
-                        yield Err(ProviderError::from_transport_error(error));
-                        return;
-                    }
+            let read_headers = if scrub {
+                std::mem::take(&mut headers)
+            } else {
+                headers.clone()
+            };
+            Ok(Opened::new(futures::stream::once(async move {
+                let error = match self.max_response_bytes {
+                    Some(limit) => body
+                        .read_limited_error_body(limit)
+                        .await
+                        .map(|text| details(status, read_headers, text))
+                        .ok_or(ProviderError::TooLarge { limit }),
+                    None => Ok(http_client::into_status_error(status, read_headers, body).await),
                 };
-                for frame in framer.push(&chunk) {
-                    let frame = match frame {
-                        Ok(frame) => frame,
-                        Err(refused) => {
-                            let why = format!("the reply sent a frame of {refused}");
-                            yield Err(ProviderError::Response(why));
-                            return;
-                        }
-                    };
-                    yield Ok(frame);
+                if let Some(slot) = provisional {
+                    *crate::lock(&slot) = None;
+                }
+                Err(self.rejection(error?))
+            })))
+        } else if let Some(error) =
+            wrong_content_type(&headers, self.framing, self.relaxed_content_type)
+        {
+            Err(self.rejection(error))
+        } else if mode == Mode::Streaming
+            && let Some(framer) = self.framing.framer()
+        {
+            Ok(framed(body, framer, self))
+        } else {
+            self.whole(body).await
+        };
+        let failed = !status.is_success() || result.is_err();
+        let opened = result.unwrap_or_else(Opened::failed);
+        if scrub && failed {
+            return opened;
+        }
+        opened
+            .with_request_id(request_id_from(&headers, id_header))
+            .with_http(status, headers)
+    }
+
+    fn rejection(&self, error: http_client::Error) -> ProviderError {
+        let classified = ProviderError::from_transport_error(error);
+        if !self.scrub_error_body {
+            let id = classified
+                .provider_response_headers()
+                .and_then(|headers| request_id_from(headers, self.request_id_header));
+            return classified.with_provider_request_id(id);
+        }
+        match classified {
+            ProviderError::ProviderResponse(response) => {
+                ProviderError::ProviderResponse(response.scrubbed())
+            }
+            other => ProviderError::Http(scrubbed(other.failure_class()).into()),
+        }
+    }
+
+    async fn whole(&self, body: ResponseBody) -> Result<Opened<WireFrame>, ProviderError> {
+        let bytes = match self.max_response_bytes {
+            Some(limit) => {
+                let read = body.read_bounded(limit).await;
+                match read.end {
+                    BodyEnd::Complete => Ok(read.bytes),
+                    BodyEnd::Truncated => return Err(ProviderError::TooLarge { limit }),
+                    BodyEnd::Failed(error) => Err(error),
                 }
             }
-            if let Some(frame) = framer.finish() {
-                yield Ok(frame);
+            None => body.read_all().await,
+        }
+        .map_err(|error| self.rejection(error))?;
+        let document = serde_json::from_slice(&bytes).ok();
+        let mut opened = if self.framing == Framing::Whole {
+            // A slice may reference a much larger transport buffer. Keep only its bytes.
+            let frame = (!bytes.is_empty()).then(|| WireFrame::from_bytes(bytes.to_vec()));
+            Opened::of(Frames::Once(frame.map(Ok)))
+        } else {
+            let mut frames = self.framing.split(&bytes);
+            if frames.len() <= 1 {
+                Opened::of(Frames::Once(frames.pop().map(Ok)))
+            } else {
+                Opened::new(futures::stream::iter(frames.into_iter().map(Ok)))
             }
         };
-        Opened::new(frames)
-            .with_request_id(request_id)
-            .with_http(status, headers)
-            .with_route(self.path)
+        opened.meta.document = document;
+        Ok(opened)
     }
 }
 
-/// What one send learned about its reply.
-struct Sent {
-    status: http::StatusCode,
-    headers: http::HeaderMap,
-    body: Bytes,
-    provider_request_id: Option<String>,
-}
-
-/// Sends a buffered request, preserving non-success response details and IDs.
-async fn send<H>(
-    http: &H,
-    request: http::Request<Body>,
-    request_id_header: Option<&'static str>,
-) -> Result<Sent, ProviderError>
-where
-    H: HttpClientExt,
-{
-    let (parts, body) = request.into_parts();
-    let response = match body {
-        Body::Bytes(bytes) => {
-            http.send::<_, Bytes>(http::Request::from_parts(parts, bytes))
-                .await
+/// Drain each chunk before reading another. A failure is the last frame.
+fn framed(body: ResponseBody, mut framer: Framer, exchange: HttpExchange) -> Opened<WireFrame> {
+    let limit = exchange.max_response_bytes;
+    let mut body = Some(body);
+    let mut remaining = limit.unwrap_or_default();
+    let mut frames = VecDeque::new();
+    Opened::new(futures::stream::poll_fn(move |cx| {
+        // Yield even on an endless run of ready SSE keepalives.
+        for _ in 0..64 {
+            if !frames.is_empty() {
+                break;
+            }
+            let Some(stream) = &mut body else {
+                return Poll::Ready(None);
+            };
+            let chunk = match ready!(stream.poll_next_unpin(cx)) {
+                Some(Ok(chunk)) => chunk,
+                Some(Err(error)) => {
+                    body = None;
+                    return Poll::Ready(Some(Err(exchange.rejection(error))));
+                }
+                None => {
+                    body = None;
+                    return Poll::Ready(framer.finish().map(Ok));
+                }
+            };
+            if let Some(limit) = limit {
+                let Some(left) = remaining.checked_sub(chunk.len()) else {
+                    body = None;
+                    return Poll::Ready(Some(Err(ProviderError::TooLarge { limit })));
+                };
+                remaining = left;
+            }
+            for frame in framer.push(&chunk) {
+                match frame {
+                    Ok(frame) => frames.push_back(Ok(frame)),
+                    Err(size) => {
+                        body = None;
+                        let detail = format!("the reply sent a frame of {size}");
+                        frames.push_back(Err(TooMuch.because(detail)));
+                        break;
+                    }
+                }
+            }
         }
-        Body::Multipart(form) => {
-            http.send_multipart::<Bytes>(http::Request::from_parts(parts, form))
-                .await
+        if let Some(frame) = frames.pop_front() {
+            return Poll::Ready(Some(frame));
         }
-    };
-    let response = match response {
-        Ok(response) => response,
-        // A transport that reports the non-success reply as an error: the
-        // reply is the provider's, so it funnels to a preserved provider
-        // response with the id read off its headers and the headers
-        // themselves; a response-less failure stays a transport error.
-        Err(error) => {
-            let request_id = error
-                .non_success_headers()
-                .and_then(|headers| request_id_from(headers, request_id_header));
-            return Err(
-                ProviderError::from_transport_error(error).with_provider_request_id(request_id)
-            );
-        }
-    };
-
-    // Take the reply apart before awaiting the body: the headers are then
-    // owned, so preserving them onto an error costs no clone and every
-    // error path below can afford them.
-    let (parts, body) = response.into_parts();
-    let status = parts.status;
-    let provider_request_id = request_id_from(&parts.headers, request_id_header);
-    let body = body.await.map_err(ProviderError::from_transport_error)?;
-
-    if !status.is_success() {
-        return Err(
-            ProviderError::from_http_response(status, String::from_utf8_lossy(&body))
-                .with_provider_request_id(provider_request_id)
-                .with_response_headers(Some(parts.headers)),
-        );
-    }
-    Ok(Sent {
-        status,
-        headers: parts.headers,
-        body,
-        provider_request_id,
-    })
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }))
 }
 
 /// The provider's transport request id, when it names such a header and the
 /// reply carries a non-empty value.
 pub(crate) fn request_id_from(headers: &http::HeaderMap, header: Option<&str>) -> Option<String> {
-    header.and_then(|header| {
-        headers
-            .get(header)
-            .and_then(|value| value.to_str().ok())
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    })
+    let id = headers.get(header?)?.to_str().ok()?;
+    (!id.is_empty()).then(|| id.to_owned())
 }
 
-/// Defaults byte-body requests to `application/json`, including bodyless GETs.
-/// Preserves an explicitly supplied content type.
-fn content_type(request: &mut http::Request<Body>) {
+/// Default byte bodies (including empty GETs) to JSON and request SSE for
+/// event streams. Preserve both headers when supplied by the wire.
+fn default_headers(request: &mut http::Request<Body>, framing: Framing) {
     if matches!(request.body(), Body::Bytes(_)) {
         request
             .headers_mut()
             .entry(http::header::CONTENT_TYPE)
             .or_insert(http::HeaderValue::from_static("application/json"));
     }
-}
-
-/// Add `Accept: text/event-stream` to an SSE request, without overriding an
-/// `Accept` the wire set itself.
-fn accept_header(request: &mut http::Request<Body>, framing: Framing) {
-    content_type(request);
     if framing == Framing::Sse {
         request
             .headers_mut()
@@ -311,52 +309,4 @@ fn wrong_content_type(
             )
         });
     (!event_stream).then(|| http_client::Error::InvalidContentType(content_type.clone()))
-}
-
-/// A request whose body is bytes. Multipart replies are never streamed.
-fn byte_request(request: http::Request<Body>) -> Result<http::Request<Vec<u8>>, ProviderError> {
-    let (parts, body) = request.into_parts();
-    match body {
-        Body::Bytes(bytes) => Ok(http::Request::from_parts(parts, bytes)),
-        Body::Multipart(_) => Err(ProviderError::request(
-            "a multipart request cannot open a streamed reply",
-        )),
-    }
-}
-
-/// Bytes of a rejected reply's body kept on the error; a reply longer than
-/// this is cut there.
-const REJECTED_BODY_LIMIT: usize = 1 << 20;
-
-/// Chunks read off a rejected reply before giving up on it, so a transport
-/// that keeps yielding empty chunks cannot hold the opener.
-const REJECTED_CHUNK_LIMIT: usize = 4096;
-
-/// Turn a reply the driver will not stream (any status but 200, a 204
-/// included: a status is a status) into the non-success error, reading the
-/// body to its end (bounded in bytes and chunks) so the provider's payload
-/// and the transport's headers ride on the error.
-async fn reject_response(
-    response: http::Response<crate::http_client::BoxedStream>,
-) -> http_client::Error {
-    let status = response.status();
-    let headers = response.headers().clone();
-    let mut body = response.into_body();
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut chunks = 0usize;
-    while let Some(chunk) = body.next().await {
-        chunks += 1;
-        if let Ok(chunk) = chunk {
-            let room = REJECTED_BODY_LIMIT.saturating_sub(bytes.len());
-            bytes.extend_from_slice(chunk.get(..chunk.len().min(room)).unwrap_or_default());
-        }
-        if bytes.len() >= REJECTED_BODY_LIMIT || chunks >= REJECTED_CHUNK_LIMIT {
-            break;
-        }
-    }
-    http_client::Error::InvalidStatusCodeWithDetails {
-        status,
-        body: String::from_utf8_lossy(&bytes).into_owned(),
-        headers,
-    }
 }

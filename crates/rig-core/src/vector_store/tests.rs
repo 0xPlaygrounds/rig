@@ -110,10 +110,7 @@ async fn vector_store_index_remains_a_tool() {
     let index = TestIndex {
         queries: queries.clone(),
     };
-    let request = VectorSearchRequest::builder()
-        .query("answer")
-        .samples(1)
-        .build();
+    let request = VectorSearchRequest::new("answer", 1);
     let output = Tool::call(&index, &mut ToolContext::default(), request)
         .await
         .expect("vector tool call should succeed");
@@ -137,11 +134,8 @@ async fn vector_store_index_remains_a_tool() {
 
 #[tokio::test]
 async fn dynamic_native_filter_preserves_backend_documents() {
-    let request = VectorSearchRequest::builder()
-        .query("answer")
-        .samples(1)
-        .filter(Filter::eq("tag", json!("example")))
-        .build();
+    let request =
+        VectorSearchRequest::new("answer", 1).with_filter(Filter::eq("tag", json!("example")));
 
     let outcome = crate::serve::serve_inline(
         &crate::serve::ErasedHandler::new(crate::serve::adapters::RetrieveAdapter::new(
@@ -167,4 +161,30 @@ fn datastore_wraps_backend_errors() {
     let err = VectorStoreError::datastore(std::io::Error::other("db down"));
     assert!(matches!(err, VectorStoreError::DatastoreError(_)));
     assert_eq!(err.to_string(), "Datastore error: db down");
+}
+
+#[test]
+fn only_document_results_run_the_decoder() {
+    let mut calls = 0;
+    let mut decode = || {
+        calls += 1;
+        Err(VectorStoreError::MissingIdError("malformed row".into()))
+    };
+    let id = VectorSearchIdResult::project(-0.5, "id".into(), &mut decode);
+    assert_eq!(id.ok(), Some(VectorSearchIdResult::new(-0.5, "id".into())));
+    assert!(VectorSearchResult::<()>::project(-0.5, "id".into(), decode).is_err());
+    assert_eq!(calls, 1);
+}
+
+#[test]
+fn only_document_searches_require_json_metadata() {
+    let metadata = || Err(VectorStoreError::MissingIdError("missing metadata".into()));
+    let ids = VectorSearchIdResult::project_json(0.5, "a".into(), metadata);
+    assert!(ids.is_ok());
+    let docs = VectorSearchResult::<Value>::project_json(0.5, "a".into(), metadata);
+    assert!(
+        matches!(docs, Err(VectorStoreError::MissingIdError(reason)) if reason == "missing metadata")
+    );
+    let invalid = VectorSearchResult::<String>::project_json(0.5, "a".into(), || Ok(Value::Null));
+    assert!(matches!(invalid, Err(VectorStoreError::JsonError(_))));
 }

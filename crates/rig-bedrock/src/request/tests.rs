@@ -25,6 +25,8 @@ fn tool(tool: &str) -> ToolDefinition {
         description: format!("The {tool} tool"),
         parameters: json!({ "type": "object", "properties": {} }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     }
 }
 
@@ -152,7 +154,8 @@ fn request_fields_have_their_converse_form() {
     request.temperature = Some(0.7);
     request.max_tokens = Some(64);
     request.additional_params = Some(json!({ "top_k": 5 }));
-    request.output_schema = Some(schemars::json_schema!({ "title": "answer", "type": "object" }));
+    request.output_schema =
+        Some(schemars::json_schema!({ "title": "answer", "type": "object" }).into());
     let body = encoded(&Converse::new(NOVA), request, Mode::Unary);
     assert_eq!(
         body["inferenceConfig"],
@@ -165,6 +168,25 @@ fn request_fields_have_their_converse_form() {
             "schema": r#"{"title":"answer","type":"object"}"#,
             "name": "answer",
         } } } })
+    );
+}
+
+/// A token limit Converse's 32-bit `maxTokens` cannot hold is refused
+/// rather than wrapped to a negative number.
+#[test]
+fn a_token_limit_beyond_i32_is_refused() {
+    let mut request = CompletionRequest::new("q");
+    request.max_tokens = Some(u64::from(i32::MAX.unsigned_abs()) + 1);
+    let request = Completion::prepare(request, &Converse::new(NOVA).describe()).expect("prepares");
+    let error = Converse::new(NOVA)
+        .encode(request, Mode::Unary)
+        .err()
+        .map(|error| error.to_string());
+    assert!(
+        error
+            .as_deref()
+            .is_some_and(|error| error.contains("maxTokens")),
+        "{error:?}"
     );
 }
 

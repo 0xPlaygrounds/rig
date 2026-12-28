@@ -27,7 +27,7 @@ use serde_json::Value;
 
 use rig_test_support::cache_prefix;
 
-use cache_prefix::{EndpointKind, PrefixBlock, Violation};
+use cache_prefix::{EndpointKind, Violation};
 
 /// Scenarios whose requests legitimately move the cache prefix.
 ///
@@ -364,7 +364,7 @@ fn recorded_conversations_do_not_move_their_cache_prefix() {
         // Compare consecutive requests to the *same* endpoint. A scenario that
         // hits two endpoints has two independent conversations, and their blocks
         // are not comparable.
-        let mut previous: Option<(String, Vec<PrefixBlock>)> = None;
+        let mut previous: Option<(String, Vec<(&'static str, String)>)> = None;
         for (index, (path, body)) in requests.iter().enumerate() {
             let Some(blocks) = cache_prefix::canonical_prefix_blocks(path, body) else {
                 previous = None;
@@ -706,6 +706,8 @@ fn determinism_probe_request() -> CompletionRequest {
             "required": [first, second],
         }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
 
     // Several metadata keys, because `Document::additional_props` is a

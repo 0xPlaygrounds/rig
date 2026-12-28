@@ -7,7 +7,7 @@
 use futures::StreamExt;
 use rig::agent::{
     AgentHook, HookContext, InvalidToolCallAction, InvalidToolCallContext, MultiTurnStreamItem,
-    PromptResponse, StreamingResult,
+    PromptResponse,
 };
 use rig::message::AssistantContent;
 use rig::message::ToolResultContent;
@@ -16,6 +16,7 @@ use rig::providers::gemini::Gemini;
 use rig::streaming::Item;
 use rig::streaming::StreamEvent;
 use rig::tool::Tool;
+use rig::wasm_compat::WasmBoxedStream;
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -159,7 +160,7 @@ impl AgentHook for DefaultApiRepairHook {
         Some(if context.tool_name == "default_api" {
             InvalidToolCallAction::repair(JavaScript::NAME)
         } else {
-            InvalidToolCallAction::fail()
+            InvalidToolCallAction::Fail
         })
     }
 }
@@ -200,9 +201,7 @@ impl WorkspaceStreamObservation {
             self.reasoning_text,
             self.completion_calls,
             self.final_response_text(),
-            self.final_response
-                .as_ref()
-                .map(rig::run::PromptResponse::usage)
+            self.final_response.as_ref().map(|response| response.usage)
         )
     }
 }
@@ -219,7 +218,7 @@ fn gemini_canary_additional_params() -> serde_json::Value {
 }
 
 async fn consume_workspace_like_stream(
-    mut stream: StreamingResult,
+    mut stream: WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>,
 ) -> Result<WorkspaceStreamObservation, String> {
     let mut observation = WorkspaceStreamObservation::default();
 
@@ -333,7 +332,7 @@ async fn run_workspace_canary_attempt(
         .preamble(WORKSPACE_STYLE_PREAMBLE)
         .additional_params(gemini_canary_additional_params())
         .tool(JavaScript)
-        .default_max_turns(CANARY_MAX_TURNS)
+        .max_turns(CANARY_MAX_TURNS)
         .temperature(0.0)
         .build();
     let repair_hook = DefaultApiRepairHook::default();

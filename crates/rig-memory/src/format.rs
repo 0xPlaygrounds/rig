@@ -9,7 +9,9 @@
 //! started, so a conversation saved to it can be told from one that only
 //! has as many changes. Its `rewrites` say who rewrote the log in place
 //! ([`rewrite`](crate::rewrite)) and when; each rewrite gives the log a
-//! fresh lineage.
+//! fresh lineage. A fork whose prefix includes retirement marks its last
+//! copied `seq` as `copied_through`. Earlier or equal retirements belong to
+//! the source history, not the new log.
 //!
 //! A record keeps when each entry was made: a new entry was made when its
 //! record says (`t`), an entry put back as it was says so itself (`made`),
@@ -84,8 +86,9 @@ pub enum SessionError {
         log: String,
         /// The line, from 1.
         line: usize,
-        /// Why.
-        why: String,
+        /// Why: what a record's JSON or its change does not fit.
+        #[source]
+        why: Box<dyn std::error::Error + Send + Sync>,
     },
     /// The log moved on since the conversation saved to it was read: saving
     /// would lose the changes made there.
@@ -94,6 +97,19 @@ pub enum SessionError {
         /// The log.
         log: String,
     },
+}
+
+impl SessionError {
+    /// Line `line` of the log `log` cannot be read, for `why`.
+    pub(crate) fn record(
+        log: &str,
+        line: usize,
+        why: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+    ) -> Self {
+        let log = log.to_owned();
+        let why = why.into();
+        Self::Record { log, line, why }
+    }
 }
 
 impl From<SessionError> for io::Error {
@@ -164,6 +180,8 @@ pub(crate) struct Header {
     /// The log of the agent that spawned this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copied_through: Option<u64>,
     /// The log's own lineage, which every conversation loaded from it or
     /// saved to it carries.
     #[serde(default)]
@@ -190,6 +208,7 @@ impl Header {
             format: Some(FORMAT.to_owned()),
             log: log.to_owned(),
             parent: parent.map(str::to_owned),
+            copied_through: None,
             lineage: Lineage::fresh(),
             rewrites: Vec::new(),
         }
@@ -231,8 +250,8 @@ const CHANGES: [&str; 5] = ["push", "splice", "halt", "aside", "reset"];
 
 /// A line's stamp, and whether it is a change of the conversation, read
 /// without the rest of it.
-pub(crate) fn stamp_of(line: &[u8]) -> Result<(Stamp, bool), String> {
-    let head: Head<'_> = serde_json::from_slice(line).map_err(|error| error.to_string())?;
+pub(crate) fn stamp_of(line: &[u8]) -> serde_json::Result<(Stamp, bool)> {
+    let head: Head<'_> = serde_json::from_slice(line)?;
     Ok((head.stamp(), CHANGES.contains(&&*head.kind)))
 }
 
@@ -274,9 +293,9 @@ struct Read<'a> {
 
 impl Read<'_> {
     /// The change the line holds.
-    fn change(self) -> Result<Change, String> {
-        fn given<T>(field: Option<T>, name: &str) -> Result<T, String> {
-            field.ok_or_else(|| format!("missing field `{name}`"))
+    fn change(self) -> serde_json::Result<Change> {
+        fn given<T>(field: Option<T>, name: &'static str) -> serde_json::Result<T> {
+            field.ok_or_else(|| serde::de::Error::missing_field(name))
         }
         Ok(match &*self.kind {
             "push" => Change::Push {
@@ -296,23 +315,24 @@ impl Read<'_> {
             "reset" => Change::Reset {
                 state: given(self.state, "state")?,
             },
-            other => return Err(format!("unknown record type {other:?}")),
+            other => {
+                let why = format!("unknown record type {other:?}");
+                return Err(serde::de::Error::custom(why));
+            }
         })
     }
 }
 
 /// Reads one line.
-pub(crate) fn parse(line: &[u8]) -> Result<(Stamp, Body), String> {
-    let mut read: Read<'_> = serde_json::from_slice(line).map_err(|error| error.to_string())?;
+pub(crate) fn parse(line: &[u8]) -> serde_json::Result<(Stamp, Body)> {
+    let mut read: Read<'_> = serde_json::from_slice(line)?;
     let stamp = Stamp {
         n: read.n,
         seq: read.seq,
         t: read.t,
     };
     let body = match &*read.kind {
-        "header" | "state" | "retired" => {
-            Body::Meta(serde_json::from_slice(line).map_err(|error| error.to_string())?)
-        }
+        "header" | "state" | "retired" => Body::Meta(serde_json::from_slice(line)?),
         _ => {
             let by = read.by.take();
             Body::Change(ChangeRecord {
@@ -339,28 +359,13 @@ struct Line<'a> {
 
 #[derive(Serialize)]
 #[serde(untagged)]
-enum Out<'a> {
+pub(crate) enum Out<'a> {
     Meta(&'a Meta),
     Change(&'a Change),
 }
 
-/// Writes a meta record line, newline included, to `out`.
-pub(crate) fn write_meta(out: &mut Vec<u8>, stamp: Stamp, meta: &Meta) -> serde_json::Result<()> {
-    write(out, stamp, None, Out::Meta(meta))
-}
-
-/// Writes a change line, newline included, to `out`.
-pub(crate) fn write_change(
-    out: &mut Vec<u8>,
-    stamp: Stamp,
-    by: Option<&Author>,
-    change: &Change,
-) -> serde_json::Result<()> {
-    write(out, stamp, by, Out::Change(change))
-}
-
-/// Writes a line, newline included, to `out`.
-fn write(
+/// Writes a line, `body` by `by`, newline included, to `out`.
+pub(crate) fn write(
     out: &mut Vec<u8>,
     stamp: Stamp,
     by: Option<&Author>,
@@ -383,59 +388,78 @@ fn write(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct LogLines {
     bytes: Vec<u8>,
-    /// Where each complete line, newline included, ends.
-    ends: Vec<usize>,
+    end: usize,
+}
+
+/// Nonblank records with physical line numbers and offsets past their newlines.
+pub(crate) fn records(bytes: &[u8]) -> impl Iterator<Item = (usize, u64, &[u8])> {
+    let mut start = 0;
+    memchr::memchr_iter(b'\n', bytes)
+        .enumerate()
+        .filter_map(move |(line, at)| {
+            let record = bytes.get(start..at)?;
+            start = at + 1;
+            (!record.is_empty()).then_some((line + 1, start as u64, record))
+        })
 }
 
 impl LogLines {
     pub fn parse(bytes: Vec<u8>) -> Self {
-        let mut ends: Vec<usize> = memchr::memchr_iter(b'\n', &bytes)
-            .map(|at| at + 1)
-            .collect();
-        let last_start = ends
-            .len()
-            .checked_sub(2)
-            .and_then(|at| ends.get(at))
-            .copied();
-        let last = ends
-            .last()
-            .and_then(|end| bytes.get(last_start.unwrap_or(0)..end.saturating_sub(1)));
-        if last.is_some_and(|line| {
-            !line.is_empty() && serde_json::from_slice::<serde::de::IgnoredAny>(line).is_err()
-        }) {
-            ends.pop();
+        let mut lines = Self::split(bytes);
+        lines.check_tail();
+        lines
+    }
+
+    pub fn split(bytes: Vec<u8>) -> Self {
+        let end = memchr::memrchr(b'\n', &bytes).map_or(0, |at| at + 1);
+        Self { bytes, end }
+    }
+
+    /// Only the original last physical line can be a tear. Readers that
+    /// skip records check it up front, full readers only on decode failure.
+    pub fn check_tail(&mut self) -> bool {
+        if memchr::memchr(b'\n', self.tail()).is_some() {
+            return false;
         }
-        Self { bytes, ends }
+        let Some(prefix) = self.prefix(u64::MAX).strip_suffix(b"\n") else {
+            return false;
+        };
+        let start = memchr::memrchr(b'\n', prefix).map_or(0, |at| at + 1);
+        let last = prefix.get(start..).unwrap_or_default();
+        if last.is_empty() || serde_json::from_slice::<serde::de::IgnoredAny>(last).is_ok() {
+            return false;
+        }
+        self.end = start;
+        true
     }
 
-    /// Each complete line that is not blank, without its newline, with its
-    /// number from 1 and the byte offset just past it.
     pub fn iter(&self) -> impl Iterator<Item = (usize, u64, &[u8])> {
-        let starts = std::iter::once(0).chain(self.ends.iter().copied());
-        starts
-            .zip(self.ends.iter().copied())
-            .enumerate()
-            .filter_map(|(at, (start, end))| {
-                let line = self.bytes.get(start..end.saturating_sub(1))?;
-                (!line.is_empty()).then_some((at + 1, end as u64, line))
-            })
+        records(self.prefix(u64::MAX))
     }
 
-    /// The bytes the complete lines cover.
+    pub fn into_prefix(mut self) -> Vec<u8> {
+        self.bytes.truncate(self.end);
+        self.bytes
+    }
+
     pub fn len(&self) -> u64 {
-        self.ends.last().map_or(0, |end| *end as u64)
+        self.end as u64
     }
 
     /// The bytes after the complete lines: a torn tail.
     pub fn tail(&self) -> &[u8] {
-        let len = usize::try_from(self.len()).unwrap_or(usize::MAX);
-        self.bytes.get(len..).unwrap_or_default()
+        self.bytes.get(self.end..).unwrap_or_default()
     }
 
     /// The log's first `len` bytes, no further than its complete lines.
     pub fn prefix(&self, len: u64) -> &[u8] {
         let len = usize::try_from(len.min(self.len())).unwrap_or(0);
         self.bytes.get(..len).unwrap_or_default()
+    }
+
+    /// Whether the log bytes contain any `blob:` reference at all.
+    pub fn has_blob_refs(&self) -> bool {
+        memchr::memmem::find(&self.bytes, b"blob:").is_some()
     }
 }
 

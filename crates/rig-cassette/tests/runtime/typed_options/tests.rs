@@ -237,8 +237,8 @@ mod no_silent_drop {
             .on_unsupported(policy)
     }
 
-    /// Cohere's Compatibility route, the default `CohereChat` route.
-    pub(super) fn cohere() -> rig::providers::cohere::CohereChat {
+    /// Cohere's Compatibility API wire.
+    pub(super) fn cohere() -> Chat {
         CohereConfig::new(KEY).completion(COMMAND_A_03_2025)
     }
 
@@ -304,7 +304,7 @@ mod no_silent_drop {
     }
 
     /// Bedrock Converse builds an SDK request, not request bytes, so only
-    /// its required `ReplayTarget::map_options` and the driver's `prepare`
+    /// its required `ReplayTarget::map_option` and the driver's `prepare`
     /// stand between a set option and a silent drop. `prepare` refuses the
     /// option before the wire's `encode` runs.
     #[test]
@@ -340,8 +340,7 @@ mod option_matrix {
     //! A golden of the option mapping table: each option set alone on each wire gives
     //! exactly the body delta or the refusal its cell names. `omit` passes
     //! only where the cell says "omit", because any other cell expects a
-    //! change or an error; a wire that answers `Mapping::Nothing` for a set
-    //! option fails with a non-`UnsupportedOption` error.
+    //! change or an error.
     //!
     //! Encode-only. The rows cover every completion wire and dialect in
     //! rig-core and Bedrock, `InteractionResume` included; Vertex AI, gRPC
@@ -374,7 +373,12 @@ mod option_matrix {
     };
     use super::no_silent_drop::{cohere, deepseek};
 
-    type Encode = Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>>;
+    /// A wire, its request encoder and the expected cells for the options under test.
+    struct Row<T>(
+        &'static str,
+        Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>>,
+        T,
+    );
 
     /// What one cell of the option mapping table says the wire does.
     enum Cell {
@@ -414,9 +418,9 @@ mod option_matrix {
     /// One row per wire, one cell per field of `one_field_each`, read from
     /// the option mapping table for the model each wire uses. The request has no tools and
     /// no preamble.
-    fn cells() -> Vec<(&'static str, Encode, [Cell; 8])> {
-        let mut rows: Vec<(&'static str, Encode, [Cell; 8])> = vec![
-            (
+    fn cells() -> Vec<Row<[Cell; 8]>> {
+        let mut rows = vec![
+            Row(
                 // 6.1, class A3 (`claude-opus-4-8`).
                 "anthropic",
                 Box::new(|r| encode(&anthropic(), r)),
@@ -433,7 +437,7 @@ mod option_matrix {
                     Merge(json!({"stop_sequences": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // 6.3, `gpt-5.5`: 24 h cache only; `top_p` depends on an
                 // effective effort that is unverified, so it is refused.
                 "openai",
@@ -451,7 +455,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 // 6.4 GC, `gemini-3-flash-preview`.
                 "gcp.gemini",
                 Box::new(|r| encode(&gemini(), r)),
@@ -468,7 +472,7 @@ mod option_matrix {
                     Merge(json!({"generationConfig": {"stopSequences": ["END"]}})),
                 ],
             ),
-            (
+            Row(
                 // 6.5, Claude Sonnet 5 (class A4).
                 "aws_bedrock",
                 Box::new(bedrock),
@@ -488,7 +492,7 @@ mod option_matrix {
                     Merge(json!({"inferenceConfig": {"stopSequences": ["END"]}})),
                 ],
             ),
-            (
+            Row(
                 // 6.2, an Anthropic upstream.
                 "openrouter",
                 Box::new(|r| encode(&openrouter(), r)),
@@ -503,7 +507,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // 6.2, the Compatibility route; Command A does not think.
                 "cohere",
                 Box::new(|r| encode(&cohere(), r)),
@@ -518,7 +522,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // 6.2.
                 "deepseek",
                 Box::new(|r| encode(&deepseek(), r)),
@@ -541,11 +545,17 @@ mod option_matrix {
         rows
     }
 
-    fn chat(dialect: &'static Dialect, model: &'static str) -> Encode {
+    fn chat(
+        dialect: &'static Dialect,
+        model: &'static str,
+    ) -> Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>> {
         Box::new(move |r| encode(&Chat::new(OpenAIConfig::with_key(dialect, KEY), model), r))
     }
 
-    fn responses(dialect: &'static Dialect, model: &'static str) -> Encode {
+    fn responses(
+        dialect: &'static Dialect,
+        model: &'static str,
+    ) -> Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>> {
         Box::new(move |r| {
             encode(
                 &Responses::new(OpenAIConfig::with_key(dialect, KEY), model),
@@ -554,7 +564,10 @@ mod option_matrix {
         })
     }
 
-    fn messages(dialect: &'static anthropic::Dialect, model: &'static str) -> Encode {
+    fn messages(
+        dialect: &'static anthropic::Dialect,
+        model: &'static str,
+    ) -> Box<dyn Fn(CompletionRequest) -> Result<Value, ProviderError>> {
         Box::new(move |r| {
             let wire = AnthropicModels::new(
                 anthropic::AnthropicConfig::with_key(dialect, KEY),
@@ -574,7 +587,7 @@ mod option_matrix {
     }
 
     /// 6.2: the Chat Completions dialects the rows above leave out.
-    fn chat_dialects() -> Vec<(&'static str, Encode, [Cell; 8])> {
+    fn chat_dialects() -> Vec<Row<[Cell; 8]>> {
         let openai_like = |reasoning: Cell, cache: Cell, tier: Cell, verbosity: Cell| {
             [
                 reasoning,
@@ -588,7 +601,7 @@ mod option_matrix {
             ]
         };
         vec![
-            (
+            Row(
                 // GPT-5.2 samples at its default effort `none`; a reasoning
                 // model takes no `stop`.
                 "openai",
@@ -604,7 +617,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 // `gpt-5-mini` never samples.
                 "openai",
                 chat(&OPENAI, "gpt-5-mini"),
@@ -619,7 +632,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 // A model that does not reason takes `stop`, and only
                 // `medium` verbosity.
                 "openai",
@@ -635,13 +648,13 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // rig's default `api-version` predates the newer fields.
                 "azure.openai",
                 chat(&AZURE, "prod-deployment"),
                 openai_like(Refuse, Refuse, Refuse, Refuse),
             ),
-            (
+            Row(
                 "groq",
                 chat(&GROQ, "qwen/qwen3.8-27b"),
                 openai_like(
@@ -651,7 +664,7 @@ mod option_matrix {
                     Refuse,
                 ),
             ),
-            (
+            Row(
                 "mistral",
                 chat(&MISTRAL, "mistral-medium-latest"),
                 [
@@ -665,7 +678,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "xai",
                 chat(&rig::providers::xai::DIALECT, "grok-4.7"),
                 [
@@ -679,7 +692,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 "together",
                 chat(&TOGETHER, "deepseek-ai/DeepSeek-R1"),
                 [
@@ -693,7 +706,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "venice",
                 chat(&VENICE, "venice-uncensored"),
                 openai_like(
@@ -703,7 +716,7 @@ mod option_matrix {
                     Refuse,
                 ),
             ),
-            (
+            Row(
                 "moonshot",
                 chat(&MOONSHOT, "kimi-k3"),
                 [
@@ -717,7 +730,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "zai",
                 chat(&ZAI, "glm-5.2"),
                 [
@@ -731,7 +744,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "llamacpp",
                 chat(&LLAMACPP, "qwen3"),
                 openai_like(
@@ -741,7 +754,7 @@ mod option_matrix {
                     Refuse,
                 ),
             ),
-            (
+            Row(
                 "ollama",
                 chat(&OLLAMA, "qwen3:4b"),
                 [
@@ -755,7 +768,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "perplexity",
                 chat(&PERPLEXITY, "sonar-deep-research"),
                 [
@@ -769,7 +782,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // MiniMax M2 thinks always and takes no level.
                 "minimax",
                 chat(&MINIMAX, "MiniMax-M2.7"),
@@ -784,7 +797,7 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 // MiMo fixes `top_p` while it thinks, which it does unless
                 // the request turns thinking off.
                 "xiaomimimo",
@@ -800,39 +813,39 @@ mod option_matrix {
                     Merge(json!({"stop": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "copilot",
                 chat(&rig::providers::copilot::wire::DIALECT, "gpt-4.1"),
                 refused(),
             ),
-            (
+            Row(
                 "huggingface",
                 chat(&HUGGINGFACE, "meta-llama/Llama-3.3-70B-Instruct"),
                 refused(),
             ),
-            (
+            Row(
                 "hyperbolic",
                 chat(&HYPERBOLIC, "meta-llama/Llama-3.3-70B-Instruct"),
                 refused(),
             ),
-            (
+            Row(
                 "doubleword",
                 chat(&DOUBLEWORD, "Qwen/Qwen3-235B-A22B"),
                 refused(),
             ),
-            ("mira", chat(&MIRA, "claude-3.5-sonnet"), refused()),
+            Row("mira", chat(&MIRA, "claude-3.5-sonnet"), refused()),
         ]
     }
 
     /// 6.3: the Responses dialects the rows above leave out.
-    fn responses_dialects() -> Vec<(&'static str, Encode, [Cell; 8])> {
+    fn responses_dialects() -> Vec<Row<[Cell; 8]>> {
         let reasoning = || {
             Merge(
                 json!({"reasoning": {"effort": "high"}, "include": ["reasoning.encrypted_content"]}),
             )
         };
         vec![
-            (
+            Row(
                 "xai",
                 responses(&rig::providers::xai::DIALECT, "grok-4.7"),
                 [
@@ -846,7 +859,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 "openrouter",
                 responses(&OPENROUTER, "anthropic/claude-sonnet-4.5"),
                 [
@@ -860,7 +873,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 // The backend gets the ciphertext asked for on every request.
                 "chatgpt",
                 responses(&chatgpt::DIALECT, super::GPT_5_4),
@@ -875,7 +888,7 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 "copilot",
                 responses(&rig::providers::copilot::wire::DIALECT, "gpt-5.3-codex"),
                 [
@@ -894,14 +907,14 @@ mod option_matrix {
     }
 
     /// 6.1: the Messages-format dialects.
-    fn messages_dialects() -> Vec<(&'static str, Encode, [Cell; 8])> {
+    fn messages_dialects() -> Vec<Row<[Cell; 8]>> {
         vec![
-            (
+            Row(
                 "zai",
                 messages(&anthropic::wire::ZAI, "glm-5"),
                 [Refuse, Omit, Refuse, Refuse, Refuse, Refuse, Refuse, Refuse],
             ),
-            (
+            Row(
                 // A short cache places a block marker on the last message.
                 "minimax",
                 messages(&anthropic::wire::MINIMAX, "MiniMax-M2.7"),
@@ -920,12 +933,12 @@ mod option_matrix {
                     Refuse,
                 ],
             ),
-            (
+            Row(
                 "moonshot",
                 messages(&anthropic::wire::MOONSHOT, "kimi-k3"),
                 [Refuse, Omit, Refuse, Refuse, Refuse, Refuse, Refuse, Refuse],
             ),
-            (
+            Row(
                 "xiaomimimo",
                 messages(&anthropic::wire::XIAOMIMIMO, "mimo-v2.5"),
                 [
@@ -944,9 +957,9 @@ mod option_matrix {
 
     /// 6.4 and 6.5: Interactions, a resumed interaction, Cohere's native API
     /// and Ollama's `/api/chat`.
-    fn other_wires() -> Vec<(&'static str, Encode, [Cell; 8])> {
+    fn other_wires() -> Vec<Row<[Cell; 8]>> {
         vec![
-            (
+            Row(
                 "gcp.gemini",
                 Box::new(|r| {
                     encode(
@@ -965,7 +978,7 @@ mod option_matrix {
                     Merge(json!({"generation_config": {"stop_sequences": ["END"]}})),
                 ],
             ),
-            (
+            Row(
                 // A resumed interaction sends no body; its baseline is `null`.
                 "gcp.gemini",
                 Box::new(|r| {
@@ -980,7 +993,7 @@ mod option_matrix {
                 }),
                 refused(),
             ),
-            (
+            Row(
                 "cohere",
                 Box::new(|r| {
                     encode(
@@ -1003,7 +1016,7 @@ mod option_matrix {
                     Merge(json!({"stop_sequences": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "cohere",
                 Box::new(|r| {
                     encode(
@@ -1025,7 +1038,7 @@ mod option_matrix {
                     Merge(json!({"stop_sequences": ["END"]})),
                 ],
             ),
-            (
+            Row(
                 "ollama",
                 Box::new(|r| {
                     encode(
@@ -1074,7 +1087,7 @@ mod option_matrix {
 
     #[test]
     fn every_option_alone_gives_its_section_6_cell() {
-        for (wire, encode, row) in cells() {
+        for Row(wire, encode, row) in cells() {
             let baseline = encode(request(GenerationOptions::default()))
                 .unwrap_or_else(|error| panic!("{wire}: the baseline encodes: {error}"));
             for ((field, options), cell) in one_field_each().into_iter().zip(row) {
@@ -1114,35 +1127,35 @@ mod option_matrix {
     #[test]
     fn a_cache_key_is_sent_where_the_provider_routes_by_one() {
         let routed = || Merge(json!({"prompt_cache_key": "agent-1"}));
-        let rows: Vec<(&str, Encode, Cell)> = vec![
-            (
+        let rows = vec![
+            Row(
                 "openai",
                 Box::new(|r| encode(&openai_responses(), r)),
                 routed(),
             ),
-            ("openai chat", chat(&OPENAI, "gpt-5.2"), routed()),
-            ("mistral", chat(&MISTRAL, "mistral-medium-latest"), routed()),
-            (
+            Row("openai chat", chat(&OPENAI, "gpt-5.2"), routed()),
+            Row("mistral", chat(&MISTRAL, "mistral-medium-latest"), routed()),
+            Row(
                 "xai",
                 chat(&rig::providers::xai::DIALECT, "grok-4.7"),
                 routed(),
             ),
-            (
+            Row(
                 "xai responses",
                 responses(&rig::providers::xai::DIALECT, "grok-4.7"),
                 routed(),
             ),
-            ("venice", chat(&VENICE, "venice-uncensored"), routed()),
-            ("moonshot", chat(&MOONSHOT, "kimi-k3"), routed()),
-            ("anthropic", Box::new(|r| encode(&anthropic(), r)), Omit),
-            ("openrouter", Box::new(|r| encode(&openrouter(), r)), Omit),
-            ("deepseek", Box::new(|r| encode(&deepseek(), r)), Omit),
-            ("gcp.gemini", Box::new(|r| encode(&gemini(), r)), Omit),
+            Row("venice", chat(&VENICE, "venice-uncensored"), routed()),
+            Row("moonshot", chat(&MOONSHOT, "kimi-k3"), routed()),
+            Row("anthropic", Box::new(|r| encode(&anthropic(), r)), Omit),
+            Row("openrouter", Box::new(|r| encode(&openrouter(), r)), Omit),
+            Row("deepseek", Box::new(|r| encode(&deepseek(), r)), Omit),
+            Row("gcp.gemini", Box::new(|r| encode(&gemini(), r)), Omit),
         ];
         let options = GenerationOptions::default()
             .on_unsupported(OnUnsupported::Error)
             .cache_key("agent-1");
-        for (wire, encode, cell) in rows {
+        for Row(wire, encode, cell) in rows {
             let baseline = encode(request(GenerationOptions::default()))
                 .unwrap_or_else(|error| panic!("{wire}: the baseline encodes: {error}"));
             let expected = match cell {
@@ -1341,8 +1354,14 @@ mod precedence {
         for key in ["max_output_tokens", "temperature"] {
             assert!(sent.get(key).is_none(), "{key} reached ChatGPT: {sent}");
         }
-        assert!(sent.pointer("/text/format").is_none(), "{sent}");
         assert_eq!(sent.get("store"), Some(&json!(false)), "{sent}");
+
+        // The backend takes an output schema, beside the verbosity.
+        assert_eq!(
+            sent.pointer("/text/format/type"),
+            Some(&json!("json_schema")),
+            "{sent}"
+        );
 
         // Mapped options and raw keys are no longer stripped.
         assert_eq!(
@@ -1458,15 +1477,15 @@ mod catalog_validation {
 }
 
 mod typed_extras_unary {
-    //! Vendor reply fields read through `extras::<P>()` from recorded unary
+    //! Vendor reply fields read through `extra(key)` from recorded unary
     //! replies, with no indexing into `raw`.
 
     use rig::completion::{CompletionRequest, CompletionResponse};
     use rig::driver::Transport;
     use rig::providers::deepseek::DEEPSEEK_FLASH;
-    use rig::providers::deepseek::extension::DeepSeekExt;
+    use rig::providers::deepseek::extension::reply as deepseek_keys;
     use rig::providers::openai::wire::{Chat, DEEPSEEK, OPENROUTER, OpenAIConfig};
-    use rig::providers::openrouter::extension::OpenRouterExt;
+    use rig::providers::openrouter::extension::reply;
     use rig::test_utils::RecordingHttpClient;
     use rig_core::operation::Completion;
     use rig_core::wire::Wire;
@@ -1524,14 +1543,23 @@ mod typed_extras_unary {
             prompt(),
         )
         .await;
-        let extras = openrouter_reply
-            .extras::<OpenRouterExt>()
-            .expect("an OpenRouter reply has OpenRouter extras")
-            .expect("the extras deserialize");
-        assert_eq!(extras.provider.as_deref(), Some("Azure"));
-        assert_eq!(extras.cost, Some(2.7e-6));
-        assert_eq!(extras.native_finish_reason.as_deref(), Some("stop"));
-        assert!(openrouter_reply.extras::<DeepSeekExt>().is_none());
+        let read = |key| openrouter_reply.extra(key).expect("the field reads");
+        assert_eq!(read(reply::PROVIDER).as_deref(), Some("Azure"));
+        assert_eq!(
+            openrouter_reply.extra(reply::COST).ok().flatten(),
+            Some(2.7e-6)
+        );
+        assert_eq!(
+            openrouter_reply
+                .extra(reply::NATIVE_FINISH_REASON)
+                .expect("the field reads")
+                .as_deref(),
+            Some("stop")
+        );
+        assert!(matches!(
+            openrouter_reply.extra(deepseek_keys::PROMPT_CACHE_HIT_TOKENS),
+            Ok(None)
+        ));
 
         let deepseek_reply = unary(
             deepseek(),
@@ -1539,26 +1567,28 @@ mod typed_extras_unary {
             prompt(),
         )
         .await;
-        let extras = deepseek_reply
-            .extras::<DeepSeekExt>()
-            .expect("a DeepSeek reply has DeepSeek extras")
-            .expect("the extras deserialize");
-        assert_eq!(extras.prompt_cache_hit_tokens, Some(256));
-        assert_eq!(extras.prompt_cache_miss_tokens, Some(247));
-        assert!(deepseek_reply.extras::<OpenRouterExt>().is_none());
+        assert_eq!(
+            [
+                deepseek_keys::PROMPT_CACHE_HIT_TOKENS,
+                deepseek_keys::PROMPT_CACHE_MISS_TOKENS,
+            ]
+            .map(|key| deepseek_reply.extra(key).expect("the field reads")),
+            [Some(256), Some(247)]
+        );
+        assert!(matches!(deepseek_reply.extra(reply::COST), Ok(None)));
     }
 }
 
 mod anthropic_extras_both_ways {
-    //! Anthropic's extras from recorded pairs, one prompt answered unary and
-    //! streamed: a streamed reply's `raw` is the unary `Message`, so one
-    //! `Extras` type reads both.
+    //! Anthropic's reply keys from recorded pairs, one prompt answered unary
+    //! and streamed: a streamed reply's `raw` is the unary `Message`, so one
+    //! key reads both.
 
     use bytes::Bytes;
     use futures::StreamExt;
     use rig::completion::{CompletionRequest, CompletionResponse};
     use rig::providers::anthropic::completion::{CLAUDE_HAIKU_4_5, CLAUDE_SONNET_4_6};
-    use rig::providers::anthropic::extension::{AnthropicExt, AnthropicExtras, CacheCreation};
+    use rig::providers::anthropic::extension::{CacheCreation, reply};
     use rig::providers::anthropic::wire::AnthropicConfig;
     use rig::test_utils::MockStreamingClient;
     use rig_test_support::cassette_models::AnthropicModels;
@@ -1591,12 +1621,16 @@ mod anthropic_extras_both_ways {
         stream.finish().await.expect("the recorded stream ends")
     }
 
-    /// The extras of the unary and the streamed recording of one turn.
-    async fn both_ways(
-        model: &str,
-        unary_scenario: &str,
-        streamed_scenario: &str,
-    ) -> [AnthropicExtras; 2] {
+    /// The text fields read: stop reason and sequence, service tier and
+    /// inference geography, then the cache writes.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Fields {
+        text: [Option<String>; 4],
+        cache: Option<CacheCreation>,
+    }
+
+    /// The fields of the unary and the streamed recording of one turn.
+    async fn both_ways(model: &str, unary_scenario: &str, streamed_scenario: &str) -> [Fields; 2] {
         let from_body = unary(
             messages(model),
             recorded_body("anthropic", unary_scenario, 0),
@@ -1608,11 +1642,18 @@ mod anthropic_extras_both_ways {
             recorded_body("anthropic", streamed_scenario, 0),
         )
         .await;
-        [from_body, from_stream].map(|reply| {
-            reply
-                .extras::<AnthropicExt>()
-                .expect("an Anthropic reply has Anthropic extras")
-                .expect("the extras deserialize")
+        [from_body, from_stream].map(|response| {
+            let text = [
+                reply::STOP_REASON,
+                reply::STOP_SEQUENCE,
+                reply::SERVICE_TIER,
+                reply::INFERENCE_GEO,
+            ]
+            .map(|key| response.extra(key).expect("the field reads"));
+            let cache = response
+                .extra(reply::CACHE_CREATION)
+                .expect("the field reads");
+            Fields { text, cache }
         })
     }
 
@@ -1624,11 +1665,15 @@ mod anthropic_extras_both_ways {
             "raw_stream_capture_matrix/raw_exposes_stop_sequence",
         )
         .await;
-        assert_eq!(from_stream.stop_reason.as_deref(), Some("stop_sequence"));
-        assert_eq!(from_stream.stop_sequence.as_deref(), Some("alpha"));
-        assert_eq!(from_stream.service_tier.as_deref(), Some("standard"));
-        assert_eq!(from_stream.inference_geo.as_deref(), Some("not_available"));
-        assert_eq!(from_stream.cache_creation, Some(CacheCreation::default()));
+        let text = from_stream
+            .text
+            .clone()
+            .map(|field| field.unwrap_or_default());
+        assert_eq!(
+            text,
+            ["stop_sequence", "alpha", "standard", "not_available"]
+        );
+        assert_eq!(from_stream.cache, Some(CacheCreation::default()));
         assert_eq!(from_stream, from_body);
 
         let [from_body, from_stream] = both_ways(
@@ -1637,22 +1682,23 @@ mod anthropic_extras_both_ways {
             "raw_stream_capture_matrix/terminal_raw_round_trips_for_thinking_stream",
         )
         .await;
-        assert_eq!(from_stream.stop_reason.as_deref(), Some("end_turn"));
-        assert_eq!(from_stream.inference_geo.as_deref(), Some("global"));
+        let [stop_reason, _, _, inference_geo] = &from_stream.text;
+        assert_eq!(stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(inference_geo.as_deref(), Some("global"));
         assert_eq!(from_stream, from_body);
     }
 }
 
 mod typed_extras_streamed {
-    //! The same extras from recorded streams: a streamed reply's `raw` is the
-    //! unary document, so one `Extras` type reads both.
+    //! The same reply keys from recorded streams: a streamed reply's `raw` is
+    //! the unary document, so one key reads both.
 
     use bytes::Bytes;
     use futures::StreamExt;
     use rig::completion::{CompletionRequest, CompletionResponse};
     use rig::driver::Transport;
-    use rig::providers::deepseek::extension::DeepSeekExt;
-    use rig::providers::openrouter::extension::OpenRouterExt;
+    use rig::providers::deepseek::extension::reply as deepseek_keys;
+    use rig::providers::openrouter::extension::reply;
     use rig::test_utils::MockStreamingClient;
     use rig_core::operation::Completion;
     use rig_core::wire::Wire;
@@ -1690,27 +1736,36 @@ mod typed_extras_streamed {
 
     #[tokio::test]
     async fn the_same_extras_from_streamed_recordings() {
-        let from_stream = streamed(
-            openrouter(),
-            recorded_body("openrouter", OPENROUTER_STREAMED, 0),
-            prompt(),
-        )
-        .await
-        .extras::<OpenRouterExt>()
-        .expect("an OpenRouter reply has OpenRouter extras")
-        .expect("the extras deserialize");
-        let from_body = unary(
-            openrouter(),
-            recorded_body("openrouter", OPENROUTER_UNARY, 0),
-            prompt(),
-        )
-        .await
-        .extras::<OpenRouterExt>()
-        .expect("an OpenRouter reply has OpenRouter extras")
-        .expect("the extras deserialize");
-        assert_eq!(from_stream.provider.as_deref(), Some("Azure"));
-        assert_eq!(from_stream.cost, Some(2.7e-6));
-        assert_eq!(from_stream.native_finish_reason.as_deref(), Some("stop"));
+        let fields = |response: CompletionResponse| {
+            let text = [
+                response.extra(reply::PROVIDER),
+                response.extra(reply::NATIVE_FINISH_REASON),
+                response.extra(reply::SERVICE_TIER),
+                response.extra(reply::SYSTEM_FINGERPRINT),
+            ]
+            .map(|field| field.expect("the field reads"));
+            (text, response.extra(reply::COST).expect("the field reads"))
+        };
+        let from_stream = fields(
+            streamed(
+                openrouter(),
+                recorded_body("openrouter", OPENROUTER_STREAMED, 0),
+                prompt(),
+            )
+            .await,
+        );
+        let from_body = fields(
+            unary(
+                openrouter(),
+                recorded_body("openrouter", OPENROUTER_UNARY, 0),
+                prompt(),
+            )
+            .await,
+        );
+        let [provider, native_finish_reason, _, _] = &from_stream.0;
+        assert_eq!(provider.as_deref(), Some("Azure"));
+        assert_eq!(from_stream.1, Some(2.7e-6));
+        assert_eq!(native_finish_reason.as_deref(), Some("stop"));
         assert_eq!(from_stream, from_body);
 
         let deepseek_reply = streamed(
@@ -1719,12 +1774,14 @@ mod typed_extras_streamed {
             prompt(),
         )
         .await;
-        let extras = deepseek_reply
-            .extras::<DeepSeekExt>()
-            .expect("a DeepSeek reply has DeepSeek extras")
-            .expect("the extras deserialize");
-        assert_eq!(extras.prompt_cache_hit_tokens, Some(4864));
-        assert_eq!(extras.prompt_cache_miss_tokens, Some(202));
+        assert_eq!(
+            [
+                deepseek_keys::PROMPT_CACHE_HIT_TOKENS,
+                deepseek_keys::PROMPT_CACHE_MISS_TOKENS,
+            ]
+            .map(|key| deepseek_reply.extra(key).expect("the field reads")),
+            [Some(4864), Some(202)]
+        );
     }
 }
 

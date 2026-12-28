@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use rig_core::completion::Message;
-use rig_core::message::{AssistantContent, ToolCall, ToolResult, UserContent};
+use rig_core::message::{AssistantMessage, ToolCall, ToolResult};
 use serde::{Deserialize, Serialize};
 
 /// The run's history: the prompt and every message a turn commits after it.
@@ -20,6 +20,12 @@ impl CommittedLog {
 
     pub(crate) fn commit(&mut self, messages: impl IntoIterator<Item = Message>) {
         self.0.extend(messages.into_iter().map(Arc::new));
+    }
+
+    /// Move the transcript to its last reader. A retained request may still
+    /// share some messages.
+    pub(crate) fn take_messages(&mut self) -> Vec<Message> {
+        self.0.drain(..).map(Message::from).collect()
     }
 
     /// The prompt while it is the only message, before any turn committed
@@ -73,19 +79,14 @@ pub enum CommittedItem<'a> {
 /// ```
 pub fn project(committed: &[Arc<Message>]) -> impl Iterator<Item = CommittedItem<'_>> {
     committed.iter().flat_map(|message| {
-        let (calls, results): (&[AssistantContent], &[UserContent]) = match &**message {
-            Message::Assistant(assistant) => (&assistant.content, &[]),
-            Message::User { content } => (&[], content),
-            Message::System { .. } => (&[], &[]),
+        let turn = match &**message {
+            Message::Assistant(turn) => Some(turn),
+            _ => None,
         };
-        let calls = calls.iter().filter_map(|item| match item {
-            AssistantContent::ToolCall(call) => Some(CommittedItem::ToolCall(call)),
-            _ => None,
-        });
-        calls.chain(results.iter().filter_map(|item| match item {
-            UserContent::ToolResult(result) => Some(CommittedItem::ToolResult(result)),
-            _ => None,
-        }))
+        turn.into_iter()
+            .flat_map(AssistantMessage::tool_calls)
+            .map(CommittedItem::ToolCall)
+            .chain(message.results().map(CommittedItem::ToolResult))
     })
 }
 

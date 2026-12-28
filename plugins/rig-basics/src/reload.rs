@@ -3,8 +3,8 @@
 //! turns on then. The build runs as a child process whose latest line of
 //! output is the progress; quitting during the build kills it.
 //!
-//! `/reload` typed while a turn runs is queued: the build starts once no
-//! turn runs, and `/reload cancel` or `/update cancel` drops it. A plugin
+//! `/reload` waits for running turns and detached calls before the build
+//! and again before restarting, and `/reload cancel` drops it. A plugin
 //! queues one with [`ReloadStatus::ask`], and views read progress from that
 //! resource. A turn started while the build runs delays the restart until it
 //! ends. A stop that reaches an idle agent no agent spawned (Esc in the
@@ -15,24 +15,25 @@
 //! that fails to start. A run nobody sits at (`--print`) waits for a reload
 //! too.
 //!
-//! `/update` reinstalls rig through the launcher's `rig update`, which says
-//! the command it runs and builds the agent with the new launcher, then
-//! restarts the same way; the launcher, whose own file was replaced, starts
-//! the new one on the same session.
+//! `/reload now` and `/update now` wait for nothing: see the `now` module.
 //!
-//! [`PluginsPlugin`](plugins::PluginsPlugin) adds `/plugins`, which turns plugins on and
-//! off in `settings.toml` and reloads.
+//! [`UpdatePlugin`](update::UpdatePlugin) adds `/update`, which reinstalls
+//! rig and restarts the same way. [`PluginsPlugin`](plugins::PluginsPlugin)
+//! adds `/plugins`, which turns plugins on and off in `settings.toml` and
+//! reloads.
 
 use rig_harness::harness_protocol;
 use rig_harness::prelude::*;
 
 mod hold;
+pub(crate) mod now;
 pub mod plugins;
 mod rebuild;
 #[cfg(feature = "tui")]
 mod status;
+pub mod update;
 
-/// `/reload` and `/update`, the rebuild in flight and the restart.
+/// `/reload`, with the rebuild in flight and the restart.
 #[derive(Default)]
 pub struct ReloadPlugin;
 
@@ -41,18 +42,21 @@ impl Plugin for ReloadPlugin {
         app.add_command(
             "reload",
             "Rebuild what changed and restart with the plugins settings.toml turns on once no \
-             turn runs; `/reload cancel` cancels",
-            reload,
-        )
-        .add_command(
-            "update",
-            "Reinstall rig with cargo (from crates.io, or the checkout it was installed from), \
-             build the agent with it and restart once no turn runs; `/update cancel` cancels",
-            update,
-        )
-        .init_resource::<ReloadStatus>()
-        .add_observer(on_cancel_reload)
-        .add_observer(cancel_on_interrupt);
+             turn or background call runs; `/reload now` waits for none, `/reload cancel` cancels",
+            (|In(args): In<CommandArgs>| (args, Rebuild::Build)).pipe(queue),
+        );
+        app.ensure_plugin(RebuildPlugin);
+    }
+}
+
+/// [`ReloadStatus`], the rebuild's process and the restart.
+struct RebuildPlugin;
+
+impl Plugin for RebuildPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<ReloadStatus>()
+            .add_observer(on_cancel_reload)
+            .add_observer(cancel_on_interrupt);
         if let Some(launcher) = harness_protocol::launcher()
             && !app.world().contains_resource::<LauncherFile>()
         {
@@ -61,6 +65,7 @@ impl Plugin for ReloadPlugin {
             app.insert_resource(LauncherFile::new(launcher.into(), started));
         }
         hold::add(app);
+        now::add(app);
         rebuild::add(app);
         #[cfg(feature = "tui")]
         status::add(app);
@@ -75,8 +80,8 @@ pub enum ReloadStatus {
     #[default]
     Idle,
     /// Asked for by `/reload`, `/update` or a plugin, for `agent`, whose
-    /// model is told when the build fails: the build starts once no turn
-    /// runs. `/reload cancel`, `/update cancel` or [`CancelReload`] drops
+    /// model is told when the build fails: the build waits for turns
+    /// and detached calls. `/reload cancel`, `/update cancel` or [`CancelReload`] drops
     /// it.
     Queued {
         /// The agent that asked.
@@ -86,9 +91,8 @@ pub enum ReloadStatus {
     },
     /// The build runs.
     Building {
-        /// The build's latest line: the launcher's `Resolving
-        /// dependencies…`, or cargo's own, such as `Compiling serde
-        /// v1.0.228`.
+        /// The build's latest line: the launcher's `Compiling the
+        /// agent…`, or cargo's own, such as `Compiling serde v1.0.228`.
         latest: Option<String>,
     },
     /// The build succeeded; the restart waits for every agent to be idle.
@@ -105,21 +109,37 @@ pub enum Rebuild {
     #[default]
     Build,
     /// `rig update`: rig reinstalled, then the agent built with it.
-    Update,
+    Update(Channel),
+}
+
+/// Which rig an update installs.
+#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[reflect(Clone, Debug, Default, PartialEq)]
+pub enum Channel {
+    /// Where rig came from: crates.io's latest release, or the checkout as
+    /// it is.
+    #[default]
+    Installed,
+    /// The repository's `main`.
+    Main,
+    /// The newest release, candidates among them.
+    Rc,
 }
 
 impl Rebuild {
-    /// The launcher's command for it.
+    /// The launcher's command for it, in words.
     fn command(self) -> &'static str {
         match self {
             Rebuild::Build => "build",
-            Rebuild::Update => "update",
+            Rebuild::Update(Channel::Installed) => "update",
+            Rebuild::Update(Channel::Main) => "update main",
+            Rebuild::Update(Channel::Rc) => "update rc",
         }
     }
 }
 
 impl ReloadStatus {
-    /// Queues a reload for `agent` that runs `rebuild` once no turn runs.
+    /// Queues a reload for `agent` that runs `rebuild` when work finishes.
     /// Refused without the launcher, or with a reload queued or running.
     pub fn ask(&mut self, agent: Entity, rebuild: Rebuild) -> Result<(), &'static str> {
         match self {
@@ -129,22 +149,15 @@ impl ReloadStatus {
             }
             ReloadStatus::Idle | ReloadStatus::Failed => Err(match rebuild {
                 Rebuild::Build => "/reload needs the rig launcher: start the agent with `rig`.",
-                Rebuild::Update => "/update needs the rig launcher: start the agent with `rig`.",
+                Rebuild::Update(_) => "/update needs the rig launcher: start the agent with `rig`.",
             }),
-            ReloadStatus::Queued {
-                rebuild: Rebuild::Build,
-                ..
-            } => {
-                Err("A reload is already queued for when no turn runs; /reload cancel cancels it.")
-            }
-            ReloadStatus::Queued {
-                rebuild: Rebuild::Update,
-                ..
-            } => {
-                Err("An update is already queued for when no turn runs; /update cancel cancels it.")
-            }
-            ReloadStatus::Building { .. } | ReloadStatus::Ready => {
-                Err("A rebuild is already running; Esc cancels it.")
+            ReloadStatus::Queued { rebuild, .. } => Err(match rebuild {
+                Rebuild::Build => "A reload is already queued; /reload cancel cancels it.",
+                Rebuild::Update(_) => "An update is already queued; /update cancel cancels it.",
+            }),
+            ReloadStatus::Building { .. } => Err("A rebuild is already running; Esc cancels it."),
+            ReloadStatus::Ready => {
+                Err("The rebuild already succeeded; restarting when work finishes.")
             }
         }
     }
@@ -176,32 +189,27 @@ impl LauncherFile {
 #[reflect(Event, Clone, Debug, Default)]
 pub struct CancelReload;
 
-fn reload(
-    In(args): In<CommandArgs>,
-    turns: Query<(), With<TurnOf>>,
-    status: ResMut<ReloadStatus>,
-    commands: Commands,
-    notices: MessageWriter<Notice>,
-) {
-    queue(args, Rebuild::Build, turns, status, commands, notices);
+// A detached call outlives its turn, but exit still cancels it. Use the
+// same boundary when queuing, starting the build and committing the restart.
+#[derive(bevy_ecs::system::SystemParam)]
+struct LiveWork<'w, 's> {
+    turns: Query<'w, 's, (), With<TurnOf>>,
+    background: rig_ecs::turn::BackgroundWork<'w, 's>,
 }
 
-fn update(
-    In(args): In<CommandArgs>,
-    turns: Query<(), With<TurnOf>>,
-    status: ResMut<ReloadStatus>,
-    commands: Commands,
-    notices: MessageWriter<Notice>,
-) {
-    queue(args, Rebuild::Update, turns, status, commands, notices);
+impl LiveWork<'_, '_> {
+    fn is_empty(&self) -> bool {
+        self.turns.is_empty() && self.background.is_empty()
+    }
 }
 
-/// Queues `rebuild` for `/reload` or `/update`, or cancels on `cancel`.
+/// Queues `rebuild` for `/reload` or `/update`, or cancels on `cancel`. On
+/// `now` it waits for no work, and neither does one asked for before.
 fn queue(
-    args: CommandArgs,
-    rebuild: Rebuild,
-    turns: Query<(), With<TurnOf>>,
-    mut status: ResMut<ReloadStatus>,
+    In((args, rebuild)): In<(CommandArgs, Rebuild)>,
+    work: LiveWork,
+    (mut status, mut now): (ResMut<ReloadStatus>, ResMut<now::Now>),
+    wake: Res<Wake>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -209,19 +217,40 @@ fn queue(
         commands.trigger(CancelReload);
         return;
     }
+    let at_once = args.args == "now";
+    if !at_once && !args.args.is_empty() {
+        let why = format!(
+            "There is no `{}` here: say `now`, `cancel` or nothing.",
+            args.args
+        );
+        notices.write(Notice::error(args.agent, why));
+        return;
+    }
+    if at_once && !matches!(*status, ReloadStatus::Idle | ReloadStatus::Failed) {
+        now.0 = true;
+        wake.wake();
+        let notice = "Restarting once the build is ready, whatever still runs.";
+        notices.write(Notice::info(None, notice));
+        return;
+    }
     let asked = status.ask(args.agent, rebuild);
+    now.0 = at_once && asked.is_ok();
     if asked.is_ok() {
         hold::keep_run(&mut commands);
     }
     let notice = match (asked, rebuild) {
         // The build starts this frame, with its own notice.
-        (Ok(()), _) if turns.is_empty() => return,
+        (Ok(()), _) if work.is_empty() => return,
+        (Ok(()), _) if at_once => {
+            "Building beside the running work, then restarting at once: every agent carries on after \
+             it, and a tool that still runs then is cut off. /reload cancel cancels it."
+        }
         (Ok(()), Rebuild::Build) => {
-            "A turn is running: the agent rebuilds and restarts once no turn runs. \
+            "Work is running: the agent rebuilds and restarts once turns and background calls finish. \
              /reload cancel cancels it."
         }
-        (Ok(()), Rebuild::Update) => {
-            "A turn is running: rig updates and restarts once no turn runs. \
+        (Ok(()), Rebuild::Update(_)) => {
+            "Work is running: rig updates and restarts once turns and background calls finish. \
              /update cancel cancels it."
         }
         (Err(why), _) => why,
@@ -254,14 +283,10 @@ fn on_cancel_reload(
     mut notices: MessageWriter<Notice>,
 ) {
     let notice = match *status {
-        ReloadStatus::Queued {
-            rebuild: Rebuild::Build,
-            ..
-        } => "Queued reload cancelled.",
-        ReloadStatus::Queued {
-            rebuild: Rebuild::Update,
-            ..
-        } => "Queued update cancelled.",
+        ReloadStatus::Queued { rebuild, .. } => match rebuild {
+            Rebuild::Build => "Queued reload cancelled.",
+            Rebuild::Update(_) => "Queued update cancelled.",
+        },
         ReloadStatus::Building { .. } => {
             *status = ReloadStatus::Idle;
             rebuild::cancel(&mut commands);

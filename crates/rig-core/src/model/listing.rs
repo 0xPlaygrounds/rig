@@ -7,7 +7,7 @@
 //! assert_eq!(models.len(), 1);
 //! ```
 
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault::Malformed};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -56,15 +56,8 @@ impl ModelInfo {
     /// Creates a model with an ID and display name; other metadata is absent.
     pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
-            id: id.into(),
             name: Some(name.into()),
-            description: None,
-            r#type: None,
-            created_at: None,
-            owned_by: None,
-            context_length: None,
-            max_output_tokens: None,
-            supports_tool_calls: None,
+            ..Self::from_id(id)
         }
     }
 
@@ -100,12 +93,16 @@ impl fmt::Display for ModelInfo {
 pub struct ModelList {
     /// Model entries in returned order.
     pub data: Vec<ModelInfo>,
+    /// Next page cursor when this list is one page of a listing; `None` on
+    /// the last page and on aggregated listings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<String>,
 }
 
 impl ModelList {
     /// Wraps model entries without sorting or deduplicating them.
     pub fn new(data: Vec<ModelInfo>) -> Self {
-        Self { data }
+        Self { data, next: None }
     }
 
     /// Returns whether the list has no entries.
@@ -159,19 +156,6 @@ fn format_response_body_preview(body: &[u8]) -> String {
     preview
 }
 
-fn format_response_context(
-    provider: &str,
-    path: &str,
-    details: impl fmt::Display,
-    body: &[u8],
-) -> String {
-    format!(
-        "provider={provider}\npath={path}\n{details}\nbody_bytes={}\nresponse_body_preview:\n{}",
-        body.len(),
-        format_response_body_preview(body)
-    )
-}
-
 /// A listing page that did not parse, with the request context and a bounded
 /// preview of the body.
 pub(crate) fn parse_error(
@@ -180,29 +164,29 @@ pub(crate) fn parse_error(
     details: impl fmt::Display,
     body: &[u8],
 ) -> ProviderError {
-    ProviderError::Response(format_response_context(provider, path, details, body))
+    Malformed.because(format!(
+        "provider={provider}\npath={path}\n{details}\nbody_bytes={}\nresponse_body_preview:\n{}",
+        body.len(),
+        format_response_body_preview(body)
+    ))
 }
 
 /// Adds the provider and request path to a failed listing: a preserved reply
-/// records them as its route, and a decode failure names them in its message.
+/// records them as its route, and a decode failure causes one that names them.
 pub(crate) fn with_route(error: ProviderError, provider: &str, path: &str) -> ProviderError {
     match error {
         ProviderError::ProviderResponse(mut response) => {
-            response.route = Some(format!("provider={provider} path={path}"));
+            response.route = Some(format!("provider={provider} path={path}").into_boxed_str());
             ProviderError::ProviderResponse(response)
         }
-        ProviderError::Json(error) => parse_error(
-            provider,
-            path,
-            format_args!("parse_error"),
-            error.to_string().as_bytes(),
-        ),
-        ProviderError::Response(message) => parse_error(
-            provider,
-            path,
-            format_args!("parse_error"),
-            message.as_bytes(),
-        ),
+        ProviderError::Json(_) | ProviderError::Response(_) => {
+            let fault = match &error {
+                ProviderError::Response(error) => error.fault,
+                _ => Malformed,
+            };
+            let detail = format!("provider={provider}\npath={path}\nparse_error");
+            fault.found(detail, error).into()
+        }
         other => other,
     }
 }

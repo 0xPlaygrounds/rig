@@ -20,18 +20,20 @@ rig-harness = { path = "../../crates/rig-harness" }
 # The crates of the plugins on by default.
 rig-basics = { path = "../../plugins/rig-basics" }
 rig-tui = { path = "../../plugins/rig-tui" }
-rig-traffic = { path = "../../plugins/rig-traffic" }
+rig-plugins = { path = "../../plugins/rig-plugins", features = ["traffic"] }
 
 [dev-dependencies]
+rig-tui = { path = "../../plugins/rig-tui", features = ["window"] }
 rig-core = { workspace = true, features = ["test-utils"] }
 rig-ecs = { path = "../../crates/rig-ecs" }
 rig-harness-test-support = { path = "../rig-harness-test-support" }
-# The optional plugins added on top of the defaults in `tests/removal.rs`.
-rig-inspect = { path = "../../plugins/rig-inspect" }
-rig-fold = { path = "../../plugins/rig-fold" }
-rig-claude-cloak = { path = "../../plugins/rig-claude-cloak" }
-rig-mcp-client = { path = "../../plugins/rig-mcp-client" }
-rig-acp = { path = "../../plugins/rig-acp" }
+# The optional plugins added on top of the defaults in `tests/removal.rs`;
+# rig-db-sessions builds the SQL stores, which this test run leaves out.
+rig-plugins = { path = "../../plugins/rig-plugins", features = ["fold", "inspect", "watch"] }
+rig-bridge = { path = "../../plugins/rig-bridge" }
+rig-computer-use = { path = "../../plugins/rig-computer-use" }
+rig-mcp-client = { path = "../../plugins/rig-mcp-client", features = ["acp"] }
+rig-linear = { path = "../../plugins/rig-linear", features = ["devlog", "linear"] }
 serde_json = { workspace = true }
 # Named by the derives of the plugin `rig plugin new` writes.
 bevy_reflect = { workspace = true }

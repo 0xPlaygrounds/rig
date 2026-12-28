@@ -10,7 +10,7 @@ use crate::completion::CompletionRequest;
 use crate::operation::Completion;
 use crate::providers::anthropic::wire::AnthropicConfig;
 use crate::providers::cohere::wire::CohereConfig;
-use crate::providers::gemini::GeminiConfig;
+use crate::providers::gemini::{GeminiConfig, completion::GenerateContent};
 use crate::providers::openai::wire::OpenAIConfig;
 use crate::wire::{Mode, Wire};
 
@@ -68,7 +68,7 @@ fn a_reloaded_wire_sends_no_credential_sentinel() {
         "sk-header-key",
     );
     sends_no_sentinel(
-        &GeminiConfig::new("AIzaSyQUERY-KEY").completion("gemini-2.5-flash"),
+        &GenerateContent::new(GeminiConfig::new("AIzaSyQUERY-KEY"), "gemini-2.5-flash"),
         "AIzaSyQUERY-KEY",
     );
     sends_no_sentinel(
@@ -168,7 +168,7 @@ where
 #[test]
 fn auth_context_debug_redacts_retained_credential() {
     let key = "synthetic-context-token";
-    let context = crate::providers::internal::auth::AuthContext {
+    let context = crate::providers::auth::AuthContext {
         api_key: key.into(),
         account_id: Some("synthetic-account".into()),
         api_base: Some("https://copilot.example.invalid".into()),
@@ -183,8 +183,7 @@ fn auth_context_debug_redacts_retained_credential() {
 #[test]
 fn gemini_encoded_debug_redacts_key_without_removing_authentication() -> anyhow::Result<()> {
     let key = "synthetic-gemini-header-key";
-    let encoded = GeminiConfig::new(key)
-        .completion("gemini-2.5-flash")
+    let encoded = GenerateContent::new(GeminiConfig::new(key), "gemini-2.5-flash")
         .encode(probe_request(), Mode::Unary)?;
     anyhow::ensure!(
         encoded

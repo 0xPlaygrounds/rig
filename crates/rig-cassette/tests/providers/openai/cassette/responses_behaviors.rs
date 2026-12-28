@@ -12,7 +12,7 @@ use rig::message::AssistantContent;
 use rig::providers::openai;
 use rig_test_support::cassette_models::MapWire;
 
-use rig::providers::openai::extension::OpenAiExt;
+use rig::providers::openai::extension;
 
 use super::super::support::{stateless, with_openai_cassette};
 use rig::completion::CompletionRequest;
@@ -43,12 +43,11 @@ async fn incomplete_response_surfaces_partial_output() {
                 reply["status"], "incomplete",
                 "hitting max_output_tokens should mark the response incomplete"
             );
-            let extras = response
-                .extras::<OpenAiExt>()
-                .expect("the reply is OpenAI's")
-                .expect("the reply holds the extras");
+            let incomplete_reason = response
+                .extra(extension::reply::INCOMPLETE_REASON)
+                .expect("the reply holds the field");
             assert_eq!(
-                extras.incomplete_reason.as_deref(),
+                incomplete_reason.as_deref(),
                 Some("max_output_tokens"),
                 "incomplete_details should carry the truncation reason"
             );

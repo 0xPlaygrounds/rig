@@ -16,7 +16,7 @@ async fn tool_call_roundtrip() {
             .preamble(TOOLS_PREAMBLE)
             .tool(IntegerAdder)
             .tool(IntegerSubtract)
-            .default_max_turns(2)
+            .max_turns(2)
             .build();
 
         let response = agent
@@ -52,6 +52,8 @@ async fn required_tool_choice_is_accepted() {
                         "required": ["x", "y"]
                     }),
                     annotations: Default::default(),
+                    strict: None,
+                    provenance: None,
                 })
                 .tool_choice(ToolChoice::Required);
 

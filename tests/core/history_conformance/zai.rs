@@ -3,36 +3,16 @@
 //! no images.
 
 use rig_core::providers::openai::wire::ZAI;
-use serde_json::{Value, json};
 
-use super::chat::{ChatHistory, call, call_deltas};
-
-fn rich() -> Value {
-    json!({
-        "role": "assistant",
-        "content": "looking it up",
-        "reasoning_content": "plan the lookup",
-        "tool_calls": [call()],
-    })
-}
-
-fn rich_deltas() -> Vec<Value> {
-    let mut deltas = vec![
-        json!({"role": "assistant", "reasoning_content": "plan "}),
-        json!({"reasoning_content": "the lookup"}),
-        json!({"content": "looking it up"}),
-    ];
-    deltas.extend(call_deltas());
-    deltas
-}
+use super::chat::{self, ChatHistory};
 
 pub const FIXTURE: ChatHistory = ChatHistory {
     dialect: &ZAI,
     model: rig_core::providers::zai::GLM_4_5V,
     other_model: rig_core::providers::zai::GLM_4_6,
     text_only_model: Some(rig_core::providers::zai::GLM_4_6),
-    rich,
-    rich_deltas,
+    rich: chat::reasoning_call,
+    rich_deltas: chat::reasoning_call_deltas,
     interleaved: None,
     has_items: true,
 };

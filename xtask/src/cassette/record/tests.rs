@@ -140,6 +140,37 @@ fn a_failed_run_restores_the_snapshot_taken_just_before_it() {
 }
 
 #[test]
+fn a_link_fixture_a_run_names_is_replayed_though_the_run_left_it_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("xtask-link-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("openai")).expect("dir");
+    // The key is found as the cassette reader finds it, quoted or not, in any document.
+    let link = "when: {}\nthen:\n  status: 200\n---\nwhen: {}\nthen:\n  \"link\":\n    v: 1\n";
+    std::fs::write(dir.join("openai/socket.yaml"), link).expect("fixture");
+    let plain = "when: {}\nthen:\n  body: '  link:'\n";
+    std::fs::write(dir.join("openai/plain.yaml"), plain).expect("fixture");
+    std::fs::write(dir.join("openai/torn.yaml"), "when: [\n").expect("fixture");
+    let named = |name: &str| vec![format!("openai/{name}.yaml")];
+    let (socket, plain) = (named("socket"), named("plain"));
+    assert_eq!(
+        touched(&dir, "openai", &[], &socket),
+        (socket.clone(), Ok(true))
+    );
+    assert_eq!(
+        touched(&dir, "openai", &[], &plain),
+        (plain.clone(), Ok(false))
+    );
+    let changed = [PathBuf::from("socket.yaml")];
+    let both = vec![socket[0].clone(), plain[0].clone()];
+    assert_eq!(touched(&dir, "openai", &changed, &plain), (both, Ok(true)));
+    // A fixture that is not there holds none, and one that cannot be read fails the attempt.
+    let absent = touched(&dir, "openai", &[], &named("absent"));
+    assert_eq!(absent.1, Ok(false));
+    assert!(touched(&dir, "openai", &[], &named("torn")).1.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_run_that_ran_no_test_is_not_a_recording() {
     assert!(ran_nothing(
         "    Starting 0 tests across 1 binary (5000 skipped)"
@@ -150,6 +181,21 @@ fn a_run_that_ran_no_test_is_not_a_recording() {
     assert!(!ran_nothing(
         "     Summary [   3.2s] 1 test run: 1 passed, 5000 skipped"
     ));
+}
+
+#[test]
+fn only_a_missing_ledger_reads_as_empty() {
+    let dir = std::env::temp_dir().join(format!("xtask-ledger-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let ledger = dir.join("recordings.tsv");
+    assert_eq!(read_ledger(&ledger), Ok(String::new()));
+    std::fs::write(&ledger, [0xff, 0xfe]).unwrap();
+    assert!(
+        read_ledger(&ledger).is_err(),
+        "an unreadable ledger restarts no count"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

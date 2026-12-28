@@ -34,28 +34,20 @@ pub(crate) struct CrateRefs {
     /// First path segments under which `<root>::tool::ToolContext` names the
     /// dispatch context in the expanding crate: `rig-core` (which owns it),
     /// and `rig-agent` / the `rig` facade (which re-export it).
-    context_roots: Vec<String>,
+    context_roots: [Option<String>; 3],
 }
 
 impl CrateRefs {
     pub(crate) fn resolve() -> Self {
-        let core_dep = root_name("rig-core");
-        let facade_dep = root_name("rig");
-        let agent_dep = root_name("rig-agent");
-
-        let core = match (&core_dep, facade_dep.as_ref().or(agent_dep.as_ref())) {
-            (Some(core), _) => root_tokens(core),
-            (None, Some(runtime)) => {
+        let context_roots = ["rig-core", "rig", "rig-agent"].map(root_name);
+        let core = match &context_roots {
+            [Some(core), _, _] => root_tokens(core),
+            [None, Some(runtime), _] | [None, None, Some(runtime)] => {
                 let root = root_tokens(runtime);
                 quote!(#root::__core)
             }
-            (None, None) => quote!(::rig_core),
+            [None, None, None] => quote!(::rig_core),
         };
-
-        let context_roots = [core_dep, agent_dep, facade_dep]
-            .into_iter()
-            .flatten()
-            .collect();
 
         Self {
             core,
@@ -65,15 +57,14 @@ impl CrateRefs {
 
     /// Recognizes qualified context paths using resolved dependency names,
     /// including Cargo renames and `crate` self-references.
-    pub(crate) fn is_context_path(&self, segments: &[String]) -> bool {
-        match segments {
-            [root, tool, context] => {
-                self.context_roots.iter().any(|known| known == root)
-                    && tool == "tool"
-                    && context == "ToolContext"
-            }
-            _ => false,
-        }
+    pub(crate) fn is_context_path(&self, path: &syn::Path) -> bool {
+        let mut parts = path.segments.iter().map(|segment| &segment.ident);
+        matches!(
+            (parts.next(), parts.next(), parts.next(), parts.next()),
+            (Some(root), Some(tool), Some(context), None)
+                if tool == "tool" && context == "ToolContext"
+                    && self.context_roots.iter().flatten().any(|known| root == known.as_str())
+        )
     }
 }
 

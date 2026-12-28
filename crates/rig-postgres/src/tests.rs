@@ -28,7 +28,7 @@ fn every_parameterised_operator_uses_dollar_placeholders() {
 /// no filter at all.
 fn rendered_where(
     distance: PgVectorDistanceFunction,
-    req: &VectorSearchRequest<PgSearchFilter>,
+    req: VectorSearchRequest<PgSearchFilter>,
 ) -> (Option<String>, Vec<serde_json::Value>) {
     let (sql, params) = render_search_query(&distance, "documents", false, req);
     let clause = sql
@@ -42,34 +42,27 @@ fn rendered_where(
 }
 
 fn request() -> VectorSearchRequest<PgSearchFilter> {
-    VectorSearchRequest::builder().query("q").samples(5).build()
+    VectorSearchRequest::new("q", 5)
 }
 
 fn thresholded(
     threshold: f64,
     filter: Option<PgSearchFilter>,
 ) -> VectorSearchRequest<PgSearchFilter> {
-    let builder = VectorSearchRequest::builder()
-        .query("q")
-        .samples(5)
-        .threshold(threshold);
+    let request = VectorSearchRequest::new("q", 5).with_threshold(threshold);
     match filter {
-        Some(filter) => builder.filter(filter).build(),
-        None => builder.build(),
+        Some(filter) => request.with_filter(filter),
+        None => request,
     }
 }
 
 fn filtered(filter: PgSearchFilter) -> VectorSearchRequest<PgSearchFilter> {
-    VectorSearchRequest::builder()
-        .query("q")
-        .samples(5)
-        .filter(filter)
-        .build()
+    VectorSearchRequest::new("q", 5).with_filter(filter)
 }
 
 #[test]
 fn no_filter_renders_no_where_clause() {
-    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, &request());
+    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, request());
     assert_eq!(clause, None);
     assert!(params.is_empty());
 }
@@ -78,7 +71,7 @@ fn no_filter_renders_no_where_clause() {
 #[test]
 fn single_condition_filter_renders_where_with_separator() {
     let req = filtered(PgSearchFilter::gte("price", json!(5)));
-    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, &req);
+    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, req);
     assert_eq!(clause.as_deref(), Some("WHERE (price >= $3)"));
     assert_eq!(params, vec![json!(5)]);
 }
@@ -88,7 +81,7 @@ fn single_condition_filter_renders_where_with_separator() {
 #[test]
 fn member_filter_renders_sql_in() {
     let req = filtered(PgSearchFilter::member("id", vec![json!(1), json!(2)]));
-    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, &req);
+    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, req);
     assert_eq!(clause.as_deref(), Some("WHERE (id IN ($3, $4))"));
     assert_eq!(params, vec![json!(1), json!(2)]);
 }
@@ -128,7 +121,7 @@ fn threshold_renders_minimum_similarity_per_distance_function() {
     ];
     for (distance, expected) in cases {
         let req = thresholded(0.8, None);
-        let (clause, params) = rendered_where(distance, &req);
+        let (clause, params) = rendered_where(distance, req);
         assert_eq!(clause.as_deref(), Some(expected));
         assert_eq!(params, vec![json!(0.8)]);
     }
@@ -142,7 +135,7 @@ fn threshold_and_compound_filter_number_parameters_in_bind_order() {
     let filter = PgSearchFilter::eq("kind", json!("fruit"))
         .and(PgSearchFilter::member("id", vec![json!(1), json!(2)]));
     let req = thresholded(0.5, Some(filter));
-    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, &req);
+    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, req);
     assert_eq!(
         clause.as_deref(),
         Some("WHERE (1 - (embedding <=> $1) >= $3) AND ((kind = $4) AND (id IN ($5, $6)))")
@@ -154,7 +147,7 @@ fn threshold_and_compound_filter_number_parameters_in_bind_order() {
 /// limit as `$2`, so callers without a threshold see unchanged results.
 #[test]
 fn outer_query_orders_by_distance_and_limits_on_second_parameter() {
-    let (sql, _) = render_search_query(&PgVectorDistanceFunction::L2, "docs", true, &request());
+    let (sql, _) = render_search_query(&PgVectorDistanceFunction::L2, "docs", true, request());
     let compact: String = sql.split_whitespace().collect::<Vec<_>>().join(" ");
     assert!(compact.contains("SELECT id, document, distance FROM ("));
     assert!(compact.contains("embedding <-> $1 as distance FROM docs ORDER BY id, distance"));
@@ -169,7 +162,7 @@ fn dollar_in_spliced_key_is_not_renumbered() {
         .and(PgSearchFilter::is_null("col$1"))
         .and(PgSearchFilter::eq("kind", json!("fruit")));
     let req = thresholded(0.5, Some(filter));
-    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, &req);
+    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, req);
     assert_eq!(
         clause.as_deref(),
         Some(
@@ -187,7 +180,7 @@ fn dollar_in_like_pattern_is_bound_not_renumbered() {
     let filter = PgSearchFilter::like("document->>'$name'", "%$%")
         .and(PgSearchFilter::eq("kind", json!("fruit")));
     let req = thresholded(0.5, Some(filter));
-    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, &req);
+    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, req);
     assert_eq!(
         clause.as_deref(),
         Some(
@@ -204,7 +197,7 @@ fn like_and_similar_to_bind_runtime_patterns() {
     let prefix = String::from("app");
     let filter = PgSearchFilter::like("name", format!("{prefix}%"))
         .or(PgSearchFilter::similar_to("name", "(pear|plum)"));
-    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, &filtered(filter));
+    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, filtered(filter));
     assert_eq!(
         clause.as_deref(),
         Some("WHERE ((name like $3) OR (name similar to $4))")
@@ -218,7 +211,7 @@ fn like_and_similar_to_bind_runtime_patterns() {
 fn between_binds_its_bounds() {
     let filter = PgSearchFilter::between("price", 5..=10)
         .and(PgSearchFilter::between("score", 0.5..=f64::NAN));
-    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, &filtered(filter));
+    let (clause, params) = rendered_where(PgVectorDistanceFunction::Cosine, filtered(filter));
     assert_eq!(
         clause.as_deref(),
         Some("WHERE ((price between $3 and $4) AND (score between $5 and $6))")

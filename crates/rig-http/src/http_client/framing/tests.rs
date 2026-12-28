@@ -205,6 +205,44 @@ fn a_retry_beyond_u64_saturates() {
 }
 
 #[test]
+fn recording_blocks_agree_with_one_chunk_recording() {
+    for text in [
+        "",
+        "\u{feff}",
+        "\u{feff}: note\r\ndata\ndata: é\r\n\r\n\rretry: 5\n",
+        "id: x\0\rid\r\nevent:  test\nunknown: é\r\ndata: tail",
+        "id: 7\n\ndata: first\r\rdata: tail\n",
+    ] {
+        let mut framer = SseFramer::new();
+        let mut expected = framer.push_recording(text.as_bytes());
+        let tail = framer.finish_recording();
+        expected.lines.extend(tail.lines);
+        expected.events.extend(tail.events);
+        let mut actual = super::SseBatch::default();
+        SseFramer::visit_recording(text, |lines, event| {
+            actual.lines.extend_from_slice(lines);
+            if let Some(event) = event {
+                let end = lines.last().map_or(0, |line| line.span.end);
+                actual.events.push((event.clone(), end));
+            }
+        });
+        assert_eq!(actual.lines, expected.lines);
+        assert_eq!(actual.events, expected.events);
+    }
+}
+
+#[test]
+fn blank_recording_blocks_do_not_accumulate_lines() {
+    let mut count = 0;
+    SseFramer::visit_recording(&"\n".repeat(4096), |lines, event| {
+        assert_eq!(lines.len(), 1);
+        assert!(event.is_none());
+        count += 1;
+    });
+    assert_eq!(count, 4096);
+}
+
+#[test]
 fn recording_ranges_and_tail_use_the_normal_grammar_at_every_chunk_boundary() {
     let body = "\u{feff}id: 7\rdata: one\r\rdata: two\r\n\r\nevent: last\ndata: tail";
     for split in 0..=body.len() {
@@ -222,16 +260,16 @@ fn recording_ranges_and_tail_use_the_normal_grammar_at_every_chunk_boundary() {
         lines.extend(batch.lines);
         let payloads: Vec<_> = events
             .iter()
-            .map(|frame| (frame.event.data.as_str(), frame.event.id.as_str()))
+            .map(|(event, _)| (event.data.as_str(), event.id.as_str()))
             .collect();
         assert_eq!(
             payloads,
             [("one", "7"), ("two", "7"), ("tail", "7")],
             "split {split}"
         );
-        assert_eq!(events.last().map(|frame| frame.end), Some(body.len()));
+        assert_eq!(events.last().map(|(_, end)| *end), Some(body.len()));
         assert_eq!(
-            events.last().map(|frame| frame.event.event.as_ref()),
+            events.last().map(|(event, _)| event.event.as_ref()),
             Some("last")
         );
         assert_eq!(lines.first().map(|line| line.content.clone()), Some(3..8));
@@ -314,6 +352,28 @@ fn an_ndjson_line_past_the_limit_is_refused_and_reading_goes_on() {
     }
     let lines: Vec<_> = framer.push(b"k\nnext\n").collect();
     assert_eq!(lines, [Ok(b"next".to_vec())]);
+}
+
+#[test]
+fn ndjson_split_lines_keep_their_limits_and_the_next_line() {
+    let input = b"abcd\r\nab\rxy\n\r\nz\nq\r";
+    for split in 0..=input.len() {
+        let mut framer = NdjsonFramer::with_limit(4);
+        let (first, last) = input.split_at(split);
+        let mut lines: Vec<_> = framer.push(first).collect();
+        lines.extend(framer.push(last));
+        assert_eq!(
+            lines,
+            [
+                Ok(b"abcd".to_vec()),
+                Err(TooLarge { limit: 4, asked: 5 }),
+                Ok(b"z".to_vec())
+            ],
+            "split at {split}"
+        );
+        assert_eq!(framer.pending(), 2);
+        assert_eq!(framer.finish(), Some(b"q".to_vec()));
+    }
 }
 
 /// A line of exactly the limit passes with a CRLF end, its CR in a chunk of
@@ -411,4 +471,115 @@ fn a_recording_keeps_every_event_whatever_its_ids_copy() {
     let mut events = framer.push_recording(body.as_bytes()).events;
     events.extend(framer.finish_recording().events);
     assert_eq!(events.len(), 10);
+}
+
+/// A framer that once parsed a recording still refuses, on a later `push`, an
+/// event whose copy of the last id takes it past the limit, before yielding it,
+/// as a framer that never recorded does.
+#[test]
+fn a_push_after_a_recording_keeps_the_limit() {
+    let body = format!("id: {}\ndata: x\n\n", "i".repeat(20));
+    let yields = |framer: &mut SseFramer| -> Vec<Result<String, usize>> {
+        framer
+            .push(body.as_bytes())
+            .map(|event| {
+                event
+                    .map(|event| event.data)
+                    .map_err(|refused| refused.asked)
+            })
+            .collect()
+    };
+    let fresh = yields(&mut SseFramer::with_limit(30));
+    let mut recorded = SseFramer::with_limit(30);
+    recorded.push_recording(b"");
+    assert_eq!(yields(&mut recorded), fresh);
+
+    let mut finished = SseFramer::with_limit(30);
+    finished.finish_recording();
+    assert_eq!(yields(&mut finished), fresh);
+}
+
+/// A recording may leave an id or event type larger than the live limit; a
+/// later `push` still refuses once and yields nothing after.
+#[test]
+fn a_push_after_an_over_limit_recording_refuses_once() {
+    for field in ["id", "event"] {
+        let mut framer = SseFramer::with_limit(30);
+        let line = format!("{field}: {}\n", "x".repeat(40));
+        framer.push_recording(line.as_bytes());
+        let events: Vec<_> = framer.push(b"\n").collect();
+        assert_eq!(
+            events,
+            [Err(TooLarge {
+                limit: 30,
+                asked: 40,
+            })],
+            "field {field}"
+        );
+        assert_eq!(framer.push(b"data: after\n\n").count(), 0, "field {field}");
+    }
+}
+
+/// A refused framer stays refused for recording methods too: neither
+/// `push_recording` nor `finish_recording` yields events or lines afterward.
+#[test]
+fn a_refused_sse_framer_records_nothing_more() {
+    let mut framer = SseFramer::with_limit(1);
+    let events: Vec<_> = framer.push(b"xx").collect();
+    assert_eq!(events, [Err(TooLarge { limit: 1, asked: 2 })]);
+
+    let recorded = framer.push_recording(b"data: x\n\ndata: tail");
+    assert!(recorded.events.is_empty());
+    assert!(recorded.lines.is_empty());
+
+    let finished = framer.finish_recording();
+    assert!(finished.events.is_empty());
+    assert!(finished.lines.is_empty());
+}
+
+#[test]
+fn sse_and_ndjson_fast_path_handle_split_utf8_and_crlf_boundaries() {
+    let mut sse = SseFramer::new();
+    let payload = "data: café 🚀\r\n\r\ndata: second\r\n\r\n".as_bytes();
+    let mut all = Vec::new();
+    for chunk in payload.chunks(7) {
+        all.extend(sse.push(chunk).flatten().map(|event| event.data));
+    }
+    assert_eq!(all, vec!["café 🚀", "second"]);
+
+    let mut ndjson = NdjsonFramer::new();
+    let lines_payload = b"{\"a\":1}\r\n{\"b\":2}\n{\"c\":3}\r\n{\"d\":4}";
+    let mut lines = Vec::new();
+    for chunk in lines_payload.chunks(5) {
+        lines.extend(ndjson.push(chunk).flatten());
+    }
+    if let Some(tail) = ndjson.finish() {
+        lines.push(tail);
+    }
+    assert_eq!(
+        lines,
+        vec![
+            b"{\"a\":1}".to_vec(),
+            b"{\"b\":2}".to_vec(),
+            b"{\"c\":3}".to_vec(),
+            b"{\"d\":4}".to_vec(),
+        ]
+    );
+}
+
+#[test]
+fn framing_chunks_yields_raw_binary_chunks_and_enforces_limit() {
+    let Some(mut lines) = Framing::Chunks.framer_with_limit(4) else {
+        panic!("Chunks framing must construct a streaming framer");
+    };
+    let first: Vec<_> = lines.push(b"\xff\x00\x01").collect();
+    assert_eq!(first, vec![Ok(WireFrame::Bytes(b"\xff\x00\x01".to_vec()))]);
+
+    let empty: Vec<_> = lines.push(b"").collect();
+    assert!(empty.is_empty());
+
+    let too_big: Vec<_> = lines.push(b"\x02\x03\x04\x05\x06").collect();
+    assert_eq!(too_big, vec![Err(TooLarge { limit: 4, asked: 5 })]);
+
+    assert!(lines.finish().is_none());
 }

@@ -25,13 +25,13 @@
 /// Device login, session-token exchange, refresh, and the token store that keeps them.
 ///
 /// ```no_run
-/// use rig_core::providers::copilot::auth::{AuthSource, Authenticator, DeviceCodeHandler, MemoryTokenStore};
+/// use rig_core::providers::auth::{DeviceCodeHandler, MemoryTokenStore};
+/// use rig_core::providers::copilot::auth::{AuthSource, Authenticator};
 ///
 /// let auth = Authenticator::new(AuthSource::OAuth, MemoryTokenStore::default(), DeviceCodeHandler::default(), true);
 /// ```
 pub mod auth;
 pub mod extension;
-pub mod model_listing;
 pub mod wire;
 
 pub use wire::DIALECT;
@@ -64,18 +64,12 @@ pub const GPT_4_1_NANO: &str = "gpt-4.1-nano";
 pub const GPT_5_3_CODEX: &str = "gpt-5.3-codex";
 /// `gpt-5.1-codex`
 pub const GPT_5_1_CODEX: &str = "gpt-5.1-codex";
-/// `gpt-5.5`
-pub const GPT_5_5: &str = "gpt-5.5";
-/// `gpt-5.4`
-pub const GPT_5_4: &str = "gpt-5.4";
 /// `claude-sonnet-4` completion model (Anthropic, via Copilot)
 pub const CLAUDE_SONNET_4: &str = "claude-sonnet-4";
 /// `claude-sonnet-4.6`
 pub const CLAUDE_SONNET_4_6: &str = "claude-sonnet-4.6";
 /// `claude-opus-4.6`
 pub const CLAUDE_OPUS_4_6: &str = "claude-opus-4.6";
-/// `claude-opus-4.7`
-pub const CLAUDE_OPUS_4_7: &str = "claude-opus-4.7";
 /// `claude-3.5-sonnet` completion model (Anthropic, via Copilot)
 pub const CLAUDE_3_5_SONNET: &str = "claude-3.5-sonnet";
 /// `gemini-3-flash-preview` completion model (Google, via Copilot)
@@ -110,7 +104,7 @@ pub(crate) fn default_headers(
         ("user-agent", USER_AGENT.to_string()),
         ("openai-intent", "conversation-panel".to_string()),
         ("x-github-api-version", API_VERSION.to_string()),
-        ("x-request-id", crate::id::generate()),
+        ("x-request-id", super::internal::session_id(None)),
         (
             "x-vscode-user-agent-library-version",
             "electron-fetch".to_string(),

@@ -19,7 +19,7 @@ use rig_core::completion::Message;
 use rig_core::conversation::pairing::safe_start;
 use rig_core::wasm_compat::{WasmCompatSend, WasmCompatSync};
 
-use crate::{HeuristicTokenCounter, TokenCounter};
+use crate::message_estimate;
 
 /// Where the newest messages a request sends start.
 pub trait Recent: WasmCompatSend + WasmCompatSync {
@@ -38,8 +38,8 @@ impl Recent for LastMessages {
     }
 }
 
-/// The newest messages within `max_tokens`, as [`HeuristicTokenCounter`]
-/// counts them: walking back from the newest, it stops before the first
+/// The newest messages within `max_tokens`, as [`message_estimate`] counts
+/// them: walking back from the newest, it stops before the first
 /// message that does not fit.
 #[derive(Clone, Copy, Debug)]
 pub struct TokenBudget {
@@ -56,18 +56,14 @@ impl TokenBudget {
 
 impl Recent for TokenBudget {
     fn start(&self, messages: &[Arc<Message>]) -> usize {
-        let counter = HeuristicTokenCounter::default();
-        let mut budget = self.max_tokens;
-        let mut start = messages.len();
+        let mut left = self.max_tokens;
         for (index, message) in messages.iter().enumerate().rev() {
-            let cost = counter.count(message);
-            if cost > budget {
-                break;
-            }
-            budget -= cost;
-            start = index;
+            let Some(rest) = left.checked_sub(message_estimate(message)) else {
+                return index + 1;
+            };
+            left = rest;
         }
-        start
+        0
     }
 }
 

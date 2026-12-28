@@ -1,65 +1,43 @@
-//! Mistral's typed request options and reply extras
+//! Mistral's typed request options and reply keys
 //! (<https://docs.mistral.ai/api/endpoint/chat>).
 //!
 //! ```
 //! use rig_core::completion::CompletionRequest;
-//! use rig_core::providers::mistral::extension::{MistralOptions, PromptMode};
+//! use rig_core::providers::mistral::extension::{self as mistral, PromptMode};
 //!
-//! let options = MistralOptions::new().prompt_mode(PromptMode::Reasoning).safe_prompt(true);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .opt(mistral::PROMPT_MODE, PromptMode::Reasoning)
+//!     .opt(mistral::SAFE_PROMPT, true);
 //! # let _ = request;
 //! ```
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
-use crate::completion::provider_options::reply_field;
-use crate::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use crate::message::Api;
+use crate::completion::{OptionKey, ProviderExtension, SHARED, Schema};
 use crate::providers::openai::extension::Prediction;
 
-/// Mistral's extension marker.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MistralExt;
-
-impl ProviderExtension for MistralExt {
-    const PROVIDER: &'static str = super::PROVIDER_NAME;
-    type Options = MistralOptions;
-    type Extras = MistralExtras;
+crate::completion::provider_options::provider_extension! {
+    /// Mistral's extension marker.
+    MistralExt = super::PROVIDER_NAME;
+    /// The keys Mistral takes, on every route.
+    KEYS: MistralShared = SHARED;
 }
 
-/// Mistral's request options.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MistralOptions {
-    /// The fields every route takes.
-    #[serde(rename = "*")]
-    pub shared: MistralShared,
-}
-
-/// The fields Mistral takes.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct MistralShared {
-    /// The system prompt Mistral adds for a reasoning model.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_mode: Option<PromptMode>,
-    /// Whether Mistral prepends its safety prompt.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub safe_prompt: Option<bool>,
-    /// The prompt-cache routing key.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt_cache_key: Option<String>,
-    /// Penalizes tokens by how often they already appear.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub frequency_penalty: Option<f64>,
-    /// Penalizes tokens that already appear.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub presence_penalty: Option<f64>,
-    /// Predicted output.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prediction: Option<Prediction>,
-}
+/// `prompt_mode`: the system prompt Mistral adds for a reasoning model.
+pub const PROMPT_MODE: OptionKey<Schema<MistralShared>, PromptMode> = KEYS.option(&["prompt_mode"]);
+/// `safe_prompt`: whether Mistral prepends its safety prompt.
+pub const SAFE_PROMPT: OptionKey<Schema<MistralShared>, bool> = KEYS.option(&["safe_prompt"]);
+/// `prompt_cache_key`: the prompt-cache routing key.
+pub const PROMPT_CACHE_KEY: OptionKey<Schema<MistralShared>, String> =
+    KEYS.option(&["prompt_cache_key"]);
+/// `frequency_penalty`: penalizes tokens by how often they already appear.
+pub const FREQUENCY_PENALTY: OptionKey<Schema<MistralShared>, f64> =
+    KEYS.option(&["frequency_penalty"]);
+/// `presence_penalty`: penalizes tokens that already appear.
+pub const PRESENCE_PENALTY: OptionKey<Schema<MistralShared>, f64> =
+    KEYS.option(&["presence_penalty"]);
+/// `prediction`: predicted output.
+pub const PREDICTION: OptionKey<Schema<MistralShared>, Prediction> = KEYS.option(&["prediction"]);
 
 /// The system prompt Mistral adds.
 #[non_exhaustive]
@@ -70,88 +48,34 @@ pub enum PromptMode {
     Reasoning,
 }
 
-impl MistralOptions {
-    /// No option set.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Add Mistral's `mode` system prompt.
-    pub fn prompt_mode(mut self, mode: PromptMode) -> Self {
-        self.shared.prompt_mode = Some(mode);
-        self
-    }
-
-    /// Whether Mistral prepends its safety prompt.
-    pub fn safe_prompt(mut self, safe: bool) -> Self {
-        self.shared.safe_prompt = Some(safe);
-        self
-    }
-
-    /// Route the prompt cache by `key`.
-    pub fn prompt_cache_key(mut self, key: impl Into<String>) -> Self {
-        self.shared.prompt_cache_key = Some(key.into());
-        self
-    }
-
-    /// Set the frequency penalty.
-    pub fn frequency_penalty(mut self, penalty: f64) -> Self {
-        self.shared.frequency_penalty = Some(penalty);
-        self
-    }
-
-    /// Set the presence penalty.
-    pub fn presence_penalty(mut self, penalty: f64) -> Self {
-        self.shared.presence_penalty = Some(penalty);
-        self
-    }
-
-    /// Predict the output as `content`.
-    pub fn prediction(mut self, content: impl Into<String>) -> Self {
-        self.shared.prediction = Some(Prediction::content(content));
-        self
-    }
-}
-
-impl ExtensionOptions for MistralOptions {
-    type Ext = MistralExt;
-}
-
-/// Mistral's reply fields. Each is `None` when the reply lacks it.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct MistralExtras {
-    /// The service tier that served the request.
-    pub service_tier: Option<String>,
-    /// Seconds of audio in the prompt.
-    pub prompt_audio_seconds: Option<u64>,
-    /// Prompt tokens read from the cache, as older replies report them.
-    pub num_cached_tokens: Option<u64>,
-    /// Prompt token details.
-    pub prompt_tokens_details: Option<MistralPromptTokens>,
-}
-
 /// Where a Mistral reply's prompt tokens went.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 pub struct MistralPromptTokens {
     /// Tokens read from the cache.
-    #[serde(default)]
     pub cached_tokens: Option<u64>,
     /// Audio tokens.
-    #[serde(default)]
     pub audio_tokens: Option<u64>,
 }
 
-impl ReplyExtras for MistralExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Ok(Self {
-            service_tier: reply_field(raw, "/usage/service_tier")?,
-            prompt_audio_seconds: reply_field(raw, "/usage/prompt_audio_seconds")?,
-            num_cached_tokens: reply_field(raw, "/usage/num_cached_tokens")?,
-            prompt_tokens_details: reply_field(raw, "/usage/prompt_tokens_details")?,
-        })
-    }
+/// Mistral's reply keys, from `usage`.
+pub mod reply {
+    use super::{KEYS, MistralPromptTokens, MistralShared};
+    use crate::completion::{ExtraKey, Schema};
+
+    /// `usage.service_tier`: the service tier that served the request.
+    pub const SERVICE_TIER: ExtraKey<Schema<MistralShared>, String> =
+        KEYS.extra(&["usage", "service_tier"]);
+    /// `usage.prompt_audio_seconds`: seconds of audio in the prompt.
+    pub const PROMPT_AUDIO_SECONDS: ExtraKey<Schema<MistralShared>, u64> =
+        KEYS.extra(&["usage", "prompt_audio_seconds"]);
+    /// `usage.num_cached_tokens`: prompt tokens read from the cache, as
+    /// older replies report them.
+    pub const NUM_CACHED_TOKENS: ExtraKey<Schema<MistralShared>, u64> =
+        KEYS.extra(&["usage", "num_cached_tokens"]);
+    /// `usage.prompt_tokens_details`.
+    pub const PROMPT_TOKENS_DETAILS: ExtraKey<Schema<MistralShared>, MistralPromptTokens> =
+        KEYS.extra(&["usage", "prompt_tokens_details"]);
 }
 
 #[cfg(test)]

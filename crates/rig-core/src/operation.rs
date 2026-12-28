@@ -22,13 +22,13 @@ mod listing;
 mod modality;
 mod verify;
 
+pub use crate::decision::Decide;
 pub use completion::{Block, CallFragment, Completion, Finish, ReplyFold, merge};
-pub use listing::{ModelListing, ModelPage};
-#[cfg(feature = "audio")]
-pub use modality::AudioGeneration;
-#[cfg(feature = "image")]
-pub use modality::ImageGeneration;
-pub use modality::{Embedding, ImageEmbedding, Rerank, RerankRequest, Transcription};
+pub use listing::ModelListing;
+pub use modality::{
+    AudioGeneration, Embedding, ImageEmbedding, ImageGeneration, Rerank, RerankRequest,
+    Transcription,
+};
 pub use verify::{Verify, VerifyDecoder};
 
 /// The fold of an operation whose reply is one whole answer: it has no
@@ -40,6 +40,7 @@ pub use verify::{Verify, VerifyDecoder};
 /// use rig_core::operation::Whole;
 /// use rig_core::wire::{Call, Free, Operation};
 ///
+/// #[derive(Clone, Copy, Debug, Default, PartialEq)]
 /// struct Echo;
 ///
 /// impl Operation for Echo {

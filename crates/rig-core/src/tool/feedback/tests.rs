@@ -23,6 +23,20 @@ fn argument_feedback_obeys_the_schema_and_reports_bounded_problems() {
             None,
         ),
         (
+            serde_json::json!({"properties": {}}),
+            r#"{"a":1,"z":2}"#,
+            Some(
+                "`add` has no argument `a`, `z`. Its arguments are: none. Call it again with only those.",
+            ),
+        ),
+        (
+            serde_json::json!({"properties": {"a/b": {"items": {"additionalProperties": false}}}}),
+            r#"{"a/b":[{"~":1}]}"#,
+            Some(
+                "`add`'s arguments do not fit its schema: /a~1b/0/~0: not allowed: no keys are. Call it again with arguments that fit.",
+            ),
+        ),
+        (
             serde_json::json!({"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "integer"}}, "required": ["path"]}),
             r#"{"limit":"ten"}"#,
             Some(typed),
@@ -110,4 +124,12 @@ fn unknown_tool_feedback_lists_exact_names_or_no_tools() {
         unknown_tool_feedback("bash", []),
         "There is no tool named `bash`. You have no tools available. Answer without calling tools."
     );
+}
+
+#[test]
+fn the_echo_counts_the_remaining_characters() {
+    let raw = "é".repeat(ECHOED_CHARS + 100);
+    let echo = echoed(&raw);
+    let tail: String = echo.chars().skip(ECHOED_CHARS).collect();
+    assert_eq!(tail, "… (100 more characters)");
 }

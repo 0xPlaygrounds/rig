@@ -14,6 +14,8 @@
 //! wire to a [`driver::Transport`]; a [`DynModel`] is a model erased to
 //! its operation, for consumers that store one. Companion crates supply
 //! transports, agent runtimes, and external storage integrations.
+//! [`tool::Review`] checks local decisions against cancellation and a deadline
+//! on the caller's [`session::Clock`].
 //!
 //! `rig-core` does not force serde_json's `preserve_order` or `float_roundtrip`.
 //! Without them, schema properties and JSON text in prompts, embeddings and
@@ -23,8 +25,9 @@
 //! `serde_json = { version = "1", features = ["preserve_order", "float_roundtrip"] }`.
 //!
 //! Cargo unifies these features: `rig-cassette` with `traffic` (including
-//! `rig-traffic`) enables both; `rig-claude-cloak`, `rig-mcp-client` and
-//! `rig-mongodb` through BSON enable `preserve_order`. Rig has no forwarding feature for either setting.
+//! `rig-plugins` with `traffic`) enables both. `rig-mcp-client` and the
+//! `mongodb` feature of `rig-vector-stores` (through BSON) enable `preserve_order`.
+//! Rig has no forwarding feature for either setting.
 //!
 //! ```no_run
 //! use rig_core::DynModel;
@@ -40,29 +43,30 @@
 
 extern crate self as rig;
 
-#[cfg(feature = "audio")]
-#[cfg_attr(docsrs, doc(cfg(feature = "audio")))]
 pub mod audio_generation;
 pub mod catalog;
 pub mod client;
 pub mod completion;
 pub mod conversation;
+pub mod decision;
 pub mod driver;
 pub mod effect;
 pub mod embeddings;
 pub mod error;
 pub use rig_http::http_client;
 pub mod id;
-#[cfg(feature = "image")]
-#[cfg_attr(docsrs, doc(cfg(feature = "image")))]
 pub mod image_generation;
 /// Internal JSON helpers shared with sibling runtime crates (e.g. `rig-agent`).
 /// Not part of rig-core's stable public API.
 #[doc(hidden)]
 pub mod json_utils;
+#[cfg(any(test, feature = "kit"))]
+pub mod kit;
+pub mod link;
+pub mod live;
 pub mod loaders;
-pub mod markers;
 pub mod model;
+pub use rig_http::observer;
 pub mod operation;
 pub mod prelude;
 pub(crate) mod provider_response;
@@ -70,6 +74,7 @@ pub mod providers;
 pub mod redact;
 pub mod rerank;
 pub mod serve;
+pub mod session;
 
 pub mod streaming;
 pub mod structured_output;
@@ -81,15 +86,13 @@ pub mod transcription;
 pub mod vector_store;
 pub use rig_http::wasm_compat;
 pub mod wire;
-#[cfg(feature = "websocket")]
-#[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
 pub use rig_http::ws_client;
 
 pub use completion::message;
 pub use driver::{DynModel, Model};
 pub use embeddings::Embed;
-pub use error::{ErrorKind, ErrorReport, ProviderError};
-pub use provider_response::ProviderResponseError;
+pub use error::{ErrorKind, ErrorReport, OperationalError, ProviderError};
+pub use provider_response::{ProviderResponseError, classify_provider_code};
 // `schemars`, `serde`, and `serde_json` are re-exported so macro-generated
 // code (and downstream crates) can resolve them through Rig instead of
 // requiring a direct dependency on each.
@@ -122,6 +125,20 @@ pub fn now_ms() -> u64 {
     millis(web_time::SystemTime::now())
 }
 
+/// Lock `mutex`, taking the guard even if a panicking holder poisoned it.
+pub(crate) fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+// Core forwards TLS to its direct dependency. It must be the same crate
+// instance that rig-http uses to open sockets, even after publication.
+#[cfg(all(feature = "tungstenite", not(target_family = "wasm")))]
+const _: fn(
+    tokio_tungstenite::WebSocketStream<()>,
+) -> rig_http::tungstenite::tokio_tungstenite::WebSocketStream<()> = std::convert::identity;
+
 // Native runtime values must retain their thread-safety bounds.
 #[cfg(not(target_family = "wasm"))]
 const _: fn() = || {
@@ -136,5 +153,5 @@ const _: fn() = || {
     assert_send_sync_static::<http_client::DynHttpClient>();
     // A live stream is owned by one poller: `Send` so it can move to a worker,
     // not `Sync`.
-    assert_send_static::<streaming::CompletionStream>();
+    assert_send_static::<streaming::Streamed<operation::Completion>>();
 };

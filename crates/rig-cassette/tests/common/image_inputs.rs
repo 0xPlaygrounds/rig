@@ -12,7 +12,7 @@ use rig_test_support::history_survival::Params;
 use serde_json::Value;
 
 use crate::support::{ImageContainer, assert_image_bytes};
-use rig::image_generation::ImageGenerationRequestBuilder;
+use rig::image_generation::ImageGenerationRequest;
 
 /// The prompt every generation cell uses.
 pub const PROMPT: &str = "A flat square filled edge to edge with one solid, saturated pure red colour. No objects, no text, no texture, no gradient.";
@@ -60,17 +60,14 @@ where
     W: rig::wire::Wire<Op = rig::operation::ImageGeneration>,
     T: rig::driver::Transport<W>,
 {
-    let mut builder = ImageGenerationRequestBuilder::new(PROMPT);
+    let mut builder = ImageGenerationRequest::new(PROMPT);
     if let Some(side) = side {
         builder = builder.width(side).height(side);
     }
     if let Some(params) = params {
         builder = builder.additional_params(params);
     }
-    let response = generator
-        .call(builder.build())
-        .await
-        .expect("image generation");
+    let response = generator.call(builder).await.expect("image generation");
     assert_image_bytes(&response.image);
     response.image
 }
@@ -113,6 +110,8 @@ pub async fn as_tool_result<W, T>(
         description: "Render the swatch image the user asks about.".to_owned(),
         parameters: serde_json::json!({ "type": "object", "properties": {}, "required": [] }),
         annotations: Default::default(),
+        strict: None,
+        provenance: None,
     };
     let prompt = Message::user(format!("Call render_swatch, then answer: {QUESTION}"));
     let first = model

@@ -1,5 +1,5 @@
 //! Matrix T's cells: a layer's denial under every consumer mapping — on a
-//! tool (the model sees the skipped result), on a completion (the run
+//! tool (the model sees the refused result), on a completion (the run
 //! fails), on a custom effect from a hook (the hook sees `Denied`) — and the leftovers of the
 //! #2443 review: a host effect that does not serialize dispatched from a
 //! hook (L3), required host keys of the embed, rerank and custom families
@@ -9,11 +9,12 @@
 //! recorder are the cells, not the provider. The enumeration and the
 //! replays live in `crates/rig-cassette/tests/corpus_leftovers.rs`.
 
+use rig::Model;
 use rig::agent::AgentBuilder;
 use rig::effect::{EffectFamily, HandlerKey};
 use rig::handlers::Handlers;
 use rig::serve::ErasedHandler;
-use rig::test_utils::{MockCompletionModel, MockTurn};
+use rig::test_utils::{MockRuntime, MockScript, MockTurn};
 use rig_cassette::agent::AgentReplayExt;
 use rig_cassette::effect_log::{EffectLog, EffectLogRecorder};
 use serde_json::json;
@@ -33,7 +34,7 @@ const PROMPT: &str = "Reply with the single word: ready.";
 async fn denied_tool_effect_log_is_the_golden_fixture() {
     let server = add_tool_under(|adder| adder.layered(DenyAllLayer));
     let recorder = rig_cassette::effect_log::EffectLogRecorder::new();
-    let agent = AgentBuilder::new(MockCompletionModel::from_turns([
+    let agent = AgentBuilder::new(Model::from_turns([
         MockTurn::tool_call("call-1", "add", json!({"x": 17, "y": 25})),
         MockTurn::text("I could not add them."),
     ]))
@@ -47,7 +48,7 @@ async fn denied_tool_effect_log_is_the_golden_fixture() {
         .prompt(ADD_PROMPT)
         .max_turns(3)
         .await
-        .expect("the model sees the skipped result and answers");
+        .expect("the model sees the refused result and answers");
     assert_eq!(response.output(), "I could not add them.");
     let log = agent.stamp(recorder.take());
     assert_eq!(
@@ -73,7 +74,7 @@ async fn denied_completion_effect_log_is_the_golden_fixture() {
             model_key.clone(),
             ErasedHandler::new(rig::serve::adapters::ModelAdapter::new(
                 "default",
-                MockCompletionModel::text("never asked"),
+                Model::text("never asked"),
             ))
             .layered(DenyAllLayer),
         )
@@ -112,7 +113,7 @@ async fn denied_custom_from_hook_effect_log_is_the_golden_fixture() {
             model_key.clone(),
             ErasedHandler::new(rig::serve::adapters::ModelAdapter::new(
                 "default",
-                MockCompletionModel::text("ready"),
+                Model::text("ready"),
             )),
         )
         .expect("a fresh key");
@@ -142,7 +143,7 @@ async fn denied_custom_from_hook_effect_log_is_the_golden_fixture() {
 /// A host table with the mock model under the agent's key and `host`
 /// registered; the run's log stamped by the agent.
 async fn over_host(
-    model: MockCompletionModel,
+    model: Model<MockScript, MockRuntime>,
     streamed: bool,
     host: impl FnOnce(&rig::handlers::Handlers),
     agent: impl FnOnce(AgentBuilder) -> rig::agent::Agent,
@@ -204,7 +205,7 @@ async fn unserializable_from_hook_effect_log_is_the_golden_fixture() {
     let reached = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let counter = std::sync::Arc::clone(&reached);
     let (log, output) = over_host(
-        MockCompletionModel::text("ready"),
+        Model::text("ready"),
         false,
         move |handlers| {
             handlers
@@ -244,7 +245,7 @@ async fn unserializable_from_hook_effect_log_is_the_golden_fixture() {
 /// handler table, in no record; on replay it is described from the table.
 async fn required_host_key(register: impl FnOnce(&rig::handlers::Handlers)) -> EffectLog {
     let (log, output) = over_host(
-        MockCompletionModel::text("ready"),
+        Model::text("ready"),
         false,
         register,
         |builder| builder.preamble(BASIC_PREAMBLE).build(),
@@ -312,7 +313,7 @@ async fn five_thousand_events_effect_log_is_the_golden_fixture() {
         .map(|n| MockStreamEvent::text(format!("{n} ")))
         .collect();
     answer.push(MockStreamEvent::final_response_with_total_tokens(5000));
-    let model = MockCompletionModel::from_stream_turns([answer]);
+    let model = Model::from_stream_turns([answer]);
     let (log, output) = over_host(
         model,
         true,
@@ -356,7 +357,7 @@ async fn five_thousand_events_effect_log_is_the_golden_fixture() {
 #[tokio::test]
 async fn denied_tool_streamed_effect_log_is_the_golden_fixture() {
     let server = add_tool_under(|adder| adder.layered(DenyAllLayer));
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         vec![
             rig::test_utils::MockStreamEvent::tool_call("call-1", "add", json!({"x": 17, "y": 25})),
             rig::test_utils::MockStreamEvent::final_response_with_total_tokens(1),
@@ -394,7 +395,7 @@ async fn denied_tool_streamed_effect_log_is_the_golden_fixture() {
 
 #[tokio::test]
 async fn denied_custom_from_hook_streamed_effect_log_is_the_golden_fixture() {
-    let model = MockCompletionModel::from_stream_turns([vec![
+    let model = Model::from_stream_turns([vec![
         rig::test_utils::MockStreamEvent::text("ready"),
         rig::test_utils::MockStreamEvent::final_response_with_total_tokens(1),
     ]]);

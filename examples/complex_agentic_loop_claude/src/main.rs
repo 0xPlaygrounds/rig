@@ -2,10 +2,7 @@ use anyhow::Result;
 use rig::prelude::*;
 use rig::providers::anthropic::{self, Anthropic};
 use rig::providers::openai;
-use rig::{
-    Embed, embeddings::EmbeddingsBuilder, message::Message, tool::builtin::ThinkTool,
-    vector_store::in_memory_store::InMemoryVectorStore,
-};
+use rig::tool::builtin::ThinkTool;
 use serde::{Deserialize, Serialize};
 use std::env;
 
@@ -33,9 +30,7 @@ async fn main() -> Result<(), anyhow::Error> {
     // Create the embedding model for our vector store
     // We'll use OpenAI's embedding model for this example
     let openai_client = openai::OpenAI::from_env()?;
-    let embedding_model = openai_client
-        .embedding(openai::TEXT_EMBEDDING_ADA_002, None)
-        .erase();
+    let embedding_model = openai_client.embedding(openai::TEXT_EMBEDDING_ADA_002, None);
 
     // Create a knowledge base with sample entries
     let knowledge_entries = vec![
@@ -69,18 +64,9 @@ async fn main() -> Result<(), anyhow::Error> {
         },
     ];
 
-    // Create embeddings for our knowledge base
-    let embeddings = EmbeddingsBuilder::new(embedding_model.clone())
-        .documents(knowledge_entries)?
-        .build()
+    let vector_index = EmbeddingBatch::new(knowledge_entries)?
+        .in_memory_index_with_id(embedding_model, |entry| entry.id.clone())
         .await?;
-
-    // Create vector store with the embeddings
-    let vector_store =
-        InMemoryVectorStore::from_documents_with_id_f(embeddings, |entry| entry.id.clone());
-
-    // Create vector store index
-    let vector_index = vector_store.index(embedding_model);
 
     // One Claude model serves every agent below: erase it once, clone the handle.
     let claude = anthropic_client
@@ -145,9 +131,9 @@ async fn main() -> Result<(), anyhow::Error> {
         )
         .tool(ThinkTool)
         .tool(vector_index)
-        .dynamic_tool(research_agent.into_tool()?)
-        .dynamic_tool(analysis_agent.into_tool()?)
-        .dynamic_tool(recommendation_agent.into_tool()?)
+        .tool(research_agent.into_tool()?)
+        .tool(analysis_agent.into_tool()?)
+        .tool(recommendation_agent.into_tool()?)
         .name("orchestrator_agent")
         .build();
 

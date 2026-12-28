@@ -33,21 +33,21 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
+use std::process::Output;
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
-
-use ignore::overrides::OverrideBuilder;
 
 use rig_core::tool::{ContentHash, content_hash};
 
 use crate::process::{Launcher, NON_INTERACTIVE, Process, STOP_GRACE, Spawn};
 use crate::workspace::{
-    Contents, Excerpt, Listed, Listing, Observation, Stat, Workspace, excerpt_of, not_text,
-    read_file, too_large,
+    Contents, Excerpt, Listed, Listing, Observation, Stat, Workspace, excerpt_of, globbed,
+    not_a_file, not_text, read_file, read_only, too_large,
 };
 use crate::{MAX_BYTES, MAX_FILE_BYTES, quote};
 
@@ -69,6 +69,8 @@ const A_DIRECTORY: i32 = 5;
 const ROOT_IS_A_FILE: i32 = 6;
 /// A write to a link, which says where it points.
 const A_LINK: i32 = 7;
+/// Neither `sha256sum` nor `shasum` is available to guard `write_if`.
+const NO_HASH: i32 = 8;
 
 /// A shell function for the scripts below: whether the path `$1`, which
 /// the shell does not see, is truly not there, since the nearest of its
@@ -94,7 +96,9 @@ const GONE: &str = "gone() { d=$1; while case $d in ?*/) :;; *) false;; esac; do
 #[derive(Clone)]
 pub struct Remote {
     name: String,
-    transport: Vec<OsString>,
+    /// The transport's program and the arguments before the script.
+    program: OsString,
+    args: Vec<OsString>,
     /// How the transport starts for a file operation, asked for each one
     /// (in no directory of its own).
     launcher: Arc<dyn Fn() -> Launcher + Send + Sync>,
@@ -135,28 +139,17 @@ impl Drop for Turn<'_> {
     }
 }
 
-/// What a remote script printed and how it ended.
-struct Ran {
-    code: Option<i32>,
-    /// The signal that ended the transport, when one did.
-    signal: Option<i32>,
-    out: Vec<u8>,
-    err: String,
-}
-
-impl Ran {
-    /// Whether the transport failed or was killed, so the script may not
-    /// have run there at all.
-    fn dropped(&self) -> bool {
-        self.code.is_none_or(|code| code == TRANSPORT_FAILED)
-    }
+/// The transport failed or was killed, so the script may not have run.
+fn dropped(ran: &Output) -> bool {
+    matches!(ran.status.code(), None | Some(TRANSPORT_FAILED))
 }
 
 impl fmt::Debug for Remote {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Remote")
             .field("name", &self.name)
-            .field("transport", &self.transport)
+            .field("program", &self.program)
+            .field("args", &self.args)
             .finish()
     }
 }
@@ -178,22 +171,23 @@ impl Remote {
         launcher: impl Fn() -> Launcher + Send + Sync + 'static,
     ) -> io::Result<Self> {
         let name = name.into();
-        let transport: Vec<OsString> = transport.into_iter().map(Into::into).collect();
+        let mut transport = transport.into_iter().map(Into::into);
         if name.is_empty() || name.contains([':', '/']) || name.contains(char::is_whitespace) {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 format!("`{name}` is no host name: it is empty or holds a `:`, `/` or space"),
             ));
         }
-        if transport.is_empty() {
+        let Some(program) = transport.next() else {
             return Err(io::Error::new(
                 ErrorKind::InvalidInput,
                 format!("the transport of {name} is empty"),
             ));
-        }
+        };
         Ok(Self {
             name,
-            transport,
+            program,
+            args: transport.collect(),
             launcher: Arc::new(launcher),
             running: Arc::default(),
         })
@@ -204,94 +198,44 @@ impl Remote {
         &self.name
     }
 
-    /// The transport and `script` as its last argument, run with `sh`
-    /// there whatever the remote user's shell is.
-    fn command(&self, script: &str) -> io::Result<(OsString, Vec<OsString>)> {
-        let Some((program, args)) = self.transport.split_first() else {
-            return Err(io::Error::other(format!(
-                "the transport of {} is empty",
-                self.name
-            )));
-        };
-        let mut args = args.to_vec();
-        args.push(format!("sh -c {}", quote(script)).into());
-        Ok((program.clone(), args))
+    /// Start the transport here, but run the script under `sh` there.
+    fn transport(
+        &self,
+        launcher: &Launcher,
+        script: &str,
+        how: Spawn,
+        hold: bool,
+    ) -> io::Result<Process> {
+        let script = OsString::from(format!("sh -c {}", quote(script)));
+        let args = self.args.iter().chain([&script]);
+        launcher
+            .spawn_in(None, &self.program, args, how, hold)
+            .map_err(|error| self.unstarted(error))
     }
 
-    /// Runs `script` there once, with `stdin`, when its turn comes, and
-    /// says how it ended.
-    fn once(&self, script: &str, stdin: Option<&[u8]>) -> io::Result<Ran> {
-        let (program, args) = self.command(script)?;
+    /// Take a turn before asking for the current launcher policy.
+    fn once(&self, script: &str, stdin: Option<&[u8]>) -> io::Result<Output> {
         let _turn = Turn::take(&self.running);
-        let mut launcher = (self.launcher)();
-        launcher.cwd = None;
-        let mut command = launcher.command(&program);
-        command.args(args);
         let how = Spawn {
             stdin: stdin.map(<[u8]>::to_vec),
-            merge_stderr: false,
             ..Spawn::default()
         };
-        let output = Process::start(command, how)
-            .map_err(|error| self.unstarted(&program, error))?
-            .output(None)?;
-        #[cfg(unix)]
-        let signal = std::os::unix::process::ExitStatusExt::signal(&output.status);
-        #[cfg(not(unix))]
-        let signal = None;
-        Ok(Ran {
-            code: output.status.code(),
-            signal,
-            out: output.stdout,
-            err: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
-        })
+        self.transport(&(self.launcher)(), script, how, false)?
+            .output(None)
     }
 
-    /// Runs `script` there, failing when the transport failed or was
-    /// killed, after trying again once when `again` allows.
-    fn run(&self, script: &str, stdin: Option<&[u8]>, again: Again) -> io::Result<Ran> {
-        let mut ran = self.once(script, stdin)?;
-        if ran.dropped() && again == Again::Once {
-            ran = self.once(script, stdin)?;
+    /// Only reads may retry a dropped transport. Each script interprets
+    /// its own exit codes, including those of the final attempt.
+    fn run(&self, script: &str, again: Again) -> io::Result<Output> {
+        let ran = self.once(script, None)?;
+        if again == Again::Once && dropped(&ran) {
+            return self.once(script, None);
         }
-        match ran.dropped() {
-            true => Err(self.failed(&ran, again)),
-            false => Ok(ran),
-        }
+        Ok(ran)
     }
 
-    /// Runs `script` there: an exit code the script names becomes its
-    /// error, another an error with its stderr.
-    fn checked(&self, script: &str, stdin: Option<&[u8]>, again: Again) -> io::Result<Vec<u8>> {
-        let ran = self.run(script, stdin, again)?;
-        self.outcome(ran, again)
-    }
-
-    /// What `ran` comes to: its output on exit 0, the error an exit code
-    /// the scripts name stands for, or [`failed`](Self::failed).
-    fn outcome(&self, ran: Ran, again: Again) -> io::Result<Vec<u8>> {
-        match ran.code {
-            Some(0) => Ok(ran.out),
-            Some(NOT_FOUND) => Err(ErrorKind::NotFound.into()),
-            Some(NOT_A_FILE) => Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "not a regular file",
-            )),
-            Some(READ_ONLY) => Err(io::Error::new(
-                ErrorKind::PermissionDenied,
-                "the file is read-only; leave it unchanged or ask the user",
-            )),
-            Some(A_DIRECTORY) => Err(ErrorKind::IsADirectory.into()),
-            Some(A_LINK) => Err(io::Error::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "it is a link there to `{}`, which a write there does not follow; write \
-                     that file instead",
-                    ran.err.lines().last().unwrap_or_default()
-                ),
-            )),
-            _ => Err(self.failed(&ran, again)),
-        }
+    fn checked(&self, script: &str, again: Again) -> io::Result<Vec<u8>> {
+        known(self.run(script, again)?).unwrap_or_else(|ran| Err(self.failed(&ran, again)))
     }
 
     /// What a call fails with when its script ended as `ran` did, with no
@@ -300,10 +244,10 @@ impl Remote {
     /// failed when it ended with [`TRANSPORT_FAILED`] or by a signal, after
     /// the tries
     /// `again` allowed.
-    fn failed(&self, ran: &Ran, again: Again) -> io::Error {
+    fn failed(&self, ran: &Output, again: Again) -> io::Error {
         let (kind, ended) = self.ended(ran);
         let after = match again {
-            Again::Once if ran.dropped() => " (tried twice)",
+            Again::Once if dropped(ran) => " (tried twice)",
             Again::Once => "",
             Again::Never => {
                 "; the change may have been made or not, so read the file before trying again"
@@ -313,9 +257,11 @@ impl Remote {
     }
 
     /// How a script that ended as `ran` did ended, and what it said.
-    fn ended(&self, ran: &Ran) -> (ErrorKind, String) {
+    fn ended(&self, ran: &Output) -> (ErrorKind, String) {
         let name = &self.name;
-        let (kind, how) = match ran.code {
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt as _;
+        let (kind, how) = match ran.status.code() {
             Some(TRANSPORT_FAILED) => (
                 ErrorKind::NotConnected,
                 format!("the transport to {name} failed (exit status {TRANSPORT_FAILED})"),
@@ -324,20 +270,20 @@ impl Remote {
                 ErrorKind::Other,
                 format!("the operation on {name} ended with exit status {code}"),
             ),
-            None => (
-                ErrorKind::ConnectionAborted,
-                match ran.signal {
-                    #[cfg(unix)]
-                    Some(signal) => format!(
-                        "the transport to {name} was killed by {} (signal {signal}), which rig \
-                         did not send",
-                        crate::shell::sent(signal).0
-                    ),
-                    _ => format!("the transport to {name} was killed by a signal rig did not send"),
-                },
-            ),
+            None => {
+                let cause = "a signal";
+                #[cfg(unix)]
+                let cause = ran.status.signal().map_or_else(
+                    || cause.to_owned(),
+                    |signal| format!("{} (signal {signal}), which", crate::shell::sent(signal).0),
+                );
+                (
+                    ErrorKind::ConnectionAborted,
+                    format!("the transport to {name} was killed by {cause} rig did not send"),
+                )
+            }
         };
-        let said = match ran.err.as_str() {
+        let said = match String::from_utf8_lossy(&ran.stderr).trim() {
             "" => " and said nothing".to_owned(),
             err => format!(": {err}"),
         };
@@ -351,20 +297,17 @@ impl Remote {
     /// that does shows the write happened: one that does not may have been
     /// written and changed again since.
     fn written(&self, path: &Path, script: &str, bytes: &[u8]) -> io::Result<Vec<u8>> {
-        let ran = self.once(script, Some(bytes))?;
-        if matches!(
-            ran.code,
-            Some(0 | NOT_FOUND | NOT_A_FILE | READ_ONLY | A_DIRECTORY | A_LINK)
-        ) {
-            return self.outcome(ran, Again::Never);
-        }
+        let ran = match known(self.once(script, Some(bytes))?) {
+            Ok(known) => return known,
+            Err(ran) => ran,
+        };
         let (kind, ended) = self.ended(&ran);
         let check = format!(
             "p={}; [ -f \"$p\" ] || exit {NOT_FOUND}; \
              h=$({{ sha256sum || shasum -a 256; }} < \"$p\" 2>/dev/null); echo \"${{h%% *}}\"",
             quote_path(path)
         );
-        let checked = self.checked(&check, None, Again::Once);
+        let checked = self.checked(&check, Again::Once);
         let sent = content_hash(bytes).0;
         let found = match checked.as_deref().map(|out| String::from_utf8_lossy(out)) {
             Ok(hash) if hash.trim() == sent => {
@@ -392,7 +335,7 @@ impl Remote {
     /// What a call fails with when its transport could not start: never
     /// an error of the file's own kind, such as `NotFound` for a missing
     /// transport, unless the call was stopped.
-    fn unstarted(&self, program: &OsStr, error: io::Error) -> io::Error {
+    fn unstarted(&self, error: io::Error) -> io::Error {
         let kind = match error.kind() {
             ErrorKind::Interrupted => ErrorKind::Interrupted,
             _ => ErrorKind::Other,
@@ -401,11 +344,41 @@ impl Remote {
             kind,
             format!(
                 "could not start `{}`, the transport to {}: {error}",
-                program.to_string_lossy(),
+                self.program.to_string_lossy(),
                 self.name
             ),
         )
     }
+}
+
+/// What `ran` comes to when it ended with an exit code the scripts name:
+/// its output on exit 0, else the error the code stands for; `ran` itself
+/// for any other ending.
+fn known(ran: Output) -> Result<io::Result<Vec<u8>>, Output> {
+    Ok(match ran.status.code() {
+        Some(0) => Ok(ran.stdout),
+        Some(NOT_FOUND) => Err(ErrorKind::NotFound.into()),
+        Some(NOT_A_FILE) => Err(not_a_file()),
+        Some(READ_ONLY) => Err(read_only()),
+        Some(A_DIRECTORY) => Err(ErrorKind::IsADirectory.into()),
+        Some(A_LINK) => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            format!(
+                "it is a link there to `{}`, which a write there does not follow; write that \
+                 file instead",
+                String::from_utf8_lossy(&ran.stderr)
+                    .trim()
+                    .lines()
+                    .next_back()
+                    .unwrap_or_default()
+            ),
+        )),
+        Some(NO_HASH) => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "cannot guard the write there: neither sha256sum nor shasum was found",
+        )),
+        _ => return Err(ran),
+    })
 }
 
 impl Workspace for Remote {
@@ -422,7 +395,8 @@ impl Workspace for Remote {
              elif gone \"$p\"; then echo m; else echo u; fi",
             quote_path(path)
         );
-        let out = String::from_utf8_lossy(&self.checked(&script, None, Again::Once)?).into_owned();
+        let bytes = self.checked(&script, Again::Once)?;
+        let out = String::from_utf8_lossy(&bytes);
         let mut words = out.split_whitespace();
         Ok(match (words.next(), words.next()) {
             (Some("d"), _) => Stat::Dir,
@@ -444,14 +418,7 @@ impl Workspace for Remote {
              wc -c < \"$p\" && head -c {limit} -- \"$p\"",
             quote_path(path)
         );
-        let out = self.checked(&script, None, Again::Once)?;
-        let Some((size, bytes)) = split_line(&out) else {
-            return Err(io::Error::other("the remote read said nothing"));
-        };
-        Ok(Contents {
-            bytes: bytes.to_vec(),
-            size: size.trim().parse().map_err(io::Error::other)?,
-        })
+        sized(&self.checked(&script, Again::Once)?)
     }
 
     /// One script that sends the file's size, its line count, its hash and
@@ -471,15 +438,11 @@ impl Workspace for Remote {
              if [ $s -le {MAX_BYTES} ]; then cat \"$t\"; else sed -n '{first},{last}p;{last}q' \"$t\"; fi",
             quote_path(path)
         );
-        let out = self.checked(&script, None, Again::Once)?;
+        let out = self.checked(&script, Again::Once)?;
         let mut rest = out.as_slice();
-        let mut line = || {
-            let (line, after) = split_line(rest)?;
-            rest = after;
-            Some(line.trim().to_owned())
-        };
+        let mut line = || take_line(&mut rest);
         let size: u64 = line()
-            .and_then(|size| size.parse().ok())
+            .and_then(|size| size.trim().parse().ok())
             .ok_or_else(|| io::Error::other("the remote read said no size"))?;
         if size > MAX_FILE_BYTES {
             return Err(too_large(size));
@@ -487,18 +450,18 @@ impl Workspace for Remote {
         let (Some(newlines), Some(ends_in_newline), Some(hash)) = (line(), line(), line()) else {
             return Err(io::Error::other("the remote read stopped short"));
         };
-        let text = String::from_utf8(rest.to_vec()).map_err(|_| not_text());
+        let text = str::from_utf8(rest).map_err(|_| not_text());
         if size <= MAX_BYTES as u64 {
-            return Ok(Excerpt::of(&text?, first, count));
+            return Ok(Excerpt::of(text?, first, count));
         }
         let hash = hash.split_whitespace().next().unwrap_or_default();
         if hash.len() != 64 {
             return excerpt_of(self, path, first, count);
         }
-        let newlines: usize = newlines.parse().map_err(io::Error::other)?;
-        let unended = size > 0 && ends_in_newline == "0";
+        let newlines: usize = newlines.trim().parse().map_err(io::Error::other)?;
+        let unended = size > 0 && ends_in_newline.trim() == "0";
         Ok(Excerpt {
-            text: text?,
+            text: text?.to_owned(),
             total: newlines + usize::from(unended),
             hash: ContentHash(hash.to_ascii_lowercase()),
             whole: None,
@@ -526,13 +489,15 @@ impl Workspace for Remote {
                  else echo h; fi; done",
                 quoted.join(" ")
             );
-            let out = match self.run(&script, None, Again::Once) {
-                Ok(ran) if ran.code == Some(0) => ran.out,
-                Ok(ran) => {
-                    let error = self.failed(&ran, Again::Once);
-                    read.extend(chunk.iter().map(|_| failed_like(&error)));
-                    continue;
-                }
+            // The script names no exit status, so any but 0 is a failure
+            // with what it said ([`failed`](Self::failed)).
+            let ran = self.run(&script, Again::Once);
+            let out = ran.and_then(|ran| match ran.status.code() {
+                Some(0) => Ok(ran.stdout),
+                _ => Err(self.failed(&ran, Again::Once)),
+            });
+            let out = match out {
+                Ok(out) => out,
                 Err(error) => {
                     read.extend(chunk.iter().map(|_| failed_like(&error)));
                     continue;
@@ -540,13 +505,12 @@ impl Workspace for Remote {
             };
             let mut rest = out.as_slice();
             for _ in chunk {
-                let Some((first, after)) = split_line(rest) else {
+                let Some(first) = take_line(&mut rest) else {
                     read.push(Observation::Failed(io::Error::other(
                         "the remote read stopped short",
                     )));
                     continue;
                 };
-                rest = after;
                 read.push(match first.trim() {
                     "m" => Observation::Missing,
                     "x" => Observation::Excluded,
@@ -560,12 +524,12 @@ impl Workspace for Remote {
                         let file = size
                             .parse::<usize>()
                             .ok()
-                            .and_then(|size| after.split_at_checked(size));
+                            .and_then(|size| rest.split_at_checked(size));
+                        // After a file that came short, what follows may
+                        // be its bytes, not the next file's line.
+                        rest = file.map_or(&[], |(_, after)| after);
                         match file {
-                            Some((bytes, after)) => {
-                                rest = after;
-                                Observation::Found(bytes.to_vec())
-                            }
+                            Some((bytes, _)) => Observation::Found(bytes.to_vec()),
                             None => Observation::Failed(io::Error::other(
                                 "the remote read said no size",
                             )),
@@ -577,81 +541,89 @@ impl Workspace for Remote {
         read
     }
 
-    /// [`replace`](Workspace::replace)s it, sending back nothing of what
-    /// it held.
-    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        self.replace(path, bytes, 0).map(drop)
-    }
-
     /// Writes a temporary file beside it and moves it over the file only
     /// once it holds all of `bytes`, so a lost connection or a stopped call
     /// never leaves it half written, keeping an existing file's
-    /// permissions; the copy the temporary file starts as is what is sent
-    /// back, in the same call.
-    fn replace(&self, path: &Path, bytes: &[u8], limit: u64) -> io::Result<io::Result<Contents>> {
+    /// permissions.
+    fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let size = bytes.len();
         let script = format!(
             "p={}; [ -L \"$p\" ] && {{ readlink -- \"$p\" >&2; exit {A_LINK}; }}; \
              if [ -e \"$p\" ]; then [ -f \"$p\" ] || exit {NOT_A_FILE}; \
              [ -w \"$p\" ] || exit {READ_ONLY}; fi; d=$(dirname -- \"$p\"); \
              mkdir -p -- \"$d\" && t=$(mktemp \"$d/.rig-write.XXXXXX\") || exit 1; \
-             if [ -e \"$p\" ]; then cp -p -- \"$p\" \"$t\" && wc -c < \"$t\" && \
-             head -c {limit} -- \"$t\"; \
+             if [ -e \"$p\" ]; then cp -p -- \"$p\" \"$t\"; \
              else chmod \"$(printf %o $((0666 & ~$(umask))))\" \"$t\"; fi && \
              cat > \"$t\" && [ $(wc -c < \"$t\") -eq {size} ] && mv -f -- \"$t\" \"$p\" || \
              {{ rm -f -- \"$t\"; exit 1; }}",
             quote_path(path)
         );
-        let out = self.written(path, &script, bytes)?;
-        Ok(match split_line(&out) {
-            None => Err(ErrorKind::NotFound.into()),
-            Some((size, bytes)) => size
-                .trim()
-                .parse()
-                .map(|size| Contents {
-                    bytes: bytes.to_vec(),
-                    size,
-                })
-                .map_err(io::Error::other),
-        })
+        self.written(path, &script, bytes).map(drop)
     }
 
-    /// One script: a copy of the file is made beside it and hashed there,
-    /// then filled with `bytes` and moved over the file, once it holds all
-    /// of them, when the hash is `held`, or sent back when it is not. A machine with neither
-    /// `sha256sum` nor `shasum` always sends it back.
+    /// One script. With a `held`, the file is hashed, and only while the
+    /// hash is `held` is a copy made beside it (for its permissions),
+    /// filled with `bytes` and, once it holds all of them and the file is
+    /// hashed `held` again, moved over it; otherwise the file is sent back.
+    /// A machine with neither `sha256sum` nor `shasum` refuses with
+    /// [`ErrorKind::Unsupported`] rather than writing unguarded. With no
+    /// `held`, a new file is filled beside the name and linked to it (`ln`),
+    /// which never replaces a file that appeared meanwhile, and a directory
+    /// that took the name is refused, with the link `ln` made in it removed;
+    /// where `ln` cannot link, the name is claimed with `set -C`, which
+    /// refuses an existing file, and the text copied in, the file it claimed
+    /// removed when the copy fails. A file there is sent back.
     fn write_if(
         &self,
         path: &Path,
         bytes: &[u8],
-        held: &ContentHash,
+        held: Option<&ContentHash>,
     ) -> io::Result<Option<Contents>> {
         let size = bytes.len();
+        let Some(held) = held else {
+            let script = format!(
+                "p={}; [ -L \"$p\" ] && {{ readlink -- \"$p\" >&2; exit {A_LINK}; }}; \
+                 back() {{ [ -f \"$p\" ] && [ ! -L \"$p\" ] || exit {NOT_A_FILE}; \
+                 wc -c < \"$p\" && head -c {MAX_FILE_BYTES} -- \"$p\"; }}; \
+                 [ -e \"$p\" ] && {{ back; exit; }}; d=$(dirname -- \"$p\"); \
+                 mkdir -p -- \"$d\" && t=$(mktemp \"$d/.rig-write.XXXXXX\") || exit 1; \
+                 chmod \"$(printf %o $((0666 & ~$(umask))))\" \"$t\" && \
+                 cat > \"$t\" && [ $(wc -c < \"$t\") -eq {size} ] || {{ rm -f -- \"$t\"; exit 1; }}; \
+                 if ln -- \"$t\" \"$p\" 2>/dev/null; then \
+                 if [ -d \"$p\" ]; then rm -f -- \"$p/${{t##*/}}\" \"$t\"; exit {NOT_A_FILE}; fi; \
+                 rm -f -- \"$t\"; echo =; \
+                 elif [ -e \"$p\" ] || [ -L \"$p\" ]; then rm -f -- \"$t\"; back; \
+                 elif (set -C; exec > \"$p\") 2>/dev/null; then \
+                 cat -- \"$t\" > \"$p\" || {{ rm -f -- \"$p\" \"$t\"; exit 1; }}; \
+                 rm -f -- \"$t\"; echo =; \
+                 else rm -f -- \"$t\"; [ -e \"$p\" ] || exit 1; back; fi",
+                quote_path(path)
+            );
+            return compared(&self.written(path, &script, bytes)?);
+        };
         let script = format!(
             "p={}; [ -L \"$p\" ] && {{ readlink -- \"$p\" >&2; exit {A_LINK}; }}; \
              [ -f \"$p\" ] || {{ [ -e \"$p\" ] && exit {NOT_A_FILE}; exit {NOT_FOUND}; }}; \
              [ -w \"$p\" ] || exit {READ_ONLY}; \
+             if sha256sum </dev/null >/dev/null 2>&1; then sum256() {{ sha256sum; }}; \
+             elif shasum -a 256 </dev/null >/dev/null 2>&1; then sum256() {{ shasum -a 256; }}; \
+             else exit {NO_HASH}; fi; \
+             held() {{ [ ! -L \"$p\" ] && h=$(sum256 < \"$p\" 2>/dev/null) && \
+             [ -n \"$h\" ] && [ \"${{h%% *}}\" = {} ]; }}; \
+             back() {{ [ -f \"$p\" ] && [ ! -L \"$p\" ] || \
+             {{ if [ -e \"$p\" ] || [ -L \"$p\" ]; then exit {NOT_A_FILE}; \
+             else exit {NOT_FOUND}; fi; }}; \
+             {{ wc -c < \"$p\" && head -c {MAX_FILE_BYTES} -- \"$p\"; }} || exit 1; }}; \
+             held || {{ back; exit; }}; \
              t=$(mktemp \"$(dirname -- \"$p\")/.rig-write.XXXXXX\") || exit 1; \
-             cp -p -- \"$p\" \"$t\" || {{ rm -f -- \"$t\"; exit 1; }}; \
-             h=$({{ sha256sum || shasum -a 256; }} < \"$t\" 2>/dev/null); \
-             if [ \"${{h%% *}}\" = {} ]; then \
-             cat > \"$t\" && [ $(wc -c < \"$t\") -eq {size} ] && mv -f -- \"$t\" \"$p\" && echo = || \
+             cp -p -- \"$p\" \"$t\" && cat > \"$t\" && [ $(wc -c < \"$t\") -eq {size} ] || \
              {{ rm -f -- \"$t\"; exit 1; }}; \
-             else wc -c < \"$t\" && head -c {MAX_FILE_BYTES} -- \"$t\"; s=$?; rm -f -- \"$t\"; exit $s; fi",
+             if held; then mv -f -- \"$t\" \"$p\" && echo = || {{ rm -f -- \"$t\"; exit 1; }}; \
+             else rm -f -- \"$t\"; back; fi",
             quote_path(path),
             quote(&held.0)
         );
-        let out = self.written(path, &script, bytes)?;
-        let Some((first, rest)) = split_line(&out) else {
-            return Err(io::Error::other("the remote write said nothing"));
-        };
-        if first == "=" {
-            return Ok(None);
-        }
-        Ok(Some(Contents {
-            bytes: rest.to_vec(),
-            size: first.trim().parse().map_err(io::Error::other)?,
-        }))
+        compared(&self.written(path, &script, bytes)?)
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -660,7 +632,7 @@ impl Workspace for Remote {
              [ -e \"$p\" ] || [ -L \"$p\" ] || exit {NOT_FOUND}; rm -f -- \"$p\"",
             quote_path(path)
         );
-        self.checked(&script, None, Again::Never).map(drop)
+        self.checked(&script, Again::Never).map(drop)
     }
 
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
@@ -670,7 +642,7 @@ impl Workspace for Remote {
             quote_path(from),
             quote_path(to)
         );
-        self.checked(&script, None, Again::Never).map(drop)
+        self.checked(&script, Again::Never).map(drop)
     }
 
     /// A path starting with `~` stays whole: the remote `sh` reads it as
@@ -711,16 +683,7 @@ impl Workspace for Remote {
     /// deleted since it was added, nor a link. Then filtered by
     /// [`Listing::keeps`] and `glob`.
     fn files(&self, root: &Path, glob: Option<&str>, listing: Listing) -> io::Result<Listed> {
-        let globs = glob
-            .map(|glob| {
-                OverrideBuilder::new(root)
-                    .add(glob)
-                    .and_then(|builder| builder.build())
-                    .map_err(|error| {
-                        io::Error::new(ErrorKind::InvalidInput, format!("bad glob: {error}"))
-                    })
-            })
-            .transpose()?;
+        let globs = glob.map(|glob| globbed(root, glob)).transpose()?;
         let git = match listing {
             Listing::All => "false",
             Listing::Visible | Listing::Hidden => {
@@ -738,8 +701,8 @@ impl Workspace for Remote {
              else find . -type f -print0; fi",
             quote_path(root)
         );
-        let ran = self.run(&script, None, Again::Once)?;
-        match ran.code {
+        let ran = self.run(&script, Again::Once)?;
+        match ran.status.code() {
             Some(ROOT_IS_A_FILE) => {
                 return Ok(Listed {
                     files: vec![root.to_path_buf()],
@@ -750,10 +713,10 @@ impl Workspace for Remote {
             Some(NOT_FOUND) => return Err(ErrorKind::NotFound.into()),
             _ => return Err(self.failed(&ran, Again::Once)),
         }
-        let mut files: Vec<PathBuf> = String::from_utf8_lossy(&ran.out)
+        let mut files: Vec<PathBuf> = String::from_utf8_lossy(&ran.stdout)
             .split('\0')
             .map(|name| Path::new(name.trim_start_matches("./")))
-            .filter(|name| !name.as_os_str().is_empty() && listing.keeps(name))
+            .filter(|name| !name.as_os_str().is_empty() && listing.keeps(name, false))
             .map(|name| root.join(name))
             .filter(|path| {
                 globs
@@ -787,10 +750,14 @@ impl Workspace for Remote {
         let dir = dir.unwrap_or(Path::new("~"));
         let mut run = String::from("env");
         let quiet = NON_INTERACTIVE
-            .iter()
+            .into_iter()
             .filter(|(name, _)| launcher.env.iter().all(|(set, _)| set != name))
-            .map(|&(name, value)| (OsString::from(name), OsString::from(value)));
-        for (name, value) in quiet.chain(launcher.env.iter().cloned()) {
+            .map(|(name, value)| (OsStr::new(name), OsStr::new(value)));
+        let vars = launcher
+            .env
+            .iter()
+            .map(|(name, value)| (name.as_os_str(), value.as_os_str()));
+        for (name, value) in quiet.chain(vars) {
             let set = format!("{}={}", name.to_string_lossy(), value.to_string_lossy());
             run.push_str(&format!(" {}", quote(&set)));
         }
@@ -804,13 +771,8 @@ impl Workspace for Remote {
             true => format!("{cd}; {}", guarded(&run)),
             false => format!("{cd}; exec {run}"),
         };
-        let (transport, line) = self.command(&script)?;
-        let mut launcher = launcher.clone();
-        launcher.cwd = None;
-        launcher
-            .spawn_holding(&transport, line, how, hold)
+        self.transport(launcher, &script, how, hold)
             .map(|process| process.through(&self.name))
-            .map_err(|error| self.unstarted(&transport, error))
     }
 }
 
@@ -854,6 +816,14 @@ impl Hosts {
         ))
     }
 
+    /// What `f` makes of the workspace `path` is in and the path there.
+    fn at<R>(&self, path: &Path, f: impl FnOnce(&dyn Workspace, &Path) -> R) -> R {
+        match self.route(path) {
+            Some((remote, path)) => f(remote, &path),
+            None => f(&*self.inner, path),
+        }
+    }
+
     /// `path` on `remote` as this workspace names it: `HOST:PATH`.
     fn named(remote: &Remote, path: &Path) -> PathBuf {
         let mut named = OsString::from(&remote.name);
@@ -887,80 +857,52 @@ impl Workspace for Hosts {
     }
 
     fn stat(&self, path: &Path) -> io::Result<Stat> {
-        match self.route(path) {
-            Some((remote, path)) => remote.stat(&path),
-            None => self.inner.stat(path),
-        }
+        self.at(path, |at, path| at.stat(path))
     }
 
     fn read(&self, path: &Path, limit: u64) -> io::Result<Contents> {
-        match self.route(path) {
-            Some((remote, path)) => remote.read(&path, limit),
-            None => self.inner.read(path, limit),
-        }
+        self.at(path, |at, path| at.read(path, limit))
     }
 
     /// All in one go on their host when every path is on one, else one by
     /// one.
     fn read_files(&self, paths: &[PathBuf], limit: u64) -> Vec<Observation<Vec<u8>>> {
-        let first = paths.first().and_then(|path| self.route(path));
-        let there = first.and_then(|(remote, _)| {
-            let there: Option<Vec<PathBuf>> = paths
-                .iter()
-                .map(|path| {
-                    let (other, there) = self.route(path)?;
-                    (other.name == remote.name).then_some(there)
-                })
-                .collect();
-            Some((remote, there?))
-        });
-        match there {
-            Some((remote, there)) => remote.read_files(&there, limit),
-            None => paths
-                .iter()
-                .map(|path| read_file(self, path, limit))
-                .collect(),
+        let mut host = None;
+        let there: Option<Vec<_>> = paths
+            .iter()
+            .map(|path| {
+                let (remote, there) = self.route(path)?;
+                (host.get_or_insert(remote).name == remote.name).then_some(there)
+            })
+            .collect();
+        if let (Some(remote), Some(there)) = (host, there) {
+            return remote.read_files(&there, limit);
         }
+        paths
+            .iter()
+            .map(|path| read_file(self, path, limit))
+            .collect()
     }
 
     fn excerpt(&self, path: &Path, first: usize, count: usize) -> io::Result<Excerpt> {
-        match self.route(path) {
-            Some((remote, path)) => remote.excerpt(&path, first, count),
-            None => self.inner.excerpt(path, first, count),
-        }
+        self.at(path, |at, path| at.excerpt(path, first, count))
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        match self.route(path) {
-            Some((remote, path)) => remote.write(&path, bytes),
-            None => self.inner.write(path, bytes),
-        }
-    }
-
-    fn replace(&self, path: &Path, bytes: &[u8], limit: u64) -> io::Result<io::Result<Contents>> {
-        match self.route(path) {
-            Some((remote, path)) => remote.replace(&path, bytes, limit),
-            None => self.inner.replace(path, bytes, limit),
-        }
+        self.at(path, |at, path| at.write(path, bytes))
     }
 
     fn write_if(
         &self,
         path: &Path,
         bytes: &[u8],
-        held: &ContentHash,
+        held: Option<&ContentHash>,
     ) -> io::Result<Option<Contents>> {
-        match self.route(path) {
-            Some((remote, path)) => remote.write_if(&path, bytes, held),
-            None => self.inner.write_if(path, bytes, held),
-        }
+        self.at(path, |at, path| at.write_if(path, bytes, held))
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
-        match self.route(path) {
-            Some((remote, path)) => remote.remove(&path),
-            None => self.inner.remove(path),
-        }
+        self.at(path, |at, path| at.remove(path))
     }
 
     /// Within one host, or within the inner workspace; a move between them
@@ -986,19 +928,15 @@ impl Workspace for Hosts {
     }
 
     fn files(&self, root: &Path, glob: Option<&str>, listing: Listing) -> io::Result<Listed> {
-        match self.route(root) {
-            Some((remote, root)) => {
-                let listed = remote.files(&root, glob, listing)?;
-                let named = |path: &Path| Self::named(remote, path);
-                Ok(Listed {
-                    files: listed.files.iter().map(|path| named(path)).collect(),
-                    failed: (listed.failed.into_iter())
-                        .map(|(path, error)| (named(&path), error))
-                        .collect(),
-                })
-            }
-            None => self.inner.files(root, glob, listing),
+        let Some((remote, root)) = self.route(root) else {
+            return self.inner.files(root, glob, listing);
+        };
+        let mut listed = remote.files(&root, glob, listing)?;
+        let failed = listed.failed.iter_mut().map(|(path, _)| path);
+        for path in listed.files.iter_mut().chain(failed) {
+            *path = Self::named(remote, path);
         }
+        Ok(listed)
     }
 
     /// On the host `dir` names, else in the inner workspace.
@@ -1024,21 +962,39 @@ impl Workspace for Hosts {
         listing: Listing,
     ) -> io::Result<crate::watch::Watch> {
         match self.route(root) {
-            Some(_) => crate::watch::poll(self, root, recursive, listing),
+            Some(_) => {
+                crate::watch::poll_every(self, root, recursive, listing, crate::watch::EVERY)
+            }
             None => self.inner.clone().watch(root, recursive, listing),
         }
     }
 }
 
-/// `bytes` split at its first `\n`: the line before it, as text, and
-/// what follows.
-fn split_line(bytes: &[u8]) -> Option<(String, &[u8])> {
-    let newline = bytes.iter().position(|&byte| byte == b'\n')?;
+/// What a [`write_if`](Workspace::write_if) script answered, `out`: `=`
+/// when it wrote, else the file's size on a line and its bytes.
+fn compared(out: &[u8]) -> io::Result<Option<Contents>> {
+    match out.starts_with(b"=\n") {
+        true => Ok(None),
+        false => sized(out).map(Some),
+    }
+}
+
+/// The file a script sent as `out`: its size on a line, then its bytes.
+fn sized(mut out: &[u8]) -> io::Result<Contents> {
+    let size =
+        take_line(&mut out).ok_or_else(|| io::Error::other("the remote file came with no size"))?;
+    Ok(Contents {
+        bytes: out.to_vec(),
+        size: size.trim().parse().map_err(io::Error::other)?,
+    })
+}
+
+/// Takes a newline-terminated header, leaving the payload untouched.
+fn take_line<'a>(bytes: &mut &'a [u8]) -> Option<Cow<'a, str>> {
+    let newline = memchr::memchr(b'\n', bytes)?;
     let (line, rest) = bytes.split_at(newline);
-    Some((
-        String::from_utf8_lossy(line).into_owned(),
-        rest.get(1..).unwrap_or_default(),
-    ))
+    *bytes = rest.get(1..)?;
+    Some(String::from_utf8_lossy(line))
 }
 
 /// A script that runs the command line `run` there, with an empty stdin,

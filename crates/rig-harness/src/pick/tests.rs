@@ -6,9 +6,9 @@ use rig_harness_protocol::Invocation;
 
 use super::*;
 use crate::ask::AskPlugin;
-use crate::commands::{AppCommandsExt, CommandArgs};
 use crate::host::cli::{AppCliExt, Front};
 use crate::host::launcher::Invoked;
+use rig_ecs::commands::{AppCommandsExt, CommandArgs, RunCommand};
 
 /// The command lines run, with the agent each ran for, and what each
 /// picker reported.
@@ -72,12 +72,17 @@ fn a_pick_runs_the_items_command_for_the_agent_shown_and_closes_the_picker() {
 fn a_pick_of_several_items_runs_their_commands_in_list_order() {
     let (mut app, agent) = app();
     let world = app.world_mut();
-    let files = Picker::new("Delete which files?")
-        .multiple()
-        .item("a.tmp", "note a.tmp")
-        .checked(true)
-        .item("b.log", "note b.log")
-        .item("c.tmp", "note c.tmp");
+    let ticked = PickItem {
+        checked: true,
+        ..PickItem::new("a.tmp", "note a.tmp")
+    };
+    let files = Picker::new("Delete which files?").multiple();
+    let files = Picker {
+        items: vec![ticked],
+        ..files
+    }
+    .item("b.log", "note b.log")
+    .item("c.tmp", "note c.tmp");
     let picker = world.spawn(files).id();
     world.trigger(Pick::person(picker, Some(Chosen::items([2, 0]))));
     app.update();
@@ -234,4 +239,32 @@ fn a_picker_a_command_opens_after_a_nested_command_ran_is_refused_too() {
     assert_eq!(refused.len(), 1, "{refused:?}");
     let world = app.world_mut();
     assert_eq!(world.query::<&Picker>().iter(world).count(), 0);
+}
+
+/// A picked item's command refused, here because a turn runs, shows why
+/// as an error and puts nothing back in the input: the user typed none of
+/// it.
+#[test]
+fn a_picked_command_refused_shows_why_and_puts_nothing_in_the_input() {
+    let (mut app, agent) = app();
+    app.add_command(
+        "busy",
+        "Refuses while a turn runs",
+        |In(args): In<CommandArgs>, mut notices: MessageWriter<Notice>| {
+            notices.write(Notice::turn_running(args.agent));
+        },
+    );
+    let picker = Picker::new("Model").item("busy", "busy");
+    let picker = app.world_mut().spawn(picker).id();
+    app.world_mut()
+        .trigger(Pick::person(picker, Some(Chosen::item(0))));
+    app.update();
+    assert_eq!(refusals(&mut app), Vec::<String>::new());
+    let mut notices = app.world_mut().resource_mut::<Messages<Notice>>();
+    let errors: Vec<(Option<Entity>, String)> = (notices.drain())
+        .filter(|notice| notice.level == NoticeLevel::Error)
+        .map(|notice| (notice.agent, notice.text))
+        .collect();
+    let why = "A turn is running; stop it first.".to_owned();
+    assert_eq!(errors, [(Some(agent), why)]);
 }

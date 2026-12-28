@@ -10,15 +10,15 @@
 
 use crate::client::BedrockRuntime;
 use crate::completion::PROVIDER_NAME;
-use crate::types::errors::sdk_error;
-use crate::types::text_to_image::{TextToImageGeneration, TextToImageResponse};
-use aws_smithy_types::Blob;
+use crate::types::text_to_image::TextToImageResponse;
+use aws_sdk_bedrockruntime::operation::RequestId;
 use rig_core::Model;
 use rig_core::driver::{Exchange, Opened, Opening, Transport};
-use rig_core::error::{EncodeError, ProviderError};
+use rig_core::error::{EncodeError, ProviderError, ResponseFault};
 use rig_core::image_generation::ImageGenerationRequest;
 use rig_core::operation::ImageGeneration;
-use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Wire, WireEvent};
+use rig_core::wire::{Decoder, Descriptor, Flow, Mode, Out, Reader, Wire, WireEvent};
+use serde::Serialize;
 
 /// `amazon.nova-canvas-v1:0`
 pub const AMAZON_NOVA_CANVAS: &str = "amazon.nova-canvas-v1:0";
@@ -50,6 +50,28 @@ impl Images {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TextToImageRequest<'a> {
+    task_type: &'static str,
+    text_to_image_params: TextToImageParams<'a>,
+    image_generation_config: ImageGenerationConfig,
+}
+
+#[derive(Serialize)]
+struct TextToImageParams<'a> {
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ImageGenerationConfig {
+    quality: &'static str,
+    number_of_images: u32,
+    height: u32,
+    width: u32,
+}
+
 /// One `InvokeModel` request: the model and its JSON body.
 pub struct InvokeModel {
     model: String,
@@ -60,9 +82,6 @@ impl Wire for Images {
     type Op = ImageGeneration;
     type Payload = InvokeModel;
     type Frame = Vec<u8>;
-    type Event = Vec<u8>;
-    type Decoder<'id> = ImagesDecoder;
-    type Reassembler = rig_core::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new(PROVIDER_NAME).model(self.model.as_str())
@@ -78,17 +97,26 @@ impl Wire for Images {
                 "Bedrock text-to-image takes no reference images",
             ));
         }
-        let request = TextToImageGeneration::new(request.prompt)
-            .width(request.width)
-            .height(request.height);
+        let body = TextToImageRequest {
+            task_type: "TEXT_IMAGE",
+            text_to_image_params: TextToImageParams {
+                text: &request.prompt,
+            },
+            image_generation_config: ImageGenerationConfig {
+                quality: "standard",
+                number_of_images: 1,
+                height: request.height,
+                width: request.width,
+            },
+        };
         Ok(InvokeModel {
             model: self.model.clone(),
-            body: serde_json::to_string(&request)?,
+            body: serde_json::to_string(&body)?,
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        ImagesDecoder
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(ImagesDecoder)
     }
 }
 
@@ -96,25 +124,14 @@ impl Transport<Images> for BedrockRuntime {
     fn send(&self, payload: InvokeModel, _exchange: Exchange) -> Opening<Vec<u8>> {
         let runtime = self.clone();
         Opening::new(async move {
-            let sent = runtime
-                .inner()
-                .await
-                .invoke_model()
-                .model_id(payload.model.as_str())
-                .content_type("application/json")
-                .accept("application/json")
-                .body(Blob::new(payload.body))
-                .send()
-                .await;
+            let sent =
+                crate::client::invoke(runtime.inner().await, &payload.model, payload.body).await;
             Ok(match sent {
                 Ok(response) => {
-                    let request_id =
-                        aws_sdk_bedrockruntime::operation::RequestId::request_id(&response)
-                            .map(str::to_owned);
-                    Opened::new(futures::stream::iter([Ok(response.body.into_inner())]))
-                        .with_request_id(request_id)
+                    let request_id = response.request_id().map(str::to_owned);
+                    Opened::once(Ok(response.body.into_inner())).with_request_id(request_id)
                 }
-                Err(error) => Opened::failed(sdk_error(error)),
+                Err(error) => Opened::failed(error),
             })
         })
     }
@@ -123,7 +140,7 @@ impl Transport<Images> for BedrockRuntime {
 /// Decodes the one `TextToImageResponse` an image request returns.
 pub struct ImagesDecoder;
 
-impl<'id> Decoder<'id, ImageGeneration, Vec<u8>> for ImagesDecoder {
+impl Decoder<ImageGeneration, Vec<u8>> for ImagesDecoder {
     type Event = Vec<u8>;
 
     fn classify(&self, body: Vec<u8>) -> WireEvent<Vec<u8>> {
@@ -133,13 +150,15 @@ impl<'id> Decoder<'id, ImageGeneration, Vec<u8>> for ImagesDecoder {
     fn decode(
         &mut self,
         body: Vec<u8>,
-        mut out: Out<'id, ImageGeneration>,
+        mut out: Out<'_, ImageGeneration>,
     ) -> Result<Flow, ProviderError> {
-        let body =
-            String::from_utf8(body).map_err(|error| ProviderError::Response(error.to_string()))?;
-        let response = serde_json::from_str::<TextToImageResponse>(&body)
-            .map_err(|error| ProviderError::Response(error.to_string()))?;
+        let response = serde_json::from_slice::<TextToImageResponse>(&body).map_err(|error| {
+            ResponseFault::Malformed.found("unreadable Bedrock image response", error)
+        })?;
         out.raw(serde_json::to_value(&response)?);
         Ok(out.end(response.normalize()?))
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -6,10 +6,11 @@
 use serde_json::json;
 
 use super::*;
+use crate::completion::ProviderOptions;
 use crate::providers::openai::wire::OpenAIConfig;
 use crate::providers::xai::DIALECT;
 use crate::test_utils::provider_extensions::{
-    assert_no_reserved_leaf, body_with, chat_reply, recorded_reply, reply_of,
+    assert_keys_reserve_no_leaf, body_of, chat_reply, extra_of, recorded_reply, reply_of,
 };
 
 const MODEL: &str = "grok-4.3";
@@ -18,32 +19,30 @@ fn config() -> OpenAIConfig {
     OpenAIConfig::with_key(&DIALECT, "key")
 }
 
-#[test]
-fn prompt_cache_key_lands_on_chat() {
-    let body = body_with::<XaiExt, _>(
-        &config().chat(MODEL),
-        &XaiOptions::new().prompt_cache_key("k"),
-    );
-    assert_eq!(body["prompt_cache_key"], "k");
+fn options() -> ProviderOptions {
+    ProviderOptions::new().set(PROMPT_CACHE_KEY, "k")
 }
 
 #[test]
-fn prompt_cache_key_lands_on_responses() {
-    let body = body_with::<XaiExt, _>(
-        &config().responses(MODEL),
-        &XaiOptions::new().prompt_cache_key("k"),
+fn prompt_cache_key_lands_on_both_routes() {
+    assert_eq!(
+        body_of(&config().chat(MODEL), options())["prompt_cache_key"],
+        "k"
     );
-    assert_eq!(body["prompt_cache_key"], "k");
+    assert_eq!(
+        body_of(&config().responses(MODEL), options())["prompt_cache_key"],
+        "k"
+    );
 }
 
 #[test]
 fn no_option_writes_a_leaf_the_request_or_a_mapped_option_owns() {
-    let options = XaiOptions::new().prompt_cache_key("k");
-    assert_no_reserved_leaf::<XaiExt, _>(
+    assert_keys_reserve_no_leaf(
         &[config().chat(MODEL), config().chat("grok-3")],
-        &options,
+        XaiExt::PROVIDER,
+        &options(),
     );
-    assert_no_reserved_leaf::<XaiExt, _>(&[config().responses(MODEL)], &options);
+    assert_keys_reserve_no_leaf(&[config().responses(MODEL)], XaiExt::PROVIDER, &options());
 }
 
 #[tokio::test]
@@ -53,32 +52,26 @@ async fn responses_extras_from_unary_recordings() {
         recorded_reply("xai", "agent/completion_smoke", 0),
     )
     .await;
-    let extras = reply
-        .extras::<XaiExt>()
-        .unwrap_or_else(|| panic!("an xAI reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.cost_in_usd_ticks, Some(7_531_000));
-    assert_eq!(extras.num_sources_used, Some(0));
-    assert_eq!(extras.num_server_side_tools_used, Some(0));
+    assert_eq!(extra_of(&reply, reply::COST_IN_USD_TICKS), Some(7_531_000));
+    assert_eq!(extra_of(&reply, reply::NUM_SOURCES_USED), Some(0));
+    assert_eq!(extra_of(&reply, reply::NUM_SERVER_SIDE_TOOLS_USED), Some(0));
 
     let reply = reply_of(
         config().responses(MODEL),
         recorded_reply("xai", "web_search_citations/streamed_and_unary", 1),
     )
     .await;
-    let extras = reply
-        .extras::<XaiExt>()
-        .unwrap_or_else(|| panic!("an xAI reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.num_server_side_tools_used, Some(2));
+    assert_eq!(extra_of(&reply, reply::NUM_SERVER_SIDE_TOOLS_USED), Some(2));
     assert_eq!(
-        extras
-            .server_side_tool_usage_details
+        extra_of(&reply, reply::SERVER_SIDE_TOOL_USAGE_DETAILS)
             .as_ref()
             .and_then(|details| details.get("web_search_calls")),
         Some(&json!(2))
     );
-    assert_eq!(extras.cost_in_usd_ticks, Some(188_046_000));
+    assert_eq!(
+        extra_of(&reply, reply::COST_IN_USD_TICKS),
+        Some(188_046_000)
+    );
 }
 
 #[tokio::test]
@@ -88,12 +81,8 @@ async fn chat_extras_from_a_built_reply() {
         chat_reply(json!({"usage": {"cost_in_usd_ticks": 1200, "num_sources_used": 3}})),
     )
     .await;
-    let extras = reply
-        .extras::<XaiExt>()
-        .unwrap_or_else(|| panic!("an xAI reply"))
-        .unwrap_or_else(|error| panic!("{error}"));
-    assert_eq!(extras.cost_in_usd_ticks, Some(1200));
-    assert_eq!(extras.num_sources_used, Some(3));
+    assert_eq!(extra_of(&reply, reply::COST_IN_USD_TICKS), Some(1200));
+    assert_eq!(extra_of(&reply, reply::NUM_SOURCES_USED), Some(3));
 }
 
 /// No recording streams xAI's Chat route: a hand-built stream whose last
@@ -120,14 +109,18 @@ async fn chat_extras_read_alike_from_a_built_stream() {
         chunk(json!([]), usage.clone()),
     ]);
     let read = |reply: crate::completion::CompletionResponse| {
-        reply
-            .extras::<XaiExt>()
-            .unwrap_or_else(|| panic!("an xAI reply"))
-            .unwrap_or_else(|error| panic!("{error}"))
+        (
+            [
+                reply::COST_IN_USD_TICKS,
+                reply::NUM_SOURCES_USED,
+                reply::NUM_SERVER_SIDE_TOOLS_USED,
+            ]
+            .map(|key| extra_of(&reply, key)),
+            extra_of(&reply, reply::SERVER_SIDE_TOOL_USAGE_DETAILS),
+        )
     };
     let streamed = read(streamed_reply_of(config().chat(MODEL), stream).await);
     let unary = read(reply_of(config().chat(MODEL), chat_reply(json!({"usage": usage}))).await);
     assert_eq!(streamed, unary);
-    assert_eq!(streamed.cost_in_usd_ticks, Some(1200));
-    assert_eq!(streamed.num_sources_used, Some(3));
+    assert_eq!(streamed.0, [Some(1200), Some(3), None]);
 }

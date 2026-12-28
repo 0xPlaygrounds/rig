@@ -67,6 +67,18 @@ fn frames_that_stop_early_are_truncated() {
     );
 }
 
+#[test]
+fn a_supplied_span_skips_collecting_completion_content_even_when_disabled() {
+    let wire = Descriptor::new("test");
+    let mut call = Call::with_span(&wire, Mode::Streaming, tracing::Span::none());
+    let mut collected = false;
+    let _span = call.start_span("model", GenAiOperation::Chat, |builder| {
+        collected = true;
+        builder
+    });
+    assert!(!collected);
+}
+
 /// What a model keeps from preparing a request is shared by its clones and
 /// never makes two models differ.
 #[test]

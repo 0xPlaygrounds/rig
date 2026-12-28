@@ -1,4 +1,4 @@
-use rig::extractor::ExtractorBuilder;
+use rig::AgentBuilder;
 use std::future::IntoFuture;
 
 use rig::providers::openai::{self, OpenAI};
@@ -14,31 +14,31 @@ struct DocumentScore {
 async fn main() -> Result<(), anyhow::Error> {
     // The OpenAI client, from `OPENAI_API_KEY`.
     let openai_client = OpenAI::from_env()?;
-    let model = openai_client.completion(openai::GPT_4).erase();
+    let model = openai_client.completion(openai::GPT_4O).erase();
 
-    let manipulation_agent = ExtractorBuilder::<DocumentScore>::new(model.clone())
+    let manipulation_agent = AgentBuilder::new(model.clone())
+        .extractor::<DocumentScore>()
         .append_preamble(
             "
             Your role is to score a user's statement on how manipulative it sounds between 0 and 1.
         ",
-        )
-        .build();
+        );
 
-    let depression_agent = ExtractorBuilder::<DocumentScore>::new(model.clone())
+    let depression_agent = AgentBuilder::new(model.clone())
+        .extractor::<DocumentScore>()
         .append_preamble(
             "
             Your role is to score a user's statement on how depressive it sounds between 0 and 1.
         ",
-        )
-        .build();
+        );
 
-    let intelligent_agent = ExtractorBuilder::<DocumentScore>::new(model)
+    let intelligent_agent = AgentBuilder::new(model)
+        .extractor::<DocumentScore>()
         .append_preamble(
             "
             Your role is to score a user's statement on how intelligent it sounds between 0 and 1.
         ",
-        )
-        .build();
+        );
 
     // Score the statement on three dimensions concurrently. `join!` (unlike
     // `try_join!`) awaits all three and keeps each `Result`, so one failed

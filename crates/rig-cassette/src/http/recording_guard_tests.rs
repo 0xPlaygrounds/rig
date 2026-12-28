@@ -3,6 +3,7 @@
 //! exchanges go to the attempt root, and the ledger names what was created.
 
 use super::*;
+use crate::traffic::tests::Checked as _;
 use futures::FutureExt;
 use serde_json::json;
 use std::panic::AssertUnwindSafe;
@@ -66,7 +67,7 @@ impl Session {
     }
 }
 
-fn panic_message(payload: &PanicPayload) -> String {
+fn panic_message(payload: &dyn Any) -> String {
     payload
         .downcast_ref::<String>()
         .cloned()
@@ -104,13 +105,13 @@ async fn a_failed_recording_is_kept_as_an_attempt_and_its_state_is_cleaned_up() 
         .expect("recorded exchange");
 
     // The test body panicked after the provider created state.
-    let failure: PanicPayload = Box::new("the assertion after the call failed");
+    let failure: Box<dyn Any + Send + 'static> = Box::new("the assertion after the call failed");
     let resumed = AssertUnwindSafe(cassette.finish_after_test(Err(failure)))
         .catch_unwind()
         .await
         .expect_err("the test's panic is resumed");
     assert_eq!(
-        panic_message(&resumed),
+        panic_message(resumed.as_ref()),
         "the assertion after the call failed"
     );
 
@@ -170,7 +171,7 @@ async fn an_undeclared_quota_reply_is_refused_and_kept_as_an_attempt() {
         .catch_unwind()
         .await
         .expect_err("the recording is refused");
-    let message = panic_message(&refused);
+    let message = panic_message(refused.as_ref());
     assert!(message.contains("undeclared Quota failure"), "{message}");
     assert!(!session.fixture.exists());
     assert_eq!(session.attempt_files().len(), 1);
@@ -232,7 +233,7 @@ async fn a_declared_auth_failure_is_recorded() {
         .catch_unwind()
         .await
         .expect_err("an undeclared auth failure is refused");
-    assert!(panic_message(&refused).contains("undeclared Auth failure"));
+    assert!(panic_message(refused.as_ref()).contains("undeclared Auth failure"));
     assert!(!session.fixture.exists());
 }
 
@@ -274,7 +275,7 @@ async fn a_stored_response_is_recorded_only_when_the_session_deletes_it() {
         .catch_unwind()
         .await
         .expect_err("stored state is refused");
-    assert!(panic_message(&refused).contains("resp_kept"));
+    assert!(panic_message(refused.as_ref()).contains("resp_kept"));
     assert!(!session.fixture.exists());
 
     // `store: false`: recorded.
@@ -512,8 +513,6 @@ fn post(origin: &str, path: &str) -> rig_core::http_client::Request<Bytes> {
 /// refused.
 #[tokio::test]
 async fn a_success_whose_body_failed_refuses_the_recording_and_an_unread_one_does_not() {
-    use rig_core::http_client::HttpClientExt;
-
     let origin = raw_upstream(
         vec![
             b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{\"cut"
@@ -528,12 +527,15 @@ async fn a_success_whose_body_failed_refuses_the_recording_and_an_unread_one_doe
     let http = cassette.direct_http();
 
     let cut = http
-        .send::<_, Bytes>(post(&origin, "failed"))
+        .checked(post(&origin, "failed"))
         .await
         .expect("the reply starts");
-    assert!(cut.into_body().await.is_err(), "the body read should fail");
+    assert!(
+        cut.into_body().read_all().await.is_err(),
+        "the body read should fail"
+    );
     let unread = http
-        .send::<_, Bytes>(post(&origin, "unread"))
+        .checked(post(&origin, "unread"))
         .await
         .expect("a reply");
     drop(unread);
@@ -559,7 +561,6 @@ async fn a_success_whose_body_failed_refuses_the_recording_and_an_unread_one_doe
 #[tokio::test]
 async fn a_captured_error_is_kept_and_a_cut_binary_stream_refuses() {
     use futures::StreamExt as _;
-    use rig_core::http_client::HttpClientExt;
 
     let mut cut =
         b"HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: 100\r\n\r\n"
@@ -579,7 +580,7 @@ async fn a_captured_error_is_kept_and_a_cut_binary_stream_refuses() {
     let cassette = session.start_direct(&origin).await;
     let http = cassette.direct_http();
 
-    let missing = http.send::<_, Bytes>(post(&origin, "missing")).await;
+    let missing = http.checked(post(&origin, "missing")).await;
     assert_eq!(
         missing
             .err()
@@ -588,7 +589,7 @@ async fn a_captured_error_is_kept_and_a_cut_binary_stream_refuses() {
         Some(404)
     );
     let streamed = http
-        .send_streaming(post(&origin, "audio"))
+        .streamed(post(&origin, "audio"))
         .await
         .expect("the stream starts");
     let mut body = streamed.into_body();
@@ -681,8 +682,6 @@ async fn oauth_tokens_keep_their_identity_across_a_sessions_exchanges() {
 /// reply replay could serve: each refuses the recording.
 #[tokio::test]
 async fn an_unread_stream_and_a_request_without_reply_refuse_the_recording() {
-    use rig_core::http_client::HttpClientExt;
-
     let origin = raw_upstream(
         vec![b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\ndata: {}\n\n".to_vec()],
         std::time::Duration::from_secs(5),
@@ -697,15 +696,11 @@ async fn an_unread_stream_and_a_request_without_reply_refuse_the_recording() {
     let http = cassette.direct_http();
 
     let unread = http
-        .send_streaming(post(&origin, "unread"))
+        .streamed(post(&origin, "unread"))
         .await
         .expect("the stream starts");
     drop(unread);
-    assert!(
-        http.send::<_, Bytes>(post(&closed, "unreachable"))
-            .await
-            .is_err()
-    );
+    assert!(http.checked(post(&closed, "unreachable")).await.is_err());
 
     let error = cassette
         .try_finish()
@@ -810,8 +805,6 @@ async fn finish_waits_for_an_exchange_still_under_way() {
 /// cassette that replay would meet with a request it cannot serve.
 #[tokio::test]
 async fn a_request_cancelled_before_its_headers_refuses_the_recording() {
-    use rig_core::http_client::HttpClientExt;
-
     let origin = raw_upstream(
         vec![
             b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}"
@@ -828,14 +821,11 @@ async fn a_request_cancelled_before_its_headers_refuses_the_recording() {
     let cassette = session.start_direct(&origin).await;
     let http = cassette.direct_http();
 
-    let done = http
-        .send::<_, Bytes>(post(&origin, "done"))
-        .await
-        .expect("a reply");
-    done.into_body().await.expect("a body");
+    let done = http.checked(post(&origin, "done")).await.expect("a reply");
+    done.into_body().read_all().await.expect("a body");
     let cancelled = tokio::time::timeout(
         std::time::Duration::from_millis(200),
-        http.send::<_, Bytes>(post(&origin, "cancelled")),
+        http.checked(post(&origin, "cancelled")),
     )
     .await;
     assert!(
@@ -870,7 +860,6 @@ async fn a_request_cancelled_before_its_headers_refuses_the_recording() {
 #[tokio::test]
 async fn a_stopped_stream_is_kept_only_between_events() {
     use futures::StreamExt as _;
-    use rig_core::http_client::HttpClientExt;
 
     let origin = raw_upstream(
         vec![
@@ -890,7 +879,7 @@ async fn a_stopped_stream_is_kept_only_between_events() {
         ("between", "data: {\"a\":1}\n\n"),
     ] {
         let streamed = http
-            .send_streaming(post(&origin, path))
+            .streamed(post(&origin, path))
             .await
             .expect("the stream starts");
         let mut body = streamed.into_body();
@@ -936,7 +925,6 @@ async fn a_stopped_stream_is_kept_only_between_events() {
 #[tokio::test]
 async fn direct_error_replies_reach_the_fixture_byte_for_byte() {
     use base64::Engine as _;
-    use rig_core::http_client::HttpClientExt;
 
     let oversized = "not found ".repeat(100 * 1024 / 10);
     let binary: Vec<u8> = (0..=255_u8).cycle().take(4096).collect();
@@ -963,7 +951,7 @@ async fn direct_error_replies_reach_the_fixture_byte_for_byte() {
     let http = cassette.direct_http();
 
     let large = http
-        .send::<_, Bytes>(post(&origin, "large"))
+        .checked(post(&origin, "large"))
         .await
         .err()
         .expect("a provider error");
@@ -976,7 +964,7 @@ async fn direct_error_replies_reach_the_fixture_byte_for_byte() {
         oversized.get(..64 * 1024).expect("a long body")
     );
     assert_eq!(large.non_success_body(), Some(expected.as_str()));
-    let streamed = http.send_streaming(post(&origin, "binary")).await;
+    let streamed = http.streamed(post(&origin, "binary")).await;
     assert_eq!(
         streamed
             .err()
@@ -1018,7 +1006,7 @@ async fn direct_error_replies_reach_the_fixture_byte_for_byte() {
     .expect("the replay starts");
     let replayed = replay
         .direct_http()
-        .send::<_, Bytes>(
+        .checked(
             rig_core::http_client::Request::post(format!("{}/large", replay.base_url()))
                 .header("authorization", "Bearer replay-key")
                 .body(Bytes::from_static(b"{}"))
@@ -1030,7 +1018,7 @@ async fn direct_error_replies_reach_the_fixture_byte_for_byte() {
     assert_eq!(replayed.non_success_body(), Some(expected.as_str()));
     let binary_again = replay
         .direct_http()
-        .send_streaming(
+        .streamed(
             rig_core::http_client::Request::post(format!("{}/binary", replay.base_url()))
                 .header("authorization", "Bearer replay-key")
                 .body(Bytes::from_static(b"{}"))
@@ -1301,8 +1289,6 @@ async fn a_multipart_upload_records_and_replays() {
 /// query, as Gemini sends it, does not reach the error a test prints.
 #[tokio::test]
 async fn a_refusal_does_not_print_the_key_its_url_carried() {
-    use rig_core::http_client::HttpClientExt;
-
     let key = "AIzaSyOpaqueRefusalKey0123456789abcdef";
     let closed = {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
@@ -1315,13 +1301,7 @@ async fn a_refusal_does_not_print_the_key_its_url_carried() {
     ))
     .body(Bytes::from_static(b"{}"))
     .expect("a request");
-    assert!(
-        cassette
-            .direct_http()
-            .send::<_, Bytes>(request)
-            .await
-            .is_err()
-    );
+    assert!(cassette.direct_http().checked(request).await.is_err());
 
     let error = cassette
         .try_finish()
@@ -1339,8 +1319,6 @@ async fn a_refusal_does_not_print_the_key_its_url_carried() {
 /// still read to its end, so the recording keeps it whole.
 #[tokio::test]
 async fn a_streamed_error_reply_past_the_error_limit_is_kept_whole() {
-    use rig_core::http_client::HttpClientExt;
-
     let oversized = "overloaded ".repeat(100 * 1024 / 11);
     let upstream = httpmock::MockServer::start_async().await;
     upstream
@@ -1357,7 +1335,7 @@ async fn a_streamed_error_reply_past_the_error_limit_is_kept_whole() {
 
     let error = cassette
         .direct_http()
-        .send_streaming(post(&origin, "large"))
+        .streamed(post(&origin, "large"))
         .await
         .err()
         .expect("a provider error");
@@ -1386,7 +1364,7 @@ async fn a_streamed_error_reply_past_the_error_limit_is_kept_whole() {
 /// recording is still refused, since the reply did not end whole.
 #[tokio::test]
 async fn an_error_reply_cut_short_keeps_what_arrived() {
-    use rig_core::http_client::{HttpClientExt, MultipartForm};
+    use rig_core::http_client::MultipartForm;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Reads one request whole, so closing the socket after the reply
@@ -1445,15 +1423,9 @@ async fn an_error_reply_cut_short_keeps_what_arrived() {
         let text =
             |error: rig_core::http_client::Error| error.non_success_body().map(str::to_owned);
         vec![
-            http.send::<_, Bytes>(post(origin, "cut"))
-                .await
-                .err()
-                .and_then(text),
-            http.send_multipart::<Bytes>(multipart())
-                .await
-                .err()
-                .and_then(text),
-            http.send_streaming(post(origin, "cut"))
+            http.checked(post(origin, "cut")).await.err().and_then(text),
+            http.checked(multipart()).await.err().and_then(text),
+            http.streamed(post(origin, "cut"))
                 .await
                 .err()
                 .and_then(text),
@@ -1484,7 +1456,6 @@ async fn an_error_reply_cut_short_keeps_what_arrived() {
 #[tokio::test]
 async fn a_json_lines_stream_stopped_after_its_last_record_is_recorded() {
     use futures::StreamExt;
-    use rig_core::http_client::HttpClientExt;
 
     let body = concat!(
         "{\"message\":{\"content\":\"Hel\"},\"done\":false}\n",
@@ -1505,7 +1476,7 @@ async fn a_json_lines_stream_stopped_after_its_last_record_is_recorded() {
 
     let response = cassette
         .direct_http()
-        .send_streaming(post(&origin, "chat"))
+        .streamed(post(&origin, "chat"))
         .await
         .expect("a streamed reply");
     let mut stream = response.into_body();
@@ -1539,8 +1510,6 @@ async fn a_json_lines_stream_stopped_after_its_last_record_is_recorded() {
 /// reply to a `HEAD`, is read to its end as the proxy reads it, and kept.
 #[tokio::test]
 async fn a_direct_reply_checked_only_by_status_is_kept() {
-    use rig_core::http_client::HttpClientExt;
-
     let upstream = httpmock::MockServer::start_async().await;
     upstream
         .mock_async(|when, then| {
@@ -1564,7 +1533,7 @@ async fn a_direct_reply_checked_only_by_status_is_kept() {
             .uri(format!("{origin}/v1/files/file_1"))
             .body(Bytes::new())
             .expect("a request");
-        let reply = http.send::<_, Bytes>(request).await.expect("a reply");
+        let reply = http.checked(request).await.expect("a reply");
         assert!(reply.status().is_success());
     }
 
@@ -1587,7 +1556,6 @@ async fn a_direct_reply_checked_only_by_status_is_kept() {
 #[tokio::test]
 async fn interactions_are_kept_in_the_order_they_started() {
     use futures::StreamExt;
-    use rig_core::http_client::HttpClientExt;
 
     let events = "data: {\"n\":1}\n\ndata: [DONE]\n\n";
     let upstream = httpmock::MockServer::start_async().await;
@@ -1613,7 +1581,7 @@ async fn interactions_are_kept_in_the_order_they_started() {
     let http = cassette.direct_http();
 
     let stream = http
-        .send_streaming(post(&origin, "stream"))
+        .streamed(post(&origin, "stream"))
         .await
         .expect("a streamed reply");
     let mut stream = stream.into_body();
@@ -1624,11 +1592,8 @@ async fn interactions_are_kept_in_the_order_they_started() {
         };
         read.extend_from_slice(&chunk);
     }
-    let next = http
-        .send::<_, Bytes>(post(&origin, "next"))
-        .await
-        .expect("a reply");
-    next.into_body().await.expect("the body");
+    let next = http.checked(post(&origin, "next")).await.expect("a reply");
+    next.into_body().read_all().await.expect("the body");
     drop(stream);
 
     cassette

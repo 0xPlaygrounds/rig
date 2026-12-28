@@ -1,85 +1,71 @@
 //! A model erased to its operation: what a consumer stores when it holds
 //! any model of one operation without naming its wire and transport. A
-//! [`DynModel`] runs the same driver as the [`Model`] it was made from.
+//! [`DynModel`] runs the same driver as the [`Model`] it was made from and
+//! carries composable [`RequestPlan`] policy layers.
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
-use super::{Model, Sending, Transport};
+use super::policy::{PreparedCall, open_planned};
+use super::{Exchange, Model, RequestLayer, RequestPlan, Transport};
 use crate::error::ProviderError;
+use crate::session::Clock;
 use crate::streaming::Streamed;
 use crate::wasm_compat::{WasmCompatSend, WasmCompatSync};
 use crate::wire::{Capabilities, Descriptor, Mode, Operation, Wire};
 
-/// Object-safe mirror of the calls a [`Model`] answers, with the wire and
-/// transport fixed. Private: the only way to reach it is through
-/// [`DynModel`], which re-exposes the public surface.
-pub(crate) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
+/// The erased endpoint leaf shared by [`Model`] and [`DynModel`]: describes
+/// the wire, fits requests, and prepares single attempts without carrying
+/// policy state.
+pub(super) trait ErasedModel<Op: Operation>: WasmCompatSend + WasmCompatSync {
     fn describe(&self) -> Descriptor<'_>;
 
-    fn open(
+    fn idle_timeout(&self) -> Option<Duration>;
+
+    fn request_fit(
+        &self,
+        request: &Op::Request,
+        projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit;
+
+    fn prepare_attempt(
         &self,
         request: Op::Request,
         mode: Mode,
-        sending: Sending,
-    ) -> Result<Streamed<Op>, ProviderError>;
-
-    fn dry_run(&self, request: Op::Request) -> Result<(), ProviderError>;
-}
-
-impl<W, T> ErasedModel<W::Op> for Model<W, T>
-where
-    W: Wire,
-    T: Transport<W>,
-{
-    fn describe(&self) -> Descriptor<'_> {
-        self.wire.describe()
-    }
-
-    fn open(
-        &self,
-        request: <W::Op as Operation>::Request,
-        mode: Mode,
-        sending: Sending,
-    ) -> Result<Streamed<W::Op>, ProviderError> {
-        Model::open(self, request, mode, sending)
-    }
-
-    fn dry_run(&self, request: <W::Op as Operation>::Request) -> Result<(), ProviderError> {
-        Model::dry_run(self, request)
-    }
+        call_span: Option<tracing::Span>,
+        needs_prepare: bool,
+        keep_prepared: bool,
+    ) -> Result<PreparedCall<Op>, ProviderError>;
 }
 
 /// A model of one operation with its wire and transport erased. Clones share
-/// the model. Built with [`Model::erase`] or `From<Model<W, T>>`, so a
-/// consumer takes `impl Into<DynModel<Op>>` and accepts either.
+/// the endpoint leaf. Built with [`Model::erase`], [`Model::layer`], or
+/// `From<Model<W, T>>`, so a consumer takes `impl Into<DynModel<Op>>` and
+/// accepts either.
 ///
-/// Every call runs the driver the concrete model runs: spans, request ids,
-/// the operation's fold and error enrichment are the same.
-///
-/// A model used by one consumer is passed as is; a model shared by several
-/// is erased once and the handle is cloned. A model a handler table serves
-/// is a `ModelHandle` in the agent runtime instead: its calls are
-/// dispatched, recorded and observed there.
+/// Every call runs the same driver and [`RequestPlan`] policy engine: permits,
+/// deadlines, fallbacks, retries, stall resends, hedges, limits, spans,
+/// request ids, fold, and error enrichment.
 ///
 /// ```no_run
-/// use rig_core::embeddings::EmbeddingsBuilder;
+/// use rig_core::embeddings::EmbeddingBatch;
 /// use rig_core::vector_store::in_memory_store::InMemoryVectorStore;
 /// use rig_core::{Model, providers::openai::{self, OpenAIConfig}};
 ///
 /// # async fn example(http: rig_core::http_client::DynHttpClient) -> Result<(), Box<dyn std::error::Error>> {
 /// let model = OpenAIConfig::from_env()?.connect(http).embedding(openai::TEXT_EMBEDDING_3_SMALL, None).erase();
-/// let embeddings = EmbeddingsBuilder::new(model.clone())
-///     .documents(["a document".to_owned()])?
-///     .build()
-///     .await?;
+/// let embeddings = EmbeddingBatch::new(["a document".to_owned()])?.embed(model.clone()).await?;
 /// let index = InMemoryVectorStore::from_documents(embeddings).index(model);
 /// # let _ = index;
 /// # Ok(())
 /// # }
 /// ```
+#[derive(Clone)]
 pub struct DynModel<Op: Operation> {
-    inner: Arc<dyn ErasedModel<Op>>,
+    pub(super) inner: Arc<dyn ErasedModel<Op>>,
+    pub(super) plan: RequestPlan<Op>,
+    pub(super) clock: Arc<dyn Clock>,
 }
 
 impl<W, T> Model<W, T>
@@ -91,6 +77,8 @@ where
     pub fn erase(self) -> DynModel<W::Op> {
         DynModel {
             inner: Arc::new(self),
+            plan: RequestPlan::default(),
+            clock: Arc::new(web_time::Instant::now()),
         }
     }
 }
@@ -105,14 +93,6 @@ where
     }
 }
 
-impl<Op: Operation> Clone for DynModel<Op> {
-    fn clone(&self) -> Self {
-        Self {
-            inner: Arc::clone(&self.inner),
-        }
-    }
-}
-
 impl<Op: Operation> fmt::Debug for DynModel<Op> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DynModel")
@@ -122,7 +102,37 @@ impl<Op: Operation> fmt::Debug for DynModel<Op> {
     }
 }
 
+impl<Op: Operation> PartialEq for DynModel<Op> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner) && self.plan == other.plan
+    }
+}
+
 impl<Op: Operation> DynModel<Op> {
+    /// Compose a [`RequestLayer`] ([`PermitPool`](super::PermitPool),
+    /// [`Deadline`](super::Deadline), [`RetryPolicy`](super::RetryPolicy),
+    /// [`StallPolicy`](super::StallPolicy), [`Hedge`](super::Hedge),
+    /// [`super::Fallback`], or [`super::Limits`]) onto this model.
+    #[must_use]
+    pub fn layer(mut self, layer: impl RequestLayer<Op>) -> Self {
+        layer.apply(&mut self.plan);
+        self
+    }
+
+    /// Replace the [`Clock`] used by request layers and stream stall
+    /// timers (for example with a deterministic test clock).
+    #[must_use]
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Read the compiled [`RequestPlan`] attached to this model.
+    #[must_use]
+    pub fn plan(&self) -> &RequestPlan<Op> {
+        &self.plan
+    }
+
     /// The wire's provider descriptor name (`"anthropic"`).
     pub fn name(&self) -> &str {
         self.inner.describe().name
@@ -153,35 +163,54 @@ impl<Op: Operation> DynModel<Op> {
         &self,
         request: impl Into<Op::Request>,
     ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        self.finished(request.into(), Sending::default())
-    }
-
-    /// The call opens when first polled, as [`Model::call`] does.
-    pub(crate) fn finished(
-        &self,
-        request: Op::Request,
-        sending: Sending,
-    ) -> impl Future<Output = Result<Op::Response, ProviderError>> + WasmCompatSend + 'static {
-        let inner = self.inner.clone();
-        async move { inner.open(request, Mode::Unary, sending)?.finish().await }
+        let request = request.into();
+        let model = self.clone();
+        let exchange = Exchange::new(Mode::Unary);
+        async move { model.open(request, exchange)?.finish().await }
     }
 
     /// Open a streamed reply; [`Model::stream`] with the model erased.
     pub fn stream(&self, request: impl Into<Op::Request>) -> Result<Streamed<Op>, ProviderError> {
-        self.opened(request.into(), Sending::default())
+        self.open(request.into(), Exchange::new(Mode::Streaming))
     }
 
-    /// Open a streamed reply, sent as `sending` says.
-    pub(crate) fn opened(
+    /// [`Self::call`], with a failure paired with the request path of the
+    /// reply that failed, for an operation whose errors name their route.
+    pub(crate) async fn call_routed(
         &self,
         request: Op::Request,
-        sending: Sending,
+    ) -> Result<Op::Response, (ProviderError, String)> {
+        self.open(request, Exchange::new(Mode::Unary))
+            .map_err(|error| (error, String::new()))?
+            .finish_routed()
+            .await
+    }
+
+    pub(crate) fn open(
+        &self,
+        request: Op::Request,
+        exchange: Exchange,
     ) -> Result<Streamed<Op>, ProviderError> {
-        self.inner.open(request, Mode::Streaming, sending)
+        open_planned(
+            Arc::clone(&self.inner),
+            &self.plan,
+            &self.clock,
+            request,
+            exchange,
+        )
     }
 }
 
 impl DynModel<crate::operation::Completion> {
+    /// Project this request without sending it, as in [`Model::request_fit`].
+    pub fn request_fit(
+        &self,
+        request: &crate::completion::CompletionRequest,
+        projection: crate::serve::Projection,
+    ) -> crate::serve::RequestFit {
+        self.inner.request_fit(request, projection)
+    }
+
     /// Every option of `request` this model would refuse, with nothing
     /// sent; [`Model::check`] with the model erased.
     ///
@@ -209,7 +238,7 @@ impl DynModel<crate::operation::Completion> {
         &self,
         request: &crate::completion::CompletionRequest,
     ) -> Result<(), crate::completion::CheckError> {
-        super::check_with(request, |request| self.inner.dry_run(request))
+        super::check_with(request, self.inner.as_ref())
     }
 }
 

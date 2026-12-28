@@ -12,10 +12,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use ignore::WalkBuilder;
-use ignore::overrides::OverrideBuilder;
+use ignore::overrides::{Override, OverrideBuilder};
 use rig_core::tool::{ContentHash, ToolExecutionError, content_hash};
 
-use crate::fs::{Previous, io_error, real_path, write_atomic};
+use crate::fs::{Previous, io_error, real_path, write_atomic, write_atomic_if, write_new};
 use crate::process::{Launcher, Process, Spawn};
 pub use crate::watch::{Watch, WatchEvent};
 use crate::{MAX_BYTES, MAX_FILE_BYTES, shell_path};
@@ -92,37 +92,34 @@ pub trait Workspace: Send + Sync + fmt::Debug + 'static {
     /// anything but a regular file (see [`write_atomic`]).
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()>;
 
-    /// [`write`](Self::write)s `bytes` to `path` and says what the file
-    /// held before, as [`read`](Self::read) with `limit` reads it: a
-    /// [`NotFound`](ErrorKind::NotFound) error when there was no file, the
-    /// file's own when it could not be read. What a tool that writes a
-    /// file diffs against; a workspace where each call costs a round trip,
-    /// such as a remote one, does both in one.
+    /// [`write`](Self::write)s `bytes` to `path` only while it is the
+    /// regular file holding the text whose [`content_hash`] is `held`, or,
+    /// with no `held`, while there is no file there: `None` when it wrote.
+    /// Otherwise nothing is written and it says what the file holds
+    /// instead, as [`read`](Self::read) with a limit of [`MAX_FILE_BYTES`]
+    /// reads it; with a `held`, no file there is a
+    /// [`NotFound`](ErrorKind::NotFound) error. What a tool that writes
+    /// over text seen before, or only a new file, writes with.
     ///
-    /// By default it reads, then writes.
-    fn replace(&self, path: &Path, bytes: &[u8], limit: u64) -> io::Result<io::Result<Contents>> {
-        let before = self.read(path, limit);
-        self.write(path, bytes)?;
-        Ok(before)
-    }
-
-    /// [`write`](Self::write)s `bytes` to the regular file `path` only
-    /// while it holds the text whose [`content_hash`] is `held`: `None`
-    /// when it did. Otherwise nothing is written and it says what the file
-    /// holds instead, as [`read`](Self::read) with a limit of
-    /// [`MAX_FILE_BYTES`] reads it. What an edit made from text seen
-    /// before writes with; a workspace where each call costs a round trip,
-    /// such as a remote one, checks and writes in one.
-    ///
-    /// By default it reads, then writes.
+    /// By default it reads, then writes, so a file changed between the two
+    /// is replaced. [`Local`] and a remote workspace create a new file in a
+    /// step that never replaces one ([`write_new`]),
+    /// and check the text again just before replacing it
+    /// ([`write_atomic_if`]).
     fn write_if(
         &self,
         path: &Path,
         bytes: &[u8],
-        held: &ContentHash,
+        held: Option<&ContentHash>,
     ) -> io::Result<Option<Contents>> {
-        let now = self.read(path, MAX_FILE_BYTES)?;
-        if now.size > MAX_FILE_BYTES || content_hash(&now.bytes) != *held {
+        let now = match self.read(path, MAX_FILE_BYTES) {
+            Err(error) if held.is_none() && error.kind() == ErrorKind::NotFound => {
+                self.write(path, bytes)?;
+                return Ok(None);
+            }
+            now => now?,
+        };
+        if !held.is_some_and(|held| now.holds(held)) {
             return Ok(Some(now));
         }
         self.write(path, bytes)?;
@@ -189,7 +186,7 @@ pub trait Workspace: Send + Sync + fmt::Debug + 'static {
     /// size and change time (its hash when [`stat`](Self::stat) cannot tell
     /// the time). [`Local`] hears of changes from the system instead.
     fn watch(self: Arc<Self>, root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
-        crate::watch::poll(self, root, recursive, listing)
+        crate::watch::poll_every(self, root, recursive, listing, crate::watch::EVERY)
     }
 }
 
@@ -210,36 +207,32 @@ pub enum Listing {
 }
 
 impl Listing {
-    /// The listing of a tool call's `hidden` and `glob` arguments.
+    /// The listing of a tool call's `hidden` and `glob` arguments: `Hidden`
+    /// when `hidden` is set or the glob names a hidden file or directory,
+    /// such as `.github/**` or `**/.env*`, so asking for one finds it.
     pub(crate) fn from_options(hidden: bool, glob: Option<&str>) -> Self {
-        match hidden {
-            true => Self::Hidden,
-            false => Self::Visible,
-        }
-        .for_glob(glob)
-    }
-
-    /// The listing a search or listing for `glob` uses: `Visible` becomes
-    /// `Hidden` when the glob names a hidden file or directory, such as
-    /// `.github/**` or `**/.env*`, so asking for one finds it.
-    pub fn for_glob(self, glob: Option<&str>) -> Self {
         let names_hidden = glob.is_some_and(|glob| {
             glob.split(['/', '\\'])
                 .any(|part| part.starts_with('.') && part != "." && part != "..")
         });
-        match self {
-            Self::Visible if names_hidden => Self::Hidden,
-            other => other,
+        match hidden || names_hidden {
+            true => Self::Hidden,
+            false => Self::Visible,
         }
     }
 
     /// Whether this listing keeps `below`, a path below the listed root, by
     /// its names alone (the ignore rules aside): `Visible` none of whose
-    /// parts is hidden or `target`, `Hidden` none of whose parts is `.git`.
-    pub fn keeps(self, below: &Path) -> bool {
+    /// parts is hidden or a `target` directory, `Hidden` none of whose parts
+    /// is `.git`. `dir` says whether `below` itself is a directory.
+    pub fn keeps(self, below: &Path, dir: bool) -> bool {
         let mut parts = below.iter();
         match self {
-            Self::Visible => !parts.any(|part| part == "target" || is_hidden(Path::new(part))),
+            Self::Visible => {
+                let last = parts.next_back();
+                !last.is_some_and(|last| (dir && last == "target") || is_hidden(Path::new(last)))
+                    && !parts.any(|part| part == "target" || is_hidden(Path::new(part)))
+            }
             Self::Hidden => !parts.any(|part| part == ".git"),
             Self::All => true,
         }
@@ -262,16 +255,6 @@ pub enum Observation<T> {
     Failed(io::Error),
 }
 
-impl<T> Observation<T> {
-    /// What was found, if it was.
-    pub fn found(self) -> Option<T> {
-        match self {
-            Self::Found(found) => Some(found),
-            Self::Missing | Self::Excluded | Self::Failed(_) => None,
-        }
-    }
-}
-
 /// What [`Workspace::files`] listed.
 #[derive(Debug, Default)]
 pub struct Listed {
@@ -289,6 +272,32 @@ pub struct Contents {
     pub bytes: Vec<u8>,
     /// The file's whole size, more than `bytes` holds when it was cut.
     pub size: u64,
+}
+
+impl Contents {
+    fn holds(&self, held: &ContentHash) -> bool {
+        self.size <= MAX_FILE_BYTES && content_hash(&self.bytes) == *held
+    }
+
+    /// Whether the file holds bytes past [`bytes`](Self::bytes).
+    pub fn cut(&self) -> bool {
+        self.size > self.bytes.len() as u64
+    }
+
+    /// [`bytes`](Self::bytes) as text without a byte-order mark, bytes
+    /// that are not UTF-8 replaced. When the read was [`cut`](Self::cut),
+    /// a character it split at the end is dropped.
+    pub fn text(&self) -> String {
+        let mut kept = self.bytes.as_slice();
+        if self.cut()
+            && let Some(last) = kept.utf8_chunks().last().map(|chunk| chunk.invalid())
+            && std::str::from_utf8(last).is_err_and(|error| error.error_len().is_none())
+        {
+            kept = kept.strip_suffix(last).unwrap_or(kept);
+        }
+        let kept = kept.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(kept);
+        String::from_utf8_lossy(kept).into_owned()
+    }
 }
 
 /// What [`Workspace::excerpt`] read.
@@ -333,27 +342,40 @@ impl Endings {
     /// assert_eq!(Endings::of("a\rb"), Endings::Lf);
     /// ```
     pub fn of(text: &str) -> Self {
-        match text.matches("\r\n").count() {
-            0 => Self::Lf,
-            crlf if crlf == text.matches('\n').count() => Self::Crlf,
-            _ => Self::Mixed,
+        let bytes = text.as_bytes();
+        if memchr::memchr(b'\r', bytes).is_none() {
+            return Self::Lf;
+        }
+        let mut endings = memchr::memchr_iter(b'\n', bytes).map(|at| {
+            if bytes.split_at(at).0.ends_with(b"\r") {
+                Self::Crlf
+            } else {
+                Self::Lf
+            }
+        });
+        let first = endings.next().unwrap_or(Self::Lf);
+        if endings.all(|end| end == first) {
+            first
+        } else {
+            Self::Mixed
         }
     }
+}
+
+/// Byte range of up to `count` lines starting at `first` (from 1), including their endings.
+pub(crate) fn line_range(text: &str, first: usize, count: usize) -> std::ops::Range<usize> {
+    let mut lines = text.split_inclusive('\n').map(str::len);
+    let start: usize = lines.by_ref().take(first.saturating_sub(1)).sum();
+    start..start + lines.take(count).sum::<usize>()
 }
 
 impl Excerpt {
     /// Lines `first` (from 1) on, at most `count` of them, of `text`, the
     /// whole file, kept whole too when it is small.
     pub fn of(text: &str, first: usize, count: usize) -> Self {
-        let start = text
-            .split_inclusive('\n')
-            .take(first.saturating_sub(1))
-            .map(str::len)
-            .sum();
-        let rest = text.get(start..).unwrap_or_default();
-        let len = rest.split_inclusive('\n').take(count).map(str::len).sum();
+        let range = line_range(text, first, count);
         Self {
-            text: rest.get(..len).unwrap_or_default().to_owned(),
+            text: text.get(range).unwrap_or_default().to_owned(),
             total: text.lines().count(),
             hash: content_hash(text.as_bytes()),
             whole: (text.len() <= MAX_BYTES).then(|| text.to_owned()),
@@ -445,7 +467,11 @@ impl dyn Workspace {
     /// only its size, when it is too large to read; empty, with no state,
     /// when it is no regular file or could not be read.
     pub(crate) fn previous(&self, path: &Path) -> Option<Previous> {
-        Previous::read(self.read(path, MAX_FILE_BYTES))
+        match self.read(path, MAX_FILE_BYTES) {
+            Ok(contents) => Some(Previous::read(contents)),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(_) => Some(Previous::Unknown),
+        }
     }
 }
 
@@ -473,6 +499,27 @@ pub(crate) fn too_large(size: u64) -> io::Error {
 /// The error for bytes that are not UTF-8 text.
 pub(crate) fn not_text() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "stream did not contain valid UTF-8")
+}
+
+/// The error for a path the tools only treat as a regular file.
+pub(crate) fn not_a_file() -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, "not a regular file")
+}
+
+/// The error for a write to a read-only file.
+pub(crate) fn read_only() -> io::Error {
+    io::Error::new(
+        ErrorKind::PermissionDenied,
+        "the file is read-only; leave it unchanged or ask the user",
+    )
+}
+
+/// The matcher for `glob` below `root`, or `InvalidInput` naming why it is bad.
+pub(crate) fn globbed(root: &Path, glob: &str) -> io::Result<Override> {
+    OverrideBuilder::new(root)
+        .add(glob)
+        .and_then(|builder| builder.build())
+        .map_err(|error| io::Error::new(ErrorKind::InvalidInput, format!("bad glob: {error}")))
 }
 
 /// A model-visible error for a failed text read of `shown`
@@ -514,15 +561,23 @@ pub(crate) fn read_file<W: Workspace + ?Sized>(
     path: &Path,
     limit: u64,
 ) -> Observation<Vec<u8>> {
-    match workspace.stat(path) {
-        Ok(Stat::File { size, .. }) if size <= limit => match workspace.read(path, limit) {
+    observe(workspace.stat(path), limit, |_| workspace.read(path, limit))
+}
+
+fn observe(
+    stat: io::Result<Stat>,
+    limit: u64,
+    read: impl FnOnce(u64) -> io::Result<Contents>,
+) -> Observation<Vec<u8>> {
+    match stat {
+        Ok(Stat::File { size, .. }) if size <= limit => match read(size) {
             Ok(contents) if contents.size <= limit => Observation::Found(contents.bytes),
             Ok(_) => Observation::Excluded,
             Err(error) if error.kind() == ErrorKind::NotFound => Observation::Missing,
             Err(error) => Observation::Failed(error),
         },
         Ok(Stat::Missing) => Observation::Missing,
-        Ok(Stat::File { .. } | Stat::Dir | Stat::Other) => Observation::Excluded,
+        Ok(_) => Observation::Excluded,
         Err(error) => Observation::Failed(error),
     }
 }
@@ -555,11 +610,7 @@ pub struct Root {
 impl Default for Root {
     /// This machine's files, from this process's working directory.
     fn default() -> Self {
-        Self {
-            workspace: Arc::new(Local),
-            base: None,
-            confine: false,
-        }
+        Self::from(Arc::new(Local) as Arc<dyn Workspace>)
     }
 }
 
@@ -575,6 +626,15 @@ impl From<Arc<dyn Workspace>> for Root {
 }
 
 impl Root {
+    /// Pair the checked path with the workspace that admitted it for blocking I/O.
+    pub(crate) fn plan(
+        &self,
+        path: &str,
+    ) -> Result<(Arc<dyn Workspace>, PathBuf), ToolExecutionError> {
+        let resolved = self.place(path)?;
+        Ok((self.workspace.clone(), resolved))
+    }
+
     /// `path` resolved against the base, as `<dyn Workspace>::resolve` does.
     pub fn resolve(&self, path: &str) -> PathBuf {
         self.workspace.resolve(self.base.as_deref(), path)
@@ -624,6 +684,13 @@ fn left_behind(_from: &Path, _to: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+fn read_bytes(file: File, size: u64, limit: u64) -> io::Result<Vec<u8>> {
+    let cap = usize::try_from(size.min(limit)).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(cap.saturating_add(1));
+    file.take(limit).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl Workspace for Local {
     fn stat(&self, path: &Path) -> io::Result<Stat> {
         match fs::metadata(path) {
@@ -640,21 +707,57 @@ impl Workspace for Local {
     }
 
     fn read(&self, path: &Path, limit: u64) -> io::Result<Contents> {
-        if !fs::metadata(path)?.is_file() {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "not a regular file",
-            ));
+        let meta = fs::metadata(path)?;
+        if !meta.is_file() {
+            return Err(not_a_file());
         }
         let file = File::open(path)?;
         let size = file.metadata()?.len();
-        let mut bytes = Vec::new();
-        file.take(limit).read_to_end(&mut bytes)?;
-        Ok(Contents { bytes, size })
+        Ok(Contents {
+            bytes: read_bytes(file, size, limit)?,
+            size,
+        })
+    }
+
+    fn read_files(&self, paths: &[PathBuf], limit: u64) -> Vec<Observation<Vec<u8>>> {
+        paths
+            .iter()
+            .map(|path| {
+                observe(self.stat(path), limit, |size| {
+                    // Probe one extra byte for growth after the stat without a second lookup.
+                    let bytes = read_bytes(File::open(path)?, size, limit.saturating_add(1))?;
+                    Ok(Contents {
+                        size: bytes.len() as u64,
+                        bytes,
+                    })
+                })
+            })
+            .collect()
     }
 
     fn write(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         write_atomic(path, bytes)
+    }
+
+    fn write_if(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        held: Option<&ContentHash>,
+    ) -> io::Result<Option<Contents>> {
+        let wrote = match held {
+            None => match write_new(path, bytes) {
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+                created => created.map(|()| true)?,
+            },
+            Some(held) => write_atomic_if(path, bytes, || {
+                Ok(self.read(path, MAX_FILE_BYTES)?.holds(held))
+            })?,
+        };
+        if wrote {
+            return Ok(None);
+        }
+        self.read(path, MAX_FILE_BYTES).map(Some)
     }
 
     fn remove(&self, path: &Path) -> io::Result<()> {
@@ -690,17 +793,17 @@ impl Workspace for Local {
     }
 
     fn files(&self, root: &Path, glob: Option<&str>, listing: Listing) -> io::Result<Listed> {
-        let mut walk = walk(root, listing, |_| true);
+        let mut listed = listed(&walk(root, listing, |_| true));
         if let Some(glob) = glob {
-            let overrides = OverrideBuilder::new(root)
-                .add(glob)
-                .and_then(|builder| builder.build())
-                .map_err(|error| {
-                    io::Error::new(ErrorKind::InvalidInput, format!("bad glob: {error}"))
-                })?;
-            walk.overrides(overrides);
+            // Not the walk's overrides, which outrank the ignore rules.
+            let globs = globbed(root, glob)?;
+            let excluded = |path: &Path, dir| globs.matched(path, dir).is_ignore();
+            listed.files.retain(|path| {
+                let mut dirs = path.ancestors().skip(1).take_while(|dir| *dir != root);
+                path == root || !(excluded(path, false) || dirs.any(|dir| excluded(dir, true)))
+            });
         }
-        Ok(listed(&walk))
+        Ok(listed)
     }
 
     fn spawn(
@@ -711,10 +814,7 @@ impl Workspace for Local {
         args: &[OsString],
         how: Spawn,
     ) -> io::Result<Process> {
-        match dir {
-            Some(dir) => launcher.clone().in_dir(dir).spawn(program, args, how),
-            None => launcher.spawn(program, args, how),
-        }
+        launcher.spawn_in(dir.or(launcher.cwd.as_deref()), program, args, how, false)
     }
 
     /// The system's file events under `root`, gathered into a batch until
@@ -722,7 +822,7 @@ impl Workspace for Local {
     /// [`files`](Workspace::files) lists with `listing`. A `root` that
     /// does not exist yet is looked at every second, as the default does.
     fn watch(self: Arc<Self>, root: &Path, recursive: bool, listing: Listing) -> io::Result<Watch> {
-        crate::watch::notified(root, recursive, listing)
+        crate::watch::notified_every(root, recursive, listing, crate::watch::EVERY)
     }
 }
 
@@ -739,7 +839,10 @@ pub(crate) fn walk(
         .hidden(false)
         .filter_entry(move |entry| {
             entry.depth() == 0
-                || (listing.keeps(Path::new(entry.file_name())) && within(entry.path()))
+                || (listing.keeps(
+                    Path::new(entry.file_name()),
+                    entry.file_type().is_some_and(|kind| kind.is_dir()),
+                ) && within(entry.path()))
         });
     walk
 }

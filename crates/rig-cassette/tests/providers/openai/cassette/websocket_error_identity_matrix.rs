@@ -10,9 +10,8 @@
 //! Only an auth-class failure is recordable as a handshake: the model is
 //! named in the `response.create` message, so a bad model fails in band on
 //! an established socket. The rest of the error space is covered by unit
-//! tests of `from_tungstenite` in `rig-tungstenite` and
-//! `websocket_provider_error_*` in `rig-core`, joined against a real socket
-//! by `crates/rig-tungstenite/tests/handshake_rejection.rs`.
+//! tests of `from_tungstenite` in `rig_http::tungstenite` and
+//! `websocket_provider_error_*` in `rig-core`.
 
 use rig::error::ProviderError;
 

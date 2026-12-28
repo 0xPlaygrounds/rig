@@ -36,3 +36,46 @@ fn a_message_superseded_or_settled_is_not_on_its_way() {
     world.entity_mut(dropped).insert(Settled);
     assert!(!coming(&mut world, agent));
 }
+
+/// A user's `/` and a name is a command; a `/` and a space, or a first word
+/// with another `/` in it, such as a path, is text for the model.
+#[test]
+fn a_command_is_a_slash_and_a_name_with_no_other_slash() {
+    for (text, command) in [
+        ("/model x", Some("model x")),
+        ("  /help", Some("help")),
+        ("/", Some("")),
+        ("/ model", None),
+        ("/etc/hostname: what kind of path?", None),
+        ("//x", None),
+        ("/zzz/", None),
+        ("say /model", None),
+    ] {
+        let message = Incoming::new(text, DeliveryMode::Steer);
+        assert_eq!(message.command(), command, "{text}");
+    }
+}
+
+#[test]
+fn only_ordinary_messages_can_be_redirected_by_a_gate() {
+    use crate::spawn::spawn_root;
+    let mut app = bevy_app::App::new();
+    app.add_plugins(crate::AgentPlugin);
+    let world = app.world_mut();
+    let owner = spawn_root(world, ()).id();
+    let other = spawn_root(world, ()).id();
+    let ordinary = steer(world, owner, "redirect me");
+    let result = steer(world, owner, "original receipt");
+    world.entity_mut(result).insert(BackgroundResult(owner));
+    for id in [ordinary, result] {
+        world.entity_mut(id).insert(ForAgent(other));
+    }
+    world.flush();
+    assert_eq!(world.get::<ForAgent>(ordinary).map(|of| of.0), Some(other));
+    assert_eq!(world.get::<ForAgent>(result).map(|of| of.0), Some(owner));
+    world.entity_mut(result).remove::<ForAgent>();
+    world.flush();
+    assert_eq!(world.get::<ForAgent>(result).map(|of| of.0), Some(owner));
+    world.despawn(owner);
+    assert!(world.get_entity(result).is_err());
+}

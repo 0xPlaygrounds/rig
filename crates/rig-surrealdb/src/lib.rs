@@ -11,13 +11,15 @@ use rig_core::{
     Embed,
     embeddings::Embedding,
     vector_store::{
-        InsertDocuments, VectorSearchIdResult, VectorSearchResult, VectorStoreError,
-        VectorStoreIndex,
-        request::{DynamicSearchFilter, Filter, FilterError, SearchFilter, VectorSearchRequest},
+        InsertDocuments, ProjectedIndex, SearchProjection, VectorStoreError,
+        request::{
+            DynamicSearchFilter, Filter, FilterError, InfixFilter, SearchFilter,
+            VectorSearchRequest,
+        },
     },
     wasm_compat::WasmCompatSend,
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 use surrealdb::{
     Connection, Surreal,
     types::{RecordId, RecordIdKey, SurrealValue, ToSql, Value},
@@ -64,10 +66,10 @@ impl Display for SurrealDistanceFunction {
     }
 }
 
-#[derive(Debug, Deserialize, SurrealValue)]
+#[derive(Debug, SurrealValue)]
 struct SearchResult {
     id: RecordId,
-    document: String,
+    document: Option<String>,
     distance: f64,
 }
 
@@ -80,28 +82,10 @@ pub struct CreateRecord {
     embedding: Vec<f64>,
 }
 
-#[derive(Debug, Deserialize, SurrealValue)]
-pub struct SearchResultOnlyId {
-    id: RecordId,
-    distance: f64,
-}
-
-impl SearchResult {
-    pub fn into_result<T: DeserializeOwned>(
-        self,
-    ) -> Result<VectorSearchResult<T>, VectorStoreError> {
-        Ok(VectorSearchResult {
-            score: self.distance,
-            id: record_key_to_string(&self.id.key),
-            document: serde_json::from_str(&self.document).map_err(VectorStoreError::JsonError)?,
-        })
-    }
-}
-
-fn record_key_to_string(key: &RecordIdKey) -> String {
+fn record_key_to_string(key: RecordIdKey) -> String {
     match key {
         RecordIdKey::Number(value) => value.to_string(),
-        RecordIdKey::String(value) => value.clone(),
+        RecordIdKey::String(value) => value,
         RecordIdKey::Uuid(value) => value.to_string(),
         RecordIdKey::Array(_) | RecordIdKey::Object(_) | RecordIdKey::Range(_) => key.to_sql(),
     }
@@ -138,17 +122,15 @@ where
 
 /// SurrealQL predicate over the matched record.
 ///
+/// A record [`InsertDocuments`] wrote has the fields `embedded_text`,
+/// `embedding` and `document`. The last is the document as one JSON string,
+/// so a condition on a field inside it matches none of those records.
+///
 /// Field names, text queries, and regex patterns are spliced in verbatim, so
 /// they must not carry untrusted input; values are rendered through SurrealDB's
 /// own SQL escaping.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SurrealSearchFilter(String);
-
-impl SurrealSearchFilter {
-    fn inner(self) -> String {
-        self.0
-    }
-}
 
 impl DynamicSearchFilter for SurrealSearchFilter {
     fn from_dynamic_filter(filter: Filter<serde_json::Value>) -> Result<Self, FilterError> {
@@ -162,27 +144,15 @@ impl std::fmt::Display for SurrealSearchFilter {
     }
 }
 
-impl SearchFilter for SurrealSearchFilter {
-    type Value = Value;
+impl InfixFilter for SurrealSearchFilter {
+    type Operand = Value;
 
-    fn eq(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("{} = {}", key.as_ref(), value.to_sql()))
+    fn compare(key: impl AsRef<str>, op: &'static str, value: Self::Operand) -> Self {
+        Self(format!("{} {op} {}", key.as_ref(), value.to_sql()))
     }
 
-    fn gt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("{} > {}", key.as_ref(), value.to_sql()))
-    }
-
-    fn lt(key: impl AsRef<str>, value: Self::Value) -> Self {
-        Self(format!("{} < {}", key.as_ref(), value.to_sql()))
-    }
-
-    fn and(self, rhs: Self) -> Self {
-        Self(format!("({self}) AND ({rhs})"))
-    }
-
-    fn or(self, rhs: Self) -> Self {
-        Self(format!("({self}) OR ({rhs})"))
+    fn join(self, op: &'static str, rhs: Self) -> Self {
+        Self(format!("({self}) {op} ({rhs})"))
     }
 }
 
@@ -280,97 +250,60 @@ where
     ) -> Self {
         Self::new(model, surreal, None, SurrealDistanceFunction::Cosine)
     }
-
-    /// Embeds the query and runs the search. The request filter is bound as a
-    /// query parameter, defaulting to `true` when absent, and an absent threshold
-    /// binds zero.
-    async fn run_search_query(
-        &self,
-        req: &VectorSearchRequest<SurrealSearchFilter>,
-        with_document: bool,
-    ) -> Result<surrealdb::IndexedResults, VectorStoreError> {
-        let embedded_query: Vec<f64> = self.model.embed_text(req.query()).await?.vec;
-
-        self.surreal
-            .query(self.search_query(with_document).as_str())
-            .bind(("vec", embedded_query))
-            .bind(("tablename", self.documents_table.clone()))
-            .bind(("threshold", req.threshold().unwrap_or(0.)))
-            .bind(("limit", req.samples() as usize))
-            .bind((
-                "filter",
-                req.filter()
-                    .cloned()
-                    .map_or("true".into(), SurrealSearchFilter::inner),
-            ))
-            .await
-            .map_err(VectorStoreError::datastore)
-    }
-
-    fn search_query(&self, with_document: bool) -> String {
-        let document = if with_document { ", document" } else { "" };
-        let embedded_text = if with_document { ", embedded_text" } else { "" };
-
-        let Self {
-            distance_function, ..
-        } = self;
-
-        format!(
-            "
-            SELECT id {document} {embedded_text}, {distance_function}($vec, embedding) as distance \
-              from type::table($tablename) \
-              where {distance_function}($vec, embedding) >= $threshold AND $filter \
-              order by distance desc \
-            LIMIT $limit",
-        )
-    }
 }
 
-impl<C> VectorStoreIndex for SurrealVectorStore<C>
+impl<C> ProjectedIndex for SurrealVectorStore<C>
 where
     C: Connection,
 {
     type Filter = SurrealSearchFilter;
 
-    /// Returns matches scored by distance and keyed by record id, ordered by descending
-    /// distance value. Errors when a stored document does not deserialize into `T`.
-    async fn top_n<T: DeserializeOwned + WasmCompatSend>(
+    /// Returns matches by descending distance. The filter defaults to true and
+    /// the threshold to zero. A document decoding error fails the search.
+    async fn search<P: SearchProjection>(
         &self,
-        req: VectorSearchRequest<SurrealSearchFilter>,
-    ) -> Result<Vec<VectorSearchResult<T>>, VectorStoreError> {
-        let mut response = self.run_search_query(&req, true).await?;
-
-        let rows: Vec<SearchResult> = response.take(0).map_err(VectorStoreError::datastore)?;
-
-        let rows: Vec<VectorSearchResult<T>> = rows
-            .into_iter()
-            .map(SearchResult::into_result)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(rows)
-    }
-
-    /// Like `top_n` but returns only scores and record ids, without
-    /// deserializing documents.
-    async fn top_n_ids(
-        &self,
-        req: VectorSearchRequest<SurrealSearchFilter>,
-    ) -> Result<Vec<VectorSearchIdResult>, VectorStoreError> {
-        let mut response = self.run_search_query(&req, false).await?;
-
-        let rows: Vec<SearchResultOnlyId> = response
-            .take::<Vec<SearchResultOnlyId>>(0)
+        req: VectorSearchRequest<Self::Filter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let embedded_query = self.model.embed_text(req.query()).await?.vec;
+        let fields = if P::WITH_DOCUMENT {
+            ", document, embedded_text"
+        } else {
+            ""
+        };
+        let distance = format!("{}($vec, embedding)", self.distance_function);
+        let (threshold, limit) = (req.threshold().unwrap_or(0.), req.samples() as usize);
+        // Part of the query: bound as a value it would be a string, which
+        // is true for every record.
+        let filter = req.into_filter();
+        let filter = filter.map_or_else(|| "true".to_owned(), |filter| filter.0);
+        let query = format!(
+            "SELECT id{fields}, {distance} as distance \
+             from type::table($tablename) \
+             where {distance} >= $threshold AND ({filter}) \
+             order by distance desc LIMIT $limit"
+        );
+        let mut response = self
+            .surreal
+            .query(query.as_str())
+            .bind(("vec", embedded_query))
+            .bind(("tablename", self.documents_table.clone()))
+            .bind(("threshold", threshold))
+            .bind(("limit", limit))
+            .await
             .map_err(VectorStoreError::datastore)?;
-
-        let rows: Vec<VectorSearchIdResult> = rows
-            .into_iter()
-            .map(|row| VectorSearchIdResult {
-                score: row.distance,
-                id: record_key_to_string(&row.id.key),
+        let rows: Vec<SearchResult> = response.take(0).map_err(VectorStoreError::datastore)?;
+        rows.into_iter()
+            .map(|row| {
+                P::project(row.distance, record_key_to_string(row.id.key), || {
+                    let document = row.document.ok_or_else(|| {
+                        VectorStoreError::DatastoreError(
+                            "SurrealDB search result missing document".into(),
+                        )
+                    })?;
+                    Ok(serde_json::from_str(&document)?)
+                })
             })
-            .collect();
-
-        Ok(rows)
+            .collect()
     }
 }
 

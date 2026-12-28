@@ -1,33 +1,17 @@
 //! xAI prompt-caching cassette suite.
-//!
-//! Rig normalizes `Usage::cached_input_tokens` for this provider. The three-turn
-//! probe makes the provider's actual behavior observable, including the
-//! possibility that it does not cache at all, which is recorded rather than
-//! assumed. xAI reuses the OpenAI-compatible usage shape, so a cache hit arrives
-//! in `prompt_tokens_details.cached_tokens`.
-//!
-//! There is no `agent_loop` cell: the model answers the probe from its own
-//! knowledge and never calls the tool, even with `ToolChoice::Required`, so a run
-//! records one request and leaves `assert_prefix_stable` nothing to compare. The
-//! corpus-wide scan in `tests/cassette_cache_prefix.rs` covers the loop-level
-//! guarantee.
-//!
-//! Re-record with
-//! `RIG_PROVIDER_TEST_MODE=record cargo test -p rig-cassette --test integration --all-features xai::prompt_caching:: -- --exact --test-threads=1`.
 
 use rig::providers::xai;
 use rig_test_support::cassette_models::OpenAiModels;
 
-use crate::cache_conformance::{
-    CacheProbe, CacheSupport, assert_cache_conformance, assert_prefix_stable,
-    report_and_assert_live, run_cache_probe, run_cache_probe_streaming,
+use super::support::with_xai_cassette;
+use crate::cache_conformance::{CacheProbe, CacheSupport};
+use crate::smoke_suites::{
+    CacheExpect, assert_cache_prefix, run_cache_live_economics, run_cache_probe_blocking,
+    run_cache_probe_stream, store_false,
 };
 
-use super::support::with_xai_cassette;
-
 const CACHE_MODEL: &str = xai::GROK_3_MINI;
-
-const XAI_CACHE_SUPPORT: CacheSupport = CacheSupport {
+const SUPPORT: CacheSupport = CacheSupport {
     provider: "xai",
     explicit_breakpoints: false,
     reports_writes: false,
@@ -37,50 +21,44 @@ const XAI_CACHE_SUPPORT: CacheSupport = CacheSupport {
 };
 
 fn probe() -> CacheProbe {
-    CacheProbe::new("xai prompt caching")
-        .with_additional_params(serde_json::json!({ "store": false }))
+    CacheProbe::new("xai prompt caching").with_additional_params(store_false())
 }
 
 #[tokio::test]
 async fn blocking_probe_hits_and_keeps_hitting_as_the_prefix_grows() {
-    const SCENARIO: &str = "prompt_caching/blocking_probe";
-
-    with_xai_cassette("prompt_caching/blocking_probe", |client| async move {
-        let model = client.completion(CACHE_MODEL);
-        let observation = run_cache_probe(model, &probe()).await;
-        assert_cache_conformance(&observation, &XAI_CACHE_SUPPORT, "blocking probe");
+    with_xai_cassette("prompt_caching/blocking_probe", |c| async move {
+        run_cache_probe_blocking(
+            c.completion(CACHE_MODEL),
+            &probe(),
+            &SUPPORT,
+            CacheExpect::Conformance,
+            "blocking probe",
+        )
+        .await;
     })
     .await;
-
-    assert_prefix_stable("xai", SCENARIO);
+    assert_cache_prefix("xai", "prompt_caching/blocking_probe", None);
 }
 
 #[tokio::test]
 async fn streaming_probe_survives_the_streaming_accumulator() {
-    const SCENARIO: &str = "prompt_caching/streaming_probe";
-
-    with_xai_cassette("prompt_caching/streaming_probe", |client| async move {
-        let model = client.completion(CACHE_MODEL);
-        let observation = run_cache_probe_streaming(model, &probe()).await;
-        assert_cache_conformance(&observation, &XAI_CACHE_SUPPORT, "streaming probe");
+    with_xai_cassette("prompt_caching/streaming_probe", |c| async move {
+        run_cache_probe_stream(
+            c.completion(CACHE_MODEL),
+            &probe(),
+            &SUPPORT,
+            CacheExpect::Conformance,
+            "streaming probe",
+        )
+        .await;
     })
     .await;
-
-    assert_prefix_stable("xai", SCENARIO);
+    assert_cache_prefix("xai", "prompt_caching/streaming_probe", None);
 }
 
-/// Live economics: run the same probe against the real API.
-///
-/// A cassette pins what xai did at record time. Only a live run catches
-/// xai changing its cache semantics under us — a shorter TTL, a higher
-/// minimum, a different block granularity — which is exactly the kind of change
-/// that costs money silently. `#[ignore]`d so it never runs in the key-free
-/// gate; run it with `--ignored` and a key present.
 #[tokio::test]
 #[ignore = "requires XAI_API_KEY and spends real tokens"]
 async fn live_cache_economics() {
     let client = OpenAiModels::from_env_for(&xai::DIALECT).expect("XAI_API_KEY");
-    let model = client.completion(CACHE_MODEL);
-    let observation = run_cache_probe(model, &probe()).await;
-    report_and_assert_live(&observation, &XAI_CACHE_SUPPORT, "live_cache_economics");
+    run_cache_live_economics(client.completion(CACHE_MODEL), &probe(), &SUPPORT).await;
 }

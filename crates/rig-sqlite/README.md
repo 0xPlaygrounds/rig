@@ -24,8 +24,8 @@ Add the companion crate to your `Cargo.toml`, along with the rig-core crate:
 
 ```toml
 [dependencies]
-rig-sqlite = "0.46.0"
-rig-core = "0.46.0"
+rig-sqlite = "0.47.0"
+rig-core = "0.47.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ```
@@ -42,11 +42,14 @@ With the `memory` feature, `SqliteSessionStore` keeps
 [rig-memory](../rig-memory) sessions in a SQLite database, so a conversation
 survives a restart and every process that opens the file shares it. It is a
 rig-memory `AsyncStore`: use it with `load_async` and `save_async`, or give it
-to an agent with `AgentBuilder::memory`.
+to an agent with `AgentBuilder::memory`. Use `store.session("my-session")?` to
+isolate a multi-agent session's logs and files in the same database. Existing
+unscoped keys are unchanged. Use `rig_memory::Replica` to attach the store to a
+rig-ecs world.
 
 ```toml
 [dependencies]
-rig-sqlite = { version = "0.46.0", features = ["memory"] }
+rig-sqlite = { version = "0.47.0", features = ["memory"] }
 ```
 
 `SqliteSessionStore::open` makes three tables when they are missing,
@@ -78,13 +81,16 @@ unsafe {
 
 ## Storing JSON Metadata
 
-Declare JSON metadata columns with `Column::new("metadata", "JSON")` and store
-the value as `serde_json::Value`. Rig writes the value as JSON text and parses
-it back as structured JSON when documents are returned from vector searches.
+Use `.bind()` to supply a column from each document, or `.unbound()` to let
+SQLite fill a generated column or apply a default on every insert.
+The `id` must not be NULL or a blob.
+Indexed columns must be bound to non-NULL values of the declared type.
+Bind JSON with `.to_string()` and declare the column as `JSON` so searches
+return structured JSON.
 
 ```rust
 use rig_core::Embed;
-use rig_sqlite::{Column, ColumnValue, SqliteVectorStoreTable};
+use rig_sqlite::{Binding, Column, SqliteVectorStoreTable};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Embed, Serialize)]
@@ -100,23 +106,11 @@ impl SqliteVectorStoreTable for Document {
         "documents"
     }
 
-    fn schema() -> Vec<Column> {
+    fn schema() -> Vec<Binding<Self>> {
         vec![
-            Column::new("id", "TEXT PRIMARY KEY"),
-            Column::new("text", "TEXT"),
-            Column::new("metadata", "JSON"),
-        ]
-    }
-
-    fn id(&self) -> String {
-        self.id.clone()
-    }
-
-    fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
-        vec![
-            ("id", Box::new(self.id.clone())),
-            ("text", Box::new(self.text.clone())),
-            ("metadata", Box::new(self.metadata.clone())),
+            Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+            Column::new("text", "TEXT").bind(|row: &Self| row.text.clone()),
+            Column::new("metadata", "JSON").bind(|row: &Self| row.metadata.to_string()),
         ]
     }
 }
@@ -131,14 +125,11 @@ SQLite's JSON extraction operators in the filter key:
 use rig_core::vector_store::request::{SearchFilter, VectorSearchRequest};
 use rig_sqlite::SqliteSearchFilter;
 
-let req = VectorSearchRequest::builder()
-    .query("release notes")
-    .samples(5)
-    .filter(SqliteSearchFilter::eq(
+let req = VectorSearchRequest::new("release notes", 5)
+    .with_filter(SqliteSearchFilter::eq(
         "metadata->>'$.source'",
         serde_json::json!("docs"),
-    ))
-    .build();
+    ));
 ```
 
 Use `->>` when you want SQLite to compare a JSON value as a SQL scalar, such as

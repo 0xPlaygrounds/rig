@@ -11,11 +11,7 @@ use crate::message::{
 /// [`super::adapt_for`] over the plain messages the tests write, after
 /// every shorter history, so it adapts from where they left off, as a fresh
 /// adaption does.
-fn adapt_for(
-    history: &[Message],
-    target: &dyn ReplayTarget,
-    request: &Request<'_>,
-) -> Vec<Message> {
+fn adapt_for(history: &[Message], target: &dyn ReplayTarget, request: &Request) -> Vec<Message> {
     let history: Vec<Arc<Message>> = history.iter().cloned().map(Arc::new).collect();
     let mut memo = Memo::default();
     let mut adapted = Vec::new();
@@ -34,12 +30,12 @@ struct Target {
 }
 
 impl ReplayTarget for Target {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -135,6 +131,10 @@ fn another_model_replays_canonical_fields_only() {
     .with_native(json!({"type": "redacted_thinking", "data": "x"}));
     let empty = AssistantContent::Reasoning(Reasoning::new("  "));
     let text = AssistantContent::text("answer").with_native(json!({"id": "msg_1"}));
+    let mut edited = call("old").with_native(json!({"id": "old"}));
+    if let AssistantContent::ToolCall(call) = &mut edited {
+        call.id = CallId::from_wire("edited");
+    }
     let history = vec![turn(
         Some(other()),
         vec![
@@ -143,7 +143,9 @@ fn another_model_replays_canonical_fields_only() {
             empty,
             opaque(true),
             text,
+            edited,
             call("c|1"),
+            call("c|2").with_native(json!({"id": "c|2"})),
         ],
     )];
     let adapted = adapt(&history, &TARGET);
@@ -153,7 +155,9 @@ fn another_model_replays_canonical_fields_only() {
         vec![
             AssistantContent::Text(Text::new("thinking")),
             AssistantContent::text("answer"),
+            call("edited"),
             call("c_1"),
+            call("c_2"),
         ]
     );
 }
@@ -163,12 +167,12 @@ fn another_model_replays_canonical_fields_only() {
 struct ReadsReasoning;
 
 impl ReplayTarget for ReadsReasoning {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -217,12 +221,12 @@ fn foreign_reasoning_stays_reasoning_only_when_asked_and_read() {
 struct InlineOnly;
 
 impl ReplayTarget for InlineOnly {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -328,6 +332,25 @@ fn media_the_encoder_cannot_carry_becomes_a_placeholder_or_its_text() {
 }
 
 #[test]
+fn normalized_media_reuses_the_user_message() {
+    let original = Arc::new(Message::User {
+        content: vec![
+            UserContent::audio_base64("SUQz", None),
+            UserContent::video_url("https://example.invalid/video", None),
+            UserContent::document_text("notes", None),
+            UserContent::document_base64("JVBERi0=", Some(crate::message::DocumentMediaType::PDF)),
+        ],
+    });
+    let sent = super::adapt_for(
+        vec![original.clone()],
+        &TARGET,
+        &Request::default(),
+        &mut Memo::default(),
+    );
+    assert!(matches!(sent.as_slice(), [only] if Arc::ptr_eq(only, &original)));
+}
+
+#[test]
 fn inline_images_are_base64_with_the_type_their_bytes_name() {
     let raw_jpeg = Image {
         data: DocumentSourceKind::Raw(vec![0xFF, 0xD8, 0xFF, 0xE0]),
@@ -380,30 +403,6 @@ fn results_come_before_the_text_of_the_message_they_merge_into() {
     );
 }
 
-#[test]
-fn a_request_model_override_decides_image_input() {
-    let history = vec![Message::User {
-        content: vec![UserContent::Image(Image {
-            data: crate::message::DocumentSourceKind::url("https://example.invalid/a.png"),
-            ..Image::default()
-        })],
-    }];
-    assert_eq!(adapt(&history, &TARGET), history);
-    assert_eq!(
-        adapt_for(
-            &history,
-            &TARGET,
-            &Request {
-                model: Some("text-only"),
-                ..Request::default()
-            }
-        ),
-        vec![Message::User {
-            content: vec![UserContent::text(IMAGE_OMITTED)],
-        }]
-    );
-}
-
 /// A target that normalizes every id to its first three characters, so two
 /// distinct ids collide, and reads what `accepts` says.
 #[derive(Debug)]
@@ -412,12 +411,12 @@ struct Narrow {
 }
 
 impl ReplayTarget for Narrow {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -508,6 +507,47 @@ fn normalized_ids_that_collide_stay_distinct() {
 }
 
 #[test]
+fn a_normalization_collision_does_not_consume_an_identical_id_occurrence() {
+    let history = [
+        Message::user("q"),
+        turn(Some(other()), vec![call("a_b"), call("a|b"), call("a_b")]),
+        Message::User {
+            content: vec![result("a_b", "first")],
+        },
+        Message::system("held"),
+        Message::User {
+            content: vec![
+                result("a_b", "third"),
+                result("a|b", "second"),
+                result("a_b", "extra"),
+            ],
+        },
+    ];
+    let adapted = adapt_for(&history, &TARGET, &Request::default());
+    let [
+        _,
+        Message::Assistant(reply),
+        answers,
+        Message::System { .. },
+    ] = adapted.as_slice()
+    else {
+        panic!("results must stay together before the held system message");
+    };
+    let ids: Vec<_> = reply.tool_calls().map(|call| &call.id).collect();
+    let [first, second, third] = ids.as_slice() else {
+        panic!("three calls")
+    };
+    assert_eq!(first.wire(), "a_b");
+    assert_ne!(second, third);
+    assert!(
+        answers
+            .results()
+            .map(|answer| &answer.call)
+            .eq([*first, *third, *second])
+    );
+}
+
+#[test]
 fn tool_result_images_move_to_a_user_message_when_only_users_send_images() {
     let image = Image {
         data: crate::message::DocumentSourceKind::base64("aW1hZ2U="),
@@ -563,25 +603,8 @@ fn a_store_that_reorders_keys_keeps_the_native() {
         ),
     ))
     .with_native(json!({"type": "function_call", "id": "c1"}));
-    fn sorted(value: serde_json::Value) -> serde_json::Value {
-        match value {
-            serde_json::Value::Object(fields) => {
-                let mut fields: Vec<_> = fields.into_iter().collect();
-                fields.sort_by(|left, right| left.0.cmp(&right.0));
-                serde_json::Value::Object(
-                    fields
-                        .into_iter()
-                        .map(|(key, value)| (key, sorted(value)))
-                        .collect(),
-                )
-            }
-            serde_json::Value::Array(values) => {
-                serde_json::Value::Array(values.into_iter().map(sorted).collect())
-            }
-            value => value,
-        }
-    }
-    let stored = sorted(serde_json::to_value(&block).expect("serializes"));
+    let mut stored = serde_json::to_value(&block).expect("serializes");
+    stored.sort_all_objects();
     let loaded: AssistantContent = serde_json::from_value(stored).expect("loads");
     assert!(loaded.native_item().is_some(), "{loaded:?}");
 }
@@ -592,12 +615,12 @@ fn a_store_that_reorders_keys_keeps_the_native() {
 struct Slotted;
 
 impl ReplayTarget for Slotted {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -713,12 +736,12 @@ fn results_split_by_a_system_message_answer_their_calls() {
 struct Paired;
 
 impl ReplayTarget for Paired {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -756,12 +779,6 @@ fn a_same_model_item_whose_partner_is_gone_goes_with_it() {
     let reasoning = AssistantContent::reasoning("plan").with_native(json!({"type": "reasoning"}));
     let answer = AssistantContent::text("answer").with_native(json!({"type": "message"}));
     let blank = AssistantContent::text(" ");
-    let hosted = |kind: &str, id: &str| {
-        AssistantContent::Opaque(Opaque {
-            item: json!({"type": kind, "id": id}),
-            replay: true,
-        })
-    };
     let history = vec![
         Message::user("q"),
         turn(
@@ -773,7 +790,9 @@ fn a_same_model_item_whose_partner_is_gone_goes_with_it() {
                 hosted("server_result", "s1"),
                 hosted("server_use", "s2"),
                 reasoning.clone(),
+                reasoning.clone(),
                 answer.clone(),
+                reasoning.clone(),
                 reasoning.clone(),
                 AssistantContent::text("rebuilt"),
             ],
@@ -785,6 +804,7 @@ fn a_same_model_item_whose_partner_is_gone_goes_with_it() {
         vec![
             hosted("server_use", "s1"),
             hosted("server_result", "s1"),
+            reasoning.clone(),
             reasoning,
             answer,
             AssistantContent::text("rebuilt"),
@@ -828,12 +848,12 @@ fn a_hosted_use_pairs_with_its_result_in_a_later_turn() {
 struct UserFirst;
 
 impl ReplayTarget for UserFirst {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -911,12 +931,12 @@ fn the_context_is_the_same_before_and_after_adapt() {
 struct LeadingSystemOnly;
 
 impl ReplayTarget for LeadingSystemOnly {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {
@@ -1229,12 +1249,12 @@ fn an_assistant_image_is_typed_or_becomes_a_placeholder() {
 struct Alternating;
 
 impl ReplayTarget for Alternating {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
     }
 
     fn api(&self) -> Api {

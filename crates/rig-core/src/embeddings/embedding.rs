@@ -12,7 +12,7 @@
 //! ```
 
 use crate::completion::Usage;
-use crate::error::ProviderError;
+use crate::error::{ProviderError, ResponseFault::Missing};
 use serde::{Deserialize, Serialize};
 
 impl<W, T> crate::driver::Model<W, T>
@@ -37,14 +37,12 @@ impl crate::driver::DynModel<crate::operation::Embedding> {
 fn last_embedding(response: EmbeddingResponse) -> Result<Embedding, ProviderError> {
     let mut embeddings = response.embeddings;
     embeddings.pop().ok_or_else(|| {
-        ProviderError::Response(
-            "embedding provider returned an empty response for embed_text".to_string(),
-        )
+        Missing.because("embedding provider returned an empty response for embed_text")
     })
 }
 
 /// Text or image embeddings and normalized provider metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EmbeddingResponse {
     /// The embeddings returned by the provider, one per input, in input order.
     pub embeddings: Vec<Embedding>,
@@ -76,19 +74,14 @@ impl EmbeddingResponse {
     pub fn new(embeddings: Vec<Embedding>) -> Self {
         Self {
             embeddings,
-            usage: Usage::default(),
-            provider: String::new(),
-            model: None,
-            response_id: None,
-            provider_request_id: None,
-            raw: serde_json::Value::Null,
+            ..Self::default()
         }
     }
 
     /// A response carrying bare `vectors` in input order. The operation's
     /// fold pairs each with the input it belongs to, since a reply is not
     /// trusted to echo its inputs back.
-    pub(crate) fn from_vectors(vectors: impl IntoIterator<Item = Vec<f64>>) -> Self {
+    pub fn from_vectors(vectors: impl IntoIterator<Item = Vec<f64>>) -> Self {
         Self::new(
             vectors
                 .into_iter()
@@ -109,6 +102,7 @@ pub struct Embedding {
     /// non-text embeddings. Used for debugging and equality.
     pub document: String,
     /// The embedding vector
+    #[serde(deserialize_with = "crate::json_utils::floats")]
     pub vec: Vec<f64>,
 }
 
@@ -137,8 +131,11 @@ pub fn image_document(bytes: &[u8]) -> String {
     use sha2::Digest as _;
     let media_type = image_media_type(bytes).unwrap_or("application/octet-stream");
     let digest = sha2::Sha256::digest(bytes);
-    format!(
-        "{media_type};sha256={}",
-        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest)
-    )
+    const TAG: &str = ";sha256=";
+    let encoded_len = base64::encoded_len(digest.len(), false).unwrap_or_default();
+    let mut id = String::with_capacity(media_type.len() + TAG.len() + encoded_len);
+    id.push_str(media_type);
+    id.push_str(TAG);
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode_string(digest, &mut id);
+    id
 }

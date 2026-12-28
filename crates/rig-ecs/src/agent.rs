@@ -1,6 +1,8 @@
 //! The agent entity: its components, the calls it owns, and the requests a
 //! view sends it.
 
+use std::collections::BTreeSet;
+use std::fmt;
 use std::ops::{Deref, DerefMut};
 
 use bevy_ecs::prelude::*;
@@ -8,18 +10,19 @@ use bevy_reflect::prelude::*;
 use rig_core::completion::{AssistantContent, Message, Usage};
 use rig_core::conversation::{self, MessageId, StopCause, short_id};
 use rig_core::effect::EffectId;
+use rig_core::error::{ErrorReport, FailureClass};
 use rig_core::message::{CallId, LocalCallId, ToolCall, ToolFunction, ToolName};
 use rig_core::streaming::{Part, PartKind, StreamEvent, parse_partial_arguments};
 use rig_memory::Anchor;
 use serde::{Deserialize, Serialize};
 
-use super::model::ReasoningSetting;
+use super::model::{CacheSetting, ReasoningSetting};
 use super::session_log::{ReflectSaved, Reset, save_discarded};
 use super::stage::moved;
 use super::turn::{NO_MODEL, Recovery, start_turn};
 
 /// Marks an agent. Spawning it adds every per-agent component with its
-/// default, including a fresh [`AgentId`]. An agent has no
+/// default, including a fresh [`AgentId`] and the name `agent`. An agent has no
 /// [`ModelChoice`](super::model::ModelChoice) until one is picked.
 ///
 /// Only the kernel makes one, with the settings [`spawn`](super::spawn)
@@ -49,8 +52,10 @@ use super::turn::{NO_MODEL, Recovery, start_turn};
 #[reflect(Component)]
 #[require(
     AgentId,
+    Name = Name::new("agent"),
     Conversation,
     ReasoningSetting,
+    CacheSetting,
     LastUsage,
     SystemPrompt,
     ToolAccess
@@ -180,7 +185,10 @@ pub struct EffectParent(pub EffectId);
 ///
 /// Each change waits in the conversation's outbox until the kernel saves it
 /// and announces it as a
-/// [`ConversationChanged`](super::session_log::ConversationChanged). A value
+/// [`ConversationChanged`](super::session_log::ConversationChanged): right
+/// before `Update`, between the stages of each pass, at the end of the
+/// frame, before a tool call that may change something starts, and when a
+/// turn stops. A value
 /// inserted in place of the agent's own is saved as one reset, after the
 /// changes the old one had not saved. Saved through serde.
 ///
@@ -227,8 +235,9 @@ impl From<conversation::Conversation> for Conversation {
 /// The usage of the agent's last model reply that reported its tokens,
 /// with the last entry of the conversation it counts (rig-memory's
 /// [`Anchor`]), `None` before one did. Only the kernel writes it, from
-/// what the provider reported. Saved with the session; a fork starts
-/// without one, as its next request is its own.
+/// what the provider reported. Saved with the session; a fork has it only
+/// when it has the whole conversation it measures
+/// ([`ForkAgent`](super::fork::ForkAgent)).
 #[derive(Component, Reflect, Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[reflect(
     opaque,
@@ -257,8 +266,8 @@ impl LastUsage {
 }
 
 /// The agent's [`LastUsage`] no longer counts its conversation after a
-/// compaction summarized, cleared or restored part of it, or on a fork,
-/// whose conversation no reply of its own measured. The kernel removes
+/// compaction summarized, cleared or restored part of it, or on a fork cut
+/// before its source's end, whose conversation no reply measured. The kernel removes
 /// this marker when a reply reports a new context figure. Saved with the session.
 #[derive(Component, Reflect, Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[reflect(opaque, Component, Saved, Default, Clone, Serialize, Deserialize)]
@@ -292,56 +301,61 @@ impl From<Option<String>> for SystemPrompt {
 /// Which registered tools the agent may call: those it keeps, saved with
 /// the session, within this run's tools ([`RunTools`]), which the session
 /// never saves.
-/// Only [`within`](Self::within), [`narrow`](Self::narrow),
-/// [`grant`](Self::grant) and the kernel build a narrower one, so an
-/// access made from another never has a tool that one lacks; before it
-/// admits anything the kernel keeps each agent's access within the run's
-/// tools and the access of every agent above it ([`SpawnedBy`]), whatever
-/// made or restored it.
+/// [`within`](Self::within), [`narrow`](Self::narrow) and
+/// [`grant`](Self::grant) build a narrower one, so an access made from
+/// another never has a tool that one lacks. [`only`](Self::only) builds an
+/// allow-list from no other access. Before it admits anything the kernel
+/// keeps each agent's access within the run's tools and the access of
+/// every agent above it ([`SpawnedBy`]), whatever made or restored it.
+/// It is the hard limit: a tool a Prepare system takes out of a request's
+/// `tools` is not offered, but a call of it still runs when the access
+/// keeps it.
 #[derive(Component, Reflect, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[reflect(opaque, Component, Saved, Default, Clone, Serialize, Deserialize)]
-#[serde(from = "Kept", into = "Kept")]
+#[serde(transparent)]
 pub struct ToolAccess {
     kept: Kept,
     /// This run's tools, which only the kernel sets.
-    run: Option<Granted>,
+    #[serde(skip)]
+    run: Kept,
 }
 
-/// What the session saves of a [`ToolAccess`].
+/// One independent limit on tools. Only the agent's own limit is saved.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 enum Kept {
     /// Every registered tool.
     #[default]
     All,
     /// Only the tools named.
-    Only(Granted),
+    Only(Vec<String>),
 }
 
-impl From<Kept> for ToolAccess {
-    fn from(kept: Kept) -> Self {
-        Self { kept, run: None }
+impl Kept {
+    fn only<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let mut unique = Vec::new();
+        for name in names {
+            if !unique.iter().any(|kept| kept == name) {
+                unique.push(name.to_owned());
+            }
+        }
+        Self::Only(unique)
     }
-}
 
-impl From<ToolAccess> for Kept {
-    fn from(access: ToolAccess) -> Self {
-        access.kept
-    }
-}
-
-/// Tool names, each once, in the order given.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-struct Granted(Vec<String>);
-
-impl Granted {
     fn has(&self, name: &str) -> bool {
-        self.0.iter().any(|it| it == name)
+        match self {
+            Self::All => true,
+            Self::Only(names) => names.iter().any(|it| it == name),
+        }
     }
 
-    /// These names that `allows` allows.
-    fn within(&self, allows: impl Fn(&str) -> bool) -> Self {
-        Self(self.0.iter().filter(|name| allows(name)).cloned().collect())
+    fn within(&self, other: &Self) -> Self {
+        match (self, other) {
+            (Self::All, _) => other.clone(),
+            (_, Self::All) => self.clone(),
+            (Self::Only(names), _) => {
+                Self::Only(names.iter().filter(|it| other.has(it)).cloned().collect())
+            }
+        }
     }
 }
 
@@ -350,18 +364,19 @@ impl Granted {
 /// never saves them, so a later run has every tool the session kept.
 /// Without it, a run leaves every tool.
 #[derive(Resource, Clone, Debug, PartialEq, Eq)]
-pub struct RunTools(Granted);
+pub struct RunTools(Kept);
 
 impl RunTools {
     /// The tools `names`, each once.
     pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
-        Self(Granted(unique(names)))
+        Self(Kept::only(names))
     }
 }
 
 /// Why [`ToolAccess::grant`] refused: `name` is not one of the tools the
 /// granting access keeps, `yours`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("`{name}` is not one of your tools ({})", .yours.join(", "))]
 pub struct NotYours {
     /// The tool asked for.
     pub name: String,
@@ -369,63 +384,56 @@ pub struct NotYours {
     pub yours: Vec<String>,
 }
 
-impl std::fmt::Display for NotYours {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let (name, yours) = (&self.name, self.yours.join(", "));
-        write!(f, "`{name}` is not one of your tools ({yours})")
-    }
-}
-
-impl std::error::Error for NotYours {}
-
 impl ToolAccess {
     /// Every registered tool.
     pub fn all() -> Self {
         Self::default()
     }
 
+    /// Only the tools `names`, each once, in the order given. An agent
+    /// given it still uses no tool the run or an agent above it lacks, as
+    /// the kernel keeps every access within those.
+    pub fn only<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        Self {
+            kept: Kept::only(names),
+            run: Kept::All,
+        }
+    }
+
     /// Whether the tool `name` may be called in this run. A child's tools
     /// are built with [`keeps`](Self::keeps), so they outlive the run.
     pub fn allows(&self, name: &str) -> bool {
-        self.keeps(name) && self.run.as_ref().is_none_or(|run| run.has(name))
+        self.keeps(name) && self.run.has(name)
     }
 
     /// Whether the agent keeps the tool `name`, whatever this run's tools:
     /// what the session saves, and what a child it starts may be given.
     pub fn keeps(&self, name: &str) -> bool {
-        match &self.kept {
-            Kept::All => true,
-            Kept::Only(granted) => granted.has(name),
-        }
+        self.kept.has(name)
     }
 
     /// The names it keeps, in the order granted; `None` for every tool.
     pub fn names(&self) -> Option<&[String]> {
         match &self.kept {
             Kept::All => None,
-            Kept::Only(granted) => Some(&granted.0),
+            Kept::Only(names) => Some(names),
         }
     }
 
     /// This access kept within `other`: the tools both allow, in this
     /// one's order, or `other`'s when this one allows every tool.
     pub fn within(&self, other: &Self) -> Self {
-        let kept = match (&self.kept, &other.kept) {
-            (_, Kept::All) => self.kept.clone(),
-            (Kept::All, Kept::Only(_)) => other.kept.clone(),
-            (Kept::Only(mine), Kept::Only(theirs)) => Kept::Only(mine.within(|it| theirs.has(it))),
-        };
-        let run = match (&self.run, &other.run) {
-            (Some(mine), Some(theirs)) => Some(mine.within(|it| theirs.has(it))),
-            (mine, theirs) => mine.as_ref().or(theirs.as_ref()).cloned(),
-        };
-        Self { kept, run }
+        Self {
+            kept: self.kept.within(&other.kept),
+            run: self.run.within(&other.run),
+        }
     }
 
     /// This access kept to `names`, each once: never more than it was, such
-    /// as for an agent profile.
+    /// as for an agent profile. Narrowing an access that lacks a name drops
+    /// it; build an allow-list with [`only`](Self::only).
     pub fn narrow<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Self {
-        self.within(&Kept::Only(Granted(unique(names))).into())
+        self.within(&Self::only(names))
     }
 
     /// A child's access: the tools `asked`, each once, every one a tool of
@@ -437,43 +445,34 @@ impl ToolAccess {
         asked: &[String],
         registered: impl IntoIterator<Item = &'a str>,
     ) -> Result<Self, NotYours> {
-        let mut yours: Vec<&str> = registered
+        let yours: BTreeSet<&str> = registered
             .into_iter()
             .filter(|name| self.keeps(name))
             .collect();
-        yours.sort_unstable();
-        yours.dedup();
-        match asked.iter().find(|name| !yours.contains(&name.as_str())) {
+        match asked.iter().find(|name| !yours.contains(name.as_str())) {
             Some(name) => Err(NotYours {
                 name: name.clone(),
                 yours: yours.into_iter().map(str::to_owned).collect(),
             }),
             None => Ok(Self {
-                kept: Kept::Only(Granted(unique(asked.iter().map(String::as_str)))),
+                kept: Kept::only(asked.iter().map(String::as_str)),
                 run: self.run.clone(),
             }),
         }
     }
 
+    /// Apply only the saved limit. The parent's run limit may still be from a previous pass.
+    pub(crate) fn inherit(&mut self, parent: &Self) {
+        self.kept = self.kept.within(&parent.kept);
+    }
+
     /// This access within the run's tools `run`, the kernel's to set.
     pub(crate) fn for_run(&self, run: Option<&RunTools>) -> Self {
-        let run = run.map(|run| run.0.clone());
         Self {
             kept: self.kept.clone(),
-            run,
+            run: run.map_or(Kept::All, |run| run.0.clone()),
         }
     }
-}
-
-/// `names` in their order, each once.
-fn unique<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
-    let mut unique: Vec<String> = Vec::new();
-    for name in names {
-        if !unique.iter().any(|kept| kept == name) {
-            unique.push(name.to_owned());
-        }
-    }
-    unique
 }
 
 /// A running turn of the agent it names, from a user message to the reply
@@ -481,7 +480,9 @@ fn unique<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
 /// Commit then removes this, so the agent is idle, and marks the turn
 /// [`Settled`](super::stage::Settled). The turn stays [`ForAgent`] its agent,
 /// and goes with it. Its retries are counted in a [`Recovery`]; its `Name` is
-/// `turn` unless spawned with another.
+/// `turn` unless spawned with another. It is spawned before its first
+/// request is built, so an `On<Add<TurnOf>>` observer's edit is in that
+/// request.
 ///
 /// [`ForAgent`]: super::stage::ForAgent
 #[derive(Component, Reflect, Debug)]
@@ -490,7 +491,9 @@ fn unique<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<String> {
 #[require(Recovery, Turn, Name = Name::new("turn"))]
 pub struct TurnOf(pub Entity);
 
-/// Where a turn stands, on the turn. The kernel fills it in when the turn
+/// Where a turn stands, on the turn. A turn runs from the message that
+/// asked for it to the reply that ends it, and an agent runs at most one
+/// at a time ([`ActiveTurn`]). The kernel fills it in when the turn
 /// is spawned, from the turn's record in its agent's conversation
 /// ([`TurnRecord`](conversation::TurnRecord)), and keeps it.
 #[derive(Component, Reflect, Clone, Debug, Default)]
@@ -516,6 +519,10 @@ pub struct Turn {
     /// keep it open but are never committed as tool results.
     #[reflect(ignore)]
     pub reply: Option<EffectId>,
+    /// Whether a stop has claimed this turn while its stop command waits to
+    /// run and commit the conversation.
+    #[reflect(ignore)]
+    pub(crate) stopping: bool,
 }
 
 /// The agent's running turn. An agent with it is busy.
@@ -691,36 +698,48 @@ impl From<ToolCall> for PartialCall {
 ///
 /// Its fields are private, so the cause is the user's or a plugin's:
 ///
-/// ```compile_fail,E0451
+/// ```compile_fail,E0616
 /// use bevy_ecs::prelude::*;
 /// use rig_ecs::agent::StopTurn;
 /// use rig_ecs::prelude::StopCause;
 ///
 /// let agent = World::new().spawn_empty().id();
-/// let stop = StopTurn { entity: agent, cause: StopCause::User, below: true };
+/// let mut stop = StopTurn::new(agent);
+/// stop.cause = StopCause::Restarted;
 /// ```
 #[derive(EntityEvent, Reflect, Clone, Debug)]
 #[reflect(opaque, Event, Clone, Debug)]
 pub struct StopTurn {
     entity: Entity,
     pub(crate) cause: StopCause,
-    /// Whether the stop reaches the agents below the agent.
-    pub(crate) below: bool,
+    pub(crate) scope: StopScope,
+}
+
+/// How far a [`StopTurn`] reaches.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StopScope {
+    /// The agent's turn and those of the agents below it.
+    Tree,
+    /// The agent's own turn; with `carry_on`, what the agent accepted
+    /// meanwhile carries it on instead ([`StopTurn::plugin_done`]).
+    Alone { carry_on: bool },
 }
 
 impl StopTurn {
-    /// The user stopping `agent`'s turn, and those below it.
+    /// The user stopping `agent`'s turn, and those below it. The kernel
+    /// tells the user `Stopped.`.
     pub fn new(agent: Entity) -> Self {
         Self {
             entity: agent,
             cause: StopCause::User,
-            below: true,
+            scope: StopScope::Tree,
         }
     }
 
     /// The plugin `by` stopping `agent`'s turn, and those below it, for
     /// `why`. The request the turn answers is halted
-    /// [`Kept`](conversation::Halt::Kept), left for the next turn.
+    /// [`Kept`](conversation::Halt::Kept), left for the next turn. The
+    /// kernel shows no notice for it: the plugin says why itself.
     pub fn plugin(agent: Entity, by: &str, why: &str) -> Self {
         Self {
             entity: agent,
@@ -728,7 +747,7 @@ impl StopTurn {
                 by: by.to_owned(),
                 why: why.to_owned(),
             },
-            below: true,
+            scope: StopScope::Tree,
         }
     }
 
@@ -745,7 +764,21 @@ impl StopTurn {
     /// ```
     pub fn plugin_alone(agent: Entity, by: &str, why: &str) -> Self {
         Self {
-            below: false,
+            scope: StopScope::Alone { carry_on: false },
+            ..Self::plugin(agent, by, why)
+        }
+    }
+
+    /// The plugin `by` ending a turn it ran on `agent` for work of its own,
+    /// such as a summary, now done, for `why`. When the agent accepted
+    /// messages meanwhile that carry a turn on (steering ones, else the
+    /// queued ones, with the Inform ones), they go into the conversation as
+    /// they are, in the order they were sent, and the turn goes on with a
+    /// model call, as after a reply. Otherwise, and for a turn already failed
+    /// or stopped, it ends as [`plugin_alone`](Self::plugin_alone).
+    pub fn plugin_done(agent: Entity, by: &str, why: &str) -> Self {
+        Self {
+            scope: StopScope::Alone { carry_on: true },
             ..Self::plugin(agent, by, why)
         }
     }
@@ -753,9 +786,11 @@ impl StopTurn {
 
 /// On each agent a [`StopTurn`] reached, idle or not, once, after its turn
 /// is gone: the stop's cause. Only the kernel makes it, so an observer
-/// reads one per agent instead of walking [`Spawned`] itself. A
-/// [`StopTurn::plugin_alone`] sends none, and neither do the stops of the
-/// app's exit and of a restart.
+/// reads one per agent instead of walking [`Spawned`] itself. Idle agents
+/// get theirs after every running agent the stop reached. React to an
+/// agent being stopped with this, not [`StopTurn`], which is only a
+/// request. A [`StopTurn::plugin_alone`] sends none, and neither do the
+/// stops of the app's exit and of a restart.
 ///
 /// ```compile_fail,E0451
 /// use bevy_ecs::prelude::*;
@@ -778,28 +813,31 @@ impl StopReached {
         &self.cause
     }
 
-    /// Whether the agent had no running turn for the stop to end. The
-    /// stopped turn is gone when this is sent, so [`ActiveTurn`] cannot say.
+    /// Whether the agent had no running turn, background calls or pending
+    /// results for the stop to silence. Its turn is gone when this is sent.
     pub fn idle(&self) -> bool {
         self.idle
     }
 }
 
-/// How a [`Notice`] is shown and logged.
-#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// How a [`Notice`] is shown and logged. It is saved as `info`, `warn` or
+/// `error`, and any other word reads as `info`.
+#[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NoticeLevel {
-    /// Information.
-    #[default]
-    Info,
     /// Something went wrong that did not stop anything, such as a refused
     /// key with another one used instead: shown like an error, but never a
     /// failure.
     Warn,
     /// Something failed or was refused.
     Error,
+    /// Information.
+    #[default]
+    #[serde(other)]
+    Info,
 }
 
-/// A line for the user, shown by views. A system reads the notices sent
+/// A line for the user, shown by views and never saved. A system reads the notices sent
 /// before it in the frame and, from the frame before, those sent after it.
 /// So one sent late, such as the session log's write failure (in
 /// [`WriteLogs`](crate::WriteLogs), after `Last`), is read a frame late
@@ -837,9 +875,10 @@ impl Notice {
 
     /// The refusal of what would change `agent`, or the whole app with
     /// `None`, while a turn runs: the rest of the turn would go on with
-    /// something it did not start with.
+    /// something it did not start with. An error, so a refused command
+    /// comes back in the input.
     pub fn turn_running(agent: impl Into<Option<Entity>>) -> Self {
-        Self::info(agent, "A turn is running; stop it first.")
+        Self::error(agent, "A turn is running; stop it first.")
     }
 
     /// The refusal of what needs a model when `agent` has none.
@@ -873,9 +912,105 @@ pub enum TurnOutcome {
     /// The model answered: its last message, which ended the turn.
     Answered(Message),
     /// The turn failed, for the reason given.
-    Failed(String),
+    Failed(TurnFailure),
     /// The turn was stopped before an answer.
     Stopped(Stop),
+}
+
+/// Why a turn failed, and what that failure means.
+///
+/// ```
+/// use rig_core::error::{ErrorKind, ErrorReport, FailureClass};
+/// use rig_ecs::agent::TurnFailure;
+///
+/// let report = ErrorReport::new(ErrorKind::ProviderResponse, "slow down")
+///     .with_retryable(true)
+///     .with_http_status(429);
+/// let failure = TurnFailure::from_report("The model call failed.", &report);
+/// assert_eq!(failure.class(), FailureClass::RateLimited);
+/// assert_eq!(failure.http_status(), Some(429));
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnFailure {
+    why: String,
+    class: FailureClass,
+    code: Option<String>,
+    http_status: Option<u16>,
+    keeps_prompt: bool,
+}
+
+impl TurnFailure {
+    /// A failure of `class`, for `why`.
+    pub fn new(class: FailureClass, why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            class,
+            code: None,
+            http_status: None,
+            keeps_prompt: false,
+        }
+    }
+
+    /// A failure the same request meets again, for `why`.
+    pub fn final_failure(why: impl Into<String>) -> Self {
+        Self::new(FailureClass::Final, why)
+    }
+
+    /// A failure for `why`, classed, coded and with the status of `report`.
+    pub fn from_report(why: impl Into<String>, report: &ErrorReport) -> Self {
+        Self {
+            code: report.code.clone(),
+            http_status: report.http_status,
+            ..Self::new(report.failure_class(), why)
+        }
+    }
+
+    /// The same failure, of `class`.
+    pub fn with_class(self, class: FailureClass) -> Self {
+        Self { class, ..self }
+    }
+
+    /// The same failure, which leaves the user's messages in the
+    /// conversation and shows no notice of the kernel's: the plugin that
+    /// failed the turn kept them there and said why itself.
+    pub fn keeping_prompt(self) -> Self {
+        Self {
+            keeps_prompt: true,
+            ..self
+        }
+    }
+
+    /// Why the turn failed.
+    pub fn why(&self) -> &str {
+        &self.why
+    }
+
+    /// What the failure means.
+    pub fn class(&self) -> FailureClass {
+        self.class
+    }
+
+    /// The provider's machine code for the failure, when it gave one.
+    pub fn code(&self) -> Option<&str> {
+        self.code.as_deref()
+    }
+
+    /// The HTTP status of the failure, when it had one.
+    pub fn http_status(&self) -> Option<u16> {
+        self.http_status
+    }
+
+    /// Whether the user's messages stay in the conversation
+    /// ([`keeping_prompt`](Self::keeping_prompt)).
+    pub fn keeps_prompt(&self) -> bool {
+        self.keeps_prompt
+    }
+}
+
+impl fmt::Display for TurnFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.why)
+    }
 }
 
 /// How a turn was stopped. Only the kernel makes one, as it stops the
@@ -918,6 +1053,12 @@ impl TurnOutcome {
             Self::Failed(why) => Some(format!("the turn failed: {why}")),
             Self::Stopped(stop) => Some(stop.cause.to_string()),
         }
+    }
+
+    /// Whether a turn that ends this way stops its calls, as
+    /// [`stops`](Self::stops) is `Some`, without forming the text.
+    pub(crate) fn is_stopping(&self) -> bool {
+        !matches!(self, Self::Answered(_))
     }
 }
 

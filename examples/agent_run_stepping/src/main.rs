@@ -3,7 +3,7 @@
 //! Part 1 steps the [`AgentRun`] state machine by hand to inspect each model call
 //! and run tools under its own policy. The machine serializes between steps, so a
 //! run can pause with tool calls pending and resume later. Part 2 attaches an
-//! [`AgentHook`] through [`rig::agent::AgentRunner`] with
+//! [`AgentHook`] through a [prompt](rig::Agent::prompt) with
 //! `agent.prompt(prompt).add_hook(h).run().await`, which observes the same events
 //! without driving the loop.
 //!
@@ -75,7 +75,7 @@ impl AgentHook for ToolLoggerHook {
         if let (Some(name), Some(args)) = (event.tool_name(), event.tool_args()) {
             println!("[hook] tool call: {name}({args})");
         }
-        DispatchAction::proceed()
+        DispatchAction::Proceed
     }
 }
 
@@ -122,18 +122,15 @@ async fn main() -> Result<()> {
                     .map(|def| def.name.to_string())
                     .collect();
 
-                let mut outcome = run.model_response(ModelTurn::new(
-                    response.head(),
-                    response.choice.clone(),
-                    response.usage,
+                let mut outcome = run.model_response(ModelTurn::from_response(
+                    response,
                     TurnPolicy::new(tool_names, None, None)?,
-                    response.raw.clone(),
                 ))?;
                 while let ModelTurnOutcome::NeedsResolution(context) = outcome {
                     eprintln!("model called unknown tool `{}`", context.tool_name);
                     // Preserve the agent loop's default fail-fast behavior; a
                     // driver could instead retry, repair, or skip here.
-                    outcome = run.resolve_invalid_tool_call(InvalidToolCallAction::fail())?;
+                    outcome = run.resolve_invalid_tool_call(InvalidToolCallAction::Fail)?;
                 }
             }
             AgentRunStep::CallTools { .. } => {
@@ -179,15 +176,15 @@ async fn main() -> Result<()> {
     }
 
     // -----------------------------------------------------------------------
-    // Part 2 — high-level AgentRunner path with hooks
+    // Part 2 — high-level prompt path with hooks
     //
     // Most use-cases don't need the manual stepping above. `agent.prompt(…)`
-    // returns an `AgentRunner` that drives the same machine internally while
+    // returns an `AgentBuilder<Running>` that drives the same machine internally while
     // firing an `AgentHook` at every observable point. Attach hooks with
     // `.add_hook(h)`; each call appends another hook to the stack.
     // -----------------------------------------------------------------------
 
-    println!("\n--- Part 2: AgentRunner with ToolLoggerHook ---");
+    println!("\n--- Part 2: Prompt with ToolLoggerHook ---");
 
     let resp = agent
         .prompt("What is 2 + 5?")

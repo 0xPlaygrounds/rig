@@ -6,7 +6,7 @@ use rig::vector_store::request::VectorSearchRequest;
 use rig::vector_store::{VectorSearchIdResult, VectorSearchResult};
 use rig::{
     Embed,
-    embeddings::EmbeddingsBuilder,
+    embeddings::EmbeddingBatch,
     vector_store::{InsertDocuments, VectorStoreIndex},
 };
 use serde::{Deserialize, Serialize};
@@ -47,9 +47,237 @@ async fn session_store_keeps_the_contract() {
         PostgresSessionStore::open(pool().await.unwrap()),
         PostgresSessionStore::open(pool().await.unwrap()),
     );
-    rig_memory::conformance::check_store(&first.unwrap(), &second.unwrap())
+    let (first, second) = (first.unwrap(), second.unwrap());
+    rig_memory::conformance::check_store(&first, &second)
         .await
         .unwrap();
+
+    // Scoped sessions keep the contract, isolate sibling prefixes and LIKE
+    // metacharacters, stay hidden from unscoped listings, and reject NUL/slash.
+    use rig_memory::AsyncStore;
+    let s1_a = first.session("s1").unwrap();
+    let s1_b = second.session("s1").unwrap();
+    rig_memory::conformance::check_store(&s1_a, &s1_b)
+        .await
+        .unwrap();
+    let s10 = first.session("s10").unwrap();
+    let s_under = first.session("s_1").unwrap();
+    let s_pct = first.session("s%1").unwrap();
+    s10.append_log_async("only_s10", 0, b"10\n").await.unwrap();
+    s_under.write_file_async("f", b"under").await.unwrap();
+    s_pct.write_file_async("f", b"pct").await.unwrap();
+    assert!(
+        !s1_a
+            .logs_async()
+            .await
+            .unwrap()
+            .contains(&"only_s10".to_owned())
+    );
+    assert!(
+        !first
+            .logs_async()
+            .await
+            .unwrap()
+            .contains(&"only_s10".to_owned())
+    );
+    assert!(!first.files_async().await.unwrap().contains(&"f".to_owned()));
+    assert_eq!(s_under.read_file_async("f").await.unwrap(), b"under");
+    assert_eq!(s_pct.read_file_async("f").await.unwrap(), b"pct");
+    assert!(first.session("a\0b").is_err());
+    assert!(first.session("a/b").is_err());
+}
+
+#[tokio::test]
+async fn session_store_shares_the_checkpoint_transaction() {
+    use rig::message::{Message, UserContent};
+    use rig_memory::{AsyncStore, SessionError, load_async};
+
+    let container = start_container().await;
+    let host = container.get_host().await.unwrap().to_string();
+    let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
+    let pool = connect_to_postgres(host.clone(), port).await;
+    let observer = connect_to_postgres(host, port).await;
+    let db = PostgresSessionStore::open(observer.clone()).await.unwrap();
+    let store = db.session("worker").unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE runs (revision int, checkpoint text); INSERT INTO runs VALUES (0, 'pending')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let advance = |revision: i32| {
+        sqlx::query(
+            "UPDATE runs SET revision = revision + 1, checkpoint = 'done' WHERE revision = $1",
+        )
+        .bind(revision)
+    };
+    let visible = || async {
+        let checkpoint: (i32, String) = sqlx::query_as("SELECT revision, checkpoint FROM runs")
+            .fetch_one(&observer)
+            .await
+            .unwrap();
+        let log = load_async(&store, "main").await.unwrap();
+        (checkpoint, log, store.files_async().await.unwrap())
+    };
+    let before = visible().await;
+    let mut pending = before.1.clone();
+    pending.push(Message::User {
+        content: vec![UserContent::image_base64("aW1hZ2U=", None, None)],
+    });
+    pending.push(Message::assistant("reply"));
+
+    // The worker disappears between the two writes.
+    let mut tx = pool.begin().await.unwrap();
+    store.save_in_tx(&mut tx, "main", &pending).await.unwrap();
+    drop(tx);
+    assert_eq!(visible().await, before);
+
+    // A failed chunk must leave neither its head nor its blob, even inside tx.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("ALTER TABLE rig_memory_log_chunks ADD CHECK (false)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let failed = store.save_in_tx(&mut tx, "main", &pending).await;
+    assert!(matches!(failed, Err(SessionError::Io(_))));
+    let partial: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM rig_memory_logs) OR EXISTS (SELECT FROM rig_memory_files)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(!partial);
+    tx.rollback().await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        advance(0).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    let staged = store.save_in_tx(&mut tx, "main", &pending).await.unwrap();
+    assert!(staged.unsaved().is_empty());
+    assert_eq!(visible().await, before);
+    tx.rollback().await.unwrap();
+    assert_eq!(visible().await, before);
+    assert!(!pending.unsaved().is_empty());
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        advance(0).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    let saved = store.save_in_tx(&mut tx, "main", &pending).await.unwrap();
+    tx.commit().await.unwrap();
+    let after = visible().await;
+    assert_eq!(after.0, (1, "done".to_owned()));
+    assert_eq!(after.1, saved);
+    assert_eq!(after.1.messages(), pending.messages());
+    assert_eq!(after.2.len(), 1);
+    assert!(db.logs_async().await.unwrap().is_empty());
+    assert!(db.files_async().await.unwrap().is_empty());
+
+    let mut tx = pool.begin().await.unwrap();
+    assert_eq!(
+        advance(0).execute(&mut *tx).await.unwrap().rows_affected(),
+        0
+    );
+    assert_eq!(
+        advance(1).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    let mut next = saved.clone();
+    next.push(Message::user("next"));
+    store.save_in_tx(&mut tx, "main", &next).await.unwrap();
+    // The second save must read even the caller's uncommitted append.
+    let stale = store.save_in_tx(&mut tx, "main", &next).await;
+    assert!(matches!(stale, Err(SessionError::Changed { .. })));
+    assert_eq!(
+        advance(2).execute(&mut *tx).await.unwrap().rows_affected(),
+        1
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(visible().await, after);
+
+    // Both workers read the same revision. Release the winner only once
+    // PostgreSQL confirms that the loser's conditional append is waiting.
+    let mut winner = pool.begin().await.unwrap();
+    let won = store.save_in_tx(&mut winner, "main", &next).await.unwrap();
+    let mut loser = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *loser)
+        .await
+        .unwrap();
+    assert_eq!(
+        advance(1)
+            .execute(&mut *loser)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let mut rival = saved.clone();
+    rival.push(Message::User {
+        content: vec![UserContent::image_base64("bG9zZXI=", None, None)],
+    });
+    let release = async {
+        while !sqlx::query_scalar::<_, bool>("SELECT pg_backend_pid() = ANY(pg_blocking_pids($1))")
+            .bind(pid)
+            .fetch_one(&mut *winner)
+            .await
+            .unwrap()
+        {}
+        winner.commit().await.unwrap();
+    };
+    let lost = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(release, store.save_in_tx(&mut loser, "main", &rival)).1
+    })
+    .await
+    .unwrap();
+    assert!(matches!(lost, Err(SessionError::Changed { .. })));
+    let files: i64 = sqlx::query_scalar("SELECT count(*) FROM rig_memory_files")
+        .fetch_one(&mut *loser)
+        .await
+        .unwrap();
+    assert_eq!(files, 1);
+    loser.rollback().await.unwrap();
+    assert_eq!(visible().await, (after.0, won, after.2));
+}
+
+/// Destroying one session removes its logs and files only (not one its
+/// `_` or `%` would match as a pattern), again succeeds, leaves no chunk a
+/// recreated log would read, and an unscoped store refuses.
+#[tokio::test]
+async fn session_store_destroys_one_session() {
+    use rig_memory::AsyncStore;
+    let container = start_container().await;
+    let host = container.get_host().await.unwrap().to_string();
+    let port = container.get_host_port_ipv4(POSTGRES_PORT).await.unwrap();
+    let db = PostgresSessionStore::open(connect_to_postgres(host, port).await)
+        .await
+        .unwrap();
+    let [a, a1, ax, percent, b] =
+        ["a_1", "a_1x", "ax1", "a%1", "b"].map(|id| db.session(id).unwrap());
+    for store in [&a, &a1, &ax, &percent, &b, &db] {
+        store.append_log_async("main", 0, b"x\n").await.unwrap();
+        store.write_file_async("meta.json", b"{}").await.unwrap();
+    }
+    a.destroy_async().await.unwrap();
+    a.destroy_async().await.unwrap();
+    assert!(a.logs_async().await.unwrap().is_empty());
+    assert!(a.files_async().await.unwrap().is_empty());
+    a.append_log_async("main", 0, b"new\n").await.unwrap();
+    assert_eq!(a.read_log_async("main").await.unwrap(), b"new\n");
+    for kept in [&a1, &ax, &percent, &b, &db] {
+        assert_eq!(kept.read_log_async("main").await.unwrap(), b"x\n");
+        assert_eq!(kept.read_file_async("meta.json").await.unwrap(), b"{}");
+    }
+    percent.destroy_async().await.unwrap();
+    assert!(percent.logs_async().await.unwrap().is_empty());
+    assert_eq!(ax.read_log_async("main").await.unwrap(), b"x\n");
+    assert_eq!(
+        db.destroy_async().await.unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
 }
 
 /// A store opened on a schema of its own makes its tables there, though
@@ -124,10 +352,9 @@ async fn vector_search_test() {
             definition: definition.to_string(),
         });
 
-    let documents = EmbeddingsBuilder::new(model.clone())
-        .documents(words)
+    let documents = EmbeddingBatch::new(words)
         .unwrap()
-        .build()
+        .embed(model.clone())
         .await
         .expect("Failed to create embeddings");
 
@@ -147,10 +374,7 @@ async fn vector_search_test() {
     assert_eq!(documents_count, 3);
 
     let query = "What does \"glarb-glarb\" mean?";
-    let req = VectorSearchRequest::builder()
-        .query(query)
-        .samples(1)
-        .build();
+    let req = VectorSearchRequest::new(query, 1);
 
     // search for a document
     let results = vector_store
@@ -202,19 +426,16 @@ async fn vector_search_test() {
     // The best match's cosine similarity is `1 - distance`; a threshold just
     // below it must keep that row, one just above it must drop every row.
     let best_similarity = 1.0 - distance;
-    let filtered = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .threshold(best_similarity - 0.05)
-        .filter(
+    let filtered = VectorSearchRequest::new(query, 3)
+        .with_threshold(best_similarity - 0.05)
+        .with_filter(
             PgSearchFilter::eq("document->>'name'", json!("glarb-glarb")).and(
                 PgSearchFilter::member(
                     "document->>'name'",
                     vec![json!("glarb-glarb"), json!("flurbo")],
                 ),
             ),
-        )
-        .build();
+        );
     let results = vector_store
         .top_n::<Word>(filtered)
         .await
@@ -222,22 +443,15 @@ async fn vector_search_test() {
     assert_eq!(results.len(), 1, "only glarb-glarb passes the filter");
     assert_eq!(results[0].document.name, "glarb-glarb");
 
-    let single_condition = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .filter(PgSearchFilter::eq("document->>'name'", json!("flurbo")))
-        .build();
+    let single_condition = VectorSearchRequest::new(query, 3)
+        .with_filter(PgSearchFilter::eq("document->>'name'", json!("flurbo")));
     let results = vector_store
         .top_n_ids(single_condition)
         .await
         .expect("a single-condition filter must render `WHERE <cond>`");
     assert_eq!(results.len(), 1);
 
-    let too_similar = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .threshold(best_similarity + 0.05)
-        .build();
+    let too_similar = VectorSearchRequest::new(query, 3).with_threshold(best_similarity + 0.05);
     let results = vector_store
         .top_n_ids(too_similar)
         .await
@@ -250,16 +464,13 @@ async fn vector_search_test() {
     // `like`, `similar_to` and `between` bind their patterns and bounds, so a
     // pattern can be built at runtime and a `$` in it is matched literally.
     let prefix = names[1].split('-').next().unwrap_or_default();
-    let bound_patterns = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .threshold(best_similarity - 0.05)
-        .filter(
+    let bound_patterns = VectorSearchRequest::new(query, 3)
+        .with_threshold(best_similarity - 0.05)
+        .with_filter(
             PgSearchFilter::like("document->>'name'", format!("{prefix}%"))
                 .and(PgSearchFilter::like("document->>'name'", "%$%").not())
                 .and(PgSearchFilter::between("length(document->>'name')", 5..=11)),
-        )
-        .build();
+        );
     let results = vector_store
         .top_n::<Word>(bound_patterns)
         .await
@@ -271,14 +482,10 @@ async fn vector_search_test() {
     );
     assert_eq!(results[0].document.name, "glarb-glarb");
 
-    let similar = VectorSearchRequest::builder()
-        .query(query)
-        .samples(3)
-        .filter(PgSearchFilter::similar_to(
-            "document->>'name'",
-            "(flurbo|linglingdong)",
-        ))
-        .build();
+    let similar = VectorSearchRequest::new(query, 3).with_filter(PgSearchFilter::similar_to(
+        "document->>'name'",
+        "(flurbo|linglingdong)",
+    ));
     let mut results = vector_store
         .top_n::<Word>(similar)
         .await

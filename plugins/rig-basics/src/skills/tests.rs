@@ -1,14 +1,15 @@
 use std::path::{Path, PathBuf};
 
-use rig_core::test_utils::MockCompletionModel;
+use rig_core::Model;
 use rig_ecs::prelude::*;
 use rig_harness::harness_protocol::Home;
 use rig_harness::services::{Project, ProjectRoot, RigHome};
 use rig_harness_test_support::{
-    Ended, MemoryStore, app_on, connect, log_ended, reply, run_until, scratch_home,
+    Ended, MemoryStore, app_on, connect, log_ended, reply, scratch_home,
 };
 
 use super::{Skill, SkillsPlugin, discover, listing, message, roots};
+use crate::test_support::{ask_turn, need, need_ok};
 
 /// Writes `SKILL.md` with `text` in `dir`.
 fn skill(dir: &Path, text: &str) -> Option<()> {
@@ -72,11 +73,7 @@ fn a_link_back_up_is_searched_once_and_named_once() {
 
 #[test]
 fn discovery_takes_the_first_of_a_name_and_skips_skills_without_a_description() {
-    let made = roots_with_skills("skills-discover");
-    assert!(made.is_some(), "scratch skills");
-    let Some(roots) = made else {
-        return;
-    };
+    let roots = need!(roots_with_skills("skills-discover"), "scratch skills");
     let (skills, problems) = discover(&roots);
     let names: Vec<&str> = skills.iter().map(|skill| skill.name.as_str()).collect();
     assert_eq!(names, ["review", "Odd_Name", "by-hand", "deploy"]);
@@ -95,14 +92,17 @@ fn discovery_takes_the_first_of_a_name_and_skips_skills_without_a_description() 
 
 #[test]
 fn the_listing_leaves_out_skills_only_sent_by_hand() {
-    let made = roots_with_skills("skills-listing");
-    assert!(made.is_some(), "scratch skills");
-    let Some(roots) = made else {
-        return;
-    };
+    let roots = need!(roots_with_skills("skills-listing"), "scratch skills");
     let (skills, _) = discover(&roots);
     let text = listing(&skills);
-    assert!(text.contains("<name>deploy</name>"), "{text}");
+    assert!(
+        text.lines().any(|line| {
+            line.contains("<name>deploy</name>")
+                && line.contains("<location>")
+                && line.ends_with("</skill>")
+        }),
+        "{text}"
+    );
     assert!(
         text.contains("Deploy &lt;the&gt; app &amp; check."),
         "{text}"
@@ -119,9 +119,7 @@ fn project_roots_come_first_from_the_working_directory_up_to_the_repository() {
     let (repository, home) = (scratch.join("repo"), scratch.join("home"));
     assert!(std::fs::create_dir_all(repository.join(".git")).is_ok());
     assert!(std::fs::create_dir_all(repository.join("sub")).is_ok());
-    let Ok(repository) = repository.canonicalize() else {
-        return;
-    };
+    let repository = need_ok!(repository.canonicalize());
     let dir = repository.join("sub");
     let found = roots(&Project::find(&dir, &home, None), &dir, &home);
     let expected = [
@@ -144,7 +142,7 @@ fn a_skill_is_listed_and_sent_with_its_command() {
     assert!(std::fs::create_dir_all(dir.join(".git")).is_ok());
     let body = "---\nname: haiku\ndescription: Answer in a haiku.\n---\nWrite three lines.\n";
     assert!(skill(&dir.join(".agents/skills/haiku"), body).is_some());
-    let model = MockCompletionModel::from_stream_turns([reply("1")]);
+    let model = Model::from_stream_turns([reply("1")]);
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(ProjectRoot(dir.clone()))
         .insert_resource(RigHome(Home::at(scratch.join("home"))))
@@ -153,15 +151,9 @@ fn a_skill_is_listed_and_sent_with_its_command() {
         .add_observer(log_ended);
     app.finish();
     app.update();
-    let Some(connection) = connect(&model) else {
-        return;
-    };
-    let agent = spawn_root(app.world_mut()).insert(connection).id();
-    let line = Deliver::new(agent, "/skill:haiku about rust", DeliveryMode::Steer);
-    app.world_mut().trigger(line);
-    run_until(&mut app, &wakes, |world| {
-        !world.resource::<Ended>().0.is_empty()
-    });
+    let connection = need!(connect(&model));
+    let agent = spawn_root(app.world_mut(), connection).id();
+    ask_turn(&mut app, &wakes, agent, "/skill:haiku about rust");
     let requests = model.requests();
     let request = requests.first();
     let prompt = request.and_then(|request| request.system_instructions());
@@ -169,9 +161,21 @@ fn a_skill_is_listed_and_sent_with_its_command() {
     assert!(prompt.contains("<name>haiku</name>"), "{prompt}");
     let sent = request.map(|request| format!("{:?}", request.chat_history));
     let sent = sent.unwrap_or_default();
-    for part in ["Write three lines.", "about rust", "<skill name="] {
+    for part in [
+        "does not override applicable project instructions",
+        "Apply it to the user's request after the block",
+        "Write three lines.",
+        "<skill name=",
+    ] {
         assert!(sent.contains(part), "{part} in {sent}");
     }
+    assert!(
+        sent.split_once("</skill>")
+            .is_some_and(|(procedure, trailing)| {
+                !procedure.contains("about rust") && trailing.contains("about rust")
+            }),
+        "{sent}"
+    );
     assert!(!sent.contains("description:"), "{sent}");
 }
 
@@ -187,7 +191,7 @@ fn the_message_says_where_the_skill_is() {
     };
     let text = message(&tidy, "").unwrap_or_default();
     assert!(
-        text.contains(&format!("relative to {}", dir.display())),
+        text.contains(&format!("Resolve relative paths from {}.", dir.display())),
         "{text}"
     );
     assert!(text.ends_with("Tidy up.\n</skill>"), "{text}");

@@ -1,0 +1,81 @@
+[package]
+name = "rig-plugins"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+exclude = ["/src/**/CHANGELOG.md"]
+description = "Optional Rig plugins for folded tool output, world inspection, HTTP recording and file watches."
+repository = "https://github.com/0xPlaygrounds/rig"
+
+[package.metadata.docs.rs]
+rustdoc-args = ["--cfg", "docsrs"]
+all-features = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fold = [
+    "dep:bevy_ecs",
+    "dep:bevy_log",
+    "dep:rig-harness",
+    "dep:rig-tui",
+    "dep:serde",
+]
+inspect = [
+    "dep:async-channel",
+    "dep:bevy_ecs",
+    "dep:bevy_reflect",
+    "dep:bevy_remote",
+    "dep:bevy_tasks",
+    "dep:rig-harness",
+    "dep:schemars",
+    "dep:serde",
+    "dep:serde_json",
+]
+traffic = [
+    "dep:bevy_app",
+    "dep:bevy_ecs",
+    "dep:bevy_log",
+    "dep:rig-cassette",
+    "dep:rig-ecs",
+    "dep:rig-harness",
+    "dep:rig-memory",
+    "dep:serde",
+]
+watch = [
+    "dep:bevy_ecs",
+    "dep:bevy_reflect",
+    "dep:chrono",
+    "dep:rig-harness",
+    "dep:schemars",
+    "dep:serde",
+]
+
+[dependencies]
+async-channel = { workspace = true, optional = true }
+bevy_app = { workspace = true, optional = true }
+bevy_ecs = { workspace = true, optional = true }
+bevy_log = { workspace = true, optional = true }
+bevy_reflect = { workspace = true, optional = true }
+bevy_remote = { workspace = true, optional = true }
+bevy_tasks = { workspace = true, optional = true }
+chrono = { workspace = true, features = ["clock"], optional = true }
+rig-cassette = { path = "../../crates/rig-cassette", version = "0.48.0-rc.3", features = ["traffic"], optional = true }
+rig-ecs = { path = "../../crates/rig-ecs", version = "0.48.0-rc.3", optional = true }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3", optional = true }
+rig-memory = { path = "../../crates/rig-memory", version = "0.48.0-rc.3", optional = true }
+rig-tui = { path = "../rig-tui", version = "0.48.0-rc.3", optional = true }
+schemars = { workspace = true, optional = true }
+serde = { workspace = true, features = ["derive"], optional = true }
+serde_json = { workspace = true, optional = true }
+
+[dev-dependencies]
+bevy_tasks = { workspace = true }
+rig-basics = { path = "../rig-basics" }
+rig-core = { workspace = true, features = ["test-utils"] }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+serde_json = { workspace = true }

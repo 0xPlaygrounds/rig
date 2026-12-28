@@ -35,7 +35,7 @@ async fn adaptive_thinking_prompt_caching_tool_roundtrip_regression() {
         .max_tokens(2048)
         .additional_params(adaptive_thinking_params())
         .tool(AlphaSignal)
-        .default_max_turns(2)
+        .max_turns(2)
         .build();
 
     let response = agent

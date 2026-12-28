@@ -6,31 +6,34 @@
 //! model exists for: a unary reply and a streamed reply of the same content
 //! fold to the same response.
 
+mod deadline;
+
 use bytes::Bytes;
 use futures::StreamExt;
 use serde_json::json;
 
 use super::{Model, Transport};
 use crate::completion::CompletionRequest;
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault};
 use crate::http_client::framing::Framing;
 use crate::message::{CallId, ToolName};
 use crate::operation::{Block, Completion, Finish};
 use crate::streaming::Streamed;
 use crate::test_utils::{
-    MockHttpResponse, MockStreamingClient, NonSuccessStreamingClient, PacedStreamingClient,
-    RecordingHttpClient, SequencedHttpClient, SilentStreamingClient, TraceCapture,
+    MockError, MockHttpResponse, MockStreamingClient, PacedStreamingClient, RecordingHttpClient,
+    SequencedHttpClient, SilentStreamingClient, TraceCapture,
 };
 use crate::wire::{
-    Body, Decoder, Descriptor, Encoded, Flow, Mode, Out, Wire, WireEvent, WireFrame,
+    Body, Decoder, Descriptor, Encoded, Flow, Mode, Operation, Out, Reader, Wire, WireEvent,
+    WireFrame,
 };
 
 /// Fold one reply of `wire` over `http`.
 pub(crate) async fn call<W, H>(
     wire: &W,
     http: &H,
-    request: crate::wire::Request<W>,
-) -> Result<crate::wire::Response<W>, ProviderError>
+    request: <W::Op as Operation>::Request,
+) -> Result<<W::Op as Operation>::Response, ProviderError>
 where
     W: Wire,
     H: Transport<W>,
@@ -42,7 +45,7 @@ where
 pub(crate) fn stream<W, H>(
     wire: &W,
     http: &H,
-    request: crate::wire::Request<W>,
+    request: <W::Op as Operation>::Request,
 ) -> Result<Streamed<W::Op>, ProviderError>
 where
     W: Wire,
@@ -87,6 +90,7 @@ struct Echo {
     framing: Framing,
     request_id_header: Option<&'static str>,
     relaxed_content_type: bool,
+    scrub_error_body: bool,
 }
 
 impl Echo {
@@ -95,6 +99,7 @@ impl Echo {
             framing: Framing::Whole,
             request_id_header: Some("request-id"),
             relaxed_content_type: false,
+            scrub_error_body: false,
         }
     }
 
@@ -103,6 +108,7 @@ impl Echo {
             framing: Framing::Sse,
             request_id_header: Some("request-id"),
             relaxed_content_type: false,
+            scrub_error_body: false,
         }
     }
 
@@ -136,7 +142,10 @@ enum Frame {
         usage: Option<Usage>,
     },
     /// The provider's in-band failure, ending the stream without an end.
-    Error { message: String },
+    Error {
+        message: String,
+        text: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, serde::Deserialize)]
@@ -144,24 +153,32 @@ struct Usage {
     output_tokens: u64,
 }
 
-#[derive(Default)]
-struct EchoDecoder<'id> {
-    brand: std::marker::PhantomData<fn(&'id ()) -> &'id ()>,
-}
+struct EchoDecoder;
 
-impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
+impl Decoder<Completion> for EchoDecoder {
     type Event = Frame;
 
     fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        crate::providers::internal::wire::classify_tagged_frame(&frame.as_str(), "type", |kind| {
-            matches!(kind, "message" | "delta" | "stop" | "tool" | "error")
-        })
+        use crate::providers::internal::wire::classify_tagged_value;
+        match classify_tagged_value(
+            &frame.as_str(),
+            "type",
+            |kind| matches!(kind, "message" | "delta" | "stop" | "tool" | "error"),
+            4,
+        ) {
+            WireEvent::Known(value) => match serde_json::from_value(value) {
+                Ok(event) => WireEvent::Known(event),
+                Err(error) => WireEvent::Corrupt(error),
+            },
+            WireEvent::Unknown { event_type, value } => WireEvent::Unknown { event_type, value },
+            WireEvent::Corrupt(error) => WireEvent::Corrupt(error),
+        }
     }
 
     fn decode(
         &mut self,
         event: Frame,
-        mut out: Out<'id, Completion>,
+        mut out: Out<'_, Completion>,
     ) -> Result<Flow, ProviderError> {
         match event {
             // A whole message is the stream's text and end in one frame.
@@ -173,15 +190,19 @@ impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
                 out.run(Block::Text, &text)?;
             }
             Frame::Stop { usage } => return self.end(out, usage),
-            Frame::Error { message } => return Err(ProviderError::Provider(message)),
+            Frame::Error { message, text } => {
+                if let Some(text) = text {
+                    out.run(Block::Text, &text)?;
+                }
+                return Err(MockError::provider(message).into());
+            }
             Frame::Tool {
                 name,
                 arguments,
                 usage,
             } => {
                 out.end_run()?;
-                let name = ToolName::new(name)
-                    .map_err(|error| ProviderError::Response(error.to_string()))?;
+                let name = ToolName::new(name).map_err(ProviderError::request)?;
                 let index = out.fresh_index();
                 out.whole(
                     index,
@@ -201,8 +222,8 @@ impl<'id> Decoder<'id, Completion> for EchoDecoder<'id> {
     }
 }
 
-impl<'id> EchoDecoder<'id> {
-    fn end(&mut self, mut out: Out<'id, Completion>, usage: Usage) -> Result<Flow, ProviderError> {
+impl EchoDecoder {
+    fn end(&mut self, mut out: Out<'_, Completion>, usage: Usage) -> Result<Flow, ProviderError> {
         out.end_run()?;
         Ok(out.end(Finish {
             usage: crate::completion::Usage {
@@ -216,12 +237,25 @@ impl<'id> EchoDecoder<'id> {
 }
 
 impl crate::completion::ReplayTarget for Echo {
-    fn map_options(
+    fn map_option(
         &self,
         _request: &crate::completion::CompletionRequest,
-        fields: crate::completion::options::OptionFields<'_>,
-    ) -> crate::completion::options::OptionMap {
-        crate::test_utils::refuse_options(fields)
+        option: crate::completion::options::SetOption<'_>,
+    ) -> crate::completion::options::Mapping {
+        crate::test_utils::refuse_options(option)
+    }
+
+    /// `alpha` and `omega`, in the order `fields` lists them.
+    fn refused_fields(
+        &self,
+        _request: &crate::completion::CompletionRequest,
+        fields: &serde_json::Map<String, serde_json::Value>,
+    ) -> Vec<(&'static str, String)> {
+        fields
+            .keys()
+            .filter_map(|key| ["alpha", "omega"].into_iter().find(|name| name == key))
+            .map(|name| (name, "the echo wire has no such field".to_owned()))
+            .collect()
     }
 
     fn api(&self) -> crate::message::Api {
@@ -245,8 +279,6 @@ impl crate::completion::ReplayTarget for Echo {
 /// texts append, a stop gives the usage, a whole message or call is kept.
 #[derive(Default)]
 struct EchoDocument(Option<serde_json::Map<String, serde_json::Value>>);
-
-impl crate::wire::document::Serves<Completion> for EchoDocument {}
 
 impl crate::wire::document::Reassemble<Frame> for EchoDocument {
     fn absorb(&mut self, frame: &Frame) {
@@ -298,22 +330,25 @@ impl Wire for Echo {
     type Op = Completion;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = Frame;
-    type Decoder<'id> = EchoDecoder<'id>;
-    type Reassembler = EchoDocument;
 
     fn describe(&self) -> Descriptor<'_> {
         Descriptor::new("echo").model("echo-1").replay(self)
     }
 
     fn encode(&self, request: CompletionRequest, _mode: Mode) -> Result<Encoded, EncodeError> {
+        if let Some(hook) = deadline::ON_ENCODE.take() {
+            hook()?;
+        }
         let body = serde_json::to_vec(&serde_json::json!({
             "messages": request.chat_history.len(),
         }))?;
         let request =
             http::Request::post("https://echo.invalid/v1/messages").body(Body::Bytes(body))?;
-        let encoded =
+        let mut encoded =
             Encoded::new(request, self.framing).with_request_id_header(self.request_id_header);
+        if self.scrub_error_body {
+            encoded = encoded.with_scrubbed_error_body();
+        }
         Ok(if self.relaxed_content_type {
             encoded.with_relaxed_content_type()
         } else {
@@ -321,8 +356,8 @@ impl Wire for Echo {
         })
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        EchoDecoder::default()
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::new(EchoDecoder, EchoDocument::default)
     }
 }
 
@@ -378,7 +413,7 @@ async fn a_non_success_streaming_response_is_rejected_as_the_streams_only_item()
     let mut headers = http::HeaderMap::new();
     headers.insert("retry-after", http::HeaderValue::from_static("13"));
     headers.insert("request-id", http::HeaderValue::from_static("req_3"));
-    let http = NonSuccessStreamingClient {
+    let http = MockHttpResponse {
         status: http::StatusCode::SERVICE_UNAVAILABLE,
         headers,
         body: Bytes::from_static(b"{\"error\":\"down\"}"),
@@ -411,6 +446,292 @@ async fn a_non_success_streaming_response_is_rejected_as_the_streams_only_item()
     );
 }
 
+/// A response hook that refuses every reply as a 429 carrying a request id.
+struct RefuseWithId;
+
+impl crate::http_client::HttpMiddleware for RefuseWithId {
+    fn after_response<'a>(
+        &'a self,
+        _exchange: crate::http_client::Exchange<'a>,
+        _status: http::StatusCode,
+        _headers: &'a http::HeaderMap,
+    ) -> crate::wasm_compat::WasmBoxedFuture<'a, Result<(), crate::http_client::Error>> {
+        let mut headers = http::HeaderMap::new();
+        headers.insert("request-id", http::HeaderValue::from_static("req_mw"));
+        Box::pin(async move {
+            Err(crate::http_client::Error::non_success_with_details(
+                http::StatusCode::TOO_MANY_REQUESTS,
+                headers,
+                "refused".to_owned(),
+            ))
+        })
+    }
+}
+
+fn quota_chunk_error() -> crate::http_client::Error {
+    let mut headers = http::HeaderMap::new();
+    headers.insert("request-id", http::HeaderValue::from_static("private-id"));
+    crate::http_client::Error::non_success_with_details(
+        http::StatusCode::TOO_MANY_REQUESTS,
+        headers,
+        r#"{"error":{"type":"insufficient_quota","message":"private-detail"}}"#.into(),
+    )
+}
+
+#[tokio::test]
+async fn streamed_chunk_failures_obey_the_same_privacy_policy_after_output() {
+    use crate::http_client::Error;
+    use crate::test_utils::SequencedStreamingHttpClient;
+
+    for scrub in [false, true] {
+        for (error, transient) in [
+            (Error::transient("private-detail"), true),
+            (Error::permanent("private-detail"), false),
+            (quota_chunk_error(), false),
+        ] {
+            let http = SequencedStreamingHttpClient::new(vec![
+                Ok(Bytes::from_static(b"data: {}\n\n")),
+                Err(error),
+            ]);
+            let mut payload = Echo::streaming()
+                .encode(prompt(), Mode::Streaming)
+                .expect("encodes");
+            payload.scrub_error_body = scrub;
+            let exchange = super::Exchange::new(Mode::Streaming);
+            let mut frames = Transport::<Echo>::send(&http, payload, exchange)
+                .await
+                .expect("opens")
+                .frames;
+            assert!(matches!(frames.next_frame().await, Some(Ok(_))));
+            let Some(Err(error)) = frames.next_frame().await else {
+                panic!("expected a terminal chunk error");
+            };
+            assert_eq!(error.is_retryable(), transient);
+            assert_eq!(format!("{error:?} {error}").contains("private-"), !scrub);
+            if scrub {
+                assert!(error.provider_response_headers().is_none());
+                assert!(error.provider_request_id().is_none());
+            }
+            assert!(frames.next_frame().await.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_scrubbed_chunk_error_does_not_inherit_the_opening_request_id() {
+    use crate::http_client::{Error, HttpClientExt, RequestBody, Response, ResponseBody};
+    use crate::test_utils::SequencedStreamingHttpClient;
+    use crate::wasm_compat::WasmCompatSend;
+
+    #[derive(Clone)]
+    struct WithOpeningId(SequencedStreamingHttpClient);
+
+    impl HttpClientExt for WithOpeningId {
+        fn send(
+            &self,
+            request: http::Request<RequestBody>,
+        ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static
+        {
+            let reply = HttpClientExt::send(&self.0, request);
+            async move {
+                let mut response = reply.await?;
+                response.headers_mut().insert(
+                    "request-id",
+                    http::HeaderValue::from_static("private-opening"),
+                );
+                Ok(response)
+            }
+        }
+    }
+
+    for scrub in [false, true] {
+        let http = WithOpeningId(SequencedStreamingHttpClient::new(vec![
+            Ok(Bytes::from_static(
+                b"data: {\"type\":\"delta\",\"text\":\"hi\"}\n\n",
+            )),
+            Err(quota_chunk_error()),
+        ]));
+        let mut wire = Echo::streaming();
+        wire.scrub_error_body = scrub;
+        let mut stream = Model::new(wire, http).stream(prompt()).expect("opens");
+        let items = stream.by_ref().collect::<Vec<_>>().await;
+        let Some(Err(error)) = items.last() else {
+            panic!("expected a terminal chunk error");
+        };
+        let partial = stream.partial();
+        assert_eq!(partial.text(), "hi");
+        assert_eq!(
+            partial.provider_request_id.as_deref(),
+            Some("private-opening")
+        );
+        assert!(!error.is_retryable());
+        let report = error.report();
+        assert_eq!(report.http_status, Some(429));
+        if scrub {
+            assert!(error.provider_response_headers().is_none());
+            assert!(error.provider_request_id().is_none());
+            assert!(report.provider_request_id().is_none());
+            assert!(!format!("{error:?} {error} {report:?}").contains("private-"));
+            assert!(!json!(report).to_string().contains("private-"));
+        } else {
+            assert_eq!(error.provider_request_id(), Some("private-id"));
+            assert_eq!(report.provider_request_id(), Some("private-id"));
+        }
+    }
+}
+
+/// A middleware's refusal carries the provider's request id from the
+/// headers it reports, as a reply's own rejection does.
+#[tokio::test]
+async fn a_middleware_refusal_keeps_its_request_id() {
+    let http = crate::http_client::DynHttpClient::new(RecordingHttpClient::new(UNARY_BODY))
+        .with_middleware(RefuseWithId);
+    let error = call(&Echo::unary(), &http, prompt())
+        .await
+        .expect_err("the hook refuses the reply");
+    assert_eq!(
+        error.provider_response_status(),
+        Some(http::StatusCode::TOO_MANY_REQUESTS)
+    );
+    assert_eq!(error.provider_request_id(), Some("req_mw"));
+}
+
+#[test]
+fn fed_replies_keep_unknown_items_and_only_the_first_failure() {
+    use crate::operation::ReplyFold;
+    use crate::streaming::Item;
+    use crate::wire::State;
+
+    for queued in [false, true] {
+        let state = State::<Completion>::new(ReplyFold::relayed("echo"));
+        let mut items = std::collections::VecDeque::new();
+        items.push_back(Ok(Item::Unknown(json!("first").into())));
+        if queued {
+            items.push_back(Err(MockError::provider("first failure").into()));
+            items.push_back(Ok(Item::Unknown(json!("late").into())));
+        }
+        let fed = if queued {
+            Err(MockError::provider("later").into())
+        } else {
+            Ok(()) // Without a provider end, conclusion itself fails.
+        };
+        let decoded = super::recorded(state, items, fed, "echo");
+        let expected = |error: &ProviderError| match error {
+            ProviderError::Provider(error) => queued && error.to_string() == "first failure",
+            ProviderError::Truncated => !queued,
+            _ => false,
+        };
+        assert!(matches!(decoded.outcome, Err(ref error) if expected(error)));
+        assert!(matches!(
+            decoded.items.as_slice(),
+            [Ok(Item::Unknown(value)), Err(error)] if value.value() == "first" && expected(error)
+        ));
+    }
+}
+
+#[test]
+fn a_whole_document_even_json_null_outranks_repeated_decoder_writes() {
+    use crate::operation::ModelListing;
+    use crate::wire::State;
+
+    for whole in [None, Some(json!(null)), Some(json!({"transport": 1}))] {
+        let mut state = State::<ModelListing>::new(Default::default());
+        if let Some(document) = whole.clone() {
+            state.set_whole(document);
+        }
+        let mut items = Default::default();
+        let mut out = Out::new(&mut state, &mut items);
+        out.raw(json!("first"));
+        out.raw(json!("last"));
+        let expected = whole.unwrap_or_else(|| json!("last"));
+        assert_eq!(state.raw(), Some(&expected));
+        assert_eq!(state.reply("listing").raw, expected);
+    }
+}
+
+#[test]
+fn a_fed_error_keeps_the_request_id_and_outranks_the_end() {
+    use crate::operation::ReplyFold;
+    use crate::wire::State;
+
+    let mut state = State::<Completion>::new(ReplyFold::relayed("echo"));
+    state.request_id = Some("opening".into());
+    state.end = Some(Finish::default());
+    let decoded = super::recorded(
+        state,
+        Default::default(),
+        Err(ProviderError::from_provider_body("tail")),
+        "echo",
+    );
+    let failure = decoded.outcome.expect_err("a failed turn cannot finish");
+    assert_eq!(failure.provider_request_id(), Some("opening"));
+    assert!(
+        matches!(decoded.items.as_slice(), [Err(error)] if error.provider_request_id() == Some("opening"))
+    );
+}
+
+#[tokio::test]
+async fn an_item_and_error_in_one_turn_commit_only_a_stream() {
+    use super::{Backoff, Exchange, Opened, Opening, RetryPolicy};
+    use crate::observer::AttemptMeta;
+    use crate::streaming::{Item, StreamEvent};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct Mixed(Arc<AtomicUsize>);
+
+    impl Transport<Echo> for Mixed {
+        fn send(&self, _: Encoded, exchange: Exchange) -> Opening<WireFrame> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let attempt = exchange
+                .extensions
+                .get::<AttemptMeta>()
+                .expect("attempt")
+                .attempt;
+            let body = if attempt == 1 {
+                r#"{"type":"error","text":"first","message":"cut"}"#
+            } else {
+                UNARY_BODY
+            };
+            let frames = futures::stream::iter([Ok(WireFrame::Text(body.into()))]);
+            Opening::ready(Opened::new(frames).with_request_id(Some(format!("req-{attempt}"))))
+        }
+    }
+
+    let class = ProviderError::from(MockError::provider("cut")).failure_class();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let model = Model::new(Echo::sse_unary(), Mixed(opens.clone())).layer(
+        RetryPolicy::new(1)
+            .on([class])
+            .with_backoff(Backoff::fixed(Duration::ZERO)),
+    );
+    let mut stream = model.stream(prompt()).expect("open");
+    let items = stream.by_ref().collect::<Vec<_>>().await;
+    assert!(matches!(
+        items.as_slice(),
+        [
+            Ok(Item::Event(StreamEvent::Start { .. })),
+            Ok(Item::Event(StreamEvent::Text { text, .. })),
+            Err(ProviderError::Provider(error)),
+        ] if text == "first" && error.to_string() == "cut"
+    ));
+    let partial = stream.partial();
+    assert_eq!(partial.text(), "first");
+    assert_eq!(partial.provider_request_id.as_deref(), Some("req-1"));
+    assert!(
+        matches!(stream.finish().await, Err(ProviderError::Provider(error)) if error.to_string() == "cut")
+    );
+
+    assert_eq!(opens.load(Ordering::Relaxed), 1);
+
+    let unary = model.call(prompt()).await.expect("retry succeeds");
+    assert_eq!(unary.text(), "hi there");
+    assert_eq!(unary.provider_request_id.as_deref(), Some("req-2"));
+    assert_eq!(unary.raw.get("text"), Some(&json!("hi there")));
+}
+
 /// A transport whose reply sends `frames`, then fails.
 #[derive(Clone)]
 struct Broken(Vec<&'static str>);
@@ -421,9 +742,7 @@ impl Transport<Echo> for Broken {
             .0
             .iter()
             .map(|frame| Ok(WireFrame::Text((*frame).to_owned())))
-            .chain([Err(ProviderError::Response(
-                "the connection dropped".to_owned(),
-            ))])
+            .chain([Err(ResponseFault::Missing.because("the connection dropped"))])
             .collect::<Vec<_>>();
         super::Opening::ready(super::Opened::new(futures::stream::iter(frames)))
     }
@@ -560,6 +879,89 @@ async fn frames_within_the_idle_timeout_never_stall() {
         .finish()
         .await;
     assert!(response.is_ok(), "a trickling reply ends: {response:?}");
+}
+
+/// A provider's heartbeats keep a reply alive, as Claude's pings do for minutes
+/// while it thinks. Where a policy bounds the wait for output, they do not, and
+/// the reply is sent again if the policy says so. Output keeps it alive.
+#[tokio::test]
+async fn heartbeats_are_no_output() {
+    use std::time::Duration;
+    const START: &str = "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}\n\n";
+    const PING: &str = "data: {\"type\":\"ping\"}\n\n";
+    const OPEN: &str = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+    const TEXT: &str = "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n";
+    const END: [&str; 2] = [
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
+    ];
+    let wait = Duration::from_millis(400);
+    let gap = wait / 8;
+    let run = async |middle: &[&'static str], policy: super::StallPolicy| {
+        let mut chunks = vec![START];
+        chunks.extend(middle);
+        chunks.extend(END);
+        let started = std::time::Instant::now();
+        let wire = crate::providers::anthropic::AnthropicConfig::new("k").completion("c");
+        let reply = Model::new(wire, PacedStreamingClient { chunks, gap })
+            .layer(policy)
+            .stream(prompt().max_tokens(16))
+            .expect("the stream opens")
+            .finish()
+            .await;
+        (reply.map(|reply| reply.text()), started.elapsed())
+    };
+    let thinking = [&[PING; 16][..], &[OPEN, TEXT]].concat();
+    let idle = super::StallPolicy::new(wait);
+    // The time between frames is never long.
+    let (reply, _) = run(&thinking, idle).await;
+    assert_eq!(reply.expect("a reply that pings"), "hi");
+    let bounded = super::StallPolicy::new(wait * 10).with_output_within(wait);
+    let (reply, took) = run(&thinking, bounded).await;
+    assert!(matches!(reply, Err(ProviderError::Stalled(after)) if after == wait));
+    assert!(took < wait * 2, "stalled after {took:?}");
+    let (reply, took) = run(&thinking, bounded.with_resend_before_output(1)).await;
+    assert!(matches!(reply, Err(ProviderError::Stalled(_))));
+    assert!(took >= wait * 2, "sent again: {took:?}");
+    // An event Rig does not model is no output either, though it is delivered.
+    let unknown = [&["data: {\"type\":\"beat\"}\n\n"; 16][..], &[OPEN, TEXT]].concat();
+    let (reply, _) = run(&unknown, bounded).await;
+    assert!(matches!(reply, Err(ProviderError::Stalled(after)) if after == wait));
+    let speaking = [&[OPEN][..], &[TEXT; 16]].concat();
+    let (reply, took) = run(&speaking, bounded).await;
+    assert_eq!(reply.expect("a reply that speaks"), "hi".repeat(16));
+    assert!(took > wait * 2, "{took:?}");
+}
+
+/// The wait for output is the caller's: a reply that has come in full is read to
+/// its end, however long the caller was away between two items.
+#[tokio::test]
+async fn a_slow_reader_does_not_run_out_the_wait_for_output() {
+    let wait = std::time::Duration::from_millis(200);
+    // The first is not modeled, and is handed over all the same. A frame that
+    // delivers nothing comes before what is still to be read.
+    let whole = PacedStreamingClient {
+        chunks: vec![
+            "data: {\"type\":\"gateway_info\"}\n\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"c\"}}\n\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hi\"}}\n\n",
+            "data: {\"type\":\"ping\"}\n\ndata: {\"type\":\"ping\"}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\" there\"}}\n\n",
+            "data: {\"type\":\"content_block_stop\",\"index\":0}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        ],
+        gap: std::time::Duration::ZERO,
+    };
+    let wire = crate::providers::anthropic::AnthropicConfig::new("k").completion("c");
+    let mut stream = Model::new(wire, whole)
+        .layer(super::StallPolicy::new(wait * 50).with_output_within(wait))
+        .stream(prompt().max_tokens(16))
+        .expect("the stream opens");
+    while let Some(item) = stream.next().await {
+        assert!(item.is_ok(), "{item:?}");
+        tokio::time::sleep(wait * 3 / 2).await;
+    }
+    let reply = stream.finish().await.expect("a whole reply");
+    assert_eq!(reply.text(), "hi there");
 }
 
 /// Opening a reply and its first frame share one idle timeout: a reply that
@@ -813,6 +1215,74 @@ async fn the_driver_records_the_folded_responses_metadata() {
     );
 }
 
+/// Provider options keep their pointers sorted, so two that differ only in
+/// the order they were written are equal, list their fields alike, and the
+/// adapter's last answer holds for both.
+#[test]
+fn a_served_check_is_kept_for_options_written_in_another_order() {
+    use crate::completion::ProviderOptions;
+    use crate::effect::EffectKind;
+    use crate::serve::{Serve, adapters::ModelAdapter};
+
+    let options = |shared: serde_json::Value| -> ProviderOptions {
+        serde_json::from_value(json!({"echo": {"*": shared}})).expect("pointers to values")
+    };
+    let model = || Model::new(Echo::unary(), RecordingHttpClient::new(UNARY_BODY));
+    let left_out = |adapter: &ModelAdapter<Completion>, options: &ProviderOptions| {
+        let kind = EffectKind::Completion {
+            request: prompt().provider_options(options.clone()).into(),
+            stream: false,
+        };
+        let refused = adapter.check(&kind);
+        let names = refused.iter().map(|refusal| refusal.option.to_string());
+        names.collect::<Vec<_>>()
+    };
+    let fresh =
+        |options: &ProviderOptions| left_out(&ModelAdapter::new("echo/echo-1", model()), options);
+
+    let forward = options(json!({"/alpha": 1, "/omega": 2}));
+    let reversed = options(json!({"/omega": 2, "/alpha": 1}));
+    assert_eq!(forward, reversed);
+
+    let adapter = ModelAdapter::new("echo/echo-1", model());
+    assert_eq!(
+        left_out(&adapter, &forward),
+        ["echo.*.alpha", "echo.*.omega"]
+    );
+    assert_eq!(left_out(&adapter, &reversed), fresh(&reversed));
+    assert_eq!(fresh(&reversed), ["echo.*.alpha", "echo.*.omega"]);
+    // Options that change are checked again.
+    assert_eq!(
+        left_out(&adapter, &options(json!({"/omega": 2}))),
+        ["echo.*.omega"]
+    );
+    assert!(left_out(&adapter, &ProviderOptions::new()).is_empty());
+}
+
+#[test]
+fn a_call_logs_an_unknown_finish_reason_once_with_whether_the_request_accepts_it() {
+    use crate::providers::openai::wire::{OPENAI, OpenAIConfig};
+
+    const REPLY: &str = r#"{"id":"c","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"weird"}]}"#;
+    for accept in [false, true] {
+        let capture = TraceCapture::default();
+        let wire = OpenAIConfig::with_key(&OPENAI, "key").chat("m");
+        let model = Model::new(wire, RecordingHttpClient::new(REPLY));
+        let request = prompt().accept_unknown_finish_reasons(accept);
+        let reply = tracing::subscriber::with_default(capture.subscriber(), || {
+            futures::executor::block_on(model.call(request))
+        });
+        let warnings = capture.warnings();
+        let unknown = "the provider ended the reply with an unknown finish reason";
+        let said = [unknown, "reason=weird", &format!("accepted={accept}")];
+        let told = |warning: &String| said.iter().all(|said| warning.contains(said));
+        assert!(
+            reply.is_ok() && warnings.len() == 1 && warnings.iter().all(told),
+            "{warnings:?}"
+        );
+    }
+}
+
 /// A streamed embedding records its response on the span when it
 /// finishes, as a call does.
 #[test]
@@ -821,8 +1291,11 @@ fn a_streamed_embedding_records_its_response_on_the_span() {
 
     const REPLY: &str = r#"{"object":"list","model":"text-embedding-3-small","data":[{"object":"embedding","index":0,"embedding":[0.1]}],"usage":{"prompt_tokens":2,"total_tokens":2}}"#;
     let capture = TraceCapture::default();
-    let wire = crate::providers::openai::wire::OpenAIConfig::new("sk-test")
-        .embedding("text-embedding-3-small", None);
+    let wire = crate::providers::openai::wire::Embeddings::new(
+        crate::providers::openai::wire::OpenAIConfig::new("sk-test"),
+        "text-embedding-3-small",
+        None,
+    );
     let model = Model::new(
         wire,
         SequencedHttpClient::new([MockHttpResponse::success(REPLY)]),
@@ -857,12 +1330,12 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
     #[derive(Clone, Debug)]
     struct Multipart;
     impl crate::completion::ReplayTarget for Multipart {
-        fn map_options(
+        fn map_option(
             &self,
             _request: &crate::completion::CompletionRequest,
-            fields: crate::completion::options::OptionFields<'_>,
-        ) -> crate::completion::options::OptionMap {
-            crate::test_utils::refuse_options(fields)
+            option: crate::completion::options::SetOption<'_>,
+        ) -> crate::completion::options::Mapping {
+            crate::test_utils::refuse_options(option)
         }
 
         fn api(&self) -> crate::message::Api {
@@ -883,9 +1356,6 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
         type Op = Completion;
         type Payload = Encoded;
         type Frame = WireFrame;
-        type Event = Frame;
-        type Decoder<'id> = EchoDecoder<'id>;
-        type Reassembler = EchoDocument;
         fn describe(&self) -> Descriptor<'_> {
             Descriptor::new("echo").replay(self)
         }
@@ -894,8 +1364,8 @@ fn a_stream_the_driver_cannot_send_is_a_request_failure() {
                 .body(Body::Multipart(crate::http_client::MultipartForm::new()))?;
             Ok(Encoded::new(request, Framing::Sse))
         }
-        fn decoder<'id>(&self) -> Self::Decoder<'id> {
-            EchoDecoder::default()
+        fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+            Reader::new(EchoDecoder, EchoDocument::default)
         }
     }
 
@@ -1019,4 +1489,43 @@ async fn an_unfinished_calls_end_comes_with_the_replys_end() {
             "{wire}: an unfinished call ended before the reply did: {early_unfinished:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_streamed_reply_with_another_2xx_status_is_read() {
+    for status in [http::StatusCode::OK, http::StatusCode::ACCEPTED] {
+        let http = MockHttpResponse {
+            status,
+            headers: http::HeaderMap::new(),
+            body: Bytes::from_static(
+                b"data: {\"type\":\"delta\",\"text\":\"hi\"}\n\ndata: {\"type\":\"stop\",\"usage\":{\"output_tokens\":1}}\n\n",
+            ),
+        };
+        let response = stream(&Echo::streaming().relaxed(), &http, prompt())
+            .expect("the stream opens")
+            .finish()
+            .await;
+        assert_eq!(
+            response.as_ref().ok().and_then(text_of),
+            Some("hi"),
+            "status {status}: {response:?}"
+        );
+    }
+}
+
+#[test]
+fn a_rejected_unary_batch_leaves_no_visible_suffix() {
+    use crate::operation::ModelListing;
+    use crate::streaming::Item;
+    use crate::wire::State;
+
+    let mut state = State::<ModelListing>::new(Default::default());
+    let mut items = [
+        Err(ProviderError::from_provider_body("first")),
+        Ok(Item::Unknown(json!("later").into())),
+    ]
+    .into();
+    let error = state.drain(&mut items, None).expect_err("queued failure");
+    assert_eq!(error.provider_response_body(), Some("first"));
+    assert!(items.is_empty(), "a failed attempt exposed its suffix");
 }

@@ -63,3 +63,53 @@ fn a_delete_stays_in_its_base_and_publishes_the_deleted_file() {
     assert!(base.join("sub").is_dir());
     std::fs::remove_dir_all(dir).ok();
 }
+
+/// The name that is given is what goes, wherever it leads.
+#[cfg(unix)]
+#[test]
+fn deleting_a_link_leaves_the_file_it_leads_to() {
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join(format!("rig-tools-delete-link-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("base/real")).ok();
+    let dir = std::fs::canonicalize(&dir).unwrap_or(dir);
+    let base = dir.join("base");
+    std::fs::write(base.join("AGENTS.md"), "keep\n").ok();
+    std::fs::write(base.join("real/a.txt"), "one\n").ok();
+    std::fs::write(dir.join("outside.txt"), "keep\n").ok();
+    symlink("AGENTS.md", base.join("CLAUDE.md")).ok();
+    symlink("real", base.join("dir")).ok();
+    symlink(dir.join("outside.txt"), base.join("out")).ok();
+    let delete = Delete {
+        root: Root {
+            base: Some(base.clone()),
+            confine: true,
+            ..Root::default()
+        },
+    };
+    let run = |path: &str| {
+        let mut context = ToolContext::new();
+        futures::executor::block_on(delete.call(&mut context, DeleteArgs::new(path)))
+    };
+
+    let said = run("CLAUDE.md").unwrap_or_default();
+    assert!(said.contains("AGENTS.md"), "{said}");
+    assert!(base.join("CLAUDE.md").symlink_metadata().is_err());
+    assert_eq!(
+        std::fs::read_to_string(base.join("AGENTS.md"))
+            .ok()
+            .as_deref(),
+        Some("keep\n")
+    );
+
+    // A file behind a linked directory is that file.
+    assert_eq!(run("dir/a.txt").ok().as_deref(), Some("Deleted dir/a.txt."));
+    assert!(!base.join("real/a.txt").exists());
+    assert!(base.join("dir").symlink_metadata().is_ok());
+
+    // A link out of the base is refused, as before.
+    assert!(run("out").is_err());
+    assert!(base.join("out").symlink_metadata().is_ok() && dir.join("outside.txt").exists());
+    std::fs::remove_dir_all(dir).ok();
+}

@@ -9,24 +9,21 @@
 //! ```
 
 use super::hook::{HookStack, RequestPatch};
-use super::runner::AgentRunner;
-use super::typed::TypedRun;
-use crate::handlers::{Handlers, ModelHandle};
-use crate::run::spec::RunSpec;
-use crate::run::{AgentRun, OutputMode};
+use super::runner::RunOrigin;
+use super::typed::TypedOutput;
+use super::{AgentBuilder, Running};
+use crate::handlers::{Handle, Handlers};
+use crate::run::{AgentRun, spec::RunSpec};
 use crate::{
     completion::{CompletionRequest, Message, PromptError, ToolDefinition},
     run::response::PromptResponse,
-    tool::{
-        ToolCatalog,
-        server::{ToolServerError, ToolServerHandle},
-    },
+    tool::{ToolCatalog, server::ToolServerHandle},
 };
 use rig_core::completion::ModelRef;
-use rig_core::effect::{HandlerDescriptor, HandlerKey, Key, family};
-use rig_core::error::ProviderError;
-
-use rig_core::{message::ToolChoice, wasm_compat::WasmCompatSend};
+use rig_core::effect::{EffectFamily, HandlerDescriptor, HandlerKey, Key, RetrieveQuery};
+use rig_core::error::{ErrorReport, ProviderError};
+use rig_core::wasm_compat::WasmCompatSend;
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -34,46 +31,29 @@ use std::sync::{
 
 use super::UNKNOWN_AGENT_NAME;
 
-/// What a completion request was prepared with, including the executable Rig
-/// tool names advertised to the provider for this turn.
-pub(crate) struct PreparedCompletionRequest {
-    /// The messages telemetry records for this attempt.
-    pub(crate) telemetry_messages: Vec<Arc<Message>>,
-    /// The typed view the request is dispatched to.
-    pub(crate) model: ModelHandle,
-    /// Exact implementations behind this turn's provider definitions.
-    pub(crate) tool_snapshot: Arc<ToolCatalog>,
-    /// The definitions the request carries (executable tools plus, in Tool
-    /// output mode, the synthetic output tool), for the run's `TurnTools`.
-    pub(crate) advertised_tools: Vec<Arc<ToolDefinition>>,
-    /// The turn's tool policy, fed back to the run with the response.
-    pub(crate) policy: crate::run::TurnPolicy,
-    /// Effective structured output-token cap after runner overrides and request
-    /// patches. Does not interpret caps passed through additional parameters.
-    pub(crate) max_tokens: Option<u64>,
+/// The text a retrieval searches with: the prompt's, else the latest history
+/// message's.
+pub(crate) fn retrieval_query(prompt: &Message, history: &[Arc<Message>]) -> Option<String> {
+    prompt
+        .rag_text()
+        .or_else(|| history.iter().rev().find_map(|message| message.rag_text()))
 }
 
 /// Retrieve tools and prepare a request from runner defaults and per-turn inputs.
 /// Pins executable registrations and the selected model for this attempt.
 /// Returns retrieval, preparation, and message-validation failures.
 pub(crate) async fn build_prepared_completion_request(
-    runner: &crate::agent::AgentRunner,
+    runner: &AgentBuilder<super::runner::RunTools>,
     ctx: &crate::agent::HookContext,
-    model: &ModelHandle,
+    model: &Handle<CompletionRequest>,
     prompt: Arc<Message>,
     chat_history: &[Arc<Message>],
     committed_output_tool: Option<&str>,
     request_patch: Option<&RequestPatch>,
-) -> Result<(CompletionRequest, PreparedCompletionRequest), ProviderError> {
-    let record_telemetry_content = runner.config.record_telemetry_content;
-    let tool_server_handle = &runner.tool_server_handle;
+) -> Result<(crate::run::PreparedRequest, Arc<ToolCatalog>), ProviderError> {
+    let tool_server_handle = &runner.stage.tool_server_handle;
 
-    let retrieval_query = prompt.rag_text().or_else(|| {
-        chat_history
-            .iter()
-            .rev()
-            .find_map(|message| message.rag_text())
-    });
+    let retrieval_query = retrieval_query(&prompt, chat_history);
 
     // Tool retrieval is a `Retrieve` dispatch at the boundary (observe-only
     // for hooks unless one opts in), recorded like every other effect.
@@ -81,32 +61,20 @@ pub(crate) async fn build_prepared_completion_request(
     for (key, kind) in tool_server_handle.retrieval_effects(retrieval_query) {
         let ids = crate::agent::engine::dispatch_effect(runner, ctx, &key, kind)
             .await
-            .and_then(|outcome| match outcome {
-                rig_core::effect::Answered::Documents(
-                    rig_core::effect::RetrievedDocuments::Ids(ids),
-                ) => Ok(ids.into_iter().map(|(_, id)| id).collect::<Vec<String>>()),
-                other => Err(crate::agent::engine::wrong_outcome("retrieved ids", &other)),
-            })
+            .and_then(crate::tool::server::retrieved_ids)
             .map_err(|report| {
                 ProviderError::request(format!("Failed to get tool definitions: {report}"))
             })?;
-        dynamic_tool_ids.extend(ids);
+        dynamic_tool_ids.extend(ids.into_iter().map(|(_, id)| id));
     }
     let mut tool_snapshot = tool_server_handle.snapshot_with_dynamic(&dynamic_tool_ids);
 
-    let capabilities = model.capabilities();
-    let unforced = unforce_output_tool(&runner.config.spec, &capabilities);
-    let (spec, committed_output_tool) = match &unforced {
-        Some((spec, true)) => (spec, None),
-        Some((spec, false)) => (spec, committed_output_tool),
-        None => (&*runner.config.spec, committed_output_tool),
-    };
-
-    let prepared = crate::run::prepare::prepare_request(
-        spec,
-        &capabilities,
+    let prepared = crate::run::prepare::prepare_agent_request(
+        &runner.config.spec,
+        model.capabilities(),
+        prompt,
         chat_history,
-        tool_snapshot.take_definitions(),
+        tool_snapshot.definitions(),
         committed_output_tool,
         request_patch,
     )?;
@@ -115,66 +83,7 @@ pub(crate) async fn build_prepared_completion_request(
     // `active_tools` allow-list), so the implementation behind every definition
     // the provider received is the one that runs.
     tool_snapshot.retain_names(prepared.policy.executable());
-
-    let advertised_tools = prepared.tools.clone();
-    let policy = prepared.policy.clone();
-    let max_tokens = prepared.max_tokens;
-    // The agent records the input itself, so the request the provider sees
-    // carries the telemetry flag off: one span, no double recording.
-    let request = prepared.apply(CompletionRequest::new(prompt));
-    let telemetry_messages = if record_telemetry_content {
-        request.messages_for_telemetry()
-    } else {
-        Vec::new()
-    };
-    let prepared = PreparedCompletionRequest {
-        telemetry_messages,
-        model: model.clone(),
-        tool_snapshot: Arc::new(tool_snapshot),
-        advertised_tools,
-        policy,
-        max_tokens,
-    };
-    Ok((request, prepared))
-}
-
-/// Rig's own structured-output flow (the extractor) forces its output tool.
-/// For a model that rejects a forced tool choice, drop that force: use native
-/// structured output where the wire composes it with tools, else keep the
-/// output tool at `auto`, and say so in the preamble either way. A caller's
-/// own forced choice outside that flow is left alone. Returns the spec
-/// unforced, and whether the output tool was replaced by native output.
-fn unforce_output_tool(
-    spec: &RunSpec,
-    capabilities: &rig_core::completion::ProviderCapabilities,
-) -> Option<(RunSpec, bool)> {
-    let name = spec.output_tool_name.as_deref()?;
-    let forced = matches!(
-        spec.tool_choice,
-        Some(ToolChoice::Required | ToolChoice::Specific { .. })
-    );
-    if !capabilities.rejects_forced_tool_choice || !forced || spec.output_schema.is_none() {
-        return None;
-    }
-    let mut spec = spec.clone();
-    spec.tool_choice = None;
-    let native = capabilities.composes_native_output_with_tools;
-    let line = if native {
-        format!(
-            "The `{name}` tool is not available for this model. Reply with only the JSON \
-             object you would have passed to it."
-        )
-    } else {
-        format!("Call the `{name}` tool with your answer instead of replying in text.")
-    };
-    spec.preamble = Some(match spec.preamble.take() {
-        Some(preamble) => format!("{preamble}\n\n{line}"),
-        None => line,
-    });
-    if native {
-        spec.output_mode = OutputMode::Native;
-    }
-    Some((spec, native))
+    Ok((prepared, Arc::new(tool_snapshot)))
 }
 
 /// Configured model, request settings, hooks, and tool registry for runs.
@@ -221,9 +130,8 @@ pub(crate) struct AgentConfig {
     /// How many anonymous models this agent's values registered.
     pub(crate) anonymous_models: Arc<AtomicUsize>,
     /// The key of the default model in the table.
-    pub(crate) model_key: Key<family::Completion>,
-    /// The request settings and run policy: the agent's
-    /// ([`Agent::run_spec`]), and a runner's overrides on a copy of it.
+    pub(crate) model_key: Key<CompletionRequest>,
+    /// The request settings and run policy. Run overrides use copy-on-write.
     pub(crate) spec: Arc<RunSpec>,
     /// Whether to record sensitive request, response, and tool content on GenAI spans.
     ///
@@ -237,20 +145,23 @@ pub(crate) struct AgentConfig {
     pub(crate) hooks: HookStack,
     /// The models registered as routes at build (`model_route`), part of
     /// the required row: a program that can select them needs them served.
-    pub(crate) route_keys: Vec<Key<family::Completion>>,
+    pub(crate) route_keys: Vec<Key<CompletionRequest>>,
     /// The dynamic-context indexes registered at build
     /// (`dynamic_context`), part of the required row: every model call
     /// queries them.
-    pub(crate) context_keys: Vec<Key<family::Retrieve>>,
+    pub(crate) context_keys: Vec<Key<RetrieveQuery>>,
     /// The anonymous model this value selected ([`Agent::set_model`],
-    /// [`AgentRunner::using_model_value`]); its registration lives as long
+    /// [`AgentBuilder::using_model_value`]); its registration lives as long
     /// as the values sharing it.
     pub(crate) anonymous_model: Option<Arc<AnonymousModel>>,
     /// Where runs load their conversation from and save it to.
-    pub(crate) memory: Option<super::memory::Memory>,
+    pub(crate) memory: Option<Arc<dyn super::memory::Persist>>,
     /// The log of [`memory`](Self::memory) runs use; the agent's name, or
     /// `agent`, when `None`.
     pub(crate) conversation: Option<String>,
+    /// Optional whole-turn provider-failure retry policy, gated by the run's
+    /// monotonic `effect_committed` latch.
+    pub(crate) turn_retry: Option<rig_core::driver::RetryPolicy>,
 }
 
 /// The per-process counter behind an agent's default owner label.
@@ -265,7 +176,7 @@ pub(crate) fn default_owner() -> String {
 /// The registration of a model under a generated label, scoped to the
 /// values that selected it: the last clone dropping deregisters the key.
 pub(crate) struct AnonymousModel {
-    key: Key<family::Completion>,
+    key: Key<CompletionRequest>,
     handlers: Handlers,
 }
 
@@ -278,7 +189,7 @@ impl Drop for AnonymousModel {
 /// Log a registration under a key this agent minted that the table refused:
 /// the key changed family.
 #[track_caller]
-pub(crate) fn register_generated(registered: Result<(), rig_core::error::ErrorReport>) {
+pub(crate) fn register_generated(registered: Result<(), ErrorReport>) {
     if let Err(report) = registered {
         let caller = std::panic::Location::caller();
         tracing::error!(%report, %caller, "a generated key changed family; the registration was refused");
@@ -287,7 +198,7 @@ pub(crate) fn register_generated(registered: Result<(), rig_core::error::ErrorRe
 
 impl AgentConfig {
     /// The unconfigured starting point for a builder over `model`.
-    pub(crate) fn new(handlers: Handlers, model_key: Key<family::Completion>) -> Self {
+    pub(crate) fn new(handlers: Handlers, model_key: Key<CompletionRequest>) -> Self {
         Self {
             name: None,
             description: None,
@@ -306,6 +217,7 @@ impl AgentConfig {
             anonymous_model: None,
             memory: None,
             conversation: None,
+            turn_retry: None,
         }
     }
 
@@ -319,20 +231,14 @@ impl AgentConfig {
         self.spec.effective_max_turns()
     }
 
-    /// Bind the default model's typed view.
-    pub(crate) fn model_handle(&self) -> Result<ModelHandle, rig_core::error::ErrorReport> {
-        self.handlers.bind(&self.model_key)
-    }
-
     /// The default model's label as registered now (the key's tail when
     /// nothing serves it).
     pub(crate) fn model_label(&self) -> ModelRef {
-        match self
-            .handlers
-            .descriptor(self.model_key.raw())
-            .map(|descriptor| descriptor.family)
-        {
-            Some(rig_core::effect::FamilyDescriptor::Completion { model, .. }) => model,
+        match self.handlers.descriptor(self.model_key.raw()) {
+            Some(HandlerDescriptor {
+                family: rig_core::effect::FamilyDescriptor::Completion { model, .. },
+                ..
+            }) => model,
             _ => {
                 let key = self.model_key.as_str();
                 let label = key
@@ -341,14 +247,6 @@ impl AgentConfig {
                 ModelRef::new(label.unwrap_or(key))
             }
         }
-    }
-
-    /// Bind the model registered under `label`.
-    pub(crate) fn model_by_ref(
-        &self,
-        label: &ModelRef,
-    ) -> Result<ModelHandle, rig_core::error::ErrorReport> {
-        self.handlers.bind(&self.model_key_for(label.as_str()))
     }
 
     /// The key this agent mints for `suffix` (`model:<label>`,
@@ -363,7 +261,7 @@ impl AgentConfig {
     }
 
     /// The key this agent mints for the model labelled `label`.
-    pub(crate) fn model_key_for(&self, label: &str) -> Key<family::Completion> {
+    pub(crate) fn model_key_for(&self, label: &str) -> Key<CompletionRequest> {
         self.key(rig_core::effect::model_key(label).as_str())
     }
 
@@ -373,7 +271,7 @@ impl AgentConfig {
         &self,
         label: &ModelRef,
         model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
-    ) -> Key<family::Completion> {
+    ) -> Key<CompletionRequest> {
         let key = self.model_key_for(label.as_str());
         let adapter = rig_core::serve::adapters::ModelAdapter::new(label.clone(), model.into());
         register_generated(self.handlers.register(key.raw().clone(), adapter));
@@ -404,6 +302,12 @@ impl AgentConfig {
 }
 
 impl Agent {
+    /// Create an agent over `model` with a one-call budget and no tools.
+    /// Use [`AgentBuilder`] to register tools or routes before building.
+    pub fn new(model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>) -> Self {
+        AgentBuilder::new(model).build()
+    }
+
     /// Return serializable request settings and run policy, excluding live models,
     /// tools, and hooks.
     pub fn run_spec(&self) -> RunSpec {
@@ -435,26 +339,8 @@ impl Agent {
 
     /// The key of this agent's default model in its table (a completion
     /// key; `.raw()` for the wire string).
-    pub fn model_key(&self) -> &Key<family::Completion> {
+    pub fn model_key(&self) -> &Key<CompletionRequest> {
         &self.config.model_key
-    }
-
-    /// The descriptor of this agent's default model, as registered now.
-    pub fn model_descriptor(&self) -> Option<HandlerDescriptor> {
-        self.config.handlers.descriptor(self.config.model_key.raw())
-    }
-
-    /// The label of this agent's default model, as registered now.
-    pub fn model_label(&self) -> Option<ModelRef> {
-        self.model_descriptor()
-            .and_then(|descriptor| match descriptor.family {
-                rig_core::effect::FamilyDescriptor::Completion { model, .. } => Some(model),
-                rig_core::effect::FamilyDescriptor::Tool { .. }
-                | rig_core::effect::FamilyDescriptor::Embed { .. }
-                | rig_core::effect::FamilyDescriptor::Retrieve {}
-                | rig_core::effect::FamilyDescriptor::Rerank { .. }
-                | rig_core::effect::FamilyDescriptor::Custom { .. } => None,
-            })
     }
 
     /// Register `model` in this agent's table under `label` and return the
@@ -499,41 +385,16 @@ impl Agent {
         &self.config.handlers
     }
 
-    /// [`Agent::set_model_label`] by value.
-    pub fn with_model_label(mut self, label: impl Into<ModelRef>) -> Self {
-        self.set_model_label(label);
-        self
-    }
-
-    /// [`Agent::set_model`] by value.
-    pub fn with_model(
-        mut self,
-        model: impl Into<rig_core::DynModel<rig_core::operation::Completion>>,
-    ) -> Self {
-        self.set_model(model);
-        self
-    }
-
     /// The effect row this program can dispatch to: its model, every tool
     /// the registry serves and its retrieval indexes,
     /// each with the family it needs, from the registry rather than what a
     /// run happened to dispatch.
-    pub fn required_row(&self) -> rig_core::effect::EffectRow {
-        use rig_core::effect::EffectFamily;
-        let mut row = rig_core::effect::EffectRow::new();
-        row.insert(
-            self.config.model_key.raw().clone(),
-            EffectFamily::Completion,
-        );
-        for route in &self.config.route_keys {
-            row.insert(route.raw().clone(), EffectFamily::Completion);
+    pub fn required_row(&self) -> BTreeMap<HandlerKey, EffectFamily> {
+        let mut row = BTreeMap::new();
+        for model in std::iter::once(&self.config.model_key).chain(&self.config.route_keys) {
+            row.insert(model.raw().clone(), EffectFamily::Completion);
         }
-        for (_, tool) in self.tool_server_handle.toolset().iter() {
-            row.insert(tool.key().raw().clone(), EffectFamily::Tool);
-        }
-        for key in self.tool_server_handle.retrieval_keys() {
-            row.insert(key, EffectFamily::Retrieve);
-        }
+        self.tool_server_handle.add_required_keys(&mut row);
         for context in &self.config.context_keys {
             row.insert(context.raw().clone(), EffectFamily::Retrieve);
         }
@@ -564,21 +425,21 @@ impl Agent {
     pub async fn tool_definitions(
         &self,
         prompt: Option<String>,
-    ) -> Result<Vec<Arc<ToolDefinition>>, ToolServerError> {
+    ) -> Result<Vec<Arc<ToolDefinition>>, ProviderError> {
         self.tool_server_handle.tool_defs(prompt).await
     }
 }
 
 impl Agent {
-    /// Start a run from `prompt`. The returned [`AgentRunner`] is the run:
+    /// Start a run from `prompt`. The returned `AgentBuilder<Running>` is the run:
     /// configure it (history, turn budget, tool context, hooks, …), then pick
     /// how to drive it. Nothing happens until it is driven.
     ///
-    /// - `.await` (or [`run`](AgentRunner::run)) folds the whole loop to a
+    /// - `.await` (or [`run`](AgentBuilder::run)) folds the whole loop to a
     ///   [`PromptResponse`], whose `output` is the accepted assistant text.
-    /// - [`stream`](AgentRunner::stream) yields every provider delta, tool
+    /// - [`stream`](AgentBuilder::stream) yields every provider delta, tool
     ///   event and the final response as a stream.
-    /// - [`run_channel`](AgentRunner::run_channel) splits the run into a
+    /// - [`run_channel`](AgentBuilder::run_channel) splits the run into a
     ///   future and an event feed for a host with its own executor or tick.
     ///
     /// The medium is chosen by the terminal call alone: an awaited runner asks
@@ -600,8 +461,9 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn prompt(&self, prompt: impl Into<Message>) -> AgentRunner {
-        AgentRunner::from_agent(self, prompt)
+    pub fn prompt(&self, prompt: impl Into<Message>) -> AgentBuilder<Running> {
+        let origin = RunOrigin::Prompt(prompt.into());
+        self.clone().start_run(origin)
     }
 
     /// Continue a persisted run instead of starting one from a prompt.
@@ -612,14 +474,16 @@ impl Agent {
     /// The run is authoritative for what it persisted: its prompt, its
     /// history, its turn budget, its invalid-tool-call retry budget and its
     /// unhandled-invalid-tool-call policy, so
-    /// [`history`](AgentRunner::history), [`max_turns`](AgentRunner::max_turns)
-    /// and [`unhandled_invalid_tool_call`](AgentRunner::unhandled_invalid_tool_call)
-    /// on the returned runner have no effect. Everything else still comes
+    /// [`max_turns`](AgentBuilder::max_turns) and
+    /// [`unhandled_invalid_tool_call`](AgentBuilder::unhandled_invalid_tool_call)
+    /// on the returned runner have no effect. [`history`](AgentBuilder::history)
+    /// and [`shared_history`](AgentBuilder::shared_history) bypass automatic
+    /// memory but do not replace the saved history. Everything else still comes
     /// from the agent and the runner: the request shape (preamble, documents,
     /// sampling parameters, additional params, tool choice, output mode),
-    /// [`add_hook`](AgentRunner::add_hook),
-    /// [`tool_context`](AgentRunner::tool_context),
-    /// [`tool_concurrency`](AgentRunner::tool_concurrency), the model
+    /// [`add_hook`](AgentBuilder::add_hook),
+    /// [`tool_context`](AgentBuilder::tool_context),
+    /// [`tool_concurrency`](AgentBuilder::tool_concurrency), the model
     /// selection and telemetry settings (inbound tool context is driver
     /// state, never part of the persisted run). Invalid-call hooks see, and a
     /// `Skip` is gated by, the tool choice each turn was sent with. One
@@ -630,9 +494,10 @@ impl Agent {
     /// calls re-execute on resume: a tool that ran before the suspension but
     /// whose result was not fed to the run runs again (at least once), while
     /// answered calls keep their results. Drive it like any runner: `.await`,
-    /// [`stream`](AgentRunner::stream) or
-    /// [`run_channel`](AgentRunner::run_channel). The run must have been
-    /// suspended by the same rig version.
+    /// [`stream`](AgentBuilder::stream) or
+    /// [`run_channel`](AgentBuilder::run_channel). The run must have been
+    /// suspended by the same rig version. A stream that finishes without
+    /// another model call returns the saved answer without replaying deltas.
     ///
     /// ```rust,no_run
     /// # use rig_agent::{Agent, AgentRun};
@@ -642,13 +507,13 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn resume(&self, run: AgentRun) -> AgentRunner {
-        AgentRunner::resuming(self, run)
+    pub fn resume(&self, run: AgentRun) -> AgentBuilder<Running> {
+        self.clone().start_run(RunOrigin::Resume(run))
     }
 
     /// Run `prompt` against caller-owned history with the agent's defaults,
     /// then append the messages the run committed to `chat_history`. This is
-    /// [`prompt`](Self::prompt) with [`history`](AgentRunner::history) plus
+    /// [`prompt`](Self::prompt) with [`history`](AgentBuilder::history) plus
     /// the write-back; the runner form is the one to configure or stream.
     /// The returned [`PromptResponse`] keeps its `messages`.
     ///
@@ -661,7 +526,8 @@ impl Agent {
         prompt: impl Into<Message> + WasmCompatSend,
         chat_history: &mut Vec<Message>,
     ) -> Result<PromptResponse, PromptError> {
-        let response = AgentRunner::from_agent(self, prompt)
+        let response = self
+            .prompt(prompt)
             .history(chat_history.iter().cloned())
             .await?;
         chat_history.extend(response.messages.iter().cloned());
@@ -686,11 +552,14 @@ impl Agent {
     /// # Ok(())
     /// # }
     /// ```
-    pub fn prompt_typed<T>(&self, prompt: impl Into<Message>) -> TypedRun<T>
+    pub fn prompt_typed<T>(
+        &self,
+        prompt: impl Into<Message>,
+    ) -> AgentBuilder<Running<TypedOutput<T>>>
     where
         T: JsonSchema + DeserializeOwned + WasmCompatSend,
     {
-        TypedRun::native(self, prompt)
+        AgentBuilder::<Running<TypedOutput<T>>>::native(self, prompt)
     }
 }
 

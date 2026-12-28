@@ -1,10 +1,11 @@
 use bevy_ecs::system::RunSystemOnce;
+use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::{CompletionRequest, Document, ToolDefinition};
 use rig_harness::rig_core::effect::{Answered, EffectRecord};
 use rig_harness::rig_core::error::{ErrorKind, ErrorReport};
 use rig_harness::rig_core::message::ToolName;
 use rig_harness::rig_core::serde_json::json;
-use rig_harness::rig_core::test_utils::{MockCompletionModel, MockStreamEvent};
+use rig_harness::rig_core::test_utils::MockStreamEvent;
 use rig_harness::rig_core::tool::{FileChange, Lines, ToolOutput, ToolResultContext};
 use rig_harness::rig_ecs::spawn::spawn_root;
 use rig_harness::rig_ecs::tools::ResultFilter;
@@ -16,6 +17,80 @@ use rig_harness_test_support::{
 use super::*;
 use crate::coding_tools::{AttachPlugin, EditTool, ShellTool};
 use crate::telemetry::effect_log::EffectLogPlugin;
+use crate::test_support::{need, need_ok};
+
+fn test_dir(name: &str) -> std::path::PathBuf {
+    let exe = std::env::current_exe().unwrap_or_default();
+    let dir = exe.with_file_name(format!("redact-{name}-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).ok();
+    dir
+}
+
+fn tool_text_outcome(text: impl Into<String>) -> Outcome {
+    Outcome::from(ToolResult::success(ToolOutput::text(text)))
+}
+
+fn shell_call(command: &str) -> EffectKind {
+    EffectKind::ToolCall {
+        name: "shell".to_owned(),
+        args: json!({ "command": command }).to_string(),
+    }
+}
+
+fn redacted_str<T: Serialize + serde::de::DeserializeOwned>(
+    secrets: &Secrets,
+    value: &T,
+) -> String {
+    match secrets.redacted(value) {
+        Redaction::Redacted(value) => serde_json::to_string(&value).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn redacted_output_json(output: ToolOutput, secrets: &Secrets) -> String {
+    redacted_answer(&Outcome::from(ToolResult::success(output)), secrets)
+        .and_then(|answer| serde_json::to_string(&answer).ok())
+        .unwrap_or_default()
+}
+
+fn parse_inner_json(value: &Value, key: &str) -> Option<Value> {
+    let text = value.get(key)?.as_str()?;
+    serde_json::from_str(text).ok()
+}
+
+fn finish_args_json(secrets: &Secrets, given: &Value) -> Option<Value> {
+    let mut held = Held::Arguments(given.to_string());
+    serde_json::from_str(&held.finish(secrets)?).ok()
+}
+
+fn redact_published(secrets: Secrets, facts: ToolResultContext) -> (World, Option<Value>) {
+    let mut world = World::new();
+    world.insert_resource(secrets);
+    world.add_observer(redact_facts);
+    let published = world.spawn(Published(facts)).id();
+    let value = world
+        .get::<Published>(published)
+        .and_then(|published| serde_json::to_value(&published.0).ok());
+    (world, value)
+}
+
+fn base64_image(data: &str) -> message::Image {
+    message::Image {
+        data: message::DocumentSourceKind::Base64(data.to_owned()),
+        ..Default::default()
+    }
+}
+
+fn patched_request(
+    secrets: &Secrets,
+    request: CompletionRequest,
+) -> Option<Arc<CompletionRequest>> {
+    match as_sent(secrets, request) {
+        Some(BeforeServe::Patch(EffectKind::Completion { request, .. })) => Some(request),
+        _ => None,
+    }
+}
 
 /// Pieces of the secrets [`a_session_with_the_plugin_holds_no_key`] puts
 /// in, each long enough that no other text holds it.
@@ -45,9 +120,7 @@ const FRAGMENTS: [&str; 9] = [
 /// comes in: the message, a file it names, a command's output, an edit's
 /// diff, a reviewer's edit and the model's reply, streamed in pieces.
 fn a_session_meeting_secrets(redacting: bool) -> (String, String) {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("redact-{redacting}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
+    let dir = test_dir(&format!("{redacting}"));
     std::fs::write(dir.join("secret.txt"), "PASSWORD=hunter2hunter2\n").ok();
     std::fs::write(dir.join("notes.txt"), "one\nTOKEN=edited12345678\nthree\n").ok();
     // It prints secrets its own text does not hold: the model's call is
@@ -66,7 +139,7 @@ fn a_session_meeting_secrets(redacting: bool) -> (String, String) {
         .map(|piece| MockStreamEvent::text(*piece))
         .collect();
     streamed.push(MockStreamEvent::final_response_with_default_usage());
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("s1", "shell", json!({ "command": printed })),
         calls("e1", "edit", json!({ "path": "notes.txt", "edits": edits })),
         streamed,
@@ -94,9 +167,11 @@ fn a_session_meeting_secrets(redacting: bool) -> (String, String) {
     app.cleanup();
     app.update();
     let world = app.world_mut();
-    let agent = spawn_root(world)
-        .insert((ModelChoice("test/model".to_owned()), WorkDir(dir.clone())))
-        .id();
+    let agent = spawn_root(
+        world,
+        (ModelChoice("test/model".to_owned()), WorkDir(dir.clone())),
+    )
+    .id();
     world.spawn(PromptSection::new(
         400,
         "deploy",
@@ -345,8 +420,9 @@ fn whatever_comes_in_is_redacted_as_it_comes() {
         .and_then(|change| change.hunks.first())
         .and_then(|hunk| hunk.lines.first());
     assert_eq!(line.map(HunkLine::text), Some("‹SECRET_1›\n"));
-    // A key block is in no one line: the change keeps no hunks.
-    assert_eq!(changed.0.get(1).map(|change| change.hunks.len()), Some(0));
+    // A key block is in no one line: the change keeps no hunk lines.
+    let hunks = changed.0.get(1).map(|change| change.hunks.as_slice());
+    assert!(hunks.is_some_and(|hunks| hunks.iter().all(|hunk| hunk.lines.is_empty())));
     // A file named after a secret.
     let named = changed.0.get(2).map(|change| change.path.as_str());
     assert_eq!(named, Some("‹SECRET_1›.txt"));
@@ -438,10 +514,7 @@ fn a_message_is_redacted_unless_a_gate_took_it() {
         label: format!("{key}.png"),
         content: UserContent::Image(image),
     }));
-    let pasted = message::Image {
-        data: message::DocumentSourceKind::Base64(data.clone()),
-        ..Default::default()
-    };
+    let pasted = base64_image(&data);
     message.parts.push(MessagePart::Attachment(Attachment {
         label: "pasted.png".to_owned(),
         content: UserContent::Image(pasted),
@@ -483,9 +556,7 @@ fn a_message_is_redacted_unless_a_gate_took_it() {
 #[test]
 fn a_spilled_commands_output_holds_no_key() {
     for redacting in [true, false] {
-        let exe = std::env::current_exe().unwrap_or_default();
-        let dir = exe.with_file_name(format!("redact-spill-{redacting}-{}", std::process::id()));
-        std::fs::remove_dir_all(&dir).ok();
+        let dir = test_dir(&format!("spill-{redacting}"));
         let (mut app, wakes) = app_on(&MemoryStore::default());
         app.insert_resource(Scratch(Some(dir.clone())))
             .add_plugins((AgentPlugin, ShellTool));
@@ -495,7 +566,7 @@ fn a_spilled_commands_output_holds_no_key() {
         app.finish();
         app.update();
         let world = app.world_mut();
-        let agent = spawn_root(world).id();
+        let agent = spawn_root(world, ()).id();
         // Its own text holds no key: the model's call would be redacted.
         let printed =
             "printf 'GITHUB_TO''KEN=ghp_''abcdefghijklmnopqrstuvwxyz0123456789\\n'; seq 1 3000";
@@ -519,8 +590,8 @@ fn a_spilled_commands_output_holds_no_key() {
     }
 }
 
-/// A key block across a diff's lines takes its hunks, whatever the lines
-/// end with, and an old last line with no ending runs into nothing.
+/// A key block across a diff's lines takes its hunks' lines, whatever the
+/// lines end with, and an old last line with no ending runs into nothing.
 #[test]
 fn a_key_block_takes_the_hunks_whatever_its_lines_end_with() {
     for end in ["\n", "\r\n", "\r"] {
@@ -537,7 +608,8 @@ fn a_key_block_takes_the_hunks_whatever_its_lines_end_with() {
             lines: [old].into_iter().chain(added).collect(),
         }];
         assert!(redact_hunks(&mut hunks, &Secrets::default()));
-        assert!(hunks.is_empty(), "{end:?}");
+        let lines: Vec<_> = hunks.iter().map(|hunk| hunk.lines.len()).collect();
+        assert_eq!(lines, [0], "{end:?}");
     }
 }
 
@@ -585,9 +657,7 @@ fn a_prompt_seeded_from_a_shown_conversation_comes_back_redacted() {
     conversation.push(rig_harness::rig_core::completion::Message::user(
         "deploy ‹SECRET_1› now",
     ));
-    let agent = spawn_root(app.world_mut())
-        .insert(Conversation::from(conversation))
-        .id();
+    let agent = spawn_root(app.world_mut(), Conversation::from(conversation)).id();
     app.world_mut()
         .trigger(rig_tui::ShowAgent { entity: agent });
     rig_harness_test_support::press(&mut app, "up");
@@ -606,14 +676,12 @@ fn a_prompt_seeded_from_a_shown_conversation_comes_back_redacted() {
 /// one naming a placeholder this run does not know is refused.
 #[test]
 fn a_call_naming_a_placeholder_runs_with_its_secret() {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let dir = exe.with_file_name(format!("redact-reveal-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).ok();
+    let dir = test_dir("reveal");
     // A password: no shape finds it again, only its name, which the call's
     // output leaves out.
     let key = "hunter2hunter2";
     let command = "printf %s ‹SECRET_1› > out.txt && cat out.txt";
-    let model = MockCompletionModel::from_stream_turns([
+    let model = Model::from_stream_turns([
         calls("s1", "shell", json!({ "command": command })),
         calls("s2", "shell", json!({ "command": "echo ‹SECRET_7›" })),
         calls("s3", "shell", json!({ "command": "echo ‹SECRET_2›" })),
@@ -627,9 +695,11 @@ fn a_call_naming_a_placeholder_runs_with_its_secret() {
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = spawn_root(world)
-        .insert((ModelChoice("test/model".to_owned()), WorkDir(dir.clone())))
-        .id();
+    let agent = spawn_root(
+        world,
+        (ModelChoice("test/model".to_owned()), WorkDir(dir.clone())),
+    )
+    .id();
     // A key in the system prompt, such as in an AGENTS.md, is sent as a
     // placeholder too.
     world.spawn(PromptSection::new(
@@ -707,13 +777,16 @@ fn a_known_secret_is_found_again_where_it_shows_bare() {
     assert_eq!(secrets.text("hunter2hunter2\n"), "‹SECRET_1›\n");
     let printed = json!({ "output": "it is hunter2hunter2" });
     let redacted = secrets.redacted(&printed);
-    assert_eq!(redacted, Some(json!({ "output": "it is ‹SECRET_1›" })));
+    assert_eq!(
+        redacted,
+        Redaction::Redacted(json!({ "output": "it is ‹SECRET_1›" }))
+    );
     // Learned from a later string, it is found in an earlier one too.
     let fresh = Secrets::default();
     let both = json!({ "a": "hunter3hunter3", "z": "DB_PASSWORD=hunter3hunter3" });
     let redacted = fresh.redacted(&both);
     let found = json!({ "a": "‹SECRET_1›", "z": "DB_PASSWORD=‹SECRET_1›" });
-    assert_eq!(redacted, Some(found));
+    assert_eq!(redacted, Redaction::Redacted(found));
 }
 
 /// A message delivered after the agent loop of the frame the app exits on,
@@ -728,9 +801,10 @@ fn what_the_exit_frame_keeps_is_redacted() {
     app.finish();
     app.update();
     let world = app.world_mut();
-    let agent = spawn_root(world).id();
-    let quiet = ToolResult::success(ToolOutput::text("so far nothing"));
-    let call = world.spawn(IfStopped(Outcome::from(quiet))).id();
+    let agent = spawn_root(world, ()).id();
+    let call = world
+        .spawn(IfStopped(tool_text_outcome("so far nothing")))
+        .id();
     // After `AgentLoop`, in the frame that exits.
     app.add_systems(
         PostUpdate,
@@ -744,9 +818,7 @@ fn what_the_exit_frame_keeps_is_redacted() {
             let said = "deploy with DB_PASSWORD=hunter2hunter2";
             commands.trigger(Deliver::new(agent, said, DeliveryMode::Queue));
             if let Ok(mut stopped) = stopped.get_mut(call) {
-                let printed =
-                    ToolResult::success(ToolOutput::text("GITHUB_TOKEN=abcdefgh12345678"));
-                stopped.0 = Outcome::from(printed);
+                stopped.0 = tool_text_outcome("GITHUB_TOKEN=abcdefgh12345678");
             }
             exits.write(AppExit::Success);
         },
@@ -834,10 +906,7 @@ fn a_known_secret_is_found_however_it_arrives() {
     assert_eq!(inside.as_deref(), Some("value ‹SECRET_2›"));
     // An original a JSON string holds escaped, as a call's arguments do.
     let args = json!({ "args": serde_json::to_string(&json!({ "cmd": "echo abc\\defgh1" })).unwrap_or_default() });
-    let shown = secrets
-        .redacted(&args)
-        .map(|args| args.to_string())
-        .unwrap_or_default();
+    let shown = redacted_str(&secrets, &args);
     assert!(
         shown.contains("‹SECRET_3›") && !shown.contains("defgh1"),
         "{shown}"
@@ -861,8 +930,13 @@ fn as_sent(secrets: &Secrets, request: CompletionRequest) -> Option<BeforeServe>
         request: Arc::new(request),
         stream: true,
     };
+    before(secrets, &kind)
+}
+
+/// What [`AsSent`] makes of `kind` before it is served.
+fn before(secrets: &Secrets, kind: &EffectKind) -> Option<BeforeServe> {
     let layer = AsSent(secrets.clone());
-    let before = std::pin::pin!(layer.before(EffectId::from_raw(1), &kind));
+    let before = std::pin::pin!(layer.before(EffectId::from_raw(1), kind));
     let mut context = std::task::Context::from_waker(std::task::Waker::noop());
     match before.poll(&mut context) {
         std::task::Poll::Ready(sent) => Some(sent),
@@ -888,20 +962,15 @@ fn get_weather() -> Option<ToolDefinition> {
 #[test]
 fn a_secret_like_a_name_leaves_the_name_alone() {
     let secrets = Secrets::default();
-    let learned = secrets.text("A_TOKEN=get_weather B_TOKEN=big-model-9 C_TOKEN=get_weat");
-    assert_eq!(
-        learned,
-        "A_TOKEN=‹SECRET_1› B_TOKEN=‹SECRET_2› C_TOKEN=‹SECRET_3›"
-    );
-    let request = CompletionRequest::new("call it")
-        .model("big-model-9")
-        .tools(get_weather());
+    let learned = secrets.text("A_TOKEN=get_weather B_TOKEN=get_weat");
+    assert_eq!(learned, "A_TOKEN=‹SECRET_1› B_TOKEN=‹SECRET_2›");
+    let request = CompletionRequest::new("call it").tools(get_weather());
     assert!(matches!(
         as_sent(&secrets, request),
         Some(BeforeServe::Proceed)
     ));
-    let call = json!({ "name": "get_weather", "model": "big-model-9" });
-    assert_eq!(secrets.redacted(&call), None);
+    let call = json!({ "name": "get_weather" });
+    assert_eq!(secrets.redacted(&call), Redaction::Unchanged);
     assert_eq!(
         secrets.text("I will call get_weather"),
         "I will call get_weather"
@@ -930,14 +999,10 @@ fn a_request_is_redacted_in_its_own_text_only() {
         text: "deploy with old_text".to_owned(),
         additional_props: Default::default(),
     };
-    let image = message::Image {
-        data: message::DocumentSourceKind::Base64(data.clone()),
-        ..Default::default()
-    };
     let asked = message::Message::User {
         content: vec![
             UserContent::text("focus on GITHUB_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789"),
-            UserContent::Image(image),
+            UserContent::Image(base64_image(&data)),
         ],
     };
     let request = CompletionRequest::new(asked)
@@ -945,14 +1010,7 @@ fn a_request_is_redacted_in_its_own_text_only() {
         .document(document)
         .tools(get_weather());
     let tools = serde_json::to_value(&request.tools).ok();
-    let sent = match as_sent(&secrets, request) {
-        Some(BeforeServe::Patch(EffectKind::Completion { request, .. })) => Some(request),
-        _ => None,
-    };
-    assert!(sent.is_some(), "the request is patched");
-    let Some(sent) = sent else {
-        return;
-    };
+    let sent = need!(patched_request(&secrets, request), "the request is patched");
     assert_eq!(sent.system_instructions(), Some("my PASSWORD=‹SECRET_3›"));
     let documents: Vec<&str> = sent
         .documents
@@ -975,22 +1033,11 @@ fn a_request_is_redacted_in_its_own_text_only() {
 fn a_result_keeps_an_images_data_whole() {
     let secrets = Secrets::default();
     let data = png(&secrets);
-    let image = message::Image {
-        data: message::DocumentSourceKind::Base64(data.clone()),
-        ..Default::default()
-    };
     let content = vec![
         message::ToolResultContent::Text("TOKEN=hunter2hunter2".into()),
-        message::ToolResultContent::Image(image),
+        message::ToolResultContent::Image(base64_image(&data)),
     ];
-    let output = ToolOutput::content(content);
-    assert!(output.is_ok(), "{output:?}");
-    let Ok(output) = output else {
-        return;
-    };
-    let answer = redacted_answer(&Outcome::from(ToolResult::success(output)), &secrets);
-    let shown = answer.and_then(|answer| serde_json::to_string(&answer).ok());
-    let shown = shown.unwrap_or_default();
+    let shown = redacted_output_json(need_ok!(ToolOutput::content(content)), &secrets);
     assert!(
         shown.contains("TOKEN=‹SECRET_2›") && shown.contains(&data),
         "{shown}"
@@ -998,15 +1045,11 @@ fn a_result_keeps_an_images_data_whole() {
     // Only a source's data: a key beside it is still found.
     let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
     let beside = json!({ "type": "base64", "value": data, "token": token });
-    let output = ToolOutput::json(beside);
-    let answer = redacted_answer(&Outcome::from(ToolResult::success(output)), &secrets);
-    let shown = answer.and_then(|answer| serde_json::to_string(&answer).ok());
-    let shown = shown.unwrap_or_default();
+    let shown = redacted_output_json(ToolOutput::json(beside), &secrets);
     assert!(!shown.contains("ghp_") && shown.contains(&data), "{shown}");
     // A value that is no base64 is searched, though its type says base64.
     let posing = json!({ "type": "base64", "value": format!("GITHUB_TOKEN={token}") });
-    let shown = secrets.redacted(&posing).map(|value| value.to_string());
-    let shown = shown.unwrap_or_default();
+    let shown = redacted_str(&secrets, &posing);
     assert!(
         shown.contains("GITHUB_TOKEN=‹SECRET_") && !shown.contains("ghp_"),
         "{shown}"
@@ -1034,11 +1077,8 @@ fn a_record_keeps_its_request_as_sent() {
         stream: true,
     };
     let reply = Ok(Answered::Custom { payload: json!({}) });
-    let called = EffectKind::ToolCall {
-        name: "shell".to_owned(),
-        args: json!({ "command": "echo old_text" }).to_string(),
-    };
-    let printed = Outcome::from(ToolResult::success(ToolOutput::text("old_text"))).0;
+    let called = shell_call("echo old_text");
+    let printed = tool_text_outcome("old_text").0;
     for (id, kind, outcome) in [(1, asked, reply), (2, called, printed)] {
         let mut record = EffectRecord::new(EffectId::from_raw(id), "test".into(), kind, outcome);
         // What a reviewer made of the answer, such as a prefilled reply.
@@ -1154,10 +1194,7 @@ fn a_secret_learned_late_is_found_in_what_came_before() {
     };
     let request = CompletionRequest::new("retry with hunter6hunter6").document(document);
     let secrets = world.resource::<Secrets>().clone();
-    let sent = match as_sent(&secrets, request) {
-        Some(BeforeServe::Patch(EffectKind::Completion { request, .. })) => Some(request),
-        _ => None,
-    };
+    let sent = patched_request(&secrets, request);
     let shown = sent.map(|request| format!("{:?} {:?}", request.chat_history, request.documents));
     let shown = shown.unwrap_or_default();
     assert!(shown.contains("‹SECRET_"), "{shown}");
@@ -1165,4 +1202,621 @@ fn a_secret_learned_late_is_found_in_what_came_before() {
         !shown.contains("hunter6") && !shown.contains("ghp_"),
         "{shown}"
     );
+}
+
+#[test]
+fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers() {
+    #[derive(Resource, Default)]
+    struct Seen(Vec<String>);
+
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .init_resource::<Seen>()
+        .add_plugins(RedactPlugin)
+        .add_systems(
+            Last,
+            (|mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+                for EffectRecorded(record) in records.read() {
+                    if let Ok(text) = serde_json::to_string(record) {
+                        seen.0.push(text);
+                    }
+                }
+            })
+            .after(RecordRedactSystems),
+        );
+    app.finish();
+    let kind = shell_call("echo ghp_abcdefghijklmnopqrstuvwxyz0123456789");
+    let outcome = tool_text_outcome("ok").0;
+    let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, outcome);
+    app.world_mut().write_message(EffectRecorded(record));
+    app.update();
+    let seen = app.world().resource::<Seen>().0.clone();
+    assert_eq!(seen.len(), 1);
+    let recorded = seen.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        recorded.contains("‹SECRET_") && !recorded.contains("ghp_"),
+        "{recorded}"
+    );
+}
+
+/// What a tool's JSON `output` reads as once its answer is redacted, and
+/// the answer's JSON text; `None` when nothing was redacted.
+fn redacted_json(output: Value, secrets: &Secrets) -> Option<(Value, String)> {
+    let answer = Outcome::from(ToolResult::success(ToolOutput::json(output)));
+    let answer = redacted_answer(&answer, secrets)?;
+    let shown = serde_json::to_string(&answer).ok()?;
+    let output = Outcome(answer).tool_result().output().render();
+    Some((serde_json::from_str(&output).ok()?, shown))
+}
+
+/// A value under a key named as a secret is a placeholder, though it has no
+/// key's shape.
+#[test]
+fn a_value_under_a_secret_named_key_is_a_placeholder() {
+    let secrets = Secrets::default();
+    let output = json!({
+        "API_KEY": "correct-horse-battery-staple",
+        "env": { "DB_PASSWORD": "correct-horse-battery" },
+        "name": "plain-old-name",
+    });
+    let (output, shown) = need!(redacted_json(output, &secrets), "the answer is redacted");
+    assert_eq!(
+        output,
+        json!({
+            "API_KEY": "‹SECRET_1›",
+            "env": { "DB_PASSWORD": "‹SECRET_2›" },
+            "name": "plain-old-name",
+        })
+    );
+    assert!(!shown.contains("correct-horse"), "{shown}");
+}
+
+/// JSON a string holds is redacted as JSON before its text: a private key
+/// block cut off in one of its strings ends with that string and leaves the
+/// fields after it whole.
+#[test]
+fn a_cut_off_key_in_json_text_leaves_the_json_whole() {
+    let secrets = Secrets::default();
+    let arguments = json!({
+        "key": "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+        "path": "/srv/app/key.pem",
+    })
+    .to_string();
+    let (output, shown) = need!(
+        redacted_json(json!({ "arguments": arguments }), &secrets),
+        "the answer is redacted"
+    );
+    let inner = parse_inner_json(&output, "arguments");
+    assert_eq!(
+        inner,
+        Some(json!({ "key": "‹SECRET_1›", "path": "/srv/app/key.pem" }))
+    );
+    assert!(!shown.contains("MIIEvQ"), "{shown}");
+}
+
+/// A pair whose two strings may not both be short, as no redacted pair of
+/// keys reads back: each one redacted alone reads, both together do not.
+#[derive(Clone, Debug, Serialize, serde::Deserialize)]
+#[serde(try_from = "(String, String)", into = "(String, String)")]
+struct LongPair(String, String);
+
+impl TryFrom<(String, String)> for LongPair {
+    type Error = &'static str;
+
+    fn try_from((first, second): (String, String)) -> Result<Self, Self::Error> {
+        match first.len() < 20 && second.len() < 20 {
+            true => Err("both strings are short"),
+            false => Ok(Self(first, second)),
+        }
+    }
+}
+
+impl From<LongPair> for (String, String) {
+    fn from(pair: LongPair) -> Self {
+        (pair.0, pair.1)
+    }
+}
+
+/// Data that held a secret but whose redacted form does not read back is
+/// unrepresentable, not unchanged, and what keeps it withholds it: neither
+/// secret stays.
+#[test]
+fn data_whose_redacted_form_does_not_read_back_is_withheld() {
+    let secrets = Secrets::default();
+    let first = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let second = "glpat-abcdefghijklmnopqrstuvwxyz";
+    let pair = || LongPair(first.to_owned(), second.to_owned());
+    assert!(matches!(
+        secrets.redacted(&pair()),
+        Redaction::Unrepresentable
+    ));
+    let mut kept = pair();
+    let withheld = || LongPair(WITHHELD.to_owned(), String::new());
+    assert!(secrets.redact_as(&mut kept, withheld));
+    assert_eq!((kept.0.as_str(), kept.1.as_str()), (WITHHELD, ""));
+}
+
+/// Data with no JSON form to search is unrepresentable, not unchanged.
+#[test]
+fn data_with_no_json_form_is_withheld() {
+    let secrets = Secrets::default();
+    let keyed = std::collections::BTreeMap::from([(
+        (1u8, 2u8),
+        "ghp_abcdefghijklmnopqrstuvwxyz0123456789".to_owned(),
+    )]);
+    assert!(matches!(
+        secrets.redacted(&keyed),
+        Redaction::Unrepresentable
+    ));
+}
+
+/// A secret the run knows is redacted in JSON a string holds where the
+/// JSON's syntax splits it, as a number or across values.
+#[test]
+fn a_known_secret_bare_in_json_text_is_redacted() {
+    let cases = [
+        (
+            "DB_PASSWORD=1234.5678",
+            "1234.5678",
+            r#"{"total":1234.5678}"#,
+        ),
+        ("DB_PASSWORD='null,true'", "null,true", "[null,true]"),
+    ];
+    for (taught, known, raw) in cases {
+        let secrets = Secrets::default();
+        let _ = secrets.text(taught);
+        let shown = redacted_str(&secrets, &json!({ "args": raw }));
+        assert!(
+            shown.contains("‹SECRET_1›") && !shown.contains(known),
+            "{shown}"
+        );
+    }
+}
+
+/// A `data:` URL's header is redacted, a media type's parameter too, and
+/// its base64 kept whole though a key's shape matches it, in JSON a string
+/// holds too.
+#[test]
+fn a_data_urls_header_is_redacted_and_its_base64_kept() {
+    let secrets = Secrets::default();
+    let body = "AKIA0123456789ABCDEF";
+    let url = format!("data:text/plain;name=GITHUB_TOKEN=abcdefghijk;base64,{body}");
+    let shown = format!("data:text/plain;name=GITHUB_TOKEN=‹SECRET_1›;base64,{body}");
+    let given = json!({ "args": json!({ "url": url }).to_string(), "url": url });
+    let redacted = secrets.redacted(&given);
+    assert!(matches!(redacted, Redaction::Redacted(_)), "{redacted:?}");
+    let Redaction::Redacted(redacted) = redacted else {
+        return;
+    };
+    assert_eq!(redacted.get("url"), Some(&json!(shown)));
+    assert_eq!(
+        parse_inner_json(&redacted, "args"),
+        Some(json!({ "url": shown }))
+    );
+}
+
+/// A secret revealed into JSON a call's argument holds is escaped there:
+/// one with a quote and a backslash goes back as it came. One revealed
+/// into a key that would then take another key's name refuses the call.
+#[test]
+fn a_secret_revealed_into_json_text_stays_escaped() {
+    let secrets = Secrets::default();
+    let secret = r#"ab"cd\ef12"#;
+    let inner = json!({ "DB_PASSWORD": secret, "n": 1 });
+    let redacted = secrets.redacted(&json!({ "payload": inner.to_string() }));
+    assert!(matches!(redacted, Redaction::Redacted(_)), "{redacted:?}");
+    let Redaction::Redacted(args) = redacted else {
+        return;
+    };
+    assert!(!args.to_string().contains("ef12"), "{args}");
+    let call = |args: String| EffectKind::ToolCall {
+        name: "write".into(),
+        args,
+    };
+    let patched_payload = |raw: &Value| {
+        let sent = match before(&secrets, &call(raw.to_string())) {
+            Some(BeforeServe::Patch(EffectKind::ToolCall { args, .. })) => args,
+            _ => return None,
+        };
+        parse_inner_json(&serde_json::from_str::<Value>(&sent).ok()?, "payload")
+    };
+    assert_eq!(patched_payload(&args), Some(inner));
+    let _ = secrets.text("GITHUB_TOKEN=abcdefghijk");
+    let colliding = json!({ "payload": r#"{"‹SECRET_2›":1,"abcdefghijk":2}"# });
+    assert!(matches!(
+        before(&secrets, &call(colliding.to_string())),
+        Some(BeforeServe::Deny(_))
+    ));
+    // A placeholder the JSON writes escaped, in a key and in a value.
+    let escaped = json!({ "payload": r#"{"\u2039SECRET_2\u203a":"\u2039SECRET_2\u203a"}"# });
+    assert_eq!(
+        patched_payload(&escaped),
+        Some(json!({ "abcdefghijk": "abcdefghijk" }))
+    );
+    let colliding = json!({ "payload": r#"{"\u2039SECRET_2\u203a":1,"abcdefghijk":2}"# });
+    assert!(matches!(
+        before(&secrets, &call(colliding.to_string())),
+        Some(BeforeServe::Deny(_))
+    ));
+}
+
+/// An origin whose response context is 16 hex digits.
+fn fingerprinted(context: &str) -> Option<Origin> {
+    let origin = json!({ "api": "messages", "provider": "p", "model": "m", "context": context });
+    rig_core::json_utils::from_value(&origin).ok()
+}
+
+/// A probe that rejects a variant must not make the next probe reject
+/// ordinary data that happens to have exactly the same spelling.
+#[test]
+fn a_secret_spelling_a_variant_is_still_redacted_in_data() {
+    #[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+    enum Marker {
+        ExampleMarker,
+    }
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=ExampleMarker");
+    let pair = (Marker::ExampleMarker, "ExampleMarker".to_owned());
+    assert_eq!(
+        secrets.redacted(&pair),
+        Redaction::Redacted((Marker::ExampleMarker, placeholder(1)))
+    );
+}
+
+/// A known secret in a field that is no tag, whose redacted form does not
+/// read back, is never kept as given: the data is unrepresentable.
+#[test]
+fn a_known_secret_in_a_typed_field_is_never_restored() {
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=0123456789abcdef");
+    let origin = need!(fingerprinted("0123456789abcdef"));
+    assert_eq!(secrets.redacted(&origin), Redaction::Unrepresentable);
+    let typed = need_ok!(rig_core::json_utils::from_value::<Typed>(
+        &json!({ "type": "0123456789abcdef" })
+    ));
+    assert_eq!(secrets.redacted(&typed), Redaction::Unrepresentable);
+}
+
+/// Data whose field named `type` holds 16 hex digits: a field, not a tag.
+#[derive(Debug, PartialEq, Serialize, serde::Deserialize)]
+struct Typed {
+    #[serde(rename = "type")]
+    kind: Hex,
+}
+
+/// 16 hex digits.
+#[derive(Clone, Debug, PartialEq, Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
+struct Hex(String);
+
+impl TryFrom<String> for Hex {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        match text.len() == 16 && text.chars().all(|ch| ch.is_ascii_hexdigit()) {
+            true => Ok(Self(text)),
+            false => Err("not 16 hex digits"),
+        }
+    }
+}
+
+impl From<Hex> for String {
+    fn from(hex: Hex) -> Self {
+        hex.0
+    }
+}
+
+/// A record withheld part by part holds no secret: not in its handler's
+/// name, its decider or its origin, which, unrepresentable, is left out.
+#[test]
+fn a_record_withheld_part_by_part_holds_no_secret() {
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=0123456789abcdef");
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let kind = shell_call(&format!("echo {token}"));
+    let outcome = tool_text_outcome(token).0;
+    let key = HandlerKey::new(format!("tool:{token}"));
+    let mut record = EffectRecord::new(EffectId::from_raw(1), key, kind, outcome);
+    record.decided_by = Some(Decider::plugin(token.to_owned()));
+    record.stream_origin = fingerprinted("0123456789abcdef");
+    assert!(record.stream_origin.is_some());
+    withhold_record(&mut record, &secrets);
+    let shown = serde_json::to_string(&record).unwrap_or_default();
+    assert!(
+        shown.contains("‹SECRET_2›") && !shown.contains("ghp_"),
+        "{shown}"
+    );
+    assert_eq!(record.key.as_str(), "tool:‹SECRET_2›");
+    assert_eq!(record.stream_origin, None);
+}
+
+/// A reply's origin streams redacted, and a response whose redacted form
+/// does not read back ends the reply with one that holds nothing but why,
+/// its origin withheld; nothing after it goes out.
+#[test]
+fn a_streams_origin_is_redacted_and_an_unrepresentable_reply_ends_it() {
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=0123456789abcdef");
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut redacting = redact_stream(secrets.clone());
+    let mut origin = Origin::new("messages", "p", "m");
+    origin.response_id = Some(token.to_owned());
+    let started = match redacting(Relayed::Origin(origin)).as_slice() {
+        [Relayed::Origin(origin)] => origin.response_id.clone(),
+        _ => None,
+    };
+    assert_eq!(started.as_deref(), Some("‹SECRET_2›"));
+    let origin = need!(fingerprinted("0123456789abcdef"));
+    let reply = vec![AssistantContent::text(token)];
+    let response = CompletionResponse::new(reply, Usage::default(), origin, Value::Null);
+    let ended = redacting(Relayed::Done(Arc::new(response)));
+    let ended = match ended.as_slice() {
+        [Relayed::Done(response)] => Some(response.clone()),
+        _ => None,
+    };
+    let ended = need!(ended, "one response ends the reply");
+    assert_eq!(ended.error.as_deref(), Some(WITHHELD));
+    assert!(ended.choice.is_empty());
+    assert_eq!(ended.origin, withheld_origin());
+    assert!(redacting(text(0, "more")).is_empty());
+}
+
+/// The response that ends a reply its redacted form does not read back
+/// carries its origin redacted as the reply left the secrets: a secret the
+/// response itself teaches is not in it.
+#[test]
+fn a_withheld_reply_holds_no_secret_its_response_taught() {
+    let secrets = Secrets::default();
+    let mut redacting = redact_stream(secrets);
+    let origin = need!(fingerprinted("0123456789abcdef"));
+    let reply = vec![AssistantContent::text("DB_PASSWORD=0123456789abcdef")];
+    let response = CompletionResponse::new(reply, Usage::default(), origin, Value::Null);
+    let ended = redacting(Relayed::Done(Arc::new(response)));
+    let shown = match ended.as_slice() {
+        [Relayed::Done(response)] => serde_json::to_string(&**response).unwrap_or_default(),
+        _ => String::new(),
+    };
+    assert!(
+        shown.contains(WITHHELD) && !shown.contains("0123456789abcdef"),
+        "{shown}"
+    );
+}
+
+/// A call's streamed arguments go out as their JSON text redacted: a
+/// duplicate key's shadowed secret is dropped, and a known secret their
+/// syntax splits, as a bare number, ends the reply.
+#[test]
+fn streamed_arguments_are_redacted_as_their_raw_text() {
+    let arguments = |json: &str, secrets: &Secrets| -> Vec<Relayed> {
+        let part = Part::new(0);
+        let mut redacting = redact_stream(secrets.clone());
+        let json = json.to_owned();
+        let mut out = redacting(Relayed::Item(Item::Event(StreamEvent::Arguments {
+            part,
+            json,
+        })));
+        out.extend(redacting(Relayed::Item(Item::Event(StreamEvent::End {
+            part,
+            content: AssistantContent::text("ended"),
+        }))));
+        out
+    };
+    let secrets = Secrets::default();
+    let shadowed = r#"{"x":"sk-proj-abcdefghijklmnopqrstuvwxyz1234567890","x":"plain"}"#;
+    let sent: String = arguments(shadowed, &secrets)
+        .iter()
+        .filter_map(|item| match item {
+            Relayed::Item(Item::Event(StreamEvent::Arguments { json, .. })) => Some(json.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, r#"{"x":"plain"}"#);
+    let _ = secrets.text("DB_PASSWORD=1234.5678");
+    let out = arguments(r#"{"total":1234.5678}"#, &secrets);
+    let shown = format!("{out:?}");
+    assert!(!shown.contains("1234.5678"), "{shown}");
+    assert!(
+        matches!(out.as_slice(), [Relayed::Done(response)] if response.error.as_deref() == Some(WITHHELD)),
+        "{shown}"
+    );
+}
+
+/// A changed file's every field is redacted, an extra one too, but its old
+/// text, and an extra field with no secret is kept, on a hunk whose lines a
+/// key block took too; one that no longer reads as a changed file is left
+/// out of the facts, which then say so.
+#[test]
+fn a_changed_files_fact_is_redacted_whole_but_its_old_text() {
+    let secrets = Secrets::default();
+    let token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+    let change = FileChange::modified(format!("{token}.txt"), 1, 1).with_before_text(token);
+    let hunk = Hunk {
+        old: Lines { start: 1, count: 1 },
+        new: Lines { start: 1, count: 1 },
+        lines: vec![HunkLine::Added(format!("{token}\n"))],
+    };
+    let change = change.with_hunks(vec![hunk]);
+    let mut files = serde_json::to_value(FilesChanged(vec![change])).unwrap_or_default();
+    if let Some(change) = files.get_mut(0).and_then(Value::as_object_mut) {
+        change.insert("note".to_owned(), json!(format!("by {token}")));
+        change.insert("by".to_owned(), json!("someone"));
+        change.insert("DB_PASSWORD".to_owned(), json!("correct-horse-battery"));
+    }
+    let hunk = files
+        .pointer_mut("/0/hunks/0")
+        .and_then(Value::as_object_mut);
+    if let Some(hunk) = hunk {
+        hunk.insert("by".to_owned(), json!("someone"));
+    }
+    let redacted = match redacted_files(&files, &secrets) {
+        Redaction::Redacted(files) => files.get(0).cloned(),
+        _ => None,
+    };
+    let field = |key: &str| {
+        redacted
+            .as_ref()
+            .and_then(|change| change.get(key)?.as_str())
+    };
+    assert_eq!(field("path"), Some("‹SECRET_1›.txt"));
+    assert_eq!(field("note"), Some("by ‹SECRET_1›"));
+    assert_eq!(field("by"), Some("someone"));
+    assert_eq!(field("DB_PASSWORD"), Some("‹SECRET_2›"));
+    assert_eq!(field("before_text"), Some(token));
+    let hunk = redacted
+        .as_ref()
+        .and_then(|change| change.pointer("/hunks/0"));
+    assert_eq!(
+        hunk.and_then(|hunk| hunk.get("by")),
+        Some(&json!("someone"))
+    );
+    assert_eq!(
+        hunk.and_then(|hunk| hunk.pointer("/lines/0")),
+        Some(&json!("+‹SECRET_1›\n"))
+    );
+
+    let block = "-----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----\n";
+    let hunk = Hunk {
+        old: Lines { start: 1, count: 0 },
+        new: Lines { start: 1, count: 3 },
+        lines: block
+            .lines()
+            .map(|line| HunkLine::Added(format!("{line}\n")))
+            .collect(),
+    };
+    let change = FileChange::created("id_rsa", 3).with_hunks(vec![hunk]);
+    let mut files = serde_json::to_value(FilesChanged(vec![change])).unwrap_or_default();
+    let hunk = files
+        .pointer_mut("/0/hunks/0")
+        .and_then(Value::as_object_mut);
+    if let Some(hunk) = hunk {
+        hunk.insert("by".to_owned(), json!("someone"));
+    }
+    let redacted = match redacted_files(&files, &secrets) {
+        Redaction::Redacted(files) => files.pointer("/0/hunks/0").cloned(),
+        _ => None,
+    };
+    assert_eq!(
+        redacted.as_ref().and_then(|hunk| hunk.get("by")),
+        Some(&json!("someone"))
+    );
+    assert_eq!(
+        redacted.as_ref().and_then(|hunk| hunk.get("lines")),
+        Some(&json!([]))
+    );
+
+    let _ = secrets.text("DB_PASSWORD=modified");
+    // A known word of the withheld marker leaves the marker as it is.
+    let _ = secrets.text("DB_PASSWORD=redacted");
+    let mut context = ToolContext::new();
+    assert!(
+        context
+            .insert_result(FilesChanged(vec![FileChange::modified("a.rs", 1, 1)]))
+            .is_ok()
+    );
+    let (_, facts) = redact_published(secrets, context.result_context());
+    let fact = |key: &str| facts.as_ref().and_then(|facts| facts.get(key)).cloned();
+    assert_eq!(fact(FilesChanged::KEY), None);
+    assert_eq!(fact(WITHHELD_FACT), Some(json!(WITHHELD)));
+}
+
+/// A `data:` URL under a key named as a secret keeps its base64 whole
+/// through both passes, typed and streamed, though a key's shape is in it,
+/// and its header is no secret learned: another URL with it is unchanged.
+#[test]
+fn a_data_url_under_a_secret_name_keeps_its_base64_through_both_passes() {
+    let secrets = Secrets::default();
+    let url = "data:image/png;base64,AKIA0123456789ABCDEF";
+    let given = json!({ "API_KEY": url, "DB_PASSWORD": "correct-horse-battery" });
+    let shown = json!({ "API_KEY": url, "DB_PASSWORD": "‹SECRET_1›" });
+    assert_eq!(secrets.redacted(&given), Redaction::Redacted(shown.clone()));
+    assert_eq!(finish_args_json(&secrets, &given), Some(shown));
+    let other = json!({ "API_KEY": "data:image/png;base64,ghp0123456789abcdefABCDEF" });
+    assert_eq!(secrets.redacted(&other), Redaction::Unchanged);
+}
+
+/// A known secret that is a `data:` URL's header or `"base64"` leaves
+/// the base64 whole on both passes and across repeated redaction calls
+/// (typed, streamed, and `Published` facts): the base64 body is never
+/// redacted or learned.
+#[test]
+fn a_known_header_leaves_the_base64_whole_on_both_passes() {
+    let secrets = Secrets::default();
+    let _ = secrets.text("DB_PASSWORD=data:image/png");
+    let url = "data:image/png;base64,AKIA0123456789ABCDEF";
+    let shown = "‹SECRET_1›;base64,AKIA0123456789ABCDEF";
+    let given = json!({ "API_KEY": url, "url": url });
+    let redacted = json!({ "API_KEY": shown, "url": shown });
+    assert_eq!(
+        secrets.redacted(&given),
+        Redaction::Redacted(redacted.clone())
+    );
+    // Redacting the already-redacted value again must keep the body whole
+    // and learn nothing new.
+    assert_eq!(secrets.redacted(&redacted), Redaction::Unchanged);
+    assert_eq!(secrets.vault().secrets.len(), 1);
+    assert_eq!(finish_args_json(&secrets, &given), Some(redacted));
+    assert_eq!(secrets.vault().secrets.len(), 1);
+
+    // Same for a `Published` fact passing through `redact_facts`'s two passes.
+    let given_facts = need_ok!(rig_core::json_utils::from_value(&json!({ "image": url })));
+    let (world, facts) = redact_published(secrets, given_facts);
+    assert_eq!(
+        facts.as_ref().and_then(|facts| facts.get("image")),
+        Some(&json!(shown))
+    );
+    assert_eq!(world.resource::<Secrets>().vault().secrets.len(), 1);
+
+    // Same when `"type"` holds a placeholder that reveals to `"base64"`:
+    // `"value"` stays whole and is not learned.
+    let secrets = Secrets::default();
+    secrets.vault().secrets.push(Some("base64".to_owned()));
+    let redacted = json!({ "type": "‹SECRET_1›", "value": "AKIA0123456789ABCDEF" });
+    assert_eq!(secrets.redacted(&redacted), Redaction::Unchanged);
+    assert_eq!(secrets.vault().secrets.len(), 1);
+
+    // A valid `data:` URL whose header parameter holds a placeholder that
+    // expands to text containing `;base64,` still keeps its real body whole
+    // and learns nothing new, whether the `data:` header is literal or
+    // itself a placeholder.
+    let secrets = Secrets::default();
+    let _ = secrets.redacted(&json!({ "DB_PASSWORD": "param;base64,not_the_body" }));
+    let url = "data:image/png;x=‹SECRET_1›;base64,AKIA0123456789ABCDEF";
+    assert_eq!(secrets.redacted(&json!(url)), Redaction::Unchanged);
+    assert_eq!(secrets.vault().secrets.len(), 1);
+    let _ = secrets.redacted(&json!({ "API_KEY": "data:image/png" }));
+    let redacted_header = "‹SECRET_2›;x=‹SECRET_1›;base64,AKIA0123456789ABCDEF";
+    assert_eq!(
+        secrets.redacted(&json!(redacted_header)),
+        Redaction::Unchanged
+    );
+    assert_eq!(secrets.vault().secrets.len(), 2);
+}
+
+/// Streamed arguments that are a JSON string are redacted as the text it
+/// reads as: an escape hides a key, or the rest of one, from their raw
+/// text, and their quote a `data:` URL, whose base64 stays whole.
+#[test]
+fn streamed_arguments_that_are_a_json_string_are_redacted_as_it_reads() {
+    let cases = [
+        (
+            r#""key \u0067hp_abcdefghijklmnopqrstuvwxyz0123456789""#,
+            r#""key ‹SECRET_1›""#,
+        ),
+        (
+            r#""ghp_abcdefghijklmnopqrstuvwxyz0123456789\u0061bcdef""#,
+            r#""‹SECRET_1›""#,
+        ),
+        (
+            r#""data:image/png;base64,AKIA0123456789ABCDEF""#,
+            r#""data:image/png;base64,AKIA0123456789ABCDEF""#,
+        ),
+    ];
+    for (given, sent) in cases {
+        let mut held = Held::Arguments(given.to_owned());
+        assert_eq!(
+            held.finish(&Secrets::default()).as_deref(),
+            Some(sent),
+            "{given}"
+        );
+    }
 }

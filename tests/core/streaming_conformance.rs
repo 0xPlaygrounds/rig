@@ -17,14 +17,15 @@ use rig_core::test_utils::streaming_conformance::{
 /// `SequencedStreamingHttpClient` replays (the byte-driver contract the
 /// in-crate fixtures apply; event frames are a fixture authoring error here).
 fn byte_chunks(
-    chunks: conformance::WireChunks,
-) -> Result<Vec<rig_core::http_client::Result<bytes::Bytes>>, rig_core::error::ProviderError> {
+    chunks: Vec<Result<conformance::WireInput, rig_core::http_client::Error>>,
+) -> Result<Vec<Result<bytes::Bytes, rig_core::http_client::Error>>, rig_core::error::ProviderError>
+{
     chunks
         .into_iter()
         .map(|chunk| match chunk {
             Ok(frame) => frame.as_bytes().cloned().map(Ok).ok_or_else(|| {
-                rig_core::error::ProviderError::Provider(
-                    "typed-event frame fed to a byte-transport driver".to_string(),
+                rig_core::error::ProviderError::request(
+                    "typed-event frame fed to a byte-transport driver",
                 )
             }),
             Err(error) => Ok(Err(error)),

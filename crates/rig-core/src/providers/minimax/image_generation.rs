@@ -6,26 +6,25 @@
 //! `subject_reference` there. Rig asks for base64 and returns the first image.
 //!
 //! ```no_run
-//! use rig_core::image_generation::ImageGenerationRequestBuilder;
+//! use rig_core::image_generation::ImageGenerationRequest;
 //! use rig_core::providers::minimax;
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = minimax::from_env()?.image_generation(minimax::IMAGE_01);
-//! let request = ImageGenerationRequestBuilder::new("A lighthouse at dawn")
+//! let request = ImageGenerationRequest::new("A lighthouse at dawn")
 //!     .width(1024)
-//!     .height(768)
-//!     .build();
+//!     .height(768);
 //! let image = model.call(request).await?.image;
 //! # let _ = image;
 //! # Ok(())
 //! # }
 //! ```
 
-use base64::Engine;
 use serde::{Deserialize, Serialize};
 
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Missing};
 use crate::image_generation::{ImageGenerationRequest, ImageGenerationResponse};
+use crate::providers::openai::wire::decode_base64;
 
 /// `image-01`: text-to-image, and image-to-image with a `subject_reference`.
 pub const IMAGE_01: &str = "image-01";
@@ -34,9 +33,10 @@ pub const IMAGE_01_LIVE: &str = "image-01-live";
 
 /// The `POST /v1/image_generation` body for `request`, before its
 /// `additional_params`. Only `image-01` reads a size, and an `aspect_ratio`
-/// in the parameters replaces it, so the size is sent only then. A size
-/// MiniMax would reject, after the parameters' own `width` and `height`, is
-/// refused here rather than at the provider.
+/// in the parameters replaces it, so the size is sent only for `image-01`
+/// without an `aspect_ratio` override. A size MiniMax would reject, after
+/// the parameters' own `width` and `height`, is refused here rather than at
+/// the provider.
 pub(crate) fn request_body(
     model: &str,
     request: &ImageGenerationRequest,
@@ -56,16 +56,20 @@ pub(crate) fn request_body(
     if model != IMAGE_01 || param("aspect_ratio").is_some() {
         return Ok(body);
     }
-    let side =
-        |key: &str, set: u32| param(key).map_or(Some(u64::from(set)), |value| value.as_u64());
-    let accepted = |side: Option<u64>| {
-        side.is_some_and(|side| (512..=2048).contains(&side) && side.is_multiple_of(8))
+    let (default_width, default_height) = (
+        serde_json::Value::from(request.width),
+        serde_json::Value::from(request.height),
+    );
+    let width = param("width").unwrap_or(&default_width);
+    let height = param("height").unwrap_or(&default_height);
+    let accepted = |side: &serde_json::Value| {
+        side.as_u64()
+            .is_some_and(|side| (512..=2048).contains(&side) && side.is_multiple_of(8))
     };
-    if !accepted(side("width", request.width)) || !accepted(side("height", request.height)) {
+    if !accepted(width) || !accepted(height) {
         return Err(EncodeError::request(format!(
-            "MiniMax images are 512 to 2048 pixels wide and high in multiples of 8, not {}x{}; \
-             set the width and height, or an `aspect_ratio` in `additional_params`",
-            request.width, request.height
+            "MiniMax images are 512 to 2048 pixels wide and high in multiples of 8, not {width}x{height}; \
+             set the width and height, or an `aspect_ratio` in `additional_params`"
         )));
     }
     if let Some(object) = body.as_object_mut() {
@@ -79,10 +83,8 @@ pub(crate) fn request_body(
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ImageGenerationReply {
     /// MiniMax's trace id.
-    #[serde(default)]
     pub id: Option<String>,
     /// The generated images. MiniMax may send `null` here.
-    #[serde(default)]
     pub data: Option<ImageGenerationData>,
 }
 
@@ -107,15 +109,12 @@ impl ImageGenerationReply {
             .and_then(|data| data.image_base64.into_iter().next())
             .filter(|encoded| !encoded.is_empty())
         else {
-            return Err(ProviderError::Response(
+            return Err(Missing.because(
                 "MiniMax returned no base64 image; it sends one only for \
-                 `response_format: base64`, and none for an image its content filter blocked"
-                    .to_owned(),
+                 `response_format: base64`, and none for an image its content filter blocked",
             ));
         };
-        let image = base64::prelude::BASE64_STANDARD
-            .decode(encoded)
-            .map_err(|error| ProviderError::Response(error.to_string()))?;
+        let image = decode_base64(&encoded)?;
         Ok(ImageGenerationResponse {
             response_id: self.id.filter(|id| !id.is_empty()),
             ..ImageGenerationResponse::new(image)

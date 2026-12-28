@@ -30,19 +30,20 @@
 //! which has no explicit caching, Vertex AI, `rig-gemini-grpc` or
 //! hosted-tool parts.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::borrow::Cow;
+#[cfg(test)]
+use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
+use indexmap::IndexMap;
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use crate::completion::CacheCost;
-use crate::json_utils::remove_preserving_order;
-
-/// Unix seconds.
-pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
+use super::completion::{CACHE_PREFIX, CACHED_CONTENT};
 
 /// Seconds since the Unix epoch, also on the web.
 fn system_now() -> u64 {
@@ -153,7 +154,7 @@ pub struct Lease {
 impl Lease {
     /// Whether a request sent at `now` can still read the cache.
     pub(crate) fn live_at(&self, now: u64) -> bool {
-        self.expires_at > now + EXPIRY_MARGIN_SECS
+        self.expires_at.saturating_sub(now) > EXPIRY_MARGIN_SECS
     }
 }
 
@@ -241,19 +242,6 @@ pub struct CacheReport {
     pub live: Vec<Lease>,
 }
 
-/// The book's caches as billed beside the calls: every created token as a
-/// cache write (priced at the input price) and `token_hours` of storage. Add
-/// it to the calls' [`CacheCost::from_usage`] to price a run.
-impl From<&CacheReport> for CacheCost {
-    fn from(report: &CacheReport) -> Self {
-        Self {
-            cache_writes: report.created.iter().map(|created| created.tokens).sum(),
-            storage_token_hours: report.token_hours,
-            ..Self::default()
-        }
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 struct Line {
     /// Premium tokens: cacheable input paid at full price, weighted by
@@ -284,8 +272,9 @@ struct Life {
 /// The calls seen on one prefix.
 #[derive(Default)]
 struct Lineage {
-    /// The conversations on it, by their first content.
-    firsts: HashSet<String>,
+    /// Two distinct first contents suffice to prove sharing.
+    first: Option<String>,
+    shared: bool,
     /// When the current run of calls began: the calls one cache made then
     /// would have served.
     run_start: Option<u64>,
@@ -337,7 +326,10 @@ pub struct CacheBook {
     /// Serializes cache creation, so a prefix is created once.
     pub(crate) create: Arc<futures::lock::Mutex<()>>,
     policy: AutoCache,
-    clock: Clock,
+    #[cfg(not(target_family = "wasm"))]
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+    #[cfg(target_family = "wasm")]
+    clock: Arc<dyn Fn() -> u64>,
     pub(crate) display_prefix: Arc<str>,
 }
 
@@ -363,7 +355,13 @@ impl CacheBook {
     }
 
     /// The same book reading time from `clock` (Unix seconds).
-    pub fn with_clock(mut self, clock: impl Fn() -> u64 + Send + Sync + 'static) -> Self {
+    pub fn with_clock(
+        mut self,
+        clock: impl Fn() -> u64
+        + crate::wasm_compat::WasmCompatSend
+        + crate::wasm_compat::WasmCompatSync
+        + 'static,
+    ) -> Self {
         self.clock = Arc::new(clock);
         self
     }
@@ -381,7 +379,7 @@ impl CacheBook {
     }
 
     pub(crate) fn book(&self) -> std::sync::MutexGuard<'_, Book> {
-        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::lock(&self.inner)
     }
 
     pub(crate) fn now(&self) -> u64 {
@@ -403,11 +401,22 @@ impl CacheBook {
         leases
     }
 
-    /// Put checkpointed leases back. Call [`Self::prove`] next.
+    /// Put checkpointed leases back. Call [`Self::prove`] next. A lease
+    /// whose name is not `cachedContents/<id>` is reported lost, since the
+    /// requests that delete or extend it would put its name in their path.
     pub fn restore(&self, leases: Vec<Lease>) {
         let now = self.now();
         let mut book = self.book();
+        let mut bad = Vec::new();
         for lease in leases {
+            if !lease
+                .name
+                .strip_prefix("cachedContents/")
+                .is_some_and(super::cached_content::is_resource_id)
+            {
+                bad.push(lease);
+                continue;
+            }
             book.lives.entry(lease.name.clone()).or_insert(Life {
                 tokens: lease.tokens,
                 created: now,
@@ -419,6 +428,10 @@ impl CacheBook {
                 line_gap: 0,
             });
             book.hold(lease);
+        }
+        drop(book);
+        for lease in &bad {
+            self.lost(lease);
         }
     }
 
@@ -485,6 +498,8 @@ impl Book {
             Some(old) if old.expires_at > lease.expires_at => (old, Some(lease)),
             old => (lease, old),
         };
+        // A cache a restore brings back to its digest is displaced no longer.
+        self.displaced.remove(&held.name);
         if let Some(other) = other.filter(|other| other.name != held.name) {
             self.displaced.insert(other.name.clone(), other);
         }
@@ -507,10 +522,8 @@ impl Book {
                 self.hold(next);
             }
         }
-        if let Some(life) = self.lives.get_mut(&lease.name)
-            && life.ended.is_none()
-        {
-            life.ended = Some(now);
+        if let Some(life) = self.lives.get_mut(&lease.name) {
+            life.ended.get_or_insert(now);
         }
     }
 }
@@ -522,67 +535,41 @@ pub(crate) fn short_digest(digest: &str) -> &str {
 // ---------------------------------------------------------------------------
 // Request bodies: parsing, digests, stripping and cache bodies.
 
-const PREFIX_KEYS: [&str; 3] = ["systemInstruction", "tools", "toolConfig"];
-
 /// A `generateContent` body, its contents kept as their exact bytes.
-pub(crate) struct Parsed {
+#[derive(Default)]
+pub(crate) struct Parsed<'a> {
     /// Every other top-level field, in order, as exact bytes.
-    pub(crate) rest: Vec<(String, Box<RawValue>)>,
-    /// `systemInstruction`, `tools` and `toolConfig`, when present and not null.
-    pub(crate) prefix: [Option<Box<RawValue>>; 3],
-    pub(crate) contents: Vec<Box<RawValue>>,
+    pub(crate) rest: Vec<(String, &'a RawValue)>,
+    /// `systemInstruction`, `tools` and `toolConfig`, when present and not
+    /// null, in either spelling.
+    pub(crate) prefix: [Option<&'a RawValue>; CACHE_PREFIX.len()],
+    pub(crate) contents: Vec<&'a RawValue>,
     pub(crate) has_cached_content: bool,
 }
 
-/// A JSON object's members in their order, each as its exact bytes. A
-/// repeated key keeps its first place and its last value, as a map does.
-struct Members(Vec<(String, Box<RawValue>)>);
-
-impl<'de> Deserialize<'de> for Members {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = Members;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a JSON object")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Members, A::Error> {
-                let mut members: Vec<(String, Box<RawValue>)> = Vec::new();
-                while let Some((key, value)) = map.next_entry::<String, Box<RawValue>>()? {
-                    match members.iter_mut().find(|(held, _)| *held == key) {
-                        Some((_, held)) => *held = value,
-                        None => members.push((key, value)),
-                    }
-                }
-                Ok(Members(members))
-            }
-        }
-        deserializer.deserialize_map(Visitor)
-    }
-}
-
-pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed> {
-    let Members(members) = serde_json::from_slice(bytes).ok()?;
-    let mut parsed = Parsed {
-        rest: Vec::new(),
-        prefix: [None, None, None],
-        contents: Vec::new(),
-        has_cached_content: false,
-    };
+/// Read a `generateContent` body. `None` is a body automatic caching leaves
+/// as it is: one that is no JSON object of the expected shape, or one that
+/// sets a prefix field in both of its spellings, which only the provider
+/// can choose between.
+pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed<'_>> {
+    // A repeated key keeps its first place and its last value, as `IndexMap::insert` does.
+    let members: IndexMap<String, &RawValue> = serde_json::from_slice(bytes).ok()?;
+    let mut parsed = Parsed::default();
     for (key, value) in members {
         if key == "contents" {
             parsed.contents = serde_json::from_str(value.get()).ok()?;
-        } else if let Some(slot) = PREFIX_KEYS.iter().position(|prefix| *prefix == key) {
+        } else if let Some(slot) = CACHE_PREFIX
+            .iter()
+            .position(|(spellings, _)| spellings.contains(&key.as_str()))
+        {
             if value.get() != "null"
                 && let Some(field) = parsed.prefix.get_mut(slot)
+                && field.replace(value).is_some()
             {
-                *field = Some(value);
+                return None;
             }
         } else {
-            if key == "cachedContent" && value.get() != "null" {
+            if CACHED_CONTENT.contains(&key.as_str()) && value.get() != "null" {
                 parsed.has_cached_content = true;
             }
             parsed.rest.push((key, value));
@@ -591,12 +578,11 @@ pub(crate) fn parse(bytes: &[u8]) -> Option<Parsed> {
     Some(parsed)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
-    bytes.iter().fold(String::new(), |mut out, byte| {
-        let _ = write!(out, "{byte:02x}");
-        out
-    })
+fn hex_32(bytes: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    let digits = bytes.iter().flat_map(|byte| [byte >> 4, byte & 15]);
+    out.extend(digits.filter_map(|digit| char::from_digit(u32::from(digit), 16)));
+    out
 }
 
 /// What the book reads off a body, before it takes its lock.
@@ -609,7 +595,7 @@ pub(crate) struct Digested {
     pub(crate) contents: Vec<u64>,
 }
 
-pub(crate) fn digests(model: &str, parsed: &Parsed) -> Digested {
+pub(crate) fn digests(model: &str, parsed: &Parsed<'_>) -> Digested {
     let mut hasher = Sha256::new();
     hasher.update(model.as_bytes());
     let mut prefix = 0;
@@ -619,20 +605,42 @@ pub(crate) fn digests(model: &str, parsed: &Parsed) -> Digested {
             prefix += digest(&mut hasher, raw.get());
         }
     }
-    let mut state = hasher.finalize().to_vec();
-    let mut d = vec![hex(&state)];
+    let mut state: [u8; 32] = hasher.finalize().into();
+    let mut d = Vec::with_capacity(parsed.contents.len() + 1);
+    d.push(hex_32(&state));
     let mut contents = Vec::with_capacity(parsed.contents.len());
     for content in &parsed.contents {
         let mut hasher = Sha256::new();
-        hasher.update(&state);
+        hasher.update(state);
         contents.push(digest(&mut hasher, content.get()));
-        state = hasher.finalize().to_vec();
-        d.push(hex(&state));
+        state = hasher.finalize().into();
+        d.push(hex_32(&state));
     }
     Digested {
         d,
         prefix,
         contents,
+    }
+}
+
+/// Bytes removed from compact JSON by dropping all thought signatures.
+fn signature_bytes(value: &serde_json::Value) -> usize {
+    match value {
+        serde_json::Value::Array(items) => items.iter().map(signature_bytes).sum(),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| {
+                if key == "thoughtSignature" {
+                    // Drop the whole entry, including one comma if it has siblings.
+                    br#""thoughtSignature":"#.len()
+                        + crate::json_utils::json_len(value)
+                        + usize::from(fields.len() > 1)
+                } else {
+                    signature_bytes(value)
+                }
+            })
+            .sum(),
+        _ => 0,
     }
 }
 
@@ -642,65 +650,56 @@ pub(crate) fn digests(model: &str, parsed: &Parsed) -> Digested {
 /// token count of it: its bytes over four, without thought signatures,
 /// which Gemini expands into restored thoughts that no explicit cache holds.
 fn digest(hasher: &mut Sha256, fragment: &str) -> u64 {
-    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(fragment) else {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(fragment) else {
         hasher.update(fragment.as_bytes());
         return (fragment.len() / 4) as u64;
     };
-    hasher.update(crate::json_utils::to_canonical_string(&value).as_bytes());
-    fn scrub(value: &mut serde_json::Value) {
-        match value {
-            serde_json::Value::Object(map) => {
-                remove_preserving_order(map, "thoughtSignature");
-                map.values_mut().for_each(scrub);
-            }
-            serde_json::Value::Array(items) => items.iter_mut().for_each(scrub),
-            _ => {}
-        }
-    }
-    scrub(&mut value);
-    (value.to_string().len() / 4) as u64
+    let canonical = crate::json_utils::CanonicalRef(&value);
+    let (len, _) = crate::json_utils::visit_json(&canonical, |bytes| hasher.update(bytes));
+    ((len - signature_bytes(&value)) / 4) as u64
 }
 
 /// Whether a content is the user's text: a new user turn, not a tool result.
 pub(crate) fn is_user_text(raw: &RawValue) -> bool {
-    #[derive(Deserialize)]
-    struct Content {
-        role: Option<String>,
-        #[serde(default)]
-        parts: Vec<serde_json::Map<String, serde_json::Value>>,
+    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+        serde::de::IgnoredAny::deserialize(d).map(|_| true)
     }
-    serde_json::from_str::<Content>(raw.get()).is_ok_and(|content| {
+    #[derive(Deserialize)]
+    struct Part {
+        #[serde(default, deserialize_with = "present")]
+        text: bool,
+        #[serde(default, rename = "functionResponse", deserialize_with = "present")]
+        function_response: bool,
+    }
+    #[derive(Deserialize)]
+    struct Content<'a> {
+        #[serde(borrow)]
+        role: Option<Cow<'a, str>>,
+        #[serde(default)]
+        parts: Option<Vec<Part>>,
+    }
+    serde_json::from_str::<Content<'_>>(raw.get()).is_ok_and(|content| {
         content.role.as_deref() == Some("user")
-            && content.parts.iter().any(|part| part.contains_key("text"))
-            && !content
-                .parts
-                .iter()
-                .any(|part| part.contains_key("functionResponse"))
+            && content.parts.is_some_and(|parts| {
+                parts.iter().any(|p| p.text) && !parts.iter().any(|p| p.function_response)
+            })
     })
 }
 
 /// The body that reads `lease` instead of what it holds.
-pub(crate) fn stripped(parsed: &Parsed, lease: &Lease) -> Option<Vec<u8>> {
-    let mut out: Vec<(String, &RawValue)> = Vec::new();
-    let name = serde_json::value::to_raw_value(&lease.name).ok()?;
-    let contents = serde_json::value::to_raw_value(&parsed.contents.get(lease.covers..)?).ok()?;
-    out.push(("cachedContent".to_owned(), &name));
-    out.push(("contents".to_owned(), &contents));
+pub(crate) fn stripped(parsed: &Parsed<'_>, lease: &Lease) -> Option<Vec<u8>> {
+    let contents = parsed.contents.get(lease.covers..)?;
+    let mut bytes = Vec::new();
+    let mut writer = serde_json::Serializer::new(&mut bytes);
+    let mut out = writer.serialize_map(None).ok()?;
+    out.serialize_entry("cachedContent", &lease.name).ok()?;
+    out.serialize_entry("contents", contents).ok()?;
     for (key, value) in &parsed.rest {
-        if key != "cachedContent" {
-            out.push((key.clone(), value));
+        if !CACHED_CONTENT.contains(&key.as_str()) {
+            out.serialize_entry(key, value).ok()?;
         }
     }
-    let mut bytes = b"{".to_vec();
-    for (index, (key, value)) in out.iter().enumerate() {
-        if index > 0 {
-            bytes.push(b',');
-        }
-        bytes.extend(serde_json::to_vec(key).ok()?);
-        bytes.push(b':');
-        bytes.extend(value.get().as_bytes());
-    }
-    bytes.push(b'}');
+    out.end().ok()?;
     Some(bytes)
 }
 
@@ -708,35 +707,28 @@ pub(crate) fn stripped(parsed: &Parsed, lease: &Lease) -> Option<Vec<u8>> {
 /// the request's own bytes.
 pub(crate) fn cache_body(
     model: &str,
-    parsed: &Parsed,
+    parsed: &Parsed<'_>,
     covers: usize,
     display_name: &str,
     ttl_secs: u64,
 ) -> Option<Vec<u8>> {
-    let mut bytes = b"{".to_vec();
-    let mut field = |key: &str, value: &str| {
-        if bytes.len() > 1 {
-            bytes.push(b',');
-        }
-        bytes.extend(format!("\"{key}\":").as_bytes());
-        bytes.extend(value.as_bytes());
-    };
-    field(
-        "model",
-        &serde_json::to_string(&format!("models/{model}")).ok()?,
-    );
-    field("displayName", &serde_json::to_string(display_name).ok()?);
-    field("ttl", &format!("\"{ttl_secs}s\""));
-    for (key, value) in PREFIX_KEYS.iter().zip(&parsed.prefix) {
-        if let Some(value) = value {
-            field(key, value.get());
+    let contents = parsed.contents.get(..covers)?;
+    let mut bytes = Vec::new();
+    let mut writer = serde_json::Serializer::new(&mut bytes);
+    let mut out = writer.serialize_map(None).ok()?;
+    out.serialize_entry("model", &format!("models/{}", super::bare_model(model)))
+        .ok()?;
+    out.serialize_entry("displayName", display_name).ok()?;
+    out.serialize_entry("ttl", &format!("{ttl_secs}s")).ok()?;
+    for ((spellings, _), value) in CACHE_PREFIX.iter().zip(&parsed.prefix) {
+        if let (Some(key), Some(value)) = (spellings.first(), value) {
+            out.serialize_entry(key, value).ok()?;
         }
     }
-    if covers > 0 {
-        let contents = serde_json::value::to_raw_value(&parsed.contents.get(..covers)?).ok()?;
-        field("contents", contents.get());
+    if !contents.is_empty() {
+        out.serialize_entry("contents", contents).ok()?;
     }
-    bytes.push(b'}');
+    out.end().ok()?;
     Some(bytes)
 }
 
@@ -748,7 +740,7 @@ pub(crate) struct Plan {
     pub(crate) read: Option<Lease>,
     pub(crate) create: Option<Create>,
     pub(crate) retire: Vec<Lease>,
-    pub(crate) extend: Option<(Lease, u64)>,
+    pub(crate) extend: Option<u64>,
     pub(crate) line: String,
     pub(crate) coverable: u64,
     pub(crate) closes: u64,
@@ -762,7 +754,6 @@ pub(crate) struct Create {
     estimate: u64,
     /// The calibrated estimate the plan used.
     expected: u64,
-    pub(crate) replaces: Option<Lease>,
 }
 
 impl CacheBook {
@@ -772,18 +763,22 @@ impl CacheBook {
         let n = digested.contents.len();
         // `d` holds one digest per content boundary, `0..=n`.
         let at = |k: usize| digested.d.get(k).map_or("", String::as_str);
-        let (prefix_estimate, content_estimates) = (digested.prefix, &digested.contents);
-        let mut guard = self.book();
-        let book = &mut *guard;
-        let calibration = book.calibration.unwrap_or(1.0);
+        let prefix_estimate = digested.prefix;
+        let previous = digested
+            .contents
+            .get(..n.saturating_sub(1))
+            .unwrap_or_default();
+        let book = &mut *self.book();
+        let calibrated = |estimate: u64| (estimate as f64 * book.calibration.unwrap_or(1.0)) as u64;
 
         // Who shares this prefix: a second conversation on it (sub-agents,
         // concurrent users, or the conversation a compaction started).
         let lineage = book.lineages.entry(at(0).to_owned()).or_default();
-        if n >= 1 {
-            lineage.firsts.insert(at(1).to_owned());
+        if n > 0 && !lineage.shared {
+            let first = at(1);
+            let original = lineage.first.get_or_insert_with(|| first.to_owned());
+            lineage.shared = original.as_str() != first;
         }
-        let shared = lineage.firsts.len() >= 2;
 
         // Retire conversation caches nobody reads any more.
         let idle: Vec<Lease> = book
@@ -799,34 +794,31 @@ impl CacheBook {
             .cloned()
             .collect();
 
-        // The longest live cache this request starts with; never the newest content.
-        let read = (0..n.max(1))
+        // The longest live cache this request starts with that is not being
+        // retired; never the newest content.
+        let held_prefix = book.leases.get(at(0));
+        // Skip the history walk when the book holds nothing but this prefix.
+        let other = book.leases.len() > usize::from(held_prefix.is_some());
+        let read = (1..if other { n } else { 1 })
             .rev()
-            .find_map(|k| {
-                book.leases
-                    .get(at(k))
-                    .filter(|lease| lease.model == model)
-                    .filter(|lease| lease.live_at(now))
-                    .cloned()
-            })
-            .filter(|lease| !idle.iter().any(|gone| gone.name == lease.name));
-        let covered = read.as_ref().map_or(0, |lease| lease.covers);
-        let tail: u64 = content_estimates
-            .get(covered..n.saturating_sub(1).max(covered))
-            .unwrap_or_default()
-            .iter()
-            .sum();
-        let coverable = match &read {
-            Some(lease) => lease.tokens + (tail as f64 * calibration) as u64,
-            None => ((prefix_estimate + tail) as f64 * calibration) as u64,
+            .filter_map(|k| book.leases.get(at(k)))
+            .chain(held_prefix)
+            .find(|lease| {
+                lease.model == model
+                    && lease.live_at(now)
+                    && !idle.iter().any(|gone| gone.name == lease.name)
+            });
+        let covered = read.map_or(0, |lease| lease.covers);
+        let tail: u64 = previous.get(covered..).unwrap_or_default().iter().sum();
+        let coverable = match read {
+            Some(lease) => lease.tokens.saturating_add(calibrated(tail)),
+            None => calibrated(prefix_estimate + tail),
         };
 
         // The conversation's line: its cache, or its first content when inline.
         let line_key = read
-            .as_ref()
             .filter(|lease| lease.covers > 0)
             .map_or_else(|| at(1.min(n)).to_owned(), |lease| lease.digest.clone());
-        let held_prefix = book.leases.get(at(0));
         let prefix_leased = held_prefix.is_some_and(|lease| lease.live_at(now));
         let prefix_proven = held_prefix
             .and_then(|lease| book.lives.get(&lease.name))
@@ -849,8 +841,8 @@ impl CacheBook {
 
         // A proven cache earns its replacement. Without one, a cache must look
         // likely to be read: this run of calls has to have shown enough reads.
-        let lineage = book.lineages.entry(at(0).to_owned()).or_default();
-        let in_run = |start: &u64| ttl_secs > now.saturating_sub(*start) + EXPIRY_MARGIN_SECS;
+        let in_run =
+            |start: &u64| ttl_secs.saturating_sub(EXPIRY_MARGIN_SECS) > now.saturating_sub(*start);
         if lineage.run_start.as_ref().is_some_and(in_run) {
             lineage.run_reads += 1;
         } else {
@@ -866,7 +858,7 @@ impl CacheBook {
             .saturating_mul(1 + u64::from(prefix_unread));
 
         let mut plan = Plan {
-            read: read.clone(),
+            read: None,
             create: None,
             retire: idle,
             extend: None,
@@ -878,20 +870,25 @@ impl CacheBook {
         // Past the ceiling, implicit caching serves: go inline until it fails.
         let implicit_serving = line.implicit.is_none_or(|ratio| ratio >= 0.5);
         if coverable >= p.implicit_ceiling && implicit_serving {
-            plan.read = None;
             return plan;
         }
+        plan.read = read.cloned();
 
         // Create only what lives to the line's next call, or every call would
         // create one. A gap past what the longest TTL spans is an idle spell,
-        // which must not stop a later cache.
+        // which must not stop a later cache. Nor is one asked for, or extended,
+        // whose expiry no clock can read.
         let next_call = longest_gap.min(MAX_TTL_SECS / 2);
-        let may_create = ttl_secs > next_call + EXPIRY_MARGIN_SECS
-            && !line.failed_at.is_some_and(|at| coverable < at + p.min_gain);
-        if read.is_none()
-            && shared
+        let expires = now.checked_add(ttl_secs).is_some();
+        let may_create = expires
+            && ttl_secs > next_call + EXPIRY_MARGIN_SECS
+            && !line
+                .failed_at
+                .is_some_and(|at| coverable < at.saturating_add(p.min_gain));
+        if plan.read.is_none()
+            && lineage.shared
             && !prefix_leased
-            && (prefix_estimate as f64 * calibration) as u64 >= p.min_tokens
+            && calibrated(prefix_estimate) >= p.min_tokens
             && may_create
             && (prefix_proven || lineage.run_reads >= owed)
         {
@@ -901,11 +898,10 @@ impl CacheBook {
                 digest: at(0).to_owned(),
                 ttl_secs,
                 estimate: prefix_estimate,
-                expected: (prefix_estimate as f64 * calibration) as u64,
-                replaces: None,
+                expected: calibrated(prefix_estimate),
             });
         } else if n >= 2 && roll_allowed && may_create {
-            let cached = read.as_ref().map_or(0, |lease| lease.tokens);
+            let cached = plan.read.as_ref().map_or(0, |lease| lease.tokens);
             let gain = coverable.saturating_sub(cached);
             let held_hours = now.saturating_sub(line.rolled_at).max(60) as f64 / 3600.0;
             let cost = coverable as f64 * (1.0 + p.storage_ratio_per_hour * held_hours);
@@ -914,25 +910,20 @@ impl CacheBook {
                     covers: n - 1,
                     digest: at(n - 1).to_owned(),
                     ttl_secs,
-                    estimate: prefix_estimate
-                        + content_estimates
-                            .get(..n - 1)
-                            .unwrap_or_default()
-                            .iter()
-                            .sum::<u64>(),
+                    estimate: prefix_estimate + previous.iter().take(covered).sum::<u64>() + tail,
                     expected: coverable,
-                    replaces: read.clone().filter(|lease| lease.covers > 0),
                 });
             }
         }
 
         // Extend a cache that would expire before its line's next call.
         if plan.create.is_none()
-            && let Some(lease) = &read
+            && expires
+            && let Some(lease) = &plan.read
             && longest_gap > 0
             && lease.expires_at.saturating_sub(now) < longest_gap.saturating_mul(3) / 2
         {
-            plan.extend = Some((lease.clone(), ttl_secs));
+            plan.extend = Some(ttl_secs);
         }
         plan
     }
@@ -973,7 +964,7 @@ impl CacheBook {
             digest: create.digest.clone(),
             covers: create.covers,
             tokens,
-            expires_at: now + create.ttl_secs,
+            expires_at: now.saturating_add(create.ttl_secs),
             model: model.to_owned(),
         };
         let mut book = self.book();
@@ -987,11 +978,9 @@ impl CacheBook {
                 lease.digest.clone(),
                 Line {
                     premium: 0.0,
-                    implicit: previous.implicit,
                     rolled_at: now,
-                    last_call: previous.last_call,
-                    longest_gap: previous.longest_gap,
                     failed_at: None,
+                    ..previous
                 },
             );
         }
@@ -1053,14 +1042,14 @@ impl CacheBook {
     /// cache; if not, the extend kept a retired cache alive.
     pub(crate) fn extended(&self, lease: &Lease, ttl_secs: u64) -> bool {
         let now = self.now();
-        let expires_at = now + ttl_secs;
-        let mut guard = self.book();
-        let book = &mut *guard;
-        let owned = book.owns(lease);
+        let expires_at = now.saturating_add(ttl_secs);
+        let book = &mut *self.book();
         let held = book.leases.get_mut(&lease.digest);
         let held = held.filter(|held| held.name == lease.name);
-        if let Some(owned) = held.or(book.displaced.get_mut(&lease.name)) {
-            owned.expires_at = expires_at;
+        let current = held.or_else(|| book.displaced.get_mut(&lease.name));
+        let owned = current.is_some();
+        if let Some(current) = current {
+            current.expires_at = expires_at;
         }
         if let Some(life) = book.lives.get_mut(&lease.name) {
             life.expires_at = expires_at;

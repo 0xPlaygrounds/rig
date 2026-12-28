@@ -24,7 +24,7 @@ impl HttpMiddleware for WireLogger {
         &'a self,
         _exchange: Exchange<'a>,
         headers: &'a mut HeaderMap,
-    ) -> WasmBoxedFuture<'a, rig::http_client::Result<()>> {
+    ) -> WasmBoxedFuture<'a, Result<(), rig::http_client::Error>> {
         Box::pin(async move {
             headers.insert(
                 "anthropic-beta",
@@ -39,7 +39,7 @@ impl HttpMiddleware for WireLogger {
         exchange: Exchange<'a>,
         _headers: &'a HeaderMap,
         body: bytes::Bytes,
-    ) -> WasmBoxedFuture<'a, rig::http_client::Result<bytes::Bytes>> {
+    ) -> WasmBoxedFuture<'a, Result<bytes::Bytes, rig::http_client::Error>> {
         Box::pin(async move {
             let Exchange { method, uri, .. } = exchange;
             println!("→ {method} {uri} ({} byte payload)", body.len());
@@ -52,7 +52,7 @@ impl HttpMiddleware for WireLogger {
         _exchange: Exchange<'a>,
         status: http::StatusCode,
         headers: &'a HeaderMap,
-    ) -> WasmBoxedFuture<'a, rig::http_client::Result<()>> {
+    ) -> WasmBoxedFuture<'a, Result<(), rig::http_client::Error>> {
         Box::pin(async move {
             // Runs before any of the (possibly streaming) body is consumed.
             let request_id = headers

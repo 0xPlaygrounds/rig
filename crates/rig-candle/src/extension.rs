@@ -1,4 +1,4 @@
-//! Candle's typed request options and reply extras: the sampler settings
+//! Candle's typed request options and reply keys: the sampler settings
 //! with no portable [`GenerationOptions`] form, over the model's
 //! [`GenerationConfig`](crate::GenerationConfig) defaults, and the local
 //! generation record each reply carries.
@@ -6,112 +6,88 @@
 //! [`GenerationOptions`]: rig_core::completion::GenerationOptions
 //!
 //! ```
-//! use rig_candle::extension::{CandleOptions};
+//! use rig_candle::extension as candle;
 //! use rig_core::completion::CompletionRequest;
 //!
-//! let options = CandleOptions::default().top_k(40).repeat_penalty(1.2);
-//! let request = CompletionRequest::new("hi").provider_option(options);
+//! let request = CompletionRequest::new("hi")
+//!     .opt(candle::TOP_K, 40)
+//!     .opt(candle::REPEAT_PENALTY, 1.2);
+//! # let _ = request;
 //! ```
 
-use rig_core::completion::{ExtensionOptions, ProviderExtension, ReplyExtras};
-use rig_core::message::Api;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use rig_core::completion::{OptionKey, OptionSchema, ProviderExtension, SHARED, Schema, Supports};
 
-use crate::FinishReason;
-
-/// The `candle` provider: its key, [`CandleOptions`] and [`CandleExtras`].
+/// The `candle` provider: its key, which its options and [`reply`] keys
+/// name.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CandleExt;
 
 impl ProviderExtension for CandleExt {
     const PROVIDER: &'static str = crate::types::PROVIDER_NAME;
-    type Options = CandleOptions;
-    type Extras = CandleExtras;
 }
 
-/// Candle's request options. A field left unset keeps the model's default.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CandleOptions {
-    /// The sampler settings every generation reads.
-    #[serde(rename = "*")]
-    pub shared: CandleShared,
+/// The sampler keys every generation reads. A key left unset keeps the
+/// model's default.
+#[derive(Clone, Copy, Debug)]
+pub struct CandleShared(());
+const KEYS: Schema<CandleShared> = Schema::new(CandleShared(()));
+
+impl Supports<CandleShared> for CandleExt {
+    const SECTION: &'static str = SHARED;
 }
 
-impl ExtensionOptions for CandleOptions {
-    type Ext = CandleExt;
+impl OptionSchema for CandleShared {
+    type Provider = CandleExt;
 }
 
-impl CandleOptions {
-    /// Sample from the `top_k` most likely tokens. It must be positive and
-    /// no larger than the vocabulary.
-    pub fn top_k(mut self, top_k: usize) -> Self {
-        self.shared.top_k = Some(top_k);
-        self
-    }
-
-    /// Penalize tokens repeated in the recent context; `1.0` disables it.
-    pub fn repeat_penalty(mut self, penalty: f32) -> Self {
-        self.shared.repeat_penalty = Some(penalty);
-        self
-    }
-
-    /// How many recent tokens the repeat penalty considers.
-    pub fn repeat_last_n(mut self, last_n: usize) -> Self {
-        self.shared.repeat_last_n = Some(last_n);
-        self
-    }
-}
-
-/// The sampler settings every generation reads.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct CandleShared {
-    /// `top_k`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub top_k: Option<usize>,
-    /// `repeat_penalty`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repeat_penalty: Option<f32>,
-    /// `repeat_last_n`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub repeat_last_n: Option<usize>,
-}
+/// `top_k`: sample from the `top_k` most likely tokens. It must be positive
+/// and no larger than the vocabulary.
+pub const TOP_K: OptionKey<Schema<CandleShared>, usize> = KEYS.option(&["top_k"]);
+/// `repeat_penalty`: penalize tokens repeated in the recent context; `1.0`
+/// disables it.
+pub const REPEAT_PENALTY: OptionKey<Schema<CandleShared>, f32> = KEYS.option(&["repeat_penalty"]);
+/// `repeat_last_n`: how many recent tokens the repeat penalty considers.
+pub const REPEAT_LAST_N: OptionKey<Schema<CandleShared>, usize> = KEYS.option(&["repeat_last_n"]);
 
 /// The local generation record of a reply, the fields of
-/// [`CandleCompletionResponse`](crate::CandleCompletionResponse). A field
-/// the record does not carry is `None`.
-#[non_exhaustive]
-#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
-#[serde(default)]
-pub struct CandleExtras {
-    /// The decoded text, without the prompt and the stop token.
-    pub text: Option<String>,
-    /// The prompt's token count.
-    pub prompt_tokens: Option<u64>,
-    /// The sampled tokens, an end token included.
-    pub generated_tokens: Option<u64>,
-    /// The output limit the request and the defaults chose.
-    pub requested_max_tokens: Option<u64>,
-    /// The output limit left by the model's context.
-    pub effective_max_tokens: Option<u64>,
-    /// Why generation ended.
-    pub finish_reason: Option<FinishReason>,
-    /// The prompt's prefill time, in milliseconds.
-    pub prefill_duration_ms: Option<u64>,
-    /// The time to the first sampled token, in milliseconds.
-    pub time_to_first_token_ms: Option<u64>,
-    /// The prefill and generation time, in milliseconds.
-    pub generation_duration_ms: Option<u64>,
-    /// The generated tokens per second.
-    pub tokens_per_second: Option<f64>,
-}
+/// [`CandleCompletionResponse`](crate::CandleCompletionResponse).
+pub mod reply {
+    use rig_core::completion::{ExtraKey, Schema};
 
-impl ReplyExtras for CandleExtras {
-    fn from_reply(_api: &Api, raw: &Value) -> Result<Self, serde_json::Error> {
-        Self::deserialize(raw)
-    }
+    use super::{CandleShared, KEYS};
+    use crate::FinishReason;
+
+    /// `text`: the decoded text, without the prompt and the stop token.
+    pub const TEXT: ExtraKey<Schema<CandleShared>, String> = KEYS.extra(&["text"]);
+    /// `prompt_tokens`: the prompt's token count.
+    pub const PROMPT_TOKENS: ExtraKey<Schema<CandleShared>, u64> = KEYS.extra(&["prompt_tokens"]);
+    /// `generated_tokens`: the sampled tokens, an end token included.
+    pub const GENERATED_TOKENS: ExtraKey<Schema<CandleShared>, u64> =
+        KEYS.extra(&["generated_tokens"]);
+    /// `requested_max_tokens`: the output limit the request and the
+    /// defaults chose.
+    pub const REQUESTED_MAX_TOKENS: ExtraKey<Schema<CandleShared>, u64> =
+        KEYS.extra(&["requested_max_tokens"]);
+    /// `effective_max_tokens`: the output limit left by the model's context.
+    pub const EFFECTIVE_MAX_TOKENS: ExtraKey<Schema<CandleShared>, u64> =
+        KEYS.extra(&["effective_max_tokens"]);
+    /// `finish_reason`: why generation ended.
+    pub const FINISH_REASON: ExtraKey<Schema<CandleShared>, FinishReason> =
+        KEYS.extra(&["finish_reason"]);
+    /// `prefill_duration_ms`: the prompt's prefill time, in milliseconds.
+    pub const PREFILL_DURATION_MS: ExtraKey<Schema<CandleShared>, u64> =
+        KEYS.extra(&["prefill_duration_ms"]);
+    /// `time_to_first_token_ms`: the time to the first sampled token, in
+    /// milliseconds.
+    pub const TIME_TO_FIRST_TOKEN_MS: ExtraKey<Schema<CandleShared>, u64> =
+        KEYS.extra(&["time_to_first_token_ms"]);
+    /// `generation_duration_ms`: the prefill and generation time, in
+    /// milliseconds.
+    pub const GENERATION_DURATION_MS: ExtraKey<Schema<CandleShared>, u64> =
+        KEYS.extra(&["generation_duration_ms"]);
+    /// `tokens_per_second`: the generated tokens per second.
+    pub const TOKENS_PER_SECOND: ExtraKey<Schema<CandleShared>, f64> =
+        KEYS.extra(&["tokens_per_second"]);
 }
 
 #[cfg(test)]

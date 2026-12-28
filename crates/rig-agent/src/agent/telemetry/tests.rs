@@ -3,14 +3,14 @@ use futures::TryStreamExt;
 use serde_json::{Value, json};
 
 use crate::agent::{
-    AgentBuilder, AgentHook, AgentRunner, CompletionCallAction, CompletionCallEvent,
-    DispatchAction, DispatchEvent, HookContext, RequestPatch,
+    AgentBuilder, AgentHook, CompletionCallEvent, DispatchAction, DispatchEvent, HookAction,
+    HookContext, RequestPatch, Running,
 };
 use crate::completion::{CompletionRequest, Usage};
 use crate::test_utils::{
-    CapturedSpan, MockAddTool, MockCompletionModel, MockStreamEvent, MockSubtractTool, MockTurn,
-    TraceCapture,
+    CapturedSpan, MockAddTool, MockStreamEvent, MockSubtractTool, MockTurn, TraceCapture,
 };
+use rig_core::Model;
 use rig_core::effect::EffectKind;
 use std::sync::Arc;
 
@@ -23,9 +23,9 @@ impl AgentHook for SelectAndRewriteTools {
         &self,
         ctx: &HookContext,
         _event: CompletionCallEvent<'_>,
-    ) -> CompletionCallAction {
+    ) -> HookAction<RequestPatch> {
         let tool = if ctx.turn() == 1 { "add" } else { "subtract" };
-        CompletionCallAction::patch(RequestPatch::new().active_tools([tool]))
+        HookAction::Apply(RequestPatch::new().active_tools([tool]))
     }
 
     async fn on_dispatch(&self, _ctx: &HookContext, event: DispatchEvent<'_>) -> DispatchAction {
@@ -57,12 +57,12 @@ async fn capture(
     let _default = tracing::subscriber::set_default(capture.subscriber());
     // Warm the driver under test so its callsites register with this subscriber.
     let warmup = if streaming {
-        MockCompletionModel::from_stream_turns([[
+        Model::from_stream_turns([[
             MockStreamEvent::text("warmup"),
             MockStreamEvent::final_response(Usage::default()),
         ]])
     } else {
-        MockCompletionModel::text("warmup")
+        Model::text("warmup")
     };
     drive(
         AgentBuilder::new(warmup).build().prompt("warmup"),
@@ -73,7 +73,7 @@ async fn capture(
     capture.clear();
 
     let model = if streaming {
-        MockCompletionModel::from_stream_turns([
+        Model::from_stream_turns([
             vec![
                 MockStreamEvent::tool_call("call-add", "add", json!({"x": 2, "y": 3})),
                 MockStreamEvent::final_response(Usage::default()),
@@ -84,7 +84,7 @@ async fn capture(
             ],
         ])
     } else {
-        MockCompletionModel::from_turns([
+        Model::from_turns([
             MockTurn::tool_call("call-add", "add", json!({"x": 2, "y": 3})),
             MockTurn::text("done"),
         ])
@@ -120,7 +120,7 @@ async fn capture(
     Ok((spans, requests))
 }
 
-async fn drive(runner: AgentRunner, streaming: bool) -> Result<()> {
+async fn drive(runner: AgentBuilder<Running>, streaming: bool) -> Result<()> {
     if streaming {
         let mut stream = runner.stream();
         while stream.try_next().await?.is_some() {}

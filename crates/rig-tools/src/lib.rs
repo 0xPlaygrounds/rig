@@ -23,10 +23,11 @@
 //! - [`workspace`]: the disk and the commands the tools act on,
 //!   [`overlay`]: one that keeps the tools' writes from the disk, to
 //!   preview them, and [`remote`]: another machine reached through a
-//!   transport such as `ssh`, and paths written `HOST:PATH` that reach it;
+//!   transport such as `ssh`, and paths written `HOST:PATH` that reach it; a
+//!   capped read's [`Contents`](workspace::Contents) says if it was cut and gives its text;
 //! - [`attach`]: the files a message names as `@path`, read to go with it;
 //! - [`clipboard`]: the system clipboard's text and images;
-//! - [`fs`]: an atomic file write and capped text reads on this machine;
+//! - [`fs`]: an atomic file write and JSON files on this machine;
 //! - [`show_lines`]: some lines of a text, the way `read` shows a file, and
 //!   [`excerpt`]: a line the way the tools cut one;
 //! - [`Spill`]: where output a tool cut is kept whole, and [`OutputLimit`]: how
@@ -42,6 +43,8 @@
 
 use std::ops::Range;
 
+use rig_core::completion::ToolAnnotations;
+use rig_core::tool::{ContextValue, KeptEnd, OutputCut, ToolContext, ToolExecutionError};
 use unicode_segmentation::UnicodeSegmentation as _;
 use unicode_width::UnicodeWidthStr as _;
 
@@ -76,6 +79,42 @@ pub use search::{
 pub use shell::{Shell, ShellArgs, ShellRun, split_status};
 pub use spill::Spill;
 pub use write::{Write, WriteArgs};
+
+fn reading() -> ToolAnnotations {
+    ToolAnnotations::default()
+        .with_read_only(true)
+        .with_open_world(false)
+}
+
+fn changing(idempotent: bool) -> ToolAnnotations {
+    ToolAnnotations::default()
+        .with_destructive(true)
+        .with_idempotent(idempotent)
+        .with_open_world(false)
+}
+
+/// The cut for a listing or read, counting only the lines from its offset.
+fn prefix_cut(kept_lines: usize, total_lines: usize) -> Option<OutputCut> {
+    (kept_lines < total_lines).then_some(OutputCut {
+        kept: KeptEnd::Start,
+        kept_lines,
+        total_lines,
+        spill: None,
+    })
+}
+
+fn publish<T>(
+    context: &mut ToolContext,
+    output: T,
+    fact: impl ContextValue,
+    cut: Option<OutputCut>,
+) -> Result<T, ToolExecutionError> {
+    context.insert_result(fact)?;
+    if let Some(cut) = cut {
+        context.insert_result(cut)?;
+    }
+    Ok(output)
+}
 
 /// Most lines a tool returns.
 pub const MAX_LINES: usize = 2000;
@@ -125,20 +164,18 @@ impl OutputLimit {
     /// before it were left out. When even the last line is longer than
     /// [`bytes`](Self::bytes), nothing is kept.
     pub fn tail<'t>(&self, text: &'t str) -> (&'t str, usize) {
-        let starts: Vec<usize> = std::iter::once(0)
-            .chain(text.match_indices('\n').map(|(at, _)| at + 1))
-            .filter(|start| *start < text.len())
-            .collect();
-        let first = starts.len().saturating_sub(self.lines);
-        let kept = starts
-            .iter()
-            .enumerate()
-            .skip(first)
-            .find(|(_, start)| text.len() - **start <= self.bytes);
-        match kept {
-            Some((dropped, start)) => (text.get(*start..).unwrap_or_default(), dropped),
-            None => ("", starts.len()),
+        let mut lines = text.split_inclusive('\n').rev().peekable();
+        let mut kept = 0;
+        for _ in 0..self.lines {
+            let Some(line) = lines.next_if(|line| kept + line.len() <= self.bytes) else {
+                break;
+            };
+            kept += line.len();
         }
+        (
+            text.get(text.len() - kept..).unwrap_or_default(),
+            lines.count(),
+        )
     }
 }
 
@@ -224,6 +261,17 @@ impl<'l> Excerpt<'l> {
     /// Whether the line was cut.
     pub fn is_cut(&self) -> bool {
         self.kept.len() < self.bytes
+    }
+
+    /// [`kept`](Self::kept), then ` […]` when the line was cut.
+    pub(crate) fn shown(&self) -> String {
+        let mark = if self.is_cut() { CUT_MARK } else { "" };
+        format!("{}{mark}", self.kept)
+    }
+
+    /// Byte length of [`shown`](Self::shown), without allocating.
+    pub(crate) fn shown_len(&self) -> usize {
+        self.kept.len() + if self.is_cut() { CUT_MARK.len() } else { 0 }
     }
 
     /// The span, when the line was cut and the cut left it out, all of it

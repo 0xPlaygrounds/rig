@@ -9,7 +9,6 @@
 //! instead, with the closest text to an `old_text` that was not found.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -22,9 +21,9 @@ use rig_core::tool::{
 use schemars::JsonSchema;
 use serde::Deserialize;
 
-use crate::fs::{diff, io_error};
-use crate::workspace::{Endings, Root, Workspace, text_error, text_of};
-use crate::{CUT_MARK, Seen, Source, blocking, excerpt, shell_path};
+use crate::fs::{common_prefix_len, common_suffix_len, diff};
+use crate::workspace::{Endings, Root, Workspace, line_range, text_error, text_of};
+use crate::{Seen, Source, excerpt, shell_path};
 
 /// Most matches an ambiguity error lists by line, and most changed places
 /// a reply lists.
@@ -33,6 +32,8 @@ const MAX_LISTED: usize = 8;
 /// characters of each.
 const MAX_CLOSEST: usize = 20;
 const MAX_CLOSEST_CHARS: usize = 300;
+/// Most guarded write rounds before reporting a concurrent-edit conflict.
+const MAX_WRITE_TRIES: usize = 4;
 
 /// Replaces text in a file. Publishes the file it changed
 /// ([`FilesChanged`]): its [resolved](Workspace) path, and the
@@ -108,16 +109,10 @@ impl Tool for Edit {
     type Error = ToolExecutionError;
 
     fn description(&self) -> String {
-        "Replace text in one file. Each entry of `edits` replaces `old_text` with `new_text`. \
-         Copy each `old_text` from the file as `read` showed it, with just enough lines around \
-         the change to match one place, or set `replace_all` to replace every exact match. \
-         Text with no exact match still matches line by line once trailing whitespace and \
-         typographic quotes, dashes and spaces are evened out, but only where exactly one place \
-         matches that way, and the result says so. Make all changes to one file in one call, \
-         one entry per change: the entries apply in order, each to the text the ones before it \
-         left, and all of them or none. Returns the lines that now hold the changed text, and \
-         those lines and a few around each as the file now holds them, so there is no need to \
-         read it again."
+        "Replace text in one file. Copy each `old_text` exactly from `read` with enough \
+         surrounding lines to match one place, or set `replace_all` to replace every exact \
+         match. Batch all edits to one file in one call; all apply or none. The result shows \
+         the changed lines with context, so do not re-read the file after."
             .to_owned()
     }
 
@@ -126,10 +121,7 @@ impl Tool for Edit {
     }
 
     fn annotations(&self) -> ToolAnnotations {
-        ToolAnnotations::default()
-            .with_destructive(true)
-            .with_idempotent(false)
-            .with_open_world(false)
+        crate::changing(false)
     }
 
     fn footprint(&self, args: &EditArgs) -> Touches {
@@ -141,12 +133,11 @@ impl Tool for Edit {
         context: &mut ToolContext,
         args: EditArgs,
     ) -> Result<String, ToolExecutionError> {
-        let path = self.root.place(&args.path)?;
-        let workspace = self.root.workspace.clone();
+        let (workspace, path) = self.root.plan(&args.path)?;
         let seen = self.seen.clone();
-        let (output, change) = blocking(move || edit(&*workspace, &seen, path, args)).await?;
-        context.insert_result(FilesChanged(vec![change]))?;
-        Ok(output)
+        let (output, change) =
+            crate::blocking(move || edit(&*workspace, &seen, path, args)).await?;
+        crate::publish(context, output, FilesChanged(vec![change]), None)
     }
 }
 
@@ -157,53 +148,59 @@ fn edit(
     args: EditArgs,
 ) -> Result<(String, FileChange), ToolExecutionError> {
     let path = resolved.to_string_lossy();
-    // From the text seen last, the edit is one write, made only while the
-    // file still holds that text; else it is made from what the file holds.
-    let mut held = None;
-    if let Some((hash, text)) = seen.text(&resolved)
-        && let Ok(applied) = apply_to(&path, &text, &args.edits, false)
-    {
+    // From the text seen last, the edit is one write; else it is made from
+    // what the file holds. Either is written only while the file still
+    // holds the text it was made from, and made again from what it holds
+    // instead.
+    let cached = seen.text(&resolved);
+    let mut held = cached
+        .as_ref()
+        .map(|(hash, text)| (hash.clone(), Cow::<str>::Borrowed(text)));
+    let fresh = |text: String| (content_hash(text.as_bytes()), Cow::Owned(text));
+    for _ in 0..MAX_WRITE_TRIES {
+        let read = held.is_none();
+        let (hash, raw) = match held.take() {
+            Some(version) => version,
+            None => fresh(workspace.read_text(&resolved)?),
+        };
+        let changed = seen.hash(&resolved).is_some_and(|seen| seen != hash);
+        let applied = match apply_to(&path, &raw, &args.edits, changed) {
+            Err(_) if !read => continue,
+            applied => applied?,
+        };
+        let failed = |error| {
+            seen.forget(&resolved);
+            text_error(&path, error)
+        };
         let now = workspace
-            .write_if(&resolved, applied.text.as_bytes(), &hash)
-            .map_err(|error| {
-                seen.forget(&resolved);
-                text_error(&path, error)
-            })?;
-        match now {
+            .write_if(&resolved, applied.text.as_bytes(), Some(&hash))
+            .map_err(failed)?;
+        match now.map(text_of).transpose().map_err(failed)? {
             None => return Ok(reply(seen, &resolved, &args, applied)),
-            Some(now) => held = Some(text_of(now).map_err(|error| text_error(&path, error))?),
+            Some(now) => held = Some(fresh(now)),
         }
     }
-    let raw = match held {
-        Some(raw) => raw,
-        None => workspace.read_text(&resolved)?,
-    };
-    let changed = seen
-        .hash(&resolved)
-        .is_some_and(|hash| hash != content_hash(raw.as_bytes()));
-    let applied = apply_to(&path, &raw, &args.edits, changed)?;
-    workspace
-        .write(&resolved, applied.text.as_bytes())
-        .map_err(|error| {
-            seen.forget(&resolved);
-            io_error(&path, error)
-        })?;
-    Ok(reply(seen, &resolved, &args, applied))
+    seen.forget(&resolved);
+    Err(ToolExecutionError::other(format!(
+        "{path} kept changing while editing; read it again and try once more"
+    )))
 }
 
 /// What an edit that wrote `applied` to `resolved` answers and publishes,
 /// noting the text it left as seen.
 fn reply(seen: &Seen, resolved: &Path, args: &EditArgs, applied: Applied) -> (String, FileChange) {
-    seen.saw_whole(resolved, &applied.text);
-    let places = places(&applied.change);
+    let after = applied.change.after.as_ref();
+    match after.and_then(|state| state.hash.clone()) {
+        Some(hash) => seen.remember(resolved, hash, &applied.text),
+        None => seen.saw_whole(resolved, &applied.text),
+    }
+    let (places, changed) = summarize(&applied.change);
     let at = changed_at(&places, &applied.change, applied.replaced, args.edits.len());
     let mut out = format!("Edited {}: {at}.", args.path);
-    for note in applied.notes {
+    for note in &applied.notes {
         let _ = write!(out, "\nNote: {note}");
     }
-    let path = shell_path(&resolved.to_string_lossy());
-    let changed = changed_spans(&applied.change);
-    out.push_str(&around(&applied.text, &places, &changed, path.as_deref()));
+    around(&mut out, &applied, &places, &changed);
     (out, applied.change)
 }
 
@@ -214,21 +211,29 @@ const CONTEXT: usize = 3;
 const MAX_AROUND: usize = 60;
 const MAX_PLACE: usize = 30;
 
-/// The lines of `text`, the file after an edit, at and around each of
+/// Append the lines of the edited file at and around each of
 /// `places`, as they are now: each run of them under a `[lines A-B]` line,
 /// so the reply shows the result without a new read. A long line is cut;
 /// one cut before the text the edit `changed` in it says where that text
-/// is, with a command that shows it in the file at `path` (quoted for
-/// `sh`), when given.
+/// is, with a command to show it when the shell can reach the file.
 fn around(
-    text: &str,
+    out: &mut String,
+    applied: &Applied,
     places: &[Place],
-    changed: &BTreeMap<usize, Range<usize>>,
-    path: Option<&str>,
-) -> String {
-    let bom = text.strip_prefix('\u{feff}');
-    let text = bom.unwrap_or(text);
-    let lines: Vec<&str> = text.lines().collect();
+    changed: &[(usize, Range<usize>)],
+) {
+    let bom = applied.text.strip_prefix('\u{feff}');
+    let text = bom.unwrap_or(&applied.text);
+    if text.is_empty() {
+        return;
+    }
+    let path = shell_path(&applied.change.path);
+    let total = applied
+        .change
+        .after
+        .as_ref()
+        .and_then(|state| state.lines)
+        .unwrap_or_else(|| text.lines().count());
     let mut runs: Vec<(usize, usize)> = Vec::new();
     for place in places {
         let (first, last) = match *place {
@@ -236,15 +241,17 @@ fn around(
             Place::Removed(at) => (at, at.saturating_sub(1)),
         };
         let first = first.saturating_sub(CONTEXT).max(1);
-        let last = (last + CONTEXT).min(lines.len());
+        let last = (last + CONTEXT).min(total);
         match runs.last_mut() {
             Some((_, end)) if first <= *end + 1 => *end = (*end).max(last),
             _ if first <= last => runs.push((first, last)),
             _ => {}
         }
     }
-    let mut out = String::new();
     let mut shown = 0;
+    let mut lines = text.lines();
+    let mut next = 1;
+    let mut spans = changed.iter().peekable();
     for (index, &(first, last)) in runs.iter().enumerate() {
         if shown >= MAX_AROUND {
             let _ = write!(
@@ -257,26 +264,32 @@ fn around(
         let _ = write!(out, "\n[lines {first}-{last}]");
         let count = last - first + 1;
         let half = MAX_PLACE / 2;
-        for (number, line) in (first..=last).zip(lines.iter().skip(first - 1)) {
+        let run = lines.by_ref().skip(first - next).take(count);
+        next = last + 1;
+        for (number, line) in (first..=last).zip(run) {
             if count > MAX_PLACE && number == first + half {
                 let _ = write!(out, "\n[… {} lines]", count - 2 * half);
             }
             if count > MAX_PLACE && number >= first + half && number <= last - half {
                 continue;
             }
-            let before = match number == 1 && bom.is_some() {
-                true => '\u{feff}'.len_utf8(),
-                false => 0,
+            let before = if number == 1 {
+                applied.text.len() - text.len()
+            } else {
+                0
             };
-            let cut = excerpt(line, changed.get(&number).cloned(), MAX_CLOSEST_CHARS).after(before);
-            let source = path.map(|path| Source { path, line: number });
+            while spans.next_if(|(at, _)| *at < number).is_some() {}
+            let span = spans
+                .next_if(|(at, _)| *at == number)
+                .map(|(_, span)| span.clone());
+            let cut = excerpt(line, span, MAX_CLOSEST_CHARS).after(before);
+            let source = path.as_deref().map(|path| Source { path, line: number });
             out.push('\n');
             out.push_str(cut.kept());
             out.push_str(&cut.mark("the change", source));
             shown += 1;
         }
     }
-    out
 }
 
 /// Where `change` left the changed text, its `places`, as an `edit` reply
@@ -328,39 +341,6 @@ enum Place {
     Removed(usize),
 }
 
-/// The changed bytes of each line `change` added, by its number in the
-/// file after it: what differs from the removed line it is paired with in
-/// order, or all of it when it is paired with none.
-fn changed_spans(change: &FileChange) -> BTreeMap<usize, Range<usize>> {
-    let mut spans = BTreeMap::new();
-    for hunk in &change.hunks {
-        let kept = |line: &HunkLine| matches!(line, HunkLine::Same(_));
-        let mut at = hunk.new.start;
-        for run in hunk.lines.chunk_by(|a, b| kept(a) == kept(b)) {
-            let removed: Vec<&str> = run
-                .iter()
-                .filter(|line| matches!(line, HunkLine::Removed(_)))
-                .map(text)
-                .collect();
-            let added = run
-                .iter()
-                .filter(|line| !matches!(line, HunkLine::Removed(_)));
-            for (index, line) in added.enumerate() {
-                if !kept(line) {
-                    let new = text(line);
-                    let span = match removed.get(index) {
-                        Some(old) => differs(old, new),
-                        None => 0..new.len(),
-                    };
-                    spans.insert(at, span);
-                }
-                at += 1;
-            }
-        }
-    }
-    spans
-}
-
 /// `line`'s text without its line end.
 fn text(line: &HunkLine) -> &str {
     line.text().trim_end_matches(['\n', '\r'])
@@ -369,27 +349,27 @@ fn text(line: &HunkLine) -> &str {
 /// The bytes of `new` that differ from `old`: after what both start with
 /// and before what both then end with.
 fn differs(old: &str, new: &str) -> Range<usize> {
-    let start: usize = old
-        .chars()
-        .zip(new.chars())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
-    let (old, rest) = (old.get(start..), new.get(start..));
-    let end: usize = old
-        .unwrap_or_default()
-        .chars()
-        .rev()
-        .zip(rest.unwrap_or_default().chars().rev())
-        .take_while(|(a, b)| a == b)
-        .map(|(a, _)| a.len_utf8())
-        .sum();
-    start..new.len() - end
+    let (start, end) = common_ends(new, old);
+    start.len()..new.len() - end.len()
 }
 
-/// Each run of changed lines in `change`'s hunks, in order.
-fn places(change: &FileChange) -> Vec<Place> {
-    let mut places = Vec::new();
+/// What `one` starts with as `other` does, and what the rest of it ends
+/// with as the rest of `other` does.
+fn common_ends<'a>(one: &'a str, other: &str) -> (&'a str, &'a str) {
+    let prefix = common_prefix_len(one.as_bytes(), other.as_bytes());
+    let (head, rest) = one.split_at(one.floor_char_boundary(prefix));
+    let (_, other) = other.split_at(head.len());
+    let suffix = common_suffix_len(rest.as_bytes(), other.as_bytes());
+    let start = rest.ceil_char_boundary(rest.len() - suffix);
+    (head, rest.split_at(start).1)
+}
+
+/// Each run of changed lines in `change`'s hunks, in order, and the
+/// changed bytes of each line it added, by its number in the file after
+/// it: what differs from the removed line it is paired with in order, or
+/// all of it when it is paired with none.
+fn summarize(change: &FileChange) -> (Vec<Place>, Vec<(usize, Range<usize>)>) {
+    let (mut places, mut spans) = (Vec::new(), Vec::with_capacity(change.added));
     for hunk in &change.hunks {
         let kept = |line: &HunkLine| matches!(line, HunkLine::Same(_));
         let mut runs = hunk.lines.chunk_by(|a, b| kept(a) == kept(b)).peekable();
@@ -400,18 +380,28 @@ fn places(change: &FileChange) -> Vec<Place> {
                 at += run.len();
                 continue;
             }
-            let added = run.iter().filter(|line| line.sign() == '+').count();
-            places.push(match added {
+            let mut removed = run
+                .iter()
+                .filter(|line| matches!(line, HunkLine::Removed(_)));
+            let first = at;
+            for line in run.iter().filter(|line| matches!(line, HunkLine::Added(_))) {
+                let new = text(line);
+                let span = removed
+                    .next()
+                    .map_or(0..new.len(), |old| differs(text(old), new));
+                spans.push((at, span));
+                at += 1;
+            }
+            places.push(match at - first {
                 // Hunks keep the lines after a change, so a run that ends
                 // its hunk ends the file: lines removed there are at its last.
                 0 if runs.peek().is_none() => Place::Removed(at.saturating_sub(1).max(1)),
                 0 => Place::Removed(at),
-                added => Place::Lines(at, at + added - 1),
+                _ => Place::Lines(first, at - 1),
             });
-            at += added;
         }
     }
-    places
+    (places, spans)
 }
 
 /// What [`apply`] makes of a file's text.
@@ -469,12 +459,17 @@ fn apply_to(
         )));
     }
     let whole = text;
-    let file = Decoded::new(text);
-    let text: &str = &file.text;
+    let body = whole.strip_prefix('\u{feff}');
+    let raw = body.unwrap_or(whole);
+    // Leave mixed endings untouched, even in the text used for matching.
+    let crlf = Endings::of(raw) == Endings::Crlf;
+    let normalized = if crlf { lf(raw) } else { Cow::Borrowed(raw) };
+    let text = normalized.as_ref();
     let count = edits.len();
     let many = count > 1;
-    // The text as the edits applied so far left it.
-    let mut edited = text.to_owned();
+    // The text as the edits applied so far left it; borrowed until the first
+    // replacement avoids a full-file copy on single-edit calls.
+    let mut edited: Cow<'_, str> = Cow::Borrowed(text);
     let mut applied: Vec<usize> = Vec::new();
     let mut replaced = 0;
     let mut notes = Vec::new();
@@ -524,18 +519,20 @@ fn apply_to(
                         String::new()
                     };
                     closest.push(format!(
-                        "The closest text to the `old_text` {whose}is {}:\n{}",
-                        near.lines, near.text
+                        "The closest text to the `old_text` {whose}is {near}"
                     ));
                 }
             }
-            Err(miss) => failed.push(format!("{label}{}", miss.explain())),
+            Err(Miss::Ambiguous(why)) => failed.push(format!("{label}{why}")),
             Ok(found) => {
-                if let Some(note) = found.note {
-                    notes.push(format!("{label}{note}"));
+                if found.loose {
+                    notes.push(format!(
+                        "{label}`old_text` matched only after evening out trailing whitespace and quote, dash or \
+                         space characters; copy text exactly next time"
+                    ));
                 }
-                replaced += found.spans.len();
-                edited = splice(&edited, &found.spans, &new);
+                replaced += found.starts.len();
+                edited = Cow::Owned(found.splice(&edited, &new));
                 applied.push(index);
             }
         }
@@ -547,16 +544,24 @@ fn apply_to(
         }
         return Err(ToolExecutionError::invalid_args(why));
     }
+    let edited = edited.into_owned();
     if edited == text {
-        return Err(refused(
-            path,
-            "the edits leave the file as it was; check `new_text`".to_owned(),
-        ));
+        return Err(ToolExecutionError::invalid_args(format!(
+            "the edits leave the file as it was; check `new_text`. `{path}` was not changed; \
+             fix the call and send all of its edits again."
+        )));
     }
     let change = diff(path, Some(text), Some(&edited))
-        .with_before_text(text)
+        .with_before_text(normalized.into_owned())
         .with_before(FileState::of(whole.as_bytes()));
-    let encoded = file.encode(edited);
+    let mut encoded = if crlf {
+        edited.replace('\n', "\r\n")
+    } else {
+        edited
+    };
+    if body.is_some() {
+        encoded.insert(0, '\u{feff}');
+    }
     Ok(Applied {
         change: change.with_after(FileState::of(encoded.as_bytes())),
         text: encoded,
@@ -565,17 +570,21 @@ fn apply_to(
     })
 }
 
-/// `text` with each of `spans`, in order and apart, replaced by `new`.
-fn splice(text: &str, spans: &[Range<usize>], new: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    for span in spans {
-        out.push_str(text.get(at..span.start).unwrap_or_default());
-        out.push_str(new);
-        at = span.end;
+impl Found {
+    /// All matches are disjoint and the same length. A loose match stands alone.
+    fn splice(self, text: &str, new: &str) -> String {
+        let count = self.starts.len();
+        let kept = text.len() - count * self.bytes;
+        let mut out = String::with_capacity(kept.saturating_add(count.saturating_mul(new.len())));
+        let mut at = 0;
+        for start in self.starts {
+            out.push_str(text.get(at..start).unwrap_or_default());
+            out.push_str(new);
+            at = start + self.bytes;
+        }
+        out.push_str(text.split_at(at).1);
+        out
     }
-    out.push_str(text.get(at..).unwrap_or_default());
-    out
 }
 
 /// Which of the edits `applied` before it, made in order to `text`, took
@@ -588,14 +597,13 @@ fn changed_by(
     old: &str,
     replacement: &Replacement,
 ) -> Option<usize> {
-    let mut before = text.to_owned();
+    applied.first()?;
+    locate(text, old, replacement.replace_all).ok()?;
+    let mut before = Cow::Borrowed(text);
     for &index in applied {
-        if locate(&before, old, replacement.replace_all).is_err() {
-            return None;
-        }
         let earlier = edits.get(index)?;
         let found = locate(&before, &lf(&earlier.old_text), earlier.replace_all).ok()?;
-        before = splice(&before, &found.spans, &lf(&earlier.new_text));
+        before = Cow::Owned(found.splice(&before, &lf(&earlier.new_text)));
         if locate(&before, old, replacement.replace_all).is_err() {
             return Some(index);
         }
@@ -603,56 +611,13 @@ fn changed_by(
     None
 }
 
-/// The file's text with LF line endings and no byte-order mark, and how to
-/// put both back.
-struct Decoded<'a> {
-    text: Cow<'a, str>,
-    bom: bool,
-    crlf: bool,
-}
-
-impl<'a> Decoded<'a> {
-    fn new(raw: &'a str) -> Self {
-        let (bom, body) = match raw.strip_prefix('\u{feff}') {
-            Some(body) => (true, body),
-            None => (false, raw),
-        };
-        // Only a file whose every line ends in CRLF is converted; a mixed
-        // one is edited as it is, and loose matching ignores its `\r`s.
-        let crlf = Endings::of(body) == Endings::Crlf;
-        let text = if crlf {
-            Cow::Owned(body.replace("\r\n", "\n"))
-        } else {
-            Cow::Borrowed(body)
-        };
-        Self { text, bom, crlf }
-    }
-
-    /// `text` with the file's line endings and byte-order mark.
-    fn encode(&self, text: String) -> String {
-        let body = if self.crlf {
-            text.replace('\n', "\r\n")
-        } else {
-            text
-        };
-        if self.bom {
-            format!("\u{feff}{body}")
-        } else {
-            body
-        }
-    }
-}
-
 /// `text` with CRLF line endings made LF, as the file is matched.
-fn lf(text: &str) -> String {
-    text.replace("\r\n", "\n")
-}
-
-/// A model-visible refusal: nothing was written to `path`.
-fn refused(path: &str, why: String) -> ToolExecutionError {
-    ToolExecutionError::invalid_args(format!(
-        "{why}. `{path}` was not changed; fix the call and send all of its edits again."
-    ))
+fn lf(text: &str) -> Cow<'_, str> {
+    if memchr::memchr(b'\r', text.as_bytes()).is_none() {
+        Cow::Borrowed(text)
+    } else {
+        Cow::Owned(text.replace("\r\n", "\n"))
+    }
 }
 
 /// The refusal for edits of `path` that failed: each one's reason, and, in
@@ -676,65 +641,54 @@ fn batch_failure(path: &str, count: usize, failed: &[String]) -> String {
     )
 }
 
-/// The 1-based line holding byte `at` of `text`.
-fn line_of(text: &str, at: usize) -> usize {
-    text.get(..at)
-        .map_or(0, |before| before.matches('\n').count())
-        + 1
-}
-
-/// Where an edit's `old_text` matched.
+/// Byte offsets and common length of an edit's matches.
 struct Found {
-    spans: Vec<Range<usize>>,
-    /// How the match was loose, if it was.
-    note: Option<String>,
+    starts: Vec<usize>,
+    bytes: usize,
+    loose: bool,
 }
 
 /// Why an edit's `old_text` did not match once.
 enum Miss {
     /// It matches nowhere.
     NotFound,
-    /// It matches at these 1-based lines, `loose` when only after evening
-    /// out whitespace or punctuation.
-    Ambiguous { lines: Vec<usize>, loose: bool },
+    /// More than one match, with the first line numbers.
+    Ambiguous(String),
 }
 
-impl Miss {
-    /// What went wrong and what to send instead.
-    fn explain(&self) -> String {
-        match self {
-            Miss::Ambiguous { lines, loose } => {
-                let listed: Vec<String> = lines
-                    .iter()
-                    .take(MAX_LISTED)
-                    .map(ToString::to_string)
-                    .collect();
-                let more = lines.len().saturating_sub(MAX_LISTED);
-                let more = if more > 0 {
-                    format!(" and {more} more")
-                } else {
-                    String::new()
-                };
-                // `replace_all` takes exact matches only.
-                let all = match loose {
-                    true => "",
-                    false => ", or set `replace_all` to change every one",
-                };
-                format!(
-                    "`old_text` {}matches {} places, starting at lines {}{more}; add the lines \
-                     around the one to change so it matches once{all}",
-                    if *loose {
-                        "does not match exactly, and loosely "
-                    } else {
-                        ""
-                    },
-                    lines.len(),
-                    listed.join(", ")
-                )
-            }
-            Miss::NotFound => not_found("the file", false, false),
-        }
-    }
+/// One exact byte offset in `file`, or one loose line number without it.
+/// Count all matches but locate only the ones the model will see.
+fn unique(mut matches: impl Iterator<Item = usize>, file: Option<&str>) -> Result<usize, Miss> {
+    let first = matches.next().ok_or(Miss::NotFound)?;
+    let Some(second) = matches.next() else {
+        return Ok(first);
+    };
+    let mut all = [first, second].into_iter().chain(matches);
+    let listed: Vec<_> = all
+        .by_ref()
+        .take(MAX_LISTED)
+        .map(|at| {
+            let line = file.map_or(at, |text| {
+                memchr::memchr_iter(b'\n', text.as_bytes().split_at(at).0).count() + 1
+            });
+            line.to_string()
+        })
+        .collect();
+    let count = listed.len() + all.count();
+    let more = match count.saturating_sub(MAX_LISTED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    // `replace_all` takes exact matches only.
+    let (how, all) = match file.is_none() {
+        true => ("does not match exactly, and loosely ", ""),
+        false => ("", ", or set `replace_all` to change every one"),
+    };
+    Err(Miss::Ambiguous(format!(
+        "`old_text` {how}matches {count} places, starting at lines {}{more}; add the lines around the \
+         one to change so it matches once{all}",
+        listed.join(", ")
+    )))
 }
 
 /// Why an `old_text` matched nowhere in `path`, which `changed` since it
@@ -754,38 +708,26 @@ fn not_found(path: &str, changed: bool, near: bool) -> String {
     }
 }
 
-/// The place in a text closest to an `old_text` that matched nowhere.
-struct Near {
-    /// Its lines, as `line 3` or `lines 3-5`.
-    lines: String,
-    /// Its text, as the file holds it, with long lines cut.
-    text: String,
+/// One comparison key per line. Keep the original text for excerpts and byte offsets.
+fn keys(text: &str) -> Vec<String> {
+    text.split_terminator('\n').map(loose_key).collect()
 }
 
 /// The run of `text`'s lines most like `old`'s, as many as `old` has: each
 /// line compared by how much of its start and end match once evened out as
 /// a loose match is. `None` when no run is even half alike.
-fn nearest(text: &str, old: &str) -> Option<Near> {
-    let file = Lines::new(text);
-    let count = file.spans.len();
-    let wanted: Vec<String> = old
-        .strip_suffix('\n')
-        .unwrap_or(old)
-        .split('\n')
-        .map(loose_key)
-        .collect();
-    let size = wanted.len().min(count).max(1);
-    let keys: Vec<String> = (0..count)
-        .map(|index| loose_key(file.line(index)))
-        .collect();
+fn nearest(text: &str, old: &str) -> Option<String> {
+    let file = keys(text);
+    let wanted = keys(old);
+    let size = wanted.len().min(file.len()).max(1);
     // Only the first lines of a long `old_text` are compared, so a large
     // file is searched quickly.
     let compared = size.min(MAX_CLOSEST);
     let mut best: Option<(f64, usize)> = None;
-    for start in 0..=count.saturating_sub(size) {
+    for (start, window) in file.windows(size).enumerate() {
         let score: f64 = wanted
             .iter()
-            .zip(keys.iter().skip(start))
+            .zip(window)
             .take(compared)
             .map(|(want, have)| alike(want, have))
             .sum::<f64>()
@@ -798,91 +740,79 @@ fn nearest(text: &str, old: &str) -> Option<Near> {
     if score < 0.5 {
         return None;
     }
-    let shown: Vec<String> = (start..start + size)
-        .take(MAX_CLOSEST)
-        .map(|index| {
-            let cut = excerpt(file.line(index), None, MAX_CLOSEST_CHARS);
-            match cut.is_cut() {
-                true => format!("{}{CUT_MARK}", cut.kept()),
-                false => cut.kept().to_owned(),
-            }
-        })
-        .collect();
-    let mut text = shown.join("\n");
-    if size > MAX_CLOSEST {
-        let _ = write!(text, "\n[… {} more lines]", size - MAX_CLOSEST);
-    }
-    let lines = match size {
-        1 => format!("line {}", start + 1),
-        _ => format!("lines {}-{}", start + 1, start + size),
+    let mut near = match size {
+        1 => format!("line {}:", start + 1),
+        _ => format!("lines {}-{}:", start + 1, start + size),
     };
-    Some(Near { lines, text })
+    for line in text.split_terminator('\n').skip(start).take(compared) {
+        near.push('\n');
+        near.push_str(&excerpt(line, None, MAX_CLOSEST_CHARS).shown());
+    }
+    if size > compared {
+        let _ = write!(near, "\n[… {} more lines]", size - compared);
+    }
+    Some(near)
 }
 
 /// How alike two lines are, from 0 to 1: the characters their starts and
 /// ends share, over the longer one's.
 fn alike(one: &str, other: &str) -> f64 {
-    let (one, other): (Vec<char>, Vec<char>) = (one.chars().collect(), other.chars().collect());
-    let longest = one.len().max(other.len());
+    let (ones, others) = (one.chars().count(), other.chars().count());
+    let longest = ones.max(others);
     if longest == 0 {
         return 1.0;
     }
-    let start = one.iter().zip(&other).take_while(|(a, b)| a == b).count();
-    let end = one
-        .iter()
-        .rev()
-        .zip(other.iter().rev())
-        .take(one.len().min(other.len()) - start)
-        .take_while(|(a, b)| a == b)
-        .count();
-    (start + end) as f64 / longest as f64
+    let (start, end) = common_ends(one, other);
+    (start.chars().count() + end.chars().count()) as f64 / longest as f64
 }
 
 /// Finds `old` in `text`: exactly, else line by line with trailing
 /// whitespace and typographic punctuation evened out. A loose match must be
 /// the only one; `replace_all` takes exact matches only.
 fn locate(text: &str, old: &str, replace_all: bool) -> Result<Found, Miss> {
-    let exact: Vec<Range<usize>> = text
-        .match_indices(old)
-        .map(|(start, matched)| start..start + matched.len())
-        .collect();
-    match exact.len() {
-        0 => {}
-        count if count == 1 || replace_all => {
-            return Ok(Found {
-                spans: exact,
-                note: None,
+    let find = memchr::memmem::Finder::new(old);
+    if find.find(text.as_bytes()).is_some() {
+        let starts = if replace_all {
+            find.find_iter(text.as_bytes()).collect()
+        } else {
+            // Places may overlap, such as `}\n}` in `}\n}\n}`.
+            let mut from = 0;
+            let places = std::iter::from_fn(|| {
+                let at = from + find.find(text.as_bytes().get(from..)?)?;
+                from = at + 1;
+                Some(at)
             });
-        }
-        _ => {
-            return Err(Miss::Ambiguous {
-                lines: exact.iter().map(|span| line_of(text, span.start)).collect(),
-                loose: false,
-            });
-        }
+            vec![unique(places, Some(text))?]
+        };
+        return Ok(Found {
+            starts,
+            bytes: old.len(),
+            loose: false,
+        });
     }
     if replace_all {
         return Err(Miss::NotFound);
     }
-    let lines = Lines::new(text);
-    let wanted: Vec<&str> = old.strip_suffix('\n').unwrap_or(old).split('\n').collect();
-    let start = match lines.windows(&wanted).as_slice() {
-        [] => return Err(Miss::NotFound),
-        [start] => *start,
-        starts => {
-            return Err(Miss::Ambiguous {
-                lines: starts.iter().map(|start| start + 1).collect(),
-                loose: true,
-            });
-        }
-    };
+    let wanted = keys(old);
+    if wanted.iter().all(String::is_empty) {
+        return Err(Miss::NotFound);
+    }
+    let file = keys(text);
+    let lines = file
+        .windows(wanted.len())
+        .enumerate()
+        .filter(|(_, window)| *window == wanted.as_slice())
+        .map(|(start, _)| start + 1);
+    let first = unique(lines, None)?;
+    // Resolve only the winning window. Keep its final LF unless the edit includes it.
+    let mut span = line_range(text, first, wanted.len());
+    if !old.ends_with('\n') && text.split_at(span.end).0.ends_with('\n') {
+        span.end -= 1;
+    }
     Ok(Found {
-        spans: vec![lines.span(start, wanted.len(), old.ends_with('\n'))],
-        note: Some(
-            "`old_text` matched only after evening out trailing whitespace and quote, dash or \
-             space characters; copy text exactly next time"
-                .to_owned(),
-        ),
+        starts: vec![span.start],
+        bytes: span.len(),
+        loose: true,
     })
 }
 
@@ -900,67 +830,6 @@ fn plain(c: char) -> char {
         '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
         '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
         c => c,
-    }
-}
-
-/// The lines of a text, with where each starts and ends.
-struct Lines<'a> {
-    text: &'a str,
-    /// For each line, its byte range without and with its `\n`.
-    spans: Vec<(Range<usize>, usize)>,
-}
-
-impl<'a> Lines<'a> {
-    fn new(text: &'a str) -> Self {
-        let mut spans = Vec::new();
-        let mut start = 0;
-        for line in text.split_inclusive('\n') {
-            let end = start + line.len();
-            let content = end - usize::from(line.ends_with('\n'));
-            spans.push((start..content, end));
-            start = end;
-        }
-        Self { text, spans }
-    }
-
-    fn line(&self, index: usize) -> &'a str {
-        self.spans
-            .get(index)
-            .and_then(|(content, _)| self.text.get(content.clone()))
-            .unwrap_or_default()
-    }
-
-    /// The 0-based first lines of each run of lines that loosely equals
-    /// `wanted`.
-    fn windows(&self, wanted: &[&str]) -> Vec<usize> {
-        let keys: Vec<String> = (0..self.spans.len())
-            .map(|index| loose_key(self.line(index)))
-            .collect();
-        let wanted: Vec<String> = wanted.iter().map(|line| loose_key(line)).collect();
-        if wanted.iter().all(String::is_empty) {
-            return Vec::new();
-        }
-        keys.windows(wanted.len().max(1))
-            .enumerate()
-            .filter(|(_, window)| *window == wanted.as_slice())
-            .map(|(start, _)| start)
-            .collect()
-    }
-
-    /// The bytes of `count` lines from `start`, with the last line's `\n`
-    /// when `whole_lines`.
-    fn span(&self, start: usize, count: usize, whole_lines: bool) -> Range<usize> {
-        let first = self
-            .spans
-            .get(start)
-            .map_or(self.text.len(), |(content, _)| content.start);
-        let last = self.spans.get(start + count - 1);
-        let end = match last {
-            Some((_, with_newline)) if whole_lines => *with_newline,
-            Some((content, _)) => content.end,
-            None => self.text.len(),
-        };
-        first..end
     }
 }
 

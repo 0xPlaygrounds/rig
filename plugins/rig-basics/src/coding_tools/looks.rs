@@ -5,55 +5,38 @@
 //! the whole change it published ([`FilesChanged`]) as a diff; and `shell`
 //! the command, as bash, and its output.
 
-use rig_harness::prelude::*;
 use rig_harness::rig_core::tool::{FilesChanged, FilesRead, LinesShown};
-use rig_tools::{Edit, Read, Shell, Write};
 use rig_tui::highlight::{Code, Language, code_rows};
 use rig_tui::ratatui::style::{Style, Stylize};
 use rig_tui::ratatui::text::{Line, Span};
-use rig_tui::{LookLine, OUTPUT_INDENT, RenderBatch, ToolCallView, text_rows};
+use rig_tui::{LookLine, OUTPUT_INDENT, ToolRender, text_rows};
 
-/// Draws the calls of `tool` with `look`.
-fn draw(batch: &mut RenderBatch, tool: &str, look: fn(&ToolCallView<'_>) -> Vec<LookLine>) {
-    for (call, output) in batch.tools_mut(tool) {
-        output.lines = look(&call.view());
-    }
-}
-
-pub(super) fn draw_read(mut batch: ResMut<RenderBatch>) {
-    draw(&mut batch, Read::NAME, read);
-}
-
-pub(super) fn draw_edit(mut batch: ResMut<RenderBatch>) {
-    draw(&mut batch, Edit::NAME, edit);
-}
-
-pub(super) fn draw_write(mut batch: ResMut<RenderBatch>) {
-    draw(&mut batch, Write::NAME, write);
-}
-
-pub(super) fn draw_shell(mut batch: ResMut<RenderBatch>) {
-    draw(&mut batch, Shell::NAME, shell);
-}
-
-pub(super) fn read(view: &ToolCallView<'_>) -> Vec<LookLine> {
-    let path = view.argument("path").unwrap_or_default().to_owned();
-    let number = |key: &str| usize::try_from(view.call.function.arguments.get(key)?.as_u64()?).ok();
-    let range = match (number("offset"), number("limit")) {
-        (Some(offset), Some(limit)) => format!("lines {offset}..{}", offset.saturating_add(limit)),
-        (Some(offset), None) => format!("from line {offset}"),
-        (None, Some(limit)) => format!("first {}", lines(limit)),
-        (None, None) => String::new(),
+pub(super) fn read(view: &ToolRender) -> Vec<LookLine> {
+    let path = view.argument("path").unwrap_or_default();
+    let shown = view.facts.as_ref().and_then(|facts| {
+        let FilesRead(files) = facts.get().ok().flatten()?;
+        files.first()?.lines
+    });
+    let requested = || {
+        let number =
+            |key: &str| usize::try_from(view.call.function.arguments.get(key)?.as_u64()?).ok();
+        match (number("offset"), number("limit")) {
+            (Some(offset), Some(limit)) => {
+                format!("lines {offset}..{}", offset.saturating_add(limit))
+            }
+            (Some(offset), None) => format!("from line {offset}"),
+            (None, Some(limit)) => format!("first {}", lines(limit)),
+            (None, None) => String::new(),
+        }
     };
-    let shown = view
-        .facts
-        .and_then(|facts| facts.get::<FilesRead>().ok().flatten());
-    let shown = shown.and_then(|read| read.0.first().and_then(|file| file.lines));
-    let detail = shown.map_or(range, span);
+    let detail = shown.map_or_else(requested, span);
     let mut rows = vec![view.header(format!("read {path}"), detail).into()];
-    match view.result_text() {
-        Some(text) if !view.failed() => rows.extend(read_rows(&text, &path, shown)),
-        _ => rows.extend(view.result_lines()),
+    if !view.failed()
+        && let Some(text) = view.result_text()
+    {
+        rows.extend(read_rows(&text, path, shown));
+    } else {
+        rows.extend(view.result_lines());
     }
     rows
 }
@@ -96,45 +79,45 @@ fn span(shown: LinesShown) -> String {
 /// change the call published, as a diff under the header that names the
 /// file; just the reply when it published no hunks, such as for a change
 /// too large for the session to keep or one with a secret across lines.
-pub(super) fn edit(view: &ToolCallView<'_>) -> Vec<LookLine> {
-    let path = view.argument("path").unwrap_or_default().to_owned();
+pub(super) fn edit(view: &ToolRender) -> Vec<LookLine> {
+    let path = view.argument("path").unwrap_or_default();
     let mut lines = vec![view.header(format!("edit {path}"), "").into()];
-    let changed = view
-        .facts
-        .and_then(|facts| facts.get::<FilesChanged>().ok().flatten())
-        .filter(|changed| changed.0.iter().any(|change| !change.hunks.is_empty()));
-    match (view.result_text(), changed) {
-        (Some(reply), Some(FilesChanged(changes))) if !view.failed() => {
-            // The file's lines the reply shows the model are in the diff.
-            let said = reply.split("\n[lines ").next().unwrap_or_default();
-            lines.extend(
-                text_rows(said, Style::new().dim())
-                    .into_iter()
-                    .map(LookLine::from),
-            );
-            for change in &changes {
-                lines.extend(rig_tui::diff::change_lines(change, &view.theme));
-            }
+    if !view.failed()
+        && let Some(facts) = &view.facts
+        && let Ok(Some(FilesChanged(changes))) = facts.get()
+        && changes.iter().any(|change| !change.hunks.is_empty())
+        && let Some(reply) = view.result_text()
+    {
+        // The file's lines the reply shows the model are in the diff.
+        let said = reply.split("\n[lines ").next().unwrap_or_default();
+        lines.extend(
+            text_rows(said, Style::new().dim())
+                .into_iter()
+                .map(LookLine::from),
+        );
+        for change in &changes {
+            lines.extend(rig_tui::diff::change_lines(change, &view.theme));
         }
-        _ => lines.extend(view.result_lines()),
+    } else {
+        lines.extend(view.result_lines());
     }
     lines
 }
 
-pub(super) fn write(view: &ToolCallView<'_>) -> Vec<LookLine> {
-    let path = view.argument("path").unwrap_or_default().to_owned();
+pub(super) fn write(view: &ToolRender) -> Vec<LookLine> {
+    let path = view.argument("path").unwrap_or_default();
     let content = view.argument("content").unwrap_or_default();
     let header = view.header(format!("write {path}"), lines(content.lines().count()));
     let mut rows = vec![header.into()];
     if view.failed() {
         rows.extend(view.result_lines());
     } else {
-        rows.extend(code_rows(content, Language::File(&path)));
+        rows.extend(code_rows(content, Language::File(path)));
     }
     rows
 }
 
-pub(super) fn shell(view: &ToolCallView<'_>) -> Vec<LookLine> {
+pub(super) fn shell(view: &ToolRender) -> Vec<LookLine> {
     let command = view.argument("command").unwrap_or_default();
     let code = Code::new(command, Language::Named("bash"));
     let mut lines = Vec::new();
@@ -148,7 +131,7 @@ pub(super) fn shell(view: &ToolCallView<'_>) -> Vec<LookLine> {
     if lines.is_empty() {
         lines.push(view.header("$", "").into());
     }
-    lines.extend(view.result_lines());
+    lines.extend(view.command_lines(None));
     lines
 }
 

@@ -710,26 +710,41 @@ fn raw_is_the_json_bedrock_sent() {
             "serviceTier": { "type": "flex" },
         })
     );
-    // One extras type reads both replies.
-    let read = |response: &rig_core::completion::CompletionResponse| {
-        response
-            .extras::<rig_bedrock::extension::BedrockExt>()
-            .expect("a Bedrock reply")
-            .expect("the extras read")
+    // The same keys read both replies.
+    use rig_bedrock::extension::reply;
+    let text = |response: &rig_core::completion::CompletionResponse, key| {
+        response.extra(key).expect("the field reads")
     };
-    let (unary, streamed) = (read(&unary), read(&streamed));
-    assert_eq!(unary.stop_reason.as_deref(), Some("guardrail_intervened"));
-    assert_eq!(unary.service_tier.as_deref(), Some("priority"));
-    assert_eq!(unary.performance_latency.as_deref(), Some("optimized"));
-    assert_eq!(streamed.stop_reason.as_deref(), Some("end_turn"));
-    assert_eq!(streamed.latency_ms, Some(7));
-    assert_eq!(streamed.service_tier.as_deref(), Some("flex"));
     assert_eq!(
-        streamed.invoked_model_id.as_deref(),
+        text(&unary, reply::STOP_REASON).as_deref(),
+        Some("guardrail_intervened")
+    );
+    assert_eq!(
+        text(&unary, reply::SERVICE_TIER).as_deref(),
+        Some("priority")
+    );
+    assert_eq!(
+        text(&unary, reply::PERFORMANCE_LATENCY).as_deref(),
+        Some("optimized")
+    );
+    assert_eq!(
+        text(&streamed, reply::STOP_REASON).as_deref(),
+        Some("end_turn")
+    );
+    assert_eq!(streamed.extra(reply::LATENCY_MS).ok().flatten(), Some(7));
+    assert_eq!(
+        text(&streamed, reply::SERVICE_TIER).as_deref(),
+        Some("flex")
+    );
+    assert_eq!(
+        text(&streamed, reply::INVOKED_MODEL_ID).as_deref(),
         Some("amazon.nova-lite-v1:0")
     );
     assert_eq!(
-        streamed.additional_model_response_fields,
+        streamed
+            .extra(reply::ADDITIONAL_MODEL_RESPONSE_FIELDS)
+            .ok()
+            .flatten(),
         Some(json!({ "x": 1 }))
     );
 }

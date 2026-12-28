@@ -4,7 +4,7 @@
 //! format of the audio a reply carries.
 //!
 //! ```no_run
-//! use rig_core::audio_generation::AudioGenerationRequestBuilder;
+//! use rig_core::audio_generation::AudioGenerationRequest;
 //! use rig_core::providers::gemini::Gemini;
 //! use rig_core::providers::gemini::audio_generation::{
 //!     AudioFormat, GEMINI_3_8_FLASH_TTS, Script, Turn,
@@ -12,7 +12,7 @@
 //!
 //! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
 //! let model = Gemini::from_env()?.audio_generation(GEMINI_3_8_FLASH_TTS);
-//! let hello = AudioGenerationRequestBuilder::new("Have a wonderful day!", "Kore").build();
+//! let hello = AudioGenerationRequest::new("Have a wonderful day!", "Kore");
 //! let wav = model.call(hello).await?.audio;
 //!
 //! let podcast = Script::speakers([("Joe", "Puck"), ("Jane", "Kore")])
@@ -26,21 +26,19 @@
 //! # }
 //! ```
 
-use base64::Engine;
-use base64::prelude::BASE64_STANDARD;
 use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::interactions_api::streaming::usage_of;
-use super::interactions_api::{InteractionSpeech, InteractionSpeechConfig};
+use super::interactions_api::{InteractionSpeech, InteractionSpeechConfig, user_input};
 use crate::audio_generation::{AudioGenerationRequest, AudioGenerationResponse};
-use crate::error::{EncodeError, ProviderError};
+use crate::error::{EncodeError, ProviderError, ResponseFault::Missing};
 use crate::json_utils::Lenient;
 use crate::operation::AudioGeneration;
 use crate::providers::internal::wire::classify_marker_keyed_frame;
-use crate::wire::{
-    Decoder, Descriptor, Encoded, Flow, Framing, Mode, Out, Wire, WireEvent, WireFrame,
-};
+use crate::providers::internal::{chat, set_fields};
+use crate::providers::openai::wire::decode_base64;
+use crate::wire::{Descriptor, DocumentDecoder, Encoded, Framing, Mode, Reader, Wire, WireFrame};
 
 /// `gemini-3.8-flash-tts`: the most expressive speech model.
 pub const GEMINI_3_8_FLASH_TTS: &str = "gemini-3.8-flash-tts";
@@ -87,32 +85,28 @@ impl Serialize for Turn {
     /// turn names a speaker or a style.
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         #[derive(Serialize)]
+        #[serde(tag = "type", rename = "speech_metadata")]
         struct Metadata<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
             #[serde(skip_serializing_if = "Option::is_none")]
             speaker: Option<&'a str>,
             #[serde(skip_serializing_if = "Option::is_none")]
             style: Option<&'a str>,
         }
         #[derive(Serialize)]
+        #[serde(tag = "type", rename = "text")]
         struct Text<'a> {
-            #[serde(rename = "type")]
-            kind: &'static str,
             text: &'a str,
-            #[serde(skip_serializing_if = "Vec::is_empty")]
-            annotations: Vec<Metadata<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            annotations: Option<[Metadata<'a>; 1]>,
         }
         let annotations = match (&self.speaker, &self.style) {
-            (None, None) => Vec::new(),
-            (speaker, style) => vec![Metadata {
-                kind: "speech_metadata",
+            (None, None) => None,
+            (speaker, style) => Some([Metadata {
                 speaker: speaker.as_deref(),
                 style: style.as_deref(),
-            }],
+            }]),
         };
         Text {
-            kind: "text",
             text: &self.text,
             annotations,
         }
@@ -179,26 +173,21 @@ impl AudioFormat {
 }
 
 /// `response_format` for audio.
-#[derive(Serialize)]
-struct ResponseFormat {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    #[serde(flatten)]
-    format: AudioFormat,
-}
-
-impl From<AudioFormat> for ResponseFormat {
-    fn from(format: AudioFormat) -> Self {
-        Self {
-            kind: "audio",
-            format,
-        }
+fn response_format(format: AudioFormat) -> Value {
+    #[derive(Serialize)]
+    #[serde(tag = "type", rename_all = "lowercase")]
+    enum Format {
+        Audio(AudioFormat),
     }
+    json!(Format::Audio(format))
 }
 
-/// One `user_input` step of `turns`.
-fn input(turns: &[Turn]) -> Value {
-    json!([{ "type": "user_input", "content": turns }])
+fn single_voice(voice: impl Into<String>) -> InteractionSpeechConfig {
+    InteractionSpeechConfig::voice(InteractionSpeech::voice(voice))
+}
+
+fn generation_config(speech: InteractionSpeechConfig) -> Value {
+    json!({ "speech_config": speech })
 }
 
 /// Turns spoken in one voice or one voice per speaker, in a format: a
@@ -214,9 +203,7 @@ pub struct Script {
 impl Script {
     /// A script spoken in `voice`, such as `"Kore"` or a custom voice id.
     pub fn voice(voice: impl Into<String>) -> Self {
-        Self::with(InteractionSpeechConfig::voice(InteractionSpeech::voice(
-            voice,
-        )))
+        Self::with(single_voice(voice))
     }
 
     /// A script whose turns each speaker of the `(speaker, voice)` pairs
@@ -262,19 +249,13 @@ impl Script {
             InteractionSpeechConfig::Voice([voice]) => voice.voice.clone().unwrap_or_default(),
             InteractionSpeechConfig::Speakers { .. } => String::new(),
         };
-        let mut params = json!({
-            "input": input(&self.turns),
-            "generation_config": { "speech_config": self.speech },
-        });
-        if let (Some(format), Some(fields)) = (self.format, params.as_object_mut()) {
-            fields.insert(
-                "response_format".to_owned(),
-                json!(ResponseFormat::from(format)),
-            );
-        }
-        crate::audio_generation::AudioGenerationRequestBuilder::new(text, voice)
-            .additional_params(params)
-            .build()
+        let items = self.turns.iter().map(|turn| json!(turn)).collect();
+        let params = set_fields([
+            ("input", Some(Value::Array(vec![user_input(items)]))),
+            ("generation_config", Some(generation_config(self.speech))),
+            ("response_format", self.format.map(response_format)),
+        ]);
+        AudioGenerationRequest::new(text, voice).additional_params(Value::Object(params))
     }
 }
 
@@ -323,38 +304,29 @@ pub struct Speech {
     pub model: String,
 }
 
-impl Speech {
-    /// The text-to-speech wire for `model`.
-    pub fn new(provider: super::GeminiConfig, model: impl Into<String>) -> Self {
-        Self {
-            provider,
-            model: model.into(),
-        }
-    }
-}
-
 /// The interaction `request` creates: its text as one turn in its voice,
 /// with `additional_params` merged over it key by key. An `input` there,
 /// such as a [`Script`]'s, takes the place of the text.
 fn create_request_body(model: &str, request: AudioGenerationRequest) -> Value {
-    let mut body = json!({
-        "model": model,
-        "input": input(&[Turn::new(request.text)]),
-        "response_format": ResponseFormat::from(AudioFormat::default()),
-    });
-    if let (false, Some(fields)) = (request.voice.is_empty(), body.as_object_mut()) {
-        let speech = InteractionSpeechConfig::voice(InteractionSpeech::voice(request.voice));
-        fields.insert(
-            "generation_config".to_owned(),
-            json!({ "speech_config": speech }),
-        );
-    }
-    match (&mut body, request.additional_params) {
-        (Value::Object(body), Some(Value::Object(params))) => {
-            crate::completion::options::deep_merge(body, params);
-        }
-        (body, Some(params)) => *body = params,
-        (_, None) => {}
+    // Keep the input's slot in wire order, but do not build a turn the script replaces.
+    let params = request.additional_params;
+    let input = match params.as_ref().and_then(|params| params.get("input")) {
+        Some(_) => Value::Null,
+        None => Value::Array(vec![user_input(vec![chat::text(request.text)])]),
+    };
+    let voice = request.voice;
+    let config = (!voice.is_empty()).then(|| generation_config(single_voice(voice)));
+    let mut body = Value::Object(set_fields([
+        ("model", Some(Value::from(model))),
+        ("input", Some(input)),
+        (
+            "response_format",
+            Some(response_format(AudioFormat::default())),
+        ),
+        ("generation_config", config),
+    ]));
+    if let Some(params) = params {
+        crate::json_utils::merge_value(&mut body, params);
     }
     body
 }
@@ -363,12 +335,9 @@ impl Wire for Speech {
     type Op = AudioGeneration;
     type Payload = Encoded;
     type Frame = WireFrame;
-    type Event = Value;
-    type Decoder<'id> = SpeechDecoder;
-    type Reassembler = crate::wire::document::Unreassembled;
 
     fn describe(&self) -> Descriptor<'_> {
-        Descriptor::new(super::PROVIDER_NAME).model(self.model.as_str())
+        Descriptor::new(super::PROVIDER_NAME).model(super::bare_model(&self.model))
     }
 
     /// # Errors
@@ -381,67 +350,46 @@ impl Wire for Speech {
                 "Gemini speech takes no speed; ask for the pace in a turn's style",
             ));
         }
-        let body = serde_json::to_vec(&create_request_body(&self.model, request))?;
+        let model = super::model_id(&self.model)?;
+        let body = serde_json::to_vec(&create_request_body(model, request))?;
         let request = self
             .provider
-            .request(http::Method::POST, "/v1beta/interactions")
-            .header(http::header::CONTENT_TYPE, "application/json")
-            .body(crate::wire::Body::Bytes(body))?;
+            .post_json("/v1beta/interactions", crate::wire::Body::Bytes(body))?;
         // Gemini reports no transport request-id header.
         Ok(Encoded::new(request, Framing::Whole))
     }
 
-    fn decoder<'id>(&self) -> Self::Decoder<'id> {
-        SpeechDecoder
+    /// The last audio item of an interaction, with its usage and identity.
+    /// An interaction with no inline audio is a response error.
+    fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+        Reader::free(DocumentDecoder::new(
+            |body| classify_marker_keyed_frame(body, &["steps", "status", "usage", "id"]),
+            speech_of,
+        ))
     }
 }
 
-/// Decode the last audio item of an interaction, with its usage and
-/// identity. An interaction with no inline audio is a response error.
-#[derive(Default)]
-pub struct SpeechDecoder;
-
-impl<'id> Decoder<'id, AudioGeneration> for SpeechDecoder {
-    type Event = Value;
-
-    fn classify(&self, frame: WireFrame) -> WireEvent<Self::Event> {
-        classify_marker_keyed_frame(&frame.as_str(), &["steps", "status", "usage", "id"])
-    }
-
-    fn decode(
-        &mut self,
-        event: Self::Event,
-        out: Out<'id, AudioGeneration>,
-    ) -> Result<Flow, ProviderError> {
-        let data = last_audio(&event)
-            .and_then(|audio| audio.str("data"))
-            .ok_or_else(|| {
-                ProviderError::Response(format!(
-                    "the Gemini speech interaction ({}) carried no inline audio",
-                    event.str("status").unwrap_or("no status")
-                ))
-            })?;
-        let audio = BASE64_STANDARD.decode(data).map_err(|err| {
-            ProviderError::Response(format!("Gemini audio data was not valid base64: {err}"))
+/// The speech an interaction carried.
+fn speech_of(mut event: Value) -> Result<AudioGenerationResponse, ProviderError> {
+    let data = last_audio(&event)
+        .and_then(|audio| audio.str("data"))
+        .ok_or_else(|| {
+            Missing.because(format!(
+                "the Gemini speech interaction ({}) carried no inline audio",
+                event.str("status").unwrap_or("no status")
+            ))
         })?;
-        Ok(out.end(AudioGenerationResponse {
-            model: event.str("model").map(str::to_owned),
-            response_id: event.str("id").map(str::to_owned),
-            usage: event
-                .get("usage")
-                .map(usage_of)
-                .transpose()?
-                .unwrap_or_default(),
-            ..AudioGenerationResponse::new(audio)
-        }))
-    }
-}
-
-impl super::GeminiConfig {
-    /// The text-to-speech wire.
-    pub(crate) fn audio_generation(&self, model: impl Into<String>) -> Speech {
-        Speech::new(self.clone(), model)
-    }
+    let audio = decode_base64(data)?;
+    Ok(AudioGenerationResponse {
+        model: super::take_string(&mut event, "model"),
+        response_id: super::take_string(&mut event, "id"),
+        usage: event
+            .get("usage")
+            .map(usage_of)
+            .transpose()?
+            .unwrap_or_default(),
+        ..AudioGenerationResponse::new(audio)
+    })
 }
 
 #[cfg(test)]

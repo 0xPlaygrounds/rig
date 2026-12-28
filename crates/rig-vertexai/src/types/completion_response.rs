@@ -18,11 +18,10 @@ pub fn rest_chunk(
     let Value::Object(mut chunk) = serde_json::to_value(response)? else {
         return Ok(GenerateContentChunk::default());
     };
-    let candidates = chunk.get_mut("candidates").and_then(Value::as_array_mut);
     for (candidate, json) in response
         .candidates
         .iter()
-        .zip(candidates.into_iter().flatten())
+        .zip(elements(chunk.get_mut("candidates")))
     {
         spell(json, "finishReason", candidate.finish_reason.name());
         ratings(json, &candidate.safety_ratings);
@@ -30,9 +29,9 @@ pub fn rest_chunk(
         // does to its numbers.
         let parts = candidate.content.iter().flat_map(|content| &content.parts);
         let json_parts = json
-            .pointer_mut("/content/parts")
-            .and_then(Value::as_array_mut);
-        for (part, json) in parts.zip(json_parts.into_iter().flatten()) {
+            .get_mut("content")
+            .and_then(|content| content.get_mut("parts"));
+        for (part, json) in parts.zip(elements(json_parts)) {
             if let (Some(code), Some(json)) =
                 (part.executable_code(), json.get_mut("executableCode"))
             {
@@ -63,28 +62,34 @@ pub fn rest_chunk(
                 &usage.tool_use_prompt_tokens_details,
             ),
         ] {
-            let json = json.get_mut(key).and_then(Value::as_array_mut);
-            for (detail, json) in details.iter().zip(json.into_iter().flatten()) {
+            for (detail, json) in details.iter().zip(elements(json.get_mut(key))) {
                 spell(json, "modality", detail.modality.name());
             }
         }
-        let tool_use: i64 = usage
+        // Any negative count must invalidate the sum, even if the other counts offset it.
+        let total = usage
             .tool_use_prompt_tokens_details
             .iter()
-            .map(|detail| i64::from(detail.token_count))
-            .sum();
-        if let (Some(json), true) = (json.as_object_mut(), tool_use > 0) {
+            .try_fold(0_i64, |sum, detail| {
+                (detail.token_count >= 0).then(|| sum + i64::from(detail.token_count))
+            });
+        if total != Some(0)
+            && let Some(json) = json.as_object_mut()
+        {
             json.entry("toolUsePromptTokenCount")
-                .or_insert_with(|| tool_use.into());
+                .or_insert_with(|| Value::from(total.unwrap_or(-1)));
         }
     }
     Ok(GenerateContentChunk(chunk))
 }
 
+fn elements(value: Option<&mut Value>) -> impl Iterator<Item = &mut Value> {
+    value.and_then(Value::as_array_mut).into_iter().flatten()
+}
+
 /// Respell the safety ratings under `json` by name.
 fn ratings(json: &mut Value, ratings: &[vertexai::model::SafetyRating]) {
-    let json = json.get_mut("safetyRatings").and_then(Value::as_array_mut);
-    for (rating, json) in ratings.iter().zip(json.into_iter().flatten()) {
+    for (rating, json) in ratings.iter().zip(elements(json.get_mut("safetyRatings"))) {
         spell(json, "category", rating.category.name());
         spell(json, "probability", rating.probability.name());
         spell(json, "severity", rating.severity.name());
