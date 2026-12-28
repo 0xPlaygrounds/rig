@@ -7,6 +7,11 @@
 //! whose `rust-toolchain.toml` may pin a toolchain too old for rig
 //! ([`install_command`]).
 //!
+//! `rig update main` and `rig update rc` first get that version of rig
+//! ([`Channel`]): a launcher from a checkout moves the checkout to it, which
+//! is refused when that would lose something; one from crates.io installs a
+//! candidate from there, and `main` from a checkout kept in `RIG_HOME/source`.
+//!
 //! A launcher whose own file was replaced while its agent ran, by `rig
 //! update` or by hand, starts the new file on the agent's next reload, so
 //! the session goes on with a new launcher and agent ([`reexec`]), as the
@@ -17,7 +22,7 @@
 use rig_harness_protocol::fs;
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use rig_harness_protocol::launch::{Launch, Purpose};
 use rig_harness_protocol::{UPDATE_SAYS, shell_word};
@@ -28,21 +33,50 @@ use super::project::RigSource;
 /// an older `rig-cli` installed: `--force` hands its `rig` binary to this one.
 const PACKAGE: &str = "rig";
 
+/// Where `main` and the releases' tags are.
+const REPOSITORY: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// Which rig `rig update` installs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    /// The one it would without a word: crates.io's latest release, or the
+    /// checkout as it is.
+    Installed,
+    /// The repository's `main` as it is now.
+    Main,
+    /// The newest release, candidates among them.
+    Rc,
+}
+
+impl Channel {
+    /// The channel the words after `rig update` name.
+    pub fn named(words: &[&str]) -> Option<Self> {
+        match words {
+            [] => Some(Self::Installed),
+            ["main"] => Some(Self::Main),
+            ["rc"] => Some(Self::Rc),
+            _ => None,
+        }
+    }
+}
+
 /// Runs `rig update`. Refuses, in a line that starts as each of its own
 /// does, when this launcher is not in a `bin` directory, as `cargo install`
 /// puts it, or the rig source cannot be told.
-pub fn update(launch: &Launch) -> ExitCode {
+pub fn update(launch: &Launch, channel: Channel) -> ExitCode {
     let install = (|| -> Result<Command, Box<dyn Error>> {
         // The checkout without the `..` of its compile-time path, as shown.
         let source = match RigSource::detect(launch.source.as_deref())? {
             RigSource::Local(checkout) => RigSource::Local(fs::canonicalize(checkout)?),
             RigSource::Registry => RigSource::Registry,
         };
-        Ok(install_command(
-            launch,
-            &source,
-            &install_root(&launch.launcher)?,
-        ))
+        let root = install_root(&launch.launcher)?;
+        let (source, version) = get(launch, source, channel, REPOSITORY)?;
+        let mut install = install_command(launch, &source, &root);
+        if let Some(version) = version {
+            install.arg("--version").arg(version);
+        }
+        Ok(install)
     })();
     match install {
         Ok(install) => install_and_build(launch, install),
@@ -51,6 +85,129 @@ pub fn update(launch: &Launch) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// Gets `channel`'s rig from `repository`: where to install it from, and
+/// for crates.io which version, if not the latest.
+fn get(
+    launch: &Launch,
+    source: RigSource,
+    channel: Channel,
+    repository: &str,
+) -> Result<(RigSource, Option<String>), Box<dyn Error>> {
+    let (checkout, wanted, kept) = match (channel, source) {
+        (Channel::Installed, source) => return Ok((source, None)),
+        (Channel::Rc, source) => {
+            let root = launch.home();
+            let listed = git(
+                launch,
+                root.root(),
+                &["ls-remote", "--tags", "--refs", repository],
+            )?;
+            let tags = listed.lines().filter_map(|line| line.rsplit('/').next());
+            let newest = tags
+                .max_by_key(|tag| version(tag))
+                .filter(|tag| version(tag).is_some());
+            let tag = newest.ok_or("the repository has no release")?;
+            let RigSource::Local(checkout) = source else {
+                let version = tag.trim_start_matches('v').to_owned();
+                return Ok((RigSource::Registry, Some(version)));
+            };
+            let tag = format!("refs/tags/{tag}");
+            (checkout, tag.clone(), tag)
+        }
+        (Channel::Main, source) => {
+            let checkout = match source {
+                RigSource::Local(checkout) => checkout,
+                RigSource::Registry => launch.home().root().join("source"),
+            };
+            (
+                checkout,
+                "refs/heads/main".to_owned(),
+                "refs/rig/main".to_owned(),
+            )
+        }
+    };
+    eprintln!(
+        "{UPDATE_SAYS}getting {} into {}",
+        wanted.rsplit('/').next().unwrap_or_default(),
+        checkout.display()
+    );
+    if checkout.join(".git").exists() {
+        movable(launch, &checkout)?;
+    } else {
+        fs::create_dir_all(&checkout)?;
+        git(launch, &checkout, &["init", "--quiet"])?;
+    }
+    // Kept under a name, so the next move finds that it loses nothing.
+    let from = format!("+{wanted}:{kept}");
+    git(
+        launch,
+        &checkout,
+        &["fetch", "--quiet", "--no-tags", repository, &from],
+    )?;
+    git(
+        launch,
+        &checkout,
+        &["checkout", "--quiet", "--detach", &kept],
+    )?;
+    let at = git(launch, &checkout, &["log", "-1", "--format=%h %s"])?;
+    eprintln!("{UPDATE_SAYS}at {}", at.trim());
+    Ok((RigSource::Local(checkout), None))
+}
+
+/// A release's tag as its place among them: a candidate is before its
+/// release. None for any other tag.
+fn version(tag: &str) -> Option<[u64; 4]> {
+    let (release, candidate) = match tag.strip_prefix('v')?.split_once("-rc.") {
+        Some((release, candidate)) => (release, candidate.parse().ok()?),
+        None => (tag.strip_prefix('v')?, u64::MAX),
+    };
+    let mut parts = release.split('.').map(|part| part.parse().ok());
+    let [major, minor, patch] = [parts.next()??, parts.next()??, parts.next()??];
+    parts
+        .next()
+        .is_none()
+        .then_some([major, minor, patch, candidate])
+}
+
+/// Refuses to move `checkout` when changes in it, or commits no branch or
+/// tag has, would be lost or in the way.
+fn movable(launch: &Launch, checkout: &Path) -> Result<(), Box<dyn Error>> {
+    let changed = ["status", "--porcelain", "--untracked-files=no"];
+    let left = if !git(launch, checkout, &changed)?.trim().is_empty() {
+        "changes that are not committed"
+    } else if git(
+        launch,
+        checkout,
+        &["for-each-ref", "--count=1", "--contains", "HEAD"],
+    )?
+    .trim()
+    .is_empty()
+    {
+        "commits that no branch has"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{} has {left}, so it is left as it is, and so is this rig",
+        checkout.display()
+    )
+    .into())
+}
+
+/// What `git` with `args` writes, run in `dir`.
+fn git(launch: &Launch, dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
+    let mut command = launch.build_child(Purpose::Git(dir));
+    command.args(args).stderr(Stdio::inherit());
+    let shown = shell_words(&command);
+    let done = command
+        .output()
+        .map_err(|failure| format!("could not run git: {failure}; this rig is unchanged"))?;
+    if !done.status.success() {
+        return Err(format!("`{shown}` failed ({}); this rig is unchanged", done.status).into());
+    }
+    Ok(String::from_utf8_lossy(&done.stdout).into_owned())
 }
 
 /// The directory `cargo install --root` takes for the launcher at
@@ -74,7 +231,7 @@ fn install_root(launcher: &Path) -> Result<PathBuf, Box<dyn Error>> {
 
 /// The `cargo install` that replaces the launcher in `root` from `source`:
 /// crates.io's latest `rig`, or the checkout as it is now, whose new
-/// commits are the user's to fetch. Both build with the lock rig was
+/// commits are the user's to fetch unless a [`Channel`] is named. Both build with the lock rig was
 /// tested with: the checkout's, or the one published in the package.
 /// rustup picks the toolchain of the directory cargo starts in, so it
 /// starts in the checkout, whose own `rust-toolchain.toml` builds rig, or

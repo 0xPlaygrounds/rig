@@ -10,7 +10,8 @@ says how to install it.
 
 To update, run `rig update` (`/update` in the agent): it reinstalls `rig`
 from where it came from, crates.io or the checkout as it is now (`git pull`
-first is yours), printing the cargo command first, and builds the agent at the
+first is yours; `rig update main` and `rig update rc` get the repository's main
+or its newest release or candidate), printing the cargo command first, and builds the agent at the
 new version. It also replaces a launcher an older `rig-cli` installed.
 `/update` then resumes the session on it.
 

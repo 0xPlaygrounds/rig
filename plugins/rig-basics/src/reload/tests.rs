@@ -48,7 +48,7 @@ fn a_queued_update_is_refused_and_cancelled_as_an_update() {
     let (mut app, agent) = app_in_a_turn((ReloadPlugin, UpdatePlugin));
     let queued = ReloadStatus::Queued {
         agent,
-        rebuild: Rebuild::Update,
+        rebuild: Rebuild::Update(Channel::Installed),
     };
     app.world_mut().insert_resource(queued.clone());
     notices(app.world_mut());

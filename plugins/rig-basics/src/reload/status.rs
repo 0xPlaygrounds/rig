@@ -29,7 +29,7 @@ fn text(reload: &ReloadStatus) -> String {
             ..
         } => "Reload queued: waiting for work (/reload cancel)".to_owned(),
         ReloadStatus::Queued {
-            rebuild: Rebuild::Update,
+            rebuild: Rebuild::Update(_),
             ..
         } => "Update queued: waiting for work (/update cancel)".to_owned(),
         ReloadStatus::Ready => "Reloading: restarting…".to_owned(),

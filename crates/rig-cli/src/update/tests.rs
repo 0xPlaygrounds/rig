@@ -207,3 +207,91 @@ fn an_update_passes_no_secret_on() {
         "rig build"
     );
 }
+
+#[test]
+fn a_candidate_comes_before_its_release_and_other_tags_do_not_count() {
+    let mut tags = vec![
+        "v0.9.0",
+        "v0.48.0",
+        "v0.48.0-rc.10",
+        "v0.48.0-rc.9",
+        "v0.47.2",
+    ];
+    tags.sort_by_key(|tag| version(tag));
+    assert_eq!(
+        tags,
+        [
+            "v0.9.0",
+            "v0.47.2",
+            "v0.48.0-rc.9",
+            "v0.48.0-rc.10",
+            "v0.48.0"
+        ]
+    );
+    for other in [
+        "rig-core-v0.9.0",
+        "v1",
+        "v1.2.3.4",
+        "v1.2.x",
+        "v1.2.3-beta.1",
+    ] {
+        assert_eq!(version(other), None, "{other}");
+    }
+    assert_eq!(Channel::named(&["main"]), Some(Channel::Main));
+    assert_eq!(Channel::named(&["mian"]), None);
+}
+
+/// A checkout moves to `main` and to the newest release, and stays where it
+/// is while it has something that only it has.
+#[test]
+fn a_channel_moves_the_checkout_but_loses_nothing_of_it() {
+    let dir = TempDir::created("rig-update", "channel");
+    let (upstream, checkout) = (dir.join("upstream"), dir.join("checkout"));
+    fs::create_dir_all(&upstream).ok();
+    let launch = need_ok!(crate::test_launch(
+        &Home::at(dir.join("home")),
+        &dir.join("bin/rig")
+    ));
+    fs::create_dir_all(launch.home().root()).ok();
+    let run = |at: &Path, args: &[&str]| {
+        let who = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+        let done = git(&launch, at, &[&who[..], args].concat());
+        assert!(done.is_ok(), "{args:?}: {done:?}");
+        done.unwrap_or_default().trim().to_owned()
+    };
+    let commit = |at: &Path, what: &str| {
+        fs::write(at.join("file"), what).ok();
+        run(at, &["add", "file"]);
+        run(at, &["commit", "--quiet", "-m", what]);
+        run(at, &["rev-parse", "HEAD"])
+    };
+    run(&upstream, &["init", "--quiet", "-b", "main"]);
+    let candidate = commit(&upstream, "candidate");
+    run(&upstream, &["tag", "v0.2.0-rc.1"]);
+    run(&upstream, &["tag", "v0.1.9"]);
+    let newest = commit(&upstream, "newest");
+    let from = upstream.to_string_lossy();
+    let channel = |channel| {
+        let source = RigSource::Local(checkout.clone());
+        get(&launch, source, channel, &from).map(|(_, version)| version)
+    };
+
+    assert_eq!(channel(Channel::Main).ok(), Some(None));
+    assert_eq!(run(&checkout, &["rev-parse", "HEAD"]), newest);
+    assert_eq!(channel(Channel::Rc).ok(), Some(None));
+    assert_eq!(run(&checkout, &["rev-parse", "HEAD"]), candidate);
+    let registry = get(&launch, RigSource::Registry, Channel::Rc, &from);
+    let registry = registry.ok().and_then(|(_, version)| version);
+    assert_eq!(registry.as_deref(), Some("0.2.0-rc.1"));
+
+    fs::write(checkout.join("file"), "mine").ok();
+    let refused = channel(Channel::Main).map_err(|why| why.to_string());
+    assert!(refused.is_err_and(|why| why.contains("not committed")));
+    let mine = commit(&checkout, "mine");
+    let refused = channel(Channel::Main).map_err(|why| why.to_string());
+    assert!(refused.is_err_and(|why| why.contains("no branch has")));
+    assert_eq!(run(&checkout, &["rev-parse", "HEAD"]), mine);
+    run(&checkout, &["branch", "kept"]);
+    assert!(channel(Channel::Main).is_ok());
+    assert_eq!(run(&checkout, &["rev-parse", "HEAD"]), newest);
+}
