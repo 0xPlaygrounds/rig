@@ -20,7 +20,7 @@ use bevy_ecs::prelude::*;
 use bevy_tasks::ConditionalSendFuture;
 use rig_core::effect::Answered;
 use rig_core::effect::{EffectId, EffectKind};
-use rig_core::error::{ErrorKind, ErrorReport};
+use rig_core::error::ErrorReport;
 use rig_core::serve::{
     Dispatch, DispatchContext, ErasedHandler, RecordBuffer, Recorder, Reply, catch_panics,
 };
