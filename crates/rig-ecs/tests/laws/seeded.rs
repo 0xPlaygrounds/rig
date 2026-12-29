@@ -289,6 +289,30 @@ fn pinned() -> Vec<Case> {
             ],
             carries: true,
         },
+        // Review fails on the exit frame, and the exit settles a background
+        // call that was just answered.
+        Case {
+            replies: vec![Reply::Call(vec![
+                Tool::Ask,
+                Tool::Wrong,
+                Tool::Wrong,
+                Tool::Ask,
+            ])],
+            plugins: vec![vec![], vec![act(At::Review, On::Tool, 3, Deed::Break)]],
+            steps: vec![
+                Step::Say(Mode::Queue),
+                Step::Pass(2),
+                say,
+                Step::Stream(1, 8),
+                Step::Stream(0, 9),
+                Step::Pass(2),
+                Step::Reply(1),
+                Step::Pass(2),
+                Step::Reply(0),
+                Step::Exit,
+            ],
+            ..Case::default()
+        },
     ]
 }
 

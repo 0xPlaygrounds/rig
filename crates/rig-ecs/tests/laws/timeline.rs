@@ -247,6 +247,8 @@ pub(crate) enum Fact {
         how: End,
         held: bool,
     },
+    /// The loop of the exit frame is over, and the exit stops what is left.
+    Leaving,
     /// Someone asked for a stop: the turns that ran where it reaches, and
     /// the agents it must tell.
     StopAsked {
