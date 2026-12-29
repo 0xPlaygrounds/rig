@@ -1160,6 +1160,7 @@ async fn assert_mixed_invalid_turn_recovery(is_delta: bool, is_retry: bool) {
         run.add_hook(skip_default_api_hook())
     };
     let cap = drain_stream(run.stream()).await;
+    assert_eq!(cap.retried_turns, if is_retry { vec![1] } else { vec![] });
     if is_delta {
         // A skipped call is shown, as its answer is. A retried reply is not kept.
         let shown = cap.ended_parts.iter().any(|(_, c)| matches!(c, AssistantContent::ToolCall(tc) if tc.function.name == "default_api"));
@@ -1527,6 +1528,8 @@ async fn disallowed_specific_tool_call_fails_before_streaming_second_request() {
     )
     .await;
     assert!(cap.tool_calls.is_empty());
+    let billed: Vec<_> = cap.completion_calls.iter().map(|call| call.usage).collect();
+    assert_eq!(billed, [Usage::new().total_tokens(4)]);
     let error = cap.expect_err();
     match error {
         PromptError::UnknownToolCall {

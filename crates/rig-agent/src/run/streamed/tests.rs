@@ -155,6 +155,29 @@ fn a_held_call_the_turn_left_out_is_never_shown() {
     assert!(released(gate, &[peer]).is_empty());
 }
 
+/// Calls whose items interleave stay apart: the allowed one passes as it
+/// arrives, the other is held whole.
+#[test]
+fn interleaved_calls_are_held_apart() {
+    let add = tool_call("live", "add");
+    let mut events: Vec<_> = call(0, &tool_call("held", "typo"))
+        .into_iter()
+        .zip(call(1, &add))
+        .flat_map(|(held, live)| [held, live])
+        .collect();
+    // The live call ends first.
+    events.swap(4, 5);
+    let mut gate = StreamGate::new(add_policy());
+    let shown = through(&mut gate, &items([events]));
+    assert_eq!(shown.len(), 3);
+    assert!(shown.iter().all(|(item, _)| {
+        matches!(item, Item::Event(event) if event.part().index() == 1)
+    }));
+    let repaired = tool_call("held", "add");
+    let expected = items([call(0, &repaired)]);
+    assert_eq!(released(gate, &[repaired, add]), named(expected, "add"));
+}
+
 /// A shown call equal to a held one in id and arguments does not stand in for
 /// it, whichever came first: the held call is shown only if it was kept too.
 #[test]

@@ -4531,6 +4531,29 @@ async fn streamed_skipped_turn_closes_its_completion_dispatch() -> anyhow::Resul
     Ok(())
 }
 
+/// A hook that stops the run at a call to an unknown tool ends it with the
+/// hook's reason, streamed or not, and asks the model nothing more.
+#[tokio::test]
+async fn a_stop_at_an_unknown_call_ends_the_run() {
+    for streaming in [false, true] {
+        let model = invalid_call_model(streaming, "unused");
+        let recorded = model.clone();
+        let run = AgentBuilder::new(model)
+            .tool(MockAddTool)
+            .add_hook(FnHook::on_invalid_tool_call(|_, _| {
+                Some(InvalidToolCallAction::stop("operator halted"))
+            }))
+            .build()
+            .prompt("do the thing")
+            .max_turns(3);
+        let error = drive_surface(streaming, run)
+            .await
+            .expect_err("the hook stops the run");
+        assert!(error.to_string().contains("operator halted"), "{error}");
+        assert_eq!(recorded.request_count(), 1, "streaming: {streaming}");
+    }
+}
+
 /// A repaired call is shown once its reply is whole, so a hook that stops the
 /// run there leaves the reply billed: its completion call is still streamed.
 #[tokio::test]

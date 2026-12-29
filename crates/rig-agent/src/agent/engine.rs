@@ -375,7 +375,12 @@ pub(super) fn drive_agent(
                         }
                         let recovered = match outcome {
                             Ok(Some(recovered)) => recovered,
-                            Ok(None) => break 'attempt None,
+                            Ok(None) => {
+                                if streams {
+                                    yield Ok(DriveItem::ModelTurnRetried { turn });
+                                }
+                                break 'attempt None;
+                            }
                             Err(err) => break 'attempt Some(err),
                         };
                         let decision = settle_model_turn(

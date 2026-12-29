@@ -39,8 +39,9 @@ pub enum MultiTurnStreamItem {
     /// A provider stream item containing model-emitted content: part
     /// starts and ends, text and reasoning fragments, a tool call's
     /// argument fragments as they stream (a call to a tool the turn does not
-    /// allow is held for its resolution), and unmodeled passthrough
-    /// payloads. A call's end carries the validated call; the same call id
+    /// allow is held until the turn is accepted), and unmodeled passthrough
+    /// payloads. A call's end carries the call the turn kept: a repaired one
+    /// under its new name, a skipped one under its own. The same call id
     /// is reported again as [`ToolCall`](Self::ToolCall) once history holds it.
     StreamAssistantItem(Item<StreamEvent>),
     /// A tool call **committed to the run's history**, in commit order.
@@ -150,7 +151,8 @@ pub enum MultiTurnStreamItem {
     /// }
     /// ```
     CompletionCall(CompletionCall),
-    /// The completed model turn was rejected by a hook for retry.
+    /// The completed model turn was rejected by a hook for retry, as a whole
+    /// or over an invalid tool call.
     ///
     /// Text and reasoning deltas emitted for this turn were provisional. A
     /// consumer should discard or visually reset output associated with `turn`.
