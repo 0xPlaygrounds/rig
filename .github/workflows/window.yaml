@@ -3,22 +3,30 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  score:
-    name: score ${{ matrix.id }}
+  after:
+    name: after ${{ matrix.id }}
     runs-on: ubuntu-latest
-    timeout-minutes: 100
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        id: ["00", "01", "02", "03", "04", "05", "07", "08", "09", "10", "11", "12", "13", "14"]
+        include:
+          - id: main
+            ref: 70f520ebe1b638bac709506ab49d3b8133da40fa
+          - id: finalist
+            ref: e4882588e9f17952931a3db699bc529ec617bec0
     steps:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+          path: candidate
       - uses: ./.github/actions/rust-setup
         with:
           nextest: "true"
-          protoc: "true"
           components: rustfmt
           alsa: "true"
       - shell: bash
@@ -27,35 +35,9 @@ jobs:
           RUSTFLAGS: ""
           CARGO_TERM_COLOR: never
         run: |
-          if [[ $ID != 00 ]]; then git apply "score/$ID.patch"; fi
-          status=0
-          run() {
-            local suite=$1 rc=0 summary
-            shift
-            cargo nextest run --locked --no-fail-fast --retries 0 --no-tests fail "$@" >suite.log 2>&1 || rc=$?
-            summary=$(sed -E 's/\x1b\[[0-9;]*m//g' suite.log | awk '/^ *Summary / {s=$0} END {print s}')
-            echo "RESULT $ID $round $suite exit=$rc $summary"
-            if [[ $rc != 0 ]]; then
-              awk '/^ *Summary /{show=1} show && /FAIL |TIMEOUT |SIGABRT /{print "CATCH",$0}' suite.log
-            fi
-            if [[ ! $summary =~ [1-9][0-9]*\ tests?\ run || ($rc != 0 && $rc != 100) || ($ID == 00 && $rc != 0) ]]; then
-              tail -100 suite.log
-              status=1
-            fi
-          }
-          for round in 1 2; do
-            case $ID in
-              09|10|13) run basics -p rig-basics --all-features; continue ;;
-              11|12) ;;
-              *)
-                run unit -p rig-ecs --lib
-                run integration -p rig-ecs --test integration
-                run memory -p rig-memory --all-features
-                run basics -p rig-basics --all-features
-                run tools -p rig-tools --all-features
-                run harness -p rig-harness
-                ;;
-            esac
-            RIG_LAWS_SEEDS=10000 RIG_LAWS_FROM=$(((round - 1) * 10000 + 784810000)) run laws -p rig-ecs --test laws --cargo-profile laws -P laws
-          done
-          exit "$status"
+          if [[ $ID = main ]]; then export OLD_MAIL=1; fi
+          mkdir -p candidate/plugins/rig-basics/tests
+          cp score/after.rs candidate/plugins/rig-basics/tests/after.rs
+          cd candidate
+          git rev-parse HEAD
+          cargo nextest run --locked --no-fail-fast --retries 0 --no-tests fail --success-output immediate -p rig-basics --all-features --test after
