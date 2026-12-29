@@ -300,10 +300,14 @@ pub(super) fn results_reach_the_model(run: &Timeline) -> Result<usize, String> {
                 ..
             } => (run.call(*id), says),
             Fact::Edited { id, says } => {
+                // It answers nothing until it settles, which a crash may
+                // prevent.
                 if let Some(call) = run.call(*id) {
                     edits.push((at, call, *id, says));
+                    mine.entry(call).or_default().insert(says);
+                    owner.insert(says, call);
                 }
-                (run.call(*id), says)
+                continue;
             }
             Fact::Settled { id, .. } => {
                 settled.insert(*id, at);
