@@ -76,7 +76,7 @@ fn a_question_is_answered_later_and_the_clocks_move_on() {
     let answer = world
         .get::<Decision>(ask)
         .and_then(Decision::get)
-        .and_then(|outcome| Answer::of(outcome));
+        .and_then(Answer::of);
     assert_eq!(answer, Some(Answer::choice("yes")));
 
     let hour = Duration::from_secs(3_600);

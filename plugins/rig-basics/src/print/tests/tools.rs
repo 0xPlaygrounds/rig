@@ -735,7 +735,7 @@ fn narrated_run(err: Option<Terminal>) -> (String, String) {
             |called: On<ToolCalled<Value>>, mut commands: Commands| {
                 commands.entity(called.call).insert((
                     ToolProgress("halfway".to_owned()),
-                    Resolution::from(rig_core::tool::ToolResult::success("Read.".into())),
+                    Outcome::answered(rig_core::tool::ToolResult::success("Read.".into())),
                 ));
             },
         );

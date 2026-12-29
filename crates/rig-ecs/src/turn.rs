@@ -147,7 +147,7 @@ impl Backoff {
 /// A model call: an effect entity whose request is `request`, sent to
 /// `connection`, else to the model of the agent it is [`ForAgent`]. Its
 /// [`Outcome`] is rig-core's `Outcome::Completion` (see
-/// [`Outcome::completion`]). Prepare may change the request and the
+/// [`Resolution::completion`]). Prepare may change the request and the
 /// connection; after its Edit phase the kernel puts the connection the
 /// call goes to on it as [`Adapted`], which the Adapt phases change. Start
 /// fits the request to that connection (an option the model cannot take
