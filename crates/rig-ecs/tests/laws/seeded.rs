@@ -177,6 +177,23 @@ fn pinned() -> Vec<Case> {
         ..Case::default()
     };
     vec![
+        // The report of a background call is refused because Prepare failed,
+        // and the app exits before it settles.
+        Case {
+            replies: vec![Reply::Call(vec![Tool::Edit])],
+            plugins: vec![vec![act(At::Prepare, On::Message, 3, Deed::Break)]],
+            steps: vec![
+                say,
+                Step::Pass(1),
+                Step::Stream(1, 8),
+                say,
+                Step::Say(Mode::Queue),
+                Step::Pass(1),
+                Step::Finish(2, true),
+                Step::Exit,
+            ],
+            ..Case::default()
+        },
         // The app crashes while a reviewer holds the refusal it edited, so
         // the kernel refuses the call again, in its own words.
         Case {

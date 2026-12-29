@@ -1160,8 +1160,9 @@ pub(crate) fn failed_in(stage: Stage) -> Option<Failure> {
 }
 
 /// Whether no system failed in `stage` this pass: a run condition, read
-/// right before its system because the pass runs single-threaded.
-fn passed(stage: Stage) -> impl Fn() -> bool + Clone {
+/// right before its system because the pass runs single-threaded. For what
+/// carries out in [`GateSystems::Fallback`] what the gates let through.
+pub fn passed(stage: Stage) -> impl Fn() -> bool + Clone {
     move || failed_in(stage).is_none()
 }
 
@@ -1313,9 +1314,10 @@ fn admit(
 }
 
 /// After a Prepare system failed, answers what was admitted this pass with
-/// an error: its preparation is unknown, and edits do not run twice.
+/// an error: its preparation is unknown, and edits do not run twice. Not what
+/// had started already: a message its agent accepted before a restart.
 fn answer_unprepared(
-    admitted: Query<Entity, Added<Admitted>>,
+    admitted: Query<Entity, (Added<Admitted>, Without<Started>)>,
     mut passes: ResMut<Passes>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,

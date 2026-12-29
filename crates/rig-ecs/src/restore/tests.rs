@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io;
 
 use bevy_app::prelude::*;
+use bevy_ecs::error::{BevyError, FallbackErrorHandler};
 use bevy_ecs::prelude::*;
 use bevy_ecs::reflect::{AppTypeRegistry, ReflectComponent};
 use bevy_reflect::prelude::{ReflectDefault, ReflectDeserialize, ReflectSerialize};
@@ -2264,6 +2265,122 @@ fn a_message_an_exit_catches_is_judged_or_handed_back_after_the_restart() {
             assert_eq!(said(&mut app).matches("late").count(), times, "{case}");
         }
     }
+}
+
+/// Sends one message of the local user's and one of a plugin's to every
+/// agent as the app exits.
+fn send_two_at_exit(app: &mut App) {
+    let send = |agents: Query<Entity, With<Agent>>, mut commands: Commands| {
+        for agent in &agents {
+            let mine = Incoming::new("mine", DeliveryMode::Steer);
+            commands.spawn((mine, ForAgent(agent)));
+            let theirs = Incoming::new("theirs", DeliveryMode::Steer);
+            let theirs = theirs.with_author(Author::plugin("watch"));
+            commands.spawn((theirs, ForAgent(agent)));
+        }
+    };
+    app.add_systems(PostUpdate, send.run_if(on_message::<AppExit>));
+}
+
+/// What an exit caught stays saved until it is told or delivered: a restart
+/// that ends before its agent loop ran, or whose gates fail, loses neither
+/// message and doubles none, however it ends. No turn starts.
+#[test]
+fn a_message_an_exit_catches_outlives_restarts_that_end_early() {
+    for (stuck, exit) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("stuck: {stuck}, exit: {exit}");
+        let store = held_at_exit_with(send_two_at_exit);
+        let model = done_model();
+        let mut told = Vec::new();
+        for early in [true, true, false] {
+            let mut app = tools_app(&store, &model, |app| {
+                collect_recalled(app);
+                app.insert_resource(FallbackErrorHandler(bevy_ecs::error::warn));
+                if early && stuck {
+                    app.configure_sets(Update, crate::stage::AgentLoop.run_if(|| false));
+                } else if early {
+                    let broken = || -> Result<(), BevyError> { Err("broken".into()) };
+                    app.add_systems(AgentPass, broken.in_set(Stage::Gate));
+                }
+            });
+            app.update();
+            if exit {
+                app.world_mut().write_message(AppExit::Success);
+                app.update();
+            }
+            told.extend(app.world().resource::<RecalledTexts>().0.clone());
+            let times = said(&mut app).matches("theirs").count();
+            assert_eq!(times, usize::from(!early), "{case}");
+        }
+        assert_eq!(told, ["mine"], "{case}");
+        assert_eq!(model.request_count(), 0, "{case}");
+    }
+}
+
+/// A waiting message whose agent is gone, or that is for none any more,
+/// leaves no copy behind for the one it waited for before.
+#[test]
+fn a_waiting_message_that_lost_its_agent_does_not_come_back() {
+    for way in ["for no one", "for no agent", "to one retired", "despawned"] {
+        let store = MemoryStore::default();
+        let mut app = session_app_with(&store, |_| {});
+        let world = app.world_mut();
+        let [one, two] = ["one", "two"].map(|id| {
+            let agent = crate::spawn::spawn_root(world, AgentId(id.to_owned())).id();
+            world.spawn(TurnOf(agent));
+            agent
+        });
+        let message = Incoming::new("waits", DeliveryMode::Steer);
+        let message = world.spawn((message, ForAgent(one))).id();
+        app.update();
+        let world = app.world_mut();
+        assert!(world.get::<Started>(message).is_some(), "{way}");
+        match way {
+            "for no one" => {
+                world.entity_mut(message).remove::<ForAgent>();
+            }
+            "for no agent" => {
+                let nobody = world.spawn_empty().id();
+                world.entity_mut(message).insert(ForAgent(nobody));
+            }
+            "to one retired" => {
+                world.entity_mut(message).insert(ForAgent(two));
+                world.trigger(crate::session_log::Retire { entity: two });
+            }
+            _ => {
+                world.despawn(message);
+            }
+        }
+        app.update();
+        drop(app);
+        let app = reopened(&store, |_| {});
+        let back = &app.world().resource::<Back>().0;
+        assert!(back.is_empty(), "{way}: {back:?}");
+    }
+}
+
+/// A replacement taken back before it was final, and a Prepare that fails
+/// after a restart, leave a waiting message its copy.
+#[test]
+fn a_waiting_message_outlives_a_replacement_taken_back_and_a_failed_prepare() {
+    let store = MemoryStore::default();
+    let (mut app, agent) = need!(start_halfway(&store));
+    let message = Incoming::new("waits", DeliveryMode::Steer);
+    let message = app.world_mut().spawn((message, ForAgent(agent))).id();
+    app.update();
+    let world = app.world_mut();
+    let other = world.spawn_empty().id();
+    world.entity_mut(message).insert(SupersededBy(other));
+    world.entity_mut(message).remove::<SupersededBy>();
+    app.update();
+    drop(app);
+    let app = tools_app(&store, &empty_model(), |app| {
+        collect_recalled(app);
+        app.insert_resource(FallbackErrorHandler(bevy_ecs::error::warn));
+        let broken = || -> Result<(), BevyError> { Err("broken".into()) };
+        app.add_systems(AgentPass, broken.in_set(PrepareSystems::Edit));
+    });
+    assert_eq!(app.world().resource::<RecalledTexts>().0, ["waits"]);
 }
 
 /// A waiting message another takes the place of is gone: only its successor

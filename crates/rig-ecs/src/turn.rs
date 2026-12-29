@@ -2586,10 +2586,10 @@ pub(crate) fn end_turns(
                 notices.write(Notice::error(agent, failure_notice(failure.why())));
                 match taken {
                     Some(texts) if !texts.is_empty() => {
-                        let restored = false;
+                        let kept = Vec::new();
                         commands
                             .entity(agent)
-                            .try_insert(Unanswered { texts, restored });
+                            .try_insert(Unanswered { texts, kept });
                     }
                     taken => {
                         notices.write(Notice::info(agent, way_on(taken.is_some())));

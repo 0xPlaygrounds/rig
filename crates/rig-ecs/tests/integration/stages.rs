@@ -2851,6 +2851,34 @@ fn a_message_a_stopped_turn_did_not_send_is_handed_back() {
     );
 }
 
+/// A message decided as the pass's decisions are applied, after the gates,
+/// is taken over all the same.
+#[test]
+fn a_message_decided_late_is_not_accepted() {
+    let mut app = app();
+    let world = app.world_mut();
+    let agent = spawn_root(world, ()).id();
+    let [first, second] = ["first", "second"].map(|text| {
+        let message = Incoming::new(text, DeliveryMode::Inform);
+        world.spawn((message, ForAgent(agent))).id()
+    });
+    app.add_observer(move |done: On<Add<Outcome>>, mut decisions: Query<&mut Decision>| {
+        if done.entity == first
+            && let Ok(mut decision) = decisions.get_mut(second)
+        {
+            decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
+        }
+    });
+    let take = move |mut decisions: Query<&mut Decision>| {
+        if let Ok(mut decision) = decisions.get_mut(first) {
+            decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
+        }
+    };
+    app.add_systems(AgentPass, take.in_set(Stage::Gate));
+    tick(&mut app, 2);
+    assert_eq!(conversation(&app, agent), []);
+}
+
 /// A hold on a message does nothing: every gate sees it, its agent takes it
 /// in the pass that admits it, and it settles.
 #[test]

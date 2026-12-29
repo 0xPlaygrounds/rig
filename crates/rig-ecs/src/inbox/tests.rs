@@ -79,3 +79,22 @@ fn only_ordinary_messages_can_be_redirected_by_a_gate() {
     world.despawn(owner);
     assert!(world.get_entity(result).is_err());
 }
+
+/// What goes back to the input is what its author wrote, in every text part,
+/// without the notes added about files, though it looks like one itself.
+#[test]
+fn what_goes_back_to_the_input_has_no_notes_about_files() {
+    let note = "<unattached path=\"a.txt\">\nno such file\n</unattached>";
+    let file = "<file path=\"a.txt\">\nhello</file>";
+    assert!(is_attachment_text(note) && is_attachment_text(file));
+    for (parts, typed) in [
+        (vec!["see @a.txt", note], "see @a.txt"),
+        (vec!["one", "two", note], "one\ntwo"),
+        (vec![file, note], file),
+    ] {
+        let mut message = Incoming::new("", DeliveryMode::Steer);
+        let texts = parts.iter().map(|text| MessagePart::Text((*text).to_owned()));
+        message.parts = texts.collect();
+        assert_eq!(message.typed(), typed);
+    }
+}

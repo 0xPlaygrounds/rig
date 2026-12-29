@@ -735,24 +735,22 @@ fn carry_on_restored(
         commands.spawn((turn_call(turn, agent), Restored));
     }
     let at = SystemTime::now();
-    let mut texts = Vec::new();
-    for (mark, message) in kept(agent, id, &mut conversation) {
-        let users = message.author == Author::user();
-        match mark {
-            None if users => texts.push(message.joined_text()),
-            None => {
-                commands.spawn((message, ForAgent(agent), Restored));
-            }
-            Some(mark) => {
-                commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));
-            }
+    let (mut texts, mut asides) = (Vec::new(), Vec::new());
+    for (mark, accepted, message) in kept(agent, id, &mut conversation) {
+        if !accepted && message.author == Author::user() {
+            texts.push(message.typed());
+            asides.push(mark.id);
+            continue;
         }
+        let back = (message, ForAgent(agent), Restored, mark);
+        match accepted {
+            true => commands.spawn((back, Started { at })),
+            false => commands.spawn(back),
+        };
     }
     if !texts.is_empty() {
-        let restored = true;
-        commands
-            .entity(agent)
-            .insert(Unanswered { texts, restored });
+        let kept = asides;
+        commands.entity(agent).insert(Unanswered { texts, kept });
     }
 }
 
