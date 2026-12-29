@@ -457,6 +457,7 @@ pub(crate) fn say(world: &mut World, sim: &Sim, agent: Entity, mode: Mode, user:
         word.clone(),
         match mode {
             Mode::Steer => DeliveryMode::Steer,
+            Mode::AfterCalls => DeliveryMode::AfterCalls,
             Mode::Queue => DeliveryMode::Queue,
             Mode::Inform => DeliveryMode::Inform,
         },

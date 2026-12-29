@@ -247,18 +247,19 @@ impl Agents<'_, '_> {
         found
     }
 
-    /// If an accepted steering message already waits in `to`'s inbox, the text
+    /// If an accepted message that joins the turn already waits in `to`'s inbox, the text
     /// that ends a `wait` on `awaited` at once.
     pub(super) fn pending_steer(&self, to: Entity, awaited: &AgentId) -> Option<String> {
         let work = self.work.relationship_sources::<AgentWork>(to);
         self.inboxes
             .iter_many(work)
             .flatten()
-            .find(|(message, _, accepted, _)| *accepted && message.mode == DeliveryMode::Steer)
+            .find(|(message, _, accepted, _)| *accepted && message.mode.joins_turn())
             .map(|(message, ..)| wait_woken_by(&message.author, awaited))
     }
 
-    /// End every open `wait` of `to` when an accepted steering message arrives.
+    /// End every open `wait` of `to` when an accepted message arrives that
+    /// joins its turn.
     fn release_steering_waits(&mut self, to: Entity, author: &Author) {
         let work = self.work.relationship_sources::<AgentWork>(to);
         let open: Vec<(Entity, Entity)> = work
@@ -560,7 +561,8 @@ fn settle_report(
     let mode = message.mode;
     let author = message.author.clone();
     let taken = matches!(end, Some(WaitEnd::Taken(_)));
-    let delivered_steer = matches!(end, Some(WaitEnd::Delivered(_))) && mode == DeliveryMode::Steer;
+    // A `wait` would keep back a message that comes after the calls too.
+    let delivered_steer = matches!(end, Some(WaitEnd::Delivered(_))) && mode.joins_turn();
     if delivered_steer && !agents.awaited_by.is_empty() {
         agents.release_steering_waits(to, &author);
     }

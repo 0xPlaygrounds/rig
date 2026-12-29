@@ -22,7 +22,7 @@ use rig_harness::rig_core::providers::xai;
 use rig_harness::rig_core::session::{Clock, LinkSession};
 use rig_http::tungstenite::TungsteniteClient;
 
-use crate::audio::{self, Device, WavWriter};
+use crate::audio::{self, Device, LowPass, WavWriter};
 use crate::echo::EchoCancel;
 use crate::trace::Trace;
 use serde_json::{Value, json};
@@ -335,6 +335,8 @@ const PRE_ROLL: usize = 10;
 struct Io {
     microphone: Option<Device>,
     clip: Option<(VecDeque<i16>, u32)>,
+    /// What the microphone or the clip passes, from its first frame on.
+    low_pass: Option<LowPass>,
     speaker: Option<Device>,
     wire: Option<audio::Wire>,
     /// The echo canceller the devices play and record through. Last, so it
@@ -371,6 +373,7 @@ impl Io {
         Ok(Self {
             microphone,
             clip,
+            low_pass: None,
             speaker,
             wire,
             echo,
@@ -389,6 +392,11 @@ impl Io {
 
     /// The next `count` samples at `rate`, padded with silence.
     fn frame(&mut self, rate: u32, count: usize) -> Result<Vec<i16>, String> {
+        let low_pass = &mut self.low_pass;
+        let mut convert = |samples: &[i16], from: u32| {
+            let low_pass = low_pass.get_or_insert_with(|| LowPass::new(from, rate));
+            audio::resample(&low_pass.pass(samples), from, rate)
+        };
         let mut frame = if let Some(wire) = &mut self.wire {
             wire.tick(rate)
         } else if let Some(microphone) = &self.microphone {
@@ -399,12 +407,12 @@ impl Io {
             // spoken now, which the echo gate relies on.
             let late = microphone.held().saturating_sub(3 * wanted as usize);
             microphone.take(late)?;
-            audio::resample(&microphone.take(wanted as usize)?, microphone.rate, rate)
+            convert(&microphone.take(wanted as usize)?, microphone.rate)
         } else if let Some((clip, clip_rate)) = &mut self.clip {
             let wanted = count as u64 * u64::from(*clip_rate) / u64::from(rate.max(1));
             let wanted = (wanted as usize).min(clip.len());
             let taken: Vec<i16> = clip.drain(..wanted).collect();
-            audio::resample(&taken, *clip_rate, rate)
+            convert(&taken, *clip_rate)
         } else {
             Vec::new()
         };

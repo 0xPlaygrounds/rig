@@ -297,6 +297,39 @@ fn a_late_failure_does_not_end_a_later_recording() {
 }
 
 #[test]
+fn what_the_upload_cannot_hold_is_filtered_out() {
+    let mut talk = talk("pipeline-filter", "how is it", json!({}), json!({}));
+    let devices = talk.app.world().resource::<Devices>().clone();
+    // 18 kHz, which would sound at 6 kHz in the 24 kHz upload.
+    let whistling = Devices {
+        microphone: Arc::new(|| {
+            let shared = Arc::new(Mutex::new(Shared::default()));
+            if let Ok(mut shared) = shared.lock() {
+                let turn = |i: u16| f32::from(i) * std::f32::consts::TAU * 18.0 / 48.0;
+                let tone = (0..4800).map(|i| (turn(i).sin() * 1000.0) as i16);
+                shared.samples.extend(tone);
+            }
+            Ok(Device::pretend(48_000, &shared))
+        }),
+        ..devices
+    };
+    // Opened anew, for the devices to be taken up.
+    talk.app.insert_resource(whistling);
+    for open in [false, true] {
+        talk.app.world_mut().resource_mut::<VoiceWanted>().open = open;
+        talk.app.update();
+    }
+    talk.speak();
+    talk.says(&["typed answer"]);
+    let asked = talk.services.asked.lock().map(|asked| asked.clone());
+    let asked = asked.unwrap_or_default();
+    let (.., wav) = asked.first().expect("an upload");
+    // 2,400 samples of two bytes, silent but for the tone's start.
+    let silent = wav.matches('\0').count();
+    assert!(silent > 4_500, "{silent}");
+}
+
+#[test]
 fn stopping_33_stops_the_speech() {
     let mut talk = answering("pipeline-stop");
     talk.streams("One. Two");

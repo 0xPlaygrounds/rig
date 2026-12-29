@@ -229,6 +229,18 @@ pub(crate) fn run_until_wake(app: &mut App, wakes: &Receiver<()>, done: impl Fn(
     }
 }
 
+/// Asserts that what `request` sends says each of `texts` once, in this order.
+#[track_caller]
+pub(crate) fn assert_sent_in_order(
+    request: &rig_core::completion::CompletionRequest,
+    texts: &[&str],
+) {
+    let sent = serde_json::to_string(&request.chat_history).unwrap_or_default();
+    let once = texts.iter().all(|text| sent.matches(text).count() == 1);
+    let places = texts.iter().map(|text| sent.find(text));
+    assert!(once && places.is_sorted(), "{texts:?} in {sent}");
+}
+
 pub(crate) fn run_until(app: &mut App, done: impl Fn(&World) -> bool) -> bool {
     let started = Instant::now();
     while started.elapsed() < DEADLINE {
