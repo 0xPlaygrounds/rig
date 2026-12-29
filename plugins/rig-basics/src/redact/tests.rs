@@ -2007,3 +2007,57 @@ fn what_is_sent_as_the_app_quits_is_kept_redacted_and_judged_later() {
     }
     assert!(!raw.iter().any(|raw| logged(&store).contains(raw)));
 }
+
+/// A secret a plugin adds in Prepare to a message a restart brought back is
+/// in no log, whether the message goes to its agent at once or is kept for
+/// another restart.
+#[test]
+fn what_is_added_to_a_restored_message_is_redacted() {
+    use rig_harness::rig_core::conversation::Aside;
+    use rig_harness::rig_ecs::prelude::Unsent;
+    for keeps in [false, true] {
+        let store = MemoryStore::default();
+        let open = |configure: fn(&mut App, bool)| {
+            let (mut app, _) = app_on(&store);
+            app.add_plugins((AgentPlugin, SessionLogPlugin, RedactPlugin));
+            configure(&mut app, keeps);
+            app.finish();
+            app.update();
+            app
+        };
+        let mut app = open(|_, _| {});
+        let message =
+            Incoming::new("kept-R", DeliveryMode::Steer).with_author(Author::plugin("watch"));
+        let value = rig_harness::rig_core::serde_json::to_value(message).unwrap_or_default();
+        let mut conversation = Conversation::default();
+        conversation.add_aside(Aside::new("rig.inbox", Author::rig(), value));
+        spawn_root(app.world_mut(), conversation);
+        app.update();
+        drop(app);
+        let mut app = open(|app, keeps| {
+            let edit = |mut back: Query<&mut Incoming, (With<Started>, Added<Admitted>)>| {
+                for mut message in &mut back {
+                    message
+                        .text_mut()
+                        .push_str(" edit-R TOKEN=sentinel12345678");
+                }
+            };
+            app.add_systems(AgentPass, edit.in_set(PrepareSystems::Edit));
+            if keeps {
+                let keep = |back: Query<Entity, Added<Unsent>>, mut commands: Commands| {
+                    for message in &back {
+                        commands.entity(message).remove::<Unsent>();
+                    }
+                };
+                app.add_systems(AgentPass, keep.in_set(Stage::Gate));
+            }
+        });
+        app.update();
+        let logs = store.logs().unwrap_or_default();
+        let logs = logs.iter().filter_map(|log| store.read_log(log).ok());
+        let saved: Vec<u8> = logs.flatten().collect();
+        let saved = String::from_utf8_lossy(&saved);
+        assert!(saved.contains("edit-R TOKEN=‹SECRET_"), "{keeps}: {saved}");
+        assert!(!saved.contains("sentinel"), "{keeps}: {saved}");
+    }
+}
