@@ -319,9 +319,14 @@ pub struct Unsent {
 /// value the message, saved with the conversation until it is answered.
 const INBOX_MARK: &str = "rig.inbox";
 
-/// On a message in its agent's inbox: its `rig.inbox` aside.
+/// On a message in an agent's inbox: its `rig.inbox` aside, and the agent
+/// whose conversation has it. The message may be [`ForAgent`] another by now,
+/// and an aside's id means nothing in another conversation.
 #[derive(Component, Clone, Copy, Debug)]
-pub(crate) struct InboxMark(AsideId);
+pub(crate) struct InboxMark {
+    agent: Entity,
+    id: AsideId,
+}
 
 /// The aside that keeps `message`, after the entry `after`.
 fn copy_of(message: &Incoming, after: Option<MessageId>) -> Aside {
@@ -329,21 +334,35 @@ fn copy_of(message: &Incoming, after: Option<MessageId>) -> Aside {
     Aside::new(INBOX_MARK, Author::rig(), value).after(after)
 }
 
-/// Marks `message` kept in the inbox of the agent whose `conversation` it
-/// is, after the last entry.
-fn mark(conversation: &mut Conversation, message: &Incoming) -> InboxMark {
+/// Marks `message` kept in the inbox of `agent`, whose `conversation` it is,
+/// after the last entry.
+fn mark(agent: Entity, conversation: &mut Conversation, message: &Incoming) -> InboxMark {
     let after = conversation.entries().next_back().map(|entry| entry.id);
-    InboxMark(conversation.add_aside(copy_of(message, after)))
+    let id = conversation.add_aside(copy_of(message, after));
+    InboxMark { agent, id }
 }
 
 /// Keeps a message in the inbox as it is at the end of the frame, such as
-/// one a plugin edits in Prepare after a restart brought it back.
+/// one a plugin edits after a restart brought it back, in the inbox of the
+/// agent it is for by then.
 pub(crate) fn keep_edits(
-    edited: Query<(&Incoming, &ForAgent, &InboxMark), (Changed<Incoming>, Without<Outcome>)>,
+    edited: Query<
+        (Entity, &Incoming, &ForAgent, &InboxMark),
+        (Or<(Changed<Incoming>, Changed<ForAgent>)>, Without<Outcome>),
+    >,
     mut agents: Query<&mut Conversation>,
+    mut commands: Commands,
 ) {
-    for (message, &ForAgent(agent), &InboxMark(id)) in &edited {
-        if let Ok(mut conversation) = agents.get_mut(agent)
+    for (entity, message, &ForAgent(agent), &InboxMark { agent: had, id }) in &edited {
+        if had != agent
+            && let Ok(mut conversation) = agents.get_mut(agent)
+        {
+            let mark = mark(agent, &mut conversation, message);
+            commands.entity(entity).try_insert(mark);
+            if let Ok(mut conversation) = agents.get_mut(had) {
+                conversation.remove_aside(id);
+            }
+        } else if let Ok(mut conversation) = agents.get_mut(had)
             && let Some(old) = conversation.aside(id)
         {
             let copy = copy_of(message, old.after);
@@ -354,21 +373,22 @@ pub(crate) fn keep_edits(
     }
 }
 
-/// The messages kept in the inbox of `conversation`, with their marks.
-pub(crate) fn kept(conversation: &Conversation) -> Vec<(InboxMark, Incoming)> {
+/// The messages kept in the inbox of `agent`, whose `conversation` it is,
+/// with their marks.
+pub(crate) fn kept(agent: Entity, conversation: &Conversation) -> Vec<(InboxMark, Incoming)> {
     conversation
         .asides()
-        .filter_map(|(id, aside)| Some((InboxMark(id), aside.read(INBOX_MARK)?)))
+        .filter_map(|(id, aside)| Some((InboxMark { agent, id }, aside.read(INBOX_MARK)?)))
         .collect()
 }
 
 /// Takes its mark off a message in the inbox once it is answered.
 pub(crate) fn unmark(
     answered: On<Insert<Outcome>>,
-    marked: Query<(&InboxMark, &ForAgent)>,
+    marked: Query<&InboxMark>,
     mut agents: Query<&mut Conversation>,
 ) {
-    if let Ok((&InboxMark(id), &ForAgent(agent))) = marked.get(answered.entity)
+    if let Ok(&InboxMark { agent, id }) = marked.get(answered.entity)
         && let Ok(mut conversation) = agents.get_mut(agent)
     {
         conversation.remove_aside(id);
@@ -468,7 +488,7 @@ pub(crate) fn accept(
             continue;
         }
         if busy {
-            let mark = mark(&mut conversation, message);
+            let mark = mark(agent, &mut conversation, message);
             commands.entity(entity).try_insert((Started { at }, mark));
             continue;
         }
@@ -659,7 +679,7 @@ pub(crate) fn keep_on_the_way(
     let at = SystemTime::now();
     for (entity, message, &ForAgent(agent)) in &messages {
         if let Ok(mut conversation) = agents.get_mut(agent) {
-            let mark = mark(&mut conversation, message);
+            let mark = mark(agent, &mut conversation, message);
             commands.entity(entity).try_insert((Started { at }, mark));
         }
     }
