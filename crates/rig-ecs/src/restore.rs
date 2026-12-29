@@ -734,7 +734,7 @@ fn carry_on_restored(
         commands.spawn((turn_call(turn, agent), Restored));
     }
     let at = SystemTime::now();
-    for (mark, message) in kept(&conversation) {
+    for (mark, message) in kept(agent, &conversation) {
         let mut message =
             commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));
         if idle {
