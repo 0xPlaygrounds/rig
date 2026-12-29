@@ -12,11 +12,9 @@ jobs:
       matrix:
         include:
           - { name: before-3955, ref: 9c6b251045f559baf4b3adb1381129180ce9110b }
-          - { name: main, ref: a5defd8e26107fc7490c7260e3237ed1552bbc2b }
-          - { name: step2, ref: 2631476d803e45cedc56d6f2a5177bd2507665a1 }
-          - { name: step2-fixed, ref: 20c747f6e }
-          - { name: red-3960, ref: exp/inbox-red }
-          - { name: fix-3960, ref: dfe89f2c8 }
+          - { name: main, ref: 060fce8c9 }
+          - { name: step2-before-review, ref: 19b96bf2d }
+          - { name: step2, ref: e77f11a8d }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -29,9 +27,6 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           nextest: "true"
-      - name: Owner and mode tests, where the revision has them
-        if: ${{ !cancelled() && (matrix.name == 'red-3960' || matrix.name == 'fix-3960') }}
-        run: cargo nextest run --locked --no-fail-fast --retries 0 -p rig-ecs --lib a_restored_message_sent_to_another_agent a_mode_given_to_an_accepted_message
       - name: The shortest case and its controls
         if: ${{ !cancelled() }}
         run: |
