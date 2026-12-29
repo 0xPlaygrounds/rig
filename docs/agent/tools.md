@@ -61,8 +61,9 @@ host's for every default coding tool:
 - `shell` with `cwd: "box:~/app"` runs the command there, through the
   host's command.
 
-Other paths stay on this machine. `@bench:~/notes.md` in a message is not
-attached: the agent reads it with `read`. The
+Other paths stay on the machine rig itself runs on, also when you reached that
+one over SSH. `@bench:~/notes.md` in a message is not attached: the agent reads
+it with `read`. The
 [rig-basics README](../../plugins/rig-basics/README.md) has the details.
 
 ## Subagents

@@ -195,9 +195,12 @@ resumed.
 `@path` attaches the file: its text, or, for a PNG, JPEG, GIF or WebP file,
 the image when the model reads images.
 
-- A file on another machine, such as `@bench:~/notes.md`
-  ([Remote hosts](tools.md#remote-hosts)), is not attached: the agent is
-  told to read it with its tools.
+- What counts is where the file is for the running rig: started in an SSH
+  session or a container, it attaches the files it sees there. Only a path on
+  a host of `[remote.hosts]`, such as `@bench:~/notes.md`
+  ([Remote hosts](tools.md#remote-hosts)), is not attached: the agent is told
+  to read it, if it has the `read` tool. In an app whose whole workspace is
+  elsewhere, only what looks like a path is told so, not `@Makefile`.
 - A reference that looks like a path (it has a `/` or an extension) with no
   file there, or one that cannot be read, is warned about with the reason.
   The model's message says the same, so the model knows it got no file.

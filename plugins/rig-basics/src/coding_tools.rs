@@ -124,8 +124,11 @@ fn add_look(app: &mut App, tool: &'static str, look: fn(&ToolRender) -> Vec<Look
 /// Paths resolve from the agent's [`WorkDir`], else the [`ProjectRoot`],
 /// in the app's [`ProjectWorkspace`], as the file tools resolve them; a
 /// path with no file there, or one that could not be looked at, is warned
-/// about. A file on another machine is not attached: the user is told, and
-/// the model to read it with a tool. It runs in [`AttachSystems`].
+/// about. What counts is where the file is for this process: rig started on
+/// another machine, or in a container, attaches the files it sees there. Only
+/// a path the [`ProjectWorkspace`] puts elsewhere, such as `HOST:PATH` with a
+/// host of `[remote.hosts]`, is not attached: the user is warned, and the
+/// model told to read it with a tool. It runs in [`AttachSystems`].
 #[derive(Default)]
 pub struct AttachPlugin;
 

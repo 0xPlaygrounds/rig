@@ -186,7 +186,7 @@ pub struct Attached {
     /// attached, and why.
     pub notes: Vec<String>,
     /// A line for the user about each reference that names a path with no
-    /// file there, or one that could not be looked at, and why.
+    /// file there, or one that was not or could not be looked at, and why.
     pub warnings: Vec<String>,
     /// For the model, each of the [`notes`](Self::notes) and
     /// [`warnings`](Self::warnings) as an
@@ -224,9 +224,12 @@ impl Attached {
 /// otherwise stays text, such as `@alice`, `@alice.smith` or a pasted
 /// C# string, `@"hello world"`.
 ///
-/// A path on another machine ([`Workspace::host_for`]) is not looked at,
-/// so nothing waits for the network: one that looks like a path is noted as
-/// not attached, for the model to read with a tool.
+/// A path that is on another machine than this process
+/// ([`Workspace::host_for`]) is not looked at, so nothing waits for the
+/// network: it is warned about as not attached, for the model to read with a
+/// tool, when it names its host (`bench:Makefile`) or looks like a path. In a
+/// workspace that is elsewhere as a whole, `@Makefile` cannot be told from
+/// `@alice` so, and stays text.
 pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attached {
     let mut attached = Attached::default();
     let mut seen: Vec<PathBuf> = Vec::new();
@@ -234,12 +237,11 @@ pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attach
         let named = &*reference.path;
         let label = reference.label(base, workspace);
         let path = workspace.resolve(Some(base), named);
-        if workspace.host_for(&path).is_some() {
-            if is_path_reference(named) {
-                let note = format!(
-                    "{label} is not attached: it is on another machine, where the file tools read it."
-                );
-                attached.not_attached(false, &label, note);
+        if let Some(host) = workspace.host_for(&path) {
+            let named_host = named.split_once(':').is_some_and(|(name, _)| name == host);
+            if named_host || is_path_reference(named) {
+                let why = "it is on another machine; use `read` if it is available";
+                attached.not_attached(true, &label, format!("{label} is not attached: {why}."));
             }
             continue;
         }

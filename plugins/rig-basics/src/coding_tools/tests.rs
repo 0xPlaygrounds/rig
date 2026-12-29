@@ -232,9 +232,13 @@ fn an_agent_attaches_from_its_work_dir_and_is_warned_of_a_missing_path() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The text of each message as it was delivered, without attachments.
+#[derive(Resource, Default)]
+struct Sent(Vec<String>);
+
 /// A file on another machine is not looked at: the message goes at once with
 /// a note about it to the model, which the user is told too, with the files
-/// here attached. A word that is no path is left as it is.
+/// here attached.
 #[test]
 fn a_file_on_another_machine_is_left_for_the_model_to_read() {
     let dir = test_dir("attach-host");
@@ -246,17 +250,28 @@ fn a_file_on_another_machine_is_left_for_the_model_to_read() {
         asked.display()
     );
     let (mut app, _, agent) = attaching(None, &dir, &settings);
-    let text = "compare @here.txt @bench:~/pic.png @bench:~/pic.png";
+    // As the input gets it back if the message is not sent.
+    app.init_resource::<Sent>().add_observer(
+        |sent: On<Add<DeliveredAs>>, mail: Query<&Incoming>, mut texts: ResMut<Sent>| {
+            texts
+                .0
+                .extend(mail.get(sent.entity).map(Incoming::joined_text));
+        },
+    );
+    let text = "compare @here.txt @bench:~/pic.png @bench:~/pic.png @bench:Makefile";
     steer(&mut app, agent, text);
     let conversation = app.world().get::<Conversation>(agent);
     let said = format!("{:?}", conversation.map(|it| it.messages()));
     assert!(said.contains("ON_THIS_MACHINE"), "{said}");
-    let note =
-        "bench:~/pic.png is not attached: it is on another machine, where the file tools read it.";
-    assert_eq!(said.matches(note).count(), 1, "{said}");
-    let notices = &app.world().resource::<Collected<Notice>>().0;
-    let told: Vec<&str> = notices.iter().map(|it| it.text.as_str()).collect();
-    assert_eq!(told, [note]);
+    let why = "is not attached: it is on another machine; use `read` if it is available.";
+    let notes = ["bench:~/pic.png", "bench:Makefile"].map(|path| format!("{path} {why}"));
+    for note in &notes {
+        assert_eq!(said.matches(note).count(), 1, "{said}");
+    }
+    assert_eq!(warn_texts(&app), notes);
+    // What the agent reads about them is no text of the message.
+    let sent = &app.world().resource::<Sent>().0;
+    assert_eq!(sent, &[text]);
     assert!(!asked.exists());
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -269,11 +284,9 @@ fn in_a_workspace_elsewhere_files_are_left_for_the_model_to_read() {
     let (mut app, _, agent) = attaching(Some(served), Path::new("/served"), "");
     steer(&mut app, agent, "ask @alice about @note.txt");
     let said = said(app.world(), agent);
+    assert!(!said.contains("alice is not attached"), "{said}");
     assert!(said.contains("note.txt is not attached"), "{said}");
-    assert!(
-        !said.contains("alice is not") && !said.contains("served text"),
-        "{said}"
-    );
+    assert!(!said.contains("served text"), "{said}");
 }
 
 /// What `shell` answers `command`.
