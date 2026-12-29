@@ -2291,3 +2291,99 @@ fn a_saved_resource_removed_after_a_restart_stays_removed_after_the_next() {
     drop(second);
     assert_eq!(compactions_of(&app(&store)), None);
 }
+
+/// What came back to the views, with the id of the agent it came from.
+#[derive(Resource, Default)]
+struct Back(Vec<(String, String)>);
+
+/// `store` opened again, with what `configure` adds, after a few frames.
+fn reopened(store: &MemoryStore, configure: impl FnOnce(&mut App)) -> App {
+    let mut app = session_app_with(store, |app| {
+        app.init_resource::<Back>().add_systems(
+            Last,
+            |mut read: MessageReader<Recalled>, agents: Query<&AgentId>, mut back: ResMut<Back>| {
+                for it in read.read() {
+                    let agent = agents.get(it.agent).map(|id| id.0.clone());
+                    back.0.push((agent.unwrap_or_default(), it.text.clone()));
+                }
+            },
+        );
+        configure(app);
+    });
+    app.update();
+    app.update();
+    app
+}
+
+/// Two agents have a message each in their inboxes, and after a restart Gate
+/// sends the first one's to the second. Whether it is then answered or kept,
+/// the second agent's own message is still there after the next restart.
+#[test]
+fn a_restored_message_sent_to_another_agent_leaves_its_messages_alone() {
+    for kept in [false, true] {
+        let store = MemoryStore::default();
+        let mut app = session_app_with(&store, |_| {});
+        for (id, text) in [("one", "moved"), ("two", "stays")] {
+            let mut conversation = Conversation::default();
+            let message = Incoming::new(text, DeliveryMode::Steer);
+            let value = serde_json::to_value(message).unwrap_or_default();
+            let aside = rig_core::conversation::Aside::new("rig.inbox", Author::rig(), value);
+            conversation.add_aside(aside);
+            let agent = AgentId(id.to_owned());
+            crate::spawn::spawn_root(app.world_mut(), (agent, conversation));
+        }
+        app.update();
+        drop(app);
+        let app = reopened(&store, |app| {
+            let gate = move |back: Query<(Entity, &Incoming), Added<Unsent>>,
+                             agents: Query<(Entity, &AgentId)>,
+                             mut commands: Commands| {
+                let two = agents.iter().find(|(_, id)| id.0 == "two");
+                for (message, incoming) in &back {
+                    let moved = incoming.text() == "moved";
+                    if let Some((two, _)) = two.filter(|_| moved) {
+                        commands.entity(message).insert(ForAgent(two));
+                    }
+                    if kept || !moved {
+                        commands.entity(message).remove::<Unsent>();
+                    }
+                }
+            };
+            app.add_systems(AgentPass, gate.in_set(Stage::Gate));
+        });
+        let two = |text: &str| ("two".to_owned(), text.to_owned());
+        let answered = if kept { vec![] } else { vec![two("moved")] };
+        assert_eq!(app.world().resource::<Back>().0, answered, "kept: {kept}");
+        drop(app);
+        let app = reopened(&store, |_| {});
+        let left = if kept { "stays\n\nmoved" } else { "stays" };
+        let back = &app.world().resource::<Back>().0;
+        assert_eq!(back, &[two(left)], "kept: {kept}");
+    }
+}
+
+/// The mode a message is given after its agent accepted it, as a stop and a
+/// wait for its sender do, is the one it has after a restart.
+#[test]
+fn a_mode_given_to_an_accepted_message_is_there_after_a_restart() {
+    let store = MemoryStore::default();
+    let (mut app, agent) = need!(start_halfway(&store));
+    let queued = Incoming::new("also the docs", DeliveryMode::Queue);
+    let message = app.world_mut().spawn((queued, ForAgent(agent))).id();
+    assert!(run_until(&mut app, |world| {
+        world.get::<Started>(message).is_some()
+    }));
+    if let Some(mut incoming) = app.world_mut().get_mut::<Incoming>(message) {
+        incoming.mode = DeliveryMode::Inform;
+    }
+    app.update();
+    drop(app);
+    let session = need!(rig_memory::Session::read(&store).ok());
+    let asides = session
+        .agents
+        .iter()
+        .flat_map(|it| it.conversation.asides());
+    let modes = asides.filter_map(|(_, aside)| aside.read::<Incoming>("rig.inbox"));
+    let modes: Vec<_> = modes.map(|incoming| incoming.mode).collect();
+    assert_eq!(modes, [DeliveryMode::Inform]);
+}
