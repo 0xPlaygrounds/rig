@@ -1,0 +1,34 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -704,6 +704,21 @@
+         Some(waiting.into_iter().filter_map(move |(entity, _, message)| {
+             (!joins || message.mode != DeliveryMode::Queue).then_some((entity, message))
+         }))
++    }
++}
++
++pub(crate) fn snapshot(
++    messages: Query<(&Incoming, &ForAgent), (Without<Started>, Without<Outcome>, Without<SupersededBy>)>,
++    mut agents: Query<(&AgentId, &mut Conversation)>,
++) {
++    for (message, of) in &messages {
++        if let Ok((owner, mut conversation)) = agents.get_mut(of.0) {
++            let value = serde_json::to_value(message).unwrap_or_default();
++            let author = Author { from: Some(owner.0.clone()), ..Author::rig() };
++            let last = conversation.entries().next_back().map(|entry| entry.id);
++            let id = conversation.add_aside(Aside::new(INBOX_HELD, author, value).after(last));
++            conversation.remove_aside(id);
++        }
+     }
+ }
+ 
+--- a/crates/rig-ecs/src/turn.rs
++++ b/crates/rig-ecs/src/turn.rs
+@@ -1091,6 +1091,7 @@
+         warn!("could not report the calls left running at exit: {error}");
+     }
+     world.flush();
++    let _ = world.run_system_cached(super::inbox::snapshot);
+     let deadline = Instant::now() + EXIT_GRACE;
+     loop {
+         leaving = leaving.into_iter().filter_map(Leaving::poll).collect();

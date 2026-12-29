@@ -3,14 +3,14 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  judge:
-    name: judge ${{ matrix.group }}
+  score:
+    name: score ${{ matrix.id }}
     runs-on: ubuntu-latest
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        group: [locked, after, reach]
-    timeout-minutes: 45
+        id: ["00", "01", "02", "03", "04", "05", "07", "08", "10", "13"]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -18,26 +18,39 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           nextest: "true"
+          protoc: "true"
           components: rustfmt
           alsa: "true"
       - shell: bash
         env:
-          GROUP: ${{ matrix.group }}
+          ID: ${{ matrix.id }}
           RUSTFLAGS: ""
           CARGO_TERM_COLOR: never
         run: |
-          mkdir -p plugins/rig-basics/tests
-          case $GROUP in
-            locked)
-              cp score/locked/ecs.rs crates/rig-ecs/tests/mail.rs
-              cp score/locked/basics.rs plugins/rig-basics/tests/mail.rs
-              set -- -p rig-ecs -p rig-basics --test mail ;;
-            after)
-              cp score/after.rs plugins/rig-basics/tests/after.rs
-              set -- -p rig-basics --test after ;;
-            reach)
-              cp score/reach.rs plugins/rig-basics/src/subagents/tests/mailreach.rs
-              echo 'mod mailreach;' >>plugins/rig-basics/src/subagents/tests.rs
-              set -- -p rig-basics --lib -E 'test(/mailreach::/)' ;;
-          esac
-          cargo nextest run --locked --no-fail-fast --retries 0 --no-tests fail --success-output immediate --all-features "$@"
+          if [[ $ID != 00 ]]; then git apply "score/$ID.patch"; fi
+          status=0
+          run() {
+            local suite=$1 rc=0 summary
+            shift
+            cargo nextest run --locked --no-fail-fast --retries 0 --no-tests fail "$@" >suite.log 2>&1 || rc=$?
+            summary=$(sed -E 's/\x1b\[[0-9;]*m//g' suite.log | awk '/^ *Summary / {s=$0} END {print s}')
+            echo "RESULT $ID $round $suite exit=$rc $summary"
+            if [[ $rc != 0 ]]; then
+              awk '/^ *Summary /{show=1} show && /FAIL |TIMEOUT |SIGABRT /{print "CATCH",$0}' suite.log
+            fi
+            if [[ ! $summary =~ [1-9][0-9]*\ tests?\ run || ($rc != 0 && $rc != 100) || ($ID == 00 && $rc != 0) ]]; then
+              tail -100 suite.log
+              status=1
+            fi
+          }
+          for round in 1 2; do
+            run unit -p rig-ecs --lib
+            run integration -p rig-ecs --test integration
+            run memory -p rig-memory --all-features
+            run basics -p rig-basics --all-features
+            run tools -p rig-tools --all-features
+            run harness -p rig-harness
+                ;;
+            RIG_LAWS_SEEDS=10000 RIG_LAWS_FROM=$(((round - 1) * 10000 + 784840000)) run laws -p rig-ecs --test laws --cargo-profile laws -P laws
+          done
+          exit "$status"

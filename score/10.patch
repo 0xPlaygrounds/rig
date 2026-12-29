@@ -1,0 +1,17 @@
+--- a/plugins/rig-basics/src/subagents/lifecycle.rs
++++ b/plugins/rig-basics/src/subagents/lifecycle.rs
+@@ -515,13 +515,7 @@
+         if !settled && ledger.0.is_empty() {
+             return false;
+         }
+-        let mut open = std::borrow::Cow::Borrowed(ledger);
+-        // At report insertion the reverse AgentWork link may still be deferred.
+-        for (report, of, _, is_report, _) in &self.inboxes {
+-            if is_report && of.0 == agent && report.mode == DeliveryMode::Inform {
+-                open.to_mut().settle(&report.author);
+-            }
+-        }
++        let open = ledger;
+         if let Some(next) = open
+             .0
+             .iter()

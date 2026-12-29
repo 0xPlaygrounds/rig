@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/restore.rs
++++ b/crates/rig-ecs/src/restore.rs
+@@ -745,7 +745,7 @@
+         let back = (message, ForAgent(agent), Restored, mark);
+         match accepted {
+             true => commands.spawn((back, Started { at })),
+-            false => commands.spawn(back),
++            false => commands.spawn((back, Started { at })),
+         };
+     }
+     if !texts.is_empty() {

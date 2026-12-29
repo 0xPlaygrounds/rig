@@ -1,0 +1,17 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -393,7 +393,13 @@
+             from: Some(owner.0.clone()),
+             ..Author::rig()
+         };
+-        let value = serde_json::to_value(message).unwrap_or_default();
++        let mut saved = message.clone();
++        if restored && let Some(mark) = mark.filter(|mark| mark.agent == agent)
++            && let Some(previous) = conversation.aside(mark.id).and_then(|a| a.read::<Incoming>(kind))
++        {
++            *saved.text_mut() = previous.text().to_owned();
++        }
++        let value = serde_json::to_value(saved).unwrap_or_default();
+         let copy = Aside::new(kind, author, value);
+         if let Some(&InboxMark { id, .. }) = mark.filter(|mark| mark.agent == agent)
+             && let Some(old) = conversation.aside(id)

@@ -1,0 +1,21 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -406,6 +406,18 @@
+             continue;
+         }
+         let last = conversation.entries().next_back().map(|entry| entry.id);
++        if let Some(&InboxMark { id, .. }) = mark.filter(|mark| mark.agent != agent)
++            && let Some(slot) = conversation.aside(id).filter(|slot| slot.kind == INBOX)
++        {
++            let replacement = copy.after(slot.after);
++            commands.queue(move |world: &mut World| {
++                if let Some(mut log) = world.get_mut::<Conversation>(agent) {
++                    log.replace_aside(id, replacement);
++                }
++            });
++            commands.entity(entity).try_insert(InboxMark { agent, id });
++            continue;
++        }
+         let id = conversation.add_aside(copy.after(last));
+         // Inserted over itself, a mark would drop the copy just made.
+         if mark.is_none_or(|mark| mark.agent != agent || mark.id != id) {

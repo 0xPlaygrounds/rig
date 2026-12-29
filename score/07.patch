@@ -1,0 +1,12 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -339,6 +339,9 @@
+ }
+ 
+ fn drop_copy(mut world: DeferredWorld, context: HookContext) {
++    if world.get::<SupersededBy>(context.entity).is_some() {
++        return;
++    }
+     if let Some(&InboxMark { agent, id }) = world.get(context.entity)
+         && let Some(mut conversation) = world.get_mut::<Conversation>(agent)
+     {

@@ -1,0 +1,15 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -400,7 +400,11 @@
+         {
+             // It keeps its place.
+             let copy = copy.after(old.after);
+-            if *old != copy {
++            let mut prior = message.clone();
++            if accepted && let Some(previous) = old.read::<Incoming>(INBOX) {
++                prior.mode = previous.mode;
++            }
++            if *old != copy && (!accepted || old.kind != INBOX || old.value != serde_json::to_value(prior).unwrap_or_default()) {
+                 conversation.replace_aside(id, copy);
+             }
+             continue;
