@@ -17,6 +17,10 @@ jobs:
             ref: 9b161302d32640388906f7d3b7a2ea6bc9aad81d
           - id: refactor
             ref: d247fc22d4a3b672dddd0a142a954d976cd82202
+          - id: prior
+            ref: 2631476d803e45cedc56d6f2a5177bd2507665a1
+          - id: before
+            ref: a5defd8e26107fc7490c7260e3237ed1552bbc2b
     steps:
       - uses: actions/checkout@v5
         with:
@@ -44,6 +48,7 @@ jobs:
             mkdir -p "candidate/$(dirname "$target")"
             cat "$target" "score/$part.rs" >"candidate/$target"
           done
+          cat score/optional.rs >>candidate/crates/rig-ecs/tests/mail.rs
           cd candidate
           git rev-parse HEAD
-          cargo nextest run --locked --no-fail-fast --retries 0 --no-tests fail -p rig-ecs -p rig-basics --all-features --test mail
+          cargo nextest run --locked --no-fail-fast --retries 0 --no-tests fail --success-output immediate -p rig-ecs -p rig-basics --all-features --test mail

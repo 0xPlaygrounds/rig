@@ -257,3 +257,78 @@ fn s18() {
     assert_eq!(app.world().resource::<Runs>().0, 1);
     assert_eq!(model.request_count(), 0);
 }
+
+#[test]
+fn s19() {
+    #[derive(Resource, Default)]
+    struct CopyId(Option<String>);
+    let store = MemoryStore::default();
+    let (mut app, source) = busy(&store);
+    let owner = label(&app, source);
+    send(&mut app, source, note("source-only-Y", Queue));
+    assert!(
+        app.world()
+            .resource::<Seen>()
+            .gate
+            .iter()
+            .any(|t| t == "source-only-Y")
+    );
+    assert!(!history(&app, source).contains("source-only-Y"));
+    // An open turn lies past the last forkable cut. Stop it cleanly and
+    // request the fork at startup before the first gate pass settles mail.
+    app.world_mut().write_message(AppExit::Success);
+    app.update();
+    assert!(!history(&app, source).contains("source-only-Y"));
+    drop(app);
+    let (mut app, model) = open(&store, false, false, |app| {
+        app.init_resource::<CopyId>()
+            .add_observer(
+                |e: On<AgentForked>, ids: Query<&AgentId>, mut copy: ResMut<CopyId>| {
+                    copy.0 = ids.get(e.fork).ok().map(|id| id.0.clone());
+                },
+            )
+            .add_systems(
+                PostStartup,
+                |agents: Query<Entity, With<Agent>>, mut commands: Commands| {
+                    for a in &agents {
+                        commands.spawn(ForkAgent::new(a, None));
+                    }
+                },
+            );
+    });
+    finish(&mut app);
+    let copy = app
+        .world()
+        .resource::<CopyId>()
+        .0
+        .clone()
+        .unwrap_or_else(|| panic!("fork failed"));
+    assert_ne!(owner, copy);
+    let source = by_id(&mut app, &owner);
+    let fork = by_id(&mut app, &copy);
+    assert_once(&history(&app, source), &["launch-X", "source-only-Y"]);
+    assert_once(&history(&app, fork), &["launch-X"]);
+    assert!(!history(&app, fork).contains("source-only-Y"));
+    assert_eq!(model.request_count(), 0);
+    drop(app);
+    let (mut app, model) = open(&store, false, false, |_| {});
+    finish(&mut app);
+    let source = by_id(&mut app, &owner);
+    let fork = by_id(&mut app, &copy);
+    assert_eq!(model.request_count(), 0);
+    let before = history(&app, fork);
+    send(&mut app, fork, Incoming::new("fork-probe-Y", Steer));
+    finish(&mut app);
+    send(&mut app, source, Incoming::new("source-probe-Y", Steer));
+    finish(&mut app);
+    let sent = requests(&model);
+    assert_eq!(sent.len(), 2);
+    let first = sent.first().cloned().unwrap_or_default();
+    let last = sent.last().cloned().unwrap_or_default();
+    assert_once(&first, &["launch-X", "fork-probe-Y"]);
+    assert_once(&last, &["launch-X", "source-only-Y", "source-probe-Y"]);
+    assert!(
+        !before.contains("source-only-Y") && !first.contains("source-only-Y"),
+        "{before} / {first}"
+    );
+}
