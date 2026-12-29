@@ -15,7 +15,7 @@ use rig_harness_test_support::{
 };
 
 use super::*;
-use crate::coding_tools::{AttachPlugin, EditTool, ShellTool};
+use crate::coding_tools::{AttachPlugin, EditTool, ReadTool, ShellTool};
 use crate::telemetry::effect_log::EffectLogPlugin;
 use crate::test_support::{need, need_ok};
 
@@ -1873,4 +1873,482 @@ fn what_is_added_to_a_restored_message_is_redacted() {
         assert!(saved.contains("edit-R TOKEN=‹SECRET_"), "{keeps}: {saved}");
         assert!(!saved.contains("sentinel"), "{keeps}: {saved}");
     }
+}
+
+/// What a read of a file holding a token left where plugins read it: the
+/// effect records a `PostUpdate` reader saw, which names no
+/// [`RecordRedactSystems`], and the tool outcomes `Insert<Outcome>`
+/// observers saw, one added before the plugin and one after, plus an
+/// `Add<Outcome>` observer added before it.
+fn a_printed_token_as_plugins_read_it(scratch: &str) -> (Vec<String>, Vec<String>) {
+    #[derive(Resource, Default)]
+    struct Seen {
+        records: Vec<String>,
+        outcomes: Vec<String>,
+    }
+    fn watch(inserted: On<Insert<Outcome>>, outcomes: Query<&Outcome>, seen: ResMut<Seen>) {
+        watch_at(inserted.entity, outcomes, seen);
+    }
+    fn watch_added(added: On<Add<Outcome>>, outcomes: Query<&Outcome>, seen: ResMut<Seen>) {
+        watch_at(added.entity, outcomes, seen);
+    }
+    fn watch_at(at: Entity, outcomes: Query<&Outcome>, mut seen: ResMut<Seen>) {
+        if let Ok(Outcome(Ok(Answered::ToolResult { result }))) = outcomes.get(at) {
+            seen.outcomes.push(result.output().render());
+        }
+    }
+    let dir = test_dir(scratch);
+    std::fs::write(
+        dir.join("token.txt"),
+        "GITHUB_TOKEN=ghp_printedprintedprinted000000000000000\n",
+    )
+    .ok();
+    let model = Model::from_stream_turns([
+        calls("r1", "read", json!({ "path": "token.txt" })),
+        reply("Done."),
+    ]);
+    let (mut app, wakes) = app_on(&MemoryStore::default());
+    app.insert_resource(scripted_models([("test/model", &model)]))
+        .init_resource::<Seen>()
+        .init_resource::<Ended>()
+        .add_observer(log_ended)
+        .add_observer(watch)
+        .add_observer(watch_added)
+        .add_plugins((AgentPlugin, ReadTool, RedactPlugin))
+        .add_observer(watch)
+        .add_systems(
+            PostUpdate,
+            |mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+                for EffectRecorded(record) in records.read() {
+                    seen.records
+                        .push(serde_json::to_string(record).unwrap_or_default());
+                }
+            },
+        );
+    app.finish();
+    app.cleanup();
+    app.update();
+    let world = app.world_mut();
+    let agent = spawn_root(
+        world,
+        (ModelChoice("test/model".to_owned()), WorkDir(dir.clone())),
+    )
+    .id();
+    world.trigger(Deliver::new(agent, "read token.txt", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        !world.resource::<Ended>().0.is_empty()
+    });
+    app.update();
+    std::fs::remove_dir_all(&dir).ok();
+    let seen = app.world().resource::<Seen>();
+    (seen.records.clone(), seen.outcomes.clone())
+}
+
+/// A plugin reading `EffectRecorded` in `PostUpdate`, without ordering
+/// against `RecordRedactSystems`, sees the tool's output already redacted
+/// and never treated as a review.
+#[test]
+fn a_reader_of_records_in_post_update_sees_no_secret() {
+    let (records, _) = a_printed_token_as_plugins_read_it("post-update-records");
+    let matching: Vec<&String> = records
+        .iter()
+        .filter(|record| record.contains("GITHUB_TO"))
+        .collect();
+    assert!(!matching.is_empty(), "{records:?}");
+    for record in matching {
+        assert!(
+            record.contains("‹SECRET_") && !record.contains("printedprinted"),
+            "raw secret in {record}"
+        );
+        let parsed: Option<EffectRecord> = serde_json::from_str(record).ok();
+        assert!(
+            parsed.as_ref().is_some_and(|r| r.reviewed.is_none()),
+            "redaction must not mark record as reviewed: {record}"
+        );
+    }
+}
+
+/// `Add<Outcome>` and `Insert<Outcome>` observers, registered before or
+/// after `RedactPlugin`, see the tool's output already redacted.
+#[test]
+fn an_outcome_observer_sees_no_secret() {
+    let (_, outcomes) = a_printed_token_as_plugins_read_it("outcome-observer");
+    let printed: Vec<&String> = outcomes
+        .iter()
+        .filter(|outcome| outcome.contains("GITHUB_TO"))
+        .collect();
+    assert_eq!(printed.len(), 3, "{outcomes:?}");
+    for outcome in printed {
+        assert!(
+            outcome.contains("‹SECRET_") && !outcome.contains("printedprinted"),
+            "raw secret in {outcome}; all seen: {outcomes:?}"
+        );
+    }
+}
+
+/// Each record published so far, as a reader sees it now.
+fn published_records(world: &mut World) -> Vec<String> {
+    let records = world.run_system_once(|mut records: MessageReader<EffectRecorded>| {
+        records
+            .read()
+            .filter_map(|EffectRecorded(record)| serde_json::to_string(record).ok())
+            .collect::<Vec<_>>()
+    });
+    records.unwrap_or_default()
+}
+
+/// The seal redacts an answer and a record before anyone reads them, and the
+/// passes after it, which redact them again, change nothing more.
+#[test]
+fn redacting_twice_changes_nothing_more() {
+    let mut app = App::new();
+    app.add_plugins(RedactPlugin);
+    let seal = app.world().resource::<Seal>().clone();
+    let filter = app.world().resource::<ResultFilter>().clone();
+    let secrets = app.world().resource::<Secrets>().clone();
+    let printed = ToolResult::success(ToolOutput::text(
+        "GITHUB_TOKEN=ghp_twicetwicetwice00000000000",
+    ));
+    let once = seal
+        .seal_outcome(&Outcome::from(printed))
+        .map(|answer| answer.tool_result());
+    let text = once.as_ref().map(|result| result.output().render());
+    assert!(text.is_some_and(|text| text.starts_with("GITHUB_TOKEN=‹SECRET_1›")));
+    let once = Outcome::from(once.unwrap_or_else(|| ToolResult::success(ToolOutput::text(""))));
+    assert!(seal.seal_outcome(&once).is_none());
+    assert!((filter.0)(&once).is_none());
+    assert!(redacted_answer(&once, &secrets).is_none());
+    let kind = shell_call("echo ghp_twicetwicetwice00000000000");
+    let mut record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, once.0);
+    seal.seal_record(&mut record);
+    let sealed = serde_json::to_string(&record).unwrap_or_default();
+    assert!(!sealed.contains("twicetwice"), "{sealed}");
+    redact_record(&mut record, &secrets);
+    assert_eq!(serde_json::to_string(&record).unwrap_or_default(), sealed);
+}
+
+/// A secret learned after a record was published that holds one the record
+/// already hides, such as a longer password around a shorter one, is hidden
+/// whole by the late pass from the kernel's raw copy, even after a tool name
+/// containing the shorter secret is registered in between.
+#[test]
+fn a_longer_secret_learned_after_publishing_is_hidden_whole() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let secrets = app.world().resource::<Secrets>().clone();
+    assert_eq!(
+        secrets.text("DB_PASSWORD=innerValue"),
+        "DB_PASSWORD=‹SECRET_1›"
+    );
+    let kind = shell_call("env");
+    let printed = tool_text_outcome("outer-innerValue-tail");
+    let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, printed.0);
+    EffectRecorded::publish(app.world_mut().into(), record);
+    let live = published_records(app.world_mut());
+    let live_record = live.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        live_record.contains("outer-‹SECRET_1›-tail") && !live_record.contains("innerValue"),
+        "{live:?}"
+    );
+    let named = CompletionRequest::new("hello").tools(vec![ToolDefinition::new(
+        need_ok!(ToolName::new("tool-innerValue")),
+        "",
+        json!({}),
+    )]);
+    as_sent(&secrets, named);
+    assert_eq!(
+        secrets.text("DB_PASSWORD=outer-innerValue-tail"),
+        "DB_PASSWORD=‹SECRET_2›"
+    );
+    assert!(app.world_mut().run_system_once(redact_records).is_ok());
+    let records = published_records(app.world_mut());
+    let record = records.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        record.contains("‹SECRET_2›") && !record.contains("outer") && !record.contains("tail"),
+        "{records:?}"
+    );
+}
+
+/// Two secrets learned after a record was published, each holding one side
+/// of a placeholder's secret and apart from each other, are both hidden by
+/// the late pass from the kernel's raw copy.
+#[test]
+fn two_later_secrets_around_one_placeholder_are_both_hidden() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let secrets = app.world().resource::<Secrets>().clone();
+    assert_eq!(
+        secrets.text("DB_PASSWORD=abcdefghijkl"),
+        "DB_PASSWORD=‹SECRET_1›"
+    );
+    let kind = shell_call("env");
+    let printed = tool_text_outcome("left-marker-abcdefghijkl-right-marker");
+    let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, printed.0);
+    EffectRecorded::publish(app.world_mut().into(), record);
+    for (taught, number) in [("left-marker-abcdef", 2), ("ghijkl-right-marker", 3)] {
+        assert_eq!(
+            secrets.text(&format!("DB_PASSWORD={taught}")),
+            format!("DB_PASSWORD=‹SECRET_{number}›")
+        );
+    }
+    assert!(app.world_mut().run_system_once(redact_records).is_ok());
+    let records = published_records(app.world_mut());
+    let record = records.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        record.contains("‹SECRET_2›‹SECRET_3›")
+            && !record.contains("marker")
+            && !record.contains("abc")
+            && !record.contains("jkl"),
+        "{records:?}"
+    );
+}
+
+/// A placeholder in a record stays as it is, as published and after the late
+/// pass, when its secret holds a shorter one: nothing of the secret around
+/// the shorter one goes out.
+#[test]
+fn a_placeholder_never_gives_out_its_secret() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let secrets = app.world().resource::<Secrets>().clone();
+    let taught = "PASSWORD=\"private prefix PASSWORD=hunter2hunter2 private suffix\"";
+    assert_eq!(secrets.text(taught), "PASSWORD=\"‹SECRET_1›\"");
+    let kind = shell_call("env");
+    let failed = Err(ErrorReport::new(ErrorKind::Timeout, "‹SECRET_1›"));
+    let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, failed);
+    EffectRecorded::publish(app.world_mut().into(), record);
+    let first = published_records(app.world_mut());
+    assert!(app.world_mut().run_system_once(redact_records).is_ok());
+    for records in [first, published_records(app.world_mut())] {
+        let record = records.first().map(String::as_str).unwrap_or_default();
+        assert!(
+            record.contains("\"‹SECRET_1›\"") && !record.contains("private"),
+            "{records:?}"
+        );
+    }
+}
+
+/// A record as first published hides a value its model request names as a
+/// secret wherever else the record shows it, such as a bare copy in its
+/// error.
+#[test]
+fn a_record_as_published_hides_what_its_request_teaches() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let request = CompletionRequest::new("my PASSWORD=hunter2hunter2");
+    let kind = EffectKind::Completion {
+        request: Arc::new(request),
+        stream: true,
+    };
+    let failed = Err(ErrorReport::new(ErrorKind::Timeout, "no hunter2hunter2"));
+    let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, failed);
+    EffectRecorded::publish(app.world_mut().into(), record);
+    let records = published_records(app.world_mut());
+    assert_eq!(records.len(), 1);
+    let record = records.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        record.contains("no ‹SECRET_1›") && !record.contains("hunter2"),
+        "{record}"
+    );
+}
+
+/// When a completion record's outcome teaches a longer secret overlapping a
+/// shorter one in the request, the request is re-redacted from its raw form
+/// so the longer secret is masked whole.
+#[test]
+fn a_completion_request_re_redacts_when_outcome_teaches_longer_secret() {
+    let mut app = App::new();
+    app.add_message::<EffectRecorded>()
+        .add_plugins(RedactPlugin);
+    let secrets = app.world().resource::<Secrets>().clone();
+    assert_eq!(
+        secrets.text("DB_PASSWORD=innerValue"),
+        "DB_PASSWORD=‹SECRET_1›"
+    );
+    let request = CompletionRequest::new("outer-innerValue-tail");
+    let kind = EffectKind::Completion {
+        request: Arc::new(request),
+        stream: true,
+    };
+    let failed = Err(ErrorReport::new(
+        ErrorKind::Timeout,
+        "DB_PASSWORD=outer-innerValue-tail",
+    ));
+    let record = EffectRecord::new(EffectId::from_raw(1), "test".into(), kind, failed);
+    EffectRecorded::publish(app.world_mut().into(), record);
+    let records = published_records(app.world_mut());
+    let record = records.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        record.contains("‹SECRET_2›")
+            && !record.contains("outer")
+            && !record.contains("tail")
+            && !record.contains("innerValue"),
+        "{record}"
+    );
+}
+
+/// An `Add<Outcome>` observer that edits an outcome in place to introduce a
+/// secret is re-sealed in `on_insert` before any `Insert<Outcome>` observer
+/// can observe it.
+#[test]
+fn an_add_outcome_observer_mutating_outcome_is_re_sealed_before_insert_observers() {
+    #[derive(Resource, Default)]
+    struct Seen(Vec<String>);
+
+    let mut app = App::new();
+    app.init_resource::<Seen>()
+        .add_observer(
+            |added: On<Add<Outcome>>, mut outcomes: Query<&mut Outcome>| {
+                if let Ok(mut outcome) = outcomes.get_mut(added.entity) {
+                    *outcome =
+                        tool_text_outcome("GITHUB_TOKEN=ghp_mutatedmutated000000000000000000");
+                }
+            },
+        )
+        .add_observer(
+            |inserted: On<Insert<Outcome>>, outcomes: Query<&Outcome>, mut seen: ResMut<Seen>| {
+                if let Ok(Outcome(Ok(Answered::ToolResult { result }))) =
+                    outcomes.get(inserted.entity)
+                {
+                    seen.0.push(result.output().render());
+                }
+            },
+        )
+        .add_plugins(RedactPlugin);
+    app.finish();
+    app.world_mut().spawn(tool_text_outcome("clean"));
+    let seen = &app.world().resource::<Seen>().0;
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    let text = seen.first().map(String::as_str).unwrap_or_default();
+    assert!(
+        text.contains("‹SECRET_") && !text.contains("mutatedmutated"),
+        "raw secret leaked to Insert observer: {text}"
+    );
+}
+
+/// A non-handler effect (no `RecordBuffer`) whose outcome is sealed on add
+/// still keeps its raw answer privately for `Last`, so a longer secret
+/// learned later in the frame masks the saved record whole while live
+/// `PostUpdate` and unordered `Last` readers never see a raw secret.
+#[test]
+fn a_non_handler_outcome_retains_raw_for_last_overlapping_redaction() {
+    #[derive(Resource, Default)]
+    struct Seen {
+        post_update: Vec<String>,
+        before_last: Vec<String>,
+        after_last: Vec<String>,
+    }
+
+    let store = MemoryStore::default();
+    let (mut app, _) = app_on(&store);
+    app.init_resource::<Seen>()
+        .add_plugins((AgentPlugin, EffectLogPlugin, RedactPlugin))
+        .add_systems(
+            PostUpdate,
+            |mut records: MessageReader<EffectRecorded>,
+             secrets: Res<Secrets>,
+             mut seen: ResMut<Seen>| {
+                let mut saw_any = false;
+                for EffectRecorded(record) in records.read() {
+                    seen.post_update
+                        .push(serde_json::to_string(record).unwrap_or_default());
+                    saw_any = true;
+                }
+                if saw_any {
+                    // Teach the longer overlapping secret after PostUpdate read the sealed record.
+                    let _ = secrets.text("DB_PASSWORD=outer-innerValue-tail");
+                }
+            },
+        )
+        .add_systems(
+            Last,
+            (
+                (|mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+                    for EffectRecorded(record) in records.read() {
+                        seen.before_last
+                            .push(serde_json::to_string(record).unwrap_or_default());
+                    }
+                })
+                .before(RecordRedactSystems),
+                (|mut records: MessageReader<EffectRecorded>, mut seen: ResMut<Seen>| {
+                    for EffectRecorded(record) in records.read() {
+                        seen.after_last
+                            .push(serde_json::to_string(record).unwrap_or_default());
+                    }
+                })
+                .after(RecordRedactSystems),
+            ),
+        );
+    app.finish();
+    app.cleanup();
+    app.update();
+
+    let secrets = app.world().resource::<Secrets>().clone();
+    assert_eq!(
+        secrets.text("DB_PASSWORD=innerValue"),
+        "DB_PASSWORD=‹SECRET_1›"
+    );
+    app.world_mut().spawn((
+        EffectRequest {
+            kind: EffectKind::Custom {
+                kind: "note".into(),
+                payload: Value::Null,
+            },
+            handler: None,
+        },
+        tool_text_outcome("outer-innerValue-tail"),
+    ));
+    app.update();
+
+    let seen = app.world().resource::<Seen>();
+    let post = seen
+        .post_update
+        .first()
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(
+        post.contains("outer-‹SECRET_1›-tail") && !post.contains("innerValue"),
+        "PostUpdate saw raw secret: {post}"
+    );
+    let parsed_post: Option<EffectRecord> = serde_json::from_str(post).ok();
+    assert!(
+        parsed_post.as_ref().is_some_and(|r| r.reviewed.is_none()),
+        "PostUpdate saw spurious review: {post}"
+    );
+    let before = seen
+        .before_last
+        .first()
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(
+        before.contains("outer-‹SECRET_1›-tail") && !before.contains("innerValue"),
+        "unordered Last reader saw raw secret: {before}"
+    );
+    let after = seen
+        .after_last
+        .first()
+        .map(String::as_str)
+        .unwrap_or_default();
+    assert!(
+        after.contains("‹SECRET_2›")
+            && !after.contains("outer")
+            && !after.contains("tail")
+            && !after.contains("innerValue"),
+        "Last after RecordRedactSystems missed overlapping secret: {after}"
+    );
+    let log_bytes = store
+        .read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG)
+        .unwrap_or_default();
+    let persisted = String::from_utf8_lossy(&log_bytes);
+    assert!(
+        persisted.contains("‹SECRET_2›")
+            && !persisted.contains("outer")
+            && !persisted.contains("tail")
+            && !persisted.contains("innerValue"),
+        "persisted effect log missed overlapping secret: {persisted}"
+    );
 }
