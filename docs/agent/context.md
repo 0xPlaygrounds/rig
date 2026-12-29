@@ -167,8 +167,8 @@ sends the request once more.
 ### Messages sent while a summary is written
 
 - A message sent while `/compact` writes its summary goes on once it ends,
-  as after any reply: a steering one first, queued ones after, in the order
-  they were sent, attachments and all.
+  as after any reply: steering ones and late results first, queued ones
+  after, in the order they were sent, attachments and all.
 - Stopping the turn with Esc cancels a summary being written, and with it
   the turn. A message waiting behind it comes back to the input as its text
   only, without its attachments.
@@ -217,8 +217,9 @@ A model that calls a tool it does not have three times in a turn fails the
 turn. `[tools] max_unavailable_calls` changes that.
 
 A reply waits for its tool calls until a steering message comes: yours,
-another agent's, a watch firing, a late result, or the nudge Rig posts when a
-call has been unfinished for 15 seconds (`[tools] patience_secs`). The model
+another agent's, a watch firing, or the nudge Rig posts when a call has been
+unfinished for 15 seconds (`[tools] patience_secs`). The late result of a call
+left behind does not hurry it: it goes with the next model call. The model
 then gets a receipt for each unfinished call and can continue. A call left behind goes
 on as it was: one that waits for another call of its reply still runs after
 it, and one held for approval stays held. A `wait` is not nudged. Steering lets the reply's unfinished calls continue in the
@@ -242,6 +243,14 @@ send it again, or switch models first.
 The status line says what the agent is doing. Once a step has lasted 5
 seconds it also says for how long, such as `thinking… 1m12s` or
 `running tools… 4m03s`.
+
+That clock covers all the tools that run. Each call left in the background
+and each wait of the `watch` tool have rows of their own above the input, such as
+`shell 34m02s · 20s ago: in_progress 9/11 jobs · gh run view…`:
+
+- An error that comes again and again shows there. A call that prints
+  nothing says `no output yet`, which does not tell a quiet wait from a hang.
+- A command that discards its errors (`2>/dev/null`) hides them here too.
 
 The clock starts again when the step changes. So `thinking… 4m10s` means
 the model has written no answer or tool call for that long. It may still be

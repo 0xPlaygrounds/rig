@@ -9,11 +9,11 @@
 //! At Start the kernel accepts what is left, in the order it was sent: an
 //! idle agent takes a message into its conversation and starts a turn with
 //! it, unless it is a [`DeliveryMode::Inform`]; a busy agent keeps it until
-//! the turn's next call ([`DeliveryMode::Steer`]) or its end
-//! ([`DeliveryMode::Queue`]). A user's `/` line ([`Incoming::command`]) is
-//! text to the kernel: an app that has slash commands, such as
-//! rig-harness, takes it over in Gate and runs it.
-//! A message delivered into a turn gets [`DeliveredIn`] that turn. An
+//! the turn's next call, which only a [`DeliveryMode::Steer`] brings before
+//! the running tool calls are done, or its end ([`DeliveryMode::Queue`]).
+//! A user's `/` line ([`Incoming::command`]) is text to the kernel: an app
+//! that has slash commands, such as rig-harness, takes it over in Gate and
+//! runs it. A message delivered into a turn gets [`DeliveredIn`] that turn. An
 //! agent's inbox is the messages it accepted that are not answered yet.
 //!
 //! What a turn ends without sending is [`Unsent`]: a plugin keeps it or
@@ -32,7 +32,7 @@ use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_reflect::prelude::*;
 use rig_core::completion::Message;
-use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt};
+use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt, MessageId};
 use rig_core::effect::{EffectKind, HandlerKey};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::UserContent;
@@ -51,14 +51,19 @@ use super::tasks::Wake;
 use super::turn::{BackgroundResult, Detached, Exiting, take_outcome, turn_call};
 
 /// When a message goes to the agent's model, and whether it asks for an
-/// answer. An idle agent starts a turn with a [`Steer`](Self::Steer) or
-/// [`Queue`](Self::Queue) message either way.
+/// answer. An idle agent starts a turn with any but an
+/// [`Inform`](Self::Inform) message.
 #[derive(Reflect, Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {
-    /// With the running turn's next model call.
+    /// With the running turn's next model call, at once: tool calls that
+    /// still run go on in the background.
     #[default]
     Steer,
+    /// With the running turn's next model call, which waits for the tool
+    /// calls that still run: for what an agent should hear of soon, such as
+    /// a result, but need not leave its work for.
+    AfterCalls,
     /// Once the running turn would end, as its next step: everything
     /// queued meanwhile goes in that one step.
     Queue,
@@ -68,6 +73,14 @@ pub enum DeliveryMode {
     /// the next turn.
     #[serde(rename = "note")]
     Inform,
+}
+
+impl DeliveryMode {
+    /// Whether it goes with the running turn's next model call and asks for
+    /// one: a [`Steer`](Self::Steer) or [`AfterCalls`](Self::AfterCalls).
+    pub fn joins_turn(self) -> bool {
+        matches!(self, Self::Steer | Self::AfterCalls)
+    }
 }
 
 /// Content read by a message's sender, such as an image file the user
@@ -291,7 +304,7 @@ pub struct DeliveredIn(pub Entity);
 /// conversation. Inserted with [`DeliveredIn`], or alone for a message that went with no turn.
 /// Not reflected: rig-core's types are not `Reflect`.
 #[derive(Component, Clone, Copy, Debug)]
-pub struct DeliveredAs(pub rig_core::conversation::MessageId);
+pub struct DeliveredAs(pub MessageId);
 
 /// On an agent whose failed turn took the user's unanswered messages out
 /// of its conversation: their texts, in order, which go back to the views
@@ -319,34 +332,76 @@ pub struct Unsent {
 /// value the message, saved with the conversation until it is answered.
 const INBOX_MARK: &str = "rig.inbox";
 
-/// On a message in its agent's inbox: its `rig.inbox` aside.
+/// On a message in an agent's inbox: its `rig.inbox` aside, and the agent
+/// whose conversation has it. The message may be [`ForAgent`] another by now,
+/// and an aside's id means nothing in another conversation.
 #[derive(Component, Clone, Copy, Debug)]
-pub(crate) struct InboxMark(AsideId);
-
-/// Marks `message` kept in the inbox of the agent whose `conversation` it
-/// is, after the last entry.
-fn mark(conversation: &mut Conversation, message: &Incoming) -> InboxMark {
-    let after = conversation.entries().next_back().map(|entry| entry.id);
-    let value = serde_json::to_value(message).unwrap_or_default();
-    let aside = Aside::new(INBOX_MARK, Author::rig(), value).after(after);
-    InboxMark(conversation.add_aside(aside))
+pub(crate) struct InboxMark {
+    agent: Entity,
+    id: AsideId,
 }
 
-/// The messages kept in the inbox of `conversation`, with their marks.
-pub(crate) fn kept(conversation: &Conversation) -> Vec<(InboxMark, Incoming)> {
+/// The aside that keeps `message`, after the entry `after`.
+fn copy_of(message: &Incoming, after: Option<MessageId>) -> Aside {
+    let value = serde_json::to_value(message).unwrap_or_default();
+    Aside::new(INBOX_MARK, Author::rig(), value).after(after)
+}
+
+/// Marks `message` kept in the inbox of `agent`, whose `conversation` it is,
+/// after the last entry.
+fn mark(agent: Entity, conversation: &mut Conversation, message: &Incoming) -> InboxMark {
+    let after = conversation.entries().next_back().map(|entry| entry.id);
+    let id = conversation.add_aside(copy_of(message, after));
+    InboxMark { agent, id }
+}
+
+/// Keeps a message in the inbox as it is at the end of the frame, such as
+/// one a plugin edits after a restart brought it back, in the inbox of the
+/// agent it is for by then.
+pub(crate) fn keep_edits(
+    edited: Query<
+        (Entity, &Incoming, &ForAgent, &InboxMark),
+        (Or<(Changed<Incoming>, Changed<ForAgent>)>, Without<Outcome>),
+    >,
+    mut agents: Query<&mut Conversation>,
+    mut commands: Commands,
+) {
+    for (entity, message, &ForAgent(agent), &InboxMark { agent: had, id }) in &edited {
+        if had != agent
+            && let Ok(mut conversation) = agents.get_mut(agent)
+        {
+            let mark = mark(agent, &mut conversation, message);
+            commands.entity(entity).try_insert(mark);
+            if let Ok(mut conversation) = agents.get_mut(had) {
+                conversation.remove_aside(id);
+            }
+        } else if let Ok(mut conversation) = agents.get_mut(had)
+            && let Some(old) = conversation.aside(id)
+        {
+            let copy = copy_of(message, old.after);
+            if *old != copy {
+                conversation.replace_aside(id, copy);
+            }
+        }
+    }
+}
+
+/// The messages kept in the inbox of `agent`, whose `conversation` it is,
+/// with their marks.
+pub(crate) fn kept(agent: Entity, conversation: &Conversation) -> Vec<(InboxMark, Incoming)> {
     conversation
         .asides()
-        .filter_map(|(id, aside)| Some((InboxMark(id), aside.read(INBOX_MARK)?)))
+        .filter_map(|(id, aside)| Some((InboxMark { agent, id }, aside.read(INBOX_MARK)?)))
         .collect()
 }
 
 /// Takes its mark off a message in the inbox once it is answered.
 pub(crate) fn unmark(
     answered: On<Insert<Outcome>>,
-    marked: Query<(&InboxMark, &ForAgent)>,
+    marked: Query<&InboxMark>,
     mut agents: Query<&mut Conversation>,
 ) {
-    if let Ok((&InboxMark(id), &ForAgent(agent))) = marked.get(answered.entity)
+    if let Ok(&InboxMark { agent, id }) = marked.get(answered.entity)
         && let Ok(mut conversation) = agents.get_mut(agent)
     {
         conversation.remove_aside(id);
@@ -446,7 +501,7 @@ pub(crate) fn accept(
             continue;
         }
         if busy {
-            let mark = mark(&mut conversation, message);
+            let mark = mark(agent, &mut conversation, message);
             commands.entity(entity).try_insert((Started { at }, mark));
             continue;
         }
@@ -480,7 +535,7 @@ pub(crate) fn accept(
 }
 
 /// Carries on each turn proposed [`TurnOutcome::Answered`] whose agent
-/// accepted a Steer or Queue message this pass, in [`Stage::Start`]: the
+/// accepted any but an Inform message this pass, in [`Stage::Start`]: the
 /// outcome is taken off, what carries the turn on goes into the
 /// conversation, and the model is called again.
 pub(crate) fn carry_on_accepted(
@@ -519,7 +574,6 @@ pub(crate) fn carry_on_accepted(
 #[derive(SystemParam)]
 pub(crate) struct Inboxes<'w, 's> {
     work: Query<'w, 's, &'static AgentWork>,
-    reports: Query<'w, 's, (), With<BackgroundResult>>,
     accepted: Query<
         'w,
         's,
@@ -564,7 +618,7 @@ impl Inboxes<'_, '_> {
         waiting
     }
 
-    /// Whether a Steer or Queue message to `agent` is on its way: spawned,
+    /// Whether any but an Inform message to `agent` is on its way: spawned,
     /// not accepted, not decided.
     pub(crate) fn coming(&self, agent: Entity) -> bool {
         let work = self.work.relationship_sources::<AgentWork>(agent);
@@ -576,28 +630,26 @@ impl Inboxes<'_, '_> {
             })
     }
 
-    /// A report wakes its agent but must not produce another receipt by
-    /// interrupting the next reply's calls.
+    /// Whether a message leaves the calls of `agent`'s reply behind.
     pub(crate) fn interrupts(&self, agent: Entity) -> bool {
-        self.pending(agent).any(|(entity, _, message)| {
-            message.mode == DeliveryMode::Steer && !self.reports.contains(entity)
-        })
+        self.pending(agent)
+            .any(|(_, _, message)| message.mode == DeliveryMode::Steer)
     }
 
-    /// A steer carries the turn on before anything queued. Inform messages
-    /// accompany either but never carry a turn on alone.
+    /// What joins the turn carries it on before anything queued. Inform
+    /// messages accompany either but never carry a turn on alone.
     pub(crate) fn carry_on(
         &self,
         agent: Entity,
     ) -> Option<impl Iterator<Item = (Entity, &Incoming)>> {
         let waiting = self.of(agent);
-        let has = |mode| waiting.iter().any(|(_, _, message)| message.mode == mode);
-        let steer = has(DeliveryMode::Steer);
-        if !steer && !has(DeliveryMode::Queue) {
+        let has = |is: fn(DeliveryMode) -> bool| waiting.iter().any(|(.., it)| is(it.mode));
+        let joins = has(DeliveryMode::joins_turn);
+        if !joins && !has(|mode| mode == DeliveryMode::Queue) {
             return None;
         }
         Some(waiting.into_iter().filter_map(move |(entity, _, message)| {
-            (!steer || message.mode != DeliveryMode::Queue).then_some((entity, message))
+            (!joins || message.mode != DeliveryMode::Queue).then_some((entity, message))
         }))
     }
 }
@@ -637,7 +689,7 @@ pub(crate) fn keep_on_the_way(
     let at = SystemTime::now();
     for (entity, message, &ForAgent(agent)) in &messages {
         if let Ok(mut conversation) = agents.get_mut(agent) {
-            let mark = mark(&mut conversation, message);
+            let mark = mark(agent, &mut conversation, message);
             commands.entity(entity).try_insert((Started { at }, mark));
         }
     }

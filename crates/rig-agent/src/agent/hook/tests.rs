@@ -291,7 +291,6 @@ fn invalid_tool_call_context() -> InvalidToolCallContext {
             &call,
             Some("{}".into()),
             vec![],
-            false,
             crate::run::policy::InvalidToolCallReason::UnknownTool,
         )
 }

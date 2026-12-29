@@ -129,9 +129,8 @@ const SURVIVAL_EXEMPT: &[(&str, &str, &str)] = &[
     (
         "gemini/agent_run_streamed/streamed_skip_abandons_the_turn_and_recovers.yaml",
         "thought_signature",
-        "the skip hook abandons the turn before its stream ends, and a turn the consumer has \
-         not wholly taken replays only its canonical fields, as pi drops an unfinished turn's \
-         provider data",
+        "recorded when a skip cut its streamed turn short, which replayed only the canonical \
+         fields; the request snapshot pins the signature sent now",
     ),
     (
         "anthropic/response_identity_edge/repaired_invalid_call_keeps_call_identity.yaml",
@@ -244,8 +243,8 @@ const VERBATIM_EXEMPT: &[(&str, &str)] = &[
     ),
     (
         "gemini/agent_run_streamed/streamed_skip_abandons_the_turn_and_recovers.yaml",
-        "the skip hook abandons the turn before its stream ends, so it replays only its \
-         canonical fields",
+        "recorded when a skip cut its streamed turn short, which replayed only the canonical \
+         fields; the request snapshot pins the signature sent now",
     ),
     (
         "gemini/auto_caching/support_chat_100_compaction.yaml",

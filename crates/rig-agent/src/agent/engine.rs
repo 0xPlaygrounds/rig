@@ -1,9 +1,7 @@
 //! Shared agent drive loop, tool dispatch, and turn settlement. The engine
 //! advances the sans-I/O [`AgentRun`] with unary or streamed model replies.
 
-use std::borrow::Cow;
-use std::collections::{BTreeMap, VecDeque};
-use std::ops::ControlFlow;
+use std::collections::BTreeMap;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -18,7 +16,7 @@ use futures::{
 use tracing::{Instrument, span::Id};
 
 use rig_core::{
-    completion::CompletionRequest,
+    completion::{CompletionRequest, CompletionResponse},
     effect::{Answered, EffectKind, Family, ToolCallRequest},
     error::{ErrorKind, ErrorReport},
     message::{self, AssistantContent, Message, ToolCall, ToolName, ToolResultContent},
@@ -41,7 +39,7 @@ use super::{
 use crate::run::{
     AgentRun, AgentRunStep, ModelTurn, ModelTurnOutcome, PendingToolCall, Settlement,
     response::{CompletionCall, PromptResponse, output_content},
-    streamed::{StreamedResolution, StreamedTurnAssembler},
+    streamed::StreamGate,
 };
 use crate::{
     completion::{PromptError, Usage},
@@ -308,97 +306,82 @@ pub(super) fn drive_agent(
                     };
                     // Keep abandonment and errors on the same settlement path.
                     let turn_error = 'attempt: {
-                        let recovered = match reply {
+                        let mut deltas = DeltaBuffers {
+                            text: text.then(String::new),
+                            reasoning: reasoning.then(BTreeMap::new),
+                            arguments: arguments.then(BTreeMap::new),
+                        };
+                        macro_rules! forward {
+                            ($label:lifetime, $item:expr, $name:expr) => {{
+                                let item = $item;
+                                if let Item::Event(event) = &item {
+                                    if has_hooks && let Some(reason) = deltas.observe(hooks, &hook_ctx, event, $name).await {
+                                        break $label Some(run.cancel_error(reason));
+                                    }
+                                    run.record_answer_forwarded();
+                                }
+                                yield Ok(DriveItem::Provider(item));
+                            }};
+                        }
+                        let (response, gate) = match reply {
                             CompletionReply::Unary(answer) => {
-                                let outcome = accept_unary_reply(
-                                    hooks, &hook_ctx, &mut run, policy, &mut scope, answer,
-                                ).await;
-                                match outcome {
-                                    Ok(Some(recovered)) => recovered,
-                                    Ok(None) => break 'attempt None,
-                                    Err(err) => break 'attempt Some(err),
+                                match answer.and_then(CompletionRequest::unwrap) {
+                                    Ok(response) => (response, None),
+                                    Err(report) => break 'attempt Some(report.into()),
                                 }
                             }
                             CompletionReply::Streaming(mut stream) => {
-                                let mut assembler = StreamedTurnAssembler::new(policy);
-                                let mut deltas = DeltaBuffers {
-                                    text: text.then(String::new),
-                                    reasoning: reasoning.then(BTreeMap::new),
-                                    arguments: arguments.then(BTreeMap::new),
-                                };
-                                let mut recovered = false;
-                                let mut ahead = VecDeque::new();
-                                let assembler = 'events: loop {
-                                    let next = match ahead.pop_front() {
-                                        Some(item) => item,
-                                        None => stream.next().await,
+                                let mut gate = StreamGate::new(policy.clone());
+                                while let Some(item) = stream.next().await {
+                                    let item = match item {
+                                        Ok(item) => item,
+                                        Err(err) => break 'attempt Some(err.into()),
                                     };
-                                    let item = match next {
-                                        None => break Some(assembler),
-                                        Some(Ok(item)) => item,
-                                        Some(Err(err)) => break 'attempt Some(err.into()),
-                                    };
-                                    let items = match assembler.ingest(item) {
-                                        Err(err) => break 'attempt Some(err),
-                                        Ok(ControlFlow::Continue(items)) => items,
-                                        Ok(ControlFlow::Break(invalid)) => {
-                                            // A rejected end can still be a cut-off proposal. Look only
-                                            // through immediately available items, retaining their order.
-                                            while !matches!(ahead.back(), Some(None))
-                                                && let Some(item) = futures::FutureExt::now_or_never(stream.next())
-                                            {
-                                                ahead.push_back(item);
-                                            }
-                                            let partial = stream.partial();
-                                            let cut = matches!(ahead.back(), Some(None))
-                                                && partial.cut_off_calls().any(|cut| cut.id == invalid.tool_call.id);
-                                            if cut {
-                                                assembler.keep_pending_cut_off()
-                                            } else {
-                                                let partial = assembler.partial_with_buffered(
-                                                    Cow::Owned(partial), ahead.iter().flatten().flatten(),
-                                                );
-                                                let action = if has_hooks {
-                                                    let context = run.streamed_invalid_tool_call_context(&partial, &invalid);
-                                                    hooks.on_invalid_tool_call(&hook_ctx, &context).await
-                                                } else {
-                                                    None
-                                                };
-                                                match run.resolve_streamed_invalid_tool_call(&mut assembler, &partial, action) {
-                                                    Ok(StreamedResolution::Ignored) => continue,
-                                                    Ok(StreamedResolution::Repaired { items, .. }) => { recovered = true; items },
-                                                    Ok(StreamedResolution::TurnAbandoned) => break 'events None,
-                                                    Err(err) => break 'attempt Some(err),
-                                                }
-                                            }
-                                        }
-                                    };
-                                    for (item, name) in items {
-                                        if let Item::Event(event) = &item {
-                                            if has_hooks && let Some(reason) = deltas.observe(hooks, &hook_ctx, event, name).await {
-                                                break 'attempt Some(run.cancel_error(reason));
-                                            }
-                                            run.record_answer_forwarded();
-                                        }
-                                        yield Ok(DriveItem::Provider(item));
+                                    for (item, name) in gate.ingest(item) {
+                                        forward!('attempt, item, name);
                                     }
-                                };
-
-                                // Even an abandoned stream must drain and report its usage once.
-                                let finished = scope.finish_stream(stream, &mut run, &chat_span).await;
-                                let (response, call) = match finished {
-                                    Ok(finished) => finished,
-                                    Err(err) => break 'attempt Some(err),
-                                };
-                                yield Ok(DriveItem::CompletionCall(call));
-                                let Some(assembler) = assembler else { break 'attempt None };
-                                let (turn, had_calls) = assembler.for_driver(response, has_hooks);
-                                live_calls = Some(had_calls);
-                                if let Err(err) = run.streamed_turn(turn) {
-                                    break 'attempt Some(err);
                                 }
-                                recovered
+                                match stream.finish().await {
+                                    Ok(response) => {
+                                        chat_span.record_token_usage(&response.usage);
+                                        (response, Some(gate))
+                                    }
+                                    Err(err) => break 'attempt Some(err.into()),
+                                }
                             }
+                        };
+                        let had_calls = crate::run::has_tool_calls(&response.choice);
+                        let outcome = accept_reply(
+                            hooks, &hook_ctx, &mut run, policy, &mut scope, response,
+                        ).await;
+                        if let Some(gate) = gate {
+                            let stopped = 'release: {
+                                if matches!(outcome, Ok(Some(_))) {
+                                    live_calls = Some(had_calls);
+                                    let accepted = run.accepted_content().map_or(&[][..], Vec::as_slice);
+                                    for (item, name) in gate.release(accepted) {
+                                        forward!('release, item, Some(&name));
+                                    }
+                                }
+                                None
+                            };
+                            // A reply rejected, or stopped at a released call, is billed too.
+                            if let Some(call) = run.completion_calls().last() {
+                                yield Ok(DriveItem::CompletionCall(call.clone()));
+                            }
+                            if stopped.is_some() {
+                                break 'attempt stopped;
+                            }
+                        }
+                        let recovered = match outcome {
+                            Ok(Some(recovered)) => recovered,
+                            Ok(None) => {
+                                if streams {
+                                    yield Ok(DriveItem::ModelTurnRetried { turn });
+                                }
+                                break 'attempt None;
+                            }
+                            Err(err) => break 'attempt Some(err),
                         };
                         let decision = settle_model_turn(
                             &runner, &hook_ctx, &mut run, &mut scope, max_tokens,
@@ -414,11 +397,11 @@ pub(super) fn drive_agent(
                         }
                         None
                     };
-                    scope.fire(&runner, &hook_ctx, &run, turn_error.as_ref()).await;
+                    scope.fire(&runner, &hook_ctx, turn_error.as_ref()).await;
                     if let Some(err) = turn_error {
                         if let Some(policy) = &runner.config.turn_retry
                             && run.can_retry_turn()
-                            && run.is_awaiting_unrecorded_model()
+                            && run.is_awaiting_model()
                             && turn_retries_used < policy.retries
                             && let Some(wait) = turn_retry_delay(policy, &err, turn_retries_used)
                         {
@@ -428,7 +411,7 @@ pub(super) fn drive_agent(
                         }
                         fail!(err, break 'outer);
                     }
-                    // An abandoned turn commits its call and the answers.
+                    // A retried turn commits its call and the answers.
                     project!('outer, Default::default());
                     pending_tool_snapshot = Some(turn_tool_snapshot);
                 }
@@ -629,7 +612,7 @@ where
                         outcome.map(|(result, args)| (call.answer(result), args))
                     }
                     PendingToolCall::Malformed(call) => {
-                        let context = run.malformed_context(&call, hook_ctx.is_streaming());
+                        let context = run.malformed_context(&call);
                         let action = runner
                             .config
                             .hooks
@@ -895,7 +878,7 @@ async fn settle_model_turn(
         record(run.accepted_content());
         return Ok(ModelTurnDecision::Advance);
     }
-    let action = scope.fire(runner, hook_ctx, run, None).await;
+    let action = scope.fire(runner, hook_ctx, None).await;
     let hooks = &runner.config.hooks;
     let mut visible = None;
     let decision = match action {
@@ -986,16 +969,16 @@ fn record_tool_result(span: &tracing::Span, result: &ToolResult) {
     }
 }
 
-/// A retry abandons this reply. Otherwise report whether recovery suppressed settlement hooks.
-async fn accept_unary_reply(
+/// Judge a whole reply. A retry abandons it. Otherwise report whether recovery
+/// suppressed settlement hooks.
+async fn accept_reply(
     hooks: &HookStack,
     ctx: &HookContext,
     run: &mut AgentRun,
     policy: crate::run::TurnPolicy,
     scope: &mut CompletionScope,
-    answer: Result<Answered, ErrorReport>,
+    response: CompletionResponse,
 ) -> Result<Option<bool>, PromptError> {
-    let response = CompletionRequest::unwrap(answer?)?;
     let turn = if hooks.is_empty() {
         ModelTurn::from_response(response, policy)
     } else {

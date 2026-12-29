@@ -647,6 +647,24 @@ fn text_is_told_once(run: &Timeline) -> Result<usize, String> {
 
 fn receipts_are_answered(run: &Timeline) -> Result<usize, String> {
     let crashed = run.has(|fact| matches!(fact, Fact::Gone { exit: false }));
+    let refused = refused(run);
+    // The messages answered in the agent's place, by a plugin or by a failed
+    // Prepare, that the app exited on before they settled.
+    let left = run.facts.iter().enumerate().filter_map(|(at, fact)| {
+        let message = match fact {
+            Fact::Decided { id, won: true, .. } => *id,
+            Fact::Admitted { id, .. } if refused.contains(id) => *id,
+            _ => return None,
+        };
+        let mut later = run.facts.iter().skip(at);
+        let end = later.find(|fact| match fact {
+            Fact::Gone { .. } => true,
+            Fact::Settled { id, .. } => *id == message,
+            _ => false,
+        });
+        matches!(end, Some(Fact::Gone { exit: true })).then_some(message)
+    });
+    let left: BTreeSet<Id> = left.collect();
     let mut judged = 0;
     for (agent, log) in &run.agents {
         // A summary may have taken either of the two.
@@ -663,13 +681,16 @@ fn receipts_are_answered(run: &Timeline) -> Result<usize, String> {
         for (id, promised) in &receipts {
             let texts = log.messages().iter().map(|message| text(message));
             let came = texts.filter(|text| about(text, id)).count();
+            let brings = |message: Id| {
+                let spawned = run.spawned(message);
+                spawned.is_some_and(|(kind, text)| kind == Kind::Message && about(text, id))
+            };
             // A plugin that takes the message over answers for it.
-            let taken = run.facts.iter().any(|fact| {
-                matches!(fact, Fact::Settled { id: message, says: None, .. }
-                if run.spawned(*message).is_some_and(|(kind, text)| {
-                    kind == Kind::Message && about(text, id)
-                }))
-            });
+            let taken = left.iter().any(|message| brings(*message))
+                || run.facts.iter().any(|fact| {
+                    matches!(fact, Fact::Settled { id: message, says: None, .. }
+                        if brings(*message))
+                });
             let promised = usize::try_from(*promised).unwrap_or(usize::MAX);
             if came > promised || (came < promised && !taken && !crashed) {
                 return Err(format!(

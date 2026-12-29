@@ -166,22 +166,120 @@ fn pinned() -> Vec<Case> {
         [begin.as_slice(), rest, &[Step::Pass(1), Step::Crash]].concat()
     };
     let ends = Step::Finish(0, true);
+    // The report of a background call waits as the app crashes, and a read
+    // and a write of the next reply are open. Both ran after the restart.
+    let report = Case {
+        replies: vec![
+            Reply::Call(vec![Tool::Look]),
+            Reply::Call(vec![Tool::Look, Tool::Edit]),
+        ],
+        steps: steps(&[say, Step::Pass(1), Step::Stream(0, 20), Step::Pass(1), ends]),
+        ..Case::default()
+    };
     vec![
-        // The report of a background call waits as the app crashes, and a read
-        // and a write of the next reply are open. Both ran after the restart.
+        // A plugin answers the report of a background call, and another holds
+        // it as the app exits, so it never settles.
         Case {
-            replies: vec![
-                Reply::Call(vec![Tool::Look]),
-                Reply::Call(vec![Tool::Look, Tool::Edit]),
+            replies: vec![Reply::Call(vec![Tool::Edit])],
+            plugins: vec![
+                vec![act(At::Early, On::Message, 1, Deed::Hold(1))],
+                vec![act(At::Early, On::Message, 1, Deed::Answer)],
             ],
-            steps: steps(&[say, Step::Pass(1), Step::Stream(0, 20), Step::Pass(1), ends]),
+            steps: vec![
+                say,
+                Step::Pass(2),
+                Step::Stream(3, 12),
+                say,
+                Step::Pass(1),
+                say,
+                Step::Finish(0, false),
+                Step::Pass(1),
+                Step::Exit,
+            ],
             ..Case::default()
+        },
+        // The same for a report refused because Prepare failed.
+        Case {
+            replies: vec![Reply::Call(vec![Tool::Edit])],
+            plugins: vec![
+                vec![act(At::Prepare, On::Message, 3, Deed::Break)],
+                vec![act(At::Review, On::Message, 2, Deed::Hold(40))],
+            ],
+            steps: vec![
+                say,
+                Step::Pass(1),
+                Step::Stream(1, 8),
+                say,
+                Step::Say(Mode::Queue),
+                Step::Pass(1),
+                Step::Finish(2, true),
+                Step::Exit,
+            ],
+            ..Case::default()
+        },
+        // The app crashes while a reviewer holds the refusal it edited, so
+        // the kernel refuses the call again, in its own words.
+        Case {
+            replies: vec![Reply::Call(vec![Tool::Missing, Tool::Look, Tool::Ask])],
+            plugins: vec![vec![
+                act(At::Review, On::Tool, 0, Deed::Hold(3)),
+                act(At::Review, On::Tool, 0, Deed::Edit),
+            ]],
+            steps: vec![
+                say,
+                Step::Pass(2),
+                Step::Stream(2, 10),
+                Step::Stream(0, 8),
+                Step::Pass(1),
+                Step::Crash,
+                say,
+            ],
+            ..Case::default()
+        },
+        // The same with a clean exit.
+        Case {
+            replies: vec![Reply::Call(vec![Tool::Missing, Tool::Look, Tool::Ask])],
+            plugins: vec![vec![
+                act(At::Review, On::Tool, 0, Deed::Hold(3)),
+                act(At::Review, On::Tool, 0, Deed::Edit),
+            ]],
+            steps: vec![
+                say,
+                Step::Pass(2),
+                Step::Stream(2, 10),
+                Step::Stream(0, 8),
+                Step::Pass(1),
+                Step::Exit,
+                say,
+            ],
+            ..Case::default()
+        },
+        report.clone(),
+        // The same with a turn that carries on, which the report interrupted.
+        Case {
+            carries: true,
+            ..report
         },
         // The same for the user's own message, which a held result keeps waiting.
         Case {
             replies: vec![Reply::Call(vec![Tool::Look, Tool::Edit])],
             plugins: vec![vec![act(At::Review, On::Tool, 0, Deed::Hold(9))]],
             steps: steps(&[ends, Step::Pass(1), say]),
+            ..Case::default()
+        },
+        // A plugin edits a message a restart brought back, and the app
+        // crashes again: the message came back without the edit.
+        Case {
+            plugins: vec![vec![act(At::Prepare, On::Message, 2, Deed::Edit)]],
+            steps: vec![
+                say,
+                Step::Pass(3),
+                say,
+                Step::Pass(2),
+                Step::Crash,
+                Step::Crash,
+            ],
+            carries: true,
             ..Case::default()
         },
     ]

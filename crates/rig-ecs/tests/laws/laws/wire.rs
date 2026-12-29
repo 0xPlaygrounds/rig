@@ -225,6 +225,27 @@ pub(super) fn messages_reach_the_model(run: &Timeline) -> Result<usize, String> 
             return Err(format!("{:?} answered {word} unread", later.id));
         }
         let earlier = sent.iter().take(nth).rev().find(|it| it.turn == later.turn);
+        // Only a steer leaves the calls of a reply behind, and goes with
+        // the request that says so.
+        let receipts = |it: &Sent<'_>| {
+            let results = it.messages().flat_map(Message::results).map(said);
+            results.filter(|text| text.contains(RECEIPT)).count()
+        };
+        if let Some(earlier) = earlier
+            && receipts(later) > receipts(earlier)
+        {
+            let read = earlier.words('m');
+            let steered = run.has(|fact| match fact {
+                Fact::Said { word, mode, .. } => {
+                    *mode == Mode::Steer && has.contains(word) && !read.contains(word)
+                }
+                _ => false,
+            });
+            if !steered {
+                return Err(format!("{:?} left calls behind, unsteered", later.id));
+            }
+            judged += 1;
+        }
         // Whether a call since then was answered by a plugin, in words.
         let answered = |earlier: &Sent<'_>| {
             let mut since = run.facts.iter().take(later.built).skip(earlier.built);
@@ -282,7 +303,8 @@ pub(super) fn results_reach_the_model(run: &Timeline) -> Result<usize, String> {
     let mut edits: Vec<(usize, &str, Id, &str)> = Vec::new();
     let mut settled: BTreeMap<Id, usize> = BTreeMap::new();
     let mut owner: BTreeMap<&str, &str> = BTreeMap::new();
-    let mut spoken: Vec<(usize, &str)> = Vec::new();
+    // With the effect, of an edit: what others said is said.
+    let mut spoken: Vec<(usize, &str, Option<Id>)> = Vec::new();
     for (at, fact) in run.facts.iter().enumerate() {
         let (call, says) = match fact {
             // The answer of a call that was replaced is never applied: no one
@@ -314,7 +336,11 @@ pub(super) fn results_reach_the_model(run: &Timeline) -> Result<usize, String> {
         if let Some(call) = call {
             mine.entry(call).or_default().insert(says);
             owner.insert(says, call);
-            spoken.push((at, call));
+            let edit = match fact {
+                Fact::Edited { id, .. } => Some(*id),
+                _ => None,
+            };
+            spoken.push((at, call, edit));
         }
     }
     let mut judged = 0;
@@ -348,7 +374,15 @@ pub(super) fn results_reach_the_model(run: &Timeline) -> Result<usize, String> {
                 judged += 1;
                 continue;
             }
-            let spoke = spoken.iter().any(|(at, of)| *of == call && *at < sent.at);
+            // A crash took the edit of an answer that had not settled.
+            let lost = |at: usize, edit: Id| {
+                let mut since = run.facts.iter().take(sent.at).skip(at);
+                !settled.contains_key(&edit)
+                    && since.any(|fact| matches!(fact, Fact::Gone { exit: false }))
+            };
+            let spoke = spoken.iter().any(|&(at, of, edit)| {
+                of == call && at < sent.at && !edit.is_some_and(|edit| lost(at, edit))
+            });
             let own = mine.get(call.as_str()).into_iter().flatten();
             let own = own.into_iter().any(|says| answer.contains(says));
             // The kernel's words for a call that never ran, or not to its end.

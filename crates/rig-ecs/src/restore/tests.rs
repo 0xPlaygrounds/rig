@@ -31,8 +31,8 @@ use crate::stage::{
     ReadyToSettle, ReadyToStart, Settled, Stage, Started, SupersededBy, Supersedes,
 };
 use crate::test_support::{
-    Ended, edit, first_agent, log_ended, model_connection, need, need_ok, push_message, run_until,
-    session_app as app, stalling_stream_handler, test_tool,
+    Ended, assert_sent_in_order, edit, first_agent, log_ended, model_connection, need, need_ok,
+    push_message, run_until, session_app as app, stalling_stream_handler, test_tool,
 };
 use crate::tools::{AppToolsExt, Footprint, ToolRequest};
 use crate::turn::{RetryVerdict, TurnCall};
@@ -1292,6 +1292,127 @@ fn a_call_a_crash_interrupted_waits_while_a_plugin_holds_it() {
     );
 }
 
+/// The report of a background call that waited as the app crashed, in a turn
+/// a plugin carries on: it goes with the turn's next model call, and leaves
+/// no call of the reply behind.
+#[test]
+fn a_restored_report_leaves_the_calls_of_a_turn_that_carries_on_alone() {
+    use crate::tools::{ToolCalled, ToolOptions};
+    use rig_core::tool::ToolResult;
+
+    let slow = |app: &mut App| {
+        let never = |_: On<ToolCalled<Value>>| {};
+        app.add_tool(Wait)
+            .add_open_tool("slow", "Slow.", ToolOptions::default(), never);
+    };
+    let store = MemoryStore::default();
+    let model =
+        Model::from_stream_turns([tool_turn(&[("s1", "slow")]), tool_turn(&[("w1", "wait")])]);
+    let mut app = tools_app(&store, &model, slow);
+    deliver_go(&mut app);
+    assert!(run_until(&mut app, |world| started_tool_calls(world) == 1));
+    // It goes on in the background, and reports while `wait` runs.
+    deliver_text(&mut app, "do not wait for it");
+    assert!(run_until(&mut app, |world| started_tool_calls(world) == 2));
+    let world = app.world_mut();
+    let mut calls = world.query::<(&ToolRequest, &mut Decision)>();
+    for (request, mut decision) in calls.iter_mut(world) {
+        if request.call.function.name.as_str() == "slow" {
+            let result = ToolResult::success("done at last".into());
+            decision.decide(Decider::plugin("test"), result);
+        }
+    }
+    for _ in 0..3 {
+        app.update();
+    }
+    // A crash: nothing more is written.
+    drop(app);
+
+    let model = done_model();
+    let mut app = tools_app(&store, &model, |app| {
+        slow(app);
+        app.init_resource::<Asking>()
+            .add_systems(AgentPass, ask.in_set(Stage::Gate));
+    });
+    for _ in 0..5 {
+        app.update();
+    }
+    let left = said(&mut app).matches("Not finished yet").count();
+    assert_eq!(
+        (left, model.request_count()),
+        (1, 0),
+        "only `slow` was left"
+    );
+    let holds = std::mem::take(&mut app.world_mut().resource_mut::<Asking>().0);
+    assert_eq!(holds.len(), 1);
+    for hold in holds {
+        app.world_mut().despawn(hold);
+    }
+    assert_ended(&mut app);
+    let said = said(&mut app);
+    assert!(said.contains(&interrupted()), "{said}");
+    assert_eq!(said.matches("done at last").count(), 1, "{said}");
+}
+
+/// An agent's log as a kernel without [`DeliveryMode::AfterCalls`] wrote it,
+/// killed while its first request was open and three messages waited, but for
+/// the model it named.
+const BEFORE_AFTER_CALLS: &str = r#"{"seq":0,"n":0,"t":1798415916078,"type":"header","format":"rig-session/4","log":"e6f2ac8d-e607-4d48-b5db-651bcac7ac78","lineage":5165806157764728218}
+{"seq":1,"n":1,"t":1798415916084,"type":"state","key":"rig_ecs::agent::ToolAccess","value":"All"}
+{"seq":2,"n":5,"t":1798415916104,"type":"push","entries":[{"message":{"role":"user","content":[{"type":"text","text":"legacy-start"}]},"id":0}]}
+{"seq":3,"n":6,"t":1798415916105,"by":{"kind":"rig"},"type":"aside","id":0,"aside":{"kind":"rig.turn","after":0,"author":{"kind":"rig"},"value":{"index":0,"start":0}}}
+{"seq":4,"n":7,"t":1798415916120,"by":{"kind":"rig"},"type":"aside","id":1,"aside":{"kind":"rig.inbox","after":0,"author":{"kind":"rig"},"value":{"author":{"kind":"user"},"literal":false,"mode":"queue","parts":[{"text":"legacy-later"}]}}}
+{"seq":5,"n":8,"t":1798415916133,"by":{"kind":"rig"},"type":"aside","id":2,"aside":{"kind":"rig.inbox","after":0,"author":{"kind":"rig"},"value":{"author":{"kind":{"plugin":"fixture"}},"literal":false,"mode":"note","parts":[{"text":"legacy-info"}]}}}
+{"seq":6,"n":9,"t":1798415916143,"by":{"kind":"rig"},"type":"aside","id":3,"aside":{"kind":"rig.inbox","after":0,"author":{"kind":"rig"},"value":{"author":{"kind":"user"},"literal":false,"mode":"steer","parts":[{"text":"legacy-now"}]}}}
+"#;
+
+/// The messages of a session saved before there was `after_calls` keep their
+/// modes: the steer still leaves a running call behind.
+#[test]
+fn a_session_saved_before_after_calls_opens_with_its_messages_in_the_same_order() {
+    let id = "e6f2ac8d-e607-4d48-b5db-651bcac7ac78";
+    let store = MemoryStore::default();
+    let written = store.append_log(id, 0, BEFORE_AFTER_CALLS.as_bytes());
+    assert!(written.is_ok(), "{written:?}");
+    let answer = |text: &str| {
+        vec![
+            MockStreamEvent::text(text),
+            MockStreamEvent::final_response_with_default_usage(),
+        ]
+    };
+    let model = Model::from_stream_turns([
+        tool_turn(&[("r1", "wait")]),
+        answer("legacy-answer"),
+        answer("done"),
+    ]);
+    let mut app = tools_app(&store, &model, |app| {
+        let carry_on = |turns: Query<Entity, (With<Restored>, With<TurnOf>)>,
+                        mut commands: Commands| {
+            for turn in &turns {
+                commands.entity(turn).insert(CarryOn);
+            }
+        };
+        app.add_tool(Wait)
+            .add_systems(AgentPass, carry_on.in_set(Stage::Gate));
+    });
+    assert_ended(&mut app);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    let first = need!(requests.first());
+    assert_sent_in_order(first, &["legacy-start"]);
+    let sent = serde_json::to_string(&first.chat_history).unwrap_or_default();
+    assert_eq!(sent.matches("legacy-").count(), 1, "{sent}");
+    let second = need!(requests.get(1));
+    let now = ["Not finished yet", "legacy-info", "legacy-now"];
+    assert_sent_in_order(second, &now);
+    let sent = serde_json::to_string(&second.chat_history).unwrap_or_default();
+    assert!(!sent.contains("legacy-later"), "{sent}");
+    let third = need!(requests.last());
+    assert_sent_in_order(third, &["legacy-now", "legacy-answer", "legacy-later"]);
+    let recalled = app.world().resource::<Messages<Recalled>>();
+    assert_eq!(recalled.get_cursor().read(recalled).count(), 0);
+}
+
 /// The error kind of each interrupted call's answer, as it was answered.
 #[derive(Resource, Default)]
 struct InterruptedKinds(Vec<Option<ToolErrorKind>>);
@@ -2290,4 +2411,100 @@ fn a_saved_resource_removed_after_a_restart_stays_removed_after_the_next() {
     second.update();
     drop(second);
     assert_eq!(compactions_of(&app(&store)), None);
+}
+
+/// What came back to the views, with the id of the agent it came from.
+#[derive(Resource, Default)]
+struct Back(Vec<(String, String)>);
+
+/// `store` opened again, with what `configure` adds, after a few frames.
+fn reopened(store: &MemoryStore, configure: impl FnOnce(&mut App)) -> App {
+    let mut app = session_app_with(store, |app| {
+        app.init_resource::<Back>().add_systems(
+            Last,
+            |mut read: MessageReader<Recalled>, agents: Query<&AgentId>, mut back: ResMut<Back>| {
+                for it in read.read() {
+                    let agent = agents.get(it.agent).map(|id| id.0.clone());
+                    back.0.push((agent.unwrap_or_default(), it.text.clone()));
+                }
+            },
+        );
+        configure(app);
+    });
+    app.update();
+    app.update();
+    app
+}
+
+/// Two agents have a message each in their inboxes, and after a restart Gate
+/// sends the first one's to the second. Whether it is then answered or kept,
+/// the second agent's own message is still there after the next restart.
+#[test]
+fn a_restored_message_sent_to_another_agent_leaves_its_messages_alone() {
+    for kept in [false, true] {
+        let store = MemoryStore::default();
+        let mut app = session_app_with(&store, |_| {});
+        for (id, text) in [("one", "moved"), ("two", "stays")] {
+            let mut conversation = Conversation::default();
+            let message = Incoming::new(text, DeliveryMode::Steer);
+            let value = serde_json::to_value(message).unwrap_or_default();
+            let aside = rig_core::conversation::Aside::new("rig.inbox", Author::rig(), value);
+            conversation.add_aside(aside);
+            let agent = AgentId(id.to_owned());
+            crate::spawn::spawn_root(app.world_mut(), (agent, conversation));
+        }
+        app.update();
+        drop(app);
+        let app = reopened(&store, |app| {
+            let gate = move |back: Query<(Entity, &Incoming), Added<Unsent>>,
+                             agents: Query<(Entity, &AgentId)>,
+                             mut commands: Commands| {
+                let two = agents.iter().find(|(_, id)| id.0 == "two");
+                for (message, incoming) in &back {
+                    let moved = incoming.text() == "moved";
+                    if let Some((two, _)) = two.filter(|_| moved) {
+                        commands.entity(message).insert(ForAgent(two));
+                    }
+                    if kept || !moved {
+                        commands.entity(message).remove::<Unsent>();
+                    }
+                }
+            };
+            app.add_systems(AgentPass, gate.in_set(Stage::Gate));
+        });
+        let two = |text: &str| ("two".to_owned(), text.to_owned());
+        let answered = if kept { vec![] } else { vec![two("moved")] };
+        assert_eq!(app.world().resource::<Back>().0, answered, "kept: {kept}");
+        drop(app);
+        let app = reopened(&store, |_| {});
+        let left = if kept { "stays\n\nmoved" } else { "stays" };
+        let back = &app.world().resource::<Back>().0;
+        assert_eq!(back, &[two(left)], "kept: {kept}");
+    }
+}
+
+/// The mode a message is given after its agent accepted it, as a stop and a
+/// wait for its sender do, is the one it has after a restart.
+#[test]
+fn a_mode_given_to_an_accepted_message_is_there_after_a_restart() {
+    let store = MemoryStore::default();
+    let (mut app, agent) = need!(start_halfway(&store));
+    let queued = Incoming::new("also the docs", DeliveryMode::Queue);
+    let message = app.world_mut().spawn((queued, ForAgent(agent))).id();
+    assert!(run_until(&mut app, |world| {
+        world.get::<Started>(message).is_some()
+    }));
+    if let Some(mut incoming) = app.world_mut().get_mut::<Incoming>(message) {
+        incoming.mode = DeliveryMode::Inform;
+    }
+    app.update();
+    drop(app);
+    let session = need!(rig_memory::Session::read(&store).ok());
+    let asides = session
+        .agents
+        .iter()
+        .flat_map(|it| it.conversation.asides());
+    let modes = asides.filter_map(|(_, aside)| aside.read::<Incoming>("rig.inbox"));
+    let modes: Vec<_> = modes.map(|incoming| incoming.mode).collect();
+    assert_eq!(modes, [DeliveryMode::Inform]);
 }

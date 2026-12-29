@@ -33,7 +33,8 @@ rig-harness's public API. Each plugin is its own name in `[plugins]` of
   the effect log (`effect_log::EffectLogPlugin`), and warnings and errors
   as data (`diagnostics::DiagnosticsPlugin`);
 - `activity`: what the agent is doing, in the status line: writing,
-  running tools or the question it waits on (`ActivityPlugin`), and the
+  running tools or the question it waits on, a row above the input for each
+  tool call it left in the background and each wait (`ActivityPlugin`), and the
   working animation, the bars before its status and the welcome mark's
   pulse (`animation::WorkingAnimationPlugin`);
 - `coding_tools`: the `read`, `edit`, `write` and `shell` tools (`ReadTool`,
