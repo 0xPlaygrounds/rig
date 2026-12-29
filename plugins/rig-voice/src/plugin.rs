@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use rig_harness::prelude::*;
+use rig_harness::rig_core::conversation::unattached;
 use rig_harness::rig_ecs::prompt::system_prompt;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
 use rig_harness::rig_ecs::stage::passed;
@@ -575,6 +576,22 @@ fn write_down(world: &mut World) {
     multiplexer::keep_unused(world);
 }
 
+/// What a live session, which takes text only, is told of `message`: its text
+/// and the notes about files not attached. `None` if it is empty, a command or
+/// has an attachment.
+fn speakable(message: &Incoming) -> Option<String> {
+    let parts = message.parts.iter().map(|part| match part {
+        MessagePart::Text(text) => Some(text.as_str()),
+        MessagePart::Attachment(attachment) => {
+            let note = attachment.content.as_text();
+            note.filter(|note| unattached(note).is_some())
+        }
+    });
+    let text = parts.collect::<Option<Vec<_>>>()?.join("\n");
+    let text = text.trim();
+    (message.command().is_none() && !text.is_empty()).then(|| text.to_owned())
+}
+
 /// Gives the live model what comes in for 33 while it listens, typed or
 /// news, in place of a turn of 33's own model. One that runs finishes first,
 /// and takes what comes meanwhile. An attachment still starts a turn: a live
@@ -604,17 +621,10 @@ fn take_over(world: &mut World) {
     coming.sort_unstable_by_key(|(_, effect, ..)| effect.id());
     let taken: Vec<_> = coming
         .into_iter()
-        .take_while(|(_, _, message, _, _, restored)| {
-            let mut parts = message.parts.iter();
-            !restored
-                && message.command().is_none()
-                && parts.all(|part| matches!(part, MessagePart::Text(_)))
-                && !message.joined_text().trim().is_empty()
-        })
-        .map(|(entity, _, message, ..)| {
-            let text = message.joined_text().trim().to_owned();
+        .take_while(|(.., restored)| !restored)
+        .map_while(|(entity, _, message, ..)| {
             let asks = message.mode != DeliveryMode::Inform;
-            (entity, message.author.clone(), text, asks)
+            Some((entity, message.author.clone(), speakable(message)?, asks))
         })
         .collect();
     // Told as one: each note is answered, and what comes with a message, such

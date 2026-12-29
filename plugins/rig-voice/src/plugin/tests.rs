@@ -5,6 +5,7 @@ mod pipeline;
 mod settings;
 
 use super::*;
+use rig_basics::coding_tools::AttachPlugin;
 use rig_basics::multiplexer::MultiplexerPlugin;
 use rig_basics::orchestrator::OrchestratorPlugin;
 use rig_harness::ask::AskPlugin;
@@ -63,6 +64,7 @@ fn open(store: &MemoryStore, fresh: bool, seated: bool) -> (App, Receiver<()>) {
         CurrentAgentPlugin,
         CommandPlugin,
         AskPlugin,
+        AttachPlugin,
     ))
     .register_type::<Unwritten>();
     connect(&mut app);
@@ -167,6 +169,35 @@ fn a_message_behind_one_with_a_file_is_not_spoken_before_it() {
         at("FIRST_LINE").is_some() && at("FIRST_LINE") < at("SECOND_LINE"),
         "{said}"
     );
+}
+
+/// A message that names a file which could not be attached is spoken with the
+/// reason, and the ordinary model is not asked.
+#[test]
+fn a_message_that_names_a_missing_file_is_spoken_with_the_reason() {
+    let (mut app, _) = open(&MemoryStore::default(), true, true);
+    let me = orchestrator::find(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
+    let message = Deliver::new(me, "check @gone/x.rs", DeliveryMode::Steer);
+    app.world_mut().trigger(message);
+    app.update();
+    let told = notes(app.world()).concat();
+    assert!(told.contains("check @gone/x.rs"), "{told}");
+    assert!(told.contains("@gone/x.rs: no such file"), "{told}");
+    assert!(app.world().get::<ActiveTurn>(me).is_none());
+}
+
+/// Nothing is spoken in a pass one of whose gates failed.
+#[test]
+fn a_message_a_failed_gate_did_not_judge_is_not_spoken() {
+    let (mut app, _) = open(&MemoryStore::default(), true, true);
+    app.insert_resource(bevy_ecs::error::FallbackErrorHandler(bevy_ecs::error::warn));
+    let broken = || -> Result<(), bevy_ecs::error::BevyError> { Err("broken".into()) };
+    app.add_systems(AgentPass, broken.in_set(Stage::Gate));
+    let me = orchestrator::find(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
+    let message = Deliver::new(me, "UNJUDGED", DeliveryMode::Steer);
+    app.world_mut().trigger(message);
+    app.update();
+    assert!(!notes(app.world()).concat().contains("UNJUDGED"));
 }
 
 /// A message a restart brought back is not spoken: 33 has it, unanswered.
