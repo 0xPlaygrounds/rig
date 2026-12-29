@@ -464,69 +464,33 @@ impl From<Result<effect::Answered, ErrorReport>> for Resolution {
 /// after the one that decided: a gate that holds or asks checks
 /// [`is_decided`](Self::is_decided) first.
 #[derive(Component, Debug, Default)]
-pub struct Decision(Decided);
-
-#[derive(Debug, Default)]
-enum Decided {
-    #[default]
-    Open,
-    Made(Resolution, Decider),
-    /// The kernel took the resolution as the effect's [`Outcome`].
-    Applied(Decider),
-}
+// The kernel takes the resolution out as it applies it.
+pub struct Decision(Option<(Decider, Option<Resolution>)>);
 
 impl Decision {
     /// Decides `outcome` for `by`, such as `Decider::plugin("protected-paths")`,
     /// unless a decision was made; whether this one won.
     pub fn decide(&mut self, by: Decider, outcome: impl Into<Resolution>) -> bool {
-        if self.is_decided() {
+        if self.0.is_some() {
             return false;
         }
-        self.0 = Decided::Made(outcome.into(), by);
+        self.0 = Some((by, Some(outcome.into())));
         true
     }
 
     /// What was decided, until the kernel applies it.
     pub fn get(&self) -> Option<&Resolution> {
-        match &self.0 {
-            Decided::Made(resolution, _) => Some(resolution),
-            Decided::Open | Decided::Applied(_) => None,
-        }
+        self.0.as_ref()?.1.as_ref()
     }
 
     /// Who made the decision, if one was made.
     pub fn by(&self) -> Option<&Decider> {
-        match &self.0 {
-            Decided::Made(_, by) | Decided::Applied(by) => Some(by),
-            Decided::Open => None,
-        }
+        self.0.as_ref().map(|(by, _)| by)
     }
 
     /// Whether a decision was made.
     pub fn is_decided(&self) -> bool {
-        !matches!(self.0, Decided::Open)
-    }
-
-    /// Takes what was decided, to apply it.
-    fn apply(&mut self) -> Option<Resolution> {
-        match std::mem::take(&mut self.0) {
-            Decided::Made(resolution, by) => {
-                self.0 = Decided::Applied(by);
-                Some(resolution)
-            }
-            other => {
-                self.0 = other;
-                None
-            }
-        }
-    }
-
-    /// Who decided the effect's answer, if the kernel applied a decision.
-    fn applied_by(&self) -> Option<&Decider> {
-        match &self.0 {
-            Decided::Applied(by) => Some(by),
-            Decided::Open | Decided::Made(..) => None,
-        }
+        self.0.is_some()
     }
 }
 
@@ -1381,7 +1345,7 @@ pub(crate) fn apply_decision(mut effect: EntityWorldMut) {
     // Not a decision, so it does not read as changed.
     let decided = effect
         .get_mut::<Decision>()
-        .and_then(|mut decision| decision.bypass_change_detection().apply());
+        .and_then(|mut it| it.bypass_change_detection().0.as_mut()?.1.take());
     if let Some(resolution) = decided {
         effect.insert(Outcome::new(resolution));
     }
@@ -1899,7 +1863,8 @@ fn assemble(
     record.disposition = disposition;
     record.decided_by = entity
         .get::<Decision>()
-        .and_then(Decision::applied_by)
+        .filter(|decision| decision.get().is_none())
+        .and_then(Decision::by)
         .cloned();
     record.turn = entity
         .get::<CallOf>()

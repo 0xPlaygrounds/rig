@@ -919,23 +919,16 @@ impl Stopper<'_, '_> {
 /// Review stopped tools before either the reply or a background message
 /// can publish them.
 fn review_stopped(world: &mut World, calls: &[Entity]) {
-    let Some(filter) = world.get_resource::<ResultFilter>() else {
+    let Some(filter) = world.get_resource::<ResultFilter>().cloned() else {
         return;
     };
-    let mut changes = Vec::new();
     for &call in calls {
-        if let Ok(entity) = world.get_entity(call)
-            && entity.contains::<Effect>()
-            && entity.contains::<ToolRequest>()
-            && !entity.contains::<Settled>()
-            && !entity.contains::<SupersededBy>()
-            && let Some(reviewed) = entity.get::<Outcome>().and_then(|raw| (filter.0)(raw))
-        {
-            changes.push((call, reviewed));
-        }
-    }
-    for (call, reviewed) in changes {
-        if let Some(mut outcome) = world.get_mut::<Outcome>(call)
+        if let Ok(mut call) = world.get_entity_mut(call)
+            && call.contains::<ToolRequest>()
+            && !call.contains::<Settled>()
+            && !call.contains::<SupersededBy>()
+            && let Some(mut outcome) = call.get_mut::<Outcome>()
+            && let Some(reviewed) = (filter.0)(&outcome)
             && let Some(answer) = outcome.review()
         {
             *answer = reviewed;
