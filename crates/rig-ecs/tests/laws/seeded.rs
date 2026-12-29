@@ -1,7 +1,7 @@
 //! Cases drawn from seeds. A pull request runs a fixed number of them;
 //! `RIG_LAWS_SEEDS=100000` runs more, and `RIG_LAWS_FROM` begins further on.
 
-use crate::case::{Act, At, Case, Deed, Mode, On, Reply, Step, Tool};
+use crate::case::{Act, At, Case, Deed, Mode, On, Reply, Step, Stop, Tool};
 use crate::driver::play;
 use crate::report::hold;
 
@@ -257,6 +257,60 @@ fn pinned() -> Vec<Case> {
                 Step::Crash,
             ],
             carries: true,
+            ..Case::default()
+        },
+        // A call settles while its reply still runs, and the app crashes
+        // twice: what the second run made of its result was not saved.
+        Case {
+            replies: vec![
+                Reply::Later,
+                Reply::Call(vec![Tool::Look, Tool::Ask, Tool::Wrong]),
+            ],
+            plugins: vec![
+                vec![],
+                vec![
+                    act(At::React, On::Model, 0, Deed::Stop(Stop::Alone)),
+                    act(At::React, On::Tool, 1, Deed::Edit),
+                ],
+                vec![],
+            ],
+            steps: vec![
+                say,
+                Step::Pass(2),
+                Step::Stream(3, 7),
+                say,
+                Step::Pass(1),
+                Step::Stream(2, 11),
+                Step::Stream(2, 6),
+                Step::Pass(1),
+                Step::Crash,
+                Step::Crash,
+                say,
+            ],
+            carries: true,
+        },
+        // Review fails on the exit frame, and the exit settles a background
+        // call that was just answered.
+        Case {
+            replies: vec![Reply::Call(vec![
+                Tool::Ask,
+                Tool::Wrong,
+                Tool::Wrong,
+                Tool::Ask,
+            ])],
+            plugins: vec![vec![], vec![act(At::Review, On::Tool, 3, Deed::Break)]],
+            steps: vec![
+                Step::Say(Mode::Queue),
+                Step::Pass(2),
+                say,
+                Step::Stream(1, 8),
+                Step::Stream(0, 9),
+                Step::Pass(2),
+                Step::Reply(1),
+                Step::Pass(2),
+                Step::Reply(0),
+                Step::Exit,
+            ],
             ..Case::default()
         },
     ]

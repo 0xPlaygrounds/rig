@@ -275,7 +275,7 @@ fn refuse_when_reached(
         return;
     };
     for mut decision in &mut calls {
-        decision.decide(Decider::plugin(ORIGIN), Outcome::refused(why.clone()));
+        decision.decide(Decider::plugin(ORIGIN), Resolution::refused(why.clone()));
     }
 }
 

@@ -29,7 +29,7 @@ use crate::session_log::{
 };
 use crate::stage::{
     AgentPass, Decision, Effect, EffectRequest, ForAgent, HoldOf, Holds, Outcome, PrepareSystems,
-    ReadyToSettle, ReadyToStart, Settled, Stage, Started, SupersededBy, Supersedes,
+    ReadyToSettle, ReadyToStart, Resolution, Settled, Stage, Started, SupersededBy, Supersedes,
 };
 use crate::test_support::{
     Ended, assert_sent_in_order, edit, first_agent, log_ended, model_connection, need, need_ok,
@@ -979,12 +979,12 @@ fn a_restart_stops_a_call_put_in_place_of_a_restored_one() {
 }
 
 /// Refuses a restored `wait` that a crash interrupted.
-fn answer_waits(mut calls: Query<(&ToolRequest, &Interrupted, &mut Decision), Without<Outcome>>) {
-    for (request, interrupted, mut decision) in &mut calls {
-        if request.call.function.name.as_str() == "wait"
-            && matches!(interrupted, Interrupted::Started)
-        {
-            let answer = Outcome::refused("not waited for again");
+fn answer_waits(
+    mut calls: Query<(&ToolRequest, &mut Decision), (With<Interrupted>, Without<Outcome>)>,
+) {
+    for (request, mut decision) in &mut calls {
+        if request.call.function.name.as_str() == "wait" {
+            let answer = Resolution::refused("not waited for again");
             decision.decide(Decider::plugin("crash-resume"), answer);
         }
     }
@@ -1042,15 +1042,15 @@ fn put_answer_with_key(
         for (call, request) in &calls {
             if request.call.function.name.as_str() == "wait" {
                 let answer = match error {
-                    false => Outcome::from(rig_core::tool::ToolResult::success(
+                    false => Resolution::from(rig_core::tool::ToolResult::success(
                         "token ghp_secret".into(),
                     )),
-                    true => Outcome(Err(rig_core::error::ErrorReport::new(
+                    true => Resolution(Err(rig_core::error::ErrorReport::new(
                         rig_core::error::ErrorKind::Other,
                         "token ghp_secret",
                     ))),
                 };
-                commands.entity(call).insert(answer);
+                commands.entity(call).insert(Outcome::answered(answer));
             }
         }
     }
@@ -1067,10 +1067,10 @@ struct Settling(Vec<String>);
 fn a_stop_puts_an_unsettled_answer_through_the_result_filter() {
     for answered in ["decided", "result", "error"] {
         let (app, said, _) = restart_after_crash(|app| {
-            let filter = |answer: &Outcome| {
+            let filter = |answer: &Resolution| {
                 let text = answer.tool_result().output().render();
                 let text = text.replace("ghp_secret", "[hidden]");
-                Some(Outcome::from(rig_core::tool::ToolResult::success(
+                Some(Resolution::from(rig_core::tool::ToolResult::success(
                     text.into(),
                 )))
             };
@@ -1100,35 +1100,34 @@ fn a_stop_puts_an_unsettled_answer_through_the_result_filter() {
     }
 }
 
-/// Lets a restored `touch` run again, its turn carried on.
-fn rerun_touches(
-    calls: Query<(Entity, &ToolRequest, &CallOf), With<Interrupted>>,
-    mut commands: Commands,
-) {
-    for (call, request, &CallOf(turn)) in &calls {
-        if request.call.function.name.as_str() == "touch" {
-            commands.entity(call).remove::<Interrupted>();
-            commands.entity(turn).insert(CarryOn);
-        }
+/// `wait`, which answers now.
+struct Waited;
+test_tool!(Waited, name = "wait", desc = "Waits.", call(self, _, _) => Ok("waited".to_owned()));
+
+/// Lets each call a crash interrupted run again, its turn carried on.
+fn rerun_interrupted(calls: Query<(Entity, &CallOf), With<Interrupted>>, mut commands: Commands) {
+    for (call, &CallOf(turn)) in &calls {
+        commands.entity(call).remove::<Interrupted>();
+        commands.entity(turn).insert(CarryOn);
     }
 }
 
+/// `touch` had settled: it is not interrupted, and does not run again.
 #[test]
 fn a_call_a_plugin_lets_run_again_is_gated_first() {
-    let (app, said, _) = restart_after_crash(|app| {
-        app.add_systems(AgentPass, rerun_touches.in_set(PrepareSystems::Edit));
+    let store = crashed_mid_reply("touch");
+    let model = done_model();
+    let mut app = tools_app(&store, &model, |app| {
+        app.add_tool(Waited)
+            .add_systems(AgentPass, rerun_interrupted.in_set(PrepareSystems::Edit));
     });
+    assert_ended(&mut app);
     let gated = &app.world().resource::<Gated>().0;
-    assert_eq!(gated, &[("touch".to_owned(), true)]);
-    let decided = &app.world().resource::<Decided>().0;
-    let touch = decided.iter().find(|(tool, _)| tool == "touch");
-    assert_eq!(
-        touch,
-        Some(&("touch".to_owned(), None)),
-        "it ran: {decided:?}"
-    );
+    assert_eq!(gated, &[("wait".to_owned(), true)]);
+    let said = said(&mut app);
+    assert_eq!(said.matches("touched").count(), 1, "{said}");
     assert!(
-        said.contains("touched") && said.contains(&interrupted()),
+        said.contains("waited") && !said.contains(&interrupted()),
         "{said}"
     );
 }
@@ -1271,7 +1270,7 @@ fn a_call_a_crash_interrupted_waits_while_a_plugin_holds_it() {
     );
     assert!(world.resource::<Ended>().0.is_empty());
     let holds = std::mem::take(&mut world.resource_mut::<Asking>().0);
-    assert_eq!(holds.len(), 2);
+    assert_eq!(holds.len(), 1, "only what the crash cut short");
     for hold in holds {
         world.despawn(hold);
     }
@@ -1968,7 +1967,7 @@ fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl Fn
     let note = |calls: Query<(&InReply, &ToolRequest, Option<&Interrupted>), Added<Admitted>>,
                 mut resumed: ResMut<Resumed>| {
         for (at, request, interrupted) in &calls {
-            assert!(matches!(interrupted, Some(Interrupted::Started)));
+            assert!(interrupted.is_some());
             resumed.0.push((at.at(), request.call.id.clone()));
         }
     };
@@ -2111,7 +2110,7 @@ fn a_message_an_exit_catches_is_judged_or_handed_back_after_the_restart() {
                         for (message, mut decision) in &mut mail {
                             judged.0.push(message.text().to_owned());
                             if refused {
-                                decision.decide(Decider::plugin("test"), Outcome::refused("no"));
+                                decision.decide(Decider::plugin("test"), Resolution::refused("no"));
                             }
                         }
                     };
@@ -2557,7 +2556,10 @@ fn a_waiting_message_comes_back_as_the_last_frame_left_it() {
                     waits.insert(ForAgent(two));
                 }
                 "sent to another and answered" => {
-                    waits.insert((ForAgent(two), Outcome::custom("taken")));
+                    waits.insert((
+                        ForAgent(two),
+                        Outcome::answered(Resolution::custom("taken")),
+                    ));
                 }
                 "sent to no one" => {
                     waits.remove::<ForAgent>();

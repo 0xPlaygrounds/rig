@@ -70,7 +70,7 @@
 //! ) {
 //!     for (ForAgent(parent), mut decision) in &mut requests {
 //!         if roots.get(*parent).is_ok_and(|spawned| spawned.iter().next().is_some()) {
-//!             decision.decide(Decider::plugin("one-at-a-time"), Outcome::refused("one at a time"));
+//!             decision.decide(Decider::plugin("one-at-a-time"), Resolution::refused("one at a time"));
 //!         }
 //!     }
 //! }
@@ -299,12 +299,12 @@ pub struct Awaits(pub Entity);
 pub struct AwaitedBy(Vec<Entity>);
 
 /// A call's answer.
-fn answered(text: String) -> Outcome {
+fn answered(text: String) -> Resolution {
     ToolResult::success(text.into()).into()
 }
 
 /// A call's refusal.
-fn refused(why: String) -> Outcome {
+fn refused(why: String) -> Resolution {
     ToolResult::failed(ToolExecutionError::other(why)).into()
 }
 

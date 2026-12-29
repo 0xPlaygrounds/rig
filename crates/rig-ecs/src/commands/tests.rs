@@ -68,7 +68,7 @@ fn a_users_slash_line_runs_as_a_command_unless_taken_over_sent_literally_or_not_
             if typed.text().starts_with("/secret") {
                 commands
                     .entity(message)
-                    .insert_if_new(Outcome::custom("mine"));
+                    .insert_if_new(Outcome::answered(Resolution::custom("mine")));
             }
         }
     };

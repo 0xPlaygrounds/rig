@@ -36,9 +36,12 @@ pub(crate) struct Seen {
 }
 
 impl SeenItem<'_, '_> {
-    /// Whether the kernel has a record for an effect of its kind.
+    /// Whether the kernel owes a record for it: one for an effect of its
+    /// kind, unless it came back settled, which an earlier run recorded.
     fn known(&self) -> bool {
-        self.message.is_some() || self.tool.is_some() || self.built || self.asked
+        let back = self.restored && self.settled && self.admitted.is_none();
+        let kind = self.message.is_some() || self.tool.is_some() || self.built || self.asked;
+        kind && !back
     }
 
     /// Whether something holds it, which does nothing to a message.
@@ -276,6 +279,12 @@ fn on_pass(sim: Res<Sim>) {
     sim.note(Fact::Pass);
 }
 
+fn on_leaving(sim: Res<Sim>) {
+    if sim.with(|sim| sim.leaving) {
+        sim.note(Fact::Leaving);
+    }
+}
+
 /// Reads what the frame wrote, last of all.
 fn on_frame(
     mut records: MessageReader<EffectRecorded>,
@@ -313,7 +322,13 @@ fn on_frame(
 pub(crate) fn add(app: &mut App) {
     app.add_systems(First, on_frame_start.after(TimeSystems))
         .add_systems(AgentPass, on_pass.in_set(Stage::Arrive))
-        .add_systems(Last, on_frame.after(StopTurnsOnExit))
+        .add_systems(
+            Last,
+            (
+                on_leaving.before(StopTurnsOnExit),
+                on_frame.after(StopTurnsOnExit),
+            ),
+        )
         .add_observer(on_spawned)
         .add_observer(on_asked)
         .add_observer(on_admitted)

@@ -13,6 +13,10 @@ repository = "https://github.com/0xPlaygrounds/rig"
 [lints]
 workspace = true
 
+[features]
+# What tests build a world by hand with: `Outcome::answered`.
+test-utils = []
+
 [dependencies]
 async-channel = { workspace = true }
 bevy_app = { workspace = true }
@@ -47,6 +51,8 @@ bevy_app = { workspace = true, features = ["web"] }
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
+# Its own integration tests, with the feature.
+rig-ecs = { path = ".", features = ["test-utils"] }
 # The scripted model (`Model<MockScript, MockRuntime>`) the kernel-only
 # test runs a turn on.
 rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false, features = ["test-utils"] }

@@ -46,7 +46,7 @@ use rig_core::conversation::{Conversation, MessageId};
 use rig_core::effect::Decider;
 use rig_ecs::AppPluginExt;
 use rig_ecs::agent::Notice;
-use rig_ecs::stage::{Decision, Outcome, Settled};
+use rig_ecs::stage::{Decision, Outcome, Resolution, Settled};
 
 use crate::ask::{Answer, Ask};
 use crate::host::cli::Cli;
@@ -467,7 +467,7 @@ fn pick(
             }
             answer.outcome()
         }
-        None => Outcome::refused("The user closed the question."),
+        None => Resolution::refused("The user closed the question."),
     };
     decision.decide(pick.by.clone(), outcome);
 }

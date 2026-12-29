@@ -5,7 +5,7 @@ use rig_core::effect::{Answered as EffectOutcome, Decider, Disposition, EffectKi
 use rig_ecs::agent::{Agent, Conversation};
 use rig_ecs::inbox::{Deliver, DeliveryMode, Incoming};
 use rig_ecs::session_log::SessionStore;
-use rig_ecs::stage::{EffectRecorded, ForAgent, Outcome, Started};
+use rig_ecs::stage::{EffectRecorded, ForAgent, Outcome, Resolution, Started};
 use rig_memory::MemoryStore;
 
 use super::{Answer, Answerer, Answerers, Ask, AskPlugin, Choice};
@@ -53,7 +53,7 @@ fn a_question_is_an_open_effect_recorded_with_its_answer() {
     let answer = Answer::choice("later");
     app.world_mut()
         .entity_mut(question)
-        .insert(answer.outcome());
+        .insert(Outcome::answered(answer.outcome()));
     app.update();
     let records = &app.world().resource::<Records>().0;
     let record = records
@@ -64,7 +64,10 @@ fn a_question_is_an_open_effect_recorded_with_its_answer() {
         return;
     };
     assert_eq!(record.disposition, Disposition::Ran);
-    assert_eq!(Answer::of(&Outcome(record.outcome.clone())), Some(answer));
+    assert_eq!(
+        Answer::of(&Resolution(record.outcome.clone())),
+        Some(answer)
+    );
     let EffectKind::Custom { payload, .. } = &record.kind else {
         return;
     };
@@ -72,7 +75,7 @@ fn a_question_is_an_open_effect_recorded_with_its_answer() {
         serde_json::from_value::<Ask>(payload.clone()).ok(),
         Some(ask)
     );
-    assert_eq!(Answer::of(&Outcome::refused("no")), None);
+    assert_eq!(Answer::of(&Resolution::refused("no")), None);
 }
 
 #[test]
@@ -97,7 +100,7 @@ fn the_users_next_line_answers_a_question_that_takes_text() {
     app.update();
     let outcome = app.world().get::<Outcome>(question);
     assert_eq!(
-        outcome.and_then(Answer::of),
+        outcome.and_then(|outcome| Answer::of(outcome)),
         Some(Answer::text("it deletes the cache"))
     );
     assert!(app.world().get::<Outcome>(beside).is_none());

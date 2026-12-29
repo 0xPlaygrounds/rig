@@ -97,7 +97,9 @@ fn two_plugins_reasons_make_one_question_and_allowing_it_with_a_note_starts_the_
     assert!(!app.world().entity(effect).contains::<Started>(), "held");
     // A note on the choice still allows it.
     let allow = Answer::choice(ALLOW).with_text("just this once").outcome();
-    app.world_mut().entity_mut(*question).insert(allow);
+    app.world_mut()
+        .entity_mut(*question)
+        .insert(Outcome::answered(allow));
     app.update();
     let world = app.world();
     assert!(world.entity(effect).contains::<Approved>());
@@ -111,7 +113,9 @@ fn a_typed_line_denies_with_its_reason_and_with_nobody_to_ask_it_is_refused_at_o
     let open = asks(&mut app);
     let (question, _) = need!(open.first(), "a question");
     let typed = Answer::text("not on a Friday").outcome();
-    app.world_mut().entity_mut(*question).insert(typed);
+    app.world_mut()
+        .entity_mut(*question)
+        .insert(Outcome::answered(typed));
     app.update();
     assert_eq!(
         refusal(&app, effect).as_deref(),

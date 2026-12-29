@@ -41,7 +41,7 @@ struct LookArgs {}
 
 /// Answers a `look` call at once.
 fn look(called: On<ToolCalled<LookArgs>>, mut commands: Commands) {
-    let seen = Outcome::from(ToolResult::success("seen".into()));
+    let seen = Outcome::answered(ToolResult::success("seen".into()));
     commands.entity(called.call).insert_if_new(seen);
 }
 
@@ -523,7 +523,7 @@ fn a_correction_reaches_a_working_subagent_with_its_next_model_call() {
     assert!(said.contains("with its next step"), "{said}");
     let open = session.app.world().resource::<SlowCalls>().0.clone();
     for call in open {
-        let done = Outcome::from(ToolResult::success("done".into()));
+        let done = Outcome::answered(ToolResult::success("done".into()));
         session.app.world_mut().entity_mut(call).insert(done);
     }
     session.until(|_| parent.request_count() > 0);
@@ -1106,7 +1106,7 @@ fn a_gate_holds_spawns_until_a_slot_frees() {
     // A call that ends first, as an interrupt ends it, ends its held
     // request and the hold.
     let last = tasks.last().copied().unwrap_or(Entity::PLACEHOLDER);
-    let ended = Outcome::refused("interrupted");
+    let ended = Outcome::answered(Resolution::refused("interrupted"));
     session.app.world_mut().entity_mut(last).insert(ended);
     session.passes(|world| world.get::<Settled>(last).is_some());
     let requests = |world: &mut World| {
@@ -1712,7 +1712,7 @@ fn hold_or_answer(
         let said = vec![AssistantContent::Text(Text::new("Waiting.".to_owned()))];
         let made = Origin::new("plugin", "test", "answer");
         let reply = CompletionResponse::new(said, Usage::default(), made, json!(null));
-        let reply = Outcome(Ok(rig_core::effect::Answered::Completion(reply.into())));
+        let reply = Resolution(Ok(rig_core::effect::Answered::Completion(reply.into())));
         decision.decide(Decider::plugin("test"), reply);
     }
 }

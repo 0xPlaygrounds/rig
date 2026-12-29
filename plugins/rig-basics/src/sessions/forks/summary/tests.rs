@@ -87,7 +87,7 @@ fn r1_failed_summary_turn_reports_failure_not_cancellation() {
             Transfer(version),
             ForAgent(agent),
             CallOf(turn),
-            Outcome::refused("offline"),
+            Outcome::answered(Resolution::refused("offline")),
         ))
         .observe(take)
         .id();

@@ -14046,6 +14046,7 @@ dependencies = [
  "futures",
  "log",
  "rig-core",
+ "rig-ecs",
  "rig-memory",
  "schemars 1.2.1",
  "serde",

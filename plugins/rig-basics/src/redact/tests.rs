@@ -27,8 +27,8 @@ fn test_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-fn tool_text_outcome(text: impl Into<String>) -> Outcome {
-    Outcome::from(ToolResult::success(ToolOutput::text(text)))
+fn tool_text_outcome(text: impl Into<String>) -> Resolution {
+    Resolution::from(ToolResult::success(ToolOutput::text(text)))
 }
 
 fn shell_call(command: &str) -> EffectKind {
@@ -49,7 +49,7 @@ fn redacted_str<T: Serialize + serde::de::DeserializeOwned>(
 }
 
 fn redacted_output_json(output: ToolOutput, secrets: &Secrets) -> String {
-    redacted_answer(&Outcome::from(ToolResult::success(output)), secrets)
+    redacted_answer(&Resolution::from(ToolResult::success(output)), secrets)
         .and_then(|answer| serde_json::to_string(&answer).ok())
         .unwrap_or_default()
 }
@@ -226,7 +226,9 @@ fn review(mut answers: Query<&mut Outcome, (ToolCalls, Added<Outcome>)>) {
             let text = result.output().render();
             let edited = format!("{text}\nAPI_KEY=reviewed12345678");
             let result = result.clone().with_output(ToolOutput::text(edited));
-            outcome.0 = Ok(Answered::ToolResult { result });
+            if let Some(answer) = outcome.review() {
+                answer.0 = Ok(Answered::ToolResult { result });
+            }
         }
     }
 }
@@ -350,7 +352,7 @@ fn whatever_comes_in_is_redacted_as_it_comes() {
     world.add_observer(redact_if_stopped);
     world.add_observer(redact_facts);
     let key = "sk-proj-abcdefghijklmnop1234";
-    let failed = Outcome(Err(ErrorReport::new(
+    let failed = Resolution(Err(ErrorReport::new(
         ErrorKind::Cancelled,
         format!("no {key}"),
     )));
@@ -380,17 +382,17 @@ fn whatever_comes_in_is_redacted_as_it_comes() {
     ]);
     let mut context = ToolContext::new();
     assert!(context.insert_result(changes).is_ok());
-    let asked = Outcome(Ok(Answered::Custom {
+    let asked = Resolution(Ok(Answered::Custom {
         payload: json!({ "text": key }),
     }));
-    let asked = world.spawn(asked).id();
+    let asked = world.spawn(Outcome::answered(asked)).id();
     let answer = world
         .get::<Outcome>(asked)
         .map(|outcome| format!("{:?}", outcome.0));
     assert!(answer.is_some_and(|answer| answer.contains(key)));
     let entities = [
-        world.spawn(failed).id(),
-        world.spawn(IfStopped(Outcome::from(printed))).id(),
+        world.spawn(Outcome::answered(failed)).id(),
+        world.spawn(IfStopped(Resolution::from(printed))).id(),
         world.spawn(Published(context.result_context())).id(),
     ];
     let [failed, stopped, published] = entities;
@@ -521,7 +523,7 @@ fn a_message_is_redacted_unless_a_gate_took_it() {
     }));
     let sent = world.spawn((message, Decision::default(), Admitted)).id();
     let mut taken = Decision::default();
-    taken.decide(Decider::Person, Outcome::custom("answer"));
+    taken.decide(Decider::Person, Resolution::custom("answer"));
     let answer = Incoming::new(format!("here: {key}"), DeliveryMode::Queue);
     let answer = world.spawn((answer, taken)).id();
     assert!(world.run_system_once(redact_messages).is_ok());
@@ -583,7 +585,7 @@ fn a_spilled_commands_output_holds_no_key() {
         if redacting {
             let filter = app.world().resource::<ResultFilter>();
             let printed = ToolResult::success(ToolOutput::text("GITHUB_TOKEN=abcdefgh12345678"));
-            let filtered = (filter.0)(&Outcome::from(printed));
+            let filtered = (filter.0)(&Resolution::from(printed));
             let filtered = filtered.map(|answer| answer.tool_result().output().render());
             assert!(filtered.is_some_and(|text| text.starts_with("GITHUB_TOKEN=‹SECRET_")));
         }
@@ -880,8 +882,8 @@ fn a_known_secret_is_found_however_it_arrives() {
     // An original that is, or is part of, a field's tag: the tag is kept,
     // and the output is redacted, whatever finds its secrets.
     let output = |printed: &str, secrets: &Secrets| {
-        let printed = Outcome::from(ToolResult::success(ToolOutput::text(printed)));
-        let redacted = redacted_answer(&printed, secrets).map(Outcome);
+        let printed = Resolution::from(ToolResult::success(ToolOutput::text(printed)));
+        let redacted = redacted_answer(&printed, secrets).map(Resolution);
         redacted.map(|answer| answer.tool_result().output().render())
     };
     let shaped = output(
@@ -1237,10 +1239,10 @@ fn effect_records_are_redacted_without_effect_log_and_before_downstream_readers(
 /// What a tool's JSON `output` reads as once its answer is redacted, and
 /// the answer's JSON text; `None` when nothing was redacted.
 fn redacted_json(output: Value, secrets: &Secrets) -> Option<(Value, String)> {
-    let answer = Outcome::from(ToolResult::success(ToolOutput::json(output)));
+    let answer = Resolution::from(ToolResult::success(ToolOutput::json(output)));
     let answer = redacted_answer(&answer, secrets)?;
     let shown = serde_json::to_string(&answer).ok()?;
-    let output = Outcome(answer).tool_result().output().render();
+    let output = Resolution(answer).tool_result().output().render();
     Some((serde_json::from_str(&output).ok()?, shown))
 }
 
@@ -1928,7 +1930,7 @@ fn a_message_is_judged_as_it_was_sent_and_kept_without_what_another_teaches() {
                 if way == "sent by a gate" && message.text() == FIRST {
                     second(&mut commands, agent);
                 } else if way == "taken" && message.text() == SECOND {
-                    decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
+                    decision.decide(Decider::plugin("test"), Resolution::custom("taken"));
                 }
             }
         };

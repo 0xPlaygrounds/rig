@@ -27,7 +27,7 @@
 //! fn no_deploys(mut effects: Query<(&EffectRequest, &mut Decision), (ReadyToStart, PluginEffects)>) {
 //!     for (request, mut decision) in &mut effects {
 //!         if request.kind.name() == "deploy" {
-//!             decision.decide(Decider::plugin("no-deploys"), Outcome::refused("no deploys today"));
+//!             decision.decide(Decider::plugin("no-deploys"), Resolution::refused("no deploys today"));
 //!         }
 //!     }
 //! }
@@ -40,6 +40,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -344,16 +345,64 @@ pub struct Started {
     pub at: SystemTime,
 }
 
-/// The effect's answer, applied by the kernel from its [`Decision`]. A
-/// reviewer edits it in place (`Query<&mut Outcome, ReadyToSettle>`), and the
-/// record keeps the first answer as its outcome and the edited one as the
-/// reviewed one. Applied to a running effect, it cancels the handler. A
-/// tool call's answer is its result: `Outcome::from(ToolResult)`.
-#[derive(Component, Clone, Debug)]
+/// The effect's answer, which only the kernel puts on it: what its handler
+/// returned, or the [`Resolution`] of its [`Decision`]. It reads as that
+/// [`Resolution`]. Applied to a running effect, it cancels the handler.
+///
+/// A reviewer edits it through [`review`](Self::review)
+/// (`Query<&mut Outcome, ReadyToSettle>`), and the record keeps the first
+/// answer as its outcome and the edited one as the reviewed one. Once the
+/// effect [`Settled`] it is final, also across a restart.
+#[derive(Component, Debug)]
 #[component(on_insert = answered)]
-pub struct Outcome(pub Result<effect::Answered, ErrorReport>);
+pub struct Outcome {
+    resolution: Resolution,
+    settled: bool,
+}
 
 impl Outcome {
+    pub(crate) fn new(resolution: impl Into<Resolution>) -> Self {
+        Self {
+            resolution: resolution.into(),
+            settled: false,
+        }
+    }
+
+    /// The answer of an effect that settled in an earlier run.
+    pub(crate) fn settled(resolution: impl Into<Resolution>) -> Self {
+        Self {
+            resolution: resolution.into(),
+            settled: true,
+        }
+    }
+
+    /// An answer a test puts on an effect itself.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub fn answered(resolution: impl Into<Resolution>) -> Self {
+        Self::new(resolution)
+    }
+
+    /// The answer, to edit in place; `None` once the effect settled.
+    pub fn review(&mut self) -> Option<&mut Resolution> {
+        (!self.settled).then_some(&mut self.resolution)
+    }
+}
+
+impl Deref for Outcome {
+    type Target = Resolution;
+
+    fn deref(&self) -> &Resolution {
+        &self.resolution
+    }
+}
+
+/// How an effect is answered: what a [`Decision`] is made of, and what an
+/// [`Outcome`] reads as. A tool call's is its result:
+/// `Resolution::from(ToolResult)`.
+#[derive(Clone, Debug)]
+pub struct Resolution(pub Result<effect::Answered, ErrorReport>);
+
+impl Resolution {
     /// A refusal for `why`, decided before the effect ran. A tool call's
     /// refusal reaches the model as the tool's refusal.
     pub fn refused(why: impl Into<String>) -> Self {
@@ -386,13 +435,13 @@ impl Outcome {
     }
 }
 
-impl From<ToolResult> for Outcome {
+impl From<ToolResult> for Resolution {
     fn from(result: ToolResult) -> Self {
         Self(Ok(effect::Answered::ToolResult { result }))
     }
 }
 
-impl From<Result<effect::Answered, ErrorReport>> for Outcome {
+impl From<Result<effect::Answered, ErrorReport>> for Resolution {
     fn from(outcome: Result<effect::Answered, ErrorReport>) -> Self {
         Self(outcome)
     }
@@ -410,12 +459,12 @@ impl From<Result<effect::Answered, ErrorReport>> for Outcome {
 /// after the one that decided: a gate that holds or asks checks
 /// [`is_decided`](Self::is_decided) first.
 #[derive(Component, Debug, Default)]
-pub struct Decision(Option<(Outcome, Decider)>);
+pub struct Decision(Option<(Resolution, Decider)>);
 
 impl Decision {
     /// Decides `outcome` for `by`, such as `Decider::plugin("protected-paths")`,
     /// unless a decision was made; whether this one won.
-    pub fn decide(&mut self, by: Decider, outcome: impl Into<Outcome>) -> bool {
+    pub fn decide(&mut self, by: Decider, outcome: impl Into<Resolution>) -> bool {
         if self.0.is_some() {
             return false;
         }
@@ -424,7 +473,7 @@ impl Decision {
     }
 
     /// The decision, if one was made.
-    pub fn get(&self) -> Option<&Outcome> {
+    pub fn get(&self) -> Option<&Resolution> {
         self.0.as_ref().map(|(outcome, _)| outcome)
     }
 
@@ -446,7 +495,7 @@ impl Decision {
 /// [`StopTurn`](super::agent::StopTurn), its turn failing or stopping,
 /// its cancellation, and the app's exit, which logs it for the restart.
 #[derive(Component, Clone, Debug)]
-pub struct IfStopped(pub Outcome);
+pub struct IfStopped(pub Resolution);
 
 /// The cancellation of an effect's work, on each effect Start runs with a
 /// handler, whose handler finds its [`CancelToken`] among its scopes, and
@@ -552,8 +601,10 @@ impl SupersededBy {
 #[relationship_target(relationship = SupersededBy)]
 pub struct Supersedes(Vec<Entity>);
 
-/// The effect was committed. It stays until the next frame's loop starts,
-/// for `Added<Settled>` readers, then it is despawned.
+/// The effect was committed, and its [`Outcome`] is final. It stays until
+/// the next frame's loop starts, for `Added<Settled>` readers, then it is
+/// despawned. A call of a reply still running stays as long as the reply,
+/// and a restart brings it back settled.
 #[derive(Component, Reflect, Debug, Default)]
 #[component(storage = "SparseSet", on_add = moved::<Settled>)]
 #[reflect(Component, Default)]
@@ -1300,7 +1351,7 @@ pub(crate) fn apply_decision(mut effect: EntityWorldMut) {
     if let Some(mut record) = effect.get_mut::<Effect>() {
         record.decided_by = Some(by);
     }
-    effect.insert(outcome);
+    effect.insert(Outcome::new(outcome));
 }
 
 /// Admits every effect spawned since the last pass.
@@ -1330,7 +1381,7 @@ fn answer_unprepared(
         let failed = ErrorReport::new(ErrorKind::Internal, why.clone());
         commands
             .entity(entity)
-            .try_insert_if_new(Outcome(Err(failed)));
+            .try_insert_if_new(Outcome::new(Err(failed)));
     }
     let what = "what it admitted is answered with an error";
     notices.write_batch(closed(&mut passes, failure, what));
@@ -1474,7 +1525,7 @@ fn start(
         if let Some(unsaved) = unsaved.as_ref().filter(|_| changes) {
             commands
                 .entity(entity)
-                .try_insert_if_new(Outcome(Err(unsaved.clone())));
+                .try_insert_if_new(Outcome::new(Err(unsaved.clone())));
             continue;
         }
         let agent = item.agent.map(|agent| agent.0);
@@ -1489,7 +1540,7 @@ fn start(
         if let Some(mut model) = item.model {
             let Some(adapted) = item.adapted else {
                 let report = ErrorReport::new(ErrorKind::HandlerUnavailable, NO_MODEL);
-                started.try_insert_if_new(Outcome(Err(report)));
+                started.try_insert_if_new(Outcome::new(Err(report)));
                 continue;
             };
             adapted.start(&mut model);
@@ -1538,13 +1589,13 @@ fn start(
                             if let Err(report) = open(world, tool, entity, Started { at })
                                 && let Ok(mut call) = world.get_entity_mut(entity)
                             {
-                                call.insert_if_new(Outcome(Err(report)));
+                                call.insert_if_new(Outcome::new(Err(report)));
                             }
                         });
                         continue;
                     }
                     (Err((report, _)), _) => {
-                        started.try_insert_if_new(Outcome(Err(report)));
+                        started.try_insert_if_new(Outcome::new(Err(report)));
                         continue;
                     }
                 }
@@ -1590,7 +1641,7 @@ fn answer(mut entity: EntityWorldMut, output: HandlerOutput) {
     if let Some(published) = output.published {
         entity.insert(Published(published));
     }
-    entity.insert(Outcome(output.outcome));
+    entity.insert(Outcome::new(output.outcome));
 }
 
 /// An effect as Start finds it.
@@ -1670,6 +1721,10 @@ fn settle_now(
     let record = assemble(world, entity, disposition);
     stop_running(world, entity, reason);
     if let Ok(mut effect) = world.get_entity_mut(entity) {
+        // Not a review, so its ticks stay as they are.
+        if let Some(mut outcome) = effect.get_mut::<Outcome>() {
+            outcome.bypass_change_detection().settled = true;
+        }
         effect.insert(Settled);
     }
     if let Some(record) = record {
@@ -1722,9 +1777,9 @@ pub(crate) fn cancel(world: &mut World, entity: Entity, why: &str, reason: Cance
     if !effect.contains::<Outcome>() {
         let stopped = match effect.get::<IfStopped>() {
             Some(IfStopped(outcome)) => outcome.clone(),
-            None => Outcome(Err(ErrorReport::new(ErrorKind::Cancelled, why))),
+            None => Resolution(Err(ErrorReport::new(ErrorKind::Cancelled, why))),
         };
-        effect.insert(stopped);
+        effect.insert(Outcome::new(stopped));
     }
     settle_now(world, entity, Some(Disposition::Cancelled), Some(reason));
 }

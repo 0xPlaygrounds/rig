@@ -285,7 +285,7 @@ fn coalesced_receipts_follow_a_chain_even_when_the_winner_settled() {
         if settled {
             world
                 .entity_mut(winner)
-                .insert((ok_outcome("payload"), Settled));
+                .insert((Outcome::answered(ok_outcome("payload")), Settled));
         } else {
             h.app.update();
             assert_eq!(
@@ -295,7 +295,7 @@ fn coalesced_receipts_follow_a_chain_even_when_the_winner_settled() {
             h.app
                 .world_mut()
                 .entity_mut(winner)
-                .insert(ok_outcome("payload"));
+                .insert(Outcome::answered(ok_outcome("payload")));
         }
         h.run_until(|world| world.resource::<Ended>().0.len() >= 2);
         h.app.update();

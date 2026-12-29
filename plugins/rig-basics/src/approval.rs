@@ -33,6 +33,7 @@ use rig_core::effect::Decider;
 use rig_ecs::inbox::Incoming;
 use rig_ecs::stage::{
     AgentPass, Decision, EffectRequest, ForAgent, GateSystems, HoldOf, Outcome, ReadyToStart,
+    Resolution,
 };
 use rig_ecs::tools::ToolRequest;
 
@@ -157,7 +158,7 @@ fn ask(
         if !answerers.can_answer(agent) {
             decision.decide(
                 Decider::plugin(first.by.clone()),
-                Outcome::refused(format!(
+                Resolution::refused(format!(
                     "Needs the user's approval, and nobody can answer: {}",
                     reasons.collect::<Vec<_>>().join(" ")
                 )),
@@ -210,7 +211,7 @@ fn answered(
                     _ => "The user denied this.".to_owned(),
                 };
                 if let Ok(mut decision) = effects.get_mut(effect) {
-                    decision.decide(Decider::Person, Outcome::refused(why));
+                    decision.decide(Decider::Person, Resolution::refused(why));
                 }
             }
         }

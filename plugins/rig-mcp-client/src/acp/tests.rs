@@ -617,7 +617,9 @@ fn give_text_in_review(mut calls: Query<&mut Outcome, (With<GivenTextInReview>, 
         choice.push(AssistantContent::text("REVIEW-REPLY added in place"));
         let origin = Origin::new("test.api", "test", "model");
         let reply = CompletionResponse::new(choice, Usage::default(), origin, Value::Null);
-        outcome.0 = Ok(Answered::Completion(Arc::new(reply)));
+        if let Some(answer) = outcome.review() {
+            answer.0 = Ok(Answered::Completion(Arc::new(reply)));
+        }
     }
 }
 

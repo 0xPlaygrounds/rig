@@ -3,7 +3,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_ecs::AgentPlugin;
 use rig_ecs::agent::Notice;
-use rig_ecs::stage::{AgentPass, Decision, HoldOf, Outcome, PluginEffects, ReadyToStart, Stage};
+use rig_ecs::stage::{AgentPass, Decision, HoldOf, PluginEffects, ReadyToStart, Resolution, Stage};
 use rig_harness_protocol::RELOAD_EXIT_CODE;
 use rig_harness_protocol::end::FailCode;
 
@@ -152,7 +152,7 @@ fn a_refused_exit_still_exits() {
             for mut decision in &mut exits {
                 decision.decide(
                     rig_core::effect::Decider::plugin("test"),
-                    Outcome::refused("not now"),
+                    Resolution::refused("not now"),
                 );
             }
         })

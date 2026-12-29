@@ -155,7 +155,7 @@ enum WaitEnd {
 
 impl Agents<'_, '_> {
     /// Decides the open tool call `call` with `outcome`.
-    pub(super) fn answer(&mut self, call: Entity, outcome: impl Into<Outcome>) {
+    pub(super) fn answer(&mut self, call: Entity, outcome: impl Into<Resolution>) {
         if let Ok(mut decision) = self.calls.get_mut(call) {
             decision.decide(Decider::plugin(ORIGIN), outcome);
         }

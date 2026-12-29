@@ -44,7 +44,7 @@ use rig_ecs::inbox::Incoming;
 use rig_ecs::restore::Restored;
 use rig_ecs::stage::{
     AgentPass, Decision, Effect, EffectRequest, ForAgent, IncomingMessages, Outcome, PluginEffects,
-    ReadyToStart, Settled, Stage,
+    ReadyToStart, Resolution, Settled, Stage,
 };
 
 use rig_ecs::commands::CommandSystems;
@@ -281,13 +281,13 @@ impl Answer {
     }
 
     /// The outcome that answers an `Ask` so.
-    pub fn outcome(&self) -> Outcome {
-        Outcome::custom(serde_json::to_value(self).unwrap_or_default())
+    pub fn outcome(&self) -> Resolution {
+        Resolution::custom(serde_json::to_value(self).unwrap_or_default())
     }
 
     /// The answer an `Ask`'s outcome holds: `None` for one cancelled or
     /// refused.
-    pub fn of(outcome: &Outcome) -> Option<Self> {
+    pub fn of(outcome: &Resolution) -> Option<Self> {
         match &outcome.0 {
             Ok(EffectOutcome::Custom { payload }) => rig_core::json_utils::from_value(payload).ok(),
             _ => None,
@@ -390,7 +390,7 @@ fn answer_with_text(
         };
         let answer = Answer::text(incoming.text()).outcome();
         decision.decide(Decider::Person, answer);
-        taken.decide(Decider::plugin("rig-harness"), Outcome::custom("answer"));
+        taken.decide(Decider::plugin("rig-harness"), Resolution::custom("answer"));
     }
 }
 

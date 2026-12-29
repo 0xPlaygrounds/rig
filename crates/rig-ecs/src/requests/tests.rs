@@ -8,7 +8,7 @@ use super::{RequestOf, Requests};
 use crate::AgentPlugin;
 use crate::agent::StopTurn;
 use crate::spawn::spawn_root;
-use crate::stage::{Decision, EffectRequest, Outcome, Settled, SupersededBy, follow_successor};
+use crate::stage::{Decision, EffectRequest, Resolution, Settled, SupersededBy, follow_successor};
 
 /// A kernel app, started.
 fn app() -> App {
@@ -69,7 +69,7 @@ fn a_request_ends_when_its_owner_settles() {
     app.update();
     assert!(alive(&app, request));
     if let Some(mut decision) = app.world_mut().get_mut::<Decision>(owner) {
-        decision.decide(Decider::plugin("test"), Outcome::custom("done"));
+        decision.decide(Decider::plugin("test"), Resolution::custom("done"));
     }
     app.update();
     assert!(app.world().get::<Settled>(owner).is_some());

@@ -8,7 +8,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use crossbeam_channel::Receiver;
 use rig_core::tool::{ToolErrorKind, ToolExecutionError, ToolResult};
-use rig_ecs::stage::{AgentPass, IfStopped, Outcome, Stage};
+use rig_ecs::stage::{AgentPass, IfStopped, Outcome, Resolution, Stage};
 use rig_ecs::tasks::Wake;
 use rig_tools::{Live, OutputLimit};
 
@@ -137,7 +137,7 @@ impl CallOutput {
         let stopped =
             ToolExecutionError::new(ToolErrorKind::Cancelled, "stopped before it finished")
                 .with_model_feedback(text);
-        IfStopped(Outcome::from(ToolResult::failed(stopped)))
+        IfStopped(Resolution::from(ToolResult::failed(stopped)))
     }
 }
 

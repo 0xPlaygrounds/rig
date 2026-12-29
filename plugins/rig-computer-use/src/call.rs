@@ -116,7 +116,10 @@ pub fn options() -> ToolOptions {
 /// Answers `call` with why it may not go on.
 pub fn refuse(decisions: &mut Query<&mut Decision>, call: Entity, why: String) {
     if let Ok(mut decision) = decisions.get_mut(call) {
-        decision.decide(Decider::plugin("rig-computer-use"), Outcome::refused(why));
+        decision.decide(
+            Decider::plugin("rig-computer-use"),
+            Resolution::refused(why),
+        );
     }
 }
 

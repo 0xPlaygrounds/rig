@@ -274,7 +274,7 @@ fn pulses_while_working(width: u16) {
 
     app.world_mut()
         .entity_mut(review)
-        .insert(Outcome::custom("done"));
+        .insert(Outcome::answered(Resolution::custom("done")));
     mark_colors(&mut app, crate::activity::animation::STEP);
     assert_eq!(
         mark_colors(&mut app, crate::activity::animation::STEP),

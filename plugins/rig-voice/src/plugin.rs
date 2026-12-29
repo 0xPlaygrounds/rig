@@ -634,7 +634,7 @@ fn take_over(world: &mut World) {
     let mut told = Vec::new();
     for (message, author, text, _) in taken {
         if let Some(mut decision) = world.get_mut::<Decision>(message) {
-            decision.decide(Decider::plugin("rig-voice"), Outcome::custom("spoken"));
+            decision.decide(Decider::plugin("rig-voice"), Resolution::custom("spoken"));
         }
         told.push(match author.kind {
             AuthorKind::User if several => format!("{FROM_USER} {text}"),

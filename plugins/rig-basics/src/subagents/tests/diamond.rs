@@ -55,7 +55,8 @@ fn taking_over_a_report_releases_both_kinds_of_wait() {
             move |mut reports: Query<(&ForAgent, &mut Decision), (ReadyToStart, With<Report>)>| {
                 for (of, mut decision) in &mut reports {
                     if of.0 == lead {
-                        decision.decide(Decider::plugin("consumer"), Outcome::custom(json!(null)));
+                        decision
+                            .decide(Decider::plugin("consumer"), Resolution::custom(json!(null)));
                     }
                 }
             };
@@ -116,7 +117,7 @@ fn taking_over_a_plain_message_ends_its_receivers_wait_alone() {
         move |mut mail: Query<(&ForAgent, &mut Decision), (ReadyToStart, With<Incoming>)>| {
             for (of, mut decision) in &mut mail {
                 if of.0 == receiver {
-                    decision.decide(Decider::plugin("consumer"), Outcome::custom(json!(null)));
+                    decision.decide(Decider::plugin("consumer"), Resolution::custom(json!(null)));
                 }
             }
         };

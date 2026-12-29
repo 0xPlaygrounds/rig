@@ -204,7 +204,8 @@ fn held_effects_wait(run: &Timeline) -> Result<usize, String> {
     let mut closed = Vec::new();
     for fact in &run.facts {
         match fact {
-            Fact::Pass | Fact::Opened { .. } => closed.clear(),
+            // An exit settles what is left, as a stop does.
+            Fact::Pass | Fact::Opened { .. } | Fact::Leaving => closed.clear(),
             Fact::Broke(stage) => closed.push(*stage),
             // It settles what it reaches at once.
             Fact::StopAsked { .. } => closed.retain(|it| *it != Closed::Review),
