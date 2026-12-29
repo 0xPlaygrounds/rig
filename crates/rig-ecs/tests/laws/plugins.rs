@@ -218,12 +218,11 @@ fn plugin(
                     let (edited, says) = answer(aim, 'x', &sim);
                     let mut outcomes = effects.p2();
                     if let (Ok(mut outcome), Some(id)) = (outcomes.get_mut(entity), sim.id(entity))
+                        && let Some(answer) = outcome.review()
                     {
-                        if let Some(answer) = outcome.review() {
-                            *answer = edited;
-                            sim.note(Fact::Edited { id, says });
-                            sim.did(deed);
-                        }
+                        *answer = edited;
+                        sim.note(Fact::Edited { id, says });
+                        sim.did(deed);
                     }
                 }
                 Deed::Reroute => {

@@ -4536,6 +4536,7 @@ fn coordinate(
 ) {
     let refused = members.iter().any(|(outcome, decision)| {
         outcome
+            .map(|outcome| &**outcome)
             .or(decision.get())
             .is_some_and(|outcome| outcome.0.is_err())
     });

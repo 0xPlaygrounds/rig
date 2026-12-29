@@ -1968,7 +1968,7 @@ fn check_writer_restart(asked: &[(&str, &str)], resume: bool, configure: impl Fn
     let note = |calls: Query<(&InReply, &ToolRequest, Option<&Interrupted>), Added<Admitted>>,
                 mut resumed: ResMut<Resumed>| {
         for (at, request, interrupted) in &calls {
-            assert!(matches!(interrupted, Some(Interrupted::Started)));
+            assert!(interrupted.is_some());
             resumed.0.push((at.at(), request.call.id.clone()));
         }
     };

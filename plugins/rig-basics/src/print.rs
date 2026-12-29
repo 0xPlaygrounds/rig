@@ -1440,7 +1440,8 @@ fn note_cut_off(
         if turn.is_some_and(|&CallOf(turn)| !left.contains(turn)) {
             continue;
         }
-        let kept = outcome.or(if_stopped.map(|stopped| &stopped.0));
+        let kept = outcome.map(|outcome| &**outcome);
+        let kept = kept.or(if_stopped.map(|stopped| &stopped.0));
         let result = kept.ok_or((why.as_str(), footprint));
         let fields = result_fields(request, place, result, true, outcome.is_none());
         closing.push((agent, "tool_result", fields));
@@ -1524,7 +1525,7 @@ fn call_fields(call: &ToolCall, place: Option<&InReply>) -> Value {
 fn result_fields(
     request: &ToolRequest,
     place: Option<&InReply>,
-    outcome: Result<&Outcome, (&str, Option<&Footprint>)>,
+    outcome: Result<&Resolution, (&str, Option<&Footprint>)>,
     started: bool,
     cancelled: bool,
 ) -> Value {
