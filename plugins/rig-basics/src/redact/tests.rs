@@ -17,7 +17,7 @@ use rig_harness_test_support::{
 use super::*;
 use crate::coding_tools::{AttachPlugin, EditTool, ShellTool};
 use crate::telemetry::effect_log::EffectLogPlugin;
-use crate::test_support::{need, need_ok};
+use crate::test_support::{Slow, need, need_ok, store_logs};
 
 fn test_dir(name: &str) -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
@@ -1874,4 +1874,51 @@ fn what_is_added_to_a_restored_message_is_redacted() {
         assert!(saved.contains("edit-R TOKEN=‹SECRET_"), "{keeps}: {saved}");
         assert!(!saved.contains("sentinel"), "{keeps}: {saved}");
     }
+}
+
+/// A secret in a message whose file is still read as the app exits is in no
+/// log, in no version of the message, whichever plugin was added first.
+#[test]
+fn a_message_whose_file_is_read_at_the_exit_is_kept_redacted() {
+    let mut leaked = Vec::new();
+    for redact_first in [false, true] {
+        let store = MemoryStore::default();
+        let (mut app, _) = app_on(&store);
+        let slow = Slow::default();
+        let released = slow.released.clone();
+        app.insert_resource(ProjectWorkspace(Arc::new(slow)))
+            .insert_resource(ProjectRoot("/nowhere".into()))
+            .add_plugins((AgentPlugin, SessionLogPlugin, EffectLogPlugin));
+        match redact_first {
+            true => app.add_plugins((RedactPlugin, AttachPlugin)),
+            false => app.add_plugins((AttachPlugin, RedactPlugin)),
+        };
+        app.finish();
+        app.cleanup();
+        app.update();
+        let world = app.world_mut();
+        let agent = spawn_root(world, ()).id();
+        let text = "Read @notes.txt with TOKEN=sentinel12345678";
+        world.trigger(Deliver::new(agent, text, DeliveryMode::Steer));
+        app.update();
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        released.store(true, std::sync::atomic::Ordering::Relaxed);
+        let effects = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
+        let effects = effects.unwrap_or_default();
+        let saved = format!(
+            "{}{}",
+            store_logs(&store),
+            String::from_utf8_lossy(&effects)
+        );
+        assert!(saved.contains("rig.inbox"), "{saved}");
+        assert!(
+            saved.contains("Read @notes.txt with TOKEN=‹SECRET_"),
+            "{saved}"
+        );
+        if saved.contains("sentinel") {
+            leaked.push(format!("redact added first: {redact_first}: {saved}"));
+        }
+    }
+    assert!(leaked.is_empty(), "{leaked:#?}");
 }

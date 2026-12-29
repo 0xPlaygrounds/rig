@@ -695,7 +695,10 @@ fn wait_removed(mut world: DeferredWorld, context: HookContext) {
 }
 
 /// What no hold keeps where it is: a hold on a message does nothing.
-type Unheld = Or<(Without<Holds>, With<Incoming>)>;
+#[derive(QueryFilter)]
+pub(crate) struct Unheld {
+    _unheld: Or<(Without<Holds>, With<Incoming>)>,
+}
 
 /// Calls eligible for a gate decision, including the kernel's fallbacks
 /// for interrupted and waiting calls.

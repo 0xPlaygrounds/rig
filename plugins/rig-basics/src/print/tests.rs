@@ -2940,6 +2940,61 @@ fn a_notice_naming_a_missing_file_is_redacted_on_its_line() {
     assert!(!all.contains("nofilenofile"), "{all}");
 }
 
+/// A run waits for a message whose file is read off the main thread, the
+/// prompt or one sent during its turn, which ends first: it ends once, with
+/// the answer to that message.
+#[test]
+fn a_run_waits_for_a_message_whose_file_is_read() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let look = "look @notes.txt";
+    for (prompt, answers) in [(look, &["looked"][..]), ("go", &["went", "looked"])] {
+        let model = answering(answers);
+        let slow = crate::test_support::Slow::default();
+        let released = slow.released.clone();
+        // How often the model was asked before the file was read.
+        let before = Arc::new(AtomicUsize::new(usize::MAX));
+        let (asked, counted) = (model.clone(), before.clone());
+        let release = move |turns: Query<(), With<TurnOf>>, mut quiet: Local<u32>| {
+            *quiet = if turns.is_empty() { *quiet + 1 } else { 0 };
+            if *quiet == 50 {
+                counted.store(asked.request_count(), Ordering::Relaxed);
+                released.store(true, Ordering::Relaxed);
+            }
+        };
+        let send = move |turn: On<Add<TurnOf>>,
+                         turns: Query<&TurnOf>,
+                         mut sent: Local<bool>,
+                         mut commands: Commands| {
+            if let Ok(&TurnOf(agent)) = turns.get(turn.entity)
+                && prompt != look
+                && !std::mem::replace(&mut *sent, true)
+            {
+                commands.trigger(Deliver::new(agent, look, DeliveryMode::Steer));
+            }
+        };
+        let (app, _) = one_shot(prompt, None, &model, false, |app| {
+            app.insert_resource(ProjectWorkspace(Arc::new(slow)))
+                .insert_resource(ProjectRoot("/nowhere".into()))
+                .add_plugins(crate::coding_tools::AttachPlugin)
+                .add_observer(send)
+                .add_systems(Update, release);
+        });
+        let Ends(runs, turns) = app.world().resource::<Ends>();
+        let runs: Vec<_> = runs
+            .iter()
+            .map(|end| (end.answer.as_deref(), end.code))
+            .collect();
+        assert_eq!(runs, [(Some("looked"), 0)], "{prompt}");
+        assert_eq!(turns.len(), 1, "{prompt}: {turns:?}");
+        assert_eq!(
+            before.load(Ordering::Relaxed),
+            answers.len() - 1,
+            "{prompt}"
+        );
+        assert_eq!(model.request_count(), answers.len(), "{prompt}");
+    }
+}
+
 /// A notice naming a file after a secret the prompt gives, which is learned
 /// a stage after the notice is written, is redacted of it too.
 #[test]

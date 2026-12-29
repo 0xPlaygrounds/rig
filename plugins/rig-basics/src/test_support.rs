@@ -34,6 +34,8 @@ macro_rules! need_ok {
 
 pub(crate) use {need, need_ok};
 
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 
@@ -43,6 +45,7 @@ use rig_ecs::commands::RunCommand;
 use rig_harness::prelude::*;
 use rig_harness_test_support::{Collected, Ended, MemoryStore, run_until};
 use rig_memory::Store;
+use rig_tools::workspace::{Contents, Stat, Workspace};
 
 /// A Responses SSE reply streamed with `items`, reporting `input` tokens if given.
 pub(crate) fn streamed_responses(
@@ -167,4 +170,46 @@ pub(crate) fn store_logs(store: &MemoryStore) -> String {
         .flat_map(|log| store.read_log(log).unwrap_or_default())
         .collect();
     String::from_utf8_lossy(&bytes).into_owned()
+}
+
+/// Whether the file name of `path` holds `part`.
+fn named(path: &Path, part: &str) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.to_string_lossy().contains(part))
+}
+
+/// This machine's disk behind a slow transport: every path but a file
+/// named `…local…` is said to be on a host, and every look at one but a
+/// file named `…fast…` waits until `released` (at most 5 s).
+#[derive(Debug, Default)]
+pub(crate) struct Slow {
+    pub(crate) released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Workspace for Slow {
+    fn host_for(&self, path: &Path) -> Option<&str> {
+        (!named(path, "local")).then_some("test://slow")
+    }
+
+    fn stat(&self, path: &Path) -> io::Result<Stat> {
+        let started = std::time::Instant::now();
+        let fast = named(path, "fast");
+        while !fast
+            && !self.released.load(std::sync::atomic::Ordering::Relaxed)
+            && started.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        rig_tools::workspace::Local.stat(path)
+    }
+
+    fn read(&self, path: &Path, limit: u64) -> io::Result<Contents> {
+        rig_tools::workspace::Local.read(path, limit)
+    }
+
+    fn write(&self, _: &Path, _: &[u8]) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+
+    crate::tests::workspace_stubs!();
 }

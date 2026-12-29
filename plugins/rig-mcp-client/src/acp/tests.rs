@@ -261,12 +261,17 @@ fn agent() {
         rig_basics::sessions::forks::ForksPlugin,
         rig_basics::coding_tools::ReadTool,
         rig_basics::coding_tools::ShellTool,
+        (
+            rig_basics::coding_tools::AttachPlugin,
+            rig_basics::coding_tools::remote::RemoteHostsPlugin,
+        ),
         rig_basics::BasicCommandsPlugin,
         rig_basics::compaction::CompactionPlugin,
         rig_basics::subagents::SubagentsPlugin,
         rig_basics::redact::RedactPlugin,
     ))
     .add_command("ask", "Ask a question", ask)
+    .add_command("both", "Send two messages", both)
     .add_command("branch", "Fork an in-session branch", branch)
     .add_command("early", "Start a call early", early)
     .add_command("hold", "Wait until stopped", hold)
@@ -321,6 +326,13 @@ struct Asked;
 fn ask(In(args): In<CommandArgs>, mut commands: Commands) {
     let question = Ask::new("Which one?").choice("a", "A").choice("b", "B");
     commands.spawn((question, Asked, ForAgent(args.agent)));
+}
+
+/// `/both <text>`: sends "First.", which starts a turn, then `text`.
+fn both(In(args): In<CommandArgs>, mut commands: Commands) {
+    for text in ["First.", args.args.as_str()] {
+        commands.trigger(Deliver::new(args.agent, text, DeliveryMode::Steer));
+    }
 }
 
 /// `/branch`: forks an in-session branch agent and shows it.

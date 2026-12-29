@@ -8,8 +8,8 @@ use rig_harness::rig_core::serde_json::json;
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness::rig_core::tool::ToolContext;
 use rig_harness_test_support::{
-    Collected, MemoryStore, ToolOutputs, app_on, collect, connect, log_tool_outputs, reply,
-    run_until, scratch_dir, start_call,
+    Collected, Ended, MemoryStore, ToolOutputs, app_on, collect, connect, first_agent, log_ended,
+    log_tool_outputs, reply, run_until, scratch_dir, scripted_models, start_call,
 };
 use rig_tools::workspace::{Contents, Stat, Workspace};
 use rig_tools::{Shell, ShellArgs};
@@ -18,6 +18,7 @@ use super::remote::RemoteHostsPlugin;
 use super::{
     AttachPlugin, AttachSystems, EditTool, Kept, ReadFiles, ReadTool, ShellTool, WriteTool,
 };
+use crate::test_support::Slow;
 
 fn test_dir(name: &str) -> std::path::PathBuf {
     scratch_dir(&format!("{name}-{}", std::process::id()))
@@ -53,6 +54,27 @@ fn kept<'w>(world: &'w World, text: &str) -> Option<(Entity, &'w Incoming, bool)
     kept.iter(world)
         .find(|(_, kept, _)| kept.message.text().contains(text))
         .map(|(entity, kept, read)| (entity, &kept.message, read))
+}
+
+/// Whether the agents' work is over, as a run that waits for it asks.
+fn idle(app: &mut App) -> bool {
+    let idle = app.world_mut().run_system_cached(|work: Work| work.idle());
+    idle.ok() == Some(true)
+}
+
+/// The text of each message Prepare systems saw, once each time.
+#[derive(Resource, Default)]
+struct Prepared(Vec<String>);
+
+fn note_prepared(app: &mut App) {
+    app.init_resource::<Prepared>().add_systems(
+        AgentPass,
+        (|messages: Query<&Incoming, Added<Admitted>>, mut prepared: ResMut<Prepared>| {
+            let texts = messages.iter().map(|it| it.text().to_owned());
+            prepared.0.extend(texts);
+        })
+        .in_set(PrepareSystems::Edit),
+    );
 }
 
 /// The labels of the files attached to `message`.
@@ -344,54 +366,13 @@ fn a_host_reference_attaches_the_hosts_file() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Whether the file name of `path` holds `part`.
-fn named(path: &Path, part: &str) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.to_string_lossy().contains(part))
-}
-
-/// This machine's disk behind a slow transport: every path but a file
-/// named `…local…` is said to be on a host, and every look at one but a
-/// file named `…fast…` waits until `released` (at most 5 s).
-#[derive(Debug, Default)]
-struct Slow {
-    released: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Workspace for Slow {
-    fn host_for(&self, path: &Path) -> Option<&str> {
-        (!named(path, "local")).then_some("test://slow")
-    }
-
-    fn stat(&self, path: &Path) -> io::Result<Stat> {
-        let started = std::time::Instant::now();
-        let fast = named(path, "fast");
-        while !fast
-            && !self.released.load(std::sync::atomic::Ordering::Relaxed)
-            && started.elapsed() < std::time::Duration::from_secs(5)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        rig_tools::workspace::Local.stat(path)
-    }
-
-    fn read(&self, path: &Path, limit: u64) -> io::Result<Contents> {
-        rig_tools::workspace::Local.read(path, limit)
-    }
-
-    fn write(&self, _: &Path, _: &[u8]) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    crate::tests::workspace_stubs!();
-}
-
 /// While a slow workspace reads a message's files the frame goes on, and
-/// stopping the turn puts the message back in the input instead of sending
-/// it.
+/// stopping the turn puts the message back in the input, once, instead of
+/// sending it: Prepare systems see it only as it was sent.
 #[test]
 fn a_slow_read_keeps_the_message_and_a_stop_recalls_it() {
     let (mut app, _wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
+    note_prepared(&mut app);
     let text = "read @notes.txt";
     let started = std::time::Instant::now();
     steer(&mut app, agent, text);
@@ -412,6 +393,7 @@ fn a_slow_read_keeps_the_message_and_a_stop_recalls_it() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert_eq!(recalled_texts(&app), [text]);
+    assert_eq!(app.world().resource::<Prepared>().0, [text]);
     let conversation = app.world().get::<Conversation>(agent);
     assert!(
         conversation.is_none_or(|conversation| conversation.messages().is_empty()),
@@ -778,11 +760,10 @@ fn a_message_sent_again_is_the_one_its_sender_sent() {
     let message = Incoming::new("/look at @notes.txt", DeliveryMode::Queue);
     let message = message.with_author(author.clone()).literal();
     app.world_mut().spawn((message, ForAgent(agent), Mine));
-    let idle = |app: &mut App| app.world_mut().run_system_cached(|work: Work| work.idle());
     for _ in 0..3 {
         app.update();
         assert!(kept(app.world(), "/look at").is_some());
-        assert_eq!(idle(&mut app).ok(), Some(false));
+        assert!(!idle(&mut app));
     }
     release(&released);
     run_until(&mut app, &wakes, |world| {
@@ -815,6 +796,124 @@ fn a_message_sent_as_the_files_are_read_does_not_pass() {
         at("FIRST_MESSAGE").is_some() && at("FIRST_MESSAGE") < at("SECOND_MESSAGE"),
         "{said}"
     );
+}
+
+/// A message sent while a turn runs, which ends before the message's file is
+/// read, starts one turn of its own, with its file, and the agents' work is
+/// not over in between. Prepare systems see it twice.
+#[test]
+fn a_message_read_past_the_end_of_a_turn_starts_one_of_its_own() {
+    let dir = test_dir("attach-late");
+    std::fs::write(dir.join("notes.txt"), "REMOTE_TEXT").ok();
+    let (mut app, wakes, agent, released) = slow_attaching(&dir);
+    note_prepared(&mut app);
+    let hold_first = |calls: Query<Entity, (ReadyToStart, With<TurnCall>)>,
+                      mut held: Local<bool>,
+                      mut commands: Commands| {
+        if let Some(call) = calls.iter().next().filter(|_| !*held) {
+            commands.spawn(HoldOf(call));
+            *held = true;
+        }
+    };
+    app.init_resource::<Ended>()
+        .add_observer(log_ended)
+        .add_systems(AgentPass, hold_first.in_set(Stage::Gate));
+    let ended = |world: &World| world.resource::<Ended>().0.len();
+    let look = "LOOK @notes.txt";
+    steer(&mut app, agent, "go");
+    steer(&mut app, agent, look);
+    assert!(app.world().get::<ActiveTurn>(agent).is_some());
+    let world = app.world_mut();
+    let mut holds = world.query_filtered::<Entity, With<HoldOf>>();
+    let holds: Vec<Entity> = holds.iter(world).collect();
+    for hold in holds {
+        world.despawn(hold);
+    }
+    run_until(&mut app, &wakes, |world| ended(world) == 1);
+    for _ in 0..3 {
+        app.update();
+        assert!(kept(app.world(), look).is_some());
+        assert!(app.world().get::<ActiveTurn>(agent).is_none());
+        assert!(!idle(&mut app));
+    }
+    release(&released);
+    run_until(&mut app, &wakes, |world| ended(world) == 2);
+    for _ in 0..3 {
+        app.update();
+    }
+    assert_eq!(ended(app.world()), 2);
+    assert!(idle(&mut app));
+    let conversation = app.world().get::<Conversation>(agent);
+    let messages = conversation.map(|it| it.messages()).unwrap_or_default();
+    let messages: Vec<String> = messages.iter().map(|it| format!("{it:?}")).collect();
+    let with_file = |text: &String| text.contains(look) && text.contains("REMOTE_TEXT");
+    let read: Vec<bool> = messages.iter().map(with_file).collect();
+    assert_eq!(read, [false, false, true, false], "{messages:?}");
+    assert_eq!(app.world().resource::<Prepared>().0, ["go", look, look]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// After an exit while files are read, the next run puts the local user's
+/// messages back in the input, once and in the order they were sent, and
+/// keeps a titled user's in the conversation for the next turn. No file was
+/// attached, and no model is asked.
+#[test]
+fn a_restart_gives_back_the_messages_whose_files_were_read_at_the_exit() {
+    let dir = test_dir("attach-restart");
+    std::fs::write(dir.join("notes.txt"), "REMOTE_TEXT").ok();
+    let store = MemoryStore::default();
+    let model = Model::from_stream_turns([reply("unused")]);
+    let slow = Slow::default();
+    let released = slow.released.clone();
+    let slow: Arc<dyn Workspace> = Arc::new(slow);
+    let open = || {
+        let (mut app, _) = app_on(&store);
+        app.insert_resource(ProjectWorkspace(slow.clone()))
+            .insert_resource(ProjectRoot(dir.clone()))
+            .insert_resource(scripted_models([("test/model", &model)]))
+            .add_plugins((AgentPlugin, SessionLogPlugin, AttachPlugin));
+        collect::<Recalled>(&mut app);
+        app.finish();
+        app.cleanup();
+        for _ in 0..5 {
+            app.update();
+        }
+        let agent = first_agent(app.world_mut()).unwrap_or(Entity::PLACEHOLDER);
+        (app, agent)
+    };
+    let quit = |mut app: App| {
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+    };
+    let (mut app, agent) = open();
+    let choice = ModelChoice("test/model".to_owned());
+    app.world_mut().entity_mut(agent).insert(choice);
+    app.update();
+    assert!(app.world().get::<Connection>(agent).is_some());
+    steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
+    let titled = Incoming::new("TITLED_MESSAGE @notes.txt", DeliveryMode::Steer);
+    let titled = titled.with_author(Author::user().titled("ana"));
+    app.world_mut().spawn((titled, ForAgent(agent)));
+    app.update();
+    steer(&mut app, agent, "SECOND_MESSAGE");
+    quit(app);
+
+    let back = "FIRST_MESSAGE @notes.txt\n\nSECOND_MESSAGE";
+    for expected in [vec![back], vec![]] {
+        let (app, agent) = open();
+        assert!(app.world().get::<Connection>(agent).is_some());
+        assert_eq!(recalled_texts(&app), expected);
+        let conversation = app.world().get::<Conversation>(agent);
+        let messages = conversation.map(|it| it.messages()).unwrap_or_default();
+        let kept = format!("{messages:?}");
+        assert_eq!(messages.len(), 1, "{kept}");
+        assert!(kept.contains("TITLED_MESSAGE @notes.txt"), "{kept}");
+        assert!(!kept.contains("REMOTE_TEXT"), "{kept}");
+        quit(app);
+    }
+    assert_eq!(model.request_count(), 0);
+    release(&released);
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// An exit while a message's files are read leaves it in its agent's inbox,

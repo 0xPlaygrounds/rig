@@ -137,7 +137,8 @@ fn add_look(app: &mut App, tool: &'static str, look: fn(&ToolRender) -> Vec<Look
 /// ([`Decision`]), reads them off the main thread, and sends the message
 /// again with them; stopping the agent's turn meanwhile puts the message
 /// back in the input, and an exit leaves it in the agent's inbox without
-/// them. It runs in [`AttachSystems`].
+/// them. Prepare systems see such a message twice: as it was sent, and as it
+/// is sent again. It runs in [`AttachSystems`].
 #[derive(Default)]
 pub struct AttachPlugin;
 

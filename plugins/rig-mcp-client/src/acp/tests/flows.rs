@@ -1172,3 +1172,51 @@ fn text_a_reviewer_gives_a_reply_that_streamed_reasoning_reaches_the_client_once
         assert!(router.is_some(), "the router ran");
     }
 }
+
+/// A prompt that names a file on another machine is answered only once the
+/// file is read and the model answered, also when a turn before that message
+/// ends while the file is read.
+#[cfg(unix)]
+#[test]
+fn a_prompt_is_answered_once_its_file_on_a_host_is_read() {
+    let place = Place::new("host-file");
+    let host = place.root.join("host");
+    assert!(std::fs::create_dir_all(&host).is_ok());
+    assert!(std::fs::write(host.join("note.txt"), "on the host").is_ok());
+    // The host answers nothing until it has a file `go`.
+    let go = host.join("go");
+    let settings = format!(
+        "[remote.hosts]\nbench = ['sh', '-c', 'while [ ! -e \"$0/go\" ]; do sleep 0.05; done; \
+         cd \"$0\" && HOME=\"$0\" exec sh -c \"$1\"', '{}']\n",
+        host.display()
+    );
+    assert!(std::fs::write(place.home.join("settings.toml"), settings).is_ok());
+    let router = drive(&place, acp::ClientCapabilities::new(), async |driven| {
+        let new = driven.new_session(Vec::new()).await;
+        assert!(new.is_some(), "no session");
+        let Some(new) = new else { return };
+        let id = new.session_id;
+        assert!(driven.model(&id, "test/reply").await);
+        let replies = || driven.said(&id).matches("scripted reply").count();
+        // The prompt, and the replies that come before the file is read.
+        let look = "Look at @bench:~/note.txt";
+        let mut all = 0;
+        for (prompt, before) in [(look.to_owned(), 0), (format!("/both {look}"), 1)] {
+            std::fs::remove_file(&go).ok();
+            let answer = tokio::spawn(driven.send(&id, &prompt));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while replies() < all + before && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(700)).await;
+            assert!(!answer.is_finished(), "{prompt} was answered early");
+            assert_eq!(replies(), all + before, "{prompt}");
+            assert!(std::fs::write(&go, "").is_ok());
+            let answer = answer.await.ok().and_then(Result::ok);
+            assert_eq!(answer, Some(acp::StopReason::EndTurn), "{prompt}");
+            all += before + 1;
+            assert_eq!(replies(), all, "{prompt}");
+        }
+    });
+    assert!(router.is_some());
+}
