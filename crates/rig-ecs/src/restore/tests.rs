@@ -1100,35 +1100,34 @@ fn a_stop_puts_an_unsettled_answer_through_the_result_filter() {
     }
 }
 
-/// Lets a restored `touch` run again, its turn carried on.
-fn rerun_touches(
-    calls: Query<(Entity, &ToolRequest, &CallOf), With<Interrupted>>,
-    mut commands: Commands,
-) {
-    for (call, request, &CallOf(turn)) in &calls {
-        if request.call.function.name.as_str() == "touch" {
-            commands.entity(call).remove::<Interrupted>();
-            commands.entity(turn).insert(CarryOn);
-        }
+/// `wait`, which answers now.
+struct Waited;
+test_tool!(Waited, name = "wait", desc = "Waits.", call(self, _, _) => Ok("waited".to_owned()));
+
+/// Lets each call a crash interrupted run again, its turn carried on.
+fn rerun_interrupted(calls: Query<(Entity, &CallOf), With<Interrupted>>, mut commands: Commands) {
+    for (call, &CallOf(turn)) in &calls {
+        commands.entity(call).remove::<Interrupted>();
+        commands.entity(turn).insert(CarryOn);
     }
 }
 
+/// `touch` had settled: it is not interrupted, and does not run again.
 #[test]
 fn a_call_a_plugin_lets_run_again_is_gated_first() {
-    let (app, said, _) = restart_after_crash(|app| {
-        app.add_systems(AgentPass, rerun_touches.in_set(PrepareSystems::Edit));
+    let store = crashed_mid_reply("touch");
+    let model = done_model();
+    let mut app = tools_app(&store, &model, |app| {
+        app.add_tool(Waited)
+            .add_systems(AgentPass, rerun_interrupted.in_set(PrepareSystems::Edit));
     });
+    assert_ended(&mut app);
     let gated = &app.world().resource::<Gated>().0;
-    assert_eq!(gated, &[("touch".to_owned(), true)]);
-    let decided = &app.world().resource::<Decided>().0;
-    let touch = decided.iter().find(|(tool, _)| tool == "touch");
-    assert_eq!(
-        touch,
-        Some(&("touch".to_owned(), None)),
-        "it ran: {decided:?}"
-    );
+    assert_eq!(gated, &[("wait".to_owned(), true)]);
+    let said = said(&mut app);
+    assert_eq!(said.matches("touched").count(), 1, "{said}");
     assert!(
-        said.contains("touched") && said.contains(&interrupted()),
+        said.contains("waited") && !said.contains(&interrupted()),
         "{said}"
     );
 }
@@ -1271,7 +1270,7 @@ fn a_call_a_crash_interrupted_waits_while_a_plugin_holds_it() {
     );
     assert!(world.resource::<Ended>().0.is_empty());
     let holds = std::mem::take(&mut world.resource_mut::<Asking>().0);
-    assert_eq!(holds.len(), 2);
+    assert_eq!(holds.len(), 1, "only what the crash cut short");
     for hold in holds {
         world.despawn(hold);
     }
