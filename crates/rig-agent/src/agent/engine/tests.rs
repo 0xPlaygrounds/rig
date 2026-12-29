@@ -4531,6 +4531,29 @@ async fn streamed_skipped_turn_closes_its_completion_dispatch() -> anyhow::Resul
     Ok(())
 }
 
+/// A repaired call is shown once its reply is whole, so a hook that stops the
+/// run there leaves the reply billed: its completion call is still streamed.
+#[tokio::test]
+async fn a_stop_at_a_repaired_call_still_streams_the_completion_call() {
+    let stream = AgentBuilder::new(invalid_call_model(true, "unused"))
+        .tool(MockAddTool)
+        .add_hook(FnHook::on_invalid_tool_call(|_, _| {
+            Some(InvalidToolCallAction::repair("add"))
+        }))
+        .add_hook(FnHook::on_tool_call_delta(|_, _| {
+            HookAction::stop("enough")
+        }))
+        .build()
+        .prompt("do the thing")
+        .max_turns(3)
+        .stream();
+    let capture = drain_capture(stream).await;
+    assert_eq!(capture.completion_calls.len(), 1);
+    assert!(capture.tool_calls.is_empty(), "{:?}", capture.tool_calls);
+    let error = capture.expect_err();
+    assert!(error.to_string().contains("enough"), "{error}");
+}
+
 #[tokio::test]
 async fn unknown_tool_under_fail_policy_closes_its_completion_dispatch() -> anyhow::Result<()> {
     for streaming in [false, true] {

@@ -355,16 +355,22 @@ pub(super) fn drive_agent(
                             hooks, &hook_ctx, &mut run, policy, &mut scope, response,
                         ).await;
                         if let Some(gate) = gate {
-                            if matches!(outcome, Ok(Some(_))) {
-                                live_calls = Some(had_calls);
-                                let accepted = run.accepted_content().map_or(&[][..], Vec::as_slice);
-                                for (item, name) in gate.release(accepted) {
-                                    forward!('attempt, item, Some(&name));
+                            let stopped = 'release: {
+                                if matches!(outcome, Ok(Some(_))) {
+                                    live_calls = Some(had_calls);
+                                    let accepted = run.accepted_content().map_or(&[][..], Vec::as_slice);
+                                    for (item, name) in gate.release(accepted) {
+                                        forward!('release, item, Some(&name));
+                                    }
                                 }
-                            }
-                            // A rejected reply is billed too.
+                                None
+                            };
+                            // A reply rejected, or stopped at a released call, is billed too.
                             if let Some(call) = run.completion_calls().last() {
                                 yield Ok(DriveItem::CompletionCall(call.clone()));
+                            }
+                            if stopped.is_some() {
+                                break 'attempt stopped;
                             }
                         }
                         let recovered = match outcome {

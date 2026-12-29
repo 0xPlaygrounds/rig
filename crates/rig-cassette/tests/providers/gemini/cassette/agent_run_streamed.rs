@@ -17,11 +17,12 @@ use rig::run::{
     PendingToolCall, StreamGate, TurnPolicy, project,
 };
 use rig::streaming::StreamEvent;
+use rig::test_utils::{MockHttpResponse, SequencedHttpClient};
 use rig_agent::test_utils::validate_cancelled_failure;
 
 use super::super::agent_run_support::{
-    Add, FORCE_TOOLS_PREAMBLE, GeminiAgent, assistant_tool_call_names, execute_pending_calls,
-    history_has_assistant_tool_call, is_tool_result_user_message, policy,
+    Add, FORCE_TOOLS_PREAMBLE, GeminiAgent, MathError, assistant_tool_call_names,
+    execute_pending_calls, history_has_assistant_tool_call, is_tool_result_user_message, policy,
 };
 use super::super::support::with_gemini_cassette;
 use crate::support::{assert_mentions_expected_number, assert_nonempty_response};
@@ -299,4 +300,115 @@ async fn builtin_streaming_cancellation_history_includes_assistant_turn() {
         },
     )
     .await;
+}
+
+/// The one tool offered of the two the recorded reply calls.
+struct LookupRecord;
+
+impl rig::tool::Tool for LookupRecord {
+    const NAME: &'static str = "lookup_record";
+    type Error = MathError;
+    type Args = serde_json::Value;
+    type Output = String;
+
+    fn description(&self) -> String {
+        "Look up a record".to_owned()
+    }
+
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({ "type": "object", "properties": { "record": { "type": "string" } } })
+    }
+
+    async fn call(
+        &self,
+        _context: &mut rig::tool::ToolContext,
+        _args: Self::Args,
+    ) -> Result<Self::Output, Self::Error> {
+        Ok("looked up".to_owned())
+    }
+}
+
+struct SkipInvalid;
+
+impl AgentHook for SkipInvalid {
+    async fn on_invalid_tool_call(
+        &self,
+        _ctx: &rig::agent::HookContext,
+        context: &InvalidToolCallContext,
+    ) -> Option<InvalidToolCallAction> {
+        assert_eq!(context.tool_name, "reference_snapshot");
+        Some(InvalidToolCallAction::skip("no snapshot today"))
+    }
+}
+
+/// Gemini 3 signs only the first of parallel calls. When that call is
+/// skipped, the next request returns the whole reply as Gemini sent it, its
+/// signature included, and answers every call in order, streamed or not. The
+/// replies are recorded; the event stream around them is written here.
+#[tokio::test]
+async fn a_skipped_signed_call_returns_the_whole_parallel_reply() {
+    let cassette = include_str!(
+        "../../../../fixtures/cassettes/gemini/history_survival_matrix/unary_image_tool_result.yaml"
+    );
+    let reply = |interaction| {
+        rig::test_utils::raw_parity::recorded_reply(cassette, interaction)
+            .expect("the interaction has a reply")
+    };
+    let (calls, answer) = (reply(1), reply(4));
+    let recorded: serde_json::Value = serde_json::from_slice(&calls).expect("a JSON reply");
+    let parts = &recorded["candidates"][0]["content"]["parts"];
+    assert_eq!(parts.as_array().map(Vec::len), Some(3));
+    assert!(parts[0]["thoughtSignature"].is_string());
+
+    for streaming in [false, true] {
+        let http = SequencedHttpClient::new([&calls, &answer].map(|body| {
+            if streaming {
+                let body = String::from_utf8_lossy(body);
+                MockHttpResponse::success_typed(format!("data: {body}\n\n"), "text/event-stream")
+            } else {
+                MockHttpResponse::success(body.clone())
+            }
+        }));
+        let agent = rig::AgentBuilder::new(
+            gemini::GeminiConfig::new("test-key")
+                .connect(http.clone())
+                .completion(gemini::completion::GEMINI_3_FLASH_PREVIEW),
+        )
+        .tool(LookupRecord)
+        .add_hook(SkipInvalid)
+        .build();
+        let run = agent.prompt("Look up both records.").max_turns(2);
+        if streaming {
+            let mut stream = run.stream();
+            while let Some(item) = stream.next().await {
+                item.expect("the skipped turn recovers");
+            }
+        } else {
+            run.await.expect("the skipped turn recovers");
+        }
+
+        let requests = http.requests();
+        assert_eq!(requests.len(), 2, "streaming: {streaming}");
+        let sent: serde_json::Value =
+            serde_json::from_slice(&requests[1].body).expect("a JSON request");
+        assert_eq!(
+            sent["contents"][1]["parts"], *parts,
+            "streaming: {streaming}"
+        );
+        let answers = sent["contents"][2]["parts"].as_array().expect("answers");
+        assert_eq!(answers.len(), 3, "streaming: {streaming}: {answers:?}");
+        for (at, answer) in answers.iter().enumerate() {
+            let (answer, call) = (&answer["functionResponse"], &parts[at]["functionCall"]);
+            assert_eq!(answer["id"], call["id"], "streaming: {streaming}");
+            assert_eq!(answer["name"], call["name"], "streaming: {streaming}");
+            assert!(
+                !answer.to_string().contains("looked up"),
+                "a skip runs no call of its reply: {answer}"
+            );
+        }
+        assert!(
+            answers[0].to_string().contains("no snapshot today"),
+            "streaming: {streaming}: {answers:?}"
+        );
+    }
 }

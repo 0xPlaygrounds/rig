@@ -110,6 +110,8 @@ pub struct StreamGate {
     calls: BTreeMap<usize, OpenCall>,
     /// Whole calls the turn does not allow, in end order.
     held: Vec<HeldCall>,
+    /// Whole calls already shown, so that none stands in for a held one.
+    shown: Vec<ToolCall>,
     /// Replayed assistant blocks the reply leaves out (see
     /// [`unknown_payload_loses_assistant_content`]): counted per item,
     /// surfaced as one warning when the guard drops.
@@ -145,6 +147,7 @@ impl StreamGate {
             policy,
             calls: BTreeMap::new(),
             held: Vec::new(),
+            shown: Vec::new(),
             excluded_assistant_content: ExclusionCount::default(),
         }
     }
@@ -215,6 +218,7 @@ impl StreamGate {
                     self.held.push(call);
                     return forward(Vec::new(), None, None);
                 }
+                self.shown.push(call.call.clone());
                 let name = match self.calls.get(&part.index()) {
                     Some(OpenCall::Live(name)) => Some(name),
                     _ => None,
@@ -232,18 +236,27 @@ impl StreamGate {
     /// kept, each under the name it has there. One the turn left out is
     /// never shown.
     pub fn release(self, accepted: &[AssistantContent]) -> Vec<(Item<StreamEvent>, ToolName)> {
+        // A repair changes only the name; calls can share an id.
+        let same = |a: &ToolCall, b: &ToolCall| {
+            a.id == b.id
+                && a.function.arguments == b.function.arguments
+                && a.function.invalid_arguments == b.function.invalid_arguments
+        };
         let mut kept: Vec<_> = accepted
             .iter()
             .filter_map(AssistantContent::as_tool_call)
             .collect();
+        for shown in &self.shown {
+            let at = kept
+                .iter()
+                .position(|call| call.function.name == shown.function.name && same(call, shown));
+            if let Some(at) = at {
+                kept.remove(at);
+            }
+        }
         let mut released = Vec::new();
         for held in self.held {
-            // A repair changes only the name; calls can share an id.
-            let at = kept.iter().position(|call| {
-                call.id == held.call.id
-                    && call.function.arguments == held.call.function.arguments
-                    && call.function.invalid_arguments == held.call.function.invalid_arguments
-            });
+            let at = kept.iter().position(|call| same(call, &held.call));
             if let Some(at) = at {
                 let name = &kept.remove(at).function.name;
                 let items = held.into_items(name).into_iter();

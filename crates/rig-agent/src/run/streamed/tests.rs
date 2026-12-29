@@ -155,6 +155,22 @@ fn a_held_call_the_turn_left_out_is_never_shown() {
     assert!(released(gate, &[peer]).is_empty());
 }
 
+/// A shown call equal to a held one in id and arguments does not stand in for
+/// it, whichever came first: the held call is shown only if it was kept too.
+#[test]
+fn a_shown_call_does_not_stand_in_for_an_equal_held_one() {
+    let (typo, add) = (tool_call("dup", "typo"), tool_call("dup", "add"));
+    for calls in [[&typo, &add], [&add, &typo]] {
+        let mut gate = StreamGate::new(add_policy());
+        let stream = items([call(0, calls[0]), call(1, calls[1])]);
+        assert_eq!(through(&mut gate, &stream).len(), 3);
+        assert!(released(gate.clone(), std::slice::from_ref(&add)).is_empty());
+        let repaired = released(gate, &[add.clone(), add.clone()]);
+        assert_eq!(repaired.len(), 3);
+        assert!(repaired.iter().all(|(_, name)| name == "add"));
+    }
+}
+
 /// A call that opens under a name the turn does not allow, and settles on an
 /// allowed one at its end, is shown whole then, under that name.
 #[test]
