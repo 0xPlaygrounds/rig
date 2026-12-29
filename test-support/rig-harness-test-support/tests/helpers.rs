@@ -15,7 +15,7 @@ use rig_harness_test_support::{
 
 /// Answers a `look` call at once.
 fn look(called: On<ToolCalled<serde_json::Value>>, mut commands: Commands) {
-    let seen = Outcome::from(ToolResult::success("seen".into()));
+    let seen = Outcome::answered(ToolResult::success("seen".into()));
     commands.entity(called.call).insert_if_new(seen);
 }
 
@@ -76,7 +76,7 @@ fn a_question_is_answered_later_and_the_clocks_move_on() {
     let answer = world
         .get::<Decision>(ask)
         .and_then(Decision::get)
-        .and_then(Answer::of);
+        .and_then(|outcome| Answer::of(outcome));
     assert_eq!(answer, Some(Answer::choice("yes")));
 
     let hour = Duration::from_secs(3_600);

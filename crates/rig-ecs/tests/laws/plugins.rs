@@ -151,7 +151,7 @@ fn plugin(
                     let (outcome, says) = match deed {
                         Deed::Refuse => {
                             let says = sim.word('d');
-                            (Outcome::refused(says.clone()), says)
+                            (Resolution::refused(says.clone()), says)
                         }
                         _ => answer(aim, 'd', &sim),
                     };
@@ -219,9 +219,11 @@ fn plugin(
                     let mut outcomes = effects.p2();
                     if let (Ok(mut outcome), Some(id)) = (outcomes.get_mut(entity), sim.id(entity))
                     {
-                        *outcome = edited;
-                        sim.note(Fact::Edited { id, says });
-                        sim.did(deed);
+                        if let Some(answer) = outcome.review() {
+                            *answer = edited;
+                            sim.note(Fact::Edited { id, says });
+                            sim.did(deed);
+                        }
                     }
                 }
                 Deed::Reroute => {
@@ -302,16 +304,16 @@ fn plugin(
 
 /// An answer in the place of what `aim` names, and the word it says: a
 /// model's own kind, or `kind`.
-fn answer(aim: Aim, kind: char, sim: &Sim) -> (Outcome, String) {
+fn answer(aim: Aim, kind: char, sim: &Sim) -> (Resolution, String) {
     if aim == Aim::Model {
         let says = sim.word('a');
         let reply = completion(vec![AssistantContent::text(says.clone())]);
-        return (Outcome(Ok(Answered::Completion(reply))), says);
+        return (Resolution(Ok(Answered::Completion(reply))), says);
     }
     let says = sim.word(kind);
     let outcome = match aim {
         Aim::Tool => ToolResult::success(ToolOutput::text(says.clone())).into(),
-        _ => Outcome::custom(says.clone()),
+        _ => Resolution::custom(says.clone()),
     };
     (outcome, says)
 }
@@ -523,9 +525,9 @@ pub(crate) fn reply(world: &mut World, sim: &Sim, which: usize) {
         let (says, no) = (sim.word('d'), which % 2 == 1);
         for asked in [Some(ask), about.filter(|_| no)].into_iter().flatten() {
             let outcome = match (no, tool) {
-                (true, _) => Outcome::refused(says.clone()),
+                (true, _) => Resolution::refused(says.clone()),
                 (false, true) => ToolResult::success(ToolOutput::text(says.clone())).into(),
-                (false, false) => Outcome::custom(says.clone()),
+                (false, false) => Resolution::custom(says.clone()),
             };
             if let (Some(mut decision), Some(id)) =
                 (world.get_mut::<Decision>(asked), sim.id(asked))

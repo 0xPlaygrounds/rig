@@ -373,7 +373,7 @@ fn answer(
                 false => format!("--answer offers none of the choices of “{}”", ask.title),
             };
             notices.write(Notice::warn(None, why.clone()));
-            Outcome::refused(why)
+            Resolution::refused(why)
         } else {
             answer.outcome()
         };

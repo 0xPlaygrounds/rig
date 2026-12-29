@@ -88,4 +88,6 @@ objc2-app-kit = { version = "0.3.2", optional = true, default-features = false, 
 fontique = { version = "0.11", optional = true, default-features = false, features = ["fontconfig-dlopen"] }
 
 [dev-dependencies]
+# Answers a test puts on an effect itself.
+rig-ecs = { path = "../../crates/rig-ecs", features = ["test-utils"] }
 bevy_picking = { version = "=0.20.1", default-features = false }

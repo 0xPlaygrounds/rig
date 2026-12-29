@@ -36,9 +36,12 @@ pub(crate) struct Seen {
 }
 
 impl SeenItem<'_, '_> {
-    /// Whether the kernel has a record for an effect of its kind.
+    /// Whether the kernel owes a record for it: one for an effect of its
+    /// kind, unless it came back settled, which an earlier run recorded.
     fn known(&self) -> bool {
-        self.message.is_some() || self.tool.is_some() || self.built || self.asked
+        let back = self.restored && self.settled && self.admitted.is_none();
+        let kind = self.message.is_some() || self.tool.is_some() || self.built || self.asked;
+        kind && !back
     }
 
     /// Whether something holds it, which does nothing to a message.

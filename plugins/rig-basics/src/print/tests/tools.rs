@@ -20,7 +20,7 @@ fn recording(app: &mut App, names: &[&str]) {
                 executed
                     .0
                     .push(called.tool_call.function.name.as_str().to_owned());
-                commands.entity(called.call).insert(Outcome::from(
+                commands.entity(called.call).insert(Outcome::answered(
                     rig_core::tool::ToolResult::success("Executed.".into()),
                 ));
             },
@@ -735,7 +735,7 @@ fn narrated_run(err: Option<Terminal>) -> (String, String) {
             |called: On<ToolCalled<Value>>, mut commands: Commands| {
                 commands.entity(called.call).insert((
                     ToolProgress("halfway".to_owned()),
-                    Outcome::from(rig_core::tool::ToolResult::success("Read.".into())),
+                    Resolution::from(rig_core::tool::ToolResult::success("Read.".into())),
                 ));
             },
         );

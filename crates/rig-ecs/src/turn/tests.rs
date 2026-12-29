@@ -28,7 +28,7 @@ use crate::nudge::Foreground;
 use crate::spawn::spawn_root;
 use crate::stage::{
     Admitted, AgentPass, Decision, Effect, EffectRecorded, ForAgent, HoldOf, IfStopped, Outcome,
-    ReadyToStart, Settled, Stage, Started, SupersededBy, Supersedes, ToolCalls,
+    ReadyToStart, Resolution, Settled, Stage, Started, SupersededBy, Supersedes, ToolCalls,
 };
 use crate::tasks::Wake;
 use crate::test_support::{
@@ -56,11 +56,11 @@ fn pass(world: &mut World) {
 }
 
 /// A reply of `text`, as its outcome.
-fn replied(text: &str) -> Outcome {
+fn replied(text: &str) -> Resolution {
     let choice = vec![AssistantContent::text(text)];
     let origin = Origin::new("test.api", "test", "model");
     let reply = CompletionResponse::new(choice, Usage::default(), origin, serde_json::Value::Null);
-    Outcome(Ok(Answered::Completion(Arc::new(reply))))
+    Resolution(Ok(Answered::Completion(Arc::new(reply))))
 }
 
 fn stream_events(world: &World) -> Vec<StreamEvent> {
@@ -99,10 +99,14 @@ fn text_event(text: &str) -> Fed {
 #[test]
 fn a_reply_that_did_not_stream_comes_as_deltas_once() {
     let mut world = world();
-    let answered = world.spawn((call(), replied("in place"))).id();
+    let answered = world
+        .spawn((call(), Outcome::answered(replied("in place"))))
+        .id();
     // A stream that ended with no event.
     let (sender, fed) = feed();
-    let ended = world.spawn((call(), fed, replied("ended"))).id();
+    let ended = world
+        .spawn((call(), fed, Outcome::answered(replied("ended"))))
+        .id();
     assert!(
         sender
             .try_send(Fed::Item(web_time::SystemTime::now(), None))
@@ -128,7 +132,9 @@ fn a_reply_that_streamed_any_text_gets_no_copy() {
     let call = world.spawn((call(), fed)).id();
     assert!(sender.try_send(text_event("Hel")).is_ok());
     pass(&mut world);
-    world.entity_mut(call).insert(replied("Hello"));
+    world
+        .entity_mut(call)
+        .insert(Outcome::answered(replied("Hello")));
     assert!(sender.try_send(text_event("lo")).is_ok());
     let texts = texts(&mut world, 2);
     assert_eq!(texts, [(call, "Hel".to_owned()), (call, "lo".to_owned())]);
@@ -138,7 +144,11 @@ fn a_reply_that_streamed_any_text_gets_no_copy() {
 fn a_superseded_reply_writes_no_deltas() {
     let mut world = world();
     let successor = world.spawn(call()).id();
-    world.spawn((call(), replied("replaced"), SupersededBy(successor)));
+    world.spawn((
+        call(),
+        Outcome::answered(replied("replaced")),
+        SupersededBy(successor),
+    ));
     assert_eq!(texts(&mut world, 2), []);
 }
 
@@ -151,7 +161,8 @@ fn each_part_of_a_reply_that_did_not_stream_starts_grows_and_ends() {
     ];
     let origin = Origin::new("test.api", "test", "model");
     let reply = CompletionResponse::new(choice, Usage::default(), origin, serde_json::Value::Null);
-    world.spawn((call(), Outcome(Ok(Answered::Completion(Arc::new(reply))))));
+    let reply = Outcome::answered(Ok(Answered::Completion(Arc::new(reply))));
+    world.spawn((call(), reply));
     pass(&mut world);
     let events = stream_events(&world);
     let (reasoning, text) = (Part::new(0), Part::new(1));
@@ -205,7 +216,9 @@ fn a_reply_whose_stream_had_no_text_gets_its_text_after_what_streamed() {
         assert!(sender.try_send(item).is_ok());
     }
     pass(&mut world);
-    world.entity_mut(call).insert(replied("hello"));
+    world
+        .entity_mut(call)
+        .insert(Outcome::answered(replied("hello")));
     pass(&mut world);
     pass(&mut world);
     let events = stream_events(&world);
@@ -486,7 +499,7 @@ impl TurnHarness {
     /// stopper-filter tests.
     fn with_stopper_filter<F>(&mut self, filter: F)
     where
-        F: Fn(&Outcome) -> Option<Outcome> + Send + Sync + 'static,
+        F: Fn(&Resolution) -> Option<Resolution> + Send + Sync + 'static,
     {
         self.app
             .insert_resource(ResultFilter(Arc::new(filter)))
@@ -551,8 +564,8 @@ fn has_assistant_text_in(world: &World, agent: Entity, needle: &str) -> bool {
     })
 }
 
-fn ok_outcome(text: impl Into<String>) -> Outcome {
-    Outcome::from(ToolResult::success(text.into().into()))
+fn ok_outcome(text: impl Into<String>) -> Resolution {
+    Resolution::from(ToolResult::success(text.into().into()))
 }
 
 fn assert_tool_results(request: &CompletionRequest, expected: &[(&str, bool, &str)]) {
@@ -563,8 +576,8 @@ fn assert_tool_results(request: &CompletionRequest, expected: &[(&str, bool, &st
     assert_eq!(tool_results_in(request), expected);
 }
 
-fn prefix_filter(prefix: &'static str) -> impl Fn(&Outcome) -> Option<Outcome> + Send + Sync {
-    move |outcome: &Outcome| {
+fn prefix_filter(prefix: &'static str) -> impl Fn(&Resolution) -> Option<Resolution> + Send + Sync {
+    move |outcome: &Resolution| {
         Some(ok_outcome(format!(
             "{prefix}{}",
             outcome.tool_result().output().render()
@@ -574,9 +587,9 @@ fn prefix_filter(prefix: &'static str) -> impl Fn(&Outcome) -> Option<Outcome> +
 
 fn counting_filter(
     evaluations: &Arc<AtomicUsize>,
-) -> impl Fn(&Outcome) -> Option<Outcome> + Send + Sync + 'static {
+) -> impl Fn(&Resolution) -> Option<Resolution> + Send + Sync + 'static {
     let counter = Arc::clone(evaluations);
-    move |outcome: &Outcome| {
+    move |outcome: &Resolution| {
         let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
         Some(ok_outcome(format!(
             "pass-{count}: {}",
@@ -589,7 +602,7 @@ fn reviewed_text(record: &EffectRecord) -> Option<String> {
     record
         .reviewed
         .as_ref()
-        .map(|reviewed| Outcome(reviewed.clone()).tool_result().output().render())
+        .map(|reviewed| Resolution(reviewed.clone()).tool_result().output().render())
 }
 
 /// Paired `(call_id, is_error, text)` from tool results in a model request's
@@ -943,7 +956,7 @@ fn stop_of_a_detached_call_with_its_own_stop_answer_does_not_wake_the_agent() {
     h.app
         .world_mut()
         .entity_mut(entity)
-        .insert(IfStopped(Outcome::from(partial)));
+        .insert(IfStopped(Resolution::from(partial)));
 
     h.stop();
     for _ in 0..5 {
@@ -1183,7 +1196,10 @@ fn a_steer_on_the_frame_a_call_completes_skips_nothing() {
     // Answer c1 with Outcome directly (as an async task finishing in Arrive
     // would) and deliver a user steer on the exact same pass.
     let c1 = need!(h.started_entity(0), "c1 should be started");
-    h.app.world_mut().entity_mut(c1).insert(ok_outcome("c1 ok"));
+    h.app
+        .world_mut()
+        .entity_mut(c1)
+        .insert(Outcome::answered(ok_outcome("c1 ok")));
     h.deliver("and the docs", DeliveryMode::Steer);
     h.run_until_ended();
 
@@ -1264,7 +1280,7 @@ fn a_steer_leaves_a_held_call_held() {
     // Plugin resolves its hold (e.g. user denies the prompt) and c1 finishes:
     // the denial reaches the agent as a message, and c3 runs after both.
     if let Some(mut decision) = h.app.world_mut().get_mut::<Decision>(c2) {
-        decision.decide(Decider::plugin("approval"), Outcome::refused("denied"));
+        decision.decide(Decider::plugin("approval"), Resolution::refused("denied"));
     }
     h.app.world_mut().despawn(hold);
     h.finish_started(0, "c1 ok");
@@ -1281,7 +1297,7 @@ fn a_steer_leaves_a_held_call_held() {
 fn a_stopped_call_settles_with_the_filtered_answer_the_conversation_keeps() {
     let model = Model::from_stream_turns([step_turn(&["c1"])]);
     let mut h = need!(TurnHarness::new(&model));
-    h.with_stopper_filter(|outcome: &Outcome| {
+    h.with_stopper_filter(|outcome: &Resolution| {
         if outcome.0.is_ok() {
             return None;
         }
@@ -1471,7 +1487,7 @@ fn stopper_evaluates_result_filter_once_per_unsettled_stopped_call() {
         record.outcome.is_err(),
         "record.outcome must preserve raw stopped answer: {record:?}"
     );
-    let raw_text = Outcome(record.outcome.clone())
+    let raw_text = Resolution(record.outcome.clone())
         .tool_result()
         .output()
         .render();
@@ -1603,7 +1619,7 @@ fn stopper_does_not_overwrite_observer_outcome_with_discarded_fallback_review() 
                 fired.store(true, Ordering::SeqCst);
                 commands
                     .entity(c2)
-                    .insert(ok_outcome("observer live answer"));
+                    .insert(Outcome::answered(ok_outcome("observer live answer")));
             }
         },
     );
@@ -1622,7 +1638,7 @@ fn stopper_does_not_overwrite_observer_outcome_with_discarded_fallback_review() 
     h.assert_settled_and_saved("c2", "filtered: observer live answer");
     let record = need!(h.tool_record(Some(1)), "expected EffectRecord for c2");
     assert_eq!(
-        Outcome(record.outcome.clone())
+        Resolution(record.outcome.clone())
             .tool_result()
             .output()
             .render(),
@@ -1660,7 +1676,7 @@ fn stopper_refilters_existing_outcome_replaced_by_stop_observer() {
                 fired.store(true, Ordering::SeqCst);
                 commands
                     .entity(c2)
-                    .insert(Outcome::from(ToolResult::success(
+                    .insert(Outcome::answered(ToolResult::success(
                         "observer replacement".into(),
                     )));
             }
@@ -1672,7 +1688,7 @@ fn stopper_refilters_existing_outcome_replaced_by_stop_observer() {
     h.app
         .world_mut()
         .entity_mut(c2)
-        .insert(ok_outcome("pre-stop answer"));
+        .insert(Outcome::answered(ok_outcome("pre-stop answer")));
     h.stop();
     h.run_until_ended();
 
@@ -1702,8 +1718,9 @@ fn stopper_refilters_same_tick_fallback_edit_and_replaced_decision() {
              mut calls: Query<(&ToolRequest, &mut Outcome), Without<Settled>>| {
                 if let Ok((req, mut outcome)) = calls.get_mut(added.entity)
                     && req.call.id.to_string() == "c1"
+                    && let Some(answer) = outcome.review()
                 {
-                    *outcome = Outcome::from(ToolResult::success("same-tick edited".into()));
+                    *answer = Resolution::from(ToolResult::success("same-tick edited".into()));
                 }
             },
         )
@@ -1764,7 +1781,7 @@ fn stopper_refilters_when_only_tool_error_source_changes() {
 
     let model = Model::from_stream_turns([step_turn(&["c1"])]);
     let mut h = need!(TurnHarness::new(&model));
-    h.with_stopper_filter(|outcome: &Outcome| {
+    h.with_stopper_filter(|outcome: &Resolution| {
         let result = outcome.tool_result();
         let err = result.error().or_else(|| result.refusal())?;
         let tag = if err.downcast_ref::<SourceB>().is_some() {
@@ -1774,7 +1791,7 @@ fn stopper_refilters_when_only_tool_error_source_changes() {
         } else {
             "saw-none"
         };
-        Some(Outcome::from(ToolResult::success(tag.into())))
+        Some(Resolution::from(ToolResult::success(tag.into())))
     });
     h.app.add_observer(
         |added: On<Add<TurnOutcome>>,
@@ -1944,7 +1961,9 @@ fn two_unbuilt_turn_calls_in_one_admit_pass_deliver_steer_message_once() {
     // or not.
     let call = need!(h.started_entity(0));
     let world = h.app.world_mut();
-    world.entity_mut(call).insert(ok_outcome("held"));
+    world
+        .entity_mut(call)
+        .insert(Outcome::answered(ok_outcome("held")));
     world.spawn(HoldOf(call));
 
     // Accept a Steer message while the turn is busy so it waits in the inbox.
@@ -2123,14 +2142,14 @@ impl HeldTurnHarness {
             .app
             .world_mut()
             .entity_mut(first_call)
-            .insert(replied(first_text));
+            .insert(Outcome::answered(replied(first_text)));
         self.inner.app.world_mut().spawn((
             TurnCall,
             CallOf(turn),
             ForAgent(self.inner.agent),
             Effect::default(),
             Admitted,
-            replied(second_text),
+            Outcome::answered(replied(second_text)),
         ));
         self.inner.app.update();
         Some(turn)

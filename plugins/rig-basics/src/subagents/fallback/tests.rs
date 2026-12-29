@@ -40,7 +40,7 @@ fn write(called: On<ToolCalled<WriteArgs>>, mut writes: ResMut<Writes>, mut comm
     writes.0.push(called.args.value.clone());
     commands
         .entity(called.call)
-        .insert_if_new(Outcome::from(ToolResult::success(
+        .insert_if_new(Outcome::answered(ToolResult::success(
             format!("recorded {}", called.args.value).into(),
         )));
 }

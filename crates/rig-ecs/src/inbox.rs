@@ -47,8 +47,8 @@ use super::restore::Restored;
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
-    AgentWork, Decision, Effect, ForAgent, Holds, Outcome, ReadyToStart, Settled, Started,
-    SupersededBy, moved,
+    AgentWork, Decision, Effect, ForAgent, Holds, Outcome, ReadyToStart, Resolution, Settled,
+    Started, SupersededBy, moved,
 };
 use super::tasks::Wake;
 use super::turn::{BackgroundResult, Detached, Exiting, take_outcome, turn_call};
@@ -543,13 +543,15 @@ pub(crate) fn accept(
             agent.and_then(|&ForAgent(id)| Some((id, agents.get_mut(id).ok()?)))
         else {
             let why = ErrorReport::new(ErrorKind::Internal, "a message needs an agent");
-            commands.entity(entity).try_insert_if_new(Outcome(Err(why)));
+            commands
+                .entity(entity)
+                .try_insert_if_new(Outcome::new(Err(why)));
             continue;
         };
         if message.is_empty() {
             commands
                 .entity(entity)
-                .try_insert_if_new(Outcome::custom("empty"));
+                .try_insert_if_new(Outcome::new(Resolution::custom("empty")));
             continue;
         }
         if busy {
@@ -738,7 +740,7 @@ pub(crate) fn settle_unsent(
             if message.author == Author::user() {
                 commands
                     .entity(entity)
-                    .try_insert_if_new(Outcome::custom("recalled"));
+                    .try_insert_if_new(Outcome::new(Resolution::custom("recalled")));
                 typed.push(message.joined_text().trim().to_owned());
                 continue;
             }
@@ -872,7 +874,7 @@ pub(crate) fn deliver<'a>(
         };
         let id = conversation.push(entry);
         let mut delivered = commands.entity(entity);
-        delivered.try_insert_if_new(Outcome::custom("delivered"));
+        delivered.try_insert_if_new(Outcome::new(Resolution::custom("delivered")));
         match into {
             Some(turn) => delivered.try_insert((DeliveredAs(id), DeliveredIn(turn))),
             None => delivered.try_insert(DeliveredAs(id)),

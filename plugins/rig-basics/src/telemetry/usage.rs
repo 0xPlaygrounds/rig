@@ -258,7 +258,7 @@ fn record_usage<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
     else {
         return;
     };
-    let response = outcome.and_then(Outcome::completion);
+    let response = outcome.and_then(|outcome| outcome.completion());
     let reported = reported
         .map(|ReportedUsage(usage)| *usage)
         .filter(Usage::is_reported);
@@ -271,8 +271,8 @@ fn record_usage<E: EventPattern<Event: EntityEvent>, F: QueryFilter>(
             estimate(&request.request, streamed)
         }
         (None, None, None, Some(_)) => {
-            let failed = outcome.is_some_and(|Outcome(outcome)| {
-                (outcome.as_ref()).is_err_and(|report| report.kind != ErrorKind::Cancelled)
+            let failed = outcome.is_some_and(|outcome| {
+                (outcome.0.as_ref()).is_err_and(|report| report.kind != ErrorKind::Cancelled)
             });
             if !failed {
                 stopped.unknown += 1;

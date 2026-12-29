@@ -219,7 +219,7 @@ fn an_asker_waits_for_a_report_not_just_the_end_of_a_busy_turn() {
     for entity in read_ca {
         world
             .entity_mut(entity)
-            .insert(Outcome::custom(json!(null)));
+            .insert(Outcome::answered(Resolution::custom(json!(null))));
     }
     session.advance();
     session.wait(a, b);
@@ -390,7 +390,7 @@ fn queue_inform_and_gated_steer_do_not_release_wait() {
     let refuse_blocked = |mut incoming: Query<(&Incoming, &mut Decision), ReadyToStart>| {
         for (msg, mut decision) in &mut incoming {
             if msg.text() == "blocked" {
-                decision.decide(Decider::plugin("gate"), Outcome::refused("blocked"));
+                decision.decide(Decider::plugin("gate"), Resolution::refused("blocked"));
             }
         }
     };

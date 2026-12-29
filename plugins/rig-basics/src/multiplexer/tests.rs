@@ -158,7 +158,7 @@ fn questions_belong_to_their_roots_and_answers_to_their_ids() -> Result<(), Stri
         world
             .get::<Decision>(entity)
             .and_then(Decision::get)
-            .and_then(Answer::of)
+            .and_then(|outcome| Answer::of(outcome))
     };
     assert_eq!(answer(world, first), None);
     assert_eq!(answer(world, second), None);

@@ -120,7 +120,7 @@ fn a_pick_answers_a_question_with_its_choices_and_a_note() {
     world.trigger(Pick::person(several, Some(Chosen::items([2, 0]))));
     app.update();
     let world = app.world();
-    let answer = |ask: Entity| world.get::<Outcome>(ask).map(Answer::of);
+    let answer = |ask: Entity| world.get::<Outcome>(ask).map(|it| Answer::of(it));
     assert_eq!(
         [text, noted, choice, both, closed, untyped, several].map(answer),
         [

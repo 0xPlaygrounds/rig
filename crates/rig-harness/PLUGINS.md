@@ -143,7 +143,7 @@ fn src_only(mut calls: Query<(&ToolRequest, &mut Decision), (ReadyToStart, ToolC
         let function = &request.call.function;
         let path = function.arguments.get("path").and_then(|path| path.as_str());
         if function.name.as_str() == "write" && !path.is_some_and(|path| path.starts_with("src/")) {
-            decision.decide(Decider::plugin("src-only"), Outcome::refused("write only under src/"));
+            decision.decide(Decider::plugin("src-only"), Resolution::refused("write only under src/"));
         }
     }
 }

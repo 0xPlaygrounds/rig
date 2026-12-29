@@ -488,7 +488,7 @@ fn plugins_edit_or_take_over_what_the_user_typed_before_it_is_delivered() {
         |mut typed: Query<(&Incoming, &mut Decision), (ReadyToStart, IncomingMessages)>| {
             for (typed, mut decision) in &mut typed {
                 if typed.author.kind == AuthorKind::User && typed.text().starts_with('!') {
-                    decision.decide(Decider::plugin("test"), Outcome::custom("shell"));
+                    decision.decide(Decider::plugin("test"), Resolution::custom("shell"));
                 }
             }
         };
@@ -1104,7 +1104,7 @@ fn ending_a_call_cancels_its_open_children_and_theirs() {
         .id();
     let grandchild_token = token_of(&mut app, &wakes, grandchild);
 
-    let done = Outcome::from(ToolResult::success("done".into()));
+    let done = Outcome::answered(ToolResult::success("done".into()));
     app.world_mut().entity_mut(parent).insert(done);
     run_until(&mut app, &wakes, |world| world.get_entity(child).is_err());
     let reasons = [&parent_token, &child_token, &grandchild_token]

@@ -93,8 +93,8 @@ pub mod prelude {
         Admitted, AgentLoop, AgentPass, AgentWork, BetweenStages, CallCancel, Decision, Effect,
         EffectRecorded, EffectRequest, ForAgent, GateSystems, HoldOf, Holds, IfStopped,
         IncomingMessages, ModelCalls, Outcome, PluginEffects, PrepareSystems, Published,
-        ReadyToSettle, ReadyToStart, ReviewSystems, Settled, Stage, Started, SupersededBy,
-        Supersedes, ToolCalls, Waiting, despawn_open_children, follow_successor,
+        ReadyToSettle, ReadyToStart, Resolution, ReviewSystems, Settled, Stage, Started,
+        SupersededBy, Supersedes, ToolCalls, Waiting, despawn_open_children, follow_successor,
     };
     pub use crate::tasks::{DRAIN_GRACE, Done, Draining, PollTasks, Running, Wake};
     pub use crate::tools::{

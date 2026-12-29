@@ -347,7 +347,7 @@ fn the_run_waits_for_held_effects() {
                 handler: None,
             });
             if held_answered {
-                effect.insert(Outcome::custom("noted"));
+                effect.insert(Outcome::answered(Resolution::custom("noted")));
             }
             let effect = effect.id();
             world.spawn((TestHold, HoldOf(effect)));
@@ -870,7 +870,7 @@ fn answer_in_place(mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls, Wi
             CompletionResponse::new(choice, Usage::default(), made, serde_json::Value::Null);
         decision.decide(
             Decider::plugin("test"),
-            Outcome(Ok(rig_core::effect::Answered::Completion(reply.into()))),
+            Resolution(Ok(rig_core::effect::Answered::Completion(reply.into()))),
         );
     }
 }
@@ -909,7 +909,9 @@ fn add_text_in_review(mut calls: Query<&mut Outcome, (ReadyToSettle, With<TurnCa
         choice.push(AssistantContent::text("added in review"));
         let made = Made::new("plugin", "test", "review");
         let reply = CompletionResponse::new(choice, Usage::default(), made, Value::Null);
-        outcome.0 = Ok(rig_core::effect::Answered::Completion(reply.into()));
+        if let Some(answer) = outcome.review() {
+            answer.0 = Ok(rig_core::effect::Answered::Completion(reply.into()));
+        }
     }
 }
 
@@ -956,7 +958,7 @@ fn narrate_in_place(
         let reply = CompletionResponse::new(choice, Usage::default(), made, Value::Null);
         decision.decide(
             Decider::plugin("test"),
-            Outcome(Ok(rig_core::effect::Answered::Completion(reply.into()))),
+            Resolution(Ok(rig_core::effect::Answered::Completion(reply.into()))),
         );
     }
 }
@@ -988,7 +990,9 @@ fn a_terminal_run_narrates_a_reply_given_in_place() {
             ToolOptions::default(),
             |called: On<ToolCalled<Value>>, mut commands: Commands| {
                 let result = rig_core::tool::ToolResult::success("Noted.".into());
-                commands.entity(called.call).insert(Outcome::from(result));
+                commands
+                    .entity(called.call)
+                    .insert(Outcome::answered(result));
             },
         );
     app.finish();
@@ -1025,7 +1029,7 @@ fn a_resumed_turn_that_ends_in_the_first_frame_answers_the_run() {
 /// Refuses each model call where it is asked for, as a plugin's gate does.
 fn refuse_in_place(mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls, With<TurnCall>)>) {
     for mut decision in &mut calls {
-        decision.decide(Decider::plugin("test"), Outcome::refused("not now"));
+        decision.decide(Decider::plugin("test"), Resolution::refused("not now"));
     }
 }
 
@@ -1108,7 +1112,7 @@ fn answers(
     app.update();
     let world = app.world_mut();
     let answerers = world.query::<&Answerer>().iter(world).count();
-    let outcome = |ask: &Entity| world.get::<Outcome>(*ask).map(Answer::of);
+    let outcome = |ask: &Entity| world.get::<Outcome>(*ask).map(|it| Answer::of(it));
     (answerers, asks.iter().map(outcome).collect())
 }
 
@@ -1627,7 +1631,7 @@ fn each_recorded_call_is_a_usage_line() {
                 ToolOptions::default(),
                 |called: On<ToolCalled<Value>>, mut commands: Commands| {
                     let done = rig_core::tool::ToolResult::success("Waited.".into());
-                    commands.entity(called.call).insert(Outcome::from(done));
+                    commands.entity(called.call).insert(Outcome::answered(done));
                 },
             );
         },
@@ -2333,9 +2337,9 @@ fn a_one_shot_json_run_cut_off_by_a_signal_closes_what_it_started() {
                         Cut::Running => call.insert(Waiting),
                         Cut::WithOutput => {
                             let so_far = result("half ghp_abcdefghijklmnopqrstuvwxyz0123456789");
-                            call.insert((Waiting, IfStopped(Outcome::from(so_far))))
+                            call.insert((Waiting, IfStopped(Resolution::from(so_far))))
                         }
-                        Cut::Answered => call.insert(Outcome::from(result("Waited."))),
+                        Cut::Answered => call.insert(Outcome::answered(result("Waited."))),
                     };
                     commands.spawn((TestHold, HoldOf(called.call)));
                     commands.trigger(Exit(ExitReason::Signal));
@@ -3017,7 +3021,8 @@ fn an_answer_to_a_question_already_answered_is_refused() {
             |settled: On<Add<Settled>>,
              asks: Query<&Outcome, With<Ask>>,
              mut kept: ResMut<AsAnswered>| {
-                kept.0.extend(asks.get(settled.entity).ok().map(Answer::of));
+                kept.0
+                    .extend(asks.get(settled.entity).ok().map(|it| Answer::of(it)));
             },
         );
         let ask = run.app.world_mut().spawn(Ask::yes_no("Run?")).id();

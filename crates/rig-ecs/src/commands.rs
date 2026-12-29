@@ -42,7 +42,7 @@ use crate::agent::{Notice, NoticeLevel};
 use crate::inbox::{DeliveryMode, Incoming, Recalled};
 use crate::restore::Restored;
 use crate::stage::{
-    AgentPass, Decision, Effect, ForAgent, IncomingMessages, Outcome, ReadyToStart, Stage,
+    AgentPass, Decision, Effect, ForAgent, IncomingMessages, ReadyToStart, Resolution, Stage,
 };
 
 /// What a command system receives: the agent the command was typed for,
@@ -161,7 +161,7 @@ fn run_typed(
         .collect();
     lines.sort_unstable_by_key(|(id, ..)| *id);
     for (_, line, mode, agent, mut decision) in lines {
-        if decision.decide(Decider::plugin("rig-ecs"), Outcome::custom("command")) {
+        if decision.decide(Decider::plugin("rig-ecs"), Resolution::custom("command")) {
             commands.trigger(RunCommand {
                 mode,
                 ..RunCommand::new(agent, line)
