@@ -3,18 +3,14 @@ on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  after:
-    name: after ${{ matrix.id }}
+  reach:
+    name: reach ${{ matrix.id }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - id: main
-            ref: 70f520ebe1b638bac709506ab49d3b8133da40fa
-          - id: finalist
-            ref: e4882588e9f17952931a3db699bc529ec617bec0
+        id: ["clean", "10", "13", "pins", "14", "main"]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -22,7 +18,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
-          ref: ${{ matrix.ref }}
+          ref: ${{ matrix.id == 'main' && '70f520ebe1b638bac709506ab49d3b8133da40fa' || 'e4882588e9f17952931a3db699bc529ec617bec0' }}
           path: candidate
       - uses: ./.github/actions/rust-setup
         with:
@@ -35,9 +31,19 @@ jobs:
           RUSTFLAGS: ""
           CARGO_TERM_COLOR: never
         run: |
-          if [[ $ID = main ]]; then export OLD_MAIL=1; fi
-          mkdir -p candidate/plugins/rig-basics/tests
-          cp score/after.rs candidate/plugins/rig-basics/tests/after.rs
           cd candidate
           git rev-parse HEAD
-          cargo nextest run --locked --no-fail-fast --retries 0 --no-tests fail --success-output immediate -p rig-basics --all-features --test after
+          if test -f "../score/$ID.patch"; then git apply "../score/$ID.patch"; fi
+          case $ID in
+            main|pins|14)
+              cp ../score/pins.rs crates/rig-ecs/tests/laws/mailreach.rs
+              echo 'mod mailreach;' >>crates/rig-ecs/tests/laws/main.rs
+              set -- -p rig-ecs --test laws
+              ;;
+            *)
+              cp ../score/reach.rs plugins/rig-basics/src/subagents/tests/mailreach.rs
+              echo 'mod mailreach;' >>plugins/rig-basics/src/subagents/tests.rs
+              set -- -p rig-basics --all-features --lib
+              ;;
+          esac
+          cargo nextest run --locked --no-fail-fast --retries 0 --no-tests fail --success-output immediate "$@" -E 'test(/mailreach::/)'
