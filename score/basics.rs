@@ -206,7 +206,9 @@ fn s13() {
     let disk = Arc::new(Disk::default());
     let (mut app, a, model) = open(&MemoryStore::default(), disk.clone(), |app| {
         app.add_observer(
-            |e: On<Add<ActiveTurn>>, mut cmd: Commands, mut once: Local<bool>| {
+            |e: On<Add<ActiveTurn>>,
+             mut cmd: Commands,
+             mut once: bevy_ecs::prelude::Local<bool>| {
                 if !std::mem::replace(&mut *once, true) {
                     cmd.trigger(Deliver::new(e.entity, "carry-Z @remote.txt", AfterCalls));
                 }

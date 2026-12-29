@@ -217,3 +217,43 @@ fn s06() {
     assert!(!back.contains("skill-J"));
     assert_eq!(model.request_count(), 0);
 }
+#[test]
+fn s18() {
+    #[derive(Default, Resource)]
+    struct Runs(usize);
+    fn register(app: &mut App) {
+        app.init_resource::<Runs>().add_command(
+            "count",
+            "Count",
+            |In(_): In<NoArgs>, mut runs: ResMut<Runs>| runs.0 += 1,
+        );
+    }
+    let store = MemoryStore::default();
+    let (mut app, model) = open(&store, false, false, register);
+    let a = agent(&mut app);
+    app.add_systems(
+        PostUpdate,
+        move |mut cmd: Commands, mut exit: MessageWriter<AppExit>| {
+            cmd.trigger(Deliver::new(a, "/count", Steer));
+            exit.write(AppExit::Success);
+        },
+    );
+    app.update();
+    assert_eq!(app.world().resource::<Runs>().0, 0);
+    assert_eq!(model.request_count(), 0);
+    let early = app.world().resource::<Seen>().back.join(" ");
+    drop(app);
+    let (mut app, model) = open(&store, false, false, register);
+    finish(&mut app);
+    let a = agent(&mut app);
+    assert_eq!(app.world().resource::<Runs>().0, 0);
+    assert!(!history(&app, a).contains("/count"));
+    assert_once(
+        &(early + &app.world().resource::<Seen>().back.join(" ")),
+        &["/count"],
+    );
+    send(&mut app, a, Incoming::new("/count", Steer));
+    finish(&mut app);
+    assert_eq!(app.world().resource::<Runs>().0, 1);
+    assert_eq!(model.request_count(), 0);
+}
