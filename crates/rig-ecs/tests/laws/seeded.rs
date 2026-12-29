@@ -1,7 +1,7 @@
 //! Cases drawn from seeds. A pull request runs a fixed number of them;
 //! `RIG_LAWS_SEEDS=100000` runs more, and `RIG_LAWS_FROM` begins further on.
 
-use crate::case::{Act, At, Case, Deed, Mode, On, Reply, Step, Tool};
+use crate::case::{Act, At, Case, Deed, Mode, On, Reply, Step, Stop, Tool};
 use crate::driver::play;
 use crate::report::hold;
 
@@ -258,6 +258,36 @@ fn pinned() -> Vec<Case> {
             ],
             carries: true,
             ..Case::default()
+        },
+        // A call settles while its reply still runs, and the app crashes
+        // twice: what the second run made of its result was not saved.
+        Case {
+            replies: vec![
+                Reply::Later,
+                Reply::Call(vec![Tool::Look, Tool::Ask, Tool::Wrong]),
+            ],
+            plugins: vec![
+                vec![],
+                vec![
+                    act(At::React, On::Model, 0, Deed::Stop(Stop::Alone)),
+                    act(At::React, On::Tool, 1, Deed::Edit),
+                ],
+                vec![],
+            ],
+            steps: vec![
+                say,
+                Step::Pass(2),
+                Step::Stream(3, 7),
+                say,
+                Step::Pass(1),
+                Step::Stream(2, 11),
+                Step::Stream(2, 6),
+                Step::Pass(1),
+                Step::Crash,
+                Step::Crash,
+                say,
+            ],
+            carries: true,
         },
     ]
 }
