@@ -308,7 +308,7 @@ fn coalesced_receipts_follow_a_chain_even_when_the_winner_settled() {
             assert_eq!(matching.len(), 1, "{reports:?}");
             let (agent, text, mode) = need!(matching.first());
             assert_eq!(*agent, h.agent);
-            assert_eq!(*mode, DeliveryMode::Steer);
+            assert_eq!(*mode, DeliveryMode::AfterCalls);
             assert!(text.contains("payload"));
         }
         assert!(h.app.world().get_entity(winner).is_err());
@@ -365,7 +365,7 @@ fn only_a_full_stop_silences_a_held_result_without_losing_it() {
     world.flush();
     assert_eq!(
         need!(world.get::<Incoming>(message)).mode,
-        DeliveryMode::Steer
+        DeliveryMode::AfterCalls
     );
     world.trigger(StopTurn::new(h.agent));
     world.flush();
@@ -561,4 +561,56 @@ fn a_held_call_left_behind_starts_only_when_released() {
         .despawn_related::<crate::stage::Holds>();
     h.run_until_started(1);
     assert_eq!(h.started_ids(), ["a"]);
+}
+
+/// The mode alone says whether a message interrupts, for the report of a
+/// background call too: one a plugin makes a steer leaves the running call
+/// behind, unstopped, and is not told again with that call's own report.
+#[test]
+fn a_report_a_plugin_makes_a_steer_leaves_the_running_call_behind() {
+    let model = Model::from_stream_turns([
+        step_turn(&["older"]),
+        step_turn(&["newer"]),
+        text_turn("seen"),
+        text_turn("done"),
+    ]);
+    let mut h = need!(TurnHarness::new(&model));
+    h.app.add_systems(
+        AgentPass,
+        (|mut reports: Query<&mut Incoming, (Added<Admitted>, With<BackgroundResult>)>,
+          mut done: Local<bool>| {
+            for mut report in &mut reports {
+                if !std::mem::replace(&mut *done, true) {
+                    report.mode = DeliveryMode::Steer;
+                }
+            }
+        })
+        .in_set(Stage::Prepare),
+    );
+    h.start_first("begin");
+    h.deliver("go on", DeliveryMode::Steer);
+    h.run_until_started(2);
+    assert_eq!(model.request_count(), 2);
+    h.finish_started(0, "urgent hit");
+    h.run_until_ended();
+    // Request 3 came while `newer` ran, with its receipt before the report.
+    let newer = need!(h.unsettled_call("newer"));
+    assert!(h.app.world().get::<Detached>(newer).is_some());
+    let requests = model.requests();
+    assert_eq!(requests.len(), 3);
+    let third = need!(requests.last());
+    let results = tool_results_in(third);
+    let (id, _, receipt) = need!(results.last());
+    assert!(
+        id == "newer" && receipt.contains("Not finished yet"),
+        "{results:?}"
+    );
+    assert_sent_in_order(third, &["go on", receipt, "urgent hit"]);
+
+    h.finish_started(1, "eventual hit");
+    h.run_until(|world| world.resource::<Ended>().0.len() == 2);
+    let requests = model.requests();
+    assert_eq!(requests.len(), 4);
+    let fourth = need!(requests.last());
+    assert_sent_in_order(fourth, &["urgent hit", "seen", "eventual hit"]);
 }

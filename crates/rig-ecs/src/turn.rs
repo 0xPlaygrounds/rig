@@ -7,10 +7,10 @@
 //! calls are [`ToolRequest`] effects that run side by side unless their
 //! [`Footprint`]s conflict ([`Waiting`]); once all settled, their results go
 //! back in call order and the next `TurnCall` is spawned. A reply waits for
-//! its calls until a steer other than a [`BackgroundResult`] arrives. A call
-//! unfinished then is [`Detached`], answered with a receipt, and its result
-//! reaches its agent as a message when it settles. The kernel keeps no
-//! clock; [`NudgePlugin`](crate::nudge::NudgePlugin) is one.
+//! its calls until a [`DeliveryMode::Steer`] arrives. A call unfinished then
+//! is [`Detached`], answered with a receipt, and its result reaches its
+//! agent as a message when it settles. The kernel keeps no clock;
+//! [`NudgePlugin`](crate::nudge::NudgePlugin) is one.
 //!
 //! A failed call gets the [`RetryPolicy`]'s [`RetryVerdict`] in Arrive,
 //! which Review may edit or act on; Commit then backs off ([`Backoff`]) and
@@ -1240,8 +1240,8 @@ pub(crate) struct Parts<'w, 's> {
 /// with its reasoning setting. A call spawned with an explicit [`Connection`]
 /// uses it (and the temporary component is removed); else a [`Rebuilt`] call
 /// goes to the connection the request of the one call it supersedes named;
-/// any other goes to its agent's. A turn's call first delivers the steering
-/// and Inform messages its agent accepted meanwhile, unless it is
+/// any other goes to its agent's. A turn's call first delivers what its
+/// agent accepted meanwhile, but for what is queued, unless it is
 /// [`Restored`]. A call the kernel cannot build is answered with why.
 pub(crate) fn build_requests(
     mut unbuilt: Query<
@@ -2395,7 +2395,7 @@ pub(crate) fn report_detached(
         let mode = if cancelled {
             DeliveryMode::Inform
         } else {
-            DeliveryMode::Steer
+            DeliveryMode::AfterCalls
         };
         let mut message = Incoming::new(text, mode)
             .with_author(Author::rig().titled(name))
