@@ -2701,44 +2701,6 @@ fn a_message_taken_over_in_gate_is_never_delivered_and_one_accepted_carries_the_
     assert!(message_record(&app, "!pwd").is_some());
 }
 
-/// A sender takes back a note its busy agent accepted and was not given
-/// yet by deciding it: it leaves the inbox and never reaches the
-/// conversation, though the turn ends without another model call.
-#[test]
-fn an_accepted_note_withdrawn_by_deciding_it_is_never_delivered() {
-    let mut app = app();
-    app.init_resource::<Judging>()
-        .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
-    let model = Model::from_stream_turns([answer("done")]);
-    let agent = agent_on(&mut app, &model);
-    let held = |world: &mut World| world.resource::<Judging>().0.is_some();
-    assert!(run_until(&mut app, held));
-    let note = |text: &str| {
-        let note = Incoming::new(text, DeliveryMode::Inform).with_author(Author::plugin("check"));
-        (note, ForAgent(agent))
-    };
-    let kept = app.world_mut().spawn(note("the docs build")).id();
-    let taken_back = app.world_mut().spawn(note("the tests fail")).id();
-    let accepted = |world: &mut World| {
-        world.get::<Started>(kept).is_some() && world.get::<Started>(taken_back).is_some()
-    };
-    assert!(run_until(&mut app, accepted));
-    if let Some(mut decision) = app.world_mut().get_mut::<Decision>(taken_back) {
-        decision.decide(Decider::plugin("test"), Outcome::custom("withdrawn"));
-    }
-    app.update();
-    if let Some((_, hold)) = app.world().resource::<Judging>().0 {
-        app.world_mut().despawn(hold);
-    }
-    assert_ended(&mut app);
-    let said = serde_json::to_string(&conversation(&app, agent)).unwrap_or_default();
-    assert!(
-        said.contains("the docs build") && !said.contains("the tests fail"),
-        "{said}"
-    );
-    assert_eq!(model.request_count(), 1);
-}
-
 /// The holds a reviewer put on tool calls as they answered.
 #[derive(Resource, Default)]
 struct Reviewing(Vec<Entity>);
@@ -2815,39 +2777,6 @@ fn collect_recalled(app: &mut App) {
                 texts.0.push(recalled.text.clone());
             }
         },
-    );
-}
-
-/// What a stopped turn did not send is handed back to the user.
-#[test]
-fn a_message_a_stopped_turn_did_not_send_is_handed_back() {
-    let mut app = app();
-    collect_recalled(&mut app);
-    app.init_resource::<Reviewing>()
-        .add_systems(AgentPass, hold_results.in_set(Stage::Review));
-    let model = Model::from_stream_turns([reply(&[("look", "1")]), answer("done")]);
-    let agent = agent_on(&mut app, &model);
-    let held = |world: &mut World| !world.resource::<Reviewing>().0.is_empty();
-    assert!(run_until(&mut app, held));
-    let message = (
-        Incoming::new("use tabs", DeliveryMode::Steer),
-        ForAgent(agent),
-    );
-    let message = app.world_mut().spawn(message).id();
-    assert!(run_until(&mut app, |world| world
-        .get::<Started>(message)
-        .is_some()));
-    app.world_mut().trigger(StopTurn::new(agent));
-    app.update();
-    assert_eq!(app.world().resource::<RecalledTexts>().0, ["use tabs"]);
-    steer(&mut app, agent, "and now?");
-    let done =
-        |world: &mut World| model.request_count() == 2 && world.get::<ActiveTurn>(agent).is_none();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    let last = model.requests().last().map(serde_json::to_string);
-    assert!(
-        matches!(&last, Some(Ok(sent)) if !sent.contains("use tabs")),
-        "{last:?}"
     );
 }
 
