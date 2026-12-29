@@ -1,40 +1,29 @@
 
-/// The case of seed 365048 with other ends and another place for the edit.
-fn probe(skip: u8, ends: &[Step]) {
+/// The case of seed 7456, with and without the crash and the twins.
+fn probe(reply: fn(Vec<Tool>) -> Reply, crash: bool) {
+    let act = |does| Act { at: At::Review, on: On::Tool, skip: 0, does };
     let say = Step::Say(Mode::Steer);
-    let begin = [say, Step::Pass(3), say, Step::Pass(2)];
-    let edit = Act { at: At::Prepare, on: On::Message, skip, does: Deed::Edit };
+    let begin = [say, Step::Pass(2), Step::Stream(2, 10), Step::Stream(0, 8), Step::Pass(1)];
+    let ends: &[Step] = if crash { &[Step::Crash, say] } else { &[say] };
     let case = Case {
-        plugins: vec![vec![edit]],
+        replies: vec![reply(vec![Tool::Missing, Tool::Look, Tool::Ask])],
+        plugins: vec![vec![act(Deed::Hold(3)), act(Deed::Edit)], vec![], vec![]],
         steps: [begin.as_slice(), ends].concat(),
-        carries: true,
-        ..Case::default()
+        carries: false,
     };
     eprintln!("{}", play(&case).lines().join("\n"));
     hold([("probe".to_owned(), case)], false);
 }
 
 #[test]
-fn probe_a_two_crashes_edit_between() {
-    probe(2, &[Step::Crash, Step::Crash]);
+fn probe_a_twins_crash() {
+    probe(Reply::Twins, true);
 }
 #[test]
-fn probe_b_one_crash_edit_after() {
-    probe(2, &[Step::Crash]);
+fn probe_b_twins_no_crash() {
+    probe(Reply::Twins, false);
 }
 #[test]
-fn probe_c_two_crashes_edit_after_both() {
-    probe(3, &[Step::Crash, Step::Crash]);
-}
-#[test]
-fn probe_d_crash_then_exit() {
-    probe(2, &[Step::Crash, Step::Exit]);
-}
-#[test]
-fn probe_e_two_exits() {
-    probe(2, &[Step::Exit, Step::Exit]);
-}
-#[test]
-fn probe_f_two_crashes_edit_before_both() {
-    probe(1, &[Step::Crash, Step::Crash]);
+fn probe_c_own_ids_crash() {
+    probe(Reply::Call, true);
 }

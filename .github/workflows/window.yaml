@@ -31,7 +31,7 @@ jobs:
       - name: The seed itself (another case once the draws changed)
         if: ${{ !cancelled() }}
         env:
-          RIG_LAWS_FROM: "365048"
+          RIG_LAWS_FROM: "7456"
           RIG_LAWS_SEEDS: "1"
         run: cargo nextest run --locked -p rig-ecs --test laws every_law_holds_in_runs_nobody_thought_of_0
       - name: The shortest case and its controls
