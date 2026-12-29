@@ -771,10 +771,11 @@ impl StopTurn {
 
     /// The plugin `by` ending a turn it ran on `agent` for work of its own,
     /// such as a summary, now done, for `why`. When the agent accepted
-    /// messages meanwhile that carry a turn on (steering ones, else the
-    /// queued ones, with the Inform ones), they go into the conversation as
-    /// they are, in the order they were sent, and the turn goes on with a
-    /// model call, as after a reply. Otherwise, and for a turn already failed
+    /// messages meanwhile that carry a turn on (those that
+    /// [join it](super::inbox::DeliveryMode::joins_turn), else the queued
+    /// ones, with the Inform ones), they go into the conversation as they
+    /// are, in the order they were sent, and the turn goes on with a model
+    /// call, as after a reply. Otherwise, and for a turn already failed
     /// or stopped, it ends as [`plugin_alone`](Self::plugin_alone).
     pub fn plugin_done(agent: Entity, by: &str, why: &str) -> Self {
         Self {
@@ -892,9 +893,9 @@ impl Notice {
 /// - **Proposed:** the kernel proposes `Answered` or `Failed` in Commit.
 /// - **Reviewed:** in the next pass Review may edit it in place
 ///   (`Query<&mut TurnOutcome, With<TurnOf>>`) or hold it
-///   ([`HoldOf`](super::stage::HoldOf) the turn). A `Queue` or `Steer`
-///   message the agent accepts takes an `Answered` proposal away, and its
-///   next [`TurnCall`](super::turn::TurnCall), once admitted, takes any;
+///   ([`HoldOf`](super::stage::HoldOf) the turn). Any but an
+///   `Inform` message the agent accepts takes an `Answered` proposal away,
+///   and its next [`TurnCall`](super::turn::TurnCall), once admitted, takes any;
 ///   the holds on a proposal taken away are despawned with it.
 /// - **Failed:** a plugin may insert `Failed` at any time with a plain
 ///   `insert`, so no pending proposal loses it. The turn's calls not

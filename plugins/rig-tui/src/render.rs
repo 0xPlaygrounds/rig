@@ -1456,6 +1456,7 @@ fn inbox_lines(
 fn inbox_message(message: &Incoming, theme: &Theme, lines: &mut Vec<LookLine>) {
     let when = match message.mode {
         DeliveryMode::Steer => "steering",
+        DeliveryMode::AfterCalls => "after its calls",
         DeliveryMode::Queue => "after this turn",
         DeliveryMode::Inform => "noted",
     };

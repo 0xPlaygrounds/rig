@@ -27,7 +27,7 @@ use rig_harness::rig_core::streaming::Item;
 use rig_harness::rig_core::transcription::TranscriptionRequest;
 use serde::Deserialize;
 
-use crate::audio::{self, Device};
+use crate::audio::{self, Device, LowPass};
 use crate::engine::Provider;
 use crate::plugin::{VoiceSettings, VoiceWanted, api_key, report};
 use crate::sentences::sentences;
@@ -510,6 +510,7 @@ struct Recording {
     number: u32,
     /// Closed once [`LONGEST`] is recorded.
     microphone: Option<Device>,
+    low_pass: LowPass,
     samples: Vec<i16>,
     rate: u32,
 }
@@ -518,7 +519,8 @@ impl Recording {
     /// Takes what the microphone holds.
     fn take(&mut self) -> Result<(), String> {
         if let Some(microphone) = &self.microphone {
-            self.samples.extend(microphone.take(usize::MAX)?);
+            let taken = microphone.take(usize::MAX)?;
+            self.samples.extend(self.low_pass.pass(&taken));
         }
         Ok(())
     }
@@ -562,6 +564,7 @@ impl Worker {
                             Ok(microphone) => recording = Some(Recording {
                                 number,
                                 rate: microphone.rate,
+                                low_pass: LowPass::new(microphone.rate, RATE),
                                 microphone: Some(microphone),
                                 samples: Vec::new(),
                             }),

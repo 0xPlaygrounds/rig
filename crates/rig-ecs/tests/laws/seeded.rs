@@ -166,6 +166,16 @@ fn pinned() -> Vec<Case> {
         [begin.as_slice(), rest, &[Step::Pass(1), Step::Crash]].concat()
     };
     let ends = Step::Finish(0, true);
+    // The report of a background call waits as the app crashes, and a read
+    // and a write of the next reply are open. Both ran after the restart.
+    let report = Case {
+        replies: vec![
+            Reply::Call(vec![Tool::Look]),
+            Reply::Call(vec![Tool::Look, Tool::Edit]),
+        ],
+        steps: steps(&[say, Step::Pass(1), Step::Stream(0, 20), Step::Pass(1), ends]),
+        ..Case::default()
+    };
     vec![
         // The app crashes while a reviewer holds the refusal it edited, so
         // the kernel refuses the call again, in its own words.
@@ -204,15 +214,11 @@ fn pinned() -> Vec<Case> {
             ],
             ..Case::default()
         },
-        // The report of a background call waits as the app crashes, and a read
-        // and a write of the next reply are open. Both ran after the restart.
+        report.clone(),
+        // The same with a turn that carries on, which the report interrupted.
         Case {
-            replies: vec![
-                Reply::Call(vec![Tool::Look]),
-                Reply::Call(vec![Tool::Look, Tool::Edit]),
-            ],
-            steps: steps(&[say, Step::Pass(1), Step::Stream(0, 20), Step::Pass(1), ends]),
-            ..Case::default()
+            carries: true,
+            ..report
         },
         // The same for the user's own message, which a held result keeps waiting.
         Case {

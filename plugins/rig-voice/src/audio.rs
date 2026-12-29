@@ -3,6 +3,7 @@
 //! microphone's place for tests.
 
 use std::collections::VecDeque;
+use std::f64::consts::PI;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,6 +25,56 @@ pub fn resample(samples: &[i16], from: u32, to: u32) -> Vec<i16> {
             (first + (next - first) * part) as i16
         })
         .collect()
+}
+
+/// Takes out of a stream what the lower rate it goes to cannot hold, which
+/// [`resample`] would turn into noise in the speech.
+pub(crate) struct LowPass {
+    taps: Vec<f32>,
+    /// The end of what passed, one sample less than there are taps.
+    held: Vec<i16>,
+}
+
+impl LowPass {
+    /// For a stream at `from` that is resampled to `to`. It changes nothing
+    /// unless `to` is lower.
+    pub(crate) fn new(from: u32, to: u32) -> Self {
+        let mut taps = vec![1.0];
+        if to > 0 && from > to {
+            let ratio = f64::from(to) / f64::from(from);
+            // A windowed sinc (Blackman), down 74 dB from half of `to` up.
+            let half = (32.0 / ratio).ceil();
+            let cutoff = 0.457 * ratio;
+            let tap = |i: usize| {
+                let x = i as f64 - half;
+                let turn = PI * x / half;
+                let window = 0.42 + 0.5 * turn.cos() + 0.08 * (2.0 * turn).cos();
+                let sinc = match x == 0.0 {
+                    true => 2.0 * cutoff,
+                    false => (2.0 * PI * cutoff * x).sin() / (PI * x),
+                };
+                (sinc * window) as f32
+            };
+            taps = (0..=2 * half as usize).map(tap).collect();
+            let sum: f32 = taps.iter().sum();
+            taps.iter_mut().for_each(|tap| *tap /= sum);
+        }
+        let held = vec![0; taps.len() - 1];
+        Self { taps, held }
+    }
+
+    /// The stream's next `samples`, as many as went in.
+    pub(crate) fn pass(&mut self, samples: &[i16]) -> Vec<i16> {
+        self.held.extend(samples);
+        let weigh = |window: &[i16]| {
+            let weighed = window.iter().zip(&self.taps);
+            let sum: f32 = weighed.map(|(&sample, tap)| f32::from(sample) * tap).sum();
+            sum.round() as i16
+        };
+        let passed = self.held.windows(self.taps.len()).map(weigh).collect();
+        self.held.drain(..samples.len());
+        passed
+    }
 }
 
 #[derive(Default)]
@@ -383,3 +434,6 @@ impl Drop for Wire {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

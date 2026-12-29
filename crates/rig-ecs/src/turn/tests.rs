@@ -31,7 +31,9 @@ use crate::stage::{
     ReadyToStart, Settled, Stage, Started, SupersededBy, Supersedes, ToolCalls,
 };
 use crate::tasks::Wake;
-use crate::test_support::{Ended, log_ended, model_connection, need, run_until_wake};
+use crate::test_support::{
+    Ended, assert_sent_in_order, log_ended, model_connection, need, run_until_wake,
+};
 use crate::tools::{AppToolsExt, InReply, ResultFilter, ToolCalled, ToolOptions, ToolRequest};
 
 /// A world the kernel's delta writers run in.
@@ -2325,4 +2327,63 @@ fn two_text_turn_calls_with_steer_and_queue_spawn_one_continuation_per_pass() {
     assert_eq!(h.inner.count_user_text("steer first"), 1);
     assert_eq!(h.inner.count_user_text("queue second"), 1);
     assert_eq!(h.inner.ended_answer_text().as_deref(), Some("after queue"));
+}
+
+/// A message that waits for the calls carries on a turn whose reply had none,
+/// in the same turn and before anything queued.
+#[test]
+fn a_message_for_after_the_calls_follows_a_text_answer_before_what_is_queued() {
+    for queued in [false, true] {
+        let answers = ["first answer", "second answer", "third answer"];
+        let model = Model::from_stream_turns(answers.map(text_turn));
+        let mut h = need!(TurnHarness::new(&model));
+        // The first request waits, already built, until the messages came.
+        h.app.add_systems(
+            AgentPass,
+            (|calls: Query<Entity, (ReadyToStart, With<TurnCall>)>,
+              mut held: Local<bool>,
+              mut commands: Commands| {
+                for call in &calls {
+                    if !std::mem::replace(&mut *held, true) {
+                        commands.spawn(HoldOf(call));
+                    }
+                }
+            })
+            .in_set(Stage::Gate),
+        );
+        h.deliver("begin", DeliveryMode::Steer);
+        h.app.update();
+        if queued {
+            h.deliver("later news", DeliveryMode::Queue);
+        }
+        let fresh = Deliver::new(h.agent, "fresh news", DeliveryMode::AfterCalls);
+        h.deliver_msg(fresh.with_author(Author::plugin("fixture")));
+        h.app.update();
+        assert_eq!(model.request_count(), 0);
+        let world = h.app.world_mut();
+        let mut holds = world.query_filtered::<Entity, With<HoldOf>>();
+        let hold = need!(holds.single(world).ok());
+        world.despawn(hold);
+        h.run_until_ended();
+        for _ in 0..3 {
+            h.app.update();
+        }
+
+        let requests = model.requests();
+        assert_eq!(requests.len(), if queued { 3 } else { 2 });
+        let first = need!(requests.first());
+        assert_eq!(user_texts_in(first), ["begin"]);
+        let second = need!(requests.get(1));
+        assert_sent_in_order(second, &["begin", "first answer", "fresh news"]);
+        assert!(!user_texts_in(second).contains(&"later news".to_owned()));
+        if let Some(third) = requests.get(2) {
+            assert_sent_in_order(third, &["fresh news", "second answer", "later news"]);
+        }
+        // One turn, which ended with the last answer.
+        let last = answers.get(requests.len() - 1).copied();
+        assert_eq!(h.ended_answer_text().as_deref(), last);
+        assert_eq!(h.app.world().resource::<Ended>().0.len(), 1);
+        let conversation = need!(h.app.world().get::<Conversation>(h.agent));
+        assert_eq!(conversation.turns().count(), 1);
+    }
 }
