@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/restore.rs
++++ b/crates/rig-ecs/src/restore.rs
+@@ -740,7 +740,7 @@
+         let accepted = mark.accepted;
+         let users = message.author == Author::user();
+         let back = (message, ForAgent(agent), Restored, mark);
+-        if !accepted && !users {
++        if !accepted && !users && !idle {
+             commands.spawn(back);
+             continue;
+         }

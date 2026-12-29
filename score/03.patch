@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -413,7 +413,7 @@
+         {
+             // It keeps its place.
+             let copy = copy.after(old.after);
+-            if *old != copy {
++            if (accepted || old.kind != INBOX_HELD) && *old != copy {
+                 conversation.replace_aside(mark.id, copy);
+             }
+             continue;

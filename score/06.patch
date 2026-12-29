@@ -1,0 +1,11 @@
+--- a/crates/rig-memory/src/fork.rs
++++ b/crates/rig-memory/src/fork.rs
+@@ -40,7 +40,7 @@
+         next.n += 1;
+         Ok(())
+     };
+-    let waits = |kind: &str| [INBOX, INBOX_HELD].contains(&kind);
++    let waits = |kind: &str| kind == INBOX;
+     for (id, _) in copy.asides().filter(|(_, it)| waits(&it.kind)) {
+         add(Out::Change(&Change::Aside { id, aside: None }))?;
+     }
