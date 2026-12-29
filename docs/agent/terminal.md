@@ -135,6 +135,7 @@ drawn.
 | --- | --- |
 | Key hints, `rig_tui::hints::KeyHintsPlugin` | Lists the default keys in the top row. Disabled, only plugin-added hints, a question's keys, and a panel's "Esc gives them back" still show. |
 | Sticky prompt, `rig_tui::sticky::StickyPromptPlugin`, on by default | Pins your most recent message over the top row of the transcript whenever it has scrolled off screen, and hides it again once that message is visible. |
+| Activity, `rig_basics::activity::ActivityPlugin`, on by default | Besides the status, gives each tool call the shown agent left in the background a row above the input: how long it has run, how long ago it last printed and what, and its command. |
 | Working animation, `rig_basics::activity::animation::WorkingAnimationPlugin` | While the agent works, a small wave of six bars moves before what it is doing, and rig's mark in the welcome at the top of the transcript pulses with it. |
 
 `[activity] animate = false` in `settings.toml` keeps the bars and the mark
