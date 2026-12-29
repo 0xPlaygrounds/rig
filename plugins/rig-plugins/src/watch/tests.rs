@@ -15,6 +15,7 @@ fn watch(label: &str, kind: Kind, path: &str, text: &str) -> Watch {
         kind,
         path: path.to_owned(),
         text: text.to_owned(),
+        ..Watch::default()
     }
 }
 
@@ -22,7 +23,7 @@ fn add(add: Vec<Watch>) -> Args {
     Args {
         add,
         every_minutes: Some(10),
-        done: false,
+        ..Args::default()
     }
 }
 
@@ -37,7 +38,7 @@ fn a_watch_fires_once_and_nothing_fired_is_said_after_its_minutes() {
         watch("idle", Kind::Has, &title, "idle"),
         watch("report", Kind::Exists, &report, ""),
     ];
-    assert!(apply(&mut watching, add(watches), 1000).is_ok());
+    assert!(apply(&mut watching, &mut Checking::default(), add(watches), 1000).is_ok());
     assert_eq!(wake(&mut watching, 1005), None, "nothing holds yet");
 
     assert!(fs::write(&*title, "rig · idle").is_ok());
@@ -96,7 +97,7 @@ fn a_look_reads_each_watched_file_once() {
     let path = pipe.to_string_lossy();
     let mut watching = Watching::default();
     let watches = vec![watch("state", Kind::Has, &path, "done")];
-    assert!(apply(&mut watching, add(watches), 1000).is_ok());
+    assert!(apply(&mut watching, &mut Checking::default(), add(watches), 1000).is_ok());
     let said = wake(&mut watching, 1010).unwrap_or_default();
     let written = writer.join();
     fs::remove_dir_all(dir).ok();
@@ -113,24 +114,32 @@ fn a_call_with_a_watch_that_cannot_be_taken_changes_nothing_and_done_ends_it() {
         watch("x", Kind::Has, "/a", ""),
     ] {
         let call = add(vec![watch("ok", Kind::Gone, "/a", ""), bad]);
-        assert!(apply(&mut watching, call, 0).is_err());
+        assert!(apply(&mut watching, &mut Checking::default(), call, 0).is_err());
         assert_eq!(watching, Watching::default());
     }
     let missing = watch("x", Kind::Lacks, "/no/such/file", "y");
     assert!(missing.holds(), "a file that is not there lacks every text");
-    assert!(apply(&mut watching, add(vec![missing]), 0).is_ok());
+    assert!(
+        apply(
+            &mut watching,
+            &mut Checking::default(),
+            add(vec![missing]),
+            0
+        )
+        .is_ok()
+    );
     assert!(watching.active);
     let done = Args {
         done: true,
         ..Default::default()
     };
-    assert!(apply(&mut watching, done, 0).is_ok());
+    assert!(apply(&mut watching, &mut Checking::default(), done, 0).is_ok());
     assert_eq!(watching, Watching::default());
 }
 
 /// The kernel and the plugin on `store`, after the first frame restored the
 /// session, with its one agent answered by `model`.
-fn start(
+pub(super) fn start(
     store: &MemoryStore,
     model: &Model<MockScript, MockRuntime>,
 ) -> (App, Receiver<()>, Entity) {
@@ -150,7 +159,7 @@ fn start(
 /// Runs frames until `model` was asked `requests` times and `agent` is in
 /// no turn.
 #[track_caller]
-fn settle(
+pub(super) fn settle(
     app: &mut App,
     wakes: &Receiver<()>,
     agent: Entity,
@@ -163,7 +172,7 @@ fn settle(
 }
 
 /// The time to the next look passes, and the look is made.
-fn later(app: &mut App) {
+pub(super) fn later(app: &mut App) {
     app.update();
     pass_wall_clock(app.world_mut(), LOOK);
     app.update();

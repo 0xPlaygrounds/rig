@@ -53,6 +53,7 @@ watch = [
     "dep:rig-harness",
     "dep:schemars",
     "dep:serde",
+    "dep:serde_json",
 ]
 
 [dependencies]

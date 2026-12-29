@@ -298,8 +298,8 @@ programs with their own sign-ins, each run for inference alone: none of its tool
 or memory, and rig's tools over MCP.";
             off rig_plugins::watch::WatchPlugin, "rig-plugins", "File watches", [], None,
                 "The watch tool and /watch: the agent says which files it waits on (one there, \
-gone, or holding a text) and is woken with a message when one changes, and every few minutes \
-while none does, until it says it is done.";
+gone, or holding a text) or gives a command to ask with, such as for a CI run, and is woken \
+with a message when one changes, until it says it is done.";
             off rig_db_sessions::DbSessionsPlugin, "rig-db-sessions", "Database sessions",
                 [], None,
                 "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \
