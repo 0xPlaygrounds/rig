@@ -21,31 +21,10 @@ fn test_dir(name: &str) -> std::path::PathBuf {
     scratch_dir(&format!("{name}-{}", std::process::id()))
 }
 
-fn slow_attaching(
-    root: &Path,
-) -> (
-    App,
-    std::sync::mpsc::Receiver<()>,
-    Entity,
-    Arc<std::sync::atomic::AtomicBool>,
-) {
-    let slow = Slow::default();
-    let released = slow.released.clone();
-    let (app, wakes, agent) = attaching(Some(Arc::new(slow)), root, "");
-    (app, wakes, agent, released)
-}
-
-fn steer(app: &mut App, agent: Entity, text: &str) -> Entity {
-    let message = app
-        .world_mut()
-        .spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)))
-        .id();
+fn steer(app: &mut App, agent: Entity, text: &str) {
+    let message = Incoming::new(text, DeliveryMode::Steer);
+    app.world_mut().spawn((message, ForAgent(agent)));
     app.update();
-    message
-}
-
-fn release(flag: &std::sync::atomic::AtomicBool) {
-    flag.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 fn warn_texts(app: &App) -> Vec<&str> {
@@ -55,15 +34,6 @@ fn warn_texts(app: &App) -> Vec<&str> {
         .iter()
         .filter(|notice| notice.level == NoticeLevel::Warn)
         .map(|notice| notice.text.as_str())
-        .collect()
-}
-
-fn recalled_texts(app: &App) -> Vec<&str> {
-    app.world()
-        .resource::<Collected<Recalled>>()
-        .0
-        .iter()
-        .map(|back| back.text.as_str())
         .collect()
 }
 
@@ -208,7 +178,6 @@ fn attaching(
         .insert_resource(ProjectRoot(root.to_path_buf()))
         .add_plugins((AgentPlugin, AttachPlugin, RemoteHostsPlugin));
     collect::<Notice>(&mut app);
-    collect::<Recalled>(&mut app);
     app.finish();
     app.update();
     let model = Model::from_stream_turns([reply("read"), reply("read")]);
@@ -263,139 +232,45 @@ fn an_agent_attaches_from_its_work_dir_and_is_warned_of_a_missing_path() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A file on another machine is not looked at: the message goes at once with
+/// a note about it to the model, which the user is told too, with the files
+/// here attached. A word that is no path is left as it is.
 #[test]
-fn in_another_workspace_a_message_waits_for_its_files() {
-    let served: Arc<dyn Workspace> = Arc::new(Served);
-    let (mut app, wakes, agent) = attaching(Some(served), Path::new("/served"), "");
-    let message = steer(&mut app, agent, "read @note.txt");
-    let held = app.world().get::<Holds>(message).is_some();
-    assert!(held, "the message waits for its files");
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("served text")
-    });
-    assert!(
-        said(app.world(), agent).contains("served text"),
-        "{}",
-        said(app.world(), agent)
-    );
-}
-
-/// `@HOST:PATH` attaches that host's file through its transport, even with
-/// a file at the same path here.
-#[cfg(unix)]
-#[test]
-fn a_host_reference_attaches_the_hosts_file() {
+fn a_file_on_another_machine_is_left_for_the_model_to_read() {
     let dir = test_dir("attach-host");
-    let home = dir.join("home");
-    std::fs::create_dir_all(&home).ok();
-    std::fs::write(home.join("note.txt"), "ON_THE_HOST").ok();
-    std::fs::create_dir_all(dir.join("bench:~")).ok();
-    std::fs::write(dir.join("bench:~").join("note.txt"), "WRONG_LOCAL_SHADOW").ok();
+    std::fs::write(dir.join("here.txt"), "ON_THIS_MACHINE").ok();
+    // A host that must not be asked: it would leave a file.
+    let asked = dir.join("asked");
     let settings = format!(
-        "[remote.hosts]\nbench = ['sh', '-c', 'cd \"$0\" && HOME=\"$0\" exec sh -c \"$1\"', '{}']\n",
-        home.display()
+        "[remote.hosts]\nbench = ['sh', '-c', 'touch \"$0\"', '{}']\n",
+        asked.display()
     );
-    let (mut app, wakes, agent) = attaching(None, &dir, &settings);
-    let text = "quote @bench:~/note.txt";
-    let world = app.world_mut();
-    world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("ON_THE_HOST")
-    });
-    let first = said(app.world(), agent);
-    assert!(
-        first.contains("ON_THE_HOST") && !first.contains("WRONG_LOCAL_SHADOW"),
-        "{first}"
-    );
-    // From a work directory on the host, `~` is the host's home, and the
-    // file goes by its place there.
-    std::fs::write(home.join("other.txt"), "OTHER_ON_THE_HOST").ok();
-    let world = app.world_mut();
-    world
-        .entity_mut(agent)
-        .insert(WorkDir("bench:~/app".into()));
-    let text = "quote @~/other.txt";
-    world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("OTHER_ON_THE_HOST")
-    });
+    let (mut app, _, agent) = attaching(None, &dir, &settings);
+    let text = "compare @here.txt @bench:~/pic.png @bench:~/pic.png";
+    steer(&mut app, agent, text);
     let said = said(app.world(), agent);
-    assert!(said.contains("bench:~/other.txt"), "{said}");
+    assert!(said.contains("ON_THIS_MACHINE"), "{said}");
+    let note = "bench:~/pic.png is not attached: it is on another machine; read it.";
+    assert_eq!(said.matches(note).count(), 1, "{said}");
+    let notices = &app.world().resource::<Collected<Notice>>().0;
+    let told: Vec<&str> = notices.iter().map(|it| it.text.as_str()).collect();
+    assert_eq!(told, [note]);
+    assert!(!asked.exists());
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Whether the file name of `path` holds `part`.
-fn named(path: &Path, part: &str) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.to_string_lossy().contains(part))
-}
-
-/// This machine's disk behind a slow transport: every path but a file
-/// named `…local…` is said to be on a host, and every look at one but a
-/// file named `…fast…` waits until `released` (at most 5 s).
-#[derive(Debug, Default)]
-struct Slow {
-    released: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Workspace for Slow {
-    fn host_for(&self, path: &Path) -> Option<&str> {
-        (!named(path, "local")).then_some("test://slow")
-    }
-
-    fn stat(&self, path: &Path) -> io::Result<Stat> {
-        let started = std::time::Instant::now();
-        let fast = named(path, "fast");
-        while !fast
-            && !self.released.load(std::sync::atomic::Ordering::Relaxed)
-            && started.elapsed() < std::time::Duration::from_secs(5)
-        {
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        rig_tools::workspace::Local.stat(path)
-    }
-
-    fn read(&self, path: &Path, limit: u64) -> io::Result<Contents> {
-        rig_tools::workspace::Local.read(path, limit)
-    }
-
-    fn write(&self, _: &Path, _: &[u8]) -> io::Result<()> {
-        Err(io::ErrorKind::Unsupported.into())
-    }
-
-    crate::tests::workspace_stubs!();
-}
-
-/// While a slow workspace reads a message's files the frame goes on, and
-/// stopping the turn puts the message back in the input instead of sending
-/// it.
+/// In a workspace on another machine no path is looked at, and a mention
+/// stays text.
 #[test]
-fn a_slow_read_holds_the_message_and_a_stop_recalls_it() {
-    let (mut app, _wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
-    let text = "read @notes.txt";
-    let started = std::time::Instant::now();
-    let message = steer(&mut app, agent, text);
-    let waited = started.elapsed();
+fn in_a_workspace_elsewhere_files_are_left_for_the_model_to_read() {
+    let served: Arc<dyn Workspace> = Arc::new(Served);
+    let (mut app, _, agent) = attaching(Some(served), Path::new("/served"), "");
+    steer(&mut app, agent, "ask @alice about @note.txt");
+    let said = said(app.world(), agent);
+    assert!(said.contains("note.txt is not attached"), "{said}");
     assert!(
-        app.world().get::<Holds>(message).is_some(),
-        "the message waits for its files"
-    );
-    assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
-    app.world_mut().trigger(StopTurn::new(agent));
-    app.update();
-    app.update();
-    // The read it left, once it ends, sends nothing.
-    release(&released);
-    let after = std::time::Instant::now();
-    while after.elapsed() < std::time::Duration::from_millis(300) {
-        app.update();
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert_eq!(recalled_texts(&app), [text]);
-    let conversation = app.world().get::<Conversation>(agent);
-    assert!(
-        conversation.is_none_or(|conversation| conversation.messages().is_empty()),
-        "{conversation:?}"
+        !said.contains("alice is not") && !said.contains("served text"),
+        "{said}"
     );
 }
 
@@ -616,222 +491,6 @@ fn a_resumed_session_draws_its_tool_rows_as_the_live_one_did() {
         assert!(ended, "{rows:#?}");
     }
     std::fs::remove_dir_all(&dir).ok();
-}
-
-/// A message sent while one before it still waits for its files waits
-/// too, so the model reads them in the order they were sent.
-#[test]
-fn a_message_does_not_pass_one_whose_files_are_read() {
-    let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
-    steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
-    let second = steer(&mut app, agent, "SECOND_MESSAGE");
-    assert!(
-        app.world().get::<Holds>(second).is_some(),
-        "the second message waits for the first"
-    );
-    release(&released);
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("SECOND_MESSAGE")
-    });
-    let said = said(app.world(), agent);
-    let at = |text: &str| said.find(text);
-    assert!(
-        at("FIRST_MESSAGE").is_some() && at("FIRST_MESSAGE") < at("SECOND_MESSAGE"),
-        "{said}"
-    );
-}
-
-/// Stopping the turn while a message waits for its files, and another
-/// behind it, puts both back in the input, in the order they were sent.
-#[test]
-fn a_stop_recalls_every_held_message_in_order() {
-    let (mut app, _wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
-    for text in ["FIRST_MESSAGE @notes.txt", "SECOND_MESSAGE"] {
-        steer(&mut app, agent, text);
-    }
-    app.world_mut().trigger(StopTurn::new(agent));
-    app.update();
-    release(&released);
-    assert_eq!(
-        recalled_texts(&app),
-        ["FIRST_MESSAGE @notes.txt\n\nSECOND_MESSAGE"]
-    );
-}
-
-/// A message that is not the user's own, such as a skill's, waiting behind
-/// one whose files are read, goes on when a stop puts the user's back in
-/// the input.
-#[test]
-fn a_skills_message_is_not_left_waiting_by_a_stop() {
-    let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
-    steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
-    let mut skill = Incoming::new("SKILL_BODY", DeliveryMode::Steer);
-    skill.author = Author::user().titled("skill");
-    let skill = app.world_mut().spawn((skill, ForAgent(agent))).id();
-    app.update();
-    app.world_mut().trigger(StopTurn::new(agent));
-    app.update();
-    release(&released);
-    assert!(app.world().get::<Holds>(skill).is_none());
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("SKILL_BODY")
-    });
-    assert!(said(app.world(), agent).contains("SKILL_BODY"));
-}
-
-/// A skill's message whose own files were read while it waited behind a
-/// user's message goes on once a stop puts the user's back in the input.
-#[test]
-fn a_read_skills_message_goes_on_after_a_stop() {
-    let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
-    steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
-    let mut skill = Incoming::new("SKILL_BODY @fast.txt", DeliveryMode::Steer);
-    skill.author = Author::user().titled("skill");
-    let skill = app.world_mut().spawn((skill, ForAgent(agent))).id();
-    // Its own files are read; it waits only for the first.
-    let read = |world: &World| {
-        let holds = world.try_query::<(&HoldOf, &super::ReadFiles)>();
-        holds.is_some_and(|mut holds| holds.iter(world).any(|(&HoldOf(on), _)| on == skill))
-    };
-    run_until(&mut app, &wakes, read);
-    assert!(app.world().get::<Holds>(skill).is_some(), "it waits");
-    app.world_mut().trigger(StopTurn::new(agent));
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("SKILL_BODY")
-    });
-    release(&released);
-    assert!(said(app.world(), agent).contains("SKILL_BODY"));
-}
-
-/// A message held behind one whose files are on a host has its own files
-/// on this machine attached at once, for the plugins after
-/// [`AttachSystems`], such as one that redacts secrets; only its delivery
-/// waits.
-#[test]
-fn a_held_messages_local_files_are_attached_at_once() {
-    let dir = test_dir("attach-local");
-    std::fs::write(dir.join("fast_local.txt"), "LOCAL_TEXT").ok();
-    let (mut app, wakes, agent, released) = slow_attaching(&dir);
-    steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
-    let second = steer(&mut app, agent, "SECOND_MESSAGE @fast_local.txt");
-    let held = app.world().get::<Holds>(second).is_some();
-    let attached = app.world().get::<Incoming>(second).is_some_and(|message| {
-        (message.parts.iter()).any(|part| matches!(part, MessagePart::Attachment(_)))
-    });
-    release(&released);
-    assert!(held && attached, "held {held}, attached {attached}");
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("SECOND_MESSAGE")
-    });
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-/// A message naming a file here and one on a host has the one here
-/// attached at once, for the plugins after [`AttachSystems`]; the one on
-/// the host follows when it is read.
-#[test]
-fn a_mixed_messages_local_file_is_attached_at_once() {
-    let dir = test_dir("attach-mixed");
-    std::fs::write(dir.join("fast_local.txt"), "LOCAL_TEXT").ok();
-    let (mut app, wakes, agent, released) = slow_attaching(&dir);
-    let message = steer(&mut app, agent, "MIXED @fast_local.txt @notes.txt");
-    let labels = |world: &World| -> Vec<String> {
-        let message = world.get::<Incoming>(message);
-        let parts = message.into_iter().flat_map(|message| &message.parts);
-        (parts.filter_map(|part| match part {
-            MessagePart::Attachment(attached) => Some(attached.label.clone()),
-            MessagePart::Text(_) => None,
-        }))
-        .collect()
-    };
-    let held = app.world().get::<Holds>(message).is_some();
-    let attached = labels(app.world());
-    release(&released);
-    assert!(held, "it waits for the host's file");
-    assert_eq!(attached, ["fast_local.txt"]);
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("MIXED")
-    });
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-/// A message waiting behind one the kernel drops while its files are
-/// read, such as one a plugin replaced, goes on.
-#[test]
-fn a_message_goes_on_when_the_one_before_is_dropped() {
-    let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
-    let first = steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
-    let second = steer(&mut app, agent, "SECOND_MESSAGE");
-    let held = app.world().get::<Holds>(second).is_some();
-    app.world_mut().despawn(first);
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("SECOND_MESSAGE")
-    });
-    release(&released);
-    assert!(held, "the second message waited for the first");
-    assert!(said(app.world(), agent).contains("SECOND_MESSAGE"));
-}
-
-/// A message's files come in the order it names them, a file on a host
-/// read later included: images carry no name to the model.
-#[test]
-fn a_mixed_messages_files_keep_the_order_it_names_them() {
-    let dir = test_dir("attach-order");
-    std::fs::write(dir.join("fast_local.txt"), "LOCAL_TEXT").ok();
-    std::fs::write(dir.join("fast_remote.txt"), "REMOTE_TEXT").ok();
-    let (mut app, wakes, agent) = attaching(Some(Arc::new(Slow::default())), &dir, "");
-    let text = "ORDER @fast_local.txt @fast_remote.txt";
-    app.world_mut()
-        .spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("REMOTE_TEXT")
-    });
-    let said = said(app.world(), agent);
-    let at = |text: &str| said.find(text);
-    assert!(
-        at("LOCAL_TEXT").is_some() && at("LOCAL_TEXT") < at("REMOTE_TEXT"),
-        "{said}"
-    );
-    std::fs::remove_dir_all(&dir).ok();
-}
-
-/// A file on a host under a directory that may not be searched there is
-/// reported with why, not as missing.
-#[cfg(unix)]
-#[test]
-fn a_host_path_that_cannot_be_read_says_why() {
-    use std::os::unix::fs::PermissionsExt;
-    let dir = test_dir("attach-host-locked");
-    let locked = dir.join("home").join("locked");
-    std::fs::create_dir_all(&locked).ok();
-    std::fs::write(locked.join("x.txt"), "SECRET").ok();
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).ok();
-    // Root reads it anyway: nothing to check there.
-    let readable = std::fs::metadata(locked.join("x.txt")).is_ok();
-    let settings = format!(
-        "[remote.hosts]\nbench = ['sh', '-c', 'cd \"$0\" && HOME=\"$0\" exec sh -c \"$1\"', '{}']\n",
-        dir.join("home").display()
-    );
-    let (mut app, wakes, agent) = attaching(None, &dir, &settings);
-    let text = "quote @bench:~/locked/x.txt";
-    app.world_mut()
-        .spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
-    run_until(&mut app, &wakes, |world| {
-        said(world, agent).contains("quote")
-    });
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).ok();
-    std::fs::remove_dir_all(&dir).ok();
-    if readable {
-        return;
-    }
-    let warned = warn_texts(&app);
-    assert!(
-        warned.len() == 1
-            && warned
-                .iter()
-                .all(|text| text.starts_with("could not read bench:~/locked/x.txt: ")),
-        "{warned:?}"
-    );
 }
 
 /// What counts as read is each agent's own: an agent replaces a file only

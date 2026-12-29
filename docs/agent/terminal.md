@@ -195,13 +195,12 @@ resumed.
 `@path` attaches the file: its text, or, for a PNG, JPEG, GIF or WebP file,
 the image when the model reads images.
 
-- It resolves as the tools resolve a path, so `@bench:~/notes.md` is the
-  host `bench`'s file ([Remote hosts](tools.md#remote-hosts)).
+- A file on another machine, such as `@bench:~/notes.md`
+  ([Remote hosts](tools.md#remote-hosts)), is not attached: the agent is
+  told to read it with its tools.
 - A reference that looks like a path (it has a `/` or an extension) with no
   file there, or one that cannot be read, is warned about with the reason.
   The model's message says the same, so the model knows it got no file.
-- A message waiting for files on another machine holds back those sent after
-  it. Esc meanwhile puts them all back in the input.
 
 Ctrl+V pastes the clipboard's image, a PNG, JPEG or WebP, as such a path,
 through `wl-paste`, `xclip` or `pngpaste`. It pastes the clipboard's text

@@ -14,21 +14,15 @@
 //! makes a path written `HOST:PATH` another machine's, for every tool, by
 //! the transports `[remote.hosts]` names ([`remote::RemoteSettings`]).
 
-use std::path::Path;
-
-use bevy_ecs::system::{In, IntoSystem};
-use bevy_tasks::{IoTaskPool, TaskPool};
 use rig_harness::prelude::{
-    Added, Admitted, AgentPass, App, AppPerCallExt, Attachment, Author, AuthorKind, Commands,
-    Component, Decider, Decision, Effect, Entity, EntityEvent, ForAgent, HoldOf, Incoming, Insert,
-    IntoScheduleConfigs, MessagePart, MessageWriter, Name, Notice, On, Outcome, PerCallShell,
-    Plugin, PrepareSystems, ProjectRoot, ProjectWorkspace, Query, Recalled, Remove, Res, Running,
-    Started, StopReached, SystemSet, ToolOptions, Wake, Without, WorkDir, blocking,
+    Added, Admitted, AgentPass, App, AppPerCallExt, Attachment, AuthorKind, Entity, ForAgent,
+    Incoming, IntoScheduleConfigs, MessagePart, MessageWriter, Notice, PerCallShell, Plugin,
+    PrepareSystems, ProjectRoot, ProjectWorkspace, Query, Res, Started, SystemSet, ToolOptions,
+    Without, WorkDir,
 };
 #[cfg(feature = "tui")]
 use rig_harness::prelude::{ResMut, Tool};
-use rig_harness::rig_core::tool::ToolExecutionError;
-use rig_tools::attach::{Attached, Reference, attachments};
+use rig_tools::attach::{Attached, attachments};
 use rig_tools::{Edit, Read, Shell, Write};
 #[cfg(feature = "tui")]
 use rig_tui::{LookLine, RenderBatch, RenderSystems, ToolRender, TranscriptRender};
@@ -130,18 +124,15 @@ fn add_look(app: &mut App, tool: &'static str, look: fn(&ToolRender) -> Vec<Look
 /// Paths resolve from the agent's [`WorkDir`], else the [`ProjectRoot`],
 /// in the app's [`ProjectWorkspace`], as the file tools resolve them; a
 /// path with no file there, or one that could not be looked at, is warned
-/// about. Files on another machine are read off the main thread while the
-/// message waits ([`HoldOf`]); stopping the agent's turn meanwhile puts the
-/// message back in the input. It runs in [`AttachSystems`].
+/// about. A file on another machine is not attached: the user is told, and
+/// the model to read it with a tool. It runs in [`AttachSystems`].
 #[derive(Default)]
 pub struct AttachPlugin;
 
 /// Where [`AttachPlugin`] reads the files a user's message names into its
 /// attachments, in [`PrepareSystems::Compose`]: a plugin that rewrites the
 /// text goes before, in `Input`; one that reads or edits the attachments
-/// goes `.after(AttachSystems)`. Files on another machine are read off the
-/// main thread under a hold on the message, so they come later than this
-/// set.
+/// goes `.after(AttachSystems)`.
 #[derive(SystemSet, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct AttachSystems;
 
@@ -150,208 +141,25 @@ impl Plugin for AttachPlugin {
         app.init_resource::<ProjectRoot>()
             .init_resource::<ProjectWorkspace>()
             .configure_sets(AgentPass, AttachSystems.in_set(PrepareSystems::Compose))
-            .add_systems(AgentPass, attach.in_set(AttachSystems))
-            .add_observer((|_: On<Insert<ReadFiles>>| None).pipe(release))
-            .add_observer((|removed: On<Remove<Reading>>| Some(removed.entity)).pipe(release))
-            .add_observer(stop_reading);
-    }
-}
-
-/// The hold ([`HoldOf`]) on a user's message to this agent while the
-/// files it names, or those of a message sent before it, are read.
-#[derive(Component)]
-struct Reading(Entity);
-
-/// The labels of the files a message names, in the order it names them, on
-/// the hold of one whose files on another machine come after those on this
-/// one.
-#[derive(Component)]
-struct Order(Vec<String>);
-
-/// The files a message names, read off the main thread, on the hold that
-/// keeps the message ([`HoldOf`]) until they are attached; taken then.
-#[derive(Component)]
-struct ReadFiles(Option<Result<Attached, ToolExecutionError>>);
-
-impl From<Result<Attached, ToolExecutionError>> for ReadFiles {
-    fn from(read: Result<Attached, ToolExecutionError>) -> Self {
-        Self(Some(read))
+            .add_systems(AgentPass, attach.in_set(AttachSystems));
     }
 }
 
 /// Reads the files each user's message names into its attachments as it
-/// comes in: those on this machine inline, at once, those on another off
-/// the main thread under a hold on the message ([`Workspace::host_for`]).
-/// While a message to an agent is held, a later one is held behind it, so
-/// it does not pass it. A
-/// message a restart put back in the inbox ([`Started`]) has them already.
-///
-/// [`Workspace::host_for`]: rig_tools::workspace::Workspace::host_for
+/// comes in. A message a restart put back in the inbox ([`Started`]) has them
+/// already.
 fn attach(
-    mut typed: Query<
-        (Entity, &Effect, &mut Incoming, &ForAgent),
-        (Added<Admitted>, Without<Started>),
-    >,
-    reading: Query<&Reading>,
+    mut typed: Query<(&mut Incoming, &ForAgent), (Added<Admitted>, Without<Started>)>,
     dirs: Query<&WorkDir>,
     (workspace, root): (Res<ProjectWorkspace>, Res<ProjectRoot>),
-    wake: Res<Wake>,
     mut notices: MessageWriter<Notice>,
-    mut commands: Commands,
 ) {
-    let mut waiting: Vec<Entity> = reading.iter().map(|&Reading(agent)| agent).collect();
-    let mut typed: Vec<_> = (typed.iter_mut())
-        .filter(|(_, _, typed, _)| typed.author.kind == AuthorKind::User)
-        .filter(|(_, _, typed, _)| typed.command().is_none())
-        .collect();
-    typed.sort_unstable_by_key(|(_, effect, ..)| effect.id());
-    for (message, _, mut typed, &ForAgent(agent)) in typed {
-        let hold = (Name::new("attachments"), Reading(agent), HoldOf(message));
-        let base = dirs.get(agent).map_or(&root.0, |dir| &dir.0).clone();
-        let workspace = workspace.0.clone();
-        let text = typed.text();
-        let (mut here, mut there) = (Vec::new(), Vec::new());
-        for reference in Reference::parse(text) {
-            let path = workspace.join(&base, Path::new(&*reference.path));
-            let written = text.get(reference.span).unwrap_or_default();
-            match workspace.host_for(&path) {
-                Some(_) => there.push(written),
-                None => here.push(written),
-            }
-        }
-        let there = there.join(" ");
-        // Attached now, for the plugins after this set, even when the
-        // message waits.
-        if !here.is_empty() {
-            let attached = attachments(&here.join(" "), &base, &*workspace);
+    for (mut typed, &ForAgent(agent)) in &mut typed {
+        if typed.author.kind == AuthorKind::User && typed.command().is_none() {
+            let base = dirs.get(agent).map_or(&root.0, |dir| &dir.0);
+            let attached = attachments(typed.text(), base, &*workspace.0);
             add_attached(&mut typed, agent, attached, &mut notices);
         }
-        if !there.is_empty() {
-            let order = (Reference::parse(typed.text()))
-                .map(|reference| reference.label(&base, &*workspace))
-                .collect();
-            let read = blocking(move || Ok(attachments(&there, &base, &*workspace)));
-            let pool = IoTaskPool::get_or_init(TaskPool::default);
-            let running = Running::spawn_into::<ReadFiles, _>(pool, &wake, read);
-            commands.spawn((hold, running, Order(order)));
-            waiting.push(agent);
-            continue;
-        }
-        if waiting.contains(&agent) {
-            commands.spawn((hold, ReadFiles::from(Ok(Attached::default()))));
-        }
-    }
-}
-
-/// Attaches what was read to each held message, with a notice about each
-/// file that could not be and a warning about each that is not there, and
-/// releases it, in the order the messages to an agent were sent: one waits
-/// until those before it are read. Skip the hold being removed, if any.
-fn release(
-    In(gone): In<Option<Entity>>,
-    mut holds: Query<(
-        Entity,
-        &Reading,
-        &HoldOf,
-        Option<&mut ReadFiles>,
-        Option<&Order>,
-    )>,
-    mut messages: Query<(&Effect, &mut Incoming, &mut Decision)>,
-    mut notices: MessageWriter<Notice>,
-    mut commands: Commands,
-) {
-    let mut holds: Vec<_> = (holds.iter_mut())
-        .filter(|(hold, ..)| Some(*hold) != gone)
-        .map(|(hold, &Reading(agent), &HoldOf(message), read, order)| {
-            let sent = messages.get(message).ok().map(|(effect, ..)| effect.id());
-            (agent, sent, hold, message, read, order)
-        })
-        .collect();
-    holds.sort_unstable_by_key(|&(agent, sent, ..)| (agent, sent));
-    let mut blocked = None;
-    for (agent, _, hold, message, read, order) in holds {
-        if blocked == Some(agent) {
-            continue;
-        }
-        let Some(mut read) = read else {
-            blocked = Some(agent);
-            continue;
-        };
-        // Taken: this hold is released already.
-        let Some(read) = read.0.take() else {
-            continue;
-        };
-        // A message a stop recalled has no use for its files.
-        if let Ok((_, mut typed, decision)) = messages.get_mut(message)
-            && !decision.is_decided()
-        {
-            match read {
-                Ok(attached) => add_attached(&mut typed, agent, attached, &mut notices),
-                Err(failure) => {
-                    notices.write(Notice::warn(agent, format!("No files attached: {failure}")));
-                }
-            }
-            if let Some(Order(order)) = order {
-                in_order(&mut typed.parts, order);
-            }
-        }
-        commands.entity(hold).try_despawn();
-    }
-}
-
-/// Stops reading the files of the user's messages to an agent a stop
-/// reached, which go back to the input instead of to the model, in the
-/// order they were sent, as a stopped turn's do; what waited behind them
-/// goes on ([`release`]).
-fn stop_reading(
-    stop: On<StopReached>,
-    holds: Query<(Entity, &Reading, &HoldOf)>,
-    mut messages: Query<(&Effect, &mut Incoming, &mut Decision)>,
-    mut recalled: MessageWriter<Recalled>,
-    mut commands: Commands,
-) {
-    let stopped = stop.event_target();
-    let mut back = Vec::new();
-    for (hold, &Reading(agent), &HoldOf(message)) in &holds {
-        let Ok((effect, typed, mut decision)) = messages.get_mut(message) else {
-            continue;
-        };
-        if agent != stopped || typed.author != Author::user() {
-            continue;
-        }
-        if decision.decide(Decider::plugin("attach"), Outcome::custom("recalled")) {
-            back.push((effect.id(), typed.text().trim().to_owned()));
-        }
-        commands.entity(hold).try_despawn();
-    }
-    back.sort_unstable();
-    let texts: Vec<&str> = back.iter().map(|(_, text)| text.as_str()).collect();
-    if !texts.is_empty() {
-        recalled.write(Recalled {
-            agent: stopped,
-            text: texts.join("\n\n"),
-            why: None,
-        });
-    }
-}
-
-/// Puts the attachments of `parts` that `order` names in its order, in the
-/// places they take, leaving the others where they are.
-fn in_order(parts: &mut [MessagePart], order: &[String]) {
-    let mut slots = Vec::new();
-    let mut ranked = Vec::new();
-    for part in parts {
-        if let MessagePart::Attachment(file) = part
-            && let Some(rank) = order.iter().position(|label| *label == file.label)
-        {
-            let file = std::mem::replace(part, MessagePart::Text(String::new()));
-            ranked.push((rank, file));
-            slots.push(part);
-        }
-    }
-    ranked.sort_by_key(|(rank, _)| *rank);
-    for (slot, (_, file)) in slots.into_iter().zip(ranked) {
-        *slot = file;
     }
 }
 

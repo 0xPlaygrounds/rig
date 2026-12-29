@@ -216,8 +216,7 @@ impl Attached {
 
 /// The files `text` names ([`Reference::parse`]), each once, resolved from
 /// `base` in `workspace` as a file tool resolves a path
-/// (`Workspace::resolve`: `bench:~/x` is on the host `bench`
-/// of a [`Hosts`](crate::remote::Hosts), `~/x` in the workspace's home)
+/// (`Workspace::resolve`: `~/x` is in the workspace's home)
 /// and read from it. Every reference that names a file there is attached,
 /// whatever its shape (`@notes.md`, `@src/lib.rs`, `@Makefile`, `@.env`);
 /// one with no file there, or whose path could not be looked at, is
@@ -225,8 +224,9 @@ impl Attached {
 /// otherwise stays text, such as `@alice`, `@alice.smith` or a pasted
 /// C# string, `@"hello world"`.
 ///
-/// Reads `workspace`, which may route a path to another machine: call it
-/// off any thread that must not wait.
+/// A path on another machine ([`Workspace::host_for`]) is not looked at,
+/// so nothing waits for the network: one that looks like a path is noted as
+/// not attached, for the model to read with a tool.
 pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attached {
     let mut attached = Attached::default();
     let mut seen: Vec<PathBuf> = Vec::new();
@@ -234,6 +234,13 @@ pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attach
         let named = &*reference.path;
         let label = reference.label(base, workspace);
         let path = workspace.resolve(Some(base), named);
+        if workspace.host_for(&path).is_some() {
+            if is_path_reference(named) {
+                let note = format!("{label} is not attached: it is on another machine; read it.");
+                attached.not_attached(false, &label, note);
+            }
+            continue;
+        }
         let read = match workspace.stat(&path) {
             Ok(Stat::File { .. }) => {
                 if seen.contains(&path) {
