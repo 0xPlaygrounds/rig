@@ -32,7 +32,7 @@ use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_reflect::prelude::*;
 use rig_core::completion::Message;
-use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt};
+use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt, MessageId};
 use rig_core::effect::{EffectKind, HandlerKey};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::UserContent;
@@ -291,7 +291,7 @@ pub struct DeliveredIn(pub Entity);
 /// conversation. Inserted with [`DeliveredIn`], or alone for a message that went with no turn.
 /// Not reflected: rig-core's types are not `Reflect`.
 #[derive(Component, Clone, Copy, Debug)]
-pub struct DeliveredAs(pub rig_core::conversation::MessageId);
+pub struct DeliveredAs(pub MessageId);
 
 /// On an agent whose failed turn took the user's unanswered messages out
 /// of its conversation: their texts, in order, which go back to the views
@@ -323,13 +323,35 @@ const INBOX_MARK: &str = "rig.inbox";
 #[derive(Component, Clone, Copy, Debug)]
 pub(crate) struct InboxMark(AsideId);
 
+/// The aside that keeps `message`, after the entry `after`.
+fn copy_of(message: &Incoming, after: Option<MessageId>) -> Aside {
+    let value = serde_json::to_value(message).unwrap_or_default();
+    Aside::new(INBOX_MARK, Author::rig(), value).after(after)
+}
+
 /// Marks `message` kept in the inbox of the agent whose `conversation` it
 /// is, after the last entry.
 fn mark(conversation: &mut Conversation, message: &Incoming) -> InboxMark {
     let after = conversation.entries().next_back().map(|entry| entry.id);
-    let value = serde_json::to_value(message).unwrap_or_default();
-    let aside = Aside::new(INBOX_MARK, Author::rig(), value).after(after);
-    InboxMark(conversation.add_aside(aside))
+    InboxMark(conversation.add_aside(copy_of(message, after)))
+}
+
+/// Keeps a message in the inbox as it is at the end of the frame, such as
+/// one a plugin edits in Prepare after a restart brought it back.
+pub(crate) fn keep_edits(
+    edited: Query<(&Incoming, &ForAgent, &InboxMark), (Changed<Incoming>, Without<Outcome>)>,
+    mut agents: Query<&mut Conversation>,
+) {
+    for (message, &ForAgent(agent), &InboxMark(id)) in &edited {
+        if let Ok(mut conversation) = agents.get_mut(agent)
+            && let Some(old) = conversation.aside(id)
+        {
+            let copy = copy_of(message, old.after);
+            if *old != copy {
+                conversation.replace_aside(id, copy);
+            }
+        }
+    }
 }
 
 /// The messages kept in the inbox of `conversation`, with their marks.
