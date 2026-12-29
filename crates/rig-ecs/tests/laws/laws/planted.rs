@@ -10,7 +10,7 @@ use rig_core::message::{AssistantContent, CallId, Message, ToolCall, ToolFunctio
 use super::LAWS;
 use crate::case::Mode;
 use crate::plugins::prompt_of;
-use crate::timeline::{Ends, Fact, Id, Kind, Planned, Timeline};
+use crate::timeline::{Closed, Ends, Fact, Id, Kind, Planned, Timeline};
 
 const ONE: Id = Id(1, 1);
 const TWO: Id = Id(1, 2);
@@ -186,5 +186,72 @@ fn an_edit_is_lost_to_a_crash_alone() {
     for (name, run) in &broken {
         let verdict = judge(run);
         assert!(matches!(verdict, Some(Err(_))), "{name}: {verdict:?}");
+    }
+}
+
+/// `main` was promised the result of a background call, no message about it
+/// is in its conversation, and the one that brought it met `facts`.
+fn promised(facts: &[Fact]) -> Timeline {
+    let mut log = Conversation::new();
+    let id = CallId::from_wire("c1");
+    if let Ok(name) = ToolName::new("run") {
+        let function = ToolFunction::parse(name.clone(), "{}");
+        log.push(Message::user("go"));
+        let call = AssistantContent::ToolCall(ToolCall::new(id.clone(), function));
+        log.push(Message::from(call));
+        let receipt = format!("{} It is `effect:4`.", super::RECEIPT);
+        log.push(Message::tool_result(id, name, receipt));
+    }
+    let brings = spawned(
+        ONE,
+        Kind::Message,
+        "Background call `effect:4` (`run`) finished:",
+    );
+    Timeline {
+        facts: [&[brings], facts].concat(),
+        agents: vec![("main".to_owned(), log)],
+        ..Timeline::default()
+    }
+}
+
+/// Only an exit that comes between the answer someone gave in the agent's
+/// place and its settling excuses that the agent never hears of its call.
+#[test]
+fn a_promised_result_is_lost_only_to_who_took_it_over() {
+    let judge = |facts: &[Fact]| {
+        let law = LAWS.iter().find(|it| it.name.starts_with("a receipt is"));
+        law.map(|law| (law.judge)(&promised(facts)))
+    };
+    let exit = Fact::Gone { exit: true };
+    let decided = |won| Fact::Decided {
+        id: ONE,
+        by: "p0".to_owned(),
+        won,
+        says: "d1;".to_owned(),
+    };
+    let admitted = Fact::Admitted {
+        id: ONE,
+        turn: None,
+    };
+    let broke = Fact::Broke(Closed::Prepare);
+    for taken in [
+        vec![decided(true), exit.clone()],
+        vec![Fact::Pass, admitted.clone(), broke.clone(), exit.clone()],
+    ] {
+        let verdict = judge(&taken);
+        assert!(matches!(verdict, Some(Ok(_))), "{taken:?}: {verdict:?}");
+    }
+    for lost in [
+        vec![],
+        vec![exit.clone()],
+        vec![decided(true)],
+        vec![decided(false), exit.clone()],
+        vec![exit.clone(), decided(true)],
+        vec![decided(true), settled("delivered"), exit.clone()],
+        vec![Fact::Pass, admitted.clone(), exit.clone()],
+        vec![admitted, Fact::Pass, broke, exit],
+    ] {
+        let verdict = judge(&lost);
+        assert!(matches!(verdict, Some(Err(_))), "{lost:?}: {verdict:?}");
     }
 }
