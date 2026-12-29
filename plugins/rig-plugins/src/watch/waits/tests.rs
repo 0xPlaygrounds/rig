@@ -124,3 +124,26 @@ fn a_call_that_cannot_be_taken_changes_nothing() {
     let ended = waits.with(vec![], &lines(&["deploy"]), 9);
     assert_eq!(ended, Ok(Waits::default()));
 }
+
+/// What is saved says since when a check fails, so a restart keeps it.
+#[test]
+fn a_failing_wait_keeps_since_when() {
+    let deploy = asked(&["live"], &["building"]);
+    let mut waits = Waits::default()
+        .with(vec![deploy.clone()], &[], 0)
+        .unwrap_or_default();
+    let Ok(wait) = Wait::parse(deploy) else {
+        return;
+    };
+    let mut since = |answer: Result<&str, &str>, at| {
+        let answer = answer
+            .map_err(str::to_owned)
+            .and_then(|said| Said::parse(said).ok_or_else(String::new));
+        waits.answer(&wait, &answer, at);
+        waits.failing(&wait)
+    };
+    assert_eq!(since(Ok("building"), 45), None);
+    assert_eq!(since(Err("HTTP 401"), 90), Some(90));
+    assert_eq!(since(Err("HTTP 502"), 135), Some(90));
+    assert_eq!(since(Ok("building"), 180), None);
+}

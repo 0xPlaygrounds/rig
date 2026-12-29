@@ -205,7 +205,7 @@ fn update_rows(
     }
 }
 
-/// Draws the rows on a running call's band.
+/// Draws the rows on a panel's surface, apart from a running call's band.
 fn draw(mut panels: Query<(&Rows, &mut PanelCanvas)>, theme: Res<Theme>) {
     for (Rows(rows), mut canvas) in &mut panels {
         let width = usize::from(canvas.area().width);
@@ -217,7 +217,7 @@ fn draw(mut panels: Query<(&Rows, &mut PanelCanvas)>, theme: Res<Theme>) {
         if let Some(more) = rows.len().checked_sub(MAX_ROWS).filter(|more| *more > 0) {
             lines.push(Line::from(format!(" {more} more in the background")));
         }
-        canvas.render(Paragraph::new(lines).style(Style::new().bg(theme.call_running)));
+        canvas.render(Paragraph::new(lines).style(Style::new().bg(theme.panel_surface)));
     }
 }
 

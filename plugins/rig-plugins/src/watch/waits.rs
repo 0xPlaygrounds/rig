@@ -158,6 +158,16 @@ impl Waits {
         self.0.iter().map(|held| (&held.wait, held.since))
     }
 
+    /// Since when every check of `wait` has failed, in seconds since the
+    /// epoch; `None` while they work.
+    pub(super) fn failing(&self, wait: &Wait) -> Option<u64> {
+        let held = self.0.iter().find(|held| held.wait == *wait)?;
+        match held.standing {
+            Standing::Failing { since, .. } => Some(since),
+            _ => None,
+        }
+    }
+
     /// These waits without those labelled `end`, and with those `asked` for
     /// at the time `at`. A wait takes the place of one with its label.
     pub(super) fn with(&self, asked: Vec<Asked>, end: &[String], at: u64) -> Result<Self, Refused> {

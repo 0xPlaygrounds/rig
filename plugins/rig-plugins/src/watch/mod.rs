@@ -104,6 +104,11 @@ fn epoch(at: SystemTime) -> u64 {
     at.duration_since(UNIX_EPOCH).map_or(0, |at| at.as_secs())
 }
 
+/// The moment `at` seconds after the epoch.
+fn moment(at: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(at)
+}
+
 /// How long after an answer a wait that has lasted `waited` seconds is asked
 /// again: a tenth of that, so a short one is noticed soon and a long one
 /// costs little.
@@ -222,7 +227,7 @@ fn keep_live(
                 WakeAt(SystemTime::now()),
                 Waited {
                     label: wait.label().to_owned(),
-                    since: UNIX_EPOCH + Duration::from_secs(since),
+                    since: moment(since),
                     heard: Heard::Nothing,
                 },
             ));
@@ -276,11 +281,6 @@ fn answered(
     };
     let now = SystemTime::now();
     let answer = read(outcome, published);
-    waited.heard = match (&answer, &waited.heard) {
-        (Ok(said), _) => Heard::Said(now, said.row()),
-        (Err(why), Heard::Failing(since, _)) => Heard::Failing(*since, why.clone()),
-        (Err(why), _) => Heard::Failing(now, why.clone()),
-    };
     let since = now.duration_since(waited.since).unwrap_or_default();
     commands
         .entity(entity)
@@ -288,6 +288,10 @@ fn answered(
     // Only a change of how it stands is saved, not every answer.
     let mut next = waits.clone();
     let news = next.answer(wait, &answer, epoch(now));
+    waited.heard = match &answer {
+        Ok(said) => Heard::Said(now, said.row()),
+        Err(why) => Heard::Failing(next.failing(wait).map_or(now, moment), why.clone()),
+    };
     waits.set_if_neq(next);
     if let Some(news) = news {
         tell(&mut commands, agent, &news, DeliveryMode::Queue);
