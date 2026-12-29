@@ -59,7 +59,7 @@ use web_time::SystemTime;
 
 use super::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome};
 use super::effects::Effects;
-use super::inbox::{Unsent, kept};
+use super::inbox::kept;
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
@@ -367,7 +367,7 @@ pub(crate) struct RestoredAgents(Vec<(usize, Entity)>);
 /// the kernel stops the turn unless a plugin opted in with [`CarryOn`], and
 /// takes this off a turn that goes on. A message is accepted already
 /// ([`Started`]): it goes with the agent's next model call, not a restored
-/// one, or, to an idle agent, is [`Unsent`].
+/// one, or, to an idle agent, is settled as what a turn ended without sending.
 #[derive(Component, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Component, Default)]
 pub struct Restored;
@@ -708,7 +708,6 @@ fn carry_on_restored(
         return;
     };
     let pending = conversation.pending_calls();
-    let idle = pending.is_empty() && !conversation.awaits_model();
     let owed = reconcile_marks(&mut conversation, &pending);
     if !pending.is_empty() {
         let reply = effects.next_id();
@@ -735,11 +734,7 @@ fn carry_on_restored(
     }
     let at = SystemTime::now();
     for (mark, message) in kept(agent, &conversation) {
-        let mut message =
-            commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));
-        if idle {
-            message.insert(Unsent { ended: None });
-        }
+        commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));
     }
 }
 

@@ -79,8 +79,8 @@ use super::tools::{
     compute_footprints, refuse_calls,
 };
 use super::turn::{
-    Adapted, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall, back_off,
-    build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
+    Adapted, Exiting, ModelRequest, NO_MODEL, ReplyCall, SentTo, StreamDelta, WaitingCall,
+    back_off, build_requests, carry_on_called, commit_replies, commit_turn_calls, end_turns, feed,
     judge_failures, keeps_settled, model_pool, reply_calls_if, reply_order, report_detached,
     route_calls, stop_calls, stream_partials, stream_reply, wait_in_order, write_unstreamed,
 };
@@ -231,7 +231,7 @@ pub enum GateSystems {
     After,
     /// The kernel's own answers once every plugin had its say, such as an
     /// [`Interrupted`] call's, an unstarted tool call skipped when the user
-    /// steers, or an [`Unsent`](super::inbox::Unsent) message's. A default
+    /// steers, or that of a message a turn ended without sending. A default
     /// plugin's fallback goes between
     /// (`.after(GateSystems::After).before(GateSystems::Fallback)`), so it
     /// sees what every plugin decided or held and the kernel has not
@@ -508,7 +508,8 @@ impl Published {
 /// entity can be a hold; despawn it, or remove this, to release it. Holds
 /// add up: releasing one never releases another's, and every release wakes
 /// the loop. A hold's `Name` says why it holds, such as `waiting for lease
-/// on src/a.rs`, and the fronts show it.
+/// on src/a.rs`, and the fronts show it. Once an agent accepted a message, a
+/// hold on it keeps it neither from the model nor from being handed back.
 #[derive(Component, Reflect, Debug)]
 #[component(on_remove = moved::<HoldOf>)]
 #[reflect(Component)]
@@ -942,7 +943,11 @@ pub(crate) fn build(app: &mut App) {
                     .before(Stage::Gate)
                     .run_if(moved_since_quiet),
                 stop_restored.after(Stage::Gate).before(GateSystems::After),
-                (answer_interrupted, settle_unsent)
+                (
+                    answer_interrupted,
+                    // An exit leaves the inboxes to the restart.
+                    settle_unsent.run_if(not(resource_exists::<Exiting>)),
+                )
                     .chain()
                     .in_set(GateSystems::Fallback),
                 apply_decisions.in_set(Enter(Stage::Start)),

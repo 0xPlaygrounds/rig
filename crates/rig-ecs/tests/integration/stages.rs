@@ -2795,10 +2795,6 @@ fn a_steering_message_taken_back_as_the_next_call_is_built_is_never_sent() {
     );
 }
 
-/// Whether [`keep_on_stop`] keeps what a stopped turn did not send.
-#[derive(Resource, Default)]
-struct KeepUnsent(bool);
-
 /// The text each [`Recalled`] handed back.
 #[derive(Resource, Default)]
 struct RecalledTexts(Vec<String>);
@@ -2822,73 +2818,37 @@ fn collect_recalled(app: &mut App) {
     );
 }
 
-/// Keeps the messages a turn the user stopped did not send, when
-/// [`KeepUnsent`] says so.
-fn keep_on_stop(
-    unsent: Query<(Entity, &Unsent), Added<Unsent>>,
-    keep: Res<KeepUnsent>,
-    mut commands: Commands,
-) {
-    for (message, unsent) in &unsent {
-        if keep.0
-            && matches!(&unsent.ended, Some(TurnOutcome::Stopped(stop)) if *stop.cause() == StopCause::User)
-        {
-            commands.entity(message).remove::<Unsent>();
-        }
-    }
-}
-
-/// What a stopped turn did not send is handed back to the user, unless a
-/// plugin keeps it in Gate, the pass the turn ended in: then it goes with
-/// the next turn's first call.
+/// What a stopped turn did not send is handed back to the user, though
+/// something holds it.
 #[test]
-fn a_message_a_stopped_turn_did_not_send_is_handed_back_unless_a_plugin_keeps_it() {
+fn a_message_a_stopped_turn_did_not_send_is_handed_back() {
     let mut app = app();
     collect_recalled(&mut app);
     app.init_resource::<Reviewing>()
-        .init_resource::<KeepUnsent>()
-        .add_systems(
-            AgentPass,
-            (
-                hold_results.in_set(Stage::Review),
-                keep_on_stop.in_set(Stage::Gate),
-            ),
-        );
-    let turns = [
-        reply(&[("look", "1")]),
-        reply(&[("look", "2")]),
-        answer("done"),
-    ];
-    let model = Model::from_stream_turns(turns);
+        .add_systems(AgentPass, hold_results.in_set(Stage::Review));
+    let model = Model::from_stream_turns([reply(&[("look", "1")]), answer("done")]);
     let agent = agent_on(&mut app, &model);
-    let stop_with = |app: &mut App, text: &str| {
-        let held = |world: &mut World| !world.resource::<Reviewing>().0.is_empty();
-        assert!(run_until(app, held));
-        let message = (Incoming::new(text, DeliveryMode::Steer), ForAgent(agent));
-        let message = app.world_mut().spawn(message).id();
-        assert!(run_until(app, |world| world
-            .get::<Started>(message)
-            .is_some()));
-        app.world_mut().trigger(StopTurn::new(agent));
-        app.world_mut().resource_mut::<Reviewing>().0.clear();
-        app.update();
-        message
-    };
-    stop_with(&mut app, "first steer");
-    assert_eq!(app.world().resource::<RecalledTexts>().0, ["first steer"]);
-    app.world_mut().resource_mut::<KeepUnsent>().0 = true;
-    steer(&mut app, agent, "again");
-    let kept = stop_with(&mut app, "second steer");
-    tick(&mut app, 3);
-    assert!(has::<Started>(&app, kept) && !has::<Outcome>(&app, kept));
-    assert_eq!(app.world().resource::<RecalledTexts>().0, ["first steer"]);
+    let held = |world: &mut World| !world.resource::<Reviewing>().0.is_empty();
+    assert!(run_until(&mut app, held));
+    let message = (
+        Incoming::new("use tabs", DeliveryMode::Steer),
+        ForAgent(agent),
+    );
+    let message = app.world_mut().spawn(message).id();
+    assert!(run_until(&mut app, |world| world
+        .get::<Started>(message)
+        .is_some()));
+    app.world_mut().spawn(HoldOf(message));
+    app.world_mut().trigger(StopTurn::new(agent));
+    app.update();
+    assert_eq!(app.world().resource::<RecalledTexts>().0, ["use tabs"]);
     steer(&mut app, agent, "and now?");
     let done =
-        |world: &mut World| model.request_count() == 3 && world.get::<ActiveTurn>(agent).is_none();
+        |world: &mut World| model.request_count() == 2 && world.get::<ActiveTurn>(agent).is_none();
     assert!(run_until(&mut app, done), "{:?}", notices(&app));
     let last = model.requests().last().map(serde_json::to_string);
     assert!(
-        matches!(&last, Some(Ok(sent)) if sent.contains("second steer") && !sent.contains("first steer")),
+        matches!(&last, Some(Ok(sent)) if !sent.contains("use tabs")),
         "{last:?}"
     );
 }
