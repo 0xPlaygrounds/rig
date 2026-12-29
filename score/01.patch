@@ -1,0 +1,34 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -369,7 +369,7 @@
+ /// agent it is for by then, and one decided no more.
+ pub(crate) fn keep_edits(
+     edited: Query<
+-        (Entity, &Incoming, &ForAgent, &InboxMark, &Decision),
++        (Entity, &Incoming, &ForAgent, &InboxMark, &Decision, Has<Restored>),
+         (
+             Or<(Changed<Incoming>, Changed<ForAgent>, Changed<Decision>)>,
+             Without<Outcome>,
+@@ -379,7 +379,7 @@
+     mut agents: Query<(&AgentId, &mut Conversation)>,
+     mut commands: Commands,
+ ) {
+-    for (entity, message, &ForAgent(agent), &InboxMark { agent: had, id }, decision) in &edited {
++    for (entity, message, &ForAgent(agent), &InboxMark { agent: had, id }, decision, restored) in &edited {
+         let mut gone = decision.is_decided();
+         if !gone
+             && had != agent
+@@ -396,7 +396,12 @@
+         } else if let Ok((owner, mut conversation)) = agents.get_mut(had)
+             && let Some(old) = conversation.aside(id)
+         {
+-            let copy = copy_of(INBOX_MARK, owner, message, old.after);
++            let mut copy = copy_of(INBOX_MARK, owner, message, old.after);
++            if restored && let Some(previous) = old.read::<Incoming>(INBOX_MARK) {
++                let mut stale = message.clone();
++                *stale.text_mut() = previous.text().to_owned();
++                copy = copy_of(INBOX_MARK, owner, &stale, old.after);
++            }
+             if *old != copy {
+                 conversation.replace_aside(id, copy);
+             }

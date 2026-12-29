@@ -1,0 +1,10 @@
+--- a/plugins/rig-basics/src/subagents/lifecycle.rs
++++ b/plugins/rig-basics/src/subagents/lifecycle.rs
+@@ -581,6 +581,7 @@
+     // A wait can depend on an older message even after a newer report
+     // settled the whole prefix. Recheck the recipient on every takeover.
+     if let Some(end) = end
++        && !taken
+         && !delivered_steer
+         && !agents.awaited_by.is_empty()
+         && let Some(sender) = agents.agents.iter_inner().find(|a| a.id.0 == *from)

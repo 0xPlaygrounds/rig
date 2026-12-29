@@ -1,0 +1,15 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -397,7 +397,11 @@
+             && let Some(old) = conversation.aside(id)
+         {
+             let copy = copy_of(INBOX_MARK, owner, message, old.after);
+-            if *old != copy {
++            let mut prior = message.clone();
++            if let Some(previous) = old.read::<Incoming>(INBOX_MARK) {
++                prior.mode = previous.mode;
++            }
++            if *old != copy && old.value != serde_json::to_value(prior).unwrap_or_default() {
+                 conversation.replace_aside(id, copy);
+             }
+         }

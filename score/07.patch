@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -436,7 +436,7 @@
+ /// Takes its mark off a message in the inbox once it is answered or another
+ /// takes its place.
+ pub(crate) fn unmark(
+-    answered: On<Insert<(Outcome, SupersededBy)>>,
++    answered: On<Insert<Outcome>>,
+     marked: Query<&InboxMark>,
+     mut agents: Query<&mut Conversation>,
+ ) {

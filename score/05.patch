@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/restore.rs
++++ b/crates/rig-ecs/src/restore.rs
+@@ -741,7 +741,7 @@
+         match mark {
+             None if users => texts.push(message.joined_text()),
+             None => {
+-                commands.spawn((message, ForAgent(agent), Restored));
++                commands.spawn((message, ForAgent(agent), Started { at }, Restored));
+             }
+             Some(mark) => {
+                 commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));

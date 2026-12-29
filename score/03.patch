@@ -1,0 +1,17 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -385,7 +385,13 @@
+             && had != agent
+             && let Ok((owner, mut conversation)) = agents.get_mut(agent)
+         {
+-            let id = keep(INBOX_MARK, owner, &mut conversation, message);
++            let id = if let Some(slot) = conversation.aside(id).filter(|slot| slot.kind == INBOX_MARK) {
++                let replacement = copy_of(INBOX_MARK, owner, message, slot.after);
++                conversation.replace_aside(id, replacement);
++                id
++            } else {
++                keep(INBOX_MARK, owner, &mut conversation, message)
++            };
+             commands.entity(entity).try_insert(InboxMark { agent, id });
+             gone = true;
+         }

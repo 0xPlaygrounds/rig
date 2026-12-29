@@ -1,0 +1,29 @@
+--- a/plugins/rig-basics/src/coding_tools.rs
++++ b/plugins/rig-basics/src/coding_tools.rs
+@@ -18,7 +18,7 @@
+     Added, Admitted, AgentPass, App, AppPerCallExt, Attachment, AuthorKind, Entity, ForAgent,
+     Incoming, IntoScheduleConfigs, MessagePart, MessageWriter, Notice, PerCallShell, Plugin,
+     PrepareSystems, ProjectRoot, ProjectWorkspace, Query, Res, Restored, SystemSet, ToolOptions,
+-    Without, WorkDir,
++    WorkDir,
+ };
+ #[cfg(feature = "tui")]
+ use rig_harness::prelude::{ResMut, Tool};
+@@ -149,12 +149,15 @@
+ /// comes in. A message a restart brought back ([`Restored`]) goes as it was
+ /// saved.
+ fn attach(
+-    mut typed: Query<(&mut Incoming, &ForAgent), (Added<Admitted>, Without<Restored>)>,
++    mut typed: Query<(&mut Incoming, &ForAgent, Option<&Restored>), Added<Admitted>>,
+     dirs: Query<&WorkDir>,
+     (workspace, root): (Res<ProjectWorkspace>, Res<ProjectRoot>),
+     mut notices: MessageWriter<Notice>,
+ ) {
+-    for (mut typed, &ForAgent(agent)) in &mut typed {
++    for (mut typed, &ForAgent(agent), restored) in &mut typed {
++        if restored.is_some() && typed.author.title.is_none() {
++            continue;
++        }
+         if typed.author.kind == AuthorKind::User && typed.command().is_none() {
+             let base = dirs.get(agent).map_or(&root.0, |dir| &dir.0);
+             let attached = attachments(typed.text(), base, &*workspace.0);

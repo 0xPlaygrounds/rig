@@ -1,0 +1,16 @@
+--- a/crates/rig-ecs/tests/laws/laws.rs
++++ b/crates/rig-ecs/tests/laws/laws.rs
+@@ -680,13 +680,11 @@
+ 
+ fn receipts_are_answered(run: &Timeline) -> Result<usize, String> {
+     let crashed = run.has(|fact| matches!(fact, Fact::Gone { exit: false }));
+-    let refused = refused(run);
+     // The messages answered in the agent's place, by a plugin or by a failed
+     // Prepare, that the app exited on before they settled.
+     let left = run.facts.iter().enumerate().filter_map(|(at, fact)| {
+         let message = match fact {
+             Fact::Decided { id, won: true, .. } => *id,
+-            Fact::Admitted { id, .. } if refused.contains(id) => *id,
+             _ => return None,
+         };
+         let mut later = run.facts.iter().skip(at);

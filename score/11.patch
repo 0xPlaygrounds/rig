@@ -1,0 +1,10 @@
+--- a/crates/rig-ecs/tests/laws/laws.rs
++++ b/crates/rig-ecs/tests/laws/laws.rs
+@@ -685,7 +685,6 @@
+     // Prepare, that the app exited on before they settled.
+     let left = run.facts.iter().enumerate().filter_map(|(at, fact)| {
+         let message = match fact {
+-            Fact::Decided { id, won: true, .. } => *id,
+             Fact::Admitted { id, .. } if refused.contains(id) => *id,
+             _ => return None,
+         };

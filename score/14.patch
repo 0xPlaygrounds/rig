@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/stage.rs
++++ b/crates/rig-ecs/src/stage.rs
+@@ -1621,7 +1621,7 @@
+ struct Due {
+     _effect: With<Effect>,
+     _settled: Without<Settled>,
+-    _answered_or_superseded: Or<((With<Outcome>, Unheld), With<SupersededBy>)>,
++    _answered_or_superseded: Or<((With<Outcome>, Without<Holds>), With<SupersededBy>)>,
+ }
+ 
+ /// Settles the answered effects nothing holds, and the superseded ones, in
