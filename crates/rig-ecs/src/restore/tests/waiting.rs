@@ -646,10 +646,11 @@ fn a_message_held_for_a_retired_agent_does_not_come_back() {
 }
 
 /// N: a plugin that keeps what a restart hands back does not let through a
-/// message no gate had judged. A gate is asked about it first.
+/// message no gate had judged, held once more or not: it goes back all the
+/// same.
 #[test]
-fn a_held_draft_a_plugin_keeps_is_judged_before_it_is_sent() {
-    for refused in [true, false] {
+fn a_held_draft_goes_back_also_when_a_plugin_keeps_it() {
+    for held in [false, true] {
         let store = MemoryStore::default();
         let mut app = start(&store, &answers(0), &[Rule::Hold("draft-N")]);
         let agent = need!(first_agent(&mut app));
@@ -659,21 +660,37 @@ fn a_held_draft_a_plugin_keeps_is_judged_before_it_is_sent() {
         drop(app);
 
         let model = answers(1);
-        let rules = [Rule::Refuse("draft-N")];
-        let rules = if refused { &rules[..] } else { &[] };
-        let mut app = start_with(&store, &model, rules, |app| {
+        let mut app = start_with(&store, &model, &[], |app| {
             app.add_systems(AgentPass, keep_unsent.in_set(Stage::Gate));
+            if held {
+                let hold = |back: Query<Entity, Added<Unsent>>, mut commands: Commands| {
+                    for message in &back {
+                        commands.spawn(HoldOf(message));
+                    }
+                };
+                app.add_systems(AgentPass, hold.in_set(Stage::Gate));
+            }
         });
         let agent = need!(first_agent(&mut app));
         settle(&mut app);
-        assert_eq!(offered(&app, "draft-N").len(), 1, "refused: {refused}");
-        assert_eq!(model.request_count(), 0, "a restart asks no model");
+        let back = |held: bool| {
+            if held {
+                vec![]
+            } else {
+                vec!["draft-N".to_owned()]
+            }
+        };
+        assert_eq!(recalled(&app), back(held));
         send(&mut app, agent, ("next-N", steer), Author::user());
         answered(&mut app, &model, 1);
-        let times = usize::from(!refused);
-        assert_eq!(entries(&app, agent, "draft-N"), times, "refused: {refused}");
-        assert_eq!(sent(&model, 0).matches("draft-N").count(), times);
-        assert!(recalled(&app).is_empty());
+        if held {
+            release(&mut app);
+        }
+        settle(&mut app);
+        assert_eq!(recalled(&app), back(false), "held: {held}");
+        assert_eq!(entries(&app, agent, "draft-N"), 0, "held: {held}");
+        assert!(!sent(&model, 0).contains("draft-N"), "held: {held}");
+        assert_eq!(model.request_count(), 1);
         drop(app);
         assert_quiet(&store, "draft-N");
     }

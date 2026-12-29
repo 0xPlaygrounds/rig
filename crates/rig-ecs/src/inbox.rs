@@ -324,10 +324,11 @@ pub(crate) struct Unanswered(pub(crate) Vec<String>);
 /// ([`GateSystems::Fallback`](super::stage::GateSystems::Fallback)), the
 /// kernel hands the user's back to the views as one [`Recalled`] and puts
 /// the others in the conversation for the next turn. Not on exit: the
-/// inbox stays saved for the restart. One no gate had let through before the
-/// restart is judged first when a plugin keeps it, as new work.
+/// inbox stays saved for the restart. The user's own that
+/// no gate had let through before a restart goes back also when this is
+/// removed.
 #[derive(Component, Clone, Debug)]
-#[component(on_insert = moved::<Unsent>, on_remove = moved::<Unsent>)]
+#[component(on_insert = moved::<Unsent>)]
 pub struct Unsent {
     /// How the turn ended; `None` after a restart.
     pub ended: Option<TurnOutcome>,
@@ -433,20 +434,6 @@ pub(crate) fn save_inbox(
 /// place.
 pub(crate) fn unmark(done: On<Insert<(Outcome, SupersededBy)>>, mut commands: Commands) {
     commands.entity(done.entity).try_remove::<InboxMark>();
-}
-
-/// Admits again a message that a restart handed back before its agent accepted
-/// it and that a plugin keeps: every gate sees it in the next pass.
-pub(crate) fn judge_kept(
-    kept: On<Remove<Unsent>>,
-    messages: Query<&InboxMark, Without<Outcome>>,
-    mut commands: Commands,
-) {
-    if messages.get(kept.entity).is_ok_and(|mark| !mark.accepted) {
-        commands
-            .entity(kept.entity)
-            .try_remove::<(Started, Admitted)>();
-    }
 }
 
 /// Spawns a [`Deliver`]'s message for its agent.
@@ -750,10 +737,10 @@ pub(crate) fn settle_unsent(
             &Incoming,
             &ForAgent,
             &Decision,
-            Option<&InboxMark>,
+            (Has<Unsent>, Option<&InboxMark>),
         ),
         (
-            With<Unsent>,
+            With<Started>,
             Without<Outcome>,
             Without<Holds>,
             Without<SupersededBy>,
@@ -773,14 +760,15 @@ pub(crate) fn settle_unsent(
         let texts = texts.iter().map(|text| text.trim().to_owned());
         typed.entry(agent).or_default().extend(texts);
     }
-    for (entity, _, message, &ForAgent(agent), decision, mark) in unsent {
+    for (entity, _, message, &ForAgent(agent), decision, (unsent, mark)) in unsent {
+        // Not accepted before a restart: no plugin can keep it.
+        let draft = mark.is_some_and(|mark| !mark.accepted);
         let Ok((mut conversation, connection, busy)) = agents.get_mut(agent) else {
             continue;
         };
-        if decision.is_decided() {
+        if decision.is_decided() || !(unsent || draft) {
             continue;
         }
-        let draft = mark.is_some_and(|mark| !mark.accepted);
         if busy && !draft {
             commands.entity(entity).try_remove::<Unsent>();
         } else if draft || message.author == Author::user() {
