@@ -170,9 +170,11 @@ fn interleaved_calls_are_held_apart() {
     let mut gate = StreamGate::new(add_policy());
     let shown = through(&mut gate, &items([events]));
     assert_eq!(shown.len(), 3);
-    assert!(shown.iter().all(|(item, _)| {
-        matches!(item, Item::Event(event) if event.part().index() == 1)
-    }));
+    assert!(
+        shown
+            .iter()
+            .all(|(item, _)| { matches!(item, Item::Event(event) if event.part().index() == 1) })
+    );
     let repaired = tool_call("held", "add");
     let expected = items([call(0, &repaired)]);
     assert_eq!(released(gate, &[repaired, add]), named(expected, "add"));
