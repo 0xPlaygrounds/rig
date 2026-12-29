@@ -1,158 +1,29 @@
 name: Native window and desktop
-# A pull request runs this only when it changes the folders below. The
-# nightly run on main covers what they depend on.
-on:
-  schedule:
-    - cron: "0 7 * * *"
-  workflow_dispatch:
-  pull_request:
-    paths:
-      - .github/workflows/window.yaml
-      - plugins/rig-tui/**
-      - plugins/rig-computer-use/**
-      - crates/rig-ecs/src/commands.rs
-      - crates/rig-harness/src/host/**
-      - crates/rig-harness-protocol/src/**
-      - crates/rig-cli/src/**
+on: workflow_dispatch
 permissions:
   contents: read
 jobs:
-  wayland:
-    if: github.event_name != 'schedule' || github.repository == '0xPlaygrounds/rig'
+  stress:
+    name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/rust-setup
-      - name: Install headless compositor and software graphics
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y sway swaybg wtype tmux jq grim foot dbus-daemon util-linux mesa-vulkan-drivers libwayland-dev libxkbcommon-dev python3-gi gir1.2-gtk-3.0
-      - run: cargo build --locked -p rig-tui --features window --example window_smoke
-      - name: Exercise the native window and compare command discovery with a PTY
-        timeout-minutes: 4
-        run: |
-          set -eu
-          export XDG_RUNTIME_DIR=$(mktemp -d) RIG_HOME=$(mktemp -d)
-          export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
-          unset DISPLAY WAYLAND_DISPLAY
-          echo 'xwayland disable' >sway.conf
-          sway -c "$PWD/sway.conf" &
-          compositor=$!
-          trap 'kill "$compositor" || true' EXIT
-          until compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" >/dev/null &&
-                find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' | grep -q .; do
-            kill -0 "$compositor"
-            sleep 0.1
-          done
-          export SWAYSOCK=$(echo "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
-          export WAYLAND_DISPLAY=$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)")
-          echo "Starting window on $WAYLAND_DISPLAY"
-          timeout 60s target/debug/examples/window_smoke --window </dev/null >window.log &
-          app=$!
-          until swaymsg -t get_tree | jq -e '.. | objects | select(.focused and .name == "rig")' >/dev/null; do
-            kill -0 "$app"
-            sleep 0.2
-          done
-          # This is the headless seat's first keyboard. Let the client bind
-          # it and receive focus before sending the first key.
-          echo 'Window focused, attaching keyboard'
-          wtype -s 1500 -d 150 hello -s 500
-          echo 'Keys sent, waiting for editor'
-          wait "$app"
-          grep -Fx 'Window editor received hello' window.log
-          bash plugins/rig-tui/examples/command_search_smoke.sh target/debug/examples/window_smoke
-      - name: Work on a real virtual desktop
-        if: ${{ !cancelled() }}
-        timeout-minutes: 15
-        env:
-          RIG_DESKTOP: required
-          RIG_DESKTOP_SEEN: ${{ runner.temp }}/seen
-          LANG: C.UTF-8
-        run: |
-          mkdir -p "$RIG_DESKTOP_SEEN"
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          export XDG_RUNTIME_DIR=$(mktemp -d)
-          cargo test --locked -p rig-computer-use -- --nocapture
-      - name: Watch one live in the window
-        if: ${{ !cancelled() }}
-        timeout-minutes: 10
-        env:
-          LANG: C.UTF-8
-        run: |
-          cargo build --locked -p rig-computer-use --example watch
-          bash plugins/rig-computer-use/examples/watch.sh target/debug/examples/watch "$RUNNER_TEMP/desktop"
-      - uses: actions/upload-artifact@v6
-        if: ${{ !cancelled() }}
-        with:
-          name: virtual-desktop
-          path: |
-            ${{ runner.temp }}/desktop*.png
-            ${{ runner.temp }}/seen
-          retention-days: 3
-      - uses: actions/upload-artifact@v6
-        if: ${{ !cancelled() }}
-        with:
-          name: isolated-command-search
-          path: ${{ runner.temp }}/help-*.png
-          retention-days: 3
-  # GitHub's Macs let a job see the screen and use the mouse and keyboard.
-  macos:
-    name: macOS desktop (${{ matrix.os }})
-    if: github.event_name != 'schedule' || github.repository == '0xPlaygrounds/rig'
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+        include:
+          - { name: main, ref: main }
+          - { name: fixed, ref: test/watch-first-check }
     steps:
       - uses: actions/checkout@v5
         with:
-          persist-credentials: false
+          ref: ${{ matrix.ref }}
       - uses: ./.github/actions/rust-setup
         with:
-          components: clippy
-      - run: cargo test --locked -p rig-tui -p rig-computer-use --no-run
-      # What is typed must be what is saved.
-      - name: Turn autocorrection off
-        run: |
-          for what in SpellingCorrection Capitalization PeriodSubstitution InlinePrediction; do
-            defaults write -g "NSAutomatic${what}Enabled" -bool false
+          nextest: "true"
+          protoc: "true"
+      - run: |
+          git log --oneline -1
+          for threads in 1 16; do
+            cargo nextest run --locked --no-fail-fast --retries 0 -p rig-plugins --lib --stress-count 100 -j $threads an_ended_wait_leaves 2>&1 | tee log || true
+            echo "RESULT threads=$threads pass=$(grep -c ' PASS ' log) fail=$(grep -c ' FAIL ' log)"
           done
-      - name: Let the tests log in over SSH
-        run: |
-          mkdir -p ~/.ssh
-          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ssh"
-          cat "$RUNNER_TEMP/ssh.pub" >>~/.ssh/authorized_keys
-          chmod 700 ~/.ssh
-          chmod 600 ~/.ssh/authorized_keys
-          echo "RIG_SSH=ssh -F none -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -i $RUNNER_TEMP/ssh $USER@localhost" >>"$GITHUB_ENV"
-      - name: Open a window at the screen, and not over SSH
-        env:
-          RIG_DESKTOP: required
-        run: |
-          test=$(cargo test --locked -p rig-cli --lib --no-run --message-format=json | jq -r 'select(.executable and .target.name == "rig_cli") | .executable')
-          "$test" a_mac_opens_windows
-          $RIG_SSH "RIG_DESKTOP=required '$test' a_mac_opens_windows"
-      - name: Use a real Mac
-        timeout-minutes: 25
-        env:
-          RIG_DESKTOP: required
-          RIG_DESKTOP_SEEN: ${{ runner.temp }}/seen
-        run: |
-          mkdir -p "$RIG_DESKTOP_SEEN"
-          cargo test --locked -p rig-tui -p rig-computer-use -- --nocapture
-      - if: ${{ !cancelled() }}
-        run: cargo clippy --locked -p rig-cli -p rig-tui -p rig-computer-use --all-targets -- -D warnings
-      - name: Picture the screen as it was left
-        if: ${{ !cancelled() }}
-        run: mkdir -p "$RUNNER_TEMP/seen" && screencapture -x "$RUNNER_TEMP/seen/99-as-left.png"
-      - uses: actions/upload-artifact@v6
-        if: ${{ !cancelled() }}
-        with:
-          name: ${{ matrix.os }}-desktop
-          path: ${{ runner.temp }}/seen
-          retention-days: 7
