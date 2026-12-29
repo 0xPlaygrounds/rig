@@ -378,3 +378,39 @@ fn wire_reclaims_only_stale_sockets_and_drops_only_its_own() -> Result<(), Strin
     std::fs::remove_file(&a).map_err(|e| e.to_string())?;
     std::fs::remove_dir(dir).map_err(|e| e.to_string())
 }
+
+#[test]
+fn microphone_frames_join_without_a_seam_and_without_what_their_rate_cannot_hold()
+-> Result<(), String> {
+    let heard = |hz: f32| {
+        let shared = Arc::new(std::sync::Mutex::new(audio::Shared::default()));
+        let mut io = Io {
+            microphone: Some(Device::pretend(48_000, &shared)),
+            clip: None,
+            low_pass: None,
+            speaker: None,
+            wire: None,
+            echo: None,
+        };
+        let turn = |i: u16| f32::from(i) * std::f32::consts::TAU * hz / 48_000.0;
+        let mut heard = Vec::new();
+        for frame in 0..5_u16 {
+            if let Ok(mut shared) = shared.lock() {
+                let samples = (0..1920).map(|i| (turn(frame * 1920 + i).sin() * 8000.0) as i16);
+                shared.samples.extend(samples);
+            }
+            heard.extend(io.frame(16_000, 640)?);
+        }
+        Ok::<_, String>(heard.split_off(640))
+    };
+    let step = |heard: &[i16]| {
+        let steps = heard.windows(2).map(|pair| pair[0].abs_diff(pair[1]));
+        steps.max().unwrap_or_default()
+    };
+    // The steepest step of 500 Hz at 16 kHz is 8000 * TAU * 500 / 16000.
+    let speech = heard(500.0)?;
+    assert!((1500..1600).contains(&step(&speech)), "{}", step(&speech));
+    let whistle = heard(11_000.0)?;
+    assert!(whistle.iter().all(|sample| sample.abs() < 10));
+    Ok(())
+}
