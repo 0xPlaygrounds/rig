@@ -618,6 +618,8 @@ pub(crate) struct Inboxes<'w, 's> {
             &'static Effect,
             &'static Incoming,
             &'static Decision,
+            Has<Unsent>,
+            Option<&'static InboxMark>,
         ),
         (With<Started>, Without<Outcome>, Without<Settled>),
     >,
@@ -639,12 +641,13 @@ pub(crate) struct Inboxes<'w, 's> {
 impl Inboxes<'_, '_> {
     fn pending(&self, agent: Entity) -> impl Iterator<Item = (Entity, &Effect, &Incoming)> {
         let work = self.work.relationship_sources::<AgentWork>(agent);
-        self.accepted
-            .iter_many(work)
-            .flatten()
-            .filter_map(|(entity, effect, message, decision)| {
-                (!decision.is_decided()).then_some((entity, effect, message))
-            })
+        self.accepted.iter_many(work).flatten().filter_map(
+            |(entity, effect, message, decision, unsent, mark)| {
+                // It goes back to the input, once nothing holds it.
+                let draft = unsent && mark.is_some_and(|mark| !mark.accepted);
+                (!draft && !decision.is_decided()).then_some((entity, effect, message))
+            },
+        )
     }
 
     /// What `agent` accepted and was not given yet, oldest first.
