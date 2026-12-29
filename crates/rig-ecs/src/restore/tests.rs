@@ -2187,6 +2187,33 @@ fn a_message_sent_as_the_exit_stops_a_turn_is_kept_for_the_restart() {
     let _ = assert_recalled(&store, &model, &["the report"]);
 }
 
+/// What is on its way at an exit, held or not, comes back in the order it was
+/// sent.
+#[test]
+fn messages_on_their_way_at_an_exit_come_back_in_order() {
+    let send = |on: On<Add<Settled>>,
+                turns: Query<&ForAgent, With<TurnOutcome>>,
+                mut commands: Commands| {
+        if let Ok(&ForAgent(agent)) = turns.get(on.entity) {
+            for (text, held) in [("one", false), ("two", true), ("three", false)] {
+                let message = Incoming::new(text, DeliveryMode::Steer);
+                let message = commands.spawn((message, ForAgent(agent))).id();
+                if held {
+                    commands.spawn(HoldOf(message));
+                }
+            }
+        }
+    };
+    let store = held_at_exit_with(|app| {
+        app.add_observer(send);
+    });
+    drop(assert_recalled(
+        &store,
+        &empty_model(),
+        &["one\n\ntwo\n\nthree"],
+    ));
+}
+
 /// A plugin's label on a message.
 #[derive(
     Component, Reflect, Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize,

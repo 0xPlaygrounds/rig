@@ -19,8 +19,8 @@
 //! Of what a turn ends without sending, the kernel hands what the user
 //! typed back to the views as [`Recalled`] and keeps what agents and
 //! plugins sent for the next turn, unless a plugin takes it over in Gate.
-//! A hold on a message keeps its agent from accepting it, and nothing
-//! after that. The inbox is saved with the conversation and restored after
+//! A hold on a message keeps its agent from accepting it, and those sent
+//! to it later, and does nothing after that. The inbox is saved with the conversation and restored after
 //! a restart. [`Recalled`] and [`DeliveredIn`] have the full rules.
 
 use std::collections::{HashMap, HashSet};
@@ -458,9 +458,21 @@ pub(crate) fn keep_recipient(
 /// Gate system failed this pass, in [`Stage::Start`]: gives an idle agent the
 /// message at once and starts a turn with it, with every message accepted with
 /// it, unless it is an `Inform` message, which is kept for the next turn; and
-/// keeps it, [`Started`], for a busy agent.
+/// keeps it, [`Started`], for a busy agent. One waits while a message sent to
+/// its agent before it is held, where the gates still see it.
 pub(crate) fn accept(
     ready: Query<(Entity, &Effect, &Incoming, Option<&ForAgent>), ReadyToStart>,
+    held: Query<
+        (&Effect, &ForAgent, &Decision),
+        (
+            With<Incoming>,
+            With<Holds>,
+            Without<Started>,
+            Without<Outcome>,
+            Without<Settled>,
+            Without<SupersededBy>,
+        ),
+    >,
     mut agents: Query<(&mut Conversation, Option<&Connection>, Has<ActiveTurn>), With<Agent>>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -482,6 +494,11 @@ pub(crate) fn accept(
             commands
                 .entity(entity)
                 .try_insert_if_new(Outcome::custom("empty"));
+            continue;
+        }
+        if held.iter().any(|(earlier, of, decision)| {
+            of.0 == agent && earlier.id() < effect.id() && !decision.is_decided()
+        }) {
             continue;
         }
         if busy {
@@ -640,17 +657,20 @@ impl Inboxes<'_, '_> {
 
 /// Keeps each message still on its way to an agent at exit, such as a
 /// report a stopped turn sent, in that agent's inbox for the restart, as a
-/// busy agent keeps one it accepted.
+/// busy agent keeps one it accepted, in the order they were sent.
 pub(crate) fn keep_on_the_way(
     messages: Query<
-        (Entity, &Incoming, &ForAgent),
+        (Entity, &Effect, &Incoming, &ForAgent),
         (Without<Started>, Without<Outcome>, Without<SupersededBy>),
     >,
     mut agents: Query<&mut Conversation>,
     mut commands: Commands,
 ) {
     let at = SystemTime::now();
-    for (entity, message, &ForAgent(agent)) in &messages {
+    let messages = messages
+        .iter()
+        .sort_by_key::<&Effect, _>(|effect| effect.id());
+    for (entity, _, message, &ForAgent(agent)) in messages {
         if let Ok(mut conversation) = agents.get_mut(agent) {
             let mark = mark(agent, &mut conversation, message);
             commands.entity(entity).try_insert((Started { at }, mark));

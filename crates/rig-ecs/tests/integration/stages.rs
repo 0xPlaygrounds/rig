@@ -2853,6 +2853,64 @@ fn a_message_a_stopped_turn_did_not_send_is_handed_back() {
     );
 }
 
+/// A held message keeps back those sent to its agent after it, which the
+/// gates still see, until it is let go, dropped, replaced or sent to another
+/// agent.
+#[test]
+fn a_held_message_keeps_back_the_later_ones_to_its_agent() {
+    for way in ["let go", "dropped", "replaced", "redirected"] {
+        let mut app = app();
+        let gate = |mut mail: Query<(&Incoming, &mut Decision), ReadyToStart>| {
+            for (message, mut decision) in &mut mail {
+                if message.text() == "taken" {
+                    decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
+                }
+            }
+        };
+        app.add_systems(AgentPass, gate.in_set(Stage::Gate));
+        let world = app.world_mut();
+        let [agent, other] = [(), ()].map(|()| spawn_root(world, ()).id());
+        let [first, second, taken, elsewhere] = [
+            ("first", agent),
+            ("second", agent),
+            ("taken", agent),
+            ("elsewhere", other),
+        ]
+        .map(|(text, agent)| {
+            let message = Incoming::new(text, DeliveryMode::Inform);
+            world.spawn((message, ForAgent(agent))).id()
+        });
+        let hold = world.spawn(HoldOf(first)).id();
+        tick(&mut app, 2);
+        assert!(!has::<Started>(&app, first) && !has::<Started>(&app, second));
+        assert_eq!(conversation(&app, agent), [], "{way}");
+        assert_eq!(conversation(&app, other), [Message::user("elsewhere")]);
+        assert!(app.world().get_entity(taken).is_err(), "a gate took it");
+        assert!(app.world().get_entity(elsewhere).is_err());
+        let world = app.world_mut();
+        match way {
+            "let go" => world.despawn(hold),
+            "dropped" => world.despawn(first),
+            "replaced" => {
+                let next = Incoming::new("instead", DeliveryMode::Inform);
+                let next = world.spawn((next, ForAgent(other))).id();
+                world.entity_mut(first).insert(SupersededBy(next));
+                true
+            }
+            _ => {
+                world.entity_mut(first).insert(ForAgent(other));
+                true
+            }
+        };
+        app.update();
+        let left = match way {
+            "let go" => vec![Message::user("first"), Message::user("second")],
+            _ => vec![Message::user("second")],
+        };
+        assert_eq!(conversation(&app, agent), left, "{way}");
+    }
+}
+
 /// A reply cut off at the length limit before it answered.
 fn cut_off() -> Vec<MockStreamEvent> {
     vec![

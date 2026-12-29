@@ -625,8 +625,9 @@ fn a_message_does_not_pass_one_whose_files_are_read() {
     let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
     steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
     let second = steer(&mut app, agent, "SECOND_MESSAGE");
+    app.update();
     assert!(
-        app.world().get::<Holds>(second).is_some(),
+        app.world().get::<Started>(second).is_none(),
         "the second message waits for the first"
     );
     release(&released);
@@ -667,12 +668,11 @@ fn a_skills_message_is_not_left_waiting_by_a_stop() {
     steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
     let mut skill = Incoming::new("SKILL_BODY", DeliveryMode::Steer);
     skill.author = Author::user().titled("skill");
-    let skill = app.world_mut().spawn((skill, ForAgent(agent))).id();
+    app.world_mut().spawn((skill, ForAgent(agent)));
     app.update();
     app.world_mut().trigger(StopTurn::new(agent));
     app.update();
     release(&released);
-    assert!(app.world().get::<Holds>(skill).is_none());
     run_until(&mut app, &wakes, |world| {
         said(world, agent).contains("SKILL_BODY")
     });
@@ -688,13 +688,12 @@ fn a_read_skills_message_goes_on_after_a_stop() {
     let mut skill = Incoming::new("SKILL_BODY @fast.txt", DeliveryMode::Steer);
     skill.author = Author::user().titled("skill");
     let skill = app.world_mut().spawn((skill, ForAgent(agent))).id();
+    app.update();
     // Its own files are read; it waits only for the first.
-    let read = |world: &World| {
-        let holds = world.try_query::<(&HoldOf, &super::ReadFiles)>();
-        holds.is_some_and(|mut holds| holds.iter(world).any(|(&HoldOf(on), _)| on == skill))
-    };
+    let read = |world: &World| world.get::<Holds>(skill).is_none();
     run_until(&mut app, &wakes, read);
-    assert!(app.world().get::<Holds>(skill).is_some(), "it waits");
+    app.update();
+    assert!(app.world().get::<Started>(skill).is_none(), "it waits");
     app.world_mut().trigger(StopTurn::new(agent));
     run_until(&mut app, &wakes, |world| {
         said(world, agent).contains("SKILL_BODY")
@@ -703,23 +702,23 @@ fn a_read_skills_message_goes_on_after_a_stop() {
     assert!(said(app.world(), agent).contains("SKILL_BODY"));
 }
 
-/// A message held behind one whose files are on a host has its own files
+/// A message waiting behind one whose files are on a host has its own files
 /// on this machine attached at once, for the plugins after
 /// [`AttachSystems`], such as one that redacts secrets; only its delivery
 /// waits.
 #[test]
-fn a_held_messages_local_files_are_attached_at_once() {
+fn a_waiting_messages_local_files_are_attached_at_once() {
     let dir = test_dir("attach-local");
     std::fs::write(dir.join("fast_local.txt"), "LOCAL_TEXT").ok();
     let (mut app, wakes, agent, released) = slow_attaching(&dir);
     steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
     let second = steer(&mut app, agent, "SECOND_MESSAGE @fast_local.txt");
-    let held = app.world().get::<Holds>(second).is_some();
+    let waits = app.world().get::<Started>(second).is_none();
     let attached = app.world().get::<Incoming>(second).is_some_and(|message| {
         (message.parts.iter()).any(|part| matches!(part, MessagePart::Attachment(_)))
     });
     release(&released);
-    assert!(held && attached, "held {held}, attached {attached}");
+    assert!(waits && attached, "waits {waits}, attached {attached}");
     run_until(&mut app, &wakes, |world| {
         said(world, agent).contains("SECOND_MESSAGE")
     });
@@ -762,13 +761,13 @@ fn a_message_goes_on_when_the_one_before_is_dropped() {
     let (mut app, wakes, agent, released) = slow_attaching(Path::new("/nowhere"));
     let first = steer(&mut app, agent, "FIRST_MESSAGE @notes.txt");
     let second = steer(&mut app, agent, "SECOND_MESSAGE");
-    let held = app.world().get::<Holds>(second).is_some();
+    let waited = app.world().get::<Started>(second).is_none();
     app.world_mut().despawn(first);
     run_until(&mut app, &wakes, |world| {
         said(world, agent).contains("SECOND_MESSAGE")
     });
     release(&released);
-    assert!(held, "the second message waited for the first");
+    assert!(waited, "the second message waited for the first");
     assert!(said(app.world(), agent).contains("SECOND_MESSAGE"));
 }
 

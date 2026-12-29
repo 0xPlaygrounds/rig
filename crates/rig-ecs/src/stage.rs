@@ -508,8 +508,9 @@ impl Published {
 /// entity can be a hold; despawn it, or remove this, to release it. Holds
 /// add up: releasing one never releases another's, and every release wakes
 /// the loop. A hold's `Name` says why it holds, such as `waiting for lease
-/// on src/a.rs`, and the fronts show it. Once an agent accepted a message, a
-/// hold on it keeps it neither from the model nor from being handed back.
+/// on src/a.rs`, and the fronts show it. A held message keeps back those
+/// sent to its agent after it, too. Once an agent accepted a message, a hold
+/// on it keeps it neither from the model nor from being handed back.
 #[derive(Component, Reflect, Debug)]
 #[component(on_remove = moved::<HoldOf>)]
 #[reflect(Component)]
@@ -823,6 +824,7 @@ pub(crate) fn build(app: &mut App) {
     app.init_resource::<Passes>()
         .add_message::<EffectRecorded>()
         .add_message::<StreamDelta>()
+        .add_observer(redirected)
         .edit_schedule(BetweenStages, super::single_threaded)
         .edit_schedule(AgentPass, |pass| {
             super::single_threaded(pass);
@@ -1174,6 +1176,18 @@ fn closed(passes: &mut Passes, failure: Failure, what: &str) -> Option<Notice> {
 pub(crate) fn moved<C: Component>(mut world: DeferredWorld, context: HookContext) {
     if let Some(mut passes) = world.get_resource_mut::<Passes>() {
         passes.moved::<C>(context.entity);
+    }
+}
+
+/// Counts the redirect of a message no agent accepted: held, it may have
+/// kept back those sent after it.
+fn redirected(
+    changed: On<Discard<ForAgent>>,
+    waiting: Query<(), (With<Incoming>, Without<Started>, Without<Outcome>)>,
+    mut passes: ResMut<Passes>,
+) {
+    if waiting.contains(changed.entity) {
+        passes.moved::<ForAgent>(changed.entity);
     }
 }
 
