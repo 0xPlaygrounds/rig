@@ -2401,8 +2401,8 @@ fn a_saved_resource_removed_after_a_restart_stays_removed_after_the_next() {
 #[derive(Resource, Default)]
 struct Back(Vec<(String, String)>);
 
-/// `store` opened again, with what `configure` adds, after a few frames.
-fn reopened(store: &MemoryStore, configure: impl FnOnce(&mut App)) -> App {
+/// `store` opened again, after a few frames.
+fn reopened(store: &MemoryStore) -> App {
     let mut app = session_app_with(store, |app| {
         app.init_resource::<Back>().add_systems(
             Last,
@@ -2413,7 +2413,6 @@ fn reopened(store: &MemoryStore, configure: impl FnOnce(&mut App)) -> App {
                 }
             },
         );
-        configure(app);
     });
     app.update();
     app.update();
@@ -2445,7 +2444,7 @@ fn a_waiting_message_sent_to_another_agent_leaves_its_messages_alone() {
             app.update();
         }
         drop(app);
-        let app = reopened(&store, |_| {});
+        let app = reopened(&store);
         let left = if answered { "stays" } else { "stays\n\nmoved" };
         let back = &app.world().resource::<Back>().0;
         assert_eq!(back, &[("two".to_owned(), left.to_owned())]);
