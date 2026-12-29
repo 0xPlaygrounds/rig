@@ -227,7 +227,8 @@ fn an_agent_attaches_from_its_work_dir_and_is_warned_of_a_missing_path() {
     let text = "compare @a.txt with @gone/x.rs, @alice";
     world.spawn((Incoming::new(text, DeliveryMode::Steer), ForAgent(agent)));
     app.update();
-    assert_eq!(app.world().resource::<Labels>().0, ["a.txt"]);
+    // The note about the other is one too.
+    assert_eq!(app.world().resource::<Labels>().0, ["a.txt", "gone/x.rs"]);
     assert_eq!(warn_texts(&app), ["@gone/x.rs: no such file"]);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -593,5 +594,86 @@ fn the_model_is_told_which_files_were_not_attached_and_why() {
         .get::<Conversation>(agent)
         .and_then(|conversation| rig_tools::attach::first_typed(conversation));
     assert_eq!(typed.as_deref(), Some(text));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A message a restart brings back, accepted before it or not, is not acted
+/// on again: no file is attached, no command runs and no question is answered
+/// by it. It reaches its agent as it was saved, once, and stays so.
+#[test]
+fn no_plugin_acts_again_on_a_message_a_restart_brings_back() {
+    use rig_harness::ask::AskPlugin;
+    use rig_harness::rig_core::conversation::Aside;
+    #[derive(Resource, Default)]
+    struct Notes(usize);
+    let dir = test_dir("twice");
+    std::fs::write(dir.join("here.txt"), "FILE_TEXT").ok();
+    for (kind, attached) in [("rig.inbox", 1), ("rig.inbox.held", 0)] {
+        let store = MemoryStore::default();
+        let open = || {
+            let (mut app, _) = app_on(&store);
+            app.insert_resource(ProjectRoot(dir.clone()))
+                .add_plugins((AgentPlugin, SessionLogPlugin, AttachPlugin, AskPlugin))
+                .init_resource::<Notes>()
+                .add_command(
+                    "note",
+                    "Notes",
+                    |_: In<CommandArgs>, mut notes: ResMut<Notes>| {
+                        notes.0 += 1;
+                    },
+                )
+                .add_observer(|added: On<Add<Agent>>, mut commands: Commands| {
+                    let ask = Ask::new("Go on?").free_text();
+                    commands.spawn((ask, ForAgent(added.entity)));
+                });
+            app.finish();
+            app.cleanup();
+            app
+        };
+        let mut app = open();
+        app.update();
+        let mut conversation = Conversation::default();
+        for text in ["see @here.txt", "/note this", "yes"] {
+            // The local user's own goes back to the input instead.
+            let mut message = Incoming::new(text, DeliveryMode::Steer);
+            message.author = Author::user().titled("ana");
+            if attached == 1 && text.contains('@') {
+                let part = Attachment {
+                    label: "here.txt".to_owned(),
+                    content: message::UserContent::text("FILE_TEXT"),
+                };
+                message.parts.insert(0, MessagePart::Attachment(part));
+            }
+            let value = serde_json::to_value(message).unwrap_or_default();
+            conversation.add_aside(Aside::new(kind, Author::rig(), value));
+        }
+        let agent = spawn_root(app.world_mut(), conversation).id();
+        let id = app.world().get::<AgentId>(agent).cloned();
+        app.update();
+        drop(app);
+        for restart in 0..2 {
+            let case = format!("{kind}, restart {restart}");
+            let mut app = open();
+            for _ in 0..3 {
+                app.update();
+            }
+            let world = app.world_mut();
+            assert_eq!(world.resource::<Notes>().0, 0, "{case}");
+            let mut asks = world.query_filtered::<&Decision, With<Ask>>();
+            assert!(asks.iter(world).count() > 0, "{case}");
+            assert!(asks.iter(world).all(|it| !it.is_decided()), "{case}");
+            let mut agents = world.query::<(&AgentId, &Conversation)>();
+            let found = agents.iter(world).find(|(it, _)| Some(*it) == id.as_ref());
+            let said = format!("{:?}", found.map(|(_, it)| it.messages()));
+            for (text, times) in [
+                ("FILE_TEXT", attached),
+                ("see @here.txt", 1),
+                ("/note this", 1),
+                ("yes", 1),
+            ] {
+                assert_eq!(said.matches(text).count(), times, "{case}: {text}: {said}");
+            }
+        }
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

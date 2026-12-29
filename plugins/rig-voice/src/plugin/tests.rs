@@ -168,3 +168,20 @@ fn a_message_behind_one_with_a_file_is_not_spoken_before_it() {
         "{said}"
     );
 }
+
+/// A message a restart brought back is not spoken: 33 has it, unanswered.
+#[test]
+fn a_message_a_restart_brings_back_is_not_spoken() {
+    let (mut app, _) = open(&MemoryStore::default(), true, true);
+    let world = app.world_mut();
+    let me = orchestrator::find(world).unwrap_or(Entity::PLACEHOLDER);
+    let message = Incoming::new("BROUGHT_BACK", DeliveryMode::Steer);
+    let message = message.with_author(Author::plugin("watch"));
+    world.spawn((message, ForAgent(me), Restored));
+    app.update();
+    assert!(!notes(app.world()).concat().contains("BROUGHT_BACK"));
+    let conversation = app.world().get::<Conversation>(me);
+    let said = format!("{:?}", conversation.map(|it| it.messages()));
+    assert_eq!(said.matches("BROUGHT_BACK").count(), 1, "{said}");
+    assert!(app.world().get::<ActiveTurn>(me).is_none());
+}

@@ -10,8 +10,8 @@ use rig_harness::rig_core::tool::{FileChange, Lines, ToolOutput, ToolResultConte
 use rig_harness::rig_ecs::spawn::spawn_root;
 use rig_harness::rig_ecs::tools::ResultFilter;
 use rig_harness_test_support::{
-    Collected, Ended, MemoryStore, app_on, calls, collect, log_ended, reply, run_until,
-    scripted_models,
+    Collected, Ended, MemoryStore, app_on, calls, collect, hold_turn_calls, log_ended, reply,
+    run_until, scripted_models,
 };
 
 use super::*;
@@ -1965,5 +1965,85 @@ fn a_secret_one_message_teaches_is_redacted_in_the_one_before_it() {
         for secret in ["sentinel1", "titled1"] {
             assert!(!saved.contains(secret), "{case}: {saved}");
         }
+    }
+}
+
+/// Whatever an exit makes or changes of the messages is redacted before a
+/// byte of it is saved: one sent in the exit frame before the running turns
+/// stop, one sent because the exit cut a call or a turn off, and one waiting
+/// that is edited then. Whichever plugin was added first.
+#[test]
+fn no_message_of_an_exit_is_saved_as_it_was_sent() {
+    fn say(commands: &mut Commands, agent: Entity, way: &str) {
+        let text = format!("{way} TOKEN=sentinel-{way}-12345678");
+        let message = Incoming::new(text, DeliveryMode::Steer);
+        let message = message.with_author(Author::plugin("watch").titled(way));
+        commands.spawn((message, ForAgent(agent)));
+    }
+    fn senders(app: &mut App) {
+        let late = |way: &'static str| {
+            move |agents: Query<Entity, With<ActiveTurn>>, mut commands: Commands| {
+                for agent in &agents {
+                    say(&mut commands, agent, way);
+                }
+            }
+        };
+        let edit = |mut waiting: Query<&mut Incoming, With<Started>>| {
+            for mut message in &mut waiting {
+                let more = " edited-R TOKEN=sentinel-edited-12345678";
+                message.text_mut().push_str(more);
+            }
+        };
+        let exits = on_message::<AppExit>;
+        app.add_systems(PostUpdate, (late("before-R"), edit).run_if(exits))
+            .add_systems(Last, late("last-R").run_if(exits).before(StopTurnsOnExit))
+            .add_observer(
+                |settled: On<Add<Settled>>,
+                 ended: Query<
+                    (&ForAgent, Has<TurnOutcome>),
+                    Or<(With<TurnOutcome>, With<TurnCall>)>,
+                >,
+                 mut commands: Commands| {
+                    if let Ok((&ForAgent(agent), turn)) = ended.get(settled.entity) {
+                        let way = if turn { "ended-R" } else { "cut-R" };
+                        say(&mut commands, agent, way);
+                    }
+                },
+            );
+    }
+    for redact_first in [false, true] {
+        let store = MemoryStore::default();
+        let (mut app, _) = app_on(&store);
+        if redact_first {
+            app.add_plugins(RedactPlugin);
+            senders(&mut app);
+        }
+        app.add_plugins((AgentPlugin, SessionLogPlugin, EffectLogPlugin, AttachPlugin));
+        if !redact_first {
+            senders(&mut app);
+            app.add_plugins(RedactPlugin);
+        }
+        app.add_systems(AgentPass, hold_turn_calls.in_set(Stage::Gate));
+        app.finish();
+        app.cleanup();
+        app.update();
+        let agent = spawn_root(app.world_mut(), ()).id();
+        for text in ["go", "waiting-R"] {
+            let message = Deliver::new(agent, text, DeliveryMode::Steer);
+            app.world_mut().trigger(message);
+            app.update();
+        }
+        assert!(app.world().get::<ActiveTurn>(agent).is_some());
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        let effects = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
+        let effects = effects.unwrap_or_default();
+        let logs = store_logs(&store);
+        let saved = format!("{logs}{}", String::from_utf8_lossy(&effects));
+        for way in ["before-R", "last-R", "cut-R", "ended-R", "edited-R"] {
+            let kept = logs.contains(&format!("{way} TOKEN=‹SECRET_"));
+            assert!(kept, "{redact_first}: {way}: {logs}");
+        }
+        assert!(!saved.contains("sentinel"), "{redact_first}: {saved}");
     }
 }
