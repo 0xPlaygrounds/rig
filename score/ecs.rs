@@ -74,59 +74,69 @@ fn s01() {
 }
 #[test]
 fn s02() {
-    for retire in [false, true] {
-        let store = MemoryStore::default();
-        let (mut app, a) = busy(&store);
-        let key = label(&app, a);
-        let id = send(&mut app, a, note("gone-J", Queue));
-        if retire {
-            let b = spawn_root(app.world_mut(), ()).id();
-            app.world_mut().entity_mut(id).insert(ForAgent(b));
-            app.world_mut().trigger(Retire { entity: b });
-        } else {
-            app.world_mut().entity_mut(id).remove::<ForAgent>();
-        }
-        app.update();
-        drop(app);
-        let (mut app, model) = open(&store, false, true, |_| {});
-        finish(&mut app);
-        let a = by_id(&mut app, &key);
-        assert!(!history(&app, a).contains("gone-J"));
-        assert!(!requests(&model).join("").contains("gone-J"));
-        assert!(app.world().resource::<Seen>().back.is_empty());
+    orphan(false);
+}
+#[test]
+fn s16() {
+    orphan(true);
+}
+fn orphan(retire: bool) {
+    let store = MemoryStore::default();
+    let (mut app, a) = busy(&store);
+    let key = label(&app, a);
+    let id = send(&mut app, a, note("gone-J", Queue));
+    if retire {
+        let b = spawn_root(app.world_mut(), ()).id();
+        app.world_mut().entity_mut(id).insert(ForAgent(b));
+        app.world_mut().trigger(Retire { entity: b });
+    } else {
+        app.world_mut().entity_mut(id).remove::<ForAgent>();
     }
+    app.update();
+    drop(app);
+    let (mut app, model) = open(&store, false, true, |_| {});
+    finish(&mut app);
+    let a = by_id(&mut app, &key);
+    assert!(!history(&app, a).contains("gone-J"));
+    assert!(!requests(&model).join("").contains("gone-J"));
+    assert!(app.world().resource::<Seen>().back.is_empty());
 }
 #[test]
 fn s03() {
-    for quit in [false, true] {
-        let store = MemoryStore::default();
-        let (mut app, a) = busy(&store);
-        let old = send(&mut app, a, Incoming::new("obsolete-J", Queue));
-        let new = app
-            .world_mut()
-            .spawn((Incoming::new("actual-J", Queue), ForAgent(a)))
-            .id();
-        app.world_mut().entity_mut(old).insert(SupersededBy(new));
+    replacement(false);
+}
+#[test]
+fn s17() {
+    replacement(true);
+}
+fn replacement(quit: bool) {
+    let store = MemoryStore::default();
+    let (mut app, a) = busy(&store);
+    let old = send(&mut app, a, Incoming::new("obsolete-J", Queue));
+    let new = app
+        .world_mut()
+        .spawn((Incoming::new("actual-J", Queue), ForAgent(a)))
+        .id();
+    app.world_mut().entity_mut(old).insert(SupersededBy(new));
+    app.update();
+    app.update();
+    if quit {
+        app.world_mut().write_message(AppExit::Success);
         app.update();
-        app.update();
-        if quit {
-            app.world_mut().write_message(AppExit::Success);
-            app.update();
-        }
-        let before = app.world().resource::<Seen>().back.join(" ");
-        drop(app);
-        let (mut app, model) = open(&store, false, !quit, |_| {});
-        finish(&mut app);
-        let a = agent(&mut app);
-        let output = format!(
-            "{before} {} {}",
-            history(&app, a),
-            app.world().resource::<Seen>().back.join(" ")
-        );
-        assert!(!output.contains("obsolete-J"), "{output}");
-        assert_once(&output, &["actual-J"]);
-        assert!(!requests(&model).join("").contains("obsolete-J"));
     }
+    let before = app.world().resource::<Seen>().back.join(" ");
+    drop(app);
+    let (mut app, model) = open(&store, false, !quit, |_| {});
+    finish(&mut app);
+    let a = agent(&mut app);
+    let output = format!(
+        "{before} {} {}",
+        history(&app, a),
+        app.world().resource::<Seen>().back.join(" ")
+    );
+    assert!(!output.contains("obsolete-J"), "{output}");
+    assert_once(&output, &["actual-J"]);
+    assert!(!requests(&model).join("").contains("obsolete-J"));
 }
 #[test]
 fn s04() {

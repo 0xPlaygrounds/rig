@@ -71,7 +71,7 @@ struct Reports(usize);
 #[test]
 fn s08() {
     let store = MemoryStore::default();
-    let (mut app, a) = busy(&store, Arc::default());
+    let (mut app, _) = busy(&store, Arc::default());
     app.init_resource::<Reports>().add_observer(
         |e: On<Add<Settled>>,
          turns: Query<&ForAgent, With<TurnOutcome>>,
@@ -96,7 +96,6 @@ fn s08() {
     finish(&mut app);
     assert!(!history(&app, b).contains("deny-late-Z"));
     assert_eq!(m.request_count(), 0);
-    let _ = a;
 }
 #[test]
 fn s09() {
@@ -200,4 +199,88 @@ fn s12() {
     finish(&mut app);
     assert!(back(&app).is_empty());
     assert_eq!(m.request_count(), 0);
+}
+
+#[test]
+fn s13() {
+    let disk = Arc::new(Disk::default());
+    let (mut app, a, model) = open(&MemoryStore::default(), disk.clone(), |app| {
+        app.add_observer(
+            |e: On<Add<ActiveTurn>>, mut cmd: Commands, mut once: Local<bool>| {
+                if !std::mem::replace(&mut *once, true) {
+                    cmd.trigger(Deliver::new(e.entity, "carry-Z @remote.txt", AfterCalls));
+                }
+            },
+        );
+    });
+    send(&mut app, a, Incoming::new("launch-Z", Steer));
+    wait(&mut app, |app| {
+        disk.waiting.load(Ordering::SeqCst) && history(app, a).contains("answer-Q")
+    });
+    app.update();
+    app.update();
+    let waiting = app.world().get::<ActiveTurn>(a).is_some();
+    let premature = history(&app, a).contains("carry-Z") || model.request_count() != 1;
+    disk.released.store(true, Ordering::SeqCst);
+    finish(&mut app);
+    assert!(waiting && !premature);
+    assert_eq!(model.request_count(), 2);
+    ordered(
+        &sent(&model),
+        &["launch-Z", "answer-Q", "body-Q", "carry-Z"],
+    );
+}
+#[test]
+fn s14() {
+    use rig_harness::rig_core::test_utils::{MockError, MockStreamEvent};
+    let store = MemoryStore::default();
+    let (mut app, a, _) = open(&store, Arc::default(), |app| {
+        app.add_observer(|e: On<Add<ActiveTurn>>, mut cmd: Commands| {
+            cmd.trigger(Deliver::new(e.entity, "later-Z", Queue));
+        });
+    });
+    let model = Model::from_stream_turns([vec![MockStreamEvent::Error(MockError::request(
+        "test rejection",
+    ))]]);
+    app.world_mut()
+        .entity_mut(a)
+        .insert(connect(&model).unwrap_or_else(|| panic!("mock unavailable")));
+    send(&mut app, a, Incoming::new("failed-Z", Steer));
+    finish(&mut app);
+    assert_eq!(model.request_count(), 1);
+    assert!(!sent(&model).contains("later-Z"));
+    ordered(&back(&app), &["failed-Z", "later-Z"]);
+    drop(app);
+    let (mut app, _, m) = open(&store, Arc::default(), |_| {});
+    finish(&mut app);
+    assert_eq!(m.request_count(), 0);
+    assert!(back(&app).is_empty());
+}
+
+// Separate probe for the default reload plugin's public contract.
+#[test]
+fn s15() {
+    use rig_basics::reload::{ReloadPlugin, ReloadStatus};
+    #[derive(Resource, Default)]
+    struct Reloads(usize);
+    let disk = Arc::new(Disk::default());
+    let (mut app, a, _) = open(&MemoryStore::default(), disk.clone(), |app| {
+        app.add_plugins(ReloadPlugin)
+            .init_resource::<Reloads>()
+            .add_observer(|e: On<Exit>, mut count: ResMut<Reloads>| {
+                if matches!(&e.event().0, ExitReason::Reload) {
+                    count.0 += 1;
+                }
+            });
+    });
+    pair(&mut app, a, &disk);
+    app.insert_resource(ReloadStatus::Ready);
+    app.update();
+    app.update();
+    let early = app.world().resource::<Reloads>().0;
+    disk.released.store(true, Ordering::SeqCst);
+    finish(&mut app);
+    app.update();
+    assert_eq!(app.world().resource::<Reloads>().0, 1);
+    assert_eq!(early, 0);
 }
