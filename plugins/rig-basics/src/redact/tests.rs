@@ -519,7 +519,7 @@ fn a_message_is_redacted_unless_a_gate_took_it() {
         label: "pasted.png".to_owned(),
         content: UserContent::Image(pasted),
     }));
-    let sent = world.spawn((message, Decision::default())).id();
+    let sent = world.spawn((message, Decision::default(), Admitted)).id();
     let mut taken = Decision::default();
     taken.decide(Decider::Person, Outcome::custom("answer"));
     let answer = Incoming::new(format!("here: {key}"), DeliveryMode::Queue);
@@ -1146,7 +1146,7 @@ fn a_secret_learned_late_is_found_in_what_came_before() {
     message
         .parts
         .push(MessagePart::Text("DB_PASSWORD=hunter4hunter4".to_owned()));
-    let sent = world.spawn((message, Decision::default())).id();
+    let sent = world.spawn((message, Decision::default(), Admitted)).id();
     assert!(world.run_system_once(redact_messages).is_ok());
     let parts = world
         .get::<Incoming>(sent)
@@ -1876,15 +1876,60 @@ fn what_is_added_to_a_restored_message_is_redacted() {
     }
 }
 
+/// A message sent after the frame's gates ran reaches Prepare and the gates
+/// as it was sent, and is redacted before anything keeps it.
+#[test]
+fn a_message_is_judged_as_it_was_sent_and_kept_redacted() {
+    let store = MemoryStore::default();
+    let (mut app, _) = app_on(&store);
+    app.add_plugins((AgentPlugin, SessionLogPlugin, RedactPlugin));
+    app.finish();
+    app.cleanup();
+    app.update();
+    let agent = spawn_root(app.world_mut(), ()).id();
+    let text = "late-R TOKEN=sentinel12345678";
+    let send = move |mut commands: Commands, mut sent: Local<bool>| {
+        if !std::mem::replace(&mut *sent, true) {
+            commands.trigger(Deliver::new(agent, text, DeliveryMode::Inform));
+        }
+    };
+    #[derive(Resource, Default)]
+    struct Judged(Vec<String>);
+    let judge = |mail: Query<&Incoming, ReadyToStart>, mut judged: ResMut<Judged>| {
+        judged.0.extend(mail.iter().map(|it| it.text().to_owned()));
+    };
+    app.init_resource::<Judged>()
+        .add_systems(PostUpdate, send)
+        .add_systems(AgentPass, judge.in_set(Stage::Gate));
+    app.update();
+    app.update();
+    assert_eq!(app.world().resource::<Judged>().0, [text]);
+    let saved = store_logs(&store);
+    assert!(saved.contains("late-R TOKEN=‹SECRET_"), "{saved}");
+    assert!(!saved.contains("sentinel1"), "{saved}");
+}
+
 /// Two messages in one frame, the second of which teaches the secret the
 /// first shows bare and has another in its title: no log holds either, in no
-/// version, whether an agent takes them or an exit catches them on their way.
+/// version, whether an agent takes both, a gate takes the second over, or an
+/// exit catches them on their way.
 #[test]
 fn a_secret_one_message_teaches_is_redacted_in_the_one_before_it() {
-    for exit in [false, true] {
+    for (exit, taken) in [(false, false), (false, true), (true, false)] {
+        let case = format!("exit: {exit}, taken: {taken}");
         let store = MemoryStore::default();
         let (mut app, _) = app_on(&store);
         app.add_plugins((AgentPlugin, SessionLogPlugin, EffectLogPlugin, RedactPlugin));
+        let take = |mut mail: Query<(&Incoming, &mut Decision), ReadyToStart>| {
+            for (message, mut decision) in &mut mail {
+                if message.text().starts_with("second-R") {
+                    decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
+                }
+            }
+        };
+        if taken {
+            app.add_systems(AgentPass, take.in_set(Stage::Gate));
+        }
         app.finish();
         app.cleanup();
         app.update();
@@ -1907,6 +1952,7 @@ fn a_secret_one_message_teaches_is_redacted_in_the_one_before_it() {
             assert!(app.world_mut().run_system_once(send).is_ok());
         }
         app.update();
+        app.update();
         let effects = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
         let effects = effects.unwrap_or_default();
         let saved = format!(
@@ -1914,13 +1960,10 @@ fn a_secret_one_message_teaches_is_redacted_in_the_one_before_it() {
             store_logs(&store),
             String::from_utf8_lossy(&effects)
         );
-        assert!(saved.contains("first-R ‹SECRET_"), "exit: {exit}: {saved}");
-        assert!(
-            saved.contains("second-R TOKEN=‹SECRET_"),
-            "exit: {exit}: {saved}"
-        );
+        assert!(saved.contains("first-R ‹SECRET_"), "{case}: {saved}");
+        assert!(saved.contains("second-R TOKEN=‹SECRET_"), "{case}: {saved}");
         for secret in ["sentinel1", "titled1"] {
-            assert!(!saved.contains(secret), "exit: {exit}: {saved}");
+            assert!(!saved.contains(secret), "{case}: {saved}");
         }
     }
 }

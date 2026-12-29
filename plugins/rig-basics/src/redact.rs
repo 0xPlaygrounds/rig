@@ -874,29 +874,37 @@ fn redact_hunks(hunks: &mut [Hunk], secrets: &Secrets) -> bool {
     changed
 }
 
-/// Each message no one took over or answered yet, once every gate took the lines it takes
-/// as typed (a slash command, an answer), and before the fallback keeps, tells
-/// or hands back any; and at the end of the frame, before they are kept for a
-/// restart. All, twice: one may teach a secret another shows bare.
+/// Each message, once every gate took the lines it takes as typed (a slash
+/// command, an answer), and before the fallback keeps, tells or hands back
+/// any; and at the end of the frame, before they are kept for a restart. All,
+/// twice: one may teach a secret another shows bare. One taken over teaches
+/// too, but stays as it is; one no gate saw yet waits for them, but at an exit.
 fn redact_messages(
-    mut messages: Query<(&mut Incoming, &Decision), (IncomingMessages, Without<Outcome>)>,
+    mut messages: Query<
+        (&mut Incoming, &Decision, Has<Admitted>),
+        (IncomingMessages, Without<Outcome>),
+    >,
+    exiting: Option<Res<Exiting>>,
     secrets: Res<Secrets>,
 ) {
     for _ in 0..2 {
-        for (mut message, decision) in &mut messages {
+        for (mut message, decision, seen) in &mut messages {
             if decision.is_decided() {
-                continue;
-            }
-            let kept = message.bypass_change_detection();
-            let mut changed = redact_parts(&mut kept.parts, &secrets);
-            if let Some(title) = &mut kept.author.title {
-                changed |= secrets.redact(title);
-            }
-            if changed {
+                redact_message(&mut message.clone(), &secrets);
+            } else if (seen || exiting.is_some())
+                && redact_message(message.bypass_change_detection(), &secrets)
+            {
                 message.set_changed();
             }
         }
     }
+}
+
+/// A message's title and parts redacted; whether any was.
+fn redact_message(message: &mut Incoming, secrets: &Secrets) -> bool {
+    let title = message.author.title.as_mut();
+    let titled = title.is_some_and(|title| secrets.redact(title));
+    redact_parts(&mut message.parts, secrets) || titled
 }
 
 /// Each of a message's parts redacted: its text, an attachment's label,
