@@ -186,6 +186,24 @@ fn pinned() -> Vec<Case> {
             ],
             ..Case::default()
         },
+        // The same with a clean exit.
+        Case {
+            replies: vec![Reply::Call(vec![Tool::Missing, Tool::Look, Tool::Ask])],
+            plugins: vec![vec![
+                act(At::Review, On::Tool, 0, Deed::Hold(3)),
+                act(At::Review, On::Tool, 0, Deed::Edit),
+            ]],
+            steps: vec![
+                say,
+                Step::Pass(2),
+                Step::Stream(2, 10),
+                Step::Stream(0, 8),
+                Step::Pass(1),
+                Step::Exit,
+                say,
+            ],
+            ..Case::default()
+        },
         // The report of a background call waits as the app crashes, and a read
         // and a write of the next reply are open. Both ran after the restart.
         Case {
