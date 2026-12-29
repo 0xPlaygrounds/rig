@@ -117,6 +117,7 @@ pub(super) struct Agents<'w, 's> {
             &'static ForAgent,
             Has<Started>,
             Has<Report>,
+            Has<Restored>,
         ),
         (Without<Outcome>, Without<SupersededBy>),
     >,
@@ -217,7 +218,8 @@ impl Agents<'_, '_> {
     }
 
     /// Whether a message from `from` to `to` is there that `to`'s model
-    /// has not read yet.
+    /// has not read yet: with `request`, the report on it. One a restart
+    /// brought back has no [`Report`].
     pub(super) fn on_its_way(
         &self,
         to: Entity,
@@ -228,9 +230,10 @@ impl Agents<'_, '_> {
         self.inboxes
             .iter_many(work)
             .flatten()
-            .any(|(sent, _, _, report)| {
+            .any(|(sent, _, _, report, restored)| {
+                let names = |id| sent.author.request.as_ref() == Some(id);
                 sent.author.from.as_ref() == Some(&from.0)
-                    && request.is_none_or(|id| report && sent.author.request.as_ref() == Some(id))
+                    && request.is_none_or(|id| (report || restored) && names(id))
             })
     }
 
@@ -240,7 +243,7 @@ impl Agents<'_, '_> {
         let work = self.work.relationship_sources::<AgentWork>(to);
         let mut inbox = self.inboxes.iter_many_mut(work).matched();
         let mut found = false;
-        while let Some((mut message, _, accepted, _)) = inbox.fetch_next() {
+        while let Some((mut message, _, accepted, ..)) = inbox.fetch_next() {
             if accepted && message.author.from.as_ref() == Some(&from.0) {
                 found = true;
                 if message.mode == DeliveryMode::Queue {
@@ -258,7 +261,7 @@ impl Agents<'_, '_> {
         self.inboxes
             .iter_many(work)
             .flatten()
-            .find(|(message, _, accepted, _)| *accepted && message.mode.joins_turn())
+            .find(|(message, _, accepted, ..)| *accepted && message.mode.joins_turn())
             .map(|(message, ..)| wait_woken_by(&message.author, awaited))
     }
 
@@ -525,7 +528,7 @@ impl Agents<'_, '_> {
         }
         let mut open = std::borrow::Cow::Borrowed(ledger);
         // At report insertion the reverse AgentWork link may still be deferred.
-        for (report, of, _, is_report) in &self.inboxes {
+        for (report, of, _, is_report, _) in &self.inboxes {
             if is_report && of.0 == agent && report.mode == DeliveryMode::Inform {
                 open.to_mut().settle(&report.author);
             }
@@ -556,7 +559,7 @@ fn settle_report(
 ) {
     let event = arrived.entity;
     let (message, &ForAgent(to), report, end) = match agents.inboxes.get(event) {
-        Ok((m, of, started, report)) => {
+        Ok((m, of, started, report, _)) => {
             (m, of, report, started.then_some(WaitEnd::Delivered(of.0)))
         }
         Err(_) => {
