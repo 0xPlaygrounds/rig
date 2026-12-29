@@ -876,9 +876,13 @@ fn redact_hunks(hunks: &mut [Hunk], secrets: &Secrets) -> bool {
 
 /// Each message that goes to its agent, its files attached, once every
 /// gate took the lines it takes as typed (a slash command, an answer), and
-/// before the fallback keeps or hands back one a turn did not send.
+/// before the fallback keeps or hands back one a turn did not send. One its
+/// agent accepted already, as before a restart, is redacted again once edited.
 fn redact_messages(
-    mut messages: Query<(&mut Incoming, &Decision), (IncomingMessages, Without<Started>)>,
+    mut messages: Query<
+        (&mut Incoming, &Decision),
+        (IncomingMessages, Or<(Without<Started>, Changed<Incoming>)>),
+    >,
     secrets: Res<Secrets>,
 ) {
     for (mut message, decision) in &mut messages {
