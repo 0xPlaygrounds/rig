@@ -91,7 +91,21 @@ fn a_law_goes_off_on_a_run_that_breaks_it() {
         mode: Mode::Steer,
     };
     let message = spawned(ONE, Kind::Message, "m1;");
+    // An exit caught it, and it comes back started and in the conversation.
+    let again = spawned(TWO, Kind::Message, "m1;");
+    let back = Fact::Started {
+        id: TWO,
+        turn: None,
+        restored: true,
+        against: Vec::new(),
+    };
+    let exit = Fact::Gone { exit: true };
+    let mut unasked = facts(vec![said.clone(), message.clone(), exit, again, back]);
+    let mut log = Conversation::new();
+    log.push(Message::user("m1;"));
+    unasked.agents = vec![("main".to_owned(), log)];
     let broken = [
+        ("a restart lets no message", unasked),
         (
             "an effect runs once",
             facts(vec![started(), settled(""), ran()]),

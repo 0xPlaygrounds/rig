@@ -40,6 +40,7 @@ use rig_core::effect::Decider;
 
 use crate::agent::{Notice, NoticeLevel};
 use crate::inbox::{DeliveryMode, Incoming, Recalled};
+use crate::restore::Restored;
 use crate::stage::{
     AgentPass, Decision, Effect, ForAgent, IncomingMessages, Outcome, ReadyToStart, Stage,
 };
@@ -147,7 +148,7 @@ fn runner(app: &mut App) {
 fn run_typed(
     mut typed: Query<
         (&Effect, &Incoming, &ForAgent, &mut Decision),
-        (ReadyToStart, IncomingMessages),
+        (ReadyToStart, IncomingMessages, Without<Restored>),
     >,
     mut commands: Commands,
 ) {

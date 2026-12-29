@@ -177,34 +177,11 @@ fn pinned() -> Vec<Case> {
         ..Case::default()
     };
     vec![
-        // A plugin answers the report of a background call, and another holds
-        // it as the app exits, so it never settles.
+        // The report of a background call is refused because Prepare failed,
+        // and the app exits before it settles.
         Case {
             replies: vec![Reply::Call(vec![Tool::Edit])],
-            plugins: vec![
-                vec![act(At::Early, On::Message, 1, Deed::Hold(1))],
-                vec![act(At::Early, On::Message, 1, Deed::Answer)],
-            ],
-            steps: vec![
-                say,
-                Step::Pass(2),
-                Step::Stream(3, 12),
-                say,
-                Step::Pass(1),
-                say,
-                Step::Finish(0, false),
-                Step::Pass(1),
-                Step::Exit,
-            ],
-            ..Case::default()
-        },
-        // The same for a report refused because Prepare failed.
-        Case {
-            replies: vec![Reply::Call(vec![Tool::Edit])],
-            plugins: vec![
-                vec![act(At::Prepare, On::Message, 3, Deed::Break)],
-                vec![act(At::Review, On::Message, 2, Deed::Hold(40))],
-            ],
+            plugins: vec![vec![act(At::Prepare, On::Message, 3, Deed::Break)]],
             steps: vec![
                 say,
                 Step::Pass(1),

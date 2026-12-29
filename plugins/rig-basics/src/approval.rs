@@ -3,7 +3,9 @@
 //! Prepare or Gate; after every gate, [`ApprovalSystems`] holds the effect
 //! with one [`Ask`] listing every reason. [`ALLOW`] makes it [`Approved`];
 //! [`DENY`], or a text alone, refuses it with the user's note; with nobody to
-//! answer ([`Answerers`]) it is refused at once.
+//! answer ([`Answerers`]) it is refused at once. Not a message
+//! ([`Incoming`]), which no question can hold: a plugin takes it over, asks,
+//! and sends its own.
 //!
 //! ```
 //! use rig_basics::approval::{Approved, NeedsApproval};
@@ -28,6 +30,7 @@
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_core::effect::Decider;
+use rig_ecs::inbox::Incoming;
 use rig_ecs::stage::{
     AgentPass, Decision, EffectRequest, ForAgent, GateSystems, HoldOf, Outcome, ReadyToStart,
 };
@@ -132,7 +135,12 @@ fn ask(
             Option<&EffectRequest>,
             &mut Decision,
         ),
-        (ReadyToStart, Without<Approved>, Without<Ask>),
+        (
+            ReadyToStart,
+            Without<Approved>,
+            Without<Ask>,
+            Without<Incoming>,
+        ),
     >,
     answerers: Answerers,
     mut commands: Commands,

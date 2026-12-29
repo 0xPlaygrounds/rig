@@ -2090,12 +2090,7 @@ fn a_note_for_the_model_on_a_path_not_attached_is_not_drawn() {
     let typed = "compare @gone/x.rs";
     let attached = rig_tools::attach::attachments(typed, &base, &rig_tools::workspace::Local);
     let content = std::iter::once(rig_core::message::UserContent::text(typed))
-        .chain(
-            attached
-                .unattached
-                .into_iter()
-                .map(rig_core::message::UserContent::text),
-        )
+        .chain(attached.unattached.into_iter().map(|(_, note)| note))
         .collect();
     say(&mut app, agent, Message::User { content });
     let lines = super::super::tests::transcript(&mut app, agent);

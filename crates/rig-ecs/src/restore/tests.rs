@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io;
 
 use bevy_app::prelude::*;
+use bevy_ecs::error::{BevyError, FallbackErrorHandler};
 use bevy_ecs::prelude::*;
 use bevy_ecs::reflect::{AppTypeRegistry, ReflectComponent};
 use bevy_reflect::prelude::{ReflectDefault, ReflectDeserialize, ReflectSerialize};
@@ -19,7 +20,7 @@ use crate::agent::{
     Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, RunTools,
     StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use crate::inbox::{Deliver, DeliveryMode, Incoming, MessagePart, Recalled, Unsent};
+use crate::inbox::{Deliver, DeliveryMode, Incoming, MessagePart, Recalled};
 use crate::model::{Connection, ModelChoice, ReasoningSetting};
 use crate::restore::{CarryOn, Interrupted, Restored};
 use crate::retry::Verdict;
@@ -2045,65 +2046,6 @@ fn a_writer_renamed_in_prepare_marks_the_original_call_before_dispatch() {
     });
 }
 
-/// Keeps every message a turn did not send in the inbox.
-fn keep_unsent(unsent: Query<Entity, Added<Unsent>>, mut commands: Commands) {
-    for message in &unsent {
-        commands.entity(message).remove::<Unsent>();
-    }
-}
-
-/// Whether [`hold_the_reading`] holds a model call.
-#[derive(Resource, Default)]
-struct Reading(bool);
-
-/// Holds the model call that reads a tool's result, as a model that takes
-/// its time: the one thing a steering message waits for.
-fn hold_the_reading(
-    calls: Query<Entity, (ReadyToStart, With<TurnCall>, Without<Holds>)>,
-    gated: Res<Gated>,
-    mut reading: ResMut<Reading>,
-    mut commands: Commands,
-) {
-    for call in calls.iter().filter(|_| !gated.0.is_empty()) {
-        commands.spawn(HoldOf(call));
-        reading.0 = true;
-    }
-}
-
-/// A session that exited with "also the docs" in its agent's inbox: while
-/// the model call after the agent's `touch` was held, so the exit stopped
-/// that turn, or, `stopped`, after the user stopped it and a plugin kept
-/// the message.
-fn pending_at_exit(stopped: bool) -> MemoryStore {
-    let store = MemoryStore::default();
-    let model = Model::from_stream_turns([tool_turn(&[("t1", "touch")])]);
-    let mut app = tools_app(&store, &model, |app| {
-        app.init_resource::<Reading>().add_systems(
-            AgentPass,
-            (hold_the_reading, keep_unsent).in_set(Stage::Gate),
-        );
-    });
-    let Some(agent) = first_agent(&mut app) else {
-        return store;
-    };
-    let world = app.world_mut();
-    world.trigger(Deliver::new(agent, "go", DeliveryMode::Steer));
-    let held = |world: &World| world.resource::<Reading>().0;
-    assert!(run_until(&mut app, held));
-    let steer = Incoming::new("also the docs", DeliveryMode::Steer);
-    let message = app.world_mut().spawn((steer, ForAgent(agent))).id();
-    assert!(run_until(&mut app, |world| {
-        world.get::<Started>(message).is_some()
-    }));
-    if stopped {
-        app.world_mut().trigger(StopTurn::new(agent));
-        app.update();
-    }
-    app.world_mut().write_message(AppExit::Success);
-    app.update();
-    store
-}
-
 /// The kinds of the asides of the first agent's conversation.
 fn aside_kinds(app: &mut App) -> Vec<String> {
     let agent = first_agent(app);
@@ -2116,91 +2058,171 @@ fn aside_kinds(app: &mut App) -> Vec<String> {
 #[derive(Resource, Default)]
 struct RecalledTexts(Vec<String>);
 
+fn collect_recalled(app: &mut App) {
+    app.init_resource::<RecalledTexts>().add_systems(
+        Last,
+        |mut read: MessageReader<Recalled>, mut texts: ResMut<RecalledTexts>| {
+            texts.0.extend(read.read().map(|it| it.text.clone()));
+        },
+    );
+}
+
+/// The messages Gate saw after a restart.
+#[derive(Resource, Default)]
+struct Judged(Vec<String>);
+
+/// A message an exit catches on its way was accepted by no one. After the
+/// restart the local user's is back in the input and passes no gate; anyone
+/// else's is judged, and its agent gets it at no cost of a turn: an idle one
+/// is asked nothing, and one whose turn is carried on reads it with that.
+/// The restart after that brings nothing again.
 #[test]
-fn a_message_kept_in_the_inbox_at_exit_comes_back_to_the_user_after_a_restart() {
-    for stopped in [false, true] {
-        let model = empty_model();
-        let mut app = assert_recalled(&pending_at_exit(stopped), &model, &["also the docs"]);
-        assert!(!said(&mut app).contains("also the docs"));
-        assert!(!aside_kinds(&mut app).iter().any(|kind| kind == "rig.inbox"));
-        assert_eq!(model.request_count(), 0);
+fn a_message_an_exit_catches_is_judged_or_handed_back_after_the_restart() {
+    let user = Author::user();
+    let authors = [
+        ("user", user.clone()),
+        ("titled", user.titled("ana")),
+        ("plugin", Author::plugin("watch")),
+    ];
+    for (who, author) in authors {
+        for (carried, refused) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{who}, carried on: {carried}, refused: {refused}");
+            let carry = |app: &mut App| {
+                if carried {
+                    app.add_systems(AgentPass, carry_on.in_set(Stage::Gate));
+                }
+            };
+            let sent = Incoming::new("late", DeliveryMode::AfterCalls).with_author(author.clone());
+            let send = move |agents: Query<Entity, With<Agent>>, mut commands: Commands| {
+                for agent in &agents {
+                    commands.spawn((sent.clone(), ForAgent(agent)));
+                }
+            };
+            let store = held_at_exit_with(|app| {
+                carry(app);
+                app.add_systems(PostUpdate, send.run_if(on_message::<AppExit>));
+            });
+            let model = done_model();
+            let open = |refused: bool| {
+                tools_app(&store, &model, |app| {
+                    carry(app);
+                    let gate = move |mut mail: Query<(&Incoming, &mut Decision), ReadyToStart>,
+                                     mut judged: ResMut<Judged>| {
+                        for (message, mut decision) in &mut mail {
+                            judged.0.push(message.text().to_owned());
+                            if refused {
+                                decision.decide(Decider::plugin("test"), Outcome::refused("no"));
+                            }
+                        }
+                    };
+                    app.init_resource::<Judged>()
+                        .add_systems(AgentPass, gate.in_set(Stage::Gate));
+                    collect_recalled(app);
+                })
+            };
+            let mut app = open(refused);
+            if carried {
+                assert_ended(&mut app);
+            }
+            for _ in 0..3 {
+                app.update();
+            }
+            let users = who == "user";
+            let texts = |app: &App| app.world().resource::<RecalledTexts>().0.clone();
+            assert_eq!(texts(&app), vec!["late"; usize::from(users)], "{case}");
+            let judged = &app.world().resource::<Judged>().0;
+            assert_eq!(judged, &vec!["late"; usize::from(!users)], "{case}");
+            let times = usize::from(!users && !refused);
+            assert_eq!(said(&mut app).matches("late").count(), times, "{case}");
+            assert_eq!(model.request_count(), usize::from(carried), "{case}");
+            drop(app);
+            let mut app = open(false);
+            app.update();
+            assert_eq!(texts(&app), [""; 0], "{case}");
+            assert_eq!(said(&mut app).matches("late").count(), times, "{case}");
+        }
     }
 }
 
-/// [`tools_app`] on `store`, waiting for [`Recalled`] texts and asserting they match `expected`.
-fn assert_recalled(
-    store: &MemoryStore,
-    model: &Model<MockScript, MockRuntime>,
-    expected: &[&str],
-) -> App {
-    let mut app = tools_app(store, model, |app| {
-        app.init_resource::<RecalledTexts>().add_systems(
-            Last,
-            |mut read: MessageReader<Recalled>, mut texts: ResMut<RecalledTexts>| {
-                texts.0.extend(read.read().map(|it| it.text.clone()));
-            },
-        );
-    });
-    assert!(run_until(&mut app, |world| !world
-        .resource::<RecalledTexts>()
-        .0
-        .is_empty()));
-    assert_eq!(app.world().resource::<RecalledTexts>().0, expected);
-    app
+/// Sends the agent of a turn that ends, as the exit ends it, one message of
+/// the local user's and one of a plugin's.
+fn send_two_as_the_turn_ends(app: &mut App) {
+    app.add_observer(
+        |settled: On<Add<Settled>>,
+         turns: Query<&ForAgent, With<TurnOutcome>>,
+         mut commands: Commands| {
+            if let Ok(&ForAgent(agent)) = turns.get(settled.entity) {
+                let mine = Incoming::new("mine", DeliveryMode::Steer);
+                commands.spawn((mine, ForAgent(agent)));
+                let theirs = Incoming::new("theirs", DeliveryMode::Steer);
+                let theirs = theirs.with_author(Author::plugin("watch"));
+                commands.spawn((theirs, ForAgent(agent)));
+            }
+        },
+    );
 }
 
+/// What an exit caught stays saved until it is told or delivered: a restart
+/// that ends before its agent loop ran, or whose gates fail, loses neither
+/// message and doubles none, however it ends. No turn starts.
 #[test]
-fn a_message_waiting_for_a_model_call_a_crash_cut_comes_back_to_the_user() {
-    let store = MemoryStore::default();
-    let (mut app, agent) = need!(start_halfway(&store));
-    let steer = Incoming::new("also the docs", DeliveryMode::Steer);
-    let message = app.world_mut().spawn((steer, ForAgent(agent))).id();
-    assert!(run_until(&mut app, |world| {
-        world.get::<Started>(message).is_some()
-    }));
-    // A crash: nothing more is written.
-    drop(app);
-    let model = empty_model();
-    let mut app = assert_recalled(&store, &model, &["also the docs"]);
-    assert!(!said(&mut app).contains("also the docs"));
-    assert_eq!(model.request_count(), 0);
-}
-
-/// A message in parts, as an editor sends one, comes back whole.
-#[test]
-fn a_message_in_parts_comes_back_with_all_its_text() {
-    let store = MemoryStore::default();
-    let (mut app, agent) = need!(start_halfway(&store));
-    let mut steer = Incoming::new("also the docs", DeliveryMode::Steer);
-    steer.parts.push(MessagePart::Text("and the tests".into()));
-    let message = app.world_mut().spawn((steer, ForAgent(agent))).id();
-    assert!(run_until(&mut app, |world| {
-        world.get::<Started>(message).is_some()
-    }));
-    drop(app);
-    drop(assert_recalled(
-        &store,
-        &empty_model(),
-        &["also the docs\nand the tests"],
-    ));
-}
-
-#[test]
-fn a_message_sent_as_the_exit_stops_a_turn_is_kept_for_the_restart() {
-    // A report its stopped turn sends, as a subagent's is.
-    let report = |settled: On<Add<Settled>>,
-                  turns: Query<&ForAgent, With<TurnOutcome>>,
-                  mut commands: Commands| {
-        if let Ok(&ForAgent(agent)) = turns.get(settled.entity) {
-            let report = Incoming::new("the report", DeliveryMode::Inform);
-            commands.spawn((report, ForAgent(agent)));
+fn a_message_an_exit_catches_outlives_restarts_that_end_early() {
+    for (stuck, exit) in [(true, false), (true, true), (false, false), (false, true)] {
+        let case = format!("stuck: {stuck}, exit: {exit}");
+        let store = held_at_exit_with(send_two_as_the_turn_ends);
+        let model = done_model();
+        let mut told = Vec::new();
+        for early in [true, true, false] {
+            let mut app = tools_app(&store, &model, |app| {
+                collect_recalled(app);
+                app.insert_resource(FallbackErrorHandler(bevy_ecs::error::warn));
+                if early && stuck {
+                    app.configure_sets(Update, crate::stage::AgentLoop.run_if(|| false));
+                } else if early {
+                    let broken = || -> Result<(), BevyError> { Err("broken".into()) };
+                    app.add_systems(AgentPass, broken.in_set(Stage::Gate));
+                }
+            });
+            app.update();
+            if exit {
+                app.world_mut().write_message(AppExit::Success);
+                app.update();
+            }
+            told.extend(app.world().resource::<RecalledTexts>().0.clone());
+            let times = said(&mut app).matches("theirs").count();
+            assert_eq!(times, usize::from(!early), "{case}");
         }
-    };
-    let store = held_at_exit_with(|app| {
-        app.add_observer(report);
-    });
-    let model = empty_model();
-    let _ = assert_recalled(&store, &model, &["the report"]);
+        assert_eq!(told, ["mine"], "{case}");
+        assert_eq!(model.request_count(), 0, "{case}");
+    }
+}
+
+/// A copy that names another agent, as a fork takes along, is not this one's.
+#[test]
+fn a_fork_leaves_the_messages_that_wait_for_its_source() {
+    let store = MemoryStore::default();
+    let mut app = session_app_with(&store, |_| {});
+    let mut conversation = Conversation::default();
+    for (kind, from) in [
+        ("rig.inbox", "source"),
+        ("rig.inbox.held", "source"),
+        ("rig.inbox", "fork"),
+    ] {
+        let message = Incoming::new(format!("for {from}"), DeliveryMode::Steer);
+        let value = serde_json::to_value(message).unwrap_or_default();
+        let author = Author {
+            from: Some(from.to_owned()),
+            ..Author::rig()
+        };
+        conversation.add_aside(rig_core::conversation::Aside::new(kind, author, value));
+    }
+    let fork = AgentId("fork".to_owned());
+    crate::spawn::spawn_root(app.world_mut(), (fork, conversation));
+    app.update();
+    drop(app);
+    let app = reopened(&store, |_| {});
+    let back = &app.world().resource::<Back>().0;
+    assert_eq!(back, &[("fork".to_owned(), "for fork".to_owned())]);
 }
 
 /// A plugin's label on a message.
@@ -2436,75 +2458,156 @@ fn reopened(store: &MemoryStore, configure: impl FnOnce(&mut App)) -> App {
     app
 }
 
-/// Two agents have a message each in their inboxes, and after a restart Gate
-/// sends the first one's to the second. Whether it is then answered or kept,
-/// the second agent's own message is still there after the next restart.
+/// A message that waits for its busy agent is saved as each frame leaves it,
+/// whatever `way` it goes, for the agent it is for by then and no other: that
+/// one gets it back after a crash or an exit, whole, once, and beside its own.
+/// The same goes for one a restart had brought back already.
 #[test]
-fn a_restored_message_sent_to_another_agent_leaves_its_messages_alone() {
-    for kept in [false, true] {
-        let store = MemoryStore::default();
-        let mut app = session_app_with(&store, |_| {});
-        for (id, text) in [("one", "moved"), ("two", "stays")] {
-            let mut conversation = Conversation::default();
-            let message = Incoming::new(text, DeliveryMode::Steer);
-            let value = serde_json::to_value(message).unwrap_or_default();
-            let aside = rig_core::conversation::Aside::new("rig.inbox", Author::rig(), value);
-            conversation.add_aside(aside);
-            let agent = AgentId(id.to_owned());
-            crate::spawn::spawn_root(app.world_mut(), (agent, conversation));
-        }
-        app.update();
-        drop(app);
-        let app = reopened(&store, |app| {
-            let gate = move |back: Query<(Entity, &Incoming), Added<Unsent>>,
-                             agents: Query<(Entity, &AgentId)>,
-                             mut commands: Commands| {
-                let two = agents.iter().find(|(_, id)| id.0 == "two");
-                for (message, incoming) in &back {
-                    let moved = incoming.text() == "moved";
-                    if let Some((two, _)) = two.filter(|_| moved) {
-                        commands.entity(message).insert(ForAgent(two));
-                    }
-                    if kept || !moved {
-                        commands.entity(message).remove::<Unsent>();
+fn a_waiting_message_comes_back_as_the_last_frame_left_it() {
+    let whole = "waits\nin two parts";
+    let ways = [
+        ("as it was", Some(("one", whole))),
+        ("edited", Some(("one", "waits, edited\nin two parts"))),
+        ("given a mode", Some(("one", whole))),
+        ("replaced after the loop", Some(("one", "instead"))),
+        ("replaced for good by one that is gone", None),
+        ("replaced, and that taken back", Some(("one", whole))),
+        (
+            "read back by a run whose Prepare fails",
+            Some(("one", whole)),
+        ),
+        ("sent to another", Some(("two", whole))),
+        ("sent to another and answered", None),
+        ("sent to no one", None),
+        ("sent to what is no agent", None),
+        ("sent to an agent that retires", None),
+        ("despawned", None),
+    ];
+    // An agent whose turn runs keeps its inbox, also after a restart.
+    let busy = |app: &mut App| {
+        let keep = |back: Query<&ForAgent, (With<Started>, Added<crate::stage::Admitted>)>,
+                    mut commands: Commands| {
+            for &ForAgent(agent) in &back {
+                commands.spawn(TurnOf(agent));
+            }
+        };
+        app.add_systems(AgentPass, keep.in_set(Stage::Gate));
+    };
+    for (way, left) in ways {
+        for (restored, exit) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{way}, restored: {restored}, exit: {exit}");
+            let store = MemoryStore::default();
+            let mut app = session_app_with(&store, |_| {});
+            let world = app.world_mut();
+            for (id, text) in [("one", "waits"), ("two", "its own")] {
+                let agent = crate::spawn::spawn_root(world, AgentId(id.to_owned())).id();
+                world.spawn(TurnOf(agent));
+                let mut message = Incoming::new(text, DeliveryMode::Steer);
+                if id == "one" {
+                    message.parts.push(MessagePart::Text("in two parts".into()));
+                }
+                world.spawn((message, ForAgent(agent)));
+            }
+            app.update();
+            if restored {
+                drop(app);
+                app = reopened(&store, busy);
+                assert!(app.world().resource::<Back>().0.is_empty(), "{case}");
+            }
+            let world = app.world_mut();
+            let mut agents = world.query::<(Entity, &AgentId)>();
+            let mut named = |id: &str| {
+                let found = agents.iter(world).find(|(_, it)| it.0 == id);
+                found.map_or(Entity::PLACEHOLDER, |(agent, _)| agent)
+            };
+            let (one, two) = (named("one"), named("two"));
+            let mut waiting = world.query_filtered::<(Entity, &Incoming), With<Started>>();
+            let message = waiting.iter(world).find(|(_, it)| it.text() == "waits");
+            let message = need!(message.map(|(message, _)| message), "{case}");
+            let nobody = world.spawn_empty().id();
+            let mut waits = world.entity_mut(message);
+            match way {
+                "edited" | "given a mode" => {
+                    let mut incoming = need!(waits.get_mut::<Incoming>(), "{case}");
+                    if way == "edited" {
+                        incoming.text_mut().push_str(", edited");
+                    } else {
+                        incoming.mode = DeliveryMode::Inform;
                     }
                 }
+                "replaced after the loop" | "replaced for good by one that is gone" => {
+                    let instead = Incoming::new("instead", DeliveryMode::Steer);
+                    let instead = world.spawn((instead, ForAgent(one))).id();
+                    let late = way == "replaced after the loop";
+                    if !late {
+                        world.entity_mut(message).insert(SupersededBy(instead));
+                    }
+                    app.add_systems(PostUpdate, move |mut commands: Commands| {
+                        if late {
+                            commands.entity(message).try_insert(SupersededBy(instead));
+                        } else {
+                            commands.entity(instead).try_despawn();
+                        }
+                    });
+                }
+                "replaced, and that taken back" => {
+                    waits.insert(SupersededBy(nobody)).remove::<SupersededBy>();
+                }
+                "sent to another" | "sent to an agent that retires" => {
+                    waits.insert(ForAgent(two));
+                }
+                "sent to another and answered" => {
+                    waits.insert((ForAgent(two), Outcome::custom("taken")));
+                }
+                "sent to no one" => {
+                    waits.remove::<ForAgent>();
+                }
+                "sent to what is no agent" => {
+                    waits.insert(ForAgent(nobody));
+                }
+                "despawned" => waits.despawn(),
+                _ => {}
+            }
+            let retires = way == "sent to an agent that retires";
+            if retires {
+                app.world_mut()
+                    .trigger(crate::session_log::Retire { entity: two });
+            }
+            app.update();
+            if exit {
+                app.world_mut().write_message(AppExit::Success);
+                app.update();
+            }
+            drop(app);
+            let session = need!(rig_memory::Session::read(&store).ok());
+            let saved = session.agents.iter();
+            let saved = saved.flat_map(|it| it.conversation.asides());
+            let saved = saved.filter_map(|(_, aside)| aside.read::<Incoming>("rig.inbox"));
+            let notes = saved.filter(|it| it.mode == DeliveryMode::Inform).count();
+            assert_eq!(notes, usize::from(way == "given a mode"), "{case}");
+            let app = reopened(&store, |app| {
+                if way == "read back by a run whose Prepare fails" {
+                    app.set_error_handler(bevy_ecs::error::warn);
+                    let broken = || -> Result<(), BevyError> { Err("broken".into()) };
+                    app.add_systems(AgentPass, broken.in_set(PrepareSystems::Edit));
+                }
+            });
+            let mut expected = Vec::new();
+            let own = if retires {
+                None
+            } else {
+                Some(("two", "its own"))
             };
-            app.add_systems(AgentPass, gate.in_set(Stage::Gate));
-        });
-        let two = |text: &str| ("two".to_owned(), text.to_owned());
-        let answered = if kept { vec![] } else { vec![two("moved")] };
-        assert_eq!(app.world().resource::<Back>().0, answered, "kept: {kept}");
-        drop(app);
-        let app = reopened(&store, |_| {});
-        let left = if kept { "stays\n\nmoved" } else { "stays" };
-        let back = &app.world().resource::<Back>().0;
-        assert_eq!(back, &[two(left)], "kept: {kept}");
+            for (agent, text) in own.into_iter().chain(left) {
+                match expected.last_mut() {
+                    Some((last, told)) if *last == agent => *told = format!("{told}\n\n{text}"),
+                    _ => expected.push((agent.to_owned(), text.to_owned())),
+                }
+            }
+            expected.sort_unstable();
+            let mut back = app.world().resource::<Back>().0.clone();
+            back.sort_unstable();
+            assert_eq!(back, expected, "{case}");
+        }
     }
-}
-
-/// The mode a message is given after its agent accepted it, as a stop and a
-/// wait for its sender do, is the one it has after a restart.
-#[test]
-fn a_mode_given_to_an_accepted_message_is_there_after_a_restart() {
-    let store = MemoryStore::default();
-    let (mut app, agent) = need!(start_halfway(&store));
-    let queued = Incoming::new("also the docs", DeliveryMode::Queue);
-    let message = app.world_mut().spawn((queued, ForAgent(agent))).id();
-    assert!(run_until(&mut app, |world| {
-        world.get::<Started>(message).is_some()
-    }));
-    if let Some(mut incoming) = app.world_mut().get_mut::<Incoming>(message) {
-        incoming.mode = DeliveryMode::Inform;
-    }
-    app.update();
-    drop(app);
-    let session = need!(rig_memory::Session::read(&store).ok());
-    let asides = session
-        .agents
-        .iter()
-        .flat_map(|it| it.conversation.asides());
-    let modes = asides.filter_map(|(_, aside)| aside.read::<Incoming>("rig.inbox"));
-    let modes: Vec<_> = modes.map(|incoming| incoming.mode).collect();
-    assert_eq!(modes, [DeliveryMode::Inform]);
 }

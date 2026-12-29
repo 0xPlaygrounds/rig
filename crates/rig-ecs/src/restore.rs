@@ -59,7 +59,7 @@ use web_time::SystemTime;
 
 use super::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome};
 use super::effects::Effects;
-use super::inbox::{Unsent, kept};
+use super::inbox::{Unanswered, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
@@ -365,9 +365,11 @@ pub(crate) struct RestoredAgents(Vec<(usize, Entity)>);
 /// turn, the turn's calls left without a result and its model calls, and
 /// the messages in its inbox. Gate sees each call as it sees new work; then
 /// the kernel stops the turn unless a plugin opted in with [`CarryOn`], and
-/// takes this off a turn that goes on. A message is accepted already
-/// ([`Started`]): it goes with the agent's next model call, not a restored
-/// one, or, to an idle agent, is [`Unsent`].
+/// takes this off a turn that goes on. A message its agent had accepted is
+/// [`Started`]: it goes with the agent's next model call, not a restored
+/// one, or, to an idle agent, is settled as what a turn ended without sending.
+/// One an exit caught before that is new work to Gate, but starts no turn;
+/// the user's own goes back to the input.
 #[derive(Component, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Component, Default)]
 pub struct Restored;
@@ -700,15 +702,14 @@ pub(crate) fn reconcile(world: &mut World) {
 /// that asked for them is gone.
 fn carry_on_restored(
     In(agent): In<Entity>,
-    mut agents: Query<&mut Conversation>,
+    mut agents: Query<(&AgentId, &mut Conversation)>,
     effects: Res<Effects>,
     mut commands: Commands,
 ) {
-    let Ok(mut conversation) = agents.get_mut(agent) else {
+    let Ok((id, mut conversation)) = agents.get_mut(agent) else {
         return;
     };
     let pending = conversation.pending_calls();
-    let idle = pending.is_empty() && !conversation.awaits_model();
     let owed = reconcile_marks(&mut conversation, &pending);
     if !pending.is_empty() {
         let reply = effects.next_id();
@@ -734,12 +735,22 @@ fn carry_on_restored(
         commands.spawn((turn_call(turn, agent), Restored));
     }
     let at = SystemTime::now();
-    for (mark, message) in kept(agent, &conversation) {
-        let mut message =
-            commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));
-        if idle {
-            message.insert(Unsent { ended: None });
+    let (mut texts, mut asides) = (Vec::new(), Vec::new());
+    for (mark, accepted, message) in kept(agent, id, &mut conversation) {
+        if !accepted && message.author == Author::user() {
+            texts.push(message.joined_text());
+            asides.push(mark.id);
+            continue;
         }
+        let back = (message, ForAgent(agent), Restored, mark);
+        match accepted {
+            true => commands.spawn((back, Started { at })),
+            false => commands.spawn(back),
+        };
+    }
+    if !texts.is_empty() {
+        let kept = asides;
+        commands.entity(agent).insert(Unanswered { texts, kept });
     }
 }
 

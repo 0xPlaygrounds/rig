@@ -2701,44 +2701,6 @@ fn a_message_taken_over_in_gate_is_never_delivered_and_one_accepted_carries_the_
     assert!(message_record(&app, "!pwd").is_some());
 }
 
-/// A sender takes back a note its busy agent accepted and was not given
-/// yet by deciding it: it leaves the inbox and never reaches the
-/// conversation, though the turn ends without another model call.
-#[test]
-fn an_accepted_note_withdrawn_by_deciding_it_is_never_delivered() {
-    let mut app = app();
-    app.init_resource::<Judging>()
-        .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
-    let model = Model::from_stream_turns([answer("done")]);
-    let agent = agent_on(&mut app, &model);
-    let held = |world: &mut World| world.resource::<Judging>().0.is_some();
-    assert!(run_until(&mut app, held));
-    let note = |text: &str| {
-        let note = Incoming::new(text, DeliveryMode::Inform).with_author(Author::plugin("check"));
-        (note, ForAgent(agent))
-    };
-    let kept = app.world_mut().spawn(note("the docs build")).id();
-    let taken_back = app.world_mut().spawn(note("the tests fail")).id();
-    let accepted = |world: &mut World| {
-        world.get::<Started>(kept).is_some() && world.get::<Started>(taken_back).is_some()
-    };
-    assert!(run_until(&mut app, accepted));
-    if let Some(mut decision) = app.world_mut().get_mut::<Decision>(taken_back) {
-        decision.decide(Decider::plugin("test"), Outcome::custom("withdrawn"));
-    }
-    app.update();
-    if let Some((_, hold)) = app.world().resource::<Judging>().0 {
-        app.world_mut().despawn(hold);
-    }
-    assert_ended(&mut app);
-    let said = serde_json::to_string(&conversation(&app, agent)).unwrap_or_default();
-    assert!(
-        said.contains("the docs build") && !said.contains("the tests fail"),
-        "{said}"
-    );
-    assert_eq!(model.request_count(), 1);
-}
-
 /// The holds a reviewer put on tool calls as they answered.
 #[derive(Resource, Default)]
 struct Reviewing(Vec<Entity>);
@@ -2795,10 +2757,6 @@ fn a_steering_message_taken_back_as_the_next_call_is_built_is_never_sent() {
     );
 }
 
-/// Whether [`keep_on_stop`] keeps what a stopped turn did not send.
-#[derive(Resource, Default)]
-struct KeepUnsent(bool);
-
 /// The text each [`Recalled`] handed back.
 #[derive(Resource, Default)]
 struct RecalledTexts(Vec<String>);
@@ -2822,75 +2780,58 @@ fn collect_recalled(app: &mut App) {
     );
 }
 
-/// Keeps the messages a turn the user stopped did not send, when
-/// [`KeepUnsent`] says so.
-fn keep_on_stop(
-    unsent: Query<(Entity, &Unsent), Added<Unsent>>,
-    keep: Res<KeepUnsent>,
-    mut commands: Commands,
-) {
-    for (message, unsent) in &unsent {
-        if keep.0
-            && matches!(&unsent.ended, Some(TurnOutcome::Stopped(stop)) if *stop.cause() == StopCause::User)
-        {
-            commands.entity(message).remove::<Unsent>();
+/// A message decided as the pass's decisions are applied, after the gates,
+/// is taken over all the same.
+#[test]
+fn a_message_decided_late_is_not_accepted() {
+    let mut app = app();
+    let world = app.world_mut();
+    let agent = spawn_root(world, ()).id();
+    let [first, second] = ["first", "second"].map(|text| {
+        let message = Incoming::new(text, DeliveryMode::Inform);
+        world.spawn((message, ForAgent(agent))).id()
+    });
+    app.add_observer(
+        move |done: On<Add<Outcome>>, mut decisions: Query<&mut Decision>| {
+            if done.entity == first
+                && let Ok(mut decision) = decisions.get_mut(second)
+            {
+                decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
+            }
+        },
+    );
+    let take = move |mut decisions: Query<&mut Decision>| {
+        if let Ok(mut decision) = decisions.get_mut(first) {
+            decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
         }
-    }
+    };
+    app.add_systems(AgentPass, take.in_set(Stage::Gate));
+    tick(&mut app, 2);
+    assert_eq!(conversation(&app, agent), []);
 }
 
-/// What a stopped turn did not send is handed back to the user, unless a
-/// plugin keeps it in Gate, the pass the turn ended in: then it goes with
-/// the next turn's first call.
+/// A hold on a message does nothing: every gate sees it, its agent takes it
+/// in the pass that admits it, and it settles.
 #[test]
-fn a_message_a_stopped_turn_did_not_send_is_handed_back_unless_a_plugin_keeps_it() {
+fn a_hold_on_a_message_does_nothing() {
     let mut app = app();
-    collect_recalled(&mut app);
-    app.init_resource::<Reviewing>()
-        .init_resource::<KeepUnsent>()
-        .add_systems(
-            AgentPass,
-            (
-                hold_results.in_set(Stage::Review),
-                keep_on_stop.in_set(Stage::Gate),
-            ),
-        );
-    let turns = [
-        reply(&[("look", "1")]),
-        reply(&[("look", "2")]),
-        answer("done"),
-    ];
-    let model = Model::from_stream_turns(turns);
-    let agent = agent_on(&mut app, &model);
-    let stop_with = |app: &mut App, text: &str| {
-        let held = |world: &mut World| !world.resource::<Reviewing>().0.is_empty();
-        assert!(run_until(app, held));
-        let message = (Incoming::new(text, DeliveryMode::Steer), ForAgent(agent));
-        let message = app.world_mut().spawn(message).id();
-        assert!(run_until(app, |world| world
-            .get::<Started>(message)
-            .is_some()));
-        app.world_mut().trigger(StopTurn::new(agent));
-        app.world_mut().resource_mut::<Reviewing>().0.clear();
-        app.update();
-        message
+    let gate = |messages: Query<&Incoming, (ReadyToStart, With<Holds>)>, mut seen: ResMut<Seen>| {
+        seen.0
+            .extend(messages.iter().map(|it| it.text().to_owned()));
     };
-    stop_with(&mut app, "first steer");
-    assert_eq!(app.world().resource::<RecalledTexts>().0, ["first steer"]);
-    app.world_mut().resource_mut::<KeepUnsent>().0 = true;
-    steer(&mut app, agent, "again");
-    let kept = stop_with(&mut app, "second steer");
-    tick(&mut app, 3);
-    assert!(has::<Started>(&app, kept) && !has::<Outcome>(&app, kept));
-    assert_eq!(app.world().resource::<RecalledTexts>().0, ["first steer"]);
-    steer(&mut app, agent, "and now?");
-    let done =
-        |world: &mut World| model.request_count() == 3 && world.get::<ActiveTurn>(agent).is_none();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    let last = model.requests().last().map(serde_json::to_string);
-    assert!(
-        matches!(&last, Some(Ok(sent)) if sent.contains("second steer") && !sent.contains("first steer")),
-        "{last:?}"
-    );
+    app.add_systems(AgentPass, gate.in_set(Stage::Gate));
+    let model = Model::from_stream_turns([answer("ok")]);
+    let agent = agent_on(&mut app, &model);
+    assert_ended(&mut app);
+    let world = app.world_mut();
+    let message = Incoming::new("for later", DeliveryMode::Inform);
+    let message = world.spawn((message, ForAgent(agent))).id();
+    world.spawn(HoldOf(message));
+    app.update();
+    assert_eq!(seen(&app), ["for later"]);
+    assert!(has::<Settled>(&app, message));
+    let last = conversation(&app, agent).pop();
+    assert_eq!(last, Some(Message::user("for later")));
 }
 
 /// A reply cut off at the length limit before it answered.

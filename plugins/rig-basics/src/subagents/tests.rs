@@ -1349,6 +1349,10 @@ fn a_quit_stops_every_subagent_and_each_report_reaches_the_parent_once_across_re
     session.app.update();
     session.quit();
     drop(session);
+    // A restart that ends before its agent loop ran keeps report and debt.
+    drop(Session::with(&store, None, |app| {
+        app.configure_sets(Update, AgentLoop.run_if(|| false));
+    }));
 
     // Each stopped as the user's stop would: a note to the parent, kept
     // for the restart, whatever order the exit stopped them in.
@@ -1485,6 +1489,18 @@ fn reports_held(world: &mut World, agent: Entity, from: &AgentId, request: &str)
     entries + waiting
 }
 
+/// How many turns began that no restart brought back.
+#[derive(Resource, Default)]
+struct Begun(usize);
+
+fn count_begun(app: &mut App) {
+    app.init_resource::<Begun>().add_observer(
+        |added: On<Add<TurnOf>>, turns: Query<(), Without<Restored>>, mut begun: ResMut<Begun>| {
+            begun.0 += usize::from(turns.contains(added.entity));
+        },
+    );
+}
+
 #[test]
 fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
     for torn in [false, true] {
@@ -1517,14 +1533,129 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
         session.until(|world| world.resource::<SessionLog>().failure().is_some());
         drop(session);
 
-        let mut session = Session::new(&store, None);
+        let mut session = Session::with(&store, None, count_begun);
         for _ in 0..3 {
             session.app.update();
         }
         let from = child_id.unwrap_or_default();
         let held = reports_held(session.app.world_mut(), session.parent, &from, "t1");
         assert_eq!(held, 1, "torn: {torn}");
+        // A restart begins no turn, not even for a report it makes anew.
+        let begun = session.app.world().resource::<Begun>().0;
+        assert_eq!(begun, 0, "torn: {torn}");
+        assert_eq!(session.awaiting_len(session.parent), 0, "torn: {torn}");
     }
+}
+
+/// An exit stops a subagent its parent and a peer both wait for, and only the
+/// parent's log misses the exit: after the restart it reports to the parent
+/// alone, and to the peer only on a request the report that one kept does not
+/// name.
+#[test]
+fn a_report_one_of_two_askers_lost_is_sent_to_that_one_again() {
+    for asks_again in [false, true] {
+        let store = MemoryStore::default();
+        let mut session = Session::held_on(&store);
+        session.commit_user("Find a name.");
+        let (peer, shared) = (session.task("tb"), session.task("tc"));
+        assert!(session.msg(peer, shared, "bc", "Check.").contains("Sent"));
+        session.app.update();
+        let ids = [session.parent, peer, shared]
+            .map(|agent| session.app.world().get::<AgentId>(agent).cloned());
+        let [parent_id, peer_id, shared_id] = ids.map(Option::unwrap_or_default);
+        if asks_again {
+            let to = shared_id.clone();
+            let ask = move |mut open: Query<&mut Awaiting>| {
+                if let Ok(mut open) = open.get_mut(peer) {
+                    let id = RequestId("bc2".to_owned());
+                    open.0.push(Request { id, to: to.clone() });
+                }
+            };
+            let ask = ask.run_if(on_message::<AppExit>);
+            session
+                .app
+                .add_systems(Last, ask.after(rig_ecs::StopTurnsOnExit));
+        }
+        let log = |name: &AgentId| store.read_log(&name.0).unwrap_or_default();
+        let before = log(&parent_id);
+        session.quit();
+        drop(session);
+        let cut = store.replace_log(&parent_id.0, log(&parent_id).len() as u64, &before);
+        assert!(cut.is_ok());
+
+        let mut session = Session::with(&store, None, count_begun);
+        session.advance();
+        let parent = session.parent;
+        let world = session.app.world_mut();
+        let mut agents = world.query::<(Entity, &AgentId)>();
+        let peer = agents.iter(world).find(|(_, id)| **id == peer_id);
+        let peer = peer.map_or(Entity::PLACEHOLDER, |(peer, _)| peer);
+        let held = [
+            (parent, &peer_id, "tb"),
+            (parent, &shared_id, "tc"),
+            (peer, &shared_id, "bc"),
+            (peer, &shared_id, "bc2"),
+        ];
+        let held = held.map(|(to, from, request)| reports_held(world, to, from, request));
+        assert_eq!(held, [1, 1, 1, usize::from(asks_again)]);
+        assert_eq!(world.resource::<Begun>().0, 0, "{asks_again}");
+    }
+}
+
+/// A message another takes the place of is not one to wait for.
+#[test]
+fn a_replaced_message_ends_no_wait() {
+    let mut session = Session::scripted();
+    let [lead, worker] = ["lead", "worker"].map(|name| session.task(name));
+    session.advance();
+    session.answer(worker);
+    let from = session.app.world().get::<AgentId>(worker).cloned();
+    let message = Incoming::new("old", DeliveryMode::Steer);
+    let message = message.with_author(Author::agent(from.unwrap_or_default().0, None));
+    let world = session.app.world_mut();
+    let instead = world.spawn_empty().id();
+    world.spawn((message, ForAgent(lead), SupersededBy(instead)));
+    let args = json!({ "agent": session.short(worker) });
+    let said = session.call(lead, WAIT, "w1", args);
+    assert!(said.contains("is idle"), "{said}");
+}
+
+/// A request an exit catches on its way to an idle subagent is not answered
+/// after the restart by what that one said last.
+#[test]
+fn a_request_caught_by_an_exit_is_reported_as_cut_short() {
+    let store = MemoryStore::default();
+    let mut session = Session::scripted_on(&store);
+    session.commit_user("Find a name.");
+    let worker = session.task("tb");
+    session.answer(worker);
+    let parent = session.parent;
+    let world = session.app.world_mut();
+    let id = |agent| world.get::<AgentId>(agent).cloned().unwrap_or_default();
+    let (asker, to) = (id(parent), id(worker));
+    let next = RequestId("next".to_owned());
+    let open = Awaiting(vec![Request {
+        id: next.clone(),
+        to,
+    }]);
+    world.entity_mut(parent).insert(open);
+    let ask = Incoming::new("And another?", DeliveryMode::Steer);
+    let ask = ask.with_author(Author::agent(asker.0, Some(next)));
+    let send = move |mut commands: Commands| {
+        commands.spawn((ask.clone(), ForAgent(worker)));
+    };
+    let send = send.run_if(on_message::<AppExit>);
+    session.app.add_systems(PostUpdate, send);
+    session.quit();
+    drop(session);
+
+    let session = Session::new(&store, None);
+    let reports = session.to(session.parent);
+    let next: Vec<_> = reports.iter().filter(|(id, ..)| *id == "next").collect();
+    assert!(
+        matches!(next.as_slice(), [(_, DeliveryMode::Inform, text)] if text.starts_with("Stopped:")),
+        "{reports:?}"
+    );
 }
 
 #[test]

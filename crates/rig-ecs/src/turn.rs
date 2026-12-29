@@ -64,9 +64,7 @@ use super::agent::{
     LastUsage, Notice, Partial, Spawned, SpawnedBy, Stop, StopReached, StopScope, StopTurn,
     SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use super::inbox::{
-    Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver, keep_on_the_way,
-};
+use super::inbox::{Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver};
 use super::model::{CacheSetting, Connection, ReasoningSetting};
 use super::prompt::{self, PromptSection, SectionOf};
 use super::requests::Requests;
@@ -1074,8 +1072,7 @@ impl Default for Exiting {
 /// [`Exiting`] reason, so a restart finds nothing to carry on; a turn a
 /// plugin lets [`CarryOn`] is left unended for the restart, the results its
 /// reply's calls got logged. Every [`Running`] task, a plugin's too, is
-/// taken first and cancelled within [`EXIT_GRACE`], and each message still
-/// on its way to an agent is kept in its inbox.
+/// taken first and cancelled within [`EXIT_GRACE`].
 pub(crate) fn stop_turns_on_exit(world: &mut World) {
     let why = world.get_resource_or_init::<Exiting>().0.clone();
     let mut leaving = take_running(world, &why);
@@ -1094,9 +1091,6 @@ pub(crate) fn stop_turns_on_exit(world: &mut World) {
         warn!("could not report the calls left running at exit: {error}");
     }
     world.flush();
-    if let Err(error) = world.run_system_cached(keep_on_the_way) {
-        warn!("could not keep the messages on their way at exit: {error}");
-    }
     let deadline = Instant::now() + EXIT_GRACE;
     loop {
         leaving = leaving.into_iter().filter_map(Leaving::poll).collect();
@@ -2592,7 +2586,10 @@ pub(crate) fn end_turns(
                 notices.write(Notice::error(agent, failure_notice(failure.why())));
                 match taken {
                     Some(texts) if !texts.is_empty() => {
-                        commands.entity(agent).try_insert(Unanswered(texts));
+                        let kept = Vec::new();
+                        commands
+                            .entity(agent)
+                            .try_insert(Unanswered { texts, kept });
                     }
                     taken => {
                         notices.write(Notice::info(agent, way_on(taken.is_some())));

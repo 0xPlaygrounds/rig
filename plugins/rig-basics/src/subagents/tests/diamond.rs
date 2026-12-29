@@ -1,117 +1,37 @@
 use super::*;
 
 #[test]
-fn a_shared_stop_cascades_once_but_cannot_overtake_an_answer_in_flight() {
+fn a_shared_stop_cascades_once() {
     for order in [["b", "c"], ["c", "b"]] {
-        for diamond in [true, false] {
-            let mut session = Session::scripted();
-            let a = session.task("a");
-            let [first, second] = order.map(|name| {
-                let args = json!({"description": name, "prompt": "Research.", "peers": true});
-                session.call(a, TASK, name, args);
-                session.last_child(a)
-            });
-            let (b, c) = if order == ["b", "c"] {
-                (first, second)
-            } else {
-                (second, first)
-            };
-            if diamond {
-                assert!(session.msg(b, c, "bc", "Check.").contains("Sent"));
-            } else {
-                // Keep B's answer on its way to A until A may run again.
-                let gate = move |reports: Query<
-                    (Entity, &Incoming, &ForAgent),
-                    (ReadyToStart, With<Report>),
-                >,
-                                 answer: Res<AnswerInPlace>,
-                                 mut commands: Commands| {
-                    for (id, report, to) in &reports {
-                        if to.0 == a && report.mode == DeliveryMode::Steer && answer.0 == Some(b) {
-                            commands.spawn(HoldOf(id));
-                        }
-                    }
-                };
-                session.app.add_systems(AgentPass, gate.in_set(Stage::Gate));
-            }
-            session.answer(a);
-            session.answer(b);
-            let world = session.app.world_mut();
-            let parked =
-                |agent| matches!(world.get::<Lifecycle>(agent), Some(Lifecycle::WaitingOn(_)));
-            assert!(parked(a) && world.get::<ActiveTurn>(c).is_some());
-            if diamond {
-                assert!(parked(b));
-            } else {
-                let mut held = world
-                    .query_filtered::<&ForAgent, (With<Report>, With<Holds>, Without<Started>)>();
-                assert!(held.iter(world).any(|to| to.0 == a));
-            }
-            world.trigger(StopTurn::new(c));
-            session.advance();
-            if !diamond {
-                assert!(session.to(session.parent).is_empty());
-                assert!(matches!(
-                    session.app.world().get::<Lifecycle>(a),
-                    Some(Lifecycle::WaitingOn(_))
-                ));
-                session.release::<Report>(a);
-                session.answer(a);
-            }
-            let reports = session.to(session.parent);
-            if diamond {
-                assert!(
-                    matches!(reports.as_slice(), [("a", DeliveryMode::Inform, text)] if text.starts_with("Stopped:")),
-                    "{order:?} {reports:?}"
-                );
-            } else {
-                assert_eq!(reports, [("a", DeliveryMode::Steer, "Waiting.")]);
-            }
-            for agent in [session.parent, a, b] {
-                assert_eq!(session.awaiting_len(agent), 0, "{order:?} {agent:?}");
-            }
+        let mut session = Session::scripted();
+        let a = session.task("a");
+        let [first, second] = order.map(|name| {
+            let args = json!({"description": name, "prompt": "Research.", "peers": true});
+            session.call(a, TASK, name, args);
+            session.last_child(a)
+        });
+        let (b, c) = if order == ["b", "c"] {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        assert!(session.msg(b, c, "bc", "Check.").contains("Sent"));
+        session.answer(a);
+        session.answer(b);
+        let world = session.app.world_mut();
+        let parked = |agent| matches!(world.get::<Lifecycle>(agent), Some(Lifecycle::WaitingOn(_)));
+        assert!(parked(a) && parked(b) && world.get::<ActiveTurn>(c).is_some());
+        world.trigger(StopTurn::new(c));
+        session.advance();
+        let reports = session.to(session.parent);
+        assert!(
+            matches!(reports.as_slice(), [("a", DeliveryMode::Inform, text)] if text.starts_with("Stopped:")),
+            "{order:?} {reports:?}"
+        );
+        for agent in [session.parent, a, b] {
+            assert_eq!(session.awaiting_len(agent), 0, "{order:?} {agent:?}");
         }
     }
-}
-
-#[test]
-fn a_stop_in_flight_before_parking_cannot_strand_the_asker() {
-    let mut session = Session::scripted();
-    let lead = session.task("lead");
-    session.call(
-        lead,
-        TASK,
-        "child",
-        json!({"description":"child", "prompt":"Review."}),
-    );
-    let child = session.last_child(lead);
-    let gate = move |notes: Query<(Entity, &ForAgent), (ReadyToStart, With<Report>)>,
-                     mut commands: Commands| {
-        for (note, of) in &notes {
-            if of.0 == lead {
-                commands.spawn(HoldOf(note));
-            }
-        }
-    };
-    session.app.add_systems(AgentPass, gate.in_set(Stage::Gate));
-    session.app.update();
-    session.app.world_mut().trigger(StopTurn::new(child));
-    session.app.update();
-    let world = session.app.world_mut();
-    assert!(world.get::<ActiveTurn>(lead).is_some());
-    assert!(
-        world
-            .query_filtered::<Entity, (With<Report>, With<Holds>)>()
-            .iter(world)
-            .next()
-            .is_some()
-    );
-    session.answer(lead);
-    let state = session.app.world().get::<Lifecycle>(lead);
-    assert!(matches!(state, Some(Lifecycle::Finished(_))), "{state:?}");
-    assert!(
-        matches!(session.to(session.parent).as_slice(), [("lead", DeliveryMode::Inform, text)] if text.starts_with("Stopped:"))
-    );
 }
 
 #[test]
@@ -157,121 +77,58 @@ fn taking_over_a_report_releases_both_kinds_of_wait() {
     }
 }
 
-fn take_held_reports(session: &mut Session, recipient: Entity, worker: Entity) {
-    let hold = move |mut reports: Query<
-        (Entity, &ForAgent, &mut Decision),
-        (ReadyToStart, With<Report>),
-    >,
-                     answer: Res<AnswerInPlace>,
-                     mut commands: Commands| {
-        for (report, of, mut decision) in &mut reports {
-            if of.0 != recipient {
-                continue;
-            }
-            if answer.0 == Some(worker) {
-                commands.spawn(HoldOf(report));
-            } else {
-                decision.decide(Decider::plugin("consumer"), Outcome::custom(json!(null)));
-            }
-        }
-    };
-    session.app.add_systems(AgentPass, hold.in_set(Stage::Gate));
-}
-
+/// A stop note no pass has brought to its asker yet counts as that turn ends:
+/// the asker waits for nothing more, and the one above hears of it at once,
+/// before any pass, which a quit would leave out.
 #[test]
-fn taking_two_reports_releases_the_wait_in_either_order() {
-    for reciprocal in [false, true] {
-        for order in [["first", "second"], ["second", "first"]] {
-            let mut session = Session::scripted();
-            let asker = session.task("asker");
-            let worker = session.task("worker");
-            session.advance();
-            take_held_reports(&mut session, asker, worker);
-            for request in ["first", "second"] {
-                assert!(
-                    session
-                        .msg(asker, worker, request, "Check.")
-                        .contains("Sent")
-                );
-                session.answer(worker);
-                session.app.world_mut().resource_mut::<AnswerInPlace>().0 = None;
-            }
-            if reciprocal {
-                session.app.world_mut().trigger(Deliver::new(
-                    worker,
-                    "New task",
-                    DeliveryMode::Steer,
-                ));
-                session.advance();
-                session.wait(worker, asker);
-            }
-            let wait = session.wait(asker, worker);
-            for (index, request) in order.into_iter().enumerate() {
-                let world = session.app.world_mut();
-                let hold = world
-                    .query::<(Entity, &HoldOf)>()
-                    .iter(world)
-                    .find_map(|(id, hold)| {
-                        let message = world.get::<Incoming>(hold.0)?;
-                        (message.author.request.as_ref()?.0 == request).then_some(id)
-                    });
-                assert!(hold.is_some_and(|id| world.despawn(id)), "{request}");
-                session.advance();
-                assert_eq!(
-                    session.app.world().get::<Awaits>(wait).is_some(),
-                    index == 0,
-                    "{order:?}, reciprocal={reciprocal}"
-                );
-            }
-        }
-    }
-}
-
-#[test]
-fn taking_the_only_message_rechecks_a_wait_for_a_newer_report() {
-    for reciprocal in [false, true] {
-        let mut session = Session::scripted();
-        let asker = session.task("asker");
-        let worker = session.task("worker");
-        session.advance();
-        take_held_reports(&mut session, asker, worker);
-        session.msg(asker, worker, "first", "Check.");
-        session.answer(worker);
-        session.app.world_mut().resource_mut::<AnswerInPlace>().0 = None;
-        session.msg(asker, worker, "second", "Check.");
-        session.advance();
-        if reciprocal {
-            session.wait(worker, asker);
-        }
-        let wait = session.wait(asker, worker);
-        session.release::<Report>(asker);
-        session.advance();
-        let world = session.app.world();
-        assert_eq!(world.get::<Awaits>(wait).is_some(), !reciprocal);
-        assert!(world.get::<Awaiting>(asker).is_some_and(|open| {
-            matches!(open.0.as_slice(), [request] if request.id.0 == "second")
-        }));
-    }
-}
-
-#[test]
-fn taking_an_older_report_does_not_end_an_unrelated_wait_on_a_new_turn() {
+fn a_stop_note_on_its_way_is_passed_on_as_the_askers_turn_ends() {
     let mut session = Session::scripted();
-    let worker = session.task("worker");
-    let peer = session.task("peer");
-    let parent = session.parent;
-    take_held_reports(&mut session, parent, worker);
-    session.answer(worker);
-    let world = session.app.world_mut();
-    assert!(world.get::<ActiveTurn>(worker).is_none());
-    world.resource_mut::<AnswerInPlace>().0 = None;
-    world.trigger(Deliver::new(worker, "New task", DeliveryMode::Steer));
+    let lead = session.task("lead");
+    let args = json!({"description": "child", "prompt": "Review."});
+    session.call(lead, TASK, "child", args);
+    let child = session.last_child(lead);
     session.advance();
-    let wait = session.wait(peer, worker);
-    session.release::<Report>(parent);
+    let world = session.app.world_mut();
+    world.trigger(StopTurn::new(child));
+    world.flush();
+    let mut notes = world.query_filtered::<&ForAgent, (With<Report>, Without<Started>)>();
+    assert!(notes.iter(world).any(|to| to.0 == lead));
+    world.trigger(StopTurn::plugin_alone(lead, "test", "done"));
+    world.flush();
+    let state = world.get::<Lifecycle>(lead);
+    assert!(matches!(state, Some(Lifecycle::Finished(_))), "{state:?}");
+    let reports = session.to(session.parent);
+    assert!(
+        matches!(reports.as_slice(), [("lead", DeliveryMode::Inform, text)] if text.starts_with("Stopped:")),
+        "{reports:?}"
+    );
+}
+
+/// A gate that takes over a message which settles no request ends the wait of
+/// the agent it was for, while its sender works on, and no other agent's.
+#[test]
+fn taking_over_a_plain_message_ends_its_receivers_wait_alone() {
+    let mut session = Session::scripted();
+    let [sender, receiver, other] = ["sender", "receiver", "other"].map(|name| session.task(name));
+    session.advance();
+    let waits = [session.wait(receiver, sender), session.wait(other, sender)];
+    let take =
+        move |mut mail: Query<(&ForAgent, &mut Decision), (ReadyToStart, With<Incoming>)>| {
+            for (of, mut decision) in &mut mail {
+                if of.0 == receiver {
+                    decision.decide(Decider::plugin("consumer"), Outcome::custom(json!(null)));
+                }
+            }
+        };
+    session.app.add_systems(AgentPass, take.in_set(Stage::Gate));
+    assert!(
+        session
+            .msg(sender, receiver, "note", "Check.")
+            .contains("Sent")
+    );
     session.advance();
     let world = session.app.world();
-    assert!(world.get::<ActiveTurn>(worker).is_some());
-    assert_eq!(session.awaiting_len(parent), 1);
-    assert!(session.app.world().get::<Awaits>(wait).is_some());
+    assert!(world.get::<ActiveTurn>(sender).is_some());
+    let open = waits.map(|wait| world.get::<Awaits>(wait).is_some());
+    assert_eq!(open, [false, true]);
 }

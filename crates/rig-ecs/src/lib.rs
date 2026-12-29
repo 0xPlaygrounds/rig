@@ -74,7 +74,7 @@ pub mod prelude {
     pub use crate::fork::{AgentForked, ForkAgent, ForkError, ForkResult};
     pub use crate::inbox::{
         Attachment, Deliver, DeliveredAs, DeliveredIn, DeliveryMode, Incoming, MessagePart,
-        MessageRecord, Recalled, Unsent,
+        MessageRecord, Recalled,
     };
     pub use crate::model::{
         CacheSetting, ChoiceKind, ChoiceTaken, ConnectWording, Connection, ModelChoice,
@@ -295,7 +295,7 @@ impl Plugin for AgentPlugin {
                     turn::stop_turns_on_exit
                         .in_set(StopTurnsOnExit)
                         .run_if(on_message::<AppExit>),
-                    inbox::keep_edits.in_set(SaveInbox).after(StopTurnsOnExit),
+                    inbox::save_inbox.in_set(SaveInbox).after(StopTurnsOnExit),
                 ),
             )
             .add_observer(session_log::retire)
@@ -305,7 +305,6 @@ impl Plugin for AgentPlugin {
             .add_observer(inbox::keep_recipient)
             .add_observer(turn::on_stop_turn)
             .add_observer(turn::reach_once_gone)
-            .add_observer(inbox::unsent_on_turn_end)
             .add_observer(inbox::unmark)
             .add_observer(model::on_set_model)
             .add_observer(model::connect)

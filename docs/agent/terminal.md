@@ -180,8 +180,7 @@ Typing while the agent works is fine.
 Both wait under the transcript. Up on an empty input pulls the last waiting
 message back to edit or cancel.
 
-**Esc stops the turn** and puts the waiting messages back in the input. A
-plugin may keep them for the next turn instead.
+**Esc stops the turn** and puts the waiting messages back in the input.
 
 - What the reply had streamed stays in the transcript, saved as stopped.
 - A tool call cut while its arguments streamed stays as a row that says it
@@ -196,13 +195,15 @@ resumed.
 `@path` attaches the file: its text, or, for a PNG, JPEG, GIF or WebP file,
 the image when the model reads images.
 
-- It resolves as the tools resolve a path, so `@bench:~/notes.md` is the
-  host `bench`'s file ([Remote hosts](tools.md#remote-hosts)).
+- What counts is where the file is for the running rig: started in an SSH
+  session or a container, it attaches the files it sees there. Only a path on
+  a host of `[remote.hosts]`, such as `@bench:~/notes.md`
+  ([Remote hosts](tools.md#remote-hosts)), is not attached: the agent is told
+  to read it, if it has the `read` tool. In an app whose whole workspace is
+  elsewhere, only what looks like a path is told so, not `@Makefile`.
 - A reference that looks like a path (it has a `/` or an extension) with no
   file there, or one that cannot be read, is warned about with the reason.
   The model's message says the same, so the model knows it got no file.
-- A message waiting for files on another machine holds back those sent after
-  it. Esc meanwhile puts them all back in the input.
 
 Ctrl+V pastes the clipboard's image, a PNG, JPEG or WebP, as such a path,
 through `wl-paste`, `xclip` or `pngpaste`. It pastes the clipboard's text
