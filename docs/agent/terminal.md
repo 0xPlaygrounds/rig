@@ -180,8 +180,7 @@ Typing while the agent works is fine.
 Both wait under the transcript. Up on an empty input pulls the last waiting
 message back to edit or cancel.
 
-**Esc stops the turn** and puts the waiting messages back in the input. A
-plugin may keep them for the next turn instead.
+**Esc stops the turn** and puts the waiting messages back in the input.
 
 - What the reply had streamed stays in the transcript, saved as stopped.
 - A tool call cut while its arguments streamed stays as a row that says it

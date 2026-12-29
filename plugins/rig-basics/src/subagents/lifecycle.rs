@@ -502,11 +502,11 @@ fn report_when_finished(inserted: On<Insert<Lifecycle>>, mut agents: Agents) {
 }
 
 impl Agents<'_, '_> {
-    /// A held steering report will wake the asker. A stopped worker's note
+    /// A steering report on its way will wake the asker. A stopped worker's note
     /// will not, whether it appears before or after the asker's turn ends.
     fn park(&mut self, agent: Entity, settled: bool) -> bool {
         // A receipt is not an answer. The call hands this obligation to
-        // its message before a gate can hold or take the result.
+        // its message before a gate can take the result.
         if self.background.awaiting(agent) {
             return true;
         }
@@ -578,7 +578,7 @@ fn settle_report(
             .get_mut(to)
             .is_ok_and(|mut open| open.settle(&author));
     let reconsider = report && silent && (settled || end.is_none());
-    // A wait can depend on a held message even after a newer report
+    // A wait can depend on an older message even after a newer report
     // settled the whole prefix. Recheck the recipient on every takeover.
     if let Some(end) = end
         && !delivered_steer

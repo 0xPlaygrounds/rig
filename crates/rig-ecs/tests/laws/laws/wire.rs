@@ -269,9 +269,9 @@ pub(super) fn messages_reach_the_model(run: &Timeline) -> Result<usize, String> 
             let accepted = before().any(|fact| matches!(fact, Fact::Started { id, .. } if of(id)));
             let queued = *mode == Mode::Queue;
             if accepted && !queued && !has.contains(word) {
-                // Someone took it over or holds it, or its turn gave it back.
+                // Someone took it over, or its turn gave it back.
                 let elsewhere = run.has(|fact| match fact {
-                    Fact::Decided { id, .. } | Fact::Held { id } => of(id),
+                    Fact::Decided { id, .. } => of(id),
                     Fact::Recalled { text, .. } => text.contains(word),
                     _ => false,
                 });

@@ -1827,7 +1827,6 @@ fn streamed_arguments_that_are_a_json_string_are_redacted_as_it_reads() {
 #[test]
 fn what_is_added_to_a_restored_message_is_redacted() {
     use rig_harness::rig_core::conversation::Aside;
-    use rig_harness::rig_ecs::prelude::Unsent;
     for keeps in [false, true] {
         let store = MemoryStore::default();
         let open = |configure: fn(&mut App, bool)| {
@@ -1857,9 +1856,11 @@ fn what_is_added_to_a_restored_message_is_redacted() {
             };
             app.add_systems(AgentPass, edit.in_set(PrepareSystems::Edit));
             if keeps {
-                let keep = |back: Query<Entity, Added<Unsent>>, mut commands: Commands| {
-                    for message in &back {
-                        commands.entity(message).remove::<Unsent>();
+                // A busy agent keeps it until its turn's next call.
+                let keep = |back: Query<&ForAgent, (With<Started>, Added<Admitted>)>,
+                            mut commands: Commands| {
+                    for &ForAgent(agent) in &back {
+                        commands.spawn(TurnOf(agent));
                     }
                 };
                 app.add_systems(AgentPass, keep.in_set(Stage::Gate));

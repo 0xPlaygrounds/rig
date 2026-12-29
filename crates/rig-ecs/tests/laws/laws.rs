@@ -72,7 +72,7 @@ pub(crate) const LAWS: &[Law] = &[
     ),
     law(
         "no message is lost or doubled",
-        "inbox.rs, module: \"hands what the user typed back\", \"keeps\" the rest",
+        "inbox.rs, module: \"hands back to the views\", \"keeps for the next turn\"",
         messages_are_kept,
     ),
     law(
@@ -546,9 +546,7 @@ fn messages_keep_their_order(run: &Timeline) -> Result<usize, String> {
             let Fact::Said { word, to, mode, .. } = fact else {
                 continue;
             };
-            // What a plugin held came when it was let go.
-            let held = carriers(run, word).any(|id| run.facts.contains(&Fact::Held { id }));
-            let Some(at) = place(word).filter(|_| to == agent && !held) else {
+            let Some(at) = place(word).filter(|_| to == agent) else {
                 continue;
             };
             let last = before.iter_mut().find(|(of, ..)| of == mode);

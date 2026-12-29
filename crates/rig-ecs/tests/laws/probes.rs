@@ -31,7 +31,7 @@ pub(crate) struct Seen {
     built: Has<ModelRequest>,
     asked: Has<EffectRequest>,
     slot: Option<&'static InReply>,
-    held: Has<Holds>,
+    holds: Has<Holds>,
     restored: Has<Restored>,
 }
 
@@ -39,6 +39,11 @@ impl SeenItem<'_, '_> {
     /// Whether the kernel has a record for an effect of its kind.
     fn known(&self) -> bool {
         self.message.is_some() || self.tool.is_some() || self.built || self.asked
+    }
+
+    /// Whether something holds it, which does nothing to a message.
+    fn held(&self) -> bool {
+        self.holds && self.message.is_none()
     }
 
     pub(crate) fn kind(&self) -> Kind {
@@ -159,7 +164,9 @@ fn on_admitted(added: On<Add<Admitted>>, effects: Query<Seen>, names: Names) {
 
 fn on_held(added: On<Add<Holds>>, effects: Query<Seen>, names: Names) {
     // A hold on a turn is on no effect.
-    if let Ok(effect) = effects.get(added.entity) {
+    if let Ok(effect) = effects.get(added.entity)
+        && effect.held()
+    {
         let id = names.id(&effect);
         names.sim.note(Fact::Held { id });
     }
@@ -185,7 +192,7 @@ fn on_started(added: On<Add<Started>>, effects: Query<Seen>, names: Names) {
     // A message kept over an exit or a restart is marked, not started.
     let marked = effect.message.is_some() && (effect.restored || names.sim.with(|sim| sim.leaving));
     let against = [
-        (effect.held, "held"),
+        (effect.held(), "held"),
         (effect.decision.is_decided(), "decided"),
         (effect.outcome.is_some(), "answered"),
         (effect.superseded.is_some(), "superseded"),
@@ -217,7 +224,7 @@ fn on_settled(
         let says = effect.says();
         names.sim.note(Fact::Settled {
             id: names.id(&effect),
-            held: effect.held,
+            held: effect.held(),
             superseded: effect.superseded.is_some(),
             cut: stopped || cancelled,
             known: effect.known(),

@@ -16,12 +16,12 @@
 //! runs it. A message delivered into a turn gets [`DeliveredIn`] that turn. An
 //! agent's inbox is the messages it accepted that are not answered yet.
 //!
-//! What a turn ends without sending is [`Unsent`]: a plugin keeps it or
-//! takes it over, else the kernel hands what the user typed back to the
-//! views as [`Recalled`] and keeps what agents and plugins sent for the
-//! next turn. The inbox is saved with the conversation and restored after
-//! a restart. [`Unsent`], [`Recalled`] and [`DeliveredIn`] have the full
-//! rules.
+//! What a turn ends without sending, the kernel hands back to the views as
+//! [`Recalled`] when the user typed it, and keeps for the next turn when
+//! agents and plugins sent it. The inbox is saved with the conversation and
+//! restored after a restart. A message cannot be held: a plugin that needs
+//! time for one takes it over and sends its own later. What it keeps
+//! meanwhile is in no inbox, so no restart brings it back.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -45,10 +45,10 @@ use super::model::Connection;
 use super::stage::Stage;
 use super::stage::{
     AgentWork, Decision, Effect, ForAgent, Holds, Outcome, ReadyToStart, Settled, Started,
-    SupersededBy, moved,
+    SupersededBy,
 };
 use super::tasks::Wake;
-use super::turn::{BackgroundResult, Detached, Exiting, take_outcome, turn_call};
+use super::turn::{BackgroundResult, Detached, take_outcome, turn_call};
 
 /// When a message goes to the agent's model, and whether it asks for an
 /// answer. An idle agent starts a turn with any but an
@@ -311,22 +311,6 @@ pub struct DeliveredAs(pub MessageId);
 /// before the messages the turn ended without sending ([`settle_unsent`]).
 #[derive(Component, Debug)]
 pub(crate) struct Unanswered(pub(crate) Vec<String>);
-
-/// On a message its agent accepted and had not sent when the turn it
-/// waited for ended, however it ended, or that a restart brought back to
-/// an idle agent. In Gate a plugin keeps it in the inbox by removing this,
-/// so it goes with the agent's next model call as its mode says, or takes
-/// it over by deciding it. Otherwise, once every plugin had its say
-/// ([`GateSystems::Fallback`](super::stage::GateSystems::Fallback)), the
-/// kernel hands the user's back to the views as one [`Recalled`] and puts
-/// the others in the conversation for the next turn. Not on exit: the
-/// inbox stays saved for the restart.
-#[derive(Component, Clone, Debug)]
-#[component(on_insert = moved::<Unsent>)]
-pub struct Unsent {
-    /// How the turn ended; `None` after a restart.
-    pub ended: Option<TurnOutcome>,
-}
 
 /// The kind of the aside that keeps a message in its agent's inbox, its
 /// value the message, saved with the conversation until it is answered.
@@ -654,27 +638,6 @@ impl Inboxes<'_, '_> {
     }
 }
 
-/// Marks what the agent of a turn that just ended accepted and did not
-/// send [`Unsent`], unless the app is [`Exiting`].
-pub(crate) fn unsent_on_turn_end(
-    end: On<Remove<TurnOf>>,
-    turns: Query<(&TurnOf, Option<&TurnOutcome>)>,
-    inboxes: Inboxes,
-    exiting: Option<Res<Exiting>>,
-    mut commands: Commands,
-) {
-    let Ok((&TurnOf(agent), ended)) = turns.get(end.entity) else {
-        return;
-    };
-    if exiting.is_some() {
-        return;
-    }
-    for (message, ..) in inboxes.of(agent) {
-        let ended = ended.cloned();
-        commands.entity(message).try_insert(Unsent { ended });
-    }
-}
-
 /// Keeps each message still on its way to an agent at exit, such as a
 /// report a stopped turn sent, in that agent's inbox for the restart, as a
 /// busy agent keeps one it accepted.
@@ -695,47 +658,43 @@ pub(crate) fn keep_on_the_way(
     }
 }
 
-/// Settles each [`Unsent`] message nothing kept, holds or decided, in
-/// [`GateSystems::Fallback`](super::stage::GateSystems::Fallback): an
-/// idle agent hands the user's back to the views, joined in one
-/// [`Recalled`] in the order they were sent after any [`Unanswered`] ones,
-/// and puts the others in its conversation, left halted for the next turn;
-/// a busy agent keeps them for its running turn.
+/// Settles what each idle agent accepted and no turn sent, because the turn
+/// it waited for ended or a restart brought it back, unless something
+/// decided it, in [`GateSystems::Fallback`](super::stage::GateSystems::Fallback):
+/// hands the user's back to the views, joined in one [`Recalled`] in the
+/// order they were sent after any [`Unanswered`] ones, and puts the others
+/// in the conversation, left halted for the next turn.
 pub(crate) fn settle_unsent(
-    unsent: Query<
-        (Entity, &Effect, &Incoming, &ForAgent, &Decision),
-        (With<Unsent>, Without<Outcome>, Without<Holds>),
+    inboxes: Inboxes,
+    mut agents: Query<
+        (
+            Entity,
+            &mut Conversation,
+            Option<&Connection>,
+            Has<ActiveTurn>,
+            Option<&Unanswered>,
+        ),
+        With<Agent>,
     >,
-    mut agents: Query<(&mut Conversation, Option<&Connection>, Has<ActiveTurn>)>,
-    unanswered: Query<(Entity, &Unanswered)>,
     mut commands: Commands,
     mut recalled: MessageWriter<Recalled>,
     mut notices: MessageWriter<Notice>,
 ) {
-    let mut unsent: Vec<_> = unsent.iter().collect();
-    unsent.sort_unstable_by_key(|(_, effect, ..)| effect.id());
-    let mut typed: HashMap<Entity, Vec<String>> = HashMap::new();
-    for (agent, Unanswered(texts)) in &unanswered {
-        commands.entity(agent).try_remove::<Unanswered>();
-        let texts = texts.iter().map(|text| text.trim().to_owned());
-        typed.entry(agent).or_default().extend(texts);
-    }
-    for (entity, _, message, &ForAgent(agent), decision) in unsent {
-        let Ok((mut conversation, connection, busy)) = agents.get_mut(agent) else {
-            continue;
-        };
-        if decision.is_decided() {
-            continue;
+    for (agent, mut conversation, connection, busy, unanswered) in &mut agents {
+        let mut typed = Vec::new();
+        if let Some(Unanswered(texts)) = unanswered {
+            commands.entity(agent).try_remove::<Unanswered>();
+            typed.extend(texts.iter().map(|text| text.trim().to_owned()));
         }
-        if busy {
-            commands.entity(entity).try_remove::<Unsent>();
-        } else if message.author == Author::user() {
-            commands
-                .entity(entity)
-                .try_insert_if_new(Outcome::custom("recalled"));
-            let text = message.joined_text().trim().to_owned();
-            typed.entry(agent).or_default().push(text);
-        } else {
+        let unsent = if busy { Vec::new() } else { inboxes.of(agent) };
+        for (entity, _, message) in unsent {
+            if message.author == Author::user() {
+                commands
+                    .entity(entity)
+                    .try_insert_if_new(Outcome::custom("recalled"));
+                typed.push(message.joined_text().trim().to_owned());
+                continue;
+            }
             deliver(
                 agent,
                 connection,
@@ -746,13 +705,13 @@ pub(crate) fn settle_unsent(
             );
             conversation.halt(Halt::Kept);
         }
-    }
-    for (agent, typed) in typed {
-        recalled.write(Recalled {
-            agent,
-            text: typed.join("\n\n"),
-            why: None,
-        });
+        if !typed.is_empty() {
+            recalled.write(Recalled {
+                agent,
+                text: typed.join("\n\n"),
+                why: None,
+            });
+        }
     }
 }
 

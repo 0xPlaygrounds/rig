@@ -180,9 +180,13 @@ the reasons of several plugins).
 # Messages, model requests and turns
 
 What the user types is a [`Deliver`] that spawns an `Incoming` effect for its
-agent, and so is what a plugin sends. A model call's [`ModelRequest`] holds
-the system prompt in parts and the messages sent; a `Prepare` system edits it
-or routes it to another model. Until Start, a request the kernel built has its
+agent, and so is what a plugin sends. A message cannot be held: a plugin that
+needs time for one decides it, keeps what it needs of it, and sends its own
+once it is done. A restart in between brings back only what the plugin saved,
+and every stage sees the message it sends as a new one.
+
+A model call's [`ModelRequest`] holds the system prompt in parts and the
+messages sent; a `Prepare` system edits it or routes it to another model. Until Start, a request the kernel built has its
 system prompt in `prompt`, a [`SystemPrompt`] of [`Section`]s, and its messages
 in `history`: edit those there. When they are `None`, a plugin brought the
 request whole, and `request_mut()` edits them; it edits every other field,

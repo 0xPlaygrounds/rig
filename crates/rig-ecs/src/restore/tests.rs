@@ -19,7 +19,7 @@ use crate::agent::{
     Agent, AgentId, CallOf, Conversation, LastUsage, Notice, NoticeLevel, Partial, RunTools,
     StopTurn, SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use crate::inbox::{Deliver, DeliveryMode, Incoming, MessagePart, Recalled, Unsent};
+use crate::inbox::{Deliver, DeliveryMode, Incoming, MessagePart, Recalled};
 use crate::model::{Connection, ModelChoice, ReasoningSetting};
 use crate::restore::{CarryOn, Interrupted, Restored};
 use crate::retry::Verdict;
@@ -2045,13 +2045,6 @@ fn a_writer_renamed_in_prepare_marks_the_original_call_before_dispatch() {
     });
 }
 
-/// Keeps every message a turn did not send in the inbox.
-fn keep_unsent(unsent: Query<Entity, Added<Unsent>>, mut commands: Commands) {
-    for message in &unsent {
-        commands.entity(message).remove::<Unsent>();
-    }
-}
-
 /// Whether [`hold_the_reading`] holds a model call.
 #[derive(Resource, Default)]
 struct Reading(bool);
@@ -2070,18 +2063,15 @@ fn hold_the_reading(
     }
 }
 
-/// A session that exited with "also the docs" in its agent's inbox: while
+/// A session that exited with "also the docs" in its agent's inbox, while
 /// the model call after the agent's `touch` was held, so the exit stopped
-/// that turn, or, `stopped`, after the user stopped it and a plugin kept
-/// the message.
-fn pending_at_exit(stopped: bool) -> MemoryStore {
+/// that turn.
+fn pending_at_exit() -> MemoryStore {
     let store = MemoryStore::default();
     let model = Model::from_stream_turns([tool_turn(&[("t1", "touch")])]);
     let mut app = tools_app(&store, &model, |app| {
-        app.init_resource::<Reading>().add_systems(
-            AgentPass,
-            (hold_the_reading, keep_unsent).in_set(Stage::Gate),
-        );
+        app.init_resource::<Reading>()
+            .add_systems(AgentPass, hold_the_reading.in_set(Stage::Gate));
     });
     let Some(agent) = first_agent(&mut app) else {
         return store;
@@ -2095,10 +2085,6 @@ fn pending_at_exit(stopped: bool) -> MemoryStore {
     assert!(run_until(&mut app, |world| {
         world.get::<Started>(message).is_some()
     }));
-    if stopped {
-        app.world_mut().trigger(StopTurn::new(agent));
-        app.update();
-    }
     app.world_mut().write_message(AppExit::Success);
     app.update();
     store
@@ -2118,13 +2104,11 @@ struct RecalledTexts(Vec<String>);
 
 #[test]
 fn a_message_kept_in_the_inbox_at_exit_comes_back_to_the_user_after_a_restart() {
-    for stopped in [false, true] {
-        let model = empty_model();
-        let mut app = assert_recalled(&pending_at_exit(stopped), &model, &["also the docs"]);
-        assert!(!said(&mut app).contains("also the docs"));
-        assert!(!aside_kinds(&mut app).iter().any(|kind| kind == "rig.inbox"));
-        assert_eq!(model.request_count(), 0);
-    }
+    let model = empty_model();
+    let mut app = assert_recalled(&pending_at_exit(), &model, &["also the docs"]);
+    assert!(!said(&mut app).contains("also the docs"));
+    assert!(!aside_kinds(&mut app).iter().any(|kind| kind == "rig.inbox"));
+    assert_eq!(model.request_count(), 0);
 }
 
 /// [`tools_app`] on `store`, waiting for [`Recalled`] texts and asserting they match `expected`.
@@ -2436,50 +2420,35 @@ fn reopened(store: &MemoryStore, configure: impl FnOnce(&mut App)) -> App {
     app
 }
 
-/// Two agents have a message each in their inboxes, and after a restart Gate
-/// sends the first one's to the second. Whether it is then answered or kept,
-/// the second agent's own message is still there after the next restart.
+/// Two busy agents have a message each in their inboxes, and the first one's
+/// is sent on to the second. Whether it is then answered or not, the second
+/// agent's own message is still there after a restart.
 #[test]
-fn a_restored_message_sent_to_another_agent_leaves_its_messages_alone() {
-    for kept in [false, true] {
+fn a_waiting_message_sent_to_another_agent_leaves_its_messages_alone() {
+    for answered in [false, true] {
         let store = MemoryStore::default();
         let mut app = session_app_with(&store, |_| {});
-        for (id, text) in [("one", "moved"), ("two", "stays")] {
-            let mut conversation = Conversation::default();
+        let world = app.world_mut();
+        let [(_, moved), (two, _)] = [("one", "moved"), ("two", "stays")].map(|(id, text)| {
+            let agent = crate::spawn::spawn_root(world, AgentId(id.to_owned())).id();
+            world.spawn(TurnOf(agent));
             let message = Incoming::new(text, DeliveryMode::Steer);
-            let value = serde_json::to_value(message).unwrap_or_default();
-            let aside = rig_core::conversation::Aside::new("rig.inbox", Author::rig(), value);
-            conversation.add_aside(aside);
-            let agent = AgentId(id.to_owned());
-            crate::spawn::spawn_root(app.world_mut(), (agent, conversation));
-        }
-        app.update();
-        drop(app);
-        let app = reopened(&store, |app| {
-            let gate = move |back: Query<(Entity, &Incoming), Added<Unsent>>,
-                             agents: Query<(Entity, &AgentId)>,
-                             mut commands: Commands| {
-                let two = agents.iter().find(|(_, id)| id.0 == "two");
-                for (message, incoming) in &back {
-                    let moved = incoming.text() == "moved";
-                    if let Some((two, _)) = two.filter(|_| moved) {
-                        commands.entity(message).insert(ForAgent(two));
-                    }
-                    if kept || !moved {
-                        commands.entity(message).remove::<Unsent>();
-                    }
-                }
-            };
-            app.add_systems(AgentPass, gate.in_set(Stage::Gate));
+            (agent, world.spawn((message, ForAgent(agent))).id())
         });
-        let two = |text: &str| ("two".to_owned(), text.to_owned());
-        let answered = if kept { vec![] } else { vec![two("moved")] };
-        assert_eq!(app.world().resource::<Back>().0, answered, "kept: {kept}");
+        app.update();
+        assert!(app.world().get::<Started>(moved).is_some());
+        app.world_mut().entity_mut(moved).insert(ForAgent(two));
+        app.update();
+        if answered {
+            let taken = Outcome::custom("taken");
+            app.world_mut().entity_mut(moved).insert(taken);
+            app.update();
+        }
         drop(app);
         let app = reopened(&store, |_| {});
-        let left = if kept { "stays\n\nmoved" } else { "stays" };
+        let left = if answered { "stays" } else { "stays\n\nmoved" };
         let back = &app.world().resource::<Back>().0;
-        assert_eq!(back, &[two(left)], "kept: {kept}");
+        assert_eq!(back, &[("two".to_owned(), left.to_owned())]);
     }
 }
 
