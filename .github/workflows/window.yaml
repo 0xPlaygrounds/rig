@@ -50,7 +50,6 @@ jobs:
             run basics -p rig-basics --all-features
             run tools -p rig-tools --all-features
             run harness -p rig-harness
-                ;;
             RIG_LAWS_SEEDS=10000 RIG_LAWS_FROM=$(((round - 1) * 10000 + 784840000)) run laws -p rig-ecs --test laws --cargo-profile laws -P laws
           done
           exit "$status"
