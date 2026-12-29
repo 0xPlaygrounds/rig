@@ -6,7 +6,7 @@ rust-version.workspace = true
 license = "MIT"
 readme = "README.md"
 exclude = ["/src/**/CHANGELOG.md"]
-description = "Optional Rig plugins for folded tool output, world inspection, HTTP recording and file watches."
+description = "Optional Rig plugins for folded tool output, world inspection, HTTP recording and waits."
 repository = "https://github.com/0xPlaygrounds/rig"
 
 [package.metadata.docs.rs]
@@ -53,6 +53,7 @@ watch = [
     "dep:rig-harness",
     "dep:schemars",
     "dep:serde",
+    "dep:serde_json",
 ]
 
 [dependencies]

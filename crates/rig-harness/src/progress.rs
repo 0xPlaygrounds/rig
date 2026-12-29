@@ -1,5 +1,8 @@
 //! How far a running call got, for every front: [`ToolProgress`], and the
-//! output a running call's tool reports as it works ([`CallOutput`]).
+//! output a running call's tool reports as it works ([`CallOutput`]). And
+//! what an agent waits on beside its calls ([`Waited`]).
+
+use std::time::SystemTime;
 
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
@@ -15,6 +18,32 @@ use rig_tools::{Live, OutputLimit};
 /// `--print` writes each change to stderr.
 #[derive(Component, Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolProgress(pub String);
+
+/// Something an agent waits on while no call of its runs, such as a CI run a
+/// plugin asks about now and then: an entity [`ForAgent`](rig_ecs::stage::ForAgent)
+/// that agent, which the plugin that waits keeps current. A view gives it a
+/// row.
+#[derive(Component, Clone, Debug, PartialEq, Eq)]
+pub struct Waited {
+    /// What it is called.
+    pub label: String,
+    /// When the wait began.
+    pub since: SystemTime,
+    /// What was last heard of it.
+    pub heard: Heard,
+}
+
+/// What was last heard of what someone waits on or runs, and when.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Heard {
+    /// Nothing yet.
+    #[default]
+    Nothing,
+    /// This line, then.
+    Said(SystemTime, String),
+    /// Asking has failed since then, last for this reason.
+    Failing(SystemTime, String),
+}
 
 /// On a running call: the output its tool reports as it runs, through the
 /// [`Live`] it was made with. The harness keeps the call's

@@ -1,14 +1,17 @@
 //! What the shown agent is doing, in the terminal view's status line, from
 //! the harness's [`Activity`]. While it works, its status says what it does
 //! and, once it has lasted a few seconds, for how long. The bars before it
-//! are the [`animation`]'s.
+//! are the [`animation`]'s. The calls it left running in the background get
+//! a row each above the input.
 
 use rig_harness::prelude::*;
 
 pub mod animation;
+#[cfg(feature = "tui")]
+mod background;
 
-/// Shows each agent's [`Activity`] in its status line; nothing without the
-/// `tui` feature.
+/// Shows each agent's [`Activity`] in its status line, and the shown agent's
+/// background calls above the input; nothing without the `tui` feature.
 #[derive(Default)]
 pub struct ActivityPlugin;
 
@@ -26,6 +29,15 @@ impl Plugin for ActivityPlugin {
                 )
                 .add_systems(PostUpdate, show_status.in_set(rig_tui::StatusSystems::Show));
             rig_tui::AppStatusPartsExt::add_status_part(app, &STATUS, "What it is doing");
+        }
+    }
+
+    // In `finish`, after every plugin's `build`, so the order they were
+    // added in does not matter.
+    #[cfg(feature = "tui")]
+    fn finish(&self, app: &mut App) {
+        if app.is_plugin_added::<rig_tui::TuiViewPlugin>() && app.runs_front(rig_tui::FRONT) {
+            background::show(app);
         }
     }
 }

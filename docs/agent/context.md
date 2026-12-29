@@ -244,6 +244,14 @@ The status line says what the agent is doing. Once a step has lasted 5
 seconds it also says for how long, such as `thinking… 1m12s` or
 `running tools… 4m03s`.
 
+That clock covers all the tools that run. Each call left in the background
+and each wait of the `watch` tool have rows of their own above the input, such as
+`shell 34m02s · 20s ago: in_progress 9/11 jobs · gh run view…`:
+
+- An error that comes again and again shows there. A call that prints
+  nothing says `no output yet`, which does not tell a quiet wait from a hang.
+- A command that discards its errors (`2>/dev/null`) hides them here too.
+
 The clock starts again when the step changes. So `thinking… 4m10s` means
 the model has written no answer or tool call for that long. It may still be
 reasoning.
