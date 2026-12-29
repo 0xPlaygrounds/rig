@@ -254,6 +254,21 @@ fn pinned() -> Vec<Case> {
             steps: steps(&[ends, Step::Pass(1), say]),
             ..Case::default()
         },
+        // A plugin edits a message a restart brought back, and the app
+        // crashes again: the message came back without the edit.
+        Case {
+            plugins: vec![vec![act(At::Prepare, On::Message, 2, Deed::Edit)]],
+            steps: vec![
+                say,
+                Step::Pass(3),
+                say,
+                Step::Pass(2),
+                Step::Crash,
+                Step::Crash,
+            ],
+            carries: true,
+            ..Case::default()
+        },
     ]
 }
 

@@ -223,8 +223,7 @@ fn the_context_reports_the_policy_it_was_built_from() {
             serde_json::json!({}),
         ),
     );
-    let context =
-        policy.invalid_call_context(&call, None, Vec::new(), false, policy.name_reason(&call));
+    let context = policy.invalid_call_context(&call, None, Vec::new(), policy.name_reason(&call));
     assert_eq!(context.tool_choice, Some(ToolChoice::None));
     assert_eq!(context.available_tools, vec!["add".to_string()]);
     assert!(context.allowed_tools.is_empty());

@@ -139,7 +139,7 @@ pub mod prelude {
         Chosen, Highlighted, Pick, PickItem, PickPreview, Picked, Picker, ShowsPickers,
     };
     pub use crate::plugin_data::PluginData;
-    pub use crate::progress::{CallOutput, ToolProgress};
+    pub use crate::progress::{CallOutput, Heard, ToolProgress, Waited};
     pub use crate::run::{AppRunExt, KeepRunning, RunStart, Starting, Work};
     pub use crate::secrets::{Secret, Secrets};
     pub use crate::services::{Processes, Project, ProjectRoot, RigHome, TokioRuntime, WorkDir};

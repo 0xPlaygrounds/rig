@@ -19,7 +19,15 @@ the command before running it:
 - `--force` replaces a `rig` that another crate, such as an older
   `rig-cli`, installed.
 - From a checkout, it rebuilds the checkout as it is. `git pull` first is
-  yours.
+  yours, or say which version to get:
+  - `rig update main` gets the repository's `main`.
+  - `rig update rc` gets the newest release, candidates among them. From
+    `main` that is a step back, and plugins newer than it do not build.
+
+  The checkout is moved to it (`git checkout --detach`), and left alone when
+  it has uncommitted changes or commits no branch has. A rig from crates.io
+  gets `main` in a checkout of its own, `RIG_HOME/source`, and is updated
+  from there afterwards; `cargo install --force rig` goes back.
 - cargo runs in the checkout, or for crates.io in the install root, not in
   the directory rig was started in. So a `rust-toolchain.toml` there
   pinning an older Rust does not apply.
@@ -30,7 +38,7 @@ the command before running it:
 
 ### In the agent
 
-`/update` runs `rig update`, showing its lines and cargo's latest one, and
+`/update`, `/update main` and `/update rc` run `rig update`, showing its lines and cargo's latest one, and
 then restarts. The launcher, whose own file was replaced, starts the new
 one on the same session.
 
@@ -70,6 +78,12 @@ change. Turning the terminal view on or off also
 rebuilds `rig-basics` and what depends on it, since it changes that crate's
 `tui` feature.
 
+- `/reload now` waits for nothing. The build runs beside the work, then the
+  restart comes at once, also for a reload that already waits. Agents and
+  subagents carry on where they were: a reply that was being written is
+  written again, results are kept, and a tool that still ran is cut off,
+  which its agent is told. It is not run again by itself. `/update now` does
+  the same.
 - Typed while a turn runs, it waits until no turn runs. `/reload cancel`
   drops it.
 - A turn started during the build delays the restart until it ends.

@@ -10,7 +10,7 @@ use rig_core::test_utils::{MockRuntime, MockScript, MockStreamEvent};
 use rig_harness_test_support::{MemoryStore, app_on, first_agent, run_until, scripted_models};
 
 use super::*;
-use crate::reload::ReloadPlugin;
+use crate::reload::{Channel, ReloadPlugin};
 
 fn write_launcher(name: &str, body: &str) -> (PathBuf, PathBuf) {
     let dir = scratch(name);
@@ -255,7 +255,7 @@ struct Said {
 /// What a `/update` said whose `rig update` is the shell `script`, once
 /// it failed.
 fn failed_update(name: &str, script: &str) -> Said {
-    failed_run(name, Rebuild::Update, script)
+    failed_run(name, Rebuild::Update(Channel::Installed), script)
 }
 
 /// What a `rebuild` said whose launcher is the shell `script`, once it
@@ -553,7 +553,12 @@ fn a_headless_run_whose_launcher_was_replaced_ends_instead_of_reloading() {
                 .iter()
                 .any(|(level, text)| (*level, text.as_str()) == notice)
     };
-    let updated = headless_reload("headless-update", Rebuild::Update, true, false);
+    let updated = headless_reload(
+        "headless-update",
+        Rebuild::Update(Channel::Installed),
+        true,
+        false,
+    );
     let said = "rig updated; the next run starts the new version.";
     assert!(
         ended(&updated, (NoticeLevel::Info, said)),
@@ -640,8 +645,13 @@ fn cancelled_update(name: &str, script: &str) -> Vec<String> {
     use crate::reload::CancelReload;
 
     let model = Model::from_stream_turns(Vec::<Vec<MockStreamEvent>>::new());
-    let (mut app, _wakes, dir, _) =
-        start_rebuild_app(name, Rebuild::Update, script, &model, |_| {});
+    let (mut app, _wakes, dir, _) = start_rebuild_app(
+        name,
+        Rebuild::Update(Channel::Installed),
+        script,
+        &model,
+        |_| {},
+    );
     let started = dir.join("rig.started");
     wait_for(Duration::from_secs(10), || started.exists());
     app.world_mut().trigger(CancelReload);

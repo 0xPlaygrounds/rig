@@ -61,7 +61,7 @@ pub(crate) const COMMIT: &str = env!("RIG_COMMIT");
 
 const USAGE: &str = "\
 Usage: rig [-r <id|name>] [options] [-p prompt…] | rig [options] <command> [args…]
-       | rig build | rig update | rig plugin <command> | rig help [command]
+       | rig build | rig update [main|rc] | rig plugin <command> | rig help [command]
 
 Headless, for scripts and agents: `rig -p \"task\"` answers and exits,
 `rig -p --json \"task\"` writes JSON lines, `rig --json` takes requests on
@@ -79,6 +79,8 @@ stdin; `rig help-agents` says how.
                          crates.io, or from the checkout it was installed
                          from as it is now, then build the agent with it.
                          It says the command first. In the agent, /update.
+                         `main` gets the repository's main first, and `rc` the
+                         newest release, candidates among them.
   rig help [command]     This text, or what a command does.
   rig help-agents        How a script or another agent drives rig headless,
                          over its stdin and stdout (-p, --json).
@@ -152,7 +154,10 @@ pub fn main() -> ExitCode {
     }
     let result = match args.as_slice() {
         ["build"] => build::build(&launch).map(|()| ExitCode::SUCCESS),
-        ["update"] => Ok(update::update(&launch)),
+        ["update", channel @ ..] => match update::Channel::named(channel) {
+            Some(channel) => Ok(update::update(&launch, channel)),
+            None => return run::refused("`rig update` takes `main`, `rc` or nothing"),
+        },
         ["plugin", command @ ..] => plugin::run(&launch, command),
         ["help" | "--help" | "-h"] => {
             print!(

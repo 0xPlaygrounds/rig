@@ -294,7 +294,8 @@ does not record websockets, so it shows nothing of a live session.
   what is read aloud; `sentences.rs` cuts an answer into what is said.
 - `plugin.rs`: settings, `/voice`, the key, and what joins a call to 33.
 - `trace.rs`: the debug trace.
-- `audio.rs`: the default microphone and speaker through `cpal`.
+- `audio.rs`: the default microphone and speaker through `cpal`, and the filter
+  that keeps sound above the services' sample rates out of the speech.
 - `examples/probe.rs` speaks a clip to one provider and prints what it heard,
   said and called; `examples/devices.rs` checks the microphone and speaker.
 

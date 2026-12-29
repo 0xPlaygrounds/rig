@@ -63,10 +63,7 @@ use rig_core::structured_output;
 use rig_core::tool::validate::Problem;
 use transcript::{assistant_message, assistant_turn};
 
-pub use streamed::{
-    Forwarded, PartialStreamedTurn, StreamedInvalidToolCall, StreamedResolution, StreamedTurn,
-    StreamedTurnAssembler,
-};
+pub use streamed::{Forwarded, StreamGate};
 
 /// Who still needs protocol state once the answer leaves the driver.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,8 +232,6 @@ struct ResolvingState {
     /// Index of the next item to validate.
     next_index: usize,
     recovered: bool,
-    /// Format 7 stores this alongside `turn.skipped`. Derive it when parking.
-    any_skipped: bool,
 }
 
 impl ResolvingState {
@@ -390,13 +385,10 @@ impl TurnState {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum RunState {
-    /// Ready to emit [`AgentRunStep::CallModel`]. `rollback_owed` is set by a
-    /// streamed rollback whose completion call is still to be recorded; see
-    /// [`AgentRun::record_streamed_completion_call`].
-    PreparingRequest { rollback_owed: bool },
-    /// Waiting for [`AgentRun::model_response`] or a streamed turn;
-    /// `recorded` once the streamed attempt's completion call is recorded.
-    AwaitingModel { recorded: bool },
+    /// Ready to emit [`AgentRunStep::CallModel`].
+    PreparingRequest,
+    /// Waiting for [`AgentRun::model_response`].
+    AwaitingModel,
     /// Scanning the model turn's tool calls for validity; may be waiting for
     /// [`AgentRun::resolve_invalid_tool_call`].
     ResolvingToolCalls(ResolvingState),
@@ -411,12 +403,6 @@ enum RunState {
     Done(PromptResponse),
     /// Terminal: the run returned an error.
     Failed,
-}
-
-impl RunState {
-    const READY: Self = Self::PreparingRequest {
-        rollback_owed: false,
-    };
 }
 
 /// The sans-IO agent loop state machine. See the [module docs](self) for the
@@ -484,7 +470,7 @@ pub struct AgentRun {
 }
 
 /// The [`AgentRun`] envelope format this crate writes and reads.
-pub const RUN_FORMAT: u32 = 7;
+pub const RUN_FORMAT: u32 = 8;
 
 /// Deserialize the envelope's `format`, refusing any other than
 /// [`RUN_FORMAT`] by name so a run persisted by another rig is never loaded
@@ -537,7 +523,7 @@ impl AgentRun {
             turn_tools: None,
             entries: Vec::new(),
             effect_committed: false,
-            state: RunState::READY,
+            state: RunState::PreparingRequest,
         }
     }
 
@@ -566,10 +552,10 @@ impl AgentRun {
         self.effect_committed = true;
     }
 
-    /// Whether the machine is awaiting a model response whose attempt has not
-    /// yet been recorded (so re-calling `next_step()` re-issues the same turn).
-    pub(crate) fn is_awaiting_unrecorded_model(&self) -> bool {
-        matches!(self.state, RunState::AwaitingModel { recorded: false })
+    /// Whether the machine is awaiting a model response, so re-calling
+    /// `next_step()` re-issues the same turn.
+    pub(crate) fn is_awaiting_model(&self) -> bool {
+        matches!(self.state, RunState::AwaitingModel)
     }
 
     /// The prompt this run will send on its first model call, while the run
@@ -577,7 +563,7 @@ impl AgentRun {
     /// [`AgentRunStep::CallModel`] has been emitted (the prompt is then run
     /// history, no longer pending input).
     pub fn initial_prompt(&self) -> Option<&Message> {
-        (self.current_turn == 0 && matches!(self.state, RunState::PreparingRequest { .. }))
+        (self.current_turn == 0 && matches!(self.state, RunState::PreparingRequest))
             .then(|| self.history.last().map(|prompt| &**prompt))
             .flatten()
     }
@@ -733,7 +719,7 @@ impl AgentRun {
         }
         turn.correct(&mut self.history, position, feedback);
         self.output_retries += 1;
-        self.state = RunState::READY;
+        self.state = RunState::PreparingRequest;
         self.next_step()
     }
 
@@ -911,7 +897,7 @@ impl AgentRun {
         if let RetryRequest::Feedback(feedback) = request {
             turn.correct(&mut self.history, output, feedback);
         }
-        self.state = RunState::READY;
+        self.state = RunState::PreparingRequest;
         Ok(())
     }
 
@@ -994,7 +980,6 @@ impl AgentRun {
             tool_call,
             Some(tool_call.function.arguments_json()),
             self.diagnostic_history(turn, original),
-            false,
             turn.policy.name_reason(tool_call),
         )
     }
@@ -1011,11 +996,10 @@ impl AgentRun {
     /// the same `turn`, and the run cannot tell its response from a late one of
     /// the attempt it replaces. Before re-issuing, the driver drops (or
     /// drains) the previous model call or stream, so nothing of it reaches
-    /// [`Self::model_response`], [`Self::record_streamed_completion_call`] or
-    /// [`Self::streamed_turn`]. Re-issues are not budgeted: they consume no
+    /// [`Self::model_response`]. Re-issues are not budgeted: they consume no
     /// turn of [`Self::max_turns`], and an attempt that never reached
-    /// `model_response` or `record_streamed_completion_call` is not in
-    /// [`Self::usage`]. A driver that re-issues in a loop bounds it itself.
+    /// `model_response` is not in [`Self::usage`]. A driver that re-issues in
+    /// a loop bounds it itself.
     ///
     /// # Errors
     /// - [`PromptError::MaxTurns`] when the total model-call budget is exhausted.
@@ -1033,10 +1017,9 @@ impl AgentRun {
     /// keeps a repeatable step and the two original protocol logs.
     pub(crate) fn advance(&mut self, settlement: Settlement) -> Result<AgentRunStep, PromptError> {
         match &self.state {
-            // Re-issuing a pending attempt consumes no turn; the interrupted
-            // attempt stays recorded and billed if it was.
-            RunState::PreparingRequest { .. } | RunState::AwaitingModel { .. } => {
-                let fresh = matches!(self.state, RunState::PreparingRequest { .. });
+            // Re-issuing a pending attempt consumes no turn.
+            RunState::PreparingRequest | RunState::AwaitingModel => {
+                let fresh = matches!(self.state, RunState::PreparingRequest);
                 self.state = RunState::Failed;
                 if fresh {
                     if self.current_turn >= self.max_turns
@@ -1053,7 +1036,7 @@ impl AgentRun {
                 let Some((prompt, history)) = self.history.split_last() else {
                     return Err(self.cancel_error("prompt loop lost its pending prompt"));
                 };
-                self.state = RunState::AwaitingModel { recorded: false };
+                self.state = RunState::AwaitingModel;
                 Ok(AgentRunStep::CallModel {
                     prompt: Arc::clone(prompt),
                     history: self.input_chat_history().iter().chain(history).cloned().collect(),
@@ -1134,13 +1117,14 @@ impl AgentRun {
     /// Feed the model's response for the pending [`AgentRunStep::CallModel`].
     ///
     /// Records the completion call and aggregates usage, then validates the
-    /// turn's tool calls against the advertised tool names. See
-    /// [`ModelTurnOutcome`] for what the driver must do next.
+    /// turn's tool calls against the advertised tool names. A streamed reply
+    /// is fed here too, once it is whole. See [`ModelTurnOutcome`] for what
+    /// the driver must do next.
     pub fn model_response(&mut self, turn: ModelTurn) -> Result<ModelTurnOutcome, PromptError> {
-        if self.pending_attempt("model_response")? {
-            return Err(self.protocol_violation(
-                "model_response called after record_streamed_completion_call for the same turn; feed streamed turns via streamed_turn",
-            ));
+        if !self.is_awaiting_model() {
+            return Err(
+                self.protocol_violation("model_response called without a pending CallModel step")
+            );
         }
 
         self.record_completion(turn.usage, turn.identity, turn.finish_reason, turn.raw);
@@ -1149,24 +1133,23 @@ impl AgentRun {
         Ok(self.advance_resolution(turn, 0, None, false))
     }
 
-    /// Bill the attempt once, returning the same entry for a streamed receipt.
     fn record_completion(
         &mut self,
         usage: Usage,
         identity: ResponseIdentity,
         finish_reason: Option<FinishReason>,
         raw: serde_json::Value,
-    ) -> &CompletionCall {
+    ) {
         self.usage += usage;
         let call_index = self.completion_call_index;
         self.completion_call_index += 1;
-        self.completion_calls.push_mut(CompletionCall {
+        self.completion_calls.push(CompletionCall {
             call_index,
             usage,
             identity,
             finish_reason,
             raw,
-        })
+        });
     }
 
     fn finish(
@@ -1229,11 +1212,7 @@ impl AgentRun {
     /// The invalid-call context for a malformed pending call, for the driver
     /// to offer its invalid-call hook before answering the call. Outside a
     /// [`AgentRunStep::CallTools`] step the context lists no tools.
-    pub fn malformed_context(
-        &self,
-        call: &MalformedCall,
-        is_streaming: bool,
-    ) -> InvalidToolCallContext {
+    pub fn malformed_context(&self, call: &MalformedCall) -> InvalidToolCallContext {
         let policy = match &self.state {
             RunState::ExecutingTools(_, policy) => std::borrow::Cow::Borrowed(policy),
             _ => std::borrow::Cow::Owned(TurnPolicy::default()),
@@ -1245,15 +1224,12 @@ impl AgentRun {
             // Ends at the turn carrying the call: the hook decides how it is
             // answered, so the closure of pending calls is not part of it.
             self.owned_history(None),
-            is_streaming,
             InvalidToolCallReason::malformed_arguments(raw),
         )
     }
 
-    /// Validate the recovery policy shared by buffered and streamed turns.
-    /// Medium-specific rollback, repair, and skip effects remain at the call
-    /// sites; rejection, retry budgeting, and tool-choice checks live here so
-    /// the two surfaces cannot drift.
+    /// Whether `action` may be taken: rejection, the retry budget and the
+    /// tool-choice checks. The caller applies the recovery.
     fn validate_invalid_tool_call_action(
         &mut self,
         action: InvalidToolCallAction,
@@ -1362,7 +1338,7 @@ impl AgentRun {
                         position,
                         &feedback,
                     ));
-                    self.state = RunState::READY;
+                    self.state = RunState::PreparingRequest;
                     return Ok(ModelTurnOutcome::TurnRetried);
                 }
                 Recovery::Repair(tool_name) => {
@@ -1442,14 +1418,7 @@ impl AgentRun {
                     if ticket.matches(tool_call) =>
                 {
                     any_executed |= !result.is_skipped();
-                    // Success and skip both yield owned blocks, but only success clears the error bit.
-                    let is_error = !result.is_success();
-                    let output = result
-                        .into_result()
-                        .unwrap_or_else(|e| e.model_output().clone());
-                    let mut answer = tool_call.result(output.into_content());
-                    answer.is_error = is_error;
-                    Ok(UserContent::ToolResult(answer))
+                    Ok(UserContent::ToolResult(tool_call.answer(&result)))
                 }
                 (Some(ToolSlot::Malformed(tool_call)), AnswerKind::Malformed(action))
                     if ticket.matches(tool_call) =>
@@ -1492,7 +1461,7 @@ impl AgentRun {
                 Err(error) => error,
             });
         }
-        self.state = RunState::READY;
+        self.state = RunState::PreparingRequest;
         Ok(())
     }
 
@@ -1512,7 +1481,6 @@ impl AgentRun {
                 original_choice,
                 next_index,
                 recovered,
-                any_skipped: !turn.skipped.is_empty(),
                 turn,
             });
             return ModelTurnOutcome::NeedsResolution(context);
@@ -1538,102 +1506,10 @@ impl AgentRun {
         self.state = RunState::AwaitingAdvance(turn);
     }
 
-    /// Record a streamed attempt's terminal metadata and aggregate its usage.
-    /// All arguments must come from that attempt's final event; do not record a
-    /// stream that ended without one. All-`None` counters mean unreported usage.
-    ///
-    /// Allowed once per model attempt: while awaiting its response, or after
-    /// its streamed rollback before the next model step. Other states and
-    /// duplicate records return a cancellation error. Abandoned streams must
-    /// still be drained for usage.
-    pub fn record_streamed_completion_call(
-        &mut self,
-        usage: Usage,
-        identity: ResponseIdentity,
-        finish_reason: Option<FinishReason>,
-        raw: serde_json::Value,
-    ) -> Result<CompletionCall, PromptError> {
-        let recordable = match &mut self.state {
-            RunState::AwaitingModel { recorded } => !std::mem::replace(recorded, true),
-            RunState::PreparingRequest { rollback_owed } => std::mem::take(rollback_owed),
-            _ => false,
-        };
-        if !recordable {
-            return Err(self.protocol_violation(
-                "record_streamed_completion_call called without a pending or rolled-back model attempt, or twice for one",
-            ));
-        }
-
-        Ok(self
-            .record_completion(usage, identity, finish_reason, raw)
-            .clone())
-    }
-
-    /// The recovery-hook context for an invalid tool call surfaced
-    /// mid-stream by a [`streamed::StreamedTurnAssembler`].
-    pub fn streamed_invalid_tool_call_context(
-        &self,
-        partial: &PartialStreamedTurn,
-        invalid: &StreamedInvalidToolCall,
-    ) -> InvalidToolCallContext {
-        invalid.policy.invalid_call_context(
-            &invalid.tool_call,
-            invalid.args.clone(),
-            self.streamed_diagnostic_history(partial, &invalid.tool_call),
-            true,
-            invalid.policy.name_reason(&invalid.tool_call),
-        )
-    }
-
-    /// Feed the assembled streamed turn for the pending
-    /// [`AgentRunStep::CallModel`].
-    ///
-    /// Rejects remaining disallowed tool names without further recovery. Requires
-    /// a pending model step and exactly one prior call to
-    /// [`AgentRun::record_streamed_completion_call`] for this attempt; otherwise
-    /// returns a protocol error. Accepted turns await [`AgentRun::next_step`].
-    pub fn streamed_turn(&mut self, turn: StreamedTurn) -> Result<(), PromptError> {
-        if !self.pending_attempt("streamed_turn")? {
-            return Err(self.protocol_violation(
-                "streamed_turn called before record_streamed_completion_call recorded the turn's completion call",
-            ));
-        }
-
-        let turn = TurnState::new(turn.head, turn.choice, turn.policy, turn.cut_off);
-        if let Some((_, call)) = turn.next_invalid(0) {
-            let name = call.function.name.to_string();
-            let history = self.owned_history(assistant_turn(turn.head, turn.items));
-            self.state = RunState::Failed;
-            return Err(turn.policy.unknown_call(name, history));
-        }
-        self.accept_turn(turn);
-        Ok(())
-    }
-
-    /// Diagnostic history for a streamed turn: the run's messages plus the
-    /// partial assistant turn under inspection.
-    fn streamed_diagnostic_history(
-        &self,
-        partial: &PartialStreamedTurn,
-        invalid: &ToolCall,
-    ) -> Vec<Message> {
-        self.owned_history(partial.assistant_message(Some(invalid.clone())))
-    }
-
     /// History used for invalid tool-call diagnostics: the run's messages plus
     /// the unmodified assistant turn under inspection.
     fn diagnostic_history(&self, turn: &TurnState, original: &[AssistantContent]) -> Vec<Message> {
         self.owned_history(assistant_message(turn.head.clone(), original.to_vec()))
-    }
-
-    /// Whether the pending model attempt's streamed completion call is
-    /// recorded; a protocol violation naming `op` when no attempt is pending.
-    fn pending_attempt(&self, op: &str) -> Result<bool, PromptError> {
-        match self.state {
-            RunState::AwaitingModel { recorded } => Ok(recorded),
-            _ => Err(self
-                .protocol_violation(format_args!("{op} called without a pending CallModel step"))),
-        }
     }
 
     fn protocol_violation(&self, reason: impl std::fmt::Display) -> PromptError {
@@ -1681,8 +1557,7 @@ const _: fn() = || {
     assert_send_sync_static::<AgentRunStep>();
     assert_send_sync_static::<PendingToolCall>();
     assert_send_sync_static::<ModelTurn>();
-    assert_send_sync_static::<StreamedTurn>();
-    assert_send_sync_static::<StreamedTurnAssembler>();
+    assert_send_sync_static::<StreamGate>();
     assert_send_sync_static::<PromptResponse>();
     assert_send_sync_static::<CompletionCall>();
     assert_send_sync_static::<PromptError>();

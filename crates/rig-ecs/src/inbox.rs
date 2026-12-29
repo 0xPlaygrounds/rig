@@ -32,7 +32,9 @@ use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_reflect::prelude::*;
 use rig_core::completion::Message;
-use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt, is_attachment_text};
+use rig_core::conversation::{
+    Aside, AsideId, Author, AuthorKind, Entry, Halt, MessageId, is_attachment_text,
+};
 use rig_core::effect::{EffectKind, HandlerKey};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::UserContent;
@@ -306,7 +308,7 @@ pub struct DeliveredIn(pub Entity);
 /// conversation. Inserted with [`DeliveredIn`], or alone for a message that went with no turn.
 /// Not reflected: rig-core's types are not `Reflect`.
 #[derive(Component, Clone, Copy, Debug)]
-pub struct DeliveredAs(pub rig_core::conversation::MessageId);
+pub struct DeliveredAs(pub MessageId);
 
 /// On an agent whose failed turn took the user's unanswered messages out
 /// of its conversation: their texts, in order, which go back to the views

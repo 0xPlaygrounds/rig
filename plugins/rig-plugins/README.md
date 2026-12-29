@@ -1,6 +1,6 @@
 # rig-plugins
 
-Optional Rig plugins for folded tool output, world inspection, HTTP recording and file watches.
+Optional Rig plugins for folded tool output, world inspection, HTTP recording and waits.
 
 Each Cargo feature enables one Rust module. There are no default features.
 Use the Rust path in `settings.toml` and `rig plugin enable`.

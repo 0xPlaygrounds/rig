@@ -13,6 +13,7 @@ use rig_harness::host::launcher::Invoked;
 use rig_harness::prelude::*;
 use rig_tools::process::{Process, STOP_GRACE};
 
+use crate::reload::now::Now;
 use crate::reload::{LauncherFile, Rebuild, ReloadStatus};
 
 /// Lines of a failed build in the note to the model, from its first error.
@@ -70,7 +71,7 @@ impl ReloadBuild {
         let installed = LauncherFile::new(path.clone(), harness_protocol::Stamp::of(&path)?);
         let mut command = Command::new(launcher);
         command
-            .arg(rebuild.command())
+            .args(rebuild.command().split(' '))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -105,11 +106,11 @@ impl ReloadBuild {
     fn cancel(&mut self) -> &'static str {
         self.process().stop(STOP_GRACE).ok();
         match self.rebuild {
-            Rebuild::Update if self.installed.replaced() => {
+            Rebuild::Update(_) if self.installed.replaced() => {
                 "Update cancelled during the agent build: the new rig is installed, and the \
                  next start or /reload runs it."
             }
-            Rebuild::Update => "Update cancelled.",
+            Rebuild::Update(_) => "Update cancelled.",
             Rebuild::Build => "Rebuild cancelled.",
         }
     }
@@ -172,10 +173,10 @@ fn forward(stderr: ChildStderr, lines: Sender<String>, wake: Wake) {
     wake.wake();
 }
 
-/// Starts the queued reload's build once turns and background calls have finished.
+/// Starts the queued reload's build once turns and background calls have finished, or at once.
 fn start_queued_reload(
     mut status: ResMut<ReloadStatus>,
-    work: super::LiveWork,
+    (work, now): (super::LiveWork, Res<Now>),
     wake: Res<Wake>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
@@ -183,7 +184,7 @@ fn start_queued_reload(
     let ReloadStatus::Queued { agent, rebuild } = *status else {
         return;
     };
-    if !work.is_empty() {
+    if !now.0 && !work.is_empty() {
         return;
     }
     *status = ReloadStatus::Idle;
@@ -196,7 +197,7 @@ fn start_queued_reload(
             *status = ReloadStatus::Building { latest: None };
             match rebuild {
                 Rebuild::Build => "Rebuilding the agent…".to_owned(),
-                Rebuild::Update => "Updating rig with `rig update`, then building the agent \
+                Rebuild::Update(_) => "Updating rig with `rig update`, then building the agent \
                                     with it; after a change this takes 2-3 minutes…"
                     .to_owned(),
             }
@@ -272,7 +273,7 @@ fn drain_reload(
                     "rig was replaced since this run started, so it does not reload; the next \
                      run starts the new version.",
                 ),
-                Rebuild::Update => {
+                Rebuild::Update(_) => {
                     Notice::info(None, "rig updated; the next run starts the new version.")
                 }
             });
@@ -281,7 +282,7 @@ fn drain_reload(
         *status = ReloadStatus::Ready;
         let ready = match build.rebuild {
             Rebuild::Build => "Build ready; restarting.",
-            Rebuild::Update => "rig updated; restarting on the new rig.",
+            Rebuild::Update(_) => "rig updated; restarting on the new rig.",
         };
         notices.write(Notice::info(None, ready));
         return;
@@ -312,7 +313,7 @@ fn drain_reload(
     }
     let what = match build.rebuild {
         Rebuild::Build => "/reload",
-        Rebuild::Update => "/update",
+        Rebuild::Update(_) => "/update",
     };
     // The notice is the one log line: the whole output is in the build log
     // it names.
@@ -328,15 +329,21 @@ fn drain_reload(
     launcher::inform_build_failure(&mut commands, build.agent, text);
 }
 
-/// Exits to reload once the build is ready and turns and background calls have finished, at most once.
+/// Exits to reload once the build is ready and turns and background calls have finished, or are not
+/// waited for, at most once.
 fn finish_reload(
     status: Res<ReloadStatus>,
-    work: super::LiveWork,
+    (work, mut now): (super::LiveWork, ResMut<Now>),
     mut exiting: Local<bool>,
     reason: Option<Res<ExitReason>>,
     mut commands: Commands,
 ) {
-    if !*exiting && reason.is_none() && *status == ReloadStatus::Ready && work.is_empty() {
+    if now.0 && matches!(*status, ReloadStatus::Idle | ReloadStatus::Failed) {
+        // It was for the reload that is over.
+        now.0 = false;
+    }
+    let ready = *status == ReloadStatus::Ready && (now.0 || work.is_empty());
+    if !*exiting && reason.is_none() && ready {
         *exiting = true;
         commands.trigger(Exit(ExitReason::Reload));
     }

@@ -296,10 +296,9 @@ restoring them on resume and syncing SessionPlan.";
 and `copilot-cli/*` models answered by the `claude`, `grok`, `agy`, `codex`, `muse` and `copilot` \
 programs with their own sign-ins, each run for inference alone: none of its tools, instructions \
 or memory, and rig's tools over MCP.";
-            off rig_plugins::watch::WatchPlugin, "rig-plugins", "File watches", [], None,
-                "The watch tool and /watch: the agent says which files it waits on (one there, \
-gone, or holding a text) and is woken with a message when one changes, and every few minutes \
-while none does, until it says it is done.";
+            off rig_plugins::watch::WatchPlugin, "rig-plugins", "Waits", [], None,
+                "The watch tool and /watch: the agent waits for anything a command can ask, such as \
+a CI run, a deploy or a file, and is woken with a message when it happens.";
             off rig_db_sessions::DbSessionsPlugin, "rig-db-sessions", "Database sessions",
                 [], None,
                 "Sessions kept in a SQLite file or a Postgres database, named with --session-db or \

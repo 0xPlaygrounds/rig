@@ -100,13 +100,18 @@ fn children(launch: &Launch) -> Vec<Command> {
     let all = [
         Purpose::Cargo,
         Purpose::Install(Path::new("/opt/rig")),
+        Purpose::Git(Path::new("/src/rig")),
         Purpose::Rebuild,
         Purpose::Stty,
     ];
     // A new purpose fails to compile here until it is listed above.
     for purpose in all {
         match purpose {
-            Purpose::Cargo | Purpose::Install(_) | Purpose::Rebuild | Purpose::Stty => {}
+            Purpose::Cargo
+            | Purpose::Install(_)
+            | Purpose::Git(_)
+            | Purpose::Rebuild
+            | Purpose::Stty => {}
         }
     }
     let describing = launch.describing(

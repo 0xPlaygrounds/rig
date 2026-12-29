@@ -509,39 +509,29 @@ fn prepared_policy<'a>(
 impl DispatchAction {
     /// Invalid patches are denials before any later hook sees them.
     fn checked(self, ctx: &HookContext, current: &EffectKind) -> Self {
-        use EffectKind::{Completion, ToolCall};
+        use EffectKind::Completion;
 
         let Self::Patch(next) = &self else {
             return self;
         };
-        match (current, next) {
-            (ToolCall { name: a, .. }, ToolCall { name: b, .. }) if a != b => {
-                Self::deny(ErrorReport::new(
-                    ErrorKind::Other,
-                    "a dispatch patch cannot change the tool target",
-                ))
-            }
-            (Completion { request: a, .. }, Completion { request: b, .. }) => {
-                let output = crate::lock(&ctx.output_tool).clone();
-                if prepared_policy(a, output.as_deref()) == prepared_policy(b, output.as_deref()) {
-                    return self;
-                }
-                Self::deny(ErrorReport::new(
+        if let Some(why) = current.refuses_patch(next) {
+            let kind = match current.family() == next.family() {
+                true => ErrorKind::Other,
+                false => ErrorKind::Internal,
+            };
+            return Self::deny(ErrorReport::new(kind, why));
+        }
+        if let (Completion { request: a, .. }, Completion { request: b, .. }) = (current, next) {
+            let output = crate::lock(&ctx.output_tool).clone();
+            if prepared_policy(a, output.as_deref()) != prepared_policy(b, output.as_deref()) {
+                return Self::deny(ErrorReport::new(
                     ErrorKind::Other,
                     "a completion dispatch patch cannot change the tool choice, the tools or the \
                      output schema; change the tools in on_completion_call with a RequestPatch",
-                ))
+                ));
             }
-            _ if current.family() != next.family() => Self::deny(ErrorReport::new(
-                ErrorKind::Internal,
-                format!(
-                    "a hook patched a {} dispatch into a `{}` effect",
-                    current.name(),
-                    next.name()
-                ),
-            )),
-            _ => self,
         }
+        self
     }
 
     /// Deny with a report.
@@ -922,11 +912,11 @@ pub trait AgentHook: WasmCompatSend + WasmCompatSync {
     /// completion's outcome fires after the run validated an accepted turn,
     /// where a replacement applies. Every other attempt closes observe-only
     /// and a replacement is ignored. It is `Err` when no whole answer arrived:
-    /// the provider call failed, a hook stopped the run mid-reply
-    /// (`Cancelled`), or the run failed a streamed reply before it ended. It
-    /// is `Ok` with the provider's response when the answer arrived and the
-    /// run rejected, retried, recovered, abandoned or failed it, so an `Ok`
-    /// completion outcome is not proof that the turn was accepted.
+    /// the provider call failed, or a hook stopped the run mid-reply
+    /// (`Cancelled`). It is `Ok` with the provider's response when the answer
+    /// arrived and the run rejected, retried, recovered or failed it, or a hook
+    /// stopped the run at a held call shown after it, so an `Ok` completion
+    /// outcome is not proof that the turn was accepted.
     fn on_outcome(
         &self,
         _ctx: &HookContext,

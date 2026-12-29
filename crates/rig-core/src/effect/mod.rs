@@ -597,6 +597,31 @@ impl EffectKind {
         }
     }
 
+    /// Why `patched` may not be served in this effect's place: it has another
+    /// family, tool or custom kind, so another handler. `None` when it may.
+    pub fn refuses_patch(&self, patched: &Self) -> Option<String> {
+        let (from, to) = (self.family(), patched.family());
+        if from != to {
+            return Some(format!(
+                "patched a {from} effect into a {to} effect; a layer never changes the family"
+            ));
+        }
+        let (what, from, to) = match (self, patched) {
+            (Self::ToolCall { name: from, .. }, Self::ToolCall { name: to, .. }) => {
+                ("tool", from.as_str(), to.as_str())
+            }
+            (Self::Custom { kind: from, .. }, Self::Custom { kind: to, .. }) => {
+                ("kind", &**from, &**to)
+            }
+            _ => return None,
+        };
+        (from != to).then(|| {
+            format!(
+                "patched {what} target `{from}` into `{to}`; a layer never changes the bound {what}"
+            )
+        })
+    }
+
     /// Classification label without payload data. Custom effects return their
     /// host-defined kind label.
     pub fn name(&self) -> &str {

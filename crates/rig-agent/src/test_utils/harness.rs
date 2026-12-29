@@ -416,27 +416,11 @@ pub(crate) fn history_contains_text(history: &[impl Borrow<Message>], expected: 
     })
 }
 
-/// Hook asserting an unknown tool call fails before delta, turn-finished, tool,
-/// or (on streaming) completion outcome hooks run.
+/// Hook asserting an unknown tool call fails before delta, turn-finished or
+/// tool hooks run.
 #[allow(dead_code)]
 #[derive(Clone)]
-pub(crate) struct PanicOnUnknownToolHook {
-    forbid_completion_outcome: bool,
-}
-
-#[allow(dead_code)]
-impl PanicOnUnknownToolHook {
-    pub(crate) fn blocking() -> Self {
-        Self {
-            forbid_completion_outcome: false,
-        }
-    }
-    pub(crate) fn streaming() -> Self {
-        Self {
-            forbid_completion_outcome: true,
-        }
-    }
-}
+pub(crate) struct PanicOnUnknownToolHook;
 
 impl AgentHook for PanicOnUnknownToolHook {
     async fn on_model_turn_finished(
@@ -457,12 +441,6 @@ impl AgentHook for PanicOnUnknownToolHook {
             panic!("unknown tool call should fail before tool hooks run")
         }
         DispatchAction::Proceed
-    }
-    async fn on_outcome(&self, _: &HookContext, event: OutcomeEvent<'_>) -> OutcomeAction {
-        if self.forbid_completion_outcome && event.completion().is_some() {
-            panic!("unknown tool call should fail before completion outcome hooks run")
-        }
-        OutcomeAction::Proceed
     }
 }
 

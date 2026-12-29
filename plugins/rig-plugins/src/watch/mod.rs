@@ -1,15 +1,12 @@
 //! Wakes an idle agent when something it waits on happens.
 //!
-//! An agent that directs other processes (workers in panes, reviewers, a
-//! build) ends its turn and then hears nothing until the user types. With
-//! the `watch` tool it says what it waits on, each a fact of a file
-//! ([`Kind`]). Every few seconds the plugin looks. A watch whose fact holds
-//! fires once: the agent gets a message that names it, which starts a turn
-//! if it is idle. An agent in a turn is looked at once the turn is over.
-//! While the agent has not said it is done, a message also comes every
-//! `every_minutes` with nothing fired, for a worker that hangs. `done` in a
-//! call, `/watch off` or the cap on wakes ends it; `/watch` lists what is
-//! watched. [`Watching`] is saved with the session.
+//! With the `watch` tool an agent gives a command to ask with, and the first
+//! lines that end the wait or mean it goes on ([`Wait`]). The command runs
+//! again and again as a call of the agent's own `shell` tool, so what
+//! guards, redacts or places the agent's commands does the same here. The
+//! agent is told when the wait is over, when a line it did not list stays,
+//! and when the command keeps failing. What it waits on is saved with the
+//! session ([`Waits`]) and shown as [`Waited`] rows.
 //!
 //! ```no_run
 //! use rig_harness::prelude::*;
@@ -19,42 +16,51 @@
 //! app.add_plugins(WatchPlugin);
 //! ```
 
-use std::fmt;
-use std::fs;
-use std::io::Read;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rig_harness::clock::ClockPlugin;
 use rig_harness::prelude::*;
+use rig_harness::rig_core::message::{ToolFunction, ToolName};
+use rig_harness::rig_core::tool::ExitStatus;
+use rig_harness::rig_tools::{shorten, split_status};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::json;
 
-#[cfg(test)]
-mod tests;
+mod waits;
 
-/// How often the facts are looked at.
-const LOOK: Duration = Duration::from_secs(5);
-/// How much of a file `has` and `lacks` read.
-const READ_MAX: u64 = 4096;
-/// The wakes one arming may make before it ends by itself.
-const WAKES_MAX: u32 = 60;
-/// The minutes between wakes with nothing fired, when a call names none.
-const EVERY_MINUTES: u32 = 10;
+use waits::{Asked, Said};
+pub use waits::{Wait, Waits};
 
-/// The tool and the command.
+/// The seconds one check may take.
+const TIMEOUT: u64 = 30;
+
+/// The tool, the command and the name the plugin writes as.
 const NAME: &str = "watch";
 
 const HELP: &str = "What the agent waits on: /watch lists it, /watch off ends it";
 
-const DESCRIPTION: &str = "Wait for facts of files without the user: after your turn ends you are \
-    woken by a message when one holds, and every `every_minutes` (default 10) while nothing has, \
-    until you call this with `done: true`. Use it whenever you would otherwise end a turn waiting \
-    on other processes: a worker's report file (`exists`), a pane's title or state file changing \
-    (`has`/`lacks` TEXT in its first 4 KiB), a folder removed (`gone`). Each watch fires once. \
-    Calling again adds watches; `done: true` ends all of it, and you MUST call that when the \
-    whole task is finished or needs the user. End your turn after arming; do not poll in a loop. \
-    Not for your own tool calls: one that continues in the background reports by itself, and a \
-    watch on its output only wakes you twice.";
+const DESCRIPTION: &str = "Wait for anything a command can ask: CI, a deploy, a server, a remote \
+    job, a file. Use it instead of a loop that polls, and end your turn after adding: a message \
+    wakes you. `check` runs with `shell` every 5 to 45 s, less often the longer it takes, at most \
+    30 s each, and the first line it prints is read.\n\
+    - A line in `until` ends the wait.\n\
+    - A line in `while` means still waiting. Give `while` whenever the states have names; if you \
+    do not know them, run the command once first.\n\
+    - Any other line, twice in a row, wakes you once and the wait goes on. Without `while` it \
+    means still waiting, so an end you did not list is missed.\n\
+    - A nonzero exit, a timeout or no output is a failing check, not an answer: you are told once \
+    it has lasted 5 minutes. So let errors fail: no `|| true`, no `2>/dev/null`. When failing or \
+    printing nothing is a normal answer, print a word for just that case.\n\
+    For a count or a version print a word first and the value on the next line. A wake holds all \
+    the output.\n\
+    Examples: {\"label\": \"CI\", \"check\": \"gh pr checks 7 --json bucket -q 'if length == 0 or \
+    any(.bucket == \\\"pending\\\") then \\\"pending\\\" else \\\"ended\\\" end, (group_by(.bucket)[] | \
+    \\\"\\\\(length) \\\\(.[0].bucket)\\\")'\", \"until\": [\"ended\"], \"while\": [\"pending\"]}; \
+    {\"label\": \"report\", \"check\": \"if test -e /work/report.md; then echo there; else echo \
+    missing; fi\", \"until\": [\"there\"], \"while\": [\"missing\"]}\n\
+    Adding a label again replaces its wait. `end` ends waits by label; end those you no longer \
+    need. Not for your own tool calls: one that continues in the background reports by itself.";
 
 /// The `watch` tool, `/watch`, and the wakes.
 #[derive(Default)]
@@ -62,311 +68,242 @@ pub struct WatchPlugin;
 
 impl Plugin for WatchPlugin {
     fn build(&self, app: &mut App) {
-        // Arming reads no file, and the looks come later, so the call waits
-        // for no other, such as a build left running in the background.
+        // Adding a wait runs nothing itself, so the call waits for no other,
+        // such as a build left running in the background.
         let options = ToolOptions {
             footprint: Some(Touches::Reads(Scope::Paths(Vec::new()))),
         };
-        // The wall clock the looks are timed by, which the agent has already.
         app.ensure_plugin(ClockPlugin);
-        app.world_mut()
-            .spawn((Name::new("watch timer"), WatchTimer));
-        app.register_required_components::<Agent, Watching>()
+        app.register_required_components::<Agent, Waits>()
             .add_command(NAME, HELP, command)
             .add_open_tool(NAME, DESCRIPTION, options, on_watch)
-            .add_observer(look)
-            .add_systems(PostUpdate, arm);
+            .add_observer(ask)
+            .add_observer(answered)
+            .add_observer(stopped)
+            .add_systems(PostUpdate, keep_live);
     }
 }
 
-/// What an agent waits on, saved with it.
-#[derive(Component, Reflect, Clone, Debug, Default, PartialEq, Eq)]
-#[reflect(Component, Saved, Default, Clone, Debug)]
-pub struct Watching {
-    /// Whether the agent is woken at all: from its first watch until `done`.
-    pub active: bool,
-    /// What has not fired yet.
-    pub watches: Vec<Watch>,
-    /// The minutes between wakes with nothing fired.
-    pub every_minutes: u32,
-    /// When the agent was last woken or armed, in seconds since the epoch.
-    pub last: u64,
-    /// The wakes left before the arming ends by itself.
-    pub wakes_left: u32,
-}
-
-/// The fact of a file a [`Watch`] waits for.
-#[derive(Reflect, Deserialize, JsonSchema, Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[reflect(Default, Clone, Debug)]
-#[serde(rename_all = "lowercase")]
-pub enum Kind {
-    /// The file or folder is there.
-    #[default]
-    Exists,
-    /// It is not.
-    Gone,
-    /// The file's first 4 KiB hold the text.
-    Has,
-    /// They do not; a file that is not there lacks every text.
-    Lacks,
-}
-
-impl fmt::Display for Kind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Exists => "exists",
-            Self::Gone => "gone",
-            Self::Has => "has",
-            Self::Lacks => "lacks",
-        })
-    }
-}
-
-/// One fact waited for, and one watch of a `watch` call.
-#[derive(Reflect, Deserialize, JsonSchema, Clone, Debug, Default, PartialEq, Eq)]
-#[reflect(Default, Clone, Debug)]
-#[serde(deny_unknown_fields)]
-pub struct Watch {
-    /// A few words you will recognise it by, such as `task 7c report`.
-    pub label: String,
-    /// `exists`, `gone`, `has` or `lacks`.
-    pub kind: Kind,
-    /// The file or folder, by its whole path.
-    pub path: String,
-    /// For `has` and `lacks`: the text looked for in the file's first 4 KiB.
-    #[serde(default)]
-    pub text: String,
-}
-
-impl fmt::Display for Watch {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {} {}", self.label, self.kind, self.path)?;
-        if self.text.is_empty() {
-            Ok(())
-        } else {
-            write!(f, " {:?}", self.text)
-        }
-    }
-}
-
-impl Watch {
-    /// Whether the fact holds now.
-    fn holds(&self) -> bool {
-        let has = || {
-            let mut start = Vec::new();
-            let file = fs::File::open(&self.path).ok()?;
-            file.take(READ_MAX).read_to_end(&mut start).ok()?;
-            Some(String::from_utf8_lossy(&start).contains(&self.text))
-        };
-        match self.kind {
-            Kind::Exists => fs::symlink_metadata(&self.path).is_ok(),
-            Kind::Gone => fs::symlink_metadata(&self.path).is_err(),
-            Kind::Has => has() == Some(true),
-            Kind::Lacks => has() != Some(true),
-        }
-    }
-
-    /// Why the watch cannot be taken, if it cannot.
-    fn refused(&self) -> Option<String> {
-        if !self.path.starts_with('/') {
-            return Some(format!("`{}`: give the whole path.", self.path));
-        }
-        let texted = matches!(self.kind, Kind::Has | Kind::Lacks);
-        (texted && self.text.is_empty()).then(|| format!("`{}` needs a text.", self.kind))
-    }
-}
-
-/// The entity whose [`WakeAt`] is the next look.
+/// The running side of a wait: an entity of its agent with the time it is
+/// asked next ([`WakeAt`]), its row ([`Waited`]) and the check that runs.
 #[derive(Component)]
-struct WatchTimer;
+struct Live(Wait);
 
-/// Now, in seconds since the epoch.
-fn now() -> u64 {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH);
-    now.map_or(0, |now| now.as_secs())
+/// On a `shell` call that asks for a [`Live`] wait. It goes with the wait.
+#[derive(Component)]
+#[relationship(relationship_target = Asking)]
+struct AskFor(Entity);
+
+/// The check of a [`Live`] wait.
+#[derive(Component)]
+#[relationship_target(relationship = AskFor, linked_spawn)]
+struct Asking(Vec<Entity>);
+
+/// Seconds since the epoch.
+fn epoch(at: SystemTime) -> u64 {
+    at.duration_since(UNIX_EPOCH).map_or(0, |at| at.as_secs())
+}
+
+/// The moment `at` seconds after the epoch.
+fn moment(at: u64) -> SystemTime {
+    UNIX_EPOCH + Duration::from_secs(at)
+}
+
+/// How long after an answer a wait that has lasted `waited` seconds is asked
+/// again: a tenth of that, so a short one is noticed soon and a long one
+/// costs little.
+fn pause(waited: u64) -> Duration {
+    Duration::from_secs((waited / 10).clamp(5, 45))
 }
 
 /// The arguments of a `watch` call.
-#[derive(Deserialize, JsonSchema, Default)]
+#[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Args {
-    /// Watches to add.
+    /// The waits to add.
     #[serde(default)]
-    add: Vec<Watch>,
-    /// Minutes between wakes while nothing fires; kept from the last call if not given.
+    add: Vec<Asked>,
+    /// The labels of the waits to end.
     #[serde(default)]
-    every_minutes: Option<u32>,
-    /// End all watching: the task is finished, or waits on the user.
-    #[serde(default)]
-    done: bool,
-}
-
-/// Does what a call asks on the agent's [`Watching`], at the time `at`, and
-/// says what the tool answers. A call with a watch that cannot be taken
-/// (`Err`, with why) changes nothing.
-fn apply(watching: &mut Watching, args: Args, at: u64) -> Result<String, String> {
-    if args.done {
-        *watching = Watching::default();
-        return Ok("Watching ended: you are not woken again.".to_owned());
-    }
-    if let Some(why) = args.add.iter().find_map(Watch::refused) {
-        return Err(why);
-    }
-    watching.watches.extend(args.add);
-    if let Some(every) = args.every_minutes {
-        watching.every_minutes = every.max(1);
-    } else if watching.every_minutes == 0 {
-        watching.every_minutes = EVERY_MINUTES;
-    }
-    if !watching.active {
-        watching.wakes_left = WAKES_MAX;
-    }
-    watching.active = true;
-    watching.last = at;
-    Ok(format!(
-        "Watching {} thing(s); woken when one holds, and every {} min otherwise, at most {} \
-         more times. End your turn now; call with `done: true` when the task is finished.",
-        watching.watches.len(),
-        watching.every_minutes,
-        watching.wakes_left
-    ))
+    end: Vec<String>,
 }
 
 /// A `watch` call.
 fn on_watch(
     mut called: On<ToolCalled<Args>>,
-    mut agents: Query<&mut Watching>,
+    mut agents: Query<&mut Waits>,
     mut calls: Query<&mut Decision, ToolCalls>,
 ) {
-    let args = std::mem::take(&mut called.args);
-    let result = match agents.get_mut(called.agent) {
-        Ok(mut watching) => apply(&mut watching, args, now()),
-        Err(_) => Err("Not an agent.".to_owned()),
+    let (Ok(mut waits), Ok(mut call)) = (agents.get_mut(called.agent), calls.get_mut(called.call))
+    else {
+        return;
     };
-    let result = match result {
-        Ok(said) => ToolResult::success(said.into()),
-        Err(why) => ToolResult::failed(ToolExecutionError::other(why)),
+    let add = std::mem::take(&mut called.args.add);
+    let result = match waits.with(add, &called.args.end, epoch(SystemTime::now())) {
+        Ok(next) => {
+            let labels: Vec<_> = next.iter().map(|(wait, _)| wait.label()).collect();
+            let said = match labels.is_empty() {
+                true => "Nothing is waited on.".to_owned(),
+                false => format!("Waiting on: {}. End your turn.", labels.join(", ")),
+            };
+            *waits = next;
+            ToolResult::success(said.into())
+        }
+        Err(refused) => ToolResult::failed(ToolExecutionError::other(refused.to_string())),
     };
-    if let Ok(mut call) = calls.get_mut(called.call) {
-        call.decide(Decider::plugin(NAME), result);
-    }
+    call.decide(Decider::plugin(NAME), result);
 }
 
 /// `/watch`, `/watch off`.
 fn command(
     In(args): In<CommandArgs>,
-    mut agents: Query<&mut Watching>,
+    mut agents: Query<&mut Waits>,
     mut notices: MessageWriter<Notice>,
 ) {
-    let Ok(mut watching) = agents.get_mut(args.agent) else {
+    let Ok(mut waits) = agents.get_mut(args.agent) else {
         return;
     };
-    let text = match args.args.trim() {
+    let notice = match args.args.trim() {
         "off" => {
-            *watching = Watching::default();
-            "Watching ended.".to_owned()
+            *waits = Waits::default();
+            Notice::info(args.agent, "Nothing is waited on any more.".to_owned())
         }
-        "" if !watching.active => "Nothing is watched.".to_owned(),
         "" => {
-            let mut lines = vec![format!(
-                "Woken every {} min with nothing fired; {} wakes left. /watch off ends it.",
-                watching.every_minutes, watching.wakes_left
-            )];
-            lines.extend(watching.watches.iter().map(|watch| format!("  {watch}")));
-            lines.join("\n")
+            let lines = waits
+                .iter()
+                .map(|(wait, _)| format!("{}: {}", wait.label(), wait.check()));
+            let lines: Vec<_> = lines.collect();
+            Notice::info(
+                args.agent,
+                match lines.is_empty() {
+                    true => "Nothing is waited on.".to_owned(),
+                    false => lines.join("\n"),
+                },
+            )
         }
-        _ => {
-            notices.write(Notice::error(args.agent, HELP));
-            return;
-        }
+        _ => Notice::error(args.agent, HELP),
     };
-    notices.write(Notice::info(args.agent, text));
+    notices.write(notice);
 }
 
-/// The timer runs while any agent watches, and not otherwise.
-fn arm(
-    agents: Query<&Watching>,
-    timer: Single<(Entity, Has<WakeAt>), With<WatchTimer>>,
-    mut commands: Commands,
-) {
-    let (timer, armed) = *timer;
-    let wanted = agents.iter().any(|watching| watching.active);
-    if wanted && !armed {
-        commands.entity(timer).insert(WakeAt::after(LOOK));
-    } else if !wanted && armed {
-        commands.entity(timer).remove::<(WakeAt, Due)>();
-    }
-}
-
-/// `at`, seconds since the epoch, as the local date and time of day.
-fn local(at: u64) -> String {
-    let at = i64::try_from(at).ok();
-    let at = at.and_then(|at| chrono::DateTime::from_timestamp(at, 0));
-    at.map_or_else(String::new, |at| {
-        let at = at.with_timezone(&chrono::Local);
-        at.format("%Y-%m-%d %H:%M:%S %:z").to_string()
-    })
-}
-
-/// The message a wake at the time `at` is, or `None` when there is nothing
-/// to say yet. The watches that held are taken off.
-fn wake(watching: &mut Watching, at: u64) -> Option<String> {
-    let waited = at.saturating_sub(watching.last);
-    let late = waited >= u64::from(watching.every_minutes) * 60;
-    let (fired, kept): (Vec<_>, Vec<_>) = watching.watches.drain(..).partition(Watch::holds);
-    watching.watches = kept;
-    if !late && fired.is_empty() {
-        return None;
-    }
-    watching.last = at;
-    watching.wakes_left = watching.wakes_left.saturating_sub(1);
-    let mut lines = vec![format!("[watch] {}", local(at))];
-    if fired.is_empty() {
-        let minutes = waited / 60;
-        lines.push(format!(
-            "Nothing fired in {minutes} min; look at what you wait on."
-        ));
-    } else {
-        lines.push("Fired:".to_owned());
-        lines.extend(fired.iter().map(|watch| format!("  {watch}")));
-    }
-    if !watching.watches.is_empty() {
-        lines.push("Still watched:".to_owned());
-        lines.extend(watching.watches.iter().map(|watch| format!("  {watch}")));
-    }
-    lines.push(if watching.wakes_left == 0 {
-        *watching = Watching::default();
-        "That was the last wake: watching has ended. Arm it again if needed.".to_owned()
-    } else {
-        "Act on it, add watches for what you start, and end your turn; `done: true` when the \
-         task is finished or needs the user."
-            .to_owned()
-    });
-    Some(lines.join("\n"))
-}
-
-/// The timer went off: every watching agent that is in no turn is looked
-/// at, and woken if there is something to say.
-fn look(
-    due: On<Add<Due>>,
-    timers: Query<(), With<WatchTimer>>,
-    mut agents: Query<(Entity, &mut Watching), Without<ActiveTurn>>,
-    mut commands: Commands,
-) {
-    if !timers.contains(due.entity) {
+/// A stop of the agent ends its waits, as it ends the calls it left in the
+/// background. The agent reads so with its next model call.
+fn stopped(stop: On<StopReached>, mut agents: Query<&mut Waits>, mut commands: Commands) {
+    let agent = stop.event_target();
+    let Ok(mut waits) = agents.get_mut(agent) else {
+        return;
+    };
+    let labels: Vec<_> = waits.iter().map(|(wait, _)| wait.label()).collect();
+    if labels.is_empty() {
         return;
     }
-    let at = now();
-    for (agent, mut watching) in &mut agents {
-        if !watching.active {
-            continue;
+    let text = format!("The stop ended these waits: {}", labels.join(", "));
+    *waits = Waits::default();
+    tell(&mut commands, agent, &text, DeliveryMode::Inform);
+}
+
+/// Keeps one [`Live`] entity for each of an agent's [`Waits`], also for
+/// those a restart restored.
+fn keep_live(
+    agents: Query<(Entity, &Waits), Changed<Waits>>,
+    live: Query<(Entity, &Live, &ForAgent)>,
+    mut commands: Commands,
+) {
+    for (agent, waits) in &agents {
+        let own = || live.iter().filter(|(.., of)| of.0 == agent);
+        for (entity, Live(wait), _) in own() {
+            if !waits.iter().any(|(kept, _)| kept == wait) {
+                commands.entity(entity).despawn();
+            }
         }
-        // A look that finds nothing changes nothing, so nothing is saved.
-        if let Some(text) = wake(watching.bypass_change_detection(), at) {
-            watching.set_changed();
-            let message = Deliver::new(agent, text, DeliveryMode::Queue);
-            commands.trigger(message.with_author(Author::plugin(NAME)));
+        for (wait, since) in waits.iter() {
+            if own().any(|(_, Live(has), _)| has == wait) {
+                continue;
+            }
+            commands.spawn((
+                Name::new(format!("wait: {}", wait.label())),
+                Live(wait.clone()),
+                ForAgent(agent),
+                WakeAt(SystemTime::now()),
+                Waited {
+                    label: wait.label().to_owned(),
+                    since: moment(since),
+                    heard: Heard::Nothing,
+                },
+            ));
         }
     }
-    commands.entity(due.entity).insert(WakeAt::after(LOOK));
 }
+
+/// A wait is due: its check runs.
+fn ask(due: On<Add<Due>>, live: Query<(&Live, &ForAgent)>, mut commands: Commands) {
+    let Ok((Live(wait), &ForAgent(agent))) = live.get(due.entity) else {
+        return;
+    };
+    let Ok(shell) = ToolName::new("shell") else {
+        return;
+    };
+    let args = json!({ "command": wait.check(), "timeout_secs": TIMEOUT });
+    let call = ToolCall::from_wire("", ToolFunction::new(shell, args));
+    commands.spawn((ToolRequest { call }, ForAgent(agent), AskFor(due.entity)));
+}
+
+/// What a check printed, or why it is no answer.
+fn read(outcome: &Outcome, published: Option<&Published>) -> Result<Said, String> {
+    let result = outcome.tool_result();
+    let (printed, ended) = split_status(result.output().as_text().unwrap_or_default());
+    let status = published.and_then(|published| published.0.get::<ExitStatus>().ok().flatten());
+    if !result.is_error() && status.is_some_and(|status| status.success()) {
+        return Said::parse(printed).ok_or_else(|| "it printed nothing".to_owned());
+    }
+    // The last line it printed says why more often than its first.
+    let last = printed.lines().rev().find(|line| !line.trim().is_empty());
+    let why: Vec<_> = [last, ended].into_iter().flatten().collect();
+    Err(shorten(&why.join(" "), 400))
+}
+
+/// A check ended: its wait takes the answer and is asked again later.
+fn answered(
+    settled: On<Add<Settled>>,
+    checks: Query<(&AskFor, &Outcome, Option<&Published>)>,
+    mut live: Query<(&Live, &ForAgent, &mut Waited)>,
+    mut agents: Query<&mut Waits>,
+    mut commands: Commands,
+) {
+    let Ok((&AskFor(entity), outcome, published)) = checks.get(settled.entity) else {
+        return;
+    };
+    let Ok((Live(wait), &ForAgent(agent), mut waited)) = live.get_mut(entity) else {
+        return;
+    };
+    let Ok(mut waits) = agents.get_mut(agent) else {
+        return;
+    };
+    let now = SystemTime::now();
+    let answer = read(outcome, published);
+    let since = now.duration_since(waited.since).unwrap_or_default();
+    commands
+        .entity(entity)
+        .insert(WakeAt(now + pause(since.as_secs())));
+    // Only a change of how it stands is saved, not every answer.
+    let mut next = waits.clone();
+    let news = next.answer(wait, &answer, epoch(now));
+    waited.heard = match &answer {
+        Ok(said) => Heard::Said(now, said.row()),
+        Err(why) => Heard::Failing(next.failing(wait).map_or(now, moment), why.clone()),
+    };
+    waits.set_if_neq(next);
+    if let Some(news) = news {
+        tell(&mut commands, agent, &news, DeliveryMode::Queue);
+    }
+}
+
+/// Sends `agent` the plugin's `text` with the local time.
+fn tell(commands: &mut Commands, agent: Entity, text: &str, mode: DeliveryMode) {
+    let at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S %:z");
+    let message = Deliver::new(agent, format!("[{NAME}] {at}\n{text}"), mode);
+    commands.trigger(message.literal().with_author(Author::plugin(NAME)));
+}
+
+#[cfg(test)]
+mod tests;
