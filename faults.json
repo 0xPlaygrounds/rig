@@ -1,0 +1,57 @@
+{
+ "none": [],
+ "redact-before-gates": [
+  [
+   "plugins/rig-basics/src/redact.rs",
+   "let kept = seen || restored || exiting.is_some();",
+   "let _ = (seen, restored, &exiting);\n            let kept = true;"
+  ]
+ ],
+ "redact-unseen-teaches-not": [
+  [
+   "plugins/rig-basics/src/redact.rs",
+   "            if decision.is_decided() || !kept {",
+   "            if !kept && !decision.is_decided() {\n                continue;\n            }\n            if decision.is_decided() || !kept {"
+  ]
+ ],
+ "redact-not-at-exit-end": [
+  [
+   "plugins/rig-basics/src/redact.rs",
+   "redact_messages.before(SaveInbox)",
+   "redact_messages.before(SaveInbox).run_if(|| false)"
+  ]
+ ],
+ "attach-twice": [
+  [
+   "plugins/rig-basics/src/coding_tools.rs",
+   "(Added<Admitted>, Without<Restored>)",
+   "(Added<Admitted>, Or<(With<Restored>, Without<Restored>)>)"
+  ]
+ ],
+ "replaced-is-saved": [
+  [
+   "crates/rig-ecs/src/inbox.rs",
+   "keeps && !replaced && !decision",
+   "keeps && (!replaced || true) && !decision"
+  ]
+ ],
+ "withdrawn-delivered": [
+  [
+   "crates/rig-ecs/src/inbox.rs",
+   "                (!decision.is_decided()).then_some((entity, effect, message))",
+   "                (!decision.is_decided() || true).then_some((entity, effect, message))"
+  ]
+ ],
+ "withdrawal-ignored": [
+  [
+   "crates/rig-ecs/src/inbox.rs",
+   "                (!decision.is_decided()).then_some((entity, effect, message))",
+   "                (!decision.is_decided() || true).then_some((entity, effect, message))"
+  ],
+  [
+   "crates/rig-ecs/src/stage.rs",
+   "(Changed<Decision>, Without<Outcome>, Without<Settled>),\n    >,\n    mut commands",
+   "(\n            Changed<Decision>,\n            Without<Outcome>,\n            Without<Settled>,\n            Or<(Without<Incoming>, Without<Started>)>,\n        ),\n    >,\n    mut commands"
+  ]
+ ]
+}
