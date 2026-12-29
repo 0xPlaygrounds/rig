@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use rig_core::completion::CompletionRequest;
 use rig_core::conversation::Conversation;
-use rig_core::message::Message;
+use rig_core::message::{AssistantContent, CallId, Message, ToolCall, ToolFunction, ToolName};
 
 use super::LAWS;
 use crate::case::Mode;
@@ -131,5 +131,60 @@ fn a_law_goes_off_on_a_run_that_breaks_it() {
         let law = LAWS.iter().find(|law| law.name.starts_with(name));
         let verdict = law.map(|law| (law.judge)(run));
         assert!(matches!(verdict, Some(Err(_))), "`{name}`: {verdict:?}");
+    }
+}
+
+/// A reviewer edits the answer of a call, which never settles, and the next
+/// request answers the call in the kernel's words, with `before` the edit,
+/// `between` the two and `after` the request.
+fn edited(before: &[Fact], between: &[Fact], after: &[Fact]) -> Timeline {
+    let mut asked = spawned(ONE, Kind::Tool, "run");
+    if let Fact::Spawned { call, .. } = &mut asked {
+        *call = Some("c1;".to_owned());
+    }
+    let edit = Fact::Edited {
+        id: ONE,
+        says: "x1;".to_owned(),
+    };
+    let facts = [&[asked], before, &[edit], between].concat();
+    let mut run = sent(facts, "go");
+    run.facts.extend_from_slice(after);
+    let id = CallId::from_wire("c1");
+    if let (Ok(name), Some(request)) = (ToolName::new("run"), run.requests.first_mut()) {
+        let function = ToolFunction::parse(name.clone(), r#"{"n":"c1;"}"#);
+        let call = AssistantContent::ToolCall(ToolCall::new(id.clone(), function));
+        let result = Message::tool_result(id, name, "There is no tool named `run`.");
+        let history = &mut Arc::make_mut(request).chat_history;
+        history.extend([Arc::new(call.into()), Arc::new(result)]);
+    }
+    run
+}
+
+/// Only a crash between an edit that did not settle and the request excuses
+/// that the model does not read the edit.
+#[test]
+fn an_edit_is_lost_to_a_crash_alone() {
+    let gone = |exit| [Fact::Gone { exit }];
+    let judge = |run: &Timeline| {
+        let law = LAWS
+            .iter()
+            .find(|it| it.name.starts_with("a result reaches"));
+        law.map(|law| (law.judge)(run))
+    };
+    let crashed = judge(&edited(&[], &gone(false), &[]));
+    assert!(matches!(crashed, Some(Ok(_))), "{crashed:?}");
+    let broken = [
+        ("no end", edited(&[], &[], &[])),
+        ("a clean exit", edited(&[], &gone(true), &[])),
+        ("a crash before the edit", edited(&gone(false), &[], &[])),
+        ("a crash after the request", edited(&[], &[], &gone(false))),
+        (
+            "it settled before the crash",
+            edited(&[], &[&[settled("x1;")][..], &gone(false)].concat(), &[]),
+        ),
+    ];
+    for (name, run) in &broken {
+        let verdict = judge(run);
+        assert!(matches!(verdict, Some(Err(_))), "{name}: {verdict:?}");
     }
 }
