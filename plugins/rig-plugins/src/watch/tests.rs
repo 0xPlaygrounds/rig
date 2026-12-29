@@ -174,7 +174,7 @@ fn an_ended_wait_leaves_no_check_running() {
         let world = app.world_mut();
         world.query::<&AskFor>().iter(world).count()
     };
-    pass_wall_clock(app.world_mut(), Duration::from_secs(60));
+    // A new wait is asked at once, in this turn's frames or the next ones.
     app.update();
     app.update();
     assert_eq!(checks(&mut app), 1);
