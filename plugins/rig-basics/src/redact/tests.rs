@@ -832,12 +832,7 @@ fn what_the_exit_frame_keeps_is_redacted() {
         .map(|result| result.output().render())
         .unwrap_or_default();
     assert!(stopped.starts_with("GITHUB_TOKEN=‹SECRET_"), "{stopped}");
-    let logs = store.logs().unwrap_or_default();
-    let saved: Vec<u8> = logs
-        .iter()
-        .flat_map(|log| store.read_log(log).unwrap_or_default())
-        .collect();
-    let saved = String::from_utf8_lossy(&saved);
+    let saved = store_logs(&store);
     assert!(
         saved.contains("DB_PASSWORD=‹SECRET_") && !saved.contains("hunter2"),
         "{saved}"
@@ -1821,23 +1816,34 @@ fn streamed_arguments_that_are_a_json_string_are_redacted_as_it_reads() {
     }
 }
 
-/// A secret a plugin adds in Prepare to a message a restart brought back is
-/// in no log, whether the message goes to its agent at once or is kept for
-/// another restart.
+/// An app on `store` that redacts and logs, with what `configure` adds, after
+/// its first frame.
+fn redacting(store: &MemoryStore, configure: impl FnOnce(&mut App)) -> App {
+    let (mut app, _) = app_on(store);
+    app.add_plugins((AgentPlugin, SessionLogPlugin, EffectLogPlugin, RedactPlugin));
+    configure(&mut app);
+    app.finish();
+    app.cleanup();
+    app.update();
+    app
+}
+
+/// Every byte `store` was given of the session and of its effects.
+fn all_saved(store: &MemoryStore) -> String {
+    let effects = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
+    let effects = effects.unwrap_or_default();
+    format!("{}{}", store_logs(store), String::from_utf8_lossy(&effects))
+}
+
+/// A secret a plugin adds to a message a restart brought back is in no log,
+/// whether the message goes to its agent at once, is kept for another
+/// restart, or is saved before a gate saw it.
 #[test]
 fn what_is_added_to_a_restored_message_is_redacted() {
     use rig_harness::rig_core::conversation::Aside;
-    for keeps in [false, true] {
+    for way in ["at once", "kept", "before a gate saw it"] {
         let store = MemoryStore::default();
-        let open = |configure: fn(&mut App, bool)| {
-            let (mut app, _) = app_on(&store);
-            app.add_plugins((AgentPlugin, SessionLogPlugin, RedactPlugin));
-            configure(&mut app, keeps);
-            app.finish();
-            app.update();
-            app
-        };
-        let mut app = open(|_, _| {});
+        let mut app = redacting(&store, |_| {});
         let message =
             Incoming::new("kept-R", DeliveryMode::Steer).with_author(Author::plugin("watch"));
         let value = rig_harness::rig_core::serde_json::to_value(message).unwrap_or_default();
@@ -1846,16 +1852,23 @@ fn what_is_added_to_a_restored_message_is_redacted() {
         spawn_root(app.world_mut(), conversation);
         app.update();
         drop(app);
-        let mut app = open(|app, keeps| {
-            let edit = |mut back: Query<&mut Incoming, (With<Started>, Added<Admitted>)>| {
+        redacting(&store, |app| {
+            let edit = |mut back: Query<&mut Incoming, With<Restored>>, mut done: Local<bool>| {
                 for mut message in &mut back {
-                    message
-                        .text_mut()
-                        .push_str(" edit-R TOKEN=sentinel12345678");
+                    if !std::mem::replace(&mut *done, true) {
+                        message
+                            .text_mut()
+                            .push_str(" edit-R TOKEN=sentinel12345678");
+                    }
                 }
             };
-            app.add_systems(AgentPass, edit.in_set(PrepareSystems::Edit));
-            if keeps {
+            if way == "before a gate saw it" {
+                app.configure_sets(Update, AgentLoop.run_if(|| false))
+                    .add_systems(Last, edit.before(StopTurnsOnExit));
+            } else {
+                app.add_systems(AgentPass, edit.in_set(PrepareSystems::Edit));
+            }
+            if way == "kept" {
                 // A busy agent keeps its inbox.
                 let keep = |back: Query<&ForAgent, (With<Started>, Added<Admitted>)>,
                             mut commands: Commands| {
@@ -1865,105 +1878,82 @@ fn what_is_added_to_a_restored_message_is_redacted() {
                 };
                 app.add_systems(AgentPass, keep.in_set(Stage::Gate));
             }
-        });
-        app.update();
-        let logs = store.logs().unwrap_or_default();
-        let logs = logs.iter().filter_map(|log| store.read_log(log).ok());
-        let saved: Vec<u8> = logs.flatten().collect();
-        let saved = String::from_utf8_lossy(&saved);
-        assert!(saved.contains("edit-R TOKEN=‹SECRET_"), "{keeps}: {saved}");
-        assert!(!saved.contains("sentinel"), "{keeps}: {saved}");
+        })
+        .update();
+        let saved = store_logs(&store);
+        assert!(saved.contains("edit-R TOKEN=‹SECRET_"), "{way}: {saved}");
+        assert!(!saved.contains("sentinel"), "{way}: {saved}");
     }
 }
 
-/// A message sent after the frame's gates ran reaches Prepare and the gates
-/// as it was sent, and is redacted before anything keeps it.
+/// Two messages sent after a frame's gates ran, or the second by a gate that
+/// sees the first: the gates see both as they were sent. The second teaches the
+/// secret the first shows bare and has another in its title: no log holds
+/// either, in no version, also if a gate takes the second over or an exit
+/// catches both.
 #[test]
-fn a_message_is_judged_as_it_was_sent_and_kept_redacted() {
-    let store = MemoryStore::default();
-    let (mut app, _) = app_on(&store);
-    app.add_plugins((AgentPlugin, SessionLogPlugin, RedactPlugin));
-    app.finish();
-    app.cleanup();
-    app.update();
-    let agent = spawn_root(app.world_mut(), ()).id();
-    let text = "late-R TOKEN=sentinel12345678";
-    let send = move |mut commands: Commands, mut sent: Local<bool>| {
-        if !std::mem::replace(&mut *sent, true) {
-            commands.trigger(Deliver::new(agent, text, DeliveryMode::Inform));
-        }
-    };
+fn a_message_is_judged_as_it_was_sent_and_kept_without_what_another_teaches() {
     #[derive(Resource, Default)]
     struct Judged(Vec<String>);
-    let judge = |mail: Query<&Incoming, ReadyToStart>, mut judged: ResMut<Judged>| {
-        judged.0.extend(mail.iter().map(|it| it.text().to_owned()));
+    const FIRST: &str = "first-R sentinel12345678";
+    const SECOND: &str = "second-R TOKEN=sentinel12345678";
+    let send = |commands: &mut Commands, agent: Entity, text: &str, title: &str| {
+        let message = Incoming::new(text, DeliveryMode::Inform);
+        let message = message.with_author(Author::plugin("watch").titled(title));
+        commands.spawn((message, ForAgent(agent)));
     };
-    app.init_resource::<Judged>()
-        .add_systems(PostUpdate, send)
-        .add_systems(AgentPass, judge.in_set(Stage::Gate));
-    app.update();
-    app.update();
-    assert_eq!(app.world().resource::<Judged>().0, [text]);
-    let saved = store_logs(&store);
-    assert!(saved.contains("late-R TOKEN=‹SECRET_"), "{saved}");
-    assert!(!saved.contains("sentinel1"), "{saved}");
-}
-
-/// Two messages in one frame, the second of which teaches the secret the
-/// first shows bare and has another in its title: no log holds either, in no
-/// version, whether an agent takes both, a gate takes the second over, or an
-/// exit catches them on their way.
-#[test]
-fn a_secret_one_message_teaches_is_redacted_in_the_one_before_it() {
-    for (exit, taken) in [(false, false), (false, true), (true, false)] {
-        let case = format!("exit: {exit}, taken: {taken}");
+    let second = move |commands: &mut Commands, agent: Entity| {
+        send(commands, agent, SECOND, "TOKEN=titled12345678");
+    };
+    for way in ["sent", "taken", "sent by a gate", "caught by an exit"] {
         let store = MemoryStore::default();
-        let (mut app, _) = app_on(&store);
-        app.add_plugins((AgentPlugin, SessionLogPlugin, EffectLogPlugin, RedactPlugin));
-        let take = |mut mail: Query<(&Incoming, &mut Decision), ReadyToStart>| {
-            for (message, mut decision) in &mut mail {
-                if message.text().starts_with("second-R") {
+        let sends = move |agents: Query<Entity, With<Agent>>,
+                          mut commands: Commands,
+                          mut sent: Local<bool>| {
+            for agent in &agents {
+                if std::mem::replace(&mut *sent, true) {
+                    continue;
+                }
+                send(&mut commands, agent, FIRST, "first");
+                if way != "sent by a gate" {
+                    second(&mut commands, agent);
+                }
+            }
+        };
+        let judge = move |mut mail: Query<(&Incoming, &ForAgent, &mut Decision), ReadyToStart>,
+                          mut judged: ResMut<Judged>,
+                          mut commands: Commands| {
+            for (message, &ForAgent(agent), mut decision) in &mut mail {
+                judged.0.push(message.text().to_owned());
+                if way == "sent by a gate" && message.text() == FIRST {
+                    second(&mut commands, agent);
+                } else if way == "taken" && message.text() == SECOND {
                     decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
                 }
             }
         };
-        if taken {
-            app.add_systems(AgentPass, take.in_set(Stage::Gate));
-        }
-        app.finish();
-        app.cleanup();
-        app.update();
-        let agent = spawn_root(app.world_mut(), ()).id();
-        let send = move |mut commands: Commands| {
-            let title = Author::plugin("watch").titled("TOKEN=titled12345678");
-            let mail = [
-                ("first-R sentinel12345678", Author::plugin("watch")),
-                ("second-R TOKEN=sentinel12345678", title),
-            ];
-            for (text, author) in mail {
-                let message = Incoming::new(text, DeliveryMode::Inform).with_author(author);
-                commands.spawn((message, ForAgent(agent)));
+        let mut app = redacting(&store, |app| {
+            app.init_resource::<Judged>()
+                .add_systems(PostUpdate, sends)
+                .add_systems(AgentPass, judge.in_set(Stage::Gate));
+            if way == "caught by an exit" {
+                app.world_mut().write_message(AppExit::Success);
             }
-        };
-        if exit {
-            app.add_systems(PostUpdate, send.run_if(on_message::<AppExit>));
-            app.world_mut().write_message(AppExit::Success);
+        });
+        let mut expected = vec![FIRST, SECOND];
+        if way == "caught by an exit" {
+            expected.clear();
         } else {
-            assert!(app.world_mut().run_system_once(send).is_ok());
+            app.update();
         }
-        app.update();
-        app.update();
-        let effects = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
-        let effects = effects.unwrap_or_default();
-        let saved = format!(
-            "{}{}",
-            store_logs(&store),
-            String::from_utf8_lossy(&effects)
-        );
-        assert!(saved.contains("first-R ‹SECRET_"), "{case}: {saved}");
-        assert!(saved.contains("second-R TOKEN=‹SECRET_"), "{case}: {saved}");
+        let mut judged = app.world().resource::<Judged>().0.clone();
+        judged.sort_unstable();
+        assert_eq!(judged, expected, "{way}");
+        let saved = all_saved(&store);
+        assert!(saved.contains("first-R ‹SECRET_"), "{way}: {saved}");
+        assert!(saved.contains("second-R TOKEN=‹SECRET_"), "{way}: {saved}");
         for secret in ["sentinel1", "titled1"] {
-            assert!(!saved.contains(secret), "{case}: {saved}");
+            assert!(!saved.contains(secret), "{way}: {saved}");
         }
     }
 }
@@ -2036,10 +2026,7 @@ fn no_message_of_an_exit_is_saved_as_it_was_sent() {
         assert!(app.world().get::<ActiveTurn>(agent).is_some());
         app.world_mut().write_message(AppExit::Success);
         app.update();
-        let effects = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
-        let effects = effects.unwrap_or_default();
-        let logs = store_logs(&store);
-        let saved = format!("{logs}{}", String::from_utf8_lossy(&effects));
+        let (logs, saved) = (store_logs(&store), all_saved(&store));
         for way in ["before-R", "last-R", "cut-R", "ended-R", "edited-R"] {
             let kept = logs.contains(&format!("{way} TOKEN=‹SECRET_"));
             assert!(kept, "{redact_first}: {way}: {logs}");

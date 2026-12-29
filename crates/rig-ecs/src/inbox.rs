@@ -349,7 +349,7 @@ fn drop_copy(mut world: DeferredWorld, context: HookContext) {
 /// Keeps each message for a restart as it is at the end of the frame, in the
 /// conversation of the agent it is for by then ([`SaveInbox`](crate::SaveInbox)):
 /// one its agent accepted, one a restart brought back, and at an exit every
-/// other. Not one that is decided, replaced, or for no agent.
+/// other. Not one that is decided, replaced, settled, or for no agent.
 pub(crate) fn save_inbox(
     open: Query<
         (
@@ -362,7 +362,7 @@ pub(crate) fn save_inbox(
             Option<&InboxMark>,
         ),
         (
-            Without<Outcome>,
+            (Without<Outcome>, Without<Settled>),
             Or<(
                 Changed<Incoming>,
                 Changed<ForAgent>,
@@ -407,7 +407,10 @@ pub(crate) fn save_inbox(
         }
         let last = conversation.entries().next_back().map(|entry| entry.id);
         let id = conversation.add_aside(copy.after(last));
-        commands.entity(entity).try_insert(InboxMark { agent, id });
+        // Inserted over itself, a mark would drop the copy just made.
+        if mark.is_none_or(|mark| mark.agent != agent || mark.id != id) {
+            commands.entity(entity).try_insert(InboxMark { agent, id });
+        }
     }
 }
 
@@ -437,9 +440,9 @@ pub(crate) fn kept(
     kept
 }
 
-/// Drops the copy of a message once it is answered.
-pub(crate) fn unmark(answered: On<Insert<Outcome>>, mut commands: Commands) {
-    commands.entity(answered.entity).try_remove::<InboxMark>();
+/// Drops the copy of a message once it is answered or settled.
+pub(crate) fn unmark(done: On<Insert<(Outcome, Settled)>>, mut commands: Commands) {
+    commands.entity(done.entity).try_remove::<InboxMark>();
 }
 
 /// Spawns a [`Deliver`]'s message for its agent.

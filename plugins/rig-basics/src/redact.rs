@@ -877,23 +877,23 @@ fn redact_hunks(hunks: &mut [Hunk], secrets: &Secrets) -> bool {
 /// Each message, once every gate took the lines it takes as typed (a slash
 /// command, an answer), and before the fallback keeps, tells or hands back
 /// any; and at the end of the frame, before they are kept for a restart. All,
-/// twice: one may teach a secret another shows bare. One taken over teaches
-/// too, but stays as it is; one no gate saw yet waits for them, but at an exit.
+/// twice: one may teach a secret another shows bare. One taken over, or that
+/// no gate saw yet, teaches too, but stays as it is, unless [`SaveInbox`]
+/// saves it unseen: one a restart brought back, and at an exit every one.
 fn redact_messages(
     mut messages: Query<
-        (&mut Incoming, &Decision, Has<Admitted>),
+        (&mut Incoming, &Decision, Has<Admitted>, Has<Restored>),
         (IncomingMessages, Without<Outcome>),
     >,
     exiting: Option<Res<Exiting>>,
     secrets: Res<Secrets>,
 ) {
     for _ in 0..2 {
-        for (mut message, decision, seen) in &mut messages {
-            if decision.is_decided() {
+        for (mut message, decision, seen, restored) in &mut messages {
+            let kept = seen || restored || exiting.is_some();
+            if decision.is_decided() || !kept {
                 redact_message(&mut message.clone(), &secrets);
-            } else if (seen || exiting.is_some())
-                && redact_message(message.bypass_change_detection(), &secrets)
-            {
+            } else if redact_message(message.bypass_change_detection(), &secrets) {
                 message.set_changed();
             }
         }
