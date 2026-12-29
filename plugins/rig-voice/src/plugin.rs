@@ -12,6 +12,7 @@ use std::time::Instant;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::prompt::system_prompt;
 use rig_harness::rig_ecs::session_log::ReflectSaved;
+use rig_harness::rig_ecs::stage::passed;
 use rig_tui::{AppStatus, AppStatusPartsExt, FRONT, Side, StatusItem, StatusSystems, Tone};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -285,7 +286,10 @@ fn connect(app: &mut App) {
         // The order against the kernel's own fallbacks does not matter.
         .add_systems(
             AgentPass,
-            take_over.in_set(GateSystems::Fallback).ambiguous_with_all(),
+            take_over
+                .run_if(passed(Stage::Gate))
+                .in_set(GateSystems::Fallback)
+                .ambiguous_with_all(),
         );
     pipeline::install(app);
 }
@@ -574,7 +578,8 @@ fn write_down(world: &mut World) {
 /// Gives the live model what comes in for 33 while it listens, typed or
 /// news, in place of a turn of 33's own model. One that runs finishes first,
 /// and takes what comes meanwhile. An attachment still starts a turn: a live
-/// session takes text only.
+/// session takes text only. What came after one goes with that turn too, so
+/// nothing passes it.
 fn take_over(world: &mut World) {
     write_down(world);
     if world.resource::<Live>().phase != Phase::Listening {
@@ -584,33 +589,40 @@ fn take_over(world: &mut World) {
     let Some(me) = me.filter(|me| world.get::<ActiveTurn>(*me).is_none()) else {
         return;
     };
-    let mut coming = world.query_filtered::<
-        (Entity, &Effect, &Incoming, &ForAgent, &Decision),
-        (ReadyToStart, IncomingMessages, Without<Restored>),
-    >();
-    let mut taken: Vec<_> = coming
+    let mut coming = world.query_filtered::<(
+        Entity,
+        &Effect,
+        &Incoming,
+        &ForAgent,
+        &Decision,
+        Has<Restored>,
+    ), (ReadyToStart, IncomingMessages)>();
+    let mut coming: Vec<_> = coming
         .iter(world)
-        .filter(|(_, _, message, agent, decision)| {
+        .filter(|(_, _, _, agent, decision, _)| agent.0 == me && !decision.is_decided())
+        .collect();
+    coming.sort_unstable_by_key(|(_, effect, ..)| effect.id());
+    let taken: Vec<_> = coming
+        .into_iter()
+        .take_while(|(_, _, message, _, _, restored)| {
             let mut parts = message.parts.iter();
-            agent.0 == me
-                && !decision.is_decided()
+            !restored
                 && message.command().is_none()
                 && parts.all(|part| matches!(part, MessagePart::Text(_)))
                 && !message.joined_text().trim().is_empty()
         })
-        .map(|(entity, effect, message, ..)| {
+        .map(|(entity, _, message, ..)| {
             let text = message.joined_text().trim().to_owned();
             let asks = message.mode != DeliveryMode::Inform;
-            (effect.id(), entity, message.author.clone(), text, asks)
+            (entity, message.author.clone(), text, asks)
         })
         .collect();
-    taken.sort_unstable_by_key(|(id, ..)| *id);
     // Told as one: each note is answered, and what comes with a message, such
     // as the window it was written in, is no message of its own.
     let several = taken.len() > 1;
     let answer = taken.iter().any(|(.., asks)| *asks);
     let mut told = Vec::new();
-    for (_, message, author, text, _) in taken {
+    for (message, author, text, _) in taken {
         if let Some(mut decision) = world.get_mut::<Decision>(message) {
             decision.decide(Decider::plugin("rig-voice"), Outcome::custom("spoken"));
         }

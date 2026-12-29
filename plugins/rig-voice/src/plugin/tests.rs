@@ -142,3 +142,29 @@ fn closing_selected_agent_announces_only_the_fallback() -> Result<(), String> {
     assert!(told.concat().contains("Selected: agent 1 (main)."));
     Ok(())
 }
+
+/// What came after a message the live model cannot take, such as one with a
+/// file, does not pass it: both go to 33's own model, in order.
+#[test]
+fn a_message_behind_one_with_a_file_is_not_spoken_before_it() {
+    let (mut app, _) = open(&MemoryStore::default(), true, true);
+    let world = app.world_mut();
+    let me = orchestrator::find(world).unwrap_or(Entity::PLACEHOLDER);
+    let mut first = Incoming::new("FIRST_LINE", DeliveryMode::Steer);
+    first.parts.push(MessagePart::Attachment(Attachment {
+        label: "a.txt".to_owned(),
+        content: message::UserContent::text("a file"),
+    }));
+    world.spawn((first, ForAgent(me)));
+    let second = Incoming::new("SECOND_LINE", DeliveryMode::Steer);
+    world.spawn((second, ForAgent(me)));
+    app.update();
+    assert!(!notes(app.world()).concat().contains("SECOND_LINE"));
+    let conversation = app.world().get::<Conversation>(me);
+    let said = format!("{:?}", conversation.map(|it| it.messages()));
+    let at = |text: &str| said.find(text);
+    assert!(
+        at("FIRST_LINE").is_some() && at("FIRST_LINE") < at("SECOND_LINE"),
+        "{said}"
+    );
+}
