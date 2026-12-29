@@ -47,6 +47,8 @@ pub const DIALECT: Dialect = Dialect {
 
 crate::client::macros::vendor!(DIALECT, "Sign in with ChatGPT");
 
+const TOOL_NAMESPACE: &str = "rig";
+
 static HOOKS: DialectHooks = DialectHooks {
     default_endpoint: None,
     model_route: None,
@@ -109,7 +111,23 @@ pub(crate) fn rewrite(body: &mut Map<String, Value>) -> Result<(), EncodeError> 
         ));
     }
     let local = std::mem::take(tools);
-    tools.push(json!({"type": "namespace", "name": "rig", "tools": local}));
+    if let Some(input) = body.get_mut("input").and_then(Value::as_array_mut) {
+        for item in input.iter_mut().filter_map(Value::as_object_mut) {
+            if calls_declared_tool(item, &local) {
+                item.entry("namespace")
+                    .or_insert_with(|| TOOL_NAMESPACE.into());
+            }
+        }
+    }
+    body.insert(
+        "tools".into(),
+        json!([{
+            "type": "namespace",
+            "name": TOOL_NAMESPACE,
+            "description": "Tools provided by the application.",
+            "tools": local
+        }]),
+    );
     if body.get("tool_choice").is_some_and(Value::is_object) {
         return Err(EncodeError::request(
             "SIWC namespaced tools require auto, none, or required tool choice",
@@ -123,6 +141,15 @@ fn is_local(tool: &Value) -> bool {
         tool.get("type").and_then(Value::as_str),
         Some("function" | "custom")
     )
+}
+
+fn calls_declared_tool(item: &Map<String, Value>, tools: &[Value]) -> bool {
+    matches!(
+        item.get("type").and_then(Value::as_str),
+        Some("function_call" | "custom_tool_call")
+    ) && item
+        .get("name")
+        .is_some_and(|name| tools.iter().any(|tool| tool.get("name") == Some(name)))
 }
 
 #[cfg(test)]

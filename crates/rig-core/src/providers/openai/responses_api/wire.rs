@@ -161,8 +161,8 @@ impl Wire for Responses {
         let body = self.responses_request(&request, super::Delivery::Http(mode))?;
         let builder = builder.header(http::header::CONTENT_TYPE, "application/json");
         let encoded = self.provider.completion_post(builder, body, mode)?;
-        // The Codex gateway may omit the event stream's content type.
-        Ok(if quirks.contract == ResponsesContract::Codex {
+        // Both ChatGPT endpoints may omit the event stream's content type.
+        Ok(if quirks.contract.stateless_stream() {
             encoded.with_relaxed_content_type()
         } else {
             encoded
