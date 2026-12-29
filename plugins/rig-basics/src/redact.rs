@@ -4,7 +4,8 @@
 //! as it streams, each tool's output and answer, and each message. The
 //! model, the conversation, the logs, every front, subagents and a resumed
 //! session hold only placeholders. Without this plugin nothing is redacted.
-//! Each effect record is redacted whole before a plugin reads it after
+//! Each effect record is redacted whole as the kernel writes it, and again
+//! from the kernel's private raw copy before a plugin reads it after
 //! [`RecordRedactSystems`] or the effect log writes it, but for a model request,
 //! which is redacted in its own text: its system prompt, documents and user
 //! messages' text. Text a plugin saves itself, such as a command's
@@ -38,6 +39,7 @@ use rig_harness::rig_core::serve::{BeforeServe, Intercept};
 use rig_harness::rig_core::streaming::{Item, Relayed};
 use rig_harness::rig_core::tool::{ContextValue, FilesChanged, Hunk, HunkLine};
 use rig_harness::rig_ecs::effects::Handler;
+use rig_harness::rig_ecs::stage::{RecordSealer, Seal};
 use rig_harness::rig_ecs::tools::ResultFilter;
 use rig_harness::rig_ecs::{SaveInbox, StopTurnsOnExit};
 use rig_harness::run::RunExitSystems;
@@ -103,10 +105,16 @@ pub struct RedactSystems;
 /// to send or keep them, goes `.after(RecordRedactSystems)`; one in
 /// [`Persist`](rig_harness::rig_ecs::Persist) reads them redacted.
 ///
-/// The order holds only for readers that name this set: nothing makes a
-/// reader of the records wait for it.
+/// A reader in any schedule sees the kernel's published records already
+/// sealed; this set re-redacts them from the kernel's private raw copies with
+/// every secret learned in the frame, and redacts any records written directly.
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RecordRedactSystems;
+
+/// Private handle for re-redacting published [`EffectRecorded`] messages from
+/// the kernel's raw copies in `Last`.
+#[derive(Resource)]
+struct RecordSeal(RecordSealer);
 
 /// The run's secrets, shared with the calls that stream and run off the
 /// main thread. Never saved.
@@ -183,10 +191,19 @@ impl Plugin for RedactPlugin {
     fn build(&self, app: &mut App) {
         let secrets = Secrets::default();
         let filter = secrets.clone();
+        let (sealed, recorded) = (secrets.clone(), secrets.clone());
+        let (seal, sealer) = Seal::new(
+            Arc::new(move |answer| redacted_answer(answer, &sealed).map(Outcome)),
+            Arc::new(move |record| redact_record(record, &recorded)),
+        );
         app.insert_resource(secrets)
             .insert_resource(ResultFilter(Arc::new(move |answer| {
                 redacted_answer(answer, &filter).map(Outcome)
             })))
+            // Runs before observers and live readers; the passes below still
+            // catch edits after the seal, direct writes, and late secrets.
+            .insert_resource(seal)
+            .insert_resource(RecordSeal(sealer))
             .init_resource::<Issued>()
             .register_type::<Issued>()
             .configure_sets(Last, RecordRedactSystems.after(StopTurnsOnExit))
@@ -1408,28 +1425,56 @@ fn redact_line(line: &str, block: &mut Option<usize>, secrets: &Secrets) -> Stri
 }
 
 /// Every record reaches the plugins that read it after
-/// [`RecordRedactSystems`], and the effect log, redacted: the record whole,
-/// but for a model request, redacted in its own text ([`Secrets::request`])
-/// as [`AsSent`] sends it, which also covers one a gate refused before it
-/// was sent. A record whose redacted form does not read back is redacted
-/// part by part ([`withhold_record`]).
-fn redact_records(mut records: MessageMutator<EffectRecorded>, secrets: Res<Secrets>) {
-    for EffectRecorded(record) in records.read() {
-        let asked = match &mut record.kind {
-            EffectKind::Completion { request, .. } => Some(std::mem::replace(
-                request,
-                Arc::new(CompletionRequest::new("")),
-            )),
-            _ => None,
+/// [`RecordRedactSystems`], and the effect log, redacted from the kernel's
+/// raw copy (or in place when written directly): the record whole, but for a
+/// model request, redacted in its own text ([`Secrets::request`]) as
+/// [`AsSent`] sends it, which also covers one a gate refused before it was
+/// sent. A record whose redacted form does not read back is redacted part by
+/// part ([`withhold_record`]).
+fn redact_records(
+    mut records: ResMut<Messages<EffectRecorded>>,
+    mut cursor: Local<MessageCursor<EffectRecorded>>,
+    sealer: Option<Res<RecordSeal>>,
+    secrets: Res<Secrets>,
+) {
+    match sealer {
+        Some(sealer) => sealer.0.reseal(&mut records, &mut cursor),
+        None => {
+            for EffectRecorded(record) in cursor.read_mut(&mut records) {
+                redact_record(record, &secrets);
+            }
+        }
+    }
+}
+
+/// Redacts one record whole, except a model request, which is redacted in its
+/// own text ([`Secrets::request`]). The request is redacted first so secrets
+/// it teaches are hidden in the rest of the record too, and again from the raw
+/// request if the rest taught any new secret.
+fn redact_record(record: &mut EffectRecord, secrets: &Secrets) {
+    let asked = match &mut record.kind {
+        EffectKind::Completion { request, .. } => {
+            let asked = std::mem::replace(request, Arc::new(CompletionRequest::new("")));
+            let first = secrets.request(&asked);
+            Some((asked, first))
+        }
+        _ => None,
+    };
+    let before = secrets.vault().secrets.len();
+    match secrets.redacted(&*record) {
+        Redaction::Unchanged => {}
+        Redaction::Redacted(redacted) => *record = redacted,
+        Redaction::Unrepresentable => withhold_record(record, secrets),
+    }
+    if let (EffectKind::Completion { request, .. }, Some((asked, first))) =
+        (&mut record.kind, asked)
+    {
+        let final_asked = if secrets.vault().secrets.len() != before {
+            secrets.request(&asked)
+        } else {
+            first
         };
-        match secrets.redacted(&*record) {
-            Redaction::Unchanged => {}
-            Redaction::Redacted(redacted) => *record = redacted,
-            Redaction::Unrepresentable => withhold_record(record, &secrets),
-        }
-        if let (EffectKind::Completion { request, .. }, Some(asked)) = (&mut record.kind, asked) {
-            *request = secrets.request(&asked).map_or(asked, Arc::new);
-        }
+        *request = final_asked.map_or(asked, Arc::new);
     }
 }
 

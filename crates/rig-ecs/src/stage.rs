@@ -39,14 +39,16 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use bevy_app::prelude::*;
+use bevy_ecs::change_detection::Tick;
 use bevy_ecs::entity::EntityHashSet;
 use bevy_ecs::error::{BevyError, ErrorContext, ErrorHandler, FallbackErrorHandler};
 use bevy_ecs::lifecycle::HookContext;
+use bevy_ecs::message::{MessageCursor, Messages};
 use bevy_ecs::prelude::*;
 use bevy_ecs::query::{ArchetypeFilter, QueryData, QueryFilter};
 use bevy_ecs::schedule::{InternedSystemSet, LogLevel, ScheduleBuildSettings, ScheduleLabel};
@@ -259,6 +261,13 @@ pub struct Effect {
     /// How its first answer came, and that answer, which a reviewer may
     /// edit.
     first_answer: Option<(Disposition, Result<effect::Answered, ErrorReport>)>,
+    /// The unsealed answer before the outcome seal rewrote it at the recorded
+    /// change tick, kept private so `assemble` supplies raw records to `Last`
+    /// redaction without exposing them to live observers.
+    unsealed_outcome: Option<(Tick, Result<effect::Answered, ErrorReport>)>,
+    /// Set between `on_add_outcome` and `answered` for one fresh `Outcome`
+    /// insertion so replacement inserts clear stale `unsealed_outcome` state.
+    adding_outcome: bool,
     /// Who decided the answer, when the kernel applied a decision.
     decided_by: Option<Decider>,
 }
@@ -278,6 +287,8 @@ impl Effect {
             parent,
             purpose: None,
             first_answer: None,
+            unsealed_outcome: None,
+            adding_outcome: false,
             decided_by: None,
         }
     }
@@ -349,8 +360,12 @@ pub struct Started {
 /// record keeps the first answer as its outcome and the edited one as the
 /// reviewed one. Applied to a running effect, it cancels the handler. A
 /// tool call's answer is its result: `Outcome::from(ToolResult)`.
+///
+/// The kernel owns both `on_add` and `on_insert` hooks on `Outcome` so any
+/// installed [`Seal`] runs before `Add<Outcome>` and `Insert<Outcome>`
+/// observers.
 #[derive(Component, Clone, Debug)]
-#[component(on_insert = answered)]
+#[component(on_add = on_add_outcome, on_insert = answered)]
 pub struct Outcome(pub Result<effect::Answered, ErrorReport>);
 
 impl Outcome {
@@ -652,14 +667,134 @@ fn end_open(world: &mut World, child: Entity) {
 /// order, and of the dispatches nested in their handlers. Only effects of a
 /// kind the kernel knows, such as an [`EffectRequest`], have a record.
 ///
-/// A record holds what its effect really carried, such as tool output and
-/// the request as sent, and a log writer in [`Persist`](crate::Persist)
-/// writes it as given. A plugin changes records before they are written
-/// with a `MessageMutator<EffectRecorded>` system in `Last`, after
-/// [`StopTurnsOnExit`](crate::StopTurnsOnExit) so it also sees the records
-/// of turns the exit stops.
+/// When a [`Seal`] is installed, the kernel publishes sealed copies through
+/// [`EffectRecorded::publish`] so live readers in any schedule see them
+/// sealed, while keeping raw copies private until `Last` re-redacts them
+/// before persistence. A plugin writing its own records can call
+/// [`EffectRecorded::publish`] to get the same protection; writing the message
+/// directly bypasses the early seal until `Last`.
 #[derive(Message, Clone, Debug)]
 pub struct EffectRecorded(pub EffectRecord);
+
+impl EffectRecorded {
+    /// Writes `record` as an [`EffectRecorded`] message. When a [`Seal`] is
+    /// installed, live readers see the sealed copy immediately while the
+    /// kernel keeps the raw copy private until [`RecordSealer::reseal`]
+    /// redacts it in `Last`.
+    pub fn publish(mut world: DeferredWorld, mut record: EffectRecord) {
+        let Some(seal) = world.get_resource::<Seal>().cloned() else {
+            world.write_message(Self(record));
+            return;
+        };
+        let raw = record.clone();
+        (seal.record)(&mut record);
+        let oldest = world
+            .get_resource::<Messages<Self>>()
+            .map(Messages::oldest_message_count);
+        if let Some(id) = world.write_message(Self(record)) {
+            seal.keep_raw(id.id, raw, oldest);
+        }
+    }
+}
+
+/// Hides sensitive data from plugins before they can read it. `outcome` runs
+/// on each [`Outcome`] as it is added or replaced, before any `Add` or
+/// `Insert` observer, with `None` keeping it. `record` runs on each
+/// [`EffectRecorded`] the kernel writes or [`publish`](EffectRecorded::publish)es
+/// so live readers see it sealed while the kernel keeps a private raw copy for
+/// the `Last` redaction pass. One per app; a redaction plugin installs it with
+/// [`Seal::new`].
+#[derive(Resource, Clone)]
+pub struct Seal {
+    outcome: Arc<dyn Fn(&Outcome) -> Option<Outcome> + Send + Sync>,
+    record: Arc<dyn Fn(&mut EffectRecord) + Send + Sync>,
+    raw: Arc<Mutex<BTreeMap<usize, EffectRecord>>>,
+}
+
+impl Seal {
+    /// Creates a [`Seal`] resource and its paired [`RecordSealer`]. Insert the
+    /// `Seal` as a resource so the kernel seals outcomes and published
+    /// records, and keep the `RecordSealer` private to re-redact published
+    /// records from their raw copies in `Last`.
+    pub fn new(
+        outcome: Arc<dyn Fn(&Outcome) -> Option<Outcome> + Send + Sync>,
+        record: Arc<dyn Fn(&mut EffectRecord) + Send + Sync>,
+    ) -> (Self, RecordSealer) {
+        let raw = Arc::new(Mutex::new(BTreeMap::new()));
+        let seal = Self {
+            outcome,
+            record: Arc::clone(&record),
+            raw: Arc::clone(&raw),
+        };
+        let sealer = RecordSealer { record, raw };
+        (seal, sealer)
+    }
+
+    /// Applies the outcome seal to `outcome`; `None` keeps it as given.
+    pub fn seal_outcome(&self, outcome: &Outcome) -> Option<Outcome> {
+        (self.outcome)(outcome)
+    }
+
+    /// Applies the record seal to `record` in place.
+    pub fn seal_record(&self, record: &mut EffectRecord) {
+        (self.record)(record);
+    }
+
+    fn keep_raw(&self, id: usize, record: EffectRecord, oldest: Option<usize>) {
+        let mut raw = self.raw.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(oldest) = oldest {
+            prune_before(&mut raw, oldest);
+        }
+        raw.insert(id, record);
+    }
+}
+
+/// Paired handle returned by [`Seal::new`] that lets the installing plugin
+/// re-redact published [`EffectRecorded`] messages from the kernel's private
+/// raw copies in `Last` without exposing raw records to callers.
+pub struct RecordSealer {
+    record: Arc<dyn Fn(&mut EffectRecord) + Send + Sync>,
+    raw: Arc<Mutex<BTreeMap<usize, EffectRecord>>>,
+}
+
+impl RecordSealer {
+    /// Re-redacts every unread [`EffectRecorded`] message from `cursor`.
+    /// Records published through [`EffectRecorded::publish`] are redacted
+    /// fresh from their private raw copies, which are then dropped; records
+    /// written directly to `Messages<EffectRecorded>` are redacted in place.
+    pub fn reseal(
+        &self,
+        records: &mut Messages<EffectRecorded>,
+        cursor: &mut MessageCursor<EffectRecorded>,
+    ) {
+        let oldest = records.oldest_message_count();
+        for (EffectRecorded(record), id) in cursor.read_mut_with_id(records) {
+            let raw = {
+                let mut map = self.raw.lock().unwrap_or_else(PoisonError::into_inner);
+                prune_before(&mut map, oldest);
+                map.remove(&id.id)
+            };
+            match raw {
+                Some(mut raw) => {
+                    (self.record)(&mut raw);
+                    *record = raw;
+                }
+                None => {
+                    (self.record)(record);
+                }
+            }
+        }
+        let mut map = self.raw.lock().unwrap_or_else(PoisonError::into_inner);
+        prune_before(&mut map, oldest);
+    }
+}
+
+/// Drops raw copies for message ids evicted from `Messages<EffectRecorded>`.
+fn prune_before(raw: &mut BTreeMap<usize, EffectRecord>, oldest: usize) {
+    while raw.first_key_value().is_some_and(|(&id, _)| id < oldest) {
+        raw.pop_first();
+    }
+}
 
 /// On a call of a model's reply that waits for an earlier call of that
 /// reply it must not run beside ([`Footprint`]) to settle. The kernel sets
@@ -1219,32 +1354,85 @@ fn take_id(mut world: DeferredWorld, context: HookContext) {
 }
 
 /// Records an effect despawned before it settled as cancelled.
-fn record_unsettled(mut world: DeferredWorld, context: HookContext) {
+fn record_unsettled(world: DeferredWorld, context: HookContext) {
     if world.get::<Settled>(context.entity).is_some() {
         return;
     }
     if let Some(record) = assemble(&world, context.entity, Some(Disposition::Cancelled)) {
-        world.write_message(EffectRecorded(record));
+        EffectRecorded::publish(world, record);
     }
 }
 
-/// Notes how an effect's first answer came, and keeps it for the record.
-fn answered(mut world: DeferredWorld, context: HookContext) {
+/// Passes an outcome as it is inserted through the app's [`Seal`], leaving
+/// its change ticks so the seal never reads as a review. Returns the tick and
+/// unsealed answer when the seal rewrote it.
+fn seal_outcome(
+    mut world: DeferredWorld,
+    context: HookContext,
+) -> Option<(Tick, Result<effect::Answered, ErrorReport>)> {
+    let sealed = world
+        .get_resource::<Seal>()
+        .zip(world.get::<Outcome>(context.entity))
+        .and_then(|(seal, outcome)| (seal.outcome)(outcome));
+    let sealed = sealed?;
+    let mut outcome = world.get_mut::<Outcome>(context.entity)?;
+    let tick = outcome.last_changed();
+    let raw = std::mem::replace(&mut outcome.bypass_change_detection().0, sealed.0);
+    Some((tick, raw))
+}
+
+/// Seals a newly added [`Outcome`] before any `Add<Outcome>` observer runs,
+/// keeping its unsealed answer private on [`Effect`] for `Last` record
+/// redaction.
+fn on_add_outcome(mut world: DeferredWorld, context: HookContext) {
     let entity = context.entity;
+    let unsealed = seal_outcome(world.reborrow(), context);
     let started = world.get::<Started>(entity).is_some();
     let running = world.get::<Running>(entity).is_some();
-    let first = world
+    if let Some(mut effect) = world.get_mut::<Effect>(entity) {
+        effect.adding_outcome = true;
+        if effect.first_answer.is_none()
+            && let Some((_, raw)) = &unsealed
+        {
+            let how = match (started, running) {
+                (false, _) => Disposition::AnsweredBeforeStart,
+                (true, true) => Disposition::AnsweredWhileRunning,
+                (true, false) => Disposition::Ran,
+            };
+            effect.first_answer = Some((how, raw.clone()));
+        }
+        effect.unsealed_outcome = unsealed;
+    }
+}
+
+/// Seals an outcome again, as an `Add` observer or a replacement insert may
+/// have brought one unsealed, then notes how an effect's first answer came,
+/// and keeps it for the record.
+fn answered(mut world: DeferredWorld, context: HookContext) {
+    let entity = context.entity;
+    let unsealed = seal_outcome(world.reborrow(), context);
+    let started = world.get::<Started>(entity).is_some();
+    let running = world.get::<Running>(entity).is_some();
+    let current = world
         .get::<Effect>(entity)
         .filter(|effect| effect.first_answer.is_none())
         .and_then(|_| world.get::<Outcome>(entity))
         .map(|outcome| outcome.0.clone());
-    if let (Some(first), Some(mut effect)) = (first, world.get_mut::<Effect>(entity)) {
-        let how = match (started, running) {
-            (false, _) => Disposition::AnsweredBeforeStart,
-            (true, true) => Disposition::AnsweredWhileRunning,
-            (true, false) => Disposition::Ran,
-        };
-        effect.first_answer = Some((how, first));
+    if let Some(mut effect) = world.get_mut::<Effect>(entity) {
+        let from_add = std::mem::take(&mut effect.adding_outcome);
+        if effect.first_answer.is_none()
+            && let Some(first) = unsealed.as_ref().map(|(_, raw)| raw.clone()).or(current)
+        {
+            let how = match (started, running) {
+                (false, _) => Disposition::AnsweredBeforeStart,
+                (true, true) => Disposition::AnsweredWhileRunning,
+                (true, false) => Disposition::Ran,
+            };
+            effect.first_answer = Some((how, first));
+        }
+        if !from_add || unsealed.is_some() {
+            effect.unsealed_outcome = unsealed;
+        }
     }
     moved::<Outcome>(world, context);
 }
@@ -1656,7 +1844,7 @@ fn settle_now(
         effect.insert(Settled);
     }
     if let Some(record) = record {
-        world.write_message(EffectRecorded(record));
+        EffectRecorded::publish(world.into(), record);
     }
 }
 
@@ -1723,7 +1911,7 @@ fn record_nested(world: &mut World, live: &mut QueryState<&Effect, Without<Settl
     }
     let live: HashSet<EffectId> = live.iter(world).map(Effect::id).collect();
     for record in buffer.take_resolved_where(|id| !live.contains(&id)) {
-        world.write_message(EffectRecorded(record));
+        EffectRecorded::publish(world.into(), record);
     }
 }
 
@@ -1739,13 +1927,17 @@ fn assemble(
     let entity = world.get_entity(entity).ok()?;
     let effect = entity.get::<Effect>()?;
     let current = entity.get::<Outcome>().map(|outcome| &outcome.0);
+    let ticks = entity.get_change_ticks::<Outcome>();
     // Applied, an outcome's ticks are equal; a review moves only `changed`.
-    let reviewed = entity
-        .get_change_ticks::<Outcome>()
-        .is_some_and(|ticks| ticks.changed != ticks.added);
+    let reviewed = ticks.is_some_and(|ticks| ticks.changed != ticks.added);
+    let unsealed = effect
+        .unsealed_outcome
+        .as_ref()
+        .filter(|(tick, _)| ticks.is_some_and(|ticks| ticks.changed == *tick))
+        .map(|(_, raw)| raw);
     let (raw, reviewed) = match (&effect.first_answer, reviewed) {
-        (Some((_, raw)), true) => (Some(raw), current.cloned()),
-        _ => (current, None),
+        (Some((_, raw)), true) => (Some(raw), unsealed.or(current).cloned()),
+        _ => (unsealed.or(current), None),
     };
     let answered = effect.first_answer.as_ref().map(|(how, _)| *how);
     let disposition = disposition
