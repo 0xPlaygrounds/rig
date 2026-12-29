@@ -177,6 +177,33 @@ fn pinned() -> Vec<Case> {
         ..Case::default()
     };
     vec![
+        // A message is held as the app ends, and held again after the
+        // restart: the next turn took it along, though it was never accepted.
+        Case {
+            plugins: vec![vec![
+                act(At::Gate, On::Message, 0, Deed::Hold(3)),
+                act(At::Prepare, On::Message, 1, Deed::Hold(40)),
+            ]],
+            steps: vec![say, Step::Exit, say],
+            ..Case::default()
+        },
+        // The same over a crash, with a turn that was running.
+        Case {
+            plugins: vec![vec![
+                act(At::Prepare, On::Message, 2, Deed::Hold(40)),
+                act(At::Early, On::Message, 2, Deed::Hold(40)),
+            ]],
+            steps: vec![
+                say,
+                Step::Pass(2),
+                say,
+                Step::Say(Mode::Inform),
+                Step::Pass(2),
+                Step::Crash,
+                say,
+            ],
+            ..Case::default()
+        },
         // The app crashes while a reviewer holds the refusal it edited, so
         // the kernel refuses the call again, in its own words.
         Case {
