@@ -1,0 +1,17 @@
+--- a/plugins/rig-basics/src/redact.rs
++++ b/plugins/rig-basics/src/redact.rs
+@@ -228,13 +228,13 @@
+                 Last,
+                 (
+                     // On the exit frame: what is kept and printed as it is.
++                    redact_kept.before(StopTurnsOnExit).before(SaveInbox),
+                     (redact_messages, redact_stopped)
+                         .run_if(on_message::<AppExit>)
+                         .before(RunExitSystems)
+                         .before(StopTurnsOnExit),
+                     (
+                         redact_records.in_set(RecordRedactSystems),
+-                        redact_kept.before(SaveInbox),
+                         // Every number handed out, the exit's too, is saved.
+                         keep_count,
+                     )

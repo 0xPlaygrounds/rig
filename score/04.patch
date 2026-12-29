@@ -1,0 +1,20 @@
+--- a/plugins/rig-basics/src/redact.rs
++++ b/plugins/rig-basics/src/redact.rs
+@@ -881,7 +881,7 @@
+ fn redact_messages(
+     mut messages: Query<
+         (&mut Incoming, &Decision),
+-        (IncomingMessages, Or<(Without<Started>, Changed<Incoming>)>),
++        (IncomingMessages, Without<Holds>, Or<(Without<Started>, Changed<Incoming>)>),
+     >,
+     secrets: Res<Secrets>,
+ ) {
+@@ -896,7 +896,7 @@
+ /// Each message no one answered yet and changed since, before it is kept for
+ /// a restart: also one the exit sent, and one accepted or decided.
+ fn redact_kept(
+-    mut messages: Query<&mut Incoming, (IncomingMessages, Without<Outcome>, Changed<Incoming>)>,
++    mut messages: Query<&mut Incoming, (IncomingMessages, Without<Holds>, Without<Outcome>, Changed<Incoming>)>,
+     secrets: Res<Secrets>,
+ ) {
+     for mut message in &mut messages {
