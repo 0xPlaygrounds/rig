@@ -262,7 +262,7 @@ fn p10_same_batch_learns_secret() {
         app.world_mut().trigger(Deliver::new(a, t, Steer));
     }
     finish(&mut app);
-    for s in [history(&app, a), sent(&model), raw(&store)] {
+    for s in [raw(&store), history(&app, a), sent(&model)] {
         assert!(s.contains("earlier-Q") && s.contains("later-Q"));
         assert!(!s.contains("QuartzExample9944"), "{s}");
     }

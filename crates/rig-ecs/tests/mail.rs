@@ -32,6 +32,7 @@ impl Serve for Pending {
 
 #[derive(Default, Resource)]
 struct Seen {
+    edits: usize,
     records: Vec<MessageRecord>,
     back: Vec<String>,
     gate: Vec<String>,
@@ -181,9 +182,10 @@ fn assert_once(s: &str, items: &[&str]) {
 fn edit(app: &mut App, old: &'static str, new: &'static str, mode: DeliveryMode) {
     app.add_systems(
         AgentPass,
-        (move |mut mail: Query<&mut Incoming>| {
+        (move |mut mail: Query<&mut Incoming>, mut seen: ResMut<Seen>| {
             for mut m in &mut mail {
-                if m.text() == old {
+                if m.text() == old && (new != old || m.mode != mode) {
+                    seen.edits += 1;
                     if new != old {
                         *m.text_mut() = new.into();
                     }
@@ -202,6 +204,7 @@ fn p01_revision_survives_two_crashes() {
     drop(app);
     let (mut app, _) = open(&store, true, true, |app| edit(app, "old-X", "new-X", Queue));
     app.update();
+    assert_eq!(app.world().resource::<Seen>().edits, 1);
     drop(app);
     let (mut app, model) = open(&store, false, true, |_| {});
     finish(&mut app);
@@ -217,7 +220,11 @@ fn p02_mode_changes_without_text_changes() {
     let (mut app, a) = busy(&store);
     send(&mut app, a, note("mode-X", Queue));
     edit(&mut app, "mode-X", "mode-X", Inform);
+    // A quiet agent pass can skip Prepare. Wake it with work the gate takes.
+    app.world_mut()
+        .trigger(Deliver::new(a, "take-wake", Inform));
     app.update();
+    assert_eq!(app.world().resource::<Seen>().edits, 1);
     drop(app);
     let (mut app, model) = open(&store, false, true, |_| {});
     finish(&mut app);
