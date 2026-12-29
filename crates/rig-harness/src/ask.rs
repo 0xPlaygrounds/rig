@@ -41,6 +41,7 @@ use bevy_ecs::world::DeferredWorld;
 use rig_core::conversation::AuthorKind;
 use rig_core::effect::{Answered as EffectOutcome, Decider, EffectKind};
 use rig_ecs::inbox::Incoming;
+use rig_ecs::restore::Restored;
 use rig_ecs::stage::{
     AgentPass, Decision, Effect, EffectRequest, ForAgent, IncomingMessages, Outcome, PluginEffects,
     ReadyToStart, Settled, Stage,
@@ -364,7 +365,10 @@ fn request(mut world: DeferredWorld, context: HookContext) {
 /// answers the oldest such question that is not inline, and goes no
 /// further.
 fn answer_with_text(
-    mut typed: Query<(&Incoming, &ForAgent, &mut Decision), (ReadyToStart, IncomingMessages)>,
+    mut typed: Query<
+        (&Incoming, &ForAgent, &mut Decision),
+        (ReadyToStart, IncomingMessages, Without<Restored>),
+    >,
     mut asks: Query<
         (&Ask, &ForAgent, &Effect, &mut Decision),
         (PluginEffects, Without<Outcome>, Without<Settled>),

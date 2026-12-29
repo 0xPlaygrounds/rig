@@ -295,7 +295,13 @@ impl Plugin for AgentPlugin {
                     turn::stop_turns_on_exit
                         .in_set(StopTurnsOnExit)
                         .run_if(on_message::<AppExit>),
-                    inbox::keep_edits.in_set(SaveInbox).after(StopTurnsOnExit),
+                    (
+                        inbox::keep_edits,
+                        inbox::keep_on_the_way.run_if(on_message::<AppExit>),
+                    )
+                        .chain()
+                        .in_set(SaveInbox)
+                        .after(StopTurnsOnExit),
                 ),
             )
             .add_observer(session_log::retire)

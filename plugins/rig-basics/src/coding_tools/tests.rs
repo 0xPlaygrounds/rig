@@ -248,9 +248,11 @@ fn a_file_on_another_machine_is_left_for_the_model_to_read() {
     let (mut app, _, agent) = attaching(None, &dir, &settings);
     let text = "compare @here.txt @bench:~/pic.png @bench:~/pic.png";
     steer(&mut app, agent, text);
-    let said = said(app.world(), agent);
+    let conversation = app.world().get::<Conversation>(agent);
+    let said = format!("{:?}", conversation.map(|it| it.messages()));
     assert!(said.contains("ON_THIS_MACHINE"), "{said}");
-    let note = "bench:~/pic.png is not attached: it is on another machine; read it.";
+    let note =
+        "bench:~/pic.png is not attached: it is on another machine, where the file tools read it.";
     assert_eq!(said.matches(note).count(), 1, "{said}");
     let notices = &app.world().resource::<Collected<Notice>>().0;
     let told: Vec<&str> = notices.iter().map(|it| it.text.as_str()).collect();

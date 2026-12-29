@@ -17,7 +17,7 @@
 use rig_harness::prelude::{
     Added, Admitted, AgentPass, App, AppPerCallExt, Attachment, AuthorKind, Entity, ForAgent,
     Incoming, IntoScheduleConfigs, MessagePart, MessageWriter, Notice, PerCallShell, Plugin,
-    PrepareSystems, ProjectRoot, ProjectWorkspace, Query, Res, Started, SystemSet, ToolOptions,
+    PrepareSystems, ProjectRoot, ProjectWorkspace, Query, Res, Restored, SystemSet, ToolOptions,
     Without, WorkDir,
 };
 #[cfg(feature = "tui")]
@@ -146,10 +146,10 @@ impl Plugin for AttachPlugin {
 }
 
 /// Reads the files each user's message names into its attachments as it
-/// comes in. A message a restart put back in the inbox ([`Started`]) has them
-/// already.
+/// comes in. A message a restart brought back ([`Restored`]) goes as it was
+/// saved.
 fn attach(
-    mut typed: Query<(&mut Incoming, &ForAgent), (Added<Admitted>, Without<Started>)>,
+    mut typed: Query<(&mut Incoming, &ForAgent), (Added<Admitted>, Without<Restored>)>,
     dirs: Query<&WorkDir>,
     (workspace, root): (Res<ProjectWorkspace>, Res<ProjectRoot>),
     mut notices: MessageWriter<Notice>,

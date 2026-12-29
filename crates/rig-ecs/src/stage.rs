@@ -69,7 +69,7 @@ use web_time::SystemTime;
 use super::agent::{AgentId, CallOf, Calls, Conversation, Notice, Turn, TurnOf, TurnOutcome};
 use super::effects::{Effects, Handler, HandlerOutput};
 use super::fork::{Forking, make_forks};
-use super::inbox::{Incoming, accept, carry_on_accepted, message_kind, settle_unsent};
+use super::inbox::{Incoming, Unanswered, accept, carry_on_accepted, message_kind, settle_unsent};
 use super::requests::RequestOf;
 use super::restore::{Interrupted, answer_interrupted, mark_calls, stop_restored};
 use super::session_log::{Drain, SessionLog, save_now};
@@ -508,8 +508,8 @@ impl Published {
 /// entity can be a hold; despawn it, or remove this, to release it. Holds
 /// add up: releasing one never releases another's, and every release wakes
 /// the loop. A hold's `Name` says why it holds, such as `waiting for lease
-/// on src/a.rs`, and the fronts show it. Once an agent accepted a message, a
-/// hold on it keeps it neither from the model nor from being handed back.
+/// on src/a.rs`, and the fronts show it. A message ([`Incoming`]) cannot be
+/// held: a hold on one does nothing, and goes with it.
 #[derive(Component, Reflect, Debug)]
 #[component(on_remove = moved::<HoldOf>)]
 #[reflect(Component)]
@@ -694,6 +694,12 @@ fn wait_removed(mut world: DeferredWorld, context: HookContext) {
     }
 }
 
+/// What no hold keeps where it is: a hold on a message does nothing.
+#[derive(QueryFilter)]
+pub(crate) struct Unheld {
+    _unheld: Or<(Without<Holds>, With<Incoming>)>,
+}
+
 /// Calls eligible for a gate decision, including the kernel's fallbacks
 /// for interrupted and waiting calls.
 #[derive(QueryFilter)]
@@ -701,28 +707,29 @@ pub(crate) struct PendingDecision {
     _admitted: With<Admitted>,
     _started: Without<Started>,
     _outcome: Without<Outcome>,
-    _holds: Without<Holds>,
+    _holds: Unheld,
     _settled: Without<Settled>,
 }
 
 /// A gate's filter. Matches [`Admitted`] effects without [`Waiting`],
 /// [`Started`], [`Outcome`], [`Holds`], [`Settled`], [`SupersededBy`] or
-/// [`Interrupted`].
+/// [`Interrupted`]; a message even with [`Waiting`] or [`Holds`].
 #[derive(QueryFilter)]
 pub struct ReadyToStart {
     _pending: PendingDecision,
-    _waiting: Without<Waiting>,
+    _waiting: Or<(Without<Waiting>, With<Incoming>)>,
     _superseded_by: Without<SupersededBy>,
     _interrupted: Without<Interrupted>,
 }
 
-/// A reviewer's filter. Matches [`Outcome`] without [`Holds`] or [`Settled`];
+/// A reviewer's filter. Matches [`Outcome`] without [`Holds`] or [`Settled`],
+/// a message even with [`Holds`];
 /// it matches on every pass until Commit settles the effect, so a reviewer
 /// edits once, keeping a marker on what it edited.
 #[derive(QueryFilter)]
 pub struct ReadyToSettle {
     _outcome: With<Outcome>,
-    _holds: Without<Holds>,
+    _holds: Unheld,
     _settled: Without<Settled>,
 }
 
@@ -959,8 +966,11 @@ pub(crate) fn build(app: &mut App) {
         .add_systems(
             Update,
             (
-                run_passes
-                    .run_if(any_match_filter::<Or<(With<Effect>, With<Turn>, With<Forking>)>>),
+                run_passes.run_if(
+                    any_match_filter::<
+                        Or<(With<Effect>, With<Turn>, With<Forking>, With<Unanswered>)>,
+                    >,
+                ),
                 // In a frame with no pass too, for what came before the loop.
                 |world: &mut World| {
                     world.try_run_schedule(BetweenStages).ok();
@@ -1611,7 +1621,7 @@ fn effect_pool() -> &'static AsyncComputeTaskPool {
 struct Due {
     _effect: With<Effect>,
     _settled: Without<Settled>,
-    _answered_or_superseded: Or<((With<Outcome>, Without<Holds>), With<SupersededBy>)>,
+    _answered_or_superseded: Or<((With<Outcome>, Unheld), With<SupersededBy>)>,
 }
 
 /// Settles the answered effects nothing holds, and the superseded ones, in

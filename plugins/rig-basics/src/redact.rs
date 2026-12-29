@@ -234,7 +234,7 @@ impl Plugin for RedactPlugin {
                         .before(StopTurnsOnExit),
                     (
                         redact_records.in_set(RecordRedactSystems),
-                        redact_kept.before(SaveInbox),
+                        redact_messages.before(SaveInbox),
                         // Every number handed out, the exit's too, is saved.
                         keep_count,
                     )
@@ -874,52 +874,28 @@ fn redact_hunks(hunks: &mut [Hunk], secrets: &Secrets) -> bool {
     changed
 }
 
-/// Each message that goes to its agent, its files attached, once every
-/// gate took the lines it takes as typed (a slash command, an answer), and
-/// before the fallback keeps or hands back one a turn did not send. One its
-/// agent accepted already, as before a restart, is redacted again once edited.
+/// Each message no one took over or answered yet, once every gate took the lines it takes
+/// as typed (a slash command, an answer), and before the fallback keeps, tells
+/// or hands back any; and at the end of the frame, before they are kept for a
+/// restart. All, twice: one may teach a secret another shows bare.
 fn redact_messages(
-    mut messages: Query<
-        (&mut Incoming, &Decision),
-        (IncomingMessages, Or<(Without<Started>, Changed<Incoming>)>),
-    >,
+    mut messages: Query<(&mut Incoming, &Decision), (IncomingMessages, Without<Outcome>)>,
     secrets: Res<Secrets>,
 ) {
-    for (mut message, decision) in &mut messages {
-        if decision.is_decided() {
-            continue;
+    for _ in 0..2 {
+        for (mut message, decision) in &mut messages {
+            if decision.is_decided() {
+                continue;
+            }
+            let kept = message.bypass_change_detection();
+            let mut changed = redact_parts(&mut kept.parts, &secrets);
+            if let Some(title) = &mut kept.author.title {
+                changed |= secrets.redact(title);
+            }
+            if changed {
+                message.set_changed();
+            }
         }
-        redact_message(&mut message, &secrets);
-    }
-}
-
-/// Each message in an inbox that changed since, before it is kept for a
-/// restart.
-fn redact_kept(
-    mut messages: Query<
-        &mut Incoming,
-        (
-            IncomingMessages,
-            With<Started>,
-            Without<Outcome>,
-            Changed<Incoming>,
-        ),
-    >,
-    secrets: Res<Secrets>,
-) {
-    for mut message in &mut messages {
-        redact_message(&mut message, &secrets);
-    }
-}
-
-/// A message redacted in place, a change only if it held a secret.
-fn redact_message(message: &mut Mut<Incoming>, secrets: &Secrets) {
-    let parts = &mut message.bypass_change_detection().parts;
-    // Again, for a secret a later part taught to show bare in an earlier
-    // one.
-    if redact_parts(parts, secrets) {
-        redact_parts(parts, secrets);
-        message.set_changed();
     }
 }
 

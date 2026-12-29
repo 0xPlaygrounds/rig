@@ -1527,6 +1527,44 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
     }
 }
 
+/// A request an exit catches on its way to an idle subagent is not answered
+/// after the restart by what that one said last.
+#[test]
+fn a_request_caught_by_an_exit_is_reported_as_cut_short() {
+    let store = MemoryStore::default();
+    let mut session = Session::scripted_on(&store);
+    session.commit_user("Find a name.");
+    let worker = session.task("tb");
+    session.answer(worker);
+    let parent = session.parent;
+    let world = session.app.world_mut();
+    let id = |agent| world.get::<AgentId>(agent).cloned().unwrap_or_default();
+    let (asker, to) = (id(parent), id(worker));
+    let next = RequestId("next".to_owned());
+    let open = Awaiting(vec![Request {
+        id: next.clone(),
+        to,
+    }]);
+    world.entity_mut(parent).insert(open);
+    let ask = Incoming::new("And another?", DeliveryMode::Steer);
+    let ask = ask.with_author(Author::agent(asker.0, Some(next)));
+    let send = move |mut commands: Commands| {
+        commands.spawn((ask.clone(), ForAgent(worker)));
+    };
+    let send = send.run_if(on_message::<AppExit>);
+    session.app.add_systems(PostUpdate, send);
+    session.quit();
+    drop(session);
+
+    let session = Session::new(&store, None);
+    let reports = session.to(session.parent);
+    let next: Vec<_> = reports.iter().filter(|(id, ..)| *id == "next").collect();
+    assert!(
+        matches!(next.as_slice(), [(_, DeliveryMode::Inform, text)] if text.starts_with("Stopped:")),
+        "{reports:?}"
+    );
+}
+
 #[test]
 fn a_restored_subagent_turn_a_plugin_stops_reports_as_a_note() {
     let store = MemoryStore::default();

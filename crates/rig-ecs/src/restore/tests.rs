@@ -2111,20 +2111,22 @@ fn a_message_kept_in_the_inbox_at_exit_comes_back_to_the_user_after_a_restart() 
     assert_eq!(model.request_count(), 0);
 }
 
+fn collect_recalled(app: &mut App) {
+    app.init_resource::<RecalledTexts>().add_systems(
+        Last,
+        |mut read: MessageReader<Recalled>, mut texts: ResMut<RecalledTexts>| {
+            texts.0.extend(read.read().map(|it| it.text.clone()));
+        },
+    );
+}
+
 /// [`tools_app`] on `store`, waiting for [`Recalled`] texts and asserting they match `expected`.
 fn assert_recalled(
     store: &MemoryStore,
     model: &Model<MockScript, MockRuntime>,
     expected: &[&str],
 ) -> App {
-    let mut app = tools_app(store, model, |app| {
-        app.init_resource::<RecalledTexts>().add_systems(
-            Last,
-            |mut read: MessageReader<Recalled>, mut texts: ResMut<RecalledTexts>| {
-                texts.0.extend(read.read().map(|it| it.text.clone()));
-            },
-        );
-    });
+    let mut app = tools_app(store, model, collect_recalled);
     assert!(run_until(&mut app, |world| !world
         .resource::<RecalledTexts>()
         .0
@@ -2185,6 +2187,130 @@ fn a_message_sent_as_the_exit_stops_a_turn_is_kept_for_the_restart() {
     });
     let model = empty_model();
     let _ = assert_recalled(&store, &model, &["the report"]);
+}
+
+/// The messages Gate saw after a restart.
+#[derive(Resource, Default)]
+struct Judged(Vec<String>);
+
+/// A message an exit catches on its way was accepted by no one. After the
+/// restart the local user's is back in the input and passes no gate; anyone
+/// else's is judged, and its agent gets it at no cost of a turn: an idle one
+/// is asked nothing, and one whose turn is carried on reads it with that.
+/// The restart after that brings nothing again.
+#[test]
+fn a_message_an_exit_catches_is_judged_or_handed_back_after_the_restart() {
+    let user = Author::user();
+    let authors = [
+        ("user", user.clone()),
+        ("titled", user.titled("ana")),
+        ("plugin", Author::plugin("watch")),
+    ];
+    for (who, author) in authors {
+        for (carried, refused) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("{who}, carried on: {carried}, refused: {refused}");
+            let carry = |app: &mut App| {
+                if carried {
+                    app.add_systems(AgentPass, carry_on.in_set(Stage::Gate));
+                }
+            };
+            let sent = Incoming::new("late", DeliveryMode::AfterCalls).with_author(author.clone());
+            let send = move |agents: Query<Entity, With<Agent>>, mut commands: Commands| {
+                for agent in &agents {
+                    commands.spawn((sent.clone(), ForAgent(agent)));
+                }
+            };
+            let store = held_at_exit_with(|app| {
+                carry(app);
+                app.add_systems(PostUpdate, send.run_if(on_message::<AppExit>));
+            });
+            let model = done_model();
+            let open = |refused: bool| {
+                tools_app(&store, &model, |app| {
+                    carry(app);
+                    let gate = move |mut mail: Query<(&Incoming, &mut Decision), ReadyToStart>,
+                                     mut judged: ResMut<Judged>| {
+                        for (message, mut decision) in &mut mail {
+                            judged.0.push(message.text().to_owned());
+                            if refused {
+                                decision.decide(Decider::plugin("test"), Outcome::refused("no"));
+                            }
+                        }
+                    };
+                    app.init_resource::<Judged>()
+                        .add_systems(AgentPass, gate.in_set(Stage::Gate));
+                    collect_recalled(app);
+                })
+            };
+            let mut app = open(refused);
+            if carried {
+                assert_ended(&mut app);
+            }
+            for _ in 0..3 {
+                app.update();
+            }
+            let users = who == "user";
+            let texts = |app: &App| app.world().resource::<RecalledTexts>().0.clone();
+            assert_eq!(texts(&app), vec!["late"; usize::from(users)], "{case}");
+            let judged = &app.world().resource::<Judged>().0;
+            assert_eq!(judged, &vec!["late"; usize::from(!users)], "{case}");
+            let times = usize::from(!users && !refused);
+            assert_eq!(said(&mut app).matches("late").count(), times, "{case}");
+            assert_eq!(model.request_count(), usize::from(carried), "{case}");
+            drop(app);
+            let mut app = open(false);
+            app.update();
+            assert_eq!(texts(&app), [""; 0], "{case}");
+            assert_eq!(said(&mut app).matches("late").count(), times, "{case}");
+        }
+    }
+}
+
+/// A waiting message another takes the place of is gone: only its successor
+/// comes back.
+#[test]
+fn a_waiting_message_that_was_replaced_does_not_come_back() {
+    let store = MemoryStore::default();
+    let (mut app, agent) = need!(start_halfway(&store));
+    let mut send = |text: &str| {
+        let message = Incoming::new(text, DeliveryMode::Steer);
+        let message = app.world_mut().spawn((message, ForAgent(agent))).id();
+        app.update();
+        message
+    };
+    let (old, new) = (send("old"), send("new"));
+    app.world_mut().entity_mut(old).insert(SupersededBy(new));
+    app.update();
+    drop(app);
+    drop(assert_recalled(&store, &empty_model(), &["new"]));
+}
+
+/// A copy that names another agent, as a fork takes along, is not this one's.
+#[test]
+fn a_fork_leaves_the_messages_that_wait_for_its_source() {
+    let store = MemoryStore::default();
+    let mut app = session_app_with(&store, |_| {});
+    let mut conversation = Conversation::default();
+    for (kind, from) in [
+        ("rig.inbox", "source"),
+        ("rig.inbox.held", "source"),
+        ("rig.inbox", "fork"),
+    ] {
+        let message = Incoming::new(format!("for {from}"), DeliveryMode::Steer);
+        let value = serde_json::to_value(message).unwrap_or_default();
+        let author = Author {
+            from: Some(from.to_owned()),
+            ..Author::rig()
+        };
+        conversation.add_aside(rig_core::conversation::Aside::new(kind, author, value));
+    }
+    let fork = AgentId("fork".to_owned());
+    crate::spawn::spawn_root(app.world_mut(), (fork, conversation));
+    app.update();
+    drop(app);
+    let app = reopened(&store, |_| {});
+    let back = &app.world().resource::<Back>().0;
+    assert_eq!(back, &[("fork".to_owned(), "for fork".to_owned())]);
 }
 
 /// A plugin's label on a message.

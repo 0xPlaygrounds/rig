@@ -236,7 +236,9 @@ pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attach
         let path = workspace.resolve(Some(base), named);
         if workspace.host_for(&path).is_some() {
             if is_path_reference(named) {
-                let note = format!("{label} is not attached: it is on another machine; read it.");
+                let note = format!(
+                    "{label} is not attached: it is on another machine, where the file tools read it."
+                );
                 attached.not_attached(false, &label, note);
             }
             continue;

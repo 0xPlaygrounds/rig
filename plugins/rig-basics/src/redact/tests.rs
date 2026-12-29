@@ -17,7 +17,7 @@ use rig_harness_test_support::{
 use super::*;
 use crate::coding_tools::{AttachPlugin, EditTool, ShellTool};
 use crate::telemetry::effect_log::EffectLogPlugin;
-use crate::test_support::{need, need_ok};
+use crate::test_support::{need, need_ok, store_logs};
 
 fn test_dir(name: &str) -> std::path::PathBuf {
     let exe = std::env::current_exe().unwrap_or_default();
@@ -1873,5 +1873,54 @@ fn what_is_added_to_a_restored_message_is_redacted() {
         let saved = String::from_utf8_lossy(&saved);
         assert!(saved.contains("edit-R TOKEN=‹SECRET_"), "{keeps}: {saved}");
         assert!(!saved.contains("sentinel"), "{keeps}: {saved}");
+    }
+}
+
+/// Two messages in one frame, the second of which teaches the secret the
+/// first shows bare and has another in its title: no log holds either, in no
+/// version, whether an agent takes them or an exit catches them on their way.
+#[test]
+fn a_secret_one_message_teaches_is_redacted_in_the_one_before_it() {
+    for exit in [false, true] {
+        let store = MemoryStore::default();
+        let (mut app, _) = app_on(&store);
+        app.add_plugins((AgentPlugin, SessionLogPlugin, EffectLogPlugin, RedactPlugin));
+        app.finish();
+        app.cleanup();
+        app.update();
+        let agent = spawn_root(app.world_mut(), ()).id();
+        let send = move |mut commands: Commands| {
+            let title = Author::plugin("watch").titled("TOKEN=titled12345678");
+            let mail = [
+                ("first-R sentinel12345678", Author::plugin("watch")),
+                ("second-R TOKEN=sentinel12345678", title),
+            ];
+            for (text, author) in mail {
+                let message = Incoming::new(text, DeliveryMode::Inform).with_author(author);
+                commands.spawn((message, ForAgent(agent)));
+            }
+        };
+        if exit {
+            app.add_systems(PostUpdate, send.run_if(on_message::<AppExit>));
+            app.world_mut().write_message(AppExit::Success);
+        } else {
+            assert!(app.world_mut().run_system_once(send).is_ok());
+        }
+        app.update();
+        let effects = store.read_file(rig_cassette::effect_log::jsonl::SESSION_EFFECT_LOG);
+        let effects = effects.unwrap_or_default();
+        let saved = format!(
+            "{}{}",
+            store_logs(&store),
+            String::from_utf8_lossy(&effects)
+        );
+        assert!(saved.contains("first-R ‹SECRET_"), "exit: {exit}: {saved}");
+        assert!(
+            saved.contains("second-R TOKEN=‹SECRET_"),
+            "exit: {exit}: {saved}"
+        );
+        for secret in ["sentinel1", "titled1"] {
+            assert!(!saved.contains(secret), "exit: {exit}: {saved}");
+        }
     }
 }

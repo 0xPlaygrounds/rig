@@ -453,7 +453,7 @@ fn step_on_turn_end(
     if !early && agents.park(agent, lost && matches!(outcome, TurnOutcome::Answered(_))) {
         return;
     }
-    let step = ended(finished(conversation).0, early);
+    let step = ended(finished(conversation, false).0, early);
     agents.commands.entity(agent).insert(step);
 }
 
@@ -502,11 +502,11 @@ fn report_when_finished(inserted: On<Insert<Lifecycle>>, mut agents: Agents) {
 }
 
 impl Agents<'_, '_> {
-    /// A held steering report will wake the asker. A stopped worker's note
+    /// A steering report on its way will wake the asker. A stopped worker's note
     /// will not, whether it appears before or after the asker's turn ends.
     fn park(&mut self, agent: Entity, settled: bool) -> bool {
         // A receipt is not an answer. The call hands this obligation to
-        // its message before a gate can hold or take the result.
+        // its message before a gate can take the result.
         if self.background.awaiting(agent) {
             return true;
         }
@@ -578,7 +578,7 @@ fn settle_report(
             .get_mut(to)
             .is_ok_and(|mut open| open.settle(&author));
     let reconsider = report && silent && (settled || end.is_none());
-    // A wait can depend on a held message even after a newer report
+    // A wait can depend on an older message even after a newer report
     // settled the whole prefix. Recheck the recipient on every takeover.
     if let Some(end) = end
         && !delivered_steer
@@ -598,26 +598,28 @@ fn settle_report(
 }
 
 /// After a restore, takes off each agent's [`Awaiting`] the requests whose
-/// report is in its conversation (those in its inbox settled as they came
-/// back) or whose agent is gone. An idle subagent that owes a report and
+/// report is in its conversation or came back for it, or whose agent is gone. An idle subagent that owes a report and
 /// waits on no one reports again.
 fn report_after_restore(
     agents: Query<(Entity, &AgentId), With<Conversation>>,
-    mut ledgers: Query<(&Conversation, &mut Awaiting)>,
+    mut ledgers: Query<(Entity, &Conversation, &mut Awaiting)>,
+    messages: Query<(&Incoming, &ForAgent), With<Restored>>,
     idle: Query<(Entity, &Conversation), (With<Subtask>, Without<ActiveTurn>, Without<CutOff>)>,
     mut commands: Commands,
 ) {
     let ids: std::collections::HashMap<_, _> =
         agents.iter().map(|(entity, id)| (id, entity)).collect();
     let mut owing = bevy_ecs::entity::EntityHashSet::default();
-    for (conversation, mut awaiting) in &mut ledgers {
+    for (asker, conversation, mut awaiting) in &mut ledgers {
         let before = awaiting.0.len();
         if before == 0 {
             continue;
         }
         // Restoration can only remove requests. Mark the ledger only when it shrank.
         let open = awaiting.bypass_change_detection();
-        for author in conversation.entries().filter_map(|entry| entry.author) {
+        let entries = conversation.entries().filter_map(|entry| entry.author);
+        let back = messages.iter().filter(|(_, of)| of.0 == asker);
+        for author in entries.chain(back.map(|(message, _)| &message.author)) {
             open.settle(author);
         }
         open.0.retain(|r| ids.contains_key(&r.to));
@@ -627,9 +629,13 @@ fn report_after_restore(
         }
     }
     for (agent, conversation) in &idle {
-        let waiting = ledgers.get(agent).is_ok_and(|(_, a)| !a.0.is_empty());
+        let waiting = ledgers.get(agent).is_ok_and(|(.., a)| !a.0.is_empty());
         if owing.contains(&agent) && !waiting {
-            let (text, stopped) = finished(conversation);
+            // What it said last answers no request it has not read.
+            let unread = |(message, of): (&Incoming, &ForAgent)| {
+                of.0 == agent && message.author.request.is_some()
+            };
+            let (text, stopped) = finished(conversation, messages.iter().any(unread));
             commands.entity(agent).insert(ended(text, stopped));
         }
     }
@@ -644,8 +650,9 @@ pub(super) fn final_answer(log: &Conversation) -> Option<String> {
 
 /// What a subagent whose last turn ended as `conversation` reports: its
 /// answer, or why there is none and what it said last, and whether a stop
-/// ended the turn, worded as rig-core's [`not_finished`].
-fn finished(conversation: &Conversation) -> (String, bool) {
+/// ended the turn, worded as rig-core's [`not_finished`]; that a restart did
+/// if a message it was sent is `unread`.
+fn finished(conversation: &Conversation, unread: bool) -> (String, bool) {
     let failed = |why: &str| match last_words(conversation) {
         Some(said) => format!("{why}\n\nIt had said: {said}\n\n{NO_ANSWER}"),
         None => format!("{why} {NO_ANSWER}"),
@@ -653,7 +660,8 @@ fn finished(conversation: &Conversation) -> (String, bool) {
     let end = conversation
         .turns()
         .next_back()
-        .and_then(|(_, turn)| turn.end);
+        .and_then(|(_, turn)| turn.end)
+        .filter(|_| !unread);
     let by = match end {
         Some(TurnEnd::Answered { .. }) => {
             let answer = final_answer(conversation);

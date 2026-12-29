@@ -72,8 +72,13 @@ pub(crate) const LAWS: &[Law] = &[
     ),
     law(
         "no message is lost or doubled",
-        "inbox.rs, module: \"hands what the user typed back\", \"keeps\" the rest",
+        "inbox.rs, module: \"hands what the user\", \"keeps\" the rest",
         messages_are_kept,
+    ),
+    law(
+        "a restart lets no message past a gate",
+        "restore.rs, Restored: \"is new work to Gate\"",
+        restarts_ask_again,
     ),
     law(
         "messages go in the order they were sent",
@@ -535,6 +540,36 @@ fn messages_are_kept(run: &Timeline) -> Result<usize, String> {
     Ok(judged)
 }
 
+fn restarts_ask_again(run: &Timeline) -> Result<usize, String> {
+    let kept = kept(run, 'm');
+    let mut judged = 0;
+    for fact in &run.facts {
+        let Fact::Said { word, .. } = fact else {
+            continue;
+        };
+        let ids: Vec<Id> = carriers(run, word).collect();
+        let (mut admitted, mut accepted) = (BTreeSet::new(), false);
+        for fact in &run.facts {
+            match fact {
+                Fact::Admitted { id, .. } if ids.contains(id) => {
+                    admitted.insert(*id);
+                }
+                // A restart started it, not a pass: its agent had it before,
+                // or it goes back to who sent it.
+                Fact::Started { id, .. } if ids.contains(id) && !admitted.contains(id) => {
+                    if !accepted && kept.contains_key(word) {
+                        return Err(format!("{word} came back as {id:?}, and no gate saw it"));
+                    }
+                    judged += 1;
+                }
+                Fact::Started { id, .. } if ids.contains(id) => accepted = true,
+                _ => {}
+            }
+        }
+    }
+    Ok(judged)
+}
+
 fn messages_keep_their_order(run: &Timeline) -> Result<usize, String> {
     let mut judged = 0;
     for (agent, log) in &run.agents {
@@ -546,9 +581,7 @@ fn messages_keep_their_order(run: &Timeline) -> Result<usize, String> {
             let Fact::Said { word, to, mode, .. } = fact else {
                 continue;
             };
-            // What a plugin held came when it was let go.
-            let held = carriers(run, word).any(|id| run.facts.contains(&Fact::Held { id }));
-            let Some(at) = place(word).filter(|_| to == agent && !held) else {
+            let Some(at) = place(word).filter(|_| to == agent) else {
                 continue;
             };
             let last = before.iter_mut().find(|(of, ..)| of == mode);

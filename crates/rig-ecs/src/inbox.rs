@@ -19,8 +19,8 @@
 //! Of what a turn ends without sending, the kernel hands what the user
 //! typed back to the views as [`Recalled`] and keeps what agents and
 //! plugins sent for the next turn, unless a plugin takes it over in Gate.
-//! A hold on a message keeps its agent from accepting it, and nothing
-//! after that. The inbox is saved with the conversation and restored after
+//! A message cannot be held: a plugin that needs time for one takes it over
+//! and sends its own later. The inbox is saved with the conversation and restored after
 //! a restart. [`Recalled`] and [`DeliveredIn`] have the full rules.
 
 use std::collections::{HashMap, HashSet};
@@ -39,13 +39,16 @@ use rig_core::message::UserContent;
 use serde::{Deserialize, Serialize};
 use web_time::SystemTime;
 
-use super::agent::{ActiveTurn, Agent, Conversation, EffectParent, Notice, TurnOf, TurnOutcome};
+use super::agent::{
+    ActiveTurn, Agent, AgentId, Conversation, EffectParent, Notice, TurnOf, TurnOutcome,
+};
 use super::model::Connection;
+use super::restore::Restored;
 #[cfg(doc)]
 use super::stage::Stage;
 use super::stage::{
     AgentWork, Decision, Effect, ForAgent, Holds, Outcome, ReadyToStart, Settled, Started,
-    SupersededBy,
+    SupersededBy, moved,
 };
 use super::tasks::Wake;
 use super::turn::{BackgroundResult, Detached, take_outcome, turn_call};
@@ -112,8 +115,8 @@ pub enum MessagePart {
 /// Gate by deciding it ([`Decision`]) with an
 /// [`Outcome`]; once accepted, it is [`Started`] until the kernel answers
 /// it. A message with no text and no attachment is ignored. A message a
-/// restart brings back to the inbox is admitted again, already
-/// [`Started`], so a Prepare system that adds to messages skips those.
+/// restart brings back is admitted again ([`Restored`]), so a Prepare
+/// system that adds to messages skips those.
 ///
 /// ```
 /// use rig_ecs::prelude::*;
@@ -309,12 +312,20 @@ pub struct DeliveredAs(pub MessageId);
 /// On an agent whose failed turn took the user's unanswered messages out
 /// of its conversation: their texts, in order, which go back to the views
 /// before the messages the turn ended without sending ([`settle_unsent`]).
+/// Or, `restored`, what the user sent and an exit caught before the agent
+/// accepted it, after them.
 #[derive(Component, Debug)]
-pub(crate) struct Unanswered(pub(crate) Vec<String>);
+#[component(on_insert = moved::<Unanswered>)]
+pub(crate) struct Unanswered {
+    pub(crate) texts: Vec<String>,
+    pub(crate) restored: bool,
+}
 
 /// The kind of the aside that keeps a message in its agent's inbox, its
 /// value the message, saved with the conversation until it is answered.
 const INBOX_MARK: &str = "rig.inbox";
+/// The same of a message an exit caught before its agent accepted it.
+const INBOX_HELD: &str = "rig.inbox.held";
 
 /// On a message in an agent's inbox: its `rig.inbox` aside, and the agent
 /// whose conversation has it. The message may be [`ForAgent`] another by now,
@@ -325,44 +336,67 @@ pub(crate) struct InboxMark {
     id: AsideId,
 }
 
-/// The aside that keeps `message`, after the entry `after`.
-fn copy_of(message: &Incoming, after: Option<MessageId>) -> Aside {
+/// The aside of `kind` that keeps `message` for the agent `owner`, after the
+/// entry `after`.
+fn copy_of(
+    kind: &str,
+    AgentId(owner): &AgentId,
+    message: &Incoming,
+    after: Option<MessageId>,
+) -> Aside {
+    let author = Author {
+        from: Some(owner.clone()),
+        ..Author::rig()
+    };
     let value = serde_json::to_value(message).unwrap_or_default();
-    Aside::new(INBOX_MARK, Author::rig(), value).after(after)
+    Aside::new(kind, author, value).after(after)
 }
 
-/// Marks `message` kept in the inbox of `agent`, whose `conversation` it is,
-/// after the last entry.
-fn mark(agent: Entity, conversation: &mut Conversation, message: &Incoming) -> InboxMark {
+/// Keeps `message` as an aside of `kind` for the agent `owner`, whose
+/// `conversation` it is, after the last entry.
+fn keep(
+    kind: &str,
+    owner: &AgentId,
+    conversation: &mut Conversation,
+    message: &Incoming,
+) -> AsideId {
     let after = conversation.entries().next_back().map(|entry| entry.id);
-    let id = conversation.add_aside(copy_of(message, after));
-    InboxMark { agent, id }
+    conversation.add_aside(copy_of(kind, owner, message, after))
 }
 
 /// Keeps a message in the inbox as it is at the end of the frame, such as
 /// one a plugin edits after a restart brought it back, in the inbox of the
-/// agent it is for by then.
+/// agent it is for by then, and one decided no more.
 pub(crate) fn keep_edits(
     edited: Query<
-        (Entity, &Incoming, &ForAgent, &InboxMark),
-        (Or<(Changed<Incoming>, Changed<ForAgent>)>, Without<Outcome>),
+        (Entity, &Incoming, &ForAgent, &InboxMark, &Decision),
+        (
+            Or<(Changed<Incoming>, Changed<ForAgent>, Changed<Decision>)>,
+            Without<Outcome>,
+            Without<SupersededBy>,
+        ),
     >,
-    mut agents: Query<&mut Conversation>,
+    mut agents: Query<(&AgentId, &mut Conversation)>,
     mut commands: Commands,
 ) {
-    for (entity, message, &ForAgent(agent), &InboxMark { agent: had, id }) in &edited {
-        if had != agent
-            && let Ok(mut conversation) = agents.get_mut(agent)
+    for (entity, message, &ForAgent(agent), &InboxMark { agent: had, id }, decision) in &edited {
+        let mut gone = decision.is_decided();
+        if !gone
+            && had != agent
+            && let Ok((owner, mut conversation)) = agents.get_mut(agent)
         {
-            let mark = mark(agent, &mut conversation, message);
-            commands.entity(entity).try_insert(mark);
-            if let Ok(mut conversation) = agents.get_mut(had) {
+            let id = keep(INBOX_MARK, owner, &mut conversation, message);
+            commands.entity(entity).try_insert(InboxMark { agent, id });
+            gone = true;
+        }
+        if gone {
+            if let Ok((_, mut conversation)) = agents.get_mut(had) {
                 conversation.remove_aside(id);
             }
-        } else if let Ok(mut conversation) = agents.get_mut(had)
+        } else if let Ok((owner, mut conversation)) = agents.get_mut(had)
             && let Some(old) = conversation.aside(id)
         {
-            let copy = copy_of(message, old.after);
+            let copy = copy_of(INBOX_MARK, owner, message, old.after);
             if *old != copy {
                 conversation.replace_aside(id, copy);
             }
@@ -370,18 +404,39 @@ pub(crate) fn keep_edits(
     }
 }
 
-/// The messages kept in the inbox of `agent`, whose `conversation` it is,
-/// with their marks.
-pub(crate) fn kept(agent: Entity, conversation: &Conversation) -> Vec<(InboxMark, Incoming)> {
-    conversation
-        .asides()
-        .filter_map(|(id, aside)| Some((InboxMark { agent, id }, aside.read(INBOX_MARK)?)))
-        .collect()
+/// The messages `conversation` keeps for `agent`, its agent `owner`, each
+/// with its mark if the agent had accepted it; the aside of any other goes,
+/// and so does one that names another agent, which a fork took along.
+pub(crate) fn kept(
+    agent: Entity,
+    AgentId(owner): &AgentId,
+    conversation: &mut Conversation,
+) -> Vec<(Option<InboxMark>, Incoming)> {
+    let mut kept = Vec::new();
+    let mut gone = Vec::new();
+    for (id, aside) in conversation.asides() {
+        let accepted = aside.kind == INBOX_MARK;
+        let Some(message) = aside.read(if accepted { INBOX_MARK } else { INBOX_HELD }) else {
+            continue;
+        };
+        let own = aside.author.from.as_ref().is_none_or(|of| of == owner);
+        if own {
+            kept.push((accepted.then_some(InboxMark { agent, id }), message));
+        }
+        if !own || !accepted {
+            gone.push(id);
+        }
+    }
+    for id in gone {
+        conversation.remove_aside(id);
+    }
+    kept
 }
 
-/// Takes its mark off a message in the inbox once it is answered.
+/// Takes its mark off a message in the inbox once it is answered or another
+/// takes its place.
 pub(crate) fn unmark(
-    answered: On<Insert<Outcome>>,
+    answered: On<Insert<(Outcome, SupersededBy)>>,
     marked: Query<&InboxMark>,
     mut agents: Query<&mut Conversation>,
 ) {
@@ -457,11 +512,20 @@ pub(crate) fn keep_recipient(
 /// Accepts each message about to start, in the order they were sent, unless a
 /// Gate system failed this pass, in [`Stage::Start`]: gives an idle agent the
 /// message at once and starts a turn with it, with every message accepted with
-/// it, unless it is an `Inform` message, which is kept for the next turn; and
+/// it, unless it is an `Inform` message or one a restart brought back
+/// ([`Restored`]), which is kept for the next turn; and
 /// keeps it, [`Started`], for a busy agent.
 pub(crate) fn accept(
-    ready: Query<(Entity, &Effect, &Incoming, Option<&ForAgent>), ReadyToStart>,
-    mut agents: Query<(&mut Conversation, Option<&Connection>, Has<ActiveTurn>), With<Agent>>,
+    ready: Query<(Entity, &Effect, &Incoming, Option<&ForAgent>, Has<Restored>), ReadyToStart>,
+    mut agents: Query<
+        (
+            &AgentId,
+            &mut Conversation,
+            Option<&Connection>,
+            Has<ActiveTurn>,
+        ),
+        With<Agent>,
+    >,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -470,8 +534,8 @@ pub(crate) fn accept(
     let at = SystemTime::now();
     // The agents whose turn starts with this pass's messages, and the turn.
     let mut starting = HashMap::new();
-    for (entity, effect, message, agent) in ready {
-        let Some((agent, (mut conversation, connection, busy))) =
+    for (entity, effect, message, agent, restored) in ready {
+        let Some((agent, (owner, mut conversation, connection, busy))) =
             agent.and_then(|&ForAgent(id)| Some((id, agents.get_mut(id).ok()?)))
         else {
             let why = ErrorReport::new(ErrorKind::Internal, "a message needs an agent");
@@ -485,15 +549,15 @@ pub(crate) fn accept(
             continue;
         }
         if busy {
-            let mark = mark(agent, &mut conversation, message);
+            let id = keep(INBOX_MARK, owner, &mut conversation, message);
+            let mark = InboxMark { agent, id };
             commands.entity(entity).try_insert((Started { at }, mark));
             continue;
         }
         // An `Inform` message alone cannot start a turn.
         let joins = starting.get(&agent).copied();
-        let turn = joins.or_else(|| {
-            (message.mode != DeliveryMode::Inform).then(|| commands.spawn(TurnOf(agent)).id())
-        });
+        let starts = message.mode != DeliveryMode::Inform && !restored;
+        let turn = joins.or_else(|| starts.then(|| commands.spawn(TurnOf(agent)).id()));
         commands.entity(entity).try_insert(Started { at });
         deliver(
             agent,
@@ -567,7 +631,12 @@ pub(crate) struct Inboxes<'w, 's> {
             &'static Incoming,
             &'static Decision,
         ),
-        (With<Started>, Without<Outcome>, Without<Settled>),
+        (
+            With<Started>,
+            Without<Outcome>,
+            Without<Settled>,
+            Without<SupersededBy>,
+        ),
     >,
     /// Not a message that settled, or that another superseded: its
     /// successor is on its way in its place.
@@ -639,30 +708,31 @@ impl Inboxes<'_, '_> {
 }
 
 /// Keeps each message still on its way to an agent at exit, such as a
-/// report a stopped turn sent, in that agent's inbox for the restart, as a
-/// busy agent keeps one it accepted.
+/// report a stopped turn sent, for the restart, in the order they were sent
+/// ([`SaveInbox`](crate::SaveInbox)): its agent has not accepted it, so a
+/// restart has the gates judge it, or gives it back.
 pub(crate) fn keep_on_the_way(
     messages: Query<
-        (Entity, &Incoming, &ForAgent),
+        (&Effect, &Incoming, &ForAgent, &Decision),
         (Without<Started>, Without<Outcome>, Without<SupersededBy>),
     >,
-    mut agents: Query<&mut Conversation>,
-    mut commands: Commands,
+    mut agents: Query<(&AgentId, &mut Conversation)>,
 ) {
-    let at = SystemTime::now();
-    for (entity, message, &ForAgent(agent)) in &messages {
-        if let Ok(mut conversation) = agents.get_mut(agent) {
-            let mark = mark(agent, &mut conversation, message);
-            commands.entity(entity).try_insert((Started { at }, mark));
+    let messages = messages.iter().sort_by_key::<&Effect, _>(|it| it.id());
+    for (_, message, of, decision) in messages {
+        if !decision.is_decided()
+            && let Ok((owner, mut conversation)) = agents.get_mut(of.0)
+        {
+            keep(INBOX_HELD, owner, &mut conversation, message);
         }
     }
 }
 
 /// Settles what each idle agent accepted and no turn sent, because the turn
-/// it waited for ended or a restart brought it back, whatever holds it, unless
-/// something decided it, in [`GateSystems::Fallback`](super::stage::GateSystems::Fallback):
+/// it waited for ended or a restart brought it back, unless something
+/// decided it, in [`GateSystems::Fallback`](super::stage::GateSystems::Fallback):
 /// hands the user's back to the views, joined in one [`Recalled`] in the
-/// order they were sent after any [`Unanswered`] ones, and puts the others
+/// order they were sent with any [`Unanswered`] ones, and puts the others
 /// in the conversation, left halted for the next turn.
 pub(crate) fn settle_unsent(
     inboxes: Inboxes,
@@ -682,10 +752,6 @@ pub(crate) fn settle_unsent(
 ) {
     for (agent, mut conversation, connection, busy, unanswered) in &mut agents {
         let mut typed = Vec::new();
-        if let Some(Unanswered(texts)) = unanswered {
-            commands.entity(agent).try_remove::<Unanswered>();
-            typed.extend(texts.iter().map(|text| text.trim().to_owned()));
-        }
         let unsent = if busy { Vec::new() } else { inboxes.of(agent) };
         for (entity, _, message) in unsent {
             if message.author == Author::user() {
@@ -704,6 +770,11 @@ pub(crate) fn settle_unsent(
                 (None, &mut commands),
             );
             conversation.halt(Halt::Kept);
+        }
+        if let Some(Unanswered { texts, restored }) = unanswered {
+            commands.entity(agent).try_remove::<Unanswered>();
+            let at = if *restored { typed.len() } else { 0 };
+            typed.splice(at..at, texts.iter().map(|text| text.trim().to_owned()));
         }
         if !typed.is_empty() {
             recalled.write(Recalled {

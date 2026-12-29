@@ -586,7 +586,7 @@ fn take_over(world: &mut World) {
     };
     let mut coming = world.query_filtered::<
         (Entity, &Effect, &Incoming, &ForAgent, &Decision),
-        (ReadyToStart, IncomingMessages),
+        (ReadyToStart, IncomingMessages, Without<Restored>),
     >();
     let mut taken: Vec<_> = coming
         .iter(world)

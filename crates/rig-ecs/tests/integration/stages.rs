@@ -2818,8 +2818,7 @@ fn collect_recalled(app: &mut App) {
     );
 }
 
-/// What a stopped turn did not send is handed back to the user, though
-/// something holds it.
+/// What a stopped turn did not send is handed back to the user.
 #[test]
 fn a_message_a_stopped_turn_did_not_send_is_handed_back() {
     let mut app = app();
@@ -2838,7 +2837,6 @@ fn a_message_a_stopped_turn_did_not_send_is_handed_back() {
     assert!(run_until(&mut app, |world| world
         .get::<Started>(message)
         .is_some()));
-    app.world_mut().spawn(HoldOf(message));
     app.world_mut().trigger(StopTurn::new(agent));
     app.update();
     assert_eq!(app.world().resource::<RecalledTexts>().0, ["use tabs"]);
@@ -2851,6 +2849,30 @@ fn a_message_a_stopped_turn_did_not_send_is_handed_back() {
         matches!(&last, Some(Ok(sent)) if !sent.contains("use tabs")),
         "{last:?}"
     );
+}
+
+/// A hold on a message does nothing: every gate sees it, its agent takes it
+/// in the pass that admits it, and it settles.
+#[test]
+fn a_hold_on_a_message_does_nothing() {
+    let mut app = app();
+    let gate = |messages: Query<&Incoming, (ReadyToStart, With<Holds>)>, mut seen: ResMut<Seen>| {
+        seen.0
+            .extend(messages.iter().map(|it| it.text().to_owned()));
+    };
+    app.add_systems(AgentPass, gate.in_set(Stage::Gate));
+    let model = Model::from_stream_turns([answer("ok")]);
+    let agent = agent_on(&mut app, &model);
+    assert_ended(&mut app);
+    let world = app.world_mut();
+    let message = Incoming::new("for later", DeliveryMode::Inform);
+    let message = world.spawn((message, ForAgent(agent))).id();
+    world.spawn(HoldOf(message));
+    app.update();
+    assert_eq!(seen(&app), ["for later"]);
+    assert!(has::<Settled>(&app, message));
+    let last = conversation(&app, agent).pop();
+    assert_eq!(last, Some(Message::user("for later")));
 }
 
 /// A reply cut off at the length limit before it answered.
