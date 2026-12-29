@@ -307,6 +307,7 @@ impl Plugin for AgentPlugin {
             .add_observer(turn::reach_once_gone)
             .add_observer(inbox::unsent_on_turn_end)
             .add_observer(inbox::unmark)
+            .add_observer(inbox::judge_kept)
             .add_observer(model::on_set_model)
             .add_observer(model::connect)
             .add_observer(model::restore_window)

@@ -324,9 +324,10 @@ pub(crate) struct Unanswered(pub(crate) Vec<String>);
 /// ([`GateSystems::Fallback`](super::stage::GateSystems::Fallback)), the
 /// kernel hands the user's back to the views as one [`Recalled`] and puts
 /// the others in the conversation for the next turn. Not on exit: the
-/// inbox stays saved for the restart.
+/// inbox stays saved for the restart. One no gate had let through before the
+/// restart is judged first when a plugin keeps it, as new work.
 #[derive(Component, Clone, Debug)]
-#[component(on_insert = moved::<Unsent>)]
+#[component(on_insert = moved::<Unsent>, on_remove = moved::<Unsent>)]
 pub struct Unsent {
     /// How the turn ended; `None` after a restart.
     pub ended: Option<TurnOutcome>,
@@ -432,6 +433,20 @@ pub(crate) fn save_inbox(
 /// place.
 pub(crate) fn unmark(done: On<Insert<(Outcome, SupersededBy)>>, mut commands: Commands) {
     commands.entity(done.entity).try_remove::<InboxMark>();
+}
+
+/// Admits again a message that a restart handed back before its agent accepted
+/// it and that a plugin keeps: every gate sees it in the next pass.
+pub(crate) fn judge_kept(
+    kept: On<Remove<Unsent>>,
+    messages: Query<&InboxMark, Without<Outcome>>,
+    mut commands: Commands,
+) {
+    if messages.get(kept.entity).is_ok_and(|mark| !mark.accepted) {
+        commands
+            .entity(kept.entity)
+            .try_remove::<(Started, Admitted)>();
+    }
 }
 
 /// Spawns a [`Deliver`]'s message for its agent.
@@ -620,10 +635,14 @@ pub(crate) struct Inboxes<'w, 's> {
             &'static Effect,
             &'static Incoming,
             &'static Decision,
-            Has<Unsent>,
             Option<&'static InboxMark>,
         ),
-        (With<Started>, Without<Outcome>, Without<Settled>),
+        (
+            With<Started>,
+            Without<Outcome>,
+            Without<Settled>,
+            Without<SupersededBy>,
+        ),
     >,
     /// Not a message that settled, or that another superseded: its
     /// successor is on its way in its place.
@@ -644,10 +663,10 @@ impl Inboxes<'_, '_> {
     fn pending(&self, agent: Entity) -> impl Iterator<Item = (Entity, &Effect, &Incoming)> {
         let work = self.work.relationship_sources::<AgentWork>(agent);
         self.accepted.iter_many(work).flatten().filter_map(
-            |(entity, effect, message, decision, unsent, mark)| {
-                // It goes back to the input, once nothing holds it.
-                let draft = unsent && mark.is_some_and(|mark| !mark.accepted);
-                (!draft && !decision.is_decided()).then_some((entity, effect, message))
+            |(entity, effect, message, decision, mark)| {
+                // Else it goes back to the input, once nothing holds it.
+                let accepted = mark.is_none_or(|mark| mark.accepted);
+                (accepted && !decision.is_decided()).then_some((entity, effect, message))
             },
         )
     }
@@ -733,7 +752,12 @@ pub(crate) fn settle_unsent(
             &Decision,
             Option<&InboxMark>,
         ),
-        (With<Unsent>, Without<Outcome>, Without<Holds>),
+        (
+            With<Unsent>,
+            Without<Outcome>,
+            Without<Holds>,
+            Without<SupersededBy>,
+        ),
     >,
     mut agents: Query<(&mut Conversation, Option<&Connection>, Has<ActiveTurn>)>,
     unanswered: Query<(Entity, &Unanswered)>,
@@ -756,9 +780,10 @@ pub(crate) fn settle_unsent(
         if decision.is_decided() {
             continue;
         }
-        if busy && mark.is_none_or(|mark| mark.accepted) {
+        let draft = mark.is_some_and(|mark| !mark.accepted);
+        if busy && !draft {
             commands.entity(entity).try_remove::<Unsent>();
-        } else if message.author == Author::user() {
+        } else if draft || message.author == Author::user() {
             commands
                 .entity(entity)
                 .try_insert_if_new(Outcome::custom("recalled"));
