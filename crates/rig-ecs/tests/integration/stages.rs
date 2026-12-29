@@ -2862,13 +2862,15 @@ fn a_message_decided_late_is_not_accepted() {
         let message = Incoming::new(text, DeliveryMode::Inform);
         world.spawn((message, ForAgent(agent))).id()
     });
-    app.add_observer(move |done: On<Add<Outcome>>, mut decisions: Query<&mut Decision>| {
-        if done.entity == first
-            && let Ok(mut decision) = decisions.get_mut(second)
-        {
-            decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
-        }
-    });
+    app.add_observer(
+        move |done: On<Add<Outcome>>, mut decisions: Query<&mut Decision>| {
+            if done.entity == first
+                && let Ok(mut decision) = decisions.get_mut(second)
+            {
+                decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
+            }
+        },
+    );
     let take = move |mut decisions: Query<&mut Decision>| {
         if let Ok(mut decision) = decisions.get_mut(first) {
             decision.decide(Decider::plugin("test"), Outcome::custom("taken"));

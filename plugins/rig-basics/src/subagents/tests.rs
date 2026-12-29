@@ -1521,17 +1521,26 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
         session.until(|world| world.resource::<SessionLog>().failure().is_some());
         drop(session);
 
-        let mut session = Session::new(&store, None);
+        #[derive(Resource, Default)]
+        struct Begun(usize);
+        let mut session = Session::with(&store, None, |app| {
+            app.init_resource::<Begun>().add_observer(
+                |added: On<Add<TurnOf>>,
+                 turns: Query<(), Without<Restored>>,
+                 mut begun: ResMut<Begun>| {
+                    begun.0 += usize::from(turns.contains(added.entity));
+                },
+            );
+        });
         for _ in 0..3 {
             session.app.update();
         }
         let from = child_id.unwrap_or_default();
         let held = reports_held(session.app.world_mut(), session.parent, &from, "t1");
         assert_eq!(held, 1, "torn: {torn}");
-        // The report was made anew by the restart, which starts nothing.
-        let world = session.app.world();
-        let conversation = world.get::<Conversation>(session.parent);
-        assert_eq!(conversation.map(|it| it.turns().count()), Some(0));
+        // A restart begins no turn, not even for a report it makes anew.
+        let begun = session.app.world().resource::<Begun>().0;
+        assert_eq!(begun, 0, "torn: {torn}");
         assert_eq!(session.awaiting_len(session.parent), 0, "torn: {torn}");
     }
 }

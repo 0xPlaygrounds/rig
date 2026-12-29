@@ -472,13 +472,18 @@ fn carriers<'a>(run: &'a Timeline, word: &'a str) -> impl Iterator<Item = Id> + 
     })
 }
 
-/// What a pass admitted whose Prepare failed, which is answered with an error.
+/// What a pass admitted whose Prepare failed, which is answered with an error;
+/// not a message that had started before, as a restart brings one back.
 fn refused(run: &Timeline) -> BTreeSet<Id> {
     let (mut admitted, mut refused) = (Vec::new(), BTreeSet::new());
+    let mut started = BTreeSet::new();
     for fact in &run.facts {
         match fact {
             Fact::Pass => admitted.clear(),
-            Fact::Admitted { id, .. } => admitted.push(*id),
+            Fact::Started { id, .. } => {
+                started.insert(*id);
+            }
+            Fact::Admitted { id, .. } if !started.contains(id) => admitted.push(*id),
             Fact::Broke(Closed::Prepare) => refused.extend(admitted.drain(..)),
             _ => {}
         }
