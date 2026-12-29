@@ -1,4 +1,5 @@
 mod diamond;
+mod mailreach;
 mod fanin;
 mod protocol;
 
