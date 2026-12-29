@@ -76,3 +76,59 @@ fn taking_over_a_report_releases_both_kinds_of_wait() {
         }
     }
 }
+
+/// A stop note no pass has brought to its asker yet counts as that turn ends:
+/// the asker waits for nothing more, and the one above hears of it at once,
+/// before any pass, which a quit would leave out.
+#[test]
+fn a_stop_note_on_its_way_is_passed_on_as_the_askers_turn_ends() {
+    let mut session = Session::scripted();
+    let lead = session.task("lead");
+    let args = json!({"description": "child", "prompt": "Review."});
+    session.call(lead, TASK, "child", args);
+    let child = session.last_child(lead);
+    session.advance();
+    let world = session.app.world_mut();
+    world.trigger(StopTurn::new(child));
+    world.flush();
+    let mut notes = world.query_filtered::<&ForAgent, (With<Report>, Without<Started>)>();
+    assert!(notes.iter(world).any(|to| to.0 == lead));
+    world.trigger(StopTurn::plugin_alone(lead, "test", "done"));
+    world.flush();
+    let state = world.get::<Lifecycle>(lead);
+    assert!(matches!(state, Some(Lifecycle::Finished(_))), "{state:?}");
+    let reports = session.to(session.parent);
+    assert!(
+        matches!(reports.as_slice(), [("lead", DeliveryMode::Inform, text)] if text.starts_with("Stopped:")),
+        "{reports:?}"
+    );
+}
+
+/// A gate that takes over a message which settles no request ends the wait of
+/// the agent it was for, while its sender works on, and no other agent's.
+#[test]
+fn taking_over_a_plain_message_ends_its_receivers_wait_alone() {
+    let mut session = Session::scripted();
+    let [sender, receiver, other] = ["sender", "receiver", "other"].map(|name| session.task(name));
+    session.advance();
+    let waits = [session.wait(receiver, sender), session.wait(other, sender)];
+    let take =
+        move |mut mail: Query<(&ForAgent, &mut Decision), (ReadyToStart, With<Incoming>)>| {
+            for (of, mut decision) in &mut mail {
+                if of.0 == receiver {
+                    decision.decide(Decider::plugin("consumer"), Outcome::custom(json!(null)));
+                }
+            }
+        };
+    session.app.add_systems(AgentPass, take.in_set(Stage::Gate));
+    assert!(
+        session
+            .msg(sender, receiver, "note", "Check.")
+            .contains("Sent")
+    );
+    session.advance();
+    let world = session.app.world();
+    assert!(world.get::<ActiveTurn>(sender).is_some());
+    let open = waits.map(|wait| world.get::<Awaits>(wait).is_some());
+    assert_eq!(open, [false, true]);
+}

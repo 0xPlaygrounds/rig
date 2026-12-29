@@ -49,8 +49,7 @@ pub(super) fn add(app: &mut App) {
          workers: Query<&Lifecycle, (With<Subtask>, Without<ActiveTurn>)>,
          background: BackgroundWork,
          mut commands: Commands| {
-            // A gate may hold a result indefinitely. The stop ends the wait
-            // for it now, without overriding the gate or waiting for its release.
+            // The stop ends the wait for its result now.
             let agent = stop.event_target();
             if !stop.idle()
                 && matches!(workers.get(agent), Ok(Lifecycle::Working))
@@ -94,7 +93,12 @@ pub(super) struct AgentData {
     pub(super) busy: Has<ActiveTurn>,
     pub(super) lifecycle: Option<&'static Lifecycle>,
     pub(super) parent: Option<&'static SpawnedBy>,
+    recovered: Has<Recovered>,
 }
+
+/// On a subagent whose report a restart makes anew: it starts no turn.
+#[derive(Component)]
+struct Recovered;
 
 /// The agents, the reports they wait for and the open `wait` calls.
 #[derive(SystemParam)]
@@ -114,7 +118,7 @@ pub(super) struct Agents<'w, 's> {
             Has<Started>,
             Has<Report>,
         ),
-        Without<Outcome>,
+        (Without<Outcome>, Without<SupersededBy>),
     >,
     waits: Query<'w, 's, (&'static Awaits, &'static ForAgent), Without<Outcome>>,
     awaited_by: Query<'w, 's, &'static AwaitedBy>,
@@ -492,12 +496,16 @@ fn report_when_finished(inserted: On<Insert<Lifecycle>>, mut agents: Agents) {
         };
         let mut author = from.clone();
         author.request = Some(last.clone());
-        agents.commands.spawn((
+        let mut report = agents.commands.spawn((
             Incoming::new(text.as_str(), mode).with_author(author),
             ForAgent(asker.entity),
             Report,
         ));
+        if sender.recovered {
+            report.insert(Restored);
+        }
     }
+    agents.commands.entity(agent).try_remove::<Recovered>();
     agents.release_waits(agent, WaitEnd::Turn);
 }
 
@@ -542,7 +550,7 @@ impl Agents<'_, '_> {
 /// accept a stop note, so propagate it as soon as it appears.
 fn settle_report(
     arrived: On<Add<(Report, Started, Outcome)>>,
-    restored: Query<(), With<Restored>>,
+    restored: Query<Has<Admitted>, With<Restored>>,
     done: Query<(&Incoming, &ForAgent, Has<Report>), (With<Outcome>, Without<Started>)>,
     mut agents: Agents,
 ) {
@@ -569,15 +577,18 @@ fn settle_report(
     let Some(from) = &author.from else {
         return;
     };
-    let silent = mode == DeliveryMode::Inform || taken;
+    let restored = restored.get(event).ok();
+    // One judged only after the restart starts no turn.
+    let judged = restored == Some(true);
+    let silent = mode == DeliveryMode::Inform || taken || judged;
     // Restored inbox messages carry their author but no transient Report marker.
     let settled = end.is_some()
-        && (report || restored.contains(event))
+        && (report || restored.is_some())
         && agents
             .ledgers
             .get_mut(to)
             .is_ok_and(|mut open| open.settle(&author));
-    let reconsider = report && silent && (settled || end.is_none());
+    let reconsider = (report || judged) && silent && (settled || end.is_none());
     // A wait can depend on an older message even after a newer report
     // settled the whole prefix. Recheck the recipient on every takeover.
     if let Some(end) = end
@@ -598,8 +609,10 @@ fn settle_report(
 }
 
 /// After a restore, takes off each agent's [`Awaiting`] the requests whose
-/// report is in its conversation or came back for it, or whose agent is gone. An idle subagent that owes a report and
-/// waits on no one reports again.
+/// report is in its conversation (those its agent had accepted settled as
+/// they came back) or whose agent is gone. An idle subagent that owes a
+/// report and waits on no one reports again, unless its report came back and
+/// is still to be judged.
 fn report_after_restore(
     agents: Query<(Entity, &AgentId), With<Conversation>>,
     mut ledgers: Query<(Entity, &Conversation, &mut Awaiting)>,
@@ -617,13 +630,15 @@ fn report_after_restore(
         }
         // Restoration can only remove requests. Mark the ledger only when it shrank.
         let open = awaiting.bypass_change_detection();
-        let entries = conversation.entries().filter_map(|entry| entry.author);
-        let back = messages.iter().filter(|(_, of)| of.0 == asker);
-        for author in entries.chain(back.map(|(message, _)| &message.author)) {
+        for author in conversation.entries().filter_map(|entry| entry.author) {
             open.settle(author);
         }
         open.0.retain(|r| ids.contains_key(&r.to));
-        owing.extend(open.0.iter().filter_map(|r| ids.get(&r.to).copied()));
+        let mut owed = Awaiting(open.0.clone());
+        for (message, _) in messages.iter().filter(|(_, of)| of.0 == asker) {
+            owed.settle(&message.author);
+        }
+        owing.extend(owed.0.iter().filter_map(|r| ids.get(&r.to).copied()));
         if open.0.len() != before {
             awaiting.set_changed();
         }
@@ -636,7 +651,8 @@ fn report_after_restore(
                 of.0 == agent && message.author.request.is_some()
             };
             let (text, stopped) = finished(conversation, messages.iter().any(unread));
-            commands.entity(agent).insert(ended(text, stopped));
+            let end = (Recovered, ended(text, stopped));
+            commands.entity(agent).insert(end);
         }
     }
 }

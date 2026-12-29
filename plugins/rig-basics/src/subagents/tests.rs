@@ -1349,6 +1349,10 @@ fn a_quit_stops_every_subagent_and_each_report_reaches_the_parent_once_across_re
     session.app.update();
     session.quit();
     drop(session);
+    // A restart that ends before its agent loop ran keeps report and debt.
+    drop(Session::with(&store, None, |app| {
+        app.configure_sets(Update, AgentLoop.run_if(|| false));
+    }));
 
     // Each stopped as the user's stop would: a note to the parent, kept
     // for the restart, whatever order the exit stopped them in.
@@ -1524,6 +1528,11 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
         let from = child_id.unwrap_or_default();
         let held = reports_held(session.app.world_mut(), session.parent, &from, "t1");
         assert_eq!(held, 1, "torn: {torn}");
+        // The report was made anew by the restart, which starts nothing.
+        let world = session.app.world();
+        let conversation = world.get::<Conversation>(session.parent);
+        assert_eq!(conversation.map(|it| it.turns().count()), Some(0));
+        assert_eq!(session.awaiting_len(session.parent), 0, "torn: {torn}");
     }
 }
 
