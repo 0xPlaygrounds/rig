@@ -257,11 +257,8 @@ pub struct Effect {
     pub parent: Option<EffectId>,
     /// What it is for, such as `"summary"`, in the record.
     pub purpose: Option<Cow<'static, str>>,
-    /// How its first answer came, and that answer, which a reviewer may
-    /// edit.
-    first_answer: Option<(Disposition, Result<effect::Answered, ErrorReport>)>,
-    /// Who decided the answer, when the kernel applied a decision.
-    decided_by: Option<Decider>,
+    /// How its first answer came.
+    answered: Option<Disposition>,
 }
 
 impl Default for Effect {
@@ -278,8 +275,7 @@ impl Effect {
             id: EffectId::from_raw(0),
             parent,
             purpose: None,
-            first_answer: None,
-            decided_by: None,
+            answered: None,
         }
     }
 
@@ -297,7 +293,7 @@ impl Effect {
 
     /// Whether its first answer came from its handler, which ran.
     pub(crate) fn ran(&self) -> bool {
-        matches!(self.first_answer, Some((Disposition::Ran, _)))
+        self.answered == Some(Disposition::Ran)
     }
 }
 
@@ -357,6 +353,8 @@ pub struct Started {
 #[component(on_insert = answered)]
 pub struct Outcome {
     resolution: Resolution,
+    /// The answer before its first review, for the record.
+    raw: Option<Resolution>,
     settled: bool,
 }
 
@@ -364,6 +362,7 @@ impl Outcome {
     pub(crate) fn new(resolution: impl Into<Resolution>) -> Self {
         Self {
             resolution: resolution.into(),
+            raw: None,
             settled: false,
         }
     }
@@ -371,8 +370,8 @@ impl Outcome {
     /// The answer of an effect that settled in an earlier run.
     pub(crate) fn settled(resolution: impl Into<Resolution>) -> Self {
         Self {
-            resolution: resolution.into(),
             settled: true,
+            ..Self::new(resolution)
         }
     }
 
@@ -382,9 +381,14 @@ impl Outcome {
         Self::new(resolution)
     }
 
-    /// The answer, to edit in place; `None` once the effect settled.
+    /// The answer, to edit in place; `None` once the effect settled. The
+    /// record then says it was reviewed, so call it only to edit.
     pub fn review(&mut self) -> Option<&mut Resolution> {
-        (!self.settled).then_some(&mut self.resolution)
+        if self.settled {
+            return None;
+        }
+        self.raw.get_or_insert_with(|| self.resolution.clone());
+        Some(&mut self.resolution)
     }
 }
 
@@ -453,38 +457,76 @@ impl From<Result<effect::Answered, ErrorReport>> for Resolution {
 /// `Query<&mut Decision>`, so Bevy sees two unordered deciders. The kernel
 /// applies the decision as the effect's [`Outcome`] when the pass reaches
 /// Start, unless the effect was answered meanwhile, and its record names
-/// who decided (`EffectRecord::decided_by`); it stays decided afterwards.
+/// who decided (`EffectRecord::decided_by`). It stays decided afterwards,
+/// its resolution moved to the [`Outcome`].
 /// An effect no one decided, such as a call every gate let run, records
 /// no decider. Until then the effect is still [`ReadyToStart`] for the gates
 /// after the one that decided: a gate that holds or asks checks
 /// [`is_decided`](Self::is_decided) first.
 #[derive(Component, Debug, Default)]
-pub struct Decision(Option<(Resolution, Decider)>);
+pub struct Decision(Decided);
+
+#[derive(Debug, Default)]
+enum Decided {
+    #[default]
+    Open,
+    Made(Resolution, Decider),
+    /// The kernel took the resolution as the effect's [`Outcome`].
+    Applied(Decider),
+}
 
 impl Decision {
     /// Decides `outcome` for `by`, such as `Decider::plugin("protected-paths")`,
     /// unless a decision was made; whether this one won.
     pub fn decide(&mut self, by: Decider, outcome: impl Into<Resolution>) -> bool {
-        if self.0.is_some() {
+        if self.is_decided() {
             return false;
         }
-        self.0 = Some((outcome.into(), by));
+        self.0 = Decided::Made(outcome.into(), by);
         true
     }
 
-    /// The decision, if one was made.
+    /// What was decided, until the kernel applies it.
     pub fn get(&self) -> Option<&Resolution> {
-        self.0.as_ref().map(|(outcome, _)| outcome)
+        match &self.0 {
+            Decided::Made(resolution, _) => Some(resolution),
+            Decided::Open | Decided::Applied(_) => None,
+        }
     }
 
     /// Who made the decision, if one was made.
     pub fn by(&self) -> Option<&Decider> {
-        self.0.as_ref().map(|(_, by)| by)
+        match &self.0 {
+            Decided::Made(_, by) | Decided::Applied(by) => Some(by),
+            Decided::Open => None,
+        }
     }
 
     /// Whether a decision was made.
     pub fn is_decided(&self) -> bool {
-        self.0.is_some()
+        !matches!(self.0, Decided::Open)
+    }
+
+    /// Takes what was decided, to apply it.
+    fn apply(&mut self) -> Option<Resolution> {
+        match std::mem::take(&mut self.0) {
+            Decided::Made(resolution, by) => {
+                self.0 = Decided::Applied(by);
+                Some(resolution)
+            }
+            other => {
+                self.0 = other;
+                None
+            }
+        }
+    }
+
+    /// Who decided the effect's answer, if the kernel applied a decision.
+    fn applied_by(&self) -> Option<&Decider> {
+        match &self.0 {
+            Decided::Applied(by) => Some(by),
+            Decided::Open | Decided::Made(..) => None,
+        }
     }
 }
 
@@ -1295,23 +1337,17 @@ fn record_unsettled(mut world: DeferredWorld, context: HookContext) {
     }
 }
 
-/// Notes how an effect's first answer came, and keeps it for the record.
+/// Notes how an effect's first answer came, for the record.
 fn answered(mut world: DeferredWorld, context: HookContext) {
     let entity = context.entity;
     let started = world.get::<Started>(entity).is_some();
     let running = world.get::<Running>(entity).is_some();
-    let first = world
-        .get::<Effect>(entity)
-        .filter(|effect| effect.first_answer.is_none())
-        .and_then(|_| world.get::<Outcome>(entity))
-        .map(|outcome| outcome.0.clone());
-    if let (Some(first), Some(mut effect)) = (first, world.get_mut::<Effect>(entity)) {
-        let how = match (started, running) {
+    if let Some(mut effect) = world.get_mut::<Effect>(entity) {
+        effect.answered.get_or_insert(match (started, running) {
             (false, _) => Disposition::AnsweredBeforeStart,
             (true, true) => Disposition::AnsweredWhileRunning,
             (true, false) => Disposition::Ran,
-        };
-        effect.first_answer = Some((how, first));
+        });
     }
     moved::<Outcome>(world, context);
 }
@@ -1342,16 +1378,13 @@ pub(crate) fn apply_decision(mut effect: EntityWorldMut) {
     if effect.contains::<Settled>() || effect.contains::<Outcome>() {
         return;
     }
+    // Not a decision, so it does not read as changed.
     let decided = effect
-        .get::<Decision>()
-        .and_then(|decision| decision.0.clone());
-    let Some((outcome, by)) = decided else {
-        return;
-    };
-    if let Some(mut record) = effect.get_mut::<Effect>() {
-        record.decided_by = Some(by);
+        .get_mut::<Decision>()
+        .and_then(|mut decision| decision.bypass_change_detection().apply());
+    if let Some(resolution) = decided {
+        effect.insert(Outcome::new(resolution));
     }
-    effect.insert(Outcome::new(outcome));
 }
 
 /// Admits every effect spawned since the last pass.
@@ -1721,7 +1754,7 @@ fn settle_now(
     let record = assemble(world, entity, disposition);
     stop_running(world, entity, reason);
     if let Ok(mut effect) = world.get_entity_mut(entity) {
-        // Not a review, so its ticks stay as they are.
+        // Not a review, so it does not read as changed.
         if let Some(mut outcome) = effect.get_mut::<Outcome>() {
             outcome.bypass_change_detection().settled = true;
         }
@@ -1810,18 +1843,13 @@ fn assemble(
     let buffer = world.get_resource::<Effects>()?.buffer();
     let entity = world.get_entity(entity).ok()?;
     let effect = entity.get::<Effect>()?;
-    let current = entity.get::<Outcome>().map(|outcome| &outcome.0);
-    // Applied, an outcome's ticks are equal; a review moves only `changed`.
-    let reviewed = entity
-        .get_change_ticks::<Outcome>()
-        .is_some_and(|ticks| ticks.changed != ticks.added);
-    let (raw, reviewed) = match (&effect.first_answer, reviewed) {
-        (Some((_, raw)), true) => (Some(raw), current.cloned()),
-        _ => (current, None),
-    };
-    let answered = effect.first_answer.as_ref().map(|(how, _)| *how);
+    let answer = entity.get::<Outcome>();
+    let raw = answer.map(|outcome| &outcome.raw.as_ref().unwrap_or(outcome).0);
+    let reviewed = answer
+        .filter(|outcome| outcome.raw.is_some())
+        .map(|outcome| outcome.0.clone());
     let disposition = disposition
-        .or(answered.filter(|_| raw.is_some()))
+        .or(effect.answered.filter(|_| raw.is_some()))
         .unwrap_or(Disposition::Cancelled);
     // A completed dispatch already owns its raw outcome in the buffer.
     let outcome = || {
@@ -1869,7 +1897,10 @@ fn assemble(
     };
     record.reviewed = reviewed;
     record.disposition = disposition;
-    record.decided_by.clone_from(&effect.decided_by);
+    record.decided_by = entity
+        .get::<Decision>()
+        .and_then(Decision::applied_by)
+        .cloned();
     record.turn = entity
         .get::<CallOf>()
         .and_then(|call| world.get::<Turn>(call.0))

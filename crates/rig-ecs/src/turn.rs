@@ -917,7 +917,7 @@ impl Stopper<'_, '_> {
 }
 
 /// Review stopped tools before either the reply or a background message
-/// can publish them. A later tick preserves the raw answers in the record.
+/// can publish them.
 fn review_stopped(world: &mut World, calls: &[Entity]) {
     let Some(filter) = world.get_resource::<ResultFilter>() else {
         return;
@@ -934,14 +934,11 @@ fn review_stopped(world: &mut World, calls: &[Entity]) {
             changes.push((call, reviewed));
         }
     }
-    if !changes.is_empty() {
-        world.increment_change_tick();
-        for (call, reviewed) in changes {
-            if let Some(mut outcome) = world.get_mut::<Outcome>(call)
-                && let Some(answer) = outcome.review()
-            {
-                *answer = reviewed;
-            }
+    for (call, reviewed) in changes {
+        if let Some(mut outcome) = world.get_mut::<Outcome>(call)
+            && let Some(answer) = outcome.review()
+        {
+            *answer = reviewed;
         }
     }
 }
