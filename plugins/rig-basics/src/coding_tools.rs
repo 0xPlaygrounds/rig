@@ -181,15 +181,14 @@ fn add_attached(
     for warning in attached.warnings {
         notices.write(Notice::warn(agent, warning));
     }
+    let part = |(label, content)| MessagePart::Attachment(Attachment { label, content });
     // Before the text, which names them.
-    let attachments = attached
-        .files
-        .into_iter()
-        .map(|(label, content)| MessagePart::Attachment(Attachment { label, content }));
-    typed.parts.splice(0..0, attachments);
     typed
         .parts
-        .extend(attached.unattached.into_iter().map(MessagePart::Text));
+        .splice(0..0, attached.files.into_iter().map(part));
+    typed
+        .parts
+        .extend(attached.unattached.into_iter().map(part));
 }
 
 #[cfg(test)]

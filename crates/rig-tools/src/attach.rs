@@ -190,9 +190,9 @@ pub struct Attached {
     pub warnings: Vec<String>,
     /// For the model, each of the [`notes`](Self::notes) and
     /// [`warnings`](Self::warnings) as an
-    /// [`unattached`](rig_core::conversation::unattached) note labelled
-    /// with its path, which what the user typed ([`typed`]) leaves out.
-    pub unattached: Vec<String>,
+    /// [`unattached`](rig_core::conversation::unattached) note, which what
+    /// the user typed ([`typed`]) leaves out, with its label as in `files`.
+    pub unattached: Vec<(String, UserContent)>,
 }
 
 impl Attached {
@@ -207,9 +207,9 @@ impl Attached {
         if lines.contains(&line) {
             return;
         }
-        self.unattached.push(format!(
-            "{UNATTACHED_OPEN}{label}\">\n{line}\n{UNATTACHED_CLOSE}"
-        ));
+        let note = format!("{UNATTACHED_OPEN}{label}\">\n{line}\n{UNATTACHED_CLOSE}");
+        let note = UserContent::text(note);
+        self.unattached.push((label.to_owned(), note));
         lines.push(line);
     }
 }

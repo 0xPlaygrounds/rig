@@ -738,7 +738,7 @@ fn carry_on_restored(
     let (mut texts, mut asides) = (Vec::new(), Vec::new());
     for (mark, accepted, message) in kept(agent, id, &mut conversation) {
         if !accepted && message.author == Author::user() {
-            texts.push(message.typed());
+            texts.push(message.joined_text());
             asides.push(mark.id);
             continue;
         }

@@ -32,9 +32,7 @@ use bevy_ecs::system::SystemParam;
 use bevy_ecs::world::DeferredWorld;
 use bevy_reflect::prelude::*;
 use rig_core::completion::Message;
-use rig_core::conversation::{
-    Aside, AsideId, Author, AuthorKind, Entry, Halt, MessageId, is_attachment_text,
-};
+use rig_core::conversation::{Aside, AsideId, Author, AuthorKind, Entry, Halt, MessageId};
 use rig_core::effect::{EffectKind, HandlerKey};
 use rig_core::error::{ErrorKind, ErrorReport};
 use rig_core::message::UserContent;
@@ -175,15 +173,6 @@ impl Incoming {
     /// All text parts in order, separated by newlines, without attachments.
     pub fn joined_text(&self) -> String {
         texts(&self.parts).collect::<Vec<_>>().join("\n")
-    }
-
-    /// What its author wrote, for the input: its text parts, but the notes
-    /// about files that were added after the first.
-    pub(crate) fn typed(&self) -> String {
-        let texts = texts(&self.parts).enumerate();
-        let own = texts.filter(|(at, text)| *at == 0 || !is_attachment_text(text));
-        let own: Vec<_> = own.map(|(_, text)| text).collect();
-        own.join("\n").trim().to_owned()
     }
 
     /// Its first text part, added after the other parts when it has none.
@@ -747,7 +736,7 @@ pub(crate) fn settle_unsent(
                 commands
                     .entity(entity)
                     .try_insert_if_new(Outcome::custom("recalled"));
-                typed.push(message.typed());
+                typed.push(message.joined_text().trim().to_owned());
                 continue;
             }
             deliver(
