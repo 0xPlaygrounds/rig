@@ -463,7 +463,7 @@ async fn assert_rejected_tool_call(
     let err = builder
         .build()
         .prompt("use tool")
-        .add_hook(PanicOnUnknownToolHook::blocking())
+        .add_hook(PanicOnUnknownToolHook)
         .max_turns(3)
         .await
         .expect_err("invalid tool call should fail");

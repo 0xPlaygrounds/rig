@@ -1,4 +1,4 @@
-use crate::agent::{DispatchAction, HookAction, InvalidToolCallAction, InvalidToolCallContext};
+use crate::agent::{DispatchAction, HookAction, InvalidToolCallAction};
 
 use super::*;
 use crate::agent::AgentBuilder;
@@ -44,19 +44,13 @@ async fn resuming_before_or_after_done_streams_the_accepted_blocks_without_infer
         AssistantContent::reasoning("check"),
         AssistantContent::text(" two"),
     ];
-    run.record_streamed_completion_call(
+    run.model_response(crate::run::ModelTurn::new(
+        Default::default(),
+        choice.clone(),
         usage,
         Default::default(),
-        Some(FinishReason::Stop),
         serde_json::Value::Null,
-    )
-    .expect("record");
-    run.streamed_turn(crate::run::streamed::StreamedTurn {
-        head: Default::default(),
-        choice: choice.clone(),
-        policy: Default::default(),
-        cut_off: Vec::new(),
-    })
+    ))
     .expect("accept");
     let accepted = run.clone();
     assert!(matches!(run.next_step(), Ok(AgentRunStep::Done(_))));
@@ -1166,14 +1160,17 @@ async fn assert_mixed_invalid_turn_recovery(is_delta: bool, is_retry: bool) {
         run.add_hook(skip_default_api_hook())
     };
     let cap = drain_stream(run.stream()).await;
+    assert_eq!(cap.retried_turns, if is_retry { vec![1] } else { vec![] });
     if is_delta {
-        assert!(!cap.ended_parts.iter().any(|(_, c)| matches!(c, AssistantContent::ToolCall(tc) if tc.function.name == "default_api")));
+        // A skipped call is shown, as its answer is. A retried reply is not kept.
+        let shown = cap.ended_parts.iter().any(|(_, c)| matches!(c, AssistantContent::ToolCall(tc) if tc.function.name == "default_api"));
+        assert_eq!(shown, !is_retry);
         assert!(
             delta_log
                 .lock()
                 .expect("deltas")
                 .iter()
-                .all(|(_, n, _)| n == "add")
+                .all(|(_, n, _)| n == "add" || shown)
         );
     }
     if is_retry {
@@ -1397,169 +1394,6 @@ async fn invalid_completed_tool_call_skip_preserves_streaming_reasoning_history(
 }
 
 #[tokio::test]
-async fn repeated_id_read_ahead_keeps_the_invalid_end_in_place_for_diagnostics_and_retry() {
-    replay_repeated_id(false).await;
-}
-
-#[tokio::test]
-async fn a_second_rejection_still_reserves_ends_buffered_by_the_first() {
-    replay_repeated_id(true).await;
-}
-
-async fn replay_repeated_id(earlier_rejection: bool) {
-    use rig_core::completion::CompletionResponse;
-    use rig_core::effect::{EffectKind, HandlerDescriptor, model_key};
-    use rig_core::message::{Origin, ToolCall, ToolFunction, ToolName};
-    use rig_core::serve::{Dispatch, Reply, Serve};
-    use rig_core::streaming::{Part, Relayed};
-    use rig_core::test_utils::MockRelay;
-
-    fn call(name: &str) -> AssistantContent {
-        AssistantContent::ToolCall(ToolCall::from_wire(
-            "shared",
-            ToolFunction::new(
-                ToolName::new(name).expect("tool name"),
-                serde_json::json!({"x": 1, "y": 2}),
-            ),
-        ))
-    }
-
-    fn assert_prefix(message: &Message, name: &str) {
-        let Message::Assistant(turn) = message else {
-            panic!("expected the rejected turn, got {message:?}");
-        };
-        assert_eq!(
-            turn.content,
-            [AssistantContent::text("between"), call(name)]
-        );
-    }
-
-    #[derive(Clone)]
-    struct RetryTypo(Arc<AtomicU32>);
-
-    impl AgentHook for RetryTypo {
-        async fn on_invalid_tool_call(
-            &self,
-            _: &HookContext,
-            context: &InvalidToolCallContext,
-        ) -> Option<InvalidToolCallAction> {
-            let message = context.chat_history.last().expect("diagnostic turn");
-            if context.tool_name == "discard" {
-                assert_prefix(message, "discard");
-                self.0.fetch_add(1, Ordering::SeqCst);
-                return None;
-            }
-            assert_eq!(context.tool_name, "typo");
-            assert_prefix(message, "typo");
-            Some(InvalidToolCallAction::retry("retry typo"))
-        }
-    }
-
-    // Relay directly so all calls share an id and all ends and Done are ready.
-    struct Replay(MockRelay, bool);
-
-    impl Serve for Replay {
-        fn descriptor(&self) -> HandlerDescriptor {
-            self.0.descriptor()
-        }
-
-        async fn serve(&self, kind: EffectKind, dispatch: Dispatch) -> Reply {
-            let EffectKind::Completion {
-                request,
-                stream: true,
-            } = &kind
-            else {
-                panic!("expected streamed completion");
-            };
-            if request.chat_history.len() > 1 {
-                let history = &request.chat_history;
-                assert_eq!(history.len(), 3);
-                let assistant = history.get(1).expect("rollback turn");
-                assert_prefix(assistant, "typo");
-                let results = history.last().expect("feedback");
-                assert_retry_transcript_ids_pair(assistant, results);
-                let Message::User { content } = results.as_ref() else {
-                    panic!("expected retry feedback");
-                };
-                let [UserContent::ToolResult(result)] = content.as_slice() else {
-                    panic!("expected feedback only for typo, got {content:?}");
-                };
-                assert_eq!(result.name, "typo");
-                assert!(
-                    matches!(result.content.as_slice(), [ToolResultContent::Text(text)] if text.text == "retry typo")
-                );
-                return self.0.serve(kind, dispatch).await;
-            }
-
-            let add = call("add");
-            let text = AssistantContent::text("between");
-            let typo = call("typo");
-            let mut events = StreamEvent::whole(Part::new(0), &add);
-            let add_end = events.pop().expect("add end");
-            events.extend(StreamEvent::whole(Part::new(1), &text));
-            events.extend(StreamEvent::whole(Part::new(2), &typo));
-            let mut choice = vec![add, text, typo];
-            if self.1 {
-                // The first rejected end buffers both remaining ends and Done.
-                let typo_end = events.pop().expect("typo end");
-                let discard = call("discard");
-                events.extend(StreamEvent::whole(Part::new(3), &discard));
-                events.push(typo_end);
-                choice.push(discard);
-            }
-            events.push(add_end);
-            let origin = Origin::new("test.api", "mock", "relay");
-            let response = CompletionResponse::new(
-                choice,
-                Usage::default(),
-                origin.clone(),
-                serde_json::json!({}),
-            );
-            let items = std::iter::once(Relayed::Origin(origin))
-                .chain(
-                    events
-                        .into_iter()
-                        .map(|event| Relayed::Item(Item::Event(event))),
-                )
-                .chain(std::iter::once(Relayed::Done(Arc::new(response))));
-            Reply::Stream(Box::pin(futures::stream::iter(items.map(Ok))))
-        }
-    }
-
-    let handlers = crate::handlers::Handlers::default();
-    let retry = MockRelay::new(
-        "relay",
-        [[
-            MockStreamEvent::text("retried"),
-            MockStreamEvent::final_response(Usage::default()),
-        ]],
-    );
-    handlers
-        .register("model:relay", Replay(retry, earlier_rejection))
-        .expect("register");
-    let add_calls = Arc::new(AtomicU32::new(0));
-    let agent = AgentBuilder::over_handlers(handlers, "relay", model_key("relay"))
-        .tool(Counted(MockAddTool, add_calls.clone()))
-        .build();
-    let discards = Arc::new(AtomicU32::new(0));
-    let mut run = agent
-        .prompt("go")
-        .add_hook(RetryTypo(discards.clone()))
-        .max_invalid_tool_call_retries(1)
-        .max_turns(3);
-    if earlier_rejection {
-        run = run.unhandled_invalid_tool_call(crate::run::UnhandledInvalidToolCall::Ignore);
-    }
-    let response = drive_to_final_response(run.stream()).await;
-    assert_eq!(
-        discards.load(Ordering::SeqCst),
-        u32::from(earlier_rejection)
-    );
-    assert_eq!(response.output(), "retried");
-    assert_eq!(add_calls.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
 async fn invalid_tool_call_delta_retry_uses_structured_tool_feedback() {
     assert_mixed_invalid_turn_recovery(true, true).await;
 }
@@ -1688,12 +1522,14 @@ async fn disallowed_specific_tool_call_fails_before_streaming_second_request() {
     let cap = drain_stream(
         agent
             .prompt("use the allowed tool")
-            .add_hook(PanicOnUnknownToolHook::streaming())
+            .add_hook(PanicOnUnknownToolHook)
             .max_turns(3)
             .stream(),
     )
     .await;
     assert!(cap.tool_calls.is_empty());
+    let billed: Vec<_> = cap.completion_calls.iter().map(|call| call.usage).collect();
+    assert_eq!(billed, [Usage::new().total_tokens(4)]);
     let error = cap.expect_err();
     match error {
         PromptError::UnknownToolCall {
@@ -2575,7 +2411,7 @@ async fn unknown_tool_call_name_delta_fails_before_streaming_delta_hook_or_emit(
     let (arguments, error) = forwarded_arguments(
         agent
             .prompt("stream a bad tool call")
-            .add_hook(PanicOnUnknownToolHook::streaming())
+            .add_hook(PanicOnUnknownToolHook)
             .max_turns(3)
             .stream(),
     )
@@ -2618,7 +2454,7 @@ async fn tool_call_args_delta_before_unknown_name_fails_before_hook_or_emit() {
     let (arguments, error) = forwarded_arguments(
         agent
             .prompt("stream a bad tool call")
-            .add_hook(PanicOnUnknownToolHook::streaming())
+            .add_hook(PanicOnUnknownToolHook)
             .max_turns(3)
             .stream(),
     )

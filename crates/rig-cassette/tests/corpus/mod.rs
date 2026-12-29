@@ -16,7 +16,6 @@
 pub mod fixtures;
 
 use rig_cassette::agent::AgentReplayExt;
-use std::ops::ControlFlow;
 use std::time::Duration;
 
 use futures::StreamExt;
@@ -28,8 +27,7 @@ use rig_agent::{
     completion::PromptError,
     run::{
         AgentRun, AgentRunStep, InvalidToolCallAction, ModelTurn, ModelTurnOutcome,
-        PendingToolCall, PromptResponse, RunSpec, StreamedResolution, StreamedTurnAssembler,
-        ToolAnswer, prepare_request,
+        PendingToolCall, PromptResponse, RunSpec, StreamGate, ToolAnswer, prepare_request,
     },
     tool::{RegisteredTool, server::ToolServer},
 };
@@ -2044,11 +2042,9 @@ async fn hand_drive(program: &Program, resume: Resume) {
                 }
                 let turn = if program.streamed {
                     let mut stream = model.stream(request);
-                    let mut assembler = StreamedTurnAssembler::new(prepared.policy.clone());
+                    let mut gate = StreamGate::new(prepared.policy.clone());
                     let mut provider_failed = false;
                     let mut delta_stop: Option<&'static str> = None;
-                    let mut turn_abandoned = false;
-                    let mut unknown_tool_call = false;
                     while let Some(item) = within(stream.next()).await {
                         let item = match item.map_err(|error| ErrorReport::from(&error)) {
                             Ok(item) => item,
@@ -2074,46 +2070,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
                                 panic!("the replayer re-emitted the recorded stream: {report:?}")
                             }
                         };
-                        let items = match assembler.ingest(item).expect("a well-formed stream") {
-                            ControlFlow::Continue(items) => items,
-                            ControlFlow::Break(invalid) => {
-                                let partial = assembler.partial_turn(&stream.partial());
-                                let action = if program.hooks.contains(&Hook::RetryUnknownTool) {
-                                    Some(retry_feedback(&invalid.tool_call.function.name))
-                                } else if program.hooks.contains(&Hook::RepairToAdd) {
-                                    Some(InvalidToolCallAction::repair("add"))
-                                } else if program.hooks.contains(&Hook::SkipUnknown) {
-                                    Some(InvalidToolCallAction::skip(SKIP_REASON))
-                                } else {
-                                    None
-                                };
-                                match run.resolve_streamed_invalid_tool_call(
-                                    &mut assembler,
-                                    &partial,
-                                    action,
-                                ) {
-                                    Ok(StreamedResolution::Repaired { items, .. }) => items,
-                                    Ok(StreamedResolution::Ignored) => continue,
-                                    Ok(StreamedResolution::TurnAbandoned) => {
-                                        turn_abandoned = true;
-                                        break;
-                                    }
-                                    Err(error) => {
-                                        assert!(
-                                            program.ending == Ending::UnknownToolCall
-                                                && matches!(
-                                                    error,
-                                                    PromptError::UnknownToolCall { .. }
-                                                ),
-                                            "{error:?}"
-                                        );
-                                        unknown_tool_call = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        };
-                        for (item, _) in items {
+                        for (item, _) in gate.ingest(item) {
                             delta_stop = match item {
                                 Item::Event(StreamEvent::Text { .. })
                                     if program.hooks.contains(&Hook::StopOnTextDelta) =>
@@ -2148,17 +2105,6 @@ async fn hand_drive(program: &Program, resume: Resume) {
                             break;
                         }
                     }
-                    if unknown_tool_call {
-                        drop(stream);
-                        break None;
-                    }
-                    if turn_abandoned {
-                        // As the engine: the abandoned turn's stream is drained
-                        // for its usage, then the next model call is asked for.
-                        while within(stream.next()).await.is_some() {}
-                        drop(stream);
-                        continue;
-                    }
                     if let Some(reason) = delta_stop {
                         // As the engine: the model's stream is dropped at
                         // the delta, so the dispatch is recorded as a cancel.
@@ -2192,11 +2138,7 @@ async fn hand_drive(program: &Program, resume: Resume) {
                     let response = within(stream.finish())
                         .await
                         .expect("a stream that reached its end carries its response");
-                    let streamed = assembler.finish(&response);
-                    ModelTurn {
-                        choice: streamed.choice,
-                        ..ModelTurn::from_response(response, streamed.policy)
-                    }
+                    ModelTurn::from_response(response, prepared.policy.clone())
                 } else {
                     let response = match (within(model.call(request)).await, program.ending) {
                         (Ok(response), _) => response,

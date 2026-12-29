@@ -84,8 +84,6 @@ pub struct InvalidToolCallContext {
     pub tool_choice: Option<ToolChoice>,
     /// Diagnostic history including the rejected output.
     pub chat_history: Vec<Message>,
-    /// Whether the call came from the streaming path.
-    pub is_streaming: bool,
     /// Why the call cannot be dispatched as written.
     pub reason: InvalidToolCallReason,
 }
@@ -285,7 +283,6 @@ impl TurnPolicy {
         call: &ToolCall,
         args: Option<String>,
         chat_history: Vec<Message>,
-        is_streaming: bool,
         reason: InvalidToolCallReason,
     ) -> InvalidToolCallContext {
         InvalidToolCallContext {
@@ -296,7 +293,6 @@ impl TurnPolicy {
             allowed_tools: self.allowed().iter().cloned().collect(),
             tool_choice: self.tool_choice.clone(),
             chat_history,
-            is_streaming,
             reason,
         }
     }

@@ -600,7 +600,6 @@ fn invalid_tool_call_fail_returns_unknown_tool_call() {
     );
     assert_eq!(context.tool_name, "unknown");
     assert_eq!(context.available_tools, vec!["add".to_string()]);
-    assert!(!context.is_streaming);
     // Diagnostic history includes the rejected assistant turn.
     assert_eq!(context.chat_history.len(), 2);
 
@@ -668,26 +667,6 @@ fn out_of_protocol_calls_are_rejected_without_corrupting_state() {
     assert_eq!(expect_call_model(&mut run), issued);
     respond(&mut run, text_turn("hi"));
     assert_eq!(expect_done(&mut run).output(), "hi");
-}
-
-#[test]
-fn model_response_rejected_after_streamed_completion_call_record() {
-    let mut run = AgentRun::new("hello");
-    expect_call_model(&mut run);
-    run.record_streamed_completion_call(
-        Usage::default(),
-        ResponseIdentity::default(),
-        None,
-        hand_raw(),
-    )
-    .expect("record should succeed");
-
-    let err = run
-        .model_response(text_turn("hi"))
-        .expect_err("mixed streamed/non-streamed ingestion must be rejected");
-    assert!(matches!(err, PromptError::Cancelled { .. }));
-    // No duplicate completion call was appended.
-    assert_eq!(run.completion_calls().len(), 1);
 }
 
 #[test]
@@ -1388,12 +1367,11 @@ fn a_malformed_call_has_a_context_naming_its_tools() {
     let [PendingToolCall::Malformed(call)] = calls.as_slice() else {
         panic!("one malformed call: {calls:?}");
     };
-    let context = run.malformed_context(call, true);
+    let context = run.malformed_context(call);
     assert_eq!(context.tool_name, "add");
     assert_eq!(context.args.as_deref(), Some("{\"x\":"));
     assert_eq!(context.available_tools, ["add"]);
     assert_eq!(context.allowed_tools, ["add"]);
-    assert!(context.is_streaming);
     assert!(matches!(
         context.reason,
         InvalidToolCallReason::MalformedArguments { .. }
@@ -1407,7 +1385,7 @@ fn a_malformed_call_context_history_ends_at_the_turn_carrying_the_call() {
     let Some(PendingToolCall::Malformed(call)) = expect_call_tools(&mut run).pop() else {
         panic!("the call is malformed");
     };
-    let context = run.malformed_context(&call, false);
+    let context = run.malformed_context(&call);
     let Some(Message::Assistant(AssistantMessage { content, .. })) = context.chat_history.last()
     else {
         panic!(
@@ -1798,36 +1776,6 @@ fn run_persisted_mid_model_call_resumes_by_reissuing_the_call() {
 }
 
 #[test]
-fn run_persisted_mid_stream_resumes_by_reissuing_the_call() {
-    // Streamed variant: the driver recorded the stream's terminal usage, then
-    // the process died before the assembled turn was fed. The provider
-    // connection is gone, so the only way forward is to re-issue the call.
-    let mut run = AgentRun::new("hi").max_turns(2);
-    let (prompt, _, turn) = expect_call_model(&mut run);
-    run.record_streamed_completion_call(
-        usage(10, 5),
-        ResponseIdentity::default(),
-        None,
-        hand_raw(),
-    )
-    .expect("record should succeed");
-
-    let mut restored = round_trip(&run);
-
-    let step = restored.next_step();
-    let Ok(AgentRunStep::CallModel {
-        prompt: resumed_prompt,
-        turn: resumed_turn,
-        ..
-    }) = step
-    else {
-        panic!("a run persisted mid stream must re-issue CallModel on resume, got {step:?}");
-    };
-    assert_eq!(resumed_prompt, prompt);
-    assert_eq!(resumed_turn, turn);
-}
-
-#[test]
 fn cancel_mid_tool_batch_yields_canonical_history() {
     // A sans-IO host (Ctrl-C or /reload while tools run) cancels via
     // cancel_error. PromptError::Cancelled documents its history as
@@ -1947,29 +1895,6 @@ fn reissuing_a_pending_model_call_consumes_no_turn() {
     assert_eq!(run.turn(), 1);
     respond(&mut run, text_turn("hello"));
     assert_eq!(expect_done(&mut run).output(), "hello");
-}
-
-#[test]
-fn a_reissued_stream_may_record_its_own_completion_call() {
-    let mut run = AgentRun::new("hi").max_turns(1);
-    expect_call_model(&mut run);
-    let record = |run: &mut AgentRun| {
-        run.record_streamed_completion_call(
-            usage(10, 5),
-            ResponseIdentity::default(),
-            None,
-            hand_raw(),
-        )
-    };
-    record(&mut run).expect("the first attempt records");
-    record(&mut run).expect_err("one attempt records once");
-    expect_call_model(&mut run);
-    record(&mut run).expect("the re-issued attempt records");
-    // The abandoned attempt stays billed.
-    assert_eq!(run.completion_calls().len(), 2);
-    let mut billed = usage(10, 5);
-    billed += usage(10, 5);
-    assert_eq!(run.usage(), billed);
 }
 
 #[test]
@@ -2501,66 +2426,6 @@ fn last_result_texts(history: &[Message]) -> Vec<String> {
             _ => None,
         })
         .unwrap_or_default()
-}
-
-#[test]
-fn recording_before_or_after_stream_rollback_matches_a_buffered_retry() {
-    let mut pending = AgentRun::new("go")
-        .max_turns(2)
-        .max_invalid_tool_call_retries(1);
-    expect_call_model(&mut pending);
-    let mut turn = tool_call_turn("c1", "ghost");
-    let billed = usage(5, 3);
-    turn.usage = billed;
-    let Some(AssistantContent::ToolCall(call)) = turn.choice.first() else {
-        panic!("expected a tool call");
-    };
-    use rig_core::streaming::{Item, Part, StreamEvent};
-    let mut assembler = StreamedTurnAssembler::new(turn.policy.clone());
-    let _ = assembler
-        .ingest(Item::Event(StreamEvent::End {
-            part: Part::new(0),
-            content: AssistantContent::ToolCall(call.clone()),
-        }))
-        .expect("invalid end");
-    let partial = PartialStreamedTurn {
-        head: turn.head.clone(),
-        content: turn.choice.clone(),
-        pending_tool_calls: Vec::new(),
-    };
-    let record = |run: &mut AgentRun| {
-        run.record_streamed_completion_call(billed, Default::default(), None, hand_raw())
-    };
-    let retry = || InvalidToolCallAction::retry("fix");
-    let mut buffered = pending.clone();
-    assert!(matches!(
-        buffered.model_response(turn),
-        Ok(ModelTurnOutcome::NeedsResolution(_))
-    ));
-    assert!(matches!(
-        buffered.resolve_invalid_tool_call(retry()),
-        Ok(ModelTurnOutcome::TurnRetried)
-    ));
-    let next = expect_call_model(&mut buffered);
-
-    for recorded in [false, true] {
-        let mut run = pending.clone();
-        if recorded {
-            assert!(record(&mut run).is_ok());
-        }
-        assert!(matches!(
-            run.resolve_streamed_invalid_tool_call(&mut assembler.clone(), &partial, Some(retry())),
-            Ok(StreamedResolution::TurnAbandoned)
-        ));
-        let mut run = persist_and_resume(run);
-        if !recorded {
-            assert!(record(&mut run).is_ok());
-        }
-        assert!(record(&mut run).is_err());
-        assert_eq!(run.usage(), buffered.usage());
-        assert_eq!(run.completion_calls(), buffered.completion_calls());
-        assert_eq!(expect_call_model(&mut run), next);
-    }
 }
 
 /// A retry's feedback answers the invalid call by position, so a valid peer

@@ -6,7 +6,6 @@
 use super::super::hook::{DispatchAction, DispatchEvent, OutcomeEvent};
 use super::*;
 use crate::handlers::Beside;
-use crate::run::response::CompletionCall;
 use crate::tool::ToolContext;
 use rig_core::{completion::CompletionRequest, operation::Completion, streaming::Streamed};
 use rig_core::{completion::CompletionResponse, effect::EffectId, message::CallId};
@@ -155,12 +154,11 @@ impl CompletionScope {
         Ok((attempt, reply))
     }
 
-    /// Close the dispatch once, even on a rejected or abandoned turn.
+    /// Close the dispatch once, even on a rejected turn.
     pub(super) async fn fire(
         &mut self,
         runner: &AgentBuilder<RunTools>,
         ctx: &HookContext,
-        run: &AgentRun,
         error: Option<&PromptError>,
     ) -> OutcomeAction {
         let Some(scope) = self.pending.take() else {
@@ -174,11 +172,6 @@ impl CompletionScope {
         let outcome = match self.response.take() {
             Some(mut folded) => {
                 let reason = folded.finish_reason();
-                if ctx.is_streaming()
-                    && let Some(call) = run.completion_calls().last()
-                {
-                    folded.raw = call.raw.clone();
-                }
                 folded.aborted = None;
                 Ok(Answered::Completion(
                     folded.with_optional_finish_reason(reason).into(),
@@ -191,23 +184,6 @@ impl CompletionScope {
 
     pub(super) fn retain(&mut self, response: CompletionResponse) -> &CompletionResponse {
         self.response.insert(response)
-    }
-
-    /// Drain `stream` and record its response and usage. The turn can amend
-    /// the choice hooks see. Keep the provider document on its receipt.
-    pub(super) async fn finish_stream(
-        &mut self,
-        stream: Streamed<Completion>,
-        run: &mut AgentRun,
-        span: &tracing::Span,
-    ) -> Result<(&mut CompletionResponse, CompletionCall), PromptError> {
-        let mut response = stream.finish().await?;
-        span.record_token_usage(&response.usage);
-        let raw = std::mem::take(&mut response.raw);
-        let (usage, identity) = (response.usage, response.identity());
-        let call =
-            run.record_streamed_completion_call(usage, identity, response.finish_reason(), raw)?;
-        Ok((self.response.insert(response), call))
     }
 }
 
