@@ -24,6 +24,9 @@ jobs:
       - run: |
           git log --oneline -1
           for threads in 1 16; do
-            cargo nextest run --locked --no-fail-fast --retries 0 -p rig-plugins --lib --stress-count 100 -j $threads an_ended_wait_leaves 2>&1 | tee log || true
-            echo "RESULT threads=$threads pass=$(grep -c ' PASS ' log) fail=$(grep -c ' FAIL ' log)"
+            cargo nextest run --locked --no-fail-fast --retries 0 -p rig-plugins --features watch --lib --stress-count 100 -j $threads an_ended_wait_leaves 2>&1 | tee log || true
+            sed -i -E 's/\x1b\[[0-9;]*m//g' log
+            pass=$(grep -cE '^ +PASS \[' log || true); fail=$(grep -cE '^ +FAIL \[.*[0-9]+/[0-9]+' log || true)
+            echo "RESULT threads=$threads pass=$pass fail=$fail"; grep -E 'left:|right:|Summary' log | sort | uniq -c
+            [ $((pass + fail)) -ge 100 ]
           done
