@@ -9,7 +9,7 @@ use crate::fork::{AgentForked, ForkAgent};
 use crate::inbox::Attachment;
 use crate::session_log::Retire;
 use crate::spawn::spawn_root;
-use crate::stage::IncomingMessages;
+use crate::stage::{Admitted, IncomingMessages};
 use crate::test_support::find_agent;
 
 /// What the gate does with a message whose text holds the given one; it
@@ -643,4 +643,106 @@ fn a_message_held_for_a_retired_agent_does_not_come_back() {
     settle(&mut app);
     drop(app);
     assert_quiet(&store, "gone");
+}
+
+/// N: a plugin that keeps what a restart hands back does not let through a
+/// message no gate had judged, held once more or not: it goes back all the
+/// same.
+#[test]
+fn a_held_draft_goes_back_also_when_a_plugin_keeps_it() {
+    for held in [false, true] {
+        let store = MemoryStore::default();
+        let mut app = start(&store, &answers(0), &[Rule::Hold("draft-N")]);
+        let agent = need!(first_agent(&mut app));
+        let steer = DeliveryMode::Steer;
+        send(&mut app, agent, ("draft-N", steer), Author::user());
+        settle(&mut app);
+        drop(app);
+
+        let model = answers(1);
+        let mut app = start_with(&store, &model, &[], |app| {
+            app.add_systems(AgentPass, keep_unsent.in_set(Stage::Gate));
+            if held {
+                let hold = |back: Query<Entity, Added<Unsent>>, mut commands: Commands| {
+                    for message in &back {
+                        commands.spawn(HoldOf(message));
+                    }
+                };
+                app.add_systems(AgentPass, hold.in_set(Stage::Gate));
+            }
+        });
+        let agent = need!(first_agent(&mut app));
+        settle(&mut app);
+        let back = |held: bool| {
+            if held {
+                vec![]
+            } else {
+                vec!["draft-N".to_owned()]
+            }
+        };
+        assert_eq!(recalled(&app), back(held));
+        send(&mut app, agent, ("next-N", steer), Author::user());
+        answered(&mut app, &model, 1);
+        if held {
+            release(&mut app);
+        }
+        settle(&mut app);
+        assert_eq!(recalled(&app), back(false), "held: {held}");
+        assert_eq!(entries(&app, agent, "draft-N"), 0, "held: {held}");
+        assert!(!sent(&model, 0).contains("draft-N"), "held: {held}");
+        assert_eq!(model.request_count(), 1);
+        drop(app);
+        assert_quiet(&store, "draft-N");
+    }
+}
+
+/// O: a message a restart hands back and a plugin replaces is neither sent
+/// nor handed back beside the one in its place.
+#[test]
+fn a_replaced_message_a_restart_hands_back_is_gone() {
+    for (busy, accepted) in [(false, false), (false, true), (true, false), (true, true)] {
+        let store = MemoryStore::default();
+        let hold = [Rule::Hold("old-O")];
+        let rules = if accepted { &[] } else { &hold[..] };
+        let mut app = start(&store, &answers(0), rules);
+        let agent = need!(first_agent(&mut app));
+        stall(&mut app, agent, "begin-O");
+        let queue = DeliveryMode::Queue;
+        let old = send(&mut app, agent, ("old-O", queue), Author::user());
+        settle(&mut app);
+        assert_eq!(app.world().get::<Started>(old).is_some(), accepted);
+        if busy {
+            drop(app);
+        } else {
+            quit(app);
+        }
+
+        let model = answers(4);
+        let replace = |back: Query<(Entity, &Incoming, &ForAgent), Added<Admitted>>,
+                       mut commands: Commands| {
+            for (old, incoming, &ForAgent(agent)) in &back {
+                if incoming.text() == "old-O" {
+                    let new = Incoming::new("new-O", DeliveryMode::Queue);
+                    let new = commands.spawn((new, ForAgent(agent))).id();
+                    commands.entity(old).insert(SupersededBy(new));
+                }
+            }
+        };
+        let mut app = start_with(&store, &model, &[], |app| {
+            app.add_systems(AgentPass, replace.in_set(Stage::Gate));
+        });
+        let agent = need!(first_agent(&mut app));
+        let sent = |world: &World| {
+            let log = world
+                .get::<Conversation>(agent)
+                .map(|it| it.messages().to_vec());
+            serde_json::to_string(&log).is_ok_and(|log| log.contains("new-O"))
+        };
+        let case = format!("busy: {busy}, accepted: {accepted}");
+        assert!(run_until(&mut app, sent), "{case}");
+        settle(&mut app);
+        assert_eq!(entries(&app, agent, "old-O"), 0, "{case}");
+        assert_eq!(entries(&app, agent, "new-O"), 1, "{case}");
+        assert!(recalled(&app).is_empty(), "{case}: {:?}", recalled(&app));
+    }
 }
