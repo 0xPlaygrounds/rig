@@ -1141,6 +1141,7 @@ fn log_answered_results(
             let call = &slot.call;
             let outcome = call
                 .outcome
+                .map(|outcome| &**outcome)
                 .or_else(|| call.if_stopped.map(|stopped| &stopped.0))?;
             let reviewed = filter
                 .as_deref()

@@ -1351,7 +1351,7 @@ pub(crate) fn apply_decision(mut effect: EntityWorldMut) {
     if let Some(mut record) = effect.get_mut::<Effect>() {
         record.decided_by = Some(by);
     }
-    effect.insert(outcome);
+    effect.insert(Outcome::new(outcome));
 }
 
 /// Admits every effect spawned since the last pass.
