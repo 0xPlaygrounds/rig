@@ -1,45 +1,48 @@
 # WatchPlugin
 
-`rig_plugins::watch::WatchPlugin` wakes the rig agent when something it waits on
-happens. It is off by default. Turn it on with `rig plugin enable
-rig_plugins::watch::WatchPlugin`, in `/plugins`, or in `$RIG_HOME/settings.toml`:
+`rig_plugins::watch::WatchPlugin` lets the rig agent wait for anything a
+command can ask, such as a CI run, a deploy, a server, a job on another
+machine or a file, and wakes it when that happens. It is off by default. Turn
+it on with `rig plugin enable rig_plugins::watch::WatchPlugin`, in `/plugins`,
+or in `$RIG_HOME/settings.toml`:
 
 ```toml
 [plugins]
 enable = ["rig_plugins::watch::WatchPlugin"]
 ```
 
-An agent that directs other processes (workers in terminal panes, reviewers,
-a build) ends its turn and then hears nothing until the user types. With the
-`watch` tool it says what it waits on, each a fact of a file:
+The agent calls the `watch` tool and ends its turn:
 
-| kind | holds when |
+```json
+{ "add": [{ "label": "web", "check": "deployctl status web",
+            "until": ["live"], "while": ["building", "deploying"] }] }
+```
+
+The command runs again and again, 5 to 45 seconds after its last answer: a
+tenth of the time waited so far. It may take 30 seconds. The first line it
+prints is read:
+
+| first line | what happens |
 |---|---|
-| `exists` | the file or folder is there |
-| `gone` | it is not |
-| `has` | the file's first 4 KiB hold a text |
-| `lacks` | they do not; a file that is not there lacks every text |
+| in `until` | The wait is over. The agent gets all the output. |
+| in `while` | The wait goes on. |
+| in neither, twice in a row | The agent gets the output, once for each such line. The wait goes on. |
+| in neither, and no `while` was given | The wait goes on, such as while a queue drains. An end that is not listed is missed. |
 
-Every five seconds the plugin looks. A watch whose fact holds fires once: the
-agent gets a message that names it, which starts a turn if the agent is idle.
-An agent in a turn is looked at when the turn is over, so no wake waits
-behind its work. While nothing fires, a message comes every `every_minutes`
-(10 unless the call says otherwise), so that a worker that hangs is noticed.
-A wake starts with the local time it was sent at:
+A command that exits nonzero, takes too long or prints nothing is no answer.
+The agent is told once that has lasted five minutes, and the command is still
+tried. A command that hides its errors (`2>/dev/null || true`) hides them here
+too.
 
-```
-[watch] 2026-11-23 17:19:14 -08:00
-Fired:
-  worker report: exists /work/reports/07.md
-Still watched:
-  worker idle: has /run/panes/worker/title "idle"
-```
+- Each check is a call of the agent's own `shell` tool. Redaction, guards and
+  the agent's directory apply, and an approval is asked for each one.
+- Each wait has a row above the input: how long it has lasted, and what was
+  last heard and when.
+- Checks run while the agent is in a turn. What they say waits for its end.
+- Waits are saved with the session and go on after a restart. A fork starts
+  with none.
+- `end` ends waits by label, and `/watch off` ends all. A stop of the agent
+  (Esc) ends them too. `/watch` lists them.
 
-The agent is woken until it calls the tool with `done: true`. `/watch` lists
-what is watched and `/watch off` ends it. An arming also ends by itself after
-60 wakes. What is watched is saved with the session, so it goes on after
-`/reload`, a restart and `/resume`.
-
-A wake is a turn, and costs what a turn costs. The plugin reads no file
-beyond its first 4 KiB and runs no command: what has no file, such as a CI
-run, is left to the wake that comes when nothing fired.
+A wake is a turn, and costs what a turn costs. A check that brings no news
+costs none.

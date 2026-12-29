@@ -15,38 +15,59 @@ use crate::test_support::need;
 
 const LOOP: &str = "until [ \"$(gh run view 7)\" = completed ]; do sleep 45; done";
 
-fn row(ran: Option<u64>, printed: Option<(u64, &str)>) -> Row {
+/// The row of a call that started `ran` seconds before `now` and was last
+/// heard of as `heard`.
+fn row(ran: Option<u64>, heard: Heard, now: SystemTime) -> Row {
     Row {
-        tool: "shell".to_owned(),
+        name: "shell".to_owned(),
         command: LOOP.to_owned(),
         ran,
-        printed: printed.map(|(ago, line)| (ago, line.to_owned())),
+        heard: said(&heard, now),
     }
 }
 
+/// A moment, and the one `ago` seconds before it.
+fn moments(ago: u64) -> (SystemTime, SystemTime) {
+    let now = SystemTime::now();
+    let then = now.checked_sub(Duration::from_secs(ago));
+    (now, then.unwrap_or(SystemTime::UNIX_EPOCH))
+}
+
 #[test]
-fn a_row_tells_a_silent_call_from_one_that_prints() {
-    let silent = row(Some(3300), None).text(120);
+fn a_row_tells_silence_output_and_failure_apart() {
+    let (now, then) = moments(12);
+    let silent = row(Some(3300), Heard::Nothing, now).text(120);
     assert_eq!(silent, format!(" shell 55m00s · no output yet · {LOOP}"));
-    let failing = row(Some(19_080), Some((12, "SyntaxError: bad"))).text(120);
+    let error = Heard::Said(then, "SyntaxError: bad".to_owned());
+    let error = row(Some(19_080), error, now).text(120);
     assert_eq!(
-        failing,
+        error,
         format!(" shell 5h18m · 12s ago: SyntaxError: bad · {LOOP}")
     );
-    let queued = row(None, None).text(120);
+    let failing = Row {
+        command: String::new(),
+        ..row(Some(60), Heard::Failing(then, "HTTP 401".to_owned()), now)
+    };
+    assert_eq!(
+        failing.text(120),
+        " shell 1m00s · failing for 12s: HTTP 401"
+    );
+    let queued = row(None, Heard::Nothing, now).text(120);
     assert_eq!(queued, format!(" shell not started · {LOOP}"));
 }
 
 #[test]
-fn a_narrow_row_keeps_the_clock_and_what_was_printed() {
+fn a_narrow_row_keeps_the_clock_and_what_was_heard() {
+    let (now, then) = moments(20);
     let line = "in_progress 9/11 jobs, 0 failed, and a tail far too long for the row";
+    let row = row(Some(2040), Heard::Said(then, line.to_owned()), now);
     for width in 0..=80 {
-        let text = row(Some(2040), Some((20, line))).text(width);
+        let text = row.text(width);
         assert!(text.width() <= width, "{width}: {text}");
     }
-    let text = row(Some(2040), Some((20, line))).text(60);
+    let text = row.text(60);
     assert!(
-        text.starts_with(" shell 34m00s · 20s ago: in_progress 9/11"),
+        text.starts_with(" shell 34m00s · 20s ago: in_progress"),
         "{text}"
     );
     assert!(text.contains(" · until"), "{text}");
@@ -179,4 +200,22 @@ fn another_agents_background_calls_are_not_shown() {
     let other = spawn_root(app.world_mut(), ()).id();
     app.world_mut().resource_mut::<ShownAgent>().0 = Some(other);
     assert_eq!(drawn(&mut app, "no output yet"), Vec::<String>::new());
+}
+
+#[test]
+fn what_an_agent_waits_on_has_a_row_too() {
+    let (mut app, _wakes, _) = need!(waiting(1));
+    let agent = need!(app.world().resource::<ShownAgent>().0);
+    let (_, then) = moments(400);
+    let waited = Waited {
+        label: "CI".to_owned(),
+        since: then,
+        heard: Heard::Said(SystemTime::now(), "in_progress\n9/11 jobs".to_owned()),
+    };
+    app.world_mut().spawn((waited, ForAgent(agent)));
+    let rows = drawn(&mut app, "ago: in_progress 9/11 jobs");
+    assert!(
+        rows.len() == 1 && rows.iter().all(|row| row.contains(" CI 6m")),
+        "{rows:?}"
+    );
 }

@@ -244,8 +244,8 @@ The status line says what the agent is doing. Once a step has lasted 5
 seconds it also says for how long, such as `thinking… 1m12s` or
 `running tools… 4m03s`.
 
-That clock covers all the tools that run. A call left in the background also
-has a row of its own above the input, such as
+That clock covers all the tools that run. Each call left in the background
+and each wait of the `watch` tool have rows of their own above the input, such as
 `shell 34m02s · 20s ago: in_progress 9/11 jobs · gh run view…`:
 
 - An error that comes again and again shows there. A call that prints

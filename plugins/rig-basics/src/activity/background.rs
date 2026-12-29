@@ -1,8 +1,8 @@
-//! The rows above the input for the shown agent's background calls: tool
-//! calls answered with a receipt that still run ([`Detached`]). Each row has
-//! the call's own clock, what it last printed and how long ago, and its
-//! command, so a wait, a call that prints an error again and again and a
-//! silent one look different. With no such call there are no rows.
+//! The rows above the input for what the shown agent has going outside its
+//! turn: tool calls answered with a receipt that still run ([`Detached`]),
+//! and what a plugin waits on for it ([`Waited`]). Each row has its own
+//! clock and what was last heard of it and when, so a wait, an error that
+//! comes again and again and a silent call look different.
 
 use std::time::SystemTime;
 
@@ -17,8 +17,8 @@ use unicode_width::UnicodeWidthStr;
 
 use super::lasted;
 
-/// The most calls that get a row; one more row counts the others.
-const MAX_CALLS: usize = 4;
+/// The most rows; one more counts the others.
+const MAX_ROWS: usize = 4;
 /// How often the clocks move.
 const TICK: Duration = Duration::from_secs(1);
 /// The fewest columns a command is worth showing in.
@@ -41,55 +41,66 @@ pub(super) fn show(app: &mut App) {
 #[derive(Component)]
 struct Printed(SystemTime);
 
-/// The panel's rows, longest running first.
+/// The panel's rows, the oldest first.
 #[derive(Component, Clone, Debug, PartialEq, Eq)]
 struct Rows(Vec<Row>);
 
 impl Rows {
     /// The height the rows take, the one that counts the others included.
     fn height(&self) -> u16 {
-        let rows = self.0.len().min(MAX_CALLS + 1);
+        let rows = self.0.len().min(MAX_ROWS + 1);
         u16::try_from(rows).unwrap_or(u16::MAX)
     }
 }
 
-/// One background call.
+/// One background call or wait. The times are whole seconds ago.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Row {
-    /// Its tool.
-    tool: String,
-    /// The shell command, or another tool's arguments, on one line.
+    /// The tool, or what the wait is called.
+    name: String,
+    /// The shell command, or another tool's arguments, on one line; empty
+    /// for a wait.
     command: String,
-    /// The seconds since it started; `None` before it has.
+    /// When it started; `None` before it has.
     ran: Option<u64>,
-    /// The seconds since it last printed, and its last line.
-    printed: Option<(u64, String)>,
+    /// What was last heard, in words that follow the clock.
+    heard: String,
+}
+
+/// `heard` at `now`, on one line.
+fn said(heard: &Heard, now: SystemTime) -> String {
+    match heard {
+        Heard::Nothing => "no output yet".to_owned(),
+        Heard::Said(at, line) => format!("{} ago: {}", lasted(seconds(*at, now)), one_line(line)),
+        Heard::Failing(since, why) => {
+            let lasts = lasted(seconds(*since, now));
+            format!("failing for {lasts}: {}", one_line(why))
+        }
+    }
 }
 
 impl Row {
     /// The row in `width` columns. The command is cut first, then what was
-    /// printed.
+    /// heard.
     fn text(&self, width: usize) -> String {
+        const GAP: &str = " · ";
         let clock = self.ran.map_or("not started".to_owned(), lasted);
-        let head = format!(" {} {clock} · ", self.tool);
-        let room = width.saturating_sub(head.width());
-        let printed = match &self.printed {
-            _ if self.ran.is_none() => String::new(),
-            None => "no output yet · ".to_owned(),
-            Some((ago, line)) => {
-                let ago = format!("{} ago: ", lasted(*ago));
-                let command = self.command.width().min(room / 3) + " · ".width();
-                let line = shorten(line, room.saturating_sub(ago.width() + command));
-                format!("{ago}{line} · ")
+        let mut row = format!(" {} {clock}", self.name);
+        let mut add = |part: &str, spare: usize| {
+            let room = width.saturating_sub(row.width() + GAP.width() + spare);
+            if !part.is_empty() && room >= MIN_COMMAND {
+                row = format!("{row}{GAP}{}", shorten(part, room));
             }
         };
-        let left = room.saturating_sub(printed.width());
-        let command = match left < MIN_COMMAND {
-            true => String::new(),
-            false => shorten(&self.command, left),
-        };
-        let row = format!("{head}{printed}{command}");
-        shorten(row.trim_end_matches(" · "), width)
+        if self.ran.is_some() {
+            let spare = match self.command.width() {
+                0 => 0,
+                command => command.min(width / 4) + GAP.width(),
+            };
+            add(&self.heard, spare);
+        }
+        add(&self.command, 0);
+        shorten(&row, width)
     }
 }
 
@@ -133,8 +144,7 @@ fn update_rows(
         (
             &ToolRequest,
             Option<&Started>,
-            Option<&ToolProgress>,
-            Option<&Printed>,
+            Option<(&ToolProgress, &Printed)>,
         ),
         (
             With<Detached>,
@@ -143,36 +153,47 @@ fn update_rows(
             Without<SupersededBy>,
         ),
     >,
+    waits: Query<&Waited>,
     mut panels: Query<(Entity, &mut Rows, &mut TuiPanel)>,
     mut redraw: MessageWriter<RequestRedraw>,
     mut commands: Commands,
 ) {
     let now = SystemTime::now();
     let work = shown.0.and_then(|agent| work.get(agent).ok());
-    let mut open: Vec<_> = calls
-        .iter_many(work.into_iter().flat_map(AgentWork::iter))
+    let work = || work.into_iter().flat_map(AgentWork::iter);
+    let calls = calls
+        .iter_many(work())
         .flatten()
-        .collect();
-    open.sort_by_key(|(_, started, ..)| {
-        let at = started.map(|started| started.at);
-        (at.is_none(), at)
-    });
-    let rows = open
-        .into_iter()
-        .map(|(request, started, line, printed)| Row {
-            tool: request.call.function.name.as_str().to_owned(),
-            command: command(request),
-            ran: started.map(|started| seconds(started.at, now)),
-            printed: printed
-                .zip(line)
-                .map(|(printed, line)| (seconds(printed.0, now), one_line(&line.0))),
+        .map(|(request, started, output)| {
+            let heard = output.map_or(Heard::Nothing, |(line, printed)| {
+                Heard::Said(printed.0, line.0.clone())
+            });
+            let row = Row {
+                name: request.call.function.name.as_str().to_owned(),
+                command: command(request),
+                ran: started.map(|started| seconds(started.at, now)),
+                heard: said(&heard, now),
+            };
+            (started.map(|started| started.at), row)
         });
+    let waits = waits.iter_many(work()).flatten().map(|waited| {
+        let row = Row {
+            name: waited.label.clone(),
+            command: String::new(),
+            ran: Some(seconds(waited.since, now)),
+            heard: said(&waited.heard, now),
+        };
+        (Some(waited.since), row)
+    });
+    let mut rows: Vec<_> = calls.chain(waits).collect();
+    rows.sort_by_key(|(at, _)| (at.is_none(), *at));
+    let rows = rows.into_iter().map(|(_, row)| row);
     let rows = Rows(rows.collect());
     let placed = TuiPanel::new(Placement::Bottom(Constraint::Length(rows.height())));
     match panels.iter_mut().next() {
         None if rows.0.is_empty() => {}
         None => {
-            commands.spawn((Name::new("background calls"), rows, placed, KeepAwake(TICK)));
+            commands.spawn((Name::new("background work"), rows, placed, KeepAwake(TICK)));
         }
         Some((panel, ..)) if rows.0.is_empty() => commands.entity(panel).despawn(),
         Some((_, mut shown, mut panel)) => {
@@ -190,10 +211,10 @@ fn draw(mut panels: Query<(&Rows, &mut PanelCanvas)>, theme: Res<Theme>) {
         let width = usize::from(canvas.area().width);
         let mut lines: Vec<Line> = rows
             .iter()
-            .take(MAX_CALLS)
+            .take(MAX_ROWS)
             .map(|row| Line::from(row.text(width)))
             .collect();
-        if let Some(more) = rows.len().checked_sub(MAX_CALLS).filter(|more| *more > 0) {
+        if let Some(more) = rows.len().checked_sub(MAX_ROWS).filter(|more| *more > 0) {
             lines.push(Line::from(format!(" {more} more in the background")));
         }
         canvas.render(Paragraph::new(lines).style(Style::new().bg(theme.call_running)));

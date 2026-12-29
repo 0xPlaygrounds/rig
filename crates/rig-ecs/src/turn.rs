@@ -2329,9 +2329,9 @@ fn receipt(effect: EffectId, started: bool) -> Outcome {
     };
     Outcome::from(ToolResult::success(
         format!(
-            "Not finished yet. {status} Its result \
-             will arrive as a message when it is done, so do not repeat it or poll for it. \
-             Carry on with work that does not need it, or end your turn to wait."
+            "Not finished yet. {status} When it ends, a message brings its result; none comes if \
+             rig itself ends first. Do not repeat it or poll for it. Carry on with work that does \
+             not need it, or end your turn to wait."
         )
         .into(),
     ))
