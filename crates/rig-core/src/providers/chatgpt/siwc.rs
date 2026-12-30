@@ -1,8 +1,8 @@
-//! Official Sign in with ChatGPT inference using a caller-managed OAuth token.
+//! Use a ChatGPT plan for inference with a Sign in with ChatGPT OAuth token.
 //!
 //! Obtain and refresh the token through OpenAI's [open-source sign-in flow](https://developers.openai.com/siwc/token-sharing-open-source/sign-in),
 //! including ID-token verification and the `chatgpt.tokens.use.direct` grant.
-//! Requests use HTTP/SSE and group local function/custom tools in the `rig` namespace.
+//! Requests stream over HTTP. Rig groups local functions and custom tools in the `rig` namespace.
 //! Tool choice accepts `auto`, `none`, or `required`.
 //!
 //! ```no_run
@@ -15,11 +15,14 @@
 //! ```
 
 use crate::error::EncodeError;
+use crate::json_utils::Lenient;
+use crate::model::{ModelInfo, ModelList};
+use crate::providers::internal::object;
 use crate::providers::openai::responses_api::SystemInstructionsPlacement;
 use crate::providers::openai::wire::{
     Dialect, DialectHooks, Quirks, ResponsesContract, ResponsesQuirks, Route,
 };
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 /// The ChatGPT plan Responses endpoint. Reads `CHATGPT_SIWC_ACCESS_TOKEN`,
 /// authorized for `https://api.openai.com/v1`, with no endpoint environment override.
@@ -57,26 +60,26 @@ static HOOKS: DialectHooks = DialectHooks {
     model_listing: Some(catalogue),
 };
 
-fn catalogue(event: Value) -> crate::model::ModelList {
+fn catalogue(event: Value) -> ModelList {
     let models = event
-        .get("models")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|model| model.get("visibility").and_then(Value::as_str) == Some("list"))
+        .arr("models")
+        .iter()
+        .filter(|model| model.str("visibility") == Some("list"))
         .filter_map(|model| {
-            let mut info = crate::model::ModelInfo::from_id(model.get("slug")?.as_str()?);
-            info.name = model
-                .get("display_name")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
+            let mut info = ModelInfo::from_id(model.str("slug")?);
+            info.name = model.str("display_name").map(str::to_owned);
             Some(info)
         })
         .collect();
-    crate::model::ModelList::new(models)
+    ModelList::new(models)
 }
 
 pub(crate) fn rewrite(body: &mut Map<String, Value>) -> Result<(), EncodeError> {
+    if body.get("tool_choice").is_some_and(Value::is_object) {
+        return Err(EncodeError::request(
+            "SIWC tool choice must be auto, none, or required",
+        ));
+    }
     for field in [
         "background",
         "conversation",
@@ -85,6 +88,7 @@ pub(crate) fn rewrite(body: &mut Map<String, Value>) -> Result<(), EncodeError> 
         "metadata",
         "moderation",
         "multi_agent",
+        "previous_response_id",
         "prompt",
         "prompt_cache_retention",
         "safety_identifier",
@@ -93,21 +97,21 @@ pub(crate) fn rewrite(body: &mut Map<String, Value>) -> Result<(), EncodeError> 
         "top_p",
         "truncation",
         "user",
-        "previous_response_id",
     ] {
         crate::json_utils::remove_preserving_order(body, field);
     }
-    body.insert("store".into(), json!(false));
-    body.insert("stream".into(), json!(true));
     let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) else {
         return Ok(());
     };
     if tools.is_empty() {
         return Ok(());
     }
-    if !tools.iter().all(is_local) {
+    if !tools
+        .iter()
+        .all(|tool| matches!(tool.str("type"), Some("function" | "custom")))
+    {
         return Err(EncodeError::request(
-            "The SIWC integration supports only local function/custom tools",
+            "SIWC supports only local functions and custom tools",
         ));
     }
     let local = std::mem::take(tools);
@@ -119,28 +123,14 @@ pub(crate) fn rewrite(body: &mut Map<String, Value>) -> Result<(), EncodeError> 
             }
         }
     }
-    body.insert(
-        "tools".into(),
-        json!([{
-            "type": "namespace",
-            "name": TOOL_NAMESPACE,
-            "description": "Tools provided by the application.",
-            "tools": local
-        }]),
-    );
-    if body.get("tool_choice").is_some_and(Value::is_object) {
-        return Err(EncodeError::request(
-            "SIWC namespaced tools require auto, none, or required tool choice",
-        ));
-    }
+    let namespace = object! {
+        "type": "namespace",
+        "name": TOOL_NAMESPACE,
+        "description": "Tools provided by the application.",
+        "tools": Value::Array(local)
+    };
+    body.insert("tools".into(), Value::Array(vec![namespace]));
     Ok(())
-}
-
-fn is_local(tool: &Value) -> bool {
-    matches!(
-        tool.get("type").and_then(Value::as_str),
-        Some("function" | "custom")
-    )
 }
 
 fn calls_declared_tool(item: &Map<String, Value>, tools: &[Value]) -> bool {

@@ -363,14 +363,15 @@ impl wire::Responses {
         if delivery == Delivery::WebSocket {
             rewrites.push(Rewrite::NoBackground);
         }
-        match contract {
-            wire::ResponsesContract::Codex => rewrites.push(Rewrite::CodexStore),
-            wire::ResponsesContract::Siwc => rewrites.push(Rewrite::Siwc),
-            wire::ResponsesContract::OpenAi | wire::ResponsesContract::Xai => {}
+        if contract.stateless_stream() {
+            rewrites.push(Rewrite::NoStore);
+        }
+        if contract == wire::ResponsesContract::Siwc {
+            rewrites.push(Rewrite::Siwc);
         }
         // Reasoning replays without stored state only with its ciphertext.
         if self.provider.dialect.quirks.responses.reasoning_ciphertext {
-            rewrites.push(Rewrite::ReasoningCiphertext(contract.stateless_stream()));
+            rewrites.push(Rewrite::ReasoningCiphertext);
         }
         // The fields that stay the same turn to turn first, then the
         // conversation, then the output cap, which one call may change: a

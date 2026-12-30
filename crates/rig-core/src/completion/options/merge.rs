@@ -175,17 +175,17 @@ pub enum Rewrite {
     /// unless the body states it.
     StreamUsage,
     /// OpenAI Responses: ask for the reasoning ciphertext when the body
-    /// reasons or stores nothing, or always when `true`.
+    /// reasons or stores nothing.
     ///
     /// For rig's own crates; not covered by semver.
     #[doc(hidden)]
-    ReasoningCiphertext(bool),
+    ReasoningCiphertext,
     /// OpenAI Responses on ChatGPT: `store: false`.
     ///
     /// For rig's own crates; not covered by semver.
     #[doc(hidden)]
-    CodexStore,
-    /// Official ChatGPT plan request constraints, applied after all caller options.
+    NoStore,
+    /// Strip unsupported SIWC fields and namespace local tools.
     ///
     /// For rig's own crates; not covered by semver.
     #[doc(hidden)]
@@ -841,15 +841,12 @@ fn apply(
                 options.entry("include_usage").or_insert(Value::Bool(true));
             }
         }
-        Rewrite::ReasoningCiphertext(always) => {
-            let wanted = *always
-                || body.get("reasoning").is_some()
-                || body.get("store") == Some(&Value::Bool(false));
-            if wanted {
+        Rewrite::ReasoningCiphertext => {
+            if body.contains_key("reasoning") || body.get("store") == Some(&Value::Bool(false)) {
                 crate::providers::openai::responses_api::include_ciphertext(body);
             }
         }
-        Rewrite::CodexStore => {
+        Rewrite::NoStore => {
             body.insert("store".to_owned(), Value::Bool(false));
         }
         Rewrite::Siwc => crate::providers::chatgpt::siwc::rewrite(body)?,

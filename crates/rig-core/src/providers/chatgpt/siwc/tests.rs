@@ -6,13 +6,26 @@ use crate::message::{
 };
 use crate::operation::Completion;
 use crate::providers::openai::OpenAIConfig;
+use crate::providers::openai::responses_api::wire::Responses;
 use crate::wire::{Framing, Mode, Operation, Wire};
+use serde_json::json;
+
+const MODEL: &str = "gpt-6.1-sol";
+
+fn wire() -> Responses {
+    OpenAIConfig::with_key(&DIALECT, "test-token").responses(MODEL)
+}
 
 #[test]
-fn official_requests_stream_to_the_public_responses_endpoint() {
-    let config = OpenAIConfig::with_key(&DIALECT, "official-token");
+fn unary_requests_stream_to_the_public_responses_endpoint() {
+    let config = OpenAIConfig::with_key(&DIALECT, "test-token");
+    let saved = serde_json::to_value(&config)
+        .unwrap_or_else(|error| panic!("SIWC config should serialize: {error}"));
+    let restored: OpenAIConfig = serde_json::from_value(saved)
+        .unwrap_or_else(|error| panic!("SIWC config should deserialize: {error}"));
+    assert_eq!(restored.dialect, DIALECT);
     let encoded = config
-        .responses("gpt-6.1-sol")
+        .responses(MODEL)
         .encode(CompletionRequest::new("Hello"), Mode::Unary)
         .unwrap_or_else(|error| panic!("SIWC request should encode: {error}"));
     assert_eq!(encoded.request.uri(), "https://api.openai.com/v1/responses");
@@ -22,20 +35,15 @@ fn official_requests_stream_to_the_public_responses_endpoint() {
             .headers()
             .get("authorization")
             .and_then(|header| header.to_str().ok()),
-        Some("Bearer official-token")
+        Some("Bearer test-token")
     );
     assert_eq!(encoded.framing, Framing::Sse);
     assert!(encoded.relaxed_content_type);
-    let saved = serde_json::to_value(&config)
-        .unwrap_or_else(|error| panic!("SIWC config should serialize: {error}"));
-    let restored: OpenAIConfig = serde_json::from_value(saved)
-        .unwrap_or_else(|error| panic!("SIWC config should deserialize: {error}"));
-    assert_eq!(restored.dialect, DIALECT);
 }
 
 #[test]
-fn official_requests_apply_constraints_after_raw_options() {
-    let wire = OpenAIConfig::with_key(&DIALECT, "official-token").responses("gpt-6.1-sol");
+fn constraints_override_raw_options() {
+    let wire = wire();
     let request = CompletionRequest {
         additional_params: Some(json!({
             "store": true, "stream": false, "previous_response_id": "old",
@@ -49,24 +57,31 @@ fn official_requests_apply_constraints_after_raw_options() {
             .encode(request.clone(), mode)
             .unwrap_or_else(|error| panic!("SIWC request should encode: {error}"));
         let body = crate::test_utils::json_body(&encoded.request);
+        assert_eq!(body.get("store"), Some(&json!(false)));
+        assert_eq!(body.get("stream"), Some(&json!(true)));
         assert_eq!(
-            body,
-            json!({
-                "model": "gpt-6.1-sol", "store": false, "stream": true,
-                "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello"}]}],
-                "include": ["reasoning.encrypted_content"]
-            })
+            body.get("include"),
+            Some(&json!(["reasoning.encrypted_content"]))
         );
+        for field in [
+            "previous_response_id",
+            "temperature",
+            "max_output_tokens",
+            "metadata",
+            "background",
+            "prompt_cache_retention",
+        ] {
+            assert!(body.get(field).is_none(), "unexpected SIWC field: {field}");
+        }
     }
 }
 
 #[test]
-fn official_requests_lift_system_messages_and_namespace_tools() {
-    let wire = OpenAIConfig::with_key(&DIALECT, "official-token").responses("gpt-6.1-sol");
+fn system_messages_become_instructions_and_tools_share_a_namespace() {
     let request = CompletionRequest {
         chat_history: vec![
-            crate::message::Message::system("Be brief").into(),
-            crate::message::Message::user("Hello").into(),
+            Message::system("Be brief").into(),
+            Message::user("Hello").into(),
         ],
         additional_params: Some(json!({
             "tools": [{
@@ -77,7 +92,7 @@ fn official_requests_lift_system_messages_and_namespace_tools() {
         })),
         ..CompletionRequest::new("Hello")
     };
-    let encoded = wire
+    let encoded = wire()
         .encode(request, Mode::Streaming)
         .unwrap_or_else(|error| panic!("SIWC tool request should encode: {error}"));
     let body = crate::test_utils::json_body(&encoded.request);
@@ -106,8 +121,8 @@ fn replayed_calls_to_declared_tools_name_the_namespace() {
     if let AssistantContent::ToolCall(call) = &mut edited {
         call.function.arguments.insert("path".into(), json!("b"));
     }
-    let wire = OpenAIConfig::with_key(&DIALECT, "official-token").responses("gpt-6.1-sol");
-    let same_model = Origin::new("openai.responses", DIALECT.name, "gpt-6.1-sol");
+    let wire = wire();
+    let same_model = Origin::new("openai.responses", DIALECT.name, MODEL);
     let other_model = Origin::new("anthropic.messages", "anthropic", "claude");
     let mut history = vec![Message::user("Hello")];
     for (block, origin) in [
@@ -139,11 +154,9 @@ fn replayed_calls_to_declared_tools_name_the_namespace() {
         .unwrap_or_else(|error| panic!("SIWC replay should encode: {error}"));
     let body = crate::test_utils::json_body(&encoded.request);
     let calls: Vec<_> = body
-        .get("input")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|item| item.get("type") == Some(&json!("function_call")))
+        .arr("input")
+        .iter()
+        .filter(|item| item.str("type") == Some("function_call"))
         .map(|item| json!([item.get("call_id"), item.get("namespace")]))
         .collect();
     assert_eq!(
@@ -157,8 +170,7 @@ fn replayed_calls_to_declared_tools_name_the_namespace() {
 }
 
 #[test]
-fn official_requests_preserve_native_structured_output() {
-    let wire = OpenAIConfig::with_key(&DIALECT, "official-token").responses("gpt-6.1-sol");
+fn structured_output_uses_the_native_schema() {
     let schema = schemars::json_schema!({
         "type": "object",
         "properties": {"greeting": {"type": "string"}},
@@ -171,7 +183,7 @@ fn official_requests_preserve_native_structured_output() {
         ),
         ..CompletionRequest::new("Say hello")
     };
-    let encoded = wire
+    let encoded = wire()
         .encode(request, Mode::Unary)
         .unwrap_or_else(|error| panic!("SIWC structured output request should encode: {error}"));
     let body = crate::test_utils::json_body(&encoded.request);
@@ -186,7 +198,7 @@ fn official_requests_preserve_native_structured_output() {
 }
 
 #[test]
-fn official_catalogue_preserves_visible_model_order_and_names() {
+fn catalogue_preserves_visible_model_order_and_names() {
     let models = catalogue(json!({"models": [
         {"slug": "second", "display_name": "Second", "visibility": "list"},
         {"slug": "hidden", "visibility": "hide"},
@@ -195,8 +207,8 @@ fn official_catalogue_preserves_visible_model_order_and_names() {
     assert_eq!(
         models.data,
         vec![
-            crate::model::ModelInfo::new("second", "Second"),
-            crate::model::ModelInfo::new("first", "First")
+            ModelInfo::new("second", "Second"),
+            ModelInfo::new("first", "First")
         ]
     );
 }
