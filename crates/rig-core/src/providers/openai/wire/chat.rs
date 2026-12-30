@@ -1409,6 +1409,23 @@ impl ChatDecoder {
             }
             .map_or_else(|| out.fresh_index(), |open| open.at),
         };
+        let new_id = id.filter(|id| !matches!(*id, "" | "null"));
+        if index.is_some()
+            && let Some(pos) = self.calls.iter().position(|open| open.at == at)
+        {
+            let open = &self.calls[pos];
+            let replaces = !open.opaque
+                && open
+                    .id
+                    .as_deref()
+                    .filter(|id| !matches!(*id, "" | "null"))
+                    .is_some_and(|existing| new_id.is_some_and(|new| existing != new))
+                && (complete(Some(&open.completeness), Some(&open.arguments))
+                    || delta.name.is_some_and(|name| !name.is_empty()));
+            if replaces {
+                self.calls.remove(pos);
+            }
+        }
         let open = match self.calls.iter_mut().find(|open| open.at == at) {
             Some(open) => open,
             None => {

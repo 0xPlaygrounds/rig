@@ -451,3 +451,46 @@ fn content_parts_append() {
     let content = &document["choices"][0]["message"]["content"];
     assert_eq!(content, &json!([thought, text]));
 }
+
+#[test]
+fn complete_calls_after_index_reuse_keep_the_last_call() {
+    for second_index in [1, 0] {
+        let a = call(Some(0), "a", "weather", r#"{"city":"Oslo"}"#);
+        let b = call(Some(second_index), "b", "weather", r#"{"city":"Bern"}"#);
+        let c = json!({"type": "function", "function": {
+            "name": "weather", "arguments": r#"{"city":"Rome"}"#
+        }});
+        let parts = [
+            chunk(json!({"tool_calls": [a]}), json!({})),
+            chunk(json!({"tool_calls": [b]}), json!({})),
+            chunk(json!({"tool_calls": [c]}), json!({})),
+            chunk(json!({}), json!({"finish_reason": "tool_calls"})),
+            json!("[DONE]"),
+        ];
+        let wire = chat(&OPENAI);
+        let raw = rebuilt(&wire, &parts);
+        let calls = &raw["choices"][0]["message"]["tool_calls"];
+        assert_eq!(calls.as_array().unwrap().len(), 3);
+        let frames = parts.iter().map(|v| match v {
+            Value::String(s) => WireFrame::Text(s.clone()),
+            _ => WireFrame::Text(v.to_string()),
+        });
+        let response =
+            crate::test_utils::history::decode(&wire, crate::wire::Mode::Streaming, frames)
+                .expect("decodes");
+        let cities: Vec<_> = response
+            .tool_calls()
+            .map(|call| call.function.arguments_value())
+            .collect();
+        assert_eq!(
+            cities,
+            [
+                json!({"city":"Oslo"}),
+                json!({"city":"Bern"}),
+                json!({"city":"Rome"})
+            ],
+            "second_index={second_index}, calls={:?}",
+            response.choice
+        );
+    }
+}
