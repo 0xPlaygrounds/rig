@@ -44,6 +44,9 @@ async fn a_truncate_stops_the_audio_and_every_client_event_is_recorded_in_order(
             json!({"type": "response.content_part.added", "response_id": "resp_a",
                 "item_id": "item_a", "output_index": 1, "content_index": 1,
                 "part": {"type": "audio", "transcript": ""}}),
+            json!({"type": "response.content_part.added", "response_id": "resp_a",
+                "item_id": "item_a", "output_index": 1, "content_index": 2,
+                "part": {"type": "text", "text": ""}}),
         ])
         .audio(Audio::speech(10).until(json!({"type": "conversation.item.truncate"})))
         .expect(
@@ -70,7 +73,7 @@ async fn a_truncate_stops_the_audio_and_every_client_event_is_recorded_in_order(
     )
     .await?;
     send(&mut ws, json!({"type": "response.create"})).await?;
-    for _ in 0..3 {
+    for _ in 0..4 {
         next(&mut ws).await?;
     }
 
@@ -115,4 +118,48 @@ async fn a_truncate_stops_the_audio_and_every_client_event_is_recorded_in_order(
         at == Some(Duration::from_millis(100)),
         format!("virtual arrival time {at:?}"),
     )
+}
+
+#[tokio::test]
+async fn a_new_response_does_not_reuse_the_previous_audio_item()
+-> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let script = Script::new()
+        .expect_open(json!({"upgrade": "websocket"}))
+        .send([
+            json!({"type": "response.created", "response": {"id": "resp_a"}}),
+            json!({"type": "response.output_item.added", "response_id": "resp_a", "output_index": 1,
+                "item": {"id": "item_a"}}),
+            json!({"type": "response.content_part.added", "response_id": "resp_a",
+                "item_id": "item_a", "output_index": 1, "content_index": 2,
+                "part": {"type": "audio"}}),
+        ])
+        .audio(Audio::speech(1).burst())
+        .send([json!({"type": "response.created", "response": {"id": "resp_b"}})])
+        .audio(Audio::speech(1).burst());
+    let fake = Fake::start(Protocol::OpenAiRealtime, script, &Clock::new()).await?;
+    let mut ws = connect(&fake.ws_url()).await?;
+    for _ in 0..3 {
+        next(&mut ws).await?;
+    }
+    let (previous, _) = next(&mut ws).await?;
+    ensure(
+        at(&previous, "/type") == "response.output_audio.delta"
+            && at(&previous, "/response_id") == "resp_a"
+            && at(&previous, "/item_id") == "item_a"
+            && at(&previous, "/output_index") == 1
+            && at(&previous, "/content_index") == 2,
+        format!("previous audio identity: {previous}"),
+    )?;
+    next(&mut ws).await?;
+    let (fresh, _) = next(&mut ws).await?;
+    ensure(
+        at(&fresh, "/type") == "response.output_audio.delta"
+            && at(&fresh, "/response_id") == "resp_b"
+            && at(&fresh, "/item_id") == "item_0"
+            && at(&fresh, "/output_index") == 0
+            && at(&fresh, "/content_index") == 0,
+        format!("fresh audio identity: {fresh}"),
+    )?;
+    within(fake.finish()).await??;
+    Ok(())
 }
