@@ -227,6 +227,7 @@ fn host_paths_fold_and_join_as_scp_reads_them() {
         ("bench:", "bench:~"),
         ("bench:~/../other", "bench:~/../other"),
         ("bench:/srv/../app", "bench:/app"),
+        ("bench:~/a/~/../b", "bench:~/a/b"),
         ("other:~/x", "/project/other:~/x"),
     ] {
         let got = hosts.resolve(Some(base), path);
@@ -255,6 +256,37 @@ fn host_paths_fold_and_join_as_scp_reads_them() {
     assert!(refused && kept && escaped, "{refused} {kept} {escaped}");
     assert!(Remote::new("a:b", ["ssh"], Launcher::default).is_err());
     assert!(Remote::new("a", Vec::<String>::new(), Launcher::default).is_err());
+}
+
+/// A confined call stays in the home of another machine, whose `..` above it
+/// is kept for the `sh` there.
+#[test]
+fn a_confined_path_does_not_leave_a_remote_home() {
+    let bench = Remote::new("bench", ["true"], Launcher::default);
+    assert!(bench.is_ok());
+    let Ok(bench) = bench else {
+        return;
+    };
+    let hosts = Hosts::new(Arc::new(Local), [bench.clone()]);
+    let (remote, hosts): (&dyn Workspace, &dyn Workspace) = (&bench, &hosts);
+    let (home, named) = (Some(Path::new("~")), Some(Path::new("bench:~")));
+    for (workspace, base, path, inside) in [
+        (remote, None, "../etc/passwd", false),
+        (remote, None, "sub/../../outside", false),
+        (remote, home, "~/../../etc/passwd", false),
+        (remote, home, "..", false),
+        (remote, home, "~/../~", false),
+        (remote, home, "src/../lib.rs", true),
+        (remote, home, "src/~/../lib.rs", true),
+        (remote, home, "..notes", true),
+        (hosts, named, "../other", false),
+        (hosts, named, "bench:~/../other", false),
+        (hosts, named, "src/../lib.rs", true),
+    ] {
+        let placed = workspace.place(base, true, path);
+        assert_eq!(placed.is_ok(), inside, "{base:?} {path}");
+        assert!(workspace.place(base, false, path).is_ok(), "{path}");
+    }
 }
 
 /// [`transport`], first appending a line to `log` for each call.

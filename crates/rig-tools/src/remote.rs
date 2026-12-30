@@ -666,7 +666,7 @@ impl Workspace for Remote {
             match component {
                 Component::CurDir => {}
                 Component::ParentDir => match out.components().next_back() {
-                    Some(Component::Normal(last)) if last != "~" => {
+                    Some(Component::Normal(_)) if out != Path::new("~") => {
                         out.pop();
                     }
                     Some(Component::RootDir) => {}
