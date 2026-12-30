@@ -122,7 +122,7 @@ summary is written, and is built again once it is in.
 
 The model summarizes the older messages in a separate call, into a
 structured checkpoint: goal, constraints, progress, decisions, next steps
-and critical context. The files read and changed follow it.
+and critical context.
 
 - About `keep_recent_tokens` of the newest messages stay as they are, a
   prompt about to be sent counted among them. The cut never falls between a
@@ -139,17 +139,13 @@ until the next reply reports it, as pi does.
 
 ### When a request is too long anyway
 
-When the provider refuses a request as too long, or the window cuts a reply
-short (it stopped at a limit having written less than the request asked
-for), rig drops that attempt, runs none of its tool calls, compacts and
-sends the request once more.
+When the provider refuses a request as too long, rig compacts and sends the
+request once more. A reply the window cuts short is not sent again.
 
 - When there is nothing to compact, or that summary fails or is cancelled,
   the turn fails there with a notice, as a failure that sending the same
   request again does not fix (`failure_class` `final`). The user's prompt
   and its attachments stay in the conversation.
-- A reply cut short that is left out stays in the saved session, where no
-  request sends it.
 - One request is recovered once. A second refusal fails the turn, also as
   `final`, until a message of yours goes into the turn or a whole reply
   comes.

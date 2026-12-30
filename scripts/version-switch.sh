@@ -262,7 +262,7 @@ plugin_off() {
         local clear=1
         ((turn_rc != 0)) && grep -q -i 'settings\|plugins.toml' "$logs/$name.err" && clear=0
         check "$id" "$clear" "refused (exit $rc, the turn before exit $turn_rc): $(first_error "$name")"
-    elif grep -E -q "^off +$plugin\b" "$logs/$name.out"; then
+    elif grep -E -q "^ *off +$plugin\b" "$logs/$name.out"; then
         check "$id" 0 "$plugin is still off"
     else
         check "$id" 1 "$plugin is on again"

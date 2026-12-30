@@ -264,6 +264,8 @@ struct OutcomeArgs {
 /// reattaches to the same Linear session instead of opening a second one.
 #[derive(Resource, Reflect, Default, Clone, Debug, PartialEq, Eq)]
 #[reflect(Resource, Saved, Default)]
+// The name sessions have it saved under.
+#[type_path = "rig_linear"]
 struct SavedLinearSession {
     session_id: Option<String>,
     issue: Option<String>,

@@ -459,11 +459,14 @@ impl fmt::Display for Error {
                 table,
                 problem,
             } => write!(f, "{} [{table}]: {problem}", path.display()),
-            Self::Unknown(plugin) => write!(
-                f,
-                "no plugin or branch `{plugin}`; `rig plugin list` shows them, and \
-                 `rig plugin add` adds another crate's"
-            ),
+            Self::Unknown(plugin) => match renamed(plugin) {
+                Some(now) => write!(f, "`{plugin}` is now `{now}`"),
+                None => write!(
+                    f,
+                    "no plugin or branch `{plugin}`; `rig plugin list` shows them, and \
+                     `rig plugin add` adds another crate's"
+                ),
+            },
             Self::Unavailable { plugin, targets } => write!(
                 f,
                 "`{plugin}` does not build on {}; it builds on {} only",
@@ -660,6 +663,80 @@ pub fn chosen(home: &crate::Home) -> Result<Plugins, Error> {
     plugins(&SettingsFile::read(&home.settings())?)
 }
 
+/// Plugins of rig's that have a new type path, as (old, new): a settings
+/// file naming the old one is refused naming the new one.
+const RENAMED: &[(&str, &str)] = &[
+    ("rig_acp::AcpPlugin", "rig_mcp_client::acp::AcpPlugin"),
+    ("rig_fold::FoldPlugin", "rig_plugins::fold::FoldPlugin"),
+    (
+        "rig_inspect::InspectPlugin",
+        "rig_plugins::inspect::InspectPlugin",
+    ),
+    (
+        "rig_linear::LinearPlugin",
+        "rig_linear::linear::LinearPlugin",
+    ),
+    (
+        "rig_mcp_client::McpPlugin",
+        "rig_mcp_client::mcp::McpPlugin",
+    ),
+    (
+        "rig_traffic::TrafficPlugin",
+        "rig_plugins::traffic::TrafficPlugin",
+    ),
+    ("rig_watch::WatchPlugin", "rig_plugins::watch::WatchPlugin"),
+];
+
+/// Plugins that are no longer part of rig.
+const REMOVED: &[&str] = &[
+    "rig_basics::helpers::HelpersPlugin",
+    "rig_steel::SteelPlugin",
+];
+
+/// Whether `name` names `plugin`: by its type path, its crate or its branch.
+fn names_it(name: &str, plugin: &str) -> bool {
+    let krate = krate_of(plugin);
+    let branch = area(plugin).map(|area| format!("{krate}/{area}"));
+    plugin == name || krate == name || branch.as_deref() == Some(name)
+}
+
+/// The crate in the type path `plugin`, as Cargo names it.
+fn krate_of(plugin: &str) -> String {
+    plugin
+        .split("::")
+        .next()
+        .unwrap_or(plugin)
+        .replace('_', "-")
+}
+
+/// What the plugin or branch `name` of an earlier rig is called now.
+fn renamed(name: &str) -> Option<String> {
+    let (_, now) = RENAMED.iter().find(|(old, _)| names_it(name, old))?;
+    Some(match area(now).filter(|_| !name.contains("::")) {
+        Some(area) => format!("{}/{area}", krate_of(now)),
+        None => (*now).to_owned(),
+    })
+}
+
+/// Why the plugin or branch `name` in `list` is refused, when an earlier rig
+/// had it: its name now, or that it is gone.
+fn outdated(name: &str, list: &str) -> Option<String> {
+    if let Some(now) = renamed(name) {
+        return Some(format!(
+            "`{name}` in `{list}` is now `{now}`: rename it there"
+        ));
+    }
+    REMOVED
+        .iter()
+        .any(|plugin| names_it(name, plugin))
+        .then(|| {
+            format!(
+                "`{name}` in `{list}` is no longer part of rig: `rig plugin disable {name}` takes \
+             it out"
+            )
+        })
+}
+
 /// Reads the branches and extras into `chosen` and borrows the individual
 /// overrides from the document until the catalog has been checked.
 fn choices<'a>(
@@ -722,14 +799,22 @@ fn choices<'a>(
         )));
     }
     let mut choices = HashMap::new();
+    let mut old = Vec::new();
     for (list, plugins) in [("enable", enable), ("disable", disable)] {
         for plugin in plugins {
             if chosen.krate(plugin).is_some() {
                 choices.insert(plugin, list == "enable");
                 continue;
             }
+            let branch = is_branch(plugin, &chosen.extra);
+            if plugin.contains("::")
+                && let Some(problem) = outdated(plugin, list)
+            {
+                old.push(problem);
+                continue;
+            }
             let fix = format!("`rig plugin disable {plugin}` takes it out");
-            let problem = if is_branch(plugin, &chosen.extra) {
+            let problem = if branch {
                 format!(
                     "`{plugin}` in `{list}` is a branch, and branches go in [plugins] off: {fix}"
                 )
@@ -746,13 +831,20 @@ fn choices<'a>(
     }
     for branch in &chosen.off {
         if !is_branch(branch, &chosen.extra) {
+            if let Some(problem) = outdated(branch, "off") {
+                old.push(problem);
+                continue;
+            }
             return Err(invalid(format!(
                 "unknown branch `{branch}` in `off`, which holds no plugin: \
                  `rig plugin disable {branch}` takes it out"
             )));
         }
     }
-    Ok(choices)
+    match old.is_empty() {
+        true => Ok(choices),
+        false => Err(invalid(old.join("; "))),
+    }
 }
 
 /// The plugin names of the list `key` of `file`.

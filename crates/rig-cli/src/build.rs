@@ -1055,7 +1055,10 @@ fn check_bevy(
             foreign.get_or_insert((name, version));
         }
     }
-    // Diagnose duplicate Rig crates first, in package and source order.
+    // Diagnose duplicate Rig crates first, in package and source order, but
+    // for the one a plugin's manifest names.
+    let mut copies: Vec<_> = copies.into_iter().collect();
+    copies.sort_by_key(|(name, _)| *name != "rig-harness");
     for (name, sources) in copies {
         let mut sources = sources.into_iter();
         if let (Some(first), Some(second)) = (sources.next(), sources.next()) {
