@@ -6,6 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+
 ## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.48.0-rc.3...rig-gemini-grpc-v0.48.0-rc.4) - 2026-12-30
 
 ### Fixed
@@ -21,6 +22,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Contributors
 
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.48.0-rc.3](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.48.0-rc.2...rig-gemini-grpc-v0.48.0-rc.3) - 2026-12-21
 
 ### Other
@@ -36,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Contributors
 
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.47.0...rig-gemini-grpc-v0.47.1) - 2026-11-25
 
 ### Other
@@ -45,6 +48,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Contributors
 
 * [github-actions[bot]](https://github.com/github-actions[bot])
+
 ## [0.47.0](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.46.0...rig-gemini-grpc-v0.47.0) - 2026-11-20
 
 ### Added
@@ -63,6 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Contributors
 
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.46.0](https://github.com/0xPlaygrounds/rig/compare/v0.45.0...v0.46.0) - 2026-10-31
 
 ### Other
@@ -72,6 +77,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Contributors
 
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.45.0](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.44.0...rig-gemini-grpc-v0.45.0) - 2026-10-19
 
 ### Added
@@ -94,6 +100,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Contributors
 
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.44.0](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.43.0...rig-gemini-grpc-v0.44.0) - 2026-10-07
 
 ### Added
@@ -114,6 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Contributors
 
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.43.0](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.42.0...rig-gemini-grpc-v0.43.0) - 2026-09-30
 
 ### Added
@@ -160,6 +168,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Contributors
 
 * [gold-silver-copper](https://github.com/gold-silver-copper)
+
 ## [0.42.0](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.41.0...rig-gemini-grpc-v0.42.0) - 2026-08-16
 
 ### Fixed
@@ -197,38 +206,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - *(streaming)* the gRPC stream routes through the shared `WireAdapter` driver; an unrecognized part kind (`part.data` oneof decoding to `None`) is warn-skipped instead of silently dropped; `streaming::stream_from_events` is the events-first conformance seam; the generated `proto` module is public to support it
 
-## [0.2.6](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.2.5...rig-gemini-grpc-v0.2.6) - 2026-05-13
-
-### Fixed
-
-- *(gemini)* Token usage correctness for posthog llm analytics ([#1761](https://github.com/0xPlaygrounds/rig/pull/1761)) (by @mateobelanger)
-
-### Other
-
-- bump dependencies ([#1728](https://github.com/0xPlaygrounds/rig/pull/1728)) (by @gold-silver-copper) - #1728
-- AGENTS.MD, CONTRIBUTING.MD, and docs ([#1714](https://github.com/0xPlaygrounds/rig/pull/1714)) (by @gold-silver-copper) - #1714
-- improve project organization and create rig crate ([#1699](https://github.com/0xPlaygrounds/rig/pull/1699)) (by @gold-silver-copper) - #1699
-
-### Contributors
-
-* @mateobelanger
-* @gold-silver-copper## [0.38.1](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.2.7...rig-gemini-grpc-v0.38.1) - 2026-06-02
-
-### Other
-
-- unify workspace crate versions ([#1853](https://github.com/0xPlaygrounds/rig/pull/1853)) (by @gold-silver-copper) - #1853
-
-### Contributors
-
-* @gold-silver-copper## [0.39.0](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.38.2...rig-gemini-grpc-v0.39.0) - 2026-06-19
-
-### Added
-
-- *(agent)* [**breaking**] sans-IO AgentRun state machine; both agent loops become thin drivers ([#1899](https://github.com/0xPlaygrounds/rig/pull/1899)) (by @gold-silver-copper)
-
-### Contributors
-
-* @gold-silver-copper## [0.41.0](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.40.0...rig-gemini-grpc-v0.41.0) - 2026-07-28
+## [0.41.0](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.40.0...rig-gemini-grpc-v0.41.0) - 2026-07-28
 
 ### Added
 
@@ -253,11 +231,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 * @gold-silver-copper
 
+## [0.39.0](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.38.2...rig-gemini-grpc-v0.39.0) - 2026-06-19
+
+### Added
+
+- *(agent)* [**breaking**] sans-IO AgentRun state machine; both agent loops become thin drivers ([#1899](https://github.com/0xPlaygrounds/rig/pull/1899)) (by @gold-silver-copper)
+
+### Contributors
+
+* @gold-silver-copper
+
 ## [0.38.2](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.38.1...rig-gemini-grpc-v0.38.2) - 2026-06-09
 
 ### Other
 
 - update Cargo.toml dependencies
+
+## [0.38.1](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.2.7...rig-gemini-grpc-v0.38.1) - 2026-06-02
+
+### Other
+
+- unify workspace crate versions ([#1853](https://github.com/0xPlaygrounds/rig/pull/1853)) (by @gold-silver-copper) - #1853
+
+### Contributors
+
+* @gold-silver-copper
 
 ## [0.2.7](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.2.6...rig-gemini-grpc-v0.2.7) - 2026-06-02
 
@@ -275,6 +273,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * @abhicris
 * @mateobelanger
 * @temrjan
+
+## [0.2.6](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.2.5...rig-gemini-grpc-v0.2.6) - 2026-05-13
+
+### Fixed
+
+- *(gemini)* Token usage correctness for posthog llm analytics ([#1761](https://github.com/0xPlaygrounds/rig/pull/1761)) (by @mateobelanger)
+
+### Other
+
+- bump dependencies ([#1728](https://github.com/0xPlaygrounds/rig/pull/1728)) (by @gold-silver-copper) - #1728
+- AGENTS.MD, CONTRIBUTING.MD, and docs ([#1714](https://github.com/0xPlaygrounds/rig/pull/1714)) (by @gold-silver-copper) - #1714
+- improve project organization and create rig crate ([#1699](https://github.com/0xPlaygrounds/rig/pull/1699)) (by @gold-silver-copper) - #1699
+
+### Contributors
+
+* @mateobelanger
+* @gold-silver-copper
 
 ## [0.2.5](https://github.com/0xPlaygrounds/rig/compare/rig-gemini-grpc-v0.2.4...rig-gemini-grpc-v0.2.5) - 2026-04-28
 
