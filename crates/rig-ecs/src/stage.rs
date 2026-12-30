@@ -349,7 +349,7 @@ pub struct Started {
 /// (`Query<&mut Outcome, ReadyToSettle>`), and the record keeps the first
 /// answer as its outcome and the edited one as the reviewed one. Once the
 /// effect [`Settled`] it is final, also across a restart: it is not reviewed
-/// again, and a successor linked to the effect does not run.
+/// again, and a successor linked to a settled tool call does not run.
 #[derive(Component, Debug)]
 #[component(on_insert = answered)]
 pub struct Outcome {
@@ -1249,10 +1249,12 @@ pub(crate) fn moved<C: Component>(mut world: DeferredWorld, context: HookContext
 
 /// Gives the successor of a call of a reply the call's place
 /// ([`InReply`]), and each successor after it that has none, as a chain
-/// may be linked from its end; and counts the move. A settled effect is not
-/// replaced ([`refuse_successor`]).
+/// may be linked from its end; and counts the move. A settled tool call is
+/// not replaced ([`refuse_successor`]).
 fn superseded(mut world: DeferredWorld, context: HookContext) {
-    if world.get::<Settled>(context.entity).is_some() {
+    if world.get::<Settled>(context.entity).is_some()
+        && world.get::<ToolRequest>(context.entity).is_some()
+    {
         return;
     }
     let next = |world: &DeferredWorld, effect: Entity| {
@@ -1277,12 +1279,12 @@ fn superseded(mut world: DeferredWorld, context: HookContext) {
     moved::<SupersededBy>(world, context);
 }
 
-/// Takes the link to a successor off an effect that had settled, and cancels
-/// the successor when it replaces nothing else, so what ended does not run
-/// again.
+/// Takes the link to a successor off a tool call that had settled, and
+/// cancels the successor when it replaces nothing else, so what ended does
+/// not run again. A message in the place of one delivered is a new one.
 fn refuse_successor(
     linked: On<Insert<SupersededBy>>,
-    settled: Query<&SupersededBy, With<Settled>>,
+    settled: Query<&SupersededBy, (With<Settled>, With<ToolRequest>)>,
     mut commands: Commands,
 ) {
     let old = linked.entity;
