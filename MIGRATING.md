@@ -13860,7 +13860,7 @@ Renamed or relocated items, for searching.
 | `rig_bedrock::extension::{BedrockOptions, BedrockExtras}` | the keys of `rig_bedrock::extension` and `extension::reply` | 0.48 |
 | `rig_bedrock::types::text_to_image::{TextToImageGeneration, TextToImageParams, ImageGenerationConfig, ImageQuality}` | removed; send an `ImageGenerationRequest` | 0.48 |
 | `rig_bedrock::embedding::EmbeddingFrame` | `Vec<EmbeddingResponse>` | 0.48 |
-| the fields of `rig_bedrock::extension::BedrockShared` and `rig_candle::extension::CandleShared` | the keys of each `extension`; the types are only markers now | 0.48 |
+| the fields of `rig_bedrock::extension::BedrockShared` and `rig_candle::extension::CandleShared` | the keys of each `extension`; the types are only markers now, without `Default` and `PartialEq` (`CandleShared` also without `Serialize`) | 0.48 |
 | `rig_vertexai::extension::{VertexOptions, VertexGenerateContent, VertexGenerationConfig, VertexExtras}` | the keys of `rig_vertexai::extension` and `extension::reply` | 0.48 |
 | `rig_vertexai::completion::GEMINI_2_5_FLASH` | `rig_core::providers::gemini::completion::GEMINI_2_5_FLASH` | 0.48 |
 | `rig_gemini_grpc::extension::{GeminiGrpcOptions, GeminiGrpcExtras}` | the keys of `rig_gemini_grpc::extension` and `extension::reply` | 0.48 |
