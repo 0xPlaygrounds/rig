@@ -1722,6 +1722,10 @@ let model = Model::new(wire, http).with_idle_timeout(None);
   are gone. Add them again. A component of yours that you move to another
   module has the same problem: give it its old key with `SavedKeys`, or
   its old module path with `#[type_path = "old_crate::module"]`.
+- The reflected type path of a moved type names its new module, such as
+  `rig_ecs::commands::SlashCommand`, `rig_harness::activity::Activity` and
+  `rig_mcp_client::mcp::McpStatus`. Code that looks a type up by its full
+  path uses the new one.
 - `PlanStatus::InProgress` serializes as `"in_progress"`. It was
   `"inProgress"`.
 - An `@path` on another machine in a user's message is not attached. The user
@@ -1730,9 +1734,9 @@ let model = Model::new(wire, http).with_idle_timeout(None);
   replacements again. Each runs once, past the filters.
 - A split turn gets one summary, not two. A plugin that reviewed the second
   call never sees one.
-- Compaction recovers only from a request refused as too long. In 0.47.2 it
-  also dropped a reply the window cut short, compacted and sent the request
-  again.
+- A reply that the window cuts short is not sent again after a compaction.
+  0.47.2 dropped it, compacted and tried once more. A request refused as too
+  long is still recovered.
 - `McpStatus` keeps an error only while it is `Retrying` or `Invalid`.
   `last_error` stayed after the server connected again.
 
@@ -1970,10 +1974,11 @@ was already non-exhaustive.
 | `boxed_error.into()` for `ProviderError` or `EncodeError` | `ProviderError::request(boxed_error)`, `EncodeError::request(boxed_error)` |
 | `error::BoxError`, `http_client::BoxError` | `Box<dyn std::error::Error + Send + Sync>`, without the bounds on wasm |
 | `error::SharedError` | `Arc<dyn std::error::Error + Send + Sync>`, without the bounds on wasm |
-| `SequenceError::Shape(String)` | `SequenceError::Shape(serde_json::Error)` |
+| `SequenceError::Shape(String)` | `SequenceError::Shape(serde_json::Error)`; `SequenceError` is no longer `Clone`, `PartialEq` or `Eq` |
+| `String` from `HunkLine::try_from` | `tool::UnsignedLine` |
 | `ApplyError::Mismatch(text)` | `Reused { kind, id }`, `NoAside(id)`, `Splice(range)`, `NoId` or `Uneven { messages, ids }` |
 | `FilterError::Serialization(String)` | `FilterError::Serialization(Arc<dyn Error + Send + Sync>)` |
-| `ProviderResponseError::route: Option<String>` | `Option<Box<str>>` |
+| `ProviderResponseError::route: Option<String>` | `Option<Box<str>>`; the struct also has a new field, `body_stalled` |
 | `TurnEnd::Failed { why }` | `TurnEnd::Failed { why, .. }`: `class`, `code` and `http_status` are new |
 
 `FailureClass` says what a failure means for a retry: `RateLimited`,
@@ -2063,6 +2068,8 @@ wasm.
 `ImageDetail` has two more variants, `Original` and `Other(String)`. It is
 exhaustive, so a `match` needs both.
 
+`CachePoint` has a new variant, `SystemPrefix(usize)`, and is exhaustive too.
+
 `model::ModelList` has a new field, `next: Option<String>`. Use
 `ModelList::new(data)` in place of a literal. `operation::ModelPage` is
 removed: a page is a `ModelList`.
@@ -2146,6 +2153,21 @@ let request = CompletionRequest::new("hi")
 Fields that only one route takes are in a module of the route:
 `openai::chat::TOP_LOGPROBS` and `openai::responses::TOP_LOGPROBS`,
 `gemini::generate_content::TOP_K` and `gemini::interactions::BACKGROUND`.
+
+A setter `foo` is the constant `FOO`, except where it added one item or
+grouped other fields:
+
+| Before | After |
+| --- | --- |
+| `AnthropicOptions::mcp_server(s)` | `.push_opt(anthropic::MCP_SERVERS, s)` |
+| `AnthropicOptions::container("id")` | `.opt(anthropic::CONTAINER, ContainerParam::Id("id".into()))`; `ContainerParam` has no `From<&str>` or `From<String>` |
+| `AzureOptions::data_source(v)` | `.push_opt(azure::DATA_SOURCES, v)` |
+| `GeminiOptions::label(k, v)` | `.insert_opt(gemini::LABELS, k, v)` |
+| `safety_setting(category, threshold)` in Gemini's options | `.push_opt(gemini::generate_content::SAFETY_SETTINGS, SafetySetting::new(category, threshold))`, or the key in `gemini::interactions` |
+| `OpenRouterOptions::plugin(v)` | `.push_opt(openrouter::PLUGINS, v)` |
+| `chat_template_kwarg(k, v)` of llama.cpp and Together | `.insert_opt(llamacpp::CHAT_TEMPLATE_KWARGS, k, v)`, `together::CHAT_TEMPLATE_KWARGS` |
+| `prediction("text")` of OpenAI Chat, Azure and Mistral | `.opt(openai::chat::PREDICTION, Prediction::content("text"))`, or the provider's own `PREDICTION` |
+| the structs `ReasoningOptions`, `PromptCacheOptions`, `ReasoningExtra`, `GenerationConfig`, `VeniceParameters`, `ModelOptions` and the like | one constant for each field, such as `openai::responses::REASONING_MODE` or `venice::CHARACTER_SLUG` |
 
 To send another provider's field to a compatible one, bind the key:
 `openai::LOGPROBS.on::<AzureExt>()`. It compiles only where the provider
@@ -2323,7 +2345,7 @@ The session is `Send` but not `Sync`.
 | `AuthError::Store(boxed)` | `AuthError::Store(StoreError)` |
 | `auth::loopback::LoopbackError::{Bind, Io}` | `AuthError::Io` |
 | `LoopbackError::{TimedOut, Refused, Stopped}` | `AuthError::SignIn` with the `SignInFault` of that name |
-| `chatgpt::auth::SignedOut::Forgotten { revoked: Result<(), String> }` | `Result<(), AuthError>` |
+| `chatgpt::auth::SignedOut::Forgotten { revoked: Result<(), String> }` | `Result<(), AuthError>`; `SignedOut` is no longer `Clone`, `PartialEq` or `Eq` |
 | `registry::ConnectError::Provider(String)` | `Provider(Box<dyn Error + Send + Sync>)` |
 
 `SignInFault` is `Required`, `TimedOut`, `Refused`, `Malformed`, `Unsupported`
@@ -2413,9 +2435,17 @@ In `test-utils`, `MockHttpResponse` is a struct with `status`, `headers` and
 | --- | --- |
 | `MockHttpResponse::Success(body)` | `MockHttpResponse::success(body)` |
 | `MockHttpResponse::ErrorResponse(status, body)` | `MockHttpResponse::new(status, body, HeaderMap::new())` |
+| `MockHttpResponse::SuccessWithHeaders(body, headers)` | `MockHttpResponse::new(StatusCode::OK, body, headers)` |
+| `MockHttpResponse::ErrorResponseWithHeaders(status, body, headers)` | `MockHttpResponse::new(status, body, headers)` |
+| `MockHttpResponse::ErrorWithHeaders(status, text, headers)` | `MockHttpResponse::error_with_headers(status, text, headers)` |
+| `RecordingHttpClient::with_error_response_headers(status, body, headers)` | `RecordingHttpClient::scripted(MockHttpResponse::new(status, body, headers))` |
 | `HttpErrorStreamingClient::new(status, text)` | `MockHttpResponse::error(status, text)` |
 | `NonSuccessStreamingClient { status, headers, body }` | `MockHttpResponse { status, headers, body }` |
 | `MockCompletionModel` as a type | `Model<MockScript, MockRuntime>` |
+| `MockEmbeddingModel` as a type | `Model<Local<operation::Embedding>, MockEmbeddings>` |
+| `streaming_conformance::WireChunks` | `Vec<Result<WireInput, http_client::Error>>` |
+| `refuse_options(fields) -> OptionMap` | `refuse_options(option) -> Mapping` |
+| `String` errors of `check_gated_outcome`, `check_ungated_outcome` and `SuiteCapabilities::from_names` | `ConformanceError`, which has a new variant, `Manifest` |
 
 #### Custom WebSocket backends
 
@@ -2504,6 +2534,12 @@ fn map_option(&self, request: &CompletionRequest, option: SetOption<'_>) -> Mapp
 | an `Operation` type | also derives `Clone, Copy, Debug, Default, PartialEq` |
 | `ImagesDecoder`, `ImagesEvent`, `OpenAiDecoder`, `OpenAiEvent`, `OpenAiReassembler` | the wire's `decoder()` |
 | `driver::warn_unmodeled(kind, payload)` | `tracing::warn!` |
+| `openai::wire::{CompletionEnvelope, ModalityEnvelope, ModelCatalogue}` | the `fn` types of the `DialectHooks` fields; pass the function itself |
+| an `Encoded` literal | add `scrub_error_body: false`, or use `Encoded::new` |
+| a `match` on `framing::Framing` | add an arm for `Framing::Chunks` |
+| `internal::wire::{classify_tagged_frame, classify_or_untagged, classify_chat_completions_frame}` | not public any more; classify in your decoder |
+| `Result<T, String>` in `classify_reply_or_message_envelope` | `Result<T, ProviderError>` |
+| `interactions_api::streaming::{SseEvent, InteractionsEvent::Sse, InteractionsEvent::Whole}` | `InteractionsEvent` is opaque |
 
 A transport written as `impl Transport<MyWire>` is unchanged. `Opening` and
 `Opened` gained defaulted type parameters.
@@ -2838,7 +2874,7 @@ the model's own limit.
 | Before | After |
 | --- | --- |
 | `prepare_compaction(&c, keep, overflowed)`, `prepare_compaction_at(&c, i)` | `plan_compaction(&c, keep)`, `plan_compaction_at(&c, i)` |
-| `CompactionPreparation { to_summarize, replaces, previous, .. }` | `CompactionCut { messages, replaces, previous }` |
+| `CompactionPreparation { to_summarize, replaces, previous, .. }` | `CompactionCut { messages, replaces, previous }`; `turn_prefix` and `files` are gone |
 | `summary_state(&c)`, `SummaryState::previous_summary` | `previous_summary(&c) -> Option<String>` |
 | `summary_text(&response, label)`, `SummaryFailure` | `extract_summary(&response)`, `ResponseError` |
 | `serialize_conversation(&messages)` | `serialize_for_budget(&messages, bytes)` |
@@ -3008,6 +3044,10 @@ rig-tungstenite = { version = "0.47", default-features = false, features = ["nat
 # after
 rig-http = { version = "0.48", features = ["tungstenite-native-tls"] }
 ```
+
+`TungsteniteClient::connect` returns a `ws_client::WebSocket`, a sink and a
+stream of frames, where it returned a `BoxedWebSocketConnection`. Code that
+opens sessions with `connect()` or `connect_with(..)` does not see it.
 
 `rig-http`'s plain `tungstenite` feature has no TLS and opens only `ws://`
 sockets. `rig-tungstenite` had rustls on by default, so pick
@@ -3259,8 +3299,9 @@ each pair:
 
 `CassetteError::Link` is a new variant, for recorded websocket links.
 
-The alias `http::Credential` is removed: `credential_from_env` returns
-`Option<Vec<(String, String)>>`.
+The alias `http::ledger::Credential` is removed. `ledger::credential_from_env`
+returns `Option<Vec<(String, String)>>`, and the closure you pass to
+`ledger::clean_up` returns the same.
 
 In `effect_log`, `LogHeader::signature`, `LogHeader::required` and
 `ProgramIdentity::required` are `BTreeMap<HandlerKey, EffectFamily>`, because
@@ -3433,6 +3474,8 @@ too. rig-typesafeai re-exports them, so you still import them from it.
 | `DynamicQuery::new` of `types::Question` | of `rig_typesafeai::Question` |
 | `DynamicQuery`'s output of `types::Answer` | of `rig_typesafeai::Answer` |
 | the operation `Evaluation` | `Decide` |
+| `model.call(types::Request { state, questions })`, which gives a `types::Response` | `model.call(DecisionRequest::new(state, questions))`, which gives a `DecisionResponse`. `questions` is a `Vec<Question>`, and a JSON state is `DecisionInput::Value(state)` |
+| `Choice`, `Score`, `DynamicScore`, `Noul` and `NamedQuery` implement `Serialize` | they do not. Read the questions with `Query::collect` |
 
 A `Query` of your own no longer goes through serde. Drop `Response` and the
 `Serialize` and `Deserialize` derives it needed. `collect` names each question,
@@ -4064,6 +4107,9 @@ let read = Local.read(path, cap as u64)?;
 let (text, cut) = (read.text(), read.cut());
 ```
 
+`Prefix::of(contents, cap)` is `contents` itself, and `Prefix::size` is
+`Contents::size`.
+
 `attach::read_image` returns `io::Result<UserContent>`. A file that is not an
 image it takes is an error of kind `InvalidData`.
 
@@ -4103,7 +4149,9 @@ Six small crates are now modules of two others. The items keep their names.
 | `rig_linear::` | `rig_linear::linear::` | `linear` |
 | `rig_mcp_client::` (the crate root) | `rig_mcp_client::mcp::` | none |
 
-No feature is on by default.
+No feature is on by default. An old plugin name in `[plugins]`, such as
+`rig_watch::WatchPlugin`, is refused at the start, and the refusal gives the
+new one.
 
 ```toml
 # before
@@ -4167,12 +4215,16 @@ second summary. `compaction::Summarizing` lost the fields for it:
 | `Summarizing::state` | none |
 | `Summarizing::previous: Option<SummaryState>` | `Option<String>`, the text of the previous summary |
 | `Summarizing::turn_prefix`, `Summarizing::history` | none |
-| `compaction::summary_state` | `compaction::previous_summary` |
+| `compaction::summary_state(&conversation) -> SummaryState` | `compaction::previous_summary(&conversation) -> Option<String>` |
 | `compaction::OMITTED` | none |
 
 `Summarizing::plan`, `plan_at`, `replaces`, `messages` and `summary` stay. A
 reviewer in `ReviewSystems::Act` still edits `summary`, or sets it to `None`
 to cancel.
+
+Only a request the provider refuses as too long is compacted and sent again.
+A reply that the window cuts short is not. 0.47.2 dropped such a reply, kept
+it as an `OMITTED` aside, compacted and sent the request again.
 
 #### rig-tui
 
@@ -13721,6 +13773,7 @@ Renamed or relocated items, for searching.
 | `ThinkError` | `std::convert::Infallible` | 0.48 | 0.48 |
 | `Touches::conflicts_with(&b)` | `Touches::must_wait([&b])` | 0.48 | 0.48 |
 | `effect::family::{Completion, Tool, Embed, Rerank, Retrieve, Custom, Dynamic}` | the request types; none for `Dynamic` | 0.48 | 0.48 |
+| `serve::Serve::Family`, `effect::Served` | none; delete `type Family` from the `impl Serve` | 0.48 | 0.48 |
 | `effect::{KeyParts, EffectRow, RowGap}` | `HandlerKey`'s readers, `BTreeMap<HandlerKey, EffectFamily>`, `RowDiff` | 0.48 | 0.48 |
 | `ImageGenerationRequestBuilder`, `AudioGenerationRequestBuilder`, `TranscriptionRequestBuilder` | `ImageGenerationRequest`, `AudioGenerationRequest`, `TranscriptionRequest` | 0.48 | 0.48 |
 | `gemini::image_generation::ImageOptions` | `gemini::image_generation::ImageConfig` | 0.48 | 0.48 |
@@ -13748,6 +13801,12 @@ Renamed or relocated items, for searching.
 | `wire::{Request<W>, Response<W>}` | `<W::Op as Operation>::{Request, Response}` | 0.48 | 0.48 |
 | `openai::wire::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, ImagesDecoder, ImagesEvent}` | `Wire::decoder` on the wire | 0.48 | 0.48 |
 | `driver::warn_unmodeled` | `tracing::warn!` | 0.48 | 0.48 |
+| `openai::wire::{CompletionEnvelope, ModalityEnvelope, ModelCatalogue}` | the `fn` types in `DialectHooks` | 0.48 | 0.48 |
+| `gemini::caching::Clock` | the closure passed to `with_clock` | 0.48 | 0.48 |
+| `ManagedToolToken::default()` | `ManagedToolToken::new()` | 0.48 | 0.48 |
+| `test_utils::{MockEmbeddingModel, streaming_conformance::WireChunks}` | the types they stood for | 0.48 | 0.48 |
+| `providers::internal::{trace_json, LogTarget}` | removed | 0.48 | 0.48 |
+| `ProviderOptions::with::<P>(&options)` | `ProviderOptions::set(KEY, value)` | 0.48 | 0.48 |
 | `rig_memory::HeuristicTokenCounter` | `rig_memory::{message_estimate, tool_estimate}` | 0.48 | 0.48 |
 | `rig_memory::{prepare_compaction, prepare_compaction_at}` | `rig_memory::{plan_compaction, plan_compaction_at}` | 0.48 | 0.48 |
 | `rig_memory::CompactionPreparation` | `rig_memory::CompactionCut` | 0.48 | 0.48 |
@@ -13755,6 +13814,7 @@ Renamed or relocated items, for searching.
 | `rig_memory::{summary_text, SummaryFailure}` | `rig_memory::extract_summary`, `ResponseError` | 0.48 | 0.48 |
 | `rig_memory::serialize_conversation` | `rig_memory::serialize_for_budget` | 0.48 | 0.48 |
 | `rig_memory::estimate_message_tokens` | `rig_memory::message_estimate` | 0.48 | 0.48 |
+| `rig_memory::{turn_prefix_request, merge_split_turn, no_history, FileLists, SUMMARIZATION_SYSTEM_PROMPT, summarization_request, clamp_max_tokens, estimate_tokens, request_tokens, fit_to_model}` | removed | 0.48 | 0.48 |
 | `rig_helixdb::*` | `rig_vector_stores::helixdb::*` | 0.48 |
 | `rig_helixdb::HelixDBFilter` | `vector_store::request::Filter<serde_json::Value>` | 0.48 |
 | `HelixError::RemoteError { details }` | `HelixError::RemoteError { status, details }` | 0.48 |
@@ -13766,6 +13826,7 @@ Renamed or relocated items, for searching.
 | `rig_scylladb::*` | `rig_vector_stores::scylladb::*` | 0.48 |
 | `rig_vectorize::*` | `rig_vector_stores::vectorize::*` | 0.48 |
 | `rig_tungstenite::TungsteniteClient` | `rig_http::tungstenite::TungsteniteClient` | 0.48 |
+| `TungsteniteClient::connect(..) -> Result<BoxedWebSocketConnection>` | `-> Result<ws_client::WebSocket, Error>` | 0.48 |
 | `rig::rig_tungstenite` | `rig::tungstenite` | 0.48 |
 | `rig_fold::*` | `rig_plugins::fold::*` | 0.48 |
 | `rig_inspect::*` | `rig_plugins::inspect::*` | 0.48 |
@@ -13794,14 +13855,17 @@ Renamed or relocated items, for searching.
 | `rig_cassette::http::recorded_*` (eleven functions) | `rig_cassette::http::recorded_exchanges` | 0.48 |
 | `CassetteError::{UnreadableFixture, MalformedFixture, WriteFixture, MalformedClock, ClockWrite, WriteSnapshot}` | `CassetteError::File { kind, step, .. }` | 0.48 |
 | `CassetteError::{InvalidInteraction, InvalidSnapshot}::reason` | `source: Unplayable` | 0.48 |
-| `rig_cassette::http::Credential` | `Vec<(String, String)>` | 0.48 |
+| `rig_cassette::http::ledger::Credential` | `Vec<(String, String)>` | 0.48 |
 | `LogHeader::{signature, required}: EffectRow`, `ProgramIdentity::required: EffectRow` | `BTreeMap<HandlerKey, EffectFamily>` | 0.48 |
 | `rig_bedrock::extension::{BedrockOptions, BedrockExtras}` | the keys of `rig_bedrock::extension` and `extension::reply` | 0.48 |
 | `rig_bedrock::types::text_to_image::{TextToImageGeneration, TextToImageParams, ImageGenerationConfig, ImageQuality}` | removed; send an `ImageGenerationRequest` | 0.48 |
 | `rig_bedrock::embedding::EmbeddingFrame` | `Vec<EmbeddingResponse>` | 0.48 |
+| the fields of `rig_bedrock::extension::BedrockShared` and `rig_candle::extension::CandleShared` | the keys of each `extension`; the types are only markers now | 0.48 |
 | `rig_vertexai::extension::{VertexOptions, VertexGenerateContent, VertexGenerationConfig, VertexExtras}` | the keys of `rig_vertexai::extension` and `extension::reply` | 0.48 |
 | `rig_vertexai::completion::GEMINI_2_5_FLASH` | `rig_core::providers::gemini::completion::GEMINI_2_5_FLASH` | 0.48 |
 | `rig_gemini_grpc::extension::{GeminiGrpcOptions, GeminiGrpcExtras}` | the keys of `rig_gemini_grpc::extension` and `extension::reply` | 0.48 |
+| `rig_gemini_grpc::embedding::Embeddings`: `Payload = Vec<(String, EmbedContentRequest)>`, `Frame = (String, EmbedContentResponse)` | `Payload = Vec<EmbedContentRequest>`, `Frame = Vec<EmbedContentResponse>` | 0.48 |
+| `rig_candle::CandleAdapter<'id>` | `rig_candle::CandleAdapter` | 0.48 |
 | `rig_candle::extension::{CandleOptions, CandleExtras}` | the keys of `rig_candle::extension` and `extension::reply` | 0.48 |
 | `CandleError::Inference(text)` and 17 more | `CandleError::Failed { fault: CandleFault::Inference, .. }`, `CandleError::fault()` | 0.48 |
 | `CandleError::StreamingChannelClosed` | `CandleError::Cancelled` | 0.48 |
@@ -13809,6 +13873,7 @@ Renamed or relocated items, for searching.
 | `rig_typesafeai::{Noul, NoulAnswer { noul }}` | `{Predicate, PredicateAnswer { probability }}` | 0.48 |
 | `rig_typesafeai::Query::Response` | removed; implement `Query::collect` | 0.48 |
 | `rig_typesafeai::Evaluation` | `rig_core::decision::Decide` | 0.48 |
+| `Model<JevConfig>::call(types::Request) -> types::Response` | `call(DecisionRequest) -> DecisionResponse` | 0.48 |
 | `rig_ecs::stage::Outcome::{refused, custom, from}`, `Outcome(..)` | `rig_ecs::stage::Resolution::{refused, custom, from}`, `Resolution(..)` | 0.48 |
 | inserting an `Outcome` on an effect | `Decision::decide(by, resolution)` | 0.48 |
 | `*outcome = edited` | `Outcome::review()` | 0.48 |
@@ -13837,10 +13902,12 @@ Renamed or relocated items, for searching.
 | `launch::Carry::warned`, `env::WARNED` | none | 0.48 |
 | `rig_harness_protocol::STOP_WINDOW` | none | 0.48 |
 | `Invocation::{parse, from_env}`, `AgentDescription::invocation`, `SessionId::from_env` error `String` | `UsageError` | 0.48 |
+| `<SessionId as FromStr>::Err`, `<StartReason as FromStr>::Err` = `String` | `UsageError` | 0.48 |
 | `Home::find` error `String` | `io::Error` | 0.48 |
 | `SessionDir::hold() -> io::Result<Option<File>>` | `SessionDir::hold_existing() -> io::Result<Option<SessionLock>>` | 0.48 |
 | `SessionDir::set_working_directory(path)` | `SessionLock::set_working_directory(path)` | 0.48 |
 | `rig_tools::fs::{Prefix, read_prefix}` | `Workspace::read`, then `Contents::{text, cut}` | 0.48 |
+| `Prefix::of(contents, cap)`, `Prefix::size` | the `Contents` itself, `Contents::size` | 0.48 |
 | `attach::read_image` error `String` | `io::Error` | 0.48 |
 | `attach::Attached::unattached: Vec<String>` | `Vec<(String, UserContent)>` | 0.48 |
 | `rig_watch::{Watch, Watching}` | `rig_plugins::watch::{Wait, Waits}` | 0.48 |
@@ -13854,11 +13921,12 @@ Renamed or relocated items, for searching.
 | `telemetry::usage::UnknownSpend` | none | 0.48 |
 | `Lifecycle::Finished(String)` | `Lifecycle::Finished(ReportBody)` | 0.48 |
 | `Rebuild::Update` | `Rebuild::Update(Channel)` | 0.48 |
-| `compaction::summary_state` | `compaction::previous_summary` | 0.48 |
+| `compaction::summary_state(..) -> SummaryState` | `compaction::previous_summary(..) -> Option<String>` | 0.48 |
+| `Summarizing::previous: Option<SummaryState>` | `Option<String>` | 0.48 |
 | `compaction::OMITTED` | none | 0.48 |
 | `Summarizing::{state, turn_prefix, history}` | none | 0.48 |
 | `rig_tui::MainInput` | `Single<&mut Editor, With<MainEditor>>` | 0.48 |
-| `rig_tui::MainTranscript` | `Single<&mut TranscriptView, With<MainPane>>` | 0.48 |
+| `rig_tui::MainTranscript`, `rig_tui::pane::MainTranscript` | `Single<&mut TranscriptView, With<MainPane>>` | 0.48 |
 | `PickerInput::in_input()` | `Editor::answering().is_some()` | 0.48 |
 | `rig_acp::AcpPlugin`, crate `rig-acp` | `rig_mcp_client::acp::AcpPlugin`, feature `acp` of `rig-mcp-client` | 0.48 | 0.48 |
 | `rig_fold::FoldPlugin`, crate `rig-fold` | `rig_plugins::fold::FoldPlugin`, feature `fold` of `rig-plugins` | 0.48 | 0.48 |
