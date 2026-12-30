@@ -3766,10 +3766,6 @@ Restored messages are described in the next block.
 `restore::project_session(world, &session)` is new. It loads a saved session
 into a world for inspection. It starts no turn and no logger.
 
-A settled tool call cannot be replaced any more. A `SupersededBy` inserted on one is
-taken off again and its successor does not run, so replace a call before it
-settles.
-
 #### Messages cannot be held; `Unsent` is gone
 
 A `HoldOf` on an `Incoming` does nothing now, and `ReadyToStart` and
