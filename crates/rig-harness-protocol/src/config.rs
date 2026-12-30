@@ -459,11 +459,14 @@ impl fmt::Display for Error {
                 table,
                 problem,
             } => write!(f, "{} [{table}]: {problem}", path.display()),
-            Self::Unknown(plugin) => write!(
-                f,
-                "no plugin or branch `{plugin}`; `rig plugin list` shows them, and \
-                 `rig plugin add` adds another crate's"
-            ),
+            Self::Unknown(plugin) => match renamed(plugin) {
+                Some(now) => write!(f, "`{plugin}` is now `{now}`"),
+                None => write!(
+                    f,
+                    "no plugin or branch `{plugin}`; `rig plugin list` shows them, and \
+                     `rig plugin add` adds another crate's"
+                ),
+            },
             Self::Unavailable { plugin, targets } => write!(
                 f,
                 "`{plugin}` does not build on {}; it builds on {} only",
@@ -690,26 +693,48 @@ const REMOVED: &[&str] = &[
     "rig_steel::SteelPlugin",
 ];
 
+/// Whether `name` names `plugin`: by its type path, its crate or its branch.
+fn names_it(name: &str, plugin: &str) -> bool {
+    let krate = krate_of(plugin);
+    let branch = area(plugin).map(|area| format!("{krate}/{area}"));
+    plugin == name || krate == name || branch.as_deref() == Some(name)
+}
+
+/// The crate in the type path `plugin`, as Cargo names it.
+fn krate_of(plugin: &str) -> String {
+    plugin
+        .split("::")
+        .next()
+        .unwrap_or(plugin)
+        .replace('_', "-")
+}
+
+/// What the plugin or branch `name` of an earlier rig is called now.
+fn renamed(name: &str) -> Option<String> {
+    let (_, now) = RENAMED.iter().find(|(old, _)| names_it(name, old))?;
+    Some(match area(now).filter(|_| !name.contains("::")) {
+        Some(area) => format!("{}/{area}", krate_of(now)),
+        None => (*now).to_owned(),
+    })
+}
+
 /// Why the plugin or branch `name` in `list` is refused, when an earlier rig
 /// had it: its name now, or that it is gone.
 fn outdated(name: &str, list: &str) -> Option<String> {
-    let krate = |plugin: &str| plugin.split("::").next().map(|it| it.replace('_', "-"));
-    let was = |plugin: &str| plugin == name || krate(plugin).as_deref() == Some(name);
-    if let Some((_, now)) = RENAMED.iter().find(|(old, _)| was(old)) {
-        let now = match (name.contains("::"), area(now), krate(now)) {
-            (false, Some(area), Some(krate)) => format!("{krate}/{area}"),
-            _ => (*now).to_owned(),
-        };
+    if let Some(now) = renamed(name) {
         return Some(format!(
             "`{name}` in `{list}` is now `{now}`: rename it there"
         ));
     }
-    REMOVED.iter().any(|plugin| was(plugin)).then(|| {
-        format!(
-            "`{name}` in `{list}` is no longer part of rig: `rig plugin disable {name}` takes \
+    REMOVED
+        .iter()
+        .any(|plugin| names_it(name, plugin))
+        .then(|| {
+            format!(
+                "`{name}` in `{list}` is no longer part of rig: `rig plugin disable {name}` takes \
              it out"
-        )
-    })
+            )
+        })
 }
 
 /// Reads the branches and extras into `chosen` and borrows the individual
@@ -782,7 +807,9 @@ fn choices<'a>(
                 continue;
             }
             let branch = is_branch(plugin, &chosen.extra);
-            if !branch && let Some(problem) = outdated(plugin, list) {
+            if plugin.contains("::")
+                && let Some(problem) = outdated(plugin, list)
+            {
                 old.push(problem);
                 continue;
             }

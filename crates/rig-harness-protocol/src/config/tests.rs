@@ -501,13 +501,23 @@ fn a_renamed_plugin_is_refused_naming_its_new_name() {
     }
 }
 
+/// Turning a plugin on by its old name says the new one, not to add a crate.
+#[test]
+fn an_unknown_name_that_was_renamed_says_the_new_one() {
+    let said = Error::Unknown("rig_watch::WatchPlugin".to_owned()).to_string();
+    assert_eq!(
+        said,
+        "`rig_watch::WatchPlugin` is now `rig_plugins::watch::WatchPlugin`"
+    );
+}
+
 /// A crate that went into another is refused as a branch naming the area it
 /// is now, a removed plugin says so, and all are named at once.
 #[test]
 fn every_outdated_name_is_refused_at_once() {
     let said = refusal(
         "enable = [\"rig_steel::SteelPlugin\", \"rig_watch::WatchPlugin\"]\n\
-         off = [\"rig-traffic\", \"rig-acp\", \"rig-steel\"]",
+         off = [\"rig-traffic\", \"rig-acp\", \"rig-steel\", \"rig-basics/helpers\"]",
     );
     let gone = |name: &str, list: &str| {
         format!(
@@ -523,6 +533,7 @@ fn every_outdated_name_is_refused_at_once() {
         "`rig-traffic` in `off` is now `rig-plugins/traffic`: rename it there".to_owned(),
         "`rig-acp` in `off` is now `rig-mcp-client/acp`: rename it there".to_owned(),
         gone("rig-steel", "off"),
+        gone("rig-basics/helpers", "off"),
     ];
     let expected = format!("/h/settings.toml [plugins]: {}", expected.join("; "));
     assert_eq!(said, Some(expected));

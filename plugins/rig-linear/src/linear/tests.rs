@@ -402,6 +402,16 @@ fn observe_exit(app: &mut App) {
     });
 }
 
+/// The name sessions of 0.47 have it saved under.
+#[test]
+fn the_saved_session_keeps_its_name() {
+    use bevy_reflect::TypePath;
+    assert_eq!(
+        SavedLinearSession::type_path(),
+        "rig_linear::SavedLinearSession"
+    );
+}
+
 fn outcome_result(app: &App, call: Option<Entity>) -> Option<&ToolResult> {
     let call = call?;
     let world = app.world();
