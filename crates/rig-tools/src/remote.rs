@@ -691,13 +691,14 @@ impl Workspace for Remote {
             }
         };
         // A git that fails ends its list with `/`, a name it never lists,
-        // on which the filter, so the listing, fails too. Without a file
-        // monitor, as the repository's config, which a tool may write, names
-        // a command for it.
+        // on which the filter, so the listing, fails too. The
+        // repository's config, which a tool may write, can name a command for
+        // a file monitor and for fetching a missing object: neither runs.
         let script = format!(
             "{GONE}; r={}; [ -f \"$r\" ] && exit {ROOT_IS_A_FILE}; \
              [ -e \"$r\" ] || ! gone \"$r\" || exit {NOT_FOUND}; cd \"$r\" || exit 1; \
-             if {git}; then {{ git -c core.fsmonitor=false ls-files -z -co --exclude-standard || printf '\\0/\\0'; }} | \
+             if {git}; then {{ GIT_NO_LAZY_FETCH=1 \
+             GIT_ALLOW_PROTOCOL=none git -c core.fsmonitor=false ls-files -z -co --exclude-standard || printf '\\0/\\0'; }} | \
              xargs -0 sh -c 'for f do [ \"$f\" != / ] || exit 255; \
              if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then printf \"%s\\0\" \"$f\"; fi; done' sh; \
              else find . -type f -print0; fi",
