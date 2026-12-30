@@ -63,8 +63,8 @@ use super::inbox::{Unanswered, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Decision, ForAgent, Outcome, PendingDecision, Settled, Started};
-use super::tools::{OriginalCall, ToolRequest};
+use super::stage::{Decision, ForAgent, Outcome, PendingDecision, Resolution, Settled, Started};
+use super::tools::{OriginalCall, ResultFilter, ToolRequest};
 use super::turn::{Stopper, not_finished, turn_call};
 
 /// The kind of the aside that marks a call that may change something from
@@ -694,6 +694,7 @@ fn carry_on_restored(
     In(agent): In<Entity>,
     mut agents: Query<(&AgentId, &mut Conversation)>,
     effects: Res<Effects>,
+    filter: Option<Res<ResultFilter>>,
     mut commands: Commands,
 ) {
     let Ok((id, mut conversation)) = agents.get_mut(agent) else {
@@ -710,14 +711,20 @@ fn carry_on_restored(
         let turn = commands.spawn((TurnOf(agent), state, Restored)).id();
         for ((at, call), mark) in pending.into_iter().zip(owed) {
             let call = ToolRequest { call }.in_reply(at, reply, turn, agent);
-            let mut restored = commands.spawn((call, Restored));
-            if let Some(mark) = mark {
-                match mark {
-                    CallMark::Started { .. } => restored.insert(Interrupted),
-                    CallMark::Settled { result, facts, .. } => {
-                        restored.insert((KeptFacts(facts), Outcome::settled(result), Settled))
-                    }
-                };
+            // Each at once, so no observer takes one for a call still open.
+            match mark {
+                Some(CallMark::Settled { result, facts, .. }) => {
+                    let kept = Resolution::from(result);
+                    let filtered = filter.as_deref().and_then(|filter| (filter.0)(&kept));
+                    let outcome = Outcome::settled(filtered.unwrap_or(kept));
+                    commands.spawn((call, Restored, KeptFacts(facts), outcome, Settled));
+                }
+                Some(CallMark::Started { .. }) => {
+                    commands.spawn((call, Restored, Interrupted));
+                }
+                None => {
+                    commands.spawn((call, Restored));
+                }
             }
         }
     } else if conversation.awaits_model() {

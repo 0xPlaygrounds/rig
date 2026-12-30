@@ -1290,6 +1290,41 @@ fn a_steer_leaves_a_held_call_held() {
     h.run_until(|world| conversation_mentions(world, agent, "denied"));
 }
 
+/// A decided call whose answer a plugin took off gets the stop's answer, and
+/// its record names no decider.
+#[test]
+fn a_stop_answers_a_decided_call_that_lost_its_answer() {
+    let model = Model::from_stream_turns([step_turn(&["c1", "c2"])]);
+    let mut h = need!(TurnHarness::new(&model));
+    h.with_stopper_filter(|_| None);
+    h.app.add_observer(
+        |added: On<Add<Outcome>>,
+         calls: Query<&ToolRequest>,
+         mut done: Local<bool>,
+         mut commands: Commands| {
+            let c2 = (calls.get(added.entity)).is_ok_and(|it| it.call.id.to_string() == "c2");
+            if c2 && !std::mem::replace(&mut *done, true) {
+                commands.entity(added.entity).remove::<Outcome>();
+            }
+        },
+    );
+    h.start_first("run two steps");
+    let c2 = need!(h.unsettled_call("c2"), "c2 waits");
+    h.decide_unsettled("c2", "gate", ToolResult::success("allowed".into()));
+    h.app.update();
+    assert!(h.app.world().get::<Outcome>(c2).is_none(), "taken off");
+    h.stop();
+    h.run_until_ended();
+    let of_c2 = h
+        .results()
+        .into_iter()
+        .filter(|(id, ..)| id == "c2")
+        .count();
+    assert_eq!(of_c2, 1, "{:?}", h.results());
+    let record = need!(h.tool_record(Some(1)), "a record for c2");
+    assert_eq!(record.decided_by, None, "{record:?}");
+}
+
 /// A stop answers a running call through the `ResultFilter` on the call as
 /// it settles, as in the conversation: the filter sees the same cancelled
 /// outcome on both.

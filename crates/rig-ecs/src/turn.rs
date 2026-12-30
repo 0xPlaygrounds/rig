@@ -811,7 +811,7 @@ impl Stopper<'_, '_> {
                     && !self
                         .decisions
                         .get(call.entity)
-                        .is_ok_and(Decision::is_decided)
+                        .is_ok_and(|decision| decision.get().is_some())
                 {
                     cut.push(slot.original.at);
                 }
@@ -948,6 +948,13 @@ fn answer_stopped(world: &mut World, call: Entity, why: &str) {
         || entity.contains::<SupersededBy>()
     {
         return;
+    }
+    // A decision applied before went with the answer someone took off.
+    if let Some(decision) = entity.get::<Decision>()
+        && decision.is_decided()
+        && decision.get().is_none()
+    {
+        entity.insert(Decision::default());
     }
     let answer = if let Some(IfStopped(outcome)) = entity.get() {
         outcome.clone()
@@ -1115,9 +1122,10 @@ fn stop_for_exit(
 }
 
 /// Logs the results the calls of the replies left for the restart got so
-/// far, in call order; the restart answers the rest.
+/// far, in call order; the restart answers the rest. A turn still
+/// [`Restored`] got none: its session holds what its calls had.
 fn log_answered_results(
-    turns: Query<(&TurnOf, &Turn, &Calls)>,
+    turns: Query<(&TurnOf, &Turn, &Calls), Without<Restored>>,
     replies: Query<ReplyCall, With<Decision>>,
     mut agents: Query<&mut Conversation>,
     filter: Option<Res<ResultFilter>>,

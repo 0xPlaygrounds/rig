@@ -1826,6 +1826,48 @@ fn state_marks_only_the_agent_with_a_detached_call_as_working() {
     }
 }
 
+/// Answers a call in the background, some frames after its agent's turn ended.
+fn answer_later(
+    detached: Query<Entity, With<Detached>>,
+    turns: Query<(), With<ActiveTurn>>,
+    mut decisions: Query<&mut Decision>,
+    mut idle: Local<u32>,
+) {
+    for call in &detached {
+        *idle += u32::from(turns.is_empty());
+        if *idle == 20
+            && let Ok(mut decision) = decisions.get_mut(call)
+        {
+            let result = rig_core::tool::ToolResult::success("3 failed".into());
+            decision.decide(Decider::plugin("test"), result);
+        }
+    }
+}
+
+/// A one-shot run ends with what the agent says of a call that went on after
+/// its turn, not with what it said meanwhile.
+#[test]
+fn a_one_shot_run_waits_for_a_call_in_the_background() {
+    let model = Model::from_stream_turns([
+        calls("c1", "slow", json!({})),
+        reply("Waiting."),
+        reply("Three failed."),
+    ]);
+    let (_, lines) = one_shot("Test it.", None, &model, true, |app| {
+        app.add_open_tool(
+            "slow",
+            "Tests.",
+            ToolOptions::default(),
+            |_: On<ToolCalled<Value>>| {},
+        )
+        .add_systems(Update, answer_later);
+        let after = std::time::Duration::ZERO;
+        NudgePlugin { after }.install(app.world_mut());
+    });
+    let exit = lines.first_of("exit");
+    assert_eq!(at(&exit, "answer"), "Three failed.", "{:?}", lines.parsed());
+}
+
 #[test]
 fn an_approval_is_answered_over_the_pipe_and_eof_ends_the_run() {
     let model = Model::from_stream_turns([calls("c1", "wait", json!({})), reply("ok")]);
