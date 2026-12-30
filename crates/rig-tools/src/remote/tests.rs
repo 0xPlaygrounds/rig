@@ -1395,6 +1395,25 @@ fn a_git_listing_there_holds_only_files_there() {
     assert!(broken.is_err(), "{broken:?}");
 }
 
+/// A name git gives that is not below the listed directory is not listed: a
+/// tool may write the index it comes from.
+#[test]
+fn a_listing_there_holds_no_name_outside_the_directory() {
+    use crate::workspace::Listing;
+
+    let names = "printf '../secret\\0/etc/passwd\\0a/../../b\\0./../c\\0./d.rs\\0e.rs\\0'";
+    let there = Remote::new("made", ["sh", "-c", names], Launcher::default);
+    assert!(there.is_ok());
+    let Ok(there) = there else {
+        return;
+    };
+    for listing in [Listing::Visible, Listing::Hidden, Listing::All] {
+        let listed = there.files(Path::new("~/base"), None, listing);
+        let names = ["d.rs", "e.rs"].map(|name| Path::new("~/base").join(name));
+        assert_eq!(listed.map(|it| it.files).ok(), Some(names.to_vec()));
+    }
+}
+
 /// A batch read whose answer ends inside a file fails that file and every
 /// one after it: the bytes that came are the file's, so a line of them
 /// that reads as `m` does not say the next file is missing.

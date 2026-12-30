@@ -687,18 +687,19 @@ impl Workspace for Remote {
         let git = match listing {
             Listing::All => "false",
             Listing::Visible | Listing::Hidden => {
-                "git rev-parse --is-inside-work-tree >/dev/null 2>&1"
+                "[ \"$(git rev-parse --is-inside-work-tree 2>/dev/null)\" = true ]"
             }
         };
         // A git that fails ends its list with `/`, a name it never lists,
         // on which the filter, so the listing, fails too. The
         // repository's config, which a tool may write, can name a command for
-        // a file monitor and for fetching a missing object: neither runs.
+        // a file monitor and for fetching a missing object: neither runs, the
+        // second from git 2.45 on.
         let script = format!(
             "{GONE}; r={}; [ -f \"$r\" ] && exit {ROOT_IS_A_FILE}; \
              [ -e \"$r\" ] || ! gone \"$r\" || exit {NOT_FOUND}; cd \"$r\" || exit 1; \
              if {git}; then {{ GIT_NO_LAZY_FETCH=1 \
-             GIT_ALLOW_PROTOCOL=none git -c core.fsmonitor=false ls-files -z -co --exclude-standard || printf '\\0/\\0'; }} | \
+             git -c core.fsmonitor=false ls-files -z -co --exclude-standard || printf '\\0/\\0'; }} | \
              xargs -0 sh -c 'for f do [ \"$f\" != / ] || exit 255; \
              if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then printf \"%s\\0\" \"$f\"; fi; done' sh; \
              else find . -type f -print0; fi",
@@ -719,7 +720,11 @@ impl Workspace for Remote {
         let mut files: Vec<PathBuf> = String::from_utf8_lossy(&ran.stdout)
             .split('\0')
             .map(|name| Path::new(name.trim_start_matches("./")))
-            .filter(|name| !name.as_os_str().is_empty() && listing.keeps(name, false))
+            // An index someone wrote can name what is outside the directory.
+            .filter(|name| {
+                let inside = (name.components()).all(|part| matches!(part, Component::Normal(_)));
+                inside && !name.as_os_str().is_empty() && listing.keeps(name, false)
+            })
             .map(|name| root.join(name))
             .filter(|path| {
                 globs
