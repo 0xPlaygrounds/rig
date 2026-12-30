@@ -626,7 +626,10 @@ pub struct Settled;
 /// `app.add_observer(follow_successor::<Summarizing>)`.
 pub fn follow_successor<M: Component>(
     superseded: On<Add<SupersededBy>>,
-    owned: Query<(&SupersededBy, Option<&HoldOf>, Option<&RequestOf>), (With<M>, Without<Settled>)>,
+    owned: Query<
+        (&SupersededBy, Option<&HoldOf>, Option<&RequestOf>),
+        (With<M>, Or<(Without<Settled>, Without<ToolRequest>)>),
+    >,
     mut commands: Commands,
 ) {
     let old = superseded.entity;
