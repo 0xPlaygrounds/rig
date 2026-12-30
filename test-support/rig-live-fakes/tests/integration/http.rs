@@ -103,7 +103,7 @@ async fn line_breaks_in_an_event_stay_in_its_data_and_never_start_a_field()
 }
 
 #[tokio::test]
-async fn head_204_and_304_responses_carry_no_body()
+async fn head_204_205_and_304_responses_carry_no_body()
 -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let body = json!({"a": 1});
     let script = Script::new()
@@ -111,18 +111,32 @@ async fn head_204_and_304_responses_carry_no_body()
         .respond(200, body.clone())
         .expect_open(json!({"method": "DELETE"}))
         .respond(204, body.clone())
+        .expect_open(json!({"method": "POST"}))
+        .respond(205, json!("reset"))
         .expect_open(json!({"method": "GET"}))
         .respond(304, body);
     let fake = Fake::start(Protocol::Http, script, &Clock::new()).await?;
-    for method in ["HEAD", "DELETE", "GET"] {
+    for (method, status) in [("HEAD", 200), ("DELETE", 204), ("POST", 205), ("GET", 304)] {
         let mut tcp = TcpStream::connect(fake.http_url().trim_start_matches("http://")).await?;
         let request = format!("{method} /a HTTP/1.1\r\nHost: a\r\n\r\n");
         tcp.write_all(request.as_bytes()).await?;
         let mut answer = String::new();
         within(tcp.read_to_string(&mut answer)).await??;
-        let length = answer.to_ascii_lowercase().contains("content-length");
+        let expected_length = match status {
+            200 => Some("7"),
+            205 => Some("0"),
+            _ => None,
+        };
+        let length = answer
+            .lines()
+            .find_map(|line| line.strip_prefix("Content-Length: "));
         ensure(
-            answer.ends_with("\r\n\r\n") && length == (method == "HEAD"),
+            answer.starts_with(&format!("HTTP/1.1 {status} "))
+                && answer
+                    .split_once("\r\n\r\n")
+                    .is_some_and(|(_, body)| body.is_empty())
+                && length == expected_length
+                && answer.contains("Content-Type:") == (method == "HEAD"),
             format!("{method}: {answer:?}"),
         )?;
     }
