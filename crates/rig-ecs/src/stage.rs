@@ -348,8 +348,7 @@ pub struct Started {
 /// A reviewer edits it through [`review`](Self::review)
 /// (`Query<&mut Outcome, ReadyToSettle>`), and the record keeps the first
 /// answer as its outcome and the edited one as the reviewed one. Once the
-/// effect [`Settled`] it is final, also across a restart: it is not reviewed
-/// again, and a successor linked to a settled tool call does not run.
+/// effect [`Settled`] it is final, also across a restart.
 #[derive(Component, Debug)]
 #[component(on_insert = answered)]
 pub struct Outcome {
@@ -626,10 +625,7 @@ pub struct Settled;
 /// `app.add_observer(follow_successor::<Summarizing>)`.
 pub fn follow_successor<M: Component>(
     superseded: On<Add<SupersededBy>>,
-    owned: Query<
-        (&SupersededBy, Option<&HoldOf>, Option<&RequestOf>),
-        (With<M>, Or<(Without<Settled>, Without<ToolRequest>)>),
-    >,
+    owned: Query<(&SupersededBy, Option<&HoldOf>, Option<&RequestOf>), With<M>>,
     mut commands: Commands,
 ) {
     let old = superseded.entity;
@@ -891,7 +887,6 @@ pub(crate) fn build(app: &mut App) {
     app.init_resource::<Passes>()
         .add_message::<EffectRecorded>()
         .add_message::<StreamDelta>()
-        .add_observer(refuse_successor)
         .edit_schedule(BetweenStages, super::single_threaded)
         .edit_schedule(AgentPass, |pass| {
             super::single_threaded(pass);
@@ -1252,14 +1247,8 @@ pub(crate) fn moved<C: Component>(mut world: DeferredWorld, context: HookContext
 
 /// Gives the successor of a call of a reply the call's place
 /// ([`InReply`]), and each successor after it that has none, as a chain
-/// may be linked from its end; and counts the move. A settled tool call is
-/// not replaced ([`refuse_successor`]).
+/// may be linked from its end; and counts the move.
 fn superseded(mut world: DeferredWorld, context: HookContext) {
-    if world.get::<Settled>(context.entity).is_some()
-        && world.get::<ToolRequest>(context.entity).is_some()
-    {
-        return;
-    }
     let next = |world: &DeferredWorld, effect: Entity| {
         world
             .get::<SupersededBy>(effect)
@@ -1280,29 +1269,6 @@ fn superseded(mut world: DeferredWorld, context: HookContext) {
         }
     }
     moved::<SupersededBy>(world, context);
-}
-
-/// Takes the link to a successor off a tool call that had settled, and
-/// cancels the successor when it replaces nothing else, so what ended does
-/// not run again. A message in the place of one delivered is a new one.
-fn refuse_successor(
-    linked: On<Insert<SupersededBy>>,
-    settled: Query<&SupersededBy, (With<Settled>, With<ToolRequest>)>,
-    mut commands: Commands,
-) {
-    let old = linked.entity;
-    let Ok(new) = settled.get(old).map(SupersededBy::successor) else {
-        return;
-    };
-    commands.queue(move |world: &mut World| {
-        if let Ok(mut old) = world.get_entity_mut(old) {
-            old.remove::<SupersededBy>();
-        }
-        if world.get::<Supersedes>(new).is_none() {
-            let why = "Not run: the call it was to replace had ended.";
-            cancel(world, new, why, CancelReason::ParentEnded);
-        }
-    });
 }
 
 /// Gives a new effect its id, and its parent from the effect it is a

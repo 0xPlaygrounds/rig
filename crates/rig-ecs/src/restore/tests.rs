@@ -976,49 +976,7 @@ fn a_restart_stops_a_call_put_in_place_of_a_restored_one() {
     let stopped = matches!(ended.as_slice(),
         [TurnOutcome::Stopped(stop)] if *stop.cause() == StopCause::Restarted);
     assert!(stopped && !said.contains("done"), "{ended:?} {said}");
-    // `touch` had settled, so nothing took its place.
-    assert_eq!(said.matches("touched").count(), 1, "{said}");
 }
-
-/// What replaces a call that had settled does not run, also in a turn that
-/// carries on, and is no successor.
-#[test]
-fn a_settled_call_is_not_run_again_by_a_successor() {
-    let store = crashed_mid_reply("touch");
-    let model = done_model();
-    let app = tools_app(&store, &model, |app| {
-        app.init_resource::<Replacements>().add_observer(
-            |added: On<Add<Restored>>,
-             calls: Query<(&ToolRequest, &Effect, &CallOf, &ForAgent), With<Settled>>,
-             mut made: ResMut<Replacements>,
-             mut commands: Commands| {
-                let Ok((request, effect, &CallOf(turn), &ForAgent(agent))) =
-                    calls.get(added.entity)
-                else {
-                    return;
-                };
-                commands.entity(turn).insert(CarryOn);
-                let effect = Effect::with_parent_id(effect.parent);
-                let next = (request.clone(), effect, CallOf(turn), ForAgent(agent));
-                let mut next = commands.spawn(next);
-                next.add_related::<SupersededBy>(&[added.entity]);
-                made.0.push((added.entity, next.id()));
-            },
-        );
-    });
-    let world = app.world();
-    let made = &world.resource::<Replacements>().0;
-    let (old, new) = *need!(made.first(), "`touch` was settled when it came back");
-    assert!(world.get::<SupersededBy>(old).is_none());
-    assert!(world.get::<crate::stage::Supersedes>(new).is_none());
-    assert!(world.get::<Started>(new).is_none());
-    let ran = world.get::<Outcome>(new).map(|outcome| outcome.0.is_ok());
-    assert_ne!(ran, Some(true), "it did not run");
-}
-
-/// Each settled call that came back, and what was made in its place.
-#[derive(Resource, Default)]
-struct Replacements(Vec<(Entity, Entity)>);
 
 /// The result of a call that had settled goes through the `ResultFilter` of
 /// the run that brings it back.
