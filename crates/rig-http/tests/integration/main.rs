@@ -1,2 +1,0 @@
-mod observer;
-mod scripted;

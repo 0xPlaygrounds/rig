@@ -1,0 +1,59 @@
+# Throwaway: the published 0.48.0-rc.4 crates, as a user gets them.
+name: Published rc.4
+on:
+  push:
+    branches: [chk/rc4-install]
+permissions:
+  contents: read
+env:
+  V: 0.48.0-rc.4
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  agent:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        locked: ["--locked", ""]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - run: rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+      - run: cargo install rig --version "=$V" ${{ matrix.locked }}
+      - run: rig --version
+      - run: rig build
+      - run: rig plugin list
+      - run: |
+          for p in rig_mcp_client::mcp::McpPlugin rig_plugins::watch::WatchPlugin; do rig plugin enable "$p"; done
+          rig build
+      - if: always()
+        run: tail -60 ~/.rig/build.log || true
+  library:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: readme, deps: "rig@=0.48.0-rc.4"}
+          - {name: stores, deps: "rig-vector-stores@=0.48.0-rc.4 --features qdrant,mongodb,neo4j,milvus,scylladb,s3vectors,helixdb,vectorize"}
+          - {name: plugins, deps: "rig-plugins@=0.48.0-rc.4 --features fold,inspect,traffic,watch"}
+          - {name: facade, deps: "rig@=0.48.0-rc.4 --features memory,qdrant,sqlite,websocket,rmcp"}
+          - {name: computer, deps: "rig-computer-use@=0.48.0-rc.4"}
+          - {name: core, deps: "rig-core@=0.48.0-rc.4"}
+    name: library (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - run: |
+          rustup toolchain install 1.97.1 --profile minimal && rustup default 1.97.1
+          sudo apt-get update -q && sudo apt-get install -qy protobuf-compiler libasound2-dev
+      - run: |
+          cargo new --bin app && cd app
+          cargo add ${{ matrix.deps }}
+          cargo add tokio --features macros,rt-multi-thread
+          if [ "${{ matrix.name }}" = readme ]; then
+            curl -sSfL "https://raw.githubusercontent.com/0xPlaygrounds/rig/v$V/README.md" |
+              awk '/^```rust/{f=1;next} /^```/{f=0} f' > src/main.rs
+            cat src/main.rs
+          fi
+          cargo check
+          cargo tree -i rig-core --depth 0
