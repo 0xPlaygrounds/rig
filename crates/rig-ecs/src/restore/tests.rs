@@ -976,6 +976,26 @@ fn a_restart_stops_a_call_put_in_place_of_a_restored_one() {
     let stopped = matches!(ended.as_slice(),
         [TurnOutcome::Stopped(stop)] if *stop.cause() == StopCause::Restarted);
     assert!(stopped && !said.contains("done"), "{ended:?} {said}");
+    // `touch` had settled, so nothing took its place.
+    assert_eq!(said.matches("touched").count(), 1, "{said}");
+}
+
+/// The result of a call that had settled goes through the `ResultFilter` of
+/// the run that brings it back.
+#[test]
+fn a_restored_result_goes_through_the_result_filter() {
+    let (_, said, _) = restart_after_crash(|app| {
+        let filter = |answer: &Resolution| {
+            let text = answer.tool_result().output().render();
+            let hidden = text.replace("touched", "[hidden]");
+            Some(rig_core::tool::ToolResult::success(hidden.into()).into())
+        };
+        app.insert_resource(crate::tools::ResultFilter(Arc::new(filter)));
+    });
+    assert!(
+        said.contains("[hidden]") && !said.contains("touched"),
+        "{said}"
+    );
 }
 
 /// Refuses a restored `wait` that a crash interrupted.

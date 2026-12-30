@@ -37,9 +37,11 @@ pub(crate) struct Seen {
 
 impl SeenItem<'_, '_> {
     /// Whether the kernel owes a record for it: one for an effect of its
-    /// kind, unless it came back settled, which an earlier run recorded.
+    /// kind, unless it came back settled with its result, which an earlier
+    /// run recorded. One a stop cancels before it is admitted has none.
     fn known(&self) -> bool {
-        let back = self.restored && self.settled && self.admitted.is_none();
+        let answered = self.outcome.is_some_and(|outcome| outcome.0.is_ok());
+        let back = self.restored && self.settled && self.admitted.is_none() && answered;
         let kind = self.message.is_some() || self.tool.is_some() || self.built || self.asked;
         kind && !back
     }

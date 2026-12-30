@@ -348,7 +348,8 @@ pub struct Started {
 /// A reviewer edits it through [`review`](Self::review)
 /// (`Query<&mut Outcome, ReadyToSettle>`), and the record keeps the first
 /// answer as its outcome and the edited one as the reviewed one. Once the
-/// effect [`Settled`] it is final, also across a restart.
+/// effect [`Settled`] it is final, also across a restart: it is not reviewed
+/// again, and the effect not replaced.
 #[derive(Component, Debug)]
 #[component(on_insert = answered)]
 pub struct Outcome {
@@ -1247,8 +1248,14 @@ pub(crate) fn moved<C: Component>(mut world: DeferredWorld, context: HookContext
 
 /// Gives the successor of a call of a reply the call's place
 /// ([`InReply`]), and each successor after it that has none, as a chain
-/// may be linked from its end; and counts the move.
+/// may be linked from its end; and counts the move. A settled effect is not
+/// replaced: its link is taken off.
 fn superseded(mut world: DeferredWorld, context: HookContext) {
+    if world.get::<Settled>(context.entity).is_some() {
+        let mut commands = world.commands();
+        commands.entity(context.entity).try_remove::<SupersededBy>();
+        return;
+    }
     let next = |world: &DeferredWorld, effect: Entity| {
         world
             .get::<SupersededBy>(effect)

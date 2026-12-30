@@ -10,6 +10,9 @@ Optional plugins that let agents use graphical programs, and [a fox](#the-fox) w
 | **On** | Linux | Linux and macOS |
 | **Turn it on** | `rig plugin enable rig_computer_use::VirtualDesktopPlugin` | `rig plugin enable rig_computer_use::ComputerPlugin` |
 
+On Linux, building it needs the Wayland client library: `libwayland-dev` on Debian and Ubuntu,
+`wayland-devel` on Fedora.
+
 Both take the same actions: `open`, `look`, `click`, `move`, `drag`, `scroll`, `type`, `key`, `focus`, `steps` and
 `close`. On `computer`, `close` only releases control. On `virtual_desktop`, it ends that desktop and all its
 programs. Both tools name themselves in their replies. Except for `close`, they return a picture of the

@@ -49,6 +49,7 @@ use rig_ecs::retry::RetryPolicy;
 use rig_ecs::stage::{AgentLoop, Effect, Outcome, Settled, Started};
 use rig_ecs::tasks::{PollTasks, Running, Wake};
 use rig_ecs::tools::{ToolDef, UnavailableCalls};
+use rig_ecs::turn::BackgroundWork;
 
 use crate::host::cli::{self, AppCliExt, Flag};
 use crate::host::exit::{ExitReason, ExitRequest};
@@ -141,16 +142,20 @@ pub struct Work<'w, 's> {
             Or<(Without<Started>, With<Outcome>)>,
         ),
     >,
+    /// Calls that go on after their agent's turn, and results on their way.
+    background: BackgroundWork<'w, 's>,
 }
 
 impl Work<'_, '_> {
-    /// Whether no agent works: no turn, task, held effect or message on its
-    /// way. An open effect that started and waits on the world outside,
-    /// such as a question nobody answers, is no work.
+    /// Whether no agent works: no turn, task, held effect, message on its
+    /// way or call in the background. Any other open effect that started and
+    /// waits on the world outside, such as a question nobody answers, is no
+    /// work.
     pub fn idle(&self) -> bool {
         self.turns.is_empty()
             && self.messages.is_empty()
             && self.held.is_empty()
+            && self.background.is_empty()
             && self.running.iter().all(Running::is_stream)
     }
 }
