@@ -6,6 +6,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.5](https://github.com/0xPlaygrounds/rig/compare/rig-ecs-v0.48.0-rc.4...rig-ecs-v0.48.0-rc.5) - 2026-12-30
+
+### Fixed
+
+- *(rig-ecs, rig-harness)* what is settled stays, and a headless run waits for background calls ([#3978](https://github.com/0xPlaygrounds/rig/pull/3978)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-harness-protocol)* say what a renamed plugin is called now ([#3976](https://github.com/0xPlaygrounds/rig/pull/3976)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/rig-ecs-v0.48.0-rc.3...rig-ecs-v0.48.0-rc.4) - 2026-12-30
 
 ### Added
