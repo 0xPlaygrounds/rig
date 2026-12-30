@@ -371,7 +371,7 @@ impl wire::Responses {
         }
         // Reasoning replays without stored state only with its ciphertext.
         if self.provider.dialect.quirks.responses.reasoning_ciphertext {
-            rewrites.push(Rewrite::ReasoningCiphertext);
+            rewrites.push(Rewrite::ReasoningCiphertext(contract.stateless_stream()));
         }
         // The fields that stay the same turn to turn first, then the
         // conversation, then the output cap, which one call may change: a

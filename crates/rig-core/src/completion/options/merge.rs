@@ -175,11 +175,11 @@ pub enum Rewrite {
     /// unless the body states it.
     StreamUsage,
     /// OpenAI Responses: ask for the reasoning ciphertext when the body
-    /// reasons or stores nothing.
+    /// reasons or stores nothing, or always when `true`.
     ///
     /// For rig's own crates; not covered by semver.
     #[doc(hidden)]
-    ReasoningCiphertext,
+    ReasoningCiphertext(bool),
     /// OpenAI Responses on ChatGPT: `store: false`.
     ///
     /// For rig's own crates; not covered by semver.
@@ -841,8 +841,11 @@ fn apply(
                 options.entry("include_usage").or_insert(Value::Bool(true));
             }
         }
-        Rewrite::ReasoningCiphertext => {
-            if body.contains_key("reasoning") || body.get("store") == Some(&Value::Bool(false)) {
+        Rewrite::ReasoningCiphertext(always) => {
+            let wanted = *always
+                || body.get("reasoning").is_some()
+                || body.get("store") == Some(&Value::Bool(false));
+            if wanted {
                 crate::providers::openai::responses_api::include_ciphertext(body);
             }
         }
