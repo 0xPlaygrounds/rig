@@ -1827,8 +1827,8 @@ Who reads what:
 - Users of the `rig` coding agent: sections 9 and 10.
 - Scripts and editors that drive rig: section 11.
 
-The examples are source-checked against the release tree, not compiled as
-standalone programs.
+The Rust examples of sections 1 to 8 were compiled against 0.48.0-rc.4, with
+the variables they name supplied.
 
 ### 1. Core messages, conversations, tools and streaming (rig-core) in 0.48
 
@@ -1853,8 +1853,7 @@ standalone programs.
 | `ImageGenerationRequestBuilder`, `AudioGenerationRequestBuilder`, `TranscriptionRequestBuilder` | the setters on the request itself | section 2 |
 
 `agent.prompt(..).await`, `.stream()`, `.run_channel()`, `.history(..)` and
-`Tool` implementations compile unchanged. The Rust examples here are
-source-checked, not compiled.
+`Tool` implementations compile unchanged.
 
 #### Tool definitions have two more fields
 
@@ -2259,6 +2258,8 @@ the generation options on the Chat route by the policy its quirks carry, no
 longer by its name. The Responses route still looks at the name.
 
 ```rust
+use rig::providers::openai::wire::{Dialect, OPENROUTER};
+
 // a gateway that takes OpenRouter's options on Chat
 let mut proxy = Dialect::gateway("openrouter", "https://proxy.example/v1", "PROXY_KEY");
 proxy.quirks.option_policy = OPENROUTER.quirks.option_policy;
@@ -2317,6 +2318,8 @@ or `Stopped`. A token store of your own returns `StoreError`:
 // before
 fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>>
 // after
+use rig::providers::auth::StoreError;
+
 fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>>
 // and in the body
 let record = self.db.get(key).await.map_err(StoreError::new)?;
@@ -2473,6 +2476,8 @@ type Reassembler = VendorDocument;
 fn decoder<'id>(&self) -> VendorDecoder { VendorDecoder::default() }
 fn reassembler(&self) -> VendorDocument { VendorDocument::default() }
 // after
+use rig::wire::{Reader, document::Reassemble};
+
 fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
     Reader::new(VendorDecoder::default(), VendorDocument::default)
 }
@@ -2493,6 +2498,8 @@ fn map_options(&self, request: &CompletionRequest, fields: OptionFields<'_>) -> 
     OptionMap { seed: Mapping::of(fields.seed, |s| Mapping::Send(json!({"seed": s}))), /* .. */ }
 }
 // after
+use rig::completion::{ReplayTarget, options::{Mapping, SetOption}};
+
 fn map_option(&self, request: &CompletionRequest, option: SetOption<'_>) -> Mapping {
     match option {
         SetOption::Seed(seed) => Mapping::Send(json!({"seed": seed})),
@@ -2624,7 +2631,7 @@ use rig::prelude::*;
 
 let reply = model.ask("What is a fixed point?").await?;          // ChatReply<String>
 let person = model.extract::<Person>("John is 30.").await?;      // ChatReply<Person>
-let reply = model.instruct("Speak French.").prompt("Hello!").await?;  // PromptResponse
+let reply = model.clone().instruct("Speak French.").prompt("Hello!").await?;  // PromptResponse
 
 let mut chat = model.chat();
 chat.prompt("Give an example of recursion.").await?;
@@ -2783,6 +2790,9 @@ as an awaited one:
 
 ```rust
 // after
+use futures::StreamExt;
+use rig::run::{ModelTurn, ModelTurnOutcome, StreamGate};
+
 let mut gate = StreamGate::new(policy.clone());
 while let Some(item) = stream.next().await {
     for (item, _tool) in gate.ingest(item?) { show(item); }
@@ -3193,6 +3203,8 @@ only when `P::WITH_DOCUMENT` is true, and build each hit with `P::project`, or
 with `P::project_json` when the document is a JSON value:
 
 ```rust
+use rig::vector_store::{ProjectedIndex, SearchProjection};
+
 impl ProjectedIndex for MyStore {
     type Filter = MyFilter;
 
@@ -3421,6 +3433,7 @@ Replies change the same way. `BedrockExtras`, `VertexExtras`,
 // before
 let trace = response.extras::<BedrockExt>().transpose()?.and_then(|extras| extras.trace);
 // after
+use rig_bedrock::extension as bedrock;
 let trace = response.extra(bedrock::reply::TRACE)?;
 ```
 
@@ -3535,7 +3548,8 @@ that id to `collect` now.
 
 This section is for plugin authors and for apps built on `rig-ecs`
 directly. Work through this list in order. Each step names the block below
-that explains it.
+that explains it. The examples assume `use rig_ecs::prelude::*;`. Code that
+derives `Component` also needs `bevy_ecs` among its own dependencies.
 
 1. Find every place that puts an `Outcome` on an entity and decide the
    effect's `Decision` instead. Then replace `Outcome::` constructors with
@@ -3752,8 +3766,9 @@ Restored messages are described in the next block.
 `restore::project_session(world, &session)` is new. It loads a saved session
 into a world for inspection. It starts no turn and no logger.
 
-A settled effect cannot be replaced any more. A `SupersededBy` inserted on one is
-taken off again, so replace a call before it settles.
+A settled tool call cannot be replaced any more. A `SupersededBy` inserted on one is
+taken off again and its successor does not run, so replace a call before it
+settles.
 
 #### Messages cannot be held; `Unsent` is gone
 
@@ -4170,6 +4185,8 @@ as text:
 // before
 message.parts.extend(attached.unattached.into_iter().map(MessagePart::Text));
 // after
+use rig_ecs::inbox::{Attachment, MessagePart};
+
 message.parts.extend(attached.unattached.into_iter().map(|(label, content)| {
     MessagePart::Attachment(Attachment { label, content })
 }));
