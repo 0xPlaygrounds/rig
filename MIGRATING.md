@@ -1690,8 +1690,9 @@ let model = Model::new(wire, http).with_idle_timeout(None);
   go on in the background, and the model reads a receipt for each. Send
   `DeliveryMode::AfterCalls` for the old behaviour. The user's steer no longer
   skips calls that had not started.
-- With rig-harness, a reply whose call has run for 15 seconds is sent on
-  without it. `[tools] patience_secs` sets the time.
+- With rig-harness, a reply goes on without a call that is unfinished 15
+  seconds after it was admitted, the time it waits or is held included.
+  `[tools] patience_secs` sets the time.
 - A tool call can outlive its turn. It then has `Detached` and no `CallOf`,
   and its result arrives as a message. Code that takes the end of a turn for
   the end of its work also asks `BackgroundWork`.
@@ -1749,10 +1750,11 @@ let model = Model::new(wire, http).with_idle_timeout(None);
 - `[plugins] off = ["rig-mcp-client"]` now turns off `rig acp` too, since ACP
   is an area of that crate. `off = ["rig-linear"]` also covers the new devlog
   plugin.
-- A session saved with a watch armed resumes without it, and one attached to a
-  Linear session does not attach again. No notice says so.
+- A session saved with a watch armed resumes without it. No notice says so.
+- Esc ends the agent's waits. In 0.47 they went on after a stop.
 - A leftover `[helpers]` or `[steel]` table only gets a notice.
-- A tool call that runs for 15 seconds goes on in the background. The model
+- A tool call unfinished 15 seconds after the model asked for it goes on in the
+  background, one that waits for your approval too. The model
   gets a receipt, may end its turn, and is woken by the result.
   `[tools] patience_secs` changes the time. A plugin or an instruction that
   took the end of a turn for the end of its work must look for open calls.
@@ -1769,6 +1771,8 @@ let model = Model::new(wire, http).with_idle_timeout(None);
   told to read it.
 - `/reload` and `/update` also wait for background calls. An `/update` restart
   keeps the keys typed at the start instead of asking again.
+- A reply that the model's window cuts short is not sent again after a
+  compaction. A request the provider refuses as too long still is.
 - A compaction summary is asked to stay under 2,000 tokens, and no longer ends
   with lists of the files read and changed.
 - With `rig_tui::WindowPlugin` on, a bare `rig` on a graphical desktop opens a
@@ -1786,7 +1790,10 @@ let model = Model::new(wire, http).with_idle_timeout(None);
 
 #### Headless runs in 0.48
 
-- In JSON lines, a `tool_result` can follow its turn's `turn_end`, and one
+- `rig --json` cancels background calls when its stdin closes. A driver that
+  closes it at the first `turn_end` loses their results.
+- In JSON lines, a `tool_result` can follow its turn's `turn_end`, an `ask` can
+  stay open past it, and one
   `rig -p --json` task can have several turns. Read the final answer from
   `exit`.
 - `state` reports an agent as `working` while a background call is out.
@@ -1834,12 +1841,15 @@ standalone programs.
 | `.dynamic_tool(t)`, `.dynamic_tools(v)`, `.registered_tool(t)` | `.tool(t)`, `.tools(v)` | section 3 |
 | `ExtractorBuilder::<T>::new(model).build()` | `AgentBuilder::new(model).extractor::<T>()` | section 3 |
 | `RunStartAction`, `CompletionCallAction` and three more | `HookAction<T>` | section 3 |
+| `DispatchAction::proceed()`, `OutcomeAction::proceed()` | `DispatchAction::Proceed`, `OutcomeAction::Proceed` | section 3 |
 | `response.usage()`, `messages()`, `content()`, `completion_calls()` | the fields of the same names | section 3 |
-| `EmbeddingsBuilder::new(model).documents(docs)?.build()` | `EmbeddingBatch::new(docs)?.embed(model)` | this section |
-| `VectorSearchRequest::builder()` | `VectorSearchRequest::new(query, samples)` | this section |
+| `EmbeddingsBuilder::new(model).documents(docs)?.build()` | `EmbeddingBatch::new(docs)?.embed(model)` | [section 5](#5-crates-cargo-features-vector-stores-cassettes-mcp-and-the-facade) |
+| `VectorSearchRequest::builder()` | `VectorSearchRequest::new(query, samples)` | section 5 |
+| `InMemoryVectorStore::builder()`, `InMemoryVectorIndex::new(model, store)` | `InMemoryVectorStore::from_documents(docs)`, `store.index(model)` | section 5 |
 | `ToolDefinition { .. }` literals | two more fields, or `ToolDefinition::new` | this section |
 | `ProviderError::Response(String)` | `ProviderError::Response(ResponseError)` | this section |
-| `.provider_option(OpenAiOptions::new()..)` | `.opt(openai::STORE, false)` | [section 2](#2-providers-sign-in-the-model-catalog-live-voice-sessions-and-http-rig-core-rig-http-rig-reqwest-rig-webrtc) |
+| `.provider_option(OpenAiOptions::new()..)` | `.opt(oai::STORE, false)`, where `oai` is `openai::extension` | [section 2](#2-providers-sign-in-the-model-catalog-live-voice-sessions-and-http-rig-core-rig-http-rig-reqwest-rig-webrtc) |
+| `openai::GPT_4`, `openai::GPT_5`, `openai::O3` and 17 more model constants | a current constant, or the id as a string | [model constants](#model-constants) |
 | `ImageGenerationRequestBuilder`, `AudioGenerationRequestBuilder`, `TranscriptionRequestBuilder` | the setters on the request itself | section 2 |
 
 `agent.prompt(..).await`, `.stream()`, `.run_channel()`, `.history(..)` and
@@ -1970,7 +1980,7 @@ was already non-exhaustive.
 
 | Before | After |
 | --- | --- |
-| `ProviderError::Provider(text)` | `ProviderError::provider(error)`, which keeps the error |
+| `ProviderError::Provider(text)` | `ProviderError::provider(std::io::Error::other(text))` for plain text, or `ProviderError::provider(error)`, which keeps an error you have |
 | `boxed_error.into()` for `ProviderError` or `EncodeError` | `ProviderError::request(boxed_error)`, `EncodeError::request(boxed_error)` |
 | `error::BoxError`, `http_client::BoxError` | `Box<dyn std::error::Error + Send + Sync>`, without the bounds on wasm |
 | `error::SharedError` | `Arc<dyn std::error::Error + Send + Sync>`, without the bounds on wasm |
@@ -1990,62 +2000,6 @@ was already non-exhaustive.
 the model in it, for logs and metrics. It takes a `ProviderError`, an
 `ErrorReport`, a `PromptError` or a `StructuredOutputError`.
 
-#### Embeddings: `EmbeddingBatch` replaces `EmbeddingsBuilder`
-
-The documents come first and the model last. `embeddings::builder` is gone,
-and both preludes export `EmbeddingBatch`.
-
-```rust
-// before
-let embeddings = EmbeddingsBuilder::new(model.clone())
-    .documents(docs)?
-    .build()
-    .await?;
-let index = InMemoryVectorStore::from_documents(embeddings).index(model);
-// after
-let embeddings = EmbeddingBatch::new(docs)?.embed(model.clone()).await?;
-let index = InMemoryVectorStore::from_documents(embeddings).index(model);
-// or, in one step
-let index = EmbeddingBatch::new(docs)?.in_memory_index(model).await?;
-```
-
-For one document pass `[doc]`. To collect documents over time, start with
-`EmbeddingBatch::new([])?` and call `batch.push(doc)?`. Tool retrieval has
-`EmbeddingBatch::new(toolset.schemas())?.in_memory_tool_index(model)`.
-
-#### Vector search requests and the in-memory store
-
-```rust
-// before
-let request = VectorSearchRequest::builder()
-    .query("glarb").samples(5).threshold(0.7).filter(filter)
-    .build();
-// after
-let request = VectorSearchRequest::new("glarb", 5).with_threshold(0.7).with_filter(filter);
-```
-
-When the query comes later, start with `VectorSearchRequest::template()` and
-add `.with_query(text)` and `.with_samples(n)` in either order.
-
-`InMemoryVectorStoreBuilder` is removed. Its strategy setter is on the store:
-
-```rust
-// before
-let store = InMemoryVectorStore::builder()
-    .index_strategy(strategy)
-    .documents(docs)
-    .build();
-let index = InMemoryVectorIndex::new(model, store);
-// after
-let store = InMemoryVectorStore::from_documents(docs).index_strategy(strategy);
-let index = store.index(model);
-```
-
-`from_documents_with_ids` replaces `documents_with_ids`. `iter`, `len` and
-`is_empty` on `InMemoryVectorIndex` are on its public `store` field.
-
-Section 5 covers what changes for the author of a vector store.
-
 #### Loaders have one error type
 
 `FileLoaderError`, `PdfLoaderError` and `EpubLoaderError` are
@@ -2055,9 +2009,10 @@ Section 5 covers what changes for the author of a vector store.
 | --- | --- |
 | `IoError`, `PatternError`, `GlobError` | `Io`, `Pattern`, `Glob` |
 | `StringUtf8Error`, `FromUtf8Error` | `Utf8` |
-| `PdfError` | `Pdf` |
+| `PdfError`, `EpubError` | `Pdf`, `Epub` |
+| `TextProcessorError` | `Text` |
 | `InvalidGlobPattern(text)` | `Pattern(glob::PatternError)` |
-| `PdfLoaderError::FileLoaderError(inner)` | the inner variant, with no nesting |
+| `PdfLoaderError::FileLoaderError(inner)`, the same in `EpubLoaderError` | the inner variant, with no nesting |
 
 `XmlProcessingError` is removed; the XML text processor's error is
 `quick_xml::Error`. `TextProcessor::Error` must be `Send + Sync`, except on
@@ -2090,9 +2045,9 @@ type aliases are gone; write the type they stood for.
 
 `WasmBoxedStream` and `WasmBoxedFuture` are in `rig_core::wasm_compat`.
 
-#### Effects and handlers
+#### Effects and handlers (only if you implement `Serve`)
 
-This part is for code that implements `Serve` or binds handlers itself.
+The key types also matter to code that binds handlers itself.
 
 `effect::Family` is implemented on the request types, and the `effect::family`
 module is removed.
@@ -2143,15 +2098,18 @@ let request = CompletionRequest::new("hi").provider_option(
         .responses(OpenAiResponsesOptions::default().reasoning_summary(ReasoningSummary::Auto)),
 );
 // after
-use rig::providers::openai::extension::{self as openai, ReasoningSummary};
+use rig::providers::openai::extension::{self as oai, ReasoningSummary};
 let request = CompletionRequest::new("hi")
-    .opt(openai::STORE, false)
-    .insert_opt(openai::METADATA, "team", "search")
-    .opt(openai::REASONING_SUMMARY, ReasoningSummary::Auto);
+    .opt(oai::STORE, false)
+    .insert_opt(oai::METADATA, "team", "search")
+    .opt(oai::REASONING_SUMMARY, ReasoningSummary::Auto);
 ```
 
+`oai` keeps the name `openai` free for the provider module itself. Below, `oai`
+and the other provider names stand for that provider's `extension` module.
+
 Fields that only one route takes are in a module of the route:
-`openai::chat::TOP_LOGPROBS` and `openai::responses::TOP_LOGPROBS`,
+`oai::chat::TOP_LOGPROBS` and `oai::responses::TOP_LOGPROBS`,
 `gemini::generate_content::TOP_K` and `gemini::interactions::BACKGROUND`.
 
 A setter `foo` is the constant `FOO`, except where it added one item or
@@ -2166,11 +2124,11 @@ grouped other fields:
 | `safety_setting(category, threshold)` in Gemini's options | `.push_opt(gemini::generate_content::SAFETY_SETTINGS, SafetySetting::new(category, threshold))`, or the key in `gemini::interactions` |
 | `OpenRouterOptions::plugin(v)` | `.push_opt(openrouter::PLUGINS, v)` |
 | `chat_template_kwarg(k, v)` of llama.cpp and Together | `.insert_opt(llamacpp::CHAT_TEMPLATE_KWARGS, k, v)`, `together::CHAT_TEMPLATE_KWARGS` |
-| `prediction("text")` of OpenAI Chat, Azure and Mistral | `.opt(openai::chat::PREDICTION, Prediction::content("text"))`, or the provider's own `PREDICTION` |
-| the structs `ReasoningOptions`, `PromptCacheOptions`, `ReasoningExtra`, `GenerationConfig`, `VeniceParameters`, `ModelOptions` and the like | one constant for each field, such as `openai::responses::REASONING_MODE` or `venice::CHARACTER_SLUG` |
+| `prediction("text")` of OpenAI Chat, Azure and Mistral | `.opt(oai::chat::PREDICTION, Prediction::content("text"))`, or the provider's own `PREDICTION` |
+| the structs `ReasoningOptions`, `PromptCacheOptions`, `ReasoningExtra`, `GenerationConfig`, `VeniceParameters`, `ModelOptions` and the like | one constant for each field, such as `oai::responses::REASONING_MODE` or `venice::CHARACTER_SLUG` |
 
 To send another provider's field to a compatible one, bind the key:
-`openai::LOGPROBS.on::<AzureExt>()`. It compiles only where the provider
+`oai::LOGPROBS.on::<AzureExt>()`. It compiles only where the provider
 supports the field.
 
 | Before | After |
@@ -2335,6 +2293,10 @@ TLS. The facade's `websocket` features are unchanged.
 | `builder.without_connect_timeout()`, `builder.without_event_timeout()` | `builder.connect_timeout(None)`, `builder.event_timeout(None)` |
 | `ResponsesWebSocketSession::from_connection(wire, connection, timeout)` | `ResponsesWebSocketSession::from_opened(wire, opened, timeout, clock)` |
 
+For `from_opened`, `rig_core::link::socket::opened(socket)` makes `opened` from the
+`WebSocket` your backend returned. `clock` times the session: pass
+`web_time::Instant::now()`, or your own `session::Clock` in a test.
+
 The session is `Send` but not `Sync`.
 
 #### Sign-in
@@ -2405,6 +2367,14 @@ impl HttpClientExt for MyClient {
 `RequestBody` is `Bytes` or `Multipart`. `ResponseBody` is `Empty`,
 `Complete(bytes)` or `Streaming(stream)`.
 
+The request's extensions carry two instructions:
+
+- `req.extensions().get::<rig_core::wire::Mode>()` is `Mode::Streaming` for a
+  call whose reply is streamed and `Mode::Unary` for a whole one. This replaces
+  the choice between `send` and `send_streaming`.
+- With `http_client::NoRedirects` in the extensions, do not follow a redirect.
+  Return the 3xx reply.
+
 **A direct caller must check the status itself.** The compiler does not point
 this out:
 
@@ -2428,6 +2398,8 @@ let body = response.into_body().read_all().await?;   // Bytes
 `observer::Observed` is new. It wraps a client so that code inside
 `observing(..)` sees the traffic.
 
+#### Test utilities (only for tests)
+
 In `test-utils`, `MockHttpResponse` is a struct with `status`, `headers` and
 `body`, and is itself a client:
 
@@ -2441,6 +2413,7 @@ In `test-utils`, `MockHttpResponse` is a struct with `status`, `headers` and
 | `RecordingHttpClient::with_error_response_headers(status, body, headers)` | `RecordingHttpClient::scripted(MockHttpResponse::new(status, body, headers))` |
 | `HttpErrorStreamingClient::new(status, text)` | `MockHttpResponse::error(status, text)` |
 | `NonSuccessStreamingClient { status, headers, body }` | `MockHttpResponse { status, headers, body }` |
+| `MockCompletionModel::text("hi")`, `MockCompletionModel::from_turns(turns)` | `Model::text("hi")`, `Model::from_turns(turns)`, with `use rig_core::Model` |
 | `MockCompletionModel` as a type | `Model<MockScript, MockRuntime>` |
 | `MockEmbeddingModel` as a type | `Model<Local<operation::Embedding>, MockEmbeddings>` |
 | `streaming_conformance::WireChunks` | `Vec<Result<WireInput, http_client::Error>>` |
@@ -2505,7 +2478,8 @@ fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
 }
 ```
 
-Use `Reader::free(decoder)` where the wire named `Unreassembled`. A decoder
+Decoders and `Reassemble` types must now be `Sync` as well as `Send`, except on
+wasm. Use `Reader::free(decoder)` where the wire named `Unreassembled`. A decoder
 makes a tool call's id with `out.call_id(id)`. `Decoder<'id, Op>` is
 `Decoder<Op>`, with `'id` on its `decode` and `eof` methods.
 
@@ -2633,6 +2607,9 @@ takes a collection of one of them.
 | `toolset.always_exposed_names()` | `toolset.catalog()`, then `names()` |
 | `catalog.definitions() -> &[Arc<ToolDefinition>]`, `take_definitions()` | `catalog.definitions() -> Vec<Arc<ToolDefinition>>` |
 | `server.retrieval_keys()` | the keys of `server.retrieval_effects(Some(String::new()))` |
+
+An index over retrievable tools is
+`EmbeddingBatch::new(toolset.schemas())?.in_memory_tool_index(model).await?`.
 
 Where the parameter type used to fix an inferred conversion, name it:
 `.tool(DynamicTool::try_from(mcp_tool)?)`.
@@ -2951,7 +2928,7 @@ Replace each one. All `rig-*` dependencies of a project move to 0.48 together.
 | `rig-s3vectors` | `rig-vector-stores`, feature `s3vectors` | the same with `"s3vectors"` | `rig_s3vectors::` → `rig_vector_stores::s3vectors::` |
 | `rig-scylladb` | `rig-vector-stores`, feature `scylladb` | the same with `"scylladb"` | `rig_scylladb::` → `rig_vector_stores::scylladb::` |
 | `rig-vectorize` | `rig-vector-stores`, feature `vectorize` | the same with `"vectorize"` | `rig_vectorize::` → `rig_vector_stores::vectorize::` |
-| `rig-tungstenite` | `rig-http`, feature `tungstenite-rustls` or `tungstenite-native-tls` | `rig-http = { version = "0.48", features = ["tungstenite-rustls"] }` | `rig_tungstenite::` → `rig_http::tungstenite::` |
+| `rig-tungstenite` | `rig-http`, feature `tungstenite-rustls` or `tungstenite-native-tls` | see [the websocket backend](#the-websocket-backend) | `rig_tungstenite::` → `rig_http::tungstenite::` |
 | `rig-fold` | `rig-plugins`, feature `fold` | `rig-plugins = { version = "0.48", features = ["fold"] }` | `rig_fold::` → `rig_plugins::fold::` |
 | `rig-inspect` | `rig-plugins`, feature `inspect` | the same with `"inspect"` | `rig_inspect::` → `rig_plugins::inspect::` |
 | `rig-traffic` | `rig-plugins`, feature `traffic` | the same with `"traffic"` | `rig_traffic::` → `rig_plugins::traffic::` |
@@ -2981,8 +2958,19 @@ the first table:
 | `rig-plugins` | The four plugins above. None is on by default |
 | `rig-db-sessions` | A plugin that keeps the agent's sessions in SQLite or Postgres |
 | `rig-workspaces` | `rig-hold` and the plugin that shows held terminals |
-| `rig-computer-use` | Plugins for the user's own computer and for virtual desktops |
+| `rig-computer-use` | Plugins for the user's own computer (Linux and macOS) and for virtual desktops (Linux). On Linux its build needs a system library, see below |
 | `rig-webrtc` | A WebRTC peer connection, native only |
+
+On Linux, `rig-computer-use` links the system library `wayland-client`, and its
+build finds it with `pkg-config`. Without the development files the build stops
+in `wayland-sys`. Install them first:
+
+```console
+sudo apt-get install pkg-config libwayland-dev   # Debian and Ubuntu
+```
+
+A virtual desktop also needs `sway`, `dbus-run-session`, `unshare` and
+`setpriv` when it runs. The crate's README lists what each plugin needs.
 
 #### Versions to match
 
@@ -3017,15 +3005,23 @@ The facade's default features are the same set: `reqwest`, `agent`, `derive`,
 `rustls`, `cli` and rig-core's defaults. No feature of `rig`, `rig-core`,
 `rig-agent`, `rig-http` or `rig-reqwest` was removed. What changed:
 
-- `websocket` takes its backend from `rig-http` instead of `rig-tungstenite`.
-  It still gives a working `wss://` socket with rustls when the default
-  features are off.
-- `rig::rig_tungstenite` is now `rig::tungstenite`.
+- `websocket` takes its backend from another crate, see
+  [the websocket backend](#the-websocket-backend).
 - `webrtc` is new. It exposes `rig-webrtc` as `rig::rig_webrtc` on native
   targets.
 - `rustls` and `native-tls` no longer name LanceDB, so a project that does not
   use it no longer has it in `Cargo.lock`. A build with `lancedb` gets the same
   TLS features as before.
+
+#### The websocket backend
+
+The bundled backend is a module of rig-http. The crate `rig-tungstenite` is
+removed. `model.responses_websocket().connect()` still opens a session with no
+backend named.
+
+Through the facade, only the path changes. The features `websocket`,
+`websocket-rustls` and `websocket-native-tls` keep their names, and `websocket`
+alone still gives a working `wss://` socket with rustls:
 
 ```rust
 // before
@@ -3034,24 +3030,30 @@ use rig::rig_tungstenite::TungsteniteClient;
 use rig::tungstenite::TungsteniteClient;
 ```
 
-As in 0.47, the facade's `websocket-native-tls` adds native TLS beside rustls.
-For a socket with native TLS alone, depend on the backend yourself and pass it
-to `connect_with`:
+Without the facade, `rig_tungstenite::` becomes `rig_http::tungstenite::`, and
+you name the TLS stack. `rig-tungstenite` had rustls on by default:
 
 ```toml
 # before
-rig-tungstenite = { version = "0.47", default-features = false, features = ["native-tls"] }
+rig-tungstenite = "0.47"
 # after
-rig-http = { version = "0.48", features = ["tungstenite-native-tls"] }
+rig-http = { version = "0.48", features = ["tungstenite-rustls"] }
 ```
+
+| Feature of `rig-http` | Socket |
+| --- | --- |
+| `tungstenite-rustls` | `wss://` with rustls |
+| `tungstenite-native-tls` | `wss://` with native TLS |
+| `tungstenite` | `ws://` only |
+
+As in 0.47, the facade's `websocket-native-tls` adds native TLS beside rustls.
+For native TLS alone, use `rig-http` with `tungstenite-native-tls`, where you had
+`rig-tungstenite` with `default-features = false` and `native-tls`, and pass the
+client to `connect_with`.
 
 `TungsteniteClient::connect` returns a `ws_client::WebSocket`, a sink and a
 stream of frames, where it returned a `BoxedWebSocketConnection`. Code that
 opens sessions with `connect()` or `connect_with(..)` does not see it.
-
-`rig-http`'s plain `tungstenite` feature has no TLS and opens only `ws://`
-sockets. `rig-tungstenite` had rustls on by default, so pick
-`tungstenite-rustls` to keep what you had.
 
 #### `rig-vector-stores`
 
@@ -3115,6 +3117,8 @@ let template = VectorSearchRequest::template().with_samples(5);
 let first: VectorSearchRequest = template.clone().with_query("guide");
 ```
 
+`with_query` and `with_samples` come in either order.
+
 The type has two more parameters, `VectorSearchRequest<F, Q = String, S = u64>`,
 with defaults, so `VectorSearchRequest<F>` means what it did. Its getters and
 its JSON are unchanged. `into_filter()` is new and moves the filter out.
@@ -3149,24 +3153,34 @@ let index = InMemoryVectorStore::from_documents(documents)
     .index(model);
 ```
 
-`from_documents_with_ids`, `add_documents` and `add_documents_with_ids` are
-unchanged. The index lost `iter`, `len` and `is_empty`; call them on
-`index.store`.
+The builder's `documents_with_ids` is `from_documents_with_ids`. For an empty
+store use `InMemoryVectorStore::default()`; `add_documents` and
+`add_documents_with_ids` are unchanged. The index lost `iter`, `len` and
+`is_empty`; call them on its public field `store`.
 
-`EmbeddingsBuilder`, which most stores are filled from, is `EmbeddingBatch`. It
-takes the documents first and the model last:
+#### `EmbeddingBatch` replaces `EmbeddingsBuilder`
+
+The documents come first and the model last. The module `embeddings::builder`
+is gone, and the preludes of rig-core and rig-agent export `EmbeddingBatch`.
 
 ```rust
 // before
-let embeddings = EmbeddingsBuilder::new(model.clone()).documents(documents)?.build().await?;
+let embeddings = EmbeddingsBuilder::new(model.clone())
+    .documents(documents)?
+    .build()
+    .await?;
+let index = InMemoryVectorStore::from_documents(embeddings).index(model);
 // after
 let embeddings = EmbeddingBatch::new(documents)?.embed(model.clone()).await?;
+let index = InMemoryVectorStore::from_documents(embeddings).index(model);
+// or, in one step
+let index = EmbeddingBatch::new(documents)?.in_memory_index(model).await?;
 ```
 
-Add one document with `batch.push(document)?` where you called
-`.document(document)?`. When the same model answers the queries,
-`EmbeddingBatch::new(documents)?.in_memory_index(model).await?` embeds and
-indexes in one step.
+For one document pass `[document]`. To collect documents over time, start with
+`EmbeddingBatch::new([])?` and call `batch.push(document)?`. For your own ids
+use `in_memory_index_with_id(model, |document| ..)`. For tool retrieval use
+`EmbeddingBatch::new(toolset.schemas())?.in_memory_tool_index(model)`.
 
 #### A vector store of your own
 
@@ -3623,6 +3637,18 @@ An `Outcome` dereferences to its `Resolution`, so reads stay as they are:
 A function of yours that takes `&Outcome` and only reads can take
 `&Resolution`, and a `&Outcome` still passes to it.
 
+A pattern that takes an `Outcome` apart no longer compiles, because its
+fields are private. Match on the field of the `Resolution`:
+
+```rust
+// before
+let Outcome(result) = outcome;
+if let Outcome(Err(report)) = outcome { /* ... */ }
+// after
+let result = &outcome.0;
+if let Err(report) = &outcome.0 { /* ... */ }
+```
+
 To keep a copy, clone the `Resolution`. `outcome.clone()` on a `&Outcome` now
 only copies the reference.
 
@@ -3726,6 +3752,9 @@ Restored messages are described in the next block.
 `restore::project_session(world, &session)` is new. It loads a saved session
 into a world for inspection. It starts no turn and no logger.
 
+A settled effect cannot be replaced any more. A `SupersededBy` inserted on one is
+taken off again, so replace a call before it settles.
+
 #### Messages cannot be held; `Unsent` is gone
 
 A `HoldOf` on an `Incoming` does nothing now, and `ReadyToStart` and
@@ -3749,11 +3778,19 @@ struct Checked;
 fn take_over(
     mut typed: Query<
         (&Incoming, &ForAgent, &mut Decision),
-        (ReadyToStart, IncomingMessages, Without<Checked>),
+        (
+            ReadyToStart,
+            IncomingMessages,
+            Without<Checked>,
+            Without<Restored>,
+        ),
     >,
     mut commands: Commands,
 ) {
     for (message, &ForAgent(agent), mut decision) in &mut typed {
+        if message.author != Author::user() {
+            continue;
+        }
         if decision.decide(Decider::plugin("check"), Resolution::custom("checking")) {
             commands.spawn(Check { agent, message: message.clone() });
         }
@@ -3762,6 +3799,9 @@ fn take_over(
 // later: commands.spawn((message, ForAgent(agent), Checked));
 ```
 
+- Take only what the user typed. Results of background calls, nudges and
+  reports of other agents are messages too, and a copy loses the components
+  that say so, such as `BackgroundResult` and `Restored`.
 - The marker keeps your gate from taking its own message again.
 - Order the gate `.after(CommandSystems)`, so slash commands still run.
 - A later message can pass the one you took. Take those over too if the
@@ -3788,13 +3828,20 @@ fn keep(unsent: Query<Entity, Added<Unsent>>, mut commands: Commands) {
 fn keep(
     mut waiting: Query<
         (&Incoming, &ForAgent, &mut Decision),
-        (IncomingMessages, With<Started>, Without<Outcome>, Without<Settled>),
+        (
+            IncomingMessages,
+            With<Started>,
+            Without<Outcome>,
+            Without<Settled>,
+            Without<Restored>,
+        ),
     >,
     busy: Query<(), With<ActiveTurn>>,
     mut commands: Commands,
 ) {
     for (message, &ForAgent(agent), mut decision) in &mut waiting {
-        if !busy.contains(agent)
+        if message.author == Author::user()
+            && !busy.contains(agent)
             && decision.decide(Decider::plugin("keep"), Resolution::custom("kept"))
         {
             commands.spawn((message.clone(), ForAgent(agent)));
@@ -3803,7 +3850,8 @@ fn keep(
 }
 ```
 
-A message sent again to an idle agent starts a turn, unless its mode is
+It takes only the user's own messages, for the same reason as above. The
+kernel keeps the others itself. A message sent again to an idle agent starts a turn, unless its mode is
 `Inform`. In 0.47.2 a kept message waited for the next one.
 `Unsent::ended` said how the turn ended. Read the turn's `TurnOutcome`
 instead.
@@ -3863,9 +3911,10 @@ the agent is idle. What this means for a plugin:
   agent's background calls. `StopTurn::plugin_alone` and `plugin_done` leave
   them running.
 
-`rig_ecs::nudge::NudgePlugin { after }` sends such a steer when a call has
-run for a while. rig-harness adds it, with `[tools] patience_secs`, 15 by
-default. An app on `rig-ecs` alone has no such timer unless it adds the
+`rig_ecs::nudge::NudgePlugin { after }` sends such a steer when a call of the reply
+is still unfinished `after` it was admitted. Time it waits for another call
+or for an approval counts too. rig-harness adds the plugin, with
+`[tools] patience_secs`, 15 by default. An app on `rig-ecs` alone has no such timer unless it adds the
 plugin. Put `Foreground` on a call that waits for something a nudge would
 only interrupt.
 
@@ -4284,21 +4333,11 @@ if let McpStatus::Connected { tools, .. } = status { count += *tools; }
 
 #### The watch plugin
 
-The `watch` tool waits for a command's answer. It used to look at facts of
-files. `Watch`, `Watching` and `Kind` are removed. The saved component on the
-agent is `rig_plugins::watch::Waits`, a list of `Wait`s, each with a
-`label()` and a `check()`.
-
-A wait for a file is a command now:
-
-```json
-{ "add": [{ "label": "report",
-            "check": "if test -e /work/report.md; then echo there; else echo missing; fi",
-            "until": ["there"], "while": ["missing"] }] }
-```
-
-The checks run as calls of the agent's own `shell` tool. What guards or
-redacts its commands applies to them.
+`Watch`, `Watching` and `Kind` are removed. The component on the agent is
+`rig_plugins::watch::Waits`; [plugin crates that
+moved](#plugin-crates-that-moved) shows how to read it. A wait's check runs
+as a call of the agent's own `shell` tool, so a gate or a reviewer of yours
+sees each check. The tool's new arguments are under [`watch`](#watch).
 
 #### rig-linear and rig-bridge
 
@@ -4313,40 +4352,23 @@ unchanged.
 
 ### 9. Upgrading a 0.47 home: settings, plugins and plugin crates
 
-This section is for users of the `rig` coding agent. A `RIG_HOME` (default
-`~/.rig`) that 0.47 wrote starts on 0.48 as it is, unless its `settings.toml`
-names one of the nine plugins that moved or went away. Then rig refuses to
-start until you change the name, and says the new one for a plugin that
-moved. There are no aliases, and rig edits none of your files by itself.
-
-These are the names, in `enable` and in `disable` alike:
-
-| 0.47 name | 0.48 name | Default |
-| --- | --- | --- |
-| `rig_acp::AcpPlugin` | `rig_mcp_client::acp::AcpPlugin` | off |
-| `rig_fold::FoldPlugin` | `rig_plugins::fold::FoldPlugin` | off |
-| `rig_inspect::InspectPlugin` | `rig_plugins::inspect::InspectPlugin` | off |
-| `rig_linear::LinearPlugin` | `rig_linear::linear::LinearPlugin` | off |
-| `rig_mcp_client::McpPlugin` | `rig_mcp_client::mcp::McpPlugin` | off |
-| `rig_traffic::TrafficPlugin` | `rig_plugins::traffic::TrafficPlugin` | on |
-| `rig_watch::WatchPlugin` | `rig_plugins::watch::WatchPlugin` | off |
-| `rig_basics::helpers::HelpersPlugin` | removed; use `rig_basics::subagents::SubagentsPlugin` | |
-| `rig_steel::SteelPlugin` | removed, no replacement | |
-
-The way out is to edit the paths in `settings.toml` by hand, or to run the
-first line for every old name and then the second for each plugin you want on:
+This section is for users of the `rig` coding agent. Your sessions are safe,
+and you can go back to 0.47. Copy `RIG_HOME/settings.toml` first (`RIG_HOME` is
+`~/.rig` by default):
 
 ```console
-rig plugin disable <0.47 name>
-rig plugin enable <0.48 name>
+cp ~/.rig/settings.toml ~/.rig/settings.toml.0.47
 ```
 
-If you had turned `TrafficPlugin` off, also run
-`rig plugin disable rig_plugins::traffic::TrafficPlugin`. It is on by default,
-so taking out the old name alone turns it back on.
+A home that 0.47 wrote starts on 0.48 as it is, except in three cases:
 
-An old crate name in `[plugins] off`, such as `rig-watch`, stops the start in
-the same way ([branches](#branches-in-plugins-off)).
+- `[plugins]` in `settings.toml` names a plugin that moved or was removed.
+- `[plugins] off` names a crate that was merged into another, such as
+  `rig-watch`.
+- You have a plugin crate of your own, which still asks for rig 0.47.
+
+In the first two rig refuses to start until you change the names. In the third
+the agent does not build. rig edits none of your files by itself.
 
 Coming from 0.46, install 0.47.2 first and finish [its
 upgrade](#9-upgrading-a-046-home-settings-plugins-and-scaffolded-plugin-crates).
@@ -4355,13 +4377,7 @@ and runs the default plugins.
 
 #### The steps in 0.48
 
-1. On 0.47, print what you have on, and keep it:
-
-   ```console
-   rig plugin list
-   ```
-
-   If `RIG_HOME/kept-locks` exists, an interrupted `rig --safe` left it
+1. If `RIG_HOME/kept-locks` exists, an interrupted `rig --safe` left it
    there. Run `rig build` once on 0.47, which puts the files back. 0.48 does
    not.
 
@@ -4372,25 +4388,14 @@ and runs the default plugins.
    ```
 
    `/update` in the agent does the same, and so does
-   `cargo install rig --force --locked`. When `settings.toml` names a moved
-   plugin, `rig update` installs the new launcher, fails to build the agent
-   and exits 1. That is expected. Go on with step 3.
+   `cargo install rig --force --locked`. With an old name in `settings.toml`,
+   `rig update` installs the new launcher, fails to build the agent and exits
+   1. That is expected. Go on with step 3.
 
-3. In a shell, take each old name out of `settings.toml`, then turn on the new
-   one. Take out **all** the old names first: `rig plugin enable` is refused
-   while one is left.
-
-   ```console
-   rig plugin disable rig_watch::WatchPlugin
-   rig plugin disable rig_mcp_client::McpPlugin
-   rig plugin enable rig_plugins::watch::WatchPlugin
-   rig plugin enable rig_mcp_client::mcp::McpPlugin
-   ```
-
-   `rig plugin disable <old name>` removes an unknown name from every list of
-   `[plugins]` and changes nothing else. For a plugin you had turned **off**,
-   follow it with `rig plugin disable <new name>`. You can also edit the names
-   in the file by hand.
+3. Rename the plugins and branches in `[plugins]` of `settings.toml`. The
+   [tables below](#plugins-that-moved-or-went-away) have every name, and rig's
+   refusal lists those in your file. Delete the names of the two plugins that
+   are gone.
 
 4. Delete the tables `[helpers]` and `[steel]`. Their plugins are gone. A
    table left behind only gets a notice at each start.
@@ -4417,9 +4422,19 @@ next start then builds everything again.
 #### Plugins that moved or went away
 
 Small plugins now share a crate, so their type paths changed. Whether each is
-on by default did not: `TrafficPlugin` is still on, the other six are off. The
-[table above](#9-upgrading-a-047-home-settings-plugins-and-plugin-crates) has
-the names.
+on by default did not. Rename them in `enable` and in `disable`:
+
+| 0.47 name | 0.48 name | Default |
+| --- | --- | --- |
+| `rig_acp::AcpPlugin` | `rig_mcp_client::acp::AcpPlugin` | off |
+| `rig_fold::FoldPlugin` | `rig_plugins::fold::FoldPlugin` | off |
+| `rig_inspect::InspectPlugin` | `rig_plugins::inspect::InspectPlugin` | off |
+| `rig_linear::LinearPlugin` | `rig_linear::linear::LinearPlugin` | off |
+| `rig_mcp_client::McpPlugin` | `rig_mcp_client::mcp::McpPlugin` | off |
+| `rig_traffic::TrafficPlugin` | `rig_plugins::traffic::TrafficPlugin` | on |
+| `rig_watch::WatchPlugin` | `rig_plugins::watch::WatchPlugin` | off |
+| `rig_basics::helpers::HelpersPlugin` | removed; use `rig_basics::subagents::SubagentsPlugin` | |
+| `rig_steel::SteelPlugin` | removed, no replacement | |
 
 Every other plugin of 0.47 keeps its name, `rig_mcp_client::approval::McpApprovalPlugin`,
 `rig_bridge::BridgePlugin` and all the others of `rig_basics` and `rig_tui`
@@ -4449,27 +4464,29 @@ enable = [
 disable = ["rig_plugins::traffic::TrafficPlugin"]
 ```
 
-What rig does with an old name in `enable`: every start, on a terminal, with
-`-p`, `--json` or `rig acp`, runs no agent, prints one line on stderr and exits
-1. So do `rig build` and `rig plugin list`. It names one plugin at a time.
+While an old name is left, every start, on a terminal, with `-p`, `--json` or
+`rig acp`, runs no agent, prints one line on stderr and exits 1. So do
+`rig build` and `rig plugin list`. The line names every old name in the file:
 
 ```text
-error: /home/you/.rig/settings.toml [plugins]: `rig_watch::WatchPlugin` in `enable` is now `rig_plugins::watch::WatchPlugin`: rename it there, or `rig plugin disable rig_watch::WatchPlugin` takes it out
+error: /home/you/.rig/settings.toml [plugins]: `rig_watch::WatchPlugin` in `enable` is now `rig_plugins::watch::WatchPlugin`: rename it there; `rig_steel::SteelPlugin` in `enable` is no longer part of rig: `rig plugin disable rig_steel::SteelPlugin` takes it out
 ```
 
-Rename it, and nothing else. `rig plugin add` with the old crate from crates.io
-would bring rig 0.47's crates into the agent, and that build fails. An old name
-in `disable` is refused in the same way.
+`rig plugin enable` and `rig plugin disable` of a new name are refused too until
+no old name is left. `rig plugin disable <old name>` works, and takes the name
+out of every list. For a plugin that was in `disable`, that alone turns it back
+on where it is on by default, as `TrafficPlugin` is. Renaming keeps your choice.
 
 Until the file is fixed, `rig --safe` starts rig's default plugins and ignores
 `[plugins]`. An agent of 0.47 that is still open keeps running.
 
 ##### Branches in `[plugins] off`
 
-`off` takes crates and areas, so an old crate name there is refused as well:
+`off` takes crates and areas. An old crate name there is refused in the same
+line, with the new branch:
 
 ```text
-error: /home/you/.rig/settings.toml [plugins]: unknown branch `rig-watch` in `off`, which holds no plugin: `rig plugin disable rig-watch` takes it out
+`rig-watch` in `off` is now `rig-plugins/watch`: rename it there
 ```
 
 | 0.47 branch | 0.48 branch |
@@ -4531,11 +4548,10 @@ rig-plugins = { version = "0.48.0", features = ["watch"] }
 feature `linear`. No feature of `rig-plugins`, `rig-linear` or
 `rig-mcp-client` is on by default.
 
-A version you forget gives this build error, with the name of the first
-doubled crate:
+A version you forget gives this build error:
 
 ```text
-the agent project has two copies of `<crate>`: <first> and <second>. A plugin must use the agent's rig crates: depend on `<crate> = "0.48.0"` (a version, not a path or git source); …
+the agent project has two copies of `rig-harness`: <first> and <second>. A plugin must use the agent's rig crates: depend on `rig-harness = "0.48.0"` (a version, not a path or git source); …
 ```
 
 After a build error like this one, a start on a terminal runs the **previous
@@ -4554,10 +4570,8 @@ crate.
   resumed a session of 0.47.2, 0.47.2 then resumed the same session with 0.48's
   turns in it, and both ran on one home at the same time. Plugins turned off
   stayed off both ways, and lines written by hand in `settings.toml` stayed.
-- Two saved values are not carried over, because their types moved. A session
-  with a watch armed resumes without it, and one shown on a Linear issue does
-  not attach to its Linear session again. No notice says so. Arm the watch
-  again, and pass `--linear-session` once.
+- A session saved with a watch armed resumes without it, and no notice says so.
+  Arm it again. A session shown on a Linear issue keeps its Linear session.
 - `rig --safe` builds in `RIG_HOME/safe-project`, apart from
   `RIG_HOME/project`.
 - With `rig update main`, a launcher from crates.io keeps a checkout in
@@ -4568,10 +4582,15 @@ To go back to 0.47:
 
 1. Let waiting messages and background calls finish. 0.47 does not know the
    way 0.48 saves a waiting background result.
-2. Put the old plugin names back into `settings.toml`. 0.47 refuses the new
-   ones. It also refuses, with exit 2, the keys it does not know: delete
-   `[model] cache`, which `/cache` writes, `[tools] patience_secs` and the new
-   `[linear]` keys. New tables only get a notice.
+2. Put your copy of `settings.toml` back.
+
+   Without a copy, edit the file by hand. `rig plugin` of 0.48 refuses the old
+   names, and 0.47 refuses every plugin and branch it does not know. Rename the
+   moved ones back and take out the new ones, such as
+   `rig_tui::WindowPlugin` or `rig-plugins/watch`. Delete the keys that 0.47
+   refuses with exit 2: `[model] cache`, which `/cache` writes,
+   `[tools] patience_secs` and the new `[linear]` keys. New tables only get a
+   notice.
 3. Put your own plugin crates back to `0.47.2`.
 4. Install it:
 
@@ -4631,36 +4650,37 @@ other agents. `/tree label m4 Before the refactor` names a message, and
 
 ##### `watch`
 
-The model reads the new form from the tool's description. Change instructions,
-skills and `AGENTS.md` files that spell out the old one.
+The model reads the new form from the tool's description, so you change only
+instructions, skills and `AGENTS.md` files that spell out the old one. `kind`,
+`path` and `text` are replaced by a command, `check`, and the lines it prints.
+The call below waits for a file, as the kind `exists` did. `end` with
+labels replaces `done: true`. The wake every few minutes while nothing happens
+is gone. Each check is a call of the agent's `shell` tool, so what guards that
+tool guards the check.
 
 ```json
-{ "add": [{ "label": "report", "kind": "exists", "path": "/work/report.md" }] }
+{"add": [{"label": "report",
+          "check": "if test -e report.md; then echo there; else echo missing; fi",
+          "until": ["there"], "while": ["missing"]}]}
 ```
 
-```json
-{ "add": [{ "label": "report",
-            "check": "if test -e /work/report.md; then echo there; else echo missing; fi",
-            "until": ["there"], "while": ["missing"] }] }
-```
-
-The first is the 0.47 form and the second the 0.48 form. The first line that
-`check` prints decides: a line in `until` ends the wait and wakes the agent.
-`end` with labels replaces `done: true`. The wake every few minutes while
-nothing happens is gone, as is the limit of 60 wakes. Each check is a call of
-the agent's `shell` tool, so what guards that tool guards the check.
+Esc now ends the agent's waits as well. In 0.47 they went on. After a stop, ask
+the agent to wait again.
 
 #### A long tool call goes on in the background
 
-In 0.47 a reply waited until all its tool calls ended. In 0.48 a call that has
-run for 15 seconds is left behind: the model gets a receipt for it, goes on
-with other work or ends its turn, and gets the result later as a message. That
-message starts a turn when the agent is idle.
+In 0.47 a reply waited until all its tool calls ended. In 0.48 a call that is
+unfinished 15 seconds after the model asked for it is left behind. The model
+gets a receipt for it, goes on with other work or ends its turn, and gets the
+result later as a message. That message starts a turn when the agent is idle.
 
 - A message you send while tools run no longer skips the calls that had not
   started. All of them go on in the background, and the model reads your
   message at once.
-- Esc stops the turn and the agent's background calls.
+- The 15 seconds include the time a call waits for your approval. The agent
+  then goes on while the question is open. Your answer still counts: the call
+  runs, or is refused, and the agent gets the result as a message.
+- Esc stops the turn, the agent's background calls and its waits.
 - Each call left behind has a row above the input with how long it has run and
   its last output.
 - `/reload` and `/update` wait for these calls. `now` cuts them off, and each
@@ -4721,9 +4741,13 @@ rig plugin enable rig_basics::subagents::SubagentsPlugin
 
 #### Permissions
 
-rig still asks nothing by default, and `ApprovalPlugin`, `PreviewPlugin` and
-`McpApprovalPlugin` work as they did. The new plugins ask nothing either, which
-matters more for what they can reach:
+rig still asks nothing by default. With `ApprovalPlugin`, a call that needs
+your approval still does not run before you allow it. But the agent no longer
+stands still meanwhile: after 15 seconds it goes on with other work, or ends its
+turn, with the question open. Set `[tools] patience_secs` higher to give
+yourself more time.
+
+The new plugins ask nothing, which matters more for what they can reach:
 
 - `rig_computer_use::ComputerPlugin` acts on your screen as you, signed in as
   you. It does not ask before it sends, buys or deletes.
@@ -4809,8 +4833,8 @@ Every line still carries `"v":3`, and the four requests (`send`, `stop`,
 `answer`, `state`) and the events have the same names and fields. A driver
 written for 0.47 needs changes only where it relied on one of these:
 
-1. **A `tool_result` can come after its turn's `turn_end`.** A call that runs
-   for more than 15 seconds goes on in the background, and its result starts
+1. **A `tool_result` can come after its turn's `turn_end`.** A call that is
+   unfinished after 15 seconds goes on in the background, and its result starts
    another turn. Keep open calls by `agent` and `id` until their
    `tool_result`, not until `turn_end`.
 
@@ -4821,14 +4845,27 @@ written for 0.47 needs changes only where it relied on one of these:
    {"v":3,"type":"turn_start","ms":0,"agent":"…"}
    ```
 
-2. **Take the answer of `rig -p --json` from `exit`.** One task can now have
-   several turns, for the same reason. The first `turn_end` may not hold the
+2. **Do not close stdin of `rig --json` at the first `turn_end`.** Closing it
+   ends rig, which cancels the background calls. Wait until every `tool_call`
+   has its `tool_result` and the `reply` to a `state` request shows no agent
+   `working`.
+
+   ```json
+   {"v":3,"type":"state","id":"idle?"}
+   {"v":3,"type":"reply","ms":0,"id":"idle?","ok":true,"error":null,"state":{"agents":[{"agent":"…","working":false,"model":"…"}],"asks":[]}}
+   ```
+
+3. **A `turn_end` can come while an `ask` is open.** The call that waits for
+   the answer goes on in the background. Answer it as before.
+
+4. **Take the answer of `rig -p --json` from `exit`.** One task can now have
+   several turns, because of background calls. The first `turn_end` may not hold the
    final answer.
 
-3. **`state` says `working` for longer.** An agent counts as working while a
+5. **`state` says `working` for longer.** An agent counts as working while a
    background call of it is out, also between turns.
 
-4. **Accept `failure_class` on `turn_end`.** It is there only when a turn
+6. **Accept `failure_class` on `turn_end`.** It is there only when a turn
    failed for a known reason: `final`, `context_overflow`, `rate_limited`,
    `overloaded`, `transport`, `timeout`, `auth`, `refusal`, `model_unavailable`
    or `cancelled`. More can be added.
@@ -4837,10 +4874,10 @@ written for 0.47 needs changes only where it relied on one of these:
    {"v":3,"type":"turn_end","ms":0,"agent":"…","outcome":"failed","answer":null,"error":"…","usage":{},"failure_class":"rate_limited"}
    ```
 
-5. **The `usage` purpose `helper` is gone** with the Helpers plugin. A
+7. **The `usage` purpose `helper` is gone** with the Helpers plugin. A
    subagent's calls are lines of that subagent, with the purpose `turn`.
 
-6. **A run that cannot start fails, also with stdin closed.** `rig --json`
+8. **A run that cannot start fails, also with stdin closed.** `rig --json`
    with an unknown `--tools` name exits 2, and with no model to reach exits 1,
    each with its `exit` line. 0.47 wrote only `ready` and exited 0 when stdin
    had already closed.
@@ -4866,13 +4903,8 @@ refused with exit 2.
 
 #### `rig acp` in 0.48
 
-- Turn it on under its new name. Until then the editor's agent exits at once:
-
-  ```console
-  rig plugin disable rig_acp::AcpPlugin
-  rig plugin enable rig_mcp_client::acp::AcpPlugin
-  ```
-
+- Rename its plugin in `settings.toml`, from `rig_acp::AcpPlugin` to
+  `rig_mcp_client::acp::AcpPlugin`. Until then the editor's agent exits at once.
   The editor's own settings do not change: the command is still `rig` with the
   argument `acp`.
 - The protocol is still ACP v1, and `rig_mcp_client::approval::McpApprovalPlugin`
@@ -13714,107 +13746,101 @@ Renamed or relocated items, for searching.
 
 | Old | New | Version |
 | --- | --- | --- |
-| `AgentBuilder::default_max_turns(n)` | `AgentBuilder::max_turns(n)` | 0.48 | 0.48 |
-| `agent::AgentRunner`, `AgentRunner<O>` | `agent::AgentBuilder<Running>`, `AgentBuilder<Running<O>>` | 0.48 | 0.48 |
-| `agent::TypedRun<T>` | `AgentBuilder<Running<TypedOutput<T>>>` | 0.48 | 0.48 |
-| `agent::StreamingResult` | `WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>` | 0.48 | 0.48 |
-| `AgentBuilder::{dynamic_tool, dynamic_tools}` | `AgentBuilder::{tool, tools}` | 0.48 | 0.48 |
-| `ToolServer::{dynamic_tool, dynamic_tools, registered_tool}` | `ToolServer::{tool, tools}` | 0.48 | 0.48 |
-| `ToolSet::{add_dynamic_tool, add_registered_tool}`, the same on `ToolServerHandle` | `add_tool` | 0.48 | 0.48 |
-| `ToolSet::from_tools(v)` | `ToolSet::from_iter(v)` | 0.48 | 0.48 |
-| `ToolSet::always_exposed_names()` | `ToolSet::catalog()`, then `ToolCatalog::names()` | 0.48 | 0.48 |
-| `ToolCatalog::take_definitions()` | `ToolCatalog::definitions()` | 0.48 | 0.48 |
-| `ToolServerHandle::retrieval_keys()` | `ToolServerHandle::retrieval_effects(prompt)` | 0.48 | 0.48 |
-| `rig_agent::tool::registry::RegisteredTool` | `rig_core::tool::RegisteredTool` | 0.48 | 0.48 |
-| `RegisteredTool::{from_tool, from_dynamic}` | `RegisteredTool::from` | 0.48 | 0.48 |
-| `extractor::ExtractorBuilder<T>` | `AgentBuilder::extractor::<T>()` | 0.48 | 0.48 |
-| `agent::{RunStartAction, ModelSelectionAction, CompletionCallAction, ModelTurnAction, ObservationAction}` | `agent::HookAction<T>` | 0.48 | 0.48 |
-| `DispatchAction::{proceed, patch}`, `OutcomeAction::{proceed, replace}` | the variants `Proceed`, `Patch`, `Replace` | 0.48 | 0.48 |
-| `DispatchAction::Deny(ErrorReport)` | `DispatchAction::Deny(DispatchDenial)` | 0.48 | 0.48 |
-| `InvalidToolCallAction::fail()` | `InvalidToolCallAction::Fail` | 0.48 | 0.48 |
-| `StepEventKind::{CompletionDispatch, ToolDispatch, EmbedDispatch, RerankDispatch, RetrieveDispatch, CustomDispatch}`, `for_family` | `StepEventKind::Dispatch(EffectFamily)` | 0.48 | 0.48 |
-| `InvalidToolCallContext::is_streaming` | `HookContext::is_streaming()` | 0.48 | 0.48 |
-| `PromptResponse::{usage, messages, content, completion_calls}()` | the fields of the same names | 0.48 | 0.48 |
-| `TypedPromptResponse::completion_calls()` | the field `completion_calls` | 0.48 | 0.48 |
-| `test_utils::without_temperature(builder)` | `builder.without_temperature()` | 0.48 | 0.48 |
-| `run::StreamedTurnAssembler` | `run::StreamGate` | 0.48 | 0.48 |
-| `run::{StreamedTurn, PartialStreamedTurn, StreamedInvalidToolCall, StreamedResolution, StreamedTurnEvent}` | `ModelTurn::from_response`, `AgentRun::model_response` | 0.48 | 0.48 |
-| `AgentRun::accepted_turn_choice()` | `AgentRun::accepted_content()` | 0.48 | 0.48 |
-| `handlers::{ModelHandle, ToolHandle, IndexHandle}` | `handlers::Handle<CompletionRequest>`, `Handle<ToolCallRequest>`, `Handle<RetrieveQuery>` | 0.48 | 0.48 |
-| `Handlers::custom::<E>(&key)` | `Handlers::handle::<E>(&key)` | 0.48 | 0.48 |
-| `embeddings::EmbeddingsBuilder` | `embeddings::EmbeddingBatch` | 0.48 | 0.48 |
-| `VectorSearchRequest::builder()`, `VectorSearchRequestBuilder` | `VectorSearchRequest::new(query, samples)`, `VectorSearchRequest::template()` | 0.48 | 0.48 |
-| `InMemoryVectorStoreBuilder`, `InMemoryVectorStore::builder()` | `InMemoryVectorStore::{default, from_documents, from_documents_with_ids, index_strategy}` | 0.48 | 0.48 |
-| `InMemoryVectorIndex::new(model, store)` | `store.index(model)` | 0.48 | 0.48 |
-| `InMemoryVectorIndex::{iter, len, is_empty}` | the same on `index.store` | 0.48 | 0.48 |
-| `CompletionRequest::model` | a model made with the other id | 0.48 | 0.48 |
-| `CompletionRequest::provider_option(options)` | `CompletionRequest::{opt, push_opt, insert_opt}` | 0.48 | 0.48 |
-| `CompletionRequest::output_schema: Option<Schema>` | `Option<OutputSchema>` | 0.48 | 0.48 |
-| `CompletionResponse::{extras, extras_lossy}` | `CompletionResponse::extra(key)` | 0.48 | 0.48 |
-| `completion::{ExtensionOptions, ReplyExtras}` | `completion::{Schema, OptionKey, MapOptionKey, ExtraKey}` | 0.48 | 0.48 |
-| `providers::*::extension::*Options` | the constants in the same `extension` module | 0.48 | 0.48 |
-| `providers::*::extension::*Extras` | the constants in `extension::reply` | 0.48 | 0.48 |
-| `GenerationOptions::fields`, `options::{OptionFields, OptionMap}` | `options::SetOption` | 0.48 | 0.48 |
-| `ReplayTarget::map_options` | `ReplayTarget::map_option` | 0.48 | 0.48 |
-| `Mapping::{Nothing, of, of_stop}` | `Mapping::Send` for a set option | 0.48 | 0.48 |
-| `ProviderError::Response(String)` | `ProviderError::Response(ResponseError)`, `ResponseFault::because` | 0.48 | 0.48 |
-| `ProviderError::Provider(String)` | `ProviderError::provider(error)` | 0.48 | 0.48 |
-| `error::{BoxError, SharedError}`, `http_client::BoxError` | the boxed or shared `dyn Error` itself | 0.48 | 0.48 |
-| `loaders::file::FileLoaderError`, `loaders::pdf::PdfLoaderError`, `loaders::epub::EpubLoaderError` | `loaders::LoaderError` | 0.48 | 0.48 |
-| `XmlProcessingError` | `quick_xml::Error` | 0.48 | 0.48 |
-| `operation::ModelPage` | `model::ModelList` | 0.48 | 0.48 |
-| `rig_core::id::generate` | removed | 0.48 | 0.48 |
-| `streaming::CompletionStream` | `Streamed<operation::Completion>` | 0.48 | 0.48 |
-| `streaming::StreamEvents` | `WasmBoxedStream<'static, Result<Relayed, ErrorReport>>` | 0.48 | 0.48 |
-| `serve::HandlerFuture<'a>` | `WasmBoxedFuture<'a, Reply>` | 0.48 | 0.48 |
-| `serve::{Layer, StreamTap}` | `ErasedHandler`; none | 0.48 | 0.48 |
-| `serve::adapters::ToolCallback` | the `Fn` bound itself | 0.48 | 0.48 |
-| `tool::LivenessFn` | `tool::ToolLiveness` | 0.48 | 0.48 |
-| `ThinkError` | `std::convert::Infallible` | 0.48 | 0.48 |
-| `Touches::conflicts_with(&b)` | `Touches::must_wait([&b])` | 0.48 | 0.48 |
-| `effect::family::{Completion, Tool, Embed, Rerank, Retrieve, Custom, Dynamic}` | the request types; none for `Dynamic` | 0.48 | 0.48 |
-| `serve::Serve::Family`, `effect::Served` | none; delete `type Family` from the `impl Serve` | 0.48 | 0.48 |
-| `effect::{KeyParts, EffectRow, RowGap}` | `HandlerKey`'s readers, `BTreeMap<HandlerKey, EffectFamily>`, `RowDiff` | 0.48 | 0.48 |
-| `ImageGenerationRequestBuilder`, `AudioGenerationRequestBuilder`, `TranscriptionRequestBuilder` | `ImageGenerationRequest`, `AudioGenerationRequest`, `TranscriptionRequest` | 0.48 | 0.48 |
-| `gemini::image_generation::ImageOptions` | `gemini::image_generation::ImageConfig` | 0.48 | 0.48 |
-| `gemini::{Models, VerifyKey, Transcriptions, Speech, Images}::new` | struct literals | 0.48 | 0.48 |
-| `OpenAiWire::{with_tool, with_tools, with_system_instructions_placement, with_system_instructions_as_messages}` | `OpenAiWire::on_responses(..)` | 0.48 | 0.48 |
-| `ResponsesToolDefinition::strict_function` | `ResponsesToolDefinition::function(..).with_strict()` | 0.48 | 0.48 |
-| `Responses::strict_tools` | `Responses::tool_strictness` | 0.48 | 0.48 |
-| `ResponsesWebSocketSession::from_connection` | `ResponsesWebSocketSession::from_opened` | 0.48 | 0.48 |
-| `ResponsesWebSocketSessionBuilder::{without_connect_timeout, without_event_timeout}` | `connect_timeout(None)`, `event_timeout(None)` | 0.48 | 0.48 |
-| `rig::rig_tungstenite`, crate `rig-tungstenite` | `rig::tungstenite`, `rig_http::tungstenite` | 0.48 | 0.48 |
-| `AuthError::Message(text)` | `AuthError::SignIn { fault, detail }` | 0.48 | 0.48 |
-| `auth::loopback::LoopbackError` | `AuthError` | 0.48 | 0.48 |
-| `catalog::CatalogError` | `serde_json::Error` | 0.48 | 0.48 |
-| `HttpClientExt::{send_multipart, send_streaming}` | `HttpClientExt::send(Request<RequestBody>)` | 0.48 | 0.48 |
-| `http_client::{LazyBody, BoxedStream, StreamingResponse}` | `http_client::ResponseBody` | 0.48 | 0.48 |
-| `http_client::Result<T>` | `Result<T, http_client::Error>` | 0.48 | 0.48 |
-| `http_client::text(response)` | `reject_non_success(response)`, then `read_all()` on the body | 0.48 | 0.48 |
-| `rig_reqwest::non_success_body_error` | `http_client::into_status_error` | 0.48 | 0.48 |
-| `ws_client::{WebSocketConnection, BoxedWebSocketConnection}` | `ws_client::WebSocket` | 0.48 | 0.48 |
-| `framing::RecordedSseEvent` | `(SseEvent, usize)` | 0.48 | 0.48 |
-| `test_utils::{HttpErrorStreamingClient, NonSuccessStreamingClient}` | `test_utils::MockHttpResponse` | 0.48 | 0.48 |
-| `test_utils::MockCompletionModel` | `Model<MockScript, MockRuntime>` | 0.48 | 0.48 |
-| `Wire::{Event, Decoder, Reassembler, reassembler}` | `Wire::decoder() -> Reader<Op, Frame>` | 0.48 | 0.48 |
-| `wire::document::{Unreassembled, Serves}` | `Reader::free`; none | 0.48 | 0.48 |
-| `wire::{Request<W>, Response<W>}` | `<W::Op as Operation>::{Request, Response}` | 0.48 | 0.48 |
-| `openai::wire::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, ImagesDecoder, ImagesEvent}` | `Wire::decoder` on the wire | 0.48 | 0.48 |
-| `driver::warn_unmodeled` | `tracing::warn!` | 0.48 | 0.48 |
-| `openai::wire::{CompletionEnvelope, ModalityEnvelope, ModelCatalogue}` | the `fn` types in `DialectHooks` | 0.48 | 0.48 |
-| `gemini::caching::Clock` | the closure passed to `with_clock` | 0.48 | 0.48 |
-| `ManagedToolToken::default()` | `ManagedToolToken::new()` | 0.48 | 0.48 |
-| `test_utils::{MockEmbeddingModel, streaming_conformance::WireChunks}` | the types they stood for | 0.48 | 0.48 |
-| `providers::internal::{trace_json, LogTarget}` | removed | 0.48 | 0.48 |
-| `ProviderOptions::with::<P>(&options)` | `ProviderOptions::set(KEY, value)` | 0.48 | 0.48 |
-| `rig_memory::HeuristicTokenCounter` | `rig_memory::{message_estimate, tool_estimate}` | 0.48 | 0.48 |
-| `rig_memory::{prepare_compaction, prepare_compaction_at}` | `rig_memory::{plan_compaction, plan_compaction_at}` | 0.48 | 0.48 |
-| `rig_memory::CompactionPreparation` | `rig_memory::CompactionCut` | 0.48 | 0.48 |
-| `rig_memory::{SummaryState, summary_state}` | `String`, `rig_memory::previous_summary` | 0.48 | 0.48 |
-| `rig_memory::{summary_text, SummaryFailure}` | `rig_memory::extract_summary`, `ResponseError` | 0.48 | 0.48 |
-| `rig_memory::serialize_conversation` | `rig_memory::serialize_for_budget` | 0.48 | 0.48 |
-| `rig_memory::estimate_message_tokens` | `rig_memory::message_estimate` | 0.48 | 0.48 |
-| `rig_memory::{turn_prefix_request, merge_split_turn, no_history, FileLists, SUMMARIZATION_SYSTEM_PROMPT, summarization_request, clamp_max_tokens, estimate_tokens, request_tokens, fit_to_model}` | removed | 0.48 | 0.48 |
+| `AgentBuilder::default_max_turns(n)` | `AgentBuilder::max_turns(n)` | 0.48 |
+| `agent::AgentRunner`, `AgentRunner<O>` | `agent::AgentBuilder<Running>`, `AgentBuilder<Running<O>>` | 0.48 |
+| `agent::TypedRun<T>` | `AgentBuilder<Running<TypedOutput<T>>>` | 0.48 |
+| `agent::StreamingResult` | `WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>` | 0.48 |
+| `AgentBuilder::{dynamic_tool, dynamic_tools}` | `AgentBuilder::{tool, tools}` | 0.48 |
+| `ToolServer::{dynamic_tool, dynamic_tools, registered_tool}` | `ToolServer::{tool, tools}` | 0.48 |
+| `ToolSet::{add_dynamic_tool, add_registered_tool}`, the same on `ToolServerHandle` | `add_tool` | 0.48 |
+| `ToolSet::from_tools(v)` | `ToolSet::from_iter(v)` | 0.48 |
+| `ToolSet::always_exposed_names()` | `ToolSet::catalog()`, then `ToolCatalog::names()` | 0.48 |
+| `ToolCatalog::take_definitions()` | `ToolCatalog::definitions()` | 0.48 |
+| `ToolServerHandle::retrieval_keys()` | `ToolServerHandle::retrieval_effects(prompt)` | 0.48 |
+| `rig_agent::tool::registry::RegisteredTool` | `rig_core::tool::RegisteredTool` | 0.48 |
+| `RegisteredTool::{from_tool, from_dynamic}` | `RegisteredTool::from` | 0.48 |
+| `extractor::ExtractorBuilder<T>` | `AgentBuilder::extractor::<T>()` | 0.48 |
+| `agent::{RunStartAction, ModelSelectionAction, CompletionCallAction, ModelTurnAction, ObservationAction}` | `agent::HookAction<T>` | 0.48 |
+| `DispatchAction::{proceed, patch}`, `OutcomeAction::{proceed, replace}` | the variants `Proceed`, `Patch`, `Replace` | 0.48 |
+| `DispatchAction::Deny(ErrorReport)` | `DispatchAction::Deny(DispatchDenial)` | 0.48 |
+| `InvalidToolCallAction::fail()` | `InvalidToolCallAction::Fail` | 0.48 |
+| `StepEventKind::{CompletionDispatch, ToolDispatch, EmbedDispatch, RerankDispatch, RetrieveDispatch, CustomDispatch}`, `for_family` | `StepEventKind::Dispatch(EffectFamily)` | 0.48 |
+| `InvalidToolCallContext::is_streaming` | `HookContext::is_streaming()` | 0.48 |
+| `PromptResponse::{usage, messages, content, completion_calls}()` | the fields of the same names | 0.48 |
+| `TypedPromptResponse::completion_calls()` | the field `completion_calls` | 0.48 |
+| `test_utils::without_temperature(builder)` | `builder.without_temperature()` | 0.48 |
+| `run::StreamedTurnAssembler` | `run::StreamGate` | 0.48 |
+| `run::{StreamedTurn, PartialStreamedTurn, StreamedInvalidToolCall, StreamedResolution, StreamedTurnEvent}` | `ModelTurn::from_response`, `AgentRun::model_response` | 0.48 |
+| `AgentRun::accepted_turn_choice()` | `AgentRun::accepted_content()` | 0.48 |
+| `handlers::{ModelHandle, ToolHandle, IndexHandle}` | `handlers::Handle<CompletionRequest>`, `Handle<ToolCallRequest>`, `Handle<RetrieveQuery>` | 0.48 |
+| `Handlers::custom::<E>(&key)` | `Handlers::handle::<E>(&key)` | 0.48 |
+| `CompletionRequest::model` | a model made with the other id | 0.48 |
+| `CompletionRequest::provider_option(options)` | `CompletionRequest::{opt, push_opt, insert_opt}` | 0.48 |
+| `CompletionRequest::output_schema: Option<Schema>` | `Option<OutputSchema>` | 0.48 |
+| `CompletionResponse::{extras, extras_lossy}` | `CompletionResponse::extra(key)` | 0.48 |
+| `completion::{ExtensionOptions, ReplyExtras}` | `completion::{Schema, OptionKey, MapOptionKey, ExtraKey}` | 0.48 |
+| `providers::*::extension::*Options` | the constants in the same `extension` module | 0.48 |
+| `providers::*::extension::*Extras` | the constants in `extension::reply` | 0.48 |
+| `GenerationOptions::fields`, `options::{OptionFields, OptionMap}` | `options::SetOption` | 0.48 |
+| `ReplayTarget::map_options` | `ReplayTarget::map_option` | 0.48 |
+| `Mapping::{Nothing, of, of_stop}` | `Mapping::Send` for a set option | 0.48 |
+| `ProviderError::Response(String)` | `ProviderError::Response(ResponseError)`, `ResponseFault::because` | 0.48 |
+| `ProviderError::Provider(String)` | `ProviderError::provider(error)` | 0.48 |
+| `error::{BoxError, SharedError}`, `http_client::BoxError` | the boxed or shared `dyn Error` itself | 0.48 |
+| `loaders::file::FileLoaderError`, `loaders::pdf::PdfLoaderError`, `loaders::epub::EpubLoaderError` | `loaders::LoaderError` | 0.48 |
+| `XmlProcessingError` | `quick_xml::Error` | 0.48 |
+| `operation::ModelPage` | `model::ModelList` | 0.48 |
+| `rig_core::id::generate` | removed | 0.48 |
+| `streaming::CompletionStream` | `Streamed<operation::Completion>` | 0.48 |
+| `streaming::StreamEvents` | `WasmBoxedStream<'static, Result<Relayed, ErrorReport>>` | 0.48 |
+| `serve::HandlerFuture<'a>` | `WasmBoxedFuture<'a, Reply>` | 0.48 |
+| `serve::{Layer, StreamTap}` | `ErasedHandler`; none | 0.48 |
+| `serve::adapters::ToolCallback` | the `Fn` bound itself | 0.48 |
+| `tool::LivenessFn` | `tool::ToolLiveness` | 0.48 |
+| `ThinkError` | `std::convert::Infallible` | 0.48 |
+| `Touches::conflicts_with(&b)` | `Touches::must_wait([&b])` | 0.48 |
+| `effect::family::{Completion, Tool, Embed, Rerank, Retrieve, Custom, Dynamic}` | the request types; none for `Dynamic` | 0.48 |
+| `serve::Serve::Family`, `effect::Served` | none; delete `type Family` from the `impl Serve` | 0.48 |
+| `effect::{KeyParts, EffectRow, RowGap}` | `HandlerKey`'s readers, `BTreeMap<HandlerKey, EffectFamily>`, `RowDiff` | 0.48 |
+| `ImageGenerationRequestBuilder`, `AudioGenerationRequestBuilder`, `TranscriptionRequestBuilder` | `ImageGenerationRequest`, `AudioGenerationRequest`, `TranscriptionRequest` | 0.48 |
+| `gemini::image_generation::ImageOptions` | `gemini::image_generation::ImageConfig` | 0.48 |
+| `gemini::{Models, VerifyKey, Transcriptions, Speech, Images}::new` | struct literals | 0.48 |
+| `OpenAiWire::{with_tool, with_tools, with_system_instructions_placement, with_system_instructions_as_messages}` | `OpenAiWire::on_responses(..)` | 0.48 |
+| `ResponsesToolDefinition::strict_function` | `ResponsesToolDefinition::function(..).with_strict()` | 0.48 |
+| `Responses::strict_tools` | `Responses::tool_strictness` | 0.48 |
+| `ResponsesWebSocketSession::from_connection` | `ResponsesWebSocketSession::from_opened` | 0.48 |
+| `ResponsesWebSocketSessionBuilder::{without_connect_timeout, without_event_timeout}` | `connect_timeout(None)`, `event_timeout(None)` | 0.48 |
+| `AuthError::Message(text)` | `AuthError::SignIn { fault, detail }` | 0.48 |
+| `auth::loopback::LoopbackError` | `AuthError` | 0.48 |
+| `catalog::CatalogError` | `serde_json::Error` | 0.48 |
+| `HttpClientExt::{send_multipart, send_streaming}` | `HttpClientExt::send(Request<RequestBody>)` | 0.48 |
+| `http_client::{LazyBody, BoxedStream, StreamingResponse}` | `http_client::ResponseBody` | 0.48 |
+| `http_client::Result<T>` | `Result<T, http_client::Error>` | 0.48 |
+| `http_client::text(response)` | `reject_non_success(response)`, then `read_all()` on the body | 0.48 |
+| `rig_reqwest::non_success_body_error` | `http_client::into_status_error` | 0.48 |
+| `ws_client::{WebSocketConnection, BoxedWebSocketConnection}` | `ws_client::WebSocket` | 0.48 |
+| `framing::RecordedSseEvent` | `(SseEvent, usize)` | 0.48 |
+| `test_utils::{HttpErrorStreamingClient, NonSuccessStreamingClient}` | `test_utils::MockHttpResponse` | 0.48 |
+| `test_utils::MockCompletionModel` | `Model<MockScript, MockRuntime>` | 0.48 |
+| `Wire::{Event, Decoder, Reassembler, reassembler}` | `Wire::decoder() -> Reader<Op, Frame>` | 0.48 |
+| `wire::document::{Unreassembled, Serves}` | `Reader::free`; none | 0.48 |
+| `wire::{Request<W>, Response<W>}` | `<W::Op as Operation>::{Request, Response}` | 0.48 |
+| `openai::wire::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, ImagesDecoder, ImagesEvent}` | `Wire::decoder` on the wire | 0.48 |
+| `driver::warn_unmodeled` | `tracing::warn!` | 0.48 |
+| `openai::wire::{CompletionEnvelope, ModalityEnvelope, ModelCatalogue}` | the `fn` types in `DialectHooks` | 0.48 |
+| `gemini::caching::Clock` | the closure passed to `with_clock` | 0.48 |
+| `ManagedToolToken::default()` | `ManagedToolToken::new()` | 0.48 |
+| `test_utils::{MockEmbeddingModel, streaming_conformance::WireChunks}` | the types they stood for | 0.48 |
+| `providers::internal::{trace_json, LogTarget}` | removed | 0.48 |
+| `ProviderOptions::with::<P>(&options)` | `ProviderOptions::set(KEY, value)` | 0.48 |
+| `rig_memory::HeuristicTokenCounter` | `rig_memory::{message_estimate, tool_estimate}` | 0.48 |
+| `rig_memory::{prepare_compaction, prepare_compaction_at}` | `rig_memory::{plan_compaction, plan_compaction_at}` | 0.48 |
+| `rig_memory::CompactionPreparation` | `rig_memory::CompactionCut` | 0.48 |
+| `rig_memory::{SummaryState, summary_state}` | `String`, `rig_memory::previous_summary` | 0.48 |
+| `rig_memory::{summary_text, SummaryFailure}` | `rig_memory::extract_summary`, `ResponseError` | 0.48 |
+| `rig_memory::serialize_conversation` | `rig_memory::serialize_for_budget` | 0.48 |
+| `rig_memory::estimate_message_tokens` | `rig_memory::message_estimate` | 0.48 |
+| `rig_memory::{turn_prefix_request, merge_split_turn, no_history, FileLists, SUMMARIZATION_SYSTEM_PROMPT, summarization_request, clamp_max_tokens, estimate_tokens, request_tokens, fit_to_model}` | removed | 0.48 |
 | `rig_helixdb::*` | `rig_vector_stores::helixdb::*` | 0.48 |
 | `rig_helixdb::HelixDBFilter` | `vector_store::request::Filter<serde_json::Value>` | 0.48 |
 | `HelixError::RemoteError { details }` | `HelixError::RemoteError { status, details }` | 0.48 |
@@ -13825,9 +13851,9 @@ Renamed or relocated items, for searching.
 | `rig_s3vectors::*` | `rig_vector_stores::s3vectors::*` | 0.48 |
 | `rig_scylladb::*` | `rig_vector_stores::scylladb::*` | 0.48 |
 | `rig_vectorize::*` | `rig_vector_stores::vectorize::*` | 0.48 |
-| `rig_tungstenite::TungsteniteClient` | `rig_http::tungstenite::TungsteniteClient` | 0.48 |
-| `TungsteniteClient::connect(..) -> Result<BoxedWebSocketConnection>` | `-> Result<ws_client::WebSocket, Error>` | 0.48 |
+| `rig_tungstenite::*` | `rig_http::tungstenite::*` | 0.48 |
 | `rig::rig_tungstenite` | `rig::tungstenite` | 0.48 |
+| `TungsteniteClient::connect(..) -> Result<BoxedWebSocketConnection>` | `-> Result<ws_client::WebSocket, Error>` | 0.48 |
 | `rig_fold::*` | `rig_plugins::fold::*` | 0.48 |
 | `rig_inspect::*` | `rig_plugins::inspect::*` | 0.48 |
 | `rig_traffic::*` | `rig_plugins::traffic::*` | 0.48 |
@@ -13838,15 +13864,14 @@ Renamed or relocated items, for searching.
 | `rig_linear::*` | `rig_linear::linear::*` (feature `linear`) | 0.48 |
 | `rig_mcp_client::{McpPlugin, McpCorePlugin, AddMcpServer, McpSettings, McpServer, McpHold, McpToolOf, McpTools, Scope, ServerSpec, LINE_LIMIT}` | the same names in `rig_mcp_client::mcp` | 0.48 |
 | `rig_mcp_client::{McpStatus { state, tools, last_error, pid }, McpState}` | `rig_mcp_client::mcp::McpStatus`, an enum | 0.48 |
-| `VectorSearchRequest::builder().query(q).samples(n).build()` | `VectorSearchRequest::new(q, n)` | 0.48 |
-| `VectorSearchRequestBuilder::{threshold, filter}` | `VectorSearchRequest::{with_threshold, with_filter}` | 0.48 |
-| `VectorSearchRequestBuilder` | `VectorSearchRequest::template()` | 0.48 |
-| `rig_core::markers::{Missing, Provided}` | removed | 0.48 |
-| `FilterError::Serialization(String)` | `FilterError::Serialization(Arc<dyn Error + Send + Sync>)` | 0.48 |
-| `InMemoryVectorStore::builder()`, `InMemoryVectorStoreBuilder` | `InMemoryVectorStore::default()` or `from_documents(..)`, then `index_strategy(..)` | 0.48 |
+| `embeddings::EmbeddingsBuilder` | `embeddings::EmbeddingBatch` | 0.48 |
+| `InMemoryVectorStoreBuilder`, `InMemoryVectorStore::builder()` | `InMemoryVectorStore::{default, from_documents, from_documents_with_ids, index_strategy}` | 0.48 |
 | `InMemoryVectorIndex::new(model, store)` | `store.index(model)` | 0.48 |
 | `InMemoryVectorIndex::{iter, len, is_empty}` | the same on `index.store` | 0.48 |
-| `EmbeddingsBuilder::new(model).documents(docs)?.build()` | `EmbeddingBatch::new(docs)?.embed(model)` | 0.48 |
+| `VectorSearchRequest::builder()`, `VectorSearchRequestBuilder` | `VectorSearchRequest::new(query, samples)`, `VectorSearchRequest::template()` | 0.48 |
+| `VectorSearchRequestBuilder::{threshold, filter}` | `VectorSearchRequest::{with_threshold, with_filter}` | 0.48 |
+| `rig_core::markers::{Missing, Provided}` | removed | 0.48 |
+| `FilterError::Serialization(String)` | `FilterError::Serialization(Arc<dyn Error + Send + Sync>)` | 0.48 |
 | `rig_sqlite::ColumnValue` | `Into<rig_sqlite::Value>` | 0.48 |
 | `SqliteVectorStoreTable::{id, column_values}` | `Column::bind` in `schema` | 0.48 |
 | `SqliteVectorStoreTable::schema() -> Vec<Column>` | `-> Vec<Binding<Self>>` | 0.48 |
@@ -13890,7 +13915,6 @@ Renamed or relocated items, for searching.
 | `SpawnRefused::Model(String)` | `SpawnRefused::{UnknownModel, NoToolCalls, Effort}` | 0.48 |
 | `ModelChoice::inherit` error `String` | `SpawnRefused` | 0.48 |
 | `SavedKeys::add` error `String` | `SavedKeyTaken` | 0.48 |
-| `Touches::conflicts_with(&other)` | `Touches::must_wait([&other])` | 0.48 |
 | `rig_harness::commands::*` | `rig_ecs::commands::*` | 0.48 |
 | `rig_basics::activity::{Activity, ActivityStatus, ActivitySystems, ToolActivity, UNNAMED_HOLD}` | `rig_harness::activity::*` | 0.48 |
 | `Answer::outcome() -> Outcome` | `-> Resolution` | 0.48 |
@@ -13898,7 +13922,6 @@ Renamed or relocated items, for searching.
 | `describe::report` error `String` | `describe::BuildRefused` | 0.48 |
 | `rewrite_stopped` error `String` | `rig_memory::SessionError` | 0.48 |
 | `config::Error::Io(String)` | `config::Error::Io(io::Error)` | 0.48 |
-| `config::renamed` | none | 0.48 |
 | `launch::Carry::warned`, `env::WARNED` | none | 0.48 |
 | `rig_harness_protocol::STOP_WINDOW` | none | 0.48 |
 | `Invocation::{parse, from_env}`, `AgentDescription::invocation`, `SessionId::from_env` error `String` | `UsageError` | 0.48 |
@@ -13910,17 +13933,9 @@ Renamed or relocated items, for searching.
 | `Prefix::of(contents, cap)`, `Prefix::size` | the `Contents` itself, `Contents::size` | 0.48 |
 | `attach::read_image` error `String` | `io::Error` | 0.48 |
 | `attach::Attached::unattached: Vec<String>` | `Vec<(String, UserContent)>` | 0.48 |
-| `rig_watch::{Watch, Watching}` | `rig_plugins::watch::{Wait, Waits}` | 0.48 |
-| `rig_watch::Kind` | none; a wait is a command | 0.48 |
-| `rig_acp::*` | `rig_mcp_client::acp::*` | 0.48 |
-| `rig_mcp_client::*` (crate root) | `rig_mcp_client::mcp::*` | 0.48 |
-| `McpState`, `McpStatus { state, tools, last_error, pid }` | the enum `McpStatus` | 0.48 |
-| `rig_linear::*` | `rig_linear::linear::*` | 0.48 |
-| `rig_steel::*` | none | 0.48 |
 | `rig_basics::helpers::*` | none; `rig_basics::subagents::SubagentsPlugin` | 0.48 |
 | `telemetry::usage::UnknownSpend` | none | 0.48 |
 | `Lifecycle::Finished(String)` | `Lifecycle::Finished(ReportBody)` | 0.48 |
-| `Rebuild::Update` | `Rebuild::Update(Channel)` | 0.48 |
 | `compaction::summary_state(..) -> SummaryState` | `compaction::previous_summary(..) -> Option<String>` | 0.48 |
 | `Summarizing::previous: Option<SummaryState>` | `Option<String>` | 0.48 |
 | `compaction::OMITTED` | none | 0.48 |
@@ -13928,21 +13943,13 @@ Renamed or relocated items, for searching.
 | `rig_tui::MainInput` | `Single<&mut Editor, With<MainEditor>>` | 0.48 |
 | `rig_tui::MainTranscript`, `rig_tui::pane::MainTranscript` | `Single<&mut TranscriptView, With<MainPane>>` | 0.48 |
 | `PickerInput::in_input()` | `Editor::answering().is_some()` | 0.48 |
-| `rig_acp::AcpPlugin`, crate `rig-acp` | `rig_mcp_client::acp::AcpPlugin`, feature `acp` of `rig-mcp-client` | 0.48 | 0.48 |
-| `rig_fold::FoldPlugin`, crate `rig-fold` | `rig_plugins::fold::FoldPlugin`, feature `fold` of `rig-plugins` | 0.48 | 0.48 |
-| `rig_inspect::InspectPlugin`, crate `rig-inspect` | `rig_plugins::inspect::InspectPlugin`, feature `inspect` of `rig-plugins` | 0.48 | 0.48 |
-| `rig_linear::LinearPlugin` | `rig_linear::linear::LinearPlugin`, feature `linear` of `rig-linear` | 0.48 | 0.48 |
-| `rig_mcp_client::McpPlugin`, `rig_mcp_client::McpCorePlugin` | `rig_mcp_client::mcp::McpPlugin`, `rig_mcp_client::mcp::McpCorePlugin` | 0.48 | 0.48 |
-| `rig_traffic::TrafficPlugin`, crate `rig-traffic` | `rig_plugins::traffic::TrafficPlugin`, feature `traffic` of `rig-plugins` | 0.48 | 0.48 |
-| `rig_watch::WatchPlugin`, crate `rig-watch` | `rig_plugins::watch::WatchPlugin`, feature `watch` of `rig-plugins` | 0.48 | 0.48 |
-| `rig_basics::helpers::HelpersPlugin`, the `helper` tool, `[helpers]` | removed; `rig_basics::subagents::SubagentsPlugin` and its `task` tool | 0.48 | 0.48 |
-| `rig_steel::SteelPlugin`, crate `rig-steel`, the `run_steel` tool, `[steel]` | removed | 0.48 | 0.48 |
-| `[plugins] off`: `rig-acp`, `rig-fold`, `rig-inspect`, `rig-traffic`, `rig-watch` | `rig-mcp-client/acp`, `rig-plugins/fold`, `rig-plugins/inspect`, `rig-plugins/traffic`, `rig-plugins/watch` | 0.48 | 0.48 |
-| `watch` tool: `add: [{label, kind, path, text}]`, `every_minutes`, `done` | `add: [{label, check, until, while}]`, `end` | 0.48 | 0.48 |
-| `rig_watch::{Watch, Watching, Kind}` | `rig_plugins::watch::{Wait, Waits}`; no `Kind` | 0.48 | 0.48 |
-| `rig_harness_protocol::config::renamed` | removed | 0.48 | 0.48 |
-| `rig_basics::reload::Rebuild::Update` | `Rebuild::Update(Channel)` | 0.48 | 0.48 |
-| `/fork` (an agent of this session) | `/tree`; `/fork` makes a separate session | 0.48 | 0.48 |
+| the `helper` tool, `[helpers]` | the `task` tool, `[subagents]` | 0.48 |
+| the `run_steel` tool, `[steel]` | removed | 0.48 |
+| `[plugins] off`: `rig-acp`, `rig-fold`, `rig-inspect`, `rig-traffic`, `rig-watch` | `rig-mcp-client/acp`, `rig-plugins/fold`, `rig-plugins/inspect`, `rig-plugins/traffic`, `rig-plugins/watch` | 0.48 |
+| `watch` tool: `add: [{label, kind, path, text}]`, `every_minutes`, `done` | `add: [{label, check, until, while}]`, `end` | 0.48 |
+| `rig_harness_protocol::config::renamed` | removed | 0.48 |
+| `rig_basics::reload::Rebuild::Update` | `Rebuild::Update(Channel)` | 0.48 |
+| `/fork` (an agent of this session) | `/tree`; `/fork` makes a separate session | 0.48 |
 | `message::Document` | `message::DocumentContent` | 0.47 |
 | `message::MediaType::from_mime_type` | `ImageMediaType::from_mime_type` and the other three kinds | 0.47 |
 | `RunId::from_raw`, `RunId::to_raw`, `RunId::from_str` | serde (`serde_json::from_value`, `to_value`), `Display` | 0.47 |
