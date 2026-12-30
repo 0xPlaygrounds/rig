@@ -6,6 +6,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/rig-tui-v0.48.0-rc.3...rig-tui-v0.48.0-rc.4) - 2026-12-30
+
+### Added
+
+- *(rig-ecs)* [**breaking**] a message can wait for the running calls and still join the turn ([#3955](https://github.com/0xPlaygrounds/rig/pull/3955)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] 33, an orchestrator you type to, talk to, or call through a fox on your desktop ([#3903](https://github.com/0xPlaygrounds/rig/pull/3903)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3903
+- *(rig-tui)* the window ships JetBrains Mono ([#3886](https://github.com/0xPlaygrounds/rig/pull/3886)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* find slash commands by their help text ([#3882](https://github.com/0xPlaygrounds/rig/pull/3882)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* present the shared Rig screen in a native Bevy window ([#3872](https://github.com/0xPlaygrounds/rig/pull/3872)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-ecs)* [**breaking**] a call settles once, also across a restart ([#3972](https://github.com/0xPlaygrounds/rig/pull/3972)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* keep the sticky prompt visible across compaction ([#3877](https://github.com/0xPlaygrounds/rig/pull/3877)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] preserve tool images, session continuity and atomic saves without leaking diagnostics ([#3791](https://github.com/0xPlaygrounds/rig/pull/3791)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3791
+
+### Other
+
+- *(rig-ecs, rig-basics)* [**breaking**] a message never waits, and only its gates let it through ([#3970](https://github.com/0xPlaygrounds/rig/pull/3970)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] one source for agents, their state and their actions ([#3944](https://github.com/0xPlaygrounds/rig/pull/3944)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3944
+- [**breaking**] one window setup, one system prompt, and no script language in rig-voice ([#3941](https://github.com/0xPlaygrounds/rig/pull/3941)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3941
+- [**breaking**] remove duplicated code and redundant public API ([#3934](https://github.com/0xPlaygrounds/rig/pull/3934)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3934
+- [**breaking**] group optional plugins and vector stores into feature-gated crates ([#3890](https://github.com/0xPlaygrounds/rig/pull/3890)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3890
+- [**breaking**] one owner for each fact, and types that cannot hold the wrong state ([#3887](https://github.com/0xPlaygrounds/rig/pull/3887)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3887
+- one owner for each duplicated fact, and 32 bug fixes ([#3856](https://github.com/0xPlaygrounds/rig/pull/3856)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3856
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.48.0-rc.3](https://github.com/0xPlaygrounds/rig/compare/rig-tui-v0.48.0-rc.2...rig-tui-v0.48.0-rc.3) - 2026-12-21
 
 ### Added

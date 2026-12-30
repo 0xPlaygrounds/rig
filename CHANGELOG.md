@@ -102,6 +102,75 @@ your PR description.## [0.47.1](https://github.com/0xPlaygrounds/rig/compare/v0.
 
 * [gold-silver-copper](https://github.com/gold-silver-copper)
 * [marieaurore123](https://github.com/marieaurore123)
+## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.3...v0.48.0-rc.4) - 2026-12-30
+
+### Added
+
+- *(rig-plugins, rig-basics)* [**breaking**] wait on any command, and show what runs outside the turn ([#3964](https://github.com/0xPlaygrounds/rig/pull/3964)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* [**breaking**] a message can wait for the running calls and still join the turn ([#3955](https://github.com/0xPlaygrounds/rig/pull/3955)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-cli, rig-basics)* update to main or to the newest candidate ([#3953](https://github.com/0xPlaygrounds/rig/pull/3953)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-basics)* /reload now restarts beside running work ([#3952](https://github.com/0xPlaygrounds/rig/pull/3952)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] one key to talk to agent 33 from any application ([#3950](https://github.com/0xPlaygrounds/rig/pull/3950)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3950
+- *(rig-basics)* /fast, an optional plugin for faster answers at a higher price ([#3938](https://github.com/0xPlaygrounds/rig/pull/3938)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] 33, an orchestrator you type to, talk to, or call through a fox on your desktop ([#3903](https://github.com/0xPlaygrounds/rig/pull/3903)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3903
+- *(rig-desktop)* the computer tool on macOS ([#3896](https://github.com/0xPlaygrounds/rig/pull/3896)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-desktop)* [**breaking**] the user's own computer in an agent's hands ([#3894](https://github.com/0xPlaygrounds/rig/pull/3894)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-virtual-desktop)* a desktop for each agent, watched live in Rig's window ([#3892](https://github.com/0xPlaygrounds/rig/pull/3892)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-tui)* the window ships JetBrains Mono ([#3886](https://github.com/0xPlaygrounds/rig/pull/3886)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* find slash commands by their help text ([#3882](https://github.com/0xPlaygrounds/rig/pull/3882)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(cache)* prompt-cache retention defaults, /cache command, and GPT-6.2+ developer system placement ([#3874](https://github.com/0xPlaygrounds/rig/pull/3874)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* present the shared Rig screen in a native Bevy window ([#3872](https://github.com/0xPlaygrounds/rig/pull/3872)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] options to notice a cut or stalled stream ([#3863](https://github.com/0xPlaygrounds/rig/pull/3863)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(catalog)* [**breaking**] refresh from models.dev (Claude Opus 5.6, Claude Sonnet 5.6, Gemini Helium) ([#3808](https://github.com/0xPlaygrounds/rig/pull/3808)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-bridge)* discover Claude Code models during initialization ([#3801](https://github.com/0xPlaygrounds/rig/pull/3801)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-ecs)* [**breaking**] a call settles once, also across a restart ([#3972](https://github.com/0xPlaygrounds/rig/pull/3972)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs, rig-basics)* the saved copy of a waiting message follows the message ([#3960](https://github.com/0xPlaygrounds/rig/pull/3960)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-voice)* filter the microphone before it is resampled ([#3961](https://github.com/0xPlaygrounds/rig/pull/3961)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-voice)* agent 33 can write to itself and stop itself ([#3937](https://github.com/0xPlaygrounds/rig/pull/3937)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(openai)* Realtime asks again for every refused turn, with the results it needs ([#3936](https://github.com/0xPlaygrounds/rig/pull/3936)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* six repairs to live voice sessions ([#3923](https://github.com/0xPlaygrounds/rig/pull/3923)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-computer-use)* distinguish releasing control from closing a virtual desktop ([#3922](https://github.com/0xPlaygrounds/rig/pull/3922)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-desktop)* show the desktop of the agent switched to ([#3895](https://github.com/0xPlaygrounds/rig/pull/3895)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* hold tool results through long speech and report Gemini voiceActivity ([#3876](https://github.com/0xPlaygrounds/rig/pull/3876)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(tui)* keep the sticky prompt visible across compaction ([#3877](https://github.com/0xPlaygrounds/rig/pull/3877)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* [**breaking**] rules every live voice call keeps, a search for calls that break them, and the bugs they led to ([#3865](https://github.com/0xPlaygrounds/rig/pull/3865)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] a refused GPT Live command keeps the session, and a guessed end of speech says so ([#3862](https://github.com/0xPlaygrounds/rig/pull/3862)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(chatgpt)* send the output schema ([#3858](https://github.com/0xPlaygrounds/rig/pull/3858)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] preserve typed decisions and live reply and receipt ownership ([#3792](https://github.com/0xPlaygrounds/rig/pull/3792)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] preserve tool images, session continuity and atomic saves without leaking diagnostics ([#3791](https://github.com/0xPlaygrounds/rig/pull/3791)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3791
+- [**breaking**] stabilize RC4 persistence, tool values and provider protocols ([#3789](https://github.com/0xPlaygrounds/rig/pull/3789)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3789
+
+### Other
+
+- *(rig-ecs)* [**breaking**] an effect's answer is kept once ([#3973](https://github.com/0xPlaygrounds/rig/pull/3973)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(readme)* restore the short root README ([#3971](https://github.com/0xPlaygrounds/rig/pull/3971)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs, rig-basics)* [**breaking**] a message never waits, and only its gates let it through ([#3970](https://github.com/0xPlaygrounds/rig/pull/3970)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* a report someone answered may go unsettled into an exit ([#3966](https://github.com/0xPlaygrounds/rig/pull/3966)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-plugins)* the first check of a wait is not asked for twice ([#3967](https://github.com/0xPlaygrounds/rig/pull/3967)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-agent)* [**breaking**] a streamed reply's calls are judged once it is whole ([#3956](https://github.com/0xPlaygrounds/rig/pull/3956)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* an edit that never settled answers no call ([#3962](https://github.com/0xPlaygrounds/rig/pull/3962)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] rig-agent and rig-ecs share rig-core's rules instead of copies ([#3954](https://github.com/0xPlaygrounds/rig/pull/3954)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3954
+- replace the plugin corpus with laws of the kernel, and fix calls that ran after a crash ([#3946](https://github.com/0xPlaygrounds/rig/pull/3946)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3946
+- [**breaking**] one source for agents, their state and their actions ([#3944](https://github.com/0xPlaygrounds/rig/pull/3944)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3944
+- *(rig-computer-use)* do not lose an order that comes while one is read ([#3943](https://github.com/0xPlaygrounds/rig/pull/3943)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] one window setup, one system prompt, and no script language in rig-voice ([#3941](https://github.com/0xPlaygrounds/rig/pull/3941)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3941
+- [**breaking**] give errors a type to act on and keep their cause ([#3940](https://github.com/0xPlaygrounds/rig/pull/3940)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3940
+- *(live-fakes)* the refused Realtime turn, and docs on when to act on a tool call ([#3939](https://github.com/0xPlaygrounds/rig/pull/3939)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] remove duplicated code and redundant public API ([#3934](https://github.com/0xPlaygrounds/rig/pull/3934)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3934
+- *(rig-computer-use)* answer an agent's acts sooner ([#3902](https://github.com/0xPlaygrounds/rig/pull/3902)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] rename rig-issues to rig-linear ([#3900](https://github.com/0xPlaygrounds/rig/pull/3900)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3900
+- [**breaking**] rename rig-stores, rig-desktop and rig-workflow for what they hold ([#3897](https://github.com/0xPlaygrounds/rig/pull/3897)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3897
+- [**breaking**] group optional plugins and vector stores into feature-gated crates ([#3890](https://github.com/0xPlaygrounds/rig/pull/3890)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3890
+- [**breaking**] rig-virtual-desktop takes the place of rig-hidden-desktop-wayland ([#3893](https://github.com/0xPlaygrounds/rig/pull/3893)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3893
+- [**breaking**] one owner for each fact, and types that cannot hold the wrong state ([#3887](https://github.com/0xPlaygrounds/rig/pull/3887)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3887
+- one owner for each duplicated fact, and 32 bug fixes ([#3856](https://github.com/0xPlaygrounds/rig/pull/3856)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3856
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 
 ## [0.48.0-rc.2](https://github.com/0xPlaygrounds/rig/compare/v0.48.0-rc.1...v0.48.0-rc.2) - 2026-12-13
 
