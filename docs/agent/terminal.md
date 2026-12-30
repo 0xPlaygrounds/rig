@@ -172,9 +172,9 @@ sessions.
 
 Typing while the agent works is fine.
 
-- **Enter steers the running turn.** Already-running tool calls finish.
-  Unstarted tool calls in the same reply are skipped, unless a plugin is
-  holding them. The message goes to the model on its next call.
+- **Enter steers the running turn.** The message goes to the model at once.
+  Tool calls that have not ended go on in the background, and a message
+  brings each result.
 - **Tab queues a follow-up.** It is sent when the turn would end.
 
 Both wait under the transcript. Up on an empty input pulls the last waiting

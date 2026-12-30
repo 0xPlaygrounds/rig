@@ -231,9 +231,8 @@ pub enum GateSystems {
     /// answered with an error, else releases its holds.
     After,
     /// The kernel's own answers once every plugin had its say, such as an
-    /// [`Interrupted`] call's, an unstarted tool call skipped when the user
-    /// steers, or that of a message a turn ended without sending. A default
-    /// plugin's fallback goes between
+    /// [`Interrupted`] call's, or that of a message a turn ended without
+    /// sending. A default plugin's fallback goes between
     /// (`.after(GateSystems::After).before(GateSystems::Fallback)`), so it
     /// sees what every plugin decided or held and the kernel has not
     /// answered yet.

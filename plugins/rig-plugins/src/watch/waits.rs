@@ -13,7 +13,8 @@ const PATIENCE: u64 = 300;
 /// The most characters of an answer an agent is sent.
 const SAID_MAX: usize = 4000;
 
-/// A wait as the model writes it, before [`Wait::parse`].
+// A wait as the model writes it, before `Wait::parse`. The model would read
+// a doc comment here.
 #[derive(Deserialize, JsonSchema, Clone, Debug, Default)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Asked {

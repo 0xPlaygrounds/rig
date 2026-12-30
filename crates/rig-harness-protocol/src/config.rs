@@ -660,6 +660,30 @@ pub fn chosen(home: &crate::Home) -> Result<Plugins, Error> {
     plugins(&SettingsFile::read(&home.settings())?)
 }
 
+/// Plugins of rig's that have a new type path, as (old, new): a settings
+/// file naming the old one is refused naming the new one.
+const RENAMED: &[(&str, &str)] = &[
+    ("rig_acp::AcpPlugin", "rig_mcp_client::acp::AcpPlugin"),
+    ("rig_fold::FoldPlugin", "rig_plugins::fold::FoldPlugin"),
+    (
+        "rig_inspect::InspectPlugin",
+        "rig_plugins::inspect::InspectPlugin",
+    ),
+    (
+        "rig_linear::LinearPlugin",
+        "rig_linear::linear::LinearPlugin",
+    ),
+    (
+        "rig_mcp_client::McpPlugin",
+        "rig_mcp_client::mcp::McpPlugin",
+    ),
+    (
+        "rig_traffic::TrafficPlugin",
+        "rig_plugins::traffic::TrafficPlugin",
+    ),
+    ("rig_watch::WatchPlugin", "rig_plugins::watch::WatchPlugin"),
+];
+
 /// Reads the branches and extras into `chosen` and borrows the individual
 /// overrides from the document until the catalog has been checked.
 fn choices<'a>(
@@ -729,7 +753,10 @@ fn choices<'a>(
                 continue;
             }
             let fix = format!("`rig plugin disable {plugin}` takes it out");
-            let problem = if is_branch(plugin, &chosen.extra) {
+            let renamed = RENAMED.iter().find(|(old, _)| *old == plugin);
+            let problem = if let Some((_, now)) = renamed {
+                format!("`{plugin}` in `{list}` is now `{now}`: rename it there, or {fix}")
+            } else if is_branch(plugin, &chosen.extra) {
                 format!(
                     "`{plugin}` in `{list}` is a branch, and branches go in [plugins] off: {fix}"
                 )
