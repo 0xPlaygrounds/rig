@@ -684,6 +684,34 @@ const RENAMED: &[(&str, &str)] = &[
     ("rig_watch::WatchPlugin", "rig_plugins::watch::WatchPlugin"),
 ];
 
+/// Plugins that are no longer part of rig.
+const REMOVED: &[&str] = &[
+    "rig_basics::helpers::HelpersPlugin",
+    "rig_steel::SteelPlugin",
+];
+
+/// Why the plugin or branch `name` in `list` is refused, when an earlier rig
+/// had it: its name now, or that it is gone.
+fn outdated(name: &str, list: &str) -> Option<String> {
+    let krate = |plugin: &str| plugin.split("::").next().map(|it| it.replace('_', "-"));
+    let was = |plugin: &str| plugin == name || krate(plugin).as_deref() == Some(name);
+    if let Some((_, now)) = RENAMED.iter().find(|(old, _)| was(old)) {
+        let now = match (name.contains("::"), area(now), krate(now)) {
+            (false, Some(area), Some(krate)) => format!("{krate}/{area}"),
+            _ => (*now).to_owned(),
+        };
+        return Some(format!(
+            "`{name}` in `{list}` is now `{now}`: rename it there"
+        ));
+    }
+    REMOVED.iter().any(|plugin| was(plugin)).then(|| {
+        format!(
+            "`{name}` in `{list}` is no longer part of rig: `rig plugin disable {name}` takes \
+             it out"
+        )
+    })
+}
+
 /// Reads the branches and extras into `chosen` and borrows the individual
 /// overrides from the document until the catalog has been checked.
 fn choices<'a>(
@@ -746,17 +774,20 @@ fn choices<'a>(
         )));
     }
     let mut choices = HashMap::new();
+    let mut old = Vec::new();
     for (list, plugins) in [("enable", enable), ("disable", disable)] {
         for plugin in plugins {
             if chosen.krate(plugin).is_some() {
                 choices.insert(plugin, list == "enable");
                 continue;
             }
+            let branch = is_branch(plugin, &chosen.extra);
+            if !branch && let Some(problem) = outdated(plugin, list) {
+                old.push(problem);
+                continue;
+            }
             let fix = format!("`rig plugin disable {plugin}` takes it out");
-            let renamed = RENAMED.iter().find(|(old, _)| *old == plugin);
-            let problem = if let Some((_, now)) = renamed {
-                format!("`{plugin}` in `{list}` is now `{now}`: rename it there, or {fix}")
-            } else if is_branch(plugin, &chosen.extra) {
+            let problem = if branch {
                 format!(
                     "`{plugin}` in `{list}` is a branch, and branches go in [plugins] off: {fix}"
                 )
@@ -773,13 +804,20 @@ fn choices<'a>(
     }
     for branch in &chosen.off {
         if !is_branch(branch, &chosen.extra) {
+            if let Some(problem) = outdated(branch, "off") {
+                old.push(problem);
+                continue;
+            }
             return Err(invalid(format!(
                 "unknown branch `{branch}` in `off`, which holds no plugin: \
                  `rig plugin disable {branch}` takes it out"
             )));
         }
     }
-    Ok(choices)
+    match old.is_empty() {
+        true => Ok(choices),
+        false => Err(invalid(old.join("; "))),
+    }
 }
 
 /// The plugin names of the list `key` of `file`.

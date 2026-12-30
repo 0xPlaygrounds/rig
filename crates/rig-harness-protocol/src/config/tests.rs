@@ -476,6 +476,13 @@ fn turning_several_plugins_writes_all_of_them_or_nothing() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// The refusal of a `[plugins]` table that holds `lines`.
+fn refusal(lines: &str) -> Option<String> {
+    let text = format!("[plugins]\n{lines}\n");
+    let refused = plugins(&file("/h/settings.toml", &text)).err();
+    refused.map(|error| error.to_string())
+}
+
 /// An old name of a plugin is refused in either list, naming the new one,
 /// which is one of rig's.
 #[test]
@@ -483,17 +490,53 @@ fn a_renamed_plugin_is_refused_naming_its_new_name() {
     for (old, now) in super::RENAMED {
         assert!(super::built_in(now).is_some(), "{now}");
         for list in ["enable", "disable"] {
-            let text = format!("[plugins]\n{list} = [\"{old}\"]\n");
-            let refusal = plugins(&file("/h/settings.toml", &text)).err();
             assert_eq!(
-                refusal.map(|error| error.to_string()),
+                refusal(&format!("{list} = [\"{old}\"]")),
                 Some(format!(
                     "/h/settings.toml [plugins]: `{old}` in `{list}` is now `{now}`: rename it \
-                     there, or `rig plugin disable {old}` takes it out"
+                     there"
                 ))
             );
         }
     }
+}
+
+/// A crate that went into another is refused as a branch naming the area it
+/// is now, a removed plugin says so, and all are named at once.
+#[test]
+fn every_outdated_name_is_refused_at_once() {
+    let said = refusal(
+        "enable = [\"rig_steel::SteelPlugin\", \"rig_watch::WatchPlugin\"]\n\
+         off = [\"rig-traffic\", \"rig-acp\", \"rig-steel\"]",
+    );
+    let gone = |name: &str, list: &str| {
+        format!(
+            "`{name}` in `{list}` is no longer part of rig: `rig plugin disable {name}` takes it \
+             out"
+        )
+    };
+    let expected = [
+        gone("rig_steel::SteelPlugin", "enable"),
+        "`rig_watch::WatchPlugin` in `enable` is now `rig_plugins::watch::WatchPlugin`: rename \
+         it there"
+            .to_owned(),
+        "`rig-traffic` in `off` is now `rig-plugins/traffic`: rename it there".to_owned(),
+        "`rig-acp` in `off` is now `rig-mcp-client/acp`: rename it there".to_owned(),
+        gone("rig-steel", "off"),
+    ];
+    let expected = format!("/h/settings.toml [plugins]: {}", expected.join("; "));
+    assert_eq!(said, Some(expected));
+    for branch in [
+        "rig-plugins/traffic",
+        "rig-mcp-client/acp",
+        "rig-linear",
+        "rig-mcp-client",
+    ] {
+        assert_eq!(refusal(&format!("off = [\"{branch}\"]")), None);
+    }
+    // A crate that is still there is a branch, whatever left it.
+    let branch = refusal("enable = [\"rig-basics\"]");
+    assert!(branch.is_some_and(|said| said.contains("is a branch")));
 }
 
 /// The refusal of an unknown name in `enable` names the commands that fix

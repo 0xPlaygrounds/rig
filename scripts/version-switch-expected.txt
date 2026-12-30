@@ -1,4 +1,5 @@
 # Checks of scripts/version-switch.sh known to fail for the current pair, one
 # id per line. Pass this file with --expected on the release PR; delete a line
 # when its check passes (the run reports it as XPASS and fails until then).
-# None fails between v0.47.2 and v0.48.0-rc.4.
+# None is known between v0.47.2 and 0.48. The script does not cover plugins
+# that were renamed.
