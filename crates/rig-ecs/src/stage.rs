@@ -349,7 +349,7 @@ pub struct Started {
 /// (`Query<&mut Outcome, ReadyToSettle>`), and the record keeps the first
 /// answer as its outcome and the edited one as the reviewed one. Once the
 /// effect [`Settled`] it is final, also across a restart: it is not reviewed
-/// again, and the effect not replaced.
+/// again, and a successor linked to the effect does not run.
 #[derive(Component, Debug)]
 #[component(on_insert = answered)]
 pub struct Outcome {
@@ -626,7 +626,7 @@ pub struct Settled;
 /// `app.add_observer(follow_successor::<Summarizing>)`.
 pub fn follow_successor<M: Component>(
     superseded: On<Add<SupersededBy>>,
-    owned: Query<(&SupersededBy, Option<&HoldOf>, Option<&RequestOf>), With<M>>,
+    owned: Query<(&SupersededBy, Option<&HoldOf>, Option<&RequestOf>), (With<M>, Without<Settled>)>,
     mut commands: Commands,
 ) {
     let old = superseded.entity;
@@ -888,6 +888,7 @@ pub(crate) fn build(app: &mut App) {
     app.init_resource::<Passes>()
         .add_message::<EffectRecorded>()
         .add_message::<StreamDelta>()
+        .add_observer(refuse_successor)
         .edit_schedule(BetweenStages, super::single_threaded)
         .edit_schedule(AgentPass, |pass| {
             super::single_threaded(pass);
@@ -1249,11 +1250,9 @@ pub(crate) fn moved<C: Component>(mut world: DeferredWorld, context: HookContext
 /// Gives the successor of a call of a reply the call's place
 /// ([`InReply`]), and each successor after it that has none, as a chain
 /// may be linked from its end; and counts the move. A settled effect is not
-/// replaced: its link is taken off.
+/// replaced ([`refuse_successor`]).
 fn superseded(mut world: DeferredWorld, context: HookContext) {
     if world.get::<Settled>(context.entity).is_some() {
-        let mut commands = world.commands();
-        commands.entity(context.entity).try_remove::<SupersededBy>();
         return;
     }
     let next = |world: &DeferredWorld, effect: Entity| {
@@ -1276,6 +1275,29 @@ fn superseded(mut world: DeferredWorld, context: HookContext) {
         }
     }
     moved::<SupersededBy>(world, context);
+}
+
+/// Takes the link to a successor off an effect that had settled, and cancels
+/// the successor when it replaces nothing else, so what ended does not run
+/// again.
+fn refuse_successor(
+    linked: On<Insert<SupersededBy>>,
+    settled: Query<&SupersededBy, With<Settled>>,
+    mut commands: Commands,
+) {
+    let old = linked.entity;
+    let Ok(new) = settled.get(old).map(SupersededBy::successor) else {
+        return;
+    };
+    commands.queue(move |world: &mut World| {
+        if let Ok(mut old) = world.get_entity_mut(old) {
+            old.remove::<SupersededBy>();
+        }
+        if world.get::<Supersedes>(new).is_none() {
+            let why = "Not run: the call it was to replace had ended.";
+            cancel(world, new, why, CancelReason::ParentEnded);
+        }
+    });
 }
 
 /// Gives a new effect its id, and its parent from the effect it is a

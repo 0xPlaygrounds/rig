@@ -949,16 +949,18 @@ fn answer_stopped(world: &mut World, call: Entity, why: &str) {
     {
         return;
     }
+    // A decision applied before went with the answer someone took off.
+    if let Some(decision) = entity.get::<Decision>()
+        && decision.is_decided()
+        && decision.get().is_none()
+    {
+        entity.insert(Decision::default());
+    }
     let answer = if let Some(IfStopped(outcome)) = entity.get() {
         outcome.clone()
-    } else if entity
-        .get::<Decision>()
-        .is_some_and(|it| it.get().is_some())
-    {
+    } else if entity.get::<Decision>().is_some_and(Decision::is_decided) {
         return apply_decision(entity);
     } else {
-        // A decision applied before went with the answer someone took off.
-        entity.insert(Decision::default());
         let said = if entity.contains::<ToolRequest>() {
             // A start mark may be for a writer that replaced the restored request.
             let footprint = entity
