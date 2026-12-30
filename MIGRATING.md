@@ -83,8 +83,8 @@ changes that still compile. All three inputs are required for each release.
 
 <!-- MIGRATING-GUIDE-INSTRUCTIONS:END -->
 
-This guide covers migration from 0.30 through 0.47.
-Releases 0.36, 0.37, 0.40, 0.41, 0.43, 0.44, 0.45, 0.46 and 0.47 were
+This guide covers migration from 0.30 through 0.48.
+Releases 0.36, 0.37, 0.40, 0.41 and 0.43 to 0.48 were
 disruptive; 0.40 alone carried 31 breaking changes, and 0.37 renamed
 `rig-core`'s library target.
 
@@ -95,6 +95,7 @@ above it, in order. Each one is self-contained.
 
 | You are on | Start at |
 | --- | --- |
+| 0.47 | [0.47 → 0.48](#047--048) |
 | 0.46 | [0.46 → 0.47](#046--047) |
 | 0.45 | [0.45 → 0.46](#045--046) |
 | 0.44 | [0.44 → 0.45](#044--045) |
@@ -1537,6 +1538,3296 @@ let model = Model::new(wire, http).with_idle_timeout(None);
   `WorkingAnimationPlugin` has no working animation, and one that adds
   `SteelPlugin` without `SubagentsPlugin` has no `spawn-agent`, `send` or
   `reply` in its Steel programs.
+
+### 0.48
+
+**Errors and logs**
+
+- `Display` of `ProviderResponseError` is a summary such as
+  `provider_response (rate_limited) [HTTP 429]`. The body, the request id and
+  the route are no longer in it. `http_client::Error` for a non-success status
+  prints the status only. Read `provider_response_body()`,
+  `non_success_body()` and `provider_request_id()` where you relied on the
+  text.
+- `PromptError::OutputSchemaMismatch` prints the number of problems, not the
+  problems or the answer. Both are in its fields.
+- `Debug` output, error fields and serialized reports still hold the
+  provider's text. Send `OperationalError::from(&error)` to logs.
+- `rig_core::providers::internal::trace_json` is removed, and no request or
+  reply body is logged at `TRACE`.
+- `ToolOutput::render()` writes `<image>` for an image, not its data.
+
+**HTTP**
+
+- `HttpClientExt::send` returns `Ok` for a 4xx or 5xx. A direct caller that
+  does not call `reject_non_success` treats an error page as a reply.
+- `HttpMiddleware::after_response` runs on every reply before its status is
+  checked. An error it returns replaces the status error.
+- A non-success body is kept up to 64 KiB.
+
+**Agent runs**
+
+- A streamed reply's tool calls are judged when the reply is whole. Hooks for
+  an invalid call run after the last delta, and a call the turn does not allow
+  is shown after the rest of the reply.
+- Skipping an invalid call in a stream keeps the whole reply and answers every
+  call in it. It no longer forces another model call. Return
+  `InvalidToolCallAction::Retry` if you need one.
+- Retrying an invalid call in a stream sends
+  `MultiTurnStreamItem::ModelTurnRetried`. Drop what that turn showed.
+- `on_outcome` is `Ok` for a streamed reply that arrived whole, also when the
+  run rejects it.
+- A typed run stops retrying once the answer decodes, also when saving it to
+  memory fails. An answer that does not decode is not saved to memory.
+- `b.extractor::<T>()` keeps the builder's preamble. `from_agent_builder`
+  dropped it.
+- `on_model_turn_finished` can retry a turn that called the synthetic output
+  tool. Such a retry was refused.
+- `ChatBot` prints `Response: ` before an answer, shows reasoning, and marks a
+  retried turn.
+- `ToolContext::scope` returns the scope attached last. It returned the first.
+
+**Provider options**
+
+- A run's provider options overlay the agent's value by value. In 0.47 a run
+  that set one option replaced every option the agent had set for that
+  provider.
+- `provider_options` in a serialized `CompletionRequest` or `RunSpec` maps
+  JSON pointers to values. Do not carry saved ones over from 0.47.
+- `model` in a saved `CompletionRequest` is ignored.
+- A custom dialect maps options on the Chat and Messages routes by its quirks,
+  not by its name.
+- `additional_params` that is not an object, beside a provider tool, is now an
+  encoding error. The value was dropped.
+
+**Providers**
+
+- `perplexity::SONAR_PRO` sends `sonar-pro`. It sent `sonar_pro`.
+- Gemini transcription without a prompt asks for a transcript. It asked for a
+  translation.
+- Gemini's Interactions API sends the output schema. It was dropped.
+- On OpenAI Responses and ChatGPT, GPT-6.2 and later get system messages as
+  `developer` input items and no top-level `instructions`, unless you set the
+  placement.
+- Anthropic fast mode follows the catalog. `claude-opus-4-8` no longer takes
+  it.
+- `Pricing::cost` applies a model's long-context prices when the input passes
+  the threshold, so a long request can cost more than 0.47 reported.
+- `Connector` calls the dated model version you name, not its base model.
+
+**Memory**
+
+- A summary no longer lists the files read and changed.
+- Token estimates of a text over 16 MB are exact, which can move a cut.
+
+**Vector stores**
+
+- **rig-s3vectors: a threshold is now the largest distance a match may have.**
+  0.47 dropped matches *below* the threshold, so it kept the farthest ones.
+  Set the threshold to the largest distance you accept.
+- **rig-surrealdb: searches apply their filter.** 0.47 bound the filter as a
+  string, which is true for every record, so it never filtered. Check each
+  filtered search. The stored `document` is one JSON string, so a condition on
+  a field inside it now matches nothing.
+- rig-mongodb: a threshold is applied to the score after the search. 0.47 put
+  it in the `$vectorSearch` filter, as a condition on a stored field `score`.
+- rig-mongodb: `insert_documents` stores the vector at the path of the index.
+  0.47 always wrote it to `embedding`. If your index is on another path, the
+  documents 0.47 inserted have no vector there. A path that is already taken in
+  the stored document is an error.
+- rig-mongodb: an exact search leaves out `num_candidates`. An approximate
+  search with fewer candidates than samples is an error before it is sent.
+- rig-mongodb: the client handshake names `rig-vector-stores`, not
+  `rig-mongodb`. Update filters on it.
+- rig-neo4j: the search query names the node `n`, as filters and thresholds do.
+  In 0.47 they used `n` while the query named it `node`. A threshold compares
+  the match's score, and a score equal to it is kept.
+- rig-milvus: an HTTP 200 reply whose `code` is neither 0 nor 200 is
+  `VectorStoreError::ExternalAPIError`, on inserts too. An insert that Milvus
+  refused this way returned `Ok` in 0.47.
+- rig-qdrant: a `must`, `should` or `must_not` that is not an array is an
+  error, as is a condition that also names one of them. 0.47 ignored part of
+  such a filter. `top_n_ids` no longer asks for payloads or vectors.
+- rig-vectorize: `list_vectors` escapes the cursor. Stop escaping it yourself.
+- rig-lancedb: `in_values` with no value matches no row. In 0.47 it made
+  invalid SQL.
+- rig-sqlite: opening a store whose vector table has another width than `ndims`
+  is an error. 0.47 opened it.
+- The in-memory store iterates in insertion order. The order was not fixed in
+  0.47. Search results with equal scores are still ordered by id.
+
+**Companion provider crates**
+
+- rig-vertexai: a streamed Gemini call streams. 0.47 sent the unary call and
+  replayed its reply at the end. Streams go over REST, or through your
+  `PredictionService` when you supplied one.
+- rig-vertexai: `with_http_client` also carries Gemini requests. In 0.47 it
+  carried only Claude requests. A test double or a proxy you set there now sees
+  them.
+- rig-bedrock: a stream event that does not decode fails the reply. 0.47
+  dropped it. `max_tokens` above `i32::MAX` is refused, where it wrapped.
+- rig-candle: a concurrency limit above Tokio's semaphore maximum is
+  `CandleError::InvalidConcurrencyLimit` from `build`, where it panicked.
+- rig-fastembed: more vectors than texts is an error. 0.47 dropped the rest.
+
+**MCP and cassettes**
+
+- `McpStatus` no longer keeps the last error of a server once it tries to
+  connect again.
+- `EffectLogReplayer::check_header` refuses more logs: stream errors must belong
+  to exactly one kept completion stream, at increasing positions within it.
+  Check a combined log before you slice it with `tail` or `checkpoint`.
+- The fixture safety checks of rig-cassette's `http` feature read more
+  spellings of a fixture and refuse more, so a fixture that passed can fail.
+  Record it again, or take out what the message names.
+
+#### Plugins and the kernel in 0.48
+
+- `Decision::get` returns `None` once the kernel applied the decision. In
+  0.47.2 it kept the answer. Read the effect's `Outcome` after that.
+  `Decision::is_decided` and `Decision::by` are as before.
+- A `Steer` message no longer waits for the tool calls that still run. They
+  go on in the background, and the model reads a receipt for each. Send
+  `DeliveryMode::AfterCalls` for the old behaviour. The user's steer no longer
+  skips calls that had not started.
+- With rig-harness, a reply whose call has run for 15 seconds is sent on
+  without it. `[tools] patience_secs` sets the time.
+- A tool call can outlive its turn. It then has `Detached` and no `CallOf`,
+  and its result arrives as a message. Code that takes the end of a turn for
+  the end of its work also asks `BackgroundWork`.
+- A `HoldOf` on a message does nothing. The message goes to the model at
+  once. `NeedsApproval` on a message is ignored, so nobody is asked.
+- A gate's filter `ReadyToStart` and a reviewer's `ReadyToSettle` match a
+  message that has a hold.
+- A tool call that settled before a restart comes back `Settled` with its
+  `Outcome`. Gates and reviewers do not see it again. In 0.47.2 it went
+  through them once more.
+- A message that an exit caught before its agent accepted it has `Restored`
+  and not `Started`. A Prepare system that skips `Started` to avoid adding to
+  a message twice adds to it again. Skip `Restored`.
+- `StopReached::idle()` is false for an agent without a turn that still has
+  background calls or results on the way. It looked at the turn only.
+- A path footprint with no paths conflicts with nothing. It used to wait
+  behind a writer of everything. Use `Touches::Independent` for that.
+- A failed write can pause the session log, which then tries again. In 0.47.2
+  any failed write stopped the log for good. `SessionLog::failure` can
+  therefore go back to `None`.
+- A session that has a waiting message in the mode `after_calls` cannot
+  deliver it in 0.47.2. Let such messages be delivered before you go back.
+
+#### Plugin crates in 0.48
+
+- A saved component is stored under its type path unless its plugin gave it a
+  key. `rig_watch::Watching` is not read any more, so watches saved by 0.47.2
+  are gone. Add them again. A component of yours that you move to another
+  module has the same problem: give it its old key with `SavedKeys`, or
+  its old module path with `#[type_path = "old_crate::module"]`.
+- `PlanStatus::InProgress` serializes as `"in_progress"`. It was
+  `"inProgress"`.
+- An `@path` on another machine in a user's message is not attached. The user
+  is warned, and the model is told to read it.
+- An input filter that replaces one key with several no longer sees the
+  replacements again. Each runs once, past the filters.
+- A split turn gets one summary, not two. A plugin that reviewed the second
+  call never sees one.
+- Compaction recovers only from a request refused as too long. In 0.47.2 it
+  also dropped a reply the window cut short, compacted and sent the request
+  again.
+- `McpStatus` keeps an error only while it is `Retrying` or `Invalid`.
+  `last_error` stayed after the server connected again.
+
+#### The coding agent in use in 0.48
+
+- A `RIG_HOME` from 0.46 gets no warning. `plugins.toml` and `defaults.json`
+  are ignored, so the default plugins run and rig picks a model on its own.
+  Upgrade through 0.47.2. See [section
+  9](#9-upgrading-a-047-home-settings-plugins-and-plugin-crates).
+- `[plugins] off = ["rig-mcp-client"]` now turns off `rig acp` too, since ACP
+  is an area of that crate. `off = ["rig-linear"]` also covers the new devlog
+  plugin.
+- A session saved with a watch armed resumes without it, and one attached to a
+  Linear session does not attach again. No notice says so.
+- A leftover `[helpers]` or `[steel]` table only gets a notice.
+- A tool call that runs for 15 seconds goes on in the background. The model
+  gets a receipt, may end its turn, and is woken by the result.
+  `[tools] patience_secs` changes the time. A plugin or an instruction that
+  took the end of a turn for the end of its work must look for open calls.
+- A message sent while tools run skips none of them. In 0.47 the calls of the
+  reply that had not started were skipped.
+- The agents you talk to ask for the long prompt cache where the short one is
+  brief (`1h` on Anthropic, Bedrock, Vertex AI, OpenRouter and OpenCode, `24h`
+  on OpenAI models before GPT-5.6). In 0.47 all asked for the short one. Set
+  `[model] cache = "short"` to go back.
+- `/fork` makes a separate session and does not switch to it. In 0.47 it made
+  and showed an agent in the same session. `/tree` branches in place.
+- `/agents` leaves out finished and idle workers. `/agents --all` lists them.
+- `@host:path` for a host of `[remote.hosts]` is not attached. The model is
+  told to read it.
+- `/reload` and `/update` also wait for background calls. An `/update` restart
+  keeps the keys typed at the start instead of asking again.
+- A compaction summary is asked to stay under 2,000 tokens, and no longer ends
+  with lists of the files read and changed.
+- With `rig_tui::WindowPlugin` on, a bare `rig` on a graphical desktop opens a
+  window instead of the terminal view.
+- With `LinearPlugin`, the issue's text goes into the system prompt before the
+  first turn, tool calls and reasoning stay in the Linear session, and the
+  exit waits up to 30 seconds.
+- With `BridgePlugin`, Codex sees rig's tools under their own names, without
+  the prefix `mcp__rig.`. A conversation too long to replay to a new process
+  fails as too long, so that compaction runs, where its oldest turns were left
+  out without a word.
+- `RUST_LOG` filters that name `rig_acp`, `rig_fold`, `rig_inspect`,
+  `rig_traffic` or `rig_watch` match nothing. Use `rig_mcp_client::acp`,
+  `rig_plugins::fold` and so on.
+
+#### Headless runs in 0.48
+
+- In JSON lines, a `tool_result` can follow its turn's `turn_end`, and one
+  `rig -p --json` task can have several turns. Read the final answer from
+  `exit`.
+- `state` reports an agent as `working` while a background call is out.
+- `turn_end` of a failed turn can carry `failure_class`. The `usage` purpose
+  `helper` is gone.
+- `rig --json` that cannot start exits 1 or 2 even when its stdin was closed at
+  once. It exited 0.
+
+---
+
+## 0.47 → 0.48
+
+0.48 carries 63 breaking changes. Fifteen crates are no longer published: eight
+vector stores became features of `rig-vector-stores`, four plugins became
+features of `rig-plugins`, and [section 5](#5-crates-cargo-features-vector-stores-cassettes-mcp-and-the-facade)
+says where each one went. An agent and a run of it are now one builder, with
+one name for its settings. In the kernel, an effect is answered in one way and
+its answer is final once it settled. Rust **1.97.1** and Bevy **0.20.1** are
+unchanged.
+
+A home that 0.47 wrote starts as it is, unless its `settings.toml` names a
+plugin that moved, such as `rig_mcp_client::McpPlugin`. Read
+[section 9](#9-upgrading-a-047-home-settings-plugins-and-plugin-crates) before
+you update the coding agent.
+
+Who reads what:
+
+- Library users: sections 1 to 5. Start with [section 5](#5-crates-cargo-features-vector-stores-cassettes-mcp-and-the-facade)
+  if you use a vector store crate.
+- Plugin authors: sections 6 to 8, then the plugin crate step of section 9.
+- Users of the `rig` coding agent: sections 9 and 10.
+- Scripts and editors that drive rig: section 11.
+
+The examples are source-checked against the release tree, not compiled as
+standalone programs.
+
+### 1. Core messages, conversations, tools and streaming (rig-core) in 0.48
+
+#### The changes most applications meet
+
+| 0.47 | 0.48 | Where |
+| --- | --- | --- |
+| `AgentBuilder::default_max_turns(n)` | `AgentBuilder::max_turns(n)`; the default is still one model call | [section 3](#3-agents-and-their-runs-rig-agent) |
+| `AgentRunner`, `AgentRunner<O>`, `TypedRun<T>` as type names | `AgentBuilder<Running>`, `AgentBuilder<Running<O>>`, `AgentBuilder<Running<TypedOutput<T>>>` | section 3 |
+| `.dynamic_tool(t)`, `.dynamic_tools(v)`, `.registered_tool(t)` | `.tool(t)`, `.tools(v)` | section 3 |
+| `ExtractorBuilder::<T>::new(model).build()` | `AgentBuilder::new(model).extractor::<T>()` | section 3 |
+| `RunStartAction`, `CompletionCallAction` and three more | `HookAction<T>` | section 3 |
+| `response.usage()`, `messages()`, `content()`, `completion_calls()` | the fields of the same names | section 3 |
+| `EmbeddingsBuilder::new(model).documents(docs)?.build()` | `EmbeddingBatch::new(docs)?.embed(model)` | this section |
+| `VectorSearchRequest::builder()` | `VectorSearchRequest::new(query, samples)` | this section |
+| `ToolDefinition { .. }` literals | two more fields, or `ToolDefinition::new` | this section |
+| `ProviderError::Response(String)` | `ProviderError::Response(ResponseError)` | this section |
+| `.provider_option(OpenAiOptions::new()..)` | `.opt(openai::STORE, false)` | [section 2](#2-providers-sign-in-the-model-catalog-live-voice-sessions-and-http-rig-core-rig-http-rig-reqwest-rig-webrtc) |
+| `ImageGenerationRequestBuilder`, `AudioGenerationRequestBuilder`, `TranscriptionRequestBuilder` | the setters on the request itself | section 2 |
+
+`agent.prompt(..).await`, `.stream()`, `.run_channel()`, `.history(..)` and
+`Tool` implementations compile unchanged. The Rust examples here are
+source-checked, not compiled.
+
+#### Tool definitions have two more fields
+
+`completion::ToolDefinition` gained `strict: Option<Strictness>` and
+`provenance: Option<serde_json::Value>`. A literal names them, or use
+`ToolDefinition::new`, which leaves both `None`:
+
+```rust
+// before
+ToolDefinition { name, description, parameters, annotations: Default::default() }
+// after
+ToolDefinition::new(name, description, parameters)
+// or
+ToolDefinition {
+    name, description, parameters,
+    annotations: Default::default(), strict: None, provenance: None,
+}
+```
+
+`strict` overrides the wire's own default for one tool:
+`definition.with_strict(Strictness::On)`. `provenance` is for the host and is
+never sent to a provider; a `Tool` sets it with `Tool::provenance`.
+
+#### Runtime tools and registrations
+
+`tool::RegisteredTool` moved from rig-agent to rig-core. The facade path
+`rig::tool::RegisteredTool` is unchanged. A typed tool and a `DynamicTool`
+convert into it:
+
+```rust
+// before
+use rig_agent::tool::RegisteredTool;
+let a = RegisteredTool::from_tool(Add);
+let b = RegisteredTool::from_dynamic(dynamic);
+// after
+use rig_core::tool::RegisteredTool;
+let a = RegisteredTool::from(Add);
+let b = RegisteredTool::from(dynamic);
+```
+
+`from_retrievable` and `from_handler` stay, because they can fail.
+
+`DynamicTool::typed` is new. It takes the schema and the decoder from the
+callback's argument type:
+
+```rust
+let add = DynamicTool::typed("add", "Add x and y", |a: AddArgs| async move { Ok(a.x + a.y) })?;
+```
+
+Smaller changes:
+
+- `ToolCallback` is removed. A closure passed to
+  `DynamicTool::new_with_context` compiles unchanged. A generic bound spells
+  out the function type: `for<'a> Fn(&'a mut ToolContext, serde_json::Value)
+  -> WasmBoxedFuture<'a, Result<ToolOutput, ToolExecutionError>>`.
+- `LivenessFn` is removed. `DynamicTool::into_parts` returns a `ToolLiveness`
+  as its third value; ask `liveness.is_live()`.
+- `tool::builtin::ThinkError` (in `think`) is removed. The think tool's error
+  is `std::convert::Infallible`.
+- `Touches::conflicts_with(&other)` is private. Use
+  `a.must_wait([&b])`.
+
+`tool::Review`, `ReviewEnd`, `CancelScope`, `CancelToken`, `CancelReason` and
+`args_schema_with` are new.
+
+#### Structured output schemas are `OutputSchema`
+
+`CompletionRequest::output_schema` (the field) and `RunSpec::output_schema`
+hold `Option<OutputSchema>`, not `Option<schemars::Schema>`. The setter still
+takes a `schemars::Schema` or an `Option` of one. Code that reads or assigns
+the field changes:
+
+```rust
+// before
+spec.output_schema = Some(schema);
+let schema: Option<&schemars::Schema> = request.output_schema.as_ref();
+// after
+spec.output_schema = Some(OutputSchema::new(schema));
+let schema: Option<&schemars::Schema> = request.output_schema.as_ref().map(|s| &s.schema);
+```
+
+`OutputSchema::named(name, schema)` sets the name sent on the wire, and
+`with_sanitize(false)` sends the schema as it is. A schema with neither
+serializes as it did in 0.47.
+
+#### A request no longer names a model
+
+`CompletionRequest::model`, the field and the setter, is removed. A model
+value is one model. Make another from the same client:
+
+```rust
+// before
+let reply = model.call(CompletionRequest::new("hi").model("gpt-4o-mini")).await?;
+// after
+let mini = client.completion("gpt-4o-mini");
+let reply = mini.call(CompletionRequest::new("hi")).await?;
+```
+
+An agent chooses between registered models with `model_route` and
+`using_model`, as before.
+
+#### Errors in 0.48
+
+`ProviderError::Response` holds a `ResponseError` instead of a `String`: a
+`fault` to match on and a `detail` to read. `ResponseFault` is `Missing`,
+`Malformed`, `Mismatch`, `OutOfOrder`, `TooMuch` or `Refused`.
+
+```rust
+// before
+return Err(ProviderError::Response("no image in the reply".into()));
+if let ProviderError::Response(text) = &error { eprintln!("{text}"); }
+// after
+use rig::error::ResponseFault;
+return Err(ResponseFault::Missing.because("no image in the reply"));
+if let ProviderError::Response(error) = &error {
+    eprintln!("{:?}: {}", error.fault, error.detail);
+}
+```
+
+`ResponseFault::found(detail, cause)` keeps another error as the source.
+`ProviderError` has three new variants, `TimedOut`, `TooLarge` and `Link`. It
+was already non-exhaustive.
+
+| Before | After |
+| --- | --- |
+| `ProviderError::Provider(text)` | `ProviderError::provider(error)`, which keeps the error |
+| `boxed_error.into()` for `ProviderError` or `EncodeError` | `ProviderError::request(boxed_error)`, `EncodeError::request(boxed_error)` |
+| `error::BoxError`, `http_client::BoxError` | `Box<dyn std::error::Error + Send + Sync>`, without the bounds on wasm |
+| `error::SharedError` | `Arc<dyn std::error::Error + Send + Sync>`, without the bounds on wasm |
+| `SequenceError::Shape(String)` | `SequenceError::Shape(serde_json::Error)` |
+| `ApplyError::Mismatch(text)` | `Reused { kind, id }`, `NoAside(id)`, `Splice(range)`, `NoId` or `Uneven { messages, ids }` |
+| `FilterError::Serialization(String)` | `FilterError::Serialization(Arc<dyn Error + Send + Sync>)` |
+| `ProviderResponseError::route: Option<String>` | `Option<Box<str>>` |
+| `TurnEnd::Failed { why }` | `TurnEnd::Failed { why, .. }`: `class`, `code` and `http_status` are new |
+
+`FailureClass` says what a failure means for a retry: `RateLimited`,
+`Overloaded`, `Transport`, `Timeout`, `ContextOverflow`, `Auth`, `Refusal`,
+`ModelUnavailable`, `Cancelled` or `Final`. Read it with `failure_class()` on
+`ProviderError`, `ProviderResponseError` or `ErrorReport`.
+
+`OperationalError::from(&error)` is a summary with no text of the provider or
+the model in it, for logs and metrics. It takes a `ProviderError`, an
+`ErrorReport`, a `PromptError` or a `StructuredOutputError`.
+
+#### Embeddings: `EmbeddingBatch` replaces `EmbeddingsBuilder`
+
+The documents come first and the model last. `embeddings::builder` is gone,
+and both preludes export `EmbeddingBatch`.
+
+```rust
+// before
+let embeddings = EmbeddingsBuilder::new(model.clone())
+    .documents(docs)?
+    .build()
+    .await?;
+let index = InMemoryVectorStore::from_documents(embeddings).index(model);
+// after
+let embeddings = EmbeddingBatch::new(docs)?.embed(model.clone()).await?;
+let index = InMemoryVectorStore::from_documents(embeddings).index(model);
+// or, in one step
+let index = EmbeddingBatch::new(docs)?.in_memory_index(model).await?;
+```
+
+For one document pass `[doc]`. To collect documents over time, start with
+`EmbeddingBatch::new([])?` and call `batch.push(doc)?`. Tool retrieval has
+`EmbeddingBatch::new(toolset.schemas())?.in_memory_tool_index(model)`.
+
+#### Vector search requests and the in-memory store
+
+```rust
+// before
+let request = VectorSearchRequest::builder()
+    .query("glarb").samples(5).threshold(0.7).filter(filter)
+    .build();
+// after
+let request = VectorSearchRequest::new("glarb", 5).with_threshold(0.7).with_filter(filter);
+```
+
+When the query comes later, start with `VectorSearchRequest::template()` and
+add `.with_query(text)` and `.with_samples(n)` in either order.
+
+`InMemoryVectorStoreBuilder` is removed. Its strategy setter is on the store:
+
+```rust
+// before
+let store = InMemoryVectorStore::builder()
+    .index_strategy(strategy)
+    .documents(docs)
+    .build();
+let index = InMemoryVectorIndex::new(model, store);
+// after
+let store = InMemoryVectorStore::from_documents(docs).index_strategy(strategy);
+let index = store.index(model);
+```
+
+`from_documents_with_ids` replaces `documents_with_ids`. `iter`, `len` and
+`is_empty` on `InMemoryVectorIndex` are on its public `store` field.
+
+Section 5 covers what changes for the author of a vector store.
+
+#### Loaders have one error type
+
+`FileLoaderError`, `PdfLoaderError` and `EpubLoaderError` are
+`loaders::LoaderError`.
+
+| Before | After |
+| --- | --- |
+| `IoError`, `PatternError`, `GlobError` | `Io`, `Pattern`, `Glob` |
+| `StringUtf8Error`, `FromUtf8Error` | `Utf8` |
+| `PdfError` | `Pdf` |
+| `InvalidGlobPattern(text)` | `Pattern(glob::PatternError)` |
+| `PdfLoaderError::FileLoaderError(inner)` | the inner variant, with no nesting |
+
+`XmlProcessingError` is removed; the XML text processor's error is
+`quick_xml::Error`. `TextProcessor::Error` must be `Send + Sync`, except on
+wasm.
+
+#### Conversations and messages
+
+`ImageDetail` has two more variants, `Original` and `Other(String)`. It is
+exhaustive, so a `match` needs both.
+
+`model::ModelList` has a new field, `next: Option<String>`. Use
+`ModelList::new(data)` in place of a literal. `operation::ModelPage` is
+removed: a page is a `ModelList`.
+
+`rig_core::id::generate` is removed. Use the `uuid` crate or your own ids.
+
+#### Streaming type names
+
+The stream's events and `finish`, `partial` and `relay` are unchanged. The
+type aliases are gone; write the type they stood for.
+
+| Before | After |
+| --- | --- |
+| `streaming::CompletionStream` | `streaming::Streamed<operation::Completion>` |
+| `streaming::StreamEvents` | `WasmBoxedStream<'static, Result<Relayed, ErrorReport>>` |
+| `serve::HandlerFuture<'a>` | `WasmBoxedFuture<'a, Reply>` |
+| `Vec::from(record)` for a `StreamRecord` | `record.into_items()` |
+
+`WasmBoxedStream` and `WasmBoxedFuture` are in `rig_core::wasm_compat`.
+
+#### Effects and handlers
+
+This part is for code that implements `Serve` or binds handlers itself.
+
+`effect::Family` is implemented on the request types, and the `effect::family`
+module is removed.
+
+| Before | After |
+| --- | --- |
+| `family::Completion` | `completion::CompletionRequest` |
+| `family::Tool` | `effect::ToolCallRequest` |
+| `family::Embed` | `effect::EmbedInputs` |
+| `family::Rerank` | `operation::RerankRequest` |
+| `family::Retrieve` | `effect::RetrieveQuery` |
+| `family::Custom<E>` | `E` |
+| `<F as Family>::Request` | `F` |
+| `type Family = ..;` in `impl Serve` | delete the line; the descriptor names the family |
+| `key.parts().owner`, `.kind`, `.label`, `.generation` | `key.owner()`, `key.kind()`, `key.label()`, `key.generation()` |
+| `KeyParts::parse(raw)` | `HandlerKey::from(raw)` and the readers above |
+| `EffectRow` | `BTreeMap<HandlerKey, EffectFamily>` |
+| `row.is_subset_of(&handlers)`, `row.diff(&other)` | `effect::check_row(&row, &handlers)`, `effect::diff_rows(&row, &other)` |
+| `RowGap { key, needed, served }` | `RowDiff::Missing { .. }` or `RowDiff::Family { .. }` |
+| `serve::Layer<I>` as a type | `ErasedHandler`, which `handler.layered(..)` returns |
+| `serve::StreamTap` | no replacement; watch for `Relayed::Done` or an `Err` |
+
+`EffectRecord` has a new public field, `items_after_done`. Add
+`items_after_done: None` to a literal.
+
+A custom effect is dispatched only to a handler whose descriptor names the
+same `kind`. A handler that takes any kind returns `true` from
+`Serve::checks_requests`.
+
+### 2. Providers, sign-in, the model catalog, live voice sessions and HTTP (rig-core, rig-http, rig-reqwest, rig-webrtc)
+
+#### Provider options are typed keys
+
+The options structs (`OpenAiOptions`, `AnthropicOptions`, `GeminiOptions` and
+the others) and `provider_option` are removed. Each provider's `extension`
+module has one constant for each field. Set it with `opt`, add to a list with
+`push_opt`, and set one entry of a map with `insert_opt`. The methods are on
+`CompletionRequest`, on `AgentBuilder` and on a run.
+
+```rust
+// before
+use rig::providers::openai::extension::{
+    OpenAiOptions, OpenAiResponsesOptions, OpenAiShared, ReasoningSummary,
+};
+let request = CompletionRequest::new("hi").provider_option(
+    OpenAiOptions::new()
+        .shared(OpenAiShared::default().store(false).metadata("team", "search"))
+        .responses(OpenAiResponsesOptions::default().reasoning_summary(ReasoningSummary::Auto)),
+);
+// after
+use rig::providers::openai::extension::{self as openai, ReasoningSummary};
+let request = CompletionRequest::new("hi")
+    .opt(openai::STORE, false)
+    .insert_opt(openai::METADATA, "team", "search")
+    .opt(openai::REASONING_SUMMARY, ReasoningSummary::Auto);
+```
+
+Fields that only one route takes are in a module of the route:
+`openai::chat::TOP_LOGPROBS` and `openai::responses::TOP_LOGPROBS`,
+`gemini::generate_content::TOP_K` and `gemini::interactions::BACKGROUND`.
+
+To send another provider's field to a compatible one, bind the key:
+`openai::LOGPROBS.on::<AzureExt>()`. It compiles only where the provider
+supports the field.
+
+| Before | After |
+| --- | --- |
+| `ProviderOptions::new().set(options)`, `.with::<P>(&options)` | `ProviderOptions::new().set(KEY, value)`, `.push(..)`, `.insert(..)` |
+| `ProviderOptions::get::<P>() -> Option<&Map<..>>` | `-> Option<Map<..>>` |
+| `OptionsError::NotSections` | `OptionsError::Unusable { provider, pointer, fault }` |
+
+A provider crate that declares options of its own changes too; see section 5.
+
+#### Reply fields are typed keys too
+
+`CompletionResponse::extras`, `extras_lossy` and the `*Extras` structs are
+removed. Read one field with `extra`:
+
+```rust
+// before
+let cost = response.extras_lossy::<OpenRouterExt>().cost;
+// after
+use rig::providers::openrouter::extension::reply;
+let cost = response.extra(reply::COST)?;
+// or, ignoring a field of the wrong type
+let cost = response.extra(reply::COST).ok().flatten();
+```
+
+A field `foo` of the old struct is the constant `reply::FOO`. A few fields
+differ by route and have two constants: OpenRouter's
+`PROMPT_TOKENS_DETAILS` (Chat) and `INPUT_TOKENS_DETAILS` (Responses), Gemini's
+`SERVICE_TIER` and `INTERACTION_SERVICE_TIER`. A key of another provider or
+route reads `None`.
+
+#### Retries, deadlines and fallbacks are layers
+
+New in 0.48. `layer` on a `Model` or a `DynModel` adds a policy and returns a
+`DynModel`. Nothing is on by default.
+
+```rust
+use std::time::Duration;
+use rig::driver::{Deadline, Fallback, RetryPolicy};
+
+let model = client.completion(openai::GPT_4O)
+    .layer(RetryPolicy::new(3))
+    .layer(Deadline::total(Duration::from_secs(60)))
+    .layer(Fallback::to([other_model]));
+```
+
+`Hedge`, `Limits`, `PermitPool` and `StallPolicy` are layers too. A stream is
+not retried once it has yielded an item.
+
+#### Model constants
+
+Constants live at the provider's root. The modules that held only constants
+are removed:
+
+| Before | After |
+| --- | --- |
+| `mistral::{completion, embedding, transcription}::X` | `mistral::X` |
+| `together::{completion, embedding}::X` | `together::X` |
+| `venice::{completion, embedding, image_generation, audio_generation, transcription}::X` | `venice::X` |
+| `openrouter::{completion, audio_generation, transcription}::X` | `openrouter::X` |
+| `xai::{image_generation, audio_generation}::X` | `xai::X` |
+| `llamacpp::completion::LLAMA_CPP` | `llamacpp::LLAMA_CPP` |
+
+These constants are removed because the catalog no longer lists the models.
+Use a current constant, or pass the id as a string. A string id is sent as it
+is.
+
+| Removed | Id |
+| --- | --- |
+| `openai::GPT_4`, `GPT_4_TURBO`, `GPT_4_1_NANO` | `gpt-4`, `gpt-4-turbo`, `gpt-4.1-nano` |
+| `openai::GPT_5`, `GPT_5_MINI`, `GPT_5_NANO` | `gpt-5`, `gpt-5-mini`, `gpt-5-nano` |
+| `openai::O1`, `O3`, `O3_MINI`, `O4_MINI` | `o1`, `o3`, `o3-mini`, `o4-mini` |
+| `openai::GPT_IMAGE_1_5` | `gpt-image-1.5` |
+| `azure::GPT_4`, `azure::O1` | `gpt-4`, `o1` |
+| `copilot::GPT_5_4`, `GPT_5_5`, `CLAUDE_OPUS_4_7` | `gpt-5.4`, `gpt-5.5`, `claude-opus-4.7` |
+| `gemini::completion::GEMINI_3_1_FLASH_LITE_PREVIEW` | `gemini-3.1-flash-lite-preview` |
+| `venice::completion::QWEN3_235B_A22B_THINKING` | `qwen3-235b-a22b-thinking-2507` |
+| `xiaomimimo::MIMO_V2_5`, `MIMO_V2_5_PRO` | `mimo-v2.5`, `mimo-v2.5-pro` |
+
+New ones include `anthropic::completion::CLAUDE_OPUS_5_6`,
+`CLAUDE_SONNET_5_6` and `openai::GPT_6_3_ASTRA`.
+
+#### Image, speech and transcription requests
+
+The builders are gone. The setters are on the request, and there is no
+`build()`:
+
+```rust
+// before
+let image = ImageGenerationRequestBuilder::new("a fox").width(1024).height(1024).build();
+let speech = AudioGenerationRequestBuilder::new("Hello", "alloy").speed(1.2).build();
+let audio = TranscriptionRequestBuilder::from_file("talk.mp3")?.build();
+// after
+let image = ImageGenerationRequest::new("a fox").width(1024).height(1024);
+let speech = AudioGenerationRequest::new("Hello", "alloy").speed(1.2);
+let audio = TranscriptionRequest::from_file("talk.mp3")?;
+```
+
+`AudioGenerationRequest` gained `format` and `instructions`, and
+`TranscriptionRequest` gained `content_type`.
+
+Gemini's `image_generation::ImageOptions` is `ImageConfig`. Text beside the
+image is chosen at the end:
+
+```rust
+// before
+ImageOptions::new().with_text().image_size(size).params();
+// after
+ImageConfig::new().image_size(size).params_with_text();
+```
+
+#### OpenAI configuration
+
+Options of the Responses route are set through `on_responses`. The closure
+does not run on the Chat route.
+
+| Before | After |
+| --- | --- |
+| `wire.with_tool(tool)`, `wire.with_tools(tools)` on `OpenAiWire` | `wire.on_responses(\|r\| r.with_tool(tool))`, `.with_tools(tools)` |
+| `wire.with_system_instructions_placement(p)`, `wire.with_system_instructions_as_messages()` | the same calls inside `on_responses` |
+| `ResponsesToolDefinition::strict_function(n, d, schema)` | `ResponsesToolDefinition::function(n, d, schema).with_strict()` |
+| `ResponsesToolDefinition::strict: bool` | `Option<bool>` |
+| `Responses::strict_tools: bool` | `Responses::tool_strictness: Strictness`; `with_strict_tools()` stays |
+
+`Quirks` has new fields, `option_policy` and `requires_done`. Start from
+`Quirks::openai()` instead of writing a full literal. A custom `Dialect` maps
+the generation options on the Chat route by the policy its quirks carry, no
+longer by its name. The Responses route still looks at the name.
+
+```rust
+// a gateway that takes OpenRouter's options on Chat
+let mut proxy = Dialect::gateway("openrouter", "https://proxy.example/v1", "PROXY_KEY");
+proxy.quirks.option_policy = OPENROUTER.quirks.option_policy;
+```
+
+A Messages dialect has `Dialect::with_option_policy`.
+
+#### The Responses WebSocket session
+
+The backend is a module of rig-http. The crate `rig-tungstenite` is removed.
+
+```rust
+// before: rig with `websocket`
+use rig::rig_tungstenite::TungsteniteClient;
+// after
+use rig::tungstenite::TungsteniteClient;
+```
+
+```toml
+# before, without the facade
+rig-tungstenite = "0.47"
+# after
+rig-http = { version = "0.48", features = ["tungstenite-rustls"] }
+```
+
+`tungstenite-native-tls` selects native TLS, and `tungstenite` alone has no
+TLS. The facade's `websocket` features are unchanged.
+
+| Before | After |
+| --- | --- |
+| `builder.connect_timeout(t)`, `builder.event_timeout(t)` | `builder.connect_timeout(Some(t))`, `builder.event_timeout(Some(t))` |
+| `builder.without_connect_timeout()`, `builder.without_event_timeout()` | `builder.connect_timeout(None)`, `builder.event_timeout(None)` |
+| `ResponsesWebSocketSession::from_connection(wire, connection, timeout)` | `ResponsesWebSocketSession::from_opened(wire, opened, timeout, clock)` |
+
+The session is `Send` but not `Sync`.
+
+#### Sign-in
+
+| Before | After |
+| --- | --- |
+| `AuthError::Message(text)` | `AuthError::SignIn { fault, detail }` |
+| `AuthError::Store(boxed)` | `AuthError::Store(StoreError)` |
+| `auth::loopback::LoopbackError::{Bind, Io}` | `AuthError::Io` |
+| `LoopbackError::{TimedOut, Refused, Stopped}` | `AuthError::SignIn` with the `SignInFault` of that name |
+| `chatgpt::auth::SignedOut::Forgotten { revoked: Result<(), String> }` | `Result<(), AuthError>` |
+| `registry::ConnectError::Provider(String)` | `Provider(Box<dyn Error + Send + Sync>)` |
+
+`SignInFault` is `Required`, `TimedOut`, `Refused`, `Malformed`, `Unsupported`
+or `Stopped`. A token store of your own returns `StoreError`:
+
+```rust
+// before
+fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, BoxError>>
+// after
+fn load<'a>(&'a self, key: &'a str) -> WasmBoxedFuture<'a, Result<Option<String>, StoreError>>
+// and in the body
+let record = self.db.get(key).await.map_err(StoreError::new)?;
+```
+
+#### The model catalog
+
+`Pricing` is `Clone` but no longer `Copy`. Borrow it:
+`spec.pricing.as_ref()`. It now also holds service tiers, long-context prices,
+audio prices and a price per minute. `Pricing::cost_for(&usage, operation,
+served_tier)` prices a reply at the tier that served it.
+
+`Catalog::from_models_dev` returns `serde_json::Error`; `CatalogError` is
+removed.
+
+#### Gemini wires
+
+`Models::new`, `VerifyKey::new`, `Transcriptions::new`, `Speech::new` and
+`Images::new` in `gemini` are struct literals: `Models { provider }`,
+`Speech { provider, model: model.into() }`. Calls through the `Gemini` client
+do not change.
+
+The `gemini::caching::Clock` alias is removed. `with_clock` takes the closure.
+
+#### Custom HTTP clients
+
+`HttpClientExt` has one method, `send`. It takes any body, returns any status
+as `Ok`, and its future is `'static`.
+
+```rust
+// before: send(Request<Bytes>), send_multipart(..), send_streaming(..)
+// after
+impl HttpClientExt for MyClient {
+    fn send(
+        &self,
+        req: Request<RequestBody>,
+    ) -> impl Future<Output = Result<Response<ResponseBody>, Error>> + WasmCompatSend + 'static {
+        let client = self.clone();
+        async move {
+            // A 4xx or 5xx is `Ok` here. `Err` is a failure with no reply.
+            let (head, stream) = client.exchange(req).await?;
+            Ok(Response::from_parts(head, ResponseBody::stream(stream)))
+        }
+    }
+}
+```
+
+`RequestBody` is `Bytes` or `Multipart`. `ResponseBody` is `Empty`,
+`Complete(bytes)` or `Streaming(stream)`.
+
+**A direct caller must check the status itself.** The compiler does not point
+this out:
+
+```rust
+// before
+let body = http_client::text(client.send(request).await?).await?;
+// after
+let response = client.send(request.map(RequestBody::from)).await?;
+let response = http_client::reject_non_success(response).await?;
+let body = response.into_body().read_all().await?;   // Bytes
+```
+
+| Before | After |
+| --- | --- |
+| `http_client::Result<T>` | `Result<T, http_client::Error>` |
+| `http_client::{LazyBody, BoxedStream, StreamingResponse}` | `ResponseBody`, `Response<ResponseBody>` |
+| `rig_reqwest::non_success_body_error` | `http_client::into_status_error` |
+| `framing::RecordedSseEvent { event, end }` | the tuple `(event, end)` |
+| `InvalidWebSocketUrl(text)` | `InvalidWebSocketUrl::Parse(url, error)` or `Scheme(scheme)` |
+
+`observer::Observed` is new. It wraps a client so that code inside
+`observing(..)` sees the traffic.
+
+In `test-utils`, `MockHttpResponse` is a struct with `status`, `headers` and
+`body`, and is itself a client:
+
+| Before | After |
+| --- | --- |
+| `MockHttpResponse::Success(body)` | `MockHttpResponse::success(body)` |
+| `MockHttpResponse::ErrorResponse(status, body)` | `MockHttpResponse::new(status, body, HeaderMap::new())` |
+| `HttpErrorStreamingClient::new(status, text)` | `MockHttpResponse::error(status, text)` |
+| `NonSuccessStreamingClient { status, headers, body }` | `MockHttpResponse { status, headers, body }` |
+| `MockCompletionModel` as a type | `Model<MockScript, MockRuntime>` |
+
+#### Custom WebSocket backends
+
+`WebSocketClientExt::connect` returns a `WebSocket`: the handshake's status and
+headers, a sink of frames and a stream of frames. The trait
+`WebSocketConnection` and `BoxedWebSocketConnection` are removed. The request,
+`ConnectOptions` and `Frame` are unchanged.
+
+```rust
+// before
+async fn connect(&self, request: Request<NoBody>, options: ConnectOptions)
+    -> http_client::Result<BoxedWebSocketConnection>
+{
+    let socket = self.open(request, options).await?;
+    Ok(Box::new(MyConnection(socket)))   // impl WebSocketConnection: send, recv, close
+}
+// after
+async fn connect(&self, request: Request<NoBody>, options: ConnectOptions)
+    -> Result<WebSocket, http_client::Error>
+{
+    let (status, headers, sink, stream) = self.open(request, options).await?;
+    Ok(WebSocket { status, headers, sink: Box::pin(sink), stream: Box::pin(stream) })
+}
+```
+
+`sink` is a `futures::Sink<Frame, Error = http_client::Error>` and `stream`
+yields `Result<Frame, http_client::Error>`. Both are `Send`, except on wasm.
+The backend keeps these rules:
+
+- The two halves are polled independently. In 0.47 `send` and `recv` were never
+  called at once.
+- A close is a `Frame::Close` sent on the sink. Closing the sink only flushes
+  it and starts no close.
+- The backend answers a ping itself. It flushes its reply to the peer's close
+  before the stream yields that close.
+- The stream ends when the transport does, also when the peer sent no close
+  frame. `recv` returned `Ok(None)` there.
+- Dropping both halves drops the transport with no closing handshake.
+- A rejected upgrade is still an error with its status, headers and body.
+
+#### Custom providers and wires
+
+A `Wire` returns a `Reader`, which pairs the decoder with the document it
+fills. The associated types `Event`, `Decoder` and `Reassembler` and the
+method `reassembler` are removed. `Decoder` has no lifetime parameter.
+
+```rust
+// before
+type Event = VendorEvent;
+type Decoder<'id> = VendorDecoder;
+type Reassembler = VendorDocument;
+fn decoder<'id>(&self) -> VendorDecoder { VendorDecoder::default() }
+fn reassembler(&self) -> VendorDocument { VendorDocument::default() }
+// after
+fn decoder(&self) -> Reader<Self::Op, Self::Frame> {
+    Reader::new(VendorDecoder::default(), VendorDocument::default)
+}
+```
+
+Use `Reader::free(decoder)` where the wire named `Unreassembled`. A decoder
+makes a tool call's id with `out.call_id(id)`. `Decoder<'id, Op>` is
+`Decoder<Op>`, with `'id` on its `decode` and `eof` methods.
+
+`ReplayTarget::map_options` is `map_option`, called once for each option that
+is set. Match `SetOption` with no `_` arm, so a new option fails to compile
+until you answer it:
+
+```rust
+// before
+fn map_options(&self, request: &CompletionRequest, fields: OptionFields<'_>) -> OptionMap {
+    OptionMap { seed: Mapping::of(fields.seed, |s| Mapping::Send(json!({"seed": s}))), /* .. */ }
+}
+// after
+fn map_option(&self, request: &CompletionRequest, option: SetOption<'_>) -> Mapping {
+    match option {
+        SetOption::Seed(seed) => Mapping::Send(json!({"seed": seed})),
+        SetOption::CacheKey(_) => Mapping::unrouted(),
+        // every other option
+    }
+}
+```
+
+| Before | After |
+| --- | --- |
+| `wire::Request<W>`, `wire::Response<W>` | `<W::Op as Operation>::Request`, `<W::Op as Operation>::Response` |
+| an `Operation` type | also derives `Clone, Copy, Debug, Default, PartialEq` |
+| `ImagesDecoder`, `ImagesEvent`, `OpenAiDecoder`, `OpenAiEvent`, `OpenAiReassembler` | the wire's `decoder()` |
+| `driver::warn_unmodeled(kind, payload)` | `tracing::warn!` |
+
+A transport written as `impl Transport<MyWire>` is unchanged. `Opening` and
+`Opened` gained defaulted type parameters.
+
+#### Live voice sessions and Decisions
+
+These are new, and no 0.47 code moves to them.
+
+- `rig_core::live` holds the shared types: `LiveSetup`, `LiveMedia`,
+  `LiveControl`, `LiveEvent`. The machines are
+  `openai::realtime::Realtime`, `openai::gpt_live::GptLive`,
+  `gemini::live::GeminiLive` and the types in `xai::live`. A
+  `session::LinkSession` runs one over a socket. `examples/live_voice` has a
+  program for each.
+- The crate `rig-webrtc` (facade feature `webrtc`, path `rig::rig_webrtc`)
+  carries a session over a WebRTC data channel and audio tracks. It is native
+  only and needs a C compiler. Its `opus` feature adds an Opus codec.
+- `rig_core::decision` asks typed questions, and `OpenAI::decisions(model)`
+  is a model that answers them.
+
+### 3. Agents and their runs (rig-agent)
+
+#### One builder for the agent and the run
+
+`AgentRunner` is removed. `AgentBuilder` has a stage parameter: `Building`,
+the default, configures an agent, and `Running` is one run. The setters both
+share are one method. A chain that names no type compiles unchanged:
+
+```rust
+// unchanged
+let agent = AgentBuilder::new(model).preamble("Be brief.").temperature(0.2).build();
+let reply = agent.prompt("What is 2 + 2?").max_turns(3).await?;
+println!("{}", reply.output());
+```
+
+A signature that names the type changes:
+
+```rust
+// before
+use rig::agent::{AgentRunner, TypedRun};
+fn careful(run: AgentRunner) -> AgentRunner { run.temperature(0.0) }
+fn plan(agent: &Agent) -> TypedRun<Plan> { agent.prompt_typed("Plan it.") }
+// after
+use rig::agent::{AgentBuilder, Running, TypedOutput};
+fn careful(run: AgentBuilder<Running>) -> AgentBuilder<Running> { run.temperature(0.0) }
+fn plan(agent: &Agent) -> AgentBuilder<Running<TypedOutput<Plan>>> { agent.prompt_typed("Plan it.") }
+```
+
+`rig::AgentRunner` at the facade's root is gone too. What a run returns has
+not changed: `Result<PromptResponse, PromptError>`, or
+`Result<TypedPromptResponse<T>, StructuredOutputError>` for a typed run.
+
+Three setters differ by stage, as before. On an agent, `options` and
+`provider_options` replace what was set, and `stop` replaces the stop
+sequences. On a run, they overlay the agent's.
+
+New on the builder: `AgentBuilder::new(model).prompt(..)` runs once without
+`build()`, `Agent::new(model)` makes an agent with no settings,
+`max_output_retries(n)` sets how often a failed schema is asked again, and
+`turn_retry(RetryPolicy::new(n))` retries a failed model call.
+
+#### `max_turns`
+
+`default_max_turns` is `max_turns`, on the builder as on a run:
+
+```rust
+// before
+AgentBuilder::new(model).tool(Add).default_max_turns(5).build()
+// after
+AgentBuilder::new(model).tool(Add).max_turns(5).build()
+```
+
+The number counts every model call of a run, the first one included. The
+default is **1** in both releases, so an agent whose model calls a tool needs
+at least 2 to answer from the result. Past the limit a run fails with
+`PromptError::MaxTurns`.
+
+#### Adding tools
+
+`tool` takes a typed tool, a `DynamicTool` or a `RegisteredTool`. `tools`
+takes a collection of one of them.
+
+| Before | After |
+| --- | --- |
+| `AgentBuilder::dynamic_tool(t)`, `dynamic_tools(v)` | `tool(t)`, `tools(v)` |
+| `ToolServer::dynamic_tool(t)`, `dynamic_tools(v)`, `registered_tool(t)` | `tool(t)`, `tools(v)`, `tool(t)` |
+| `ToolSet::add_dynamic_tool(t)`, `add_registered_tool(t)` | `add_tool(t)` |
+| `ToolServerHandle::add_dynamic_tool(t)`, `add_registered_tool(t)` | `add_tool(t)` |
+| `ToolSet::from_tools(v)` | `ToolSet::from_iter(v)` |
+| `toolset.schemas()?` | `toolset.schemas()` |
+| `toolset.always_exposed_names()` | `toolset.catalog()`, then `names()` |
+| `catalog.definitions() -> &[Arc<ToolDefinition>]`, `take_definitions()` | `catalog.definitions() -> Vec<Arc<ToolDefinition>>` |
+| `server.retrieval_keys()` | the keys of `server.retrieval_effects(Some(String::new()))` |
+
+Where the parameter type used to fix an inferred conversion, name it:
+`.tool(DynamicTool::try_from(mcp_tool)?)`.
+
+#### Asking a model without an agent
+
+`ModelExt` is new. It is in both preludes with the `agent` feature, and every
+completion model has it:
+
+```rust
+use rig::prelude::*;
+
+let reply = model.ask("What is a fixed point?").await?;          // ChatReply<String>
+let person = model.extract::<Person>("John is 30.").await?;      // ChatReply<Person>
+let reply = model.instruct("Speak French.").prompt("Hello!").await?;  // PromptResponse
+
+let mut chat = model.chat();
+chat.prompt("Give an example of recursion.").await?;
+```
+
+`ask`, `extract` and `chat` send one request for each call and keep no memory.
+`extract` uses the provider's native structured output and does not retry.
+`instruct` and `with_tool` return an `AgentBuilder`. `build_chat()` on a
+builder gives a `Chat` over an agent.
+
+If your own trait has a method `ask`, `chat`, `extract` or `instruct` for a
+model, a glob import of the prelude makes the call ambiguous. Name the trait:
+`MyTrait::ask(&model, ..)`.
+
+#### Extractors
+
+`ExtractorBuilder` is removed. Configure an `AgentBuilder`, then turn it into
+an extractor. Retries and further instructions come after:
+
+```rust
+// before
+let extractor = ExtractorBuilder::<Person>::new(model)
+    .max_tokens(512)
+    .append_preamble("Names are in capitals.")
+    .retries(2)
+    .build();
+// after
+let extractor = AgentBuilder::new(model)
+    .max_tokens(512)
+    .extractor::<Person>()
+    .append_preamble("Names are in capitals.")
+    .retries(2);
+```
+
+`ExtractorBuilder::from_agent_builder(b)` dropped the builder's preamble.
+`b.extractor::<T>()` keeps it as extra instructions. Write
+`b.without_preamble().extractor::<T>()` for the old result. `extract(text)`
+and its response are unchanged.
+
+#### Hook actions
+
+Five action enums are one, `HookAction<T>`, with `Continue`, `Apply(T)` and
+`Stop(String)`.
+
+| Hook | Before | After |
+| --- | --- | --- |
+| `on_run_start` | `RunStartAction` | `HookAction<Message>` |
+| `on_model_select` | `ModelSelectionAction` | `HookAction<ModelRef>` |
+| `on_completion_call` | `CompletionCallAction` | `HookAction<RequestPatch>` |
+| `on_model_turn_finished` | `ModelTurnAction` | `HookAction<RetryRequest>` |
+| `on_text_delta`, `on_reasoning_delta`, `on_tool_call_delta` | `ObservationAction` | `HookAction` |
+
+```rust
+// before
+async fn on_completion_call(&self, _: &HookContext, _: CompletionCallEvent<'_>)
+    -> CompletionCallAction
+{
+    CompletionCallAction::patch(RequestPatch::new().temperature(0.0))
+}
+// after
+async fn on_completion_call(&self, _: &HookContext, _: CompletionCallEvent<'_>)
+    -> HookAction<RequestPatch>
+{
+    HookAction::Apply(RequestPatch::new().temperature(0.0))
+}
+```
+
+`continue_run()` is `HookAction::Continue`. `stop`, `rewrite`, `select`,
+`repeat` and `retry_with_feedback` keep their names on `HookAction`.
+
+| Before | After |
+| --- | --- |
+| `DispatchAction::proceed()`, `DispatchAction::patch(kind)` | `DispatchAction::Proceed`, `DispatchAction::Patch(kind)` |
+| `DispatchAction::Deny(report)` | `DispatchAction::deny(report)`; a match reads `denial.report` |
+| `OutcomeAction::proceed()`, `OutcomeAction::replace(outcome)` | `OutcomeAction::Proceed`, `OutcomeAction::Replace(outcome)` |
+| `InvalidToolCallAction::fail()` | `InvalidToolCallAction::Fail` |
+| `StepEventKind::ToolDispatch` and the other five `*Dispatch` kinds | `StepEventKind::Dispatch(EffectFamily::Tool)` and so on |
+| `StepEventKind::for_family(family)` | `StepEventKind::Dispatch(family)` |
+| `InvalidToolCallContext::is_streaming` | `HookContext::is_streaming()` |
+
+`OutcomeEvent` has a new public field, `definition`, the definition of the
+called tool.
+
+#### Reading a response
+
+`PromptResponse` and `TypedPromptResponse` lose the getters that repeated a
+public field:
+
+```rust
+// before
+let tokens = response.usage();
+history.extend(response.messages().to_vec());
+// after
+let tokens = response.usage;
+history.extend(response.messages.clone());
+```
+
+`content()` and `completion_calls()` are fields too. `output()` and
+`requests()` stay. `AgentRun`'s own getters are unchanged.
+
+#### Streaming a run
+
+`StreamingResult` is removed from `rig::agent` and the prelude. Items and
+errors are the same:
+
+```rust
+// before
+fn start(agent: &Agent) -> StreamingResult { agent.prompt("Hi").stream() }
+// after
+use rig::wasm_compat::WasmBoxedStream;
+fn start(agent: &Agent) -> WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>> {
+    agent.prompt("Hi").stream()
+}
+```
+
+To only print the text, `stream_text` calls a closure for each piece and
+returns the response:
+
+```rust
+let reply = agent.prompt("Explain ownership").stream_text(|s| print!("{s}")).await?;
+```
+
+A stream now judges the model's tool calls once the reply is whole. See
+[silent changes](#silent-behavior-changes).
+
+#### Run errors
+
+Three failures that came as `PromptError::Provider(ProviderError::Response(_))`
+have a variant:
+
+| Failure | Variant |
+| --- | --- |
+| a tool call whose arguments are not a JSON object, past the allowed retries | `PromptError::MalformedToolCall { tool_name, problem, turns, retries }` |
+| the run's own reader refused the answer | `PromptError::OutputRejected` |
+| a broken invariant of the run | `PromptError::Invariant { detail }` |
+
+#### Handlers and handles
+
+`ModelHandle`, `ToolHandle` and `IndexHandle` are `handlers::Handle<F>` with
+`CompletionRequest`, `ToolCallRequest` or `RetrieveQuery`.
+
+| Before | After |
+| --- | --- |
+| `handlers.custom::<E>(&key)` | `handlers.handle::<E>(&key)` |
+| `handlers.dispatch_stream(&key, EffectKind::Completion { request, stream: true })` | `handlers.dispatch_stream(&key, request)`, an `Arc<CompletionRequest>` |
+| `agent.model_key() -> &Key<family::Completion>` | `-> &Key<CompletionRequest>` |
+| `agent.required_row() -> EffectRow` | `-> BTreeMap<HandlerKey, EffectFamily>` |
+
+#### Driving `AgentRun` by hand
+
+**A run saved by 0.47 does not load.** `RUN_FORMAT` goes from 7 to 8. Finish
+or drop suspended runs before you upgrade.
+
+`StreamedTurnAssembler` is `StreamGate`. A streamed reply takes the same path
+as an awaited one:
+
+```rust
+// after
+let mut gate = StreamGate::new(policy.clone());
+while let Some(item) = stream.next().await {
+    for (item, _tool) in gate.ingest(item?) { show(item); }
+}
+let response = stream.finish().await?;
+let mut outcome = run.model_response(ModelTurn::from_response(response, policy))?;
+while matches!(outcome, ModelTurnOutcome::NeedsResolution(_)) {
+    outcome = run.resolve_unhandled_invalid_tool_call()?;
+}
+let accepted = run.accepted_content().cloned().unwrap_or_default();
+for (item, _tool) in gate.release(&accepted) { show(item); }
+```
+
+Removed with it: `StreamedTurn`, `PartialStreamedTurn`,
+`StreamedInvalidToolCall`, `StreamedResolution`, `StreamedTurnEvent`, and on
+`AgentRun` the methods `streamed_turn`, `record_streamed_completion_call`,
+`streamed_invalid_tool_call_context`, `resolve_streamed_invalid_tool_call` and
+`ignore_streamed_invalid_tool_call`.
+
+| Before | After |
+| --- | --- |
+| `run.accepted_turn_choice() -> Option<Vec<_>>` | `run.accepted_content() -> Option<&Vec<_>>`, which is `Some` of an empty list for an empty turn |
+| `run.malformed_context(&call, is_streaming)` | `run.malformed_context(&call)` |
+| `TurnPolicy::invalid_call_context(.., is_streaming, reason)` | without `is_streaming` |
+| a `ModelTurn` literal | add `cut_off_ids`, or use `ModelTurn::from_response(response, policy)` |
+| a full `RunSpec` literal | add `max_output_retries`, or end with `..RunSpec::new()` |
+
+`ModelExt::drive` is new. It steps an `AgentRun` to its next tool calls and
+runs no tool itself.
+
+### 4. Sessions, memory and compaction (rig-memory)
+
+Session files are still `rig-session/4`, and 0.48 reads what 0.47 wrote.
+`AgentBuilder::memory`, `load`, `save` and `MemoryStore` are unchanged.
+
+#### Compaction is one call
+
+The split-turn summary, the file lists and `SummaryState` are gone. A cut is
+planned, one request summarizes it, and the summary is a plain `String`.
+
+```rust
+// before
+use rig_memory::{SummaryState, apply_summary, prepare_compaction, summary_request, summary_text};
+if let Some(prepared) = prepare_compaction(&conversation, 20_000, false) {
+    let request = summary_request(
+        &prepared.to_summarize, (prepared.previous.as_ref(), ""), &spec, None,
+    )?;
+    let summary = summary_text(&model.call(request).await?, "summary")?;
+    let state = SummaryState { summary, ..Default::default() };
+    apply_summary(&mut conversation, &prepared.replaces, &state);
+}
+// after
+use rig_memory::{apply_summary, extract_summary, plan_compaction, summary_request};
+if let Some(cut) = plan_compaction(&conversation, 20_000) {
+    let request = summary_request(
+        &cut.messages, (cut.previous.as_deref(), ""), &spec, None, None,
+    )?;
+    let summary = extract_summary(&model.call(request).await?)?;
+    apply_summary(&mut conversation, &cut.replaces, &summary);
+}
+```
+
+The last argument of `summary_request` caps the prompt in bytes. `None` uses
+the model's own limit.
+
+| Before | After |
+| --- | --- |
+| `prepare_compaction(&c, keep, overflowed)`, `prepare_compaction_at(&c, i)` | `plan_compaction(&c, keep)`, `plan_compaction_at(&c, i)` |
+| `CompactionPreparation { to_summarize, replaces, previous, .. }` | `CompactionCut { messages, replaces, previous }` |
+| `summary_state(&c)`, `SummaryState::previous_summary` | `previous_summary(&c) -> Option<String>` |
+| `summary_text(&response, label)`, `SummaryFailure` | `extract_summary(&response)`, `ResponseError` |
+| `serialize_conversation(&messages)` | `serialize_for_budget(&messages, bytes)` |
+| `find_cut_point(&messages, range, keep, overflowed)` | `find_cut_point(&messages, range, keep)` |
+| `estimate_message_tokens(&m)` | `message_estimate(&m)` |
+| `fit_to_model` | the byte budget of `summary_request` |
+
+Removed with no replacement: `turn_prefix_request`, `merge_split_turn`,
+`no_history`, `FileLists`, `SUMMARIZATION_SYSTEM_PROMPT`,
+`summarization_request`, `clamp_max_tokens`, `estimate_tokens` and
+`request_tokens`. For a whole request, `request_estimate` stays.
+
+#### Token estimates are functions
+
+```rust
+// before
+let counter = HeuristicTokenCounter::default();
+let tokens = counter.count(&message);
+let tokens = counter.count_tool(&tool);
+// after
+let tokens = message_estimate(&message);
+let tokens = tool_estimate(&tool);
+```
+
+#### Stores
+
+**An `AsyncStore` of your own** implements four more methods. None has a
+default. The five of 0.47 are unchanged.
+
+```rust
+// after, beside read_log_async, append_log_async, replace_log_async,
+// read_file_async and write_file_async
+async fn logs_async(&self) -> io::Result<Vec<String>> { /* names of the logs */ }
+async fn files_async(&self) -> io::Result<Vec<String>> { /* names of the files */ }
+async fn append_file_async(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    /* create the file if it is absent */
+}
+async fn remove_file_async(&self, name: &str) -> io::Result<()> {
+    /* `Ok` when it is absent */
+}
+```
+
+The two lists may be in any order. As before, the futures are `Send` except on
+wasm. A type that implements `Store` is an `AsyncStore` already and gets the
+four from its sync methods.
+
+**A `Store` of your own** compiles unchanged. `Store::retryable_append` is new
+and returns `false` by default. Return `true` only for an error after which you
+know that no byte was written.
+
+`SessionError::Record::why` is a boxed error instead of a `String`. Use
+`why.to_string()` for the text.
+
+`Session::read_async` and `Session::save_async` keep a whole session in an
+`AsyncStore`. `Replica` is a local copy of one that you `hydrate` and
+`drain`.
+
+### 5. Crates, cargo features, vector stores, cassettes, MCP and the facade
+
+#### Crates that are no longer published
+
+Fifteen crates of 0.47.2 have no 0.48 release. Cargo keeps resolving their
+0.47 versions, which depend on rig-core 0.47, so a manifest that still names
+one next to a 0.48 crate builds two rig-cores and fails with mismatched types.
+Replace each one. All `rig-*` dependencies of a project move to 0.48 together.
+
+| 0.47 crate | In 0.48 | `Cargo.toml` | `use` lines |
+| --- | --- | --- | --- |
+| `rig-helixdb` | `rig-vector-stores`, feature `helixdb` | `rig-vector-stores = { version = "0.48", features = ["helixdb"] }` | `rig_helixdb::` → `rig_vector_stores::helixdb::` |
+| `rig-milvus` | `rig-vector-stores`, feature `milvus` | the same with `"milvus"` | `rig_milvus::` → `rig_vector_stores::milvus::` |
+| `rig-mongodb` | `rig-vector-stores`, feature `mongodb` | the same with `"mongodb"` | `rig_mongodb::` → `rig_vector_stores::mongodb::` |
+| `rig-neo4j` | `rig-vector-stores`, feature `neo4j` | the same with `"neo4j"` | `rig_neo4j::` → `rig_vector_stores::neo4j::` |
+| `rig-qdrant` | `rig-vector-stores`, feature `qdrant` | the same with `"qdrant"` | `rig_qdrant::` → `rig_vector_stores::qdrant::` |
+| `rig-s3vectors` | `rig-vector-stores`, feature `s3vectors` | the same with `"s3vectors"` | `rig_s3vectors::` → `rig_vector_stores::s3vectors::` |
+| `rig-scylladb` | `rig-vector-stores`, feature `scylladb` | the same with `"scylladb"` | `rig_scylladb::` → `rig_vector_stores::scylladb::` |
+| `rig-vectorize` | `rig-vector-stores`, feature `vectorize` | the same with `"vectorize"` | `rig_vectorize::` → `rig_vector_stores::vectorize::` |
+| `rig-tungstenite` | `rig-http`, feature `tungstenite-rustls` or `tungstenite-native-tls` | `rig-http = { version = "0.48", features = ["tungstenite-rustls"] }` | `rig_tungstenite::` → `rig_http::tungstenite::` |
+| `rig-fold` | `rig-plugins`, feature `fold` | `rig-plugins = { version = "0.48", features = ["fold"] }` | `rig_fold::` → `rig_plugins::fold::` |
+| `rig-inspect` | `rig-plugins`, feature `inspect` | the same with `"inspect"` | `rig_inspect::` → `rig_plugins::inspect::` |
+| `rig-traffic` | `rig-plugins`, feature `traffic` | the same with `"traffic"` | `rig_traffic::` → `rig_plugins::traffic::` |
+| `rig-watch` | `rig-plugins`, feature `watch` | the same with `"watch"` | `rig_watch::WatchPlugin` → `rig_plugins::watch::WatchPlugin`; see [below](#plugin-crates-that-moved) for its other types |
+| `rig-acp` | `rig-mcp-client`, feature `acp` | `rig-mcp-client = { version = "0.48", features = ["acp"] }` | `rig_acp::` → `rig_mcp_client::acp::` |
+| `rig-steel` | Gone, with no replacement | delete the dependency | delete `SteelPlugin`, `Harness` and `RUN_STEEL`. No plugin of 0.48 has a `run_steel` tool |
+
+If you use a store through the facade, change nothing: `features = ["qdrant"]`
+and `rig::qdrant::QdrantFilter` are the same in 0.48.
+
+A user of the coding agent who never wrote a Rust plugin changes plugin paths
+in `settings.toml`, not `Cargo.toml`.
+
+Two crates were kept but moved their root exports into modules:
+
+| 0.47 path | 0.48 path | Feature |
+| --- | --- | --- |
+| `rig_mcp_client::McpPlugin` and every other root item except `approval` | `rig_mcp_client::mcp::McpPlugin` | none |
+| `rig_linear::LinearPlugin` and every other root item | `rig_linear::linear::LinearPlugin` | `linear`, off by default |
+
+Six crates are new. None is needed to migrate, apart from the two bundles in
+the first table:
+
+| Crate | What it holds |
+| --- | --- |
+| `rig-vector-stores` | The eight stores above. No store is on by default |
+| `rig-plugins` | The four plugins above. None is on by default |
+| `rig-db-sessions` | A plugin that keeps the agent's sessions in SQLite or Postgres |
+| `rig-workspaces` | `rig-hold` and the plugin that shows held terminals |
+| `rig-computer-use` | Plugins for the user's own computer and for virtual desktops |
+| `rig-webrtc` | A WebRTC peer connection, native only |
+
+#### Versions to match
+
+Rust **1.97.1**, edition 2024 and Bevy **0.20.1** are unchanged. So are rmcp
+3.9, lancedb 0.30, surrealdb 3.3.5, rusqlite 0.32, tokio-rusqlite 0.6, scylla
+1, neo4rs 0.8, qdrant-client 1.10, reqwest 0.13 and candle 0.11.1. A plugin's
+Bevy requirements stay `"0.20"`.
+
+Four requirements are higher:
+
+| Dependency | 0.47 | 0.48 | Who meets it |
+| --- | --- | --- | --- |
+| `serde_json` | 1.0.54 | 1.0.129 | everyone, through `cargo update` |
+| `uuid` | 1 | 1.6 | everyone, through `cargo update` |
+| `google-cloud-aiplatform-v1` | 1.8 | 1.17 | code that builds its own `PredictionService` for rig-vertexai |
+| `google-cloud-gax` | 1 | 1.15 | the same |
+
+rig-postgres no longer turns on sqlx's default features. If your code uses
+`sqlx::query!` or `sqlx::migrate!` and got those features through rig, name
+them yourself:
+
+```toml
+# before
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres"] }
+# after
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate"] }
+```
+
+#### Cargo features
+
+The facade's default features are the same set: `reqwest`, `agent`, `derive`,
+`rustls`, `cli` and rig-core's defaults. No feature of `rig`, `rig-core`,
+`rig-agent`, `rig-http` or `rig-reqwest` was removed. What changed:
+
+- `websocket` takes its backend from `rig-http` instead of `rig-tungstenite`.
+  It still gives a working `wss://` socket with rustls when the default
+  features are off.
+- `rig::rig_tungstenite` is now `rig::tungstenite`.
+- `webrtc` is new. It exposes `rig-webrtc` as `rig::rig_webrtc` on native
+  targets.
+- `rustls` and `native-tls` no longer name LanceDB, so a project that does not
+  use it no longer has it in `Cargo.lock`. A build with `lancedb` gets the same
+  TLS features as before.
+
+```rust
+// before
+use rig::rig_tungstenite::TungsteniteClient;
+// after
+use rig::tungstenite::TungsteniteClient;
+```
+
+As in 0.47, the facade's `websocket-native-tls` adds native TLS beside rustls.
+For a socket with native TLS alone, depend on the backend yourself and pass it
+to `connect_with`:
+
+```toml
+# before
+rig-tungstenite = { version = "0.47", default-features = false, features = ["native-tls"] }
+# after
+rig-http = { version = "0.48", features = ["tungstenite-native-tls"] }
+```
+
+`rig-http`'s plain `tungstenite` feature has no TLS and opens only `ws://`
+sockets. `rig-tungstenite` had rustls on by default, so pick
+`tungstenite-rustls` to keep what you had.
+
+#### `rig-vector-stores`
+
+No store is on by default. The default feature, `rustls`, picks the TLS stack
+of the stores that send HTTP through reqwest: HelixDB, Milvus and Vectorize.
+For native TLS, turn the defaults off:
+
+```toml
+# before
+rig-milvus = { version = "0.47", default-features = false, features = ["native-tls"] }
+# after
+rig-vector-stores = { version = "0.48", default-features = false, features = ["milvus", "native-tls"] }
+```
+
+```rust
+// before
+use rig_qdrant::{QdrantFilter, QdrantVectorStore};
+// after
+use rig_vector_stores::qdrant::{QdrantFilter, QdrantVectorStore};
+```
+
+Constructors and filters keep their names and signatures. Two items changed:
+
+- `helixdb::HelixDBFilter` is removed. Write
+  `rig_core::vector_store::request::Filter<serde_json::Value>`.
+- `helixdb::HelixError::RemoteError` gained `status`, the HTTP status. A
+  pattern without `..` needs it.
+
+Log filters name the new module path: `rig_neo4j=debug` becomes
+`rig_vector_stores::neo4j=debug`.
+
+These stores stay crates of their own, with the same names: `rig-lancedb`,
+`rig-postgres`, `rig-sqlite` and `rig-surrealdb`. So does `rig-fastembed`,
+which embeds text locally.
+
+#### Vector search requests
+
+`VectorSearchRequest::builder()` and `VectorSearchRequestBuilder` are removed.
+`new` takes the two required fields, and the optional ones are `with_` methods.
+
+```rust
+// before
+let request = VectorSearchRequest::builder()
+    .query("release notes")
+    .samples(5)
+    .threshold(0.7)
+    .filter(filter)
+    .build();
+// after
+let request = VectorSearchRequest::new("release notes", 5)
+    .with_threshold(0.7)
+    .with_filter(filter);
+```
+
+To fill the fields one at a time, start from a template. A request without a
+query or a sample count has another type, so it does not compile as an argument
+of `top_n`:
+
+```rust
+let template = VectorSearchRequest::template().with_samples(5);
+let first: VectorSearchRequest = template.clone().with_query("guide");
+```
+
+The type has two more parameters, `VectorSearchRequest<F, Q = String, S = u64>`,
+with defaults, so `VectorSearchRequest<F>` means what it did. Its getters and
+its JSON are unchanged. `into_filter()` is new and moves the filter out.
+
+`rig_core::markers`, with `Missing` and `Provided`, is removed.
+
+`FilterError::Serialization` holds the error instead of its text:
+
+```rust
+// before
+FilterError::Serialization(error.to_string())
+// after
+FilterError::Serialization(std::sync::Arc::new(error))
+```
+
+#### The in-memory store
+
+`InMemoryVectorStoreBuilder`, `InMemoryVectorStore::builder` and
+`InMemoryVectorIndex::new` are removed. Configure the store itself, then make
+the index from it:
+
+```rust
+// before
+let store = InMemoryVectorStore::builder()
+    .index_strategy(strategy)
+    .documents(documents)
+    .build();
+let index = InMemoryVectorIndex::new(model, store);
+// after
+let index = InMemoryVectorStore::from_documents(documents)
+    .index_strategy(strategy)
+    .index(model);
+```
+
+`from_documents_with_ids`, `add_documents` and `add_documents_with_ids` are
+unchanged. The index lost `iter`, `len` and `is_empty`; call them on
+`index.store`.
+
+`EmbeddingsBuilder`, which most stores are filled from, is `EmbeddingBatch`. It
+takes the documents first and the model last:
+
+```rust
+// before
+let embeddings = EmbeddingsBuilder::new(model.clone()).documents(documents)?.build().await?;
+// after
+let embeddings = EmbeddingBatch::new(documents)?.embed(model.clone()).await?;
+```
+
+Add one document with `batch.push(document)?` where you called
+`.document(document)?`. When the same model answers the queries,
+`EmbeddingBatch::new(documents)?.in_memory_index(model).await?` embeds and
+indexes in one step.
+
+#### A vector store of your own
+
+`VectorStoreIndex`, `InsertDocuments` and `VectorStoreError` keep their
+signatures. An implementation of `VectorStoreIndex` needs no change.
+
+There is a shorter way to write one. Implement `ProjectedIndex`, with one
+`search`, and `VectorStoreIndex` follows from it. Ask the backend for documents
+only when `P::WITH_DOCUMENT` is true, and build each hit with `P::project`, or
+with `P::project_json` when the document is a JSON value:
+
+```rust
+impl ProjectedIndex for MyStore {
+    type Filter = MyFilter;
+
+    async fn search<P: SearchProjection>(
+        &self,
+        request: VectorSearchRequest<MyFilter>,
+    ) -> Result<Vec<P>, VectorStoreError> {
+        let rows = self.fetch(&request, P::WITH_DOCUMENT).await?;
+        rows.into_iter()
+            .map(|row| P::project_json(row.score, row.id, || Ok(row.document)))
+            .collect()
+    }
+}
+```
+
+`request::InfixFilter` does the same for filters: `compare` and `join` give the
+five methods of `SearchFilter`. Do not implement both traits of a pair on one
+type.
+
+`VectorSearchResult` and `VectorSearchIdResult` keep their fields and gained
+`new`.
+
+#### SQLite tables
+
+`SqliteVectorStoreTable::schema` binds each column to its value. `id()`,
+`column_values()` and the `ColumnValue` trait are removed.
+
+```rust
+// before
+fn schema() -> Vec<Column> {
+    vec![
+        Column::new("id", "TEXT PRIMARY KEY"),
+        Column::new("metadata", "JSON"),
+    ]
+}
+fn id(&self) -> String {
+    self.id.clone()
+}
+fn column_values(&self) -> Vec<(&'static str, Box<dyn ColumnValue>)> {
+    vec![
+        ("id", Box::new(self.id.clone())),
+        ("metadata", Box::new(self.metadata.clone())),
+    ]
+}
+// after
+fn schema() -> Vec<Binding<Self>> {
+    vec![
+        Column::new("id", "TEXT PRIMARY KEY").bind(|row: &Self| row.id.clone()),
+        Column::new("metadata", "JSON").bind(|row: &Self| row.metadata.to_string()),
+    ]
+}
+```
+
+- Bind a JSON value with `.to_string()`. Keep the column declared as `JSON`, so
+  searches return it as JSON.
+- A bound value is anything that converts into `rig_sqlite::Value`, which is
+  rusqlite's. Replace your own `ColumnValue` implementation with that
+  conversion.
+- Write `.unbound()` for a column SQLite fills, such as a generated column or
+  one with a default. In 0.47 you left it out of `column_values()`.
+- A column is bound or unbound for every row. It cannot be left out for some
+  rows only.
+- `schema` must hold an `id` column, and an `.indexed()` column must be bound.
+  Opening the store returns an error otherwise.
+
+Existing databases need no change.
+
+#### Postgres, SurrealDB and Fastembed
+
+The row types of searches are no longer public:
+`rig_postgres::{SearchResult, SearchResultOnlyId}` and
+`rig_surrealdb::SearchResultOnlyId`. Use `VectorSearchResult` and
+`VectorSearchIdResult`, which `top_n` and `top_n_ids` return.
+
+`PostgresSessionStore` has a type parameter with a default, so the name alone
+still means the store over a `PgPool`.
+
+`FastembedError::Initialization` holds `Arc<fastembed::Error>` instead of a
+`String`. Call `.to_string()` on it for the text.
+
+#### rig-cassette in 0.48
+
+The eleven `recorded_*` readers of the `http` feature are one function,
+`recorded_exchanges`. It returns a `Vec<RecordedExchange>` in wire order. Read
+the field you need. Bodies are text, so parse them yourself:
+
+```rust
+// before
+let request = recorded_json_request(root, "openai", "completion");
+// after
+let exchanges = recorded_exchanges(root, "openai", "completion");
+let first = exchanges.first().ok_or("the fixture is empty")?;
+let request: serde_json::Value = serde_json::from_str(&first.request_body)?;
+```
+
+| 0.47 | Field of `RecordedExchange` |
+| --- | --- |
+| `recorded_interaction_bodies` | `request_body`, `response_body` |
+| `recorded_json_turns`, `recorded_json_turn` | the same, parsed |
+| `recorded_json_request`, `recorded_json_response` | the same of the first exchange, parsed |
+| `recorded_request_header_pairs`, `recorded_response_header_pairs` | `request_headers`, `response_headers` |
+| `recorded_request_query_pairs` | `query` |
+| `recorded_request_paths` | `path` |
+| `recorded_statuses_and_bodies` | `status`, `response_body` |
+| `recorded_sse_json_frames` | `response_body` of the first exchange, split into its `data:` events and parsed. `http_client::framing::Framing::Sse.split` was the splitter |
+
+`CassetteError` names the file and the step instead of having a variant for
+each pair:
+
+| 0.47 | 0.48 |
+| --- | --- |
+| `UnreadableFixture`, `MalformedFixture`, `WriteFixture` | `File { kind: SessionFile::Fixture, step, .. }` with `FileStep::Read`, `Parse`, `Write` |
+| `MalformedClock`, `ClockWrite` | `File { kind: SessionFile::Clock, step, .. }` with `FileStep::Parse`, `Write` |
+| `WriteSnapshot` | `File { kind: SessionFile::Snapshot, step: FileStep::Write, .. }` |
+| `reason: String` of `InvalidInteraction` and `InvalidSnapshot` | `source: Unplayable` |
+| the field `sidecar` | `SessionFile::Clock.at(path)` |
+| the field `snapshot` | `SessionFile::Snapshot.at(path)` |
+
+`CassetteError::Link` is a new variant, for recorded websocket links.
+
+The alias `http::Credential` is removed: `credential_from_env` returns
+`Option<Vec<(String, String)>>`.
+
+In `effect_log`, `LogHeader::signature`, `LogHeader::required` and
+`ProgramIdentity::required` are `BTreeMap<HandlerKey, EffectFamily>`, because
+rig-core's `EffectRow` is removed. The JSON is the same, and
+`CHECKPOINT_FORMAT` is still 7.
+
+The `rig-cassette` cargo features are unchanged.
+
+#### rig-rmcp and MCP servers
+
+rig-rmcp has no breaking change. It builds on rmcp 3.9, as before.
+`McpClientHandler::timeout()` is new and returns the per-call timeout.
+
+In rig-mcp-client, all root items except `approval` moved into `mcp`, and
+`McpStatus` is an enum. `McpState` is removed:
+
+```rust
+// before
+use rig_mcp_client::{McpPlugin, McpState, McpStatus};
+if status.state == McpState::Connected {
+    println!("{} tools", status.tools);
+}
+// after
+use rig_mcp_client::mcp::{McpPlugin, McpStatus};
+if let McpStatus::Connected { tools, .. } = status {
+    println!("{tools} tools");
+}
+```
+
+`pid` is in `Connecting` and `Connected`. `last_error` is the text in
+`Retrying(why)` and `Invalid(why)`, so it goes away when the next attempt
+starts.
+
+`mcp.json` and the `[mcp]` settings table are unchanged.
+
+#### Plugin crates that moved
+
+`fold`, `inspect`, `traffic`, `acp` and `linear` keep the public items their
+0.47 crates had, under the new path.
+
+`rig_plugins::watch` keeps only `WatchPlugin`. The agent now waits on a command
+and the lines it prints, not on files, so the component `Watching` and its
+types `Watch` and `Kind` are gone. `Waits` is the component on the agent, and
+`Waits::iter` gives each `Wait` with the time it was added. Watches saved in a
+0.47 session are dropped.
+
+```rust
+// before
+use rig_watch::Watching;
+let labels: Vec<_> = watching.watches.iter().map(|watch| watch.label.as_str()).collect();
+// after
+use rig_plugins::watch::Waits;
+let labels: Vec<_> = waits.iter().map(|(wait, _since)| wait.label()).collect();
+```
+
+#### rig-derive
+
+Nothing changes in what you write: `#[rig_tool]`, `#[derive(Embed)]` and
+`#[derive(ContextValue)]` take the same input. Keep rig-derive at the same
+version as rig-core, since the generated code names rig-core's items.
+
+#### Provider options of the companion crates
+
+rig-bedrock, rig-vertexai, rig-gemini-grpc and rig-candle follow rig-core's
+change from option structs to typed keys. `BedrockOptions`, `VertexOptions`,
+`GeminiGrpcOptions` and `CandleOptions` are removed. Each crate's `extension`
+module has one constant per option. Set it with `opt`, add to a list with
+`push_opt`, and add to a map with `insert_opt`, on `CompletionRequest` or on
+`AgentBuilder`:
+
+```rust
+// before
+use rig_bedrock::extension::{BedrockOptions, Guardrail};
+let request = CompletionRequest::new("hi").provider_option(
+    BedrockOptions::default()
+        .guardrail(Guardrail::new("gr-1", "DRAFT"))
+        .anthropic_beta("my-beta")
+        .request_metadata("team", "rig"),
+);
+// after
+use rig_bedrock::extension::{self as bedrock, Guardrail};
+let request = CompletionRequest::new("hi")
+    .opt(bedrock::GUARDRAIL, Guardrail::new("gr-1", "DRAFT"))
+    .push_opt(bedrock::ANTHROPIC_BETA, "my-beta")
+    .insert_opt(bedrock::REQUEST_METADATA, "team", "rig");
+```
+
+The key has the name of the old setter in capitals, with these exceptions:
+
+| Old setter | Key |
+| --- | --- |
+| `BedrockOptions::additional_response_field_path` | `push_opt(ADDITIONAL_RESPONSE_FIELD_PATHS, ..)` |
+| `VertexOptions::label` | `insert_opt(LABELS, ..)` |
+| `VertexOptions::safety_setting` | `push_opt(SAFETY_SETTINGS, ..)` |
+| `VertexOptions::generation_config` | one `opt` for each field you set |
+| `GeminiGrpcOptions::from(GeminiOptions)` | the keys of `rig_gemini_grpc::extension` |
+
+Replies change the same way. `BedrockExtras`, `VertexExtras`,
+`GeminiGrpcExtras` and `CandleExtras` are removed, and each field is a key in
+`extension::reply`:
+
+```rust
+// before
+let trace = response.extras::<BedrockExt>().transpose()?.and_then(|extras| extras.trace);
+// after
+let trace = response.extra(bedrock::reply::TRACE)?;
+```
+
+#### rig-bedrock
+
+`types::text_to_image` keeps only `TextToImageResponse`. `TextToImageGeneration`,
+`TextToImageParams`, `ImageGenerationConfig` and `ImageQuality` are removed with
+no replacement. Send an `ImageGenerationRequest` to the model that
+`BedrockRuntime::image_generation` returns. It sets width and height, and Rig
+asks for one image at standard quality.
+
+`embedding::EmbeddingFrame` is removed. A batch is one frame,
+`Vec<EmbeddingResponse>`.
+
+#### rig-vertexai
+
+- `completion::GEMINI_2_5_FLASH` is not re-exported. Use
+  `completion::GEMINI_3_8_FLASH`, or take the old id from
+  `rig_core::providers::gemini::completion::GEMINI_2_5_FLASH`.
+- `VertexAiBuilder::with_prediction_service` together with
+  `with_http_client` fails `build()` with
+  `HttpOptionsUnsupportedOnPredictionService`. Set the endpoint on your
+  `PredictionService`, or drop one of the two.
+- `VertexAiClientError` gained variants, such as `InvalidResourceIdentifier`
+  for a project or location that cannot be part of a URL.
+
+New: real streaming for Gemini models, `VertexAiBuilder::with_headers` and
+`with_base_url`, text embeddings with `VertexAi::embedding`, Google
+text-to-speech with `VertexAi::google_tts`, and `AdcCredentials`.
+
+#### rig-candle
+
+Eighteen variants of `CandleError` that held only text are one variant,
+`Failed`, with a `CandleFault` that says which:
+
+```rust
+// before
+if let CandleError::Inference(text) = &error { eprintln!("{text}"); }
+// after
+if error.fault() == Some(CandleFault::Inference) { eprintln!("{error}"); }
+```
+
+The fault has the old variant's name: `Configuration`, `TokenizerLoading`,
+`UnsupportedModelFamily`, `InvalidCheckpoint`, `InvalidQuantizedCheckpoint`,
+`UnsupportedQuantization`, `ModelLoading`, `TokenizerEncoding`,
+`TokenizerDecoding`, `Inference`, `BlockingTaskJoin`, `InvalidGeneration`,
+`InvalidImage`, `InvalidPoseSetting`, `UnsupportedPromptContent`,
+`UnsupportedFeature`, `MalformedToolCall` and `ToolChoiceViolation`.
+
+`CandleError::StreamingChannelClosed` is `CandleError::Cancelled`.
+`CandleError::NumericConversion` is removed.
+
+#### rig-typesafeai in 0.48
+
+The question types moved to `rig_core::decision`, which OpenAI's Decisions use
+too. rig-typesafeai re-exports them, so you still import them from it.
+`Jev`, `JevConfig` and `Evaluate` are used as before. The changes:
+
+| 0.47 | 0.48 |
+| --- | --- |
+| `Noul` | `Predicate` |
+| `NoulAnswer { noul }` | `PredicateAnswer { probability, .. }` |
+| `confidence: f64` of `ChoiceAnswer`, `ScoreAnswer`, `DynamicScoreAnswer` | `Option<f64>` |
+| `EvaluationResult::model: String` | `Option<String>` |
+| `DynamicQuery::new` of `types::Question` | of `rig_typesafeai::Question` |
+| `DynamicQuery`'s output of `types::Answer` | of `rig_typesafeai::Answer` |
+| the operation `Evaluation` | `Decide` |
+
+A `Query` of your own no longer goes through serde. Drop `Response` and the
+`Serialize` and `Deserialize` derives it needed. `collect` names each question,
+and `decode` reads the answers in the same order and returns the rest:
+
+```rust
+// before
+impl<R: Query, V: Query> Query for Assessment<R, V> {
+    type Response = Assessment<R::Response, V::Response>;
+    type Output = Assessment<R::Output, V::Output>;
+
+    fn decode(&self, response: Self::Response) -> Result<Self::Output, ProviderError> {
+        Ok(Assessment {
+            ready: self.ready.decode(response.ready)?,
+            needs_review: self.needs_review.decode(response.needs_review)?,
+        })
+    }
+}
+// after
+impl<R: Query, V: Query> Query for Assessment<R, V> {
+    type Output = Assessment<R::Output, V::Output>;
+
+    fn collect(&self, _name: Option<&str>, out: &mut Vec<Question>) -> Result<(), ProviderError> {
+        self.ready.collect(Some("ready"), out)?;
+        self.needs_review.collect(Some("needs_review"), out)
+    }
+
+    fn decode<'a>(
+        &self,
+        answers: &'a [Answer],
+    ) -> Result<(Self::Output, &'a [Answer]), ProviderError> {
+        let (ready, rest) = self.ready.decode(answers)?;
+        let (needs_review, rest) = self.needs_review.decode(rest)?;
+        Ok((Assessment { ready, needs_review }, rest))
+    }
+}
+```
+
+A `#[serde(rename = "..")]` on a field gave the question its id in 0.47. Pass
+that id to `collect` now.
+
+### 6. The kernel (rig-ecs) in 0.48
+
+This section is for plugin authors and for apps built on `rig-ecs`
+directly. Work through this list in order. Each step names the block below
+that explains it.
+
+1. Find every place that puts an `Outcome` on an entity and decide the
+   effect's `Decision` instead. Then replace `Outcome::` constructors with
+   `Resolution::`. See [Answering an effect](#answering-an-effect-decision-and-resolution).
+2. Change reviewers that assign to an `Outcome` to use `Outcome::review`. See
+   [Editing an answer](#editing-an-answer-outcomereview).
+3. Look at every read of `Decision::get`. After the kernel applied the
+   decision it is `None`. Read the `Outcome` there. This one compiles.
+4. Search for `Interrupted`. It is a unit struct, and a call that had settled
+   before a restart does not carry it. See
+   [Restored work](#restored-work-interrupted-and-settled-calls).
+5. Search for `HoldOf` and `NeedsApproval` on messages, and for `Unsent`. A
+   message cannot be held. See [Messages](#messages-cannot-be-held-unsent-is-gone).
+6. Look at every `DeliveryMode::Steer` you send. It now leaves running calls
+   behind. Use `DeliveryMode::AfterCalls` to wait for them. This one compiles.
+   See [Delivery modes](#delivery-modes-and-background-calls).
+7. Look at code that assumes a tool call ends with its turn. See the same
+   block.
+8. Fix `TurnOutcome::Failed`, `SpawnRefused`, `SetReasoning` and
+   `SavedKeys::add`. The compiler finds them. See
+   [Failed turns](#a-failed-turn-has-a-turnfailure) and
+   [Settings and typed errors](#settings-and-typed-errors).
+9. Move paths of slash command items from `rig_harness::commands` to
+   `rig_ecs::commands`. A prelude import needs no change.
+10. In tests that insert an answer by hand, enable `rig-ecs`'s `test-utils`
+    feature and use `Outcome::answered`.
+
+#### Answering an effect: `Decision` and `Resolution`
+
+`Outcome` was both the value of an answer and the component that holds it.
+They are two types now. `Resolution` is the value. `Outcome` is the
+component, and only the kernel creates it. Its fields are private, and it no
+longer implements `Clone`.
+
+A plugin answers an effect in one way: it decides the effect's `Decision`.
+Every effect has one. The kernel applies it when the pass reaches
+`Stage::Start`, unless the effect was answered meanwhile. The first decision
+wins, and `decide` returns whether yours did.
+
+```rust
+// before
+decision.decide(Decider::plugin("guard"), Outcome::refused("not here"));
+decision.decide(Decider::plugin("cache"), Outcome::from(tool_result));
+decision.decide(Decider::plugin("mine"), Outcome::custom("taken"));
+
+// after
+decision.decide(Decider::plugin("guard"), Resolution::refused("not here"));
+decision.decide(Decider::plugin("cache"), Resolution::from(tool_result));
+decision.decide(Decider::plugin("mine"), Resolution::custom("taken"));
+```
+
+`decide` takes `impl Into<Resolution>`, so a `ToolResult` can still be passed
+as it is.
+
+In 0.47.2 a system could also insert the `Outcome` itself. That compiled, and
+it went past the gates' decisions. It does not compile now.
+
+```rust
+// before
+fn finish(done: Query<Entity, With<MyWorkDone>>, mut commands: Commands) {
+    for call in &done {
+        commands
+            .entity(call)
+            .insert(Outcome::from(ToolResult::success("Done.".into())));
+    }
+}
+
+// after
+fn finish(mut done: Query<&mut Decision, With<MyWorkDone>>) {
+    for mut decision in &mut done {
+        decision.decide(
+            Decider::plugin("my-plugin"),
+            ToolResult::success("Done.".into()),
+        );
+    }
+}
+```
+
+With exclusive world access, use
+`world.get_mut::<Decision>(call)`. A system in `Update` that decides runs
+`.before(AgentLoop)`, or the decision waits for the next frame. Work that runs
+as a task keeps using `Running::answering`, whose output is now
+`Into<Resolution>`.
+
+| 0.47.2 | 0.48 |
+| --- | --- |
+| `Outcome::refused(why)` | `Resolution::refused(why)` |
+| `Outcome::custom(payload)` | `Resolution::custom(payload)` |
+| `Outcome::from(tool_result)`, `Outcome::from(result)` | `Resolution::from(tool_result)`, `Resolution::from(result)` |
+| `Outcome(result)` | `Resolution(result)` |
+| `IfStopped(outcome)` | `IfStopped(resolution)` |
+| `ResultFilter(Arc<dyn Fn(&Outcome) -> Option<Outcome> + ..>)` | `ResultFilter(Arc<dyn Fn(&Resolution) -> Option<Resolution> + ..>)` |
+| `Decision::get() -> Option<&Outcome>` | `Decision::get() -> Option<&Resolution>` |
+
+#### Reading an answer
+
+An `Outcome` dereferences to its `Resolution`, so reads stay as they are:
+`outcome.0`, `outcome.tool_result()` and `outcome.completion()` work on both.
+A function of yours that takes `&Outcome` and only reads can take
+`&Resolution`, and a `&Outcome` still passes to it.
+
+To keep a copy, clone the `Resolution`. `outcome.clone()` on a `&Outcome` now
+only copies the reference.
+
+```rust
+// before
+let kept: Outcome = outcome.clone();
+// after
+let kept: Resolution = Resolution::clone(outcome);
+```
+
+`Decision::get` gives the resolution only until the kernel applies it. The
+kernel moves it into the `Outcome` then. `Decision::by` and
+`Decision::is_decided` keep answering afterwards.
+
+```rust
+// before: worked at any time
+let answer = decision.get();
+// after: once applied, read the outcome
+let answer: Option<&Resolution> = match outcome {
+    Some(outcome) => Some(&**outcome), // `outcome: Option<&Outcome>`
+    None => decision.get(),
+};
+```
+
+A gate that looks at what an earlier gate decided in the same pass still uses
+`decision.get()`.
+
+#### Editing an answer: `Outcome::review`
+
+A reviewer gets the answer to edit from `Outcome::review`. It returns `None`
+once the effect has settled. The effect's record then says that the answer
+was reviewed, so call it only when you edit.
+
+```rust
+// before
+fn shorten(mut results: Query<&mut Outcome, (ReadyToSettle, ToolCalls)>) {
+    for mut outcome in &mut results {
+        if let Some(edited) = shortened(&outcome) {
+            *outcome = edited;
+        }
+    }
+}
+
+// after
+fn shorten(mut results: Query<&mut Outcome, (ReadyToSettle, ToolCalls)>) {
+    for mut outcome in &mut results {
+        if let Some(edited) = shortened(&outcome)
+            && let Some(answer) = outcome.review()
+        {
+            *answer = edited; // a `Resolution`
+        }
+    }
+}
+```
+
+`ReadyToSettle` still matches on every pass until the effect settles. Keep a
+marker on what you edited, as before. A hold on the effect still delays its
+settling, except on a message.
+
+#### Restored work: `Interrupted` and settled calls
+
+`Interrupted` was an enum with `Started` and `Settled(ToolResult)`. It is a
+unit struct now, and means only one thing: the call had started when the
+session stopped and left no result, so it may have changed something.
+
+A call that had settled comes back with `Restored`, `Settled` and its
+`Outcome`. It has the result it settled with, reviewer edits included.
+Nothing answers, gates or reviews it again.
+
+```rust
+// before
+fn answer(mut calls: Query<(&Interrupted, &mut Decision), Without<Outcome>>) {
+    for (interrupted, mut decision) in &mut calls {
+        let answer = match interrupted {
+            Interrupted::Settled(result) => result.clone(),
+            Interrupted::Started => ToolResult::skipped("run it again if needed"),
+        };
+        decision.decide(Decider::plugin("resume"), answer);
+    }
+}
+
+// after
+fn answer(mut calls: Query<&mut Decision, (With<Interrupted>, Without<Outcome>)>) {
+    for mut decision in &mut calls {
+        let answer = ToolResult::skipped("run it again if needed");
+        decision.decide(Decider::plugin("resume"), answer);
+    }
+}
+
+// to read the results a restart brought back
+fn kept(calls: Query<(&ToolRequest, &Outcome), (With<Restored>, With<Settled>)>) {
+    for (request, outcome) in &calls {
+        let result = outcome.tool_result();
+    }
+}
+```
+
+A turn is still stopped after a restart unless a plugin puts `CarryOn` on it.
+Restored messages are described in the next block.
+
+`restore::project_session(world, &session)` is new. It loads a saved session
+into a world for inspection. It starts no turn and no logger.
+
+#### Messages cannot be held; `Unsent` is gone
+
+A `HoldOf` on an `Incoming` does nothing now, and `ReadyToStart` and
+`ReadyToSettle` match a held message. `rig_basics::approval::NeedsApproval`
+on a message is ignored. A plugin that needs time for a message takes it over
+in Gate and sends its own when it is ready.
+
+```rust
+// before
+fn wait(typed: Query<Entity, (ReadyToStart, IncomingMessages)>, mut commands: Commands) {
+    for message in &typed {
+        commands.spawn((Name::new("checking"), Checking, HoldOf(message)));
+    }
+}
+// later: despawn the hold
+
+// after
+#[derive(Component)]
+struct Checked;
+
+fn take_over(
+    mut typed: Query<
+        (&Incoming, &ForAgent, &mut Decision),
+        (ReadyToStart, IncomingMessages, Without<Checked>),
+    >,
+    mut commands: Commands,
+) {
+    for (message, &ForAgent(agent), mut decision) in &mut typed {
+        if decision.decide(Decider::plugin("check"), Resolution::custom("checking")) {
+            commands.spawn(Check { agent, message: message.clone() });
+        }
+    }
+}
+// later: commands.spawn((message, ForAgent(agent), Checked));
+```
+
+- The marker keeps your gate from taking its own message again.
+- Order the gate `.after(CommandSystems)`, so slash commands still run.
+- A later message can pass the one you took. Take those over too if the
+  order matters.
+- The kernel saves a waiting message for a restart, but not one that was
+  decided. Save what you keep if it must outlive the app.
+
+`Unsent` is removed. It marked a message that its turn ended without sending,
+and a plugin kept the message by removing the mark. The kernel now settles
+such messages itself in `GateSystems::Fallback`, with no mark. What the user
+typed goes back to the input as `Recalled`. What agents and plugins sent goes
+into the conversation for the next turn. To do something else with one,
+decide it in Gate and send your own:
+
+```rust
+// before
+fn keep(unsent: Query<Entity, Added<Unsent>>, mut commands: Commands) {
+    for message in &unsent {
+        commands.entity(message).remove::<Unsent>();
+    }
+}
+
+// after, in Stage::Gate
+fn keep(
+    mut waiting: Query<
+        (&Incoming, &ForAgent, &mut Decision),
+        (IncomingMessages, With<Started>, Without<Outcome>, Without<Settled>),
+    >,
+    busy: Query<(), With<ActiveTurn>>,
+    mut commands: Commands,
+) {
+    for (message, &ForAgent(agent), mut decision) in &mut waiting {
+        if !busy.contains(agent)
+            && decision.decide(Decider::plugin("keep"), Resolution::custom("kept"))
+        {
+            commands.spawn((message.clone(), ForAgent(agent)));
+        }
+    }
+}
+```
+
+A message sent again to an idle agent starts a turn, unless its mode is
+`Inform`. In 0.47.2 a kept message waited for the next one.
+`Unsent::ended` said how the turn ended. Read the turn's `TurnOutcome`
+instead.
+
+A message that an exit caught before its agent accepted it comes back after
+the restart. One the user typed goes back to the input. Any other is a new
+message to Gate, with `Restored` on it, and starts no turn. A Prepare system
+that adds to messages, such as one that attaches files, therefore skips
+`Restored` and not `Started`:
+
+```rust
+// before
+Query<&mut Incoming, (Added<Admitted>, Without<Started>)>
+// after
+Query<&mut Incoming, (Added<Admitted>, Without<Restored>)>
+```
+
+A system in `Last` that edits a waiting message runs `.before(SaveInbox)`,
+the new set `rig_ecs::SaveInbox`, or the saved copy lacks the edit.
+
+#### Delivery modes and background calls
+
+A reply used to wait for all its tool calls. Now a call can outlive its
+reply. `DeliveryMode` has a new variant for messages that should not cause
+that.
+
+| Mode | What it does to a busy agent |
+| --- | --- |
+| `Steer` | goes with the next model call at once; calls that still run go on in the background |
+| `AfterCalls` (new) | goes with the next model call, which waits for the running calls |
+| `Queue` | goes once the turn would end, as before |
+| `Inform` | goes with the next model call and never causes one, as before |
+
+An exhaustive `match` needs the new variant. `mode.joins_turn()` is true for
+`Steer` and `AfterCalls`.
+
+```rust
+// before
+Deliver::new(agent, "The tests passed.", DeliveryMode::Steer)
+// after, to leave the running calls in the turn
+Deliver::new(agent, "The tests passed.", DeliveryMode::AfterCalls)
+```
+
+A call left behind gets `Detached`. The model reads a receipt as its result.
+When the call settles, its real result reaches the agent as a message with
+`BackgroundResult`, in the mode `AfterCalls`. That message starts a turn if
+the agent is idle. What this means for a plugin:
+
+- A `Detached` call usually has no `CallOf` any more. It still has
+  `ForAgent`. Find the agent with `ForAgent` or `Detached::agent()`.
+- A turn can end while its calls still run. To ask whether an agent has work
+  left, use the system parameter `rig_ecs::turn::BackgroundWork` and its
+  `for_agent(agent)`, beside `ActiveTurn`.
+- A call that has not started, such as one a gate holds, can be detached too.
+  Its gate still decides it.
+- A stop that reaches the agents below, such as the user's, also cancels the
+  agent's background calls. `StopTurn::plugin_alone` and `plugin_done` leave
+  them running.
+
+`rig_ecs::nudge::NudgePlugin { after }` sends such a steer when a call has
+run for a while. rig-harness adds it, with `[tools] patience_secs`, 15 by
+default. An app on `rig-ecs` alone has no such timer unless it adds the
+plugin. Put `Foreground` on a call that waits for something a nudge would
+only interrupt.
+
+The user's steer no longer skips calls that had not started. They become
+background calls.
+
+Work that must clean up when it is cancelled can hold rig-core's
+`CleanupGuard`. The kernel then lets it run on for at most
+`rig_ecs::tasks::DRAIN_GRACE`, 5 seconds, as a `Draining` entity. Each
+started call carries its `CallCancel`, whose `token()` an open tool's work
+can watch.
+
+#### A failed turn has a `TurnFailure`
+
+`TurnOutcome::Failed` holds a `TurnFailure` instead of a `String`. It has the
+text, a `FailureClass`, and the provider's code and HTTP status if there were
+any.
+
+```rust
+// before
+commands.entity(turn).insert(TurnOutcome::Failed("over budget".into()));
+if let TurnOutcome::Failed(why) = outcome {
+    show(why);
+}
+
+// after
+commands
+    .entity(turn)
+    .insert(TurnOutcome::Failed(TurnFailure::final_failure("over budget")));
+if let TurnOutcome::Failed(failure) = outcome {
+    show(failure.why());
+}
+```
+
+`TurnFailure::new(class, why)` names another class, and
+`TurnFailure::from_report(why, &report)` takes it from an `ErrorReport`.
+`keeping_prompt()` leaves the user's message in the conversation and shows no
+notice. `FailureClass` is rig-core's and is in the prelude.
+
+#### Settings and typed errors
+
+`SetReasoning` is `SetSetting<ReasoningSetting>`. The field `effort` is
+`setting`. The same event sets the new `CacheSetting`, how long the agent's
+prompt cache is kept.
+
+```rust
+// before
+commands.trigger(SetReasoning { entity, effort, kind });
+// after
+commands.trigger(SetSetting { entity, setting: effort, kind });
+```
+
+An observer of `On<SetReasoning>` observes
+`On<SetSetting<ReasoningSetting>>`. `ChoiceTaken` with `model: None` is also
+sent for a cache setting now.
+
+Three errors that were text have types:
+
+| 0.47.2 | 0.48 |
+| --- | --- |
+| `SpawnRefused::Model(text)` | `SpawnRefused::UnknownModel(not_found)`, `NoToolCalls(model)` or `Effort { model, why }` |
+| `ModelChoice::inherit(..) -> Result<_, String>` | `-> Result<_, SpawnRefused>` |
+| `SavedKeys::add(..) -> Result<(), String>` | `-> Result<(), SavedKeyTaken>` |
+
+All of them implement `Display`, so `why.to_string()` gives the text.
+
+#### Smaller changes in 0.48
+
+- `ReadyToStart`, `ReadyToSettle`, `ToolCalls`, `ModelCalls`,
+  `IncomingMessages` and `PluginEffects` are structs that derive
+  `QueryFilter`. They were type aliases of tuples. Uses in a query do not
+  change.
+- An empty path footprint, `Touches::Reads(Scope::Paths(vec![]))` or
+  `Writes` of the same, conflicts with nothing. Use `Touches::Independent`
+  for a call that must still wait behind an earlier writer of everything.
+- `Touches::conflicts_with(&other)` is private. Use
+  `touches.must_wait([&other])`.
+- `Incoming::text()` is still the first text part.
+  `Incoming::joined_text()` is new and gives all of them.
+- A `Rebuilt` call goes to a `Connection` you put on it, if there is one. A
+  system in `PrepareSystems::Edit` that routes calls to a model adds
+  `Without<Supersedes>`, or it overrides a fallback's choice.
+- `AppPluginExt::ensure_plugin(plugin)` adds a plugin unless the app has one
+  of its type.
+- `prompt::system_prompt` puts together the system prompt a model call is
+  sent.
+- `ForkAgent::checkpoint(agent, lineage, seq)` forks at an exact log record.
+  A fork carries `ForkBase`.
+
+#### Tests that answer an effect themselves
+
+A test that inserted an `Outcome` by hand uses `Outcome::answered`. It exists
+only with the feature `test-utils`.
+
+```toml
+[dev-dependencies]
+rig-ecs = { version = "0.48", features = ["test-utils"] }
+```
+
+```rust
+// before
+world.entity_mut(call).insert(Outcome::from(result));
+// after
+world.entity_mut(call).insert(Outcome::answered(result));
+```
+
+A test of your own gate or tool needs neither: let the kernel apply the
+decision with `app.update()`.
+
+### 7. Plugin host and tools (rig-harness, rig-harness-protocol, rig-tools) in 0.48
+
+This section is for plugin authors and for code that builds an agent on
+rig-harness by hand. rig-harness re-exports rig-ecs and its prelude, so all
+of section 6 applies here too.
+
+#### Slash commands are part of rig-ecs
+
+The module `rig_harness::commands` is `rig_ecs::commands`. The names, the
+signatures and the behaviour are the same. `use rig_harness::prelude::*;`
+still brings in `AppCommandsExt`, `CommandArgs`, `NoArgs`, `Args`,
+`RunCommand`, `SlashCommand` and `CommandSystems`.
+
+```rust
+// before
+use rig_harness::commands::{AppCommandsExt, CommandArgs, run_chosen};
+// after
+use rig_harness::rig_ecs::commands::{AppCommandsExt, CommandArgs, run_chosen};
+```
+
+#### What an agent is doing
+
+`Activity`, `ActivityStatus`, `ActivitySystems` and `ToolActivity` moved from
+`rig_basics::activity` to `rig_harness::activity` and its prelude, with
+`UNNAMED_HOLD` in the module. The harness always keeps them. A plugin that
+reads them no longer needs `rig_basics::activity::ActivityPlugin`, which now
+only draws the status line and the rows of background calls.
+
+```rust
+// before
+use rig_basics::activity::{Activity, ActivityStatus};
+// after
+use rig_harness::prelude::{Activity, ActivityStatus};
+```
+
+A plugin that waits for something while no call runs can show it: spawn
+`(ForAgent(agent), Waited { label, since, heard })` and keep `heard` current.
+The terminal view gives it a row.
+
+#### Questions, settings and stopped sessions
+
+| 0.47.2 | 0.48 |
+| --- | --- |
+| `Answer::outcome() -> Outcome` | `-> Resolution` |
+| `Answer::of(&Outcome)` | `Answer::of(&Resolution)`; a `&Outcome` still passes |
+| `Settings::get::<T>(section) -> Result<T, String>` | `-> Result<T, harness_protocol::config::Error>` |
+| `describe::report(world) -> Result<_, String>` | `-> Result<_, BuildRefused>` |
+| `host::session::rewrite_stopped(..) -> Result<_, String>` | `-> Result<_, rig_memory::SessionError>` |
+
+`rewrite_stopped` says why it refused by kind: `InvalidInput` for the running
+session, `ResourceBusy` for one another rig runs and `NotFound` for one that
+is not there.
+
+`Front` has a new public field, `read_only`, and `Picker` has `open_all`. Both
+are `false` by default. Build a `Front` with its constructors, and end a
+`Picker` literal with `..Default::default()`.
+
+#### New in the harness
+
+- `main_agent_only("my_tool")` is a system for `PrepareSystems::Edit`. It
+  hides a tool from every agent but the main one. The tool must still refuse
+  a call from another.
+- `resend_on(effect, connection)` sends a failed effect again on another
+  model.
+- `rig_harness::roster::RosterPlugin` gives the top-level agents stable
+  numbers, in `Seats`.
+- `host::session::ResumeWithoutMessages` marks a session as worth listing in
+  `/resume` before it has a message.
+- `Secrets::contains_value` and `Secrets::redact_values` look for loaded
+  secrets in text.
+
+The example plugins the plugin guide links to are in `examples/plugins` of
+the repository. The `corpus` directory they were in is gone.
+
+#### rig-harness-protocol
+
+Functions that read a command line or an environment return `UsageError`
+instead of `String`. Match its `kind`, a `UsageKind`, and show it with
+`Display`. This applies to `Invocation::parse`, `Invocation::from_env`,
+`AgentDescription::invocation`, `SessionId::from_env`, and `str::parse` for
+`SessionId` and `StartReason`. `Home::find` returns `io::Result<SessionId>`.
+
+```rust
+// before
+let run = Invocation::parse(&args).map_err(|why: String| MyError::Text(why))?;
+// after
+let run = Invocation::parse(&args).map_err(|why| MyError::Text(why.to_string()))?;
+```
+
+`config::Error::Io` holds the `io::Error`. `config::Error` is therefore no
+longer `Clone`, `PartialEq` or `Eq`.
+
+A session's lock is a `SessionLock` instead of a `File`. The operations that
+need the lock are its methods. The new lock functions never create the
+session's directory.
+
+```rust
+// before
+let Some(_lock) = dir.hold()? else { return Ok(()) };
+dir.set_working_directory(path)?;
+// after
+let Some(lock) = dir.hold_existing()? else { return Ok(()) };
+lock.set_working_directory(path)?;
+```
+
+`Home::claim_new_session()` makes a new session and takes its lock in one
+step. `SessionLock::remove()` deletes the session.
+
+| Removed or changed | Now |
+| --- | --- |
+| `config::renamed(plugin)` | none |
+| `launch::Carry::warned`, `env::WARNED` | none |
+| `STOP_WINDOW` | none; add up `STOP_WAIT`, `RunDir::STOP_GRACE` and `CLOSE_WAIT` |
+| `Launch { .. }` | has the new field `display: Option<Display>` |
+| `Purpose` | has the new variant `Git(&Path)` |
+
+#### rig-tools
+
+`fs::read_prefix` and `fs::Prefix` are removed. `workspace::Contents`, which
+`Workspace::read` returns, gives the text itself and knows whether it was
+cut.
+
+```rust
+// before
+let read = rig_tools::fs::read_prefix(path, cap)?;
+let (text, cut) = (read.text.clone(), read.cut());
+// after
+use rig_tools::workspace::{Local, Workspace};
+let read = Local.read(path, cap as u64)?;
+let (text, cut) = (read.text(), read.cut());
+```
+
+`attach::read_image` returns `io::Result<UserContent>`. A file that is not an
+image it takes is an error of kind `InvalidData`.
+
+`attach::Attached::unattached` is a `Vec<(String, UserContent)>`, a label and
+a note for each file. It was a `Vec<String>`. Add each as an attachment, not
+as text:
+
+```rust
+// before
+message.parts.extend(attached.unattached.into_iter().map(MessagePart::Text));
+// after
+message.parts.extend(attached.unattached.into_iter().map(|(label, content)| {
+    MessagePart::Attachment(Attachment { label, content })
+}));
+```
+
+`attach::attachments` no longer reads a file on another machine. It returns a
+warning for the user and a note for the model instead.
+
+### 8. Plugin crates (rig-basics, rig-tui and the others) in 0.48
+
+This section covers the public Rust API of the plugin crates. Their
+settings and the names in `[plugins]` are covered in the sections for users
+of the agent.
+
+#### Crates that moved
+
+Six small crates are now modules of two others. The items keep their names.
+
+| 0.47.2 | 0.48 | Cargo feature |
+| --- | --- | --- |
+| `rig_traffic::` | `rig_plugins::traffic::` | `traffic` |
+| `rig_watch::` | `rig_plugins::watch::` | `watch` |
+| `rig_inspect::` | `rig_plugins::inspect::` | `inspect` |
+| `rig_fold::` | `rig_plugins::fold::` | `fold` |
+| `rig_acp::` | `rig_mcp_client::acp::` | `acp` |
+| `rig_linear::` | `rig_linear::linear::` | `linear` |
+| `rig_mcp_client::` (the crate root) | `rig_mcp_client::mcp::` | none |
+
+No feature is on by default.
+
+```toml
+# before
+rig-watch = "0.47.2"
+rig-acp = "0.47.2"
+rig-linear = "0.47.2"
+# after
+rig-plugins = { version = "0.48", features = ["watch"] }
+rig-mcp-client = { version = "0.48", features = ["acp"] }
+rig-linear = { version = "0.48", features = ["linear"] }
+```
+
+`rig_mcp_client::approval` stays where it was. Log filters and reflected type
+paths follow the new modules, such as `rig_plugins::watch=debug`.
+
+`rig-steel` is removed with no replacement.
+
+#### New crates in 0.48
+
+| Crate | Plugins | For |
+| --- | --- | --- |
+| `rig-computer-use` | `ComputerPlugin`, `VirtualDesktopPlugin`, `FoxPlugin` | the user's own computer (Linux, macOS), and a virtual desktop for each agent (Linux) |
+| `rig-workspaces` | `WorkspacesPlugin` | terminals kept open by `rig-hold` and shown in Rig; `rig_workspaces::hold` works without the default feature `plugin` |
+| `rig-db-sessions` | `DbSessionsPlugin` | sessions in SQLite or Postgres |
+
+`rig-db-sessions` does nothing until a backend is named with
+`--session-db` or in `[db_sessions]`.
+
+#### rig-basics
+
+- `rig_basics::helpers` is removed: `HelpersPlugin`, `HelperCommand` and
+  `HELPER`. Use `subagents::SubagentsPlugin`.
+- `telemetry::usage::UnknownSpend` is removed with no replacement.
+- `subagents::Lifecycle::Finished` holds a `ReportBody`: `Reply(text)` for an
+  answer, or `StopNote(text)` when a stop left none.
+
+  ```rust
+  // before
+  Lifecycle::Finished(answer) => show(answer),
+  // after
+  Lifecycle::Finished(ReportBody::Reply(text) | ReportBody::StopNote(text)) => show(text),
+  ```
+
+- `subagents::SpawnSubagent` has a new field, `cwd: Option<String>`. End a
+  literal with `..Default::default()`.
+- `reload::Rebuild::Update` holds a `Channel`: `Installed`, `Main` or `Rc`.
+  `Rebuild::Update(Channel::Installed)` is the old `Rebuild::Update`.
+- `external_session::PlanStatus` serializes as snake case. `InProgress` is
+  `"in_progress"`, not `"inProgress"`.
+- New plugins, all off by default: `fast::FastPlugin`,
+  `multiplexer::MultiplexerPlugin` and `orchestrator::OrchestratorPlugin`.
+  The last two need the feature `tui`.
+
+#### Compaction (rig-basics) in 0.48
+
+A compaction is one model call now. A turn the cut splits no longer gets a
+second summary. `compaction::Summarizing` lost the fields for it:
+
+| 0.47.2 | 0.48 |
+| --- | --- |
+| `Summarizing::state` | none |
+| `Summarizing::previous: Option<SummaryState>` | `Option<String>`, the text of the previous summary |
+| `Summarizing::turn_prefix`, `Summarizing::history` | none |
+| `compaction::summary_state` | `compaction::previous_summary` |
+| `compaction::OMITTED` | none |
+
+`Summarizing::plan`, `plan_at`, `replaces`, `messages` and `summary` stay. A
+reviewer in `ReviewSystems::Act` still edits `summary`, or sets it to `None`
+to cancel.
+
+#### rig-tui
+
+`MainInput` and `MainTranscript` were type aliases and are removed. Write the
+parameter out:
+
+```rust
+// before
+fn clear(mut input: MainInput) { /* ... */ }
+fn top(mut transcript: MainTranscript) { /* ... */ }
+// after
+fn clear(mut input: Single<&mut Editor, With<MainEditor>>) { /* ... */ }
+fn top(mut transcript: Single<&mut TranscriptView, With<MainPane>>) { /* ... */ }
+```
+
+`PickerInput::in_input()` is removed. `PickerInput` is for lists drawn over
+the view only. Ask the editor which question it answers:
+
+```rust
+// before
+let answering = picker_input.in_input();
+// after
+let answering = editor.answering().is_some();
+```
+
+`Placement` has two new variants, `Cover` and `Corner { width, height }`. An
+exhaustive `match` needs both.
+
+A plugin that handles keys can order its systems in `TuiKeys` more finely.
+`PrepareInput` runs before the view notes where the keys go, so change the
+focus there. `InputSystems::Filter` changes or drops keys, as before.
+`ForwardInput` runs after the filters, for keys that go somewhere else.
+
+New: `add_key_hint` puts your key in the row over an empty input,
+`dispatch_input` sends keys or a paste through the same path as the
+terminal's, and the feature `window` adds `WindowPlugin`, which shows the
+view in a window of its own.
+
+#### rig-mcp-client
+
+`McpState` is removed. `McpStatus` was a struct and is the state itself.
+
+| 0.47.2 | 0.48 |
+| --- | --- |
+| `status.state == McpState::Connected`, `status.tools`, `status.pid` | `McpStatus::Connected { pid, tools }` |
+| `McpState::Connecting`, `status.pid` | `McpStatus::Connecting { pid }` |
+| `McpState::Retrying`, `status.last_error` | `McpStatus::Retrying(why)` |
+| `McpState::Invalid`, `status.last_error` | `McpStatus::Invalid(why)` |
+| `McpState::Held`, `McpState::Disabled` | `McpStatus::Held`, `McpStatus::Disabled` |
+
+```rust
+// before
+if status.state == McpState::Connected { count += status.tools; }
+// after
+if let McpStatus::Connected { tools, .. } = status { count += *tools; }
+```
+
+#### The watch plugin
+
+The `watch` tool waits for a command's answer. It used to look at facts of
+files. `Watch`, `Watching` and `Kind` are removed. The saved component on the
+agent is `rig_plugins::watch::Waits`, a list of `Wait`s, each with a
+`label()` and a `check()`.
+
+A wait for a file is a command now:
+
+```json
+{ "add": [{ "label": "report",
+            "check": "if test -e /work/report.md; then echo there; else echo missing; fi",
+            "until": ["there"], "while": ["missing"] }] }
+```
+
+The checks run as calls of the agent's own `shell` tool. What guards or
+redacts its commands applies to them.
+
+#### rig-linear and rig-bridge
+
+`LinearSettings` has new fields, so end a literal with
+`..Default::default()`: `prefetch_issue`, `require_outcome`, `started_state`,
+`needs_input_state`, `done_state`, `pull_request_state` and
+`protected_states`. The crate also has a second plugin,
+`rig_linear::devlog::DevlogPlugin`, with the feature `devlog`.
+
+The public items of `rig-bridge`, `BridgePlugin` and `BridgeSettings`, are
+unchanged.
+
+### 9. Upgrading a 0.47 home: settings, plugins and plugin crates
+
+This section is for users of the `rig` coding agent. A `RIG_HOME` (default
+`~/.rig`) that 0.47 wrote starts on 0.48 as it is, unless its `settings.toml`
+names one of the nine plugins that moved or went away. Then rig refuses to
+start until you change the name, and says the new one for a plugin that
+moved. There are no aliases, and rig edits none of your files by itself.
+
+These are the names, in `enable` and in `disable` alike:
+
+| 0.47 name | 0.48 name | Default |
+| --- | --- | --- |
+| `rig_acp::AcpPlugin` | `rig_mcp_client::acp::AcpPlugin` | off |
+| `rig_fold::FoldPlugin` | `rig_plugins::fold::FoldPlugin` | off |
+| `rig_inspect::InspectPlugin` | `rig_plugins::inspect::InspectPlugin` | off |
+| `rig_linear::LinearPlugin` | `rig_linear::linear::LinearPlugin` | off |
+| `rig_mcp_client::McpPlugin` | `rig_mcp_client::mcp::McpPlugin` | off |
+| `rig_traffic::TrafficPlugin` | `rig_plugins::traffic::TrafficPlugin` | on |
+| `rig_watch::WatchPlugin` | `rig_plugins::watch::WatchPlugin` | off |
+| `rig_basics::helpers::HelpersPlugin` | removed; use `rig_basics::subagents::SubagentsPlugin` | |
+| `rig_steel::SteelPlugin` | removed, no replacement | |
+
+The way out is to edit the paths in `settings.toml` by hand, or to run the
+first line for every old name and then the second for each plugin you want on:
+
+```console
+rig plugin disable <0.47 name>
+rig plugin enable <0.48 name>
+```
+
+If you had turned `TrafficPlugin` off, also run
+`rig plugin disable rig_plugins::traffic::TrafficPlugin`. It is on by default,
+so taking out the old name alone turns it back on.
+
+An old crate name in `[plugins] off`, such as `rig-watch`, stops the start in
+the same way ([branches](#branches-in-plugins-off)).
+
+Coming from 0.46, install 0.47.2 first and finish [its
+upgrade](#9-upgrading-a-046-home-settings-plugins-and-scaffolded-plugin-crates).
+0.48 no longer warns about `plugins.toml` and `defaults.json`. It ignores them
+and runs the default plugins.
+
+#### The steps in 0.48
+
+1. On 0.47, print what you have on, and keep it:
+
+   ```console
+   rig plugin list
+   ```
+
+   If `RIG_HOME/kept-locks` exists, an interrupted `rig --safe` left it
+   there. Run `rig build` once on 0.47, which puts the files back. 0.48 does
+   not.
+
+2. Install 0.48:
+
+   ```console
+   rig update
+   ```
+
+   `/update` in the agent does the same, and so does
+   `cargo install rig --force --locked`. When `settings.toml` names a moved
+   plugin, `rig update` installs the new launcher, fails to build the agent
+   and exits 1. That is expected. Go on with step 3.
+
+3. In a shell, take each old name out of `settings.toml`, then turn on the new
+   one. Take out **all** the old names first: `rig plugin enable` is refused
+   while one is left.
+
+   ```console
+   rig plugin disable rig_watch::WatchPlugin
+   rig plugin disable rig_mcp_client::McpPlugin
+   rig plugin enable rig_plugins::watch::WatchPlugin
+   rig plugin enable rig_mcp_client::mcp::McpPlugin
+   ```
+
+   `rig plugin disable <old name>` removes an unknown name from every list of
+   `[plugins]` and changes nothing else. For a plugin you had turned **off**,
+   follow it with `rig plugin disable <new name>`. You can also edit the names
+   in the file by hand.
+
+4. Delete the tables `[helpers]` and `[steel]`. Their plugins are gone. A
+   table left behind only gets a notice at each start.
+
+5. In each plugin crate of your own, raise the rig crates to `0.48.0`
+   ([details](#your-own-plugin-crates)). Then port its code with sections 6, 7
+   and 8.
+
+6. Build and check without starting:
+
+   ```console
+   rig plugin check --build
+   ```
+
+7. Start `rig`. Change scripts, editor settings and log filters that name an
+   old plugin path or crate.
+
+The first build after the upgrade compiles rig's own crates again. On the
+machine of the release test it took about a minute for the default plugins (84
+crates), and `RIG_HOME/target` grew from 3.5 GB to 6.9 GB, because the 0.47
+build is kept. Deleting `target/` while no rig builds frees the space, and the
+next start then builds everything again.
+
+#### Plugins that moved or went away
+
+Small plugins now share a crate, so their type paths changed. Whether each is
+on by default did not: `TrafficPlugin` is still on, the other six are off. The
+[table above](#9-upgrading-a-047-home-settings-plugins-and-plugin-crates) has
+the names.
+
+Every other plugin of 0.47 keeps its name, `rig_mcp_client::approval::McpApprovalPlugin`,
+`rig_bridge::BridgePlugin` and all the others of `rig_basics` and `rig_tui`
+included.
+
+```toml
+# before (0.47)
+[plugins]
+enable = [
+    "rig_basics::subagents::SubagentsPlugin",
+    "rig_mcp_client::McpPlugin",
+    "rig_mcp_client::approval::McpApprovalPlugin",
+    "rig_acp::AcpPlugin",
+    "rig_watch::WatchPlugin",
+]
+disable = ["rig_traffic::TrafficPlugin"]
+
+# after (0.48)
+[plugins]
+enable = [
+    "rig_basics::subagents::SubagentsPlugin",
+    "rig_mcp_client::mcp::McpPlugin",
+    "rig_mcp_client::approval::McpApprovalPlugin",
+    "rig_mcp_client::acp::AcpPlugin",
+    "rig_plugins::watch::WatchPlugin",
+]
+disable = ["rig_plugins::traffic::TrafficPlugin"]
+```
+
+What rig does with an old name in `enable`: every start, on a terminal, with
+`-p`, `--json` or `rig acp`, runs no agent, prints one line on stderr and exits
+1. So do `rig build` and `rig plugin list`. It names one plugin at a time.
+
+```text
+error: /home/you/.rig/settings.toml [plugins]: `rig_watch::WatchPlugin` in `enable` is now `rig_plugins::watch::WatchPlugin`: rename it there, or `rig plugin disable rig_watch::WatchPlugin` takes it out
+```
+
+Rename it, and nothing else. `rig plugin add` with the old crate from crates.io
+would bring rig 0.47's crates into the agent, and that build fails. An old name
+in `disable` is refused in the same way.
+
+Until the file is fixed, `rig --safe` starts rig's default plugins and ignores
+`[plugins]`. An agent of 0.47 that is still open keeps running.
+
+##### Branches in `[plugins] off`
+
+`off` takes crates and areas, so an old crate name there is refused as well:
+
+```text
+error: /home/you/.rig/settings.toml [plugins]: unknown branch `rig-watch` in `off`, which holds no plugin: `rig plugin disable rig-watch` takes it out
+```
+
+| 0.47 branch | 0.48 branch |
+| --- | --- |
+| `rig-traffic`, `rig-watch`, `rig-inspect`, `rig-fold` | `rig-plugins/traffic`, `rig-plugins/watch`, `rig-plugins/inspect`, `rig-plugins/fold` |
+| `rig-acp` | `rig-mcp-client/acp` |
+| `rig-steel`, `rig-basics/helpers` | delete the entry |
+| `rig-mcp-client` | still accepted, but it now turns off ACP too: write `rig-mcp-client/mcp` and `rig-mcp-client/approval` to keep `rig acp` |
+| `rig-linear` | still accepted, and it now turns off the new devlog plugin too |
+
+`rig-plugins` alone turns off traffic, watch, inspect and fold together.
+
+#### Settings tables
+
+No key of a 0.47 table was renamed or removed, except with the two plugins
+that are gone. A table keeps its name when its plugin moved: `[mcp]`, `[fold]`,
+`[traffic]`, `[linear]` and `[bridge]` are read as before.
+
+| Table | In 0.48 |
+| --- | --- |
+| `[helpers]`, `[steel]` | read by nothing. Each start says `no enabled plugin reads [helpers].` |
+| `[model]` | takes `cache`: `default`, `off`, `short`, `long` or a duration such as `1h` ([the prompt cache](#the-prompt-cache)) |
+| `[tools]` | takes `patience_secs`, 15 by default ([background calls](#a-long-tool-call-goes-on-in-the-background)) |
+| `[linear]` | takes `prefetch_issue`, `require_outcome`, `started_state`, `needs_input_state`, `done_state`, `pull_request_state` and `protected_states` |
+| `[status] hide` | also takes `cache_retention` |
+
+The new tables `[multiplexer]`, `[orchestrator]`, `[subagent_fallback]`,
+`[devlog]` and `[db_sessions]` belong to new or optional features and need no
+migration.
+
+#### Your own plugin crates
+
+A crate that `rig plugin new` made on 0.47 names rig-harness at a 0.47 version.
+The agent is now built from the 0.48.0 crates. The Bevy lines stay.
+
+```toml
+# before: RIG_HOME/plugins/<name>/Cargo.toml
+rig-harness = "0.47.2"
+bevy_ecs = { version = "0.20", default-features = false }
+bevy_reflect = { version = "0.20", default-features = false }
+
+# after
+rig-harness = "0.48.0"
+bevy_ecs = { version = "0.20", default-features = false }
+bevy_reflect = { version = "0.20", default-features = false }
+```
+
+Raise every other rig crate it names too. A crate that depended on a plugin
+crate that is gone takes the new one with its feature:
+
+```toml
+# before
+rig-watch = "0.47.2"
+# after
+rig-plugins = { version = "0.48.0", features = ["watch"] }
+```
+
+`rig-acp` is the feature `acp` of `rig-mcp-client`. `rig-linear` now needs the
+feature `linear`. No feature of `rig-plugins`, `rig-linear` or
+`rig-mcp-client` is on by default.
+
+A version you forget gives this build error, with the name of the first
+doubled crate:
+
+```text
+the agent project has two copies of `<crate>`: <first> and <second>. A plugin must use the agent's rig crates: depend on `<crate> = "0.48.0"` (a version, not a path or git source); …
+```
+
+After a build error like this one, a start on a terminal runs the **previous
+build**, which right after the upgrade is your 0.47 agent, and tells you so. A
+`rig -p` run exits 1 instead. Run `rig plugin check --build` to see the error
+without starting.
+
+The scaffold's `src/lib.rs` is unchanged but for a comment. A `[[plugins.extra]]`
+table that you wrote needs no change, unless its `crate` has the name of a rig
+plugin crate that is on, such as `rig-plugins`. rig then asks you to rename the
+crate.
+
+#### Sessions, files and going back in 0.48
+
+- Sessions are still in the format `rig-session/4`. In the release test 0.48
+  resumed a session of 0.47.2, 0.47.2 then resumed the same session with 0.48's
+  turns in it, and both ran on one home at the same time. Plugins turned off
+  stayed off both ways, and lines written by hand in `settings.toml` stayed.
+- Two saved values are not carried over, because their types moved. A session
+  with a watch armed resumes without it, and one shown on a Linear issue does
+  not attach to its Linear session again. No notice says so. Arm the watch
+  again, and pass `--linear-session` once.
+- `rig --safe` builds in `RIG_HOME/safe-project`, apart from
+  `RIG_HOME/project`.
+- With `rig update main`, a launcher from crates.io keeps a checkout in
+  `RIG_HOME/source` and is updated from there afterwards.
+  `cargo install rig --force --locked` goes back to the releases.
+
+To go back to 0.47:
+
+1. Let waiting messages and background calls finish. 0.47 does not know the
+   way 0.48 saves a waiting background result.
+2. Put the old plugin names back into `settings.toml`. 0.47 refuses the new
+   ones. It also refuses, with exit 2, the keys it does not know: delete
+   `[model] cache`, which `/cache` writes, `[tools] patience_secs` and the new
+   `[linear]` keys. New tables only get a notice.
+3. Put your own plugin crates back to `0.47.2`.
+4. Install it:
+
+   ```console
+   cargo install rig --version 0.47.2 --force --locked
+   ```
+
+### 10. Commands, keys and behaviour of the coding agent
+
+Nothing here is a Rust API. It is what someone who types into `rig` sees
+change. The plugins that are on by default are the same as in 0.47, so
+everything called a plugin below is off until you turn it on.
+
+#### Commands that changed
+
+| 0.47 | 0.48 |
+| --- | --- |
+| `/fork` (Forks): a new agent in this session, shown at once | makes a separate session and prints `rig --resume <id>`. You stay where you are |
+| `/fork m4`, `/fork at` | the same choice of message, for the separate session |
+| no command to walk branches | `/tree`: pick a branch to switch to, or a message to branch at |
+| `/agents`: every agent | active agents only. `/agents --all` lists the rest, `/agents <id>` shows one |
+| `/update` | the same, and `/update main`, `/update rc`, `/update now` |
+| `/reload` waits for turns | also waits for background calls. `/reload now` waits for nothing |
+| the `helper` tool (Helpers) | removed; the `task` tool of Subagents |
+| the `run_steel` tool (Steel) | removed |
+| the `watch` tool waits on a file (Watch) | waits on the output of a command |
+
+New with the default plugins:
+
+| New | What it does |
+| --- | --- |
+| `/cache` | pick how long the provider keeps the prompt cache |
+| `rig replay <session> [--at N] [--json]` | print a saved session's agents as they stood, changing nothing |
+| `rig update main`, `rig update rc` | install the repository's `main`, or the newest release with candidates |
+| `rig --terminal` | keep the view in the terminal, whatever is built |
+
+##### `/fork`, `/tree` and rewind
+
+To do what `/fork` did in 0.47, use `/tree`. Pick a reply to start a branch
+there, or one of your prompts to start just before it with its text in the
+input. Alt+Up and Enter on an earlier message still rewinds as before.
+
+```text
+# before: a branch of this conversation, in this session
+/fork m4
+# after
+/tree            pick the message
+# a copy in a session of its own
+/fork m4
+rig --resume <id it printed>
+```
+
+`/fork` is refused while a turn runs or a background call is out. The new
+session gets the shown agent's history, images and model settings, not the
+other agents. `/tree label m4 Before the refactor` names a message, and
+`/tree labeled` lists the named ones.
+
+##### `watch`
+
+The model reads the new form from the tool's description. Change instructions,
+skills and `AGENTS.md` files that spell out the old one.
+
+```json
+{ "add": [{ "label": "report", "kind": "exists", "path": "/work/report.md" }] }
+```
+
+```json
+{ "add": [{ "label": "report",
+            "check": "if test -e /work/report.md; then echo there; else echo missing; fi",
+            "until": ["there"], "while": ["missing"] }] }
+```
+
+The first is the 0.47 form and the second the 0.48 form. The first line that
+`check` prints decides: a line in `until` ends the wait and wakes the agent.
+`end` with labels replaces `done: true`. The wake every few minutes while
+nothing happens is gone, as is the limit of 60 wakes. Each check is a call of
+the agent's `shell` tool, so what guards that tool guards the check.
+
+#### A long tool call goes on in the background
+
+In 0.47 a reply waited until all its tool calls ended. In 0.48 a call that has
+run for 15 seconds is left behind: the model gets a receipt for it, goes on
+with other work or ends its turn, and gets the result later as a message. That
+message starts a turn when the agent is idle.
+
+- A message you send while tools run no longer skips the calls that had not
+  started. All of them go on in the background, and the model reads your
+  message at once.
+- Esc stops the turn and the agent's background calls.
+- Each call left behind has a row above the input with how long it has run and
+  its last output.
+- `/reload` and `/update` wait for these calls. `now` cuts them off, and each
+  agent is told.
+- Quitting cancels them. Switching to another session is refused while one is
+  out.
+
+`[tools]` in `settings.toml` sets the wait in seconds. A large value brings
+back the 0.47 behaviour, but for messages you send yourself:
+
+```toml
+[tools]
+patience_secs = 86400
+```
+
+#### The prompt cache
+
+In 0.47 every agent asked for the provider's short cache. In 0.48 the agents
+you talk to ask for the long one where short is brief: `1h` on Anthropic,
+Bedrock, Vertex AI, OpenRouter, OpenCode and OpenCode Go, and `24h` on OpenAI
+and ChatGPT models before GPT-5.6. GPT-5.6 and later stay on the short one,
+which lasts 30 minutes. Subagents stay on the short one.
+
+A pause of more than five minutes no longer loses the cache on Anthropic. If
+your provider charges more to write the long cache, compare your costs with
+`/usage`. To go back:
+
+```toml
+[model]
+cache = "short"   # or default, off, long, 5m, 1h
+```
+
+`/cache short` does it for the agent on screen and saves it once the model has
+answered. The status line shows the setting after the reasoning setting.
+
+#### Subagents
+
+- `task` takes `cwd`, an existing absolute directory. The subagent's file
+  tools stay inside it.
+- Each subagent reports when it is done. In 0.47 the reports of one reply's
+  `task` calls came together.
+- `wait` also ends when you or another agent writes to the waiting agent, not
+  only when the agent it names does.
+- `[subagent_fallback]` can name other models for when a bridge model's quota
+  is spent. It is empty by default.
+- A short agent id that fits several agents is refused. Use the full id.
+
+A task that `helper` ran in a child process is now a subagent in this one. It
+shares the session, its spend counts as an agent's own, and there is no
+`timeout` or `at_once`:
+
+```console
+# before
+rig plugin enable rig_basics::helpers::HelpersPlugin
+# after
+rig plugin enable rig_basics::subagents::SubagentsPlugin
+```
+
+#### Permissions
+
+rig still asks nothing by default, and `ApprovalPlugin`, `PreviewPlugin` and
+`McpApprovalPlugin` work as they did. The new plugins ask nothing either, which
+matters more for what they can reach:
+
+- `rig_computer_use::ComputerPlugin` acts on your screen as you, signed in as
+  you. It does not ask before it sends, buys or deletes.
+- Agent 33 can run every slash command, `/quit` included, and close idle
+  agents.
+
+A message can no longer be held for approval, only a tool call or another
+effect. A plugin of yours that did this has to change.
+
+#### Attachments from another machine
+
+A path on a host of `[remote.hosts]` is no longer attached. rig warns you and
+tells the model to read it with `read`:
+
+```text
+look at @bench:~/notes.md
+# 0.47: the file's text went with the message
+# 0.48: the model reads bench:~/notes.md itself
+```
+
+Files on the machine rig runs on are attached as before.
+
+#### Keys and the mouse
+
+- With no command of that name, `/` and a word lists the commands whose help
+  has the word. Tab takes one. Enter still sends what you typed. While such a
+  list is open, Tab does not queue and Esc closes the list first.
+- Two clicks select a word, path or URL, three a line, four a block. A single
+  click selects nothing.
+
+#### Optional plugins you can turn on
+
+None of these runs until you turn it on.
+
+| Plugin | What you get |
+| --- | --- |
+| `rig_tui::WindowPlugin` (Linux, macOS) | the same view in a window. A bare `rig` on a graphical desktop then opens the window; `rig --terminal` stays in the terminal, `rig --window` needs no terminal |
+| `rig_basics::multiplexer::MultiplexerPlugin` | several agents side by side: a bar with their numbers, Ctrl+B for the list of commands, `/agent` |
+| `rig_basics::orchestrator::OrchestratorPlugin` | agent 33, which sees and directs the others. A new session opens on it. `[orchestrator] model` sets its model. Adds the agent bar |
+| `rig_computer_use::VirtualDesktopPlugin` (Linux) | the `virtual_desktop` tool: a desktop per agent, and `/virtual-desktop` to show or hide it |
+| `rig_computer_use::ComputerPlugin` (Linux, macOS) | the `computer` tool: your own screen, mouse and keyboard, for one agent at a time, until you touch them |
+| `rig_computer_use::FoxPlugin` (Linux, macOS) | a fox on the desktop through which you write agent 33 one line from any program. Adds agent 33 |
+| `rig_basics::fast::FastPlugin` | `/fast on` and `/fast off`: faster answers at a higher price |
+| `rig_db_sessions::DbSessionsPlugin` | sessions in SQLite or Postgres, with `--session-db` or `[db_sessions]` |
+| `rig_linear::devlog::DevlogPlugin` | a devlog kept under a Git ref |
+
+With the window plugin on, `rig` on a desktop terminal changes what it opens.
+A script or alias that needs the terminal says so:
+
+```console
+rig --terminal
+```
+
+Two more are not part of the built-in list and are added as extra crates.
+`rig_workspaces::WorkspacesPlugin` shows terminals that `rig-hold` keeps
+running:
+
+```console
+cargo install rig-workspaces --no-default-features --version '=0.48.0'
+rig plugin add rig_workspaces::WorkspacesPlugin --crate rig-workspaces --version '=0.48.0'
+```
+
+`rig_voice::VoicePlugin`, live voice with agent 33, is a prototype and not on
+crates.io. It builds from a copy of `plugins/rig-voice` of the rig repository,
+as its README says, and its talk key needs the fox.
+
+#### Linear
+
+- With `[linear] prefetch_issue`, on by default, the issue's text goes into
+  the system prompt before the first turn. `false`, or `RIG_LINEAR_PREFETCH=0`,
+  keeps it out.
+- Tool calls and reasoning stay in the Linear session, where they were passing
+  notes.
+- rig waits up to 30 seconds for Linear as it exits. It was 10.
+
+### 11. Headless runs and drivers: `rig -p`, `rig --json` and `rig acp`
+
+`rig help-agents` prints the whole protocol as this version speaks it.
+
+#### `rig --json` and `rig -p --json`: still protocol version 3
+
+Every line still carries `"v":3`, and the four requests (`send`, `stop`,
+`answer`, `state`) and the events have the same names and fields. A driver
+written for 0.47 needs changes only where it relied on one of these:
+
+1. **A `tool_result` can come after its turn's `turn_end`.** A call that runs
+   for more than 15 seconds goes on in the background, and its result starts
+   another turn. Keep open calls by `agent` and `id` until their
+   `tool_result`, not until `turn_end`.
+
+   ```json
+   {"v":3,"type":"tool_call","ms":0,"agent":"…","id":"m2/0","name":"shell","args":{}}
+   {"v":3,"type":"turn_end","ms":0,"agent":"…","outcome":"answered","answer":"The build runs.","error":null,"usage":{}}
+   {"v":3,"type":"tool_result","ms":0,"agent":"…","id":"m2/0","name":"shell","ok":true,"refused":false,"cancelled":false,"output":"…"}
+   {"v":3,"type":"turn_start","ms":0,"agent":"…"}
+   ```
+
+2. **Take the answer of `rig -p --json` from `exit`.** One task can now have
+   several turns, for the same reason. The first `turn_end` may not hold the
+   final answer.
+
+3. **`state` says `working` for longer.** An agent counts as working while a
+   background call of it is out, also between turns.
+
+4. **Accept `failure_class` on `turn_end`.** It is there only when a turn
+   failed for a known reason: `final`, `context_overflow`, `rate_limited`,
+   `overloaded`, `transport`, `timeout`, `auth`, `refusal`, `model_unavailable`
+   or `cancelled`. More can be added.
+
+   ```json
+   {"v":3,"type":"turn_end","ms":0,"agent":"…","outcome":"failed","answer":null,"error":"…","usage":{},"failure_class":"rate_limited"}
+   ```
+
+5. **The `usage` purpose `helper` is gone** with the Helpers plugin. A
+   subagent's calls are lines of that subagent, with the purpose `turn`.
+
+6. **A run that cannot start fails, also with stdin closed.** `rig --json`
+   with an unknown `--tools` name exits 2, and with no model to reach exits 1,
+   each with its `exit` line. 0.47 wrote only `ready` and exited 0 when stdin
+   had already closed.
+
+To keep every call of a reply inside its turn, as 0.47 did, set
+`[tools] patience_secs` to a large value in the home the driver uses. A `send`
+to a turn that runs tools still moves them to the background.
+
+#### `rig -p`
+
+The answer on stdout and the exit codes are as in 0.47. What can stop a script
+that worked:
+
+| Case | 0.47 | 0.48 |
+| --- | --- | --- |
+| `settings.toml` names a moved plugin | starts | exit 1, before any model call |
+| `rig -p "/fork"`, with Forks on | forks inside the session | makes another session and prints its id |
+| A plugin's own option named `--terminal` | the plugin's | rig's |
+| `rig replay …`, `rig update main` | unknown | commands of rig |
+
+With the window plugin on, `--window` with `-p`, `--json` or a command is
+refused with exit 2.
+
+#### `rig acp` in 0.48
+
+- Turn it on under its new name. Until then the editor's agent exits at once:
+
+  ```console
+  rig plugin disable rig_acp::AcpPlugin
+  rig plugin enable rig_mcp_client::acp::AcpPlugin
+  ```
+
+  The editor's own settings do not change: the command is still `rig` with the
+  argument `acp`.
+- The protocol is still ACP v1, and `rig_mcp_client::approval::McpApprovalPlugin`
+  and `[mcp]` are unchanged. An editor's MCP servers need only the ACP plugin.
+  Your `mcp.json` servers join when `rig_mcp_client::mcp::McpPlugin` is on.
+- The editor is not offered `/tree`, as it is not offered `/fork`. Typed, it
+  works when Forks is on.
 
 ---
 
@@ -10371,6 +13662,219 @@ Renamed or relocated items, for searching.
 
 | Old | New | Version |
 | --- | --- | --- |
+| `AgentBuilder::default_max_turns(n)` | `AgentBuilder::max_turns(n)` | 0.48 | 0.48 |
+| `agent::AgentRunner`, `AgentRunner<O>` | `agent::AgentBuilder<Running>`, `AgentBuilder<Running<O>>` | 0.48 | 0.48 |
+| `agent::TypedRun<T>` | `AgentBuilder<Running<TypedOutput<T>>>` | 0.48 | 0.48 |
+| `agent::StreamingResult` | `WasmBoxedStream<'static, Result<MultiTurnStreamItem, PromptError>>` | 0.48 | 0.48 |
+| `AgentBuilder::{dynamic_tool, dynamic_tools}` | `AgentBuilder::{tool, tools}` | 0.48 | 0.48 |
+| `ToolServer::{dynamic_tool, dynamic_tools, registered_tool}` | `ToolServer::{tool, tools}` | 0.48 | 0.48 |
+| `ToolSet::{add_dynamic_tool, add_registered_tool}`, the same on `ToolServerHandle` | `add_tool` | 0.48 | 0.48 |
+| `ToolSet::from_tools(v)` | `ToolSet::from_iter(v)` | 0.48 | 0.48 |
+| `ToolSet::always_exposed_names()` | `ToolSet::catalog()`, then `ToolCatalog::names()` | 0.48 | 0.48 |
+| `ToolCatalog::take_definitions()` | `ToolCatalog::definitions()` | 0.48 | 0.48 |
+| `ToolServerHandle::retrieval_keys()` | `ToolServerHandle::retrieval_effects(prompt)` | 0.48 | 0.48 |
+| `rig_agent::tool::registry::RegisteredTool` | `rig_core::tool::RegisteredTool` | 0.48 | 0.48 |
+| `RegisteredTool::{from_tool, from_dynamic}` | `RegisteredTool::from` | 0.48 | 0.48 |
+| `extractor::ExtractorBuilder<T>` | `AgentBuilder::extractor::<T>()` | 0.48 | 0.48 |
+| `agent::{RunStartAction, ModelSelectionAction, CompletionCallAction, ModelTurnAction, ObservationAction}` | `agent::HookAction<T>` | 0.48 | 0.48 |
+| `DispatchAction::{proceed, patch}`, `OutcomeAction::{proceed, replace}` | the variants `Proceed`, `Patch`, `Replace` | 0.48 | 0.48 |
+| `DispatchAction::Deny(ErrorReport)` | `DispatchAction::Deny(DispatchDenial)` | 0.48 | 0.48 |
+| `InvalidToolCallAction::fail()` | `InvalidToolCallAction::Fail` | 0.48 | 0.48 |
+| `StepEventKind::{CompletionDispatch, ToolDispatch, EmbedDispatch, RerankDispatch, RetrieveDispatch, CustomDispatch}`, `for_family` | `StepEventKind::Dispatch(EffectFamily)` | 0.48 | 0.48 |
+| `InvalidToolCallContext::is_streaming` | `HookContext::is_streaming()` | 0.48 | 0.48 |
+| `PromptResponse::{usage, messages, content, completion_calls}()` | the fields of the same names | 0.48 | 0.48 |
+| `TypedPromptResponse::completion_calls()` | the field `completion_calls` | 0.48 | 0.48 |
+| `test_utils::without_temperature(builder)` | `builder.without_temperature()` | 0.48 | 0.48 |
+| `run::StreamedTurnAssembler` | `run::StreamGate` | 0.48 | 0.48 |
+| `run::{StreamedTurn, PartialStreamedTurn, StreamedInvalidToolCall, StreamedResolution, StreamedTurnEvent}` | `ModelTurn::from_response`, `AgentRun::model_response` | 0.48 | 0.48 |
+| `AgentRun::accepted_turn_choice()` | `AgentRun::accepted_content()` | 0.48 | 0.48 |
+| `handlers::{ModelHandle, ToolHandle, IndexHandle}` | `handlers::Handle<CompletionRequest>`, `Handle<ToolCallRequest>`, `Handle<RetrieveQuery>` | 0.48 | 0.48 |
+| `Handlers::custom::<E>(&key)` | `Handlers::handle::<E>(&key)` | 0.48 | 0.48 |
+| `embeddings::EmbeddingsBuilder` | `embeddings::EmbeddingBatch` | 0.48 | 0.48 |
+| `VectorSearchRequest::builder()`, `VectorSearchRequestBuilder` | `VectorSearchRequest::new(query, samples)`, `VectorSearchRequest::template()` | 0.48 | 0.48 |
+| `InMemoryVectorStoreBuilder`, `InMemoryVectorStore::builder()` | `InMemoryVectorStore::{default, from_documents, from_documents_with_ids, index_strategy}` | 0.48 | 0.48 |
+| `InMemoryVectorIndex::new(model, store)` | `store.index(model)` | 0.48 | 0.48 |
+| `InMemoryVectorIndex::{iter, len, is_empty}` | the same on `index.store` | 0.48 | 0.48 |
+| `CompletionRequest::model` | a model made with the other id | 0.48 | 0.48 |
+| `CompletionRequest::provider_option(options)` | `CompletionRequest::{opt, push_opt, insert_opt}` | 0.48 | 0.48 |
+| `CompletionRequest::output_schema: Option<Schema>` | `Option<OutputSchema>` | 0.48 | 0.48 |
+| `CompletionResponse::{extras, extras_lossy}` | `CompletionResponse::extra(key)` | 0.48 | 0.48 |
+| `completion::{ExtensionOptions, ReplyExtras}` | `completion::{Schema, OptionKey, MapOptionKey, ExtraKey}` | 0.48 | 0.48 |
+| `providers::*::extension::*Options` | the constants in the same `extension` module | 0.48 | 0.48 |
+| `providers::*::extension::*Extras` | the constants in `extension::reply` | 0.48 | 0.48 |
+| `GenerationOptions::fields`, `options::{OptionFields, OptionMap}` | `options::SetOption` | 0.48 | 0.48 |
+| `ReplayTarget::map_options` | `ReplayTarget::map_option` | 0.48 | 0.48 |
+| `Mapping::{Nothing, of, of_stop}` | `Mapping::Send` for a set option | 0.48 | 0.48 |
+| `ProviderError::Response(String)` | `ProviderError::Response(ResponseError)`, `ResponseFault::because` | 0.48 | 0.48 |
+| `ProviderError::Provider(String)` | `ProviderError::provider(error)` | 0.48 | 0.48 |
+| `error::{BoxError, SharedError}`, `http_client::BoxError` | the boxed or shared `dyn Error` itself | 0.48 | 0.48 |
+| `loaders::file::FileLoaderError`, `loaders::pdf::PdfLoaderError`, `loaders::epub::EpubLoaderError` | `loaders::LoaderError` | 0.48 | 0.48 |
+| `XmlProcessingError` | `quick_xml::Error` | 0.48 | 0.48 |
+| `operation::ModelPage` | `model::ModelList` | 0.48 | 0.48 |
+| `rig_core::id::generate` | removed | 0.48 | 0.48 |
+| `streaming::CompletionStream` | `Streamed<operation::Completion>` | 0.48 | 0.48 |
+| `streaming::StreamEvents` | `WasmBoxedStream<'static, Result<Relayed, ErrorReport>>` | 0.48 | 0.48 |
+| `serve::HandlerFuture<'a>` | `WasmBoxedFuture<'a, Reply>` | 0.48 | 0.48 |
+| `serve::{Layer, StreamTap}` | `ErasedHandler`; none | 0.48 | 0.48 |
+| `serve::adapters::ToolCallback` | the `Fn` bound itself | 0.48 | 0.48 |
+| `tool::LivenessFn` | `tool::ToolLiveness` | 0.48 | 0.48 |
+| `ThinkError` | `std::convert::Infallible` | 0.48 | 0.48 |
+| `Touches::conflicts_with(&b)` | `Touches::must_wait([&b])` | 0.48 | 0.48 |
+| `effect::family::{Completion, Tool, Embed, Rerank, Retrieve, Custom, Dynamic}` | the request types; none for `Dynamic` | 0.48 | 0.48 |
+| `effect::{KeyParts, EffectRow, RowGap}` | `HandlerKey`'s readers, `BTreeMap<HandlerKey, EffectFamily>`, `RowDiff` | 0.48 | 0.48 |
+| `ImageGenerationRequestBuilder`, `AudioGenerationRequestBuilder`, `TranscriptionRequestBuilder` | `ImageGenerationRequest`, `AudioGenerationRequest`, `TranscriptionRequest` | 0.48 | 0.48 |
+| `gemini::image_generation::ImageOptions` | `gemini::image_generation::ImageConfig` | 0.48 | 0.48 |
+| `gemini::{Models, VerifyKey, Transcriptions, Speech, Images}::new` | struct literals | 0.48 | 0.48 |
+| `OpenAiWire::{with_tool, with_tools, with_system_instructions_placement, with_system_instructions_as_messages}` | `OpenAiWire::on_responses(..)` | 0.48 | 0.48 |
+| `ResponsesToolDefinition::strict_function` | `ResponsesToolDefinition::function(..).with_strict()` | 0.48 | 0.48 |
+| `Responses::strict_tools` | `Responses::tool_strictness` | 0.48 | 0.48 |
+| `ResponsesWebSocketSession::from_connection` | `ResponsesWebSocketSession::from_opened` | 0.48 | 0.48 |
+| `ResponsesWebSocketSessionBuilder::{without_connect_timeout, without_event_timeout}` | `connect_timeout(None)`, `event_timeout(None)` | 0.48 | 0.48 |
+| `rig::rig_tungstenite`, crate `rig-tungstenite` | `rig::tungstenite`, `rig_http::tungstenite` | 0.48 | 0.48 |
+| `AuthError::Message(text)` | `AuthError::SignIn { fault, detail }` | 0.48 | 0.48 |
+| `auth::loopback::LoopbackError` | `AuthError` | 0.48 | 0.48 |
+| `catalog::CatalogError` | `serde_json::Error` | 0.48 | 0.48 |
+| `HttpClientExt::{send_multipart, send_streaming}` | `HttpClientExt::send(Request<RequestBody>)` | 0.48 | 0.48 |
+| `http_client::{LazyBody, BoxedStream, StreamingResponse}` | `http_client::ResponseBody` | 0.48 | 0.48 |
+| `http_client::Result<T>` | `Result<T, http_client::Error>` | 0.48 | 0.48 |
+| `http_client::text(response)` | `reject_non_success(response)`, then `read_all()` on the body | 0.48 | 0.48 |
+| `rig_reqwest::non_success_body_error` | `http_client::into_status_error` | 0.48 | 0.48 |
+| `ws_client::{WebSocketConnection, BoxedWebSocketConnection}` | `ws_client::WebSocket` | 0.48 | 0.48 |
+| `framing::RecordedSseEvent` | `(SseEvent, usize)` | 0.48 | 0.48 |
+| `test_utils::{HttpErrorStreamingClient, NonSuccessStreamingClient}` | `test_utils::MockHttpResponse` | 0.48 | 0.48 |
+| `test_utils::MockCompletionModel` | `Model<MockScript, MockRuntime>` | 0.48 | 0.48 |
+| `Wire::{Event, Decoder, Reassembler, reassembler}` | `Wire::decoder() -> Reader<Op, Frame>` | 0.48 | 0.48 |
+| `wire::document::{Unreassembled, Serves}` | `Reader::free`; none | 0.48 | 0.48 |
+| `wire::{Request<W>, Response<W>}` | `<W::Op as Operation>::{Request, Response}` | 0.48 | 0.48 |
+| `openai::wire::{OpenAiDecoder, OpenAiEvent, OpenAiReassembler, ImagesDecoder, ImagesEvent}` | `Wire::decoder` on the wire | 0.48 | 0.48 |
+| `driver::warn_unmodeled` | `tracing::warn!` | 0.48 | 0.48 |
+| `rig_memory::HeuristicTokenCounter` | `rig_memory::{message_estimate, tool_estimate}` | 0.48 | 0.48 |
+| `rig_memory::{prepare_compaction, prepare_compaction_at}` | `rig_memory::{plan_compaction, plan_compaction_at}` | 0.48 | 0.48 |
+| `rig_memory::CompactionPreparation` | `rig_memory::CompactionCut` | 0.48 | 0.48 |
+| `rig_memory::{SummaryState, summary_state}` | `String`, `rig_memory::previous_summary` | 0.48 | 0.48 |
+| `rig_memory::{summary_text, SummaryFailure}` | `rig_memory::extract_summary`, `ResponseError` | 0.48 | 0.48 |
+| `rig_memory::serialize_conversation` | `rig_memory::serialize_for_budget` | 0.48 | 0.48 |
+| `rig_memory::estimate_message_tokens` | `rig_memory::message_estimate` | 0.48 | 0.48 |
+| `rig_helixdb::*` | `rig_vector_stores::helixdb::*` | 0.48 |
+| `rig_helixdb::HelixDBFilter` | `vector_store::request::Filter<serde_json::Value>` | 0.48 |
+| `HelixError::RemoteError { details }` | `HelixError::RemoteError { status, details }` | 0.48 |
+| `rig_milvus::*` | `rig_vector_stores::milvus::*` | 0.48 |
+| `rig_mongodb::*` | `rig_vector_stores::mongodb::*` | 0.48 |
+| `rig_neo4j::*` | `rig_vector_stores::neo4j::*` | 0.48 |
+| `rig_qdrant::*` | `rig_vector_stores::qdrant::*` | 0.48 |
+| `rig_s3vectors::*` | `rig_vector_stores::s3vectors::*` | 0.48 |
+| `rig_scylladb::*` | `rig_vector_stores::scylladb::*` | 0.48 |
+| `rig_vectorize::*` | `rig_vector_stores::vectorize::*` | 0.48 |
+| `rig_tungstenite::TungsteniteClient` | `rig_http::tungstenite::TungsteniteClient` | 0.48 |
+| `rig::rig_tungstenite` | `rig::tungstenite` | 0.48 |
+| `rig_fold::*` | `rig_plugins::fold::*` | 0.48 |
+| `rig_inspect::*` | `rig_plugins::inspect::*` | 0.48 |
+| `rig_traffic::*` | `rig_plugins::traffic::*` | 0.48 |
+| `rig_watch::WatchPlugin` | `rig_plugins::watch::WatchPlugin` | 0.48 |
+| `rig_watch::{Watching, Watch, Kind}` | `rig_plugins::watch::{Waits, Wait}`, which wait on commands | 0.48 |
+| `rig_acp::{AcpPlugin, LINE_LIMIT}` | `rig_mcp_client::acp::{AcpPlugin, LINE_LIMIT}` (feature `acp`) | 0.48 |
+| `rig_steel::{SteelPlugin, Harness, RUN_STEEL}` | removed | 0.48 |
+| `rig_linear::*` | `rig_linear::linear::*` (feature `linear`) | 0.48 |
+| `rig_mcp_client::{McpPlugin, McpCorePlugin, AddMcpServer, McpSettings, McpServer, McpHold, McpToolOf, McpTools, Scope, ServerSpec, LINE_LIMIT}` | the same names in `rig_mcp_client::mcp` | 0.48 |
+| `rig_mcp_client::{McpStatus { state, tools, last_error, pid }, McpState}` | `rig_mcp_client::mcp::McpStatus`, an enum | 0.48 |
+| `VectorSearchRequest::builder().query(q).samples(n).build()` | `VectorSearchRequest::new(q, n)` | 0.48 |
+| `VectorSearchRequestBuilder::{threshold, filter}` | `VectorSearchRequest::{with_threshold, with_filter}` | 0.48 |
+| `VectorSearchRequestBuilder` | `VectorSearchRequest::template()` | 0.48 |
+| `rig_core::markers::{Missing, Provided}` | removed | 0.48 |
+| `FilterError::Serialization(String)` | `FilterError::Serialization(Arc<dyn Error + Send + Sync>)` | 0.48 |
+| `InMemoryVectorStore::builder()`, `InMemoryVectorStoreBuilder` | `InMemoryVectorStore::default()` or `from_documents(..)`, then `index_strategy(..)` | 0.48 |
+| `InMemoryVectorIndex::new(model, store)` | `store.index(model)` | 0.48 |
+| `InMemoryVectorIndex::{iter, len, is_empty}` | the same on `index.store` | 0.48 |
+| `EmbeddingsBuilder::new(model).documents(docs)?.build()` | `EmbeddingBatch::new(docs)?.embed(model)` | 0.48 |
+| `rig_sqlite::ColumnValue` | `Into<rig_sqlite::Value>` | 0.48 |
+| `SqliteVectorStoreTable::{id, column_values}` | `Column::bind` in `schema` | 0.48 |
+| `SqliteVectorStoreTable::schema() -> Vec<Column>` | `-> Vec<Binding<Self>>` | 0.48 |
+| `rig_postgres::{SearchResult, SearchResultOnlyId}`, `rig_surrealdb::SearchResultOnlyId` | `VectorSearchResult`, `VectorSearchIdResult` | 0.48 |
+| `FastembedError::Initialization(String)` | `FastembedError::Initialization(Arc<fastembed::Error>)` | 0.48 |
+| `rig_cassette::http::recorded_*` (eleven functions) | `rig_cassette::http::recorded_exchanges` | 0.48 |
+| `CassetteError::{UnreadableFixture, MalformedFixture, WriteFixture, MalformedClock, ClockWrite, WriteSnapshot}` | `CassetteError::File { kind, step, .. }` | 0.48 |
+| `CassetteError::{InvalidInteraction, InvalidSnapshot}::reason` | `source: Unplayable` | 0.48 |
+| `rig_cassette::http::Credential` | `Vec<(String, String)>` | 0.48 |
+| `LogHeader::{signature, required}: EffectRow`, `ProgramIdentity::required: EffectRow` | `BTreeMap<HandlerKey, EffectFamily>` | 0.48 |
+| `rig_bedrock::extension::{BedrockOptions, BedrockExtras}` | the keys of `rig_bedrock::extension` and `extension::reply` | 0.48 |
+| `rig_bedrock::types::text_to_image::{TextToImageGeneration, TextToImageParams, ImageGenerationConfig, ImageQuality}` | removed; send an `ImageGenerationRequest` | 0.48 |
+| `rig_bedrock::embedding::EmbeddingFrame` | `Vec<EmbeddingResponse>` | 0.48 |
+| `rig_vertexai::extension::{VertexOptions, VertexGenerateContent, VertexGenerationConfig, VertexExtras}` | the keys of `rig_vertexai::extension` and `extension::reply` | 0.48 |
+| `rig_vertexai::completion::GEMINI_2_5_FLASH` | `rig_core::providers::gemini::completion::GEMINI_2_5_FLASH` | 0.48 |
+| `rig_gemini_grpc::extension::{GeminiGrpcOptions, GeminiGrpcExtras}` | the keys of `rig_gemini_grpc::extension` and `extension::reply` | 0.48 |
+| `rig_candle::extension::{CandleOptions, CandleExtras}` | the keys of `rig_candle::extension` and `extension::reply` | 0.48 |
+| `CandleError::Inference(text)` and 17 more | `CandleError::Failed { fault: CandleFault::Inference, .. }`, `CandleError::fault()` | 0.48 |
+| `CandleError::StreamingChannelClosed` | `CandleError::Cancelled` | 0.48 |
+| `CandleError::NumericConversion` | removed | 0.48 |
+| `rig_typesafeai::{Noul, NoulAnswer { noul }}` | `{Predicate, PredicateAnswer { probability }}` | 0.48 |
+| `rig_typesafeai::Query::Response` | removed; implement `Query::collect` | 0.48 |
+| `rig_typesafeai::Evaluation` | `rig_core::decision::Decide` | 0.48 |
+| `rig_ecs::stage::Outcome::{refused, custom, from}`, `Outcome(..)` | `rig_ecs::stage::Resolution::{refused, custom, from}`, `Resolution(..)` | 0.48 |
+| inserting an `Outcome` on an effect | `Decision::decide(by, resolution)` | 0.48 |
+| `*outcome = edited` | `Outcome::review()` | 0.48 |
+| `Decision::get() -> Option<&Outcome>` | `-> Option<&Resolution>`, `None` once applied | 0.48 |
+| `IfStopped(Outcome)` | `IfStopped(Resolution)` | 0.48 |
+| `ResultFilter` over `Outcome` | `ResultFilter` over `Resolution` | 0.48 |
+| `Running::answering<T: Into<Outcome>>` | `Running::answering<T: Into<Resolution>>` | 0.48 |
+| `Interrupted::Started` | `Interrupted` | 0.48 |
+| `Interrupted::Settled(result)` | the `Outcome` of the `Restored`, `Settled` call | 0.48 |
+| `rig_ecs::inbox::Unsent` | none; decide the message in Gate | 0.48 |
+| `HoldOf` on an `Incoming` | none; decide the message in Gate and send your own | 0.48 |
+| `TurnOutcome::Failed(String)` | `TurnOutcome::Failed(TurnFailure)` | 0.48 |
+| `SetReasoning { entity, effort, kind }` | `SetSetting { entity, setting, kind }` | 0.48 |
+| `SpawnRefused::Model(String)` | `SpawnRefused::{UnknownModel, NoToolCalls, Effort}` | 0.48 |
+| `ModelChoice::inherit` error `String` | `SpawnRefused` | 0.48 |
+| `SavedKeys::add` error `String` | `SavedKeyTaken` | 0.48 |
+| `Touches::conflicts_with(&other)` | `Touches::must_wait([&other])` | 0.48 |
+| `rig_harness::commands::*` | `rig_ecs::commands::*` | 0.48 |
+| `rig_basics::activity::{Activity, ActivityStatus, ActivitySystems, ToolActivity, UNNAMED_HOLD}` | `rig_harness::activity::*` | 0.48 |
+| `Answer::outcome() -> Outcome` | `-> Resolution` | 0.48 |
+| `Settings::get` error `String` | `config::Error` | 0.48 |
+| `describe::report` error `String` | `describe::BuildRefused` | 0.48 |
+| `rewrite_stopped` error `String` | `rig_memory::SessionError` | 0.48 |
+| `config::Error::Io(String)` | `config::Error::Io(io::Error)` | 0.48 |
+| `config::renamed` | none | 0.48 |
+| `launch::Carry::warned`, `env::WARNED` | none | 0.48 |
+| `rig_harness_protocol::STOP_WINDOW` | none | 0.48 |
+| `Invocation::{parse, from_env}`, `AgentDescription::invocation`, `SessionId::from_env` error `String` | `UsageError` | 0.48 |
+| `Home::find` error `String` | `io::Error` | 0.48 |
+| `SessionDir::hold() -> io::Result<Option<File>>` | `SessionDir::hold_existing() -> io::Result<Option<SessionLock>>` | 0.48 |
+| `SessionDir::set_working_directory(path)` | `SessionLock::set_working_directory(path)` | 0.48 |
+| `rig_tools::fs::{Prefix, read_prefix}` | `Workspace::read`, then `Contents::{text, cut}` | 0.48 |
+| `attach::read_image` error `String` | `io::Error` | 0.48 |
+| `attach::Attached::unattached: Vec<String>` | `Vec<(String, UserContent)>` | 0.48 |
+| `rig_watch::{Watch, Watching}` | `rig_plugins::watch::{Wait, Waits}` | 0.48 |
+| `rig_watch::Kind` | none; a wait is a command | 0.48 |
+| `rig_acp::*` | `rig_mcp_client::acp::*` | 0.48 |
+| `rig_mcp_client::*` (crate root) | `rig_mcp_client::mcp::*` | 0.48 |
+| `McpState`, `McpStatus { state, tools, last_error, pid }` | the enum `McpStatus` | 0.48 |
+| `rig_linear::*` | `rig_linear::linear::*` | 0.48 |
+| `rig_steel::*` | none | 0.48 |
+| `rig_basics::helpers::*` | none; `rig_basics::subagents::SubagentsPlugin` | 0.48 |
+| `telemetry::usage::UnknownSpend` | none | 0.48 |
+| `Lifecycle::Finished(String)` | `Lifecycle::Finished(ReportBody)` | 0.48 |
+| `Rebuild::Update` | `Rebuild::Update(Channel)` | 0.48 |
+| `compaction::summary_state` | `compaction::previous_summary` | 0.48 |
+| `compaction::OMITTED` | none | 0.48 |
+| `Summarizing::{state, turn_prefix, history}` | none | 0.48 |
+| `rig_tui::MainInput` | `Single<&mut Editor, With<MainEditor>>` | 0.48 |
+| `rig_tui::MainTranscript` | `Single<&mut TranscriptView, With<MainPane>>` | 0.48 |
+| `PickerInput::in_input()` | `Editor::answering().is_some()` | 0.48 |
+| `rig_acp::AcpPlugin`, crate `rig-acp` | `rig_mcp_client::acp::AcpPlugin`, feature `acp` of `rig-mcp-client` | 0.48 | 0.48 |
+| `rig_fold::FoldPlugin`, crate `rig-fold` | `rig_plugins::fold::FoldPlugin`, feature `fold` of `rig-plugins` | 0.48 | 0.48 |
+| `rig_inspect::InspectPlugin`, crate `rig-inspect` | `rig_plugins::inspect::InspectPlugin`, feature `inspect` of `rig-plugins` | 0.48 | 0.48 |
+| `rig_linear::LinearPlugin` | `rig_linear::linear::LinearPlugin`, feature `linear` of `rig-linear` | 0.48 | 0.48 |
+| `rig_mcp_client::McpPlugin`, `rig_mcp_client::McpCorePlugin` | `rig_mcp_client::mcp::McpPlugin`, `rig_mcp_client::mcp::McpCorePlugin` | 0.48 | 0.48 |
+| `rig_traffic::TrafficPlugin`, crate `rig-traffic` | `rig_plugins::traffic::TrafficPlugin`, feature `traffic` of `rig-plugins` | 0.48 | 0.48 |
+| `rig_watch::WatchPlugin`, crate `rig-watch` | `rig_plugins::watch::WatchPlugin`, feature `watch` of `rig-plugins` | 0.48 | 0.48 |
+| `rig_basics::helpers::HelpersPlugin`, the `helper` tool, `[helpers]` | removed; `rig_basics::subagents::SubagentsPlugin` and its `task` tool | 0.48 | 0.48 |
+| `rig_steel::SteelPlugin`, crate `rig-steel`, the `run_steel` tool, `[steel]` | removed | 0.48 | 0.48 |
+| `[plugins] off`: `rig-acp`, `rig-fold`, `rig-inspect`, `rig-traffic`, `rig-watch` | `rig-mcp-client/acp`, `rig-plugins/fold`, `rig-plugins/inspect`, `rig-plugins/traffic`, `rig-plugins/watch` | 0.48 | 0.48 |
+| `watch` tool: `add: [{label, kind, path, text}]`, `every_minutes`, `done` | `add: [{label, check, until, while}]`, `end` | 0.48 | 0.48 |
+| `rig_watch::{Watch, Watching, Kind}` | `rig_plugins::watch::{Wait, Waits}`; no `Kind` | 0.48 | 0.48 |
+| `rig_harness_protocol::config::renamed` | removed | 0.48 | 0.48 |
+| `rig_basics::reload::Rebuild::Update` | `Rebuild::Update(Channel)` | 0.48 | 0.48 |
+| `/fork` (an agent of this session) | `/tree`; `/fork` makes a separate session | 0.48 | 0.48 |
 | `message::Document` | `message::DocumentContent` | 0.47 |
 | `message::MediaType::from_mime_type` | `ImageMediaType::from_mime_type` and the other three kinds | 0.47 |
 | `RunId::from_raw`, `RunId::to_raw`, `RunId::from_str` | serde (`serde_json::from_value`, `to_value`), `Display` | 0.47 |
