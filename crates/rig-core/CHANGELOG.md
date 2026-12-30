@@ -6,6 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/rig-core-v0.48.0-rc.3...rig-core-v0.48.0-rc.4) - 2026-12-30
+
+### Added
+
+- *(rig-basics)* /fast, an optional plugin for faster answers at a higher price ([#3938](https://github.com/0xPlaygrounds/rig/pull/3938)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(cache)* prompt-cache retention defaults, /cache command, and GPT-6.2+ developer system placement ([#3874](https://github.com/0xPlaygrounds/rig/pull/3874)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] options to notice a cut or stalled stream ([#3863](https://github.com/0xPlaygrounds/rig/pull/3863)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(catalog)* [**breaking**] refresh from models.dev (Claude Opus 5.6, Claude Sonnet 5.6, Gemini Helium) ([#3808](https://github.com/0xPlaygrounds/rig/pull/3808)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(openai)* Realtime asks again for every refused turn, with the results it needs ([#3936](https://github.com/0xPlaygrounds/rig/pull/3936)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* six repairs to live voice sessions ([#3923](https://github.com/0xPlaygrounds/rig/pull/3923)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* hold tool results through long speech and report Gemini voiceActivity ([#3876](https://github.com/0xPlaygrounds/rig/pull/3876)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(live)* [**breaking**] rules every live voice call keeps, a search for calls that break them, and the bugs they led to ([#3865](https://github.com/0xPlaygrounds/rig/pull/3865)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] a refused GPT Live command keeps the session, and a guessed end of speech says so ([#3862](https://github.com/0xPlaygrounds/rig/pull/3862)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(chatgpt)* send the output schema ([#3858](https://github.com/0xPlaygrounds/rig/pull/3858)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] preserve typed decisions and live reply and receipt ownership ([#3792](https://github.com/0xPlaygrounds/rig/pull/3792)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] preserve tool images, session continuity and atomic saves without leaking diagnostics ([#3791](https://github.com/0xPlaygrounds/rig/pull/3791)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3791
+- [**breaking**] stabilize RC4 persistence, tool values and provider protocols ([#3789](https://github.com/0xPlaygrounds/rig/pull/3789)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3789
+
+### Other
+
+- [**breaking**] rig-agent and rig-ecs share rig-core's rules instead of copies ([#3954](https://github.com/0xPlaygrounds/rig/pull/3954)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3954
+- [**breaking**] give errors a type to act on and keep their cause ([#3940](https://github.com/0xPlaygrounds/rig/pull/3940)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3940
+- *(live-fakes)* the refused Realtime turn, and docs on when to act on a tool call ([#3939](https://github.com/0xPlaygrounds/rig/pull/3939)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] remove duplicated code and redundant public API ([#3934](https://github.com/0xPlaygrounds/rig/pull/3934)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3934
+- [**breaking**] rename rig-stores, rig-desktop and rig-workflow for what they hold ([#3897](https://github.com/0xPlaygrounds/rig/pull/3897)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3897
+- [**breaking**] group optional plugins and vector stores into feature-gated crates ([#3890](https://github.com/0xPlaygrounds/rig/pull/3890)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3890
+- [**breaking**] one owner for each fact, and types that cannot hold the wrong state ([#3887](https://github.com/0xPlaygrounds/rig/pull/3887)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3887
+- one owner for each duplicated fact, and 32 bug fixes ([#3856](https://github.com/0xPlaygrounds/rig/pull/3856)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3856
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.48.0-rc.3](https://github.com/0xPlaygrounds/rig/compare/rig-core-v0.48.0-rc.2...rig-core-v0.48.0-rc.3) - 2026-12-21
 
 ### Added

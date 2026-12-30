@@ -6,6 +6,37 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/rig-ecs-v0.48.0-rc.3...rig-ecs-v0.48.0-rc.4) - 2026-12-30
+
+### Added
+
+- *(rig-plugins, rig-basics)* [**breaking**] wait on any command, and show what runs outside the turn ([#3964](https://github.com/0xPlaygrounds/rig/pull/3964)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* [**breaking**] a message can wait for the running calls and still join the turn ([#3955](https://github.com/0xPlaygrounds/rig/pull/3955)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(cache)* prompt-cache retention defaults, /cache command, and GPT-6.2+ developer system placement ([#3874](https://github.com/0xPlaygrounds/rig/pull/3874)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(rig-ecs)* [**breaking**] a call settles once, also across a restart ([#3972](https://github.com/0xPlaygrounds/rig/pull/3972)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs, rig-basics)* the saved copy of a waiting message follows the message ([#3960](https://github.com/0xPlaygrounds/rig/pull/3960)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] preserve tool images, session continuity and atomic saves without leaking diagnostics ([#3791](https://github.com/0xPlaygrounds/rig/pull/3791)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3791
+- [**breaking**] stabilize RC4 persistence, tool values and provider protocols ([#3789](https://github.com/0xPlaygrounds/rig/pull/3789)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3789
+
+### Other
+
+- *(rig-ecs)* [**breaking**] an effect's answer is kept once ([#3973](https://github.com/0xPlaygrounds/rig/pull/3973)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs, rig-basics)* [**breaking**] a message never waits, and only its gates let it through ([#3970](https://github.com/0xPlaygrounds/rig/pull/3970)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* a report someone answered may go unsettled into an exit ([#3966](https://github.com/0xPlaygrounds/rig/pull/3966)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* an edit that never settled answers no call ([#3962](https://github.com/0xPlaygrounds/rig/pull/3962)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] rig-agent and rig-ecs share rig-core's rules instead of copies ([#3954](https://github.com/0xPlaygrounds/rig/pull/3954)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3954
+- replace the plugin corpus with laws of the kernel, and fix calls that ran after a crash ([#3946](https://github.com/0xPlaygrounds/rig/pull/3946)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3946
+- [**breaking**] one window setup, one system prompt, and no script language in rig-voice ([#3941](https://github.com/0xPlaygrounds/rig/pull/3941)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3941
+- [**breaking**] give errors a type to act on and keep their cause ([#3940](https://github.com/0xPlaygrounds/rig/pull/3940)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3940
+- [**breaking**] one owner for each fact, and types that cannot hold the wrong state ([#3887](https://github.com/0xPlaygrounds/rig/pull/3887)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3887
+- one owner for each duplicated fact, and 32 bug fixes ([#3856](https://github.com/0xPlaygrounds/rig/pull/3856)) (by [gold-silver-copper](https://github.com/gold-silver-copper)) - #3856
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 ## [0.48.0-rc.3](https://github.com/0xPlaygrounds/rig/compare/rig-ecs-v0.48.0-rc.2...rig-ecs-v0.48.0-rc.3) - 2026-12-21
 
 ### Added
