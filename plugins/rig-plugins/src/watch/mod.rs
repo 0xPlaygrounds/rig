@@ -249,7 +249,7 @@ fn ask(due: On<Add<Due>>, live: Query<(&Live, &ForAgent)>, mut commands: Command
 }
 
 /// What a check printed, or why it is no answer.
-fn read(outcome: &Outcome, published: Option<&Published>) -> Result<Said, String> {
+fn read(outcome: &Resolution, published: Option<&Published>) -> Result<Said, String> {
     let result = outcome.tool_result();
     let (printed, ended) = split_status(result.output().as_text().unwrap_or_default());
     let status = published.and_then(|published| published.0.get::<ExitStatus>().ok().flatten());

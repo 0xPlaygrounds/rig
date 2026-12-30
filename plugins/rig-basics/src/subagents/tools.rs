@@ -385,7 +385,7 @@ impl<'w, 's> Agents<'w, 's> {
         called: &ToolCalled<MessageArgs>,
         target: AgentDataItem,
         owed: bool,
-    ) -> Outcome {
+    ) -> Resolution {
         let (caller, text) = (called.agent, called.args.text.trim());
         let waiting = self.waits_for(target.entity, caller);
         let busy = target.busy;

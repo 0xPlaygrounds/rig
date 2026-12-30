@@ -10,8 +10,8 @@
 //! stage entities marked [`Restored`], gated like any, and once every gate
 //! had its say the kernel stops it as the user's stop does: nothing of it
 //! runs and the model is told the request was stopped. A tool call that
-//! had started or settled carries [`Interrupted`], which says how it is
-//! answered. A plugin that carries the turn on, or asks someone first,
+//! had settled comes back [`Settled`], with the result it has; one that had
+//! only started carries [`Interrupted`]. A plugin that carries the turn on, or asks someone first,
 //! puts [`CarryOn`] on it again; it re-arms its own obligations from
 //! observers of the saved components the restore inserts
 //! (`On<Insert<MyWait>>`, before [`SessionRestored`] exists):
@@ -59,11 +59,11 @@ use web_time::SystemTime;
 
 use super::agent::{Agent, AgentId, Conversation, Notice, SpawnedBy, Turn, TurnOf, TurnOutcome};
 use super::effects::Effects;
-use super::inbox::{Unsent, kept};
+use super::inbox::{Unanswered, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Decision, ForAgent, PendingDecision, Started};
+use super::stage::{Decision, ForAgent, Outcome, PendingDecision, Settled, Started};
 use super::tools::{OriginalCall, ToolRequest};
 use super::turn::{Stopper, not_finished, turn_call};
 
@@ -259,10 +259,11 @@ pub(crate) fn commit_results(
     }
 }
 
-/// On a restored call that had started, or had finished, when the session
-/// stopped: what its mark said. A stop answers it with its result
-/// ([`Settled`](Self::Settled)) or as cut short after it started
-/// ([`Started`](Self::Started)). In a turn a plugin lets [`CarryOn`], the
+/// On a restored call that had started when the session stopped, and left no
+/// result: it, or its replacement, may have changed something. A call that
+/// had settled is no such call: it comes back [`Settled`] with its
+/// [`Outcome`], and nobody answers it again. A stop answers this one as cut
+/// short after it started. In a turn a plugin lets [`CarryOn`], the
 /// kernel answers it so after every gate, unless a plugin decided it
 /// first, in Gate, or removed this, in Prepare, to let it run again as
 /// ordinary work every gate sees. A plugin that must ask someone first
@@ -275,25 +276,17 @@ pub(crate) fn commit_results(
 /// use rig_ecs::prelude::*;
 ///
 /// // Answers a restored call itself, with what the call left behind.
-/// fn answer(mut calls: Query<(&ToolRequest, &Interrupted, &mut Decision), Without<Outcome>>) {
-///     for (request, interrupted, mut decision) in &mut calls {
-///         let answer = match interrupted {
-///             Interrupted::Settled(result) => result.clone(),
-///             Interrupted::Started => ToolResult::skipped("rerun it if it is still needed"),
-///         };
+/// fn answer(mut calls: Query<&mut Decision, (With<Interrupted>, Without<Outcome>)>) {
+///     for mut decision in &mut calls {
+///         let answer = ToolResult::skipped("rerun it if it is still needed");
 ///         decision.decide(Decider::plugin("crash-resume"), answer);
 ///     }
 /// }
 ///
 /// App::new().add_systems(AgentPass, answer.in_set(Stage::Gate));
 /// ```
-#[derive(Component, Clone, Debug)]
-pub enum Interrupted {
-    /// This call or its replacement may have changed something and left no result.
-    Started,
-    /// It settled with this result while its reply still ran.
-    Settled(ToolResult),
-}
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct Interrupted;
 
 /// On a turn that carries on across a restart, such as one whose model
 /// call waits on a batch for hours, or a [`Restored`] one a plugin decides
@@ -340,18 +333,15 @@ pub(crate) fn stop_restored(
 
 /// Answers each restored call still [`Interrupted`], undecided and unheld,
 /// once every gate ran, as `rig-ecs`.
-pub(crate) fn answer_interrupted(mut calls: Query<(&Interrupted, &mut Decision), PendingDecision>) {
-    for (interrupted, mut decision) in &mut calls {
+pub(crate) fn answer_interrupted(
+    mut calls: Query<&mut Decision, (With<Interrupted>, PendingDecision)>,
+) {
+    for mut decision in &mut calls {
         if decision.is_decided() {
             continue;
         }
-        let result = match interrupted {
-            Interrupted::Settled(result) => result.clone(),
-            Interrupted::Started => {
-                // The mark is for a possible write, even if the original only reads.
-                not_finished(&StopCause::Restarted.to_string(), true, None)
-            }
-        };
+        // The mark is for a possible write, even if the original only reads.
+        let result = not_finished(&StopCause::Restarted.to_string(), true, None);
         decision.decide(Decider::plugin("rig-ecs"), result);
     }
 }
@@ -365,9 +355,11 @@ pub(crate) struct RestoredAgents(Vec<(usize, Entity)>);
 /// turn, the turn's calls left without a result and its model calls, and
 /// the messages in its inbox. Gate sees each call as it sees new work; then
 /// the kernel stops the turn unless a plugin opted in with [`CarryOn`], and
-/// takes this off a turn that goes on. A message is accepted already
-/// ([`Started`]): it goes with the agent's next model call, not a restored
-/// one, or, to an idle agent, is [`Unsent`].
+/// takes this off a turn that goes on. A message its agent had accepted is
+/// [`Started`]: it goes with the agent's next model call, not a restored
+/// one, or, to an idle agent, is settled as what a turn ended without sending.
+/// One an exit caught before that is new work to Gate, but starts no turn;
+/// the user's own goes back to the input.
 #[derive(Component, Reflect, Clone, Copy, Debug, Default)]
 #[reflect(Component, Default)]
 pub struct Restored;
@@ -679,8 +671,8 @@ pub(crate) fn resource_entity<'w>(
 
 /// Spawns what the restored agents left half done, parents before the
 /// agents they spawned, as [`Restored`] work: a turn whose reply is every
-/// tool call without a result, each marked [`Interrupted`] as its mark
-/// says, or that calls the model when the conversation ends in the user's
+/// tool call without a result, each [`Settled`] or [`Interrupted`] as its
+/// mark says, or that calls the model when the conversation ends in the user's
 /// message that was not halted, or in a full set of tool results.
 pub(crate) fn reconcile(world: &mut World) {
     let Some(RestoredAgents(mut agents)) = world.remove_resource::<RestoredAgents>() else {
@@ -700,15 +692,14 @@ pub(crate) fn reconcile(world: &mut World) {
 /// that asked for them is gone.
 fn carry_on_restored(
     In(agent): In<Entity>,
-    mut agents: Query<&mut Conversation>,
+    mut agents: Query<(&AgentId, &mut Conversation)>,
     effects: Res<Effects>,
     mut commands: Commands,
 ) {
-    let Ok(mut conversation) = agents.get_mut(agent) else {
+    let Ok((id, mut conversation)) = agents.get_mut(agent) else {
         return;
     };
     let pending = conversation.pending_calls();
-    let idle = pending.is_empty() && !conversation.awaits_model();
     let owed = reconcile_marks(&mut conversation, &pending);
     if !pending.is_empty() {
         let reply = effects.next_id();
@@ -722,10 +713,10 @@ fn carry_on_restored(
             let mut restored = commands.spawn((call, Restored));
             if let Some(mark) = mark {
                 match mark {
-                    CallMark::Started { .. } => restored.insert(Interrupted::Started),
-                    CallMark::Settled { result, facts, .. } => restored
-                        .insert(Interrupted::Settled(result))
-                        .insert(KeptFacts(facts)),
+                    CallMark::Started { .. } => restored.insert(Interrupted),
+                    CallMark::Settled { result, facts, .. } => {
+                        restored.insert((KeptFacts(facts), Outcome::settled(result), Settled))
+                    }
                 };
             }
         }
@@ -734,12 +725,22 @@ fn carry_on_restored(
         commands.spawn((turn_call(turn, agent), Restored));
     }
     let at = SystemTime::now();
-    for (mark, message) in kept(agent, &conversation) {
-        let mut message =
-            commands.spawn((message, ForAgent(agent), Started { at }, Restored, mark));
-        if idle {
-            message.insert(Unsent { ended: None });
+    let (mut texts, mut asides) = (Vec::new(), Vec::new());
+    for (mark, accepted, message) in kept(agent, id, &mut conversation) {
+        if !accepted && message.author == Author::user() {
+            texts.push(message.joined_text());
+            asides.push(mark.id);
+            continue;
         }
+        let back = (message, ForAgent(agent), Restored, mark);
+        match accepted {
+            true => commands.spawn((back, Started { at })),
+            false => commands.spawn(back),
+        };
+    }
+    if !texts.is_empty() {
+        let kept = asides;
+        commands.entity(agent).insert(Unanswered { texts, kept });
     }
 }
 

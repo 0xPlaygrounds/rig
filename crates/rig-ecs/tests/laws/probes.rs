@@ -31,14 +31,22 @@ pub(crate) struct Seen {
     built: Has<ModelRequest>,
     asked: Has<EffectRequest>,
     slot: Option<&'static InReply>,
-    held: Has<Holds>,
+    holds: Has<Holds>,
     restored: Has<Restored>,
 }
 
 impl SeenItem<'_, '_> {
-    /// Whether the kernel has a record for an effect of its kind.
+    /// Whether the kernel owes a record for it: one for an effect of its
+    /// kind, unless it came back settled, which an earlier run recorded.
     fn known(&self) -> bool {
-        self.message.is_some() || self.tool.is_some() || self.built || self.asked
+        let back = self.restored && self.settled && self.admitted.is_none();
+        let kind = self.message.is_some() || self.tool.is_some() || self.built || self.asked;
+        kind && !back
+    }
+
+    /// Whether something holds it, which does nothing to a message.
+    fn held(&self) -> bool {
+        self.holds && self.message.is_none()
     }
 
     pub(crate) fn kind(&self) -> Kind {
@@ -159,7 +167,9 @@ fn on_admitted(added: On<Add<Admitted>>, effects: Query<Seen>, names: Names) {
 
 fn on_held(added: On<Add<Holds>>, effects: Query<Seen>, names: Names) {
     // A hold on a turn is on no effect.
-    if let Ok(effect) = effects.get(added.entity) {
+    if let Ok(effect) = effects.get(added.entity)
+        && effect.held()
+    {
         let id = names.id(&effect);
         names.sim.note(Fact::Held { id });
     }
@@ -182,10 +192,10 @@ fn on_started(added: On<Add<Started>>, effects: Query<Seen>, names: Names) {
     let turn = names.turn(&effect);
     let over = turn.as_ref().and_then(|(_, outcome)| *outcome);
     let over = matches!(over, Some(TurnOutcome::Failed(_) | TurnOutcome::Stopped(_)));
-    // A message kept over an exit or a restart is marked, not started.
-    let marked = effect.message.is_some() && (effect.restored || names.sim.with(|sim| sim.leaving));
+    // A message its agent had before a restart is marked, not started.
+    let marked = effect.message.is_some() && effect.restored && effect.admitted.is_none();
     let against = [
-        (effect.held, "held"),
+        (effect.held(), "held"),
         (effect.decision.is_decided(), "decided"),
         (effect.outcome.is_some(), "answered"),
         (effect.superseded.is_some(), "superseded"),
@@ -217,7 +227,7 @@ fn on_settled(
         let says = effect.says();
         names.sim.note(Fact::Settled {
             id: names.id(&effect),
-            held: effect.held,
+            held: effect.held(),
             superseded: effect.superseded.is_some(),
             cut: stopped || cancelled,
             known: effect.known(),
@@ -269,6 +279,12 @@ fn on_pass(sim: Res<Sim>) {
     sim.note(Fact::Pass);
 }
 
+fn on_leaving(sim: Res<Sim>) {
+    if sim.with(|sim| sim.leaving) {
+        sim.note(Fact::Leaving);
+    }
+}
+
 /// Reads what the frame wrote, last of all.
 fn on_frame(
     mut records: MessageReader<EffectRecorded>,
@@ -306,7 +322,13 @@ fn on_frame(
 pub(crate) fn add(app: &mut App) {
     app.add_systems(First, on_frame_start.after(TimeSystems))
         .add_systems(AgentPass, on_pass.in_set(Stage::Arrive))
-        .add_systems(Last, on_frame.after(StopTurnsOnExit))
+        .add_systems(
+            Last,
+            (
+                on_leaving.before(StopTurnsOnExit),
+                on_frame.after(StopTurnsOnExit),
+            ),
+        )
         .add_observer(on_spawned)
         .add_observer(on_asked)
         .add_observer(on_admitted)

@@ -44,9 +44,9 @@ chrono = { workspace = true, features = ["std"], optional = true }
 futures = { workspace = true, optional = true }
 # A streamable HTTP server's headers.
 http = { workspace = true }
-rig-basics = { path = "../rig-basics", version = "0.48.0-rc.3", default-features = false, optional = true }
+rig-basics = { path = "../rig-basics", version = "0.48.0-rc.4", default-features = false, optional = true }
 rig-core = { workspace = true }
-rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.3" }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0-rc.4" }
 rig-rmcp = { workspace = true }
 rmcp = { workspace = true, features = ["client", "transport-async-rw", "transport-streamable-http-client-reqwest", "reqwest"] }
 serde = { workspace = true, features = ["derive"] }

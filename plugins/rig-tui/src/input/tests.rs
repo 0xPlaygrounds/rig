@@ -17,7 +17,7 @@ use crate::tests::{
 use std::time::{Duration, Instant};
 
 use rig_ecs::commands::{AppCommandsExt, CommandArgs};
-use rig_ecs::stage::{ForAgent, Outcome};
+use rig_ecs::stage::{ForAgent, Outcome, Resolution};
 use rig_harness::ask::Ask;
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::Picker;
@@ -1749,7 +1749,7 @@ fn enter_and_esc_on_a_stale_in_input_question_never_send_or_stop() {
         } else {
             app.world_mut()
                 .entity_mut(old)
-                .insert(Outcome::custom("answered elsewhere"));
+                .insert(Outcome::answered(Resolution::custom("answered elsewhere")));
         }
         press(&mut app, key);
         assert!(

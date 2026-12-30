@@ -130,7 +130,9 @@ fn add_findings(
             result.output().render()
         );
         let result = result.clone().with_output(ToolOutput::text(text));
-        *outcome = Outcome::from(result);
+        if let Some(answer) = outcome.review() {
+            *answer = Resolution::from(result);
+        }
     }
 }
 

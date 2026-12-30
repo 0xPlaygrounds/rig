@@ -13,6 +13,10 @@ repository = "https://github.com/0xPlaygrounds/rig"
 [lints]
 workspace = true
 
+[features]
+# What tests build a world by hand with: `Outcome::answered`.
+test-utils = []
+
 [dependencies]
 async-channel = { workspace = true }
 bevy_app = { workspace = true }
@@ -27,10 +31,10 @@ bevy_time = { workspace = true }
 futures = { workspace = true }
 # The jitter of a retry's wait.
 fastrand = { workspace = true }
-rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.4", default-features = false }
 # Saving: the session store, its format and the writer the drain appends
 # each agent's conversation changes with.
-rig-memory = { path = "../rig-memory", version = "0.48.0-rc.3" }
+rig-memory = { path = "../rig-memory", version = "0.48.0-rc.4" }
 # Open tools' parameters, derived from their arguments types.
 schemars = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
@@ -47,8 +51,10 @@ bevy_app = { workspace = true, features = ["web"] }
 uuid = { workspace = true, features = ["js"] }
 
 [dev-dependencies]
+# Its own integration tests, with the feature.
+rig-ecs = { path = ".", features = ["test-utils"] }
 # The scripted model (`Model<MockScript, MockRuntime>`) the kernel-only
 # test runs a turn on.
-rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false, features = ["test-utils"] }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.4", default-features = false, features = ["test-utils"] }
 # Catches the warnings Bevy logs, such as a command's on an entity gone.
 log = { workspace = true }

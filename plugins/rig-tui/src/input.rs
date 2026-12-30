@@ -31,8 +31,8 @@ use super::terminal::TerminalFocus;
 use super::view::{ItemRow, TranscriptView, TuiView};
 use rig_ecs::agent::{ActiveTurn, Notice, StopTurn};
 use rig_ecs::inbox::{Deliver, DeliveryMode, Incoming};
-use rig_ecs::prelude::Author;
-use rig_ecs::stage::{Decision, Effect, ForAgent, Holds, Outcome, Settled, SupersededBy};
+use rig_ecs::prelude::{Author, Decider};
+use rig_ecs::stage::{Decision, Effect, ForAgent, Outcome, Resolution, Settled, SupersededBy};
 use rig_ecs::tasks::Wake;
 use rig_harness::main_agent::ShownAgent;
 use rig_harness::pick::{Chosen, Pick, Ticked};
@@ -651,12 +651,7 @@ pub(crate) fn read_input(
     mut context: Context,
     waiting: Query<
         (Entity, &Effect, &Incoming, &ForAgent, &Decision),
-        (
-            Without<Outcome>,
-            Without<Settled>,
-            Without<SupersededBy>,
-            Without<Holds>,
-        ),
+        (Without<Outcome>, Without<Settled>, Without<SupersededBy>),
     >,
     (mut screen, mut focus, clock): (ResMut<TerminalSize>, ResMut<TerminalFocus>, Res<ClickClock>),
     mut index: ResMut<FileIndex>,
@@ -1048,7 +1043,11 @@ fn act(action: InputAction, target: &mut Target, context: &mut Context) {
             {
                 commands
                     .entity(entity)
-                    .try_insert_if_new(Outcome::custom("recalled"));
+                    .queue_silenced(|mut message: EntityWorldMut| {
+                        if let Some(mut decision) = message.get_mut::<Decision>() {
+                            decision.decide(Decider::Person, Resolution::custom("recalled"));
+                        }
+                    });
                 input.set(text);
             } else {
                 input.up_from(&context.history.entries, action == Do::Up);

@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 base64.workspace = true
-rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false }
+rig-core = { path = "../rig-core", version = "0.48.0-rc.4", default-features = false }
 futures = { workspace = true }
 prost = { workspace = true }
 prost-reflect = { workspace = true }
@@ -33,7 +33,7 @@ rig-history-conformance = { path = "../../test-support/rig-history-conformance" 
 anyhow = { workspace = true }
 divan = { workspace = true }
 rig-agent.workspace = true
-rig-core = { path = "../rig-core", version = "0.48.0-rc.3", default-features = false, features = [
+rig-core = { path = "../rig-core", version = "0.48.0-rc.4", default-features = false, features = [
     "test-utils",
 ] }
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }

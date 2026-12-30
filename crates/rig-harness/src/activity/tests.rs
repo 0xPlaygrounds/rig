@@ -66,11 +66,13 @@ fn a_question_and_a_plugins_work_outside_the_turn_show() {
     assert_eq!(status(&mut app, agent), asking);
 
     let yes = Answer::choice("yes").outcome();
-    app.world_mut().entity_mut(ask).insert(yes);
+    app.world_mut()
+        .entity_mut(ask)
+        .insert(Outcome::answered(yes));
     assert_eq!(status(&mut app, agent), reviewing);
     app.world_mut()
         .entity_mut(review)
-        .insert(Outcome::custom("done"));
+        .insert(Outcome::answered(Resolution::custom("done")));
     assert_eq!(status(&mut app, agent), Some(ActivityStatus::Idle));
 }
 

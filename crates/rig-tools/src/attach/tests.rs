@@ -205,7 +205,9 @@ fn what_the_user_typed_leaves_out_attached_files_and_delivered_notes() {
 #[test]
 fn a_path_not_attached_is_noted_in_a_form_of_its_own() {
     let attached = attachments("see @gone/x.rs", &base(), &Local);
-    let notes: Vec<&str> = attached.unattached.iter().map(String::as_str).collect();
+    let notes: Vec<&str> = (attached.unattached.iter())
+        .filter_map(|(_, note)| note.as_text())
+        .collect();
     let [note] = notes.as_slice() else {
         return assert_eq!(notes.len(), 1, "{notes:?}");
     };

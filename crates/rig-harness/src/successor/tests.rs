@@ -76,7 +76,7 @@ fn a_resent_effect_keeps_its_owner_and_its_hold() {
     if let Some(mut decision) = world.get_mut::<Decision>(successor) {
         decision.decide(
             rig_core::effect::Decider::plugin("test"),
-            rig_ecs::stage::Outcome::custom("checked"),
+            rig_ecs::stage::Resolution::custom("checked"),
         );
     }
     // Settled, the successor is despawned with the next frame's loop, which
@@ -192,7 +192,10 @@ fn sent_again(whose: Whose, to: Option<Connection>) -> Option<(Vec<String>, usiz
             |settled: On<Add<Settled>>,
              calls: Query<&Outcome, With<Mine>>,
              mut answers: ResMut<Answers>| {
-                let reply = calls.get(settled.entity).ok().and_then(Outcome::completion);
+                let reply = calls
+                    .get(settled.entity)
+                    .ok()
+                    .and_then(|it| it.completion());
                 let text = reply.and_then(|reply| reply.message()?.final_answer());
                 answers.0.extend(text);
             },

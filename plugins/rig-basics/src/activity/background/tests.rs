@@ -180,7 +180,7 @@ fn each_background_call_has_its_own_clock_and_output() {
     for call in &open {
         world
             .entity_mut(*call)
-            .insert(Outcome::from(ToolResult::success("done".into())));
+            .insert(Outcome::answered(ToolResult::success("done".into())));
     }
     assert_eq!(drawn(&mut app, "no output yet"), Vec::<String>::new());
     assert_eq!(awake(app.world_mut()), 0);

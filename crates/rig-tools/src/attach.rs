@@ -186,13 +186,13 @@ pub struct Attached {
     /// attached, and why.
     pub notes: Vec<String>,
     /// A line for the user about each reference that names a path with no
-    /// file there, or one that could not be looked at, and why.
+    /// file there, or one that was not or could not be looked at, and why.
     pub warnings: Vec<String>,
     /// For the model, each of the [`notes`](Self::notes) and
     /// [`warnings`](Self::warnings) as an
-    /// [`unattached`](rig_core::conversation::unattached) note labelled
-    /// with its path, which what the user typed ([`typed`]) leaves out.
-    pub unattached: Vec<String>,
+    /// [`unattached`](rig_core::conversation::unattached) note, which what
+    /// the user typed ([`typed`]) leaves out, with its label as in `files`.
+    pub unattached: Vec<(String, UserContent)>,
 }
 
 impl Attached {
@@ -207,17 +207,16 @@ impl Attached {
         if lines.contains(&line) {
             return;
         }
-        self.unattached.push(format!(
-            "{UNATTACHED_OPEN}{label}\">\n{line}\n{UNATTACHED_CLOSE}"
-        ));
+        let note = format!("{UNATTACHED_OPEN}{label}\">\n{line}\n{UNATTACHED_CLOSE}");
+        let note = UserContent::text(note);
+        self.unattached.push((label.to_owned(), note));
         lines.push(line);
     }
 }
 
 /// The files `text` names ([`Reference::parse`]), each once, resolved from
 /// `base` in `workspace` as a file tool resolves a path
-/// (`Workspace::resolve`: `bench:~/x` is on the host `bench`
-/// of a [`Hosts`](crate::remote::Hosts), `~/x` in the workspace's home)
+/// (`Workspace::resolve`: `~/x` is in the workspace's home)
 /// and read from it. Every reference that names a file there is attached,
 /// whatever its shape (`@notes.md`, `@src/lib.rs`, `@Makefile`, `@.env`);
 /// one with no file there, or whose path could not be looked at, is
@@ -225,8 +224,12 @@ impl Attached {
 /// otherwise stays text, such as `@alice`, `@alice.smith` or a pasted
 /// C# string, `@"hello world"`.
 ///
-/// Reads `workspace`, which may route a path to another machine: call it
-/// off any thread that must not wait.
+/// A path that is on another machine than this process
+/// ([`Workspace::host_for`]) is not looked at, so nothing waits for the
+/// network: it is warned about as not attached, for the model to read with a
+/// tool, when it names its host (`bench:Makefile`) or looks like a path. In a
+/// workspace that is elsewhere as a whole, `@Makefile` cannot be told from
+/// `@alice` so, and stays text.
 pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attached {
     let mut attached = Attached::default();
     let mut seen: Vec<PathBuf> = Vec::new();
@@ -234,6 +237,14 @@ pub fn attachments(text: &str, base: &Path, workspace: &dyn Workspace) -> Attach
         let named = &*reference.path;
         let label = reference.label(base, workspace);
         let path = workspace.resolve(Some(base), named);
+        if let Some(host) = workspace.host_for(&path) {
+            let named_host = named.split_once(':').is_some_and(|(name, _)| name == host);
+            if named_host || is_path_reference(named) {
+                let why = "it is on another machine; use `read` if it is available";
+                attached.not_attached(true, &label, format!("{label} is not attached: {why}."));
+            }
+            continue;
+        }
         let read = match workspace.stat(&path) {
             Ok(Stat::File { .. }) => {
                 if seen.contains(&path) {

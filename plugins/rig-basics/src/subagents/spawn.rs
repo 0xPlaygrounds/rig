@@ -233,7 +233,7 @@ fn spawn_requested(
     };
     commands.entity(entity).insert(open_effect(request));
     let mut refuse = |why: String| {
-        decision.decide(Decider::plugin(ORIGIN), Outcome::refused(why));
+        decision.decide(Decider::plugin(ORIGIN), Resolution::refused(why));
     };
     let Ok(from) = parents.get(parent) else {
         return refuse("its parent is not an agent".to_owned());
@@ -329,7 +329,7 @@ fn spawn_requested(
     commands.entity(entity).insert(SpawnedAgent(child));
     decision.decide(
         Decider::plugin(ORIGIN),
-        Outcome::custom(serde_json::json!({ "agent": id.0 })),
+        Resolution::custom(serde_json::json!({ "agent": id.0 })),
     );
 }
 

@@ -143,7 +143,7 @@ fn src_only(mut calls: Query<(&ToolRequest, &mut Decision), (ReadyToStart, ToolC
         let function = &request.call.function;
         let path = function.arguments.get("path").and_then(|path| path.as_str());
         if function.name.as_str() == "write" && !path.is_some_and(|path| path.starts_with("src/")) {
-            decision.decide(Decider::plugin("src-only"), Outcome::refused("write only under src/"));
+            decision.decide(Decider::plugin("src-only"), Resolution::refused("write only under src/"));
         }
     }
 }
@@ -180,7 +180,8 @@ the reasons of several plugins).
 # Messages, model requests and turns
 
 What the user types is a [`Deliver`] that spawns an `Incoming` effect for its
-agent, and so is what a plugin sends. A model call's [`ModelRequest`] holds
+agent, and so is what a plugin sends. A message cannot be held: a plugin that
+needs time for one takes it over in Gate and sends its own later. A model call's [`ModelRequest`] holds
 the system prompt in parts and the messages sent; a `Prepare` system edits it
 or routes it to another model. Until Start, a request the kernel built has its
 system prompt in `prompt`, a [`SystemPrompt`] of [`Section`]s, and its messages

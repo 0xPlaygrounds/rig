@@ -198,62 +198,34 @@ fn every_three_agent_request_and_wait_graph() {
 
 #[test]
 fn an_asker_waits_for_a_report_not_just_the_end_of_a_busy_turn() {
-    for pending in [false, true] {
-        let mut session = Session::scripted();
-        let (a, b, c) = (session.task("a"), session.task("b"), session.task("c"));
-        if pending {
-            session.advance();
-            let hold = move |messages: Query<(Entity, &Incoming), ReadyToStart>,
-                             mut commands: Commands| {
-                for (message, incoming) in &messages {
-                    if incoming
-                        .author
-                        .request
-                        .as_ref()
-                        .is_some_and(|id| id.0 == "bc")
-                    {
-                        commands.spawn(HoldOf(message));
-                    }
-                }
-            };
-            session.app.add_systems(AgentPass, hold.in_set(Stage::Gate));
-        }
-        for (from, to, id) in [(c, a, "ca"), (b, c, "bc")] {
-            let ask = json!({"agent":session.short(to),"text":"Investigate."});
-            assert!(session.call(from, MESSAGE, id, ask).contains("Sent"));
-        }
-        session.advance();
-        // `a` reads `c`'s request before deciding to wait on `b`; otherwise `c`'s
-        // unread steering message in `a`'s inbox would answer `wait(a, b)` at once.
-        let world = session.app.world_mut();
-        let read_ca: Vec<Entity> = world
-            .query_filtered::<(Entity, &Incoming, &ForAgent), (With<Started>, Without<Outcome>)>()
-            .iter(world)
-            .filter(|(_, msg, of)| {
-                of.0 == a && msg.author.request.as_ref().is_some_and(|id| id.0 == "ca")
-            })
-            .map(|(entity, ..)| entity)
-            .collect();
-        for entity in read_ca {
-            world
-                .entity_mut(entity)
-                .insert(Outcome::custom(json!(null)));
-        }
-        session.advance();
-        session.wait(a, b);
-        let world = session.app.world_mut();
-        let held = world
-            .query_filtered::<&Incoming, (With<Holds>, Without<Started>)>()
-            .iter(world)
-            .any(|msg| msg.author.request.as_ref().is_some_and(|id| id.0 == "bc"));
-        assert_eq!(held, pending);
-        let wait = json!({"agent":session.short(c)});
-        let said = session.call(b, WAIT, "bc-wait", wait);
-        assert!(
-            said.contains("waiting for you"),
-            "pending={pending}: {said}"
-        );
+    let mut session = Session::scripted();
+    let (a, b, c) = (session.task("a"), session.task("b"), session.task("c"));
+    for (from, to, id) in [(c, a, "ca"), (b, c, "bc")] {
+        let ask = json!({"agent":session.short(to),"text":"Investigate."});
+        assert!(session.call(from, MESSAGE, id, ask).contains("Sent"));
     }
+    session.advance();
+    // `a` reads `c`'s request before deciding to wait on `b`; otherwise `c`'s
+    // unread steering message in `a`'s inbox would answer `wait(a, b)` at once.
+    let world = session.app.world_mut();
+    let read_ca: Vec<Entity> = world
+        .query_filtered::<(Entity, &Incoming, &ForAgent), (With<Started>, Without<Outcome>)>()
+        .iter(world)
+        .filter(|(_, msg, of)| {
+            of.0 == a && msg.author.request.as_ref().is_some_and(|id| id.0 == "ca")
+        })
+        .map(|(entity, ..)| entity)
+        .collect();
+    for entity in read_ca {
+        world
+            .entity_mut(entity)
+            .insert(Outcome::answered(Resolution::custom(json!(null))));
+    }
+    session.advance();
+    session.wait(a, b);
+    let wait = json!({"agent":session.short(c)});
+    let said = session.call(b, WAIT, "bc-wait", wait);
+    assert!(said.contains("waiting for you"), "{said}");
 }
 
 #[test]
@@ -418,7 +390,7 @@ fn queue_inform_and_gated_steer_do_not_release_wait() {
     let refuse_blocked = |mut incoming: Query<(&Incoming, &mut Decision), ReadyToStart>| {
         for (msg, mut decision) in &mut incoming {
             if msg.text() == "blocked" {
-                decision.decide(Decider::plugin("gate"), Outcome::refused("blocked"));
+                decision.decide(Decider::plugin("gate"), Resolution::refused("blocked"));
             }
         }
     };

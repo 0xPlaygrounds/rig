@@ -37,7 +37,7 @@ use rig_core::effect::{self, EffectId, EffectKind, EffectRecord};
 use rig_ecs::agent::{AgentId, NoticeLevel};
 use rig_ecs::fork::ForkedFrom;
 use rig_ecs::prelude::{Aside, AsideId, Author, AuthorKind, MessageId};
-use rig_ecs::stage::{EffectRecorded, Outcome};
+use rig_ecs::stage::{EffectRecorded, Outcome, Resolution};
 use rig_ecs::tools::ToolRequest;
 use rig_ecs::turn::{ModelRequest, SentTo};
 
@@ -342,7 +342,7 @@ fn answer(
     match (outcome, tool) {
         (None, _) => (false, None),
         (Some(outcome), true) => {
-            let result = Outcome(outcome.clone()).tool_result();
+            let result = Resolution(outcome.clone()).tool_result();
             let failed = result.is_error() || result.is_refused();
             (failed, Some(result.output().render()))
         }
@@ -367,7 +367,7 @@ pub(crate) fn live_call(
         (None, Some(_)) => connection.map_or("model".to_owned(), |c| c.spec.reference()),
         (None, None) => return None,
     };
-    let (failed, answer) = answer(outcome.map(|Outcome(outcome)| outcome), request.is_some());
+    let (failed, answer) = answer(outcome.map(|outcome| &outcome.0), request.is_some());
     Some(ChildCall {
         depth: 0,
         call: request.map(|request| request.call.function.clone()),

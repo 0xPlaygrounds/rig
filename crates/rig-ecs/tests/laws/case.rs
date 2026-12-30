@@ -221,7 +221,7 @@ pub(crate) enum Deed {
     Refuse,
     /// Decides an answer, whatever others decided.
     Answer,
-    /// Holds it for as many frames.
+    /// Holds it for as many frames, which does nothing to a message.
     Hold(u8),
     /// Asks the person, and holds it until they answer.
     Ask,

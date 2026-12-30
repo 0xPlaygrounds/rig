@@ -185,7 +185,7 @@ impl Plugin for RedactPlugin {
         let filter = secrets.clone();
         app.insert_resource(secrets)
             .insert_resource(ResultFilter(Arc::new(move |answer| {
-                redacted_answer(answer, &filter).map(Outcome)
+                redacted_answer(answer, &filter).map(Resolution)
             })))
             .init_resource::<Issued>()
             .register_type::<Issued>()
@@ -234,7 +234,7 @@ impl Plugin for RedactPlugin {
                         .before(StopTurnsOnExit),
                     (
                         redact_records.in_set(RecordRedactSystems),
-                        redact_kept.before(SaveInbox),
+                        redact_messages.before(SaveInbox),
                         // Every number handed out, the exit's too, is saved.
                         keep_count,
                     )
@@ -640,7 +640,10 @@ fn tell_the_model(mut commands: Commands) {
 /// it when its redacted form does not read back; `None` when it holds no
 /// secret. A plugin's own answer, such as the line that answers its
 /// question, reaches it as given.
-fn redacted_answer(answer: &Outcome, secrets: &Secrets) -> Option<Result<Answered, ErrorReport>> {
+fn redacted_answer(
+    answer: &Resolution,
+    secrets: &Secrets,
+) -> Option<Result<Answered, ErrorReport>> {
     match &answer.0 {
         Ok(Answered::ToolResult { .. }) | Err(_) => {
             secrets.redacted(&answer.0).or_withheld(|| Err(withheld()))
@@ -663,6 +666,7 @@ fn redact_outcome(
 ) {
     if let Ok(mut answer) = answers.get_mut(inserted.entity)
         && let Some(redacted) = redacted_answer(&answer, &secrets)
+        && let Some(answer) = answer.review()
     {
         answer.0 = redacted;
     }
@@ -698,7 +702,9 @@ fn redact_reviewed(
     secrets: Res<Secrets>,
 ) {
     for mut answer in &mut answers {
-        if let Some(redacted) = redacted_answer(&answer, &secrets) {
+        if let Some(redacted) = redacted_answer(&answer, &secrets)
+            && let Some(answer) = answer.review()
+        {
             answer.0 = redacted;
         }
     }
@@ -874,53 +880,37 @@ fn redact_hunks(hunks: &mut [Hunk], secrets: &Secrets) -> bool {
     changed
 }
 
-/// Each message that goes to its agent, its files attached, once every
-/// gate took the lines it takes as typed (a slash command, an answer), and
-/// before the fallback keeps or hands back one a turn did not send. One its
-/// agent accepted already, as before a restart, is redacted again once edited.
+/// Each message, once every gate took the lines it takes as typed (a slash
+/// command, an answer), and before the fallback keeps, tells or hands back
+/// any; and at the end of the frame, before they are kept for a restart. All,
+/// twice: one may teach a secret another shows bare. One taken over, or that
+/// no gate saw yet, teaches too, but stays as it is, unless [`SaveInbox`]
+/// saves it unseen: one a restart brought back, and at an exit every one.
 fn redact_messages(
     mut messages: Query<
-        (&mut Incoming, &Decision),
-        (IncomingMessages, Or<(Without<Started>, Changed<Incoming>)>),
+        (&mut Incoming, &Decision, Has<Admitted>, Has<Restored>),
+        (IncomingMessages, Without<Outcome>),
     >,
+    exiting: Option<Res<Exiting>>,
     secrets: Res<Secrets>,
 ) {
-    for (mut message, decision) in &mut messages {
-        if decision.is_decided() {
-            continue;
+    for _ in 0..2 {
+        for (mut message, decision, seen, restored) in &mut messages {
+            let kept = seen || restored || exiting.is_some();
+            if decision.is_decided() || !kept {
+                redact_message(&mut message.clone(), &secrets);
+            } else if redact_message(message.bypass_change_detection(), &secrets) {
+                message.set_changed();
+            }
         }
-        redact_message(&mut message, &secrets);
     }
 }
 
-/// Each message in an inbox that changed since, before it is kept for a
-/// restart.
-fn redact_kept(
-    mut messages: Query<
-        &mut Incoming,
-        (
-            IncomingMessages,
-            With<Started>,
-            Without<Outcome>,
-            Changed<Incoming>,
-        ),
-    >,
-    secrets: Res<Secrets>,
-) {
-    for mut message in &mut messages {
-        redact_message(&mut message, &secrets);
-    }
-}
-
-/// A message redacted in place, a change only if it held a secret.
-fn redact_message(message: &mut Mut<Incoming>, secrets: &Secrets) {
-    let parts = &mut message.bypass_change_detection().parts;
-    // Again, for a secret a later part taught to show bare in an earlier
-    // one.
-    if redact_parts(parts, secrets) {
-        redact_parts(parts, secrets);
-        message.set_changed();
-    }
+/// A message's title and parts redacted; whether any was.
+fn redact_message(message: &mut Incoming, secrets: &Secrets) -> bool {
+    let title = message.author.title.as_mut();
+    let titled = title.is_some_and(|title| secrets.redact(title));
+    redact_parts(&mut message.parts, secrets) || titled
 }
 
 /// Each of a message's parts redacted: its text, an attachment's label,
@@ -1133,7 +1123,7 @@ fn refuse_unknown(
         } else {
             continue;
         };
-        decision.decide(Decider::plugin(NAME), Outcome::refused(why));
+        decision.decide(Decider::plugin(NAME), Resolution::refused(why));
     }
 }
 

@@ -15,7 +15,7 @@ use rig_harness_test_support::{
 
 /// Answers a `look` call at once.
 fn look(called: On<ToolCalled<serde_json::Value>>, mut commands: Commands) {
-    let seen = Outcome::from(ToolResult::success("seen".into()));
+    let seen = Outcome::answered(ToolResult::success("seen".into()));
     commands.entity(called.call).insert_if_new(seen);
 }
 

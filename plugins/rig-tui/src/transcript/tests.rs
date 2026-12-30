@@ -19,7 +19,8 @@ use rig_ecs::agent::{AgentId, CallOf, Conversation, Partial, TurnOf};
 use rig_ecs::fork::{Ancestor, ForkedFrom};
 use rig_ecs::prelude::{Aside, AsideId, Author, Entry, Halt, MessageId};
 use rig_ecs::stage::{
-    Effect, EffectRecorded, EffectRequest, ForAgent, HoldOf, Outcome, Started, SupersededBy,
+    Effect, EffectRecorded, EffectRequest, ForAgent, HoldOf, Outcome, Resolution, Started,
+    SupersededBy,
 };
 use rig_ecs::tools::ToolRequest;
 use rig_ecs::turn::{ModelRequest, TurnCall};
@@ -1283,7 +1284,7 @@ fn reply(text: &str, calls: Vec<ToolCall>) -> Outcome {
     choice.extend(calls.into_iter().map(AssistantContent::ToolCall));
     let origin = rig_core::message::Origin::new("test.api", "test", "model-a");
     let reply = CompletionResponse::new(choice, Usage::default(), origin, json!({}));
-    Outcome::from(Ok(effect::Answered::Completion(reply.into())))
+    Outcome::answered(Ok(effect::Answered::Completion(reply.into())))
 }
 
 /// Spawns `effect`, answered, under `parent`, and runs a frame, so the
@@ -1308,7 +1309,7 @@ fn plain(kind: &str) -> (EffectRequest, Outcome) {
         kind,
         handler: None,
     };
-    (request, Outcome::custom(json!(null)))
+    (request, Outcome::answered(Resolution::custom(json!(null))))
 }
 
 /// The rows of `agent`'s transcript starting with `prefix`, stripped.
@@ -1378,7 +1379,7 @@ fn a_renderer_sees_the_calls_under_its_call_through_any_effect_and_after_a_resum
     let asking = settle(&mut app, briefed, asking);
     let source = ToolResult::success("fn main() {}\n".to_owned().into());
     let read = (ToolRequest { call: reading }, ForAgent(helper));
-    settle(&mut app, asking, (read, Outcome::from(source)));
+    settle(&mut app, asking, (read, Outcome::answered(source)));
     let expected = [
         "0 model helper Done looking",
         "1 read helper Done fn main() {}",
@@ -1422,7 +1423,7 @@ fn waited(id: u64, parent: Option<u64>, call: Option<CallRef>, took: u64) -> Eff
         name: "wait".to_owned(),
         args: "{}".to_owned(),
     };
-    let Outcome(outcome) = Outcome::from(ToolResult::success("done".to_owned().into()));
+    let Resolution(outcome) = Resolution::from(ToolResult::success("done".to_owned().into()));
     let key = effect::HandlerKey::new("tool:wait");
     let mut record = EffectRecord::new(EffectId::from_raw(id), key, kind, outcome);
     record.scope = Some(Arc::from("main"));
@@ -1479,7 +1480,7 @@ fn incremental_layout_tracks_the_calls_source_and_only_finishes_custom_rows() {
         let mut parent = waited(1, None, Some(at), 300);
         parent.scope = Some(Arc::from("parent"));
         let mut child = waited(2, Some(1), None, 50);
-        let Outcome(outcome) = Outcome::from(ToolResult::success(answer.to_owned().into()));
+        let Resolution(outcome) = Resolution::from(ToolResult::success(answer.to_owned().into()));
         child.outcome = outcome;
         PastEffects::new([parent, child])
     };
@@ -2090,12 +2091,7 @@ fn a_note_for_the_model_on_a_path_not_attached_is_not_drawn() {
     let typed = "compare @gone/x.rs";
     let attached = rig_tools::attach::attachments(typed, &base, &rig_tools::workspace::Local);
     let content = std::iter::once(rig_core::message::UserContent::text(typed))
-        .chain(
-            attached
-                .unattached
-                .into_iter()
-                .map(rig_core::message::UserContent::text),
-        )
+        .chain(attached.unattached.into_iter().map(|(_, note)| note))
         .collect();
     say(&mut app, agent, Message::User { content });
     let lines = super::super::tests::transcript(&mut app, agent);

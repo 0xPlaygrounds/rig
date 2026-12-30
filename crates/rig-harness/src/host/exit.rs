@@ -15,7 +15,7 @@ use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_core::effect::{Decider, EffectKind};
 use rig_ecs::agent::Notice;
-use rig_ecs::stage::{Decision, EffectRequest, Outcome, Settled, Started};
+use rig_ecs::stage::{Decision, EffectRequest, Resolution, Settled, Started};
 use rig_ecs::tasks::Wake;
 use rig_ecs::turn::Exiting;
 use rig_harness_protocol::SessionId;
@@ -180,7 +180,7 @@ fn has_launcher(world: &World) -> bool {
 /// Answers an exit effect once it starts: nothing held it back.
 fn answer_started(started: On<Add<Started>>, mut exits: Query<&mut Decision, With<ExitRequest>>) {
     if let Ok(mut decision) = exits.get_mut(started.entity) {
-        decision.decide(Decider::plugin("rig-harness"), Outcome::custom("exited"));
+        decision.decide(Decider::plugin("rig-harness"), Resolution::custom("exited"));
     }
 }
 

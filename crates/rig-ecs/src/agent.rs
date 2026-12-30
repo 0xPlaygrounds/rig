@@ -486,6 +486,7 @@ impl ToolAccess {
 ///
 /// [`ForAgent`]: super::stage::ForAgent
 #[derive(Component, Reflect, Debug)]
+#[component(on_remove = moved::<TurnOf>)]
 #[reflect(Component)]
 #[relationship(relationship_target = ActiveTurn)]
 #[require(Recovery, Turn, Name = Name::new("turn"))]

@@ -466,12 +466,11 @@ fn compact_near_the_window(
 }
 
 fn nothing_to_compact(
-    calls: Query<(Entity, &Summarizing, &ForAgent), (Added<Admitted>, ModelCalls)>,
+    mut calls: Query<(&mut Decision, &Summarizing, &ForAgent), (Added<Admitted>, ModelCalls)>,
     conversations: Query<&Conversation>,
-    mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
-    for (call, summarizing, &ForAgent(agent)) in &calls {
+    for (mut decision, summarizing, &ForAgent(agent)) in &mut calls {
         if !summarizing.messages.is_empty() {
             continue;
         }
@@ -487,9 +486,8 @@ fn nothing_to_compact(
             )
         };
         notices.write(notice);
-        commands
-            .entity(call)
-            .try_insert_if_new(Outcome(Err(ErrorReport::new(ErrorKind::Cancelled, why))));
+        let why = ErrorReport::new(ErrorKind::Cancelled, why);
+        decision.decide(Decider::plugin("rig-basics"), Err(why));
     }
 }
 

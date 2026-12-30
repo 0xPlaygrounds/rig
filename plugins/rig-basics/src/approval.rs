@@ -3,7 +3,9 @@
 //! Prepare or Gate; after every gate, [`ApprovalSystems`] holds the effect
 //! with one [`Ask`] listing every reason. [`ALLOW`] makes it [`Approved`];
 //! [`DENY`], or a text alone, refuses it with the user's note; with nobody to
-//! answer ([`Answerers`]) it is refused at once.
+//! answer ([`Answerers`]) it is refused at once. Not a message
+//! ([`Incoming`]), which no question can hold: a plugin takes it over, asks,
+//! and sends its own.
 //!
 //! ```
 //! use rig_basics::approval::{Approved, NeedsApproval};
@@ -28,8 +30,10 @@
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use rig_core::effect::Decider;
+use rig_ecs::inbox::Incoming;
 use rig_ecs::stage::{
     AgentPass, Decision, EffectRequest, ForAgent, GateSystems, HoldOf, Outcome, ReadyToStart,
+    Resolution,
 };
 use rig_ecs::tools::ToolRequest;
 
@@ -132,7 +136,12 @@ fn ask(
             Option<&EffectRequest>,
             &mut Decision,
         ),
-        (ReadyToStart, Without<Approved>, Without<Ask>),
+        (
+            ReadyToStart,
+            Without<Approved>,
+            Without<Ask>,
+            Without<Incoming>,
+        ),
     >,
     answerers: Answerers,
     mut commands: Commands,
@@ -149,7 +158,7 @@ fn ask(
         if !answerers.can_answer(agent) {
             decision.decide(
                 Decider::plugin(first.by.clone()),
-                Outcome::refused(format!(
+                Resolution::refused(format!(
                     "Needs the user's approval, and nobody can answer: {}",
                     reasons.collect::<Vec<_>>().join(" ")
                 )),
@@ -202,7 +211,7 @@ fn answered(
                     _ => "The user denied this.".to_owned(),
                 };
                 if let Ok(mut decision) = effects.get_mut(effect) {
-                    decision.decide(Decider::Person, Outcome::refused(why));
+                    decision.decide(Decider::Person, Resolution::refused(why));
                 }
             }
         }

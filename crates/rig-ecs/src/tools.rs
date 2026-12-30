@@ -31,7 +31,8 @@ use super::agent::{AgentId, CallOf, Notice, RunTools, SpawnedBy, ToolAccess, Tur
 use super::effects::Handler;
 use super::restore::Interrupted;
 use super::stage::{
-    Admitted, CallCancel, Decision, Effect, ForAgent, Outcome, Settled, Started, SupersededBy,
+    Admitted, CallCancel, Decision, Effect, ForAgent, Outcome, Resolution, Settled, Started,
+    SupersededBy,
 };
 use super::tasks::Wake;
 use super::turn::fail;
@@ -159,7 +160,7 @@ pub(crate) struct OriginalCall {
 /// in Review. `None` keeps the answer. One per app; a redaction plugin sets
 /// it.
 #[derive(Resource, Clone)]
-pub struct ResultFilter(pub Arc<dyn Fn(&Outcome) -> Option<Outcome> + Send + Sync>);
+pub struct ResultFilter(pub Arc<dyn Fn(&Resolution) -> Option<Resolution> + Send + Sync>);
 
 impl ToolRequest {
     /// A call in a live or restored reply, identified by position even
@@ -202,7 +203,7 @@ pub struct CallHandler(pub Handler);
 /// on the tool's entity, so the observer [`AppToolsExt::add_open_tool`]
 /// registered handles it. The call stays open until its
 /// [`Decision`] is decided, such as with
-/// `Outcome::from(ToolResult::success("Done.".into()))`; despawning it, as
+/// `Resolution::from(ToolResult::success("Done.".into()))`; despawning it, as
 /// a [`StopTurn`](super::agent::StopTurn) does, cancels it. The call
 /// carries its [`CallCancel`] by then, for the work to observe.
 #[derive(EntityEvent, Clone)]
@@ -658,8 +659,8 @@ pub(crate) struct MissingTools(HashMap<String, u32>);
 /// the answers from a record and before every gate, so no gate sees it,
 /// and one after the gates reads its [`Outcome`]. Run on every pass, so
 /// what changed since, such as the agent's [`ToolAccess`], counts. A call a
-/// restart [`Interrupted`] is not one to start: it is answered with the
-/// result it has, or as cut short, whatever tools there are now.
+/// restart [`Interrupted`] is not one to start: it is answered as cut short,
+/// whatever tools there are now.
 pub(crate) fn refuse_calls(
     calls: Query<
         (
@@ -712,7 +713,7 @@ pub(crate) fn refuse_calls(
             }
             commands
                 .entity(entity)
-                .try_insert_if_new(Outcome(Err(report)));
+                .try_insert_if_new(Outcome::new(Err(report)));
         }
     }
 }

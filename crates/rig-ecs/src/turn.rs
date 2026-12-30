@@ -64,9 +64,7 @@ use super::agent::{
     LastUsage, Notice, Partial, Spawned, SpawnedBy, Stop, StopReached, StopScope, StopTurn,
     SystemPrompt, ToolAccess, Turn, TurnFailure, TurnOf, TurnOutcome,
 };
-use super::inbox::{
-    Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver, keep_on_the_way,
-};
+use super::inbox::{Attachment, DeliveryMode, Inboxes, Incoming, MessagePart, Unanswered, deliver};
 use super::model::{CacheSetting, Connection, ReasoningSetting};
 use super::prompt::{self, PromptSection, SectionOf};
 use super::requests::Requests;
@@ -77,8 +75,8 @@ use super::session_log::{SessionLog, save_conversation};
 use super::stage::Stage;
 use super::stage::{
     Admitted, CallCancel, Decision, Effect, ForAgent, HoldOf, Holds, IfStopped, Outcome, Published,
-    ReadyToSettle, ReplyWait, Settled, Started, SupersededBy, Supersedes, Waiting, apply_decision,
-    cancel, release, stop_running,
+    ReadyToSettle, ReplyWait, Resolution, Settled, Started, SupersededBy, Supersedes, Waiting,
+    apply_decision, cancel, release, stop_running,
 };
 use super::tasks::{Draining, Leaving, Running, Wake, arrived};
 use super::tools::{Footprint, OriginalCall, ResultFilter, ToolDef, ToolRequest, offered};
@@ -149,7 +147,7 @@ impl Backoff {
 /// A model call: an effect entity whose request is `request`, sent to
 /// `connection`, else to the model of the agent it is [`ForAgent`]. Its
 /// [`Outcome`] is rig-core's `Outcome::Completion` (see
-/// [`Outcome::completion`]). Prepare may change the request and the
+/// [`Resolution::completion`]). Prepare may change the request and the
 /// connection; after its Edit phase the kernel puts the connection the
 /// call goes to on it as [`Adapted`], which the Adapt phases change. Start
 /// fits the request to that connection (an option the model cannot take
@@ -808,13 +806,12 @@ impl Stopper<'_, '_> {
         if let Some((reply, calls)) = reply.zip(calls) {
             for slot in reply_slots(reply, calls, &self.replies) {
                 let call = slot.call;
-                // Neither a gate decision nor a restored result was cut short.
+                // A gate decision was not cut short.
                 if call.outcome.is_none()
                     && !self
                         .decisions
                         .get(call.entity)
                         .is_ok_and(Decision::is_decided)
-                    && !matches!(call.interrupted, Some(Interrupted::Settled(_)))
                 {
                     cut.push(slot.original.at);
                 }
@@ -844,7 +841,8 @@ impl Stopper<'_, '_> {
             let results =
                 tool_results_entry(slots.iter().map(|&(ref original, ref asked, entity)| {
                     let kept = facts(world.get(entity), world.get(entity));
-                    let outcome = world.get::<Outcome>(entity).map(Cow::Borrowed);
+                    let outcome = world.get::<Outcome>(entity);
+                    let outcome = outcome.map(|outcome| Cow::Borrowed(&**outcome));
                     (original, asked, kept, outcome)
                 }));
             let log = world.get_resource::<SessionLog>().cloned();
@@ -919,35 +917,27 @@ impl Stopper<'_, '_> {
 }
 
 /// Review stopped tools before either the reply or a background message
-/// can publish them. A later tick preserves the raw answers in the record.
+/// can publish them.
 fn review_stopped(world: &mut World, calls: &[Entity]) {
-    let Some(filter) = world.get_resource::<ResultFilter>() else {
+    let Some(filter) = world.get_resource::<ResultFilter>().cloned() else {
         return;
     };
-    let mut changes = Vec::new();
     for &call in calls {
-        if let Ok(entity) = world.get_entity(call)
-            && entity.contains::<Effect>()
-            && entity.contains::<ToolRequest>()
-            && !entity.contains::<Settled>()
-            && !entity.contains::<SupersededBy>()
-            && let Some(reviewed) = entity.get::<Outcome>().and_then(|raw| (filter.0)(raw))
+        if let Ok(mut call) = world.get_entity_mut(call)
+            && call.contains::<ToolRequest>()
+            && !call.contains::<Settled>()
+            && !call.contains::<SupersededBy>()
+            && let Some(mut outcome) = call.get_mut::<Outcome>()
+            && let Some(reviewed) = (filter.0)(&outcome)
+            && let Some(answer) = outcome.review()
         {
-            changes.push((call, reviewed));
-        }
-    }
-    if !changes.is_empty() {
-        world.increment_change_tick();
-        for (call, reviewed) in changes {
-            if let Some(mut outcome) = world.get_mut::<Outcome>(call) {
-                *outcome = reviewed;
-            }
+            *answer = reviewed;
         }
     }
 }
 
-/// Answers an unsettled call with its stop override, gate decision, restored
-/// result, or cancellation, in that order. A superseded call gets no answer.
+/// Answers an unsettled call with its stop override, gate decision or
+/// cancellation, in that order. A superseded call gets no answer.
 fn answer_stopped(world: &mut World, call: Entity, why: &str) {
     let Ok(mut entity) = world.get_entity_mut(call) else {
         return;
@@ -963,8 +953,6 @@ fn answer_stopped(world: &mut World, call: Entity, why: &str) {
         outcome.clone()
     } else if entity.get::<Decision>().is_some_and(Decision::is_decided) {
         return apply_decision(entity);
-    } else if let Some(Interrupted::Settled(result)) = entity.get() {
-        result.clone().into()
     } else {
         let said = if entity.contains::<ToolRequest>() {
             // A start mark may be for a writer that replaced the restored request.
@@ -979,9 +967,9 @@ fn answer_stopped(world: &mut World, call: Entity, why: &str) {
         } else {
             why.to_owned()
         };
-        Outcome(Err(ErrorReport::new(ErrorKind::Cancelled, said)))
+        Resolution(Err(ErrorReport::new(ErrorKind::Cancelled, said)))
     };
-    entity.insert(answer);
+    entity.insert(Outcome::new(answer));
 }
 
 /// What a tool call that did not finish, for `why`, the model reads
@@ -1000,7 +988,7 @@ pub(crate) fn not_finished(why: &str, started: bool, footprint: Option<&Footprin
 }
 
 /// Borrow the result so projecting a large attachment only copies its data once.
-fn tool_result(outcome: &Outcome) -> Cow<'_, ToolResult> {
+fn tool_result(outcome: &Resolution) -> Cow<'_, ToolResult> {
     match &outcome.0 {
         Ok(effect::Answered::ToolResult { result }) => Cow::Borrowed(result),
         _ => Cow::Owned(outcome.tool_result()),
@@ -1015,7 +1003,7 @@ fn tool_results_entry<'a, 'o>(
             &'a OriginalCall,
             &'a ToolRequest,
             Option<ToolResultContext>,
-            Option<Cow<'o, Outcome>>,
+            Option<Cow<'o, Resolution>>,
         ),
     >,
 ) -> Option<Entry> {
@@ -1040,7 +1028,7 @@ fn tool_results_entry<'a, 'o>(
 /// Project each winner exactly once per original slot, retaining its facts.
 fn reply_results<'a>(
     slots: impl IntoIterator<Item = ReplySlot<'a>>,
-    mut answer: impl FnMut(&ReplySlot<'a>) -> Option<Cow<'a, Outcome>>,
+    mut answer: impl FnMut(&ReplySlot<'a>) -> Option<Cow<'a, Resolution>>,
 ) -> Option<Entry> {
     tool_results_entry(slots.into_iter().map(|slot| {
         let kept = facts(slot.call.published, slot.call.kept);
@@ -1074,8 +1062,7 @@ impl Default for Exiting {
 /// [`Exiting`] reason, so a restart finds nothing to carry on; a turn a
 /// plugin lets [`CarryOn`] is left unended for the restart, the results its
 /// reply's calls got logged. Every [`Running`] task, a plugin's too, is
-/// taken first and cancelled within [`EXIT_GRACE`], and each message still
-/// on its way to an agent is kept in its inbox.
+/// taken first and cancelled within [`EXIT_GRACE`].
 pub(crate) fn stop_turns_on_exit(world: &mut World) {
     let why = world.get_resource_or_init::<Exiting>().0.clone();
     let mut leaving = take_running(world, &why);
@@ -1094,9 +1081,6 @@ pub(crate) fn stop_turns_on_exit(world: &mut World) {
         warn!("could not report the calls left running at exit: {error}");
     }
     world.flush();
-    if let Err(error) = world.run_system_cached(keep_on_the_way) {
-        warn!("could not keep the messages on their way at exit: {error}");
-    }
     let deadline = Instant::now() + EXIT_GRACE;
     loop {
         leaving = leaving.into_iter().filter_map(Leaving::poll).collect();
@@ -1147,6 +1131,7 @@ fn log_answered_results(
             let call = &slot.call;
             let outcome = call
                 .outcome
+                .map(|outcome| &**outcome)
                 .or_else(|| call.if_stopped.map(|stopped| &stopped.0))?;
             let reviewed = filter
                 .as_deref()
@@ -1275,7 +1260,7 @@ pub(crate) fn build_requests(
             agent.and_then(|agent| Some((agent, agents.get_mut(agent).ok()?)))
         else {
             let why = ErrorReport::new(ErrorKind::Internal, "a model call needs an agent");
-            built.try_insert_if_new(Outcome(Err(why)));
+            built.try_insert_if_new(Outcome::new(Err(why)));
             continue;
         };
         if call.agent.is_none() {
@@ -1314,7 +1299,7 @@ pub(crate) fn build_requests(
             let why = ErrorReport::new(ErrorKind::Internal, "The conversation is empty.");
             commands
                 .entity(call.entity)
-                .try_insert_if_new(Outcome(Err(why)));
+                .try_insert_if_new(Outcome::new(Err(why)));
             continue;
         }
         let model = build(agent, &builder, connection, &parts);
@@ -1671,9 +1656,9 @@ pub(crate) fn judge_failures(
     policy: Res<RetryPolicy>,
     mut commands: Commands,
 ) {
-    for (call, effect, Outcome(outcome), of, own) in &failed {
+    for (call, effect, outcome, of, own) in &failed {
         let own = own_count(own);
-        let Err(report) = outcome else {
+        let Err(report) = &outcome.0 else {
             continue;
         };
         if !effect.ran() {
@@ -1724,8 +1709,8 @@ pub(crate) fn back_off(
     mut notices: MessageWriter<Notice>,
 ) {
     for (call, (own, turn_call)) in &failed {
-        let (call, effect, Outcome(outcome), RetryVerdict(verdict), &CallOf(turn)) = call;
-        let (Err(report), Verdict::Retry(delay)) = (outcome, verdict) else {
+        let (call, effect, outcome, RetryVerdict(verdict), &CallOf(turn)) = call;
+        let (Err(report), Verdict::Retry(delay)) = (&outcome.0, verdict) else {
             continue;
         };
         let Ok((&TurnOf(agent), recovery, ending)) = turns.get_mut(turn) else {
@@ -1862,7 +1847,7 @@ pub(crate) fn commit_turn_calls(
     for (call, effect, outcome, verdict, &CallOf(turn), superseded) in &calls {
         // What it streamed is in the conversation now, or never goes there.
         commands.entity(call).try_remove::<(Partial, Feed)>();
-        let Some(Outcome(outcome)) = outcome.filter(|_| !superseded) else {
+        let Some(outcome) = outcome.filter(|_| !superseded) else {
             continue;
         };
         let Ok((&TurnOf(agent), mut recovery, mut state, ending)) = turns.get_mut(turn) else {
@@ -1872,7 +1857,7 @@ pub(crate) fn commit_turn_calls(
             continue;
         };
         let failed = ending.and_then(TurnOutcome::stops);
-        let report = match outcome {
+        let report = match &outcome.0 {
             Ok(effect::Answered::Completion(response)) => {
                 recovery.retries = 0;
                 let asked = match answered.append(agent, response, &mut commands) {
@@ -2004,7 +1989,7 @@ fn spawn_reply(
         let refused = cut_off.contains(&call.id).then(|| {
             let name = call.function.name.as_str();
             let why = feedback::output_limit_feedback(name, &call.function.raw_arguments());
-            Outcome(Err(ErrorReport::new(
+            Resolution(Err(ErrorReport::new(
                 ErrorKind::Tool(ToolErrorKind::InvalidArgs),
                 why,
             )))
@@ -2015,7 +2000,7 @@ fn spawn_reply(
         };
         let mut call = commands.spawn(ToolRequest { call }.in_reply(at, reply, turn, agent));
         if let Some(refused) = refused {
-            call.insert(refused);
+            call.insert(Outcome::new(refused));
         }
     }
 }
@@ -2032,7 +2017,6 @@ pub(crate) struct ReplyCall {
     kept: Option<&'static KeptFacts>,
     successor: Option<&'static SupersededBy>,
     footprint: Option<&'static Footprint>,
-    interrupted: Option<&'static Interrupted>,
     settled: Has<Settled>,
     started: Has<Started>,
     waiting: Has<Waiting>,
@@ -2321,13 +2305,13 @@ fn stop_detached(world: &mut World, calls: Vec<Entity>, cause: &StopCause) {
 }
 
 /// What the model reads in place of the result of a call that is detached.
-fn receipt(effect: EffectId, started: bool) -> Outcome {
+fn receipt(effect: EffectId, started: bool) -> Resolution {
     let status = if started {
         format!("This call continues in the background as `{effect}`.")
     } else {
         format!("This call is `{effect}`. It has not started.")
     };
-    Outcome::from(ToolResult::success(
+    Resolution::from(ToolResult::success(
         format!(
             "Not finished yet. {status} When it ends, a message brings its result; none comes if \
              rig itself ends first. Do not repeat it or poll for it. Carry on with work that does \
@@ -2375,9 +2359,11 @@ pub(crate) fn report_detached(
         let outcome = world
             .get::<Outcome>(call)
             .filter(|_| world.get::<SupersededBy>(call).is_none());
-        let result = outcome.map(tool_result);
+        let result = outcome.map(|outcome| tool_result(outcome));
         let cancelled = detached.stopped
-            || matches!(outcome, Some(Outcome(Err(report))) if report.kind == ErrorKind::Cancelled);
+            || outcome.is_some_and(
+                |outcome| matches!(&outcome.0, Err(report) if report.kind == ErrorKind::Cancelled),
+            );
         let how = match &result {
             _ if cancelled => "was stopped before it finished",
             Some(result) if result.is_skipped() => "was skipped",
@@ -2533,9 +2519,10 @@ pub(crate) fn commit_replies(
             }
             // A stop override is not a result of interrupting a still-running batch.
             let stopped = call.if_stopped.filter(|_| !unfinished).map(|s| &s.0);
-            Some(match call.outcome.or(stopped) {
+            let outcome = call.outcome.map(|outcome| &**outcome);
+            Some(match outcome.or(stopped) {
                 Some(outcome) => Cow::Borrowed(outcome),
-                None => Cow::Owned(Outcome::from(ToolResult::failed(
+                None => Cow::Owned(Resolution::from(ToolResult::failed(
                     ToolExecutionError::other("the call had no result"),
                 ))),
             })
@@ -2544,7 +2531,11 @@ pub(crate) fn commit_replies(
             commit_results(&mut conversation, results);
         }
         if !ending.is_some_and(TurnOutcome::is_stopping) {
-            commands.spawn(turn_call(turn, agent));
+            let mut next = commands.spawn(turn_call(turn, agent));
+            // Its turn may yet be stopped, as one restored with its results is.
+            if restored.contains(turn) {
+                next.insert(Restored);
+            }
         }
     }
 }
@@ -2592,7 +2583,10 @@ pub(crate) fn end_turns(
                 notices.write(Notice::error(agent, failure_notice(failure.why())));
                 match taken {
                     Some(texts) if !texts.is_empty() => {
-                        commands.entity(agent).try_insert(Unanswered(texts));
+                        let kept = Vec::new();
+                        commands
+                            .entity(agent)
+                            .try_insert(Unanswered { texts, kept });
                     }
                     taken => {
                         notices.write(Notice::info(agent, way_on(taken.is_some())));

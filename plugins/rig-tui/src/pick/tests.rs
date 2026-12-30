@@ -274,7 +274,11 @@ fn the_view_answers_the_questions_of_every_agent() {
     // An answer from elsewhere closes the question here.
     let elsewhere = spawn_ask(&mut app, agent, Ask::yes_no("Again?"));
     assert_eq!(shown(&mut app).as_deref(), Some("Again?"));
-    insert(&mut app, elsewhere, Answer::choice("yes").outcome());
+    insert(
+        &mut app,
+        elsewhere,
+        Outcome::answered(Answer::choice("yes").outcome()),
+    );
     assert_eq!(shown(&mut app), None);
 }
 
@@ -1497,7 +1501,11 @@ fn a_question_closed_elsewhere_leaves_no_editor_answering_it() {
         editor.map(|editor| (editor.answering(), editor.text().to_owned()))
     };
     assert_eq!(held(&app), Some((Some(ask), "Fix the parser".to_owned())));
-    insert(&mut app, ask, Outcome::custom("answered elsewhere"));
+    insert(
+        &mut app,
+        ask,
+        Outcome::answered(Resolution::custom("answered elsewhere")),
+    );
     assert_eq!(held(&app), Some((None, "my search".to_owned())));
 }
 

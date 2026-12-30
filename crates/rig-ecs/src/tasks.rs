@@ -130,14 +130,14 @@ impl Running {
     /// Spawns `work` on `pool` for the effect it goes on, such as an open
     /// tool call's `ToolResult`; it ends as the effect's
     /// [`stage::Outcome`], unless something answered it first.
-    pub fn answering<T: Into<stage::Outcome> + Send + 'static>(
+    pub fn answering<T: Into<stage::Resolution> + Send + 'static>(
         pool: &TaskPool,
         wake: &Wake,
         work: impl ConditionalSendFuture<Output = T> + 'static,
     ) -> Self {
         Self::finishing(pool, wake, work, |mut entity, output| {
-            let outcome: stage::Outcome = output.into();
-            entity.insert_if_new(outcome);
+            let outcome: stage::Resolution = output.into();
+            entity.insert_if_new(stage::Outcome::new(outcome));
         })
     }
 

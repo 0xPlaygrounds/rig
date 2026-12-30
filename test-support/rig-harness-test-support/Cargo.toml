@@ -23,7 +23,7 @@ bevy_ecs = { workspace = true, features = ["debug"] }
 # The clock `advance` moves on.
 bevy_time = { workspace = true }
 rig-core = { workspace = true, features = ["test-utils"] }
-rig-ecs = { path = "../../crates/rig-ecs" }
+rig-ecs = { path = "../../crates/rig-ecs", features = ["test-utils"] }
 # The questions `AnswerAsks` answers.
 rig-harness = { path = "../../crates/rig-harness" }
 # The store a test keeps its session in.

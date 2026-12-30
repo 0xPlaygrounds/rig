@@ -248,7 +248,7 @@ fn the_first_decision_wins() {
         (
             |mut effects: Query<&mut Decision, (ReadyToStart, PluginEffects)>| {
                 for mut decision in &mut effects {
-                    decision.decide(Decider::plugin("refuser"), Outcome::refused("not now"));
+                    decision.decide(Decider::plugin("refuser"), Resolution::refused("not now"));
                 }
             },
             // Ordered after the refusal, this one decides too: it loses,
@@ -290,7 +290,7 @@ fn an_effect_answered_before_its_decision_was_applied_names_no_decider() {
     let mut app = app();
     let refuse = |mut effects: Query<&mut Decision, (ReadyToStart, PluginEffects)>| {
         for mut decision in &mut effects {
-            decision.decide(Decider::plugin("refuser"), Outcome::refused("not now"));
+            decision.decide(Decider::plugin("refuser"), Resolution::refused("not now"));
         }
     };
     // Answers `answered` itself, after the refusal and before Start
@@ -299,7 +299,9 @@ fn an_effect_answered_before_its_decision_was_applied_names_no_decider() {
                   mut commands: Commands| {
         for (entity, request) in &effects {
             if request.kind.name() == "answered" {
-                commands.entity(entity).insert(Outcome::custom("answered"));
+                commands
+                    .entity(entity)
+                    .insert(Outcome::answered(Resolution::custom("answered")));
             }
         }
     };
@@ -344,7 +346,7 @@ fn after_the_gates_an_answer_sees_their_decisions_and_holds() {
                     } else if decision.is_decided() {
                         "decided"
                     } else {
-                        decision.decide(Decider::plugin("test"), Outcome::custom("cached"));
+                        decision.decide(Decider::plugin("test"), Resolution::custom("cached"));
                         "cached"
                     };
                     let what = format!("{name}: {what}");
@@ -359,7 +361,7 @@ fn after_the_gates_an_answer_sees_their_decisions_and_holds() {
                 for (effect, way, mut decision) in &mut effects {
                     match way {
                         Way::Refuse => {
-                            decision.decide(Decider::plugin("test"), Outcome::refused("no"));
+                            decision.decide(Decider::plugin("test"), Resolution::refused("no"));
                         }
                         Way::Hold => {
                             commands.spawn(HoldOf(effect));
@@ -456,7 +458,7 @@ fn an_open_tool_starts_a_call_only_once_its_arguments_parse() {
             let Ok((mut decision, started)) = calls.get_mut(called.call) else {
                 return;
             };
-            decision.decide(Decider::plugin("test"), Outcome::custom("done"));
+            decision.decide(Decider::plugin("test"), Resolution::custom("done"));
             told.0.push(Told {
                 tool: called.entity,
                 call: called.call,
@@ -549,7 +551,7 @@ fn an_open_tool_starts_a_call_only_once_its_arguments_parse() {
 /// A gate that refuses every tool call.
 fn refuse_calls(mut calls: Query<&mut Decision, (ReadyToStart, ToolCalls)>) {
     for mut decision in &mut calls {
-        decision.decide(Decider::plugin("test"), Outcome::refused("no"));
+        decision.decide(Decider::plugin("test"), Resolution::refused("no"));
     }
 }
 
@@ -566,7 +568,7 @@ fn allow_calls(mut calls: Query<&mut Decision, (ReadyToStart, ToolCalls)>) {
 /// A gate that takes every message over.
 fn take_messages(mut messages: Query<&mut Decision, (ReadyToStart, IncomingMessages)>) {
     for mut decision in &mut messages {
-        decision.decide(Decider::plugin("test"), Outcome::custom("taken"));
+        decision.decide(Decider::plugin("test"), Resolution::custom("taken"));
     }
 }
 
@@ -637,7 +639,7 @@ fn an_effect_decided_as_its_hold_goes_never_starts() {
         AgentPass,
         (|mut asked: Query<&mut Decision, (ReadyToStart, With<Asked>)>| {
             for mut decision in &mut asked {
-                decision.decide(Decider::plugin("test"), Outcome::custom("no"));
+                decision.decide(Decider::plugin("test"), Resolution::custom("no"));
             }
         })
         .in_set(Stage::Gate),
@@ -653,7 +655,7 @@ fn an_effect_decided_as_its_hold_goes_never_starts() {
             if let Ok(mut decision) = decisions.get_mut(asked.call) {
                 decision.decide(
                     Decider::plugin("test"),
-                    Outcome::refused("the user said no"),
+                    Resolution::refused("the user said no"),
                 );
             }
             commands.entity(asked.hold).despawn();
@@ -799,7 +801,9 @@ fn reviews_edit_in_place_in_order_and_the_record_keeps_the_raw_outcome() {
          mut hold: ResMut<ReviewHold>,
          mut commands: Commands| {
             for (effect, mut outcome) in &mut effects {
-                *outcome = Outcome::from(rig_core::tool::ToolResult::skipped("redacted"));
+                if let Some(answer) = outcome.review() {
+                    *answer = rig_core::tool::ToolResult::skipped("redacted").into();
+                }
                 commands.entity(effect).insert(Redacted);
                 hold.0 = Some(commands.spawn(HoldOf(effect)).id());
             }
@@ -815,7 +819,9 @@ fn reviews_edit_in_place_in_order_and_the_record_keeps_the_raw_outcome() {
             let before = outcome.tool_result().output().render();
             seen.0.push(before.clone());
             let checked = format!("{before}, checked");
-            *outcome = Outcome::from(rig_core::tool::ToolResult::skipped(checked));
+            if let Some(answer) = outcome.review() {
+                *answer = rig_core::tool::ToolResult::skipped(checked).into();
+            }
             commands.entity(effect).insert(Checked);
         }
     };
@@ -832,6 +838,9 @@ fn reviews_edit_in_place_in_order_and_the_record_keeps_the_raw_outcome() {
     }
     app.update();
     assert!(has::<Settled>(&app, effect), "settled once released");
+    let mut late = app.world_mut().get_mut::<Outcome>(effect);
+    let late = late.as_mut().map(|outcome| outcome.review().is_none());
+    assert_eq!(late, Some(true), "a settled answer is final");
     let seen = seen(&app);
     assert!(
         matches!(seen.as_slice(), [only] if only.contains("redacted")),
@@ -883,16 +892,18 @@ fn approve(
 ) -> bevy_ecs::error::Result {
     breaks(&broken, Stage::Review)?;
     for mut outcome in &mut calls {
-        if outcome.completion().map(|reply| reply.text()).as_deref() == Some("draft") {
-            *outcome = replied_with("approved");
+        if outcome.completion().map(|reply| reply.text()).as_deref() == Some("draft")
+            && let Some(answer) = outcome.review()
+        {
+            *answer = replied_with("approved");
         }
     }
     Ok(())
 }
 
 /// A model call's answer of `text`.
-fn replied_with(text: &str) -> Outcome {
-    Outcome(Ok(rig_core::effect::Answered::Completion(mock_response(
+fn replied_with(text: &str) -> Resolution {
+    Resolution(Ok(rig_core::effect::Answered::Completion(mock_response(
         vec![AssistantContent::text(text)],
     ))))
 }
@@ -949,7 +960,10 @@ fn a_failing_stage_system_closes_its_stage() {
     app.world_mut().resource_mut::<Broken>().0 = Some(Stage::Review);
     let reviewed = app
         .world_mut()
-        .spawn((open("reviewed"), Outcome::refused("no")))
+        .spawn((
+            open("reviewed"),
+            Outcome::answered(Resolution::refused("no")),
+        ))
         .id();
     app.update();
     assert!(!has::<Settled>(&app, reviewed));
@@ -965,7 +979,10 @@ fn a_failing_stage_system_closes_its_stage() {
     let request = rig_core::completion::CompletionRequest::new(Message::user("hi"));
     let drafted = app
         .world_mut()
-        .spawn((ModelRequest::new(request), replied_with("draft")))
+        .spawn((
+            ModelRequest::new(request),
+            Outcome::answered(replied_with("draft")),
+        ))
         .id();
     app.update();
     assert!(!has::<Settled>(&app, drafted));
@@ -1339,7 +1356,7 @@ fn gate(
                 gated.hold = Some(commands.spawn(HoldOf(call)).id());
             }
             "refused" => {
-                decision.decide(Decider::plugin("test"), Outcome::refused("not this one"));
+                decision.decide(Decider::plugin("test"), Resolution::refused("not this one"));
             }
             _ => {}
         }
@@ -1837,7 +1854,7 @@ fn refuse_when_asked(
     mut calls: Query<&mut Decision, (ReadyToStart, ModelCalls, With<TurnCall>)>,
 ) {
     for mut decision in calls.iter_mut().filter(|_| refusing.0) {
-        decision.decide(Decider::plugin("test"), Outcome::refused("not now"));
+        decision.decide(Decider::plugin("test"), Resolution::refused("not now"));
     }
 }
 
@@ -2405,7 +2422,10 @@ fn a_side_call_is_built_from_its_agent_and_leaves_the_conversation_alone() {
             |settled: On<Add<Settled>>,
              calls: Query<&Outcome, With<SideCall>>,
              mut answers: ResMut<SideAnswers>| {
-                let reply = calls.get(settled.entity).ok().and_then(Outcome::completion);
+                let reply = calls
+                    .get(settled.entity)
+                    .ok()
+                    .and_then(|it| it.completion());
                 let text = reply.and_then(|reply| reply.message()?.final_answer());
                 answers.0.extend(text);
             },
@@ -2624,7 +2644,10 @@ fn a_messages_parts_go_to_the_model_in_its_authors_order() {
 fn run_in_shell(mut typed: Query<(&Incoming, &mut Decision), (ReadyToStart, IncomingMessages)>) {
     for (typed, mut decision) in &mut typed {
         if typed.author.kind == AuthorKind::User && typed.text().starts_with('!') {
-            decision.decide(Decider::plugin("test"), Outcome::custom("ran in a shell"));
+            decision.decide(
+                Decider::plugin("test"),
+                Resolution::custom("ran in a shell"),
+            );
         }
     }
 }
@@ -2701,44 +2724,6 @@ fn a_message_taken_over_in_gate_is_never_delivered_and_one_accepted_carries_the_
     assert!(message_record(&app, "!pwd").is_some());
 }
 
-/// A sender takes back a note its busy agent accepted and was not given
-/// yet by deciding it: it leaves the inbox and never reaches the
-/// conversation, though the turn ends without another model call.
-#[test]
-fn an_accepted_note_withdrawn_by_deciding_it_is_never_delivered() {
-    let mut app = app();
-    app.init_resource::<Judging>()
-        .add_systems(AgentPass, hold_answers.in_set(Stage::Review));
-    let model = Model::from_stream_turns([answer("done")]);
-    let agent = agent_on(&mut app, &model);
-    let held = |world: &mut World| world.resource::<Judging>().0.is_some();
-    assert!(run_until(&mut app, held));
-    let note = |text: &str| {
-        let note = Incoming::new(text, DeliveryMode::Inform).with_author(Author::plugin("check"));
-        (note, ForAgent(agent))
-    };
-    let kept = app.world_mut().spawn(note("the docs build")).id();
-    let taken_back = app.world_mut().spawn(note("the tests fail")).id();
-    let accepted = |world: &mut World| {
-        world.get::<Started>(kept).is_some() && world.get::<Started>(taken_back).is_some()
-    };
-    assert!(run_until(&mut app, accepted));
-    if let Some(mut decision) = app.world_mut().get_mut::<Decision>(taken_back) {
-        decision.decide(Decider::plugin("test"), Outcome::custom("withdrawn"));
-    }
-    app.update();
-    if let Some((_, hold)) = app.world().resource::<Judging>().0 {
-        app.world_mut().despawn(hold);
-    }
-    assert_ended(&mut app);
-    let said = serde_json::to_string(&conversation(&app, agent)).unwrap_or_default();
-    assert!(
-        said.contains("the docs build") && !said.contains("the tests fail"),
-        "{said}"
-    );
-    assert_eq!(model.request_count(), 1);
-}
-
 /// The holds a reviewer put on tool calls as they answered.
 #[derive(Resource, Default)]
 struct Reviewing(Vec<Entity>);
@@ -2774,7 +2759,7 @@ fn a_steering_message_taken_back_as_the_next_call_is_built_is_never_sent() {
     // In one frame: taken back, sent again changed, and the result let go.
     let world = app.world_mut();
     if let Some(mut decision) = world.get_mut::<Decision>(old) {
-        decision.decide(Decider::plugin("test"), Outcome::custom("taken back"));
+        decision.decide(Decider::plugin("test"), Resolution::custom("taken back"));
     }
     world.spawn(steer("use spaces"));
     for hold in std::mem::take(&mut world.resource_mut::<Reviewing>().0) {
@@ -2794,10 +2779,6 @@ fn a_steering_message_taken_back_as_the_next_call_is_built_is_never_sent() {
         "{said}"
     );
 }
-
-/// Whether [`keep_on_stop`] keeps what a stopped turn did not send.
-#[derive(Resource, Default)]
-struct KeepUnsent(bool);
 
 /// The text each [`Recalled`] handed back.
 #[derive(Resource, Default)]
@@ -2822,75 +2803,58 @@ fn collect_recalled(app: &mut App) {
     );
 }
 
-/// Keeps the messages a turn the user stopped did not send, when
-/// [`KeepUnsent`] says so.
-fn keep_on_stop(
-    unsent: Query<(Entity, &Unsent), Added<Unsent>>,
-    keep: Res<KeepUnsent>,
-    mut commands: Commands,
-) {
-    for (message, unsent) in &unsent {
-        if keep.0
-            && matches!(&unsent.ended, Some(TurnOutcome::Stopped(stop)) if *stop.cause() == StopCause::User)
-        {
-            commands.entity(message).remove::<Unsent>();
+/// A message decided as the pass's decisions are applied, after the gates,
+/// is taken over all the same.
+#[test]
+fn a_message_decided_late_is_not_accepted() {
+    let mut app = app();
+    let world = app.world_mut();
+    let agent = spawn_root(world, ()).id();
+    let [first, second] = ["first", "second"].map(|text| {
+        let message = Incoming::new(text, DeliveryMode::Inform);
+        world.spawn((message, ForAgent(agent))).id()
+    });
+    app.add_observer(
+        move |done: On<Add<Outcome>>, mut decisions: Query<&mut Decision>| {
+            if done.entity == first
+                && let Ok(mut decision) = decisions.get_mut(second)
+            {
+                decision.decide(Decider::plugin("test"), Resolution::custom("taken"));
+            }
+        },
+    );
+    let take = move |mut decisions: Query<&mut Decision>| {
+        if let Ok(mut decision) = decisions.get_mut(first) {
+            decision.decide(Decider::plugin("test"), Resolution::custom("taken"));
         }
-    }
+    };
+    app.add_systems(AgentPass, take.in_set(Stage::Gate));
+    tick(&mut app, 2);
+    assert_eq!(conversation(&app, agent), []);
 }
 
-/// What a stopped turn did not send is handed back to the user, unless a
-/// plugin keeps it in Gate, the pass the turn ended in: then it goes with
-/// the next turn's first call.
+/// A hold on a message does nothing: every gate sees it, its agent takes it
+/// in the pass that admits it, and it settles.
 #[test]
-fn a_message_a_stopped_turn_did_not_send_is_handed_back_unless_a_plugin_keeps_it() {
+fn a_hold_on_a_message_does_nothing() {
     let mut app = app();
-    collect_recalled(&mut app);
-    app.init_resource::<Reviewing>()
-        .init_resource::<KeepUnsent>()
-        .add_systems(
-            AgentPass,
-            (
-                hold_results.in_set(Stage::Review),
-                keep_on_stop.in_set(Stage::Gate),
-            ),
-        );
-    let turns = [
-        reply(&[("look", "1")]),
-        reply(&[("look", "2")]),
-        answer("done"),
-    ];
-    let model = Model::from_stream_turns(turns);
-    let agent = agent_on(&mut app, &model);
-    let stop_with = |app: &mut App, text: &str| {
-        let held = |world: &mut World| !world.resource::<Reviewing>().0.is_empty();
-        assert!(run_until(app, held));
-        let message = (Incoming::new(text, DeliveryMode::Steer), ForAgent(agent));
-        let message = app.world_mut().spawn(message).id();
-        assert!(run_until(app, |world| world
-            .get::<Started>(message)
-            .is_some()));
-        app.world_mut().trigger(StopTurn::new(agent));
-        app.world_mut().resource_mut::<Reviewing>().0.clear();
-        app.update();
-        message
+    let gate = |messages: Query<&Incoming, (ReadyToStart, With<Holds>)>, mut seen: ResMut<Seen>| {
+        seen.0
+            .extend(messages.iter().map(|it| it.text().to_owned()));
     };
-    stop_with(&mut app, "first steer");
-    assert_eq!(app.world().resource::<RecalledTexts>().0, ["first steer"]);
-    app.world_mut().resource_mut::<KeepUnsent>().0 = true;
-    steer(&mut app, agent, "again");
-    let kept = stop_with(&mut app, "second steer");
-    tick(&mut app, 3);
-    assert!(has::<Started>(&app, kept) && !has::<Outcome>(&app, kept));
-    assert_eq!(app.world().resource::<RecalledTexts>().0, ["first steer"]);
-    steer(&mut app, agent, "and now?");
-    let done =
-        |world: &mut World| model.request_count() == 3 && world.get::<ActiveTurn>(agent).is_none();
-    assert!(run_until(&mut app, done), "{:?}", notices(&app));
-    let last = model.requests().last().map(serde_json::to_string);
-    assert!(
-        matches!(&last, Some(Ok(sent)) if sent.contains("second steer") && !sent.contains("first steer")),
-        "{last:?}"
-    );
+    app.add_systems(AgentPass, gate.in_set(Stage::Gate));
+    let model = Model::from_stream_turns([answer("ok")]);
+    let agent = agent_on(&mut app, &model);
+    assert_ended(&mut app);
+    let world = app.world_mut();
+    let message = Incoming::new("for later", DeliveryMode::Inform);
+    let message = world.spawn((message, ForAgent(agent))).id();
+    world.spawn(HoldOf(message));
+    app.update();
+    assert_eq!(seen(&app), ["for later"]);
+    assert!(has::<Settled>(&app, message));
+    let last = conversation(&app, agent).pop();
+    assert_eq!(last, Some(Message::user("for later")));
 }
 
 /// A reply cut off at the length limit before it answered.
@@ -3348,7 +3312,7 @@ fn stalled(app: &mut App) -> Option<(Entity, Entity)> {
     let so_far = ToolResult::success(ToolOutput::text("partial"));
     app.world_mut()
         .entity_mut(call)
-        .insert(IfStopped(Outcome::from(so_far)));
+        .insert(IfStopped(Resolution::from(so_far)));
     Some((agent, call))
 }
 
@@ -3704,9 +3668,11 @@ fn add_text_in_review(mut calls: Query<&mut Outcome, (With<TurnCall>, ReadyToSet
             continue;
         }
         choice.push(AssistantContent::text("added in place"));
-        outcome.0 = Ok(rig_core::effect::Answered::Completion(mock_response(
-            choice,
-        )));
+        if let Some(answer) = outcome.review() {
+            answer.0 = Ok(rig_core::effect::Answered::Completion(mock_response(
+                choice,
+            )));
+        }
     }
 }
 
@@ -3788,12 +3754,12 @@ fn a_reply_answered_in_place_after_some_text_streamed_writes_no_copy() {
 }
 
 /// The reply [`answer_in_place`] and [`answer_streaming_in_place`] give.
-fn in_place_reply() -> Outcome {
+fn in_place_reply() -> Resolution {
     let choice = vec![
         AssistantContent::reasoning("hm"),
         AssistantContent::text("hello in place"),
     ];
-    Outcome(Ok(rig_core::effect::Answered::Completion(mock_response(
+    Resolution(Ok(rig_core::effect::Answered::Completion(mock_response(
         choice,
     ))))
 }
@@ -4570,6 +4536,7 @@ fn coordinate(
 ) {
     let refused = members.iter().any(|(outcome, decision)| {
         outcome
+            .map(|outcome| &**outcome)
             .or(decision.get())
             .is_some_and(|outcome| outcome.0.is_err())
     });
@@ -4580,7 +4547,7 @@ fn coordinate(
         if outcome.is_none() {
             decision.decide(
                 Decider::plugin("group"),
-                Outcome::refused("a member was refused"),
+                Resolution::refused("a member was refused"),
             );
         }
     }
@@ -5014,7 +4981,7 @@ fn answer_malformed_in_place(
             && let Some(reply) = malformed_reply()
         {
             let reply = rig_core::effect::Answered::Completion(reply);
-            decision.decide(Decider::plugin("test"), Outcome(Ok(reply)));
+            decision.decide(Decider::plugin("test"), Resolution(Ok(reply)));
         }
     }
 }
@@ -5083,10 +5050,10 @@ fn observer_answering_sibling_effect_is_not_overwritten_by_deferred_decision() {
                 }
                 *done = true;
                 if let Ok(mut d) = decisions.get_mut(pair.first) {
-                    d.decide(Decider::plugin("decider-a"), Outcome::refused("from-a"));
+                    d.decide(Decider::plugin("decider-a"), Resolution::refused("from-a"));
                 }
                 if let Ok(mut d) = decisions.get_mut(pair.second) {
-                    d.decide(Decider::plugin("decider-b"), Outcome::refused("from-b"));
+                    d.decide(Decider::plugin("decider-b"), Resolution::refused("from-b"));
                 }
             })
             .in_set(Stage::Gate),
@@ -5096,7 +5063,7 @@ fn observer_answering_sibling_effect_is_not_overwritten_by_deferred_decision() {
                 if added.entity == pair.first {
                     commands
                         .entity(pair.second)
-                        .try_insert(Outcome::custom("from-observer"));
+                        .try_insert(Outcome::answered(Resolution::custom("from-observer")));
                 }
             },
         );
@@ -5151,7 +5118,10 @@ fn repaired_reviewer_settles_blocked_effect_without_new_move_and_broken_reviewer
     app.world_mut().resource_mut::<Broken>().0 = Some(Stage::Review);
     let reviewed = app
         .world_mut()
-        .spawn((open("reviewed"), Outcome::refused("no")))
+        .spawn((
+            open("reviewed"),
+            Outcome::answered(Resolution::refused("no")),
+        ))
         .id();
     app.update();
     assert!(!has::<Settled>(&app, reviewed));
@@ -5278,8 +5248,8 @@ fn rebuilt_route_to_rebuilds_fresh_request_with_target_capabilities_and_defaults
         target: Res<FallbackTarget>,
         mut commands: Commands,
     ) {
-        for (call, Outcome(outcome), effect, &CallOf(turn), &ForAgent(agent)) in &failed {
-            if let Err(report) = outcome
+        for (call, outcome, effect, &CallOf(turn), &ForAgent(agent)) in &failed {
+            if let Err(report) = &outcome.0
                 && report.is_model_unavailable()
             {
                 commands
@@ -5577,11 +5547,13 @@ fn calls_of_one_reply_held_apart_are_changed_apart_and_answer_in_order() {
     assert!(answered(&mut app, 1), "it ran beside the held ones");
     if let Some(mut outcome) = app.world_mut().get_mut::<Outcome>(extended) {
         let text = format!("{} and more", outcome.tool_result().output().render());
-        *outcome = Outcome::from(ToolResult::success(text.into()));
+        if let Some(answer) = outcome.review() {
+            *answer = ToolResult::success(text.into()).into();
+        }
     }
     let refused = let_go(&mut app, "refused");
     if let Some(mut decision) = app.world_mut().get_mut::<Decision>(refused) {
-        decision.decide(Decider::plugin("test"), Outcome::refused("not this one"));
+        decision.decide(Decider::plugin("test"), Resolution::refused("not this one"));
     }
     assert!(answered(&mut app, 2));
     let changed = let_go(&mut app, "changed");

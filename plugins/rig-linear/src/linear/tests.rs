@@ -403,11 +403,11 @@ fn observe_exit(app: &mut App) {
 }
 
 fn outcome_result(app: &App, call: Option<Entity>) -> Option<&ToolResult> {
-    match &call
-        .and_then(|c| app.world().get::<Decision>(c))
-        .and_then(Decision::get)?
-        .0
-    {
+    let call = call?;
+    let world = app.world();
+    let applied = world.get::<Outcome>(call).map(|outcome| &**outcome);
+    let decided = || world.get::<Decision>(call).and_then(Decision::get);
+    match &applied.or_else(decided)?.0 {
         Ok(Answered::ToolResult { result }) => Some(result),
         _ => None,
     }

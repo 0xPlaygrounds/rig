@@ -67,7 +67,7 @@ fn ask(
         };
         if !answerers.can_answer(Some(agent)) {
             let why = format!("`{command}` needs the user's yes, and nobody can answer");
-            decision.decide(Decider::plugin("confirm-shell"), Outcome::refused(why));
+            decision.decide(Decider::plugin("confirm-shell"), Resolution::refused(why));
             continue;
         }
         let question = Ask::new(format!("Run `{command}`?"))
@@ -96,7 +96,7 @@ fn answered(
             commands.entity(call).insert(Allowed);
         } else if let Ok(mut decision) = calls.get_mut(call) {
             let why = answer.text.unwrap_or_else(|| "no reason given".to_owned());
-            let refused = Outcome::refused(format!("The user refused it: {why}"));
+            let refused = Resolution::refused(format!("The user refused it: {why}"));
             decision.decide(Decider::plugin("confirm-shell"), refused);
         }
         commands.entity(question).remove::<HoldOf>();

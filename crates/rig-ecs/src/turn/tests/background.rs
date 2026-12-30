@@ -285,7 +285,7 @@ fn coalesced_receipts_follow_a_chain_even_when_the_winner_settled() {
         if settled {
             world
                 .entity_mut(winner)
-                .insert((ok_outcome("payload"), Settled));
+                .insert((Outcome::answered(ok_outcome("payload")), Settled));
         } else {
             h.app.update();
             assert_eq!(
@@ -295,7 +295,7 @@ fn coalesced_receipts_follow_a_chain_even_when_the_winner_settled() {
             h.app
                 .world_mut()
                 .entity_mut(winner)
-                .insert(ok_outcome("payload"));
+                .insert(Outcome::answered(ok_outcome("payload")));
         }
         h.run_until(|world| world.resource::<Ended>().0.len() >= 2);
         h.app.update();
@@ -335,57 +335,40 @@ fn a_gate_cannot_redirect_a_queued_call_that_already_owes_a_receipt() {
 }
 
 #[test]
-fn only_a_full_stop_silences_a_held_result_without_losing_it() {
-    let model = Model::from_stream_turns([
-        step_turn(&["a"]),
-        text_turn("waiting"),
-        text_turn("not requested"),
-    ]);
-    let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
-    h.app
-        .init_resource::<Idle>()
-        .add_observer(|stop: On<StopReached>, mut idle: ResMut<Idle>| idle.0.push(stop.idle()))
-        .add_observer(|added: On<Add<BackgroundResult>>, mut commands: Commands| {
-            commands.spawn(HoldOf(added.entity));
-        });
-    h.start_first("start");
-    h.run_until_ended();
-    h.finish_started(0, "held payload");
-    h.app.update();
-    let world = h.app.world_mut();
-    let (message, report) = need!(
-        world
-            .query::<(Entity, &BackgroundResult)>()
-            .iter(world)
-            .next()
-    );
-    assert_eq!(report.agent(), h.agent);
-    assert!(world.get::<Started>(message).is_none());
-    world.trigger(StopTurn::plugin_alone(h.agent, "test", "not the agent"));
-    world.flush();
-    assert_eq!(
-        need!(world.get::<Incoming>(message)).mode,
-        DeliveryMode::AfterCalls
-    );
-    world.trigger(StopTurn::new(h.agent));
-    world.flush();
-    assert_eq!(world.resource::<Idle>().0, [false]);
-    assert_eq!(
-        need!(world.get::<Incoming>(message)).mode,
-        DeliveryMode::Inform
-    );
-    world
-        .entity_mut(message)
-        .despawn_related::<crate::stage::Holds>();
-    h.app.update();
-    h.app.update();
-    assert!(conversation_mentions(
-        h.app.world(),
-        h.agent,
-        "held payload"
-    ));
-    assert!(h.app.world().get::<ActiveTurn>(h.agent).is_none());
-    assert_eq!(model.request_count(), 2);
+fn only_a_full_stop_silences_a_result_on_its_way_without_losing_it() {
+    for full in [false, true] {
+        let model =
+            Model::from_stream_turns([step_turn(&["a"]), text_turn("waiting"), text_turn("heard")]);
+        let mut h = need!(with_patience(&model, Some(Duration::ZERO)));
+        let stop = move |added: On<Add<BackgroundResult>>,
+                         results: Query<&BackgroundResult>,
+                         mut commands: Commands| {
+            if let Ok(result) = results.get(added.entity) {
+                commands.trigger(match full {
+                    true => StopTurn::new(result.agent()),
+                    false => StopTurn::plugin_alone(result.agent(), "test", "not the agent"),
+                });
+            }
+        };
+        h.app
+            .init_resource::<Idle>()
+            .add_observer(|stop: On<StopReached>, mut idle: ResMut<Idle>| idle.0.push(stop.idle()))
+            .add_observer(stop);
+        h.start_first("start");
+        h.run_until_ended();
+        h.finish_started(0, "late payload");
+        let agent = h.agent;
+        h.run_until(|world| conversation_mentions(world, agent, "late payload"));
+        if !full {
+            h.run_until(|_| model.request_count() == 3);
+            continue;
+        }
+        h.app.update();
+        h.app.update();
+        assert_eq!(h.app.world().resource::<Idle>().0, [false]);
+        assert!(h.app.world().get::<ActiveTurn>(agent).is_none());
+        assert_eq!(model.request_count(), 2);
+    }
 }
 
 #[test]

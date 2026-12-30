@@ -758,7 +758,7 @@ fn a_rewind_past_a_stopped_turn_keeps_each_of_its_calls_answered() {
             "Note.",
             ToolOptions::default(),
             |called: On<ToolCalled<serde_json::Value>>, mut commands: Commands| {
-                let noted = Outcome::from(ToolResult::success("noted".into()));
+                let noted = Outcome::answered(ToolResult::success("noted".into()));
                 commands.entity(called.call).insert_if_new(noted);
             },
         )
