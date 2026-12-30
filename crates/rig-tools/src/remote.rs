@@ -691,11 +691,13 @@ impl Workspace for Remote {
             }
         };
         // A git that fails ends its list with `/`, a name it never lists,
-        // on which the filter, so the listing, fails too.
+        // on which the filter, so the listing, fails too. Without a file
+        // monitor, as the repository's config, which a tool may write, names
+        // a command for it.
         let script = format!(
             "{GONE}; r={}; [ -f \"$r\" ] && exit {ROOT_IS_A_FILE}; \
              [ -e \"$r\" ] || ! gone \"$r\" || exit {NOT_FOUND}; cd \"$r\" || exit 1; \
-             if {git}; then {{ git ls-files -z -co --exclude-standard || printf '\\0/\\0'; }} | \
+             if {git}; then {{ git -c core.fsmonitor=false ls-files -z -co --exclude-standard || printf '\\0/\\0'; }} | \
              xargs -0 sh -c 'for f do [ \"$f\" != / ] || exit 255; \
              if [ -f \"$f\" ] && [ ! -L \"$f\" ]; then printf \"%s\\0\" \"$f\"; fi; done' sh; \
              else find . -type f -print0; fi",
@@ -846,12 +848,14 @@ impl Workspace for Hosts {
         }
     }
 
-    /// A `HOST:` path stays whole; a path starting with `~` joined onto a
-    /// `HOST:` base is in that host's home.
+    /// A `HOST:` path stays whole; a relative one joined onto a `HOST:` base
+    /// is that host's to join.
     fn join(&self, base: &Path, path: &Path) -> PathBuf {
         match (self.route(path), self.route(base)) {
             (Some(_), _) => path.to_path_buf(),
-            (None, Some((remote, _))) if path.starts_with("~") => Self::named(remote, path),
+            (None, Some((remote, base))) if path.is_relative() => {
+                Self::named(remote, &remote.join(&base, path))
+            }
             (None, _) => self.inner.join(base, path),
         }
     }

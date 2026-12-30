@@ -270,6 +270,7 @@ fn a_confined_path_does_not_leave_a_remote_home() {
     let hosts = Hosts::new(Arc::new(Local), [bench.clone()]);
     let (remote, hosts): (&dyn Workspace, &dyn Workspace) = (&bench, &hosts);
     let (home, named) = (Some(Path::new("~")), Some(Path::new("bench:~")));
+    let bare = Some(Path::new("bench:"));
     for (workspace, base, path, inside) in [
         (remote, None, "../etc/passwd", false),
         (remote, None, "sub/../../outside", false),
@@ -280,6 +281,13 @@ fn a_confined_path_does_not_leave_a_remote_home() {
         (remote, home, "src/~/../lib.rs", true),
         (remote, home, "..notes", true),
         (hosts, named, "../other", false),
+        (hosts, named, "bench:../other", false),
+        (hosts, named, "sub/../../outside", false),
+        (hosts, bare, "../other", false),
+        (hosts, bare, "/etc/passwd", false),
+        (hosts, bare, "bench:/etc/passwd", false),
+        (hosts, bare, "etc/passwd", true),
+        (hosts, bare, "bench:~/notes", true),
         (hosts, named, "bench:~/../other", false),
         (hosts, named, "src/../lib.rs", true),
     ] {
@@ -287,6 +295,8 @@ fn a_confined_path_does_not_leave_a_remote_home() {
         assert_eq!(placed.is_ok(), inside, "{base:?} {path}");
         assert!(workspace.place(base, false, path).is_ok(), "{path}");
     }
+    let resolved = hosts.resolve(bare, "etc/passwd");
+    assert_eq!(resolved, Path::new("bench:~/etc/passwd"));
 }
 
 /// [`transport`], first appending a line to `log` for each call.
@@ -1362,6 +1372,10 @@ fn a_git_listing_there_holds_only_files_there() {
     }
     std::os::unix::fs::symlink("kept.rs", root.join("link.rs")).ok();
     let indexed = git(&["init", "-q"]) && git(&["add", "."]);
+    // A command the repository's config names does not run.
+    let ran = dir.join("ran");
+    let monitor = format!("touch '{}'; false", ran.display());
+    let monitored = git(&["config", "core.fsmonitor", &monitor]);
     std::fs::remove_file(root.join("gone.rs")).ok();
     let mut inside = transport(&dir.join("home"));
     if let Some(script) = inside.get_mut(2) {
@@ -1374,8 +1388,9 @@ fn a_git_listing_there_holds_only_files_there() {
     let listed = there().map(|listed| listed.files);
     std::fs::write(root.join(".git/index"), b"broken").ok();
     let broken = there();
+    let ran = ran.exists();
     std::fs::remove_dir_all(&dir).ok();
-    assert!(indexed);
+    assert!(indexed && monitored && !ran);
     assert_eq!(listed.ok(), Some(vec![root.join("kept.rs")]));
     assert!(broken.is_err(), "{broken:?}");
 }
