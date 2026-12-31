@@ -9,6 +9,7 @@ mod dependency_rename;
 mod embed_trait_dispatch;
 mod embed_tuple;
 mod portable_tool;
+mod raw_ident;
 mod required_defaults;
 mod schemars_schema;
 mod serve;
