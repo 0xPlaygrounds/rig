@@ -71,7 +71,8 @@ A second key talks to agent 33, with the [voice plugin](../rig-voice/README.md#t
 Control+Option+Command+T on macOS.
 
 The line has the keys of Rig's own input, your bindings included, and Ctrl+V or Cmd+V pastes. On Linux, dead keys
-and Compose work and input methods such as fcitx do not; on macOS they do.
+and Compose work, and so do input methods and keyboards on the screen, but what they write shows only once it is
+done; on macOS input methods work as anywhere.
 
 She is a window of Rig's own app, drawn by Bevy. Beside Rig's window she costs next to nothing; a run in a terminal
 loads a renderer for her. Where there is no graphics card, no desktop, as over SSH, or on Linux a compositor without

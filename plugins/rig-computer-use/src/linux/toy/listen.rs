@@ -8,7 +8,7 @@ use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
 use bevy::input::ButtonState;
-use bevy::input::keyboard::{Key, KeyCode};
+use bevy::input::keyboard::{Key, KeyCode, NativeKeyCode};
 use bevy::input::mouse::MouseButton;
 use bevy::math::{DVec2, IVec2};
 use bevy::winit::converters::convert_physical_key_code;
@@ -38,6 +38,10 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
     zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
 };
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    zwp_text_input_v3::{self, ContentHint, ContentPurpose, ZwpTextInputV3},
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
@@ -151,6 +155,8 @@ pub struct Listener {
     /// The keys held, by Linux's code, as they were when they went down.
     held: Vec<(u32, KeyCode, Key)>,
     focused: bool,
+    /// What the input method wrote, until it says that this is all.
+    written: String,
     /// When she lets go of the keys at the latest.
     letting_go: Option<Instant>,
     /// How long until a held key repeats, and then how often.
@@ -185,6 +191,7 @@ impl Listener {
             keys: None,
             held: Vec::new(),
             focused: false,
+            written: String::new(),
             letting_go: None,
             repeat: (Duration::from_millis(600), Duration::from_millis(40)),
             again: None,
@@ -818,6 +825,47 @@ impl Dispatch<WlKeyboard, ()> for Listener {
     }
 }
 
+impl Dispatch<ZwpTextInputV3, ()> for Listener {
+    fn event(
+        listener: &mut Self,
+        input: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_text_input_v3::Event as On;
+        match event {
+            On::Enter { .. } => {
+                input.enable();
+                input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+                input.commit();
+            }
+            On::Leave { .. } => {
+                listener.written.clear();
+                input.disable();
+                input.commit();
+            }
+            On::CommitString { text } => listener.written = text.unwrap_or_default(),
+            // It comes as a key that types all of it.
+            On::Done { .. } if !listener.written.is_empty() => {
+                let text = std::mem::take(&mut listener.written);
+                let code = KeyCode::Unidentified(NativeKeyCode::Unidentified);
+                for state in [ButtonState::Pressed, ButtonState::Released] {
+                    listener.say(Told::Key {
+                        code,
+                        key: Key::Character(text.as_str().into()),
+                        text: state.is_pressed().then(|| text.clone()),
+                        state,
+                        repeat: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<WlCallback, Ask> for Listener {
     fn event(
         listener: &mut Self,
@@ -864,5 +912,6 @@ delegate_noop!(Listener: ignore WpCursorShapeManagerV1);
 delegate_noop!(Listener: ignore WpCursorShapeDeviceV1);
 delegate_noop!(Listener: ignore WpSinglePixelBufferManagerV1);
 delegate_noop!(Listener: ignore WpViewporter);
+delegate_noop!(Listener: ignore ZwpTextInputManagerV3);
 delegate_noop!(Listener: ignore WpViewport);
 delegate_noop!(Listener: ignore HyprlandGlobalShortcutsManagerV1);
