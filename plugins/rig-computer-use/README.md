@@ -60,8 +60,8 @@ call her again and send or close the line; the end of a very long one is in its 
 and the line answers one that takes text. What you ask agent 33 in Rig itself is answered only there. While an
 agent has your computer she is its fox, with its number below her if it is not 33.
 
-Drag her where you like: she stays there until Rig ends, and never takes the keys but for the open line. To call
-her, click her, or use a key:
+Drag her where you like, with the mouse or a finger: she stays there until Rig ends, and never takes the keys but
+for the open line. To call her, click or tap her, or use a key:
 
 - **Hyprland:** choose one, `hl.bind("SUPER + space", hl.dsp.global("rig:33"))` in a Lua configuration or
   `bind = SUPER, space, global, rig:33` in one of the older kind. Other compositors have no such way yet.

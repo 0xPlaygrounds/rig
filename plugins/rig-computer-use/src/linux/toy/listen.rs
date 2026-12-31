@@ -26,6 +26,7 @@ use wayland_client::protocol::{
     wl_registry::{self, WlRegistry},
     wl_seat::{self, Capability, WlSeat},
     wl_surface::{self, WlSurface},
+    wl_touch::{self, WlTouch},
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::cursor_shape::v1::client::{
@@ -140,6 +141,12 @@ pub struct Listener {
     on: Option<WlSurface>,
     at: DVec2,
     pressed: Vec<MouseButton>,
+    touch: Option<WlTouch>,
+    /// The finger that is taken for the left button, and where the surface was as it came down.
+    finger: Option<(i32, DVec2)>,
+    /// KWin tells a finger's place from where her window is by then. Others, such as sway, tell it from
+    /// where that was as the finger came down.
+    kwin: bool,
     keys: Option<Keys>,
     /// The keys held, by Linux's code, as they were when they went down.
     held: Vec<(u32, KeyCode, Key)>,
@@ -172,6 +179,9 @@ impl Listener {
             on: None,
             at: DVec2::ZERO,
             pressed: Vec::new(),
+            touch: None,
+            finger: None,
+            kwin: false,
             keys: None,
             held: Vec::new(),
             focused: false,
@@ -183,6 +193,7 @@ impl Listener {
             if global.interface == WlOutput::interface().name {
                 listener.plugged(globals.registry(), global.name, global.version, handle);
             }
+            listener.kwin |= global.interface.starts_with("org_kde_kwin_");
         }
         Ok(listener)
     }
@@ -303,8 +314,20 @@ impl Listener {
         }
     }
 
+    /// The mouse is at `to` among all screens, or at the nearest place that is on one.
+    fn go(&mut self, to: DVec2) {
+        let nearest = self.screens.iter().map(|screen| screen.nearest(to));
+        let nearest = nearest.min_by(|one, other| {
+            let away = |place: &DVec2| place.distance_squared(to);
+            away(one).total_cmp(&away(other))
+        });
+        self.at = nearest.unwrap_or(to);
+        self.say(Told::Moved(self.at));
+    }
+
     /// The mouse went elsewhere, or its surface did.
     fn leave(&mut self) {
+        self.finger = None;
         if self.on.take().is_none() {
             return;
         }
@@ -589,6 +612,16 @@ impl Dispatch<WlSeat, ()> for Listener {
             let device = mice.map(|mice| mice.get_pointer(&pointer, handle, ()));
             listener.pointer = Some((pointer, motion, device));
         }
+        if !has.contains(Capability::Touch) {
+            if listener.finger.is_some() {
+                listener.leave();
+            }
+            if let Some(touch) = listener.touch.take() {
+                touch.release();
+            }
+        } else if listener.touch.is_none() {
+            listener.touch = Some(seat.get_touch(handle, ()));
+        }
         let can = has.contains(Capability::Keyboard);
         if !can {
             listener.keys = None;
@@ -649,7 +682,8 @@ impl Dispatch<WlPointer, ()> for Listener {
                 };
                 listener.say(Told::Button(button, state));
             }
-            wl_pointer::Event::Leave { .. } => listener.leave(),
+            // The mouse may go as a finger comes down.
+            wl_pointer::Event::Leave { .. } if listener.finger.is_none() => listener.leave(),
             _ => {}
         }
     }
@@ -671,14 +705,54 @@ impl Dispatch<ZwpRelativePointerV1, ()> for Listener {
             return;
         }
         // The mouse stops at the screens' edges, but this goes on.
-        let to = listener.at + DVec2::new(dx, dy);
-        let nearest = listener.screens.iter().map(|screen| screen.nearest(to));
-        let nearest = nearest.min_by(|one, other| {
-            let away = |place: &DVec2| place.distance_squared(to);
-            away(one).total_cmp(&away(other))
-        });
-        listener.at = nearest.unwrap_or(to);
-        listener.say(Told::Moved(listener.at));
+        listener.go(listener.at + DVec2::new(dx, dy));
+    }
+}
+
+/// The first finger on her is the mouse with its left button held.
+impl Dispatch<WlTouch, ()> for Listener {
+    fn event(
+        listener: &mut Self,
+        _: &WlTouch,
+        event: wl_touch::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let finger = listener.finger;
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } if finger.is_none() => {
+                listener.leave();
+                let Some(Spot(corner)) = surface.data() else {
+                    return;
+                };
+                let corner = *lock(corner);
+                listener.on = Some(surface);
+                listener.finger = Some((id, corner));
+                listener.go(corner + DVec2::new(x, y));
+                listener.pressed.push(MouseButton::Left);
+                listener.say(Told::Button(MouseButton::Left, ButtonState::Pressed));
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let Some((_, came)) = finger.filter(|(finger, _)| *finger == id) else {
+                    return;
+                };
+                let now = listener.on.as_ref().and_then(|on| on.data());
+                let now = now.map(|Spot(corner)| *lock(corner));
+                let corner = now.filter(|_| listener.kwin).unwrap_or(came);
+                listener.go(corner + DVec2::new(x, y));
+            }
+            // The mouse stays where the finger was: a tap may be over before a frame saw where it is.
+            wl_touch::Event::Up { id, .. } if finger.is_some_and(|(finger, _)| finger == id) => {
+                listener.finger = None;
+                listener.pressed.clear();
+                listener.say(Told::Button(MouseButton::Left, ButtonState::Released));
+            }
+            wl_touch::Event::Cancel if finger.is_some() => listener.leave(),
+            _ => {}
+        }
     }
 }
 
