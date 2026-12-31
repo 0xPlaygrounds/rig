@@ -16,7 +16,7 @@ fn echo_raw_param(r#type: String) -> Result<String, ToolExecutionError> {
 
 #[rig_tool(params(r#type = "Kind to match"))]
 async fn r#match(r#type: String) -> Result<String, ToolExecutionError> {
-    Ok(format!("matched:{r#type}"))
+    Ok(format!("matched:{}", r#type))
 }
 
 #[tokio::test]
