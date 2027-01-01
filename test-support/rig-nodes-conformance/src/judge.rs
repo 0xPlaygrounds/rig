@@ -267,6 +267,8 @@ struct Judge<'a> {
     owed: BTreeMap<AgentRef, Vec<String>>,
     /// What a fork has of its source.
     inherited: BTreeMap<AgentRef, BTreeSet<String>>,
+    /// Forks that may lack what their source had.
+    lacking: BTreeSet<AgentRef>,
     /// What no model has answered yet, of each agent.
     unanswered: BTreeMap<AgentRef, Vec<String>>,
     /// What was asked about in a turn whose model failed for good.
@@ -363,6 +365,7 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         summed: BTreeSet::new(),
         owed: BTreeMap::new(),
         inherited: BTreeMap::new(),
+        lacking: BTreeSet::new(),
         unanswered: BTreeMap::new(),
         handed: BTreeSet::new(),
         went_on: BTreeSet::new(),
@@ -690,6 +693,9 @@ impl Judge<'_> {
                 let asked = asked.filter(|(id, _)| !self.order.contains(id));
                 let asked: Vec<String> = asked.map(|(id, _)| id.clone()).collect();
                 self.asleep.retain(|id, _| !asked.contains(id));
+                for owed in self.owed.values_mut() {
+                    owed.retain(|id| !asked.contains(id));
+                }
                 self.dead.extend(asked);
             }
             Action::Pair { node } if done => {
@@ -832,9 +838,8 @@ impl Judge<'_> {
             .inherited
             .keys()
             .filter(|fork| here(fork) && !said(fork));
-        for fork in new.cloned().collect::<Vec<_>>() {
-            self.inherited.remove(&fork);
-        }
+        // It may have begun with nothing. What it has is its own all the same.
+        self.lacking.extend(new.cloned().collect::<Vec<_>>());
     }
 
     /// The person says `id` to an agent. What waited for it since before a crash
@@ -1599,6 +1604,12 @@ impl Judge<'_> {
         let Some(oldest) = self.oldest(agent) else {
             return false;
         };
+        // Once a summary stands for some, the oldest of the rest need not be first.
+        let said = self.said.iter();
+        let mut said = said.filter(|(_, to)| to.as_ref() == Some(agent));
+        if said.any(|(id, _)| self.summed.contains(id) || self.handed.contains(id)) {
+            return false;
+        }
         let above = surface.entries.iter();
         let above = above.take_while(|entry| !entry.text.contains(&oldest));
         let above: Vec<String> = above.map(|entry| entry.text.clone()).collect();
@@ -1692,7 +1703,9 @@ impl Judge<'_> {
             self.reads(&surface, &agent, &at);
             let latest = self.latest.get(&agent);
             let latest = latest.filter(|latest| {
-                !self.summed.contains(&latest.exchange) && !self.handed.contains(&latest.exchange)
+                let id = &latest.exchange;
+                let gone = self.unsure.contains(id) || self.handed.contains(id);
+                !self.summed.contains(id) && !gone
             });
             if let Some(Latest { exchange, answered }) = latest {
                 let has = |role: Role, token: &String| {
@@ -2098,7 +2111,7 @@ impl Judge<'_> {
             }
         }
         for (fork, all) in self.inherited.clone() {
-            let Some(read) = reads.get(&fork) else {
+            let Some(read) = reads.get(&fork).filter(|_| !self.lacking.contains(&fork)) else {
                 continue;
             };
             for id in all {

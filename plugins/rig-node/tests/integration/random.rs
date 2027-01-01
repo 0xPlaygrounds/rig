@@ -2,10 +2,11 @@
 //!
 //! `RANDOM_FROM` and `RANDOM_COUNT` say which seeds, `RANDOM_OUT` the file for a
 //! line of JSON for each. With `RANDOM_STOP` it ends at the first that does not
-//! pass, as for a planted fault.
+//! pass, as for a planted fault. `RANDOM_KNOWN` is for the version of three faults
+//! that are known.
 
 use super::trial;
-use rig_nodes_conformance::histories::{History, history, is_known, shrink, signature};
+use rig_nodes_conformance::histories::{self, History, history, shrink, signature};
 use rig_nodes_conformance::{Evidence, Judgement, Pace, Scenario, Status, World, judge, play};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -28,6 +29,11 @@ const TOGETHER: usize = 6;
 
 fn number(name: &str) -> Option<u64> {
     std::env::var(name).ok()?.trim().parse().ok()
+}
+
+/// Whether the failure is known and to be looked past, with `RANDOM_KNOWN` alone.
+fn is_known(line: &str) -> bool {
+    number("RANDOM_KNOWN").is_some() && histories::is_known(line)
 }
 
 /// Plays it, or says how it fell over.

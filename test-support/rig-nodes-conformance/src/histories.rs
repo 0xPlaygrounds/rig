@@ -1100,8 +1100,9 @@ pub fn signature(judged: &Judgement) -> BTreeSet<String> {
     plain.collect()
 }
 
-/// Whether a line of a [`signature`] is one of the faults of f18e58747 that were
-/// found before the measured histories, each by its own words.
+/// Whether a line of a [`signature`] is one of three faults of f18e58747 that were
+/// found before the measured histories, each by its own words. Only for runs on that
+/// version: on any later one they are faults like all others.
 pub fn is_known(line: &str) -> bool {
     let known = [
         "its model failed, and it is gone",
