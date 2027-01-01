@@ -1,18 +1,29 @@
 use crate::{Op, Reject, Reply, Request, Target};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, RelayMode,
     endpoint::{Builder, Connection, QuicTransportConfig, RecvStream, SendStream, presets},
 };
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
-use tokio::{task::JoinSet, time::timeout};
+use std::{
+    collections::HashMap,
+    future::poll_fn,
+    net::Ipv4Addr,
+    pin::Pin,
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    task::Poll,
+    time::Duration,
+};
+use tokio::{
+    task::JoinSet,
+    time::{Instant, timeout, timeout_at},
+};
 
 #[cfg(test)]
 mod tests;
 
 const ALPN: &[u8] = b"rig/nodes/1";
 const DEADLINE: Duration = Duration::from_secs(10);
-const MAX_CONNECTIONS: usize = 16;
+const MAX_CONNECTIONS: usize = 20;
 const MAX_STREAMS: usize = 8;
 const MAX_REQUEST: usize = 64 * 1024;
 const MAX_REPLY: usize = 512 * 1024;
@@ -37,6 +48,91 @@ pub struct Grant {
     pub peer: String,
     pub target: Target,
     pub write: bool,
+}
+
+// Only the table owns strong references. Queued requests never upgrade their
+// weak references, so removing then regranting cannot revive an old request.
+#[derive(Default)]
+struct Access {
+    read: Arc<()>,
+    write: Option<Arc<()>>,
+}
+
+type Peers = HashMap<String, HashMap<Target, Access>>;
+
+/// Live grants shared by a server and its supervisor. Starts empty.
+#[derive(Clone, Default)]
+pub struct Grants(Arc<Mutex<Peers>>);
+
+impl Grants {
+    fn peers(&self) -> MutexGuard<'_, Peers> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Insert or replace one peer's access to one target. Retained rights keep
+    /// their queued requests, including reads when write access is withdrawn.
+    pub fn set(&self, grant: Grant) {
+        let mut peers = self.peers();
+        let access = peers
+            .entry(grant.peer)
+            .or_default()
+            .entry(grant.target)
+            .or_default();
+        if grant.write {
+            access.write.get_or_insert_with(Arc::default);
+        } else {
+            access.write = None;
+        }
+    }
+
+    /// Invalidate pending reads and mutations without closing any links.
+    pub fn remove(&self, peer: &str, target: &Target) {
+        let mut peers = self.peers();
+        if let Some(targets) = peers.get_mut(peer) {
+            targets.remove(target);
+            if targets.is_empty() {
+                peers.remove(peer);
+            }
+        }
+    }
+
+    fn pending(&self, peer: String, request: Request) -> Option<Pending> {
+        let peers = self.peers();
+        let access = peers.get(&peer)?.get(&request.target)?;
+        let right = match request.op {
+            Op::Read { .. } => &access.read,
+            _ => access.write.as_ref()?,
+        };
+        Some(Pending {
+            peer,
+            request,
+            right: Arc::downgrade(right),
+        })
+    }
+}
+
+/// A routed request, not yet accepted. Queue this value intact until the owner
+/// is ready to take responsibility for execution.
+pub struct Pending {
+    peer: String,
+    request: Request,
+    right: Weak<()>,
+}
+
+impl Pending {
+    /// Inspect the destination and operation for routing only.
+    pub fn request(&self) -> &Request {
+        &self.request
+    }
+
+    /// Accept at the owner dequeue boundary, immediately before dispatch.
+    /// Revocation before this check returns `Denied`. Later changes do not cancel work.
+    pub fn accept(self) -> Result<(String, Request), Reject> {
+        if self.right.strong_count() == 0 {
+            return Err(Reject::Denied);
+        }
+        Ok((self.peer, self.request))
+    }
 }
 
 /// A shared endpoint and its ephemeral machine identity.
@@ -80,15 +176,13 @@ impl Node {
         Ok(Link(conn))
     }
 
-    /// Serve a fixed set of grants until stopped. Run one server per endpoint.
-    /// The handler receives the authenticated peer ID and must hand work off to
-    /// an independent owner. It must not wait for execution or human approval.
-    pub async fn serve<H, F>(&self, grants: Vec<Grant>, handler: H)
+    /// Serve with live grants. Run one server per endpoint. Forward `Pending`
+    /// to an independent owner and return its admission result, not turn completion.
+    pub async fn serve<H, F>(&self, grants: Grants, handler: H)
     where
-        H: Fn(String, Request) -> F + Send + Sync + 'static,
+        H: Fn(Pending) -> F + Send + Sync + 'static,
         F: Future<Output = Reply> + Send + 'static,
     {
-        let grants = Arc::new(grants);
         let handler = Arc::new(handler);
         let mut connections = JoinSet::new();
         while let Some(incoming) = self.endpoint.accept().await {
@@ -107,18 +201,29 @@ impl Node {
                     return;
                 };
                 let peer = conn.remote_id().to_string();
-                if !grants.iter().any(|grant| grant.peer == peer) {
+                if !grants.peers().contains_key(&peer) {
                     conn.close(1u32.into(), b"denied");
                     return;
                 }
                 let mut streams = JoinSet::new();
+                let mut recheck = Instant::now() + DEADLINE;
                 loop {
                     while streams.try_join_next().is_some() {}
-                    if streams.len() == MAX_STREAMS {
-                        streams.join_next().await;
+                    // Reclaim a fully revoked peer's slot even if it keeps sending.
+                    if Instant::now() >= recheck {
+                        if !grants.peers().contains_key(&peer) {
+                            break;
+                        }
+                        recheck = Instant::now() + DEADLINE;
                     }
-                    let Ok((send, recv)) = conn.accept_bi().await else {
-                        break;
+                    if streams.len() == MAX_STREAMS {
+                        let _ = timeout_at(recheck, streams.join_next()).await;
+                        continue;
+                    }
+                    let (send, recv) = match timeout_at(recheck, conn.accept_bi()).await {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(_)) => break,
+                        Err(_) => continue,
                     };
                     let grants = grants.clone();
                     let handler = handler.clone();
@@ -128,18 +233,16 @@ impl Node {
                         let Ok(Ok(request)) = timeout(DEADLINE, receive(recv)).await else {
                             return;
                         };
-                        let allowed = request.target.node == owner
-                            && grants.iter().any(|g| {
-                                g.peer == peer
-                                    && g.target == request.target
-                                    && (g.write || matches!(request.op, Op::Read { .. }))
-                            });
-                        let reply = if allowed {
-                            handler(peer, request).await
-                        } else {
-                            Reply::Rejected(Reject::Denied)
+                        let pending = grants.pending(peer, request);
+                        let (reply, read) = match pending {
+                            Some(pending) if pending.request.target.node == owner => {
+                                let read = matches!(pending.request.op, Op::Read { .. })
+                                    .then(|| pending.right.clone());
+                                (handler(pending).await, read)
+                            }
+                            _ => (Reply::Rejected(Reject::Denied), None),
                         };
-                        let _ = timeout(DEADLINE, respond(send, reply)).await;
+                        let _ = timeout(DEADLINE, respond(send, reply, read, &grants)).await;
                     });
                 }
                 #[cfg(test)]
@@ -156,10 +259,43 @@ async fn receive(mut recv: RecvStream) -> Result<Request> {
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-async fn respond(mut send: SendStream, reply: Reply) -> Result<()> {
+async fn respond(
+    mut send: SendStream,
+    reply: Reply,
+    read: Option<Weak<()>>,
+    grants: &Grants,
+) -> Result<()> {
     let bytes = serde_json::to_vec(&reply)?;
     ensure!(bytes.len() <= MAX_REPLY, "reply exceeds frame budget");
-    send.write_all(&bytes).await?;
+    if let Some(right) = read {
+        let mut remaining = bytes.as_slice();
+        while !remaining.is_empty() {
+            // Serialize each nonblocking handoff with revocation, never the wait
+            // for flow control. A partial JSON frame cannot become a denial.
+            let written = poll_fn(|cx| {
+                let _guard = grants.peers();
+                if right.strong_count() == 0 {
+                    return Poll::Ready(None);
+                }
+                Pin::new(&mut send).poll_write(cx, remaining).map(Some)
+            })
+            .await;
+            let Some(written) = written else {
+                if remaining.len() != bytes.len() {
+                    send.reset(1u32.into())?;
+                    return Ok(());
+                }
+                let denied = serde_json::to_vec(&Reply::Rejected(Reject::Denied))?;
+                send.write_all(&denied).await?;
+                break;
+            };
+            let n = written?;
+            ensure!(n > 0, "empty write");
+            remaining = remaining.get(n..).context("invalid write")?;
+        }
+    } else {
+        send.write_all(&bytes).await?;
+    }
     send.finish()?;
     Ok(())
 }

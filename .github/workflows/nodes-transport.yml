@@ -4,6 +4,11 @@ on:
     paths:
       - .github/workflows/nodes-transport.yml
       - experiments/nodes/transport/**
+  push:
+    branches: [nodes/transport-grants]
+    paths:
+      - .github/workflows/nodes-transport.yml
+      - experiments/nodes/transport/**
 permissions:
   contents: read
 jobs:
