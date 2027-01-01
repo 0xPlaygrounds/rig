@@ -8,7 +8,8 @@
 //                                     { reply: n, unsent: true } if nothing of it left
 //   out  { id, value } or { id, error }
 //   out  { call: n, target, op }      a request for a node
-// The first line in is { grants, files }; without `files` it is the shipped page.
+//   out  { call: n, status }          one for the status of a session, if the first line has `status: true`
+// The first line in is { grants, files, status }; without `files` it is the shipped page.
 import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
@@ -24,14 +25,15 @@ const say = value => process.stdout.write(`${JSON.stringify(value)}\n`)
 
 const waiting = new Map()
 let calls = 0
-const call = (target, op) => new Promise((resolve, reject) => {
+const ask = what => new Promise((resolve, reject) => {
   waiting.set(++calls, { resolve, reject })
-  say({ call: calls, target, op })
+  say({ call: calls, ...what })
 })
+const call = (target, op) => ask({ target, op })
 
 let client
 const acts = {
-  async start({ grants, files }) { client = await openClient({ grants, call, newId: randomUUID, open, files: files ?? await shipped(), rehearse: files => rehearse(open, files, traces, 1) }) },
+  async start({ grants, files, status }) { client = await openClient({ grants, call, ...status ? { status: status => ask({ status }) } : {}, newId: randomUUID, open, files: files ?? await shipped(), rehearse: files => rehearse(open, files, traces, 1) }) },
   screen: () => client.screen(),
   step: () => client.step(),
   evidence: async () => client.evidence,

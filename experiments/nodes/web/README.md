@@ -22,7 +22,7 @@ passes JSON both ways. The page gets `rig.listen(messages => …)` and
 
 | Told to the page | Fields |
 | --- | --- |
-| `world` | `nodes`: `name`, `why` it is unreachable or null; `agents`: `target`, `node`, `name`, `status`, `busy`; `companion`: a target or null |
+| `world` | `nodes`: `name`, `why` it is unreachable or null; `agents`: `target`, `node`, `name`, `status` in words, `state` (`Idle`, `Working`, `Done`, `Waiting`, `Uncertain`, `Failed`, `Unknown`), `old` if that may have changed since, `busy`; `companion`: a target or null |
 | `chat` | All of the conversation shown: `target`, `draft`, `place`, `items`, `pending`. An item's kind `k` is `user`, `text`, `thought` (each with `text`) or `tool`: `name`, `args`, `output` or null, and `status`: `running`, `done`, `failed`, `refused`, `uncertain` or `unclear` |
 | `items` | `items` in place of all from `at` on |
 | `live` | `text` to add to the reply being written, or its start if `fresh` |
@@ -50,7 +50,8 @@ Three rules keep it independent of the protocol and of the engine:
 
 `seam/shell.js` is the trusted half over the frozen protocol in
 `experiments/nodes/transport` (`ea4f9fd7b`). It reads only granted targets,
-drops a reply to an earlier selection or one another read overtook, refuses a
+drops a reply to an earlier selection, asks a session one thing at a time, asks
+a busy one again without a word, refuses a
 cursor JavaScript would round, and repeats a lost submission under its first
 ID. `control.js` runs a client, this half and two made-up nodes together, and
 plants one fault for each case to show that the case can fail.

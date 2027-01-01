@@ -1,5 +1,5 @@
 // node bench/bench.js chrome | webkit
-// Measures the page that was there before, the one in ui/ and two between them,
+// Measures the page that was there before, the one in ui/ and a variant of it,
 // in random order, each session in a fresh browser. Times are the browser's own:
 // from the event, as it stamped it, to the first task after the next frame was
 // drawn. That leaves out the screen, and here there is no GPU. The page is told
@@ -16,16 +16,14 @@ const openHeard = openIn(engine, ['--force-renderer-accessibility'])
 const NAMES = ['index.html', 'style.css', 'app.js', 'markdown.js']
 const load = async dir => Object.fromEntries(await Promise.all(NAMES.map(async name => [name, await readFile(new URL(`${dir}/${name}`, import.meta.url), 'utf8')])))
 const now = await load('../ui')
-const styled = css => ({ ...now, 'style.css': `${now['style.css']}\n${css}\n` })
+const once = (text, old, next) => { if (text.split(old).length !== 2) throw new Error(`Not once: ${old}`); return text.replace(old, next) }
 const PAGES = {
   before: await load('before'),
   now,
-  /** As now, with calls drawn in full as before: what is gained by leaving out of the layout alone. */
-  full: styled('.tool .head { white-space: pre-wrap; } .tool .output { max-height: none; }'),
-  /** As now, with all of the chat laid out: what is gained by keeping chats alone. */
-  whole: styled('.chat > * { content-visibility: visible; } .chat[hidden] { display: block; content-visibility: hidden; }'),
+  /** As now, with the wheel heard on the log: is that why WebKit took four times as long to go back to a long chat? */
+  heard: { ...now, 'app.js': once(now['app.js'], "addEventListener('wheel', ", "log.addEventListener('wheel', ") },
 }
-const TIMES = { before: SESSIONS, now: SESSIONS, full: 3, whole: 3 }
+const TIMES = { before: 3, now: SESSIONS, heard: 3 }
 const CHATS = new Map(AGENTS.map(agent => [agent.target, chatOf(agent)]))
 
 /** Runs in the page. */
@@ -229,7 +227,7 @@ const memory = which => engine === 'chrome' && sessions[which].length ? `${sprea
 await writeFile(`results-bench-${engine}.json`, JSON.stringify({ engine, seed, sessions, rows, checks, problems }, null, 1))
 
 const text = [`## ${engine}: daily use, no GPU`, '',
-  'Milliseconds. The median of the sessions (lowest–highest), and ✗ where that misses the target. Full is the new page with calls drawn in full, whole is the new page with all of a chat laid out.', '',
+  'Milliseconds. The median of the sessions (lowest–highest), and ✗ where that misses the target. Heard is the new page with its wheel listener on the log.', '',
   `| | | Each | ${Object.keys(PAGES).map(which => `${which}, ${sessions[which].length} sessions`).join(' | ')} | Target |`, `| --- | --- | --- | ${Object.keys(PAGES).map(() => '---').join(' | ')} | --- |`,
   ...rows.map(({ name, part, n, all, target, met }) => `| ${part === 'p50' ? name : ''} | ${part} | ${n ?? ''} | ${Object.entries(all).map(([which, list]) => list.length ? `${spread(list)}${met[which] === false ? ' ✗' : ''}` : '').join(' | ')} | ${target ?? ''} |`), '',
   ...Object.keys(PAGES).map(which => `- ${which}: unsent text kept ${total(which, 'drafts')}, place kept ${total(which, 'places')}; after all 20 chats ${memory(which)}`), '',

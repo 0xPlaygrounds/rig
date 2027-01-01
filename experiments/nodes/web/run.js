@@ -48,7 +48,7 @@ record('as shipped', 'passes', await verdict(files, traces), await verdict(files
   let ids = 0
   createInterface({ input: child.stdout }).on('line', line => {
     const said = JSON.parse(line)
-    if (said.call) nodes.call(said.target, said.op).then(value => say({ reply: said.call, value }), () => say({ reply: said.call, lost: true }))
+    if (said.call) (said.status ? nodes.status(said.status) : nodes.call(said.target, said.op)).then(value => say({ reply: said.call, value }), () => say({ reply: said.call, lost: true }))
     else waiting.get(said.id)?.(said)
   })
   const ask = async what => {
@@ -59,7 +59,7 @@ record('as shipped', 'passes', await verdict(files, traces), await verdict(files
   }
   let why = null
   try {
-    await ask({ grants: [{ target, node: 'burrow', name: 'main', write: true }] })
+    await ask({ grants: [{ target, node: 'burrow', name: 'main', write: true }], status: true })
     await ask({ do: 'show', key: 'k1' })
     await ask({ do: 'write', text: 'hello' })
     await ask({ do: 'enter' })
@@ -117,10 +117,10 @@ if (engine !== 'plain') {
       nodes.add(target, 'approval', JSON.stringify({ pending: 'p', title: 'write a file', body: '' }))
       await client.step()
       const first = await client.screen()
-      expect(first.readable.some(text => text.includes('asked for approval: write a file')) && first.readable.some(text => text.includes('waits for approval')), 'an open approval is not shown')
+      expect(first.readable.some(text => text.includes('asked for approval: write a file')) && first.readable.some(text => text.includes('waits for you')), 'an open approval is not shown')
       nodes.add(target, 'approved', 'p'); nodes.add(target, 'answer', 'found')
       await client.step()
-      expect(!(await client.screen()).laid.some(text => text.includes('waits for approval')), 'a settled approval still waits')
+      expect(!(await client.screen()).laid.some(text => text.includes('waits for you')), 'a settled approval still waits')
 
       await client.page().write('half')
       expect(await client.offer(broken['sends twice'](files)) !== null, 'a broken version went live')

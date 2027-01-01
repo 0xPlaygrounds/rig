@@ -129,7 +129,8 @@ function look() {
 }
 log.onscroll = look
 // From the first notch up nothing pulls back to the end, even before the log has moved.
-log.addEventListener('wheel', ({ deltaY }) => { if (deltaY < 0 && place === '' && log.scrollTop > 0) place = here() }, { passive: true })
+// Heard on the window: on the log itself, WebKit lays out all of a long chat anew on each return to it.
+addEventListener('wheel', ({ deltaY, target }) => { if (deltaY < 0 && place === '' && log.contains(target) && log.scrollTop > 0) place = here() }, { passive: true })
 const sizes = new ResizeObserver(go)
 sizes.observe(log)
 
@@ -151,12 +152,19 @@ const hear = {
     // The buttons stay, or a click that began on one would end on another.
     const bar = $('agents')
     while (bar.children.length > agents.length) bar.lastChild.remove()
-    while (bar.children.length < agents.length) bar.append(Object.assign(document.createElement('button'), { type: 'button' }))
+    while (bar.children.length < agents.length) {
+      const button = Object.assign(document.createElement('button'), { type: 'button' })
+      button.append(row('name', ''), row('status', ''))
+      bar.append(button)
+    }
     for (const [i, agent] of agents.entries()) {
       const fox = agent.target === companion ? ' (fox)' : ''
-      const label = `${agent.node} / ${agent.name}${fox}${agent.status === 'idle' ? '' : `, ${agent.status}`}`
-      if (bar.children[i].textContent !== label) bar.children[i].textContent = bar.children[i].title = label
-      bar.children[i].onclick = () => show(agent)
+      const words = [`${agent.node} / ${agent.name}${fox}`, agent.status]
+      const button = bar.children[i]
+      for (const [j, text] of words.entries()) if (button.children[j].textContent !== text) button.children[j].textContent = text
+      button.title = words.join(', ')
+      button.dataset.state = agent.state ?? ''
+      button.onclick = () => show(agent)
     }
     $('nodes').replaceChildren(...nodes.filter(node => node.why).map(node => row('', `${node.name}: ${node.why}`)))
     mark()
