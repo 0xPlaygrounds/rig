@@ -1,0 +1,68 @@
+# Temporary: the targeted runs of the companion. Removed before its PR.
+# A push to nodes/companion-check only builds and lints. One to
+# nodes/companion-trial goes on to the tests once that is green. No devices.
+name: Nodes companion
+on:
+  push:
+    branches: [nodes/companion-check, nodes/companion-trial]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-companion-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  check:
+    name: Everything builds
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy, rustfmt
+          alsa: "true"
+      - name: Check and lint
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
+          result=0
+          lint=$RUSTFLAGS
+          export RUSTFLAGS=
+          cargo fmt --check -p rig-harness -p rig-nodes -p rig-node -p rig-computer-use || result=1
+          cargo check --locked --keep-going --all-targets -p rig-harness -p rig-nodes -p rig-node -p rig-computer-use --features rig-nodes/pairing || result=1
+          cargo check --locked -p rig-node --no-default-features || result=1
+          cp Cargo.lock plugins/rig-voice/Cargo.lock
+          cargo check --keep-going --all-targets --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice || result=1
+          export RUSTFLAGS=$lint
+          cargo clippy --locked --keep-going --no-deps --all-targets -p rig-harness -p rig-nodes -p rig-node -p rig-computer-use --features rig-nodes/pairing || result=1
+          cargo clippy --keep-going --no-deps --all-targets --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice -- -D warnings || result=1
+          exit "$result"
+  trial:
+    name: Synthetic words, sound and links
+    needs: check
+    if: github.ref == 'refs/heads/nodes/companion-trial'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - name: Test
+        shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
+          result=0
+          export RUSTFLAGS=
+          cargo test --locked --no-fail-fast -p rig-nodes --features pairing -- --nocapture --test-threads=1 || result=1
+          cargo test --locked --no-fail-fast -p rig-node -- --nocapture --test-threads=1 || result=1
+          cargo test --locked -p rig-harness --doc companion || result=1
+          cargo test --locked -p rig-computer-use --lib face:: || result=1
+          (cd plugins/rig-node/web && node run.js) || result=1
+          cp Cargo.lock plugins/rig-voice/Cargo.lock
+          cargo test --no-fail-fast --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice || result=1
+          exit "$result"
