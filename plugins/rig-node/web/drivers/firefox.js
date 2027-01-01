@@ -134,10 +134,12 @@ export async function firefox(address) {
     },
     /** What Firefox says of itself when a tab is silent. */
     async says() {
-      const names = Object.entries(Object.groupBy(family().flatMap(pid => { try { return [readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean).slice(-1)[0]] } catch { return [] } }), name => name)).map(([name, all]) => `${all.length} ${name}`)
+      const names = Object.entries(Object.groupBy(family().flatMap(pid => { try { return [readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean).slice(-1)[0].split(' ').at(-1).slice(-20)] } catch { return [] } }), name => name)).map(([name, all]) => `${all.length} ${name}`)
       const tree = await bidi('browsingContext.getTree').then(({ contexts }) => contexts.map(({ url, children }) => `${url} (${children?.length ?? 0})`), error => error.message)
       const shot = await bidi('browsingContext.create', { type: 'tab' }).then(({ context }) => evaluate(context, () => 'a new tab answers'), error => `a new tab: ${error.message}`)
-      return { processes: names, tree, shot, errors: errors.slice(-25) }
+      // Where the main thread of each process that shows a page waits.
+      const waits = family().flatMap(pid => { try { return readFileSync(`/proc/${pid}/cmdline`, 'utf8').includes('isForBrowser') ? [`${pid} ${readFileSync(`/proc/${pid}/wchan`, 'utf8')} ${readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1][0]}`] : [] } catch { return [] } })
+      return { waits, processes: names, tree, shot, errors: errors.slice(-25) }
     },
     /** Each of its processes: what it is, how long it has worked in all, in seconds, and its memory in MB. */
     busy: () => family().flatMap(pid => { try {

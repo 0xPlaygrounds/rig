@@ -53,7 +53,7 @@ impl Desk {
         let home = dir.path().join("node");
         let runs = Runs::default();
         let answers = |name: &str| -> Vec<String> {
-            let all = (0..60).map(|at| format!("read of {name}: answer {at}"));
+            let all = (0..2000).map(|at| format!("read of {name}: answer {at}"));
             all.collect()
         };
         let model = |name: &str| Model::from_stream_turns(answers(name).iter().map(|it| reply(it)));

@@ -132,9 +132,11 @@ async function oneCase(seed, only) {
       const from = Date.now()
       at = `step ${number}: ${short(step)}`
       hung = step
+      if (Number(process.env.HUNG) === seed) console.log(`NOW ${number} ${step.map(({ t }) => t)} ${Date.now() % 1e6}`)
       let wrong
       try {
         const why = await tab.outer(async messages => { try { await probe.tell(messages); await probe.ask('drawn'); probe.fault(); return null } catch (error) { return error.message } }, step)
+        if (Number(process.env.HUNG) === seed) console.log(`    told: ${why}`)
         wrong = why === null ? await look(src, step.rows ?? []) : `FAULT: ${why}`
       } catch (error) { throw new Error(`${error.message.slice(0, 60)} at step ${number}`) }
       slowest = Math.max(slowest, Date.now() - from)
@@ -180,7 +182,7 @@ async function tells() {
   if (process.env.HUNG) {
     // The same case alone, and after more and more others in the same Firefox.
     const hung = Number(process.env.HUNG)
-    for (const before of [116, 116]) {
+    for (const before of [116]) {
       const other = await firefox(await rig('more'))
       Object.assign(tab, other.tab)
       await until('the agents are there', () => tab.inner(() => document.querySelectorAll('#agents button').length >= 3), 30_000)

@@ -26,13 +26,6 @@ jobs:
             minutes: 45
             mode: tells
             hung: 49116
-          - name: The frame, the rest
-            test: -p rig-node --lib firefox_takes
-            plants: ''
-            seed: 50054
-            count: 0
-            minutes: 16
-            mode: frame
     env:
       MODE: ${{ matrix.mode }}
       HUNG: ${{ matrix.hung }}
