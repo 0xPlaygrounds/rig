@@ -270,12 +270,16 @@ fn a_reply_made_anew_is_not_said_twice_over() {
 fn a_late_failure_does_not_end_a_later_recording() {
     let mut talk = talk("pipeline-late", "how is it", json!({}), json!({}));
     let opened = std::sync::atomic::AtomicBool::new(false);
+    let (failed, first) = std::sync::mpsc::channel();
     let good = talk.app.world().resource::<Devices>().clone();
     let microphone = good.microphone.clone();
     let flaky = Devices {
         microphone: Arc::new(move || {
             match opened.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                false => Err("busy".to_owned()),
+                false => {
+                    failed.send(()).expect("first attempt");
+                    Err("busy".to_owned())
+                }
                 true => microphone(),
             }
         }),
@@ -288,9 +292,12 @@ fn a_late_failure_does_not_end_a_later_recording() {
         talk.app.update();
     }
     // The first cannot record, which is only heard of after the second began.
-    for _ in 0..3 {
-        talk.press();
-    }
+    talk.press();
+    first
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("first open");
+    talk.press();
+    talk.press();
     talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
     talk.press();
     talk.says(&["typed answer"]);
