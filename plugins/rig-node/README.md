@@ -25,6 +25,11 @@ restarts or you load the tab again, as long as it has room and its data is not
 cleared. Opening another tab ends the one before. If an agent changed the page and
 it is no good, `rig node open --built-in` brings back the one that Rig came with.
 
+**After `rig update` in another terminal**, the running Rig still uses the old
+version. Run `rig node attach` if needed and type `/reload` in Rig. It builds
+with the new launcher, which can take several minutes, then restarts on the same
+session. Leave the browser tab open. It reconnects on its own.
+
 **To end it:** `rig node stop`. It asks first if agents are working. In a script,
 add `--yes`.
 
