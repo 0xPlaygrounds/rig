@@ -234,8 +234,9 @@ impl Inner {
         self.versions.clear();
         self.offered = None;
         let mut list = Vec::new();
-        let used = USED.map(|name| read(&self.home.join(name)));
-        for files in used.into_iter().flatten().chain([shipped()]) {
+        let [used, before] = USED.map(|name| read(&self.home.join(name)));
+        let used = used.unwrap_or_else(shipped);
+        for files in [Some(used), before, Some(shipped())].into_iter().flatten() {
             list.push(self.add(files)?.1);
         }
         self.say(json!({"t": "pages", "list": list}).to_string());
@@ -270,6 +271,14 @@ impl Inner {
             self.say(told.to_string());
         }
         Ok(())
+    }
+
+    /// Does not offer this version again. The one that is in the person's folder
+    /// stays refused when one that is not there any more is.
+    fn refuse(&mut self, digest: String) {
+        if self.refused.is_none() || self.refused != self.seen {
+            self.refused = Some(digest);
+        }
     }
 
     /// Says what came of the version, for the agent that edits the page.
@@ -433,8 +442,10 @@ impl Tab {
     /// in use leaves nothing to click on.
     pub(crate) fn built_in(&self) -> std::io::Result<()> {
         let mut inner = self.lock();
-        // That one is in the person's folder still, and not offered again as it is.
-        inner.refused = read(&inner.home.join(USED[0])).map(|files| digest(&files));
+        // It is in the person's folder still.
+        if let Some(files) = read(&inner.home.join(USED[0])) {
+            inner.refuse(digest(&files));
+        }
         inner.add(shipped())?;
         inner.adopt(&digest(&shipped()))
     }
@@ -781,7 +792,7 @@ fn say(tab: &Tab, headers: &HeaderMap, body: &[u8]) -> Option<Value> {
             }
             Said::Tried { digest, why } => {
                 if why.is_some() {
-                    inner.refused = Some(digest.clone());
+                    inner.refuse(digest.clone());
                 }
                 let why = why.as_deref();
                 inner.verdict(&digest, why.unwrap_or("It works, and waits for a click."));

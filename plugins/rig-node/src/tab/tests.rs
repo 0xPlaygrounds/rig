@@ -311,8 +311,25 @@ fn the_page_in_use_is_kept_with_the_one_before() {
     inner.versions.clear();
     drop(inner);
     assert!(seat.tab.built_in().is_ok());
-    let inner = seat.tab.lock();
+    let mut inner = seat.tab.lock();
     assert_eq!(kept(&inner), [None, Some(three.clone())]);
+    assert_eq!(inner.refused, Some(three.clone()));
+    // A tab opens the first of these.
+    let (send, mut lines) = mpsc::unbounded_channel();
+    inner.news = Some(send);
+    assert!(inner.pages().is_ok());
+    let told = need(lines.try_recv().ok(), "nothing is told");
+    let told: Value = need(serde_json::from_str(&told).ok(), "no JSON");
+    let list = told.pointer("/list").and_then(Value::as_array);
+    let list = list.into_iter().flatten();
+    let list: Vec<_> = list
+        .filter_map(|it| it.pointer("/digest")?.as_str())
+        .collect();
+    assert_eq!(list, [&built_in, &three, &built_in]);
+
+    // What is in the folder stays refused when an older one is too.
+    inner.seen = Some(three.clone());
+    inner.refuse(built_in);
     assert_eq!(inner.refused, Some(three));
 }
 
