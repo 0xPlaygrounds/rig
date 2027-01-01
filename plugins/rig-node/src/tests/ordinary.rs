@@ -177,19 +177,20 @@ fn a_session_opens_only_if_who_is_paired_can_be_read() {
     for repaired in [true, false] {
         let paired = Paired::new();
         let dir = need(tempfile::tempdir().ok(), "no directory");
-        let store = need(DirStore::open(dir.path()).ok(), "no store");
-        let app = || {
-            let (mut app, wakes) = app_on(&MemoryStore::default());
-            app.insert_resource(SessionStore::new(store.clone()));
-            (app, wakes)
-        };
+        // Opened by the harness before the plugins are asked, as in a real start.
+        let home = Home::at(dir.path());
+        let (id, session) = need(home.new_session().ok(), "no session");
+        let app = || app_in(&home, &id);
         ends(app());
-        let before = files(dir.path());
+        let before = files(session.path());
         assert!(before.len() > 1, "{:?}", before.keys());
         paired.readable(false);
         for _ in 0..2 {
             assert_eq!(goes_on(app(), &paired.home(), || {}), None, "it opened");
-            assert!(files(dir.path()) == before, "it changed the session");
+            let now = files(session.path());
+            let all = before.keys().chain(now.keys());
+            let changed: Vec<_> = all.filter(|it| before.get(*it) != now.get(*it)).collect();
+            assert!(changed.is_empty(), "it changed {changed:?}");
         }
         if repaired {
             paired.readable(true);
@@ -214,7 +215,7 @@ fn a_session_that_cannot_be_read_is_not_an_empty_one() {
     assert!(matches!(has_others(&world), Ok(false)), "it is new");
     let logs = dir.path().join("logs");
     assert!(std::fs::create_dir_all(&logs).is_ok());
-    assert!(std::fs::write(logs.join("one.jsonl"), "broken\n").is_ok());
+    assert!(std::fs::write(logs.join("one.jsonl"), "broken\nand more\n").is_ok());
     assert!(has_others(&world).is_err());
 }
 
