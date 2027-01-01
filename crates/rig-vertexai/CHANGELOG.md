@@ -6,15 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-## [0.48.0-rc.5](https://github.com/0xPlaygrounds/rig/compare/rig-vertexai-v0.48.0-rc.4...rig-vertexai-v0.48.0-rc.5) - 2026-12-30
+
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/v0.47.2...v0.48.0) - 2026-12-31
+
+### Added
+
+- *(catalog)* [**breaking**] refresh from models.dev (Claude Opus 5.6, Claude Sonnet 5.6, Gemini Helium) ([#3808](https://github.com/0xPlaygrounds/rig/pull/3808)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(catalog)* refresh from models.dev (GPT-6.3 Astra), retire rows models.dev dropped ([#3708](https://github.com/0xPlaygrounds/rig/pull/3708)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(vertexai,agent)* wire SDK streaming and finish output-tool retry coverage ([#3709](https://github.com/0xPlaygrounds/rig/pull/3709)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(speech,vertexai)* add HTTP credential signing, streaming TTS, STT MIME/language, Google TTS, and Vertex headers/streaming/embeddings ([#3697](https://github.com/0xPlaygrounds/rig/pull/3697)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(core,agent)* completions surface — tool strictness, optional-arg schemas, cache TTL/mode, OutputSchema, turn-retry latch & tool provenance ([#3692](https://github.com/0xPlaygrounds/rig/pull/3692)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-http,rig-core)* scoped Observer, canonical RequestPlan layers, response limits, telemetry, and HTTP refusal classification ([#3689](https://github.com/0xPlaygrounds/rig/pull/3689)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] one machine-to-link contract, Responses over WebSocket, and live voice over a WebSocket and WebRTC ([#3582](https://github.com/0xPlaygrounds/rig/pull/3582)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- [**breaking**] preserve tool images, session continuity and atomic saves without leaking diagnostics ([#3791](https://github.com/0xPlaygrounds/rig/pull/3791)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-vertexai)* embedding permutation integrity, Gemini cache lease/deadline safety, and usage parsing ([#3621](https://github.com/0xPlaygrounds/rig/pull/3621)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
 
 ### Other
 
-- release v0.48.0-rc.5 ([#3981](https://github.com/0xPlaygrounds/rig/pull/3981)) (by [github-actions[bot]](https://github.com/github-actions[bot])) - #3981
+- [**breaking**] give errors a type to act on and keep their cause ([#3940](https://github.com/0xPlaygrounds/rig/pull/3940)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] remove duplicated code and redundant public API ([#3934](https://github.com/0xPlaygrounds/rig/pull/3934)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] one owner for each fact, and types that cannot hold the wrong state ([#3887](https://github.com/0xPlaygrounds/rig/pull/3887)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- one owner for each duplicated fact, and 32 bug fixes ([#3856](https://github.com/0xPlaygrounds/rig/pull/3856)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- unify model identity, erase single attempts, and unify DynModel policy/fallback ([#3752](https://github.com/0xPlaygrounds/rig/pull/3752)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- simplify execution and durable tool handoff across Rig ([#3739](https://github.com/0xPlaygrounds/rig/pull/3739)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- simplify Rig from application workflows to execution primitives ([#3737](https://github.com/0xPlaygrounds/rig/pull/3737)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] simplify production inference, execution and replay across Rig ([#3731](https://github.com/0xPlaygrounds/rig/pull/3731)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] simplify Rig’s public type boundaries ([#3728](https://github.com/0xPlaygrounds/rig/pull/3728)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] remove standalone Rust type aliases across Rig ([#3727](https://github.com/0xPlaygrounds/rig/pull/3727)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] simplify Rig’s public API and execution model ([#3721](https://github.com/0xPlaygrounds/rig/pull/3721)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, providers)* [**breaking**] replace ReplyExtras with lazy typed reply keys (Extra<S, V>) ([#3613](https://github.com/0xPlaygrounds/rig/pull/3613)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-agent, providers)* [**breaking**] typed option keys (Opt<S, V>) over RFC 6901 pointer ProviderOptions and wire-owned refusals ([#3607](https://github.com/0xPlaygrounds/rig/pull/3607)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-vertexai)* [**breaking**] one spelling per provider option, shared NoOptions<E>, and drop ceremonial wrappers ([#3599](https://github.com/0xPlaygrounds/rig/pull/3599)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
 
-### Contributors
-
-* [github-actions[bot]](https://github.com/github-actions[bot])
 ## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/rig-vertexai-v0.48.0-rc.3...rig-vertexai-v0.48.0-rc.4) - 2026-12-30
 
 ### Added

@@ -7,8 +7,8 @@ Unlike the providers found in the core crate, `fastembed` does not compile to th
 
 ```toml
 [dependencies]
-rig-fastembed = "0.47.0"
-rig-core = "0.47.0"
+rig-fastembed = "0.48.0"
+rig-core = "0.48.0"
 ```
 
 The default features enable Hugging Face model downloads and ONNX Runtime binary

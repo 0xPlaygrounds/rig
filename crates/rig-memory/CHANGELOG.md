@@ -6,15 +6,41 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-## [0.48.0-rc.5](https://github.com/0xPlaygrounds/rig/compare/rig-memory-v0.48.0-rc.4...rig-memory-v0.48.0-rc.5) - 2026-12-30
+
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/v0.47.2...v0.48.0) - 2026-12-31
+
+### Added
+
+- *(compaction)* unify request fit projection and serializable compaction runs ([#3745](https://github.com/0xPlaygrounds/rig/pull/3745)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- full AsyncStore session support, Replica DB persistence, scoped SQLite/Postgres stores, and World replay ([#3634](https://github.com/0xPlaygrounds/rig/pull/3634)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-basics, rig-memory, rig-tui)* /tree branch navigation, labels, LCA branch summarization, and /fork session extraction ([#3635](https://github.com/0xPlaygrounds/rig/pull/3635)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- [**breaking**] stabilize RC4 persistence, tool values and provider protocols ([#3789](https://github.com/0xPlaygrounds/rig/pull/3789)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(compaction)* keep checkpoints small and retain split-turn evidence ([#3715](https://github.com/0xPlaygrounds/rig/pull/3715)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-memory)* [**breaking**] preserve typed ReplicaFailure across blocked Replica writes and drains ([#3647](https://github.com/0xPlaygrounds/rig/pull/3647)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- budgeted chunked compaction and coherent rig-bridge cold replay ([#3636](https://github.com/0xPlaygrounds/rig/pull/3636)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-memory, rig-ecs)* single-scan torn-tail recovery on rewrite, entry error propagation, and stop-answer dedup ([#3628](https://github.com/0xPlaygrounds/rig/pull/3628)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(session, cli, mcp, acp)* harden lock ownership, fail-closed persistence, and ACP lifecycle ([#3625](https://github.com/0xPlaygrounds/rig/pull/3625)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-memory)* round token estimates up with an integer ceiling ([#3518](https://github.com/0xPlaygrounds/rig/pull/3518)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
 
 ### Other
 
-- release v0.48.0-rc.5 ([#3981](https://github.com/0xPlaygrounds/rig/pull/3981)) (by [github-actions[bot]](https://github.com/github-actions[bot])) - #3981
+- [**breaking**] give errors a type to act on and keep their cause ([#3940](https://github.com/0xPlaygrounds/rig/pull/3940)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] one owner for each fact, and types that cannot hold the wrong state ([#3887](https://github.com/0xPlaygrounds/rig/pull/3887)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- one owner for each duplicated fact, and 32 bug fixes ([#3856](https://github.com/0xPlaygrounds/rig/pull/3856)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(compaction)* [**breaking**] single-call bounded compaction ([#3753](https://github.com/0xPlaygrounds/rig/pull/3753)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- simplify execution and durable tool handoff across Rig ([#3739](https://github.com/0xPlaygrounds/rig/pull/3739)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- simplify Rig from application workflows to execution primitives ([#3737](https://github.com/0xPlaygrounds/rig/pull/3737)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] simplify production inference, execution and replay across Rig ([#3731](https://github.com/0xPlaygrounds/rig/pull/3731)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] remove standalone Rust type aliases across Rig ([#3727](https://github.com/0xPlaygrounds/rig/pull/3727)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- remove over-engineered perf fast paths and duplicate visitors ([#3684](https://github.com/0xPlaygrounds/rig/pull/3684)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-memory)* 9.6x faster token estimation and 1.3x-2.0x faster session load/save ([#3659](https://github.com/0xPlaygrounds/rig/pull/3659)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-ecs)* add AppPluginExt::ensure_plugin and clarify Conversation vs Session docs ([#3633](https://github.com/0xPlaygrounds/rig/pull/3633)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-agent, rig-memory)* functional simplification and CLI chatbot streaming flush fix ([#3600](https://github.com/0xPlaygrounds/rig/pull/3600)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-memory)* [**breaking**] replace HeuristicTokenCounter with message_estimate and tool_estimate ([#3516](https://github.com/0xPlaygrounds/rig/pull/3516)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
 
-### Contributors
-
-* [github-actions[bot]](https://github.com/github-actions[bot])
 ## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/rig-memory-v0.48.0-rc.3...rig-memory-v0.48.0-rc.4) - 2026-12-30
 
 ### Fixed

@@ -6,15 +6,51 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
-## [0.48.0-rc.5](https://github.com/0xPlaygrounds/rig/compare/rig-agent-v0.48.0-rc.4...rig-agent-v0.48.0-rc.5) - 2026-12-30
+
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/v0.47.2...v0.48.0) - 2026-12-31
+
+### Added
+
+- *(vertexai,agent)* wire SDK streaming and finish output-tool retry coverage ([#3709](https://github.com/0xPlaygrounds/rig/pull/3709)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(core,agent)* completions surface — tool strictness, optional-arg schemas, cache TTL/mode, OutputSchema, turn-retry latch & tool provenance ([#3692](https://github.com/0xPlaygrounds/rig/pull/3692)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- full AsyncStore session support, Replica DB persistence, scoped SQLite/Postgres stores, and World replay ([#3634](https://github.com/0xPlaygrounds/rig/pull/3634)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- [**breaking**] preserve tool images, session continuity and atomic saves without leaking diagnostics ([#3791](https://github.com/0xPlaygrounds/rig/pull/3791)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] stabilize RC4 persistence, tool values and provider protocols ([#3789](https://github.com/0xPlaygrounds/rig/pull/3789)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- preserve streamed answers and tool obligations across handoffs ([#3744](https://github.com/0xPlaygrounds/rig/pull/3744)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-basics, rig-agent)* fail-closed redaction, shared JSON redactor, and input/tool-name guards ([#3624](https://github.com/0xPlaygrounds/rig/pull/3624)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-agent)* fix stream decoder usage/sentinel edge cases and deduplicate delta hooks ([#3611](https://github.com/0xPlaygrounds/rig/pull/3611)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(effect, rig-agent, rig-ecs)* check custom effect kind at bind, dispatch, and ECS ([#3536](https://github.com/0xPlaygrounds/rig/pull/3536)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
 
 ### Other
 
-- release v0.48.0-rc.5 ([#3981](https://github.com/0xPlaygrounds/rig/pull/3981)) (by [github-actions[bot]](https://github.com/github-actions[bot])) - #3981
+- *(rig-agent)* [**breaking**] a streamed reply's calls are judged once it is whole ([#3956](https://github.com/0xPlaygrounds/rig/pull/3956)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] rig-agent and rig-ecs share rig-core's rules instead of copies ([#3954](https://github.com/0xPlaygrounds/rig/pull/3954)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] give errors a type to act on and keep their cause ([#3940](https://github.com/0xPlaygrounds/rig/pull/3940)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] remove duplicated code and redundant public API ([#3934](https://github.com/0xPlaygrounds/rig/pull/3934)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] one owner for each fact, and types that cannot hold the wrong state ([#3887](https://github.com/0xPlaygrounds/rig/pull/3887)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- one owner for each duplicated fact, and 32 bug fixes ([#3856](https://github.com/0xPlaygrounds/rig/pull/3856)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- unify model identity, erase single attempts, and unify DynModel policy/fallback ([#3752](https://github.com/0xPlaygrounds/rig/pull/3752)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- deduplicate cassette provider suites, openai/gemini internals, and rig-agent test harnesses (-16.7k lines) ([#3754](https://github.com/0xPlaygrounds/rig/pull/3754)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- simplify execution and durable tool handoff across Rig ([#3739](https://github.com/0xPlaygrounds/rig/pull/3739)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- simplify Rig from application workflows to execution primitives ([#3737](https://github.com/0xPlaygrounds/rig/pull/3737)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] simplify Rig across application and execution boundaries ([#3735](https://github.com/0xPlaygrounds/rig/pull/3735)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] simplify production inference, execution and replay across Rig ([#3731](https://github.com/0xPlaygrounds/rig/pull/3731)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] simplify Rig’s public type boundaries ([#3728](https://github.com/0xPlaygrounds/rig/pull/3728)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] remove standalone Rust type aliases across Rig ([#3727](https://github.com/0xPlaygrounds/rig/pull/3727)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] simplify Rig’s public API and execution model ([#3721](https://github.com/0xPlaygrounds/rig/pull/3721)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core,rig-agent)* collapse nested async_stream and relay layers in streaming pipeline ([#3666](https://github.com/0xPlaygrounds/rig/pull/3666)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, providers)* [**breaking**] replace ReplyExtras with lazy typed reply keys (Extra<S, V>) ([#3613](https://github.com/0xPlaygrounds/rig/pull/3613)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core, rig-agent, providers)* [**breaking**] typed option keys (Opt<S, V>) over RFC 6901 pointer ProviderOptions and wire-owned refusals ([#3607](https://github.com/0xPlaygrounds/rig/pull/3607)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-agent, rig-memory)* functional simplification and CLI chatbot streaming flush fix ([#3600](https://github.com/0xPlaygrounds/rig/pull/3600)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* functional simplification and bug fixes in catalog, serve, effect, tool, telemetry, redact and json_utils ([#3593](https://github.com/0xPlaygrounds/rig/pull/3593)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(effect)* [**breaking**] implement Family on request types and remove family markers ([#3555](https://github.com/0xPlaygrounds/rig/pull/3555)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-core)* [**breaking**] inline HandlerFuture and StreamEvents type aliases ([#3535](https://github.com/0xPlaygrounds/rig/pull/3535)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- *(rig-agent)* decide a tool's cancellation from its report (drop ToolExit) ([#3526](https://github.com/0xPlaygrounds/rig/pull/3526)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+- [**breaking**] delete the unread Serve::Family, Served and family::Dynamic ([#3512](https://github.com/0xPlaygrounds/rig/pull/3512)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
 
-### Contributors
-
-* [github-actions[bot]](https://github.com/github-actions[bot])
 ## [0.48.0-rc.4](https://github.com/0xPlaygrounds/rig/compare/rig-agent-v0.48.0-rc.3...rig-agent-v0.48.0-rc.4) - 2026-12-30
 
 ### Fixed

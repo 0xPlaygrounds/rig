@@ -13,11 +13,11 @@ publish = false
 type_complexity = "allow"
 
 [dependencies]
-rig-basics = "0.48.0-rc.2"
-rig-harness = "0.48.0-rc.2"
-rig-tui = "0.48.0-rc.2"
+rig-basics = "0.48.0"
+rig-harness = "0.48.0"
+rig-tui = "0.48.0"
 # The WebSocket backend of the live sessions, and rig's own tokio runtime.
-rig-http = { version = "0.48.0-rc.2", features = ["tokio", "tungstenite-rustls"] }
+rig-http = { version = "0.48.0", features = ["tokio", "tungstenite-rustls"] }
 bevy_ecs = { version = "0.20", default-features = false }
 bevy_reflect = { version = "0.20", default-features = false }
 serde = { version = "1", features = ["derive"] }

@@ -24,8 +24,8 @@ Add the companion crate to your `Cargo.toml`, along with the rig-core crate:
 
 ```toml
 [dependencies]
-rig-sqlite = "0.47.0"
-rig-core = "0.47.0"
+rig-sqlite = "0.48.0"
+rig-core = "0.48.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ```
@@ -49,7 +49,7 @@ rig-ecs world.
 
 ```toml
 [dependencies]
-rig-sqlite = { version = "0.47.0", features = ["memory"] }
+rig-sqlite = { version = "0.48.0", features = ["memory"] }
 ```
 
 `SqliteSessionStore::open` makes three tables when they are missing,
