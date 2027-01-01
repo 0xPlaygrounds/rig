@@ -194,8 +194,12 @@ result is seen. Words that are in no list leave the run incomplete.
 `nodes-port write <op> <payload>` is the effect of a tool for any program that can
 run a command.
 
-Text does not show whose words a line has, so a report that is taken for the
-person's is not seen there. Questions are not read off it yet.
+A report shows as another agent's where a line above it says so, as Rig's
+terminal and its page both do. Questions are not read off the text yet.
+
+`Report` and `Compact` are carried out by the product: the driver types what it is
+given, or `/compact`, and the model gives the words when the helper or the
+summary asks for them. `real::saved_stops` counts stops in the saved session.
 
 ## Limits
 

@@ -485,6 +485,9 @@ impl Judge<'_> {
                     }
                 }
             }
+            What::Helped { agent, raw } => {
+                self.apart(Some(agent), &[raw], "a request for it");
+            }
             What::Stops { agent, saved } => self.saved(agent, *saved),
             What::Settled => {
                 self.asked_at_once();

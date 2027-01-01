@@ -4,18 +4,25 @@
 //! order and how often. The driver never says what its text means.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crate::judge::has_token;
-use crate::play::{Adapter, Outcome};
-use crate::scenario::{Action, AgentRef, CallStatus, CallView, Entry, Role, Step, Surface};
-use crate::world::World;
+use rig_core::conversation::{StopCause, TurnEnd};
+use rig_memory::{DirStore, read_conversation};
+use serde::{Deserialize, Serialize};
+
+use crate::judge::{Judgement, has_token, judge};
+use crate::play::{Adapter, Outcome, Pace, play};
+use crate::scenario::{
+    Action, AgentRef, CallStatus, CallView, Entry, Role, Scenario, Step, Surface,
+};
+use crate::world::{Evidence, What, World};
 
 /// How often a window is looked at while something is waited for.
 const BEAT: Duration = Duration::from_millis(1);
 
 /// What a window shows now, as drawn.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Window {
     pub name: String,
     /// The agent its person turned it to.
@@ -24,24 +31,33 @@ pub struct Window {
     pub text: Vec<String>,
     /// The revision of the page that draws it, and those tried apart so far. 0
     /// and none for a window nobody can change.
+    #[serde(default)]
     pub revision: u64,
+    #[serde(default)]
     pub rehearsed: Vec<u64>,
 }
 
 /// What came of an action, as far as the driver can know.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Acted {
     /// The keys were pressed or the command ran. What the product made of it
     /// is seen in its windows.
     Did,
     /// The product refused, and not in a window: a command failed.
     Refused,
-    /// The product has no way to do this.
-    Lacks,
+    /// The product has no way to do this, and why.
+    Lacks(String),
+    /// The driver itself failed, as where a program did not start or nothing
+    /// came in time. It says nothing of the product, and the run is incomplete.
+    Failed(String),
 }
 
 /// Works real programs as a person and the world around them do.
 pub trait Driver {
+    /// Two actions come with other text than in a story. That of a `Report` is
+    /// to be typed to the agent, whose model then starts a helper by its own
+    /// tool. That of a `Compact` is empty, as the model is asked for it.
     fn act(&mut self, action: &Action) -> Acted;
     /// Whether an agent is at work on any machine, as the product says.
     fn working(&mut self) -> bool;
@@ -60,6 +76,8 @@ pub trait Driver {
 pub struct Words {
     /// A window that is not up to date.
     pub stale: &'static [&'static str],
+    /// How a line begins that says above a message that another wrote it.
+    pub by: &'static [&'static str],
     /// A message that was refused, on its way, or that nobody knows of.
     pub refused: &'static [&'static str],
     pub pending: &'static [&'static str],
@@ -76,6 +94,7 @@ impl Words {
     /// Those of Rig's terminal and of its page.
     pub const RIG: Self = Self {
         stale: &["not up to date", "not reachable"],
+        by: &["⤶ ", "agent ", "plugin "],
         refused: &["refused ("],
         pending: &["sending"],
         unknown: &["unknown ("],
@@ -106,6 +125,7 @@ enum Kind {
 
 /// A [`Driver`] as the judge needs it.
 pub struct Real<D> {
+    world: World,
     driver: D,
     words: Words,
     /// How long a window may take to show what became of an action.
@@ -118,17 +138,20 @@ pub struct Real<D> {
 impl<D: Driver> Real<D> {
     pub fn new(world: &World, driver: D, words: Words, patience: Duration) -> Self {
         let story = world.scenario();
-        let mut by = BTreeMap::new();
-        for step in &story.steps {
-            match step {
-                Step::Do(Action::Report { text, .. }) => by.insert(text.clone(), Role::Report),
-                Step::Do(Action::Compact { text, .. }) => by.insert(text.clone(), Role::System),
+        let summaries: Vec<&String> = story
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Do(Action::Compact { text, .. }) => Some(text),
                 _ => None,
-            };
-        }
+            })
+            .collect();
         let mut tokens = Vec::new();
         for (id, exchange) in &story.exchanges {
-            let role = by.get(id).copied().unwrap_or(Role::User);
+            let role = match summaries.contains(&id) {
+                true => Role::System,
+                false => Role::User,
+            };
             tokens.push((world.said(id), Kind::By(role)));
             let words = (0..exchange.words).map(|at| world.word(id, at));
             tokens.extend(words.map(|word| (word, Kind::By(Role::Assistant))));
@@ -143,6 +166,7 @@ impl<D: Driver> Real<D> {
         tokens.sort_by(|(a, _), (b, _)| a.cmp(b));
         tokens.dedup_by(|(a, _), (b, _)| a == b);
         Self {
+            world: world.clone(),
             driver,
             words,
             patience,
@@ -164,12 +188,16 @@ impl<D: Driver> Real<D> {
         all
     }
 
-    /// The messages in a piece of text. One that holds words of both sides, as
+    /// The messages in the piece of text below `above`. What another wrote has
+    /// a line above it that says so, and the person's has none. One that holds words of both sides, as
     /// where a page joins them, is taken apart between them.
-    fn entries(&self, text: &str) -> Vec<Entry> {
+    fn entries(&self, above: &str, text: &str) -> Vec<Entry> {
+        let by = self.words.by.iter();
+        let by = by.copied().any(|by| above.trim_start().starts_with(by));
         let mut found = Vec::new();
         for (at, _, kind) in self.known(text) {
             let role = match kind {
+                Kind::By(Role::User) if by => Role::Report,
                 Kind::By(role) => *role,
                 Kind::Result(_) => Role::Tool,
                 // A call is no message.
@@ -254,7 +282,12 @@ impl<D: Driver> Real<D> {
             name,
             showing: Some(agent),
             connected: !text.iter().any(|piece| says(piece, self.words.stale)),
-            entries: text.iter().flat_map(|piece| self.entries(piece)).collect(),
+            entries: [""]
+                .into_iter()
+                .chain(text.iter().map(String::as_str))
+                .zip(&text)
+                .flat_map(|(above, piece)| self.entries(above, piece))
+                .collect(),
             calls,
             questions: Vec::new(),
             revision,
@@ -263,14 +296,31 @@ impl<D: Driver> Real<D> {
         }
     }
 
+    /// Has the driver do `action`, or says what came of it at once.
+    fn does(&mut self, action: &Action) -> Result<(), Outcome> {
+        match self.driver.act(action) {
+            Acted::Did => Ok(()),
+            Acted::Refused => Err(Outcome::Refused),
+            Acted::Lacks(why) => {
+                eprintln!("The product has no {action:?}: {why}");
+                Err(Outcome::Unsupported)
+            }
+            Acted::Failed(why) => {
+                let why = format!("the driver failed: {why}");
+                self.world.note(What::Restless { why });
+                Err(Outcome::Unknown)
+            }
+        }
+    }
+
     /// The text of the window `name`, or of `agent` where no window is meant.
     fn shown(&mut self, at: Result<&str, &AgentRef>) -> Option<Window> {
+        let mut windows = self.driver.windows().into_iter();
         match at {
-            Ok(name) => {
-                let mut windows = self.driver.windows().into_iter();
-                windows.find(|window| window.name == name)
-            }
-            Err(agent) => self.driver.whole(agent),
+            Ok(name) => windows.find(|window| window.name == name),
+            Err(agent) => windows
+                .find(|window| window.agent == *agent)
+                .or_else(|| self.driver.whole(agent)),
         }
     }
 
@@ -298,10 +348,8 @@ impl<D: Driver> Real<D> {
     /// Sends `text`. It is taken once it is among the messages.
     fn sends(&mut self, action: &Action, at: Result<&str, &AgentRef>, text: &str) -> Outcome {
         let before = self.refusals(at);
-        match self.driver.act(action) {
-            Acted::Lacks => return Outcome::Unsupported,
-            Acted::Refused => return Outcome::Refused,
-            Acted::Did => {}
+        if let Err(outcome) = self.does(action) {
+            return outcome;
         }
         let known = self.known(text);
         let Some(token) = known.first().map(|(_, token, _)| (*token).to_owned()) else {
@@ -328,54 +376,72 @@ impl<D: Driver> Adapter for Real<D> {
         match action {
             Action::Type { surface, text }
             | Action::Queue { surface, text }
-            | Action::Retry { surface, text } => self.sends(action, Ok(surface), text),
-            Action::Say { text } => match self.companion.clone() {
-                Some(agent) => self.sends(action, Err(&agent), text),
-                None => Outcome::Refused,
-            },
+            | Action::Retry { surface, text } => return self.sends(action, Ok(surface), text),
+            Action::Say { text } => {
+                return match self.companion.clone() {
+                    Some(agent) => self.sends(action, Err(&agent), text),
+                    None => Outcome::Refused,
+                };
+            }
+            Action::Report { agent, text } => {
+                let asks = Action::Report {
+                    agent: agent.clone(),
+                    text: self.world.helper(agent, text),
+                };
+                return self.sends(&asks, Err(agent), text);
+            }
+            Action::Compact { agent, text } => {
+                self.world.summary(agent, text);
+                let asks = Action::Compact {
+                    agent: agent.clone(),
+                    text: String::new(),
+                };
+                if let Err(outcome) = self.does(&asks) {
+                    return outcome;
+                }
+                return self.until(|this| {
+                    let over = !this.world.owes_summary(agent) && !this.driver.working();
+                    over.then_some(Outcome::Done)
+                });
+            }
             Action::Stop { surface } => {
                 let Some(agent) = self.watched.get(surface).cloned() else {
                     return Outcome::Refused;
                 };
                 let (stops, before) = (self.driver.stops(&agent), self.refusals(Ok(surface)));
-                match self.driver.act(action) {
-                    Acted::Lacks => return Outcome::Unsupported,
-                    Acted::Refused => return Outcome::Refused,
-                    Acted::Did => {}
+                if let Err(outcome) = self.does(action) {
+                    return outcome;
                 }
-                self.until(|this| {
+                return self.until(|this| {
                     if this.driver.stops(&agent) > stops {
                         return Some(Outcome::Done);
                     }
                     (this.refusals(Ok(surface)) > before).then_some(Outcome::Refused)
-                })
+                });
             }
+            // Nobody reads a question off the text yet.
+            Action::Answer { .. } => return Outcome::Unsupported,
+            _ => {}
+        }
+        if let Err(outcome) = self.does(action) {
+            return outcome;
+        }
+        match action {
             Action::Edit {
                 surface, revision, ..
-            } => match self.driver.act(action) {
-                Acted::Lacks => Outcome::Unsupported,
-                Acted::Refused => Outcome::Refused,
-                Acted::Did => self.until(|this| {
-                    let window = this.shown(Ok(surface))?;
-                    (window.revision == *revision).then_some(Outcome::Done)
-                }),
-            },
-            // Nobody reads a question off the text yet.
-            Action::Answer { .. } => Outcome::Unsupported,
-            _ => match self.driver.act(action) {
-                Acted::Lacks => Outcome::Unsupported,
-                Acted::Refused => Outcome::Refused,
-                Acted::Did => {
-                    match action {
-                        Action::Watch { surface, agent } => {
-                            self.watched.insert(surface.clone(), agent.clone());
-                        }
-                        Action::Companion { agent } => self.companion = Some(agent.clone()),
-                        _ => {}
-                    }
-                    Outcome::Done
-                }
-            },
+            } => self.until(|this| {
+                let window = this.shown(Ok(surface))?;
+                (window.revision == *revision).then_some(Outcome::Done)
+            }),
+            Action::Watch { surface, agent } => {
+                self.watched.insert(surface.clone(), agent.clone());
+                Outcome::Done
+            }
+            Action::Companion { agent } => {
+                self.companion = Some(agent.clone());
+                Outcome::Done
+            }
+            _ => Outcome::Done,
         }
     }
 
@@ -400,4 +466,32 @@ impl<D: Driver> Adapter for Real<D> {
     fn stop(&mut self) {
         self.driver.stop();
     }
+}
+
+/// Plays `story` in `world` on what `driver` works, and judges it. `patience`
+/// is how long a window may take to show what came of an action, a start and a
+/// pairing included.
+pub fn play_on<D: Driver>(
+    story: &Scenario,
+    world: &World,
+    driver: D,
+    (words, patience): (Words, Duration),
+    pace: Pace,
+) -> (Judgement, Evidence) {
+    let mut real = Real::new(world, driver, words, patience);
+    let evidence = play(story, world, &mut real, pace);
+    (judge(story, world, &evidence), evidence)
+}
+
+/// How many turns the person stopped in the main agent of the session saved in
+/// the directory `session`, by its log. `None` when it cannot be read. A turn
+/// that a restart ended is not among them.
+pub fn saved_stops(session: &Path) -> Option<usize> {
+    let store = DirStore::open(session).ok()?;
+    let (_, conversation) = read_conversation(&store, None).ok()?;
+    let stopped = conversation.turns().filter(|(_, turn)| {
+        let by = Some(StopCause::User);
+        matches!(&turn.end, Some(TurnEnd::Stopped { by: whose, .. }) if *whose == by)
+    });
+    Some(stopped.count())
 }
