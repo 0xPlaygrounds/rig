@@ -80,6 +80,15 @@ def trial(row, attempt):
 rows = list(plan())
 print('SHARD', SHARD, json.dumps(rows), flush=True)
 (LAB / 'plan.json').write_text(json.dumps(rows))
+if sys.argv[2:] == ['replay']:
+    seeds = json.loads(Path(__file__).with_name('failures.json').read_text())[str(SHARD)]
+    selected = [row for row in rows if row['seed'] in seeds]
+    assert len(selected) == len(seeds) and {row['seed'] for row in selected} == set(seeds)
+    failures = [(row['seed'], a) for row in selected for a in range(1, 4) if trial(row, a)]
+    if failures:
+        sys.exit(f'Failed replays: {failures}')
+    sys.exit(0)
+
 failures = []
 for row in rows:
     if trial(row, 0):

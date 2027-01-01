@@ -15,7 +15,16 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
+          ref: 7bed09a6fd4df1b765532870fdfb23194717e213
           persist-credentials: false
+      - uses: actions/checkout@v5
+        with:
+          path: driver
+          persist-credentials: false
+      - name: Overlay only the fixed D driver and test support on the session base
+        run: |
+          git -C driver archive HEAD scripts/nodes-e2e crates/rig-nodes/examples/e2e_relay.rs test-support/rig-nodes-conformance | tar -x
+          mv driver "$RUNNER_TEMP/driver"
       - uses: ./.github/actions/rust-setup
         with:
           alsa: 'true'
@@ -40,11 +49,11 @@ jobs:
           cp target/debug/nodes-port "$LAB/port/"
       - name: Demonstrate three failures on separate copies of clean evidence
         run: timeout 400 bash scripts/nodes-e2e/run.sh controls
-      - name: Random real windows with replay
+      - name: Replay the original failures three times each
         run: |
           target/debug/story public "$LAB/public.json"
           jq -e '.[8].name == "unasked, receipt lost"' "$LAB/public.json"
-          python3 -u scripts/nodes-e2e/trials.py ${{ matrix.seed }}
+          python3 -u scripts/nodes-e2e/trials.py ${{ matrix.seed }} replay
       - name: Keep each story's evidence, including failed judgments
         if: always() && env.LAB != ''
         uses: actions/upload-artifact@v6
