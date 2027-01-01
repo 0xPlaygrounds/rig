@@ -64,6 +64,35 @@ Machines speak directly where they can, and otherwise through the public relays 
 Iroh. All of it is encrypted from one machine to the other. A relay can see which
 machines speak and how much, but not what.
 
+## Talk to one of them
+
+The [fox](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-computer-use/README.md#the-fox)
+and the [voice](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-voice/README.md)
+are for agent 33 until you pick another agent, on any of your machines. In the
+browser, choose it and click "Talk to this one". "(fox)" is then next to its name.
+
+- **What you say goes to whoever was picked as you began**, also if you pick another
+  while you speak. What you type to the fox goes to whoever was picked as the line
+  opened. While you do either she says "To", the agent and its machine.
+- You hear and see its answer to what you said. Once you pick another agent, nothing
+  more of it is spoken.
+- **Hold the talk key or the fox while you speak**, or tap the key before and after.
+  The microphone is closed in between. Your speech is transcribed first, as
+  [without a live model](https://github.com/0xPlaygrounds/rig/blob/main/plugins/rig-voice/README.md#without-a-live-model),
+  which needs an OpenAI key or speech services of your own.
+- **To go back to 33, pick it the same way.** It is called "orchestrator". Its live
+  call stays closed until you press the key. If you pick another agent during a call,
+  words that you were just saying may not have reached 33.
+- If 33 asks you something meanwhile, the fox says so. You answer it once you picked
+  33 again.
+- **If your words cannot be sent, she says so** and does not send them later. They are
+  in `$RIG_HOME/node/not-sent.txt`, which you can delete. If she does not know whether
+  they arrived, look there before you say them again.
+- An agent that cannot be reached stays picked, also after a restart. Nothing goes to
+  33 in its place.
+- When Rig ends or restarts, words that were not sent yet can be lost without a word.
+  Wait until they are in the conversation.
+
 ## After a crash or a power cut
 
 - **Nothing starts by itself.** Run `rig node start -r <id or name>` again.

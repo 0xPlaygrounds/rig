@@ -140,7 +140,8 @@ settings, only `mute` applies.
 
 ## A call is a conversation with 33
 
-The microphone always goes to 33, whichever agent is on screen. The keyboard
+The microphone always goes to 33, whichever agent is on screen, unless you
+[picked another agent](../rig-node/README.md#talk-to-one-of-them) to talk to. The keyboard
 goes to the agent on screen. There is one conversation, 33's, saved with the
 session, whether you speak or type:
 

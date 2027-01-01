@@ -55,6 +55,9 @@ own message, Escape closes it, and your application has the keys again. Agent 33
 title of the window you were in, so "unsubscribe me from this" is enough. With `ComputerPlugin` it can then use
 that window; it may begin at once, and a later touch of yours stops it as ever.
 
+With your agents in the browser you can [pick another agent](../rig-node/README.md#talk-to-one-of-them) for her, also
+on another of your machines. She then says whom your words are for.
+
 While it works she thinks along, her ears twitching. Its answer shows beside her, formatted, and stays until you
 call her again and send or close the line; the end of a very long one is in its conversation. So do its questions,
 and the line answers one that takes text. What you ask agent 33 in Rig itself is answered only there. While an

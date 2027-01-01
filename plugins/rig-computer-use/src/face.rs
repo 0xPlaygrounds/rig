@@ -167,22 +167,18 @@ pub struct Face {
     read: bool,
     /// What agent 33 asks the user now, which comes before an answer.
     asks: Option<(Entity, String)>,
-    /// Agent 33 has a question while another agent is picked. What the person writes is no answer to it.
-    asks_33: bool,
     /// The question that the person closed the line on: it waits in Rig.
     left: Option<Entity>,
     /// Agent 33 works, or is about to.
     busy: bool,
-    /// The person talks to it.
-    listening: bool,
+    /// Whom the person talks to, while they do.
+    listening: Option<Companion>,
     /// The last the user said to agent 33 was said here, so its answers are too.
     here: bool,
     /// The agent the person picked in place of agent 33.
     partner: Option<Partner>,
     /// Whom the line is for: who was picked as it opened.
     to: Option<Partner>,
-    /// Whom the person talks to: who was picked as they began.
-    hears: Option<Partner>,
 }
 
 impl Face {
@@ -199,14 +195,12 @@ impl Face {
             said: None,
             read: false,
             asks: None,
-            asks_33: false,
             left: None,
             busy: false,
-            listening: false,
+            listening: None,
             here: false,
             partner: None,
             to: None,
-            hears: None,
         }
     }
 
@@ -230,32 +224,20 @@ impl Face {
         }
     }
 
-    /// Takes whether the person talks.
-    fn listen(&mut self, listening: bool) {
-        if listening && !self.listening {
-            self.hears = self.partner.clone();
-        }
-        self.listening = listening;
-    }
-
-    /// Takes the question of agent 33 that is open.
-    fn ask(&mut self, asks: Option<(Entity, String)>) {
-        self.asks_33 = asks.is_some() && self.partner.is_some();
-        self.asks = asks.filter(|_| self.partner.is_none());
-    }
-
     fn close(&mut self, wrote: Option<String>) -> Option<Wrote> {
         let (window, only) = self.line.take()?;
         // Before the agent that waits for the line finds it closed.
         drop(only);
         self.said.take_if(|_| self.read);
-        self.left = self.asks.as_ref().map(|(ask, _)| *ask).or(self.left);
+        let to = self.to.take();
+        // One that was not beside the line is not left.
+        let asks = self.asks.as_ref().filter(|_| to.is_none());
+        self.left = asks.map(|(ask, _)| *ask).or(self.left);
         if let Some(fox) = &self.fox {
             lock(&fox.0.asked).writing = false;
             fox.0.changed.notify_all();
         }
         let text = wrote.filter(|text| !text.trim().is_empty())?;
-        let to = self.to.take();
         Some(Wrote { to, text, window })
     }
 
@@ -264,25 +246,28 @@ impl Face {
         let mood = self.fox.as_ref().and_then(|fox| lock(&fox.0.asked).mood);
         let line = self.line.is_some();
         let worn = mood.filter(|_| !line);
-        let asks = self
-            .asks
-            .as_ref()
-            .filter(|(ask, _)| Some(*ask) != self.left);
-        let said = asks.map(|(_, asks)| asks).or(self.said.as_ref());
-        // Whoever is picked by now, these words go to whom they were begun for.
-        let to = if line { &self.to } else { &self.hears };
-        let to = to.as_ref().filter(|_| line || self.listening);
+        // Whom the words are for that the person writes or says now, or else would.
+        let to = match (line, &self.listening) {
+            (true, _) => &self.to,
+            (_, Some(listening)) => &listening.0,
+            _ => &self.partner,
+        };
+        let asks = self.asks.as_ref();
+        let asks = asks.filter(|(ask, _)| Some(*ask) != self.left);
+        let waits = asks.filter(|_| to.is_some()).map(|_| WAITS.to_owned());
+        let asks = asks.filter(|_| to.is_none()).map(|(_, asks)| asks);
+        let said = asks.or(self.said.as_ref()).cloned();
+        let to = to.as_ref().filter(|_| line || self.listening.is_some());
         let to = to.map(|to| format!("To {}", one_line(&to.name)));
         let names = to.is_some();
-        let waits = self.asks_33.then(|| WAITS.to_owned());
-        let said: Vec<String> = [to, said.cloned(), waits].into_iter().flatten().collect();
+        let said: Vec<String> = [to, said, waits].into_iter().flatten().collect();
         let said = (!said.is_empty()).then(|| said.join("\n\n"));
         let own = match self.busy && !line {
             true => Mood::Thinking,
             false => Mood::Resting,
         };
         Look {
-            mood: match self.listening {
+            mood: match self.listening.is_some() {
                 true => Mood::Listening,
                 false => worn.unwrap_or(own),
             },
@@ -492,7 +477,9 @@ fn say_partner(replies: Query<(&Words, &Reply), Changed<Reply>>, mut face: ResMu
         let said = match reply {
             Reply::Said(answer) if face.partner.as_ref() == Some(to) => answer.clone(),
             // Also of one the person turned away from: it is about their own words.
-            Reply::Failed(why) => format!("{}: {why}.\n\n> {}", one_line(&to.name), one_line(text)),
+            Reply::Failed(why) | Reply::Delayed(why) => {
+                format!("{}: {why}.\n\n> {}", one_line(&to.name), one_line(text))
+            }
             _ => continue,
         };
         (face.said, face.read) = (Some(said), false);
@@ -615,7 +602,7 @@ fn say_questions(
     let mut open = asks.iter().filter(|(_, _, of, _)| Some(of.0) == me);
     let open = open.find(|(.., decision)| !decision.is_decided());
     let asks = open.map(|(id, ask, ..)| (id, format!("{}\n\n{}", ask.title, ask.body)));
-    face.ask(asks);
+    face.asks = asks;
 }
 
 /// Shows the number of another agent that has the computer, or of the one it works for.
@@ -644,7 +631,7 @@ fn show(
     mut face: ResMut<Face>,
     mut shown: ResMut<Shown>,
 ) {
-    face.listen(listening.0);
+    face.listening = listening.0.clone();
     let works =
         |(id, activity): (&AgentId, &Activity)| *id == *ORCHESTRATOR_ID && activity.status.works();
     let waits = |partner: &Partner| {

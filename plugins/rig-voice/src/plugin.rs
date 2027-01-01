@@ -409,6 +409,12 @@ fn reconcile(world: &mut World) {
         .as_ref()
         .map(|(provider, _)| *provider);
     if running.is_some() && (!wanted.open || running != provider.as_ref().ok().copied()) {
+        if !world.resource::<Companion>().is_33() {
+            let agent = world.resource::<ShownAgent>().0;
+            let why = "Voice: the call with 33 is over. Words that you were just saying may not \
+                       have reached it.";
+            world.write_message(Notice::warn(agent, why));
+        }
         hang_up(world);
         return;
     }
@@ -797,8 +803,9 @@ fn show(
     mut listening: ResMut<Listening>,
     wake: Res<Wake>,
 ) {
-    let hears = live.phase == Phase::Listening || pipeline.doing == Doing::Recording;
-    if listening.set_if_neq(Listening(hears)) {
+    let call = (live.phase == Phase::Listening).then(Companion::default);
+    let recording = pipeline.hears.clone();
+    if listening.set_if_neq(Listening(call.or(recording))) {
         // The fox shows it in the next frame.
         wake.wake();
     }

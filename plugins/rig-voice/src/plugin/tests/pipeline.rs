@@ -787,6 +787,33 @@ fn back_at_33_slow_words_are_finished_though_the_next_recording_failed() {
     talk.until(|world| !world.resource::<Pipeline>().is_open());
 }
 
+/// 33 has a live call, so going by it closes the voice, but not before they are there.
+#[test]
+fn slow_words_are_finished_though_the_person_only_passes_by_33() {
+    for next in ["a", "b"] {
+        let mut talk = talk("pipeline-pass", "", json!({}), json!({}));
+        let microphones = talk.microphones();
+        if let Ok(mut all) = microphones.lock() {
+            all.push_back(Ends::Heard(150));
+        }
+        if let Ok(mut script) = talk.services.script.lock() {
+            script.push_back((150, Some("slow words".to_owned())));
+        }
+        talk.pick(Some("a"));
+        talk.app
+            .world_mut()
+            .resource_mut::<VoiceSettings>()
+            .provider = None;
+        talk.press();
+        talk.press();
+        talk.pick(None);
+        talk.pick(Some(next));
+        let words = talk.words(1);
+        assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
+        talk.until(|world| !world.resource::<Pipeline>().is_open());
+    }
+}
+
 /// The fox held still is the key, and is let go of after the person picked another agent.
 #[test]
 fn a_held_key_keeps_its_agent_and_closes_the_microphone_as_it_goes_up() {
@@ -813,4 +840,54 @@ fn a_held_key_keeps_its_agent_and_closes_the_microphone_as_it_goes_up() {
         assert!(!talk.app.world().resource::<Pipeline>().records_now());
         assert_eq!(talk.said(), "");
     }
+}
+
+/// The fox shows whom the recording says it is for, and not who is picked by
+/// the time that the microphone is open.
+#[test]
+fn a_microphone_that_opens_late_is_open_to_whom_the_person_began_to_speak_to() {
+    let mut talk = talk("pipeline-opens-late", "how is it", json!({}), json!({}));
+    let devices = talk.app.world().resource::<Devices>().clone();
+    let microphone = devices.microphone.clone();
+    talk.app.insert_resource(Devices {
+        microphone: Arc::new(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            microphone()
+        }),
+        ..devices
+    });
+    for open in [false, true] {
+        talk.app.world_mut().resource_mut::<VoiceWanted>().open = open;
+        talk.app.update();
+    }
+    talk.pick(Some("a"));
+    talk.press();
+    talk.pick(Some("b"));
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+    let hears = talk.app.world().resource::<Pipeline>().hears.clone();
+    assert_eq!(hears, Some(Companion(Some(partner("a")))));
+    talk.press();
+    let words = talk.words(1);
+    assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
+    talk.until(|world| world.resource::<Pipeline>().hears.is_none());
+}
+
+/// What the live model had not passed on is lost then, which nobody can see.
+#[test]
+fn picking_another_agent_during_a_call_says_that_last_words_may_be_lost() {
+    let mut talk = talk("pipeline-call", "how is it", json!({}), json!({}));
+    talk.app
+        .world_mut()
+        .resource_mut::<VoiceSettings>()
+        .provider = None;
+    let (handle, ..) = Handle::channels();
+    let mut live = talk.app.world_mut().resource_mut::<Live>();
+    live.session = Some((Provider::OpenAi, Mutex::new(handle)));
+    live.phase = Phase::Listening;
+    talk.app.update();
+    assert!(!talk.notices().contains("is over"));
+    talk.pick(Some("a"));
+    talk.app.update();
+    assert!(talk.app.world().resource::<Live>().session.is_none());
+    assert!(talk.notices().contains("call with 33 is over"));
 }
