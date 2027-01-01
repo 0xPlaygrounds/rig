@@ -42,6 +42,15 @@ export const traces = {
     { press: ['Stop'] },
     { sent: [{ t: 'stop', target: SERVER }] },
   ],
+  // Who talks to nobody in particular is not told that this one cannot be reached.
+  picked: [
+    tell({ ...world, companion: null }, chat(LAPTOP, [text('$laptop')])),
+    { shows: '$laptop' }, { hides: 'cannot be reached' },
+    tell({ ...world, companion: 'k9' }),
+    { shows: 'cannot be reached' },
+    tell(world),
+    { hides: 'cannot be reached' }, { sent: [] },
+  ],
   // The link goes in the middle of a turn. The client says so and repeats nothing.
   away: [
     tell(world, chat(SERVER, [text('$before')])),

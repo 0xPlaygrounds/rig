@@ -1,16 +1,17 @@
 // A client without an engine, written apart from ui/. If it passes, a trace
 // asks for nothing that only a browser has, and a native one can take its place.
 export async function open() {
-  let agents = [], nodes = [], target = null, told = [], pending = [], input = '', notices = []
+  let agents = [], nodes = [], fox = null, target = null, told = [], pending = [], input = '', notices = []
   const said = []
   let first = 0
   const drawn = ({ kind, text, call, cut }) => `${kind === 'kept' ? 'goes with your next message: ' : ''}${text} ${call ? `${call.status} ${call.status === 'uncertain' ? 'not known whether this happened' : ''} ${call.tool}` : ''}${cut ? ' Shortened. Show all of it' : ''}`.trim()
   const rows = () => [
     ...agents.map(({ node, name, status }) => `${node} ${name}, ${status}`), ...nodes.map(({ why }) => why ?? ''),
+    ...fox !== null && !agents.some(agent => agent.target === fox) ? ['The agent you talk to cannot be reached now'] : [],
     ...first ? [`${first} older messages`] : [], ...told.map(drawn), ...pending.map(({ text, state, why }) => `${state}${why ? ` (${why})` : ''}: ${text}`), ...notices,
   ]
   const hear = {
-    world(message) { ({ agents, nodes } = message) },
+    world(message) { ({ agents, nodes, companion: fox = null } = message) },
     chat(message) {
       if (message.target !== target) input = message.draft
       ;({ target, rows: told, pending, first = 0 } = message)

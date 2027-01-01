@@ -504,6 +504,61 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     );
 }
 
+/// The page warns of an agent that it is told of and that is not in the list. So
+/// it is told of nobody while nobody is picked and there is no agent 33.
+#[test]
+fn the_page_is_told_of_a_picked_agent_that_is_gone_and_of_33_only_if_it_is_there() {
+    let mut seat = seat();
+    let choice = seat.tab.lock().choice.clone();
+    crate::companion::add(&mut seat.running.app);
+    seat.running.app.insert_resource(choice.clone());
+    let _lines = listen(&seat);
+    shown(&mut seat);
+    // Whom the page is told of, and whether the list has it.
+    let told = |seat: &mut Seat| {
+        seat.running.app.update();
+        let told = seat.tab.lock().page.all().into_iter();
+        let mut told = told.filter_map(|tell| match tell {
+            Tell::World {
+                agents, companion, ..
+            } => {
+                let listed = |it: &String| agents.iter().any(|agent| agent.target == *it);
+                companion.map(|it| listed(&it))
+            }
+            _ => None,
+        });
+        told.next()
+    };
+    let until = |seat: &mut Seat, wanted: Option<bool>| {
+        let began = Instant::now();
+        while told(seat) != wanted {
+            let waited = began.elapsed();
+            assert!(waited < Duration::from_secs(20), "never {wanted:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let began = Instant::now();
+    while began.elapsed() < ROUND * 2 {
+        assert_eq!(told(&mut seat), None, "nobody is picked");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    let own = |agent: &str| rig_nodes::Target {
+        node: seat.node.id(),
+        session: "session".to_owned(),
+        agent: agent.to_owned(),
+    };
+    let (gone, agent_33) = (own("gone"), own("orchestrator"));
+    choice.pick(gone, "gone on here".to_owned());
+    until(&mut seat, Some(false));
+    // Back to 33, which is not there, and then is.
+    choice.pick(agent_33, "33 on here".to_owned());
+    until(&mut seat, None);
+    let id = rig_harness::roster::ORCHESTRATOR_ID.clone();
+    rig_harness::prelude::spawn_root(seat.running.app.world_mut(), id);
+    until(&mut seat, Some(true));
+}
+
 /// Has the tab ask for what is new, as if a browser listened.
 fn listen(seat: &Seat) -> mpsc::UnboundedReceiver<String> {
     let (send, lines) = mpsc::unbounded_channel();

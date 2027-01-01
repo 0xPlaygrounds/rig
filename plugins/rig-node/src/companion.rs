@@ -62,7 +62,10 @@ pub(crate) struct Choice(Arc<Mutex<Chosen>>);
 #[derive(Default)]
 struct Chosen {
     picked: Option<Partner>,
+    /// None when nobody is picked.
     now: Option<Target>,
+    /// Agent 33 of this session, whether or not there is one.
+    agent_33: Option<Target>,
     wake: Option<Wake>,
 }
 
@@ -85,9 +88,12 @@ impl Choice {
         }
     }
 
-    /// Whom the person talks to.
-    pub(crate) fn now(&self) -> Option<Target> {
-        self.lock().now.clone()
+    /// Whom the person talks to: the agent they picked, also if it is gone, or
+    /// else agent 33 if it is `listed`.
+    pub(crate) fn now(&self, listed: impl Fn(&Target) -> bool) -> Option<Target> {
+        let chosen = self.lock();
+        let agent_33 = chosen.agent_33.as_ref().filter(|it| listed(it));
+        chosen.now.as_ref().or(agent_33).cloned()
     }
 }
 
@@ -137,7 +143,8 @@ fn choose(
         let picked = Some(picked).filter(|it| target(it) != agent_33);
         companion.set_if_neq(Companion(picked));
     }
-    chosen.now = Some(companion.0.as_ref().map_or(agent_33, target));
+    chosen.now = companion.0.as_ref().map(target);
+    chosen.agent_33 = Some(agent_33);
 }
 
 fn target(partner: &Partner) -> Target {

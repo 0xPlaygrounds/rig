@@ -363,7 +363,9 @@ fn a_page_picks_any_agent_and_33_is_none_of_them() {
         seat.running.app.update();
         let companion = seat.running.app.world().resource::<Companion>();
         assert_eq!(companion.0.is_some(), picks, "{target:?}");
-        assert_eq!(choice.now(), Some(target));
+        assert_eq!(choice.now(|_| true), Some(target.clone()));
+        // Without 33 in the list nobody is told of but whom the person picked.
+        assert_eq!(choice.now(|_| false), picks.then_some(target));
     }
 }
 

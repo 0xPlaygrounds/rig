@@ -533,7 +533,7 @@ impl Tab {
                 if let Some((target, name)) = inner.page.picked() {
                     inner.choice.pick(target, name);
                 }
-                let now = inner.choice.now();
+                let now = inner.choice.now(|it| inner.page.key(it).is_some());
                 inner.page.companion(now);
                 let tells = inner.tells();
                 if !tells.is_empty() {
