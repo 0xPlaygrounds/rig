@@ -21,9 +21,11 @@ node run.js                       # the client without a browser
 node hands.js                     # the tab in Firefox, for a test of the plugin that runs it
 ```
 
-Three rules keep the page apart from what is behind it:
+Four rules keep the page apart from what is behind it:
 
 - A target is an opaque string that `Page` made up. It refuses any other.
+- What a person does is for what was in sight as they did it: an action names its agent, and a
+  stop its turn. Once another agent is chosen the page is for that one, whatever still comes.
 - `Page` keeps all that must outlive the page: cursors, drafts, what was refused, and the messages
   on their way with their ids.
 - The page cannot approve a call, pair a machine or change its own version.

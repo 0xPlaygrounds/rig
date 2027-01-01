@@ -38,9 +38,9 @@ export const traces = {
     { press: ['Talk'] },
     { sent: [{ t: 'companion', target: SERVER }] },
     ...type(SERVER, '$second'),
-    tell({ ...world, agents: [agents[0], agent(SERVER, 'den', { busy: true, status: 'working' })] }),
+    tell({ ...world, agents: [agents[0], agent(SERVER, 'den', { busy: true, status: 'working', turn: 'run 4' })] }),
     { press: ['Stop'] },
-    { sent: [{ t: 'stop', target: SERVER }] },
+    { sent: [{ t: 'stop', target: SERVER, turn: 'run 4' }] },
   ],
   // Who talks to nobody in particular is not told that this one cannot be reached.
   picked: [
@@ -106,6 +106,7 @@ export const traces = {
     { drafted: { target: SERVER, text: '$half' } },
     tell(chat(SERVER, [text('$before'), text('$more')])), // told before the draft arrived
     { shows: '$more' }, { box: '$half' },
+    { press: ['burrow', 'main'] }, { sent: [{ t: 'show', target: LAPTOP }] },
     tell(chat(LAPTOP, [text('$laptop')])),
     { shows: '$laptop' }, { box: '' }, { sent: [] },
   ],

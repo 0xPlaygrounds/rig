@@ -160,6 +160,7 @@ fn a_change_is_counted_from_the_first_row_the_page_has() {
     };
     let rows_at = |at, texts: &[&str]| {
         vec![Tell::Rows {
+            target: key(&target("a")),
             at,
             rows: rows(texts),
         }]
@@ -443,9 +444,8 @@ fn a_stop_names_the_turn_the_person_saw() {
     let mut page = page();
     let stop = || Action::Stop {
         target: key(&target("a")),
+        turn: "run 4".to_owned(),
     };
-    assert!(page.act(stop(), "1".into()));
-    assert_eq!(page.asks(), [], "nothing runs");
     next(&mut page, delta(11, 4, &[]));
     assert!(page.act(stop(), "1".into()));
     let asked = answer(&mut page, Reply::Rejected(Reject::Uncertain));
@@ -470,8 +470,12 @@ fn it_speaks_as_the_page_does() {
     for row in &mut row {
         row.cut = true;
     }
-    let told = serde_json::to_string(&Tell::Rows { at: 1, rows: row });
-    let wanted = r#"{"t":"rows","at":1,"rows":[{"id":"c","kind":"user","text":"c","cut":true}]}"#;
+    let told = serde_json::to_string(&Tell::Rows {
+        target: "k1".to_owned(),
+        at: 1,
+        rows: row,
+    });
+    let wanted = r#"{"t":"rows","target":"k1","at":1,"rows":[{"id":"c","kind":"user","text":"c","cut":true}]}"#;
     assert_eq!(told.ok().as_deref(), Some(wanted));
 }
 
@@ -695,7 +699,7 @@ fn words_for_a_machine_that_is_out_of_reach_are_in_sight() {
     page.machines(machine("n"));
     let a = key(&target("a"));
     let show = || Action::Show { target: a.clone() };
-    assert!(!page.act(show(), String::new()), "it was not asked yet");
+    assert!(page.act(show(), String::new()));
     let list = asked(&mut page);
     page.take(&list, Err(Lost::Unknown));
     page.machines(machine("n"));
@@ -708,10 +712,9 @@ fn words_for_a_machine_that_is_out_of_reach_are_in_sight() {
         queue: false,
         again: true,
     };
-    assert!(
-        !page.act(again.clone(), "2".to_owned()),
-        "it cannot be known"
-    );
+    assert!(page.act(again.clone(), "2".to_owned()));
+    let waits = ("lost".to_owned(), Sending::Unknown);
+    assert_eq!(pending(&mut page), [kept.clone(), waits]);
 
     page.round();
     answer(&mut page, listed(&["a"]));
