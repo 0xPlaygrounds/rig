@@ -7,6 +7,11 @@
 
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "network")]
+mod network;
+#[cfg(feature = "network")]
+pub use network::{Grant, Link, Node};
+
 /// Stable, non-recycled identities. The node is the owner's Iroh endpoint ID.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
