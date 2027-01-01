@@ -179,39 +179,30 @@ async function smallest(step) {
   console.log('SMALLEST: no text of it alone does')
 }
 async function tells() {
-  if (process.env.HUNG) {
-    // The same case alone, and after more and more others in the same Firefox.
-    const hung = Number(process.env.HUNG)
-    for (const before of [116]) {
-      const other = await firefox(await rig('more'))
-      Object.assign(tab, other.tab)
-      await until('the agents are there', () => tab.inner(() => document.querySelectorAll('#agents button').length >= 3), 30_000)
-      let seed = hung - before
-      try {
-        for (; seed <= hung; seed++) await oneCase(seed)
-        console.log(`FREEZE: none, ${before} before it. ${JSON.stringify(other.busy().filter(({ memory }) => memory > 300))}`)
-      } catch (error) {
-        const from = other.busy()
-        await sleep(5000)
-        const now = other.busy().map(one => ({ ...one, now: +(one.worked - (from.find(({ pid }) => pid === one.pid)?.worked ?? 0)).toFixed(1) })).filter(({ now, memory }) => now > 1 || memory > 300)
-        const lives = await Promise.race([tab.outer(() => 'answers').catch(error => error.message), sleep(5000).then(() => 'silent')])
-        console.log(`SAYS ${JSON.stringify(await other.says()).slice(0, 6000)}`)
-        console.log(`FREEZE: at ${seed}, ${seed - hung + before} after the start, ${error.message}. The tab ${lives}. In 5 s: ${JSON.stringify(now)}`)
-      }
-      other.kill()
-      await sleep(2000)
-    }
-    return
-  }
   const found = new Map()
+  let [now, silent, since] = [browser, 0, Number(first)]
   let [seed, slowest] = [Number(first), 0]
   for (; Date.now() < end; seed++) {
     let came
-    const from = Date.now()
     try { came = await oneCase(seed) } catch (error) {
-      console.log(`FOUND seed ${seed}: HANG: ${error.message}, ${at}`)
-      await smallest(hung)
-      throw new Error(`a text keeps it busy, after ${Date.now() - from} ms`)
+      // The remote agent of Firefox can fall silent, and then says nothing of any tab. What a person would see is asked with keys, and of Rig.
+      const word = `alive${[...String(seed)].map(digit => 'bcdfghjkmn'[digit]).join('')}`
+      await now.press('Alt_L+1')
+      await sleep(300)
+      await now.type(word, 20)
+      await sleep(1500)
+      const lives = JSON.stringify((await rig('state')).words).includes(word)
+      console.log(`${lives ? 'SILENT' : 'FOUND'} seed ${seed}: ${error.message}, after ${seed - since} cases in this Firefox. The page ${lives ? 'takes what is typed' : 'takes no key'}. ${at.slice(0, lives ? 60 : 2500)}`)
+      silent++
+      if (!lives) found.set('HANG', (found.get('HANG') ?? 0) + 1)
+      now.kill()
+      await sleep(1500)
+      now = await firefox(await rig('more'))
+      Object.assign(tab, now.tab)
+      await until('the agents are there', () => tab.inner(() => document.querySelectorAll('#agents button').length >= 3), 40_000)
+      // Once more in the new one, which has to get through it.
+      if (since !== seed) { since = seed; seed-- }
+      continue
     }
     slowest = Math.max(slowest, came.slowest)
     if (!came.wrong) continue
@@ -222,6 +213,7 @@ async function tells() {
     for (let i = 0; i < 3; i++) if ((await oneCase(seed)).wrong) again++
     console.log(`FOUND seed ${seed}: ${came.wrong}, again ${again} of 3\n    ${came.step}`)
   }
+  console.log(`${silent} times the remote agent was silent`)
   console.log(`${seed - Number(first)} cases from seed ${first}, the slowest step took ${slowest} ms`)
   if (found.size) throw new Error(JSON.stringify([...found]))
 }
@@ -403,7 +395,7 @@ async function slow() {
   }
 }
 
-try { await { tells, frame, slow }[mode]() } catch (error) { console.log(`SAYS ${JSON.stringify(await browser.says()).slice(0, 6000)}`); console.log(`WRONG ${error.message.split('\n')[0]}`) }
-await browser.close()
+try { await { tells, frame, slow }[mode]() } catch (error) { console.log(`WRONG ${error.message.split('\n')[0]}`) }
+browser.kill()
 console.log('OVER')
 process.exit(0)

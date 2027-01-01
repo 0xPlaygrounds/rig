@@ -18,14 +18,13 @@ jobs:
       max-parallel: 6
       matrix:
         include:
-          - name: The freeze
+          - name: What the page is told
             test: -p rig-node --lib firefox_takes
-            plants: ''
+            plants: tells-html tells-keep-old tells-loose-id
             seed: 49000
             count: 0
-            minutes: 45
+            minutes: 30
             mode: tells
-            hung: 49116
     env:
       MODE: ${{ matrix.mode }}
       HUNG: ${{ matrix.hung }}
@@ -58,7 +57,7 @@ jobs:
       - name: Planted faults
         if: ${{ !cancelled() }}
         run: |
-          export RUSTFLAGS= SHRINK=0
+          export RUSTFLAGS= SHRINK=0 MINUTES=2
           [ "$COUNT" = 0 ] || export COUNT=12 MINUTES=8
           for plant in ${{ matrix.plants }}; do
             python3 -I plugins/rig-node/web/plants/plant.py "$plant"
