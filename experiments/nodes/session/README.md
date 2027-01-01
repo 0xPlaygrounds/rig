@@ -1,0 +1,9 @@
+# Session owner trial
+
+This unpublished package hosts an already initialized headless Rig app. No launcher, global settings, installed session or model account is used. The experiment uses the existing kernel, a scripted completion model, two ordinary agents and a real shell plugin restricted by the fixture to appending one byte to a temporary file. The integration test must also check an independent connection loss; replaying a request in this package exercises only the owner side.
+
+The direct front routes every request through the bounded owner queue. The control is the existing `AgentPlugin` and `SessionLogPlugin` without a remote front. The alternate design moves the read model into a detached projection. Both variants use the same app, command journal and tests. CI records the cost of reading one new event after a 500-event history. This is a diagnostic, not a latency claim about a network.
+
+The owner is the only writer. It holds an exclusive file lock and persists the authenticated request and its projected event together before dispatch. An open turn found after restart is uncertain. Do not restore or retry an external effect from a receipt. A receipt proves admission, not completion. The journal is a private synthetic sidecar, not a replacement for Rig's session logs. Do not point this trial at user directories. Reads and grants are per peer and agent. Explicit approval checks the current question, owner, held entity and exact tool call. Remote prompts are literal messages from a plugin, never locally typed user input.
+
+Limitations: no process supervisor or reconciliation of interrupted external effects yet. The journal is not compacted. The trial sends final answers, not token deltas. Only the demonstrated approval shape is supported. Retain the terminal and ordinary launcher for real work.
