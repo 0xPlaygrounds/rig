@@ -14,7 +14,7 @@ workspace = true
 [features]
 default = []
 # `DirStore`: a session kept as files in a directory (std::fs).
-fs = []
+fs = ["dep:tracing"]
 # `conformance`: the contract suite a store's own tests run against it.
 test-utils = []
 
@@ -25,6 +25,7 @@ memchr = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
 divan = { workspace = true }

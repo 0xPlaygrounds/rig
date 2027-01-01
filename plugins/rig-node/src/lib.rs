@@ -43,7 +43,7 @@ pub use host::RigNodePlugin;
 use list::listed;
 pub use queue::Client;
 use queue::{Asked, PLACES, Removed, queue};
-use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows};
+use rows::{Ended, Live, UNCERTAIN, first_change, kept, newest, rows};
 
 /// The kind of the aside that keeps a command that was taken.
 const TAKEN: &str = "rig.taken";
@@ -53,37 +53,45 @@ const PART: usize = 192 * 1024;
 /// How many changes back a reader can be and still get only those.
 const KEPT_CHANGES: usize = 256;
 
-/// Saves of a call without a result of its own whether it ran, as [`Ended`]. The
-/// result of one that was cut off while it ran, by a stop, a restart, a timeout
-/// or a lost network, says that its effect is uncertain. Rig and the tools only
-/// say that it may have partly run.
+/// Saves of a call without a result of its own whether it ran, as [`Ended`]. Once
+/// it began, only an answer of the tool itself says that it failed. After anything
+/// else, such as a stop, a restart, a timeout or a server that went, nobody knows
+/// what it did, and the result says so. What a restart brought back is known.
 fn mark_ended(
     answered: On<Add<Outcome>>,
     mut calls: Query<
         (
             &mut Outcome,
             Option<&Published>,
-            Has<Started>,
-            Has<Interrupted>,
+            Option<&Footprint>,
+            (Has<Settled>, Has<Started>, Has<Interrupted>, Has<Restored>),
         ),
         With<ToolRequest>,
     >,
     mut commands: Commands,
 ) {
-    let Ok((mut outcome, published, started, interrupted)) = calls.get_mut(answered.entity) else {
+    let Ok((mut outcome, published, footprint, state)) = calls.get_mut(answered.entity) else {
         return;
     };
+    let (settled, started, interrupted, restored) = state;
     let result = outcome.tool_result();
+    if settled || result.is_success() {
+        return;
+    }
+    // A tool that only reads has no mark that it began.
+    let reads = footprint.is_some_and(|footprint| footprint.0.reads_only());
+    let began = started || interrupted || restored && reads;
     let cut = [
         ToolErrorKind::Cancelled,
         ToolErrorKind::Timeout,
         ToolErrorKind::Network,
+        ToolErrorKind::Provider,
     ];
-    let ended = match started || interrupted {
-        _ if result.is_success() => return,
-        false => Ended::Refused,
-        true if cut.iter().any(|kind| result.is_error_kind(*kind)) => Ended::Uncertain,
-        true => return,
+    let cut = outcome.0.is_err() || cut.iter().any(|kind| result.is_error_kind(*kind));
+    let ended = match (began, cut) {
+        (false, _) => Ended::Refused,
+        (true, true) => Ended::Uncertain,
+        (true, false) => return,
     };
     let facts = published.map(|published| published.0.clone());
     let mut facts = ToolContext::new().with_result_context(facts.unwrap_or_default());
@@ -364,7 +372,6 @@ impl Agents<'_, '_> {
         let partials = calls.into_iter().flat_map(Calls::iter);
         let partials = partials.filter_map(|call| self.partials.get(call).ok());
         let mut live = Live {
-            idle: active.is_none(),
             partial: partials.map(|partial| partial.text.as_str()).collect(),
             ..Live::default()
         };
@@ -629,7 +636,7 @@ fn sender(author: Option<&Author>) -> Option<&str> {
 #[derive(SystemParam)]
 struct Unasked<'w, 's> {
     messages: Query<'w, 's, (Entity, &'static Incoming), (Without<Outcome>, Without<Settled>)>,
-    idle: Query<'w, 's, &'static mut Conversation, (With<Agent>, Without<ActiveTurn>)>,
+    agents: Query<'w, 's, &'static mut Conversation, With<Agent>>,
     commands: Commands<'w, 's>,
 }
 
@@ -643,16 +650,11 @@ impl Unasked<'_, '_> {
                 self.commands.entity(message).try_despawn();
             }
         }
-        // After a restart an idle agent has what waited at the end of its
-        // conversation, for its next turn.
-        for mut conversation in &mut self.idle {
-            let halt = conversation.halted();
+        // After a restart an agent has what waited at the end of its conversation.
+        for mut conversation in &mut self.agents {
             for at in unasked(&conversation).rev() {
                 if gone(conversation.author(at)) {
-                    conversation.splice(at..at + 1, Vec::new(), Author::plugin("rig-node"));
-                    if let Some(halt) = halt {
-                        conversation.halt(halt);
-                    }
+                    conversation.take_out(at, Author::plugin("rig-node"));
                 }
             }
         }
@@ -662,15 +664,18 @@ impl Unasked<'_, '_> {
     fn waits(&self) -> bool {
         let mut messages = self.messages.iter();
         messages.any(|(_, sent)| sender(Some(&sent.author)).is_some())
-            || self.idle.iter().any(|conversation| {
+            || self.agents.iter().any(|conversation| {
                 unasked(conversation).any(|at| sender(conversation.author(at)).is_some())
             })
     }
 }
 
-/// The places in `conversation` that its agent's next turn begins with.
+/// The places in `conversation` of the messages that no turn took yet. The
+/// conversation says so itself: an agent can have a turn that is about something
+/// else, as a compaction is.
 fn unasked(conversation: &Saved) -> std::ops::Range<usize> {
-    conversation.start_of(conversation.turn_start())..conversation.messages().len()
+    let end = conversation.messages().len();
+    kept(conversation).unwrap_or(end)..end
 }
 
 /// Drops what is left from an earlier run of a machine that is not known any

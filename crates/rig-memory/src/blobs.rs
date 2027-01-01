@@ -147,7 +147,7 @@ pub(crate) fn store_change(
     put: &mut dyn FnMut(String, Vec<u8>) -> io::Result<()>,
 ) -> io::Result<Option<Change>> {
     let has_inline = match change {
-        Change::Push { entries } | Change::Splice { with: entries, .. } => entries
+        Change::Push { entries, .. } | Change::Splice { with: entries, .. } => entries
             .iter()
             .any(|entry| entry.message.images().any(inline)),
         _ => false,

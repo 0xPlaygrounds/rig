@@ -115,7 +115,7 @@ fn replay(snapshot: &Snapshot) -> Option<HashMap<MessageId, Vec<Version>>> {
             continue;
         };
         let (start, count) = match &change.change {
-            Change::Push { entries } => (conversation.messages().len(), entries.len()),
+            Change::Push { entries, .. } => (conversation.messages().len(), entries.len()),
             Change::Splice { from, with, .. } => (*from, with.len()),
             Change::Reset { .. } => (0, usize::MAX),
             _ => (0, 0),

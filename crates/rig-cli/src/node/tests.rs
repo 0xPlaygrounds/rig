@@ -81,3 +81,28 @@ fn without_the_plugin_it_says_how_to_turn_it_on() {
         "{why}"
     );
 }
+
+/// A start that failed stops what it started itself. Another one can hold the Rig
+/// by then, under the same name.
+#[test]
+fn a_start_that_failed_stops_no_other() {
+    let home = TempHome::new("rig-node", "two starts");
+    let layout = HoldLayout::new(home.root());
+    let config = HolderConfig::new(HELD, std::path::Path::new("/bin/sleep"), vec!["600".into()]);
+    let (ready, waits) = std::sync::mpsc::channel();
+    let holds = {
+        let layout = layout.clone();
+        std::thread::spawn(move || {
+            let ready = move || ready.send(()).unwrap_or_default();
+            rig_workspaces::hold::run_holder(&layout, &config, Some(Box::new(ready))).is_ok()
+        })
+    };
+    assert!(waits.recv_timeout(Duration::from_secs(20)).is_ok());
+    let own = std::process::id();
+    assert_eq!(need_ok!(holder(&layout)), Some(own));
+    need_ok!(stop_own(&layout, own.wrapping_add(1)));
+    assert_eq!(need_ok!(holder(&layout)), Some(own), "it stopped another");
+    need_ok!(stop_own(&layout, own));
+    assert_eq!(need_ok!(holder(&layout)), None);
+    assert!(holds.join().is_ok());
+}

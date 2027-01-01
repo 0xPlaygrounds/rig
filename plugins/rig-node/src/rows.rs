@@ -1,7 +1,7 @@
 //! A conversation as rows, as the terminal at the machine shows it. They are
 //! made from the conversation itself, so there is no second record of it.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::pairing::answered_by;
@@ -43,8 +43,6 @@ fn fit(text: &str, whole: bool) -> (String, bool) {
 /// What is not in the conversation yet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Live {
-    /// No turn runs.
-    pub(crate) idle: bool,
     /// The calls of the last reply: whether each started, and what came of it
     /// if its results are not in yet.
     pub(crate) calls: Vec<(CallRef, bool, Option<(bool, Option<Ended>, String)>)>,
@@ -76,19 +74,22 @@ impl Ended {
 }
 
 /// What is known of the calls of `reply`, whose id is `id` and whose results
-/// the entry with `facts` has.
-pub(crate) fn ends(id: MessageId, reply: &Message, facts: &ResultFacts) -> Vec<Option<Ended>> {
+/// the entry with `facts` has: what each published, if anything.
+pub(crate) fn published<'a>(
+    id: MessageId,
+    reply: &Message,
+    facts: &'a ResultFacts,
+) -> Vec<Option<&'a ToolResultContext>> {
     let Message::Assistant(reply) = reply else {
         return Vec::new();
     };
     let calls = (0..).zip(reply.tool_calls());
     let calls = calls.map(|(index, call)| (CallRef { reply: id, index }, &call.id));
-    let facts = facts.of(calls).into_iter();
-    facts.map(|facts| facts.and_then(Ended::of)).collect()
+    facts.of(calls)
 }
 
 /// Where the messages begin in `conversation` that no turn took, as those that a
-/// restart brought back to an agent without a turn.
+/// restart brought back, or whose turn failed.
 pub(crate) fn kept(conversation: &Conversation) -> Option<usize> {
     let halted = conversation.halted() == Some(Halt::Kept);
     halted.then(|| conversation.start_of(conversation.turn_start()))
@@ -120,6 +121,7 @@ fn result_text(result: &ToolResult) -> String {
 struct Rows<'a> {
     rows: Vec<Row>,
     live: &'a Live,
+    background: HashMap<CallRef, BackgroundEnd>,
     /// Whether no turn took the entry that is read now.
     kept: bool,
     /// The row that is not to be cut.
@@ -163,10 +165,10 @@ impl Rows<'_> {
             Message::System { .. } => {}
             Message::User { content } => self.user(&name, content, author),
             Message::Assistant(reply) => {
-                let ends = id
+                let facts = id
                     .zip(next)
-                    .map(|(id, (_, facts))| ends(id, message, facts));
-                let mut ends = ends.unwrap_or_default().into_iter();
+                    .map(|(id, (_, facts))| published(id, message, facts));
+                let mut facts = facts.unwrap_or_default().into_iter();
                 let results = next.into_iter().flat_map(|(next, _)| next.results());
                 let results = results.map(|result| (&result.call, result));
                 let calls = reply.tool_calls().map(|call| &call.id);
@@ -186,7 +188,7 @@ impl Rows<'_> {
                                 format!("{name}/{place}"),
                                 at,
                                 call,
-                                (results.next().flatten(), ends.next().flatten()),
+                                (results.next().flatten(), facts.next().flatten()),
                             );
                             place += 1;
                         }
@@ -245,13 +247,32 @@ impl Rows<'_> {
         id: String,
         at: Option<CallRef>,
         call: &ToolCall,
-        (result, ended): (Option<&ToolResult>, Option<Ended>),
+        (result, facts): (Option<&ToolResult>, Option<&ToolResultContext>),
     ) {
         let live = at.and_then(|at| self.live.calls.iter().find(|(place, ..)| *place == at));
+        // Its result only says that it goes on in the background.
+        let detached = facts.and_then(|facts| facts.get::<InBackground>().ok().flatten());
+        let end = detached.map(|InBackground(call)| self.background.get(&call));
         let (status, text) = match (result, live) {
-            // It goes on in the background, and its result only says so.
-            (Some(result), Some((_, true, None))) => (CallStatus::Running, result_text(result)),
-            (Some(result), _) => (status(result.is_error, ended), result_text(result)),
+            (Some(result), Some((_, started, None))) => {
+                let status = match started {
+                    true => CallStatus::Running,
+                    false => CallStatus::Waiting,
+                };
+                (status, result_text(result))
+            }
+            (Some(result), Some((_, _, Some((failed, ended, _))))) if end.is_some() => {
+                (status(*failed, *ended), result_text(result))
+            }
+            (Some(result), _) => {
+                let status = match end {
+                    Some(Some(end)) => status(end.failed, Ended::of(&end.facts)),
+                    // It was cut off with the session.
+                    Some(None) => CallStatus::Uncertain,
+                    None => status(result.is_error, facts.and_then(Ended::of)),
+                };
+                (status, result_text(result))
+            }
             (None, Some((_, _, Some((failed, ended, text))))) => {
                 (status(*failed, *ended), text.clone())
             }
@@ -291,6 +312,7 @@ pub(crate) fn rows(
     let mut all = Rows {
         rows: Vec::new(),
         live,
+        background: InBackground::ends(conversation),
         kept: false,
         whole,
     };
@@ -309,7 +331,7 @@ pub(crate) fn rows(
         ends.push((below, format!("turn {}", turn.index), text));
     }
     let mut ends = ends.into_iter().peekable();
-    let kept = kept(conversation).filter(|_| live.idle);
+    let kept = kept(conversation);
     let kept = kept
         .into_iter()
         .flat_map(|from| conversation.entries().skip(from));

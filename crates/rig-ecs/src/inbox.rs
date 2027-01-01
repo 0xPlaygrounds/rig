@@ -540,6 +540,7 @@ pub(crate) fn accept(
         ReadyToStart,
     >,
     mut agents: Query<(&mut Conversation, Option<&Connection>, Has<ActiveTurn>), With<Agent>>,
+    marks: Query<&InboxMark>,
     mut commands: Commands,
     mut notices: MessageWriter<Notice>,
 ) {
@@ -583,12 +584,9 @@ pub(crate) fn accept(
             [(entity, message)],
             &mut conversation,
             &mut notices,
-            (turn, &mut commands),
+            (turn, &marks, &mut commands),
         );
-        let Some(turn) = turn else {
-            conversation.halt(Halt::Kept);
-            continue;
-        };
+        let Some(turn) = turn else { continue };
         if joins.is_none() {
             starting.insert(agent, turn);
             // The turn's first call is the message's work.
@@ -627,7 +625,7 @@ pub(crate) fn carry_on_accepted(
         let Some(next) = inboxes.carry_on(agent) else {
             continue;
         };
-        let into = (Some(turn), &mut commands);
+        let into = (Some(turn), &inboxes.marks, &mut commands);
         deliver(agent, connection, next, &mut log, &mut notices, into);
         take_outcome(&mut commands, turn, holds);
         commands.spawn(turn_call(turn, agent));
@@ -639,6 +637,8 @@ pub(crate) fn carry_on_accepted(
 /// decision becomes its [`Outcome`] only at Start.
 #[derive(SystemParam)]
 pub(crate) struct Inboxes<'w, 's> {
+    /// What keeps each message for a restart, for [`deliver`].
+    pub(crate) marks: Query<'w, 's, &'static InboxMark>,
     work: Query<'w, 's, &'static AgentWork>,
     accepted: Query<
         'w,
@@ -764,9 +764,8 @@ pub(crate) fn settle_unsent(
                 [(entity, message)],
                 &mut conversation,
                 &mut notices,
-                (None, &mut commands),
+                (None, &inboxes.marks, &mut commands),
             );
-            conversation.halt(Halt::Kept);
         }
         if let Some(Unanswered { texts, kept }) = unanswered {
             commands.entity(agent).try_remove::<Unanswered>();
@@ -827,8 +826,9 @@ pub(crate) fn message_kind(message: &Incoming) -> (HandlerKey, EffectKind) {
 }
 
 /// Puts each of `messages`, accepted by `agent`, in its `conversation`
-/// and answers it as delivered, [`DeliveredIn`] the turn `into` names, if
-/// any. Each goes in as a user message of its own by its author: its parts
+/// and answers it as delivered, [`DeliveredIn`] the turn `into` names. Without
+/// one it is left for the next turn. Its copy in the inbox goes in the same change
+/// of the conversation, by its mark. Each goes in as a user message of its own by its author: its parts
 /// in order, each attachment the model of `connection` takes and each text
 /// trimmed except literal host output. The first text is headed by its author when not the
 /// user's own. The author is kept, and logged, unless it is the plain
@@ -839,7 +839,7 @@ pub(crate) fn deliver<'a>(
     messages: impl IntoIterator<Item = (Entity, &'a Incoming)>,
     conversation: &mut Conversation,
     notices: &mut MessageWriter<Notice>,
-    (into, commands): (Option<Entity>, &mut Commands),
+    (into, marks, commands): (Option<Entity>, &Query<&InboxMark>, &mut Commands),
 ) {
     let spec = connection.map(|connection| &*connection.spec);
     for (entity, message) in messages {
@@ -886,7 +886,9 @@ pub(crate) fn deliver<'a>(
             true => entry,
             false => entry.by(message.author.clone()),
         };
-        let id = conversation.push(entry);
+        let mark = marks.get(entity).ok().filter(|mark| mark.agent == agent);
+        let halt = into.is_none().then_some(Halt::Kept);
+        let id = conversation.take_in(entry, halt, mark.map(|mark| mark.id));
         let mut delivered = commands.entity(entity);
         delivered.try_insert_if_new(Outcome::new(Resolution::custom("delivered")));
         match into {

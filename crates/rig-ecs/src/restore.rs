@@ -63,7 +63,9 @@ use super::inbox::{Unanswered, kept};
 use super::session_log::{
     Opened, ReflectSaved, SessionLog, SessionRestored, SessionStore, open_session,
 };
-use super::stage::{Decision, ForAgent, Outcome, PendingDecision, Resolution, Settled, Started};
+use super::stage::{
+    Decision, ForAgent, Outcome, PendingDecision, Published, Resolution, Settled, Started,
+};
 use super::tools::{OriginalCall, ResultFilter, ToolRequest};
 use super::turn::{Stopper, not_finished, turn_call};
 
@@ -96,11 +98,6 @@ enum CallMark {
         facts: ToolResultContext,
     },
 }
-
-/// On a restored call that had settled: what it published, as its mark
-/// kept it, for its results' entry.
-#[derive(Component, Clone, Debug)]
-pub(crate) struct KeptFacts(pub(crate) ToolResultContext);
 
 impl CallMark {
     fn slot(&self) -> (&CallId, Option<CallRef>) {
@@ -717,7 +714,7 @@ fn carry_on_restored(
                     let kept = Resolution::from(result);
                     let filtered = filter.as_deref().and_then(|filter| (filter.0)(&kept));
                     let outcome = Outcome::settled(filtered.unwrap_or(kept));
-                    commands.spawn((call, Restored, KeptFacts(facts), outcome, Settled));
+                    commands.spawn((call, Restored, Published(facts), outcome, Settled));
                 }
                 Some(CallMark::Started { .. }) => {
                     commands.spawn((call, Restored, Interrupted));

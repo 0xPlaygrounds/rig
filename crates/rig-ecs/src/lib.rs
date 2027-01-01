@@ -102,8 +102,9 @@ pub mod prelude {
         ToolOptions, ToolRequest, WorldToolsExt,
     };
     pub use crate::turn::{
-        Adapted, Backoff, Detached, Exiting, FirstStreamed, ModelRequest, Rebuilt, Recovery,
-        ReportedUsage, RetryVerdict, SentTo, SideCall, StreamDelta, StreamTiming, TurnCall,
+        Adapted, BackgroundEnd, Backoff, Detached, Exiting, FirstStreamed, InBackground,
+        ModelRequest, Rebuilt, Recovery, ReportedUsage, RetryVerdict, SentTo, SideCall,
+        StreamDelta, StreamTiming, TurnCall,
     };
     pub use crate::{AgentPlugin, AppPluginExt};
     pub use rig_core::conversation::{

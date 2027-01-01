@@ -457,15 +457,23 @@ pub enum Halt {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Change {
-    /// Entries added at the end, each with its id. It clears the halt.
+    /// Entries added at the end, each with its id. It clears the halt, unless
+    /// it sets one.
     Push {
         /// The entries.
         entries: Vec<Entry>,
+        /// The halt after them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        halt: Option<Halt>,
+        /// The aside that kept the entry until now, which goes with this, if it
+        /// is there.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        took: Option<AsideId>,
     },
     /// Entries `from..to`, whose ids were `removed`, replaced by `with`
     /// (each with its id). `removed` doubles as a check: applying it where
     /// the range holds other ids fails. One that reaches the end clears the
-    /// halt.
+    /// halt, unless it sets one.
     Splice {
         /// The first entry replaced.
         from: usize,
@@ -475,6 +483,9 @@ pub enum Change {
         removed: Vec<MessageId>,
         /// What replaces them.
         with: Vec<Entry>,
+        /// The halt after it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        halt: Option<Halt>,
     },
     /// The halt set, or with `None` cleared.
     Halt {
@@ -515,7 +526,7 @@ impl Change {
     ) -> Result<bool, E> {
         let mut changed = false;
         match self {
-            Self::Push { entries } | Self::Splice { with: entries, .. } => {
+            Self::Push { entries, .. } | Self::Splice { with: entries, .. } => {
                 for entry in entries {
                     changed |= message(Arc::make_mut(&mut entry.message))?;
                     changed |= facts(&mut entry.facts)?;
@@ -796,18 +807,38 @@ impl Conversation {
     pub fn push(&mut self, entry: impl Into<Entry>) -> MessageId {
         let entry = entry.into();
         let by = entry.author.clone();
-        self.push_entries(vec![entry], by)
+        self.push_entries(vec![entry], by, (None, None))
+    }
+
+    /// Pushes `entry`, as [`push`](Self::push) does, and in the same change
+    /// leaves it unanswered for `halt`, and removes the aside `took` that kept
+    /// it until now. So a log cut anywhere has the entry once, and knows
+    /// whether a turn took it.
+    pub fn take_in(
+        &mut self,
+        entry: impl Into<Entry>,
+        halt: Option<Halt>,
+        took: Option<AsideId>,
+    ) -> MessageId {
+        let entry = entry.into();
+        let by = entry.author.clone();
+        self.push_entries(vec![entry], by, (halt, took))
     }
 
     /// Pushes each of `messages` as its own entry without an author, in one
     /// change, as [`push`](Self::push) does.
     pub fn extend(&mut self, messages: impl IntoIterator<Item = impl Into<Arc<Message>>>) {
         let entries = messages.into_iter().map(Entry::new).collect();
-        self.push_entries(entries, None);
+        self.push_entries(entries, None, (None, None));
     }
 
     /// Returns the last id assigned, or the next id for an empty batch.
-    fn push_entries(&mut self, mut entries: Vec<Entry>, by: Option<Author>) -> MessageId {
+    fn push_entries(
+        &mut self,
+        mut entries: Vec<Entry>,
+        by: Option<Author>,
+        (halt, took): (Option<Halt>, Option<AsideId>),
+    ) -> MessageId {
         if entries.is_empty() {
             return self.next_id();
         }
@@ -820,7 +851,12 @@ impl Conversation {
             entry.id = Some(last);
             entry.made = None;
         }
-        self.record(Change::Push { entries }, by);
+        let push = Change::Push {
+            entries,
+            halt,
+            took,
+        };
+        self.record(push, by);
         last
     }
 
@@ -838,7 +874,14 @@ impl Conversation {
         with: impl IntoIterator<Item = Entry>,
         by: Author,
     ) -> Spliced {
-        self.replace(range, with.into_iter().collect(), by, false)
+        self.replace(range, with.into_iter().collect(), by, (false, None))
+    }
+
+    /// Takes entry `at` out, as made by `by`, and in the same change leaves a
+    /// message of the user that is last then as unanswered as the last one was.
+    pub fn take_out(&mut self, at: usize, by: Author) -> Spliced {
+        let halt = self.halted;
+        self.replace(at..at.saturating_add(1), Vec::new(), by, (false, halt))
     }
 
     /// As [`splice`](Self::splice), and an entry of `with` whose id this
@@ -871,7 +914,7 @@ impl Conversation {
         with: impl IntoIterator<Item = Entry>,
         by: Author,
     ) -> Spliced {
-        self.replace(range, with.into_iter().collect(), by, true)
+        self.replace(range, with.into_iter().collect(), by, (true, None))
     }
 
     /// Makes the conversation hold `entries`, as made by `by`: one
@@ -900,13 +943,14 @@ impl Conversation {
     }
 
     /// Replaces entries in `range` with `with`: [`splice`](Self::splice),
-    /// or with `restores`, [`restore`](Self::restore).
+    /// or with `restores`, [`restore`](Self::restore). `halt` holds after it if
+    /// the model would owe an answer.
     fn replace(
         &mut self,
         range: impl RangeBounds<usize>,
         mut with: Vec<Entry>,
         by: Author,
-        restores: bool,
+        (restores, halt): (bool, Option<Halt>),
     ) -> Spliced {
         let len = self.messages.len();
         let to = match range.end_bound() {
@@ -949,11 +993,14 @@ impl Conversation {
         };
         let at = self.now();
         self.write_splice(&with, ids, at);
+        let halt = halt.filter(|_| self.awaits_model());
+        self.halted = halt.or(self.halted);
         let change = Change::Splice {
             from,
             to,
             removed,
             with,
+            halt,
         };
         self.log_at(change, Some(by), at);
         spliced
@@ -1250,17 +1297,25 @@ impl Conversation {
     /// any other was made when its record says, else at `at`.
     fn change(&mut self, change: &Change, at: u64) -> Result<(), ApplyError> {
         match change {
-            Change::Push { entries } => {
+            Change::Push {
+                entries,
+                halt,
+                took,
+            } => {
                 let end = self.meta.len();
                 self.apply_splice(end..end, &[], entries, at)?;
+                self.halted = halt.or(self.halted);
+                self.asides.retain(|(id, _)| Some(*id) != *took);
             }
             Change::Splice {
                 from,
                 to,
                 removed,
                 with,
+                halt,
             } => {
                 self.apply_splice(*from..*to, removed, with, at)?;
+                self.halted = halt.or(self.halted);
             }
             Change::Halt { halt } => self.halted = *halt,
             Change::Aside {

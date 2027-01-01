@@ -285,6 +285,8 @@ struct Read<'a> {
     with: Option<Vec<Entry>>,
     #[serde(default)]
     halt: Option<Halt>,
+    #[serde(default)]
+    took: Option<AsideId>,
     id: Option<AsideId>,
     #[serde(default)]
     aside: Option<Aside>,
@@ -300,12 +302,15 @@ impl Read<'_> {
         Ok(match &*self.kind {
             "push" => Change::Push {
                 entries: given(self.entries, "entries")?,
+                halt: self.halt,
+                took: self.took,
             },
             "splice" => Change::Splice {
                 from: given(self.from, "from")?,
                 to: given(self.to, "to")?,
                 removed: given(self.removed, "removed")?,
                 with: given(self.with, "with")?,
+                halt: self.halt,
             },
             "halt" => Change::Halt { halt: self.halt },
             "aside" => Change::Aside {

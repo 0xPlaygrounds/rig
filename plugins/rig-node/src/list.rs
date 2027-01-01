@@ -4,7 +4,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::{Conversation, TurnEnd};
 use rig_nodes::{AgentRow, AgentState};
 
-use crate::rows::{Ended, ends, is_said, kept};
+use crate::rows::{Ended, is_said, kept, published};
 
 /// The most of a name that is sent.
 const LONGEST: usize = 256;
@@ -29,8 +29,9 @@ fn ended(conversation: &Conversation) -> AgentState {
     let entries = conversation.entries().skip(start);
     let next = conversation.entries().skip(start + 1);
     let lost = entries.zip(next).any(|(reply, next)| {
-        let ends = ends(reply.id, reply.message, next.facts);
-        ends.contains(&Some(Ended::Uncertain))
+        let facts = published(reply.id, reply.message, next.facts);
+        let mut ends = facts.into_iter().flatten().map(Ended::of);
+        ends.any(|end| end == Some(Ended::Uncertain))
     });
     if lost { AgentState::Uncertain } else { state }
 }
