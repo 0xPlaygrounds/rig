@@ -123,7 +123,8 @@ enum Down {
 }
 
 enum Up {
-    Doing(Doing),
+    /// And while it records, whom the recording is for.
+    Doing(Doing, Option<Companion>),
     /// What was said in a recording, or why that is not known, and to whom.
     Heard(Companion, Result<String, String>),
     /// The microphone does not record, in the recording of this number.
@@ -163,6 +164,8 @@ pub(crate) struct Pipeline {
     aloud: bool,
     /// Who is picked now. A recording has its own, from when it began.
     picked: Companion,
+    /// Whom the recording that runs is for.
+    pub(crate) hears: Option<Companion>,
     /// The recordings of which it is not known yet what came. Each ends in one
     /// [`Up::Heard`] or [`Up::Deaf`].
     open: usize,
@@ -409,7 +412,10 @@ fn pump(world: &mut World) {
         .unwrap_or_default();
     for up in ups {
         match up {
-            Up::Doing(doing) => world.resource_mut::<Pipeline>().doing = doing,
+            Up::Doing(doing, hears) => {
+                let mut pipeline = world.resource_mut::<Pipeline>();
+                (pipeline.doing, pipeline.hears) = (doing, hears);
+            }
             Up::Heard(to, heard) => {
                 let mut pipeline = world.resource_mut::<Pipeline>();
                 pipeline.open = pipeline.open.saturating_sub(1);
@@ -567,7 +573,7 @@ fn read_partner(
                 notices.write(Notice::error(shown.0, why));
                 continue;
             }
-            Reply::Waiting => continue,
+            Reply::Waiting | Reply::Delayed(_) => continue,
         };
         if !pipeline.is_open() || pipeline.picked.0.as_ref() != Some(to) {
             continue;
@@ -648,7 +654,8 @@ impl Worker {
                 _ => Doing::Nothing,
             };
             if std::mem::replace(&mut told, doing) != doing {
-                (self.tell)(Up::Doing(doing));
+                let hears = recording.as_ref().map(|it| it.to.clone());
+                (self.tell)(Up::Doing(doing, hears));
             }
             let sounding = async {
                 match &mut speech {

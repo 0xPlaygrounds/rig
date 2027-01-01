@@ -1,5 +1,7 @@
 //! Sends what the person says to a picked agent, once, and follows its answer.
 
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -20,6 +22,10 @@ const SOON: Duration = Duration::from_millis(150);
 const LATE: Duration = Duration::from_millis(400);
 /// How long nothing may come of words that arrived before the person is told.
 const PATIENCE: Duration = Duration::from_secs(10);
+
+/// The most that words take as JSON to go to another machine: what a request
+/// may have, less what else is in it.
+const LONGEST: usize = 63 * 1024;
 
 /// How the agents of this machine and of the others are asked.
 #[derive(Resource, Clone)]
@@ -184,6 +190,7 @@ fn send(
     new: Query<(Entity, &Words), Without<Under>>,
     old: Query<(Entity, &Answer, &Under)>,
     reach: Option<Res<Reach>>,
+    home: Option<Res<RigHome>>,
     companion: Res<Companion>,
     line: Res<Line>,
     wake: Res<Wake>,
@@ -209,10 +216,29 @@ fn send(
             tell(Some(Answer::Failed(why.to_owned())));
             continue;
         };
+        let size = serde_json::to_string(&words.text).map_or(usize::MAX, |it| it.len());
+        if words.to.node != reach.own && size > LONGEST {
+            let kept = keep(home.as_deref(), &words.text);
+            let why = format!("not sent, as it is too long for another machine{kept}");
+            tell(Some(Answer::Failed(why)));
+            continue;
+        }
         let (reach, to, text) = (Reach::clone(reach), target(&words.to), words.text.clone());
         let runtime = reach.runtime.clone();
         runtime.spawn(async move { tell(carry(&reach, to, text, &left, &tell).await) });
     }
+}
+
+/// Keeps words that are not sent in a file, and says where.
+fn keep(home: Option<&RigHome>, text: &str) -> String {
+    let file = home.map(|home| home.0.node().join("not-sent.txt"));
+    let mut options = std::fs::File::options();
+    options.create(true).append(true).mode(0o600);
+    let kept = file.filter(|file| {
+        let file = options.open(file);
+        file.is_ok_and(|mut file| writeln!(file, "{text}").is_ok())
+    });
+    kept.map_or_else(String::new, |file| format!(". It is in {}", file.display()))
 }
 
 /// Sends `text` and follows the answer until it is whole. None if the person
@@ -253,6 +279,8 @@ async fn carry(
     let (mut pause, mut good, mut so_far) = (SOON, Instant::now(), String::new());
     // Its turn was seen to run.
     let mut ran = false;
+    // Since when it is at something else, until the person is told.
+    let mut waits = Some(Instant::now());
     let mut older = None;
     while !left.load(Ordering::SeqCst) {
         let asked = older.take().unwrap_or_else(|| reader.next());
@@ -282,6 +310,16 @@ async fn carry(
                             continue;
                         }
                         "it took that in, and what came of it is not found here. Look there"
+                    }
+                    // A turn goes on before it, or hangs.
+                    Found::Waits if works => {
+                        if waits.take_if(|it| it.elapsed() > reach.patience).is_some() {
+                            let why = "it took that in, and is still at something else. Look there";
+                            tell(Some(Answer::Delayed(why.to_owned())));
+                        }
+                        tokio::time::sleep(pause).await;
+                        pause = pause.saturating_mul(2).min(LATE);
+                        continue;
                     }
                     Found::Waits => "it took that in, and has not begun with it. Look there",
                     Found::Nothing if ran && !works => {

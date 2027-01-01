@@ -814,3 +814,33 @@ fn a_held_key_keeps_its_agent_and_closes_the_microphone_as_it_goes_up() {
         assert_eq!(talk.said(), "");
     }
 }
+
+/// The fox shows whom the recording says it is for, and not who is picked by
+/// the time that the microphone is open.
+#[test]
+fn a_microphone_that_opens_late_is_open_to_whom_the_person_began_to_speak_to() {
+    let mut talk = talk("pipeline-opens-late", "how is it", json!({}), json!({}));
+    let devices = talk.app.world().resource::<Devices>().clone();
+    let microphone = devices.microphone.clone();
+    talk.app.insert_resource(Devices {
+        microphone: Arc::new(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            microphone()
+        }),
+        ..devices
+    });
+    for open in [false, true] {
+        talk.app.world_mut().resource_mut::<VoiceWanted>().open = open;
+        talk.app.update();
+    }
+    talk.pick(Some("a"));
+    talk.press();
+    talk.pick(Some("b"));
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+    let hears = talk.app.world().resource::<Pipeline>().hears.clone();
+    assert_eq!(hears, Some(Companion(Some(partner("a")))));
+    talk.press();
+    let words = talk.words(1);
+    assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
+    talk.until(|world| world.resource::<Pipeline>().hears.is_none());
+}

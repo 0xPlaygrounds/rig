@@ -6,6 +6,7 @@
 
 use std::time::Instant;
 
+use rig_harness::companion::Companion;
 use rig_harness::prelude::*;
 use rig_harness::rig_ecs::StartupSystems;
 use rig_harness::rig_ecs::session_log::Never;
@@ -77,9 +78,10 @@ pub enum TalkKey {
     Up(Instant),
 }
 
-/// Whether the microphone is open to 33. Set by voice alone.
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Listening(pub bool);
+/// Whom the microphone is open to, if it is: as the recording itself has it, and
+/// 33 on a call. Set by voice alone.
+#[derive(Resource, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listening(pub Option<Companion>);
 
 /// There while something listens to [`TalkKey`]. Set by voice alone.
 #[derive(Resource, Clone, Copy, Debug, Default)]

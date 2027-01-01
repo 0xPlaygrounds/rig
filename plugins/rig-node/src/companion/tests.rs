@@ -363,6 +363,11 @@ fn words_that_wait_behind_a_turn_that_hangs_are_told_of() {
     seat.until("word of them", |world| {
         world.get::<Answer>(words) != Some(&Answer::Waiting)
     });
+    let told = seat.running.app.world().get::<Answer>(words);
+    assert!(
+        matches!(told, Some(Answer::Delayed(why)) if why.contains("still at something else")),
+        "{told:?}"
+    );
 }
 
 #[test]

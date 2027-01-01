@@ -52,6 +52,8 @@ pub struct Words {
 pub enum Reply {
     #[default]
     Waiting,
+    /// Nothing yet, for longer than usual, and why. It goes on.
+    Delayed(String),
     /// The answer so far. It only grows.
     Saying(String),
     /// The whole answer.

@@ -797,8 +797,9 @@ fn show(
     mut listening: ResMut<Listening>,
     wake: Res<Wake>,
 ) {
-    let hears = live.phase == Phase::Listening || pipeline.doing == Doing::Recording;
-    if listening.set_if_neq(Listening(hears)) {
+    let call = (live.phase == Phase::Listening).then(Companion::default);
+    let recording = pipeline.hears.clone();
+    if listening.set_if_neq(Listening(call.or(recording))) {
         // The fox shows it in the next frame.
         wake.wake();
     }
