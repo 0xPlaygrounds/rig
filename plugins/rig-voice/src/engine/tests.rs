@@ -488,3 +488,30 @@ async fn stopping_a_connecting_call_releases_the_microphone()
     })
     .await
 }
+
+#[test]
+fn stop_before_open_never_attempts_the_device() {
+    let (started, wait) = std::sync::mpsc::channel();
+    let (resume, opening) = std::sync::mpsc::channel();
+    let mut first = true;
+    let gate = std::sync::Mutex::new(move || {
+        if std::mem::take(&mut first) {
+            started.send(()).expect("notify");
+            opening.recv().expect("resume");
+        }
+    });
+    // A missing clip makes an attempt to open the input observable without hardware.
+    let call = spawn(
+        config(Source::Clip("missing-input.wav".into())),
+        move || {
+            gate.lock().expect("gate")();
+        },
+    )
+    .expect("start call");
+    wait.recv_timeout(Duration::from_secs(3)).expect("opening");
+    call.send(Down::Stop);
+    resume.send(()).expect("resume");
+    assert!(matches!(call.up.recv(), Ok(Up::Connecting)));
+    let ended = call.up.recv_timeout(Duration::from_secs(3));
+    assert!(matches!(ended, Ok(Up::Ended(Ok(())))));
+}

@@ -693,7 +693,11 @@ where
     loop {
         let turned = {
             let turn = pin!(session.turn(&clock));
-            let tick = clock.wait_until(next_frame.unwrap_or(connect_by));
+            // The device is already open. Check for a hang-up at audio cadence
+            // even when the provider has not answered the handshake.
+            let due = next_frame
+                .unwrap_or_else(|| connect_by.min(clock.now() + Duration::from_millis(FRAME_MS)));
+            let tick = clock.wait_until(due);
             match select(tick, turn).await {
                 Either::Left(((), _)) => None,
                 Either::Right((turned, _)) => Some(turned.map_err(|e| failed(&e))?),
@@ -702,10 +706,6 @@ where
         let now = clock.now();
         let ended = turned.is_some_and(|turned| turned.is_break());
         if turned.is_none() {
-            let Some(due) = next_frame else {
-                return Err("no answer from the provider in 20 seconds".to_owned());
-            };
-            next_frame = Some(io.next_tick(due, now));
             loop {
                 match downs.try_recv() {
                     Ok(Down::Result { id, output }) => {
@@ -729,6 +729,9 @@ where
                     }
                     Ok(Down::Note(note)) => notes.push_back(note),
                     Ok(Down::Stop) | Err(TryRecvError::Disconnected) => {
+                        if next_frame.is_none() {
+                            return Ok(Over::Stopped);
+                        }
                         if !stopping {
                             stopping = true;
                             over = Some(Over::Stopped);
@@ -740,10 +743,20 @@ where
                     Err(TryRecvError::Empty) => break,
                 }
             }
+            let Some(due) = next_frame else {
+                if now >= connect_by {
+                    return Err("no answer from the provider in 20 seconds".to_owned());
+                }
+                continue;
+            };
+            next_frame = Some(io.next_tick(due, now));
             if config.idle_close.is_some_and(|idle| now > active_at + idle) && !stopping {
                 stopping = true;
                 over = Some(Over::Stopped);
                 let _ = session.control(now, LiveControl::Close);
+            }
+            if stopping {
+                io.microphone = None;
             }
             let playing = io.playing();
             let mut samples = io.frame(input_rate, frame_len)?;
