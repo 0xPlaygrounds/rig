@@ -1,3 +1,5 @@
+mod fuzz;
+
 use super::*;
 use crate::tab::tests::{Seat, seat};
 use crate::tests::need;

@@ -27,3 +27,22 @@ jobs:
           export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1
           cp Cargo.lock plugins/rig-voice/Cargo.lock
           TRIAL_FROM=1 TRIAL_COUNT=150 TRIAL_THREADS=6 cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture whoever_is_picked
+  doors:
+    name: The doors build, and 60 s each
+    if: github.ref == 'refs/heads/nodes/reverify-47-check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - shell: bash
+        run: |
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 FUZZ_SECS=60
+          result=0
+          FUZZ_SEED=1000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_frames || result=1
+          FUZZ_SEED=2000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_pairing || result=1
+          FUZZ_SEED=3000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_files || result=1
+          FUZZ_SEED=4000000 cargo test --locked -p rig-node --lib -- --ignored --nocapture --exact host::tests::fuzz::fuzz_the_socket || result=1
+          exit "$result"
