@@ -18,6 +18,7 @@ use rig_computer_use::trial as fox;
 use rig_harness::activity::ActivityPlugin;
 use rig_harness::ask::Ask;
 use rig_harness::companion::{Companion, Reply as Answer, Words};
+use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::http_client::{
     Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
@@ -267,12 +268,16 @@ type Now = Arc<Mutex<(Who, usize, Instant)>>;
 /// The speech services and the devices of one run of the laptop's Rig.
 #[derive(Clone)]
 struct Sound {
-    script: Arc<Mutex<VecDeque<(u64, Option<String>)>>>,
-    /// How the microphone opens each time, and for which words.
+    /// What each recording is transcribed to, and after how long. The level of its
+    /// sound says which one it is.
+    script: Arc<Mutex<BTreeMap<usize, (u64, Option<String>)>>>,
+    /// How the microphone opens each time, and for which words. Each time that the
+    /// voice is opened has its own, as a closed one still takes what it was told.
     microphone: Arc<Mutex<VecDeque<(Ends, u64, usize)>>>,
     /// The words of each time that it opened.
     opened: Arc<Mutex<Vec<usize>>>,
     open: Arc<Mutex<Vec<Weak<Mutex<Shared>>>>>,
+    speakers: Arc<Mutex<Vec<Weak<Mutex<Shared>>>>>,
     now: Now,
     /// What was to be spoken, and who was picked then.
     spoken: Arc<Mutex<Vec<(String, Who, usize, Duration)>>>,
@@ -286,17 +291,17 @@ impl HttpClientExt for Sound {
     {
         let mut wait = 0;
         let hears = request.uri().path().ends_with("/audio/transcriptions");
+        let body = match request.body() {
+            RequestBody::Bytes(body) => body.clone(),
+            RequestBody::Multipart(form) => form.encode().1,
+        };
         let answer = if hears {
-            let next = locked(&self.script).pop_front();
+            let next = which(&body).and_then(|at| locked(&self.script).get(&at).cloned());
             let (after, text) = next.unwrap_or((0, Some("nobody said this".to_owned())));
             wait = after;
             let text = text.map(|text| Bytes::from(json!({"text": text}).to_string()));
             text.unwrap_or(Bytes::from_static(b"no transcript"))
         } else {
-            let body = match request.body() {
-                RequestBody::Bytes(body) => body.clone(),
-                RequestBody::Multipart(form) => form.encode().1,
-            };
             let body: Value = serde_json::from_slice(&body).unwrap_or_default();
             let input = body.get("input").and_then(Value::as_str);
             let (who, epoch, since) = *locked(&self.now);
@@ -313,20 +318,53 @@ impl HttpClientExt for Sound {
     }
 }
 
+/// The level of the sound of the recording `at`.
+fn level(at: usize) -> i16 {
+    i16::try_from(200 * (at + 1)).unwrap_or(i16::MAX)
+}
+
+/// Which recording is in `body`, by the middle of its sound.
+fn which(body: &[u8]) -> Option<usize> {
+    let riff = body.windows(4).position(|it| it == b"RIFF")?;
+    let wav = body.get(riff..)?;
+    let data = wav.windows(4).position(|it| it == b"data")?;
+    let size = wav.get(data + 4..data + 8)?.try_into().ok()?;
+    let size = usize::try_from(u32::from_le_bytes(size)).ok()?;
+    let middle = data + 8 + size / 4 * 2;
+    let sample = wav.get(middle..middle + 2)?.try_into().ok()?;
+    let at = (i32::from(i16::from_le_bytes(sample)) + 100) / 200;
+    usize::try_from(at - 1).ok()
+}
+
 impl Sound {
+    /// What the speakers were given is played.
+    fn play(&self) {
+        locked(&self.speakers).retain(|it| {
+            let speaker = it.upgrade();
+            if let Some(speaker) = &speaker {
+                locked(speaker).samples.clear();
+            }
+            speaker.is_some()
+        });
+    }
+
     fn devices(&self) -> Devices {
         let sound = self.clone();
-        // It plays at once what it is given.
-        let speaker = || Ok(Device::pretend(48_000, &Arc::default()));
+        let speakers = self.speakers.clone();
+        let speaker = move || {
+            let shared = Arc::new(Mutex::new(Shared::default()));
+            locked(&speakers).push(Arc::downgrade(&shared));
+            Ok(Device::pretend(48_000, &shared))
+        };
         Devices {
             microphone: Arc::new(move || {
                 let next = locked(&sound.microphone).pop_front();
                 let (ends, late, said) = next.unwrap_or((Ends::Empty, 0, usize::MAX));
                 std::thread::sleep(Duration::from_millis(late));
-                let samples: &[i16] = match ends {
+                let samples = match ends {
                     Ends::Deaf => return Err("busy".to_owned()),
-                    Ends::Empty => &[],
-                    _ => &[1000; 4800],
+                    Ends::Empty => Vec::new(),
+                    _ => vec![level(said); 4800],
                 };
                 locked(&sound.opened).push(said);
                 let shared = Arc::new(Mutex::new(Shared::default()));
@@ -445,6 +483,7 @@ fn laptop(net: &Net, store: &MemoryStore, run: usize, live: bool, now: &Now) -> 
         microphone: Arc::default(),
         opened: Arc::default(),
         open: Arc::default(),
+        speakers: Arc::default(),
         now: now.clone(),
         spoken: Arc::default(),
     };
@@ -498,6 +537,12 @@ fn laptop(net: &Net, store: &MemoryStore, run: usize, live: bool, now: &Now) -> 
     let mut agents = agents.iter(world);
     let (a, a_id) = agents.find(|(it, _)| *it != boss).expect("A");
     let a_id = a_id.0.clone();
+    if fresh {
+        begun(&mut app, boss);
+        begun(&mut app, a);
+        app.update();
+        app.update();
+    }
     Laptop {
         app,
         _wakes: wakes,
@@ -506,6 +551,14 @@ fn laptop(net: &Net, store: &MemoryStore, run: usize, live: bool, now: &Now) -> 
         a_id,
         sound,
         home: home_of(net),
+    }
+}
+
+/// Something in the conversation, so that the session is kept from the start.
+fn begun(app: &mut App, agent: Entity) {
+    if let Some(mut conversation) = app.world_mut().get_mut::<Conversation>(agent) {
+        conversation.push(Message::user("before all"));
+        conversation.push(Message::assistant("ready"));
     }
 }
 
@@ -535,6 +588,11 @@ fn server(net: &Net, store: &MemoryStore, run: usize, known: Option<String>) -> 
     let b = first_agent(app.world_mut()).expect("B");
     let model = model_of(&answers(Who::B, run)).expect("a model");
     app.world_mut().entity_mut(b).insert(model);
+    if run == 0 {
+        begun(&mut app, b);
+        app.update();
+        app.update();
+    }
     let b_id = app.world().get::<AgentId>(b).expect("an id").0.clone();
     let client = app.world().resource::<rig_node::Node>().client();
     net.grants.set(Grant {
@@ -690,6 +748,7 @@ impl<'a> Trial<'a> {
     fn frame(&mut self) {
         self.laptop.app.update();
         self.server.app.update();
+        self.laptop.sound.play();
         self.look();
         std::thread::sleep(Duration::from_micros(300));
     }
@@ -832,11 +891,12 @@ impl<'a> Trial<'a> {
             return self.key(TalkKey::Down(at));
         }
         let said = self.begin(How::Spoken, self.picked, ends);
+        self.devices_of_their_own();
         locked(&self.laptop.sound.microphone).push_back((ends, late, said));
         let word = self.said.last().map(|it| it.word.clone());
         match ends {
-            Ends::Heard(after) => locked(&self.laptop.sound.script).push_back((after, word)),
-            Ends::Lost(after) => locked(&self.laptop.sound.script).push_back((after, None)),
+            Ends::Heard(after) => locked(&self.laptop.sound.script).insert(said, (after, word)),
+            Ends::Lost(after) => locked(&self.laptop.sound.script).insert(said, (after, None)),
             Ends::Empty | Ends::Deaf => {}
         }
         self.recording = Some(said);
@@ -854,6 +914,16 @@ impl<'a> Trial<'a> {
             }
             self.stop();
             self.began = false;
+        }
+    }
+
+    /// Once the voice is closed, the next one has devices that the one before does
+    /// not take from.
+    fn devices_of_their_own(&mut self) {
+        let world = self.laptop.app.world_mut();
+        if !world.resource::<Pipeline>().is_open() {
+            self.laptop.sound.microphone = Arc::default();
+            world.insert_resource(self.laptop.sound.devices());
         }
     }
 
@@ -1085,6 +1155,13 @@ impl<'a> Trial<'a> {
         heard
     }
 
+    /// The words that B took in and has not begun with.
+    fn waits_at_b(&mut self) -> Vec<String> {
+        let world = self.server.app.world_mut();
+        let mut all = world.query_filtered::<&Incoming, (Without<Outcome>, Without<Settled>)>();
+        all.iter(world).map(Incoming::joined_text).collect()
+    }
+
     /// What the laptop's Rig said so far is kept, as it ends.
     fn keep(&mut self) {
         let notices = &self.laptop.app.world().resource::<Collected<Notice>>().0;
@@ -1155,6 +1232,25 @@ impl<'a> Trial<'a> {
             && !busy(&self.server.app, self.server.b)
     }
 
+    /// What is not at rest.
+    fn restless(&mut self) -> String {
+        let waits = self.words_wait();
+        let world = self.laptop.app.world();
+        let voice = world.resource::<Pipeline>();
+        let busy = |app: &App, agent| app.world().get::<ActiveTurn>(agent).is_some();
+        format!(
+            "recordings ended {}, voice {:?}, sending {}, words wait {waits}, turns {:?}",
+            voice.ended(),
+            voice.doing,
+            fox::seen(world).sending,
+            [
+                busy(&self.laptop.app, self.laptop.boss),
+                busy(&self.laptop.app, self.laptop.a),
+                busy(&self.server.app, self.server.b),
+            ]
+        )
+    }
+
     fn words_wait(&mut self) -> bool {
         let world = self.laptop.app.world_mut();
         let mut words = world.query_filtered::<&Answer, With<Words>>();
@@ -1177,26 +1273,69 @@ impl<'a> Trial<'a> {
         let (began, mut still) = (Instant::now(), 0);
         while still < 12 {
             if began.elapsed() > REST {
-                self.breaks("unfinished", "it does not come to rest".to_owned());
+                let why = self.restless();
+                self.breaks("unfinished", why);
                 break;
             }
             self.frame();
             let waits = self.words_wait();
             still = if self.rests() && !waits { still + 1 } else { 0 };
         }
+        // M13, and then the person answers all, so that nothing hides what she says.
+        let world = self.laptop.app.world_mut();
+        let mut asks = world.query_filtered::<(Entity, &Decision), With<Ask>>();
+        let asks = asks.iter(world).filter(|(_, it)| !it.is_decided());
+        let asks: Vec<_> = asks.map(|(ask, _)| ask).collect();
+        if asks.len() != self.questions {
+            let what = format!(
+                "{} of 33's {} questions are open",
+                asks.len(),
+                self.questions
+            );
+            self.breaks("M13", what);
+        }
+        for ask in asks {
+            self.laptop.app.world_mut().despawn(ask);
+        }
+        self.questions = 0;
+        self.frames(4);
         self.keep();
         self.judge();
+        if !self.wrong.is_empty() {
+            let seen = format!(
+                "SEEN: she said {:#?}, notices {:#?}",
+                self.told, self.notices
+            );
+            self.wrong.push(seen);
+        }
         (self.wrong, self.counts)
     }
 
     fn judge(&mut self) {
         let agents = [Who::Boss, Who::A, Who::B];
         let heard = agents.map(|who| (who, self.heard_by(who)));
+        let waiting = self.waits_at_b();
         let (mut lost, mut empty, mut deaf) = (0, 0, 0);
         let file = self.laptop.home.node().join("not-sent.txt");
         let kept = std::fs::read_to_string(file).unwrap_or_default();
         // The frozen version is known not to keep them.
         let keeps = env("TRIAL_KEEPS", 0) == 1;
+        // The voice tells of each failure in the terminal, without the words. The fox
+        // tells the words, and only the last of several at once.
+        let mut nameless = agents.map(|who| {
+            let of = self.count(&format!("Voice: {}: ", who.name()));
+            let shown = self
+                .said
+                .iter()
+                .filter(|it| it.to == who && it.how == How::Spoken);
+            let shown = shown.filter(|it| {
+                let line = format!("> {}", it.word);
+                self.told
+                    .iter()
+                    .any(|said| said.lines().any(|it| it == line))
+            });
+            (who, of.saturating_sub(shown.count()))
+        });
         for said in self.said.clone() {
             let Said { word, to, .. } = &said;
             match said.ends {
@@ -1245,7 +1384,13 @@ impl<'a> Trial<'a> {
             }
             // M6
             let has_words = matches!(said.ends, Ends::Heard(_));
-            if has_words && !there && !said.excused && about.is_empty() {
+            let left = nameless.iter_mut().find(|(who, _)| who == to);
+            let left = left.filter(|(_, left)| *left > 0 && said.how == How::Spoken);
+            let untold = has_words && !there && !said.excused && about.is_empty();
+            if let (true, Some((_, left))) = (untold, left) {
+                *left -= 1;
+                self.count_one("told in the terminal, without the words");
+            } else if untold {
                 self.breaks(
                     "M6 LOST",
                     format!("{said:?} is nowhere, and nothing was said"),
@@ -1253,7 +1398,10 @@ impl<'a> Trial<'a> {
             }
             // What B was said to have taken is there.
             let accepted = locked(&self.net.way).accepted.contains(word);
-            if *to == Who::B && accepted && !there && !said.excused {
+            let waits = waiting.iter().any(|it| it == word);
+            if *to == Who::B && accepted && !there && waits {
+                self.count_one("accepted, and waits after a restart");
+            } else if *to == Who::B && accepted && !there && !said.excused {
                 self.breaks("M6 LOST", format!("{said:?} was accepted and is not there"));
             }
         }
@@ -1273,13 +1421,6 @@ impl<'a> Trial<'a> {
             self.breaks("M11", format!("{waiting} recordings never began"));
         }
         self.judge_spoken();
-        let world = self.laptop.app.world_mut();
-        let mut asks = world.query_filtered::<&Decision, With<Ask>>();
-        let open = asks.iter(world).filter(|it| !it.is_decided()).count();
-        if open != self.questions {
-            let what = format!("{open} of 33's {} questions are open", self.questions);
-            self.breaks("M13", what);
-        }
     }
 
     /// M10
@@ -1394,6 +1535,8 @@ fn whoever_is_picked_gets_the_words_in_random_schedules() {
     let began = Instant::now();
     let all = Mutex::new(BTreeMap::<&str, usize>::new());
     let counts = &all;
+    let small = Mutex::new(BTreeMap::<String, usize>::new());
+    let shrunk = &small;
     std::thread::scope(|scope| {
         for _ in 0..threads {
             let (next, failed, said) = (next.clone(), failed.clone(), said.clone());
@@ -1422,7 +1565,13 @@ fn whoever_is_picked_gets_the_words_in_random_schedules() {
                     });
                     let again = again.count();
                     println!("FAILED seed {seed} live {live}, again {again} of 3: {wrong:#?}");
-                    if again == 3 && failed.load(Ordering::SeqCst) < 12 {
+                    let shrink_it = again == 3 && {
+                        let mut shrunk = locked(shrunk);
+                        let times = shrunk.entry(first.clone()).or_insert(0);
+                        *times += 1;
+                        *times < 4
+                    };
+                    if shrink_it {
                         let small = shrink(&net, live, &steps, &first);
                         let (wrong, _) = play(&net, live, &small);
                         println!("SMALLEST of seed {seed} live {live}: {small:?}\n{wrong:#?}");

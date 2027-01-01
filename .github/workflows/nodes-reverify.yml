@@ -63,3 +63,25 @@ jobs:
             git checkout -q -- crates plugins
           done
           exit "$result"
+  half_an_hour:
+    name: Door ${{ matrix.door }} for 30 minutes
+    if: github.ref == 'refs/heads/nodes/reverify-47-run'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {door: frames, package: rig-nodes --features pairing, test: "network::pairing::tests::fuzz::fuzz_the_frames", seed: 1000001}
+          - {door: pairing, package: rig-nodes --features pairing, test: "network::pairing::tests::fuzz::fuzz_the_pairing", seed: 2000001}
+          - {door: files, package: rig-nodes --features pairing, test: "network::pairing::tests::fuzz::fuzz_the_files", seed: 3000001}
+          - {door: socket, package: rig-node, test: "host::tests::fuzz::fuzz_the_socket", seed: 4000001}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - shell: bash
+        run: |
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0 FUZZ_SECS=1800 FUZZ_SEED=${{ matrix.seed }}
+          cargo test --locked -p ${{ matrix.package }} --lib -- --ignored --nocapture --exact ${{ matrix.test }} 2>&1 | cut -c1-3000
