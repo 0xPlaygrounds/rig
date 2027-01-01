@@ -100,6 +100,19 @@ scenario was used. What is asked about is judged as before.
 
 ## Errors of the judge
 
+- 2027-01-01 (local date), found by 45 on real programs. In `joined` the row that
+  Rig's terminal has above the input for a call in the background was taken for a
+  second call. It is read by its clock now, and has to agree with the call. In
+  `removed` a page was judged after 1.5 s of quiet, and had the reply after 2.6.
+  `Pace::REAL` is quiet for 6 s now: a page reads once a second and finds a dead
+  link after four. No rule asked for 1.5 s. The revision `26b44f002` has both.
+- 2027-01-01 (local date), found by 33 and 45 on real programs. The task of a helper
+  and the request for a summary were not known as Rig words them, so the model
+  answered for the agent itself. A terminal's call that has not started was not
+  clear, as Rig has no word for it there. After a crash a window was judged before
+  its link could be known to be lost or back. Now a run does not rest until the
+  window knows, or its time is over (`patience`). Then it is judged as it stands.
+  The revision `67624330e` has these errors.
 - 2027-01-01 (local date), found by 41: `waiting at two` counted the person's new
   message from its receipt. The model can be asked before that comes back, and then
   what waited was said to have started by itself. Now it may be in a request that has
@@ -212,6 +225,21 @@ terminal and its page both do. Questions are not read off the text yet.
 `Report` and `Compact` are carried out by the product: the driver types what it is
 given, or `/compact`, and the model gives the words when the helper or the
 summary asks for them. `real::saved_stops` counts stops in the saved session.
+
+### Scenarios from a file
+
+`files::Chosen` plays scenarios of a JSON list by their numbers, for an adapter.
+`story <file> <number> <driver>..` plays one on real programs. It ends with 0 if it
+passed, 1 if not, 2 if the driver failed, and 3 if it needs an answer and was not
+started. `story public <file>` writes the public ones, to try a runner with.
+
+### The companion
+
+The harness is both speech services (`http::Service::speech_url`). It gives the words
+of a recording and hears what is to be spoken, so the driver says nothing of either.
+A sentence counts as heard when its sound is asked for, which can be before it is
+played. So that a sound which was fetched is dropped as the companion turns is not
+shown, and neither is that it came out of a loudspeaker.
 
 ## Limits
 

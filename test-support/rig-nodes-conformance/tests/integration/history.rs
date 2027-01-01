@@ -3,8 +3,8 @@
 
 use rig_nodes_conformance::sample::{Fault, Sample};
 use rig_nodes_conformance::{
-    Action, Evidence, Fact, Gate, Judgement, Pace, Scenario, Status, Step, Until, What, World,
-    judge, play, stories,
+    Action, CallStatus, Evidence, Fact, Gate, Judgement, Pace, Scenario, Status, Step, Until, What,
+    World, judge, play, stories,
 };
 
 fn run(story: &Scenario, fault: Option<Fault>) -> Judgement {
@@ -229,4 +229,56 @@ fn a_start_by_itself_is_found_however_close_the_new_message_is() {
             "{judged:#?}"
         );
     }
+}
+
+/// A window elsewhere says that a message was taken only once its call is held. It
+/// was in the request that made the call, and waits for nothing.
+#[test]
+fn a_message_that_made_the_call_does_not_wait_for_it() {
+    let mut stories = stories::without_questions();
+    stories.retain(|story| story.name == "blink, no questions");
+    assert_eq!(stories.len(), 1);
+    for story in stories {
+        let world = World::new(&story, 15);
+        let mut evidence = play(&story, &world, &mut Sample::new(&world, None), Pace::QUICK);
+        let typed = |what: &What| matches!(what, What::Did { action: Action::Type { text, .. }, .. } if text == "typed");
+        let did = evidence.0.iter().position(|fact| typed(&fact.what));
+        let mut facts = evidence.0.iter();
+        let came = facts.position(|fact| matches!(fact.what, What::Arrived { .. }));
+        assert!(did.is_some() && did < came, "{did:?} {came:?}");
+        if let (Some(did), Some(came)) = (did, came) {
+            let receipt = evidence.0.remove(did);
+            evidence.0.insert(came, receipt);
+        }
+        let judged = judge(&story, &world, &evidence);
+        assert!(judged.passed(), "{judged:#?}");
+    }
+}
+
+/// A window that has a call as done and, in another place, as running still.
+#[test]
+fn a_row_that_outlives_its_call_is_found() {
+    let story = stories::joined();
+    let world = World::new(&story, 16);
+    let mut evidence = play(&story, &world, &mut Sample::new(&world, None), Pace::QUICK);
+    let last = evidence.0.iter_mut().rev();
+    let mut last = last.filter_map(|fact| match &mut fact.what {
+        What::Seen(surfaces) => Some(surfaces),
+        _ => None,
+    });
+    let mut stale = 0;
+    for surface in last.next().into_iter().flatten() {
+        let Some(mut row) = surface.calls.first().cloned() else {
+            continue;
+        };
+        assert_eq!(row.status, CallStatus::Done);
+        row.status = CallStatus::Running;
+        surface.calls.insert(0, row);
+        stale += 1;
+    }
+    assert!(stale > 0, "no window has the call");
+    let judged = judge(&story, &world, &evidence);
+    let mut findings = judged.findings.iter();
+    let found = findings.any(|it| it.what.contains("as it stands: Some(Running)"));
+    assert!(found && !judged.passed(), "{judged:#?}");
 }

@@ -51,6 +51,9 @@ impl Tool {
     }
 }
 
+/// The sound of some words, in 16 bits at 24 kHz: a tenth of a second of silence.
+const SILENCE: usize = 4_800;
+
 /// The model of a story to real programs, by its name there.
 pub const MODEL: &str = "qwen3";
 
@@ -81,6 +84,14 @@ impl Service {
     /// `/v1` at the end.
     pub fn model_url(&self, node: &str) -> String {
         base_url(self.model, &self.world.node(node).key())
+    }
+
+    /// Where a program of `node` has its recordings written down and its words
+    /// spoken, as `base_url` of `[voice.stt]` and `[voice.tts]` for Rig. Any
+    /// recording has the words the person is to say then. Words count as heard once
+    /// their sound is asked for, which can be just before they are played.
+    pub fn speech_url(&self, node: &str) -> String {
+        self.model_url(node)
     }
 
     /// What `nodes-port` needs in its environment on `node`. Give it to no
@@ -161,6 +172,24 @@ fn answer(
     let key = path.trim_start_matches('/').split('/').next();
     let port = world.by_key(key.unwrap_or_default());
     let (status, kind, body) = match (port, String::from_utf8(body)) {
+        // A recording is no text.
+        (Ok(_), _) if path.ends_with("/audio/transcriptions") => {
+            let words = json!({"text": world.recorded()});
+            ("200 OK", "application/json", words.to_string())
+        }
+        (Ok(_), Ok(asked)) if path.ends_with("/audio/speech") => {
+            let asked: Value = serde_json::from_str(&asked).unwrap_or_default();
+            let words = asked.get("input").and_then(Value::as_str);
+            match words.map(|words| world.speaker().play(words)) {
+                Some(true) => ("200 OK", "audio/pcm", "\0".repeat(SILENCE)),
+                Some(false) => (
+                    "503 Service Unavailable",
+                    "text/plain",
+                    "the speaker is full".to_owned(),
+                ),
+                None => ("400 Bad Request", "text/plain", "no words".to_owned()),
+            }
+        }
         _ if path.ends_with("/models") => {
             let list = json!({"object": "list", "data": [{"id": MODEL, "object": "model"}]});
             ("200 OK", "application/json", list.to_string())

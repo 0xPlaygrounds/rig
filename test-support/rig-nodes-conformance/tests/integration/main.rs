@@ -3,6 +3,7 @@
 mod baseline;
 mod calibration;
 mod controls;
+mod files;
 mod history;
 mod text;
 mod unasked;
