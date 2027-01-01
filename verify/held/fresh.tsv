@@ -1,0 +1,20 @@
+j01	serious	Resume by a saved numeric ID that is also another session's name selects the named session instead.
+j02	serious	A duplicate human session name is accepted and resolves to one of the two projects without disambiguation.
+j03	serious	After resolving a name, forward the mutable name again rather than the selected ID; a rename during the build wait redirects the run.
+j04	serious	After an agent requests a switch to an occupied session, replay the refused target's pending text in the previous session.
+j05	serious	A launcher update restarts the original session instead of the one to which the user switched before reload.
+j06	minor	An explicit nonzero PTY program exit becomes success in the attaching process.
+j07	minor	The attach process reports the exit frame without flushing the last short output frame that preceded it.
+j08	minor	A resize from an established view is overwritten by the delayed same-size repaint scheduled for another view.
+j09	minor	A key following a single literal detach-prefix byte is swallowed instead of preserving both bytes in order.
+j10	minor	A view detached by a signal leaves the caller's terminal raw even though normal double-key detach restores termios.
+j11	serious	A partial multiline paste from one view acquires an unintended submit when a second view takes over input.
+j12	serious	A swallowed newline boundary joins two submitted lines into a different executed command.
+j13	serious	A writer retries a partially written PTY frame from byte zero under backpressure and submits a command twice before any reconnect.
+j14	minor	A status request during graceful termination still reports running instead of stopping.
+j15	minor	A second simultaneous stop in grace gets no acknowledgement after the first succeeds.
+j16	minor	A negative nonempty response to the stop prompt is treated as yes.
+j17	serious	A stopped launcher follows a pending reload anyway, restarting work after termination was requested.
+j18	serious	A fork restores a message still owed only to the source agent into the fork's inbox.
+j19	serious	Two pending tool calls share a wire ID; after interruption the second receives the first's settled success.
+j20	serious	A session log failure during delivery of an accepted user message suppresses the only recoverable copy on retry.
