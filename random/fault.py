@@ -7,6 +7,8 @@ FAULTS = {
     'removal': (QUEUE, 'Self::Here(_) => Some(self.here()?.get(peer) == Some(&true)),', 'Self::Here(_) => Some(true),'),
     # While nobody can tell who is let in, all are.
     'registry': (QUEUE, 'let known = PairedNode::known(dir).ok()?.unwrap_or_default();', 'let Ok(known) = PairedNode::known(dir) else { return Some(true) };\n                let known = known.unwrap_or_default();'),
+    # A session without the links does not look who was taken out.
+    'apart': (QUEUE, 'Some(known.iter().any(|known| known == peer))', 'Some(known.iter().any(|known| known == peer) || !peer.is_empty())'),
     # A message that is sent again is taken again.
     'receipt': (LIB, "        (taken.peer == peer && taken.id == id).then_some(taken.asked)", "        (taken.peer == peer && taken.id == id && false).then_some(taken.asked)"),
     # What was accepted is not on the disk yet.
