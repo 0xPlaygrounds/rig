@@ -36,8 +36,9 @@ jobs:
         with:
           node-version: 24
       - run: node run.js plain
-      - run: npm install --no-package-lock
       # Also after the one without an engine failed: each says something of its own.
+      - if: ${{ !cancelled() }}
+        run: npm install --no-package-lock
       - if: ${{ !cancelled() }}
         run: node run.js ${{ matrix.engine }}
       - uses: actions/upload-artifact@v4
