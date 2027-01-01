@@ -15,7 +15,7 @@ use rig_harness::rig_core::Model;
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, reply};
 use rig_node_companion::{Companion, Effect as Action, Input, Target as Pin, Voice};
 use rig_nodes_session::{Client, Owner, Rights, Session, channel};
-use rig_nodes_transport::{Grant, Link, Node, Op, Reject, Reply, Request, Target};
+use rig_nodes_transport::{Grant, Grants, Link, Node, Op, Reject, Reply, Request, Target};
 use serde_json::json;
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
@@ -157,20 +157,25 @@ async fn crossing() -> Result<()> {
         start(local_dir.path(), laptop.id(), laptop.id(), false).await?;
     let (remote, remote_owner, there) =
         start(remote_dir.path(), machine.id(), laptop.id(), true).await?;
-    let grant = Grant {
+    let grants = Grants::default();
+    grants.set(Grant {
         peer: laptop.id(),
         target: there.clone(),
         write: true,
-    };
+    });
     let lost = Arc::new(LostAck::default());
     let pause = lost.clone();
     let handler = remote.clone();
     let server = tokio::spawn(async move {
         machine
-            .serve(vec![grant], move |peer, req| {
+            .serve(grants, move |pending| {
                 let handler = handler.clone();
                 let pause = pause.clone();
                 async move {
+                    let (peer, req) = match pending.accept() {
+                        Ok(accepted) => accepted,
+                        Err(reject) => return Reply::Rejected(reject),
+                    };
                     let block = matches!(req.op, Op::Approve { .. })
                         && !pause.first.swap(true, Ordering::SeqCst);
                     let response = handler.request(peer, req).await;

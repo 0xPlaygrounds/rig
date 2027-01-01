@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use rig_memory::MemoryStore;
 use rig_nodes_conformance::{AgentRef, World};
 use rig_nodes_session::{Client, Order, Rights, Session, Supervisor, channel, terminal};
-use rig_nodes_transport::{Grant, Link, Node, Op, Reply, Request, Target};
+use rig_nodes_transport::{Grant, Grants, Link, Node, Op, Reply, Request, Target};
 use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 use tokio::{runtime::Runtime, task::JoinHandle};
@@ -40,8 +40,10 @@ struct Owner {
     local: Client,
     supervisor: Supervisor,
     link: Option<Link>,
+    /// What the transport lets the workstation reach. It changes while serving.
+    grants: Grants,
     writes: Writes,
-    serve: Option<JoinHandle<()>>,
+    serve: JoinHandle<()>,
     task: thread::JoinHandle<Result<()>>,
 }
 
@@ -60,6 +62,8 @@ pub(super) struct Network {
     cut: BTreeSet<String>,
     /// The tools that run without a question.
     unasked: Vec<String>,
+    /// How many links were made.
+    links: usize,
     workstation: Node,
     runtime: Runtime,
 }
@@ -75,6 +79,7 @@ impl Network {
             hosts: BTreeMap::new(),
             cut: BTreeSet::new(),
             unasked: unasked.iter().map(|&tool| tool.to_owned()).collect(),
+            links: 0,
             workstation,
             runtime,
         })
@@ -123,46 +128,46 @@ impl Network {
             });
             self.runtime.block_on(owner.supervisor.order(order))?;
             owner.agents.push(agent.clone());
-            self.serve(&agent.node)?;
+            owner.grants.set(Grant {
+                peer: self.workstation.id(),
+                target: owner.at(agent),
+                write: true,
+            });
         } else {
             self.boot(outside, &agent.node)?;
+            self.connect(&agent.node)?;
         }
-        self.connect(&agent.node)?;
         Ok(())
     }
 
-    /// Serves every agent of `node`. The transport takes its grants once, so
-    /// each new agent ends the links the node has.
-    fn serve(&mut self, node: &str) -> Result<()> {
-        let host = self.hosts.get_mut(node).context("unknown host")?;
-        let owner = host.owner.as_mut().context("no session")?;
-        if let Some(link) = owner.link.take() {
-            link.close();
+    /// Takes the workstation's access to `agent` away, or gives it back. The
+    /// link stays. The transport is the first to refuse and the last to allow.
+    pub(super) fn allow(&self, agent: &AgentRef, allowed: bool) -> Result<()> {
+        let mut agents = self.sessions();
+        let found = agents.find(|(_, known)| *known == agent);
+        let (owner, _) = found.context("no such agent")?;
+        let (peer, target) = (self.workstation.id(), owner.at(agent));
+        if !allowed {
+            owner.grants.remove(&peer, &target);
         }
-        if let Some(serve) = owner.serve.take() {
-            serve.abort();
-            let _ = self.runtime.block_on(serve);
+        let (reader, name) = (peer.clone(), agent.name.clone());
+        let rights = allowed.then_some(RIGHTS);
+        let order: Order = Box::new(move |session| session.grant(reader, name, rights));
+        self.runtime.block_on(owner.supervisor.order(order))?;
+        if allowed {
+            let write = true;
+            owner.grants.set(Grant {
+                peer,
+                target,
+                write,
+            });
         }
-        let peer = self.workstation.id();
-        let agents = owner.agents.iter();
-        let access: Vec<_> = agents
-            .map(|agent| Grant {
-                target: owner.at(agent),
-                peer: peer.clone(),
-                write: true,
-            })
-            .collect();
-        let endpoint = host.endpoint.clone();
-        let daemon = owner.local.clone();
-        owner.serve = Some(self.runtime.spawn(async move {
-            endpoint
-                .serve(access, move |peer, req| {
-                    let daemon = daemon.clone();
-                    async move { daemon.request(peer, req).await }
-                })
-                .await;
-        }));
         Ok(())
+    }
+
+    /// How many links were made so far.
+    pub(super) fn links(&self) -> usize {
+        self.links
     }
 
     /// Ends the session process of `node` as it stands: nothing tells the
@@ -216,17 +221,42 @@ impl Network {
             Ok(())
         });
         let (target, orders) = ready.recv_timeout(std::time::Duration::from_secs(20))?;
-        host.owner = Some(Owner {
+        let (grants, endpoint) = (Grants::default(), host.endpoint.clone());
+        let (served, daemon) = (grants.clone(), client.clone());
+        let serve = self.runtime.spawn(async move {
+            endpoint
+                .serve(served, move |pending| {
+                    let daemon = daemon.clone();
+                    // The session checks its own grants again at its turn.
+                    async move {
+                        match pending.accept() {
+                            Ok((peer, request)) => daemon.request(peer, request).await,
+                            Err(reject) => Reply::Rejected(reject),
+                        }
+                    }
+                })
+                .await;
+        });
+        let owner = Owner {
             agents,
             target,
             supervisor: Supervisor::new(orders, client.clone()),
             local: client,
             link: None,
+            grants,
             writes,
-            serve: None,
+            serve,
             task,
-        });
-        self.serve(node)
+        };
+        for target in owner.targets() {
+            owner.grants.set(Grant {
+                peer: self.workstation.id(),
+                target,
+                write: true,
+            });
+        }
+        host.owner = Some(owner);
+        Ok(())
     }
 
     pub(super) fn cut(&mut self, node: &str) -> Option<Vec<Target>> {
@@ -283,6 +313,7 @@ impl Network {
             Reply::Snapshot { .. }
         ));
         owner.link = Some(link);
+        self.links += 1;
         Ok(owner.targets())
     }
 
@@ -384,10 +415,8 @@ impl Owner {
         if let Some(link) = self.link {
             link.close();
         }
-        if let Some(serve) = self.serve {
-            serve.abort();
-            let _ = runtime.block_on(serve);
-        }
+        self.serve.abort();
+        let _ = runtime.block_on(self.serve);
         drop((self.local, self.supervisor));
         let result = self.task.join();
         if !thread::panicking() {

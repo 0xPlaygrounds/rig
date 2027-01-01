@@ -6,6 +6,7 @@ use rig_nodes_conformance::{
     Action, Adapter, AgentRef, Call, CallStatus, Evidence, Exchange, Fault, Gate, Outcome, Role,
     Scenario, Step, Until, What, World,
 };
+use rig_nodes_transport::{Op, Reject, Reply, Request};
 use std::time::{Duration, Instant};
 
 const AGENTS: [&str; 4] = ["a", "b", "c", "d"];
@@ -195,4 +196,42 @@ fn a_page_is_changed_refused_and_taken_back_while_it_is_used() {
     };
     assert!(answered, "the page that came back does not work");
     trial.stop();
+}
+
+/// Another agent starts, and the first one is taken from the workstation and
+/// given back, over the one link the workstation made.
+#[test]
+fn grants_change_over_a_link_that_stays() {
+    let story = story();
+    let world = World::new(&story, 1);
+    let mut trial = trial(&world, &[]);
+    let Some(network) = &mut trial.network else {
+        panic!("no network")
+    };
+    let made = network
+        .start("server", &["deploy".into()])
+        .and_then(|()| network.add(&world, &agent("a")));
+    assert!(made.is_ok(), "{made:?}");
+    assert_eq!(network.links(), 1);
+    let read = |network: &super::Network, name: &str| {
+        let target = network.target(&agent(name))?;
+        let op = Op::Read { after: None };
+        network.send(Some("laptop"), Request { target, op })
+    };
+    let seen = |reply: &Option<Reply>| matches!(reply, Some(Reply::Snapshot { .. }));
+    let denied = Some(Reply::Rejected(Reject::Denied));
+
+    assert!(seen(&read(network, "a")));
+    assert!(network.add(&world, &agent("b")).is_ok());
+    assert!(seen(&read(network, "a")) && seen(&read(network, "b")));
+
+    // The session is idle, and nothing but reads arrives.
+    assert!(network.allow(&agent("a"), false).is_ok());
+    for _ in 0..3 {
+        assert_eq!(read(network, "a"), denied);
+    }
+    assert!(seen(&read(network, "b")), "the other agent went too");
+    assert!(network.allow(&agent("a"), true).is_ok());
+    assert!(seen(&read(network, "a")));
+    assert_eq!(network.links(), 1, "a grant cost a link");
 }
