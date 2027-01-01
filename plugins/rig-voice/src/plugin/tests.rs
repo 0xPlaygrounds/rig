@@ -3,6 +3,7 @@ mod line;
 mod ordering;
 mod pipeline;
 mod settings;
+mod trial;
 
 use super::*;
 use rig_basics::coding_tools::AttachPlugin;

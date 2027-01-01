@@ -415,3 +415,5 @@ fn answer(rows: &[Row], id: &str, works: bool) -> Found {
 
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "trial")]
+pub mod trial;

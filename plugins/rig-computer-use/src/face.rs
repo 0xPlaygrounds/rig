@@ -662,3 +662,5 @@ fn let_through(face: Res<Face>, shown: Res<Shown>) {
 
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "trial")]
+pub mod trial;

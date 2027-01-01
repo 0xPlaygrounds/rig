@@ -1,0 +1,185 @@
+# Temporary: the random schedules of the companion. Not for the product.
+name: Nodes reverify
+on:
+  push:
+    branches: [nodes/reverify-47-measure, nodes/reverify-47-joined-check, nodes/reverify-47-check, nodes/reverify-47-doors, nodes/reverify-47-plants, nodes/reverify-47-pairing, nodes/reverify-47-run]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-reverify-${{ github.ref_name }}-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  first:
+    name: It builds, the first schedules, and the planted faults
+    if: github.ref == 'refs/heads/nodes/reverify-47-check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1
+          cp Cargo.lock plugins/rig-voice/Cargo.lock
+          play() {
+            cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture whoever_is_picked 2>&1 | grep -vE "^ +(Compiling|Downloaded|Downloading) |^ +[0-9]+: |^ +at " | cut -c1-6000
+            return "${PIPESTATUS[0]}"
+          }
+          export TRIAL_FROM=1 TRIAL_COUNT=1000 TRIAL_THREADS=8 TRIAL_SHRINK=60
+          echo "== UNPLANTED"
+          result=0
+          play || result=1
+          export TRIAL_COUNT=300 TRIAL_SHRINK=15
+          for plant in P1 P2 P3 P4 P5 P6; do
+            python3 .github/nodes-plants.py "$plant" || exit 1
+            echo "== PLANT $plant"
+            play || true
+            git checkout -q -- crates plugins/rig-node plugins/rig-computer-use plugins/rig-voice/src
+          done
+          exit "$result"
+  joined:
+    name: The product before, and after, with the command
+    if: github.ref == 'refs/heads/nodes/reverify-47-joined-check'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1
+          cp Cargo.lock plugins/rig-voice/Cargo.lock
+          play() {
+            cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture whoever_is_picked 2>&1 | grep -vE "^ +(Compiling|Downloaded|Downloading) |^ +[0-9]+: |^ +at " | cut -c1-6000
+            return "${PIPESTATUS[0]}"
+          }
+          export TRIAL_FROM=1 TRIAL_COUNT=1000 TRIAL_THREADS=8 TRIAL_SHRINK=60 TRIAL_KEEPS=1
+          echo "== NOW"
+          result=0
+          play || result=1
+          export TRIAL_SHRINK=15
+          for plant in P10 P14 P5; do
+            python3 .github/nodes-plants.py "$plant" || exit 1
+            echo "== PLANT $plant"
+            play || true
+            git checkout -q -- crates plugins/rig-node plugins/rig-computer-use plugins/rig-voice/src
+          done
+          exit "$result"
+  doors:
+    name: The doors build, and 60 s each
+    if: github.ref == 'refs/heads/nodes/reverify-47-doors'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - shell: bash
+        run: |
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0 FUZZ_SECS=60
+          door() {
+            case "$1" in
+              1) FUZZ_SEED=1000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_frames ;;
+              2) FUZZ_SEED=2000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_pairing ;;
+              3) FUZZ_SEED=3000000 cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_files ;;
+              4) FUZZ_SEED=4000000 cargo test --locked -p rig-node --lib -- --ignored --nocapture --exact host::tests::fuzz::fuzz_the_socket ;;
+            esac 2>&1 | grep -vE "^ +(Compiling|Downloaded|Downloading)" | cut -c1-3000
+            return "${PIPESTATUS[0]}"
+          }
+          result=0
+          for at in 1 2 3; do
+            echo "== UNPLANTED door $at"; door "$at" || { echo "== UNPLANTED door $at FAILED"; result=1; }
+          done
+          # It repeats an unknown request, which was found by reading.
+          echo "== UNPLANTED door 4"; door 4 || echo "== UNPLANTED door 4 FAILED, see why"
+          for pair in Q1:1 Q5:1 Q2:2 Q4:2 Q3:3 Q6:4; do
+            plant=${pair%:*} at=${pair#*:}
+            python3 .github/nodes-plants.py "$plant" || exit 1
+            echo "== PLANT $plant at door $at"
+            if door "$at"; then echo "== PLANT $plant MISSED"; result=1; else echo "== PLANT $plant: the run failed, see why"; fi
+            git checkout -q -- crates plugins
+          done
+          exit "$result"
+  half_an_hour:
+    name: Door ${{ matrix.door }} for 30 minutes
+    if: github.ref == 'refs/heads/nodes/reverify-47-run' || github.ref == 'refs/heads/nodes/reverify-47-measure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {door: frames, package: rig-nodes --features pairing, test: "network::pairing::tests::fuzz::fuzz_the_frames", seed: 1000001}
+          - {door: pairing, package: rig-nodes --features pairing, test: "network::pairing::tests::fuzz::fuzz_the_pairing", seed: 2000001}
+          - {door: files, package: rig-nodes --features pairing, test: "network::pairing::tests::fuzz::fuzz_the_files", seed: 3000001}
+          - {door: socket, package: rig-node, test: "host::tests::fuzz::fuzz_the_socket", seed: 4000001}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - shell: bash
+        run: |
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0 FUZZ_SECS=1800 FUZZ_SEED=${{ matrix.seed }}
+          cargo test --locked -p ${{ matrix.package }} --lib -- --ignored --nocapture --exact ${{ matrix.test }} 2>&1 | cut -c1-3000
+  pairing:
+    name: Pairing again, for 30 minutes
+    if: github.ref == 'refs/heads/nodes/reverify-47-pairing'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - shell: bash
+        run: |
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0 FUZZ_SEED=2000001
+          run() {
+            cargo test --locked -p rig-nodes --features pairing --lib -- --ignored --nocapture --exact network::pairing::tests::fuzz::fuzz_the_pairing 2>&1 | grep -v "Another attempt was refused" | cut -c1-3000
+            return "${PIPESTATUS[0]}"
+          }
+          # What it has to notice is tried again, as how it judges changed.
+          for plant in Q2 Q4; do
+            python3 .github/nodes-plants.py "$plant" || exit 1
+            echo "== PLANT $plant"
+            FUZZ_SECS=60 run && { echo "== PLANT $plant MISSED"; exit 1; }
+            git checkout -q -- crates plugins
+          done
+          echo "== UNPLANTED"
+          FUZZ_SECS=1800 run
+  measured:
+    name: Schedules ${{ matrix.from }} and 4999 more
+    if: github.ref == 'refs/heads/nodes/reverify-47-measure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        from: [1, 5001]
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: "true"
+      - shell: bash
+        run: |
+          sudo apt-get install -y --no-install-recommends libwayland-dev libxkbcommon-dev || exit 1
+          export RUSTFLAGS= CARGO_PROFILE_DEV_OPT_LEVEL=1 RUST_BACKTRACE=0
+          cp Cargo.lock plugins/rig-voice/Cargo.lock
+          export TRIAL_FROM=${{ matrix.from }} TRIAL_COUNT=5000 TRIAL_THREADS=8 TRIAL_SHRINK=60 TRIAL_KEEPS=1
+          cargo test --manifest-path plugins/rig-voice/Cargo.toml --target-dir target/voice --lib -- --ignored --nocapture whoever_is_picked 2>&1 | cut -c1-6000

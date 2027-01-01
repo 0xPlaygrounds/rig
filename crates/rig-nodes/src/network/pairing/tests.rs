@@ -1,3 +1,5 @@
+mod fuzz;
+
 use super::store::SELF;
 use super::*;
 use crate::{Cursor, Op, Reject, Request};
