@@ -650,8 +650,10 @@ fn report_after_restore(
         let waiting = ledgers.get(agent).is_ok_and(|(.., a)| !a.0.is_empty());
         if owing.contains(&agent) && !waiting {
             // What it said last answers no request it has not read.
+            // Rig's own tell it of its calls and ask nothing.
             let unread = |(message, of): (&Incoming, &ForAgent)| {
-                of.0 == agent && message.author.request.is_some()
+                let author = &message.author;
+                of.0 == agent && author.request.is_some() && author.kind != AuthorKind::Rig
             };
             let (text, stopped) = finished(conversation, messages.iter().any(unread));
             let end = (Recovered, ended(text, stopped));

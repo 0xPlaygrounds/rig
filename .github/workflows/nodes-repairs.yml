@@ -44,13 +44,14 @@ jobs:
             RUSTFLAGS=$lint cargo clippy --no-deps --all-targets "${where[@]}" || result=1
           done
           exit "$result"
-      - name: The huge places, before they are refused
+      - name: A lost call hides no answer, without the exception for it
         if: ${{ !cancelled() }}
         shell: bash
         run: |
           set +e
           export RUSTFLAGS=
-          git checkout -q d4a31c62c03cc42a4c675f8381976a782f89d551 -- crates/rig-nodes/src/reader.rs
-          cargo nextest run --color never --locked --no-fail-fast --retries 0 -p rig-nodes --lib -E 'test(no_row_can_have)' > out.txt 2>&1
+          sed -i 's/ && author.kind != AuthorKind::Rig$//' plugins/rig-basics/src/subagents/lifecycle.rs
+          git diff --exit-code plugins/rig-basics/src/subagents/lifecycle.rs && exit 1
+          cargo nextest run --color never --locked --retries 0 -p rig-basics --lib -E 'test(a_report_the_parents_log_failed_to_keep)' > out.txt 2>&1
           cat out.txt
-          grep -q '3 tests run: 0 passed, 3 failed' out.txt
+          grep -q '1 test run: 0 passed, 1 failed' out.txt
