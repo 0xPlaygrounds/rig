@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 mod network;
 mod page;
 mod reader;
+#[cfg(all(unix, feature = "pairing"))]
+pub use network::pairing::{PAIRING_DEFAULT, PairCheck, PairedNode};
 #[cfg(feature = "network")]
 pub use network::{Grant, Grants, Link, Node, Pending};
 

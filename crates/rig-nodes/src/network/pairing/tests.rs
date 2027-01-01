@@ -1,0 +1,345 @@
+use super::*;
+use crate::{Cursor, Op, Reject, Request};
+use iroh::{
+    RelayMap, RelayMode, address_lookup::memory::MemoryLookup, test_utils::run_relay_server,
+};
+use iroh_relay::tls::CaTlsConfig;
+use std::{
+    fs,
+    net::Ipv4Addr,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+};
+use tokio::task::JoinHandle;
+
+fn accepted() -> Reply {
+    let run = "run".into();
+    Reply::Accepted {
+        through: Cursor { run, at: 1 },
+    }
+}
+
+fn loopback(lookup: &MemoryLookup) -> Result<Builder> {
+    Ok(Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .bind_addr((Ipv4Addr::LOCALHOST, 0))?
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(lookup.clone()))
+}
+
+fn relay(lookup: &MemoryLookup, map: RelayMap) -> Builder {
+    Endpoint::builder(presets::Minimal)
+        .clear_ip_transports()
+        .relay_mode(RelayMode::Custom(map))
+        .ca_tls_config(CaTlsConfig::insecure_skip_verify())
+        .address_lookup(lookup.clone())
+}
+
+fn serve(node: &PairedNode, lookup: &MemoryLookup) -> JoinHandle<()> {
+    lookup.add_endpoint_info(node.node.address());
+    let node = node.clone();
+    tokio::spawn(async move {
+        node.serve(|request| async move {
+            match request.accept() {
+                Ok(_) => accepted(),
+                Err(reason) => Reply::Rejected(reason),
+            }
+        })
+        .await;
+    })
+}
+
+async fn linked(node: &PairedNode, name: &str) -> Result<Link> {
+    Ok(timeout(DEADLINE * 3, async {
+        loop {
+            if let Some(link) = node.link(name) {
+                return link;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await?)
+}
+
+fn read(node: &PairedNode) -> Request {
+    Request {
+        target: Target {
+            node: node.id(),
+            session: "s".into(),
+            agent: "a".into(),
+        },
+        op: Op::Read { after: None },
+    }
+}
+
+async fn confirm(
+    a: &PairedNode,
+    b: &PairedNode,
+    code: &str,
+    check: oneshot::Receiver<PairCheck>,
+    yes: bool,
+) -> Result<()> {
+    let (shown, label) = oneshot::channel();
+    let joining = b.pair(code, async move |text| {
+        shown.send(text).ok().context("no display")
+    });
+    let inviting = async {
+        let check = timeout(DEADLINE, check).await??;
+        ensure!(check.name == b.name());
+        ensure!(check.words.split_whitespace().count() == 2);
+        ensure!(label.await? == format!("{}: {}", check.name, check.words));
+        ensure!(a.status()? == a.name() && b.status()? == b.name());
+        ensure!(a.pairing.lock().store.peers.is_empty());
+        ensure!(check.confirm(yes).await.is_ok() == yes);
+        Ok::<_, anyhow::Error>(())
+    };
+    let (joined, checked) = tokio::join!(joining, inviting);
+    checked?;
+    if yes {
+        ensure!(joined? == a.name());
+    } else {
+        ensure!(joined.is_err());
+        ensure!(a.status()? == a.name() && b.status()? == b.name());
+    }
+    Ok(())
+}
+
+async fn ignore(_: String) -> Result<()> {
+    Ok(())
+}
+
+#[tokio::test]
+async fn both_restart_and_reconnect_on_a_new_private_relay_then_unpair() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let studio = temp.path().join("a");
+    let laptop = temp.path().join("b");
+    let ids = {
+        let lookup = MemoryLookup::new();
+        let a = PairedNode::bind(&studio, Some("studio"), loopback(&lookup)?).await?;
+        let b = PairedNode::bind(&laptop, Some("laptop"), loopback(&lookup)?).await?;
+        let server = serve(&a, &lookup);
+        let client = serve(&b, &lookup);
+        let (code, check) = a.invite()?;
+        ensure!(code.len() == 64);
+        confirm(&a, &b, &code, check, true).await?;
+        a.publish(read(&a).target)?;
+        let link = linked(&b, "studio").await?;
+        ensure!(link.request(read(&a)).await? == accepted());
+        ensure!(link.0.paths().iter().any(|p| p.is_ip()));
+        linked(&a, "laptop").await?;
+        let ids = (a.id(), b.id());
+        tokio::join!(a.close(), b.close());
+        server.await?;
+        client.await?;
+        ids
+    };
+    tokio::task::yield_now().await;
+    let lookup = MemoryLookup::new();
+    let (map, _, _relay) = run_relay_server().await?;
+    let a = PairedNode::bind(&studio, None, relay(&lookup, map.clone())).await?;
+    let b = PairedNode::bind(&laptop, None, relay(&lookup, map)).await?;
+    ensure!((a.id(), b.id()) == ids);
+    a.online().await?;
+    b.online().await?;
+    let server = serve(&a, &lookup);
+    let client = serve(&b, &lookup);
+    let ab = linked(&a, "laptop").await?;
+    let ba = linked(&b, "studio").await?;
+    ensure!(ba.0.paths().iter().any(|p| p.is_relay()));
+    ensure!(ba.request(read(&a)).await? == Reply::Rejected(Reject::Denied));
+    a.publish(read(&a).target)?;
+    ensure!(ba.request(read(&a)).await? == accepted());
+    let (stale, _check) = a.invite()?;
+    let epoch = a.pairing.lock().epoch;
+    a.unpair("laptop")?;
+    ensure!(
+        a.pairing
+            .enroll("laptop".into(), b.node.endpoint.id(), epoch, true)
+            .is_err()
+    );
+    ensure!(b.pair(&stale, ignore).await.is_err());
+    timeout(DEADLINE, ab.0.closed()).await?;
+    timeout(DEADLINE, ba.0.closed()).await?;
+    ensure!(a.status()? == a.name());
+    ensure!(ba.request(read(&a)).await.is_err());
+    ensure!(
+        timeout(DEADLINE, b.dial(a.node.endpoint.id()))
+            .await?
+            .is_err()
+    );
+    tokio::join!(a.close(), b.close());
+    server.await?;
+    client.await?;
+    drop((a, b));
+    tokio::task::yield_now().await;
+    let (store, _) = Store::open(&studio, None)?;
+    ensure!(store.peers.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn invitations_are_single_use_expiring_and_names_cannot_be_rebound() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let lookup = MemoryLookup::new();
+    let a = PairedNode::bind(&temp.path().join("a"), Some("host"), loopback(&lookup)?).await?;
+    let b = PairedNode::bind(&temp.path().join("b"), Some("peer"), loopback(&lookup)?).await?;
+    let c = PairedNode::bind(&temp.path().join("c"), Some("peer"), loopback(&lookup)?).await?;
+    let server = serve(&a, &lookup);
+    let (expired, _check) = a.invite()?;
+    if let Some(invite) = &mut a.pairing.lock().invite {
+        // Simulate sleep with an unchanged monotonic clock.
+        invite.expires.wall = SystemTime::now() - LIFETIME;
+    }
+    ensure!(b.pair(&expired, ignore).await.is_err());
+    let (declined, check) = a.invite()?;
+    confirm(&a, &b, &declined, check, false).await?;
+    ensure!(!temp.path().join("a/key").exists() && !temp.path().join("b/key").exists());
+    let (code, check) = a.invite()?;
+    let mut wrong = BASE64.decode(code.as_bytes())?;
+    if let Some(last) = wrong.last_mut() {
+        *last ^= 1;
+    }
+    ensure!(b.pair(&BASE64.encode(wrong), ignore).await.is_err());
+    ensure!(a.status()? == a.name() && b.status()? == b.name());
+    confirm(&a, &b, &code, check, true).await?;
+    ensure!(
+        b.pair(&code, ignore)
+            .await
+            .is_err_and(|err| err.to_string() == USED)
+    );
+    ensure!(
+        a.pairing
+            .lock()
+            .used
+            .last()
+            .is_some_and(|used| used.name == "peer")
+    );
+    let (new, _check) = a.invite()?;
+    ensure!(c.pair(&new, ignore).await.is_err());
+    ensure!(c.status()? == c.name());
+    ensure!(a.pairing.pinned(b.node.endpoint.id()));
+    ensure!(!a.pairing.pinned(c.node.endpoint.id()));
+    a.close().await;
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn interrupted_pairing_stays_incomplete_across_restart() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("host");
+    let lookup = MemoryLookup::new();
+    let a = PairedNode::bind(&dir, Some("host"), loopback(&lookup)?).await?;
+    let b = PairedNode::bind(&temp.path().join("b"), Some("peer"), loopback(&lookup)?).await?;
+    let server = serve(&a, &lookup);
+    a.publish(read(&a).target)?;
+    let (code, check) = a.invite()?;
+    let raw = BASE64.decode(code.as_bytes())?;
+    let conn = b.node.endpoint.connect(a.node.endpoint.id(), PAIR).await?;
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.write_all(raw.get(32..).context("missing secret")?)
+        .await?;
+    send.write_all(b"peer").await?;
+    send.finish()?;
+    ensure!(recv.read_to_end(48).await? == b"host");
+    let (mut ready, mut ack) = conn.open_bi().await?;
+    ready.write_all(b"ready").await?;
+    ready.finish()?;
+    let check = check.await?;
+    let interrupt = async {
+        ensure!(ack.read_to_end(8).await? == b"saved");
+        conn.close(1u32.into(), b"interrupt");
+        Ok::<_, anyhow::Error>(())
+    };
+    let (confirmed, interrupted) = tokio::join!(check.confirm(true), interrupt);
+    interrupted?;
+    ensure!(confirmed.is_err());
+    ensure!(a.status()?.contains("peer: incomplete"));
+    ensure!(a.pairing.grants.pending(b.id(), read(&a)).is_none());
+    ensure!(b.dial(a.node.endpoint.id()).await.is_err());
+    a.close().await;
+    server.await?;
+    drop(a);
+    tokio::task::yield_now().await;
+    let reopened = PairedNode::bind(&dir, None, loopback(&lookup)?).await?;
+    reopened.publish(read(&reopened).target)?;
+    ensure!(reopened.status()?.contains("peer: incomplete"));
+    ensure!(!reopened.pairing.pinned(b.node.endpoint.id()));
+    ensure!(
+        reopened
+            .pairing
+            .grants
+            .pending(b.id(), read(&reopened))
+            .is_none()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn uncertain_save_closes_links_and_revokes_until_reopen() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let lookup = MemoryLookup::new();
+    let dir = temp.path().join("host");
+    let a = PairedNode::bind(&dir, Some("host"), loopback(&lookup)?).await?;
+    let b = PairedNode::bind(&temp.path().join("b"), Some("peer"), loopback(&lookup)?).await?;
+    let server = serve(&a, &lookup);
+    let client = serve(&b, &lookup);
+    a.publish(read(&a).target)?;
+    let (code, check) = a.invite()?;
+    confirm(&a, &b, &code, check, true).await?;
+    let ab = linked(&a, "peer").await?;
+    let ba = linked(&b, "host").await?;
+    ensure!(a.status()?.contains("added "));
+    let queued = a
+        .pairing
+        .grants
+        .pending(b.id(), read(&a))
+        .context("missing grant")?;
+    a.pairing.lock().store.fail_after_save = true;
+    ensure!(a.unpair("peer").is_err_and(|err| err.to_string() == STOP));
+    ensure!(queued.accept() == Err(Reject::Denied));
+    ensure!(a.status().is_err() && a.invite().is_err() && a.publish(read(&a).target).is_err());
+    timeout(DEADLINE, ab.0.closed()).await?;
+    timeout(DEADLINE, ba.0.closed()).await?;
+    ensure!(b.dial(a.node.endpoint.id()).await.is_err());
+    tokio::join!(a.close(), b.close());
+    server.await?;
+    client.await?;
+    drop((a, b));
+    tokio::task::yield_now().await;
+    let reopened = PairedNode::bind(&dir, None, loopback(&lookup)?).await?;
+    ensure!(reopened.status()? == "host");
+    Ok(())
+}
+
+#[test]
+fn reject_copied_corrupt_missing_or_exposed_keys() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    let (mut store, first) = Store::open(&a, Some("host"))?;
+    ensure!(!a.join("key").exists());
+    let (mut other, second) = Store::open(&b, Some("peer"))?;
+    store.enroll("peer".into(), second.public(), true)?;
+    other.enroll("host".into(), first.public(), true)?;
+    drop(other);
+    ensure!(Store::open(&a, None).is_err());
+    drop(store);
+
+    let status = PairedNode::status_stopped(&a)?;
+    ensure!(status.contains("peer: disconnected, added ") && status.ends_with(" UTC"));
+    let key = a.join("key");
+    ensure!(fs::metadata(&a)?.mode() & 0o777 == 0o700);
+    ensure!(fs::metadata(&key)?.mode() & 0o777 == 0o600);
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o644))?;
+    ensure!(Store::open(&a, None).is_err());
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+    fs::copy(b.join("key"), &key)?;
+    ensure!(Store::open(&a, Some("host")).is_err());
+    fs::write(&key, b"corrupt")?;
+    ensure!(Store::open(&a, None).is_err());
+    fs::remove_file(&key)?;
+    ensure!(Store::open(&a, Some("host")).is_err());
+    std::os::unix::fs::symlink(b.join("key"), &key)?;
+    ensure!(Store::open(&a, None).is_err());
+    Ok(())
+}

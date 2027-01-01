@@ -14,6 +14,11 @@ workspace = true
 [features]
 # The links. Without it the crate is the protocol alone.
 network = ["dep:anyhow", "dep:iroh", "dep:tokio"]
+# An identity that stays, and the machines it was paired with. On Unix only.
+pairing = [
+    "network", "dep:base64", "dep:bip39", "dep:getrandom", "dep:rustix", "dep:subtle",
+    "dep:tempfile", "dep:time", "dep:uuid", "dep:zeroize", "tokio/macros",
+]
 
 [dependencies]
 anyhow = { workspace = true, optional = true }
@@ -21,6 +26,17 @@ iroh = { version = "=1.7.0", default-features = false, features = ["tls-ring"], 
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
+
+[target.'cfg(unix)'.dependencies]
+base64 = { workspace = true, optional = true }
+bip39 = { version = "2", default-features = false, optional = true }
+getrandom = { version = "0.4", features = ["std"], optional = true }
+rustix = { workspace = true, features = ["fs", "process"], optional = true }
+subtle = { version = "2", optional = true }
+tempfile = { version = "3", optional = true }
+time = { version = "0.3", optional = true }
+uuid = { workspace = true, features = ["v4"], optional = true }
+zeroize = { version = "1", optional = true }
 
 [dev-dependencies]
 iroh = { version = "=1.7.0", default-features = false, features = ["test-utils", "tls-ring"] }
