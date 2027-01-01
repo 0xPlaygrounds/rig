@@ -367,6 +367,7 @@ pub struct Link(Connection);
 impl Link {
     /// Use one bidirectional stream per call. A transport error is not evidence
     /// that the owner rejected the operation. Re-read or retry the identical ID.
+    /// A paired read closes the link after four seconds without incoming traffic.
     pub async fn request(&self, request: Request) -> Result<Reply> {
         ensure!(
             request.target.node == self.0.remote_id().to_string(),
@@ -374,14 +375,31 @@ impl Link {
         );
         let bytes = serde_json::to_vec(&request)?;
         ensure!(bytes.len() <= MAX_REQUEST, "request exceeds frame budget");
-        timeout(DEADLINE, async {
+        let exchange = async {
             let (mut send, mut recv) = self.0.open_bi().await?;
             send.write_all(&bytes).await?;
             send.finish()?;
             let response = recv.read_to_end(MAX_REPLY).await?;
             Ok(serde_json::from_slice(&response)?)
-        })
-        .await?
+        };
+        #[cfg(all(unix, feature = "pairing"))]
+        if request.op.reads() && self.0.alpn() == pairing::PAIRED {
+            // An acknowledgement without a reply still distinguishes a slow peer
+            // from a silent path. Give a slow exchange its full deadline.
+            let received = || self.0.stats().udp_rx.datagrams;
+            let before = received();
+            let end = Instant::now() + DEADLINE;
+            tokio::pin!(exchange);
+            match timeout(Duration::from_secs(4), &mut exchange).await {
+                Ok(reply) => return reply,
+                Err(error) if received() == before => {
+                    self.close();
+                    return Err(error.into());
+                }
+                Err(_) => return timeout_at(end, exchange).await?,
+            }
+        }
+        timeout(DEADLINE, exchange).await?
     }
 
     /// Disconnect all streams on this link without issuing a turn cancellation.

@@ -510,7 +510,7 @@ impl PairedNode {
         out
     }
 
-    async fn dial(&self, id: EndpointId) -> Result<()> {
+    async fn dial(&self, id: EndpointId) -> Result<Connection> {
         let conn = self.node.endpoint.connect(id, PAIRED).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(b"open").await?;
@@ -518,19 +518,14 @@ impl PairedNode {
         ensure!(recv.read_to_end(8).await? == b"ready", "not admitted");
         let mut book = self.pairing.lock();
         ensure!(book.store.active().any(|peer| peer == id), "unpaired");
-        book.outgoing.insert(id, conn);
-        Ok(())
+        book.outgoing.insert(id, conn.clone());
+        Ok(conn)
     }
 
     async fn reconnect(&self) {
         let mut attempts = JoinSet::new();
         let mut dialing = HashSet::new();
         loop {
-            while let Some(result) = attempts.try_join_next() {
-                if let Ok(id) = result {
-                    dialing.remove(&id);
-                }
-            }
             let missing = {
                 let mut book = self.pairing.lock();
                 book.outgoing.retain(|_, c| c.close_reason().is_none());
@@ -543,14 +538,21 @@ impl PairedNode {
                 if dialing.insert(id) {
                     let this = self.clone();
                     attempts.spawn(async move {
-                        let _ = timeout(DEADLINE, this.dial(id)).await;
+                        // Redial a lost link at once, but pace failed attempts.
+                        if let Ok(Ok(conn)) = timeout(DEADLINE, this.dial(id)).await {
+                            conn.closed().await;
+                        } else {
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                        }
                         id
                     });
                 }
             }
             tokio::select! {
                 () = self.pairing.changed.notified() => {},
-                () = tokio::time::sleep(Duration::from_secs(3)) => {},
+                Some(Ok(id)) = attempts.join_next(), if !attempts.is_empty() => {
+                    dialing.remove(&id);
+                }
             }
         }
     }

@@ -110,6 +110,45 @@ async fn ignore(_: String) -> Result<()> {
 }
 
 #[tokio::test]
+async fn a_read_detects_the_loss_of_the_only_relay() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let lookup = MemoryLookup::new();
+    let (map, _, relay_server) = run_relay_server().await?;
+    let a = PairedNode::bind(
+        &temp.path().join("a"),
+        Some("a"),
+        relay(&lookup, map.clone()),
+    )
+    .await?;
+    let b = PairedNode::bind(&temp.path().join("b"), Some("b"), relay(&lookup, map)).await?;
+    a.online().await?;
+    b.online().await?;
+    let server = serve(&a, &lookup);
+    let client = serve(&b, &lookup);
+    let (code, check) = a.invite()?;
+    confirm(&a, &b, &code, check, true).await?;
+    let ab = linked(&a, "b").await?;
+    let ba = linked(&b, "a").await?;
+    b.publish(read(&b).target)?;
+    ensure!(ab.request(read(&b)).await? == accepted());
+    relay_server.shutdown().await?;
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    ensure!(ab.0.close_reason().is_none() && ba.0.close_reason().is_none());
+    ensure!(
+        timeout(Duration::from_secs(5), ab.request(read(&b)))
+            .await?
+            .is_err()
+    );
+    ensure!(ab.0.close_reason().is_some() && ba.0.close_reason().is_none());
+    ensure!(a.status()?.contains("b: disconnected,"));
+    ensure!(b.status()?.contains("a: connected,"));
+    tokio::join!(a.close(), b.close());
+    server.await?;
+    client.await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn both_restart_and_reconnect_on_a_new_private_relay_then_unpair() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let studio = temp.path().join("a");
