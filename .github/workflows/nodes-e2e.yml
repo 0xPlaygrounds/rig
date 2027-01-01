@@ -1,0 +1,153 @@
+name: Held Rig terminals
+on:
+  push:
+    branches: [nodes/e2e]
+permissions:
+  contents: read
+jobs:
+  terminals:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          alsa: 'true'
+      - name: Watched relay loss on the uninstrumented transport
+        id: loss
+        continue-on-error: true
+        run: |
+          RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0' cargo test --locked -p rig-nodes --features pairing --lib -- a_read_detects_the_loss_of_the_only_relay a_lost_read_shows_reconnection_until_the_machine_answers
+      - name: Build the launcher, private relay and dependency seed
+        run: |
+          export LAB=$(mktemp -d /tmp/rig.XXXXXXXX)
+          echo "LAB=$LAB" >> "$GITHUB_ENV"
+          bash scripts/nodes-e2e/build.sh
+          command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+      - name: Paired idle cost and loss in an isolated network namespace
+        id: traffic
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          export RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0'
+          cargo test --locked -p rig-nodes --lib --features pairing --no-run --message-format=json > "$LAB/artifacts"
+          test_bin=$(jq -r 'select(.reason == "compiler-artifact" and .executable != null and .profile.test) | .executable' "$LAB/artifacts")
+          test -x "$test_bin"
+          python3 scripts/nodes-e2e/traffic.py "$test_bin"
+      - name: Relay traffic at one and five paired machines
+        id: idle
+        continue-on-error: true
+        timeout-minutes: 9
+        run: |
+          bash scripts/nodes-e2e/run.sh idle
+      - name: Normal Firefox with a virtual display
+        run: |
+          firefox --version
+          geckodriver --version
+          command -v xvfb-run
+          python3 -m venv "$LAB/browser"
+          "$LAB/browser/bin/pip" install selenium==4.33.0
+          echo "$LAB/browser/bin" >> "$GITHUB_PATH"
+      - name: Paired terminal lifecycle, outage, wake and reload
+        id: candidate
+        continue-on-error: true
+        timeout-minutes: 12
+        run: bash scripts/nodes-e2e/run.sh candidate
+      - name: Build the public model and tool driver
+        run: |
+          RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0' cargo build --locked -p rig-nodes-conformance --bins
+          mkdir "$LAB/port"
+          cp target/debug/nodes-port "$LAB/port/"
+      - name: Close every window while the shell waits
+        id: detach
+        continue-on-error: true
+        timeout-minutes: 7
+        run: bash scripts/nodes-e2e/run.sh detach
+      - name: Kill the agent after the effect and before the result
+        id: crash
+        continue-on-error: true
+        timeout-minutes: 7
+        run: bash scripts/nodes-e2e/run.sh crash
+      - name: Remote write through a lost link and queue revocation through unpair
+        id: remote
+        continue-on-error: true
+        timeout-minutes: 18
+        run: |
+          result=0
+          for case in blink removed repaired; do
+            echo "::group::$case"
+            timeout 340 bash scripts/nodes-e2e/run.sh "$case" || result=1
+            echo '::endgroup::'
+          done
+          exit "$result"
+      - name: One history in the terminal and the other machine's tab
+        id: history
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          result=0
+          for case in history joined reported compacted; do
+            echo "::group::$case"
+            timeout 300 bash scripts/nodes-e2e/run.sh "$case" || result=1
+            echo '::endgroup::'
+          done
+          exit "$result"
+      - name: Kill after accepting a message while tools connect
+        id: starting
+        timeout-minutes: 7
+        continue-on-error: true
+        run: bash scripts/nodes-e2e/run.sh starting
+      - name: Unpair with the other machine's chat on screen
+        id: unpair
+        timeout-minutes: 5
+        continue-on-error: true
+        run: bash scripts/nodes-e2e/run.sh unpair
+      - name: Speak to a remote agent through recorded silence
+        id: voice
+        timeout-minutes: 9
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pulseaudio pulseaudio-utils libasound2-plugins
+          bash scripts/nodes-e2e/run.sh voice
+      - name: Acceptance and blink without questions from the public list
+        id: acceptance
+        timeout-minutes: 16
+        continue-on-error: true
+        run: |
+          target/debug/story public "$LAB/public.json"
+          result=0
+          for number in 0 1; do
+            timeout 450 bash scripts/nodes-e2e/run.sh story "$LAB/public.json" "$number" || result=1
+          done
+          exit "$result"
+      - name: The same tab through reload, crash and update
+        timeout-minutes: 18
+        run: bash scripts/nodes-e2e/run.sh restart
+      - name: Keep each story's evidence, including failed judgments
+        if: always() && env.LAB != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: real-windows
+          path: |
+            ${{ env.LAB }}/*/evidence.json
+            ${{ env.LAB }}/removed/laptop.trace
+          retention-days: 7
+          if-no-files-found: error
+      - name: Require every case
+        if: always()
+        run: |
+          test '${{ steps.loss.outcome }}' = success
+          test '${{ steps.traffic.outcome }}' = success
+          test '${{ steps.idle.outcome }}' = success
+          test '${{ steps.candidate.outcome }}' = success
+          test '${{ steps.detach.outcome }}' = success
+          test '${{ steps.crash.outcome }}' = success
+          test '${{ steps.remote.outcome }}' = success
+          test '${{ steps.history.outcome }}' = success
+          test '${{ steps.starting.outcome }}' = success
+          test '${{ steps.unpair.outcome }}' = success
+          test '${{ steps.voice.outcome }}' = success
+          test '${{ steps.acceptance.outcome }}' = success

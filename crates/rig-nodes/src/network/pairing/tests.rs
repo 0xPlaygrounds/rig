@@ -484,3 +484,104 @@ fn a_damaged_identity_is_refused_and_a_half_made_one_is_made_again() -> Result<(
     ensure!(!half.exists() && Store::open(&dir, None).is_ok());
     Ok(())
 }
+
+// Keep handles to the original connections. A fast reconnection must not hide
+// a false disconnect from this measurement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "scripts/nodes-e2e/traffic.py controls the isolated network"]
+async fn paired_idle_cost_and_loss() -> Result<()> {
+    use std::io::Write;
+    use tokio::time::{Instant, sleep};
+
+    let temp = tempfile::tempdir()?;
+    let mut pairs = Vec::new();
+    let mut links = Vec::new();
+    for i in 0..8 {
+        let lookup = MemoryLookup::new();
+        let left = temp.path().join(format!("a{i}"));
+        let right = temp.path().join(format!("b{i}"));
+        let a = PairedNode::bind(&left, Some("a"), loopback(&lookup)?).await?;
+        let b = PairedNode::bind(&right, Some("b"), loopback(&lookup)?).await?;
+        let server = serve(&a, &lookup);
+        let client = serve(&b, &lookup);
+        let (code, check) = a.invite()?;
+        confirm(&a, &b, &code, check, true).await?;
+        a.publish(read(&a).target)?;
+        b.publish(read(&b).target)?;
+        links.push((linked(&a, "b").await?, read(&b)));
+        links.push((linked(&b, "a").await?, read(&a)));
+        pairs.push((a, b, server, client));
+    }
+    sleep(Duration::from_secs(5)).await;
+    let traffic = || {
+        let mut traffic = (0u64, 0u64);
+        for (link, _) in &links {
+            let stats = link.0.stats();
+            traffic.0 += stats.udp_tx.datagrams + stats.udp_rx.datagrams;
+            traffic.1 += stats.udp_tx.bytes + stats.udp_rx.bytes;
+        }
+        traffic
+    };
+    let before = traffic();
+    let start = Instant::now();
+    sleep(Duration::from_secs(90)).await;
+    let after = traffic();
+    let elapsed = start.elapsed().as_secs_f64();
+    let packets = after.0 - before.0;
+    let bytes = after.1 - before.1;
+    let hourly = 3600.0 / elapsed / links.len() as f64;
+    println!(
+        "idle links={} elapsed={elapsed:.3}s packets={packets} bytes={bytes} packets_per_hour_per_link={:.1} bytes_per_hour_per_link={:.1}",
+        links.len(),
+        packets as f64 * hourly,
+        bytes as f64 * hourly
+    );
+    ensure!(
+        links
+            .iter()
+            .all(|(link, _)| link.0.close_reason().is_none())
+    );
+    println!("apply netem");
+    std::io::stdout().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    ensure!(line.trim() == "ready", "netem was not installed");
+    let mut reads = JoinSet::new();
+    for (link, request) in links {
+        reads.spawn(async move {
+            sleep(Duration::from_secs(90)).await;
+            let idle_drop = link.0.close_reason().is_some();
+            let mut answered = 0;
+            for _ in 0..8 {
+                if link.0.close_reason().is_some() {
+                    break;
+                }
+                if link
+                    .request(request.clone())
+                    .await
+                    .is_ok_and(|r| r == accepted())
+                {
+                    answered += 1;
+                }
+            }
+            (idle_drop, link.0.close_reason().is_some(), answered)
+        });
+    }
+    let (mut idle, mut closed, mut answers) = (0, 0, 0);
+    while let Some(outcome) = reads.join_next().await {
+        let (lost, gone, count) = outcome?;
+        idle += usize::from(lost);
+        closed += usize::from(gone);
+        answers += count;
+    }
+    println!(
+        "netem idle_disconnects={idle}/16 total_disconnects={closed}/16 answered={answers}/128"
+    );
+    for (a, b, server, client) in pairs {
+        tokio::join!(a.close(), b.close());
+        server.await?;
+        client.await?;
+    }
+    ensure!(closed == 0, "an original link dropped");
+    Ok(())
+}
