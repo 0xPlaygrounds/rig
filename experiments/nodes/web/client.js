@@ -2,7 +2,12 @@
 // takes its place. A test that wants to know what a person sees asks here, and
 // the answer is read from the page, never from what the page was told.
 import { createHash } from 'node:crypto'
+import { sleep } from './seam/play.js'
 import { openShell } from './seam/shell.js'
+
+/** How long nobody did anything in a page that is replaced, and how long it is heard after. In ms. */
+const PAUSE = 400
+const LATE = 1000
 
 const digest = files => createHash('sha256').update(JSON.stringify(Object.entries(files).sort(([a], [b]) => a < b ? -1 : 1))).digest('hex')
 
@@ -14,10 +19,11 @@ const digest = files => createHash('sha256').update(JSON.stringify(Object.entrie
  *   evidence       [{ digest, why, shown }]: every version tried, oldest first
  *   step()         lets what the page asked for and what the nodes say pass once
  *   `every` ms, if given, it also asks the nodes by itself
+ *   `hurry` replaces a page at once, whatever the person does in it: for comparison
  *   screen()       { digest, readable, laid }: the version in use, what can be read now, and all there is to scroll to
  *   page()         the page in use, for input as a person gives it
  */
-export async function openClient({ grants, call, status, newId, open, files, rehearse, every }) {
+export async function openClient({ grants, call, status, newId, open, files, rehearse, every, hurry = false }) {
   let page = null
   let told = Promise.resolve()
   let problem = null
@@ -27,18 +33,59 @@ export async function openClient({ grants, call, status, newId, open, files, reh
   const shell = openShell({ grants, call, status, newId, tell: messages => { if (page) tell(page, messages) } })
   const hear = from => from.said.splice(0).map(action => shell.asked(action))
 
-  /** Opens `version` beside the page in use, and lets that one go only once the new one took everything. */
-  async function swap(version) {
-    const next = await open(version.files)
-    const old = page
-    try {
+  /** A page takes a draft only with another conversation, so that nothing told late undoes what was typed. */
+  const anew = () => [{ t: 'chat', target: null, draft: '', items: [], pending: [] }, ...shell.all()]
+
+  /**
+   * Puts `next` in front of `old` when the person pauses. Until then `old` has the keys. After that it stays under
+   * `next` for a while and is listened to: a key that was on its way to it is not lost.
+   */
+  async function handOver(old, next) {
+    let before
+    for (let inputs = -1; inputs !== old.inputs.length;) {
+      await old.idle(PAUSE)
+      inputs = old.inputs.length
       await told
-      if (old) hear(old) // what it asked for last, before the new one is told
-      await next.tell(shell.all())
+      hear(old)
+      before = shell.draft(shell.shown())
+      await next.tell(anew())
+      await next.drawn()
       next.fault()
-    } catch (error) { await next.close(); throw error }
-    // Once more, as the state may have moved while it was told.
+    }
     page = next
+    await next.front()
+    await sleep(LATE)
+    const key = shell.shown()
+    const late = old.said.findLast(({ t, target }) => t === 'draft' && target === key)?.text
+    hear({ said: old.said.splice(0).filter(({ t }) => t !== 'draft' && t !== 'place') })
+    if (late === undefined || late === before) return
+    await next.idle(PAUSE)
+    hear(next)
+    const typed = shell.draft(key)
+    await shell.asked({ t: 'draft', target: key, text: late + (typed.startsWith(before) ? typed.slice(before.length) : '') })
+    await next.tell(anew())
+  }
+
+  /** Opens `version` beside the page in use, and lets that one go only once the new one took everything. */
+  async function swap(version, gently = true) {
+    const old = page
+    const gentle = gently && old && open.beside && !hurry
+    const next = await (gentle ? open.beside : open)(version.files)
+    try {
+      if (gentle) await handOver(old, next)
+      else {
+        await told
+        if (old) hear(old) // what it asked for last, before the new one is told
+        await next.tell(shell.all())
+        next.fault()
+        // Once more, as the state may have moved while it was told.
+        page = next
+      }
+    } catch (error) {
+      if (page === next) { page = old; await old?.front?.() }
+      await next.close()
+      throw error
+    }
     problem = null
     tell(next, shell.all())
     version.entry.shown = true
@@ -73,7 +120,7 @@ export async function openClient({ grants, call, status, newId, open, files, reh
       if (good.length < 2) throw new Error('There is no version before this one')
       const bad = good.pop()
       told = Promise.resolve() // what the old page has not taken, it never will
-      try { await swap(good.at(-1)) } catch (error) { good.push(bad); throw error }
+      try { await swap(good.at(-1), false) } catch (error) { good.push(bad); throw error }
     }),
     async step() {
       await Promise.all(hear(page))

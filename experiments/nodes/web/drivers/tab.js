@@ -107,7 +107,10 @@ export function openTab(name) { // without a name the browser as it is installed
     return { server, browser, context }
   }
 
-  async function open(files, trial = false) {
+  const fronts = []
+
+  /** `trial` has made-up keys, and `beside` is not shown before front(). */
+  async function open(files, { trial = false, beside = false } = {}) {
     const its = await (tab ??= start())
     const { server, context, began } = its
     const id = ++count
@@ -120,11 +123,17 @@ export function openTab(name) { // without a name the browser as it is installed
     const [said, faults, taken] = [[], [], []]
     const asked = new Map()
     let [ready, marked, asks] = [false, 0, 0]
+    /** What reached it of a person, by the clock of the machine. */
+    const inputs = []
+    let composing = false
+    const waits = { drawn: [], shown: [] }
     heard.set(id, action => {
       if (action.t === 'ready') ready = true
       else if (action.t === 'took') taken.shift()?.()
       else if (action.t === 'error') faults.push(action.why)
       else if (action.t === 'mark') marked = action.n
+      else if (action.t === 'input') { inputs.push(action); composing = action.kind === 'compositionstart' || composing && action.kind !== 'compositionend' }
+      else if (Object.hasOwn(waits, action.t)) waits[action.t].splice(0).forEach(done => done(action.at))
       else if (action.t === 'probed') {
         const { resolve, reject } = asked.get(action.id) ?? {}
         asked.delete(action.id)
@@ -166,6 +175,7 @@ export function openTab(name) { // without a name the browser as it is installed
       await sleep(500)
       await strike([['Escape']])
     }
+    const back = (what, message) => within(ANSWER, new Promise(done => { waits[what].push(done); server.say(message) }), 'The page did not answer')
     const close = async () => { server.say({ t: 'close', id }); heard.delete(id); forget() }
     try {
       server.say({ t: 'open', id, src })
@@ -173,8 +183,15 @@ export function openTab(name) { // without a name the browser as it is installed
         fault()
         if (performance.now() > end) throw new Error(`It never called rig.listen (${START} ms)`)
       }
+      /** Puts it in front of all others, with the keys. Resolves to when the tab had done so. */
+      const front = () => {
+        const at = Date.now()
+        const shown = back('shown', { t: 'show', id })
+        for (const done of fronts.splice(0)) done(at)
+        return shown
+      }
       if (!trial) {
-        server.say({ t: 'show', id })
+        if (!beside) await front()
         await within(ANSWER, tell([]), 'The page did not answer')
         await its.opened?.()
         if (its.window) {
@@ -190,13 +207,26 @@ export function openTab(name) { // without a name the browser as it is installed
           }
         }
       }
-      return Object.assign(pageOf({ said, faults, evaluate, view: trial ? acted : used, close, context, marked: () => marked, tell }), { blank: its.blank, began })
+      const more = trial ? {} : {
+        front, inputs, id,
+        drawn: () => back('drawn', { t: 'draw', id }),
+        /** Resolves once nobody did anything in it for `ms`. */
+        async idle(ms) { while (composing || Date.now() - (inputs.at(-1)?.at ?? 0) < ms) await sleep(20) },
+      }
+      return Object.assign(pageOf({ said, faults, evaluate, view: trial ? acted : used, close, context, marked: () => marked, tell }), { blank: its.blank, began, ...more })
     } catch (error) { await close(); throw error }
   }
 
   const opens = files => open(files)
+  /** Loaded and ready under the one in use, until front(). */
+  opens.beside = files => open(files, { beside: true })
+  /** Resolves with the time when the next one is sent to the front. */
+  opens.nextFront = () => new Promise(done => fronts.push(done))
+  /** What reached the tab itself, and so nobody. */
+  opens.strays = []
+  heard.set(0, action => opens.strays.push(action))
   /** On trial, side by side in the tab where another is in use. */
-  opens.together = run => run(files => open(files, true))
+  opens.together = run => run(files => open(files, { trial: true }))
   /** Ends the tab and its server, so that the next one begins anew. */
   opens.end = async () => {
     const ended = await tab?.catch(() => null)

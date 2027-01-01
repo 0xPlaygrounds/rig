@@ -10,10 +10,13 @@
     event.stopImmediatePropagation()
     port = event.ports[0]
     port.onmessage = ({ data }) => {
+      if (data.t === 'draw') return requestAnimationFrame(() => requestAnimationFrame(() => post({ t: 'drawn' })))
       try { window.__take(data); post({ t: 'took' }) } catch (error) { post({ t: 'error', why: String(error?.stack ?? error).slice(0, 2000) }) }
     }
     for (const message of early.splice(0)) port.postMessage(message)
   })
+  // That a person does something here, and nothing of what: a page is not replaced under their hands.
+  for (const kind of ['mousedown', 'keydown', 'compositionstart', 'compositionend']) addEventListener(kind, ({ isTrusted }) => { if (isTrusted) post({ t: 'input', kind, at: Date.now() }) }, true)
   // A copy, as a door of JSON would make.
   const send = message => post(JSON.parse(JSON.stringify(message)))
   const report = why => send({ t: 'error', why: String(why).slice(0, 2000) })

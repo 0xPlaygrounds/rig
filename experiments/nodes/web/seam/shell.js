@@ -297,6 +297,8 @@ export function openShell({ grants, call, status, tell, newId, random = Math.ran
     /** Everything a new page is told. */
     all: () => [world(), chat()],
     greet() { tell([world(), chat()]) },
+    shown: () => shown,
+    draft: key => views.get(key)?.draft ?? '',
     follow(key) { companion = key; tell([world()]) },
     async resume() {
       await Promise.all([...views.values()].map(async view => {
