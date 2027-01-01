@@ -7,10 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/v0.47.2...v0.48.0) - 2026-12-31
+## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/v0.47.2...v0.48.0) - 2027-01-01
 
 ### Added
 
+- *(rig-harness-protocol)* [**breaking**] subagents, the agent bar and watch are on by default ([#3992](https://github.com/0xPlaygrounds/rig/pull/3992)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
 - *(rig-cli, rig-basics)* update to main or to the newest candidate ([#3953](https://github.com/0xPlaygrounds/rig/pull/3953)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
 - [**breaking**] 33, an orchestrator you type to, talk to, or call through a fox on your desktop ([#3903](https://github.com/0xPlaygrounds/rig/pull/3903)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
 - *(tui)* present the shared Rig screen in a native Bevy window ([#3872](https://github.com/0xPlaygrounds/rig/pull/3872)) (by [gold-silver-copper](https://github.com/gold-silver-copper))

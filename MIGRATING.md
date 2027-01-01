@@ -1750,6 +1750,10 @@ let model = Model::new(wire, http).with_idle_timeout(None);
 - `[plugins] off = ["rig-mcp-client"]` now turns off `rig acp` too, since ACP
   is an area of that crate. `off = ["rig-linear"]` also covers the new devlog
   plugin.
+- Subagents, the agent bar and `watch` run by default, and remote hosts and the
+  traffic log no longer do. `[remote.hosts]` then only gets a notice, and a
+  `HOST:PATH` is a path on this machine. See [the default
+  plugins](#default-plugins-that-changed-in-048).
 - A session saved with a watch armed resumes without it. No notice says so.
 - Esc ends the agent's waits. In 0.47 they went on after a stop.
 - A leftover `[helpers]` or `[steel]` table only gets a notice.
@@ -4263,9 +4267,9 @@ paths follow the new modules, such as `rig_plugins::watch=debug`.
   `Rebuild::Update(Channel::Installed)` is the old `Rebuild::Update`.
 - `external_session::PlanStatus` serializes as snake case. `InProgress` is
   `"in_progress"`, not `"inProgress"`.
-- New plugins, all off by default: `fast::FastPlugin`,
-  `multiplexer::MultiplexerPlugin` and `orchestrator::OrchestratorPlugin`.
-  The last two need the feature `tui`.
+- New plugins: `multiplexer::MultiplexerPlugin`, on by default in the agent,
+  and `fast::FastPlugin` and `orchestrator::OrchestratorPlugin`, off. The
+  multiplexer and the orchestrator need the feature `tui`.
 
 #### Compaction (rig-basics) in 0.48
 
@@ -4434,18 +4438,18 @@ next start then builds everything again.
 
 #### Plugins that moved or went away
 
-Small plugins now share a crate, so their type paths changed. Whether each is
-on by default did not. Rename them in `enable` and in `disable`:
+Small plugins now share a crate, so their type paths changed. For two of them
+[the default changed](#default-plugins-that-changed-in-048) too. Rename them in `enable` and in `disable`:
 
-| 0.47 name | 0.48 name | Default |
+| 0.47 name | 0.48 name | Default in 0.48 |
 | --- | --- | --- |
 | `rig_acp::AcpPlugin` | `rig_mcp_client::acp::AcpPlugin` | off |
 | `rig_fold::FoldPlugin` | `rig_plugins::fold::FoldPlugin` | off |
 | `rig_inspect::InspectPlugin` | `rig_plugins::inspect::InspectPlugin` | off |
 | `rig_linear::LinearPlugin` | `rig_linear::linear::LinearPlugin` | off |
 | `rig_mcp_client::McpPlugin` | `rig_mcp_client::mcp::McpPlugin` | off |
-| `rig_traffic::TrafficPlugin` | `rig_plugins::traffic::TrafficPlugin` | on |
-| `rig_watch::WatchPlugin` | `rig_plugins::watch::WatchPlugin` | off |
+| `rig_traffic::TrafficPlugin` | `rig_plugins::traffic::TrafficPlugin` | off; on in 0.47 |
+| `rig_watch::WatchPlugin` | `rig_plugins::watch::WatchPlugin` | on; off in 0.47 |
 | `rig_basics::helpers::HelpersPlugin` | removed; use `rig_basics::subagents::SubagentsPlugin` | |
 | `rig_steel::SteelPlugin` | removed, no replacement | |
 
@@ -4488,7 +4492,7 @@ error: /home/you/.rig/settings.toml [plugins]: `rig_watch::WatchPlugin` in `enab
 `rig plugin enable` and `rig plugin disable` of a new name are refused too until
 no old name is left. `rig plugin disable <old name>` works, and takes the name
 out of every list. For a plugin that was in `disable`, that alone turns it back
-on where it is on by default, as `TrafficPlugin` is. Renaming keeps your choice.
+on where it is on by default, as `WatchPlugin` is. Renaming keeps your choice.
 
 Until the file is fixed, `rig --safe` starts rig's default plugins and ignores
 `[plugins]`. An agent of 0.47 that is still open keeps running.
@@ -4516,7 +4520,9 @@ line, with the new branch:
 
 No key of a 0.47 table was renamed or removed, except with the two plugins
 that are gone. A table keeps its name when its plugin moved: `[mcp]`, `[fold]`,
-`[traffic]`, `[linear]` and `[bridge]` are read as before.
+`[traffic]`, `[linear]` and `[bridge]` are read as before, while their plugin is
+on. `[traffic]` and `[remote.hosts]` belong to plugins that are [no longer on by
+default](#default-plugins-that-changed-in-048).
 
 | Table | In 0.48 |
 | --- | --- |
@@ -4614,8 +4620,46 @@ To go back to 0.47:
 ### 10. Commands, keys and behaviour of the coding agent
 
 Nothing here is a Rust API. It is what someone who types into `rig` sees
-change. The plugins that are on by default are the same as in 0.47, so
-everything called a plugin below is off until you turn it on.
+change. Everything called a plugin below is off until you turn it on, but for
+the three new defaults.
+
+#### Default plugins that changed in 0.48
+
+These hold unless `settings.toml` names the plugin in `enable` or `disable`.
+
+| Plugin | 0.47 | 0.48 |
+| --- | --- | --- |
+| `rig_basics::subagents::SubagentsPlugin` | off | on |
+| `rig_plugins::watch::WatchPlugin` | off | on |
+| `rig_basics::multiplexer::MultiplexerPlugin` | new | on |
+| `rig_basics::coding_tools::remote::RemoteHostsPlugin` | on | off |
+| `rig_plugins::traffic::TrafficPlugin` | on | off |
+
+If you use `[remote.hosts]`, or `--traffic-log` or `[traffic]`, turn their
+plugins on. Without its plugin `--traffic-log` is refused as an unknown option:
+
+```console
+rig plugin enable rig_basics::coding_tools::remote::RemoteHostsPlugin
+rig plugin enable rig_plugins::traffic::TrafficPlugin
+```
+
+The model now has the tools `task`, `message`, `wait` and `watch`. The agent bar
+takes the last row, F6 to F9 and Ctrl+B, which moved the caret back a character:
+use the left arrow. tmux has the same prefix, so press it twice there, or set
+another one:
+
+```toml
+[multiplexer]
+prefix = "ctrl+a"
+```
+
+To have the agent of 0.47 back:
+
+```console
+rig plugin disable rig_basics::subagents::SubagentsPlugin
+rig plugin disable rig_plugins::watch::WatchPlugin
+rig plugin disable rig_basics::multiplexer::MultiplexerPlugin
+```
 
 #### Commands that changed
 
@@ -4748,8 +4792,8 @@ shares the session, its spend counts as an agent's own, and there is no
 ```console
 # before
 rig plugin enable rig_basics::helpers::HelpersPlugin
-# after
-rig plugin enable rig_basics::subagents::SubagentsPlugin
+# after: on by default. This takes the old name out
+rig plugin disable rig_basics::helpers::HelpersPlugin
 ```
 
 #### Permissions
@@ -4798,7 +4842,6 @@ None of these runs until you turn it on.
 | Plugin | What you get |
 | --- | --- |
 | `rig_tui::WindowPlugin` (Linux, macOS) | the same view in a window. A bare `rig` on a graphical desktop then opens the window; `rig --terminal` stays in the terminal, `rig --window` needs no terminal |
-| `rig_basics::multiplexer::MultiplexerPlugin` | several agents side by side: a bar with their numbers, Ctrl+B for the list of commands, `/agent` |
 | `rig_basics::orchestrator::OrchestratorPlugin` | agent 33, which sees and directs the others. A new session opens on it. `[orchestrator] model` sets its model. Adds the agent bar |
 | `rig_computer_use::VirtualDesktopPlugin` (Linux) | the `virtual_desktop` tool: a desktop per agent, and `/virtual-desktop` to show or hide it |
 | `rig_computer_use::ComputerPlugin` (Linux, macOS) | the `computer` tool: your own screen, mouse and keyboard, for one agent at a time, until you touch them |
