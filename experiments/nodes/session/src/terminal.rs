@@ -198,6 +198,11 @@ impl Transcript {
                     }
                 }
                 "cancelling" => {}
+                "repaired" => {
+                    let text = "The last record was cut off when the session ended, and was \
+                                dropped. Nothing had acted on it.";
+                    view.entries.push(Line::Notice(text.to_owned()));
+                }
                 _ => return Err(invalid()),
             }
         }

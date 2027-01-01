@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rig_nodes_transport::{Event, Op, Reject, Reply, Target};
 use serde::{Deserialize, Serialize};
@@ -88,9 +88,32 @@ pub(super) struct Journal {
     /// The agents whose turn this opening found cut short, each with the
     /// tools of the calls that may have run.
     pub(super) interrupted: Vec<(String, Vec<String>)>,
+    /// Whether this opening dropped an unfinished last record.
+    pub(super) dropped: bool,
+}
+
+/// Where the unfinished records dropped from the journal at `path` are kept,
+/// one to a line.
+pub(super) fn torn(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".torn");
+    name.into()
+}
+
+/// Makes the names in the directory of `path` outlive a power cut.
+fn sync_names(path: &Path) -> io::Result<()> {
+    if cfg!(unix) {
+        let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty());
+        File::open(parent.unwrap_or(Path::new(".")))?.sync_all()?;
+    }
+    Ok(())
 }
 
 impl Journal {
+    /// Opens it, or begins it. A last record without its newline is moved to
+    /// [`torn`]: each record is synced whole before anything acts on it, so
+    /// nothing acted on that one. Any other damage is refused, with nothing
+    /// changed.
     pub(super) fn open(path: &Path, node: String, session: String) -> io::Result<Self> {
         let file = File::options()
             .read(true)
@@ -105,15 +128,14 @@ impl Journal {
             agents: HashMap::new(),
             poisoned: false,
             interrupted: Vec::new(),
+            dropped: false,
         };
+        let mut whole = 0;
         let mut reader = BufReader::new(&this.file);
         let mut line = Vec::new();
         while reader.read_until(b'\n', &mut line)? != 0 {
             if !line.ends_with(b"\n") {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "incomplete receipt",
-                ));
+                break;
             }
             let record: Record = serde_json::from_slice(&line)?;
             if record.target.node != this.node || record.target.session != this.session {
@@ -130,8 +152,21 @@ impl Journal {
                 ));
             }
             history.insert(record);
+            whole += line.len() as u64;
             line.clear();
         }
+        if !line.is_empty() {
+            let kept = torn(path);
+            let mut side = File::options().append(true).create(true).open(&kept)?;
+            line.push(b'\n');
+            side.write_all(&line)?;
+            side.sync_all()?;
+            sync_names(&kept)?;
+            this.file.set_len(whole)?;
+            this.dropped = true;
+        }
+        this.file.sync_all()?;
+        sync_names(path)?;
         let interrupted: Vec<_> = this
             .agents
             .iter()

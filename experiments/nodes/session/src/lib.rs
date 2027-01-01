@@ -79,6 +79,26 @@ pub fn lost() -> ToolResult {
     )
 }
 
+/// Has the model read that the effect of a call is uncertain when it is, also
+/// when the kernel or the tool only says that the call was cut off.
+fn say_uncertain(
+    answered: On<Add<Outcome>>,
+    mut calls: Query<(&mut Outcome, Has<Started>), (With<ToolRequest>, With<Run>)>,
+) {
+    let Ok((mut outcome, started)) = calls.get_mut(answered.entity) else {
+        return;
+    };
+    let result = outcome.tool_result();
+    let text = result.output().render();
+    if CallEnd::of(started, &result) != CallEnd::Uncertain || text.contains(UNCERTAIN) {
+        return;
+    }
+    if let Some(answer) = outcome.review() {
+        let text = format!("{text} The effect is uncertain; check before running it again.");
+        *answer = result.with_output(ToolOutput::text(text)).into();
+    }
+}
+
 /// The id the journal names a call by. Provider ids can repeat.
 #[derive(Component, Clone)]
 struct Run(String);
@@ -298,13 +318,16 @@ pub struct Session {
 
 impl Session {
     /// Attach to a started app, using a private journal path in its session directory.
-    /// An exclusive lock prevents two owners. A damaged journal fails closed.
+    /// An exclusive lock prevents two owners. A journal cut off in its last
+    /// record is repaired, and each conversation says so. Any other damage
+    /// fails closed.
     pub fn open(mut app: App, path: &Path, node: String, session: String) -> io::Result<Self> {
         let mut log = Journal::open(path, node, session)?;
         app.init_resource::<Finished>()
             .add_observer(delivered)
             .add_observer(undelivered)
             .add_observer(finished)
+            .add_observer(say_uncertain)
             .add_observer(tool_finished)
             .add_systems(
                 AgentPass,
@@ -320,6 +343,12 @@ impl Session {
                 break;
             }
             app.update();
+        }
+        if log.dropped {
+            let mut agents = app.world_mut().query_filtered::<&AgentId, With<Agent>>();
+            for id in agents.iter(app.world()) {
+                log.append(&id.0, None, "repaired", String::new())?;
+            }
         }
         for (id, tools) in std::mem::take(&mut log.interrupted) {
             tell_interrupted(app.world_mut(), &id, &tools);

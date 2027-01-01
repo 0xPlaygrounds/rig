@@ -507,15 +507,6 @@ fn restart_replays_the_original_prompt_receipt_not_the_head() -> io::Result<()> 
             "lost command identity or advanced the read cursor",
         ));
     }
-    drop(journal);
-    use std::io::Write;
-    std::fs::OpenOptions::new()
-        .append(true)
-        .open(&path)?
-        .write_all(b"{\"target\":")?;
-    if open().is_ok() {
-        return Err(io::Error::other("torn receipt admitted"));
-    }
     Ok(())
 }
 
@@ -589,4 +580,5 @@ fn approval_preserves_large_numbers_and_rejects_ambiguous_arguments() {
 }
 
 mod dispatch;
+mod repair;
 mod unasked;
