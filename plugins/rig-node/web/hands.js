@@ -4,6 +4,7 @@
 // It asks the test around it for what only Rig can do: a line with a word on
 // stdout, and a line of JSON on stdin once it is done.
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { pathToFileURL } from 'node:url'
 import { firefox } from './drivers/firefox.js'
@@ -32,7 +33,7 @@ let edits = 0
 /** Puts a version into the folder in one step, so that none is tried half written. Each is another one. */
 async function put(files) {
   const given = { ...files, 'style.css': `${files['style.css']}\n/* ${++edits} */\n` }
-  const dir = `${folder}/../new-page`
+  const dir = join(dirname(folder), 'new-page')
   await rm(dir, { recursive: true, force: true })
   await mkdir(dir)
   for (const [name, text] of Object.entries(given)) if (text !== shipped[name]) await writeFile(`${dir}/${name}`, text)
@@ -41,7 +42,7 @@ async function put(files) {
 }
 const color = text => files => ({ ...files, 'style.css': `${files['style.css']}\nbody { background: ${text}; }\n` })
 const more = text => files => ({ ...files, 'app.js': `${files['app.js']}\n${text}\n` })
-const said = () => readFile(`${folder}/../page-verdict.txt`, 'utf8').catch(() => '')
+const said = () => readFile(join(dirname(folder), 'page-verdict.txt'), 'utf8').catch(() => '')
 /** Puts `files` there, and resolves to what Rig says once it was tried. */
 async function tried(files) {
   const before = (await said()).split('\n')[0]

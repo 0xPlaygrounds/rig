@@ -1131,6 +1131,9 @@ fn a_fork_has_what_was_compacted_before_it() {
     let all = conversation.messages().to_vec();
     assert!(apply_summary(&mut conversation, &all, "in short").is_some());
     running.app.update();
+    // A fork keeps a summary once something was said after it.
+    running.take(submit("2", "go on"));
+    running.says("and more");
     let wanted = running.rows();
     running.app.world_mut().spawn(ForkAgent::new(source, None));
     let began = Instant::now();

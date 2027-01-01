@@ -278,57 +278,6 @@ fn the_tab_is_found_again_and_drafts_with_it() {
     assert_eq!(inner.page.drafts(), drafts);
 }
 
-/// All of it, in the browser of the person.
-#[test]
-#[ignore = "needs Node.js and the Firefox of Playwright"]
-#[allow(
-    clippy::disallowed_methods,
-    reason = "a test starts a program that no session owns"
-)]
-fn a_tab_in_firefox_speaks_with_the_agents_and_takes_only_good_pages() {
-    let mut seat = seat();
-    let page = seat.dir.path().join("node/page");
-    assert!(fs::create_dir(&page).is_ok());
-    let (_, file) = seat.code();
-    let child = Command::new("node")
-        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/web/check.js"))
-        .args([&file, &page])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn();
-    let mut child = need(child.ok(), "no Node.js");
-    let output = BufReader::new(need(child.stdout.take(), "no output"));
-    let (send, lines) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in output.lines().map_while(Result::ok) {
-            let _ = send.send(line);
-        }
-    });
-    let began = Instant::now();
-    let status = loop {
-        seat.running.app.update();
-        while let Ok(line) = lines.try_recv() {
-            println!("{line}");
-            if line == "more" {
-                let file = json!(seat.code().1).to_string();
-                let input = child.stdin.as_mut();
-                assert!(input.is_some_and(|input| writeln!(input, "{file}").is_ok()));
-            }
-        }
-        if let Ok(Some(status)) = child.try_wait() {
-            break status;
-        }
-        if began.elapsed() > Duration::from_secs(180) {
-            let _ = child.kill();
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    };
-    for line in lines.try_iter() {
-        println!("{line}");
-    }
-    assert!(status.success());
-}
-
 /// What the person changed to is what every tab opens, whatever is in the
 /// folder by then, and the one before it is kept.
 #[test]
@@ -432,7 +381,7 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     let (model, runs) = (calling("work"), Runs::default());
     let mut running = Running::start(&store, &model, &runs);
     let runtime = running.runtime.handle().clone();
-    let again = runtime.block_on(PairedNode::open(&home, "another name"));
+    let again = runtime.block_on(PairedNode::open(&home, "another-name"));
     let again = need(again.ok(), "it does not start again");
     assert_eq!((again.id(), again.name()), (id, "test".to_owned()));
     let client = running.called(&again.id());

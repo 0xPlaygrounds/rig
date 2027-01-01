@@ -18,7 +18,7 @@ that is in use can send messages to every agent as the person.
 
 ```sh
 node run.js                       # the client without a browser
-npm install --no-package-lock     # for check.js, which a test of the plugin runs
+node hands.js                     # the tab in Firefox, for a test of the plugin that runs it
 ```
 
 Three rules keep the page apart from what is behind it:
