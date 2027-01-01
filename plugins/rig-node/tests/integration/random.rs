@@ -6,7 +6,7 @@
 //! that are known.
 
 use super::trial;
-use rig_nodes_conformance::histories::{self, History, history, shrink, signature};
+use rig_nodes_conformance::histories::{self, before, history, shrink, signature};
 use rig_nodes_conformance::{Evidence, Judgement, Pace, Scenario, Status, World, judge, play};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -60,7 +60,7 @@ fn wrong(played: &Result<(Judgement, Evidence), String>) -> BTreeSet<String> {
 }
 
 /// The same failure again three times, and the shortest history that has it.
-fn sorted(made: &History, seed: u64, first: &BTreeSet<String>) -> (usize, Option<Scenario>) {
+fn sorted(made: &Scenario, seed: u64, first: &BTreeSet<String>) -> (usize, Option<Scenario>) {
     // The worst of it is what has to stay.
     let new = || first.iter().filter(|line| !is_known(line));
     let hard = new()
@@ -70,14 +70,26 @@ fn sorted(made: &History, seed: u64, first: &BTreeSet<String>) -> (usize, Option
         return (0, None);
     };
     let same = |story: &Scenario| wrong(&once(story, seed)).contains(worst);
-    let again = (0..3).filter(|_| same(&made.story)).count();
-    let shortest = (again == 3).then(|| shrink(&made.story, same, TRIES));
+    let again = (0..3).filter(|_| same(made)).count();
+    let shortest = (again == 3).then(|| shrink(made, same, TRIES));
     (again, shortest)
+}
+
+/// What a seed makes, and how to tell which transitions were made.
+fn made(seed: u64) -> (Scenario, Box<dyn Fn(&Evidence) -> Value>) {
+    if number("RANDOM_BEFORE").is_some() {
+        let made = before::history(seed, true);
+        let story = made.story.clone();
+        return (story, Box::new(move |seen| json!(made.made(seen))));
+    }
+    let made = history(seed, true);
+    let story = made.story.clone();
+    (story, Box::new(move |seen| json!(made.made(seen))))
 }
 
 struct Runs {
     next: AtomicU64,
-    end: u64,
+    seeds: Vec<u64>,
     stop: bool,
     /// Whether they are so few that what happened in each is kept.
     small: bool,
@@ -95,15 +107,16 @@ impl Runs {
 
     fn work(&self) {
         while !self.over.load(Ordering::SeqCst) {
-            let seed = self.next.fetch_add(1, Ordering::SeqCst);
-            if seed >= self.end {
+            let at = self.next.fetch_add(1, Ordering::SeqCst);
+            let at = usize::try_from(at).unwrap_or(usize::MAX);
+            let Some(seed) = self.seeds.get(at).copied() else {
                 return;
-            }
-            let (began, made) = (Instant::now(), history(seed, true));
-            let played = once(&made.story, seed);
+            };
+            let (began, (story, kinds)) = (Instant::now(), made(seed));
+            let played = once(&story, seed);
             let found = wrong(&played);
             let took = began.elapsed().as_millis();
-            let kinds = played.as_ref().ok().map(|(_, seen)| made.made(seen));
+            let kinds = played.as_ref().ok().map(|(_, seen)| kinds(seen));
             let status = played.as_ref().ok().map(|(judged, _)| judged.status);
             let mut line = json!({"seed": seed, "status": status, "ms": took,
                 "made": kinds, "wrong": found});
@@ -129,7 +142,7 @@ impl Runs {
                         line.insert("evidence".into(), json!(evidence));
                     }
                     if new {
-                        let (again, shortest) = sorted(&made, seed, &found);
+                        let (again, shortest) = sorted(&story, seed, &found);
                         line.insert("again".into(), json!(again));
                         line.insert("shortest".into(), json!(shortest));
                         line.insert("evidence".into(), json!(played.ok().map(|(_, it)| it)));
@@ -144,18 +157,24 @@ impl Runs {
 #[test]
 #[ignore = "needs seeds"]
 fn random_histories() {
-    let (Some(from), Some(count)) = (number("RANDOM_FROM"), number("RANDOM_COUNT")) else {
-        return assert!(number("RANDOM_FROM").is_some(), "no seeds are given");
-    };
+    let listed = std::env::var("RANDOM_SEEDS").unwrap_or_default();
+    let mut seeds: Vec<u64> = listed
+        .split(',')
+        .filter_map(|it| it.trim().parse().ok())
+        .collect();
+    if let (Some(from), Some(count)) = (number("RANDOM_FROM"), number("RANDOM_COUNT")) {
+        seeds.extend(from..from + count);
+    }
+    assert!(!seeds.is_empty(), "no seeds are given");
     let out = std::env::var("RANDOM_OUT").unwrap_or_else(|_| "random.jsonl".to_owned());
     let out = std::fs::File::create(out);
     assert!(out.is_ok(), "{out:?}");
     let Ok(out) = out else { return };
     let runs = Runs {
-        next: AtomicU64::new(from),
-        end: from + count,
+        next: AtomicU64::new(0),
         stop: number("RANDOM_STOP").is_some(),
-        small: count <= 120,
+        small: seeds.len() <= 250,
+        seeds,
         over: AtomicBool::new(false),
         out: Mutex::new(out),
         known: Mutex::new(BTreeSet::new()),
@@ -169,8 +188,8 @@ fn random_histories() {
     });
     let known = runs.known.lock().unwrap_or_else(PoisonError::into_inner);
     println!(
-        "seeds {from} to {} in {:?}: {} kinds of failure",
-        runs.end,
+        "{} histories in {:?}: {} kinds of failure",
+        runs.seeds.len(),
         began.elapsed(),
         known.len()
     );

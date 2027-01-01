@@ -16,6 +16,8 @@ use crate::scenario::{
 use crate::world::{Evidence, What};
 use crate::{Gate, Judgement};
 
+pub mod before;
+
 /// A kind of transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

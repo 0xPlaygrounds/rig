@@ -61,6 +61,8 @@ jobs:
         env:
           RANDOM_FROM: ${{ matrix.run.from }}
           RANDOM_COUNT: ${{ matrix.run.count }}
+          RANDOM_SEEDS: ${{ matrix.run.seeds }}
+          RANDOM_BEFORE: ${{ matrix.run.before }}
           RANDOM_KNOWN: ${{ matrix.run.known }}
           RANDOM_OUT: ${{ github.workspace }}/random.jsonl
         run: |
