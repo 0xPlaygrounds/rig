@@ -425,7 +425,7 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
         node,
         running,
         tab,
-        dir,
+        dir: _dir,
     } = seat;
     drop((running, tab, node));
 

@@ -40,6 +40,7 @@ fn the_tab_works_under_the_hands_of_a_person() {
     let mut web = Some(web);
     let mut seat = Seat {
         store,
+        node: node.clone(),
         running,
         tab,
         dir,
