@@ -19,6 +19,6 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           components: clippy
-      - run: cargo clippy --locked -p rig-nodes-conformance --lib --tests -- -D warnings
+      - run: cargo clippy --locked -p rig-nodes-conformance --all-targets -- -D warnings
       - if: ${{ !cancelled() }}
         run: RUSTFLAGS= cargo test --locked -p rig-nodes-conformance --lib crossing -- --nocapture
