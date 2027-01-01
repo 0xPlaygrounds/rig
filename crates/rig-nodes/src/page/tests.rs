@@ -907,3 +907,36 @@ fn a_message_is_as_long_as_its_link_sends_it() {
     assert_eq!(sends(&most), Some(MAX_REQUEST));
     assert_eq!(sends(&format!("{most}x")), None);
 }
+
+/// The try that got no answer may have arrived. Neither a removal nor a refusal after
+/// it says otherwise, also if Rig began anew in between.
+#[test]
+fn nothing_later_rules_out_that_the_first_try_arrived() {
+    for restarts in [false, true] {
+        for removed in [false, true] {
+            let mut page = page();
+            prompt(&mut page, "1", "hello");
+            let first = goes(&mut page);
+            if restarts {
+                page = Page::with(page.desk().clone());
+                page.at(NOW);
+                page.machines(machine("n"));
+            } else {
+                for asked in &first {
+                    page.take(asked, Err(Lost::Unknown));
+                }
+            }
+            if removed {
+                page.machines(machine("n2"));
+            } else {
+                let again = round(&mut page, &["a", "b"]);
+                assert_eq!(again, first);
+                for asked in &again {
+                    page.take(asked, Ok(Reply::Rejected(Reject::Denied)));
+                }
+            }
+            let state = letters(&page).pop().map(|(_, state, _)| state);
+            assert_eq!(state, Some(Sending::Unknown), "{restarts} {removed}");
+        }
+    }
+}

@@ -629,6 +629,21 @@ fn a_new_tab_gets_nothing_of_a_machine_that_was_taken_out_before() {
     assert!(!news.contains("read of the tablet"), "{news}");
 }
 
+/// A newer tab ends the news of the one before, with a word of why and nothing after
+/// it.
+#[test]
+fn a_takeover_ends_the_news_of_the_older_tab() {
+    let seat = seat();
+    let mut lines = listen(&seat);
+    let mut inner = seat.tab.lock();
+    inner.moved();
+    inner.say("next".to_owned());
+    drop(inner);
+    assert!(lines.try_recv().is_ok_and(|line| line.contains("moved")));
+    let after = lines.try_recv();
+    assert_eq!(after, Err(mpsc::error::TryRecvError::Disconnected));
+}
+
 /// What nobody can read holds up nothing that comes with it or after it.
 #[test]
 fn what_cannot_be_read_holds_up_nothing_else() {
