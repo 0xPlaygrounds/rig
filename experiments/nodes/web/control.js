@@ -117,6 +117,19 @@ const cases = {
     await it.shell.read(); await it.settle()
     await it.play([{ once: 'first' }, { once: 'second' }])
   }, 'if (!next) {', 'if (false) {', /first should be there once/],
+  'never says more than it knows of a tool': [async it => {
+    const approval = pending => JSON.stringify({ pending, title: `write ${pending}`, body: '', call: 'm1/0', tool: 'write', arguments: {} })
+    it.nodes.add(BURROW, 'prompt', 'hello')
+    for (const pending of ['one', 'two']) it.nodes.add(BURROW, 'approval', approval(pending))
+    it.nodes.add(BURROW, 'approved', 'two')
+    it.nodes.add(BURROW, 'later', 'new')
+    await it.shell.read(); await it.settle()
+    await it.play([{ shows: 'waits for approval' }, { shows: 'approval received' }, { shows: 'not understood: later' }])
+    it.nodes.add(BURROW, 'tool_result', JSON.stringify({ call: 'm1/0', tool: 'write', arguments: {}, status: 'uncertain', output: '' }))
+    it.nodes.add(BURROW, 'uncertain', '{"prompt":1}')
+    await it.shell.read(); await it.settle()
+    await it.play([{ shows: 'not known whether this happened' }, { shows: ', not known how it ended' }, { hides: 'waits for approval' }, { hides: ', working' }])
+  }, "'failed', 'uncertain']", "'failed']", /, not known how it ended cannot be read/],
   'says so when a stop is refused': [async it => {
     it.nodes.add(BURROW, 'prompt', 'hello')
     await it.shell.read(); await it.settle()
@@ -155,6 +168,9 @@ const cases = {
     await it.shell.resume(); await it.settle()
     await it.play([{ shows: 'unknown (the link was lost)' }, { hides: 'not sent' }])
     it.nodes.faults.unsent = false
+    it.nodes.faults.refuseNext = 'Denied'
+    await it.shell.resume(); await it.settle()
+    await it.play([{ shows: 'unknown (the link was lost)' }, { hides: 'not allowed' }])
     await it.shell.resume(); await it.settle()
     await it.play([{ once: 'second' }, { hides: 'the link was lost' }])
     deepStrictEqual(it.nodes.ledger, [sent(BURROW, 'second')])

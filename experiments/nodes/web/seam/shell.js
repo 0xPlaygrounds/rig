@@ -10,7 +10,7 @@
 const LONGEST = 64 * 1024
 const size = request => new TextEncoder().encode(JSON.stringify(request)).length
 const submission = ({ target: { node, session, agent } }, { id, text }) => ({ target: { node, session, agent }, op: { Submit: { id, text } } })
-const ENDS = ['answer', 'cancelled', 'failed']
+const ENDS = ['answer', 'cancelled', 'failed', 'uncertain']
 const SHAPES = { prompt: ['target', 'text'], draft: ['target', 'text'], show: ['target'], stop: ['target'] }
 const WHY = { Denied: 'not allowed', Conflict: 'already used for something else', Stale: 'out of date', Busy: 'the agent is busy', Missing: 'no longer there', Invalid: 'not understood', Uncertain: 'it may have happened', Unsent: 'not sent' }
 
@@ -20,12 +20,24 @@ const cursor = value => {
   return value
 }
 
-/** What an approval is for. Its `text` is JSON that a plugin had a part in. */
-const title = text => { try { return String(JSON.parse(text).title) } catch { return 'something' } }
+/** The object `text` holds, or an empty one: a plugin had a part in it. */
+const fields = text => { try { return Object(JSON.parse(text)) } catch { return {} } }
 
-const item = ({ kind, text }) => kind === 'prompt' ? { k: 'user', text }
-  : kind === 'answer' ? { k: 'text', text }
-  : { k: 'thought', text: kind === 'approval' ? `asked for approval: ${title(text)}` : kind === 'approved' ? 'approved' : `${kind}: ${text}` }
+/** How an event is shown. What is not known here is said to be so, and nothing follows from it. */
+const draw = {
+  prompt: text => ({ k: 'user', text }),
+  answer: text => ({ k: 'text', text }),
+  approval: text => ({ k: 'thought', text: `asked for approval: ${fields(text).title ?? 'it does not say what for'}` }),
+  approved: () => ({ k: 'thought', text: 'approval received' }), // which is no proof that anything ran
+  cancelled: () => ({ k: 'thought', text: 'stopped' }),
+  failed: text => ({ k: 'thought', text: `failed: ${text}` }),
+  uncertain: () => ({ k: 'thought', text: 'interrupted, and not known how it ended' }),
+  tool_result(text) {
+    const { tool, arguments: args, status, output } = fields(text)
+    return { k: 'tool', name: String(tool), args: JSON.stringify(args) ?? '', output: `${status === 'done' ? '' : 'not known whether this happened: '}${output ?? ''}`, failed: false }
+  },
+}
+const item = ({ kind, text }) => Object.hasOwn(draw, kind) ? draw[kind](text) : { k: 'thought', text: `not understood: ${kind} ${text}` }
 
 export function openShell({ grants, call, tell, newId }) {
   const views = new Map(grants.map((grant, i) => [`k${i + 1}`, { ...grant, at: 0, known: false, epoch: 0, events: [], draft: '', pending: [], why: null }]))
@@ -42,8 +54,10 @@ export function openShell({ grants, call, tell, newId }) {
   /** Only the agent shown is read, so of the others this says when it was so. */
   const status = (key, view) => {
     if (!view.known) return 'not read yet'
-    const asked = view.events.findLast(({ kind }) => ['approval', 'approved', 'prompt', ...ENDS].includes(kind))
-    const now = asked?.kind === 'approval' ? 'waits for approval' : turn(view) ? 'working' : 'idle'
+    const from = view.events.findLastIndex(({ kind }) => kind === 'prompt' || ENDS.includes(kind))
+    const rest = view.events.slice(from + 1)
+    const waits = rest.some(({ kind, text }) => kind === 'approval' && !rest.some(other => other.kind === 'approved' && other.text === fields(text).pending))
+    const now = view.events[from]?.kind === 'uncertain' ? 'not known how it ended' : waits ? 'waits for approval' : turn(view) ? 'working' : 'idle'
     return key === shown && view.why === null ? now : `${now} when last read`
   }
   const world = () => {
@@ -118,6 +132,8 @@ export function openShell({ grants, call, tell, newId }) {
     try {
       const [[kind, body]] = Object.entries(await call(view.target, submission(view, entry).op))
       if (kind === 'Accepted') entry.through = cursor(body.through)
+      // After a lost one, a refusal is of this try and says nothing of the first.
+      else if (entry.lost) Object.assign(entry, { state: 'unknown', why: 'the link was lost' })
       else Object.assign(entry, { state: body === 'Uncertain' ? 'unknown' : 'refused', why: WHY[body] ?? 'refused', lost: false })
     } catch (error) {
       // Of a repeated one, an earlier try may have arrived all the same.

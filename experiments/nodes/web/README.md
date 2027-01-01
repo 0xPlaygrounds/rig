@@ -118,6 +118,24 @@ protocol has `Approve` but no way to refuse one call, so refusing is
 `Unsupported`. "Stop turn" is another action, says what it ends, and is never
 offered as a refusal. Whether windows are told apart on a real desktop cannot be shown in CI.
 
+## With `rig/nodes/2`, planned
+
+The proposed protocol reads in pages and can leave a payload out. The trusted
+half then follows one rule: **it acts only on what it has whole and
+understands.** Nothing below is built.
+
+- An event of an unknown kind, or a payload that is absent, cut or not what its
+  digest says, is a row that says so. It offers no approval, is not spoken, and
+  changes no status.
+- While `through` is before `until`, the conversation is behind. It says so, and
+  offers no approval, as a later page may settle it.
+- A cursor is a generation and a decimal string. Within a generation it is
+  compared as a `BigInt`, and never across two.
+- A checkpoint replaces the view. Nothing in it is spoken or run. A prompt it
+  leaves out is in omitted history, not lost.
+- The page gets two things more: a mark where history is left out, and `older`
+  to ask for it. It never gets a reference to a payload.
+
 ## Engines, on paper
 
 Read on 31 December 2026. Sizes are downloads for Linux ARM64. Nothing here is
