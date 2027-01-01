@@ -14,6 +14,7 @@
 mod companion;
 mod host;
 mod list;
+mod owner;
 mod queue;
 mod rows;
 mod tab;
