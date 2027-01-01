@@ -347,7 +347,9 @@ fn firefox_takes_what_comes_through_its_doors() {
         }
         all.extend(wrong);
         // What is told comes in slices, each with programs of its own.
-        let next = said.iter().find_map(|line| line.strip_prefix("NEXT ")?.parse().ok());
+        let next = said
+            .iter()
+            .find_map(|line| line.strip_prefix("NEXT ")?.parse().ok());
         let is_over = began.elapsed() > Duration::from_secs(60 * minutes);
         match next.filter(|_| !is_over) {
             Some(next) => seed = next,

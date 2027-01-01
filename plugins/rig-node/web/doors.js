@@ -203,9 +203,9 @@ async function tells() {
     const kind = came.wrong.replace(/"[^"]*"|\d+/g, '').slice(0, 60)
     found.set(kind, (found.get(kind) ?? 0) + 1)
     if (found.get(kind) > 1) continue
-    let again = 0
-    for (let i = 0; i < 3; i++) if ((await oneCase(seed)).wrong) again++
-    console.log(`FOUND seed ${seed}: ${came.wrong}, again ${again} of 3\n    ${came.step}`)
+    console.log(`FOUND seed ${seed}: ${came.wrong}, the slowest step took ${came.slowest} ms\n    ${came.step}`)
+    // The next slice begins with the same one, in programs of its own.
+    if (seed !== Number(first)) break
   }
   console.log(`${silent} times the remote agent was silent`)
   console.log(`${seed - Number(first)} cases from seed ${first}, the slowest step took ${slowest} ms`)
