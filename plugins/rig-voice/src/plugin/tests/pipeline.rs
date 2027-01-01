@@ -270,12 +270,16 @@ fn a_reply_made_anew_is_not_said_twice_over() {
 fn a_late_failure_does_not_end_a_later_recording() {
     let mut talk = talk("pipeline-late", "how is it", json!({}), json!({}));
     let opened = std::sync::atomic::AtomicBool::new(false);
+    let (failed, first) = std::sync::mpsc::channel();
     let good = talk.app.world().resource::<Devices>().clone();
     let microphone = good.microphone.clone();
     let flaky = Devices {
         microphone: Arc::new(move || {
             match opened.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                false => Err("busy".to_owned()),
+                false => {
+                    failed.send(()).expect("first attempt");
+                    Err("busy".to_owned())
+                }
                 true => microphone(),
             }
         }),
@@ -288,9 +292,12 @@ fn a_late_failure_does_not_end_a_later_recording() {
         talk.app.update();
     }
     // The first cannot record, which is only heard of after the second began.
-    for _ in 0..3 {
-        talk.press();
-    }
+    talk.press();
+    first
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("first open");
+    talk.press();
+    talk.press();
     talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
     talk.press();
     talk.says(&["typed answer"]);
@@ -482,4 +489,39 @@ fn a_held_key_sends_when_it_is_up_and_a_tap_records_until_the_next() {
     assert!(after(TalkKey::Up(later(2_100))), "tapped");
     assert!(!after(TalkKey::Down(later(9_000))));
     assert!(!after(TalkKey::Up(later(9_900))), "this press ended it");
+}
+
+#[test]
+fn turning_voice_off_cancels_a_queued_recording() {
+    let mut talk = talk("pipeline-queued", "hello", json!({}), json!({}));
+    let (opened, attempts) = std::sync::mpsc::channel();
+    let (release, blocked) = std::sync::mpsc::channel::<()>();
+    let blocked = Mutex::new(blocked);
+    let devices = talk.app.world().resource::<Devices>().clone();
+    talk.app.insert_resource(Devices {
+        microphone: Arc::new(move || {
+            opened.send(()).expect("notify open");
+            let _ = blocked.lock().expect("open gate").recv();
+            Err("busy".into())
+        }),
+        ..devices
+    });
+    for open in [false, true] {
+        talk.app.world_mut().resource_mut::<VoiceWanted>().open = open;
+        talk.app.update();
+    }
+    talk.press();
+    attempts
+        .recv_timeout(std::time::Duration::from_secs(3))
+        .expect("first open");
+    talk.press();
+    talk.press();
+    talk.app.world_mut().resource_mut::<VoiceWanted>().open = false;
+    talk.app.update();
+    talk.app.world_mut().remove_resource::<Devices>();
+    drop(release);
+    assert!(matches!(
+        attempts.recv_timeout(std::time::Duration::from_secs(3)),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    ));
 }
