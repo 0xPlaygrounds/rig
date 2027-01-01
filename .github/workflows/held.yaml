@@ -21,11 +21,13 @@ jobs:
           nextest: 'true'
       - run: cargo build --locked -p rig -p rig-workspaces --no-default-features --features rig/cli --bins
       - run: cargo nextest run --locked -p rig-workspaces --no-default-features --no-fail-fast --retries 0
-      - run: cargo nextest run --locked -p rig-cli -p rig-harness-protocol --lib --no-fail-fast --retries 0
+      - if: ${{ !cancelled() }}
+        run: cargo nextest run --locked -p rig-cli -p rig-harness-protocol --lib --no-fail-fast --retries 0
       - name: Real held Rig
         if: ${{ !cancelled() }}
         run: |
-          command -v tmux || (sudo apt-get update && sudo apt-get install -y tmux)
+          sudo apt-get update
+          sudo apt-get install -y tmux sway wtype foot fonts-dejavu-core
           export LAB=$(mktemp -d /tmp/h.XXXXXXXX)
           mkdir "$LAB/bin" "$LAB/work" "$LAB/rig" "$LAB/cargo"
           cp target/debug/{rig,rig-hold} "$LAB/bin/"

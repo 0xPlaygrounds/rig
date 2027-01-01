@@ -13,6 +13,7 @@ import time
 
 home = Path(os.environ['RIG_HOME'])
 lab = home.parent
+views_script = Path(__file__).resolve().with_name('held_views.py')
 os.chdir(lab / 'work')
 (home / 'settings.toml').write_text('[model]\ndefault = "ollama/qwen3"\n')
 failures = []
@@ -153,7 +154,17 @@ def child(pid):
 def reload(pane, answer):
     launcher = child(holder())
     old = child(launcher)
-    enter(pane, '/reload')
+    os.kill(launcher, signal.SIGSTOP)
+    try:
+        enter(pane, '/reload')
+        until('agent exited for reload', lambda: 'State:\tZ' in Path(f'/proc/{old}/status').read_text(), 300)
+        lock = (home / 'bin/lock').open('r+')
+        fcntl.flock(lock, fcntl.LOCK_EX)
+    finally:
+        os.kill(launcher, signal.SIGCONT)
+    with lock:
+        time.sleep(.8)
+        check('reload invalidates ready before build', status() == 'starting', status())
     until('new agent', lambda: not Path(f'/proc/{old}').exists() and child(launcher), 300)
     until('ready on reload', lambda: status() == 'running', 120)
     expect(pane, answer)
@@ -290,6 +301,7 @@ node('start')
 modes(1)
 modes(2)
 stop()
+exec(views_script.read_text())
 (home / 'settings.toml').write_text('bad = [')
 check('failed start reported', node('start', ok=False).returncode != 0)
 print('Failures:', failures)

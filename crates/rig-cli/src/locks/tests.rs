@@ -154,3 +154,17 @@ fn the_sweep_holds_a_sessions_lock_and_never_makes_one() {
         ([false, true, true], true, false)
     );
 }
+
+#[test]
+fn a_reused_run_is_not_ready_while_the_build_is_selected() {
+    let home = TempHome::new("rig-sweep", "reused");
+    let old = home.run(std::process::id());
+    need_ok!(fs::create_dir_all(old.path()));
+    need_ok!(old.say_screen());
+    need_ok!(old.say_ready());
+    need_ok!(fs::write(old.log(), "retained"));
+    let run = need_ok!(hold_run(&home));
+    assert!(!run.dir().heard_ready());
+    assert!(!run.dir().took_screen());
+    assert!(run.dir().log().exists());
+}
