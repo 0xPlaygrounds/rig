@@ -42,6 +42,7 @@ pub mod activity;
 pub mod agent_title;
 pub mod ask;
 pub mod clock;
+pub mod companion;
 pub mod describe;
 pub mod host;
 mod load;
