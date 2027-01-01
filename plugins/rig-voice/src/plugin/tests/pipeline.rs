@@ -786,3 +786,31 @@ fn back_at_33_slow_words_are_finished_though_the_next_recording_failed() {
     assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
     talk.until(|world| !world.resource::<Pipeline>().is_open());
 }
+
+/// The fox held still is the key, and is let go of after the person picked another agent.
+#[test]
+fn a_held_key_keeps_its_agent_and_closes_the_microphone_as_it_goes_up() {
+    for next in [Some("b"), None] {
+        let mut talk = talk("pipeline-held", "how is it", json!({}), json!({}));
+        talk.app
+            .add_message::<TalkKey>()
+            .add_systems(Update, follow_key.after(crate::pipeline::turn));
+        talk.pick(Some("a"));
+        assert!(!talk.app.world().resource::<Pipeline>().records_now());
+        let down = Instant::now();
+        talk.app.world_mut().write_message(TalkKey::Down(down));
+        talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+        talk.pick(next);
+        assert_eq!(
+            talk.app.world().resource::<Pipeline>().doing,
+            Doing::Recording
+        );
+        let up = down + Duration::from_millis(500);
+        talk.app.world_mut().write_message(TalkKey::Up(up));
+        let words = talk.words(1);
+        assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
+        talk.until(|world| world.resource::<Pipeline>().doing == Doing::Nothing);
+        assert!(!talk.app.world().resource::<Pipeline>().records_now());
+        assert_eq!(talk.said(), "");
+    }
+}

@@ -862,6 +862,8 @@ impl Dispatch<ZwpTextInputV3, ()> for Listener {
         use zwp_text_input_v3::Event as On;
         match event {
             On::Enter { .. } => {
+                // The line before may have closed between what was written and its end.
+                listener.written.clear();
                 input.enable();
                 input.set_content_type(ContentHint::None, ContentPurpose::Normal);
                 input.commit();
