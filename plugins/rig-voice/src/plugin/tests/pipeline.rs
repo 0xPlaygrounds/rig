@@ -787,6 +787,33 @@ fn back_at_33_slow_words_are_finished_though_the_next_recording_failed() {
     talk.until(|world| !world.resource::<Pipeline>().is_open());
 }
 
+/// 33 has a live call, so going by it closes the voice, but not before they are there.
+#[test]
+fn slow_words_are_finished_though_the_person_only_passes_by_33() {
+    for next in ["a", "b"] {
+        let mut talk = talk("pipeline-pass", "", json!({}), json!({}));
+        let microphones = talk.microphones();
+        if let Ok(mut all) = microphones.lock() {
+            all.push_back(Ends::Heard(150));
+        }
+        if let Ok(mut script) = talk.services.script.lock() {
+            script.push_back((150, Some("slow words".to_owned())));
+        }
+        talk.pick(Some("a"));
+        talk.app
+            .world_mut()
+            .resource_mut::<VoiceSettings>()
+            .provider = None;
+        talk.press();
+        talk.press();
+        talk.pick(None);
+        talk.pick(Some(next));
+        let words = talk.words(1);
+        assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
+        talk.until(|world| !world.resource::<Pipeline>().is_open());
+    }
+}
+
 /// The fox held still is the key, and is let go of after the person picked another agent.
 #[test]
 fn a_held_key_keeps_its_agent_and_closes_the_microphone_as_it_goes_up() {
