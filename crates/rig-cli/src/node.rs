@@ -191,6 +191,10 @@ fn status(home: &Home, layout: &HoldLayout, name: &str) -> &'static str {
 fn show(layout: &HoldLayout, initial: Option<UnixStream>) -> Result<ExitCode, Box<dyn Error>> {
     eprintln!("Ctrl+\\ twice closes this view. The agents go on.");
     match initial.map_or_else(|| attach(layout, HELD), attach::initial) {
+        Ok(AttachOutcome::Moved) => {
+            eprintln!("moved to another window; your agents go on");
+            Ok(ExitCode::SUCCESS)
+        }
         Ok(AttachOutcome::Detached) => {
             eprintln!("The agents go on. `rig node attach` shows them again.");
             Ok(ExitCode::SUCCESS)
