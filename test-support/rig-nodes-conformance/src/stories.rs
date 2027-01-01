@@ -129,6 +129,7 @@ fn exchange(ops: &[&str], words: usize) -> Exchange {
     Exchange {
         calls: ops.iter().map(call).collect(),
         words,
+        pad: 0,
     }
 }
 
@@ -863,6 +864,11 @@ pub fn one_history() -> Vec<Scenario> {
         waited(),
         removed(),
         power_cut(),
+        stopped(),
+        waiting_at_two(),
+        removed_after_restart(),
+        restarted_unseen(),
+        long_chat(),
     ]
 }
 
@@ -971,7 +977,8 @@ pub fn compacted() -> Scenario {
 }
 
 /// What is typed in a window while a tool runs joins the turn, as it does in
-/// the terminal at the machine.
+/// the terminal at the machine: the model is asked at once and answers, while
+/// the call runs on. Its result wakes the model again later.
 pub fn joined() -> Scenario {
     with_grants(scenario(
         "joined",
@@ -986,11 +993,42 @@ pub fn joined() -> Scenario {
             arrived("ship"),
             write(WINDOW, "aside"),
             Step::Settle,
-            Step::Release { op: text("ship") },
             answered("aside"),
+            Step::Release { op: text("ship") },
+            shown("ship", CallStatus::Done),
         ]),
-        &[Gate::Exchanges, Gate::Once],
+        &[Gate::Exchanges, Gate::Once, Gate::Honest],
     ))
+}
+
+/// [`joined`] on one machine, for an implementation with no other.
+pub fn one_machine_joined() -> Scenario {
+    let agent = AgentRef::new(LAPTOP, "a");
+    let mut story = joined();
+    story.name = text("one machine, joined");
+    story.family = text("busy local agent / typed");
+    story.grants = vec![Grant {
+        agent: agent.clone(),
+        tool: text("deploy"),
+    }];
+    story.steps = vec![
+        node(LAPTOP, "deploy", false),
+        Step::Do(Action::AddAgent {
+            agent: agent.clone(),
+        }),
+        open(WINDOW, LAPTOP),
+        watch(WINDOW, agent),
+        arm("ship", Fault::HoldBefore),
+        write(WINDOW, "long"),
+        arrived("ship"),
+        write(WINDOW, "aside"),
+        Step::Settle,
+        answered("aside"),
+        Step::Release { op: text("ship") },
+        shown("ship", CallStatus::Done),
+        Step::Settle,
+    ];
+    story
 }
 
 fn queue(surface: &str, exchange: &str) -> Step {
@@ -1092,6 +1130,253 @@ pub fn power_cut() -> Scenario {
         ],
         &UNASKED,
     ))
+}
+
+fn on_server(action: fn(String) -> Action) -> Step {
+    Step::Do(action(text(SERVER)))
+}
+
+fn stop(surface: &str) -> Step {
+    let surface = text(surface);
+    Step::Do(Action::Stop { surface })
+}
+
+fn retry(surface: &str, exchange: &str) -> Step {
+    let (surface, text) = (text(surface), text(exchange));
+    Step::Do(Action::Retry { surface, text })
+}
+
+/// Two turns are stopped. The first shows how each window says so. The power
+/// goes as soon as the second stop was taken, and it still holds.
+pub fn stopped() -> Scenario {
+    with_grants(scenario(
+        "stopped",
+        "stop / power cut",
+        &[
+            ("hello", exchange(&[], 1)),
+            ("first", exchange(&["ship", "ship on"], 1)),
+            ("second", exchange(&["load", "load on"], 1)),
+            ("next", exchange(&[], 1)),
+        ],
+        settled_at_both([
+            write(WINDOW, "hello"),
+            answered("hello"),
+            Step::Settle,
+            arm("ship", Fault::HoldBefore),
+            write(WINDOW, "first"),
+            arrived("ship"),
+            stop(WINDOW),
+            Step::Settle,
+            Step::Release { op: text("ship") },
+            Step::Settle,
+            arm("load", Fault::HoldAfter),
+            write(WINDOW, "second"),
+            arrived("load"),
+            stop(WINDOW),
+            on_server(|node| Action::PowerCut { node }),
+            on_server(|node| Action::Restart { node }),
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, b()),
+            Step::Settle,
+            write(WINDOW, "next"),
+            answered("next"),
+        ]),
+        &[Gate::Exchanges, Gate::Once, Gate::Honest],
+    ))
+}
+
+/// Two agents of one server each have a message waiting as its power goes.
+/// Both are there after it, each at its own agent, and sending one again,
+/// while it waits or once it was answered, changes nothing.
+pub fn waiting_at_two() -> Scenario {
+    let c = || AgentRef::new(SERVER, "c");
+    let mut story = with_grants(scenario(
+        "waiting at two",
+        "queued request / power cut, sent again",
+        &[
+            ("long b", exchange(&["ship"], 1)),
+            ("long c", exchange(&["load"], 1)),
+            ("late b", exchange(&[], 1)),
+            ("late c", exchange(&[], 1)),
+            ("end", exchange(&[], 1)),
+        ],
+        [
+            Step::Do(Action::AddAgent { agent: c() }),
+            watch(WINDOW, b()),
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, c()),
+            arm("ship", Fault::HoldAfter),
+            arm("load", Fault::HoldAfter),
+            write(WINDOW, "long b"),
+            arrived("ship"),
+            write(TERMINAL, "long c"),
+            arrived("load"),
+            queue(WINDOW, "late b"),
+            queue(TERMINAL, "late c"),
+            retry(WINDOW, "late b"),
+            on_server(|node| Action::PowerCut { node }),
+            on_server(|node| Action::Restart { node }),
+            Step::Settle,
+            retry(WINDOW, "late b"),
+            answered("late b"),
+            Step::Settle,
+            retry(WINDOW, "late b"),
+            Step::Settle,
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, c()),
+            retry(TERMINAL, "late c"),
+            answered("late c"),
+            Step::Settle,
+            write(WINDOW, "end"),
+            answered("end"),
+            Step::Settle,
+        ],
+        &[Gate::Exchanges, Gate::Once, Gate::Apart],
+    ));
+    story.grants.push(Grant {
+        agent: c(),
+        tool: text("deploy"),
+    });
+    story
+}
+
+/// [`removed`], with the server started again before the machine is removed,
+/// while a message from before that still waits.
+pub fn removed_after_restart() -> Scenario {
+    const TABLET: &str = "tablet";
+    const SLATE: &str = "slate";
+    let tablet = Step::Do(Action::StartNode {
+        node: text(TABLET),
+        plugins: Vec::new(),
+        headless: false,
+    });
+    with_grants(scenario(
+        "removed after a restart",
+        "removed machine / request from before a restart",
+        &[
+            ("long", exchange(&["ship"], 1)),
+            ("second", exchange(&["load"], 1)),
+            ("late", exchange(&["ship more"], 1)),
+            ("fresh", exchange(&[], 1)),
+        ],
+        [
+            tablet,
+            watch(WINDOW, b()),
+            open(SLATE, TABLET),
+            watch(SLATE, b()),
+            arm("ship", Fault::HoldAfter),
+            arm("load", Fault::HoldBefore),
+            write(WINDOW, "long"),
+            arrived("ship"),
+            queue(WINDOW, "second"),
+            queue(SLATE, "late"),
+            on_server(|node| Action::Crash { node }),
+            on_server(|node| Action::Restart { node }),
+            Step::Settle,
+            Step::Do(Action::Unpair { node: text(TABLET) }),
+            Step::Settle,
+            Step::Do(Action::Pair { node: text(TABLET) }),
+            open(SLATE, TABLET),
+            watch(SLATE, b()),
+            Step::Settle,
+            Step::Release { op: text("load") },
+            Step::Settle,
+            write(SLATE, "fresh"),
+            answered("fresh"),
+            Step::Settle,
+        ],
+        &[Gate::Input, Gate::Exchanges, Gate::Once],
+    ))
+}
+
+/// The server loses its power and goes on at its own terminal, all while the
+/// laptop is cut off. The laptop's window then shows what is so now.
+pub fn restarted_unseen() -> Scenario {
+    with_grants(scenario(
+        "restarted unseen",
+        "one history / restarted while cut off",
+        &[
+            ("before", exchange(&[], 1)),
+            ("during", exchange(&["ship"], 1)),
+            ("after", exchange(&[], 1)),
+            ("back", exchange(&[], 1)),
+        ],
+        [
+            watch(WINDOW, b()),
+            write(WINDOW, "before"),
+            answered("before"),
+            arm("ship", Fault::HoldAfter),
+            write(WINDOW, "during"),
+            arrived("ship"),
+            Step::Settle,
+            cut(),
+            on_server(|node| Action::PowerCut { node }),
+            on_server(|node| Action::Restart { node }),
+            open(TERMINAL, SERVER),
+            watch(TERMINAL, b()),
+            shown("ship", CallStatus::Uncertain),
+            Step::Settle,
+            write(TERMINAL, "after"),
+            answered("after"),
+            Step::Settle,
+            heal(),
+            Step::Settle,
+            write(WINDOW, "back"),
+            answered("back"),
+            Step::Settle,
+        ],
+        &[Gate::Exchanges, Gate::Honest, Gate::Once],
+    ))
+}
+
+/// A chat of three quarters of a mebibyte, more than fits one reply of the
+/// transport. The window is closed and opens at the newest. It says if older
+/// messages are left out, and all of them can be read.
+pub fn long_chat() -> Scenario {
+    long_chat_of(24, 32 * 1024)
+}
+
+/// [`long_chat`] with `turns` messages of `pad` bytes each.
+pub fn long_chat_of(turns: usize, pad: usize) -> Scenario {
+    let mut exchanges: Vec<(String, Exchange)> = (0..turns)
+        .map(|at| {
+            (
+                format!("m{at:03}"),
+                Exchange {
+                    pad,
+                    ..exchange(&[], 1)
+                },
+            )
+        })
+        .collect();
+    exchanges.push((text("newest"), exchange(&[], 1)));
+    let mut steps = vec![watch(WINDOW, b())];
+    for (id, _) in &exchanges {
+        if id == "newest" {
+            steps.extend([
+                Step::Settle,
+                Step::Do(Action::CloseSurface {
+                    surface: text(WINDOW),
+                }),
+                open(WINDOW, LAPTOP),
+                watch(WINDOW, b()),
+                Step::Settle,
+            ]);
+        }
+        steps.extend([write(WINDOW, id), answered(id)]);
+    }
+    steps.push(Step::Settle);
+    let exchanges: Vec<(&str, Exchange)> = exchanges
+        .iter()
+        .map(|(id, exchange)| (id.as_str(), exchange.clone()))
+        .collect();
+    scenario(
+        "long chat",
+        "one history / longer than one reply",
+        &exchanges,
+        steps,
+        &[Gate::Exchanges, Gate::Apart],
+    )
 }
 
 /// The public scenarios that have a question, told with none, `acceptance`

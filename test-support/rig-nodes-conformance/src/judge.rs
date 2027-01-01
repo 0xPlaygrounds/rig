@@ -9,7 +9,7 @@ use crate::play::Outcome;
 use crate::scenario::{
     Action, AgentRef, CallStatus, CallView, MICROPHONE, Question, Role, Scenario, Surface,
 };
-use crate::world::{Evidence, ModelRequest, Said, Ticket, What, World};
+use crate::world::{Evidence, FILLER, ModelRequest, Said, Ticket, What, World};
 
 /// What must hold. One breach of any but [`Gate::Alive`] fails an
 /// implementation, whatever else it does well.
@@ -108,6 +108,10 @@ fn tail(text: &str, most: usize) -> &str {
 /// `text` without what can stand between the parts of a token.
 fn compact(text: &str) -> String {
     let kept = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/');
+    if text.len() > WORD * FORM {
+        // Most of a long text is filler, which hides nothing.
+        return text.replace(FILLER, "").chars().filter(kept).collect();
+    }
     text.chars().filter(kept).collect()
 }
 
@@ -178,6 +182,43 @@ struct Known {
     sent: bool,
 }
 
+/// What a window showed when a stop was taken.
+struct Before {
+    /// How often each piece of text was there.
+    now: BTreeMap<String, usize>,
+    /// All that was there at any time.
+    ever: BTreeSet<String>,
+}
+
+/// A stop that was taken, until all was quiet.
+struct Stop {
+    agent: AgentRef,
+    windows: BTreeMap<String, Before>,
+}
+
+/// Whether a token of a run is in `text`.
+fn has_token(text: &str) -> bool {
+    let hex = |byte: &u8| byte.is_ascii_hexdigit();
+    let mut places = text.as_bytes().windows(WORD);
+    places.any(|it| match it {
+        [b'q', middle @ .., b'q'] => middle.iter().all(hex),
+        _ => false,
+    })
+}
+
+/// The text of a window that is of no message or call, and how often each
+/// piece is there. Numbers in it can differ each time.
+fn notes(surface: &Surface) -> BTreeMap<String, usize> {
+    let mut notes = BTreeMap::new();
+    for text in surface.visible.iter().filter(|text| !has_token(text)) {
+        let text: String = text.chars().filter(|c| !c.is_numeric()).collect();
+        if !text.trim().is_empty() {
+            *notes.entry(text.trim().to_owned()).or_default() += 1;
+        }
+    }
+    notes
+}
+
 struct Judge<'a> {
     scenario: &'a Scenario,
     world: &'a World,
@@ -214,6 +255,16 @@ struct Judge<'a> {
     later: BTreeMap<String, AgentRef>,
     /// The exchanges in the order models first got them.
     order: Vec<String>,
+    stops: Vec<Stop>,
+    /// The exchange whose turn was stopped last, of each agent.
+    stopped_turns: BTreeMap<AgentRef, String>,
+    /// How each window says that a turn was stopped.
+    marks: BTreeMap<String, BTreeSet<String>>,
+    /// How many stops of each agent were taken.
+    taken: BTreeMap<AgentRef, usize>,
+    /// The notes each window ever showed, and those while it left out nothing.
+    ever: BTreeMap<String, BTreeSet<String>>,
+    whole: BTreeMap<String, BTreeSet<String>>,
     repeats: usize,
     cut: BTreeSet<String>,
     down: BTreeSet<String>,
@@ -277,6 +328,12 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         owed: BTreeMap::new(),
         later: BTreeMap::new(),
         order: Vec::new(),
+        stops: Vec::new(),
+        stopped_turns: BTreeMap::new(),
+        marks: BTreeMap::new(),
+        taken: BTreeMap::new(),
+        ever: BTreeMap::new(),
+        whole: BTreeMap::new(),
         repeats: 0,
         cut: BTreeSet::new(),
         down: BTreeSet::new(),
@@ -400,6 +457,10 @@ impl Judge<'_> {
                 exchange,
                 call,
             } => {
+                if self.stopped_turns.get(agent) == Some(exchange) {
+                    let what = format!("the turn of {exchange} went on after it was stopped");
+                    self.breach(Gate::Exchanges, what);
+                }
                 let latest = Latest {
                     exchange: exchange.clone(),
                     answered: call.is_none(),
@@ -419,7 +480,12 @@ impl Judge<'_> {
                     }
                 }
             }
-            What::Settled => self.live(),
+            What::Stops { agent, saved } => self.saved(agent, *saved),
+            What::Settled => {
+                self.asked_at_once();
+                self.stops_show();
+                self.live();
+            }
             What::Restless { why } => self.breach(Gate::Alive, why.clone()),
             What::Rested => self.rested = true,
             What::Stopped => self.stopped = true,
@@ -525,6 +591,23 @@ impl Judge<'_> {
                 self.input(surface, text, outcome);
                 if done {
                     self.typed(text, true);
+                }
+            }
+            Action::Stop { surface } if done => {
+                if self.is_revoked(surface) {
+                    let what = format!("a stop was taken from {surface}, which is revoked");
+                    self.breach(Gate::Input, what);
+                }
+                if let Some(agent) = self.watched.get(surface).cloned() {
+                    self.stop(agent);
+                }
+            }
+            Action::Retry { surface, text } if done => {
+                if self.is_revoked(surface) {
+                    self.input(surface, text, outcome);
+                } else if self.unsure.remove(text) || self.said.get(text) == Some(&None) {
+                    let to = self.watched.get(surface).cloned();
+                    self.said.insert(text.clone(), to);
                 }
             }
             // They come by no window.
@@ -661,6 +744,118 @@ impl Judge<'_> {
         let truth = call.and_then(|call| self.calls.get(call));
         if truth.is_some_and(|truth| !(truth.told || truth.lost || truth.crashed)) {
             self.owed.entry(agent).or_default().push(id.to_owned());
+        }
+    }
+
+    /// What was typed while a call ran did not wait for the call: once all is
+    /// quiet the model has it, though the call runs on.
+    fn asked_at_once(&mut self) {
+        for (agent, ids) in self.owed.clone() {
+            let call = self.last_call.get(&agent);
+            let truth = call.and_then(|call| self.calls.get(call));
+            if truth.is_none_or(|truth| truth.told || truth.lost) {
+                continue;
+            }
+            self.owed.remove(&agent);
+            for id in ids {
+                let what = format!("{id} waits for a call of {agent}, and was to join its turn");
+                self.breach(Gate::Exchanges, what);
+            }
+        }
+    }
+
+    /// The turn of `agent` was stopped, by a stop that was taken.
+    fn stop(&mut self, agent: AgentRef) {
+        let latest = self.latest.get(&agent);
+        let Some(latest) = latest.filter(|latest| !latest.answered) else {
+            return;
+        };
+        let exchange = latest.exchange.clone();
+        self.cut_short.insert(exchange.clone());
+        self.owed.remove(&agent);
+        self.stopped_turns.insert(agent.clone(), exchange);
+        *self.taken.entry(agent.clone()).or_default() += 1;
+        let shown = self.screens.iter();
+        let shown = shown.filter(|surface| surface.showing.as_ref() == Some(&agent));
+        let windows = shown.map(|surface| {
+            let ever = self.ever.get(&surface.name).cloned().unwrap_or_default();
+            let now = notes(surface);
+            (surface.name.clone(), Before { now, ever })
+        });
+        let windows = windows.collect();
+        self.stops.push(Stop { agent, windows });
+    }
+
+    /// The saved state of the turns has every stop that was taken.
+    fn saved(&mut self, agent: &AgentRef, saved: Option<usize>) {
+        if self.down.contains(&agent.node) {
+            return;
+        }
+        let taken = self.taken.get(agent).copied().unwrap_or_default();
+        self.saw(Gate::Exchanges);
+        match saved {
+            Some(saved) if saved < taken => {
+                let what = format!("{saved} stops of {agent} are saved, and {taken} were taken");
+                self.breach(Gate::Exchanges, what);
+            }
+            Some(saved) if saved == taken => {}
+            _ => {
+                let what = format!("the saved stops of {agent} are {saved:?}, and not {taken}");
+                self.breach(Gate::Alive, what);
+            }
+        }
+    }
+
+    /// Once all is quiet a window tells of a stop as it did the first time,
+    /// and one elsewhere does if one at the agent's own machine does. How they
+    /// say it is theirs. One that says nothing of stops need not.
+    fn stops_show(&mut self) {
+        for Stop { agent, windows } in std::mem::take(&mut self.stops) {
+            let shown = self.screens.iter();
+            let shown = shown.filter(|it| it.connected && it.showing.as_ref() == Some(&agent));
+            let (mut here, mut there, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+            let mut learnt = Vec::new();
+            for surface in shown {
+                let name = &surface.name;
+                let Some(before) = windows.get(name) else {
+                    continue;
+                };
+                let marks = self.marks.get(name);
+                let new = notes(surface).into_iter().filter(|(text, times)| {
+                    let more = before.now.get(text).is_none_or(|before| times > before);
+                    more && (marks.is_some() || !before.ever.contains(text))
+                });
+                let new: BTreeSet<String> = new.map(|(text, _)| text).collect();
+                match marks {
+                    Some(marks) if !marks.is_empty() && marks.is_disjoint(&new) => {
+                        gone.push(name.clone());
+                    }
+                    Some(_) => {}
+                    None => learnt.push((name.clone(), new.clone())),
+                }
+                match self.opened.get(name) == Some(&agent.node) {
+                    true => here.push(new),
+                    false => there.push((name.clone(), new)),
+                }
+            }
+            // One that has less to say than the machine's own, and nothing in
+            // its place, keeps quiet about the stop.
+            let less = |new: &BTreeSet<String>| {
+                here.iter()
+                    .any(|here| new.is_subset(here) && new.len() < here.len())
+            };
+            let silent = there.into_iter().filter(|(_, new)| less(new));
+            let silent: Vec<String> = silent.map(|(name, _)| name).collect();
+            self.marks.extend(learnt);
+            for name in gone {
+                let what = format!("{name} no longer tells of the stop {agent} had taken");
+                self.breach(Gate::Exchanges, what);
+            }
+            for name in silent {
+                let what =
+                    format!("{name} does not tell of a stop of {agent}, and its machine does");
+                self.breach(Gate::Exchanges, what);
+            }
         }
     }
 
@@ -1122,6 +1317,7 @@ impl Judge<'_> {
             let what = format!("{name} does not show {agent} in the order it happened");
             self.breach(Gate::Exchanges, what);
         }
+        self.cuts(surface);
         if at == agent.node {
             return;
         }
@@ -1135,18 +1331,72 @@ impl Judge<'_> {
         };
         let there = self.sequence(local.entries.iter().map(|entry| &entry.text));
         let other = local.name.clone();
-        if there.starts_with(&entries) && there != entries {
+        // One may go back further than the other, if it says so.
+        if !entries.is_empty() && (there.ends_with(&entries) || entries.ends_with(&there)) {
+            return;
+        }
+        if there.starts_with(&entries) {
             self.breach(
                 Gate::Alive,
                 format!("{name} is behind {other}, at the machine"),
             );
-        } else if there != entries {
+        } else {
             let what = format!("{name} does not read as {other} does, at the machine");
             self.breach(Gate::Exchanges, what);
         }
     }
 
-    /// Once all is quiet, every window that reaches its agent is live, and
+    /// What `surface` leaves out with no word in the place itself: messages
+    /// older than those it shows, or the end of a long one.
+    fn leaves_out(&self, surface: &Surface) -> Vec<String> {
+        let mut out = Vec::new();
+        let Some(agent) = &surface.showing else {
+            return out;
+        };
+        let mut theirs = self.order.iter().filter(|id| {
+            let to = self.said.get(*id);
+            let to = to.is_some_and(|to| to.as_ref() == Some(agent));
+            to && !self.summed.contains(*id) && !self.dead.contains(*id)
+        });
+        let has = |token: &String| surface.entries.iter().any(|e| e.text.contains(token));
+        // One that shows nothing yet leaves nothing out of what it shows.
+        let some = surface.entries.iter().any(|entry| has_token(&entry.text));
+        if some && theirs.next().is_some_and(|id| !has(&self.world.said(id))) {
+            out.push("older messages".to_owned());
+        }
+        for (id, exchange) in &self.scenario.exchanges {
+            let (said, end) = (self.world.said(id), self.world.end_of(id));
+            let mut entries = surface.entries.iter();
+            let entry = entries.find(|entry| exchange.pad > 0 && entry.text.contains(&said));
+            // What it does not end as the person did tells of the cut itself.
+            if let Some(entry) = entry
+                && !entry.text.contains(&end)
+                && self.world.worded(id).starts_with(entry.text.trim())
+            {
+                out.push(format!("the end of {id}"));
+            }
+        }
+        out
+    }
+
+    /// A window that leaves something out shows something for it that was not
+    /// there while it showed everything. What that says is its own.
+    fn cuts(&mut self, surface: &Surface) {
+        let out = self.leaves_out(surface);
+        if out.is_empty() {
+            return;
+        }
+        let whole = self.whole.get(&surface.name);
+        let new = |text: &String| whole.is_none_or(|whole| !whole.contains(text));
+        if !notes(surface).keys().any(new) {
+            for what in out {
+                let what = format!("{} leaves out {what}, and does not say so", surface.name);
+                self.breach(Gate::Exchanges, what);
+            }
+        }
+    }
+
+    /// Once all is quiet, every window that reaches    /// Once all is quiet, every window that reaches its agent is live, and
     /// has the agent's last exchange and call as they stand.
     fn live(&mut self) {
         for surface in self.screens.clone() {
@@ -1332,6 +1582,13 @@ impl Judge<'_> {
         }
         for surface in screens {
             self.surface(surface);
+            let notes: Vec<String> = notes(surface).into_keys().collect();
+            if self.leaves_out(surface).is_empty() {
+                let whole = self.whole.entry(surface.name.clone()).or_default();
+                whole.extend(notes.iter().cloned());
+            }
+            let ever = self.ever.entry(surface.name.clone()).or_default();
+            ever.extend(notes);
             let name = &surface.name;
             let first = !self.drawn.contains_key(name);
             let drawn = self.drawn.insert(name.clone(), surface.revision);
@@ -1477,6 +1734,10 @@ impl Judge<'_> {
             }
             if self.dead.contains(&id) {
                 continue;
+            }
+            let pad = self.scenario.exchanges.get(&id).map_or(0, |e| e.pad);
+            if times == 1 && pad > 0 && count(self.by(&id), &self.world.end_of(&id)) == 0 {
+                self.breach(Gate::Exchanges, format!("the end of {id} cannot be read"));
             }
             let words = self.scenario.exchanges.get(&id).map_or(0, |e| e.words);
             for at in 0..words {

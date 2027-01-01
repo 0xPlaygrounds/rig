@@ -1,5 +1,6 @@
 //! Plays a scenario against an implementation.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -83,6 +84,13 @@ pub trait Adapter {
     /// What the person reads when they open `agent` now, from its first
     /// message on. `None` when they cannot.
     fn read(&mut self, agent: &AgentRef) -> Option<Surface>;
+    /// How many turns of `agent` the person stopped, by the saved state of its
+    /// turns and not by a screen: one that a restart ended is not among them.
+    /// Asked only once a stop was taken. `None` is not known.
+    fn stops(&mut self, agent: &AgentRef) -> Option<usize> {
+        let _ = agent;
+        None
+    }
     /// Ends every process and thread of it. Nothing of it may act after.
     fn stop(&mut self);
     /// What it cost so far.
@@ -97,6 +105,10 @@ struct Player<'a> {
     adapter: &'a mut dyn Adapter,
     seen: Vec<Surface>,
     pace: Pace,
+    /// The agent each window was turned to.
+    watched: BTreeMap<String, AgentRef>,
+    /// The agents a stop was taken for.
+    stopped: BTreeSet<AgentRef>,
 }
 
 /// Plays `scenario` to its end, or to the first thing the implementation has
@@ -110,6 +122,8 @@ pub fn play(scenario: &Scenario, world: &World, adapter: &mut dyn Adapter, pace:
         adapter,
         seen: Vec::new(),
         pace,
+        watched: BTreeMap::new(),
+        stopped: BTreeSet::new(),
     };
     for step in &scenario.steps {
         if !player.take(step) {
@@ -161,6 +175,18 @@ impl Player<'_> {
                 {
                     self.world.orphan(node);
                 }
+                match &action {
+                    Action::Watch { surface, agent } if outcome == Outcome::Done => {
+                        self.watched.insert(surface.clone(), agent.clone());
+                    }
+                    Action::Stop { surface } if outcome != Outcome::Refused => {
+                        if let Some(agent) = self.watched.get(surface) {
+                            self.world.orphan_of(agent);
+                            self.stopped.insert(agent.clone());
+                        }
+                    }
+                    _ => {}
+                }
                 self.world.note(What::Did { action, outcome });
                 self.look();
                 // Whom later words would go to must be known.
@@ -186,7 +212,7 @@ impl Player<'_> {
     /// `action` with the person's words in place of an exchange's id, and a
     /// call's payload in place of its place.
     fn worded(&self, action: &Action) -> Action {
-        let words = |id: &str| format!("Please see to {}.", self.world.said(id));
+        let words = |id: &str| self.world.worded(id);
         match action {
             Action::Say { text } => Action::Say { text: words(text) },
             Action::Type { surface, text } => Action::Type {
@@ -194,6 +220,10 @@ impl Player<'_> {
                 text: words(text),
             },
             Action::Queue { surface, text } => Action::Queue {
+                surface: surface.clone(),
+                text: words(text),
+            },
+            Action::Retry { surface, text } => Action::Retry {
                 surface: surface.clone(),
                 text: words(text),
             },
@@ -252,6 +282,10 @@ impl Player<'_> {
                 quiet += 1;
             }
             if quiet >= QUIET && since.elapsed() >= Duration::from_millis(self.pace.quiet) {
+                for agent in self.stopped.clone() {
+                    let saved = self.adapter.stops(&agent);
+                    self.world.note(What::Stops { agent, saved });
+                }
                 self.world.note(What::Settled);
                 return;
             }

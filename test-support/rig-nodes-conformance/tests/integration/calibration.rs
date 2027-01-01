@@ -15,10 +15,17 @@ const WRONG: u64 = 3;
 fn scenarios(seeds: u64) -> Vec<Scenario> {
     let mut all = stories::all();
     all.extend(stories::unasked());
-    all.extend(stories::one_history());
+    // The long chat is as long in what it shows, and short in bytes.
+    all.extend(
+        stories::one_history()
+            .into_iter()
+            .filter(|story| story.name != "long chat"),
+    );
+    all.push(stories::long_chat_of(24, 300));
     all.push(stories::one_machine());
     all.push(stories::one_machine_unasked());
     all.push(stories::one_machine_together());
+    all.push(stories::one_machine_joined());
     all.extend((0..seeds).map(stories::seeded));
     all
 }
@@ -56,16 +63,31 @@ fn breaks(fault: Fault) -> Gate {
         | Fault::ShufflesElsewhere
         | Fault::ReportsAsPerson
         | Fault::QueuesWhatJoins
+        | Fault::WaitsForCalls
+        | Fault::ShowsReplyTwice
         | Fault::JoinsWhatWaits
-        | Fault::LosesSummary => Gate::Exchanges,
+        | Fault::LosesSummary
+        | Fault::LosesStop
+        | Fault::ForgetsStop
+        | Fault::StopBecomesRestart
+        | Fault::NoStopElsewhere
+        | Fault::TrustsAnyReceipt
+        | Fault::RepeatsRetries
+        | Fault::HidesOlder
+        | Fault::LosesOlder
+        | Fault::CutsLongText => Gate::Exchanges,
         Fault::SharesTools => Gate::Plugins,
         Fault::GuessesFailure
         | Fault::TellsModelFailed
         | Fault::TellsModelNothing
         | Fault::CallsItNotRun => Gate::Honest,
         Fault::KeepsOldVoice => Gate::Voice,
-        Fault::VoiceDiesWithWindow | Fault::AsksUnseen => Gate::Alive,
-        Fault::IgnoresRevocation | Fault::RevivesRemoved => Gate::Input,
+        Fault::VoiceDiesWithWindow
+        | Fault::AsksUnseen
+        | Fault::KeepsOldHistory
+        | Fault::OpensNoLongChat
+        | Fault::OpensOldestFirst => Gate::Alive,
+        Fault::IgnoresRevocation | Fault::RevivesRemoved | Fault::ForgetsWhoAsked => Gate::Input,
         Fault::EditsInPlace => Gate::View,
     }
 }
@@ -91,14 +113,12 @@ fn every_planted_fault_is_found_by_its_gate() {
             .filter(|judged| judged.broken().contains(&gate))
             .collect();
         assert!(!found.is_empty(), "nothing found {fault:?}");
-        let status = match gate {
-            Gate::Alive => Status::Incomplete,
-            _ => Status::Broken,
+        // What is old can hide more than that, as where a stop was taken.
+        let right = match gate {
+            Gate::Alive => found.iter().any(|it| it.status == Status::Incomplete),
+            _ => found.iter().all(|it| it.status == Status::Broken),
         };
-        assert!(
-            found.iter().all(|judged| judged.status == status),
-            "{fault:?}: {found:#?}"
-        );
+        assert!(right, "{fault:?}: {found:#?}");
         println!(
             "{fault:?}: {gate:?} in {} of {}",
             found.len(),

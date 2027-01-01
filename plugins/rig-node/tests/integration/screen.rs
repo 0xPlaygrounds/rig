@@ -1,6 +1,6 @@
 //! A window: what it has of its agent, and what it lays out of that.
 
-use rig_nodes::{CallStatus as Status, Reader, RowKind, Target};
+use rig_nodes::{CallStatus as Status, Reader, Row, RowKind, Target};
 use rig_nodes_conformance::{AgentRef, CallStatus, CallView, Entry, Role, Surface};
 use serde_json::Value;
 
@@ -36,16 +36,22 @@ impl Screen {
     pub fn select(&mut self, agent: &AgentRef, target: Target) {
         self.view.showing = Some(agent.clone());
         self.reader = Some(Reader::new(target));
-        self.paint(false);
+        self.paint(&[], false);
     }
 
     /// Lays out what it has. Without a link it says that it is not live.
-    pub fn paint(&mut self, connected: bool) {
+    /// It says how many older rows it does not have.
+    pub fn paint(&mut self, rows: &[Row], connected: bool) {
         self.view.connected = connected;
         self.view.entries.clear();
         self.view.calls.clear();
         self.view.visible.clear();
-        for row in self.reader.iter().flat_map(Reader::rows) {
+        let older = self.reader.as_ref().map_or(0, Reader::first);
+        if older > 0 {
+            let older = format!("{older} older messages");
+            self.view.visible.push(older);
+        }
+        for row in rows {
             self.view.visible.extend(row.by.clone());
             if let Some(call) = &row.call {
                 let status = format!("{:?}", call.status);

@@ -102,7 +102,9 @@ fn flat(message: &Chat) -> Vec<Said> {
 
 /// What a result says of its call.
 fn told(is_error: bool, text: &str) -> CallStatus {
-    if !is_error {
+    if text.contains("Not finished yet") {
+        CallStatus::Running
+    } else if !is_error {
         CallStatus::Done
     } else if text.contains("may have partly run") {
         CallStatus::Uncertain
@@ -110,6 +112,21 @@ fn told(is_error: bool, text: &str) -> CallStatus {
         CallStatus::Refused
     } else {
         CallStatus::Failed
+    }
+}
+
+/// How the call ended that `receipt` left in the background, by the message
+/// that names the same effect.
+fn later(said: &[Said], receipt: &str) -> CallStatus {
+    let effect = receipt.split('`').nth(1).unwrap_or_default();
+    let mut ends = said.iter().filter(|said| {
+        said.text.starts_with("Background call") && said.text.contains(&format!("`{effect}`"))
+    });
+    match ends.next().map(|said| said.text.as_str()) {
+        None => CallStatus::Running,
+        Some(text) if text.contains(" finished:") => CallStatus::Done,
+        Some(text) if text.contains("may have partly run") => CallStatus::Uncertain,
+        Some(_) => CallStatus::Failed,
     }
 }
 
@@ -349,7 +366,10 @@ impl Main {
                 let payload = payload(call);
                 let op = call.function.arguments.get("op");
                 let status = match (result, why) {
-                    (Some(result), Some(why)) => told(result.is_error, &why),
+                    (Some(result), Some(why)) => match told(result.is_error, &why) {
+                        CallStatus::Running => later(&said, &why),
+                        status => status,
+                    },
                     _ if running.contains(&payload) => CallStatus::Running,
                     _ => CallStatus::Waiting,
                 };
@@ -469,6 +489,8 @@ impl Adapter for Main {
             | Action::RevokeInput { .. }
             | Action::GrantInput { .. }
             | Action::Queue { .. }
+            | Action::Stop { .. }
+            | Action::Retry { .. }
             | Action::Report { .. }
             | Action::Compact { .. }
             | Action::Unpair { .. }
@@ -551,6 +573,19 @@ fn an_unasked_write_is_not_repeated_by_itself_after_a_crash() {
         assert!(judged.passed(), "{judged:#?}\n{evidence:#?}");
         // The model called again once the person wrote again.
         assert_eq!(judged.repeats, 1);
+    }
+}
+
+/// What is typed while a tool runs, on Rig's own kernel, as Enter in its
+/// terminal sends it.
+#[test]
+fn a_typed_message_is_answered_while_a_call_runs() {
+    for seed in 0..5 {
+        let story = stories::one_machine_joined();
+        let outside = Outside::new(&story, seed);
+        let evidence = play(&story, &outside, &mut Main::new(&outside), PACE);
+        let judged = judge(&story, &outside, &evidence);
+        assert!(judged.passed(), "{judged:#?}\n{evidence:#?}");
     }
 }
 
