@@ -1,6 +1,7 @@
 name: Node session trial
 on:
-  pull_request:
+  push:
+    branches: [nodes/session-front, nodes/session-actor]
     paths:
       - .github/workflows/nodes-session.yml
       - experiments/nodes/session/**
@@ -17,7 +18,9 @@ jobs:
       - uses: ./.github/actions/rust-setup
       - name: Headless turn, ledger and read trials
         working-directory: experiments/nodes/session
-        run: cargo test -- --nocapture --test-threads=1
+        run: |
+          cargo test -- --nocapture --test-threads=1
+          cargo run --locked --example crossing
       - uses: actions/upload-artifact@v4
         if: always()
         with:

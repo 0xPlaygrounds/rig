@@ -16,6 +16,9 @@ uuid = { version = "1", features = ["v4"] }
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
+rig-node-companion = { path = "../../../crates/rig-node-companion" }
+anyhow = "1"
+rig-nodes-transport = { path = "../transport", features = ["network"] }
 rig-basics = { path = "../../../plugins/rig-basics", default-features = false }
 rig-harness-test-support = { path = "../../../test-support/rig-harness-test-support", default-features = false }
 tempfile = "3"

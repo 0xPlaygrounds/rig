@@ -253,3 +253,61 @@ async fn attached_reader_cost() -> io::Result<()> {
         .join()
         .map_err(|_| io::Error::other("session thread failed"))?
 }
+
+#[test]
+fn a_remote_prompt_is_not_typed_input_for_local_plugins() {
+    let dir = tempfile::tempdir();
+    assert!(dir.is_ok());
+    let Ok(dir) = dir else { return };
+    let (mut app, _wakes) = app_on(&MemoryStore::default());
+    app.add_plugins((AgentPlugin, AskPlugin, AttachPlugin));
+    app.finish();
+    app.cleanup();
+    app.update();
+    let Some(agent) = first_agent(app.world_mut()) else {
+        return;
+    };
+    let id = app
+        .world()
+        .get::<AgentId>(agent)
+        .map(|id| id.0.clone())
+        .unwrap_or_default();
+    app.world_mut()
+        .entity_mut(agent)
+        .insert(WorkDir(dir.path().to_owned()));
+    let question = app
+        .world_mut()
+        .spawn((Ask::new("A local question").free_text(), ForAgent(agent)))
+        .id();
+    let session = Session::open(app, &dir.path().join("log"), "remote".into(), "s".into());
+    assert!(session.is_ok());
+    let Ok(mut session) = session else { return };
+    session.grant("peer".into(), id.clone(), Some(rights()));
+    assert_eq!(
+        ask(&mut session, &id, submit("/reload")),
+        Reply::Rejected(Reject::Invalid)
+    );
+    assert!(std::fs::write(dir.path().join("secret"), "canary").is_ok());
+    assert_eq!(
+        ask(&mut session, &id, submit("look at @secret")),
+        Reply::Accepted { through: 1 }
+    );
+    let world = session.app.world_mut();
+    world.flush();
+    let mut incoming = world.query::<&Incoming>();
+    assert!(
+        incoming
+            .iter(world)
+            .any(|message| message.literal && message.author.kind != AuthorKind::User)
+    );
+    assert!(session.tick().is_ok());
+    let world = session.app.world_mut();
+    assert!(world.get::<Ask>(question).is_some());
+    assert!(world.get::<Outcome>(question).is_none());
+    assert!(!incoming.iter(world).any(|message| {
+        message
+            .parts
+            .iter()
+            .any(|part| matches!(part, MessagePart::Attachment(_)))
+    }));
+}

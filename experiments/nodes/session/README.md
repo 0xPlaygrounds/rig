@@ -1,6 +1,6 @@
 # Session owner trial
 
-This unpublished package hosts an already initialized headless Rig app. No launcher, global settings, installed session or model account is used. The experiment uses the existing kernel, a scripted completion model, two ordinary agents and a real shell plugin restricted by the fixture to appending one byte to a temporary file. The integration test must also check an independent connection loss; replaying a request in this package exercises only the owner side.
+This unpublished package hosts an already initialized headless Rig app. No launcher, global settings, installed session or model account is used. The experiment uses the existing kernel, a scripted completion model, two ordinary agents and a real shell plugin restricted by the fixture to appending one byte to a temporary file. The `crossing` example runs two apps with a local-only Iroh connection. It withholds an approval receipt until after disconnect, reconnects, retries both commands, then checks the external ledger and independent scripted model counts.
 
 The direct front routes every request through the bounded owner queue. The control is the existing `AgentPlugin` and `SessionLogPlugin` without a remote front. The alternate design moves the read model into a detached projection. Both variants use the same app, command journal and tests. CI records the cost of reading one new event after a 500-event history. This is a diagnostic, not a latency claim about a network.
 
