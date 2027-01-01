@@ -336,6 +336,8 @@ fn voice_off_then_closing_interrupts_a_stalled_call() {
         handle.lock().expect("call").interrupt = Some(stop);
     }
     world.resource_mut::<VoiceWanted>().open = false;
+    world.init_resource::<VoiceSettings>();
+    world.init_resource::<VoiceTuning>();
     reconcile(world);
     assert!(world.resource::<Live>().session.is_none());
     world.trigger(rig_tui::WindowPresence::Closed);
