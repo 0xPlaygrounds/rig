@@ -201,18 +201,25 @@ fn answer(
     to.flush()
 }
 
-/// The text of a message, or its JSON when it holds more.
+#[cfg(test)]
+mod tests;
+
+/// The text of a message, its parts each on lines of their own, or its JSON when
+/// it has calls or no text.
 fn text(message: &Value) -> String {
     let content = message.get("content");
-    let parts = content.and_then(Value::as_array).map(Vec::as_slice);
-    let text = match parts {
-        Some([part]) => part.get("text"),
-        _ => content,
+    let texts: Vec<&str> = match content {
+        Some(Value::String(text)) => vec![text],
+        Some(Value::Array(parts)) => {
+            let texts = parts.iter().filter_map(|part| part.get("text")?.as_str());
+            texts.collect()
+        }
+        _ => Vec::new(),
     };
-    match text {
-        Some(Value::String(text)) if message.get("tool_calls").is_none() => text.clone(),
-        _ => message.to_string(),
+    if texts.is_empty() || message.get("tool_calls").is_some() {
+        return message.to_string();
     }
+    texts.join("\n")
 }
 
 /// The request as the harness knows it, and whether it is to be streamed.

@@ -310,6 +310,14 @@ impl Sample {
         }
     }
 
+    /// How many of its agents have a turn or a call that is not over.
+    pub fn at_work(&self) -> usize {
+        let minds = self.minds.values();
+        let busy =
+            minds.filter(|mind| !matches!(mind.work, Work::Rest) || !mind.background.is_empty());
+        busy.count()
+    }
+
     fn has(&self, fault: Fault) -> bool {
         self.fault == Some(fault)
     }

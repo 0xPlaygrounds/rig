@@ -10,7 +10,7 @@ use rig_nodes_conformance::real::{Acted, Driver, Window, Words, play_on, saved_s
 use rig_nodes_conformance::sample::{Fault, Sample};
 use rig_nodes_conformance::{
     Action, Adapter, AgentRef, CallStatus, Gate, Judgement, ModelReply, Outcome, Pace, Role, Said,
-    Scenario, Status, Surface, World, stories,
+    Scenario, Status, Step, Surface, World, stories,
 };
 use serde_json::{Value, json};
 
@@ -29,6 +29,8 @@ struct Drawn {
     /// What each window says of messages that were not sent.
     notices: Vec<String>,
     world: World,
+    /// Whether it counts who is at work, and how many more than there are.
+    counts: Option<usize>,
 }
 
 impl Drawn {
@@ -142,6 +144,13 @@ impl Driver for Drawn {
         self.sample.step()
     }
 
+    fn at_work(&mut self) -> Option<usize> {
+        let more = self.counts?;
+        // It moves only when it is asked, and is not at rest while it does.
+        let moved = if self.sample.step() { 1_000 } else { 0 };
+        Some(self.sample.at_work() + more + moved)
+    }
+
     fn windows(&mut self) -> Vec<Window> {
         let screens = self.sample.screens().into_iter();
         screens
@@ -163,11 +172,21 @@ impl Driver for Drawn {
 }
 
 fn by_text(story: &Scenario, fault: Option<Fault>, words: Words) -> Judgement {
+    counting(story, fault, words, None)
+}
+
+fn counting(
+    story: &Scenario,
+    fault: Option<Fault>,
+    words: Words,
+    counts: Option<usize>,
+) -> Judgement {
     let world = World::new(story, 21);
     let driver = Drawn {
         sample: Sample::new(&world, fault),
         notices: Vec::new(),
         world: world.clone(),
+        counts,
     };
     let limits = (words, Duration::from_millis(20));
     play_on(story, &world, driver, limits, Pace::QUICK).0
@@ -242,6 +261,35 @@ fn a_word_nobody_knows_is_incomplete() {
         findings.any(|finding| finding.what.contains("does not say how ship stands")),
         "{judged:#?}"
     );
+}
+
+/// An agent whose call the harness holds is at work all the time, as Rig rightly
+/// says. The run rests all the same, and not when one more is at work.
+#[test]
+fn a_held_call_is_no_unrest_and_another_agent_at_work_is() {
+    let mut stories = stories::without_questions();
+    stories.extend([
+        stories::waited(),
+        stories::joined(),
+        stories::one_machine_joined(),
+    ]);
+    let held = |story: &&Scenario| {
+        let mut steps = story.steps.iter();
+        steps.any(|step| matches!(step, Step::Release { .. }))
+    };
+    let stories: Vec<&Scenario> = stories.iter().filter(held).collect();
+    assert!(stories.len() > 3, "{stories:#?}");
+    for story in stories {
+        let right = counting(story, None, Words::RIG, Some(0));
+        assert!(right.passed(), "{right:#?}");
+        let busy = counting(story, None, Words::RIG, Some(1));
+        assert_eq!(busy.status, Status::Incomplete, "{busy:#?}");
+        let mut findings = busy.findings.iter();
+        assert!(
+            findings.any(|finding| finding.what.contains("always had more to do")),
+            "{busy:#?}"
+        );
+    }
 }
 
 /// The reply of the model at `url` to `messages`.
