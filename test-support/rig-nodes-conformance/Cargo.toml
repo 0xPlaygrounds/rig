@@ -1,0 +1,30 @@
+[package]
+name = "rig-nodes-conformance"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+description = "What a person may expect of agents on several machines, as scenarios, an external effect ledger and a judge any implementation can run."
+
+[lints]
+workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+# An encoder that is not the judge's own, for hidden canaries.
+base64 = { workspace = true }
+# What the baseline adapter drives: the kernel, questions and approvals of
+# this checkout.
+bevy_ecs = { workspace = true }
+futures = { workspace = true }
+rig-basics = { path = "../../plugins/rig-basics", default-features = false }
+rig-core = { workspace = true }
+rig-ecs = { path = "../../crates/rig-ecs" }
+rig-harness = { path = "../../crates/rig-harness" }
+rig-memory = { path = "../../crates/rig-memory" }
+schemars = { workspace = true }

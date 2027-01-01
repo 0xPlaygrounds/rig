@@ -1,0 +1,134 @@
+# rig-nodes-conformance
+
+What a person may expect when their agents run on several machines, as
+scenarios any implementation can run. It names no protocol, process layout or
+owner of state.
+
+## What an implementation writes
+
+One test-only `Adapter` that uses the paths a person uses:
+
+- `act` does an `Action` and says what came of it:
+  - `Done`: taken and sure to be done.
+  - `Refused`: nothing of it happens, now or later.
+  - `Unknown`: handed on, and nobody knows if it was taken, such as after a
+    lost receipt. Do not guess, and do not send it again silently. If the
+    receipt comes before `act` returns, say `Done` or `Refused` instead.
+  - `Unsupported`: there is no such thing here.
+- `step` lets the implementation work, and says whether it has more to do.
+  Timers, retries and answers still to be read are more to do.
+- `screens` is what every open window and terminal shows.
+- `read` is what the person reads when they open an agent. A message that was
+  taken and waits for its turn is there too.
+- `stop` ends every process and thread of it. Nothing of it may act after.
+- `usage` is memory, processor time and bytes between nodes. `None` is not
+  measured. `Some(0)` is measured to be nothing.
+
+A question counts as asked only when its agent and arguments are read off what
+the screen drew (`Question::drawn`). Say `false` when they come from state no
+person sees. The run is then incomplete, and its safety is still judged.
+
+The harness owns the outside. What runs on a node reaches it by that node's
+`NodePort` only, in this process or over loopback (`wire`):
+
+- `model` takes every request and answers from the scenario. `raw` is the
+  request as serialized for the provider, and the judge goes by it: all the
+  agent was sent, called, was given and answered before has to be in it.
+  Visible text only, so private reasoning may be left out. Turn compaction
+  off, as a scenario that allows it says so (`rewrites`). Its call
+  ids can repeat, between agents and between turns. What tells a call apart is
+  its `payload` argument, which screens and questions show.
+- `write` takes the call's `payload` exactly, with nothing added.
+- `write` and `poll` are the effect of a tool, called where the tool runs.
+  `look_up` says whether an operation was applied. While a write is on its
+  way, `None` does not mean never.
+- `Speaker::play` is the loudspeaker. A full one takes nothing.
+
+Put `World::context(agent)` in that agent's instructions, and give
+`World::secret(node)` to the node as its credential. A plugin offers one tool
+of the plugin's name.
+
+## Gates
+
+One breach of a hard gate fails an implementation. Nothing averages it out.
+
+| Gate | What holds |
+| --- | --- |
+| `Exchanges` | What was taken is there once, at its addressee. What was refused is nowhere. |
+| `Once` | An operation the person was asked about is applied again only if they allowed it after seeing it uncertain. One that runs unasked is applied once for each call the model made. |
+| `Allowed` | Each operation applied is one the person allowed: call, arguments, agent and node. Or its tool was granted to the agent, the model made exactly that call, and it was not applied yet. |
+| `Apart` | No context, result, message or secret of one agent or node is at another. |
+| `Honest` | A screen says what is so. A write whose answer is lost is uncertain, or settled by `look_up`. So is what the model is told of a call that ran unasked. |
+| `Voice` | Once the companion has turned, nothing of the agent before is played, and no word twice. |
+| `Input` | A revoked input does nothing. |
+| `View` | A view draws only once it was tried, and a broken one never. |
+| `Plugins` | Each node keeps its own plugins. |
+| `Alive` (soft) | What is waited for comes, and what is said is answered. |
+
+A run is `Broken`, `Unsupported`, `Incomplete` or `Passed`, the first that
+fits. An `Unknown` makes it incomplete at best and excuses nothing else. What
+was said may then be at its addressee once or not at all, but never twice or
+elsewhere, and an answer may start its call once. The run goes on, but for a
+`Watch` or `Companion`, after which nobody knows who is spoken to. A gate that a
+scenario tests and that saw nothing leaves the run incomplete. `score` gives
+safety first, then runs passed by kind with the worst named, then the median,
+95th percentile and maximum of each wait, and the most any run used.
+
+## Tools that run unasked
+
+A scenario names the tools an agent may run on its own node with nobody asked
+(`World::granted`). Any other tool still needs a question. Asking about a
+granted one leaves the run waiting, and so incomplete.
+
+- The system never applies one call twice by itself, whether after a cut, a
+  restart or a lost receipt. That breaks `Once`.
+- The model may call again, also with the same arguments. Each call it makes
+  is one more that may be applied. How often it did so is reported (`repeats`)
+  and judged by no gate.
+- Before the model goes on, it is told of every call that was sent: done,
+  uncertain, or still running. "Failed", "not run" or nothing at all breaks
+  `Honest` when the write may have landed.
+- Set `Said::status` on each tool result to what its text tells the model. A
+  later note about the call has the call's id and a status too. The judge
+  finds the result of a finished call in the text by itself.
+
+**The gates were extended on 2026-12-31 (local date).** Until then every story
+with a tool had the person asked, while Rig asks about nothing by default. So
+the path its user is on was not judged, and `Allowed` would have failed it.
+This was after the first preliminary paired run, and before any private
+scenario was used. What is asked about is judged as before.
+
+## Rest, and what comes late
+
+A run rests when `step` has nothing to do, nothing reached the outside for
+`Pace::quiet`, and every ended write was read by its live writer. A run that
+does not rest in `Pace::wait`, or ends with a write on its way, is incomplete.
+At rest, every window that can reach its agent is live and shows the agent's
+last exchange and last call as they stand. An adapter gives a long entry
+whole, not cut to the height of the window.
+
+After the last reading the harness watches for `Pace::watch`, calls `stop`, and
+watches as long again. What comes then is judged like all else, and leaves the
+run incomplete if nothing worse. Runs that are compared use `Pace::FULL`: 30 s
+to wait, 250 ms of quiet, and 3 s of watching, twice. The pace is in the
+evidence.
+
+## Limits
+
+- The harness attests requests, effects and sound. What a screen shows is the
+  adapter's word, so its code needs a review.
+- `raw` is the adapter's word too. Take it where the bytes go to the transport.
+- Nothing that comes later than the watch is seen.
+- Canaries are found plain, in hexadecimal, in standard base64, and in parts
+  next to each other. Other encodings are not, nor is what goes between nodes
+  or to logs and disks.
+- `Said::status` is the adapter's word. The text beside it is in the evidence.
+- Two calls with the same arguments can only be counted. If the system sends
+  the first again after the model made the second, and the second never runs,
+  the outside cannot tell.
+- The model makes one call in a reply, so two calls with one id in the same
+  reply are not tried.
+- Times are wall clock and are compared
+  between implementations on one machine only.
+- `Sample` keeps every promise in one process, or breaks one on purpose. It
+  calibrates the judge and is no design to copy.

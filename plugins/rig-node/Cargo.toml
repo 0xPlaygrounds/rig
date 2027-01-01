@@ -1,0 +1,32 @@
+[package]
+name = "rig-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license = "MIT"
+readme = "README.md"
+publish = false
+description = "An optional rig-harness plugin: a session's agents reached from the user's other machines."
+
+[lints]
+workspace = true
+
+[dependencies]
+bevy_ecs = { workspace = true }
+rig-harness = { path = "../../crates/rig-harness", version = "0.48.0" }
+rig-nodes = { path = "../../crates/rig-nodes", version = "0.48.0" }
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
+uuid = { workspace = true, features = ["v4"] }
+
+[dev-dependencies]
+anyhow = { workspace = true }
+rig-basics = { path = "../rig-basics", default-features = false }
+rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+rig-memory = { path = "../../crates/rig-memory" }
+rig-nodes = { path = "../../crates/rig-nodes", features = ["network"] }
+rig-nodes-conformance = { path = "../../test-support/rig-nodes-conformance" }
+schemars = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

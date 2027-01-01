@@ -1,0 +1,26 @@
+# Temporary: the targeted runs of the node integration. Removed before its PR.
+name: Nodes integration
+on:
+  push:
+    branches: [nodes/integration-trial]
+permissions:
+  contents: read
+jobs:
+  nodes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+      - name: The protocol, its links, the session and the public stories
+        shell: bash
+        run: |
+          result=0
+          cargo test --locked -p rig-nodes --features network -- --nocapture --test-threads=1 || result=1
+          cargo test --locked -p rig-node -- --nocapture --test-threads=1 || result=1
+          cargo clippy --locked -p rig-nodes -p rig-node --all-targets --features rig-nodes/network || result=1
+          exit "$result"

@@ -1,7 +1,7 @@
 //! Target-scoped session protocol.
 //!
 //! ```
-//! use rig_nodes_transport::Op;
+//! use rig_nodes::Op;
 //! let snapshot = Op::Read { after: None };
 //! ```
 
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "network")]
 mod network;
 #[cfg(feature = "network")]
-pub use network::{Grant, Link, Node};
+pub use network::{Grant, Grants, Link, Node, Pending};
 
 /// Stable, non-recycled identities. The node is the owner's Iroh endpoint ID.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,11 +40,6 @@ pub enum Op {
     Submit {
         id: String,
         text: String,
-    },
-    /// The owner must verify that this exact challenge is still pending.
-    Approve {
-        id: String,
-        pending: String,
     },
     /// Cancellation addresses a turn, never a transport stream.
     Cancel {
