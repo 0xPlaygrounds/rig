@@ -16,7 +16,13 @@
 //
 // `open.together(run)`, where there is one, runs `run(open)` with pages that
 // share a browser.
-import { isDeepStrictEqual } from 'node:util'
+
+/** Whether two values are the same as JSON, in whatever order their keys are. */
+function isDeepStrictEqual(one, other) {
+  if (Object(one) !== one || Object(other) !== other) return one === other
+  const [keys, others] = [Object.keys(one), Object.keys(other)]
+  return Array.isArray(one) === Array.isArray(other) && keys.length === others.length && keys.every(key => Object.hasOwn(other, key) && isDeepStrictEqual(one[key], other[key]))
+}
 
 export const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 
@@ -71,8 +77,6 @@ const act = {
     if (!same()) throw new Error(`Asked for ${JSON.stringify(asked(page))}, not ${JSON.stringify(wanted)}`)
     page.said.length = 0
   },
-  /** PR 3951's weaker question: was this among them? */
-  sentAny: (page, wanted) => until(page, () => page.said.some(said => isDeepStrictEqual(said, wanted)), () => 'The message was never sent'),
 }
 
 export async function play(steps, page, seed) {
@@ -82,7 +86,7 @@ export async function play(steps, page, seed) {
     try { await act[name](page, value) } catch (error) { throw new Error(`step ${i + 1}, ${name}: ${error.message}`) }
   }
   const counted = steps.some(step => 'sent' in step)
-  if (counted || steps.some(step => 'sentAny' in step)) await sleep(QUIET)
+  if (counted) await sleep(QUIET)
   else await page.settle()
   page.fault()
   if (counted && asked(page).length) throw new Error(`at the end: Asked for ${JSON.stringify(asked(page))} too`)

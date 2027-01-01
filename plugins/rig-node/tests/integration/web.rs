@@ -35,7 +35,7 @@ impl Window {
     fn open(page: Page) -> Result<Self> {
         let serve = concat!(env!("CARGO_MANIFEST_DIR"), "/web/serve.js");
         let mut child = Command::new("node")
-            .args([serve, "plain"])
+            .arg(serve)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()?;
@@ -59,38 +59,29 @@ impl Window {
         })
     }
 
-    fn say(&mut self, what: &Value) -> Result<()> {
-        writeln!(self.input, "{what}")?;
-        Ok(self.input.flush()?)
-    }
-
-    /// Has the page do `what`, and hears what it asks for meanwhile.
+    /// Has the page do `what`, and hears what it asks for.
     fn ask(&mut self, mut what: Value) -> Result<Value> {
         self.asked += 1;
         if let Some(what) = what.as_object_mut() {
             what.insert("id".into(), self.asked.into());
         }
-        self.say(&what)?;
-        loop {
-            let line = self.lines.recv_timeout(Duration::from_secs(60))?;
-            if let Some(all) = line.get("all") {
-                let all = json!({"all": all, "tell": self.page.all()});
-                self.say(&all)?;
-            } else if let Some(asked) = line.get("asked") {
-                let action = serde_json::from_value(asked.clone())?;
-                let id = uuid::Uuid::new_v4().to_string();
-                ensure!(self.page.act(action, id), "it may not ask for {asked}");
-            } else if line.get("id") == Some(&json!(self.asked)) {
-                let value = line.get("value").cloned();
-                return value.with_context(|| format!("{what}: {line}"));
-            }
+        writeln!(self.input, "{what}")?;
+        self.input.flush()?;
+        let line = self.lines.recv_timeout(Duration::from_secs(60))?;
+        ensure!(line.get("id") == Some(&json!(self.asked)), "{line}");
+        let asked = line.get("asked").and_then(Value::as_array);
+        for asked in asked.into_iter().flatten() {
+            let action = serde_json::from_value(asked.clone())?;
+            let id = uuid::Uuid::new_v4().to_string();
+            ensure!(self.page.act(action, id), "it may not ask for {asked}");
         }
+        let value = line.get("value").cloned();
+        value.with_context(|| format!("{what}: {line}"))
     }
 
     /// Lets everything pass once. `lose` is how many receipts of messages get
     /// lost on the way.
     fn step(&mut self, network: &Network, lose: &mut usize) -> Result<String> {
-        self.ask(json!({"do": "step"}))?;
         self.page.round();
         loop {
             let asks = self.page.asks();
@@ -107,8 +98,7 @@ impl Window {
             }
         }
         let told = self.page.tells();
-        self.say(&json!({"tell": told}))?;
-        self.ask(json!({"do": "step"}))?;
+        self.ask(json!({"do": "tell", "messages": told}))?;
         let screen = self.ask(json!({"do": "screen"}))?;
         let readable = screen.get("readable").and_then(Value::as_array);
         let lines = readable.into_iter().flatten().filter_map(Value::as_str);
@@ -147,7 +137,6 @@ fn through_the_page(trial: &mut Trial, world: &World) -> Result<usize> {
     let mut page = Page::default();
     page.machines(vec![(target.node.clone(), "server".to_owned())]);
     let mut window = Window::open(page)?;
-    window.ask(json!({"do": "start"}))?;
     let mut lose = 1;
     window.until(network, &mut lose, |seen| seen.matches("idle").count() == 2)?;
     let key = window.page.key(&target).context("it is not listed")?;

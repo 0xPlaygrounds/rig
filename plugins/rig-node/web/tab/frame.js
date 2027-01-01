@@ -1,0 +1,128 @@
+// Goes before the scripts of each version of the page. It is the page's one way
+// out, here the port that its tab gives it, and it answers the tab's questions
+// about what can be seen. The page's policy lets it connect to nothing at all.
+(() => {
+  let port = null
+  const early = []
+  let hear = null
+  const post = message => { if (port) port.postMessage(message); else early.push(message) }
+
+  /** Where `word` is laid out, and where it can be read now. */
+  function count(word) {
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT)
+    const nodes = []
+    let all = ''
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      if (nodes.length && nodes.at(-1).node.parentNode !== node.parentNode) all += '\n'
+      nodes.push({ node, from: all.length })
+      all += node.data
+    }
+    const place = at => { const { node, from } = nodes.findLast(({ from }) => from <= at); return [node, at - from] }
+    let [there, seen] = [0, 0]
+    for (let at = all.indexOf(word); at >= 0; at = all.indexOf(word, at + word.length)) {
+      const range = document.createRange()
+      range.setStart(...place(at))
+      const [last, offset] = place(at + word.length - 1)
+      range.setEnd(last, offset + 1)
+      const box = [...range.getClientRects()].find(({ width, height }) => width && height)
+      if (!box) continue
+      there++
+      const owner = range.startContainer.parentElement
+      const top = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2)
+      let opacity = 1
+      for (let node = owner; node; node = node.parentElement) opacity *= Number(getComputedStyle(node).opacity)
+      if (top && owner.contains(top) && opacity > .2) seen++
+    }
+    return { there, seen }
+  }
+
+  /** The middle of the smallest control labelled with all of `words`. */
+  function control(words) {
+    const found = [...document.querySelectorAll('button, a, summary, [role=button], [role=tab], [role=option], [role=menuitem]')]
+      .map(node => ({ node, box: node.getBoundingClientRect(), label: `${node.innerText} ${node.ariaLabel ?? ''} ${node.title}` }))
+      .filter(({ node, box, label }) => box.width && box.height && !node.disabled && words.every(word => label.includes(word)))
+      .sort((a, b) => a.box.width * a.box.height - b.box.width * b.box.height)[0]
+    return found && [found.box.x + found.box.width / 2, found.box.y + found.box.height / 2]
+  }
+
+  /** The first text box a person could see, and what it holds. */
+  function textBox() {
+    for (const node of document.querySelectorAll('textarea, input:not([type]), input[type=text], [contenteditable]')) {
+      const { x, y, width, height } = node.getBoundingClientRect()
+      if (!node.disabled && width > 20 && height > 5) return { at: [x + width / 2, y + height / 2], text: node.value ?? node.innerText }
+    }
+    return null
+  }
+
+  // On trial nobody can press a real key, so they are made up. One on trial must
+  // not take the keys from the one in which the person types.
+  const trial = location.search === '?trial'
+  let focused = null
+  if (trial) HTMLElement.prototype.focus = function () { focused = this }
+  const box = () => focused ?? document.body
+  const press = (key, more) => {
+    const init = { key, code: /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : key, bubbles: true, cancelable: true, ...more }
+    const taken = !box().dispatchEvent(new KeyboardEvent('keydown', init))
+    box().dispatchEvent(new KeyboardEvent('keyup', init))
+    return taken
+  }
+  const act = {
+    click([x, y]) {
+      const at = document.elementFromPoint(x, y)
+      if (!at) throw new Error('There is nothing to click')
+      const init = { bubbles: true, cancelable: true, clientX: x, clientY: y }
+      at.dispatchEvent(new MouseEvent('mousedown', init))
+      at.closest('textarea, input, button, [tabindex], [contenteditable]')?.focus()
+      at.dispatchEvent(new MouseEvent('mouseup', init))
+      at.click()
+    },
+    type(text) {
+      for (const letter of text) {
+        if (press(letter)) continue
+        const at = box()
+        if ('value' in at) at.value += letter
+        else at.textContent += letter
+        at.dispatchEvent(new InputEvent('input', { bubbles: true, data: letter, inputType: 'insertText' }))
+      }
+    },
+    press(chord) {
+      const names = chord.split('+')
+      const key = names.pop()
+      const taken = press(key, { altKey: names.includes('Alt'), ctrlKey: names.includes('Control'), shiftKey: names.includes('Shift') })
+      if (key !== 'Enter' || taken) return
+      if (box().localName === 'input') box().form?.requestSubmit()
+      else if (box().localName === 'textarea') box().value += '\n'
+    },
+  }
+  const drawn = () => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(done))))
+  const asks = { count, control, textBox, drawn, ...trial ? act : {} }
+
+  const take = {
+    tell({ messages }) { if (typeof hear !== 'function') throw new Error('The page did not call rig.listen'); hear(messages) },
+    ask: ({ what, value }) => asks[what](value),
+  }
+  addEventListener('message', event => {
+    if (event.source !== parent || port || event.data !== 'rig') return
+    event.stopImmediatePropagation()
+    port = event.ports[0]
+    port.onmessage = async ({ data }) => {
+      try { post({ n: data.n, value: await take[data.t](data) ?? null }) } catch (error) { post({ n: data.n, error: String(error?.message ?? error).slice(0, 2000) }) }
+    }
+    for (const message of early.splice(0)) port.postMessage(message)
+  })
+  // A copy, as JSON would make.
+  const send = message => post({ action: JSON.parse(JSON.stringify(message)) })
+  const report = why => post({ fault: String(why).slice(0, 2000) })
+  // That one is no fault: the rest is observed a frame later.
+  addEventListener('error', event => /^ResizeObserver loop/.test(event.message) || report(event.message
+    ? `${event.message} (${event.filename}:${event.lineno})`
+    : `Could not load ${event.target?.src || event.target?.href}`), true)
+  addEventListener('unhandledrejection', ({ reason }) => report(`Unhandled rejection: ${reason?.stack || reason}`))
+  addEventListener('securitypolicyviolation', event => report(`${event.violatedDirective} does not allow ${event.blockedURI}`))
+  Object.defineProperty(window, 'rig', { value: Object.freeze({
+    listen(listener) { hear = listener; post({ ready: true }) },
+    send,
+  }) })
+  parent.postMessage('rig', '*')
+})()

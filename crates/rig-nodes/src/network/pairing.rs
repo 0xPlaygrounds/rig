@@ -322,6 +322,22 @@ impl PairedNode {
         self.node.id()
     }
 
+    /// The machines it is paired with: the id and the name of each.
+    pub fn peers(&self) -> Vec<(String, String)> {
+        let book = self.pairing.lock();
+        let peers = book.store.peers.iter().filter(|(_, pin)| pin.complete);
+        peers
+            .map(|(name, pin)| (pin.id.to_string(), name.clone()))
+            .collect()
+    }
+
+    /// The link to the machine `id`, if there is one now.
+    pub fn link_to(&self, id: &str) -> Option<Link> {
+        let mut peers = self.peers().into_iter();
+        let (_, name) = peers.find(|(peer, _)| peer == id)?;
+        self.link(&name)
+    }
+
     /// The ids of the machines it is paired with.
     pub fn known(&self) -> Vec<String> {
         let book = self.pairing.lock();

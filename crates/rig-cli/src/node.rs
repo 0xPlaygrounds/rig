@@ -21,13 +21,15 @@ use crate::run::{ask_secret, refused};
 pub(crate) const USAGE: &str = "\
 Usage: rig node start [-r <id|name>] [--detached]
        rig node attach | stop [--yes] | status
-       rig node invite | pair | unpair <name>
+       rig node open | invite | pair | unpair <name>
 
   start     Run rig so that its agents go on with no window open, and show it.
             With -r it goes on with that session, which no other rig may have
             open. With --detached, or without a terminal, it is not shown.
   attach    Show it in this terminal. Ctrl+\\ twice closes the view, and the
             agents go on.
+  open      Show the agents in a tab of your browser. A tab that was open
+            before ends.
   stop      End it. It asks first if agents are working; --yes does not ask.
   status    Which process holds this machine's links, and the paired machines.
   invite    Let another machine in: it gets the code that this one shows.
@@ -57,6 +59,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode> {
         ["invite" | "pair"] if !launch.terminal => {
             Ok(refused("machines are paired at a terminal, by a person"))
         }
+        ["open"] => open(&home),
         [request @ ("invite" | "pair")] => ask(launch, &home, request),
         ["unpair", name] => ask(launch, &home, &format!("unpair {name}")),
         _ => {
@@ -128,6 +131,36 @@ fn start(launch: &Launch, home: &Home, layout: &HoldLayout, options: &[&str]) ->
     }
     println!("It runs. `rig node attach` shows it.");
     Ok(ExitCode::SUCCESS)
+}
+
+/// Opens the tab by a private file, so that no command line has its code.
+#[allow(
+    clippy::disallowed_methods,
+    reason = "the browser is the person's, and outlives this command"
+)]
+fn open(home: &Home) -> Result<ExitCode> {
+    let file = answer(home, "open").map_err(|why| match why.kind() {
+        ErrorKind::NotFound | ErrorKind::ConnectionRefused => none(),
+        _ => why.to_string(),
+    })?;
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let opened = std::process::Command::new(opener).arg(&file).status();
+    if !opened.is_ok_and(|status| status.success()) {
+        println!("Open this file in your browser within a minute:\n{file}");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// What to do when no Rig answers.
+fn none() -> String {
+    format!(
+        "no rig on this machine holds its links. `rig node start` starts one, or start rig as \
+         usual; {PLUGIN}"
+    )
 }
 
 fn show(layout: &HoldLayout) -> Result<ExitCode> {
@@ -207,11 +240,7 @@ fn ask(launch: &Launch, home: &Home, request: &str) -> Result<ExitCode> {
                 ErrorKind::NotFound | ErrorKind::ConnectionRefused
             ) =>
         {
-            return Err(format!(
-                "no rig on this machine holds its links. `rig node start` starts one, or start \
-                 rig as usual; {PLUGIN}"
-            )
-            .into());
+            return Err(none().into());
         }
         Err(why) => return Err(why.into()),
     };

@@ -14,6 +14,7 @@ use rig_nodes::{PAIRING_DEFAULT, PairedNode, Pending, Target};
 use tokio::runtime::Handle;
 use tokio::time::timeout;
 
+use crate::tab::Tab;
 use crate::{Client, join, systems};
 
 /// How long an invitation waits for the other machine.
@@ -120,8 +121,10 @@ fn open(app: &mut App) -> Result<()> {
     });
     app.insert_resource(Links(node.clone()));
     let working = app.world_mut().get_resource_or_init::<Working>().0.clone();
+    let tab = Tab::open(dir, node.clone(), client.clone(), &runtime);
     let desk = Desk {
         node,
+        tab: tab.map_err(|why| format!("there is no page for a browser: {why}")),
         client,
         runtime,
         session,
@@ -173,6 +176,7 @@ fn count(working: Res<Working>, agents: Query<&Activity, With<Agent>>) {
 #[derive(Clone)]
 struct Desk {
     node: PairedNode,
+    tab: std::result::Result<Tab, String>,
     client: Client,
     runtime: Handle,
     session: String,
@@ -221,6 +225,10 @@ impl Desk {
                 self.session,
                 self.node.status().map_err(text)?
             )),
+            ("open", "") => {
+                let file = self.tab.as_ref().map_err(Clone::clone)?.invite();
+                Ok(file.map_err(text)?.display().to_string())
+            }
             ("invite", "") => self.invite(line),
             ("pair", "") => self.pair(line),
             ("unpair", name) if !name.is_empty() => {

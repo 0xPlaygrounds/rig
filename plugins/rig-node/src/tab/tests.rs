@@ -1,0 +1,318 @@
+use std::io::{BufRead, BufReader, Read};
+use std::net::TcpStream;
+use std::process::{Command, Stdio};
+
+use rig_harness_test_support::MemoryStore;
+
+use super::*;
+use crate::tests::{Running, Runs, calling, need};
+
+/// A session, and the tab of its machine. Nothing of it is the user's own.
+struct Seat {
+    running: Running,
+    tab: Tab,
+    dir: tempfile::TempDir,
+}
+
+fn seat() -> Seat {
+    let dir = need(tempfile::tempdir().ok(), "no directory");
+    let (model, runs) = (calling("work"), Runs::default());
+    let mut running = Running::start(&MemoryStore::default(), &model, &runs);
+    let home = dir.path().join("node");
+    let node = running
+        .runtime
+        .block_on(PairedNode::open(&home, Some("test")));
+    let node = need(node.ok(), "no node");
+    let client = running.called(&node.id());
+    let tab = Tab::open(home, node, client, running.runtime.handle());
+    let tab = need(tab.ok(), "no tab");
+    Seat { running, tab, dir }
+}
+
+impl Seat {
+    fn host(&self) -> String {
+        self.tab.lock().host.clone()
+    }
+
+    /// What a request with these headers gets: the status and the body.
+    fn ask(&self, head: &str, headers: &[(&str, &str)], body: &str) -> (u16, String) {
+        let host = self.host();
+        let mut text = format!("{head} HTTP/1.1\r\n");
+        let given = headers.iter().any(|(name, _)| *name == "host");
+        let own = [("host", host.as_str())];
+        for (name, value) in own.iter().filter(|_| !given).chain(headers) {
+            text += &format!("{name}: {value}\r\n");
+        }
+        text += &format!(
+            "content-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = need(TcpStream::connect(&host).ok(), "nobody listens");
+        assert!(
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .is_ok()
+        );
+        assert!(stream.write_all(text.as_bytes()).is_ok());
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        let status = answer.split(' ').nth(1).and_then(|it| it.parse().ok());
+        let body = answer
+            .split_once("\r\n\r\n")
+            .map(|(_, body)| body.to_owned());
+        (status.unwrap_or_default(), body.unwrap_or_default())
+    }
+
+    /// The same, as a page of this address would.
+    fn own(&self, path: &str, token: Option<&str>, body: &Value) -> (u16, Value) {
+        let origin = format!("http://{}", self.host());
+        let mut headers = vec![("origin", origin.as_str())];
+        headers.extend(token.map(|token| ("x-rig-token", token)));
+        let (status, body) = self.ask(&format!("POST {path}"), &headers, &body.to_string());
+        (status, serde_json::from_str(&body).unwrap_or_default())
+    }
+
+    fn code(&self) -> (String, PathBuf) {
+        let file = need(self.tab.invite().ok(), "no file");
+        let text = fs::read_to_string(&file).unwrap_or_default();
+        let code = text
+            .split("#code=")
+            .nth(1)
+            .and_then(|it| it.split('"').next());
+        (need(code, "no code").to_owned(), file)
+    }
+
+    fn key(&self, code: &str) -> Option<String> {
+        let (_, given) = self.own("/enter", None, &json!({"code": code}));
+        Some(given.get("key")?.as_str()?.to_owned())
+    }
+
+    /// Lets a tab with `key` prove itself, for the address `host`.
+    fn token(&self, key: &str, host: &str) -> Option<String> {
+        let word = "w".repeat(64);
+        let (_, theirs) = self.own("/hello", None, &json!({"word": word}));
+        let other = theirs.get("other")?.as_str()?;
+        let mac = |who: &str| {
+            let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).ok()?;
+            for part in [who, host, &word, other] {
+                mac.update(part.as_bytes());
+                mac.update(&[0]);
+            }
+            Some(hex(&mac.finalize().into_bytes()))
+        };
+        // Theirs comes first, and is no proof of the other side.
+        let proof = theirs.get("proof")?.as_str()?;
+        let right = key == self.tab.lock().kept.key.clone()? && host == self.host();
+        assert_eq!(mac("rig")? == proof, right);
+        let said = |proof: &str| json!({"word": word, "other": other, "proof": proof});
+        let (_, given) = self.own("/prove", None, &said(&mac("tab")?));
+        let token = given.get("token")?.as_str()?.to_owned();
+        // The same words are good for nothing after that.
+        assert_eq!(self.own("/prove", None, &said(&mac("tab")?)).0, 403);
+        Some(token)
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    fs::metadata(path).map_or(0, |it| it.permissions().mode() & 0o777)
+}
+
+#[test]
+fn a_code_is_private_and_works_once_and_for_a_minute() {
+    let seat = seat();
+    let (code, file) = seat.code();
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(file.parent().map(mode), Some(0o700));
+    assert_eq!(mode(&seat.dir.path().join("node/tab")), 0o600);
+    assert_eq!(seat.key("0"), None);
+    let key = seat.key(&code);
+    assert!(key.is_some() && !file.exists());
+    assert_eq!(seat.key(&code), None, "twice");
+
+    let (late, file) = seat.code();
+    if let Some(code) = &mut seat.tab.lock().code {
+        code.until = Instant::now();
+    }
+    assert_eq!(seat.key(&late), None, "too late");
+    let began = Instant::now();
+    while file.exists() && began.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!file.exists(), "its file stays");
+    // The last one counts, and the one before is of no use.
+    let (old, file) = seat.code();
+    let (new, _) = seat.code();
+    assert!(!file.exists());
+    assert_eq!(seat.key(&old), None);
+    assert!(seat.key(&new).is_some_and(|new| Some(new) != key));
+}
+
+#[test]
+fn both_sides_prove_themselves_and_only_for_this_address() {
+    let seat = seat();
+    let key = need(seat.key(&seat.code().0), "no key");
+    let host = seat.host();
+    assert_eq!(seat.token(&"0".repeat(64), &host), None, "another key");
+    // What a program on another port passes on between the two.
+    assert_eq!(seat.token(&key, "127.0.0.1:1"), None, "another address");
+    let first = need(seat.token(&key, &host), "no token");
+    assert_eq!(seat.own("/say", Some(&first), &json!([])).0, 200);
+    let second = need(seat.token(&key, &host), "no token");
+    assert_eq!(
+        seat.own("/say", Some(&first), &json!([])).0,
+        403,
+        "the older tab"
+    );
+    assert_eq!(seat.own("/say", Some(&second), &json!([])).0, 200);
+    // `rig node open` ends the key too.
+    assert!(seat.key(&seat.code().0).is_some());
+    assert_eq!(seat.own("/say", Some(&second), &json!([])).0, 403);
+    assert_eq!(seat.token(&key, &host), None);
+}
+
+#[test]
+fn strangers_are_turned_away_each_for_its_own_reason() {
+    let seat = seat();
+    let key = need(seat.key(&seat.code().0), "no key");
+    let token = need(seat.token(&key, &seat.host()), "no token");
+    let origin = format!("http://{}", seat.host());
+    let port = seat.tab.lock().kept.port;
+    let pointed = format!("evil.example:{port}");
+    let guessed = format!("v{}.localhost:{port}", "0".repeat(32));
+    let wrong = "0".repeat(64);
+    let own = ("origin", origin.as_str());
+    let has = ("x-rig-token", token.as_str());
+    let post = "POST /say";
+    for (who, head, headers, status) in [
+        ("without a token", post, vec![own], 403),
+        (
+            "a wrong token",
+            post,
+            vec![own, ("x-rig-token", &*wrong)],
+            403,
+        ),
+        (
+            "a name that points here",
+            post,
+            vec![own, has, ("host", &*pointed)],
+            421,
+        ),
+        (
+            "another address",
+            post,
+            vec![("origin", "http://127.0.0.1:1"), has],
+            403,
+        ),
+        ("a frame", post, vec![("origin", "null"), has], 403),
+        ("nobody says from where", post, vec![has], 403),
+        (
+            "news from elsewhere",
+            "GET /news",
+            vec![("sec-fetch-site", "cross-site"), has],
+            403,
+        ),
+        (
+            "news without a token",
+            "GET /news",
+            vec![("sec-fetch-site", "same-origin")],
+            403,
+        ),
+        (
+            "a code from elsewhere",
+            "POST /enter",
+            vec![("origin", "http://evil.example")],
+            403,
+        ),
+        (
+            "a version by guess",
+            "GET /index.html",
+            vec![("host", &*guessed)],
+            421,
+        ),
+        ("a file of the disk", "GET /../tab", vec![own, has], 404),
+        ("the tab itself", post, vec![own, has], 200),
+    ] {
+        assert_eq!(seat.ask(head, &headers, "[]").0, status, "{who}");
+    }
+    let (status, page) = seat.ask("GET /", &[], "");
+    assert!(status == 200 && !page.contains(&token) && !page.contains(&key));
+}
+
+/// The address is the same after a restart, and another if it is taken.
+#[test]
+fn the_tab_is_found_again_and_drafts_with_it() {
+    let seat = seat();
+    let home = seat.dir.path().join("node");
+    let port = seat.tab.lock().kept.port;
+    let drafts = BTreeMap::from([("k1".to_owned(), "half".to_owned())]);
+    {
+        let mut inner = seat.tab.lock();
+        inner.kept.drafts = drafts.clone();
+        assert!(inner.save().is_ok());
+    }
+    let runtime = seat.running.runtime.handle();
+    let other = need(tempfile::tempdir().ok(), "no directory");
+    let other = other.path().join("node");
+    let node = seat
+        .running
+        .runtime
+        .block_on(PairedNode::open(&other, Some("b")));
+    let node = need(node.ok(), "no node");
+    assert!(fs::copy(home.join("tab"), other.join("tab")).is_ok());
+    let client = seat.running.client();
+    let tab = need(Tab::open(other, node, client, runtime).ok(), "no tab");
+    let inner = tab.lock();
+    assert_ne!(inner.kept.port, port, "it is taken by the first");
+    assert_eq!(inner.page.drafts(), drafts);
+}
+
+/// All of it, in the browser of the person.
+#[test]
+#[ignore = "needs Node.js and the Firefox of Playwright"]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "a test starts a program that no session owns"
+)]
+fn a_tab_in_firefox_speaks_with_the_agents_and_takes_only_good_pages() {
+    let mut seat = seat();
+    let page = seat.dir.path().join("node/page");
+    assert!(fs::create_dir(&page).is_ok());
+    let (_, file) = seat.code();
+    let child = Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/web/check.js"))
+        .args([&file, &page])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn();
+    let mut child = need(child.ok(), "no Node.js");
+    let output = BufReader::new(need(child.stdout.take(), "no output"));
+    let (send, lines) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in output.lines().map_while(Result::ok) {
+            let _ = send.send(line);
+        }
+    });
+    let began = Instant::now();
+    let status = loop {
+        seat.running.app.update();
+        while let Ok(line) = lines.try_recv() {
+            println!("{line}");
+            if line == "more" {
+                let file = json!(seat.code().1).to_string();
+                let input = child.stdin.as_mut();
+                assert!(input.is_some_and(|input| writeln!(input, "{file}").is_ok()));
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            break status;
+        }
+        if began.elapsed() > Duration::from_secs(180) {
+            let _ = child.kill();
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    };
+    for line in lines.try_iter() {
+        println!("{line}");
+    }
+    assert!(status.success());
+}

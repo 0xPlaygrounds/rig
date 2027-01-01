@@ -19,6 +19,8 @@ mod host;
 mod list;
 mod queue;
 mod rows;
+#[cfg(all(unix, feature = "host"))]
+mod tab;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Mutex;

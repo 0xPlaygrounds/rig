@@ -1,0 +1,705 @@
+//! The page in a tab of the person's own browser, served to this machine alone.
+//!
+//! A tab gets a key of its own for a one-time code, which `rig node open` puts
+//! in a private file. Each time it comes back, both sides prove that they have
+//! the key, for this address and for two random words, before anything else is
+//! said. Another program can hold the address while Rig is down. A tab that is
+//! loaded anew then runs that program's code, which can read the key: `rig node
+//! open` ends it and makes another.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::net::{Ipv4Addr, TcpListener};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use futures::stream;
+use hmac::{Hmac, KeyInit, Mac};
+use rig_nodes::{Action, Lost, Page, PairedNode, Reply, Tell};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, mpsc};
+
+use crate::Client;
+
+/// How long the code of `rig node open` can be used.
+const CODE: Duration = Duration::from_secs(60);
+/// How long a tab has to prove itself.
+const CHALLENGE: Duration = Duration::from_secs(10);
+/// How often the agents are asked for what is new.
+const ROUND: Duration = Duration::from_secs(1);
+/// The most that a tab says at once.
+const LARGEST: usize = 4 * 1024 * 1024;
+
+type Files = BTreeMap<String, Vec<u8>>;
+
+macro_rules! web {
+    ($path:literal) => {
+        include_str!(concat!("../web/", $path))
+    };
+}
+
+/// What only the tab itself gets. No agent edits it.
+const OURS: [(&str, &str, &str); 6] = [
+    ("/", "text/html", web!("tab/index.html")),
+    ("/tab.js", "text/javascript", web!("tab/tab.js")),
+    ("/tab.css", "text/css", web!("tab/tab.css")),
+    ("/play.js", "text/javascript", web!("seam/play.js")),
+    ("/rehearse.js", "text/javascript", web!("seam/rehearse.js")),
+    ("/traces.js", "text/javascript", web!("traces/traces.js")),
+];
+/// What goes into each version of the page.
+const FRAME: &str = web!("tab/frame.js");
+const PAGE: [(&str, &str); 4] = [
+    ("index.html", web!("ui/index.html")),
+    ("style.css", web!("ui/style.css")),
+    ("app.js", web!("ui/app.js")),
+    ("markdown.js", web!("ui/markdown.js")),
+];
+
+/// 32 random bytes, as letters.
+fn random() -> std::io::Result<String> {
+    let mut bytes = [0; 32];
+    getrandom::fill(&mut bytes).map_err(std::io::Error::other)?;
+    Ok(hex(&bytes))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn same(one: &str, other: &str) -> bool {
+    one.as_bytes().ct_eq(other.as_bytes()).into()
+}
+
+/// What is kept from one start to the next.
+#[derive(Default, Serialize, Deserialize)]
+struct Kept {
+    port: u16,
+    key: Option<String>,
+    drafts: BTreeMap<String, String>,
+}
+
+/// A code that was given out, in its file.
+struct Code {
+    secret: String,
+    until: Instant,
+    file: PathBuf,
+}
+
+impl Drop for Code {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.file);
+    }
+}
+
+struct Inner {
+    /// `127.0.0.1` and the port.
+    host: String,
+    home: PathBuf,
+    kept: Kept,
+    code: Option<Code>,
+    /// The random words of both sides, until the tab proves itself.
+    asked: Vec<(String, String, Instant)>,
+    token: Option<String>,
+    news: Option<mpsc::UnboundedSender<String>>,
+    /// By the host name that each is served under.
+    versions: BTreeMap<String, Arc<Files>>,
+    offered: Option<String>,
+    page: Page,
+    /// What named an agent that is not in the list yet.
+    late: Vec<(String, Action)>,
+}
+
+/// The server of the tab. Clones are one.
+#[derive(Clone)]
+pub(crate) struct Tab {
+    inner: Arc<Mutex<Inner>>,
+    /// There is something to send or to tell.
+    stirred: Arc<Notify>,
+}
+
+/// One thing a tab says.
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Said {
+    /// What the page asks. The id is new for each, and the same when it is
+    /// said again.
+    Act { id: String, action: Value },
+    /// It wants everything, for a page that is new.
+    All,
+    /// What came of trying a version.
+    Tried { digest: String, why: Option<String> },
+}
+
+#[derive(Deserialize)]
+struct Enter {
+    code: String,
+}
+
+#[derive(Deserialize)]
+struct Hello {
+    word: String,
+}
+
+#[derive(Deserialize)]
+struct Prove {
+    word: String,
+    other: String,
+    proof: String,
+}
+
+fn prefix(tell: &str, messages: &[Tell]) -> String {
+    json!({"t": tell, "messages": messages}).to_string()
+}
+
+impl Inner {
+    fn save(&self) -> std::io::Result<()> {
+        let bytes = serde_json::to_vec(&self.kept)?;
+        private(&self.home.join("tab"), &bytes)
+    }
+
+    /// The proof that `who` has the key, for this address and both words.
+    fn mac(&self, who: &str, word: &str, other: &str) -> Option<Hmac<Sha256>> {
+        let key = self.kept.key.as_ref()?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes()).ok()?;
+        for part in [who, &self.host, word, other] {
+            mac.update(part.as_bytes());
+            mac.update(&[0]);
+        }
+        Some(mac)
+    }
+
+    fn say(&mut self, line: String) {
+        if let Some(news) = &self.news
+            && news.send(line + "\n").is_err()
+        {
+            self.news = None;
+        }
+    }
+
+    /// Ends the tab that is in use, which then says so.
+    fn moved(&mut self) {
+        self.say(json!({"t": "moved"}).to_string());
+        (self.news, self.token) = (None, None);
+    }
+
+    /// Serves `files` under a name that only this tab is told.
+    fn add(&mut self, files: Files) -> std::io::Result<(String, String)> {
+        let mut digest = Sha256::new();
+        for (name, bytes) in &files {
+            digest.update(name.as_bytes());
+            digest.update(Sha256::digest(bytes));
+        }
+        let digest = hex(&digest.finalize());
+        let port = self.kept.port;
+        let host = format!("v{}.localhost:{port}", &random()?[..32]);
+        let address = format!("http://{host}/index.html");
+        self.versions.insert(host, Arc::new(files));
+        Ok((digest, address))
+    }
+
+    /// Offers the page that is in the person's own folder, if it is another
+    /// than the last, and with `all` the one that is built in too.
+    fn offer(&mut self, all: bool) -> std::io::Result<()> {
+        if all {
+            self.versions.clear();
+            self.offered = None;
+            let (digest, src) = self.add(shipped())?;
+            self.say(json!({"t": "shipped", "digest": digest, "src": src}).to_string());
+        }
+        let Some(files) = own(&self.home.join("page")) else {
+            return Ok(());
+        };
+        let (digest, src) = self.add(files)?;
+        if self.offered.as_ref() != Some(&digest) {
+            self.say(json!({"t": "offer", "digest": digest, "src": src}).to_string());
+            self.offered = Some(digest);
+        } else {
+            let host = src.trim_start_matches("http://").split('/').next();
+            self.versions.remove(host.unwrap_or_default());
+        }
+        Ok(())
+    }
+
+    fn act(&mut self, id: String, action: Action) {
+        if !self.page.act(action.clone(), id.clone()) && self.late.len() < 256 {
+            self.late.push((id, action));
+        }
+    }
+}
+
+fn shipped() -> Files {
+    let files = PAGE.iter();
+    files
+        .map(|(name, text)| ((*name).to_owned(), text.as_bytes().to_vec()))
+        .collect()
+}
+
+/// The page in `dir`, if there is one: what is built in, with the files of the
+/// person in their place.
+fn own(dir: &Path) -> Option<Files> {
+    let mut files = shipped();
+    let mut own = false;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let name = entry.file_name().into_string().ok()?;
+        let plain = entry.file_type().is_ok_and(|kind| kind.is_file());
+        if plain && files.len() < 64 && entry.metadata().is_ok_and(|it| it.len() < 1 << 20) {
+            files.insert(name, fs::read(entry.path()).ok()?);
+            own = true;
+        }
+    }
+    own.then_some(files)
+}
+
+/// Writes a file that only this user can read, whole or not at all.
+fn private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let beside = path.with_extension("new");
+    let _ = fs::remove_file(&beside);
+    let mut options = fs::File::options();
+    let mut file = options
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&beside)?;
+    file.write_all(bytes)?;
+    fs::rename(beside, path)
+}
+
+/// Where the file with the code goes: the user's own runtime directory, and on
+/// macOS the temporary one, which is each user's own there.
+fn runtime(home: &Path) -> std::io::Result<PathBuf> {
+    let dir = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let mac = || cfg!(target_os = "macos").then(std::env::temp_dir);
+    let dir = dir.filter(|dir| dir.is_absolute()).or_else(mac);
+    let dir = dir.map_or_else(|| home.join("open"), |dir| dir.join("rig"));
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let mode = fs::symlink_metadata(&dir)?;
+    if !mode.is_dir() || mode.permissions().mode() & 0o077 != 0 {
+        let why = format!("{} is not private", dir.display());
+        return Err(std::io::Error::other(why));
+    }
+    Ok(dir)
+}
+
+impl Tab {
+    /// Serves the tab for the agents that `client` and the links of `node`
+    /// reach. `home` is the private folder of the node.
+    pub(crate) fn open(
+        home: PathBuf,
+        node: PairedNode,
+        client: Client,
+        runtime: &Handle,
+    ) -> std::io::Result<Self> {
+        let kept = fs::read(home.join("tab")).ok();
+        let kept = kept.and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok());
+        let mut kept = kept.unwrap_or_default();
+        // The same address as before, so that the tab finds it again.
+        let bind = |port| TcpListener::bind((Ipv4Addr::LOCALHOST, port));
+        let listener = bind(kept.port).or_else(|_| bind(0))?;
+        listener.set_nonblocking(true)?;
+        kept.port = listener.local_addr()?.port();
+        let mut page = Page::default();
+        page.remember(kept.drafts.clone());
+        let inner = Inner {
+            host: format!("127.0.0.1:{}", kept.port),
+            home,
+            kept,
+            code: None,
+            asked: Vec::new(),
+            token: None,
+            news: None,
+            versions: BTreeMap::new(),
+            offered: None,
+            page,
+            late: Vec::new(),
+        };
+        inner.save()?;
+        let tab = Self {
+            inner: Arc::new(Mutex::new(inner)),
+            stirred: Arc::default(),
+        };
+        let router = axum::Router::new().fallback(answer).with_state(tab.clone());
+        runtime.spawn(async move {
+            if let Ok(listener) = tokio::net::TcpListener::from_std(listener) {
+                let _ = axum::serve(listener, router).await;
+            }
+        });
+        runtime.spawn(tab.clone().run(node, client));
+        Ok(tab)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Makes a file that opens the tab once, in the next minute.
+    pub(crate) fn invite(&self) -> std::io::Result<PathBuf> {
+        let mut inner = self.lock();
+        let secret = random()?;
+        let file = runtime(&inner.home)?.join(format!("open-{}.html", &random()?[..32]));
+        let page = format!(
+            "<!doctype html><meta charset=\"utf-8\"><title>Rig</title>\
+             <meta name=\"referrer\" content=\"no-referrer\">\
+             <meta http-equiv=\"refresh\" content=\"0;url=http://{}/#code={secret}\">",
+            inner.host
+        );
+        private(&file, page.as_bytes())?;
+        inner.code = Some(Code {
+            secret,
+            until: Instant::now() + CODE,
+            file: file.clone(),
+        });
+        drop(inner);
+        self.stirred.notify_one();
+        Ok(file)
+    }
+
+    /// Asks for what is new while a tab listens, and tells it.
+    async fn run(self, node: PairedNode, client: Client) {
+        let mut round = tokio::time::interval(ROUND);
+        round.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = round.tick() => self.round(&node),
+                () = self.stirred.notified() => {}
+            }
+            let asks = {
+                let mut inner = self.lock();
+                for (id, action) in std::mem::take(&mut inner.late) {
+                    inner.act(id, action);
+                }
+                let asks = match &inner.news {
+                    Some(_) => inner.page.asks(),
+                    None => Vec::new(),
+                };
+                let tells = inner.page.tells();
+                if !tells.is_empty() {
+                    inner.say(prefix("tell", &tells));
+                }
+                asks
+            };
+            for asked in asks {
+                let (tab, client, node) = (self.clone(), client.clone(), node.clone());
+                tokio::spawn(async move {
+                    let request = asked.clone();
+                    let reply = if request.target.node == node.id() {
+                        Ok(client.request(node.id(), request).await)
+                    } else {
+                        match node.link_to(&request.target.node) {
+                            Some(link) => link.request(request).await.map_err(|_| Lost::Unknown),
+                            None => Err(Lost::Unsent),
+                        }
+                    };
+                    tab.take(&asked, reply);
+                });
+            }
+        }
+    }
+
+    fn take(&self, asked: &rig_nodes::Request, reply: Result<Reply, Lost>) {
+        self.lock().page.take(asked, reply);
+        self.stirred.notify_one();
+    }
+
+    fn round(&self, node: &PairedNode) {
+        let mut inner = self.lock();
+        if inner
+            .code
+            .as_ref()
+            .is_some_and(|code| code.until <= Instant::now())
+        {
+            inner.code = None;
+        }
+        let drafts = inner.page.drafts();
+        if drafts != inner.kept.drafts {
+            inner.kept.drafts = drafts;
+            let _ = inner.save();
+        }
+        if inner
+            .news
+            .as_ref()
+            .is_none_or(mpsc::UnboundedSender::is_closed)
+        {
+            inner.news = None;
+            return;
+        }
+        let mut machines = vec![(node.id(), node.name())];
+        machines.extend(node.peers());
+        inner.page.machines(machines);
+        inner.page.round();
+        let _ = inner.offer(false);
+    }
+}
+
+fn no(status: StatusCode, why: &'static str) -> Response {
+    (status, why).into_response()
+}
+
+fn reply(kind: &str, policy: &str, body: impl Into<Body>) -> Response {
+    let kind = format!("{kind}; charset=utf-8");
+    let headers = [
+        (header::CONTENT_TYPE, kind.as_str()),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::CONTENT_SECURITY_POLICY, policy),
+    ];
+    (headers, body.into()).into_response()
+}
+
+/// Answers all that reaches the port. Who may speak with Rig is a page of our
+/// own address that has the token. Who may read a version has to know its name,
+/// which is as secret.
+async fn answer(State(tab): State<Tab>, request: Request) -> Response {
+    let (head, body) = request.into_parts();
+    let text = |name| head.headers.get(name).and_then(|it| it.to_str().ok());
+    let host = text(header::HOST).unwrap_or_default().to_owned();
+    let path = head.uri.path().to_owned();
+    let (own, version) = {
+        let inner = tab.lock();
+        (inner.host.clone(), inner.versions.get(&host).cloned())
+    };
+    if let Some(version) = version {
+        return frame(&head.method, &own, &host, &path, &version);
+    }
+    // A name that somebody pointed at this machine is not ours.
+    if host != own {
+        return no(
+            StatusCode::MISDIRECTED_REQUEST,
+            "This address is not served here",
+        );
+    }
+    let ours = OURS.iter().find(|(it, ..)| *it == path);
+    if let (&Method::GET, Some((_, kind, text))) = (&head.method, ours) {
+        let port = own.rsplit(':').next().unwrap_or_default();
+        let policy = format!(
+            "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; \
+             frame-src http://*.localhost:{port}; base-uri 'none'; form-action 'none'; \
+             frame-ancestors 'none'"
+        );
+        return alone(reply(kind, &policy, *text));
+    }
+    if !from_ours(&head.headers, &own) {
+        return no(StatusCode::FORBIDDEN, "Not from there");
+    }
+    if (&head.method, path.as_str()) == (&Method::GET, "/news") {
+        return match allowed(&tab, &head.headers) {
+            true => news(&tab),
+            false => no(StatusCode::FORBIDDEN, "Not allowed"),
+        };
+    }
+    if head.method != Method::POST {
+        return no(StatusCode::NOT_FOUND, "There is no such file");
+    }
+    if path == "/say" && !allowed(&tab, &head.headers) {
+        return no(StatusCode::FORBIDDEN, "Not allowed");
+    }
+    let Ok(body) = to_bytes(body, LARGEST).await else {
+        return no(StatusCode::PAYLOAD_TOO_LARGE, "Too long");
+    };
+    let answer = match path.as_str() {
+        "/enter" => enter(&tab, &body),
+        "/hello" => hello(&tab, &body),
+        "/prove" => prove(&tab, &body),
+        "/say" => say(&tab, &body),
+        _ => return no(StatusCode::NOT_FOUND, "There is no such file"),
+    };
+    answer.map_or_else(
+        || no(StatusCode::FORBIDDEN, "Not allowed"),
+        |answer| {
+            alone(reply(
+                "application/json",
+                "default-src 'none'",
+                answer.to_string(),
+            ))
+        },
+    )
+}
+
+/// Keeps it from pages of other addresses.
+fn alone(mut response: Response) -> Response {
+    let same = header::HeaderValue::from_static("same-origin");
+    let headers = response.headers_mut();
+    headers.insert("cross-origin-resource-policy", same.clone());
+    headers.insert("cross-origin-opener-policy", same);
+    response
+}
+
+/// A browser says where a request comes from, unless it is a GET of the same
+/// address.
+fn from_ours(headers: &HeaderMap, own: &str) -> bool {
+    match headers.get(header::ORIGIN) {
+        Some(from) => from.to_str().ok() == Some(&format!("http://{own}")),
+        None => headers
+            .get("sec-fetch-site")
+            .is_some_and(|it| it == "same-origin"),
+    }
+}
+
+fn allowed(tab: &Tab, headers: &HeaderMap) -> bool {
+    let said = headers.get("x-rig-token").and_then(|it| it.to_str().ok());
+    let inner = tab.lock();
+    said.zip(inner.token.as_ref())
+        .is_some_and(|(said, token)| same(said, token))
+}
+
+/// A file of one version of the page.
+fn frame(method: &Method, own: &str, host: &str, path: &str, files: &Files) -> Response {
+    let name = path.trim_start_matches('/');
+    let kind = match name.rsplit('.').next() {
+        Some("html") => "text/html",
+        Some("js") => "text/javascript",
+        Some("css") => "text/css",
+        Some("svg") => "image/svg+xml",
+        _ => "application/octet-stream",
+    };
+    let body = match (method, name, files.get(name)) {
+        (&Method::GET, "frame.js", _) => FRAME.as_bytes().to_vec(),
+        (&Method::GET, "index.html", Some(page)) => [
+            b"<!doctype html><script src=\"frame.js\"></script>",
+            page.as_slice(),
+        ]
+        .concat(),
+        (&Method::GET, _, Some(body)) => body.clone(),
+        _ => return no(StatusCode::NOT_FOUND, "There is no such file"),
+    };
+    // No 'self', as in a sandbox that is nobody.
+    let at = format!("http://{host}");
+    let policy = format!(
+        "sandbox allow-scripts; default-src 'none'; script-src {at}; style-src {at} \
+         'unsafe-inline'; img-src {at} data:; font-src {at}; base-uri 'none'; form-action \
+         'none'; frame-ancestors http://{own}"
+    );
+    let mut response = reply(kind, &policy, body);
+    let headers = response.headers_mut();
+    // Modules are asked for by a page without an address.
+    let any = header::HeaderValue::from_static("*");
+    headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, any);
+    let cross = header::HeaderValue::from_static("cross-origin");
+    headers.insert("cross-origin-resource-policy", cross);
+    response
+}
+
+/// A key for the code, which then is of no more use. It ends the tab before.
+fn enter(tab: &Tab, body: &[u8]) -> Option<Value> {
+    let asked: Enter = serde_json::from_slice(body).ok()?;
+    let mut inner = tab.lock();
+    let code = inner.code.as_ref()?;
+    if code.until <= Instant::now() || !same(&code.secret, &asked.code) {
+        return None;
+    }
+    inner.code = None;
+    inner.moved();
+    inner.asked.clear();
+    let key = random().ok()?;
+    inner.kept.key = Some(key.clone());
+    inner.save().ok()?;
+    Some(json!({"key": key}))
+}
+
+/// Proves to a tab that this is Rig.
+fn hello(tab: &Tab, body: &[u8]) -> Option<Value> {
+    let Hello { word } = serde_json::from_slice(body).ok()?;
+    if !(32..=128).contains(&word.len()) {
+        return None;
+    }
+    let mut inner = tab.lock();
+    let other = random().ok()?;
+    let proof = inner.mac("rig", &word, &other)?;
+    let proof = hex(&proof.finalize().into_bytes());
+    let now = Instant::now();
+    inner.asked.retain(|(.., until)| *until > now);
+    if inner.asked.len() >= 16 {
+        inner.asked.remove(0);
+    }
+    let answer = json!({"other": &other, "proof": proof});
+    inner.asked.push((word, other, now + CHALLENGE));
+    Some(answer)
+}
+
+/// Lets a tab in that proves itself. The one before is told that it is not in
+/// use any more.
+fn prove(tab: &Tab, body: &[u8]) -> Option<Value> {
+    let Prove { word, other, proof } = serde_json::from_slice(body).ok()?;
+    let mut inner = tab.lock();
+    let asked = inner
+        .asked
+        .iter()
+        .position(|(a, b, until)| *until > Instant::now() && same(a, &word) && same(b, &other));
+    let (word, other, _) = inner.asked.remove(asked?);
+    let wanted = inner.mac("tab", &word, &other)?.finalize().into_bytes();
+    if !same(&hex(&wanted), &proof) {
+        return None;
+    }
+    inner.moved();
+    let token = random().ok()?;
+    inner.token = Some(token.clone());
+    let mut build = Sha256::new();
+    for (.., text) in OURS {
+        build.update(Sha256::digest(text));
+    }
+    Some(json!({"token": token, "build": hex(&build.finalize())}))
+}
+
+/// What is new, a line of JSON each, until the tab is gone or another is in use.
+fn news(tab: &Tab) -> Response {
+    let (send, lines) = mpsc::unbounded_channel();
+    let mut inner = tab.lock();
+    inner.news = Some(send);
+    let _ = inner.offer(true);
+    let all = inner.page.all();
+    inner.say(prefix("all", &all));
+    drop(inner);
+    tab.stirred.notify_one();
+    let lines = stream::unfold(lines, |mut lines| async move {
+        let line: String = lines.recv().await?;
+        Some((Ok::<_, std::convert::Infallible>(line), lines))
+    });
+    let body = Body::from_stream(lines);
+    alone(reply("application/x-ndjson", "default-src 'none'", body))
+}
+
+fn say(tab: &Tab, body: &[u8]) -> Option<Value> {
+    let said: Vec<Said> = serde_json::from_slice(body).ok()?;
+    let mut inner = tab.lock();
+    for said in said {
+        match said {
+            // A page that was edited can ask for what there is not.
+            Said::Act { id, action } => {
+                if let Ok(action) = serde_json::from_value(action) {
+                    inner.act(id, action);
+                }
+            }
+            Said::All => {
+                let all = inner.page.all();
+                inner.say(prefix("all", &all));
+            }
+            Said::Tried { digest, why } => {
+                // For the agent that edits the page.
+                let said = why.unwrap_or_else(|| "It works, and waits for a click.".to_owned());
+                let file = inner.home.join("page-verdict.txt");
+                let _ = private(&file, format!("{digest}\n{said}\n").as_bytes());
+            }
+        }
+    }
+    drop(inner);
+    tab.stirred.notify_one();
+    Some(json!({}))
+}
+
+#[cfg(test)]
+mod tests;

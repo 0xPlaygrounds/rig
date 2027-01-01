@@ -2,17 +2,21 @@
 
 One small HTML, CSS and JavaScript client for the agents of several machines.
 It knows no protocol and no network. `Page` of `rig-nodes` does: it says what to
-tell the page and takes what the page asks for. An agent can edit the page, and
-an edit is shown only after it passed the traces in `traces/`.
+tell the page and takes what the page asks for. `rig node open` shows it
+in a tab of the browser the person has. `tab/` is the page of that tab, which
+holds versions of this one in frames and says what it hears to Rig.
+
+An agent can edit the page: files in `$RIG_HOME/node/page` take the place of
+those in `ui/`. A change is tried in the tab on made-up data, out of sight, and
+offered only if it passed `traces/`. `$RIG_HOME/node/page-verdict.txt` says what
+came of it. The person changes to it with a click.
 
 ```sh
-node run.js plain                 # no browser, no dependency
-npm install --no-package-lock
-node run.js chrome                # the one installed
+node run.js                       # the client without a browser
+npm install --no-package-lock     # for check.js, which a test of the plugin runs
 ```
 
-`serve.js` runs the client for another program, as its first lines say. Three
-rules keep the page apart from what is behind it:
+Three rules keep the page apart from what is behind it:
 
 - A target is an opaque string that `Page` made up. It refuses any other.
 - `Page` keeps all that must outlive the page: cursors, drafts, and the messages

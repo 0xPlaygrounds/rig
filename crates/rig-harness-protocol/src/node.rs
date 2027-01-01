@@ -31,7 +31,8 @@ const PATIENCE: Duration = Duration::from_secs(15 * 60);
 /// What a message is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
-    /// The request: `status`, `working`, `invite`, `pair` or `unpair NAME`.
+    /// The request: `status`, `working`, `invite`, `pair`, `open` or
+    /// `unpair NAME`.
     Ask,
     /// To be shown.
     Say,

@@ -21,7 +21,7 @@ use super::*;
 mod killed;
 mod load;
 
-type Scripted = Model<MockScript, MockRuntime>;
+pub(crate) type Scripted = Model<MockScript, MockRuntime>;
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct Args {
@@ -29,14 +29,14 @@ struct Args {
 }
 
 /// What is there. Without it the test fails.
-fn need<T>(value: Option<T>, what: &str) -> T {
+pub(crate) fn need<T>(value: Option<T>, what: &str) -> T {
     assert!(value.is_some(), "{what}");
     value.unwrap_or_else(|| std::process::abort())
 }
 
 /// How often the tool ran, and whether what hangs may end.
 #[derive(Resource, Clone, Default)]
-struct Runs(Arc<AtomicUsize>, Arc<AtomicBool>);
+pub(crate) struct Runs(Arc<AtomicUsize>, Arc<AtomicBool>);
 
 /// The file a `write` adds to, which outlives the process.
 #[derive(Resource)]
@@ -96,10 +96,10 @@ fn let_go(
 }
 
 /// A session with the plugin, and its loop.
-struct Running {
-    app: App,
+pub(crate) struct Running {
+    pub(crate) app: App,
     _wakes: Wakes<()>,
-    runtime: Runtime,
+    pub(crate) runtime: Runtime,
     runs: Runs,
     agent: String,
 }
@@ -121,7 +121,7 @@ fn submit(id: &str, text: &str) -> Op {
     }
 }
 
-fn calling(how: &str) -> Scripted {
+pub(crate) fn calling(how: &str) -> Scripted {
     Model::from_stream_turns([
         calls("same", "act", json!({"how": how})),
         reply("finished"),
@@ -131,7 +131,7 @@ fn calling(how: &str) -> Scripted {
 }
 
 impl Running {
-    fn start(store: &MemoryStore, model: &Scripted, runs: &Runs) -> Self {
+    pub(crate) fn start(store: &MemoryStore, model: &Scripted, runs: &Runs) -> Self {
         let (app, wakes) = app_on(store);
         Self::boot(app, wakes, model, runs)
     }
@@ -220,6 +220,17 @@ impl Running {
     fn take(&mut self, op: Op) {
         let taken = self.ask(op.clone());
         assert!(matches!(taken, Reply::Accepted { .. }), "{op:?}: {taken:?}");
+    }
+
+    pub(crate) fn client(&self) -> Client {
+        self.app.world().resource::<Node>().client()
+    }
+
+    /// Names its machine `node`.
+    pub(crate) fn called(&mut self, node: &str) -> Client {
+        let mut this = self.app.world_mut().resource_mut::<Node>();
+        this.node = node.to_owned();
+        this.client()
     }
 
     fn reader(&self) -> Reader {

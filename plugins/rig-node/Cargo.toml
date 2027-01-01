@@ -15,7 +15,10 @@ workspace = true
 default = ["host"]
 # The plugin for the agent, with this machine's identity and links. Without it
 # the crate is what answers requests, whatever brings them.
-host = ["dep:rustix", "rig-nodes/pairing", "tokio/rt"]
+host = [
+    "dep:axum", "dep:futures", "dep:getrandom", "dep:hmac", "dep:rustix", "dep:sha2", "dep:subtle",
+    "rig-nodes/pairing", "tokio/macros", "tokio/net", "tokio/rt",
+]
 
 [dependencies]
 bevy_ecs = { workspace = true }
@@ -28,7 +31,13 @@ tokio = { workspace = true, features = ["sync", "time"] }
 uuid = { workspace = true, features = ["v4"] }
 
 [target.'cfg(unix)'.dependencies]
+axum = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+getrandom = { version = "0.4", features = ["std"], optional = true }
+hmac = { workspace = true, optional = true }
 rustix = { workspace = true, features = ["system"], optional = true }
+sha2 = { workspace = true, optional = true }
+subtle = { version = "2", optional = true }
 
 [dev-dependencies]
 anyhow = { workspace = true }
