@@ -5,11 +5,13 @@ use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
 use std::sync::mpsc::Sender;
+use std::thread;
 use std::time::{Duration, Instant};
 
 use bevy::input::ButtonState;
-use bevy::input::keyboard::{Key, KeyCode};
+use bevy::input::keyboard::{Key, KeyCode, NativeKeyCode};
 use bevy::input::mouse::MouseButton;
+use bevy::log::warn;
 use bevy::math::{DVec2, IVec2};
 use bevy::winit::converters::convert_physical_key_code;
 use rig_harness::prelude::Wake;
@@ -26,6 +28,7 @@ use wayland_client::protocol::{
     wl_registry::{self, WlRegistry},
     wl_seat::{self, Capability, WlSeat},
     wl_surface::{self, WlSurface},
+    wl_touch::{self, WlTouch},
 };
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::cursor_shape::v1::client::{
@@ -37,6 +40,10 @@ use wayland_protocols::wp::relative_pointer::zv1::client::{
     zwp_relative_pointer_v1::{self, ZwpRelativePointerV1},
 };
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+    zwp_text_input_v3::{self, ContentHint, ContentPurpose, ZwpTextInputV3},
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
@@ -51,6 +58,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 use winit::keyboard::PhysicalKey;
 use winit::platform::scancode::PhysicalKeyExtScancode;
 
+use super::kwin;
 use super::layer::{Role, Screen, Spot};
 use rig_basics::orchestrator::TalkKey;
 
@@ -140,10 +148,18 @@ pub struct Listener {
     on: Option<WlSurface>,
     at: DVec2,
     pressed: Vec<MouseButton>,
+    touch: Option<WlTouch>,
+    /// The finger that is taken for the left button, and where the surface was as it came down.
+    finger: Option<(i32, DVec2)>,
+    /// KWin tells a finger's place from where her window is by then. Others, such as sway, tell it from
+    /// where that was as the finger came down.
+    kwin: bool,
     keys: Option<Keys>,
     /// The keys held, by Linux's code, as they were when they went down.
     held: Vec<(u32, KeyCode, Key)>,
     focused: bool,
+    /// What the input method wrote, until it says that this is all.
+    written: String,
     /// When she lets go of the keys at the latest.
     letting_go: Option<Instant>,
     /// How long until a held key repeats, and then how often.
@@ -172,9 +188,13 @@ impl Listener {
             on: None,
             at: DVec2::ZERO,
             pressed: Vec::new(),
+            touch: None,
+            finger: None,
+            kwin: false,
             keys: None,
             held: Vec::new(),
             focused: false,
+            written: String::new(),
             letting_go: None,
             repeat: (Duration::from_millis(600), Duration::from_millis(40)),
             again: None,
@@ -183,12 +203,16 @@ impl Listener {
             if global.interface == WlOutput::interface().name {
                 listener.plugged(globals.registry(), global.name, global.version, handle);
             }
+            listener.kwin |= global.interface.starts_with("org_kde_kwin_");
         }
         Ok(listener)
     }
 
     /// Hands on what the compositor says until it is told to end, waking the app for it.
     pub fn live(mut self, mut queue: EventQueue<Self>, wake: &Wake) {
+        if self.kwin {
+            self.follow_kwin(wake.clone());
+        }
         while !self.ended {
             let went = self.step(&mut queue);
             if went.is_err() {
@@ -198,6 +222,25 @@ impl Listener {
             if std::mem::take(&mut self.told) {
                 wake.wake();
             }
+        }
+    }
+
+    /// Hands on KWin's global shortcuts, which are no part of Wayland.
+    fn follow_kwin(&self, wake: Wake) {
+        let tell = self.tell.clone();
+        let follow = move || {
+            let said = kwin::follow(|key| {
+                let heard = tell.send(Told::Talk(key)).is_ok();
+                wake.wake();
+                heard
+            });
+            if let Err(why) = said {
+                warn!("no key to talk: {why}");
+            }
+        };
+        let thread = thread::Builder::new().name("fox-keys".to_owned());
+        if let Err(why) = thread.spawn(follow) {
+            warn!("no key to talk: {why}");
         }
     }
 
@@ -303,8 +346,20 @@ impl Listener {
         }
     }
 
+    /// The mouse is at `to` among all screens, or at the nearest place that is on one.
+    fn go(&mut self, to: DVec2) {
+        let nearest = self.screens.iter().map(|screen| screen.nearest(to));
+        let nearest = nearest.min_by(|one, other| {
+            let away = |place: &DVec2| place.distance_squared(to);
+            away(one).total_cmp(&away(other))
+        });
+        self.at = nearest.unwrap_or(to);
+        self.say(Told::Moved(self.at));
+    }
+
     /// The mouse went elsewhere, or its surface did.
     fn leave(&mut self) {
+        self.finger = None;
         if self.on.take().is_none() {
             return;
         }
@@ -589,6 +644,16 @@ impl Dispatch<WlSeat, ()> for Listener {
             let device = mice.map(|mice| mice.get_pointer(&pointer, handle, ()));
             listener.pointer = Some((pointer, motion, device));
         }
+        if !has.contains(Capability::Touch) {
+            if listener.finger.is_some() {
+                listener.leave();
+            }
+            if let Some(touch) = listener.touch.take() {
+                touch.release();
+            }
+        } else if listener.touch.is_none() {
+            listener.touch = Some(seat.get_touch(handle, ()));
+        }
         let can = has.contains(Capability::Keyboard);
         if !can {
             listener.keys = None;
@@ -649,7 +714,8 @@ impl Dispatch<WlPointer, ()> for Listener {
                 };
                 listener.say(Told::Button(button, state));
             }
-            wl_pointer::Event::Leave { .. } => listener.leave(),
+            // The mouse may go as a finger comes down.
+            wl_pointer::Event::Leave { .. } if listener.finger.is_none() => listener.leave(),
             _ => {}
         }
     }
@@ -671,14 +737,54 @@ impl Dispatch<ZwpRelativePointerV1, ()> for Listener {
             return;
         }
         // The mouse stops at the screens' edges, but this goes on.
-        let to = listener.at + DVec2::new(dx, dy);
-        let nearest = listener.screens.iter().map(|screen| screen.nearest(to));
-        let nearest = nearest.min_by(|one, other| {
-            let away = |place: &DVec2| place.distance_squared(to);
-            away(one).total_cmp(&away(other))
-        });
-        listener.at = nearest.unwrap_or(to);
-        listener.say(Told::Moved(listener.at));
+        listener.go(listener.at + DVec2::new(dx, dy));
+    }
+}
+
+/// The first finger on her is the mouse with its left button held.
+impl Dispatch<WlTouch, ()> for Listener {
+    fn event(
+        listener: &mut Self,
+        _: &WlTouch,
+        event: wl_touch::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        let finger = listener.finger;
+        match event {
+            wl_touch::Event::Down {
+                surface, id, x, y, ..
+            } if finger.is_none() => {
+                listener.leave();
+                let Some(Spot(corner)) = surface.data() else {
+                    return;
+                };
+                let corner = *lock(corner);
+                listener.on = Some(surface);
+                listener.finger = Some((id, corner));
+                listener.go(corner + DVec2::new(x, y));
+                listener.pressed.push(MouseButton::Left);
+                listener.say(Told::Button(MouseButton::Left, ButtonState::Pressed));
+            }
+            wl_touch::Event::Motion { id, x, y, .. } => {
+                let Some((_, came)) = finger.filter(|(finger, _)| *finger == id) else {
+                    return;
+                };
+                let now = listener.on.as_ref().and_then(|on| on.data());
+                let now = now.map(|Spot(corner)| *lock(corner));
+                let corner = now.filter(|_| listener.kwin).unwrap_or(came);
+                listener.go(corner + DVec2::new(x, y));
+            }
+            // The mouse stays where the finger was: a tap may be over before a frame saw where it is.
+            wl_touch::Event::Up { id, .. } if finger.is_some_and(|(finger, _)| finger == id) => {
+                listener.finger = None;
+                listener.pressed.clear();
+                listener.say(Told::Button(MouseButton::Left, ButtonState::Released));
+            }
+            wl_touch::Event::Cancel if finger.is_some() => listener.leave(),
+            _ => {}
+        }
     }
 }
 
@@ -744,6 +850,47 @@ impl Dispatch<WlKeyboard, ()> for Listener {
     }
 }
 
+impl Dispatch<ZwpTextInputV3, ()> for Listener {
+    fn event(
+        listener: &mut Self,
+        input: &ZwpTextInputV3,
+        event: zwp_text_input_v3::Event,
+        (): &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        use zwp_text_input_v3::Event as On;
+        match event {
+            On::Enter { .. } => {
+                input.enable();
+                input.set_content_type(ContentHint::None, ContentPurpose::Normal);
+                input.commit();
+            }
+            On::Leave { .. } => {
+                listener.written.clear();
+                input.disable();
+                input.commit();
+            }
+            On::CommitString { text } => listener.written = text.unwrap_or_default(),
+            // It comes as a key that types all of it.
+            On::Done { .. } if !listener.written.is_empty() => {
+                let text = std::mem::take(&mut listener.written);
+                let code = KeyCode::Unidentified(NativeKeyCode::Unidentified);
+                for state in [ButtonState::Pressed, ButtonState::Released] {
+                    listener.say(Told::Key {
+                        code,
+                        key: Key::Character(text.as_str().into()),
+                        text: state.is_pressed().then(|| text.clone()),
+                        state,
+                        repeat: false,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl Dispatch<WlCallback, Ask> for Listener {
     fn event(
         listener: &mut Self,
@@ -790,5 +937,6 @@ delegate_noop!(Listener: ignore WpCursorShapeManagerV1);
 delegate_noop!(Listener: ignore WpCursorShapeDeviceV1);
 delegate_noop!(Listener: ignore WpSinglePixelBufferManagerV1);
 delegate_noop!(Listener: ignore WpViewporter);
+delegate_noop!(Listener: ignore ZwpTextInputManagerV3);
 delegate_noop!(Listener: ignore WpViewport);
 delegate_noop!(Listener: ignore HyprlandGlobalShortcutsManagerV1);

@@ -49,6 +49,8 @@ wayland-scanner = "0.31"
 winit = { version = "0.30", default-features = false }
 # What a key types on the person's layout.
 xkbcommon-dl = "0.4"
+# KWin's global shortcuts.
+zbus = "5"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6"

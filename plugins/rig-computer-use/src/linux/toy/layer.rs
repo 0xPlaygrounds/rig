@@ -17,6 +17,9 @@ use wayland_client::protocol::{
 use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
 use wayland_protocols::wp::single_pixel_buffer::v1::client::wp_single_pixel_buffer_manager_v1::WpSinglePixelBufferManagerV1;
+use wayland_protocols::wp::text_input::zv3::client::{
+    zwp_text_input_manager_v3::ZwpTextInputManagerV3, zwp_text_input_v3::ZwpTextInputV3,
+};
 use wayland_protocols::wp::viewporter::client::{
     wp_viewport::WpViewport, wp_viewporter::WpViewporter,
 };
@@ -144,6 +147,21 @@ pub struct Layers {
     viewporter: WpViewporter,
     pixels: WpSinglePixelBufferManagerV1,
     seat: WlSeat,
+    texts: Option<ZwpTextInputManagerV3>,
+}
+
+/// The keyboard, and what an input method writes with, such as a keyboard on the screen. The
+/// compositor shows that one only for a window with the latter.
+pub struct Typing {
+    keyboard: WlKeyboard,
+    text: Option<ZwpTextInputV3>,
+}
+
+impl Typing {
+    pub fn release(self) {
+        self.keyboard.release();
+        self.text.inspect(ZwpTextInputV3::destroy);
+    }
 }
 
 impl Drop for Layers {
@@ -171,6 +189,7 @@ impl Layers {
             viewporter: globals.bind(&handle, 1..=1, ()).map_err(text)?,
             pixels: globals.bind(&handle, 1..=1, ()).map_err(text)?,
             seat: globals.bind(&handle, 5..=7, ()).map_err(text)?,
+            texts: globals.bind(&handle, 1..=1, ()).ok(),
             connection: Connection::from_backend(backend.clone()),
             handle: handle.clone(),
         };
@@ -290,8 +309,12 @@ impl Layers {
     }
 
     /// The keyboard, whose events come from now on.
-    pub fn keyboard(&self) -> WlKeyboard {
-        self.seat.get_keyboard(&self.handle, ())
+    pub fn keyboard(&self) -> Typing {
+        let texts = self.texts.as_ref();
+        Typing {
+            keyboard: self.seat.get_keyboard(&self.handle, ()),
+            text: texts.map(|texts| texts.get_text_input(&self.seat, &self.handle, ())),
+        }
     }
 
     pub fn flush(&self) {

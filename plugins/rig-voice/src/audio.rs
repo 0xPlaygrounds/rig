@@ -8,6 +8,7 @@ use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use cpal::ErrorKind;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
 /// Mono samples at another rate, by linear interpolation.
@@ -131,9 +132,13 @@ impl Device {
     }
 }
 
-fn failing(shared: &Arc<Mutex<Shared>>) -> impl FnMut(cpal::StreamError) + Send + 'static {
+/// Keeps why a stream failed. It goes on after a gap in the sound, and without real-time priority.
+fn failing(shared: &Arc<Mutex<Shared>>) -> impl FnMut(cpal::Error) + Send + 'static {
     let shared = shared.clone();
     move |error| {
+        if matches!(error.kind(), ErrorKind::Xrun | ErrorKind::RealtimeDenied) {
+            return;
+        }
         if let Ok(mut shared) = shared.lock() {
             shared.failed = Some(error.to_string());
         }
@@ -160,7 +165,7 @@ pub fn microphone() -> Result<Device, String> {
         shared.samples.drain(..over);
     };
     let stream = device
-        .build_input_stream(&config.config(), take, failing(&shared), None)
+        .build_input_stream(config.config(), take, failing(&shared), None)
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(Device {
@@ -188,7 +193,7 @@ pub fn speaker() -> Result<Device, String> {
         }
     };
     let stream = device
-        .build_output_stream(&config.config(), give, failing(&shared), None)
+        .build_output_stream(config.config(), give, failing(&shared), None)
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(Device {

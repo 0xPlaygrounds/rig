@@ -4,6 +4,7 @@
 //! `layer` has the surface, `listen` the thread that sleeps until the compositor says something. The
 //! systems here do the rest, where Bevy has winit's runner for its windows.
 
+mod kwin;
 mod layer;
 mod listen;
 
@@ -28,12 +29,12 @@ use bevy::window::{
 };
 use rig_basics::orchestrator::TalkKey;
 use rig_harness::prelude::*;
-use wayland_client::protocol::{wl_keyboard::WlKeyboard, wl_surface::WlSurface};
+use wayland_client::protocol::wl_surface::WlSurface;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     Shape, WpCursorShapeDeviceV1,
 };
 
-use self::layer::{Asks, Layers, Probe, Screen, Sheet};
+use self::layer::{Asks, Layers, Probe, Screen, Sheet, Typing};
 use self::listen::Told;
 use crate::fox::{MARGIN, SCALE, SIDE};
 use crate::screen::lock;
@@ -91,7 +92,7 @@ struct Toy {
     shape: Option<Shape>,
     can_type: bool,
     /// Listened to only while the line is open.
-    keyboard: Option<WlKeyboard>,
+    keyboard: Option<Typing>,
     /// What its keys mean is known. Only then does she take them: else nobody could close the line, nor
     /// type anywhere else.
     reads: bool,
