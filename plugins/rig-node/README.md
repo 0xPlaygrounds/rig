@@ -22,7 +22,7 @@ an empty line. Then run `rig node start -r <its id or name>`.
 each of your machines has open to the others. Enter sends what you typed now, and
 Tab once the agent's turn is over. Rig keeps what you write, for each agent apart, also
 when it restarts or you load the tab again. What you write while Rig is away is lost if
-you close or reload the tab before Rig is back; your browser asks first. Messages to one
+you close the tab before Rig is back; your browser asks first. Messages to one
 agent go in the order in which you sent them, and by themselves only within a minute.
 Later, or if nobody knows whether one arrived, the page asks you. Opening another tab
 ends the one before. If an agent changed the page and

@@ -3,10 +3,11 @@
 // that the person did is told to Rig at once, and a replacement is told everything
 // again. ../README.md lists the messages.
 import { boxes } from './boxes.js'
-import { render } from './markdown.js'
+import { lined, render } from './markdown.js'
 
 const $ = id => document.getElementById(id)
 const log = $('log')
+const long = (className, text) => { const node = row(className, ''); node.append(...lined(text)); return node }
 const row = (className, textContent) => Object.assign(document.createElement('div'), { className, textContent })
 
 let agents = []
@@ -24,9 +25,9 @@ let view = null
 
 /** By the kind of a row, as rig-nodes has them. A kind that is not here is drawn as a notice. */
 const draw = {
-  user: ({ text }) => row('user', text),
+  user: ({ text }) => long('user', text),
   agent({ text }) { const node = row('answer', ''); render(node, text); return node },
-  notice: ({ text }) => row('thought', text),
+  notice: ({ text }) => long('thought', text),
   /** One line and a little of its output, until it is opened. All of it is there to be found. */
   tool({ text, call: { tool, arguments: args, status } }) {
     const node = row(`tool ${status}`, '')
@@ -36,7 +37,7 @@ const draw = {
     for (const [attribute, value] of Object.entries({ role: 'button', tabindex: 0, 'aria-expanded': false })) head.setAttribute(attribute, value)
     head.onclick = () => { if (getSelection().isCollapsed) toggle() }
     head.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } }
-    node.append(head, row('output', text))
+    node.append(head, long('output', text))
     return node
   },
 }

@@ -319,6 +319,15 @@ await check('a message that is too long stays until it is dismissed', async () =
   await tab.inner(() => [...document.querySelectorAll('#pending > *')].find(row => row.innerText.includes('much too long')).querySelector('button').click())
   await until('it is gone', async () => !await waits())
 })
+await check('what is typed right before F5 is there after it', async () => {
+  for (const word of ['one', 'two', 'three', 'four', 'five']) {
+    await empty()
+    await types(`right before ${word}`)
+    await press('F5')
+    await sleep(700)
+    is('the box', await until('the page is there', () => tab.box().then(text => text || (sleep(1500).then(() => tab.box())))), `right before ${word}`)
+  }
+})
 await check('all that is typed while Rig comes back is there', async () => {
   await empty()
   const text = 'abcdefghij'.repeat(12)
@@ -424,6 +433,21 @@ await check('two long answers are shown whole, both asked for at once', async ()
   await until('both are there', async () => await buttons() === 2)
   await tab.inner(() => document.querySelectorAll('.whole').forEach(button => button.click()))
   await until('both came', async () => await buttons() === 0)
+})
+await check('a long text with a word from right to left is drawn at once, and copied as it is', async () => {
+  const src = await tab.outer(async () => { const { open } = await import('/page.js'); window.probe = await open(document.querySelector('iframe.shown').src); return probe.frame.src })
+  const lines = Array.from({ length: 30_000 }, (_, i) => i === 7 ? 'INFO \u05e9\u05dc\u05d5\u05dd' : `INFO line ${i}`).join('\n')
+  for (const [kind, text] of [['agent', `\`\`\`\n${lines}\n\`\`\``], ['tool', lines], ['user', lines], ['notice', lines]]) {
+    const from = Date.now()
+    await tab.outer((kind, text) => probe.tell([{ t: 'chat', target: 'k1', place: '', first: 0, pending: [], rows: [{ id: kind, kind, text, ...kind === 'tool' && { call: { tool: 'bash', arguments: '{}', status: 'done' } } }] }]), kind, text)
+    await tab.outer(() => probe.ask('drawn'))
+    const ms = Date.now() - from
+    console.log(`      ${kind}: ${ms} ms`)
+    if (ms > 2000) throw new Error(`${kind} takes ${ms} ms`)
+    const copied = await tab.within(src, () => { const row = document.querySelector('.chat:not([hidden]) > *'); (row.querySelector('code') ?? row.querySelector('.output') ?? row).style.maxHeight = 'none'; getSelection().selectAllChildren(row.querySelector('code') ?? row.querySelector('.output') ?? row); return getSelection().toString() })
+    is(`what is copied of ${kind}`, copied.trim() === lines, true)
+  }
+  await tab.outer(() => probe.close())
 })
 await check('the search of the browser finds what is far away', async () => {
   await press('Control+F')

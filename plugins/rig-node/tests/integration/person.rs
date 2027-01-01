@@ -133,8 +133,8 @@ struct World<'a> {
     keys: BTreeMap<String, String>,
     /// Each word, and the agent it was typed for.
     words: BTreeMap<String, String>,
-    /// Those that were in a tab that ended while Rig was away.
-    forgiven: BTreeSet<String>,
+    /// What the page before this one in the tab left for it.
+    left: Option<Value>,
     said: Vec<Said>,
     /// What each agent took, in this order.
     heard: Vec<(String, String)>,
@@ -185,7 +185,7 @@ impl<'a> World<'a> {
             late: Vec::new(),
             keys: BTreeMap::new(),
             words: BTreeMap::new(),
-            forgiven: BTreeSet::new(),
+            left: None,
             said: Vec::new(),
             heard: Vec::new(),
             log: Vec::new(),
@@ -238,7 +238,14 @@ impl<'a> World<'a> {
     fn connect(&mut self) -> Result<(), String> {
         self.under = None;
         self.know();
-        let Some(page) = self.page.as_mut().filter(|_| self.tab.on) else {
+        if self.page.is_none() || !self.tab.on {
+            return Ok(());
+        }
+        if let Some(left) = self.left.take() {
+            let name = self.tab.name.clone();
+            self.takes(&name, &left);
+        }
+        let Some(page) = &mut self.page else {
             return Ok(());
         };
         self.disk = page.desk().clone();
@@ -501,18 +508,13 @@ impl<'a> World<'a> {
         self.deliver(3)
     }
 
-    /// The tab ends. What Rig has not taken is gone if Rig is away.
+    /// The page ends, and leaves to the next one of its tab what Rig has not taken.
     fn ends(&mut self) -> Result<(), String> {
-        if self.page.is_some() && self.tab.on {
-            // It says all that it has as it goes.
-            return self.deliver_most(3, 1000);
+        let all = self.mine(json!({"do": "batch", "most": 1000}))?;
+        // One that never reached Rig has still what it got itself.
+        if !all.is_null() && self.left.is_none() {
+            self.left = Some(all);
         }
-        let look = self.mine(json!({"do": "look"}))?;
-        let boxes = look.get("boxes").map(Value::to_string).unwrap_or_default();
-        let held = look.get("held").map(Value::to_string).unwrap_or_default();
-        let all = format!("{boxes}{held}");
-        let lost = self.words.keys().filter(|word| all.contains(*word));
-        self.forgiven.extend(lost.cloned().collect::<Vec<_>>());
         Ok(())
     }
 
@@ -559,7 +561,7 @@ impl<'a> World<'a> {
                 self.tab.on = !self.tab.on;
                 self.connect()?;
             }
-            34 if self.page.is_some() => {
+            34 if self.page.is_some() && self.tab.on => {
                 // It is loaded anew.
                 self.ends()?;
                 self.next_tab()?;
@@ -691,7 +693,6 @@ impl<'a> World<'a> {
             }
             let mut dismissed = self.said.iter().filter(|said| said.dismissed);
             let is_known = seen.contains(word.as_str())
-                || self.forgiven.contains(word)
                 || dismissed.any(|said| said.text.contains(word.as_str()));
             if there.is_empty() && !is_known {
                 return Err(format!("LOST: {word} of {agent} is nowhere"));

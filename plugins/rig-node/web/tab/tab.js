@@ -69,10 +69,19 @@ async function delivered() {
   for (const end = performance.now() + 5000; performance.now() < end; await sleep(20)) if (token && stream.first >= last) return true
   return false
 }
-/** All that Rig has not taken, for a page that goes. A browser lets it say 64 KB then, and no more. */
-const last = () => JSON.stringify(stream.batch(Date.now(), Infinity))
-addEventListener('pagehide', () => { if (token && stream.held.length) fetch('did', { method: 'POST', keepalive: true, headers: { 'x-rig-token': token }, body: last() }) })
-addEventListener('beforeunload', event => { if (!moved && stream.held.length && (!token || bytes(last()).length > 60_000)) event.preventDefault() })
+/** What the page before this one in the tab had for Rig, if it was not told any more. Nothing is done here before Rig has that. */
+async function inherits() {
+  const left = JSON.parse(sessionStorage.getItem('left'))
+  if (!left) return
+  // A browser brings a tab back after days too, and a message is wanted for a minute.
+  const { now, did, ...rest } = left
+  const since = did.map(action => 'age' in action ? { ...action, age: action.age + Date.now() - now } : action)
+  const answer = await ask('did', { ...rest, did: since }, { 'x-rig-token': token })
+  // 507: the disk takes nothing now. 403: a newer tab is in use.
+  if (answer.status !== 507 && answer.status !== 403) sessionStorage.removeItem('left')
+}
+addEventListener('pagehide', () => { if (stream.held.length && !moved) sessionStorage.setItem('left', JSON.stringify({ now: Date.now(), ...stream.batch(Date.now(), Infinity) })) })
+addEventListener('beforeunload', event => { if (!token && !moved && stream.held.length) event.preventDefault() })
 
 /** Lets each side prove itself. Resolves to why not, or null. */
 async function greet() {
@@ -157,6 +166,7 @@ function away() {
 }
 
 async function listen() {
+  await inherits()
   line = new AbortController()
   const news = await fetch('news', { headers: { 'x-rig-token': token }, signal: line.signal })
   if (!news.ok) return
@@ -303,5 +313,6 @@ if (moved) {
   note('Rig moved to a newer tab.')
   // What Rig never took is nowhere else. It is here to be copied, and goes to nobody.
   const left = document.getElementById('left')
-  for (const { action: { t, target, text } } of stream.held) if (t === 'prompt' || t === 'draft' && text) left.append(Object.assign(document.createElement('p'), { textContent: `Not sent to ${names.get(target) ?? 'an agent'}: ${text}` }))
+  const before = JSON.parse(sessionStorage.getItem('left') ?? '{"did":[]}').did
+  for (const { t, target, text } of [...before, ...stream.held.map(({ action }) => action)]) if (t === 'prompt' || t === 'draft' && text) left.append(Object.assign(document.createElement('p'), { textContent: `Not sent to ${names.get(target) ?? 'an agent'}: ${text}` }))
 }
