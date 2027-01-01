@@ -200,6 +200,8 @@ expect(first, 'qwen3')
 second = window('rig node attach')
 expect(second, 'qwen3')
 tmux('resize-window', '-t', second, '-x', '120', '-y', '38')
+with open(f'/proc/{child(holder())}/fd/0', 'rb', buffering=0) as terminal:
+    until('PTY resized', lambda: os.get_terminal_size(terminal.fileno()) == (120, 38))
 enter(second, 'PleaseRun')
 try:
     until('shell tool', Path('began').exists)

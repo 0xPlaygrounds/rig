@@ -17,9 +17,11 @@ jobs:
       - uses: ./.github/actions/rust-setup
         with:
           alsa: 'true'
+          components: clippy
+          nextest: 'true'
       - run: cargo build --locked -p rig -p rig-workspaces --no-default-features --features rig/cli --bins
-      - run: cargo test --locked -p rig-workspaces --no-default-features --test integration
-      - run: cargo test --locked -p rig-cli -p rig-harness-protocol --lib
+      - run: cargo nextest run --locked -p rig-workspaces --no-default-features --no-fail-fast --retries 0
+      - run: cargo nextest run --locked -p rig-cli -p rig-harness-protocol --lib --no-fail-fast --retries 0
       - name: Real held Rig
         if: ${{ !cancelled() }}
         run: |

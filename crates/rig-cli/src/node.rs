@@ -49,7 +49,9 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             loop {
                 let state = status(&home, &layout);
                 if let Some(exit) = holder.try_wait()? {
-                    return Err(format!("Rig ended before it was ready ({exit}). Run `rig node start` at a terminal to see why").into());
+                    return Err(format!(
+                        "Rig ended before it was ready ({exit}). Run `rig node start` at a terminal to see why"
+                    ).into());
                 }
                 if state == "running" {
                     println!("running");
@@ -72,7 +74,8 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             if ask && !confirmed("Agents may be working. Stop Rig?")? {
                 return Ok(ExitCode::SUCCESS);
             }
-            held.stop(GRACE + Duration::from_secs(10))?;
+            held.stop(GRACE + Duration::from_secs(10))
+                .map_err(|why| format!("could not confirm that this Rig stopped: {why}"))?;
             println!("stopped");
         }
         _ => return Ok(refused(USAGE)),
