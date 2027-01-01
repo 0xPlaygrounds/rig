@@ -66,7 +66,8 @@ She glows green while the microphone is open.
   Lua configuration or `bind = SUPER, D, global, rig:talk` in one of the older kind.
 - **macOS:** Control+Option+Command+T, by its place on a US keyboard.
 
-Elsewhere `/voice` alone does what a tap of the key does.
+Anywhere, holding the fox still is holding the key, with the mouse or a finger. `/voice` alone does
+what a tap of the key does.
 
 ## Without a live model
 

@@ -81,6 +81,10 @@ pub enum TalkKey {
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Listening(pub bool);
 
+/// There while something listens to [`TalkKey`]. Set by voice alone.
+#[derive(Resource, Clone, Copy, Debug, Default)]
+pub struct CanTalk;
+
 /// On a message to 33 that the user spoke.
 #[derive(Component)]
 pub struct Spoken;

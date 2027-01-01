@@ -67,6 +67,8 @@ for the open line. To call her, click or tap her, or use a key:
   `bind = SUPER, space, global, rig:33` in one of the older kind. Other compositors have no such way yet.
 - **macOS:** Control+Option+Command+Space. She needs no permission of her own.
 
+With voice on, hold her still to talk to agent 33: she is the talk key then.
+
 A second key talks to agent 33, with the [voice plugin](../rig-voice/README.md#the-talk-key): `rig:talk` on Hyprland,
 Control+Option+Command+T on macOS.
 
