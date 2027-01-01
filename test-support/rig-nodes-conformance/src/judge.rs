@@ -1986,9 +1986,12 @@ impl Judge<'_> {
         let waited: Vec<String> = waited.map(|(id, _)| id.clone()).collect();
         for id in waited {
             let what = match (raw.contains(&self.world.said(&id)), with_new) {
-                // Words of the machine itself need nobody to be let in.
+                // Words of the machine itself need nobody to be let in. Those of others
+                // wait on, which is looked at below.
                 (true, false) if self.sealed.as_ref() == Some(agent) => {
-                    self.asleep.remove(&id);
+                    if self.from.get(&id) == Some(&agent.node) {
+                        self.asleep.remove(&id);
+                    }
                     continue;
                 }
                 (true, false) => {

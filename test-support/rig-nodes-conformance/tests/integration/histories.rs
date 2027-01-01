@@ -5,7 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rig_nodes_conformance::histories::{history, shrink, signature};
 use rig_nodes_conformance::sample::{Fault, Sample};
-use rig_nodes_conformance::{Judgement, Pace, Scenario, World, judge, play};
+use rig_nodes_conformance::{
+    Action, AgentRef, Evidence, Exchange, Fact, Gate, Judgement, ModelRequest, Outcome, Pace, Role,
+    Said, Scenario, Step, What, World, judge, play,
+};
 
 fn run(story: &Scenario, seed: u64, fault: Option<Fault>) -> Judgement {
     let world = World::new(story, seed);
@@ -66,4 +69,91 @@ fn most_planted_faults_are_found_within_two_hundred() {
     println!("found {} of {}: {found:?}", found.len(), Fault::ALL.len());
     println!("missed {missed:?}");
     assert!(found.len() * 2 > Fault::ALL.len(), "{missed:?}");
+}
+
+/// The server died with a message of the tablet and one of its own waiting. Its
+/// session goes on while nobody can tell who is let in, and the model is sent `takes`.
+fn sealed(takes: &[&str]) -> Judgement {
+    let b = AgentRef::new("server", "b");
+    let at = |surface: &str, text: &str| Action::Queue {
+        surface: surface.into(),
+        text: text.into(),
+    };
+    let watch = |surface: &str| Action::Watch {
+        surface: surface.into(),
+        agent: b.clone(),
+    };
+    let open = |surface: &str, node: &str| Action::OpenSurface {
+        surface: surface.into(),
+        node: node.into(),
+    };
+    let start = |node: &str| Action::StartNode {
+        node: node.into(),
+        plugins: Vec::new(),
+        headless: false,
+    };
+    let apart = Action::Apart {
+        agent: b.clone(),
+        text: "now".into(),
+        readable: false,
+    };
+    let node = String::from("server");
+    let before = vec![
+        start("server"),
+        start("tablet"),
+        Action::AddAgent { agent: b.clone() },
+        open("here", "server"),
+        watch("here"),
+        open("slate", "tablet"),
+        watch("slate"),
+        at("slate", "theirs"),
+        at("here", "own"),
+        Action::Crash { node },
+    ];
+    let steps = before.iter().chain([&apart]).cloned().map(Step::Do);
+    let exchanges = ["theirs", "own", "now"].map(|id| (id.to_owned(), Exchange::default()));
+    let story = Scenario {
+        name: "sealed".into(),
+        family: "sealed".into(),
+        exchanges: exchanges.into(),
+        steps: steps.collect(),
+        grants: Vec::new(),
+        rewrites: false,
+        tests: Vec::new(),
+    };
+    let world = World::new(&story, 3);
+    let did = |action: &Action| {
+        let (action, outcome) = (action.clone(), Outcome::Done);
+        let doing = action.clone();
+        [What::Doing { action: doing }, What::Did { action, outcome }]
+    };
+    let mut facts: Vec<What> = before.iter().flat_map(did).collect();
+    let texts = takes.iter().map(|id| world.token(&format!("said {id}")));
+    let texts: Vec<String> = [world.context(&b)].into_iter().chain(texts).collect();
+    let messages = texts.iter().map(|text| Said {
+        role: Role::User,
+        call: None,
+        text: text.clone(),
+        status: None,
+    });
+    let request = ModelRequest {
+        agent: "b".into(),
+        raw: texts.join(" "),
+        messages: messages.collect(),
+        tools: Vec::new(),
+    };
+    let [doing, done] = did(&apart);
+    facts.extend([doing, What::Asked { agent: b, request }, done]);
+    let facts = facts.into_iter().map(|what| Fact { at: 0, what });
+    judge(&story, &world, &Evidence(facts.collect()))
+}
+
+#[test]
+fn what_others_sent_waits_while_nobody_can_tell_who_is_let_in() {
+    for right in [&["now"][..], &["own", "now"]] {
+        let judged = sealed(right);
+        assert!(!judged.broken().contains(&Gate::Input), "{judged:#?}");
+    }
+    let judged = sealed(&["theirs", "now"]);
+    assert!(judged.broken().contains(&Gate::Input), "{judged:#?}");
 }
