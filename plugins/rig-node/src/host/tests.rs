@@ -1,6 +1,10 @@
 use super::*;
 use crate::tab::tests::{Seat, seat};
-use crate::tests::need;
+use crate::tests::{Running, Runs, need};
+use rig_harness::companion::Partner;
+use rig_harness::rig_core::Model;
+use rig_harness::rig_core::completion::Message;
+use rig_harness_test_support::{MemoryStore, app_on, first_agent, reply};
 
 fn desk(seat: &Seat, held: Option<&str>) -> Desk {
     Desk {
@@ -39,4 +43,41 @@ fn only_the_rig_that_is_held_says_so() {
         }
         assert_eq!(said(&home, "status").0, Kind::Done);
     }
+}
+
+/// An agent elsewhere was picked, and this Rig has no links, so nobody can pick again
+/// on the page. The command goes back to agent 33 all the same, and for good.
+#[test]
+fn the_command_goes_back_to_33_without_the_links() {
+    let store = MemoryStore::default();
+    let start = || {
+        let model = Model::from_stream_turns([reply("here")]);
+        Running::boot_as(app_on(&store), &model, &Runs::default(), RigNodePlugin)
+    };
+    let picked = |running: &Running| running.app.world().resource::<Companion>().0.clone();
+    let elsewhere = Partner {
+        node: "server".to_owned(),
+        ..Partner::default()
+    };
+    let mut running = start();
+    let agent = need(first_agent(running.app.world_mut()), "no agent");
+    let conversation = running.app.world_mut().get_mut::<Conversation>(agent);
+    let typed = Message::user("something, so that the session is kept");
+    need(conversation, "no conversation").push(typed);
+    (running.app).insert_resource(Companion(Some(elsewhere.clone())));
+    running.app.update();
+    running.app.update();
+    drop(running);
+
+    let mut running = start();
+    assert!(!running.app.world().contains_resource::<Links>());
+    assert_eq!(picked(&running), Some(elsewhere));
+    let agent = need(first_agent(running.app.world_mut()), "no agent");
+    let back = RunCommand::new(agent, "talk-to-33".to_owned());
+    running.app.world_mut().trigger(back);
+    running.app.update();
+    running.app.update();
+    assert_eq!(picked(&running), None);
+    drop(running);
+    assert_eq!(picked(&start()), None, "it is forgotten as Rig restarts");
 }

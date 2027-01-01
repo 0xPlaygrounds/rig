@@ -187,7 +187,7 @@ impl Running {
     }
 
     /// The same with `plugin` for the machines.
-    fn boot_as(
+    pub(crate) fn boot_as(
         (mut app, wakes): (App, Wakes<()>),
         model: &Model<MockScript, MockRuntime>,
         runs: &Runs,
