@@ -13948,6 +13948,7 @@ dependencies = [
  "ctrlc",
  "libc",
  "rig-harness-protocol",
+ "rig-workspaces",
  "socket2 0.6.3",
 ]
 
