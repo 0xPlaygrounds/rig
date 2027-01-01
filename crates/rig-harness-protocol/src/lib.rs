@@ -800,6 +800,15 @@ impl RunDir {
         self.0.join(SCREEN_FILE).exists()
     }
 
+    /// Withdraws the agent's ready and screen marks, retaining its exit record.
+    ///
+    /// # Errors
+    /// When a mark exists but cannot be removed.
+    pub fn clear_marks(&self) -> std::io::Result<()> {
+        fs::optional(fs::remove_file(self.0.join(READY_FILE)))?;
+        self.unsay_screen()
+    }
+
     /// Removes what the last agent said, its end record included, before
     /// the launcher starts the next one.
     ///
@@ -807,10 +816,8 @@ impl RunDir {
     ///
     /// When a file exists but cannot be removed.
     pub fn clear_messages(&self) -> std::io::Result<()> {
-        for file in [READY_FILE, SCREEN_FILE, end::FILE] {
-            fs::optional(fs::remove_file(self.0.join(file)))?;
-        }
-        Ok(())
+        self.clear_marks()?;
+        fs::optional(fs::remove_file(self.0.join(end::FILE))).map(drop)
     }
 
     /// The text log of a sessionless run that failed, moved here from its

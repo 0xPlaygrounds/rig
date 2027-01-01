@@ -515,6 +515,8 @@ fn run_agent(
         .args
         .first()
         .is_some_and(|arg| arg == crate::node::UNATTENDED);
+    #[cfg(unix)]
+    let mut needs_input = unattended && !invocation.has_flag(WINDOW_FLAG);
     'start: loop {
         let args = build_args(&invocation, &running.current.description, launch.terminal);
         // The launch keeps answers across restarts, including a re-exec.
@@ -603,6 +605,15 @@ fn run_agent(
         };
         // Only the first start follows the notice, the failed build and a
         // moved session.
+        #[cfg(unix)]
+        let fallback =
+            needs_input && launch.carry.build_failure.is_some() && !running.current.is_trial();
+        #[cfg(unix)]
+        if fallback {
+            eprintln!(
+                "Using the previous build; input enabled without waiting for its ready mark."
+            );
+        }
         claimed.moved = None;
         launch.carry.notice = None;
         launch.carry.build_failure = None;
@@ -620,8 +631,16 @@ fn run_agent(
             if exited.is_none() {
                 watch.pass_on(&mut child);
                 exited = child.try_wait()?;
+                started = started || run.heard_ready();
+                if exited.is_some() {
+                    screen.took(run.took_screen());
+                    run.clear_marks()?;
+                }
+                #[cfg(unix)]
+                if needs_input && exited.is_none() && (fallback || started) {
+                    needs_input = !crate::node::enable_input(home);
+                }
             }
-            started = started || run.heard_ready();
             let promoted = if started {
                 promote(home, &mut running.current)
             } else {
@@ -646,7 +665,7 @@ fn run_agent(
         let left = Left {
             end: AgentEnd::read(run, status),
             ready: started,
-            screen: screen.took(run.took_screen()),
+            screen: screen.taken,
             heard: stop::heard().is_some(),
             replaced: Stamp::of(&launch.launcher).is_ok_and(|now| installed.replaced(&now)),
             saved: claimed.session.is_saved(),
@@ -685,7 +704,6 @@ fn run_agent(
         let session = claimed.id.clone();
         let said = match step {
             Step::Restart { to, reexec } => {
-                run.unsay_screen()?;
                 let notice;
                 (claimed, notice) = match to {
                     Some(target) => switch(home, claimed, target)?,
@@ -1335,7 +1353,10 @@ pub(crate) fn before_hold(launch: &Launch, command: &mut Command) -> Result<bool
     let home = launch.home();
     let output = build_output(!launch.terminal);
     let report = {
-        let _typing = launch.terminal.then(|| TypeAhead::hold(launch));
+        let _typing = launch
+            .terminal
+            .then(|| TypeAhead::set(launch, &["-icrnl", "-echo", "quit", "undef"]));
+        eprintln!("Building. Not yet in the background: keep this window open.");
         let lock = if launch.terminal {
             Some(locks::hold_build_lock(&home, output)?)
         } else {

@@ -19,7 +19,7 @@ pub(crate) const USAGE: &str = "\
 Usage: rig node start [-r <id|name>]
        rig node [--window] attach | stop [--yes] | status
 
-  start     Start Rig here or resume a session. Attach if on a terminal.
+  start     Build here. Keep this window open until Rig says it is held.
   attach    Move the view here. Ctrl+\\ twice leaves the agents running.
   stop      End it, even if agents are working. --yes skips confirmation.
   status    Show the state of the held Rig.
@@ -108,9 +108,6 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                 }
                 return Err("already running: rig node attach".into());
             }
-            eprintln!(
-                "rig: starting; the first build can take minutes. Input is ignored until ready or prompted."
-            );
             let mut command = launch.reexec();
             if !crate::run::before_hold(launch, &mut command)? {
                 return Ok(ExitCode::FAILURE);
@@ -126,6 +123,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             };
             let mut leader = [0; 4];
             link.read_exact(&mut leader)?;
+            eprintln!("Rig is now held in the background.");
             if view {
                 return show(&layout, Some(link));
             }
@@ -170,6 +168,14 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
         _ => return Ok(refused(USAGE)),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+pub(crate) fn enable_input(home: &Home) -> bool {
+    let layout = HoldLayout::new(home.root()).launcher();
+    let Ok(Some(held)) = Held::contact(&layout, HELD) else {
+        return false;
+    };
+    held.enable_input().is_ok()
 }
 
 fn status(home: &Home, layout: &HoldLayout, name: &str) -> &'static str {
