@@ -8,6 +8,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Sections are generated on the release PR from the merged pull requests; do not
 edit this file in an ordinary PR (CI fails). Put notes under `## Changelog` in
 your PR description.
+## [0.48.1](https://github.com/0xPlaygrounds/rig/compare/v0.48.0...v0.48.1) - 2027-01-01
+
+### Added
+
+- *(rig-computer-use, rig-voice)* touch, an on-screen keyboard and a talk key for the fox on KDE Plasma ([#3997](https://github.com/0xPlaygrounds/rig/pull/3997)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Fixed
+
+- *(deps)* update TLS roots, URL, JSON and HTTP/2 dependencies for eight security advisories ([#3998](https://github.com/0xPlaygrounds/rig/pull/3998)) (by [gold-silver-copper](https://github.com/gold-silver-copper))
+
+### Contributors
+
+* [gold-silver-copper](https://github.com/gold-silver-copper)
 
 ## [0.48.0](https://github.com/0xPlaygrounds/rig/compare/v0.47.2...v0.48.0) - 2027-01-01
 
