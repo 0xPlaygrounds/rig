@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [0, 1, 2, 3, 4, 5]
+        area: [j01, kB1, kB2, kA3, j13]
         freeze: [62a049dd91568340843745de10db0e09a7d98ed9]
     steps:
       - uses: actions/checkout@v5
@@ -32,10 +32,12 @@ jobs:
           nextest: 'true'
       - run: |
           export FREEZE=${{ matrix.freeze }}
+          patch=$PWD/verify/exam/${{ matrix.area }}.patch
+          git -C product apply "$patch"
           source verify/history/setup.sh
-          bash "$FIXTURE/trial.sh" 1000000 2000 6 "${{ matrix.area }}"
+          bash "$FIXTURE/trial.sh" 1100000 200 1 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: full-${{ matrix.area }}-${{ matrix.freeze }}
+          name: teeth-${{ matrix.area }}-${{ matrix.freeze }}
           path: evidence/
