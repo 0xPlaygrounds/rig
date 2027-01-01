@@ -262,14 +262,21 @@ fn read(
 ) -> Option<(ModelRequest, bool)> {
     let body: Value = serde_json::from_str(&raw).ok()?;
     let messages = body.get("messages")?.as_array()?;
-    // Rig sends an id that repeats as another, so the payload says which it is.
+    // Rig sends an id that repeats as another, so the payload says which it is. Of
+    // calls with the same one it is that with the id, or the next.
+    let mut made: BTreeMap<String, usize> = BTreeMap::new();
     let calls = messages.iter().filter_map(|it| it.get("tool_calls"));
     let calls = calls.filter_map(Value::as_array).flatten();
     let own: BTreeMap<&str, String> = calls
         .filter_map(|call| {
-            let place = world.place(&call.get("function")?.get("arguments")?.to_string())?;
-            let own = world.scenario().call(&place).and_then(|it| it.id.clone());
-            Some((call.get("id")?.as_str()?, own.unwrap_or(place)))
+            let sent = call.get("id")?.as_str()?;
+            let places = world.places(&call.get("function")?.get("arguments")?.to_string());
+            let nth = made.entry(places.first()?.clone()).or_default();
+            let named = places.iter().find(|place| *place == sent);
+            let place = named.or_else(|| places.get(*nth)).or(places.last())?;
+            *nth += 1;
+            let own = world.scenario().call(place).and_then(|it| it.id.clone());
+            Some((sent, own.unwrap_or_else(|| place.clone())))
         })
         .collect();
     let mut all = Vec::new();

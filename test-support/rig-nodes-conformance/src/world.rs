@@ -334,6 +334,17 @@ impl World {
         })
     }
 
+    /// The places of all calls whose payload is in `text`, as a model can make
+    /// one call again.
+    pub(crate) fn places(&self, text: &str) -> Vec<String> {
+        let exchanges = self.scenario.exchanges.iter();
+        let all = exchanges.flat_map(|(id, exchange)| {
+            (0..exchange.calls.len()).map(move |at| format!("{id}.{at}"))
+        });
+        all.filter(|place| text.contains(&self.payload(place)))
+            .collect()
+    }
+
     pub(crate) fn result(&self, op: &str) -> String {
         self.token(&format!("result {op}"))
     }

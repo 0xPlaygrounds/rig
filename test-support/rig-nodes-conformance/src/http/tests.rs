@@ -188,3 +188,32 @@ fn speech_goes_over_the_wire() -> std::io::Result<()> {
     all.then_some(())
         .ok_or_else(|| std::io::Error::other(format!("{first} {second} {full} {heard:?}")))
 }
+
+/// A model that does not know what came of its call makes it again. Each result
+/// belongs to the call it answers, also where Rig gave the calls other ids or the
+/// first is no longer sent.
+#[test]
+fn the_same_call_made_twice_is_two_calls() {
+    let world = World::new(&stories::unasked_receipt(), 9);
+    let arguments = json!({"command": world.payload("typed.0")}).to_string();
+    let answered = |ids: &[&str]| -> Vec<Option<String>> {
+        let messages = ids.iter().flat_map(|id| {
+            let call = json!({"id": id, "type": "function",
+                "function": {"name": "shell", "arguments": arguments}});
+            [
+                json!({"role": "assistant", "tool_calls": [call]}),
+                json!({"role": "tool", "tool_call_id": id, "content": "it may have partly run"}),
+            ]
+        });
+        let body = json!({"messages": messages.collect::<Vec<_>>()});
+        let read = read(&world, &[], told_by_rig, "server", body.to_string());
+        let said = read.into_iter().flat_map(|(request, _)| request.messages);
+        let results = said.filter(|said| said.role == Role::Tool);
+        results.map(|said| said.call).collect()
+    };
+    let (first, second) = (Some("typed.0".to_owned()), Some("typed.1".to_owned()));
+    let both = [first, second.clone()];
+    assert_eq!(answered(&["typed.0", "typed.1"]), both);
+    assert_eq!(answered(&["x", "y"]), both);
+    assert_eq!(answered(&["typed.1"]), [second]);
+}
