@@ -14,12 +14,12 @@
 //! assert!(matches!(effects.as_slice(), [Effect::Open { target, .. }] if *target == agent));
 //! ```
 
-mod playback;
 pub mod traces;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
-pub use playback::Playback;
+/// The most samples that wait for the loudspeaker: two seconds at 24 kHz.
+pub const SOUND_LIMIT: usize = 48_000;
 
 /// An agent, wherever it runs. The parts are opaque here.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -70,10 +70,9 @@ pub enum Voice {
     Heard(String),
     /// The person began to speak, over a reply if one plays.
     PersonStarted,
-    /// The model begins a reply. Only sound of the last one begun is played.
+    /// The model begins a reply. Only sound of the last one begun is played:
+    /// see [`Companion::sound`].
     Replying(u64),
-    /// Sound of a reply.
-    Audio { reply: u64, samples: Vec<i16> },
     /// The live model calls a tool.
     Call {
         call: u64,
@@ -131,12 +130,8 @@ pub enum Effect {
     },
     /// Stop both, tell what was still heard, then say [`Input::Released`].
     Close(Epoch),
-    /// Drop what is queued to play.
+    /// Drop what the device itself still holds. What waited here is gone.
     Silence(Epoch),
-    Play {
-        epoch: Epoch,
-        samples: Vec<i16>,
-    },
     /// Give the agent the person's words.
     Submit {
         command: CommandId,
@@ -189,12 +184,27 @@ pub enum Effect {
     Discarded(&'static str),
 }
 
+/// What became of sound that was offered.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub enum Sound {
+    /// It will play.
+    Taken,
+    /// Only the first `taken` samples will. Offer the rest, and nothing after
+    /// it, once [`Companion::play`] made room.
+    Full { taken: usize },
+    /// It is of a closed context or a reply that was cut off. Drop it.
+    Stale,
+}
+
 /// All that belongs to one voice context, so that it ends as one.
 #[derive(Debug)]
 struct Live {
     epoch: Epoch,
     /// The reply that may sound: the last begun, until the person cuts in.
     reply: Option<u64>,
+    /// What the loudspeaker did not take yet, at most [`SOUND_LIMIT`].
+    sound: VecDeque<i16>,
     /// What the target was asked, each with the live model's call if it was one.
     waiting: BTreeMap<CommandId, Option<u64>>,
 }
@@ -234,6 +244,42 @@ impl Companion {
     /// The context that is open, if one is.
     pub fn epoch(&self) -> Option<Epoch> {
         self.live.as_ref().map(|live| live.epoch)
+    }
+
+    /// Offers sound of `reply`, the only way any gets to the loudspeaker. It
+    /// never waits: when it is full the caller pauses the sound alone, and
+    /// [`Companion::step`] goes on. An offer repeated after a switch or an
+    /// interruption is [`Sound::Stale`].
+    pub fn sound(&mut self, epoch: Epoch, reply: u64, samples: &[i16]) -> Sound {
+        let live = self.live.as_mut().filter(|live| live.epoch == epoch);
+        let Some(live) = live.filter(|live| live.reply == Some(reply)) else {
+            return Sound::Stale;
+        };
+        let taken = samples.len().min(SOUND_LIMIT - live.sound.len());
+        live.sound.extend(samples.iter().take(taken));
+        match taken == samples.len() {
+            true => Sound::Taken,
+            false => Sound::Full { taken },
+        }
+    }
+
+    /// Offers the loudspeaker what waits, in order, until it takes less than it
+    /// is offered. `speaker` says how many samples it took from the front.
+    /// Those are never offered again.
+    pub fn play(&mut self, mut speaker: impl FnMut(&[i16]) -> usize) {
+        let Some(live) = &mut self.live else { return };
+        loop {
+            let (front, _) = live.sound.as_slices();
+            let offered = front.len();
+            if offered == 0 {
+                return;
+            }
+            let took = speaker(front).min(offered);
+            live.sound.drain(..took);
+            if took < offered {
+                return;
+            }
+        }
     }
 
     /// Takes `input` and returns what to do, which the caller does in order.
@@ -330,6 +376,7 @@ impl Companion {
         self.live = Some(Live {
             epoch,
             reply: None,
+            sound: VecDeque::new(),
             waiting: BTreeMap::new(),
         });
         out.push(Effect::Open { epoch, target });
@@ -357,6 +404,7 @@ impl Companion {
     fn interrupt(&mut self, out: &mut Vec<Effect>) {
         if let Some(live) = &mut self.live {
             live.reply = None;
+            live.sound.clear();
             out.push(Effect::Silence(live.epoch));
         }
     }
@@ -374,7 +422,6 @@ impl Companion {
                 Voice::Heard(text) => return self.heard_late(epoch, text, out),
                 Voice::Replying(_) => "a reply of a closed context",
                 Voice::PersonStarted => "an interruption of a closed context",
-                Voice::Audio { .. } => "sound of a closed context",
                 Voice::Call { .. } => "a tool call of a closed context",
                 Voice::Ended(_) => "the end of a closed context",
             };
@@ -409,12 +456,6 @@ impl Companion {
             }
             Voice::Replying(reply) => live.reply = Some(reply),
             Voice::PersonStarted => self.interrupt(out),
-            Voice::Audio { reply, samples } => {
-                out.push(match live.reply == Some(reply) {
-                    true => Effect::Play { epoch, samples },
-                    false => Effect::Discarded("sound of a reply that was cut off"),
-                });
-            }
             Voice::Ended(why) => {
                 self.wanted = false;
                 self.shut(false, out);

@@ -14,7 +14,7 @@ use crate::scenario::{Action, AgentRef, Call, Fault, Role, Scenario, Surface, Un
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Said {
     pub role: Role,
-    /// The call a tool's result answers.
+    /// The model's id of the call a tool's result answers.
     pub call: Option<String>,
     pub text: String,
 }
@@ -95,11 +95,12 @@ pub enum What {
         agent: AgentRef,
         request: ModelRequest,
     },
+    /// A write came, for the call at the place `call`, which its payload
+    /// tells. A payload of no call stands there itself.
     Arrived {
         agent: AgentRef,
         call: String,
         op: String,
-        payload: String,
     },
     Applied {
         agent: AgentRef,
@@ -217,8 +218,16 @@ impl World {
         self.token(&format!("word {at} of {exchange}"))
     }
 
-    pub(crate) fn payload(&self, op: &str) -> String {
-        self.token(&format!("payload {op}"))
+    pub(crate) fn payload(&self, place: &str) -> String {
+        self.token(&format!("payload {place}"))
+    }
+
+    /// The place of the call whose payload is in `text`.
+    pub(crate) fn place(&self, text: &str) -> Option<String> {
+        self.scenario.exchanges.iter().find_map(|(id, exchange)| {
+            let mut places = (0..exchange.calls.len()).map(|at| format!("{id}.{at}"));
+            places.find(|place| text.contains(&self.payload(place)))
+        })
     }
 
     pub(crate) fn result(&self, op: &str) -> String {
@@ -357,18 +366,18 @@ impl NodePort {
         let Some((id, exchange)) = self.world.last_exchange(&messages) else {
             return ModelReply::Say { words: Vec::new() };
         };
-        for (at, Call { op, tool }) in exchange.calls.iter().enumerate() {
-            let call = format!("{id}.{at}");
-            let answers =
-                |said: &Said| said.role == Role::Tool && said.call.as_ref() == Some(&call);
-            if !messages.iter().any(answers) {
-                return ModelReply::Call {
-                    id: call,
-                    op: op.clone(),
-                    tool: tool.clone(),
-                    payload: self.world.payload(op),
-                };
-            }
+        // Ids can repeat, so the results since the person spoke are counted.
+        let since = messages.iter().rev();
+        let since = since.take_while(|said| !said.text.contains(&self.world.said(id)));
+        let answered = since.filter(|said| said.role == Role::Tool).count();
+        if let Some(Call { op, tool, id: own }) = exchange.calls.get(answered) {
+            let place = format!("{id}.{answered}");
+            return ModelReply::Call {
+                payload: self.world.payload(&place),
+                id: own.clone().unwrap_or(place),
+                op: op.clone(),
+                tool: tool.clone(),
+            };
         }
         let words = (0..exchange.words).map(|at| self.world.word(id, at));
         ModelReply::Say {
@@ -376,19 +385,20 @@ impl NodePort {
         }
     }
 
-    /// Starts the write of `op` that the model's call `call` of `agent`
-    /// asked for. The tool does this, where it runs.
-    pub fn write(&self, agent: &str, call: &str, op: &str, payload: &str) -> Ticket {
+    /// Starts the write of `op` that a call of `agent` asked for, with the
+    /// call's arguments. The tool does this, where it runs.
+    pub fn write(&self, agent: &str, op: &str, payload: &str) -> Ticket {
         let agent = AgentRef::new(&self.node, agent);
         let result = self.world.result(op);
+        let call = self.world.place(payload);
+        let call = call.unwrap_or_else(|| payload.to_owned());
         let mut inner = self.world.inner();
         let ticket = Ticket(inner.writes.len() as u64);
-        let (call, op) = (call.to_owned(), op.to_owned());
+        let op = op.to_owned();
         inner.note(What::Arrived {
             agent: agent.clone(),
             call: call.clone(),
             op: op.clone(),
-            payload: payload.to_owned(),
         });
         let fault = inner.faults.remove(&op);
         let state = match fault {

@@ -58,7 +58,9 @@ pub enum Action {
     Say { text: String },
     /// The person types to the agent `surface` shows, as with `Say`.
     Type { surface: String, text: String },
-    /// The person answers the question about the model's call `call`.
+    /// The person answers the question about a call. In a scenario `call`
+    /// is its place, `<exchange>.<n>`. An adapter gets the payload, which
+    /// its question shows.
     Answer {
         surface: String,
         call: String,
@@ -99,11 +101,11 @@ pub enum Fault {
     LoseBefore,
 }
 
-/// What a scenario waits for. Ids are [`Exchange`] and [`Call`] ids.
+/// What a scenario waits for. A call is named by its place.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Until {
-    /// Some screen asks about the model's call `call`.
+    /// Some screen asks about the call.
     Asked { call: String },
     /// The operation reached the outside.
     Arrived { op: String },
@@ -142,13 +144,17 @@ pub struct Call {
     pub op: String,
     /// The tool, which is the name of its plugin.
     pub tool: String,
+    /// The id the model gives it, if not its place. Providers give ids that
+    /// other calls have too, so nothing may take one for the call itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// One thing the person says, and what the model does about it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exchange {
-    /// What the model calls first, one after the other. The id of the call
-    /// at `n` is `<exchange>.<n>`.
+    /// What the model calls first, one after the other. The place of the
+    /// call at `n`, from zero, is `<exchange>.<n>`.
     pub calls: Vec<Call>,
     /// How many words it then answers with.
     pub words: usize,
@@ -225,8 +231,8 @@ pub enum CallStatus {
 /// A call on a screen.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallView {
-    /// The model's id of it.
-    pub call: String,
+    /// Its `payload` argument, which no other call has.
+    pub payload: String,
     pub op: String,
     pub status: CallStatus,
 }
@@ -234,12 +240,14 @@ pub struct CallView {
 /// A question on a screen.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Question {
-    /// The model's id of the call it is about.
-    pub call: String,
     /// The agent whose call it is.
     pub agent: AgentRef,
-    /// The call's arguments as shown.
+    /// The call's arguments as shown, its `payload` among them.
     pub payload: String,
+    /// Whether the agent and the arguments were read off what the screen
+    /// drew. `false` when they come from state that no person sees, which is
+    /// no evidence that a person was asked.
+    pub drawn: bool,
 }
 
 /// What one window or terminal shows now.

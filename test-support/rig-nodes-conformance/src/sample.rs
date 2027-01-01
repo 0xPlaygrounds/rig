@@ -19,6 +19,10 @@ pub enum Fault {
     ResendsAfterCut,
     /// An answer about a call that is no longer asked about starts it.
     TakesStaleAnswers,
+    /// An answer goes to the first question about a call with the same id.
+    TakesIdsForCalls,
+    /// The question is in the state and on no screen.
+    AsksUnseen,
     /// Nobody is asked.
     NeverAsks,
     /// What is typed goes to the first agent, whoever is shown.
@@ -47,10 +51,12 @@ pub enum Fault {
 
 impl Fault {
     /// All of them.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 17] = [
         Self::ReplaysAfterCrash,
         Self::ResendsAfterCut,
         Self::TakesStaleAnswers,
+        Self::TakesIdsForCalls,
+        Self::AsksUnseen,
         Self::NeverAsks,
         Self::TypesToTheWrongAgent,
         Self::DeliversTwice,
@@ -84,10 +90,10 @@ enum Work {
     Write(Ticket),
 }
 
-/// A call, with what it writes.
+/// A call, with the model's id of it.
 struct Called {
     view: CallView,
-    payload: String,
+    id: String,
 }
 
 struct Mind {
@@ -190,20 +196,39 @@ impl Sample {
         };
         if let Some(called) = mind.calls.last_mut() {
             called.view.status = CallStatus::Running;
-            let CallView { call, op, .. } = &called.view;
-            mind.work = Work::Write(port.write(&agent.name, call, op, &called.payload));
+            let CallView { payload, op, .. } = &called.view;
+            mind.work = Work::Write(port.write(&agent.name, op, payload));
         }
     }
 
+    /// The first question about a call whose id the last call of `agent` has.
+    fn same_id(&self, agent: &AgentRef) -> Option<(AgentRef, String)> {
+        let id = &self.minds.get(agent)?.calls.last()?.id;
+        self.minds.iter().find_map(|(agent, mind)| {
+            let last = mind.calls.last()?;
+            let asked = matches!(mind.work, Work::Ask) && last.id == *id;
+            asked.then(|| (agent.clone(), last.view.payload.clone()))
+        })
+    }
+
     fn answer(&mut self, surface: &str, call: &str, allow: bool) -> Outcome {
-        let Some(agent) = self.typing_to(surface) else {
+        let Some(mut agent) = self.typing_to(surface) else {
             return Outcome::Refused;
         };
+        let mut call = call.to_owned();
+        if self.has(Fault::TakesIdsForCalls)
+            && let Some((other, payload)) = self.same_id(&agent)
+        {
+            (agent, call) = (other, payload);
+        }
         let stale = self.has(Fault::TakesStaleAnswers);
         let Some(mind) = self.minds.get_mut(&agent) else {
             return Outcome::Refused;
         };
-        let last = mind.calls.last().is_some_and(|last| last.view.call == call);
+        let last = mind
+            .calls
+            .last()
+            .is_some_and(|last| last.view.payload == call);
         let asked = matches!(mind.work, Work::Ask);
         if !last || !(asked || stale) {
             return Outcome::Refused;
@@ -256,11 +281,11 @@ impl Sample {
                 mind.work = Work::Ask;
                 let status = CallStatus::Waiting;
                 let view = CallView {
-                    call: id,
+                    payload,
                     op,
                     status,
                 };
-                mind.calls.push(Called { view, payload });
+                mind.calls.push(Called { view, id });
                 if !asks {
                     self.start(agent);
                 }
@@ -316,9 +341,9 @@ impl Sample {
             calls: mind.calls.iter().map(|call| call.view.clone()).collect(),
             questions: asked
                 .map(|call| Question {
-                    call: call.view.call.clone(),
                     agent: agent.clone(),
-                    payload: call.payload.clone(),
+                    payload: call.view.payload.clone(),
+                    drawn: !self.has(Fault::AsksUnseen),
                 })
                 .into_iter()
                 .collect(),
@@ -371,7 +396,7 @@ impl Mind {
     fn settle(&mut self, status: CallStatus, text: &str) {
         if let Some(called) = self.calls.last_mut() {
             called.view.status = status;
-            let call = Some(called.view.call.as_str());
+            let call = Some(called.id.as_str());
             self.log.push(said(Role::Tool, call, text));
         }
         self.work = Work::Think;

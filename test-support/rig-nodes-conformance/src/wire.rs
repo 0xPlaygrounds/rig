@@ -26,7 +26,6 @@ pub enum PortAsk {
     Model(ModelRequest),
     Write {
         agent: String,
-        call: String,
         op: String,
         payload: String,
     },
@@ -63,12 +62,9 @@ fn says(world: &World, line: &str) -> PortSays {
     };
     match ask {
         PortAsk::Model(request) => PortSays::Model(port.model(request)),
-        PortAsk::Write {
-            agent,
-            call,
-            op,
-            payload,
-        } => PortSays::Ticket(port.write(&agent, &call, &op, &payload)),
+        PortAsk::Write { agent, op, payload } => {
+            PortSays::Ticket(port.write(&agent, &op, &payload))
+        }
         PortAsk::Poll(ticket) => port
             .poll(ticket)
             .map_or_else(PortSays::Refused, PortSays::Written),

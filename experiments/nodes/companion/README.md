@@ -4,6 +4,8 @@
 
 An answer is matched by command, target and voice context. The session owner promises that the receipt of a submit is the number of its prompt and that one turn runs at a time, so the turn is followed from there to its end. Only its own `answer` is told to the voice. A failed or cancelled turn, another prompt or a gap is shown to the person instead. A reply asked for in a closed context changes nothing in the open one.
 
+Limits: 16 texts of at most 16 KiB wait for a reply or for the person, over all agents, each with the agent it was for. More are not sent, and the person is told. They are in memory alone. Sound is bounded by `Companion::sound`.
+
 ## What the protocol cannot say
 
 - There is no record that starts no turn. Words said to an agent just before a switch stay on this computer. They are never sent as a submit.
