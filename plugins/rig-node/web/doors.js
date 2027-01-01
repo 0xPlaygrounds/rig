@@ -89,6 +89,7 @@ const look = (src, rows) => tab.within(src, rows => {
 const short = step => JSON.stringify(step).replace(/((?:\\u....|\\.|.){1,12}?)\1{20,}/gu, (all, one) => `<${one} ${Math.round(all.length / one.length)} times>`).slice(0, 2500)
 /** What is done just now, for when it never ends. */
 let at = ''
+let hung = []
 async function oneCase(seed, only) {
   const of = dice(seed)
   const src = await tab.outer(async () => {
@@ -130,21 +131,49 @@ async function oneCase(seed, only) {
       if (only && !only.includes(number)) continue
       const from = Date.now()
       at = `step ${number}: ${short(step)}`
+      hung = step
       let wrong
       try {
         const why = await tab.outer(async messages => { try { await probe.tell(messages); await probe.ask('drawn'); probe.fault(); return null } catch (error) { return error.message } }, step)
         wrong = why === null ? await look(src, step.rows ?? []) : `FAULT: ${why}`
-      } catch (error) {
-        // The frame is at work on it. For how long?
-        await until('Firefox answers again', () => tab.outer(() => true), 180_000)
-        wrong = `SLOW: ${error.message.slice(0, 40)}`
-      }
+      } catch (error) { throw new Error(`${error.message.slice(0, 60)} at step ${number}`) }
       slowest = Math.max(slowest, Date.now() - from)
       if (wrong?.includes('did not answer')) wrong += `, and it took ${Date.now() - from} ms in all`
       if (wrong) return { wrong: `step ${number}: ${wrong}`, step: short(step), slowest }
     }
     return { slowest }
   } finally { await tab.outer(() => probe.close()) }
+}
+/** The fewest pieces of one text of `step` that keep a Firefox of its own busy for ten seconds. */
+async function smallest(step) {
+  await browser.close()
+  const takes = async (kind, text) => {
+    const other = await firefox(await rig('more'))
+    try {
+      await until('the agents are there', () => other.tab.inner(() => document.querySelectorAll('#agents button').length >= 3), 30_000)
+      const src = await other.tab.outer(async () => { const { open } = await import('/page.js'); window.probe = await open(document.querySelector('iframe.shown').src); return probe.frame.src })
+      const from = Date.now()
+      const row = { id: 'r', kind, text, ...kind === 'tool' && { call: { tool: 'x', arguments: '{}', status: 'done' } } }
+      await other.tab.outer(row => { probe.tell([{ t: 'chat', target: 'k1', place: '', first: 0, rows: [row], pending: [] }]).catch(() => {}) }, row)
+      await sleep(300)
+      for (;;) {
+        const done = await Promise.race([other.tab.within(src, () => document.querySelector('.chat > *') !== null).catch(() => false), sleep(10_000 - (Date.now() - from)).then(() => null)])
+        if (done || done === null) return Date.now() - from
+        await sleep(50)
+      }
+    } catch { return Infinity } finally { await other.close() }
+  }
+  const all = step.flatMap(({ rows = [], row }) => row ? [row] : rows).flatMap(({ kind, text, by, call }) => [[kind, text], ['user', by ?? ''], ['user', call?.tool ?? ''], ['user', call?.arguments ?? '']])
+  for (const { t, ...more } of step) for (const text of Object.values(more)) if (typeof text === 'string') all.push(['user', text])
+  for (const [kind, text] of all.filter(([, text]) => text.length > 20)) {
+    if (await takes(kind, text) < 10_000) continue
+    // By the words that are between the pieces, and then each piece by its length.
+    let parts = text.split(/(?<=t\d+z\s)/)
+    for (let size = Math.ceil(parts.length / 2); size > 0; size = size === 1 ? 0 : Math.ceil(size / 2)) for (let i = 0; i < parts.length;) { const rest = parts.toSpliced(i, size); if (rest.length && await takes(kind, rest.join('')) >= 10_000) parts = rest; else i += size }
+    console.log(`SMALLEST ${kind}, ${parts.join('').length} letters: ${short(parts.join(''))}`)
+    return
+  }
+  console.log('SMALLEST: no text of it alone does')
 }
 async function tells() {
   const found = new Map()
@@ -154,10 +183,8 @@ async function tells() {
     const from = Date.now()
     try { came = await oneCase(seed) } catch (error) {
       console.log(`FOUND seed ${seed}: HANG: ${error.message}, ${at}`)
-      await until('Firefox answers again', () => tab.outer(() => true), 180_000)
-      console.log(`    it took ${Date.now() - from} ms in all`)
-      found.set('HANG', (found.get('HANG') ?? 0) + 1)
-      continue
+      await smallest(hung)
+      throw new Error(`a text keeps it busy, after ${Date.now() - from} ms`)
     }
     slowest = Math.max(slowest, came.slowest)
     if (!came.wrong) continue
@@ -233,7 +260,7 @@ async function frame() {
   let [seed, most, rounds] = [Number(first), 0, 0]
   for (; Date.now() < end; seed++, rounds++) {
     await put(seed)
-    await until('it is offered', async () => (await tab.bar()).includes('new version'), 30_000)
+    await until('it is offered', async () => (await tab.bar()).includes('new version'), 30_000).catch(async error => { const { readFile } = await import('node:fs/promises'); throw new Error(`seed ${seed}: ${error.message}, the bar says ${await tab.bar()}, and Rig ${await readFile(join(dirname(folder), 'page-verdict.txt'), 'utf8')}`.replaceAll('\n', ' ')) })
     await tab.click('#bar button', tab.outer)
     // What is in use is the version that was put there, from its first moment on.
     const from = await until(`seed ${seed}: it is in use`, async () => { const now = await rig('inside'); return now.used && now }, 10_000)

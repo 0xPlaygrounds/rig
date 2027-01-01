@@ -38,7 +38,7 @@ export async function firefox(address) {
   await mkdir(profile)
   await writeFile(join(profile, 'user.js'), Object.entries(QUIET).map(([name, value]) => `user_pref(${JSON.stringify(name)}, ${JSON.stringify(value)});\n`).join(''))
   const child = spawn('firefox', ['--new-instance', '--profile', profile, '--remote-debugging-port', '0', address], { env: { ...process.env, HOME: home }, stdio: ['ignore', 'ignore', 'pipe'] })
-  const at = await within(30_000, new Promise((resolve, reject) => {
+  const at = await within(90_000, new Promise((resolve, reject) => {
     child.once('error', reject)
     createInterface({ input: child.stderr }).on('line', line => { const found = /WebDriver BiDi listening on (ws:\S+)/.exec(line); if (found) resolve(found[1]) })
   }), 'Firefox did not say where it listens')

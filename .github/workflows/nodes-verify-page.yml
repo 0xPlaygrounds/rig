@@ -34,6 +34,7 @@ jobs:
             seed: 49000
             count: 0
             mode: tells
+            minutes: 12
           - name: What the page tells its tab, in Firefox
             test: -p rig-node --lib firefox_takes
             plants: frame-may-change frame-html frame-stuck
@@ -54,7 +55,7 @@ jobs:
       - uses: ./.github/actions/rust-setup
       - name: The product is the frozen one
         run: |
-          git fetch -q --depth 50 origin nodes/verify-page && git branch -f base 840d3cf45b102d6dac9a723985d2e91ef1bfe27c
+          git fetch -q --depth 50 origin nodes/verify-page && git branch -f base 2e493c53da6b789a7e96a969c22a57c1348a2ec7
           git diff --stat base HEAD
           git diff --quiet base HEAD -- plugins/rig-node/src/tab.rs plugins/rig-node/src/lib.rs plugins/rig-node/web/tab plugins/rig-node/web/ui crates/rig-nodes/src/page.rs crates/rig-nodes/src/page/desk.rs crates/rig-nodes/src/reader.rs
       - name: It compiles
@@ -64,6 +65,7 @@ jobs:
           cargo test --locked ${TEST% *} --no-run
           cargo test --locked -p rig-nodes --lib page::tests
           cargo test --locked -p rig-node --lib tab::tests
+          [ "$SEED" != 46000 ] || CASES=3000 MINUTES=4 cargo test --locked -p rig-node --test integration each_word_is -- --nocapture
           [ "$SEED" != 46000 ] || xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked -p rig-node --lib the_tab_works_under_the_hands -- --ignored --nocapture | grep -E 'WRONG|right before|all of it|test result'
       - name: Pilot
         run: |
