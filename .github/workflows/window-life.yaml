@@ -1,0 +1,47 @@
+name: Window lifetime
+on:
+  push:
+    branches: [nodes/window-life]
+permissions:
+  contents: read
+jobs:
+  life:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y sway wtype wl-clipboard mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+      - run: cargo build --locked -p rig-computer-use --example life
+      - name: Exercise both configurations
+        timeout-minutes: 10
+        run: |
+          if [[ $RUNNER_OS == Linux ]]; then
+            export XDG_RUNTIME_DIR=$(mktemp -d)
+            export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+            unset DISPLAY WAYLAND_DISPLAY
+            echo 'xwayland disable' >sway.conf
+            sway -c "$PWD/sway.conf" &
+            compositor=$!
+            trap 'kill "$compositor" || true' EXIT
+            until compgen -G "$XDG_RUNTIME_DIR/sway-ipc.*.sock" >/dev/null &&
+                  find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' | grep -q .; do
+              kill -0 "$compositor"
+              sleep 0.1
+            done
+            export SWAYSOCK=$(echo "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)
+            export WAYLAND_DISPLAY=$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)")
+          fi
+          fail=0
+          FOX=1 python3 -u scripts/window-life.py || fail=1
+          python3 -u scripts/window-life.py || fail=1
+          exit "$fail"

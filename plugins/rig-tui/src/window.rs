@@ -229,11 +229,17 @@ fn compose(mut windows: Query<&mut Window, (With<PrimaryWindow>, Added<RawHandle
 /// Closing Rig's window is `/quit`.
 fn closed(
     mut asked: MessageReader<WindowCloseRequested>,
-    own: Query<(), With<PrimaryWindow>>,
+    own: Query<Entity, With<PrimaryWindow>>,
     mut commands: Commands,
 ) {
     if asked.read().any(|asked| own.contains(asked.window)) {
-        commands.trigger(Exit(ExitReason::Quit));
+        if std::env::var_os("RIG_LIFE").is_some() {
+            for entity in &own {
+                commands.entity(entity).despawn();
+            }
+        } else {
+            commands.trigger(Exit(ExitReason::Quit));
+        }
     }
 }
 
