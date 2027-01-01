@@ -18,6 +18,7 @@
 //! }
 //! ```
 
+pub mod crossing;
 pub mod files;
 pub mod http;
 mod judge;
