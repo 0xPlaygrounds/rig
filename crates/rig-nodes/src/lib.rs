@@ -7,9 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
-mod reader;
 #[cfg(feature = "network")]
 mod network;
+mod reader;
 #[cfg(feature = "network")]
 pub use network::{Grant, Grants, Link, Node, Pending};
 

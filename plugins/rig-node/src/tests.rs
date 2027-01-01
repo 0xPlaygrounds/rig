@@ -55,11 +55,12 @@ fn ran(
             return;
         }
         _ => {
-            let file = ledger.map(|ledger| {
+            let wrote = ledger.is_some_and(|ledger| {
                 let mut file = std::fs::File::options();
-                file.append(true).create(true).open(&ledger.0)
+                let file = file.append(true).create(true).open(&ledger.0);
+                file.is_ok_and(|mut file| file.write_all(b"X").is_ok())
             });
-            assert!(matches!(file, Some(Ok(mut file)) if file.write_all(b"X").is_ok()));
+            assert!(wrote, "there is no ledger");
             return;
         }
     };
@@ -510,7 +511,7 @@ fn a_reader_follows_a_compaction_and_a_rewind() {
     let Some(mut conversation) = running.app.world_mut().get_mut::<Conversation>(agent) else {
         panic!("no conversation")
     };
-    conversation.splice(1.., std::iter::empty::<Message>(), Author::user());
+    conversation.splice(1.., std::iter::empty::<Entry>(), Author::user());
     let reply = running.ask(reader.next());
     assert!(matches!(&reply, Reply::Delta { rows, .. } if rows.is_empty()));
     assert!(reader.take(reply));

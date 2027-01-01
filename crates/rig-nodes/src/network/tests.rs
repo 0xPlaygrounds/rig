@@ -1,5 +1,5 @@
 use super::*;
-use crate::Event;
+use crate::{Origin, Row, RowKind};
 use iroh::{RelayMap, test_utils::run_relay_server};
 use iroh_relay::tls::CaTlsConfig;
 use std::{
@@ -7,6 +7,25 @@ use std::{
     time::Instant,
 };
 use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+
+fn row(text: &str) -> Row {
+    Row {
+        id: "m0".to_owned(),
+        kind: RowKind::Agent,
+        text: text.to_owned(),
+        by: None,
+        call: None,
+    }
+}
+
+fn submit(id: impl Into<String>, text: impl Into<String>) -> Op {
+    Op::Submit {
+        id: id.into(),
+        text: text.into(),
+        from: Origin::Person,
+        queue: false,
+    }
+}
 
 async fn relayed(map: RelayMap) -> Result<Node> {
     // Only this private, ephemeral relay uses the Iroh test certificate.
@@ -49,17 +68,16 @@ impl Ledger {
                 Reply::Accepted { through: 1 }
             }
             Op::Read { after: Some(0) } if writes.len() == 1 => Reply::Delta {
+                after: 0,
                 through: 1,
-                events: vec![Event {
-                    seq: 1,
-                    kind: "answer".into(),
-                    text: "synthetic result".into(),
-                }],
+                turn: None,
+                at: 0,
+                rows: vec![row("synthetic result")],
             },
             Op::Read { .. } => Reply::Snapshot {
                 through: writes.len() as u64,
-                events: vec![],
-                plugins: vec!["owner-only".into()],
+                turn: None,
+                rows: vec![],
             },
             _ => Reply::Rejected(Reject::Stale),
         }
@@ -106,14 +124,11 @@ async fn trial(server: Node, client: Node, relay: bool) -> Result<()> {
             .await;
     });
     let link = client.connect(address.clone()).await?;
-    let submit = Request {
+    let first = Request {
         target: target.clone(),
-        op: Op::Submit {
-            id: "cmd-1".into(),
-            text: "run".into(),
-        },
+        op: submit("cmd-1", "run"),
     };
-    let call = link.request(submit.clone());
+    let call = link.request(first.clone());
     tokio::pin!(call);
     tokio::select! {
         result = &mut call => anyhow::bail!("unexpected early response: {result:?}"),
@@ -131,19 +146,16 @@ async fn trial(server: Node, client: Node, relay: bool) -> Result<()> {
     };
     let result = reconnected.request(read.clone()).await?;
     let elapsed = recovery.elapsed();
-    ensure!(matches!(&result, Reply::Delta { through: 1, events } if events.len() == 1));
-    ensure!(reconnected.request(submit.clone()).await? == Reply::Accepted { through: 1 });
+    ensure!(matches!(&result, Reply::Delta { through: 1, rows, .. } if rows.len() == 1));
+    ensure!(reconnected.request(first.clone()).await? == Reply::Accepted { through: 1 });
     let conflict = Request {
         target: target.clone(),
-        op: Op::Submit {
-            id: "cmd-1".into(),
-            text: "changed".into(),
-        },
+        op: submit("cmd-1", "changed"),
     };
     ensure!(reconnected.request(conflict).await? == Reply::Rejected(Reject::Conflict));
     let denied = Request {
         target: observer,
-        op: submit.op,
+        op: first.op,
     };
     ensure!(reconnected.request(denied).await? == Reply::Rejected(Reject::Denied));
     let other = Request {
@@ -376,10 +388,7 @@ async fn revocation_fences_the_owner_queue_not_accepted_work() -> Result<()> {
     let link = client.connect(address).await?;
     let write = |id: &str| Request {
         target: target.clone(),
-        op: Op::Submit {
-            id: id.into(),
-            text: "run".into(),
-        },
+        op: submit(id, "run"),
     };
     let denied = Reply::Rejected(Reject::Denied);
     let issued = Reply::Accepted { through: 1 };
@@ -414,8 +423,11 @@ async fn revocation_fences_the_owner_queue_not_accepted_work() -> Result<()> {
         grants.remove(&client.id(), &target);
         set(true);
         Ok(Reply::Delta {
+            after: 0,
             through: 0,
-            events: vec![],
+            turn: None,
+            at: 0,
+            rows: vec![],
         })
     })
     .await?;
@@ -471,8 +483,8 @@ async fn revoke_while_a_projection_waits_for_flow_control() -> Result<()> {
                 match pending.accept() {
                     Ok(_) => Reply::Snapshot {
                         through: 0,
-                        events: vec![],
-                        plugins: vec!["x".repeat(64 * 1024)],
+                        turn: None,
+                        rows: vec![row(&"x".repeat(64 * 1024))],
                     },
                     Err(reason) => Reply::Rejected(reason),
                 }

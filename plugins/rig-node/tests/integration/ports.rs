@@ -343,13 +343,15 @@ pub(super) fn app(
     };
     let (send, wakes) = channel();
     let mut app = App::new();
-    app.insert_resource(Wake::new(move || drop(send.send(()))))
-        .insert_resource(SessionStore::new(store))
-        .insert_resource(Secrets::from_iter([("node", outside.secret(node))]))
-        .insert_resource(Port { node: port, writes })
-        .add_plugins((AgentPlugin, SessionLogPlugin, plugin))
-        .add_systems(Startup, root.before(StartupSystems::FirstAgent))
-        .add_systems(Update, written);
+    app.insert_resource(Wake::new(move || {
+        let _ = send.send(());
+    }))
+    .insert_resource(SessionStore::new(store))
+    .insert_resource(Secrets::from_iter([("node", outside.secret(node))]))
+    .insert_resource(Port { node: port, writes })
+    .add_plugins((AgentPlugin, SessionLogPlugin, plugin))
+    .add_systems(Startup, root.before(StartupSystems::FirstAgent))
+    .add_systems(Update, written);
     for plugin in plugins {
         let name = ToolName::new(plugin.as_str())?;
         app.add_open_tool(
