@@ -1,12 +1,44 @@
 // A client in a tab of the browser a person already has, served by tab/. Frames
 // are all there is: one in use, and those on trial under it. On trial nobody can
 // press a real key, so the keys are made up in the page. In use they are real.
-import * as playwright from 'playwright'
+import { spawn } from 'node:child_process'
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { sleep, within } from '../seam/play.js'
+import { opener } from '../tab/open.js'
 import { serveTab } from '../tab/server.js'
 import { memory } from '../bench/processes.js'
 import { ANSWER, START, pageOf } from './page.js'
+import { newWindow, screen, screenView } from './screen.js'
 import { probe } from './servo.js'
+
+const [WIDTH, HEIGHT] = [1000, 700]
+/** About how far Firefox scrolls for a notch. */
+const NOTCH = 80
+/** Nothing but what it would ask or tell a person at its first start. The rest is as it is shipped. */
+const QUIET = {
+  'browser.aboutwelcome.enabled': false, 'browser.preonboarding.enabled': false, 'trailhead.firstrun.didSeeAboutWelcome': true,
+  'browser.shell.checkDefaultBrowser': false, 'browser.startup.homepage_override.mstone': 'ignore', 'browser.sessionstore.resume_from_crash': false,
+  'datareporting.policy.dataSubmissionPolicyBypassNotification': true, 'datareporting.healthreport.uploadEnabled': false, 'app.normandy.enabled': false, 'app.shield.optoutstudies.enabled': false,
+}
+
+/** A Firefox as it is installed, with a profile of its own and real keys, showing `what`. */
+async function installed(what) {
+  const home = await mkdtemp(join(tmpdir(), 'firefox-'))
+  const profile = join(home, 'profile')
+  await mkdir(profile)
+  await writeFile(join(profile, 'user.js'), Object.entries(QUIET).map(([name, value]) => `user_pref(${JSON.stringify(name)}, ${JSON.stringify(value)});\n`).join(''))
+  const known = await screen('windows')
+  let over = false
+  const child = spawn(process.env.FIREFOX ?? 'firefox', ['--new-instance', '--profile', profile, what], { env: { ...process.env, HOME: home }, stdio: 'ignore' })
+  child.on('error', () => { over = true })
+  const ended = new Promise(resolve => { child.once('exit', () => { over = true; resolve() }) })
+  const close = async () => { if (!over) { child.kill('SIGTERM'); await within(START, ended, 'It did not end').catch(() => child.kill('SIGKILL')) } }
+  try { return { window: await newWindow(known, [WIDTH, HEIGHT + 100], () => over, 30_000), close } } catch (error) { await close(); throw error }
+}
+/** What it takes of the memory with nothing in it. Asked once. */
+let blank
 
 /** Runs in the page, before its own scripts: what a tab can do in place of a person. */
 function acting() {
@@ -51,28 +83,33 @@ function acting() {
 }
 
 /** One tab for all, as a person has it. */
-export function openTab(name) {
+export function openTab(name) { // without a name the browser as it is installed
   let tab = null
   const heard = new Map()
   let count = 0
 
   async function start() {
     const server = await serveTab({ heard: ({ frame, action }) => heard.get(frame)?.(action) })
-    // As it is shipped: Playwright turns off that each site has a process of its own.
-    const firefox = { firefoxUserPrefs: { 'fission.webContentIsolationStrategy': 1 } }
-    const browser = await (name === 'chrome' ? playwright.chromium.launch({ channel: 'chrome', args: ['--site-per-process'] }) : playwright[name].launch(firefox))
-    const context = await browser.newContext({ viewport: { width: 1000, height: 700 } })
-    const view = await context.newPage()
-    await sleep(1000)
-    // What the browser takes without us.
-    const blank = process.platform === 'linux' ? memory() : null
-    const began = performance.now()
-    await view.goto(server.address)
-    return { server, browser, context, view, blank, began }
+    if (!name) {
+      blank ??= (async () => { const empty = await installed('about:blank'); await sleep(3000); const taken = memory(); await empty.close(); return taken })()
+      await blank
+      const file = await opener(server.address)
+      const began = performance.now()
+      const browser = await installed(file.path)
+      await within(30_000, server.connected, 'The tab never asked for its news').catch(async error => { await browser.close(); throw error })
+      return { server, browser, window: browser.window, corner: [0, 0], blank: await blank, began, opened: file.done }
+    }
+    // Driven by Playwright, whose keys reach no frame that has a process of its own. For what needs none.
+    const playwright = await import('playwright')
+    const browser = await playwright[name].launch({ firefoxUserPrefs: { 'fission.webContentIsolationStrategy': 1 } })
+    const context = await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT } })
+    await (await context.newPage()).goto(server.address)
+    return { server, browser, context }
   }
 
   async function open(files, trial = false) {
-    const { server, view: real, context, blank, began } = await (tab ??= start())
+    const its = await (tab ??= start())
+    const { server, context, began } = its
     const id = ++count
     const given = new Map(Object.entries({
       ...files, 'probe.js': `(${probe})();${trial ? `(${acting})()` : ''}\n`,
@@ -117,10 +154,17 @@ export function openTab(name) {
       keyboard: { press: chord => act('press', chord), type: text => act('type', text) },
       mouse: { click: (x, y) => act('click', [x, y]), move() {}, wheel() { throw new Error('Only in use') } },
     }
-    // The frame fills the tab, so a place in one is a place in the other.
-    const used = {
-      evaluate, keyboard: real.keyboard, mouse: real.mouse,
-      async click(selector) { await real.mouse.click(...await evaluate(selector => { const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect(); return [x + width / 2, y + height / 2] }, selector)) },
+    const used = its.window ? screenView({ evaluate, window: its.window, notch: NOTCH, corner: () => its.corner }) : acted
+    if (its.window) used.find = async word => {
+      const strike = chord => screen('keys', ...chord)
+      await its.window.raise()
+      await strike([['Control_L', 'f']])
+      await sleep(500)
+      await strike([...word].map(letter => [letter]))
+      await sleep(1000)
+      await strike([['Return']])
+      await sleep(500)
+      await strike([['Escape']])
     }
     const close = async () => { server.say({ t: 'close', id }); heard.delete(id); forget() }
     try {
@@ -132,8 +176,21 @@ export function openTab(name) {
       if (!trial) {
         server.say({ t: 'show', id })
         await within(ANSWER, tell([]), 'The page did not answer')
+        await its.opened?.()
+        if (its.window) {
+          // As large as the page of the other drivers, whatever the browser puts around it.
+          let [width, height] = [WIDTH, HEIGHT + 100]
+          for (let tries = 0; ; tries++) {
+            const [w, h, x, y] = await within(ANSWER, evaluate(() => [innerWidth, innerHeight, mozInnerScreenX, mozInnerScreenY]), 'The page did not answer')
+            its.corner = [x, y]
+            if (w === WIDTH && h === HEIGHT) break
+            if (tries === 20) throw new Error(`The page is ${w} by ${h}`)
+            if (tries % 5 === 0) await its.window.fit(width += WIDTH - w, height += HEIGHT - h)
+            await sleep(100)
+          }
+        }
       }
-      return Object.assign(pageOf({ said, faults, evaluate, view: trial ? acted : used, close, context, marked: () => marked, tell }), { blank, began })
+      return Object.assign(pageOf({ said, faults, evaluate, view: trial ? acted : used, close, context, marked: () => marked, tell }), { blank: its.blank, began })
     } catch (error) { await close(); throw error }
   }
 

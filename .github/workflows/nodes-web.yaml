@@ -7,17 +7,21 @@ on:
     paths: [experiments/nodes/web/**, '!experiments/nodes/web/**.md', .github/workflows/nodes-web.yaml]
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: nodes-web-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  tab:
-    name: A tab in Firefox
+  engines:
+    name: Chrome, Servo and a tab in Firefox
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 80
     defaults:
       run:
         working-directory: experiments/nodes/web
+    env:
+      SERVO_SHELL: ${{ github.workspace }}/servo/rig-servo-shell
+      SCREEN: -screen 0 1100x900x24
     steps:
       - uses: actions/checkout@v5
         with:
@@ -25,21 +29,37 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
+      # What PR 3951 built at 190dd0714, whose shell is that of its head. Nothing of Servo is built here.
+      - name: Fetch Servo's window
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=servo-shell-e55ecabbadab13a4" --jq '[.artifacts[] | select(.expired | not)][0].id')
+          mkdir -p "$GITHUB_WORKSPACE/servo" && cd "$GITHUB_WORKSPACE/servo"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > shell.zip
+          unzip -q shell.zip && chmod +x rig-servo-shell && ls -l shell.zip rig-servo-shell
+      - name: Install a screen and what Servo loads
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb xauth libegl1 libgl1-mesa-dri libxkbcommon-x11-0 \
+            libxcursor1 libxi6 libxrandr2 fonts-dejavu-core python3-xlib
+      - name: Say what is compared
+        run: |
+          google-chrome --version && firefox --version
+          grep -m1 'model name' /proc/cpuinfo
       - run: npm install --no-package-lock
-      # Without its libraries: the runner has a Firefox of its own, and so has them.
-      - run: npx playwright install firefox
       - run: node run.js plain
       # Each says something of its own, also after another failed.
       - if: ${{ !cancelled() }}
-        run: node tab/guard.js firefox
+        run: xvfb-run -a -s "$SCREEN" node run.js tab
       - if: ${{ !cancelled() }}
-        run: node run.js tab
+        run: xvfb-run -a -s "$SCREEN" node run.js servo
       # Its table is in the summary of the run. There is no GPU here.
       - if: ${{ !cancelled() }}
-        run: node bench/bench.js chrome,tab
+        run: xvfb-run -a -s "$SCREEN" node bench/bench.js chrome,servo,tab
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: nodes-web-tab
+          name: nodes-web-engines
           path: experiments/nodes/web/results-*.json
           retention-days: 14

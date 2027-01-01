@@ -22,6 +22,7 @@ export async function serveTab({ heard }) {
   const versions = new Map()
   const waiting = []
   let news = null
+  const { promise: connected, resolve: connect } = Promise.withResolvers()
   let origin, port
 
   function answer(request, response) {
@@ -59,7 +60,9 @@ export async function serveTab({ heard }) {
       news = response
       response.on('close', () => { if (news === response) news = null })
       response.writeHead(200, { 'content-type': 'application/x-ndjson', 'cache-control': 'no-store' })
+      response.flushHeaders()
       for (const line of waiting.splice(0)) response.write(line)
+      connect()
       return
     }
     if (request.method === 'POST' && path === '/say') {
@@ -83,6 +86,8 @@ export async function serveTab({ heard }) {
   port = server.address().port
   origin = `http://127.0.0.1:${port}`
   return {
+    /** Resolves once a tab listens. */
+    connected,
     origin, token, address: `${origin}/#token=${token}`,
     say(message) { const line = `${JSON.stringify(message)}\n`; if (news) news.write(line); else waiting.push(line) },
     /** `files` may still get more. */

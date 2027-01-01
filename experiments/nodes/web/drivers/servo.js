@@ -7,9 +7,9 @@ import { mkdtemp, mkdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
-import { fileURLToPath } from 'node:url'
 import { sleep, within } from '../seam/play.js'
 import { ANSWER, START, pageOf } from './page.js'
+import { newWindow, screen, screenView } from './screen.js'
 
 const [WIDTH, HEIGHT] = [1000, 700]
 /** How far its window scrolls for a notch: NOTCH of its main.rs. */
@@ -40,23 +40,6 @@ export function probe() {
   }) })
 }
 
-let x
-/** Asks the X server, one thing after the other. */
-function screen(...what) {
-  if (!x) {
-    const child = spawn('/usr/bin/python3', [fileURLToPath(new URL('x.py', import.meta.url))], { stdio: ['pipe', 'pipe', 'inherit'] })
-    const waiting = []
-    createInterface({ input: child.stdout }).on('line', line => waiting.shift()(JSON.parse(line)))
-    child.unref()
-    x = what => new Promise(resolve => { waiting.push(resolve); child.stdin.write(`${JSON.stringify(what)}\n`) })
-  }
-  return x(what).then(({ value, error }) => { if (error) throw new Error(`The screen: ${error}`); return value })
-}
-let front = null
-
-const NAMES = { ArrowUp: 'Up', ArrowDown: 'Down', Enter: 'Return', Space: 'space', ' ': 'space', Control: 'Control_L', Alt: 'Alt_L', '-': 'minus', '.': 'period' }
-const named = chord => (chord.length > 1 ? chord.split('+') : [chord]).map((name, i, all) => NAMES[name] ?? (all.length > 1 && name.length === 1 ? name.toLowerCase() : name))
-
 /** Kept, so that only the first start finds no compiled shaders, as for a person. */
 let user
 
@@ -64,7 +47,7 @@ let user
 async function startShell() {
   const home = await mkdtemp(join(tmpdir(), 'servo-'))
   user ??= await mkdtemp(join(tmpdir(), 'servo-user-'))
-  const known = new Set(await screen('windows'))
+  const known = await screen('windows')
   const { PATH, DISPLAY, XAUTHORITY, LANG = 'C.UTF-8' } = process.env
   const child = spawn(process.env.SERVO_SHELL, [], { env: { PATH, DISPLAY, ...XAUTHORITY && { XAUTHORITY }, LANG, HOME: user, XDG_RUNTIME_DIR: home }, stdio: ['pipe', 'pipe', 'ignore'] })
   let hears = () => {}
@@ -72,26 +55,16 @@ async function startShell() {
   child.on('exit', () => { over = true; hears('ended') })
   child.stdin.on('error', () => {})
   createInterface({ input: child.stdout }).on('line', line => hears(JSON.parse(line)))
-  let window
-  for (const end = performance.now() + 2 * START; window === undefined; await sleep(10)) {
-    window = (await screen('windows')).find(id => !known.has(id))
-    if (over || performance.now() > end) { child.kill('SIGKILL'); throw new Error('Servo has no window') }
-  }
   // Its own size until a page is shown: it hears of no change before, and then keeps the old one.
-  let size = [1280, 720]
-  const raise = async () => { if (front !== window) { await screen('front', window, ...size); front = window } }
-  await raise()
+  const window = await newWindow(known, [1280, 720], () => over).catch(error => { child.kill('SIGKILL'); throw error })
   let version = 0
   const shell = {
-    home, raise, pid: child.pid,
-    /** Once a page is shown. */
-    async fit() { if (size[0] !== WIDTH) { size = [WIDTH, HEIGHT]; front = null; await raise() } },
+    home, window, pid: child.pid,
     over: () => over,
     next: () => ++version,
     say: value => { child.stdin.write(`${JSON.stringify(value)}\n`) },
     hear(listener) { hears = listener },
     async kill() {
-      if (front === window) front = null
       if (over) return
       const ended = new Promise(resolve => { child.once('exit', resolve) })
       child.kill('SIGKILL')
@@ -162,34 +135,7 @@ async function openPage(shell, files, close) {
     return answer
   }
 
-  /** Does `act`, and waits until the page has heard `n` more events of this name. */
-  async function heard(name, n, act) {
-    const now = () => evaluate(name => window.__seen[name], name)
-    const before = await now()
-    await shell.raise()
-    await act()
-    for (const end = performance.now() + ANSWER; await now() < before + n; await sleep(5)) if (performance.now() > end) throw new Error(`The page heard no ${name}`)
-  }
-  const notches = by => Math.sign(by) * Math.max(1, Math.round(Math.abs(by) / NOTCH))
-  const view = {
-    evaluate,
-    async click(selector) {
-      const at = await evaluate(selector => { const { x, y, width, height } = document.querySelector(selector).getBoundingClientRect(); return [x + width / 2, y + height / 2] }, selector)
-      await view.mouse.click(...at)
-    },
-    keyboard: {
-      /** At once, without a question to the page: for measuring. */
-      strike: async chord => { await screen('keys', named(chord)) },
-      press: chord => heard('keydown', named(chord).length, () => screen('keys', named(chord))),
-      type: text => heard('keydown', text.length, () => screen('keys', ...[...text].map(named))),
-    },
-    mouse: {
-      move: async (x, y) => { await shell.raise(); await screen('move', x, y) },
-      click: (x, y) => heard('click', 1, async () => { await screen('move', x, y); await screen('click') }),
-      spin: async (_, by) => { await screen('wheel', notches(by)) },
-      wheel: (_, by) => heard('wheel', 1, () => screen('wheel', notches(by))),
-    },
-  }
+  const view = screenView({ evaluate, window: shell.window, notch: NOTCH })
 
   shell.say({ show: { version, dir } })
   for (const end = performance.now() + START; !ready; await sleep(5)) {
@@ -199,7 +145,7 @@ async function openPage(shell, files, close) {
   // It takes the window once it took something.
   await within(ANSWER, tell([]), 'The page did not answer')
   if (!shown) throw new Error('It did not get the window')
-  await shell.fit()
+  await shell.window.fit(WIDTH, HEIGHT)
   // As large as the page of the other drivers, once it has heard of it.
   for (const end = performance.now() + ANSWER; await within(ANSWER, evaluate(() => innerWidth), 'The page did not answer') !== WIDTH; await sleep(10)) if (performance.now() > end) throw new Error('The window keeps its size')
   return Object.assign(pageOf({ said, faults, evaluate, view, close, context: null, marked: () => marked, tell }), { pid: shell.pid })

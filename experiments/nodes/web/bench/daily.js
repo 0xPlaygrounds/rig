@@ -45,6 +45,10 @@ const checks = {
   },
   async 'finds a word far away'({ view, count }) {
     const word = mark(LONG[500], 100)
+    if (view.find) {
+      await view.find(word) // as a person does, with the browser's own search
+      return (await count(word)).seen ? null : 'its own search does not bring it into sight'
+    }
     if (!await view.evaluate(() => 'find' in window)) return 'this engine has no search'
     if (!await view.evaluate(word => { document.activeElement.blur(); getSelection().removeAllRanges(); return window.find(word, true, false, true) }, word)) return 'it is not found'
     if (await view.evaluate(() => getSelection().toString()) !== word) return 'something else is found'
