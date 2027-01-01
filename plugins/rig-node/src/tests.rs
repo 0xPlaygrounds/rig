@@ -836,6 +836,11 @@ fn the_list_says_what_each_agent_does() {
     // The machine went down while the first one ran its tool.
     drop(running);
     let mut running = Running::start(&store, &calling("work"), &runs);
+    // Which of the two got the model is not said.
+    running.agent.clone_from(&first);
+    let agent = running.entity();
+    let model = need(connect(&calling("work")), "no model");
+    running.app.world_mut().entity_mut(agent).insert(model);
     assert_eq!(states(&mut running)[0], Some((AgentState::Uncertain, None)));
     running.agent.clone_from(&first);
     running.take(submit("2", "go on"));
