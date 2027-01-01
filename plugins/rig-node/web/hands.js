@@ -15,7 +15,7 @@ import { traces } from './traces/traces.js'
 
 const [file, folder] = process.argv.slice(2)
 const lines = createInterface({ input: process.stdin })[Symbol.asyncIterator]()
-/** `more`: another file that opens a tab. `built-in`: the same, with the page that is built in. `down`, `up`: Rig ends and comes back. `long`: a conversation of 500 answers. */
+/** `more`: another file that opens a tab. `built-in`: the same, with the page that is built in. `down`, `up`: Rig ends and comes back. `long`, `longer`: a conversation of 500 answers, or of 1500. */
 const rig = async word => { console.log(word); return JSON.parse((await lines.next()).value) }
 const shipped = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'markdown.js'].map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 
@@ -370,18 +370,6 @@ await check('an old answer one jumps to stays in sight', async () => {
   await sleep(700)
   if (!await sees('mark250e')) throw new Error('it is not in sight')
 })
-await check('older messages come above, and the place stays', async () => {
-  for (let i = 0; i < 2; i++) {
-    const rows = () => tab.inner(() => document.querySelectorAll('.chat:not([hidden]) > *').length)
-    const before = await rows()
-    await tab.inner(() => { document.getElementById('log').scrollTop = 300 })
-    const top = await topRow()
-    const now = await until('there are more rows', async () => { const now = await rows(); return now > before && now }, 10_000).catch(error => { if (i === 0) throw error; return null })
-    if (now === null) break // all of them are here
-    await sleep(300)
-    samePlace('the place', top, await topRow())
-  }
-})
 await check('the place is there after a change', async () => {
   await tab.inner(() => [...document.querySelectorAll('.chat:not([hidden]) > *')].find(row => row.textContent.includes('mark400e')).scrollIntoView())
   await sleep(500)
@@ -392,6 +380,20 @@ await check('the place is there after a change', async () => {
   await change('rgb(20, 20, 60)')
   await sleep(1500)
   samePlace('the place', top, await topRow())
+})
+await check('older messages come above, and the place stays', async () => {
+  // One fetch brings some 300 answers, so this takes more than the 500 of before.
+  await rig('longer')
+  await until('the longer one is there', () => tab.inner(() => document.getElementById('log').textContent.includes('mark1499e')))
+  for (let i = 0; i < 2; i++) {
+    const rows = () => tab.inner(() => document.querySelectorAll('.chat:not([hidden]) > *').length)
+    const before = await rows()
+    await tab.inner(() => { document.getElementById('log').scrollTop = 300 })
+    const top = await topRow()
+    const now = await until('there are more rows', async () => { const now = await rows(); return now > before && now }, 10_000).catch(async error => { throw new Error(`${error.message}, and the button says: ${await tab.inner(() => document.getElementById('older').hidden ? 'nothing' : document.getElementById('older').textContent)}`) })
+    await sleep(300)
+    samePlace('the place', top, await topRow())
+  }
 })
 
 await check('5: an older tab neither sends nor keeps anything any more', async () => {

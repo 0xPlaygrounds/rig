@@ -85,8 +85,8 @@ fn the_tab_works_under_the_hands_of_a_person() {
                     seat.tab = tab;
                     Value::Null
                 }
-                "long" => {
-                    seat.running.fill(500);
+                "long" | "longer" => {
+                    seat.running.fill(if line == "long" { 500 } else { 1500 });
                     Value::Null
                 }
                 _ => {

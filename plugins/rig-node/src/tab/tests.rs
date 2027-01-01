@@ -412,8 +412,12 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     let reach = Reach::new(again.clone(), client, runtime.clone());
     let tab = Tab::open(home, again, reach, &runtime, Choice::default());
     let tab = need(tab.ok(), "no tab");
-    tab.lock().page.companion(Some(picked));
-    let world = tab.lock().page.all();
+    let world = {
+        // In one go, as the tab says itself who is picked, which here is nobody.
+        let mut inner = tab.lock();
+        inner.page.companion(Some(picked));
+        inner.page.all()
+    };
     assert!(world.iter().any(|tell| matches!(
         tell,
         Tell::World { companion: Some(it), .. } if *it == target
