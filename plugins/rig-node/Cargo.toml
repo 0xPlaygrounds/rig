@@ -14,6 +14,8 @@ workspace = true
 [features]
 # `NodePlugin`, which answers without an identity or links of its own.
 test-utils = []
+# A door for the random schedules of rig-voice. Not for the product.
+trial = ["test-utils"]
 
 [dependencies]
 axum = { workspace = true }

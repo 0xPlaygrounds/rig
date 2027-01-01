@@ -39,6 +39,8 @@ use rig_nodes::{Cursor, Op, Origin, Reject, Reply, Request, Row, RowKind};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+#[cfg(feature = "trial")]
+pub use companion::trial;
 pub use host::RigNodePlugin;
 use list::listed;
 pub use queue::Client;
