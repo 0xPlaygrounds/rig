@@ -2,7 +2,7 @@
 
 use super::ordinary::ended;
 use super::*;
-use rig_basics::compaction::{Compact, CompactionPlugin};
+use rig_basics::compaction::{Compact, CompactionPlugin, PURPOSE};
 use rig_harness::rig_core::test_utils::{MockError, MockStreamEvent};
 use std::collections::BTreeSet;
 
@@ -147,20 +147,31 @@ fn a_removal_drops_what_waits_while_the_conversation_is_compacted() {
         running.app.update();
     }
     let agent = running.entity();
+    // The machine is taken out as soon as the summary is asked for.
+    let (client, gone) = (running.client(), Arc::new(Mutex::new(None)));
+    let removed = gone.clone();
+    let remove = move |calls: Query<&Effect>, turns: Query<&ActiveTurn>| {
+        let asks = |effect: &Effect| effect.purpose.as_deref() == Some(PURPOSE);
+        let mut removed = need(removed.lock().ok(), "no place");
+        if removed.is_none() && calls.iter().any(asks) {
+            assert!(turns.contains(agent), "the agent has no turn for it");
+            *removed = Some(client.remove("tablet"));
+        }
+    };
+    running
+        .app
+        .add_systems(AgentPass, remove.in_set(Stage::Gate));
     let compact = Compact {
         entity: agent,
         focus: String::new(),
     };
     running.app.world_mut().trigger(compact);
-    running.app.update();
-    let busy = |running: &Running| running.app.world().get::<ActiveTurn>(agent).is_some();
-    assert!(busy(&running), "it is not compacted");
-    let mut gone = running.client().remove("tablet");
-    running.app.update();
-    assert_eq!(gone.try_recv(), Ok(()));
     let began = Instant::now();
-    while busy(&running) {
+    let mut confirmed = false;
+    while !confirmed || running.app.world().get::<ActiveTurn>(agent).is_some() {
         running.app.update();
+        let mut gone = need(gone.lock().ok(), "no place");
+        confirmed |= gone.as_mut().is_some_and(|gone| gone.try_recv().is_ok());
         assert!(began.elapsed() < Duration::from_secs(20), "it never ends");
         std::thread::sleep(Duration::from_millis(1));
     }
@@ -309,24 +320,23 @@ fn calls_of_an_older_session_that_nobody_knows_of_are_uncertain() {
     }
 }
 
-/// The machine is taken out after all that looks for it, and just before a turn takes
-/// what waits: one that begins, and one that goes on.
+/// Takes the tablet out once it may, after all that looks for it and in the stage before
+/// a turn takes what waits.
+fn removes(running: &mut Running, stage: Stage) -> Arc<AtomicBool> {
+    let (client, now) = (running.client(), Arc::new(AtomicBool::new(false)));
+    let may = now.clone();
+    let remove = move |answers: Query<(), (With<TurnCall>, With<Outcome>, Without<Settled>)>| {
+        let due = stage == Stage::Gate || !answers.is_empty();
+        if due && may.swap(false, Ordering::SeqCst) {
+            drop(client.remove("tablet"));
+        }
+    };
+    running.app.add_systems(AgentPass, remove.in_set(stage));
+    now
+}
+
 #[test]
-fn a_removal_is_in_time_until_a_turn_takes_the_message() {
-    /// Takes the tablet out once it may, in the stage before the message is taken.
-    fn removes(running: &mut Running, stage: Stage) -> Arc<AtomicBool> {
-        let (client, now) = (running.client(), Arc::new(AtomicBool::new(false)));
-        let may = now.clone();
-        let remove =
-            move |answers: Query<(), (With<TurnCall>, With<Outcome>, Without<Settled>)>| {
-                let due = stage == Stage::Gate || !answers.is_empty();
-                if due && may.swap(false, Ordering::SeqCst) {
-                    drop(client.remove("tablet"));
-                }
-            };
-        running.app.add_systems(AgentPass, remove.in_set(stage));
-        now
-    }
+fn a_removal_is_in_time_until_a_turn_begins_with_the_message() {
     let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here")]);
     let mut running = again(&ended(), &model, &["laptop", "tablet"]);
     let now = removes(&mut running, Stage::Gate);
@@ -341,7 +351,10 @@ fn a_removal_is_in_time_until_a_turn_takes_the_message() {
         told_it.contains(LAPTOP) && !told_it.contains(TABLET),
         "{told_it}"
     );
+}
 
+#[test]
+fn a_removal_is_in_time_until_a_turn_goes_on_with_the_message() {
     let (model, runs) = (calling("hang"), Runs::default());
     let mut running = Running::start(&MemoryStore::default(), &model, &runs);
     running.take(submit("1", "go"));
