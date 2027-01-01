@@ -7,6 +7,9 @@
 
 use serde::{Deserialize, Serialize};
 
+mod status;
+pub use status::{StatusReply, StatusRequest, StatusRow, StatusScope, StatusState};
+
 #[cfg(feature = "network")]
 mod network;
 #[cfg(feature = "network")]
