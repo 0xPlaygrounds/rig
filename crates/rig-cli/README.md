@@ -55,9 +55,14 @@ At a terminal, start shows Rig. Otherwise it waits for Rig to signal ready.
 
 Press `Ctrl+\` twice in a second to detach, or close the terminal. The agents
 keep running. Return with `rig node attach`, or `ssh -t <machine> rig node attach`
-from another machine with `rig` on the remote shell's `PATH`. All views can
-type and resize. Only the newest answers terminal queries. This is the terminal
-interface, not `--window`. `/reload` works as usual.
+from another machine with `rig` on the remote shell's `PATH`. Attaching moves
+the view here and ends the old view. During startup input is discarded. Ctrl+C
+leaves the starting view. This is the terminal interface, not `--window`.
+
+Start asks for missing secrets on the caller's terminal, never in the shared
+session. For unattended starts, set the named environment variables first.
+A reload requiring a new secret is refused. Restart with that secret to use
+the new build.
 
 Closing a view is not the same as logging out. A system with `KillUserProcesses`
 can end Rig at logout. To keep working after logout, use a persistent user

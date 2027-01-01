@@ -11,6 +11,8 @@
 pub enum AttachOutcome {
     /// The user detached via double-`Ctrl+\`; the held program is still running.
     Detached,
+    /// A later Rig view took over this terminal.
+    Moved,
     /// The held program exited with this exit code (or `128 + signal`).
     Exited(i32),
 }
@@ -46,10 +48,11 @@ mod unix {
         fd: RawFd,
         orig: libc::termios,
         reset_modes_on_drop: bool,
+        launcher: bool,
     }
 
     impl RawModeGuard {
-        fn enter(fd: RawFd) -> io::Result<Option<Self>> {
+        fn enter(fd: RawFd, launcher: bool) -> io::Result<Option<Self>> {
             // SAFETY: `isatty` checks whether `fd` refers to a terminal.
             if unsafe { libc::isatty(fd) } != 1 {
                 return Ok(None);
@@ -73,6 +76,7 @@ mod unix {
                 fd,
                 orig,
                 reset_modes_on_drop: true,
+                launcher,
             }))
         }
 
@@ -90,7 +94,15 @@ mod unix {
             }
             // SAFETY: restores the saved `termios` on the original TTY fd.
             unsafe {
-                libc::tcsetattr(self.fd, libc::TCSANOW, &self.orig);
+                libc::tcsetattr(
+                    self.fd,
+                    if self.launcher {
+                        libc::TCSAFLUSH
+                    } else {
+                        libc::TCSANOW
+                    },
+                    &self.orig,
+                );
             }
         }
     }
@@ -146,7 +158,7 @@ mod unix {
 
         let stdin_fd = io::stdin().as_raw_fd();
         let stdout_fd = io::stdout().as_raw_fd();
-        let mut raw_guard = RawModeGuard::enter(stdin_fd)?;
+        let mut raw_guard = RawModeGuard::enter(stdin_fd, launcher)?;
         let winch = Arc::new(AtomicBool::new(false));
         let terminate = Arc::new(AtomicBool::new(false));
         let mut signals = Signals::install(&[
@@ -165,7 +177,8 @@ mod unix {
         } else {
             DetachFilter::new()
         };
-        let mut waiting = launcher.then(|| Instant::now() + Duration::from_millis(750));
+        let mut ready = !launcher;
+        let mut discarding = false;
         let mut modes = 0;
         let mut stdin_eof = false;
         let mut input = Input::Open;
@@ -173,7 +186,7 @@ mod unix {
         let mut stdout = io::stdout();
         if launcher {
             // Ask for bracketed input before the user can paste into the first frame.
-            stdout.write_all(b"\x1b[?1049h\x1b[?2004h")?;
+            stdout.write_all(b"\x1b[?1049h\x1b[?2004hRig is starting. Input is ignored. Ctrl+C leaves this view.\r\n")?;
             stdout.flush()?;
         }
 
@@ -194,13 +207,10 @@ mod unix {
             }
             if input == Input::Open {
                 let expired = filter.flush_expired(now);
-                if !expired.is_empty() {
+                if ready && !discarding && !expired.is_empty() {
                     out_queue.extend(data_header(expired.len()));
                     out_queue.extend(expired);
                 }
-            }
-            if waiting.is_some_and(|end| now >= end) {
-                waiting = None;
             }
             if !out_queue.is_empty() {
                 let pending = out_queue.len();
@@ -228,8 +238,7 @@ mod unix {
                 }
             }
 
-            let read_stdin =
-                waiting.is_none() && input == Input::Open && !stdin_eof && out_queue.is_empty();
+            let read_stdin = input == Input::Open && !stdin_eof && out_queue.is_empty();
             let mut fds = [
                 slot(Some(signals.fd()), true, false),
                 slot(Some(stream.as_raw_fd()), true, !out_queue.is_empty()),
@@ -245,7 +254,6 @@ mod unix {
             let timeout = filter_timeout
                 .into_iter()
                 .chain(write_timeout)
-                .chain(waiting.map(|end| end.saturating_duration_since(now)))
                 .min()
                 .map(|d| d.max(Duration::from_millis(1)));
             if !wait(&mut fds, timeout)? {
@@ -256,6 +264,7 @@ mod unix {
                 signals.drain_pipe();
             }
 
+            let was_ready = ready;
             if socket.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
                 let mut buf = [0u8; 8192];
                 match stream.read(&mut buf) {
@@ -275,22 +284,26 @@ mod unix {
                 while let Some(frame) = decoder.next_server_frame().map_err(HoldError::Protocol)? {
                     match frame {
                         ServerFrame::Output(bytes) => {
-                            if waiting.is_some() {
-                                const READY: &[u8] = b"\x1b[?1006h";
+                            if launcher {
+                                // Rig enters raw mode before enabling mouse input, and
+                                // disables it again before giving up the terminal on reload.
+                                const MODE: &[u8] = b"\x1b[?1006";
                                 for &byte in &bytes {
-                                    modes = if READY.get(modes) == Some(&byte) {
+                                    if modes == MODE.len() && matches!(byte, b'h' | b'l') {
+                                        ready = byte == b'h';
+                                    }
+                                    modes = if MODE.get(modes) == Some(&byte) {
                                         modes + 1
                                     } else {
                                         usize::from(byte == 27)
                                     };
-                                    if modes == READY.len() {
-                                        waiting = None;
-                                        break;
-                                    }
                                 }
                             }
                             stdout.write_all(&bytes)?;
                             stdout.flush()?;
+                        }
+                        ServerFrame::Exit(crate::hold::holder::MOVED) if launcher => {
+                            return Ok(AttachOutcome::Moved);
                         }
                         ServerFrame::Exit(code) => {
                             if !launcher && let Some(guard) = &mut raw_guard {
@@ -325,7 +338,18 @@ mod unix {
                             prefix
                         }
                     };
-                    if !bytes.is_empty() {
+                    if !was_ready || !ready || discarding {
+                        if bytes.contains(&3) {
+                            return Ok(AttachOutcome::Detached);
+                        }
+                        for marker in bytes.windows(6) {
+                            match marker {
+                                b"\x1b[200~" => discarding = true,
+                                b"\x1b[201~" => discarding = false,
+                                _ => {}
+                            }
+                        }
+                    } else if !bytes.is_empty() {
                         out_queue.reserve(5 + bytes.len());
                         out_queue.extend(data_header(bytes.len()));
                         out_queue.extend(bytes);

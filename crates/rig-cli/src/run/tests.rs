@@ -773,6 +773,10 @@ fn a_secret_is_read_byte_by_byte_and_ctrl_c_gives_none() {
     assert_eq!(read(b"ab\x7fc\rleft over"), Some(b"ac".to_vec()));
     assert_eq!(read("pé\x7f".as_bytes()), Some(b"p".to_vec()));
     assert_eq!(read(b"ab\x03\r"), None);
+    assert_eq!(
+        read(b"\x1b[200~secret\x1b[201~\r"),
+        Some(b"secret".to_vec())
+    );
 }
 
 /// A trial build stopped by a Ctrl-C the launcher heard before the trial's
@@ -2727,4 +2731,64 @@ fn a_relative_edit_on_resume_goes_to_the_saved_project() {
         ),
         (true, false)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_held_reload_requiring_another_secret_keeps_the_old_build() {
+    let home = builds("held-secret", "", "");
+    need_ok!(fs::remove_file(home.staged()));
+    let asks = home.bin().join("asks");
+    need_ok!(write_script(
+        &asks,
+        r#"[ -n "$RIG_DESCRIBE" ] || exit 1
+printf 'rig-describe 1\nsecret\tcrypt\tPassphrase\n' > "$RIG_DESCRIBE""#
+    ));
+    let script = fake_agent::script(&[
+        &[
+            Step::Ready,
+            sh(r#"mv "$RIG_HOME/bin/asks" "$RIG_HOME/bin/staged""#),
+            Step::End(AgentEnd::Reload),
+        ],
+        &[
+            Step::Ready,
+            sh(r#"echo "$RIG_NOTICE" > "$RIG_HOME/refusal""#),
+        ],
+    ]);
+    need_ok!(fs::write(home.good(), script));
+    let run = need_ok!(locks::hold_run(&home));
+    let mut launch = need_ok!(no_launcher(&home));
+    launch.terminal = true;
+    launch.args.push(crate::node::UNATTENDED.into());
+    need_ok!(run_agent_with(
+        &home,
+        launch,
+        run.dir(),
+        Start::New,
+        None,
+        Invocation::default(),
+        false
+    ));
+    assert!(read_home(&home, "refusal").contains("missing RIG_SECRET_CRYPT"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replacement_keeps_a_held_terminal_unattended_even_in_safe_mode() {
+    let seat = Seat {
+        terminal: true,
+        display: true,
+        keeps_terminal: true,
+    };
+    for safe in [false, true] {
+        let mut args = vec![OsString::from(crate::node::UNATTENDED)];
+        if safe {
+            args.insert(0, "--safe".into());
+        }
+        seat.keep_preference(&mut args);
+        let words: Vec<_> = args.iter().filter_map(|arg| arg.to_str()).collect();
+        let (kept, rest) = safe_flag(words);
+        assert_eq!(safe, kept);
+        assert_eq!(rest, [crate::node::UNATTENDED, TERMINAL_OPTION]);
+    }
 }

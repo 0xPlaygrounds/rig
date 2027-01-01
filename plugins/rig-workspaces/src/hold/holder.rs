@@ -66,6 +66,9 @@ impl HolderConfig {
 }
 
 #[cfg(unix)]
+pub(crate) const MOVED: i32 = -1;
+
+#[cfg(unix)]
 mod unix {
     use std::collections::VecDeque;
     use std::io::{self, Read, Write as _};
@@ -118,9 +121,6 @@ mod unix {
         state: ClientState,
         decoder: FrameDecoder,
         out_queue: VecDeque<u8>,
-        paste: bool,
-        matched: usize,
-        question: Vec<u8>,
     }
 
     impl Client {
@@ -130,52 +130,6 @@ mod unix {
                 state: ClientState::Handshake,
                 decoder: FrameDecoder::new(),
                 out_queue: VecDeque::new(),
-                paste: false,
-                matched: 0,
-                question: Vec::new(),
-            }
-        }
-
-        fn input(&mut self, bytes: &[u8]) {
-            for &byte in bytes {
-                let marker = if self.paste {
-                    b"\x1b[201~"
-                } else {
-                    b"\x1b[200~"
-                };
-                if marker.get(self.matched) == Some(&byte) {
-                    self.matched += 1;
-                    if self.matched == marker.len() {
-                        self.paste = !self.paste;
-                        self.matched = 0;
-                    }
-                } else {
-                    self.matched = usize::from(byte == 27);
-                }
-            }
-        }
-
-        // Only one terminal should reply. Questions can straddle PTY reads.
-        fn mirror(&mut self, bytes: &[u8], limit: usize, active: bool) {
-            const QUERIES: &[&[u8]] =
-                &[b"\x1b[0c", b"\x1b[c", b"\x1b]11;?\x07", b"\x1b]11;?\x1b\\"];
-            let mut data = Vec::with_capacity(bytes.len());
-            for &byte in bytes {
-                self.question.push(byte);
-                if active {
-                    data.append(&mut self.question);
-                } else if QUERIES.contains(&self.question.as_slice()) {
-                    self.question.clear();
-                } else {
-                    while !QUERIES.iter().any(|q| q.starts_with(&self.question)) {
-                        data.push(self.question.remove(0));
-                    }
-                }
-            }
-            if !data.is_empty() {
-                let mut frame = Vec::new();
-                crate::hold::protocol::encode_data_frame(&data, &mut frame);
-                self.enqueue_encoded(&frame, limit);
             }
         }
 
@@ -251,7 +205,7 @@ mod unix {
         config: &HolderConfig,
         executable: &Path,
     ) -> Result<Child, HoldError> {
-        start_linked(layout, config, executable).map(|(child, _)| child)
+        start_linked(layout, config, Command::new(executable)).map(|(child, _)| child)
     }
 
     /// Starts a holder and retains the launch channel for the initial view.
@@ -261,7 +215,7 @@ mod unix {
     pub fn start_linked(
         layout: &HoldLayout,
         config: &HolderConfig,
-        executable: &Path,
+        mut cmd: Command,
     ) -> Result<(Child, UnixStream), HoldError> {
         validate_name(&config.name)?;
         let nanos = |delay: Duration| {
@@ -272,7 +226,6 @@ mod unix {
                 )
             })
         };
-        let mut cmd = Command::new(executable);
         cmd.arg(super::READY_FLAG)
             .arg(config.client_queue_limit.to_string())
             .arg(nanos(config.stop_grace)?.to_string())
@@ -501,6 +454,7 @@ mod unix {
             }
         }
         let mut pty_in_buf: VecDeque<u8> = VecDeque::new();
+        let mut paste = false;
         let mut pending_bounce: Option<PendingBounce> = None;
         use Phase::{Draining, Flushing, Grace, Killed, Running};
         let mut phase = Running;
@@ -548,12 +502,7 @@ mod unix {
                 }
                 phase = Flushing(code, now);
             }
-            clients.retain(|c| {
-                if c.state == ClientState::Closed && c.paste {
-                    pty_in_buf.extend(b"\x1b[201~");
-                }
-                c.state != ClientState::Closed
-            });
+            clients.retain(|c| c.state != ClientState::Closed);
             if let Flushing(code, started) = phase
                 && (now.duration_since(started) >= EXIT_FLUSH_TIMEOUT
                     || clients.iter().all(|c| c.out_queue.is_empty()))
@@ -657,22 +606,8 @@ mod unix {
                             read_total = read_total.saturating_add(n);
                             header.copy_from_slice(&data_header(n));
                             let (frame, _) = wire.split_at(5 + n);
-                            let views = clients
-                                .iter_mut()
-                                .rev()
-                                .filter(|c| c.state == ClientState::Attached);
-                            for (index, client) in views.enumerate() {
-                                if layout.is_launcher()
-                                    && (index != 0 || !client.question.is_empty())
-                                {
-                                    client.mirror(
-                                        frame.get(5..).unwrap_or_default(),
-                                        config.client_queue_limit,
-                                        index == 0,
-                                    );
-                                } else {
-                                    client.enqueue_encoded(frame, config.client_queue_limit);
-                                }
+                            for client in &mut clients {
+                                client.enqueue_encoded(frame, config.client_queue_limit);
                             }
                         }
                         Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
@@ -689,7 +624,15 @@ mod unix {
                 flush_pty_input(&mut pty, &mut pty_in_buf);
             }
 
-            for (client, pfd) in clients.iter_mut().zip(client_fds) {
+            // A valid first resize takes over. A connection probe alone never does.
+            let mut takeover = false;
+            for (client, pfd) in clients.iter_mut().zip(client_fds).rev() {
+                if takeover {
+                    client.enqueue_encoded(&encode_exit(super::MOVED), config.client_queue_limit);
+                    let _ = client.stream.shutdown(std::net::Shutdown::Write);
+                    client.state = ClientState::Closed;
+                    continue;
+                }
                 if (pfd.revents & libc::POLLOUT) != 0 {
                     client.flush_nonblocking();
                 }
@@ -698,13 +641,15 @@ mod unix {
                     && client.state != ClientState::Closed
                     && client.can_read(pty_in_buf.len())
                 {
+                    let joining = layout.is_launcher() && client.state == ClientState::Handshake;
                     handle_client_read(
                         client,
                         &mut pty,
                         &mut pty_in_buf,
                         &mut pending_bounce,
-                        layout.is_launcher(),
+                        layout.is_launcher().then_some(&mut paste),
                     );
+                    takeover = joining && client.state == ClientState::Attached;
                 }
                 // On Linux closing with unread output can report POLLERR as
                 // well as POLLHUP while the peer's input is still readable.
@@ -718,6 +663,15 @@ mod unix {
                 }
             }
 
+            if paste
+                && (takeover
+                    || !clients
+                        .iter()
+                        .any(|c| matches!(c.state, ClientState::Attached | ClientState::Draining)))
+            {
+                pty_in_buf.extend(b"\x1b[201~");
+                paste = false;
+            }
             if !pty_in_buf.is_empty() && live {
                 flush_pty_input(&mut pty, &mut pty_in_buf);
             }
@@ -729,12 +683,14 @@ mod unix {
         pty: &mut PtyChild,
         pty_in_buf: &mut VecDeque<u8>,
         pending_bounce: &mut Option<PendingBounce>,
-        launcher: bool,
+        mut paste: Option<&mut bool>,
     ) {
         let mut buf = [0u8; 8192];
         // Keep the initial resize independent of PTY backpressure. Never let a
         // new client smuggle input into a full queue with its handshake.
-        let limit = if pty_in_buf.len() < PTY_INPUT_HIGH_WATER {
+        let limit = if pty_in_buf.len() < PTY_INPUT_HIGH_WATER
+            && !(paste.is_some() && client.state == ClientState::Handshake)
+        {
             buf.len()
         } else {
             5
@@ -775,7 +731,7 @@ mod unix {
                     let rows = rows.max(1);
                     if client.state == ClientState::Handshake {
                         client.state = ClientState::Attached;
-                        if launcher && pty.size() == (cols, rows) {
+                        if paste.is_some() && pty.size() == (cols, rows) {
                             pty.repaint();
                         } else {
                             apply_first_resize(pty, cols, rows, pending_bounce);
@@ -788,8 +744,15 @@ mod unix {
                     }
                 }
                 Ok(Some(ClientFrame::Input(bytes))) => {
-                    if launcher {
-                        client.input(&bytes);
+                    // The held view frames whole keys, including paste delimiters.
+                    if let Some(open) = paste.as_deref_mut() {
+                        for marker in bytes.windows(6) {
+                            match marker {
+                                b"\x1b[200~" => *open = true,
+                                b"\x1b[201~" => *open = false,
+                                _ => {}
+                            }
+                        }
                     }
                     pty_in_buf.extend(bytes);
                 }

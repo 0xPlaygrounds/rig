@@ -106,3 +106,25 @@ fn enhanced_detach_counts_presses_not_repeats_or_releases_at_any_split() {
         }
     }
 }
+
+#[test]
+fn only_complete_held_keys_and_markers_cross_a_view_boundary() {
+    for key in [
+        b"\x1b[200~".as_slice(),
+        b"\x1b[201~",
+        b"\x1b[1;5C",
+        b"\x1bOC",
+        "葉".as_bytes(),
+    ] {
+        for split in 1..key.len() {
+            let mut filter = DetachFilter::reserved();
+            let now = Instant::now();
+            let (before, after) = key.split_at(split);
+            assert_eq!(filter.feed(before, now), FilterOutcome::Forward(vec![]));
+            assert_eq!(
+                filter.feed(after, now),
+                FilterOutcome::Forward(key.to_vec())
+            );
+        }
+    }
+}

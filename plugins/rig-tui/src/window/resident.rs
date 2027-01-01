@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use super::*;
 use crate::WindowPresence;
-use rig_harness::harness_protocol::{env, fs};
+use rig_harness::harness_protocol::{env, fs, without_secrets};
 use rig_harness::prelude::{AppCommandsExt, CommandArgs, Notice, Picked, Picker, RigHome};
 
 #[derive(Resource)]
@@ -162,7 +162,8 @@ impl Resident {
                 "Run rig --window to return",
             ];
             let [program, title, message] = args;
-            if !std::process::Command::new(program)
+            if !without_secrets(&mut std::process::Command::new(program))
+                .stdin(std::process::Stdio::null())
                 .args([title, message])
                 .status()
                 .is_ok_and(|s| s.success())

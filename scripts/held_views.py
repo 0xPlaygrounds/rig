@@ -35,7 +35,8 @@ def views():
         second, b = view('two')
         time.sleep(.2)
         send(second, b'BeforeReady')
-        time.sleep(.15)
+        time.sleep(1.2)
+        check('takeover', first.poll() == 0 and b'moved to another window; your agents go on' in a.read_bytes())
         with open(f'/proc/{launcher}/fd/0', 'rb', buffering=0) as slave:
             queued = array.array('i', [0])
             fcntl.ioctl(slave, termios.FIONREAD, queued, True)
@@ -44,9 +45,9 @@ def views():
         os.kill(agent, signal.SIGCONT)
     time.sleep(2)
     check('busy same-size redraw', b'qwen3' in b.read_bytes())
-    send(second, b'\r')
+    send(second, b'AfterReady\r')
     time.sleep(2)
-    check('early input retained', bool(requests) and requests[-1][-1] == 'BeforeReady')
+    check('early input discarded', bool(requests) and requests[-1][-1] == 'AfterReady', requests[-1][-1])
     with open(f'/proc/{launcher}/fd/1', 'wb', buffering=0) as out:
         for question in [b'\x1b]11;?\x07', b'\x1b[c']:
             counts = [p.read_bytes().count(question) for p in (a, b)]
@@ -76,6 +77,23 @@ def views():
     time.sleep(2)
     check('abandoned paste recovered', bool(requests) and requests[-1][-1] == 'HalfPasteNext')
     close(q)
+    for key, payload in [('paste', b'\x1b[200~ab\x1b[201~'), ('arrow', b'\x1b[C')]:
+        for end in range(len(payload)+1):
+            tag = f'{key}{end}'
+            old, w = view(tag)
+            until('before cut', lambda: b'qwen3' in w.read_bytes())
+            send(old, payload[:end])
+            time.sleep(.05)
+            old.kill()
+            old.wait()
+            new, w = view(tag+'-after')
+            until('after cut', lambda: b'qwen3' in w.read_bytes())
+            count = len(requests)
+            send(new, tag.encode()+b'\r')
+            time.sleep(.6)
+            expected = ('ab'[:max(0,end-6)] if key == 'paste' else '') + tag
+            check('cut '+tag, len(requests) == count+1 and requests[-1][-1] == expected, requests[-1][-1])
+            close(new)
     slow, wire = view('slow')
     until('slow view', lambda: b'qwen3' in wire.read_bytes())
     os.kill(slow.pid, signal.SIGSTOP)
@@ -124,9 +142,13 @@ def blocked():
         pane = window('rig node attach')
         until('attached during build', lambda: tmux('display-message', '-pt', pane, '#{alternate_on}') == '1')
         time.sleep(.5)
+        check('starting shown', 'starting' in text(pane), text(pane))
         tmux('send-keys', '-H', '-t', pane, '1c')
         time.sleep(2.5)
         check('slow detach key cannot quit launcher', status() == 'starting')
+        tmux('send-keys', '-t', pane, 'C-c')
+        time.sleep(.5)
+        check('ctrl-c leaves before ready', exited(pane) and status() == 'starting')
     pending.wait(timeout=30)
     if status() != 'none':
         stop()
@@ -138,6 +160,12 @@ def missing_secret():
     for p,data in reports.items():
         p.write_bytes(data + b'\nsecret\tcrypt\tPassphrase\n')
     try:
+        pane = window('rig node start')
+        expect(pane, 'Passphrase')
+        check('ask before holding', status() == 'none', status())
+        tmux('send-keys', '-t', pane, 'temporary', 'Enter')
+        expect(pane, 'qwen3')
+        stop()
         result = node('start', ok=False, timeout=8)
         check('secret named', result.returncode and 'RIG_SECRET_CRYPT' in result.stdout, result.stdout)
     except sp.TimeoutExpired:
