@@ -1,6 +1,5 @@
 //! Sends what the person says to a picked agent, once, and follows its answer.
 
-use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,51 +18,38 @@ use crate::Client;
 /// How soon the agent is asked again while its answer grows, and at most.
 const SOON: Duration = Duration::from_millis(150);
 const LATE: Duration = Duration::from_millis(400);
-/// How long a link may be away before the answer is given up.
-const AWAY: Duration = Duration::from_secs(10);
-
-type Asking = Pin<Box<dyn Future<Output = Result<Reply, Lost>> + Send>>;
+/// How long nothing may come of words that arrived before the person is told.
+const PATIENCE: Duration = Duration::from_secs(10);
 
 /// How the agents of this machine and of the others are asked.
 #[derive(Resource, Clone)]
 pub(crate) struct Reach {
-    ask: Arc<dyn Fn(Request) -> Asking + Send + Sync>,
+    own: String,
+    client: Client,
+    link_to: Arc<dyn Fn(&str) -> Option<Arc<Link>> + Send + Sync>,
     runtime: Handle,
+    patience: Duration,
 }
 
 impl Reach {
     /// Over the links of `node`, and here through `client`.
     pub(crate) fn new(node: PairedNode, client: Client, runtime: Handle) -> Self {
-        Self::over(node.id(), client, runtime, move |id| node.link_to(id))
-    }
-
-    /// The same for the machine `own`, whose links `link_to` finds.
-    fn over(
-        own: String,
-        client: Client,
-        runtime: Handle,
-        link_to: impl Fn(&str) -> Option<Link> + Send + Sync + 'static,
-    ) -> Self {
-        let ask = move |request: Request| -> Asking {
-            let (own, client) = (own.clone(), client.clone());
-            let link = link_to(&request.target.node);
-            Box::pin(async move {
-                if request.target.node == own {
-                    return Ok(client.request(own, request).await);
-                }
-                let link = link.ok_or(Lost::Unsent)?;
-                link.request(request).await.map_err(|_| Lost::Unknown)
-            })
-        };
         Self {
-            ask: Arc::new(ask),
+            own: node.id(),
+            client,
+            link_to: Arc::new(move |id| node.link_to(id).map(Arc::new)),
             runtime,
+            patience: PATIENCE,
         }
     }
 
     /// Asks once.
     pub(crate) async fn ask(&self, request: Request) -> Result<Reply, Lost> {
-        (self.ask)(request).await
+        if request.target.node == self.own {
+            return Ok(self.client.request(self.own.clone(), request).await);
+        }
+        let link = (self.link_to)(&request.target.node).ok_or(Lost::Unsent)?;
+        link.request(request).await.map_err(|_| Lost::Unknown)
     }
 }
 
@@ -85,16 +71,11 @@ impl Choice {
 
     /// The person picked `target`, which they know as `name`.
     pub(crate) fn pick(&self, target: Target, name: String) {
-        let Target {
-            node,
-            session,
-            agent,
-        } = target;
         let mut chosen = self.lock();
         chosen.picked = Some(Partner {
-            node,
-            session,
-            agent,
+            node: target.node,
+            session: target.session,
+            agent: target.agent,
             name,
         });
         if let Some(wake) = &chosen.wake {
@@ -145,18 +126,16 @@ fn choose(
     let Some(node) = node else { return };
     let mut chosen = choice.lock();
     chosen.wake.get_or_insert_with(|| wake.clone());
-    let is_33 = |it: &Partner| {
-        (&it.node, &it.session, &it.agent) == (&node.node, &node.session, &ORCHESTRATOR_ID.0)
-    };
-    if let Some(picked) = chosen.picked.take() {
-        companion.set_if_neq(Companion(Some(picked).filter(|it| !is_33(it))));
-    }
-    let now = companion.0.as_ref().map(target);
-    chosen.now = Some(now.unwrap_or_else(|| Target {
+    let agent_33 = Target {
         node: node.node.clone(),
         session: node.session.clone(),
         agent: ORCHESTRATOR_ID.0.clone(),
-    }));
+    };
+    if let Some(picked) = chosen.picked.take() {
+        let picked = Some(picked).filter(|it| target(it) != agent_33);
+        companion.set_if_neq(Companion(picked));
+    }
+    chosen.now = Some(companion.0.as_ref().map_or(agent_33, target));
 }
 
 fn target(partner: &Partner) -> Target {
@@ -220,17 +199,16 @@ fn send(
             tell(Some(Answer::Failed(why.to_owned())));
             continue;
         };
-        let (ask, to, text) = (reach.ask.clone(), target(&words.to), words.text.clone());
-        reach
-            .runtime
-            .spawn(async move { tell(carry(&*ask, to, text, &left, &tell).await) });
+        let (reach, to, text) = (Reach::clone(reach), target(&words.to), words.text.clone());
+        let runtime = reach.runtime.clone();
+        runtime.spawn(async move { tell(carry(&reach, to, text, &left, &tell).await) });
     }
 }
 
 /// Sends `text` and follows the answer until it is whole. None if the person
 /// turned away from it.
 async fn carry(
-    ask: &(dyn Fn(Request) -> Asking + Send + Sync),
+    reach: &Reach,
     target: Target,
     text: String,
     left: &AtomicBool,
@@ -250,8 +228,8 @@ async fn carry(
     };
     // Once. Words that did not arrive would else start work when nobody waits
     // for it any more.
-    match ask(sent).await {
-        Ok(Reply::Accepted { .. }) => {}
+    let accepted = match reach.ask(sent).await {
+        Ok(Reply::Accepted { through }) => through,
         Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => {
             return failed("it is not known whether that arrived. Look there before you repeat it");
         }
@@ -260,57 +238,95 @@ async fn carry(
         Ok(Reply::Rejected(Reject::Denied)) => return failed("not sent, as it is not allowed"),
         Ok(Reply::Rejected(Reject::Busy)) => return failed("not sent, as it has too much to do"),
         Ok(_) => return failed("not sent, as it did not take that in"),
-    }
-    let mut reader = Reader::new(target.clone());
-    let (mut pause, mut seen, mut so_far) = (SOON, Instant::now(), String::new());
+    };
+    let mut reader = Reader::new(target);
+    let (mut pause, mut good, mut so_far) = (SOON, Instant::now(), String::new());
+    // Its turn was seen to run.
+    let mut ran = false;
+    let mut older = None;
     while !left.load(Ordering::SeqCst) {
-        let asked = reader.next();
-        match ask(asked.clone()).await {
+        let asked = older.take().unwrap_or_else(|| reader.next());
+        let why = match reach.ask(asked.clone()).await {
             Ok(Reply::Rejected(Reject::Missing | Reject::Denied)) => {
                 return failed("it took that in, and is closed now");
             }
-            Ok(Reply::Rejected(_)) => seen = Instant::now(),
+            Ok(Reply::Rejected(_)) => "it took that in, and cannot be read now. Look there",
+            Err(_) => "it took that in, and then the link was lost. Look there",
             Ok(reply) => {
-                seen = Instant::now();
                 if reader.take(&asked, reply).is_none() {
-                    reader = Reader::new(target.clone());
+                    reader = Reader::new(reader.target().clone());
                 }
-                match answer(reader.rows(), &id, reader.turn().is_some()) {
-                    Some(Answer::Saying(text)) => {
-                        pause = pause.saturating_mul(2).min(LATE);
+                let works = reader.turn().is_some();
+                let found = answer(reader.rows(), &id, works);
+                if works && !matches!(found, Found::Nowhere) {
+                    good = Instant::now();
+                }
+                match found {
+                    Found::Nowhere => {
+                        // Newer rows can have left it out.
+                        let at = reader
+                            .at()
+                            .filter(|at| at.run != accepted.run || at.at >= accepted.at);
+                        older = at.and_then(|_| reader.older());
+                        if older.is_some() {
+                            continue;
+                        }
+                        "it took that in, and what came of it is not found here. Look there"
+                    }
+                    Found::Waits => "it took that in, and has not begun with it. Look there",
+                    Found::Nothing if ran && !works => {
+                        return failed("it took that in, and gave no answer");
+                    }
+                    Found::Nothing => {
+                        ran = works;
+                        "it took that in, and gave no answer. Look there"
+                    }
+                    Found::SoFar(text) => {
                         if text != so_far {
                             (pause, so_far) = (SOON, text.clone());
                             tell(Some(Answer::Saying(text)));
                         }
+                        "it took that in, and has not ended. Look there"
                     }
-                    Some(over) => return Some(over),
-                    None => pause = pause.saturating_mul(2).min(LATE),
+                    Found::End(answer) => return Some(answer),
                 }
             }
-            Err(_) if seen.elapsed() > AWAY => {
-                return failed("it took that in, and then the link was lost. Look there");
-            }
-            Err(_) => {}
+        };
+        if good.elapsed() > reach.patience {
+            return failed(why);
         }
         tokio::time::sleep(pause).await;
+        pause = pause.saturating_mul(2).min(LATE);
     }
     None
 }
 
-/// What `rows` have of the answer to the message `id`, if anything. It ends
-/// where somebody else says something, so that no other answer passes for it.
-fn answer(rows: &[Row], id: &str, works: bool) -> Option<Answer> {
-    let at = rows
+/// What the rows of an agent have of the answer to a message.
+#[derive(Debug, PartialEq)]
+enum Found {
+    /// Not even the message.
+    Nowhere,
+    /// The agent has not taken it into a turn.
+    Waits,
+    Nothing,
+    SoFar(String),
+    End(Answer),
+}
+
+/// What `rows` have of the answer to the message `id`. It ends where somebody
+/// else says something, so that no other answer passes for it.
+fn answer(rows: &[Row], id: &str, works: bool) -> Found {
+    let failed = |why: &str| Found::End(Answer::Failed(why.to_owned()));
+    let mut rows = rows
         .iter()
-        .position(|row| row.sent.as_deref() == Some(id))?;
-    let mut rows = rows.get(at..)?.iter();
-    match rows.next()?.kind {
-        RowKind::Kept => {
-            let why = "it began anew, and takes that in with your next message";
-            return Some(Answer::Failed(why.to_owned()));
+        .skip_while(|row| row.sent.as_deref() != Some(id));
+    match rows.next().map(|row| row.kind) {
+        None => return Found::Nowhere,
+        Some(RowKind::Waiting) => return Found::Waits,
+        Some(RowKind::Kept) => {
+            return failed("it began anew, and takes that in with your next message");
         }
-        RowKind::Waiting => return None,
-        _ => {}
+        Some(_) => {}
     }
     let (mut said, mut notice, mut next) = (Vec::new(), None, false);
     for row in rows {
@@ -325,17 +341,14 @@ fn answer(rows: &[Row], id: &str, works: bool) -> Option<Answer> {
         }
     }
     let text = said.join("\n");
-    let over = next || !works;
-    match (text.is_empty(), notice) {
-        (false, _) if over => Some(Answer::Said(text)),
-        (false, _) => Some(Answer::Saying(text)),
-        (true, Some(notice)) if over => Some(Answer::Failed(notice.to_owned())),
-        (true, _) if next => {
-            let why = "it answered that together with what was said next. Look there";
-            Some(Answer::Failed(why.to_owned()))
+    match (text.is_empty(), next || !works, notice) {
+        (false, true, _) => Found::End(Answer::Said(text)),
+        (false, false, _) => Found::SoFar(text),
+        (true, true, Some(notice)) => failed(notice),
+        (true, ..) if next => {
+            failed("it answered that together with what was said next. Look there")
         }
-        // Its turn has nothing yet, or is about to begin.
-        (true, _) => None,
+        (true, ..) => Found::Nothing,
     }
 }
 

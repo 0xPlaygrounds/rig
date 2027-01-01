@@ -8,66 +8,147 @@ use rig_nodes::{Grant, Grants, Node as Endpoint, Pending};
 use super::*;
 use crate::tests::{Running, Runs, need};
 
-/// What becomes of the requests on their way.
+/// A session of its own, with its machine's end of the links.
+struct Machine {
+    running: Running,
+    endpoint: Endpoint,
+    agent: Entity,
+    target: Target,
+}
+
+fn machine(answers: &[&str]) -> Machine {
+    let model = Model::from_stream_turns(answers.iter().map(|text| reply(text)));
+    let mut running = Running::start(&MemoryStore::default(), &model, &Runs::default());
+    let endpoint = running.runtime.block_on(Endpoint::loopback());
+    let endpoint = need(endpoint.ok(), "no endpoint");
+    running.called(&endpoint.id());
+    let world = running.app.world_mut();
+    let agent = need(first_agent(world), "no agent");
+    let target = Target {
+        node: endpoint.id(),
+        session: "session".to_owned(),
+        agent: need(world.get::<AgentId>(agent), "no id").0.clone(),
+    };
+    Machine {
+        running,
+        endpoint,
+        agent,
+        target,
+    }
+}
+
+impl Machine {
+    fn heard(&self) -> String {
+        let conversation = self.running.app.world().get::<Conversation>(self.agent);
+        format!("{:?}", conversation.map(|it| it.messages()))
+    }
+}
+
+/// The link of a test, while there is one.
+type Linked = Arc<Mutex<Option<Arc<Link>>>>;
+
+/// What becomes of the requests at the machine they are for.
 #[derive(Clone, Default)]
 struct Way {
+    linked: Linked,
     submits: Arc<AtomicUsize>,
-    /// The reply to a submit is lost.
+    /// The link goes once a submit was taken, before the reply.
     deaf: Arc<AtomicBool>,
     /// Reads wait.
     held: Arc<AtomicBool>,
+    edit: Arc<Mutex<Option<fn(Reply) -> Reply>>>,
 }
 
-/// A session whose agent the person can pick.
+impl Machine {
+    /// Lets `peer` in over a real link.
+    fn lets_in(&self, peer: &Endpoint, way: &Way) {
+        let (grants, client) = (Grants::default(), self.running.client());
+        grants.set(Grant {
+            peer: peer.id(),
+            target: self.target.clone(),
+            write: true,
+        });
+        let (serving, on) = (self.endpoint.clone(), way.clone());
+        self.running.runtime.spawn(async move {
+            let handler = move |pending: Pending| {
+                let (client, way) = (client.clone(), on.clone());
+                let reads = pending.request().op.reads();
+                async move {
+                    while reads && way.held.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    way.submits.fetch_add(usize::from(!reads), Ordering::SeqCst);
+                    let reply = client.ask(reads, Box::new(|| pending.accept())).await;
+                    if !reads
+                        && way.deaf.load(Ordering::SeqCst)
+                        && let Ok(mut linked) = way.linked.lock()
+                        && let Some(link) = linked.take()
+                    {
+                        link.close();
+                    }
+                    let edit = way.edit.lock().ok().and_then(|edit| *edit);
+                    edit.map_or(reply.clone(), |edit| edit(reply))
+                }
+            };
+            serving.serve(grants, handler).await;
+        });
+        let link = peer.connect(self.endpoint.address());
+        let link = need(self.running.runtime.block_on(link).ok(), "no link");
+        if let Ok(mut linked) = way.linked.lock() {
+            *linked = Some(Arc::new(link));
+        }
+    }
+}
+
+/// How `own` asks its own session, and the machine `other` over the link.
+fn reach(own: &str, running: &Running, other: &Machine, way: &Way) -> Reach {
+    let (linked, other) = (way.linked.clone(), other.endpoint.id());
+    Reach {
+        own: own.to_owned(),
+        client: running.client(),
+        link_to: Arc::new(move |node| linked.lock().ok()?.clone().filter(|_| node == other)),
+        runtime: running.runtime.handle().clone(),
+        patience: Duration::from_millis(500),
+    }
+}
+
+fn partner(target: &Target) -> Partner {
+    Partner {
+        node: target.node.clone(),
+        session: target.session.clone(),
+        agent: target.agent.clone(),
+        name: "its name".to_owned(),
+    }
+}
+
+/// A session whose agent the person picked, from another machine. That one
+/// has no session of its own, so its fox is in this one.
 struct Seat {
     running: Running,
     way: Way,
     agent: Entity,
     partner: Partner,
+    _laptop: Endpoint,
 }
 
 fn seat(answers: &[&str]) -> Seat {
-    let model = Model::from_stream_turns(answers.iter().map(|text| reply(text)));
-    let mut running = Running::start(&MemoryStore::default(), &model, &Runs::default());
-    let (way, client) = (Way::default(), running.client());
-    let on = way.clone();
-    let ask = move |request: Request| -> Asking {
-        let (way, client) = (on.clone(), client.clone());
-        Box::pin(async move {
-            let reads = request.op.reads();
-            while reads && way.held.load(Ordering::SeqCst) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-            way.submits.fetch_add(usize::from(!reads), Ordering::SeqCst);
-            let reply = client.request("laptop".to_owned(), request).await;
-            match !reads && way.deaf.load(Ordering::SeqCst) {
-                true => Err(Lost::Unknown),
-                false => Ok(reply),
-            }
-        })
-    };
-    let reach = Reach {
-        ask: Arc::new(ask),
-        runtime: running.runtime.handle().clone(),
-    };
-    add(&mut running.app);
-    let world = running.app.world_mut();
-    world.insert_resource(reach);
-    let agent = need(first_agent(world), "no agent");
-    let id = need(world.get::<AgentId>(agent), "no id").0.clone();
-    let partner = Partner {
-        node: "node".to_owned(),
-        session: "session".to_owned(),
-        agent: id,
-        name: "main on laptop".to_owned(),
-    };
-    world.insert_resource(Companion(Some(partner.clone())));
-    running.app.update();
+    let mut server = machine(answers);
+    let laptop = server.running.runtime.block_on(Endpoint::loopback());
+    let (laptop, way) = (need(laptop.ok(), "no endpoint"), Way::default());
+    server.lets_in(&laptop, &way);
+    let reach = reach(&laptop.id(), &server.running, &server, &way);
+    let partner = partner(&server.target);
+    add(&mut server.running.app);
+    let picked = Companion(Some(partner.clone()));
+    server.running.app.insert_resource(reach);
+    server.running.app.insert_resource(picked);
+    server.running.app.update();
     Seat {
-        running,
+        running: server.running,
         way,
-        agent,
+        agent: server.agent,
         partner,
+        _laptop: laptop,
     }
 }
 
@@ -181,81 +262,18 @@ fn late_words_still_go_to_their_agent_and_say_only_that_they_failed() {
     assert_eq!(seat.heard("to nobody"), 0);
 }
 
-/// A session of its own, with its machine's end of the links.
-struct Machine {
-    running: Running,
-    endpoint: Endpoint,
-    agent: Entity,
-    target: Target,
-}
-
-fn machine(answers: &[&str]) -> Machine {
-    let model = Model::from_stream_turns(answers.iter().map(|text| reply(text)));
-    let mut running = Running::start(&MemoryStore::default(), &model, &Runs::default());
-    let endpoint = running.runtime.block_on(Endpoint::loopback());
-    let endpoint = need(endpoint.ok(), "no endpoint");
-    running.called(&endpoint.id());
-    let world = running.app.world_mut();
-    let agent = need(first_agent(world), "no agent");
-    let target = Target {
-        node: endpoint.id(),
-        session: "session".to_owned(),
-        agent: need(world.get::<AgentId>(agent), "no id").0.clone(),
-    };
-    Machine {
-        running,
-        endpoint,
-        agent,
-        target,
-    }
-}
-
-impl Machine {
-    fn heard(&self) -> String {
-        let conversation = self.running.app.world().get::<Conversation>(self.agent);
-        format!("{:?}", conversation.map(|it| it.messages()))
-    }
-}
-
 /// Two sessions and a real link between their machines, on this one.
 #[test]
 fn words_cross_a_link_once_and_each_agent_hears_only_its_own() {
     let mut laptop = machine(&["laptop says", "laptop says more"]);
     let mut server = machine(&["server says", "server says more"]);
-    // The server lets the laptop in.
-    let (grants, client) = (Grants::default(), server.running.client());
-    grants.set(Grant {
-        peer: laptop.endpoint.id(),
-        target: server.target.clone(),
-        write: true,
-    });
-    let serving = server.endpoint.clone();
-    server.running.runtime.spawn(async move {
-        let handler = move |pending: Pending| {
-            let client = client.clone();
-            let reads = pending.request().op.reads();
-            async move { client.ask(reads, Box::new(|| pending.accept())).await }
-        };
-        serving.serve(grants, handler).await;
-    });
-    let linked = laptop.endpoint.connect(server.endpoint.address());
-    let link = need(laptop.running.runtime.block_on(linked).ok(), "no link");
-    let linked = Arc::new(Mutex::new(Some(link)));
-    let (links, id) = (linked.clone(), server.endpoint.id());
-    let link_to = move |node: &str| links.lock().ok()?.clone().filter(|_| node == id);
-    let client = laptop.running.client();
-    let runtime = laptop.running.runtime.handle().clone();
-    let reach = Reach::over(laptop.endpoint.id(), client, runtime, link_to);
+    let way = Way::default();
+    server.lets_in(&laptop.endpoint, &way);
+    let reach = reach(&laptop.endpoint.id(), &laptop.running, &server, &way);
     add(&mut laptop.running.app);
     laptop.running.app.insert_resource(reach);
 
     let mut say = |to: &Target, text: &str, turn: Option<&Target>| {
-        let partner = |it: &Target| Partner {
-            node: it.node.clone(),
-            session: it.session.clone(),
-            agent: it.agent.clone(),
-            name: "its name".to_owned(),
-        };
         let app = &mut laptop.running.app;
         app.insert_resource(Companion(Some(partner(to))));
         app.update();
@@ -283,13 +301,13 @@ fn words_cross_a_link_once_and_each_agent_hears_only_its_own() {
     // The person turns away while it is on its way.
     assert_eq!(say(&there, "last for server", Some(&here)), None);
     // Without the link nothing is sent, and it is not sent later.
-    let link = linked.lock().ok().and_then(|mut link| link.take());
+    let link = way.linked.lock().ok().and_then(|mut link| link.take());
     let why = say(&there, "never", None);
     assert!(
         matches!(&why, Some(Answer::Failed(why)) if why.contains("not reachable")),
         "{why:?}"
     );
-    if let Ok(mut linked) = linked.lock() {
+    if let Ok(mut linked) = way.linked.lock() {
         *linked = link;
     }
     assert_eq!(
@@ -324,8 +342,9 @@ fn without_links_nothing_is_sent_and_the_person_is_told() {
 fn a_page_picks_any_agent_and_33_is_none_of_them() {
     let mut seat = seat(&["an answer"]);
     let choice = seat.running.app.world().resource::<Choice>().clone();
+    let node = seat.partner.node.clone();
     let own = |agent: &str| Target {
-        node: "node".to_owned(),
+        node: node.clone(),
         session: "session".to_owned(),
         agent: agent.to_owned(),
     };
@@ -394,31 +413,114 @@ fn row(kind: RowKind, text: &str) -> Row {
 #[test]
 fn an_answer_ends_with_its_turn_or_where_somebody_else_speaks() {
     use RowKind::{Agent, Kept, Notice, Report, User, Waiting};
-    let failed = |why: &str| Some(Answer::Failed(why.to_owned()));
-    let saying = |text: &str| Some(Answer::Saying(text.to_owned()));
+    let end = |text: &str| Found::End(Answer::Said(text.to_owned()));
+    let fails = |found| matches!(found, Found::End(Answer::Failed(_)));
     let of = |works, rows: &[(RowKind, &str)]| {
         let rows = rows.iter().map(|(kind, text)| row(*kind, text));
         answer(&rows.collect::<Vec<_>>(), "it", works)
     };
     let mine = (User, "mine");
-    assert_eq!(of(false, &[(User, "x"), (Agent, "not it")]), None);
-    assert_eq!(of(true, &[(Agent, "not it"), (Waiting, "mine")]), None);
-    assert_eq!(of(false, &[(Agent, "not it"), mine]), None);
-    assert_eq!(of(true, &[mine, (Agent, "a")]), saying("a"));
-    assert_eq!(of(false, &[mine, (Agent, "a"), (Agent, "b")]), said("a\nb"));
+    let before = (Agent, "not it");
+    assert_eq!(of(false, &[(User, "x"), before]), Found::Nowhere);
+    assert_eq!(of(true, &[before, (Waiting, "mine")]), Found::Waits);
+    assert_eq!(of(false, &[before, mine]), Found::Nothing);
+    assert_eq!(of(true, &[mine]), Found::Nothing);
+    let so_far = Found::SoFar("a".to_owned());
+    assert_eq!(of(true, &[mine, (Agent, "a")]), so_far);
+    assert_eq!(of(false, &[mine, (Agent, "a"), (Agent, "b")]), end("a\nb"));
     for other in [User, Report] {
         let next = (other, "next");
         let rows = [mine, (Agent, "a"), next, (Agent, "not it")];
-        assert_eq!(of(true, &rows), said("a"));
-        // It has none of its own.
-        let none = of(true, &[mine, next, (Agent, "not it")]);
-        assert!(matches!(none, Some(Answer::Failed(_))), "{none:?}");
+        assert_eq!(of(true, &rows), end("a"));
+        assert!(fails(of(true, &[mine, next, (Agent, "not it")])));
     }
     // The turn failed, and the next one has an answer.
     let rows = [mine, (Notice, "failed"), (User, "b"), (Agent, "not it")];
-    assert_eq!(of(false, &rows), failed("failed"));
-    assert!(matches!(
-        of(false, &[(Kept, "mine")]),
-        Some(Answer::Failed(_))
-    ));
+    assert!(fails(of(false, &rows)));
+    assert!(fails(of(false, &[(Kept, "mine")])));
+}
+
+/// Says something, and has the rows that are read of it changed by `edit` once
+/// it is answered.
+fn edited(edit: fn(Reply) -> Reply) -> Option<Answer> {
+    let mut seat = seat(&["its answer"]);
+    seat.way.held.store(true, Ordering::SeqCst);
+    if let Ok(mut way) = seat.way.edit.lock() {
+        *way = Some(edit);
+    }
+    let words = seat.say("something");
+    let agent = seat.agent;
+    seat.until("answer", |world| {
+        let conversation = world.get::<Conversation>(agent);
+        conversation.is_some_and(|it| format!("{:?}", it.messages()).contains("its answer"))
+            && world.get::<ActiveTurn>(agent).is_none()
+    });
+    seat.way.held.store(false, Ordering::SeqCst);
+    seat.came_of(words)
+}
+
+/// A long answer can push the person's words out of the newest rows.
+#[test]
+fn words_above_the_newest_rows_are_looked_for() {
+    let answer = edited(|reply| match reply {
+        Reply::Snapshot {
+            through,
+            turn,
+            first,
+            mut rows,
+        } => {
+            let above = rows.len().saturating_sub(1);
+            rows.drain(..above);
+            let first = first + above;
+            Reply::Snapshot {
+                through,
+                turn,
+                first,
+                rows,
+            }
+        }
+        other => other,
+    });
+    assert_eq!(answer, said("its answer"));
+}
+
+#[test]
+fn what_never_comes_is_given_up_with_words() {
+    fn rows(reply: Reply, change: impl Fn(&mut Vec<Row>)) -> Reply {
+        match reply {
+            Reply::Snapshot {
+                through,
+                turn,
+                first,
+                mut rows,
+            } => {
+                change(&mut rows);
+                Reply::Snapshot {
+                    through,
+                    turn,
+                    first,
+                    rows,
+                }
+            }
+            other => other,
+        }
+    }
+    let unnamed = edited(|reply| {
+        rows(reply, |rows| {
+            rows.iter_mut().for_each(|row| row.sent = None)
+        })
+    });
+    let silent = edited(|reply| {
+        // As if it had only run a tool.
+        rows(reply, |rows| {
+            let answers = rows.iter_mut().filter(|row| row.kind == RowKind::Agent);
+            answers.for_each(|row| row.kind = RowKind::Tool)
+        })
+    });
+    for (answer, why) in [(unnamed, "not found here"), (silent, "gave no answer")] {
+        assert!(
+            matches!(&answer, Some(Answer::Failed(said)) if said.contains(why)),
+            "{answer:?}"
+        );
+    }
 }
