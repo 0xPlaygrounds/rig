@@ -467,6 +467,35 @@ fn a_body_borne_transient_code_is_retryable_without_a_status() {
     assert!(!refusal.is_retryable());
 }
 
+#[test]
+fn nested_server_error_strings_classify_without_supplying_a_status() {
+    for (code, class) in [
+        ("500", FailureClass::Overloaded),
+        ("503", FailureClass::Overloaded),
+        ("504", FailureClass::Timeout),
+    ] {
+        let body = format!(r#"{{"error":{{"type":"internal_server_error","code":"{code}"}}}}"#);
+        let reply = ProviderResponseError::from_body(body);
+        assert_eq!(reply.failure_class(), class);
+        assert_eq!(reply.status, None);
+        assert_eq!(reply.machine_code().as_deref(), Some(code));
+        let rejected = reply.with_status(Some(StatusCode::UNAUTHORIZED));
+        assert_eq!(rejected.failure_class(), FailureClass::Auth);
+    }
+
+    for body in [
+        r#"{"type":"internal_server_error","code":"503","message":"busy"}"#,
+        r#"{"error":{"type":"invalid_request_error","code":"503"}}"#,
+        r#"{"error":{"type":"internal_server_error","code":"429"}}"#,
+        r#"{"error":{"type":"internal_server_error","code":"0503"}}"#,
+        r#"{"error":{"type":"internal_server_error","code":"5xx"}}"#,
+    ] {
+        let reply = ProviderResponseError::from_body(body);
+        assert_eq!(reply.failure_class(), FailureClass::Final, "{body}");
+        assert_eq!(reply.status, None, "{body}");
+    }
+}
+
 /// Every place a provider puts its error, as [`ProviderResponseError::from_body`]
 /// reads it: (body, machine code, status, retryable).
 #[test]

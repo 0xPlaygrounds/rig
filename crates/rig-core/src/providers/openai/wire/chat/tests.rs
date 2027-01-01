@@ -348,6 +348,22 @@ async fn in_band_error_envelopes_fail_log_on_take_and_classify_status_codes() {
     }
 }
 
+#[tokio::test]
+async fn a_litellm_server_error_after_text_is_retryable_without_an_http_status() {
+    let body = concat!(
+        r#"data: {"error":{"message":"Request running timeout reached.","type":"internal_server_error","param":null,"code":"503"}}"#,
+        "\n\ndata: [DONE]\n\n"
+    );
+    let (errors, _) = drain_stream(wire(), Bytes::from(format!("{HI_CHUNK}{body}"))).await;
+    let [error] = errors.as_slice() else {
+        panic!("expected one in-band error: {errors:?}");
+    };
+    let report = error.report();
+    assert!(report.retryable, "{report:?}");
+    assert_eq!(report.code.as_deref(), Some("503"));
+    assert_eq!(report.http_status, None);
+}
+
 /// OpenRouter takes no provider file id, so the adapter leaves a placeholder
 /// for a document carrying only one; every other dialect sends the id.
 #[test]

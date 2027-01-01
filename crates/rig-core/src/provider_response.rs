@@ -222,7 +222,9 @@ impl ProviderResponseError {
     /// the body's error envelope names, which also outranks an explicit
     /// transient code); a non-success HTTP status decides, named more closely
     /// by a code on the same side of retrying; then a code; then the number
-    /// the envelope names, read as a status; then a `transient` hint is
+    /// the envelope names, read as a status. A nested `internal_server_error`
+    /// with a three-digit `5xx` string code contributes the same class but
+    /// no HTTP status. Then a `transient` hint is
     /// [`FailureClass::Transport`]; otherwise [`FailureClass::Final`]. A class
     /// that is not transient is [`FailureClass::ContextOverflow`] when the
     /// status is 413 or the body says the context is full.
@@ -589,7 +591,9 @@ impl<'a> Envelope<'a> {
         .fold(0, |bits, (flag, set)| if set { bits | flag } else { bits });
         Facts::Captured {
             named: self.name.and_then(classify_code),
-            number: number.and_then(classify_status),
+            number: number
+                .or_else(|| self.server_error_code())
+                .and_then(classify_status),
             flags,
         }
     }
@@ -641,6 +645,24 @@ impl<'a> Envelope<'a> {
                 let lower = msg.to_ascii_lowercase();
                 REFUSAL_PHRASES.iter().any(|phrase| lower.contains(phrase))
             })
+    }
+
+    // LiteLLM sends string codes in mid-stream errors. Only the matching
+    // error type makes a 5xx string a retry signal, not a transport status.
+    fn server_error_code(&self) -> Option<u16> {
+        let error = self.error?;
+        let code = error.get("code")?.as_str()?;
+        if self.nested
+            && code.len() == 3
+            && code.starts_with('5')
+            && error
+                .get("type")?
+                .as_str()?
+                .eq_ignore_ascii_case("internal_server_error")
+        {
+            return code.parse().ok();
+        }
+        None
     }
 
     fn http_status(&self) -> Option<u16> {
