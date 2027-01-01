@@ -100,6 +100,13 @@ scenario was used. What is asked about is judged as before.
 
 ## Errors of the judge
 
+- 2027-01-01 (local date), found by 33 and 45 on real programs. The task of a helper
+  and the request for a summary were not known as Rig words them, so the model
+  answered for the agent itself. A terminal's call that has not started was not
+  clear, as Rig has no word for it there. After a crash a window was judged before
+  its link could be known to be lost or back. Now a run does not rest until the
+  window knows, or its time is over (`patience`). Then it is judged as it stands.
+  The revision `67624330e` has these errors.
 - 2027-01-01 (local date), found by 41: `waiting at two` counted the person's new
   message from its receipt. The model can be asked before that comes back, and then
   what waited was said to have started by itself. Now it may be in a request that has

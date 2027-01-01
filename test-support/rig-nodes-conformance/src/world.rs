@@ -11,7 +11,7 @@ use crate::play::{Outcome, Pace, Usage};
 use crate::scenario::{Action, AgentRef, Call, CallStatus, Fault, Role, Scenario, Surface, Until};
 
 /// What Rig's request for a summary has in it.
-const SUMMARY: &str = "CONTEXT CHECKPOINT COMPACTION";
+const SUMMARY: &str = "You are a context summarization assistant.";
 /// Rig's tool that starts a helper.
 pub(crate) const HELPER: &str = "task";
 
@@ -381,8 +381,8 @@ impl World {
     /// The reply to a request that is for an agent of `node` and not its own, or
     /// that asks it to start a helper, if it is one. `raw` is all of it.
     fn help(&self, node: &str, raw: &str, messages: &[Said]) -> Option<ModelReply> {
-        let by_person = |token: &String| {
-            let mut all = messages.iter().filter(|said| said.role == Role::User);
+        let told = |by: &[Role], token: &String| {
+            let mut all = messages.iter().filter(|said| by.contains(&said.role));
             all.any(|said| said.text.contains(token))
         };
         let mut inner = self.inner();
@@ -400,10 +400,11 @@ impl World {
                     inner.note(What::Helped { agent, raw });
                     return Some(ModelReply::Say { words });
                 }
-            } else if by_person(&child) {
+            // Its task comes from the agent that started it, and says so.
+            } else if told(&[Role::User, Role::Report], &child) {
                 inner.note(What::Helped { agent, raw });
                 return Some(ModelReply::Say { words });
-            } else if by_person(&asks) {
+            } else if told(&[Role::User], &asks) {
                 let since = messages.iter().rev();
                 let mut since = since.take_while(|said| !said.text.contains(&asks));
                 if since.all(|said| said.role != Role::Tool) {

@@ -3,7 +3,7 @@
 //! run has a token of its own, so the text alone says what is there, in what
 //! order and how often. The driver never says what its text means.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -89,6 +89,9 @@ pub struct Words {
     pub unknown: &'static [&'static str],
     /// How a call stands. One with its result below it is done.
     pub waiting: &'static [&'static str],
+    /// How a call begins whose line says how it stands unless it has not started,
+    /// with what came of it below, further in.
+    pub bare: &'static [&'static str],
     pub running: &'static [&'static str],
     /// What stands in place of the result of a call that goes on in the
     /// background. The result comes later, as a message.
@@ -107,6 +110,7 @@ impl Words {
         pending: &["sending"],
         unknown: &["unknown ("],
         waiting: &["has not started:", "· held"],
+        bare: &["$ "],
         running: &["running:", "· running"],
         background: &["Not finished yet"],
         failed: &["failed:", "· failed", "· exit "],
@@ -142,6 +146,92 @@ pub struct Real<D> {
     tokens: Vec<(String, Kind)>,
     watched: BTreeMap<String, AgentRef>,
     companion: Option<AgentRef>,
+    links: Links,
+}
+
+/// Which windows can reach their agents, and which know it. A program takes a
+/// while to find out that a link is lost or back.
+#[derive(Default)]
+struct Links {
+    /// The machine each window was opened at.
+    opened: BTreeMap<String, String>,
+    cut: BTreeSet<String>,
+    down: BTreeSet<String>,
+    removed: BTreeSet<String>,
+    /// When a link was last made or lost.
+    changed: Option<Instant>,
+    /// The windows drawn last, and whether each is up to date by its own word.
+    drawn: BTreeMap<String, bool>,
+    /// Those that were up to date as the machine of their agent died, and have
+    /// not said since that they are not.
+    unaware: BTreeSet<String>,
+}
+
+impl Links {
+    /// `action` was done, while the windows were turned to these agents.
+    fn did(&mut self, action: &Action, watched: &BTreeMap<String, AgentRef>) {
+        match action {
+            Action::OpenSurface { surface, node } => {
+                self.opened.insert(surface.clone(), node.clone());
+                return;
+            }
+            Action::CloseSurface { surface } => {
+                self.opened.remove(surface);
+                return;
+            }
+            Action::Cut { node } => {
+                self.cut.insert(node.clone());
+            }
+            Action::Heal { node } => {
+                self.cut.remove(node);
+            }
+            Action::Crash { node } | Action::PowerCut { node } => {
+                self.opened.retain(|_, at| *at != *node);
+                let live = self.drawn.iter().filter(|(_, live)| **live);
+                let theirs = live.filter(|(name, _)| {
+                    let there = watched.get(*name).is_some_and(|agent| agent.node == *node);
+                    there && self.opened.contains_key(*name)
+                });
+                self.unaware.extend(theirs.map(|(name, _)| name.clone()));
+                self.down.insert(node.clone());
+            }
+            Action::Restart { node } => {
+                self.down.remove(node);
+            }
+            Action::Unpair { node } => {
+                self.opened.retain(|_, at| *at != *node);
+                self.removed.insert(node.clone());
+            }
+            Action::Pair { node } => {
+                self.removed.remove(node);
+            }
+            _ => return,
+        }
+        self.changed = Some(Instant::now());
+    }
+
+    fn drew(&mut self, surfaces: &[Surface]) {
+        let drawn = surfaces.iter().map(|it| (it.name.clone(), it.connected));
+        self.drawn = drawn.collect();
+        let drawn = &self.drawn;
+        self.unaware.retain(|name| drawn.get(name) == Some(&true));
+    }
+
+    /// Whether a window does not know yet how its link stands. After `patience` it
+    /// is taken at its word.
+    fn lag(&self, watched: &BTreeMap<String, AgentRef>, patience: Duration) -> bool {
+        if self.changed.is_none_or(|at| at.elapsed() >= patience) {
+            return false;
+        }
+        self.drawn.iter().any(|(name, live)| {
+            let (Some(at), Some(agent)) = (self.opened.get(name), watched.get(name)) else {
+                return false;
+            };
+            let off = |node: &String| self.cut.contains(node) || self.removed.contains(node);
+            let reaches = !self.down.contains(&agent.node) && !off(at) && !off(&agent.node);
+            *at != agent.node && (self.unaware.contains(name) || *live != reaches)
+        })
+    }
 }
 
 impl<D: Driver> Real<D> {
@@ -182,6 +272,7 @@ impl<D: Driver> Real<D> {
             tokens,
             watched: BTreeMap::new(),
             companion: None,
+            links: Links::default(),
         }
     }
 
@@ -260,11 +351,23 @@ impl<D: Driver> Real<D> {
             CallStatus::Done
         } else if goes_on {
             CallStatus::Running
-        } else if words(self.words.waiting) {
+        } else if words(self.words.waiting) || self.is_bare(text) {
             CallStatus::Waiting
         } else {
             CallStatus::Unclear
         }
+    }
+
+    /// Whether the first of `text` is a call with no word of how it stands and
+    /// nothing below it, where that says that it has not started.
+    fn is_bare(&self, text: &[String]) -> bool {
+        let mut lines = text.iter();
+        let begins = |line: &String| {
+            let mut bare = self.words.bare.iter();
+            bare.any(|word| line.trim_start().starts_with(word)) && !line.contains(" · ")
+        };
+        let below = |line: &String| line.starts_with("  ") && !line.trim().is_empty();
+        lines.next().is_some_and(begins) && !lines.next().is_some_and(below)
     }
 
     fn surface(&self, window: Window) -> Surface {
@@ -435,6 +538,7 @@ impl<D: Driver> Adapter for Real<D> {
         if let Err(outcome) = self.does(action) {
             return outcome;
         }
+        self.links.did(action, &self.watched);
         match action {
             Action::Edit {
                 surface, revision, ..
@@ -457,15 +561,18 @@ impl<D: Driver> Adapter for Real<D> {
     fn step(&mut self) -> bool {
         // One whose call the harness holds is at work, and waits for the harness.
         // Any other has more to do.
-        match self.driver.at_work() {
+        let works = match self.driver.at_work() {
             Some(agents) => agents > self.world.holding(),
             None => self.driver.working(),
-        }
+        };
+        works || self.links.lag(&self.watched, self.patience)
     }
 
     fn screens(&mut self) -> Vec<Surface> {
         let windows = self.driver.windows().into_iter();
-        windows.map(|window| self.surface(window)).collect()
+        let surfaces: Vec<Surface> = windows.map(|window| self.surface(window)).collect();
+        self.links.drew(&surfaces);
+        surfaces
     }
 
     fn read(&mut self, agent: &AgentRef) -> Option<Surface> {
@@ -484,7 +591,7 @@ impl<D: Driver> Adapter for Real<D> {
 
 /// Plays `story` in `world` on what `driver` works, and judges it. `patience`
 /// is how long a window may take to show what came of an action, a start and a
-/// pairing included.
+/// pairing included, or how its link stands. Keep it below the pace's `wait`.
 pub fn play_on<D: Driver>(
     story: &Scenario,
     world: &World,
@@ -509,3 +616,6 @@ pub fn saved_stops(session: &Path) -> Option<usize> {
     });
     Some(stopped.count())
 }
+
+#[cfg(test)]
+mod tests;

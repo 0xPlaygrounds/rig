@@ -31,6 +31,11 @@ struct Drawn {
     world: World,
     /// Whether it counts who is at work, and how many more than there are.
     counts: Option<usize>,
+    /// How many looks a window elsewhere takes to have what is so after a crash.
+    /// Half of them it does not know of the crash.
+    lag: usize,
+    /// The looks left, and the windows as they were.
+    late: (usize, Vec<Window>),
 }
 
 impl Drawn {
@@ -117,11 +122,14 @@ impl Driver for Drawn {
             Action::Compact { agent, .. } => Some(Action::Compact {
                 agent: agent.clone(),
                 text: self
-                    .asks(agent, "a CONTEXT CHECKPOINT COMPACTION", "")
+                    .asks(agent, "You are a context summarization assistant.", "")
                     .unwrap_or_default(),
             }),
             _ => None,
         };
+        if matches!(action, Action::Crash { .. } | Action::PowerCut { .. }) {
+            self.late = (self.lag, self.windows());
+        }
         let action = own.as_ref().unwrap_or(action);
         match (self.sample.act(action), action) {
             (Outcome::Unsupported, _) => Acted::Lacks("no such thing".to_owned()),
@@ -153,9 +161,23 @@ impl Driver for Drawn {
 
     fn windows(&mut self) -> Vec<Window> {
         let screens = self.sample.screens().into_iter();
-        screens
+        let mut windows: Vec<Window> = screens
             .filter_map(|surface| draw(surface, &self.notices))
-            .collect()
+            .collect();
+        let (left, was) = &mut self.late;
+        if *left > 0 {
+            *left -= 1;
+            for window in &mut windows {
+                let Some(old) = was.iter().find(|old| old.name == window.name) else {
+                    continue;
+                };
+                window.text.clone_from(&old.text);
+                if *left < self.lag / 2 {
+                    window.text.push("not up to date".to_owned());
+                }
+            }
+        }
+        windows
     }
 
     fn whole(&mut self, agent: &AgentRef) -> Option<Window> {
@@ -181,15 +203,26 @@ fn counting(
     words: Words,
     counts: Option<usize>,
 ) -> Judgement {
+    late(story, fault, words, (counts, 0), Duration::from_millis(20))
+}
+
+fn late(
+    story: &Scenario,
+    fault: Option<Fault>,
+    words: Words,
+    (counts, lag): (Option<usize>, usize),
+    patience: Duration,
+) -> Judgement {
     let world = World::new(story, 21);
     let driver = Drawn {
         sample: Sample::new(&world, fault),
         notices: Vec::new(),
         world: world.clone(),
         counts,
+        lag,
+        late: (0, Vec::new()),
     };
-    let limits = (words, Duration::from_millis(20));
-    play_on(story, &world, driver, limits, Pace::QUICK).0
+    play_on(story, &world, driver, (words, patience), Pace::QUICK).0
 }
 
 fn all() -> Vec<Scenario> {
@@ -290,6 +323,26 @@ fn a_held_call_is_no_unrest_and_another_agent_at_work_is() {
             "{busy:#?}"
         );
     }
+}
+
+/// After a crash a window elsewhere is as it was for a while, then says that it
+/// is old, and then has what is so. One that stays as it was is found.
+#[test]
+fn a_window_may_take_a_while_to_know_its_link_and_not_for_ever() {
+    for story in [stories::unasked_crash(), stories::removed_after_restart()] {
+        let patient = Duration::from_secs(20);
+        let slow = late(&story, None, Words::RIG, (None, 60), patient);
+        assert!(slow.passed(), "{slow:#?}");
+    }
+    let story = stories::removed_after_restart();
+    let soon = Duration::from_millis(20);
+    let never = late(&story, None, Words::RIG, (None, 1_000_000), soon);
+    assert!(!never.passed(), "{never:#?}");
+    let mut findings = never.findings.iter();
+    assert!(
+        findings.any(|finding| finding.what.contains("is live without long.0 as it stands")),
+        "{never:#?}"
+    );
 }
 
 /// The reply of the model at `url` to `messages`.
