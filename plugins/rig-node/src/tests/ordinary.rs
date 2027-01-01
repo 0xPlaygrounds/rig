@@ -3,6 +3,7 @@
 
 use super::*;
 use rig_harness::harness_protocol::Home;
+use rig_harness::rig_core::message::UserContent;
 use rig_harness_test_support::app_in;
 use rig_nodes::PairedNode;
 
@@ -213,4 +214,69 @@ fn a_session_is_found_once_its_first_message_is_accepted() {
         home.find(id.as_str()).is_ok(),
         "it is lost after the restart"
     );
+}
+
+/// A message that no agent had accepted when the session died waits as any other does.
+#[test]
+fn a_message_that_was_only_promised_waits_for_who_is_paired() {
+    let (store, paired) = (MemoryStore::default(), Paired::new());
+    let mut running = Running::start(&store, &calling("work"), &Runs::default());
+    wait_for_tools(&mut running.app);
+    let server = (Name::new("mcp:files"), Starting);
+    running.app.world_mut().spawn(server);
+    running.app.update();
+    running.take(submit("1", "from the laptop"));
+    drop(running);
+    paired.readable(false);
+    let model = answers();
+    let mut running = opened(app_on(&store), &paired.home(), &model);
+    assert_eq!(goes_on(&mut running, &model), [0, 0], "nobody knows");
+    paired.readable(true);
+    assert_eq!(goes_on(&mut running, &model), [1, 0]);
+}
+
+/// Until a turn takes it, what a machine sent is in the inbox and nowhere else, also
+/// after restarts. So there is only one place where it is asked who may still be heard.
+#[test]
+fn what_waits_is_nowhere_but_in_the_inbox() {
+    let (store, paired) = (ended(), Paired::new());
+    let places = |running: &mut Running| {
+        let agent = running.entity();
+        let conversation = running.app.world().get::<Conversation>(agent);
+        let conversation = need(conversation, "no agent");
+        let taken = |text: &str| text.starts_with("from the");
+        let entries = conversation.entries();
+        let taken = entries.filter(|entry| {
+            let Message::User { content } = entry.message else {
+                return false;
+            };
+            content
+                .iter()
+                .any(|part| matches!(part, UserContent::Text(it) if taken(&it.text)))
+        });
+        let waits = |aside: &Aside| aside.kind.starts_with("rig.inbox");
+        let asides = conversation.asides();
+        let waiting = asides.filter(|(_, aside)| waits(aside)).count();
+        (waiting, taken.count())
+    };
+    for _ in 0..2 {
+        let mut running = opened(app_on(&store), &paired.home(), &answers());
+        assert_eq!(places(&mut running), (2, 0));
+    }
+    let model = answers();
+    let mut running = opened(app_on(&store), &paired.home(), &model);
+    assert_eq!(goes_on(&mut running, &model), [1, 1]);
+    assert_eq!(places(&mut running), (0, 2));
+}
+
+/// It is on disk, and still nobody would find the session, so nobody is told that it is
+/// safe, nor that nothing was done.
+#[test]
+fn the_log_alone_does_not_make_the_first_message_resumable() {
+    let (mut running, _) = Running::of("work");
+    let dir = need(tempfile::tempdir().ok(), "no directory");
+    let (_, session) = need(Home::at(dir.path()).new_session().ok(), "no session");
+    running.app.insert_resource(SessionPaths(session));
+    let reply = running.ask(submit("1", "go"));
+    assert_eq!(reply, Reply::Rejected(Reject::Uncertain));
 }
