@@ -22,9 +22,7 @@ use rig_harness::rig_core::http_client::{
     Bytes, DynHttpClient, Error, HttpClientExt, Request, RequestBody, Response, ResponseBody,
 };
 use rig_harness::rig_core::wasm_compat::WasmCompatSend;
-use rig_harness_test_support::{
-    Collected, collect, connect as model_of, first_agent, scratch_home,
-};
+use rig_harness_test_support::{Collected, collect, connect as model_of, first_agent};
 use rig_node::{Client, NodePlugin, trial as sender};
 use rig_nodes::{
     Grant, Grants, Link, Node as Endpoint, Op as Asks, Pending, Reject, Reply, Target,
@@ -87,6 +85,8 @@ enum Step {
     Escape,
     /// The live model passes on what it heard.
     Live,
+    /// The person is still talking to it as they pick another agent (?4).
+    LiveCut(Who),
     /// Agent 33 asks the person something.
     Ask,
     LinkDown,
@@ -138,7 +138,8 @@ fn schedule(seed: u64) -> (bool, Vec<Step>) {
             58..63 => steps.push(Step::Line),
             63..68 => steps.push(Step::Send(even)),
             68..70 => steps.push(Step::Escape),
-            70..74 => steps.push(Step::Live),
+            70..73 => steps.push(Step::Live),
+            73 => steps.push(Step::LiveCut(who)),
             74..77 => steps.push(Step::Ask),
             77..79 => steps.push(Step::LinkDown),
             79..82 => steps.push(Step::LinkUp),
@@ -398,6 +399,15 @@ struct Laptop {
     a: Entity,
     a_id: String,
     sound: Sound,
+    home: Home,
+}
+
+/// The folder of this thread's laptop.
+fn home_of(net: &Net) -> Home {
+    let id = net.laptop.id();
+    let name = format!("trial-{}", id.get(..12).unwrap_or_default());
+    let path = std::env::current_exe().unwrap_or_default();
+    Home::at(path.with_file_name(name))
 }
 
 fn laptop(net: &Net, store: &MemoryStore, run: usize, live: bool, now: &Now) -> Laptop {
@@ -445,7 +455,7 @@ fn laptop(net: &Net, store: &MemoryStore, run: usize, live: bool, now: &Now) -> 
     let url = Some("http://localhost:9/v1".to_owned());
     let (stt, tts) = (SttSettings::default(), TtsSettings::default());
     app.insert_resource(sound.devices())
-        .insert_resource(RigHome(scratch_home("trial")))
+        .insert_resource(RigHome(home_of(net)))
         .insert_resource(VoiceSettings {
             provider: (!live).then(|| "pipeline".to_owned()),
             stt: SttSettings {
@@ -494,6 +504,7 @@ fn laptop(net: &Net, store: &MemoryStore, run: usize, live: bool, now: &Now) -> 
         a,
         a_id,
         sound,
+        home: home_of(net),
     }
 }
 
@@ -596,10 +607,15 @@ struct Trial<'a> {
     notices: Vec<String>,
     spoken: Vec<(String, Who, usize, Duration)>,
     wrong: Vec<String>,
+    /// What is allowed or known, and is counted.
+    counts: BTreeMap<&'static str, usize>,
 }
 
 impl<'a> Trial<'a> {
     fn new(net: &'a Net, live: bool) -> Self {
+        let node = home_of(net).node();
+        let _ = std::fs::create_dir_all(&node);
+        let _ = std::fs::remove_file(node.join("not-sent.txt"));
         *locked(&net.way) = Way {
             pairing: Some("pair 0".to_owned()),
             up: true,
@@ -635,7 +651,12 @@ impl<'a> Trial<'a> {
             notices: Vec::new(),
             spoken: Vec::new(),
             wrong: Vec::new(),
+            counts: BTreeMap::new(),
         }
+    }
+
+    fn count_one(&mut self, what: &'static str) {
+        *self.counts.entry(what).or_default() += 1;
     }
 
     fn breaks(&mut self, rule: &str, what: String) {
@@ -718,6 +739,16 @@ impl<'a> Trial<'a> {
         if let (Some(about), 4) = (about, self.misnamed) {
             let what = format!("{about:?} is for {wanted:?}, she says {named:?}");
             self.breaks("M9", what);
+        }
+        // M17. A name that is shown at any other time is for what is begun now.
+        if let (Some(named), false, false) = (named, seen.line, seen.listens) {
+            let now = self.recording.and_then(|at| self.said.get(at));
+            if now.is_some_and(|it| it.to.name() != named) {
+                self.breaks(
+                    "M17",
+                    format!("she says {named} before the microphone is open"),
+                );
+            }
         }
         // M13. A question of 33 is not beside a line that goes to another.
         let other = |line: usize| self.said.get(line).is_some_and(|it| it.to != Who::Boss);
@@ -943,6 +974,19 @@ impl<'a> Trial<'a> {
                     self.frames(2); // ?4
                 }
             }
+            Step::LiveCut(who) => {
+                if self.call && who != Who::Boss {
+                    let before = self.count("call with 33 is over");
+                    let said = self.begin(How::Live, Who::Boss, Ends::Heard(0));
+                    if let Some(said) = self.said.get_mut(said) {
+                        said.excused = true;
+                    }
+                    self.pick(who);
+                    self.frames(3);
+                    let told = self.count("call with 33 is over") > before;
+                    self.count_one(if told { "?4 told" } else { "?4 NOT TOLD" });
+                }
+            }
             Step::Ask => {
                 self.questions += 1;
                 let ask = Ask::yes_no(format!("Question {}", self.questions));
@@ -1117,7 +1161,7 @@ impl<'a> Trial<'a> {
     }
 
     /// Everything comes to its end, and is held against the model.
-    fn end(mut self) -> Vec<String> {
+    fn end(mut self) -> Played {
         self.end_line(false, false);
         if self.recording.is_some() {
             self.up(true);
@@ -1141,13 +1185,17 @@ impl<'a> Trial<'a> {
         }
         self.keep();
         self.judge();
-        self.wrong
+        (self.wrong, self.counts)
     }
 
     fn judge(&mut self) {
         let agents = [Who::Boss, Who::A, Who::B];
         let heard = agents.map(|who| (who, self.heard_by(who)));
         let (mut lost, mut empty, mut deaf) = (0, 0, 0);
+        let file = self.laptop.home.node().join("not-sent.txt");
+        let kept = std::fs::read_to_string(file).unwrap_or_default();
+        // The frozen version is known not to keep them.
+        let keeps = env("TRIAL_KEEPS", 0) == 1;
         for said in self.said.clone() {
             let Said { word, to, .. } = &said;
             match said.ends {
@@ -1170,6 +1218,10 @@ impl<'a> Trial<'a> {
                 }
             }
             let there = of(*to).unwrap_or_default() > 0;
+            let heard_words = matches!(said.ends, Ends::Heard(_));
+            if said.excused && !there && heard_words && said.how != How::Live {
+                self.count_one("lost as allowed (?1, ?2, ?3)");
+            }
             let about: Vec<_> = (self.told.iter())
                 .filter(|it| it.lines().any(|line| line == format!("> {word}")))
                 .cloned()
@@ -1178,6 +1230,17 @@ impl<'a> Trial<'a> {
             // M7
             if there && says("not sent") {
                 self.breaks("M7", format!("{said:?} is there, she said {about:?}"));
+            }
+            // M18
+            if says("not sent") {
+                let kept = kept.lines().any(|line| line == word);
+                let shown = self.told.last();
+                let shown = shown.is_some_and(|it| it.contains(&format!("> {word}")));
+                match (kept || shown, keeps) {
+                    (true, _) => self.count_one("not sent, and kept"),
+                    (false, true) => self.breaks("M18", format!("{said:?} is not kept")),
+                    (false, false) => self.count_one("M18 not kept"),
+                }
             }
             // M6
             let has_words = matches!(said.ends, Ends::Heard(_));
@@ -1264,8 +1327,11 @@ impl<'a> Trial<'a> {
     }
 }
 
-/// Plays `steps`. What broke, if anything did.
-fn play(net: &Net, live: bool, steps: &[Step]) -> Vec<String> {
+/// What broke, if anything did, and what was counted.
+type Played = (Vec<String>, BTreeMap<&'static str, usize>);
+
+/// Plays `steps`.
+fn play(net: &Net, live: bool, steps: &[Step]) -> Played {
     let played = catch_unwind(AssertUnwindSafe(|| {
         let mut trial = Trial::new(net, live);
         for step in steps {
@@ -1276,7 +1342,8 @@ fn play(net: &Net, live: bool, steps: &[Step]) -> Vec<String> {
     played.unwrap_or_else(|why| {
         let text = why.downcast_ref::<String>().cloned();
         let text = text.or_else(|| Some((*why.downcast_ref::<&str>()?).to_owned()));
-        vec![format!("panic: {}", text.unwrap_or_default())]
+        let wrong = vec![format!("panic: {}", text.unwrap_or_default())];
+        (wrong, BTreeMap::new())
     })
 }
 
@@ -1288,7 +1355,7 @@ fn rule(wrong: &str) -> &str {
 /// Leaves out steps as long as `wanted` still breaks.
 fn shrink(net: &Net, live: bool, steps: &[Step], wanted: &str) -> Vec<Step> {
     let fails = |steps: &[Step]| {
-        let wrong = play(net, live, steps);
+        let (wrong, _) = play(net, live, steps);
         wrong.iter().any(|it| rule(it) == wanted)
     };
     let (mut steps, mut size) = (steps.to_vec(), steps.len() / 2);
@@ -1324,6 +1391,8 @@ fn whoever_is_picked_gets_the_words_in_random_schedules() {
     let (failed, said) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let threads = env("TRIAL_THREADS", 8);
     let began = Instant::now();
+    let all = Mutex::new(BTreeMap::<&str, usize>::new());
+    let counts = &all;
     std::thread::scope(|scope| {
         for _ in 0..threads {
             let (next, failed, said) = (next.clone(), failed.clone(), said.clone());
@@ -1338,20 +1407,23 @@ fn whoever_is_picked_gets_the_words_in_random_schedules() {
                     let talks =
                         |it: &&Step| matches!(it, Step::Down(..) | Step::Send(_) | Step::Live);
                     said.fetch_add(steps.iter().filter(talks).count(), Ordering::SeqCst);
-                    let wrong = play(&net, live, &steps);
+                    let (wrong, counted) = play(&net, live, &steps);
+                    for (what, times) in counted {
+                        *locked(counts).entry(what).or_insert(0) += times;
+                    }
                     let Some(first) = wrong.first().map(|it| rule(it).to_owned()) else {
                         continue;
                     };
                     failed.fetch_add(1, Ordering::SeqCst);
                     let again = (0..3).filter(|_| {
-                        let again = play(&net, live, &steps);
+                        let (again, _) = play(&net, live, &steps);
                         again.iter().any(|it| rule(it) == first)
                     });
                     let again = again.count();
                     println!("FAILED seed {seed} live {live}, again {again} of 3: {wrong:#?}");
                     if again == 3 && failed.load(Ordering::SeqCst) < 12 {
                         let small = shrink(&net, live, &steps, &first);
-                        let wrong = play(&net, live, &small);
+                        let (wrong, _) = play(&net, live, &small);
                         println!("SMALLEST of seed {seed} live {live}: {small:?}\n{wrong:#?}");
                     } else {
                         println!("STEPS of seed {seed}: {steps:?}");
@@ -1367,5 +1439,6 @@ fn whoever_is_picked_gets_the_words_in_random_schedules() {
         said.load(Ordering::SeqCst),
         began.elapsed()
     );
+    println!("COUNTS: {:?}", locked(&all));
     assert_eq!(failed, 0);
 }
