@@ -30,6 +30,8 @@ futures = "0.3"
 
 [dev-dependencies]
 rig-harness-test-support = { path = "../../test-support/rig-harness-test-support", default-features = false }
+# The traces the integrated voice is compared by.
+rig-node-companion = { path = "../../crates/rig-node-companion" }
 
 # Built on its own (the examples), this crate takes rig from this checkout.
 # The agent project patches these itself.

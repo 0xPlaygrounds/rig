@@ -12,4 +12,4 @@ mod sentences;
 pub mod trace;
 
 pub use pipeline::{SttSettings, TtsSettings};
-pub use plugin::{VoicePlugin, VoiceSettings, VoiceWanted};
+pub use plugin::{VoicePlugin, VoiceSettings, VoiceTarget, VoiceWanted, retarget};
