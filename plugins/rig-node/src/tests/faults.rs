@@ -363,11 +363,12 @@ fn a_message_is_given_back_once_wherever_the_log_is_cut() {
         let mut running = again(&copy(&store, Some((&name, end))), &model, &["laptop"]);
         let there = holds(&running.rows(), LAPTOP);
         assert!(there == 1 || there == 0 && !confirmed, "{end}: {there}");
-        match running.ask(submit("1", LAPTOP)) {
-            Reply::Accepted { .. } => assert_eq!(there, 1, "{end}"),
-            Reply::Rejected(Reject::Uncertain) => assert_eq!(there, 0, "{end}"),
-            other => panic!("{end}: {other:?}"),
-        }
+        let asked = running.ask(submit("1", LAPTOP));
+        let known = match there {
+            1 => matches!(asked, Reply::Accepted { .. }),
+            _ => asked == Reply::Rejected(Reject::Uncertain),
+        };
+        assert!(known, "{end}: {asked:?}");
         for _ in 0..10 {
             running.app.update();
         }
