@@ -9,7 +9,9 @@ holds versions of this one in frames and says what it hears to Rig.
 An agent can edit the page: files in `$RIG_HOME/node/page` take the place of
 those in `ui/`. A change is tried in the tab on made-up data, out of sight, and
 offered only if it passed `traces/`. `$RIG_HOME/node/page-verdict.txt` says what
-came of it. The person changes to it with a click.
+came of it. The person changes to it with a click, which
+loads the tab anew. This catches accidents, and not a page that means harm: one
+that is in use can send messages to every agent as the person.
 
 ```sh
 node run.js                       # the client without a browser

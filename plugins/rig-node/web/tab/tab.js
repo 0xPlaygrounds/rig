@@ -8,8 +8,11 @@ import { rehearse } from './rehearse.js'
 import { traces } from './traces.js'
 
 const [START, ANSWER] = [5000, 3000]
+/** More than this in a second is no person and no work of a page. */
+const FLOOD = 500
 const kept = (name, none) => { try { return JSON.parse(localStorage.getItem(name)) ?? none } catch { return none } }
-const keep = (name, value) => localStorage.setItem(name, JSON.stringify(value))
+/** Keeps it over a reload. Where there is no room it is still in use here, and said to Rig. */
+const keep = (name, value) => { try { localStorage.setItem(name, JSON.stringify(value)) } catch (error) { console.error(error) } }
 
 /** What was typed and not sent, by agent. */
 const drafts = kept('drafts', {})
@@ -73,16 +76,31 @@ async function greet() {
 }
 
 const hear = {
-  tell({ messages }) { live?.tell(ours(messages)).catch(fails) },
+  tell({ messages }) { tell(ours(messages)) },
   all({ messages }) {
-    if (live) live.tell(ours(messages)).catch(fails)
+    if (live) tell(ours(messages))
     else trying = first(ours(messages)).catch(error => note(`No page works: ${error.message}`))
   },
-  pages({ list }) { pages = list },
+  pages({ list }) { [pages, tried] = [list, null] },
   offer(version) { trying = trying.then(() => tries(version)) },
-  moved() { moved = true },
+  moved() {
+    moved = true
+    // It must neither send nor keep anything any more.
+    live?.close()
+    live = null
+  },
 }
 let moved = false
+
+/** Tells the page in use. One that says nothing is asked once more, as the machine may just have been asleep. */
+async function tell(messages) {
+  const page = live
+  if (!page) return
+  try { await page.tell(messages) } catch (error) {
+    if (error.silent && await page.ask('alive').catch(() => false)) return
+    if (page === live) fails(error)
+  }
+}
 
 /** What Rig says, with what the person typed here in place of what Rig knows of it. */
 function ours(messages) {
@@ -114,7 +132,7 @@ function asked(action) {
 /** Shows the messages that wait for Rig. */
 function away() {
   const pending = unsettled.filter(({ action }) => action.target === target).map(({ action }) => ({ text: action.text, state: 'unknown', why: 'Rig is restarting' }))
-  live?.tell([{ t: 'pending', pending }]).catch(fails)
+  tell([{ t: 'pending', pending }])
 }
 
 async function listen() {
@@ -149,7 +167,7 @@ async function open(src, trial) {
   const page = {
     frame, said, src,
     fault() { if (faults.length) throw new Error(faults[0]) },
-    call: message => within(ANSWER, new Promise((resolve, reject) => { waits.set(++count, { resolve, reject }); port.postMessage({ ...message, n: count }) }), 'The page did not answer'),
+    call: message => within(ANSWER, new Promise((resolve, reject) => { waits.set(++count, { resolve, reject }); port.postMessage({ ...message, n: count }) }), 'The page did not answer').catch(error => { throw Object.assign(error, { silent: error.message.startsWith('The page did not answer') }) }),
     ask: (what, value) => page.call({ t: 'ask', what, value }),
     tell: messages => page.call({ t: 'tell', messages }),
     count: word => page.ask('count', word),
@@ -160,13 +178,21 @@ async function open(src, trial) {
     key: chord => page.ask('press', chord),
     async write(text) { await page.ask('click', (await page.find()).at); await page.ask('type', text) },
     async enter() { await page.ask('click', (await page.find()).at); await page.ask('press', 'Enter') },
-    async close() { removeEventListener('message', greeted); frame.remove() },
+    async close() { removeEventListener('message', greeted); port?.close(); frame.remove() },
   }
   const greeted = ({ source, data }) => {
     if (source !== frame.contentWindow || port || data !== 'rig') return
     const { port1, port2 } = new MessageChannel()
     port = port1
+    let [since, heard] = [0, 0]
     port.onmessage = ({ data: { n, value, error, action, fault, ready: listens } }) => {
+      if (performance.now() - since > 1000) [since, heard] = [performance.now(), 0]
+      if (++heard > FLOOD) {
+        port.close()
+        faults.push('It says too much')
+        if (page === live) floods()
+        return
+      }
       if (listens) ready = true
       else if (fault) { faults.push(fault); if (page === live) fails(new Error(fault)) }
       else if (action) { if (trial) said.push(action); else if (page === live) asked(action) }
@@ -193,7 +219,7 @@ async function first(messages) {
     try {
       opened = await open(page.src, false)
       await opened.tell(messages)
-      await opened.settle()
+      await opened.ask('alive')
       opened.fault()
     } catch (error) { await opened?.close(); problem = error; continue }
     live = opened
@@ -213,7 +239,7 @@ async function first(messages) {
 /** Loads the tab anew with another version. What was typed, the cursor and the place are there again after it. */
 async function change(version) {
   if (!token) return // Rig is away, and the button stays
-  const cursor = await live.ask('cursor').catch(() => null) // one that hangs does not say
+  const cursor = await live?.ask('cursor').catch(() => null) // one that hangs does not say
   if (cursor) sessionStorage.setItem('cursor', JSON.stringify(cursor))
   await sleep(300) // the page says where one reads once one rests
   await say({ use: version.digest })
@@ -242,8 +268,16 @@ async function tries({ src, digest }) {
     return
   }
 }
+const another = () => pages.find(({ digest }) => digest !== live?.digest)
+/** Takes a page out that says so much that nothing else gets through. */
+function floods() {
+  const before = another()
+  live.close()
+  note('This page was closed, as it said too much.')
+  if (before) change(before)
+}
 function fails(error) {
-  const before = pages.find(({ digest }) => digest !== live?.digest)
+  const before = another()
   console.error(error)
   if (before) note(`This page failed: ${error.message}`, 'Use the one before', () => change(before))
 }

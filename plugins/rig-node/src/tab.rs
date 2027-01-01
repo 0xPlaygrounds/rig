@@ -6,6 +6,10 @@
 //! said. Another program can hold the address while Rig is down. A tab that is
 //! loaded anew then runs that program's code, which can read the key: `rig node
 //! open` ends it and makes another.
+//!
+//! An agent can edit the page. What is tried before a change catches accidents,
+//! and not a page that means harm: one that is in use can send messages to every
+//! agent as the person.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -241,6 +245,8 @@ impl Inner {
         files.extend(own);
         let digest = digest(&files);
         if self.offered.as_ref() != Some(&digest) {
+            let why = "Not checked yet. For that the tab of Rig has to be open and visible.";
+            self.verdict(&digest, why);
             self.offered = Some(digest);
             let mut told = self.add(files)?;
             if let Some(told) = told.as_object_mut() {
@@ -249,6 +255,12 @@ impl Inner {
             self.say(told.to_string());
         }
         Ok(())
+    }
+
+    /// Says what came of the version, for the agent that edits the page.
+    fn verdict(&self, digest: &str, said: &str) {
+        let file = self.home.join("page-verdict.txt");
+        let _ = private(&file, format!("{digest}\n{said}\n").as_bytes());
     }
 
     /// Keeps the version `wanted` for every tab from now on.
@@ -638,7 +650,7 @@ fn frame(method: &Method, own: &str, host: &str, path: &str, files: &Files) -> R
     let policy = format!(
         "sandbox allow-scripts; default-src 'none'; script-src {at}; style-src {at} \
          'unsafe-inline'; img-src {at} data:; font-src {at}; base-uri 'none'; form-action \
-         'none'; frame-ancestors http://{own}"
+         'none'; webrtc 'block'; frame-ancestors http://{own}"
     );
     let mut response = reply(kind, &policy, body);
     let headers = response.headers_mut();
@@ -749,10 +761,8 @@ fn say(tab: &Tab, body: &[u8]) -> Option<Value> {
                 let _ = inner.adopt(&digest);
             }
             Said::Tried { digest, why } => {
-                // For the agent that edits the page.
-                let said = why.unwrap_or_else(|| "It works, and waits for a click.".to_owned());
-                let file = inner.home.join("page-verdict.txt");
-                let _ = private(&file, format!("{digest}\n{said}\n").as_bytes());
+                let why = why.as_deref();
+                inner.verdict(&digest, why.unwrap_or("It works, and waits for a click."));
             }
         }
     }

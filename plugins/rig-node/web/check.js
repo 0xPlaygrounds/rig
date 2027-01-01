@@ -43,9 +43,15 @@ try {
   for (const name of ['throws at start', 'sends twice', 'loses the draft', 'asks another site', 'is covered']) {
     const before = await verdict().catch(() => '')
     await Promise.all(Object.entries(broken[name](shipped)).map(([file, text]) => writeFile(`${folder}/${file}`, text)))
-    await until(`refused: ${name}`, async () => { const now = await verdict(); return now !== before && !now.includes('It works') })
+    await until(`refused: ${name}`, async () => { const now = await verdict(); return now !== before && !now.includes('It works') && !now.includes('Not checked yet') })
     if (await bar(tab).isVisible()) throw new Error(`${name} was offered`)
   }
+  // One that says more than a person could, once it is in use. It passes the check.
+  await writeFile(`${folder}/style.css`, shipped['style.css'])
+  await writeFile(`${folder}/app.js`, `${shipped['app.js']}\nif (location.search !== '?trial') setTimeout(() => { for (let i = 0; i < 2000; i++) rig.send({ t: 'place', target: 'k', at: '' }) }, 1000)`)
+  await until('a flood is offered', async () => (await bar(tab).innerText()).includes('new version'))
+  await bar(tab).getByRole('button').click()
+  await until('and taken out again', async () => !(await readFile(`${folder}/../page-used/app.js`, 'utf8').catch(() => '')).includes('i < 2000') && await used(tab).locator('#agents button').count() > 0)
   await used(tab).locator('#input').fill('half a thought')
   await Promise.all(Object.entries(good['other colors'](shipped)).map(([file, text]) => writeFile(`${folder}/${file}`, text)))
   await until('a good one is offered', async () => (await bar(tab).innerText()).includes('new version'))

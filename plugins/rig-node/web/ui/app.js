@@ -259,8 +259,8 @@ input.onkeydown = event => {
   event.preventDefault()
   const text = input.value
   if (!text.trim() || target === null) return
-  input.value = ''
   rig.send({ t: 'prompt', target, text }) // which ends the draft too
+  input.value = '' // only once it is on its way
   place = ''
   keep()
   go()

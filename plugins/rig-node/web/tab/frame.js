@@ -2,6 +2,8 @@
 // out, here the port that its tab gives it, and it answers the tab's questions
 // about what can be seen. The page's policy lets it connect to nothing at all.
 (() => {
+  // The policy lets a page connect to nothing, but does not cover this everywhere.
+  for (const name of Object.getOwnPropertyNames(window).filter(name => /RTC/.test(name))) Object.defineProperty(window, name, { value: undefined, writable: false, configurable: false })
   let port = null
   const early = []
   let hear = null
@@ -100,7 +102,7 @@
   const typed = () => document.querySelector('textarea, input:not([type]), input[type=text]')
   const cursor = () => { const at = typed(); return at && { from: at.selectionStart, to: at.selectionEnd, has: document.activeElement === at } }
   const point = ({ from, to, has }) => { const at = typed(); if (has) at?.focus(); at?.setSelectionRange(from, to) }
-  const asks = { count, control, textBox, drawn, cursor, point, ...trial ? act : {} }
+  const asks = { count, control, textBox, drawn, cursor, point, alive: () => true, ...trial ? act : {} }
 
   const take = {
     tell({ messages }) { if (typeof hear !== 'function') throw new Error('The page did not call rig.listen'); hear(messages) },
