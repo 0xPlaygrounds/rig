@@ -127,6 +127,24 @@ fn says(text: &str, words: &[&str]) -> bool {
     words.iter().any(|word| text.contains(word))
 }
 
+/// How a call stands by the row Rig's terminal has above the input for each that
+/// goes on in the background: its tool, a clock, what was heard, and the command.
+/// `None` for any other text.
+fn clock(text: &str) -> Option<CallStatus> {
+    let (head, _) = text.trim().split_once(" · ")?;
+    let (_, clock) = head.split_once(' ')?;
+    if clock == "not started" {
+        return Some(CallStatus::Waiting);
+    }
+    // Such as `7s` or `1m02s`.
+    let time = clock.starts_with(|it: char| it.is_ascii_digit())
+        && clock.ends_with(['s', 'm'])
+        && clock
+            .chars()
+            .all(|it| it.is_ascii_digit() || "smh".contains(it));
+    time.then_some(CallStatus::Running)
+}
+
 /// What a token stands for.
 enum Kind {
     By(Role),
@@ -378,18 +396,30 @@ impl<D: Driver> Real<D> {
             revision,
             rehearsed,
         } = window;
-        let mut calls = Vec::new();
+        let (mut calls, mut clocked) = (Vec::new(), Vec::new());
         for (at, piece) in text.iter().enumerate() {
             for (_, token, kind) in self.known(piece) {
                 if let Kind::Call(op) = kind {
+                    let clock = clock(piece);
+                    let status = clock.unwrap_or_else(|| {
+                        let below = text.get(at..).unwrap_or_default();
+                        self.status(op, below)
+                    });
+                    let calls = match clock {
+                        Some(_) => &mut clocked,
+                        None => &mut calls,
+                    };
                     calls.push(CallView {
                         payload: token.to_owned(),
                         op: op.clone(),
-                        status: self.status(op, text.get(at..).unwrap_or_default()),
+                        status,
                     });
                 }
             }
         }
+        // They tell of calls that are further up, where how one stands is said.
+        clocked.append(&mut calls);
+        let calls = clocked;
         Surface {
             name,
             showing: Some(agent),

@@ -35,10 +35,13 @@ impl Pace {
         quiet: 250,
         watch: 3_000,
     };
-    /// For real programs, which take a moment to begin what they were told.
+    /// For real programs, which take a moment to begin what they were told. A page
+    /// of Rig reads about once a second, and takes a link whose read is not
+    /// answered for four to be lost. So after six a window that is not up to date
+    /// has to say so.
     pub const REAL: Self = Self {
         wait: 60_000,
-        quiet: 1_500,
+        quiet: 6_000,
         watch: 3_000,
     };
     /// For what runs on the calling thread, such as the sample.

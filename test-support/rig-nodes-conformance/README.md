@@ -100,6 +100,12 @@ scenario was used. What is asked about is judged as before.
 
 ## Errors of the judge
 
+- 2027-01-01 (local date), found by 45 on real programs. In `joined` the row that
+  Rig's terminal has above the input for a call in the background was taken for a
+  second call. It is read by its clock now, and has to agree with the call. In
+  `removed` a page was judged after 1.5 s of quiet, and had the reply after 2.6.
+  `Pace::REAL` is quiet for 6 s now: a page reads once a second and finds a dead
+  link after four. No rule asked for 1.5 s. The revision `26b44f002` has both.
 - 2027-01-01 (local date), found by 33 and 45 on real programs. The task of a helper
   and the request for a summary were not known as Rig words them, so the model
   answered for the agent itself. A terminal's call that has not started was not
