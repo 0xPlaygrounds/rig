@@ -72,6 +72,8 @@ pub(crate) fn breaks(fault: Fault) -> Gate {
         | Fault::StopBecomesRestart
         | Fault::NoStopElsewhere
         | Fault::TrustsAnyReceipt
+        | Fault::StartsWhatWaited
+        | Fault::DoublesWhatWaited
         | Fault::RepeatsRetries
         | Fault::HidesOlder
         | Fault::LosesOlder
