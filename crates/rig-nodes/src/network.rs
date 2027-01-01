@@ -58,6 +58,13 @@ struct Access {
     write: Option<Arc<()>>,
 }
 
+/// The agents a request is about, and the right to each.
+type Rights = HashMap<String, Weak<()>>;
+
+fn stand(rights: &Rights) -> bool {
+    rights.values().all(|right| right.strong_count() > 0)
+}
+
 type Peers = HashMap<String, HashMap<Target, Access>>;
 
 /// Live grants shared by a server and its supervisor. Starts empty.
@@ -98,15 +105,29 @@ impl Grants {
 
     fn pending(&self, peer: String, request: Request) -> Option<Pending> {
         let peers = self.peers();
-        let access = peers.get(&peer)?.get(&request.target)?;
-        let right = match request.op {
-            Op::Read { .. } | Op::Older { .. } => &access.read,
-            _ => access.write.as_ref()?,
-        };
-        Some(Pending {
+        let targets = peers.get(&peer)?;
+        let (asked, mut rights) = (&request.target, HashMap::new());
+        if request.op == Op::List {
+            let listed = targets
+                .iter()
+                .filter(|(it, _)| (&it.node, &it.session) == (&asked.node, &asked.session));
+            rights.extend(listed.map(|(it, access)| (it.agent.clone(), &access.read)));
+        } else {
+            let access = targets.get(asked)?;
+            let right = match request.op.reads() {
+                true => &access.read,
+                false => access.write.as_ref()?,
+            };
+            rights.insert(asked.agent.clone(), right);
+        }
+        let rights = rights.into_iter();
+        let rights: Rights = rights
+            .map(|(it, right)| (it, Arc::downgrade(right)))
+            .collect();
+        (!rights.is_empty()).then_some(Pending {
             peer,
             request,
-            right: Arc::downgrade(right),
+            rights,
         })
     }
 }
@@ -116,7 +137,7 @@ impl Grants {
 pub struct Pending {
     peer: String,
     request: Request,
-    right: Weak<()>,
+    rights: Rights,
 }
 
 impl Pending {
@@ -128,7 +149,7 @@ impl Pending {
     /// Accept at the owner dequeue boundary, immediately before dispatch.
     /// Revocation before this check returns `Denied`. Later changes do not cancel work.
     pub fn accept(self) -> Result<(String, Request), Reject> {
-        if self.right.strong_count() == 0 {
+        if !stand(&self.rights) {
             return Err(Reject::Denied);
         }
         Ok((self.peer, self.request))
@@ -236,12 +257,13 @@ impl Node {
                         let pending = grants.pending(peer, request);
                         let (reply, read) = match pending {
                             Some(pending) if pending.request.target.node == owner => {
-                                let read = matches!(
-                                    pending.request.op,
-                                    Op::Read { .. } | Op::Older { .. }
-                                )
-                                .then(|| pending.right.clone());
-                                (handler(pending).await, read)
+                                let reads = pending.request.op.reads();
+                                let read = reads.then(|| pending.rights.clone());
+                                let mut reply = handler(pending).await;
+                                if let (Reply::Agents(rows), Some(rights)) = (&mut reply, &read) {
+                                    rows.retain(|row| rights.contains_key(&row.agent));
+                                }
+                                (reply, read)
                             }
                             _ => (Reply::Rejected(Reject::Denied), None),
                         };
@@ -265,19 +287,19 @@ async fn receive(mut recv: RecvStream) -> Result<Request> {
 async fn respond(
     mut send: SendStream,
     reply: Reply,
-    read: Option<Weak<()>>,
+    read: Option<Rights>,
     grants: &Grants,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(&reply)?;
     ensure!(bytes.len() <= MAX_REPLY, "reply exceeds frame budget");
-    if let Some(right) = read {
+    if let Some(rights) = read {
         let mut remaining = bytes.as_slice();
         while !remaining.is_empty() {
             // Serialize each nonblocking handoff with revocation, never the wait
             // for flow control. A partial JSON frame cannot become a denial.
             let written = poll_fn(|cx| {
                 let _guard = grants.peers();
-                if right.strong_count() == 0 {
+                if !stand(&rights) {
                     return Poll::Ready(None);
                 }
                 Pin::new(&mut send).poll_write(cx, remaining).map(Some)

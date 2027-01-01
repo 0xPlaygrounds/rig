@@ -303,7 +303,7 @@ impl Network {
             endpoint
                 .serve(served, move |pending| {
                     let (session, count) = (session.clone(), count.clone());
-                    let read = matches!(pending.request().op, Op::Read { .. } | Op::Older { .. });
+                    let read = pending.request().op.reads();
                     // Its right is looked at as the session takes it.
                     async move {
                         let admit = Box::new(|| pending.accept());

@@ -49,8 +49,19 @@ pub enum Op {
     /// What changed since the `through` of an earlier reply, or the newest of
     /// it all.
     Read { after: Option<Cursor> },
+    /// The agents of the session, for a list of them. It does not matter which
+    /// agent the target names.
+    List,
     /// The rows above the row `before`, for a reader that stands at `at`.
     Older { at: Cursor, before: usize },
+    /// All of the row with the id `row`, which was [`cut`](Row::cut), for a
+    /// reader that stands at `at`. It comes in parts: `from` is how many bytes
+    /// of it came before.
+    Whole {
+        at: Cursor,
+        row: String,
+        from: usize,
+    },
     /// A message to the agent. A busy agent takes it into its turn, or after
     /// it with `queue`, as in the terminal at the machine.
     Submit {
@@ -62,6 +73,13 @@ pub enum Op {
     },
     /// Stops the turn that a reply named, and no later one.
     Cancel { id: String, turn: u64 },
+}
+
+impl Op {
+    /// Whether it only asks, and changes nothing.
+    pub fn reads(&self) -> bool {
+        !matches!(self, Self::Submit { .. } | Self::Cancel { .. })
+    }
 }
 
 /// Whose words a message has. The sending program says so, and it is never
@@ -140,6 +158,36 @@ pub enum CallStatus {
     Uncertain,
 }
 
+/// An agent in a list, without anything from its conversation but its title.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRow {
+    /// Its id, for a [`Target`].
+    pub agent: String,
+    /// What it works on, or its name if nothing says so.
+    pub title: String,
+    pub state: AgentState,
+    /// A tool that it runs now.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+}
+
+/// What an agent does, or how its last turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    /// It was never asked anything.
+    Idle,
+    Working,
+    /// It has a question for the person at the machine.
+    Asking,
+    Done,
+    Stopped,
+    Failed,
+    /// Its last turn was cut off, and nobody knows what came of a tool call.
+    Uncertain,
+}
+
 /// Apply a response only to the target of the matching request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -168,6 +216,13 @@ pub enum Reply {
         first: usize,
         rows: Vec<Row>,
     },
+    /// A part of the JSON of a [`Row`], and whether more follows.
+    Part {
+        text: String,
+        more: bool,
+    },
+    /// Every agent that the one who asks may read. It replaces the last list.
+    Agents(Vec<AgentRow>),
     /// The command is taken, and on disk. It does not move a reader.
     Accepted {
         through: Cursor,

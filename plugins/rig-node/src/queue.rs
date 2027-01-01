@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use rig_harness::prelude::*;
-use rig_nodes::{Op, Reject, Reply, Request};
+use rig_nodes::{Reject, Reply, Request};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// How many reads can wait at once.
@@ -119,7 +119,7 @@ impl Client {
 
     /// Asks for `peer`, which the caller knows and lets do this.
     pub async fn request(&self, peer: String, request: Request) -> Reply {
-        let read = matches!(request.op, Op::Read { .. } | Op::Older { .. });
+        let read = request.op.reads();
         self.ask(read, Box::new(move || Ok((peer, request)))).await
     }
 }

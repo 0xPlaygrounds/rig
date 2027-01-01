@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Cursor, Origin, Row, RowKind};
+use crate::{AgentRow, AgentState, Cursor, Origin, Row, RowKind};
 use iroh::{RelayMap, test_utils::run_relay_server};
 use iroh_relay::tls::CaTlsConfig;
 use std::{
@@ -532,4 +532,80 @@ async fn relay_disconnect() -> Result<()> {
     let server = relayed(map.clone()).await?;
     let client = relayed(map).await?;
     timeout(Duration::from_secs(45), trial(server, client, true)).await?
+}
+
+#[tokio::test]
+async fn a_list_has_only_the_agents_that_may_be_read() -> Result<()> {
+    let server = Node::loopback().await?;
+    let client = Node::loopback().await?;
+    let of = |session: &str, agent: &str| Target {
+        node: server.id(),
+        session: session.into(),
+        agent: agent.into(),
+    };
+    let grants = Grants::default();
+    let set = |target: Target| {
+        grants.set(Grant {
+            peer: client.id(),
+            target,
+            write: false,
+        });
+    };
+    set(of("s", "a"));
+    set(of("s", "b"));
+    set(of("other", "c"));
+    let rows = |agents: &[&str]| {
+        let rows = agents.iter().map(|agent| AgentRow {
+            agent: (*agent).into(),
+            title: format!("title of {agent}"),
+            state: AgentState::Idle,
+            tool: None,
+        });
+        Reply::Agents(rows.collect())
+    };
+    let (address, access) = (server.address(), grants.clone());
+    let (tx, mut queue) = mpsc::channel(8);
+    let serving = server.clone();
+    let task = tokio::spawn(async move {
+        let handler = move |pending| {
+            let tx = tx.clone();
+            async move {
+                let (answer, rx) = oneshot::channel();
+                let sent = tx.send((pending, answer)).await.is_ok();
+                let reply = rx.await.ok().filter(|_| sent);
+                reply.unwrap_or(Reply::Rejected(Reject::Uncertain))
+            }
+        };
+        serving.serve(access, handler).await;
+    });
+    let link = client.connect(address).await?;
+    let list = |session: &str| Request {
+        target: of(session, ""),
+        op: Op::List,
+    };
+    let all = |pending: Pending| {
+        Ok(match pending.accept() {
+            Ok(_) => rows(&["a", "b", "c", "secret"]),
+            Err(why) => Reply::Rejected(why),
+        })
+    };
+    let denied = Reply::Rejected(Reject::Denied);
+    ensure!(queued(&link, list("s"), &mut queue, all).await? == rows(&["a", "b"]));
+    ensure!(link.request(list("nowhere")).await? == denied);
+    // One goes while the question waits, and while its answer does.
+    let waited = queued(&link, list("s"), &mut queue, |pending| {
+        grants.remove(&client.id(), &of("s", "b"));
+        set(of("s", "b"));
+        all(pending)
+    });
+    ensure!(waited.await? == denied);
+    let answered = queued(&link, list("s"), &mut queue, |pending| {
+        let reply = all(pending);
+        grants.remove(&client.id(), &of("s", "b"));
+        reply
+    });
+    ensure!(answered.await? == denied);
+    ensure!(queued(&link, list("s"), &mut queue, all).await? == rows(&["a"]));
+    task.abort();
+    Ok(())
 }

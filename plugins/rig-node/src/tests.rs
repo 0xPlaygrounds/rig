@@ -11,7 +11,7 @@ use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, first_agent, reply};
 use rig_memory::{DirStore, apply_summary};
-use rig_nodes::{CallStatus, Reader, RowKind, Target};
+use rig_nodes::{AgentState, CallStatus, Reader, RowKind, Target};
 use serde_json::json;
 use tokio::runtime::Runtime;
 
@@ -671,6 +671,41 @@ fn a_long_conversation_is_read_from_its_end_and_back() {
     assert!(shown.take(600).eq(whole));
     assert_eq!(reader.rows().len(), texts.len());
 
+    // All of the one that was cut.
+    let cut = need(reader.rows().last().cloned(), "no row");
+    let at = reader.at().cloned();
+    let part = |row: &str, from| Op::Whole {
+        at: need(at.clone(), "it read nothing"),
+        row: row.to_owned(),
+        from,
+    };
+    let (mut whole, mut more) = (String::new(), true);
+    while more {
+        let reply = running.ask(part(&cut.id, whole.len()));
+        assert!(size(&reply) < 512 * 1024);
+        let Reply::Part { text, more: on } = reply else {
+            break;
+        };
+        assert!(!text.is_empty());
+        whole.push_str(&text);
+        more = on;
+    }
+    let whole: Option<Row> = serde_json::from_str(&whole).ok();
+    let whole = need(whole, "it is no row");
+    assert_eq!(Some(&whole.text), texts.last());
+    assert_eq!((whole.id.as_str(), whole.cut), (cut.id.as_str(), false));
+    let (missing, stale) = (Reject::Missing, Reject::Stale);
+    assert_eq!(running.ask(part("nothing", 0)), Reply::Rejected(missing));
+    let other = Op::Whole {
+        at: Cursor {
+            run: "another".into(),
+            at: 1,
+        },
+        row: cut.id.clone(),
+        from: 0,
+    };
+    assert_eq!(running.ask(other), Reply::Rejected(stale));
+
     // What is new comes by itself.
     running.take(submit("1", "go"));
     let reply = running.follow(&mut reader);
@@ -726,4 +761,76 @@ fn a_machine_removed_while_the_session_was_down_has_nothing_waiting() {
         !rows.iter().any(|row| row.text == "from the tablet"),
         "{rows:#?}"
     );
+}
+
+/// Two agents, of which one works, then asks, and then loses a call.
+#[test]
+fn the_list_says_what_each_agent_does() {
+    let store = MemoryStore::default();
+    let (model, runs) = (calling("hang"), Runs::default());
+    let mut running = Running::start(&store, &model, &runs);
+    let second = (
+        AgentId("second".into()),
+        need(connect(&calling("work")), "no model"),
+    );
+    let second = spawn_root(running.app.world_mut(), second).id();
+    let title = AgentTitle("Mends the roof".into());
+    running.app.world_mut().entity_mut(second).insert(title);
+    let first = running.agent.clone();
+    let list = |running: &mut Running| {
+        running.app.update();
+        let Reply::Agents(rows) = running.ask(Op::List) else {
+            return BTreeMap::new();
+        };
+        let rows = rows.into_iter().map(|row| (row.agent.clone(), row));
+        rows.collect::<BTreeMap<_, _>>()
+    };
+    let states = |running: &mut Running| {
+        let rows = list(running);
+        [&first, "second"].map(|agent| rows.get(agent).map(|row| (row.state, row.tool.clone())))
+    };
+    let idle = Some((AgentState::Idle, None));
+    assert_eq!(states(&mut running), [idle.clone(), idle.clone()]);
+    let titles: Vec<_> = list(&mut running)
+        .into_values()
+        .map(|row| row.title)
+        .collect();
+    assert!(
+        titles.iter().any(|title| title == "Mends the roof"),
+        "{titles:?}"
+    );
+    assert!(titles.iter().all(|title| !title.is_empty()), "{titles:?}");
+
+    running.take(submit("1", "go"));
+    running.until("running call", |rows| {
+        statuses(rows) == [CallStatus::Running]
+    });
+    let works = Some((AgentState::Working, Some("act".to_owned())));
+    assert_eq!(states(&mut running), [works, idle.clone()]);
+
+    running.agent = "second".into();
+    running.take(submit("1", "go"));
+    running.says("finished");
+    let done = Some((AgentState::Done, None));
+    assert_eq!(states(&mut running)[1], done);
+
+    let asked = running
+        .app
+        .world_mut()
+        .spawn((Ask::yes_no("Keep it?"), ForAgent(second)))
+        .id();
+    assert_eq!(states(&mut running)[1], Some((AgentState::Asking, None)));
+    running.app.world_mut().despawn(asked);
+    assert_eq!(states(&mut running)[1], done);
+
+    // The machine went down while the first one ran its tool.
+    drop(running);
+    let mut running = Running::start(&store, &calling("work"), &runs);
+    assert_eq!(states(&mut running)[0], Some((AgentState::Uncertain, None)));
+    running.agent.clone_from(&first);
+    running.take(submit("2", "go on"));
+    running.until("answer", |rows| {
+        rows.iter().any(|row| row.text == "finished")
+    });
+    assert_eq!(states(&mut running)[0], done);
 }

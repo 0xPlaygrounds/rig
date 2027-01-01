@@ -14,6 +14,7 @@
 //! let client = app.world().resource::<Node>().client();
 //! ```
 
+mod list;
 mod queue;
 mod rows;
 
@@ -36,6 +37,7 @@ use rig_nodes::{Cursor, Op, Origin, Reject, Reply, Request, Row};
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
 
+use list::listed;
 pub use queue::{Admit, Client};
 use queue::{Asked, PLACES, queue};
 use rows::{Live, UNCERTAIN, first_change, newest, rows};
@@ -43,6 +45,9 @@ use rows::{Live, UNCERTAIN, first_change, newest, rows};
 /// The kind of the aside that keeps a command that was taken. An append with
 /// one is on disk before it returns (`rig_memory::SYNCED_KINDS`).
 const TAKEN: &str = "rig.taken";
+/// How many bytes of a row go in one part. Escaped once more, as JSON in JSON,
+/// they are at most twice as many.
+const PART: usize = 192 * 1024;
 /// How many changes back a reader can be and still get only those.
 const KEPT_CHANGES: usize = 256;
 
@@ -250,6 +255,8 @@ struct Agents<'w, 's> {
             Option<&'static ActiveTurn>,
             Option<&'static mut View>,
             Option<&'static Replaced>,
+            (Option<&'static AgentTitle>, Option<&'static Name>),
+            &'static Activity,
         ),
         With<Agent>,
     >,
@@ -290,7 +297,7 @@ impl Agents<'_, '_> {
         last: &mut u64,
         read: impl FnOnce(&View) -> T,
     ) -> Option<T> {
-        let (_, _, conversation, active, view, replaced) = self.agents.get_mut(agent).ok()?;
+        let (_, _, conversation, active, view, replaced, ..) = self.agents.get_mut(agent).ok()?;
         let active = active.and_then(|active| self.turns.get(active.turn()).ok());
         let calls = active.and_then(|(_, calls)| calls);
         let partials = calls.into_iter().flat_map(Calls::iter);
@@ -328,7 +335,12 @@ impl Agents<'_, '_> {
         let turn = active.map(|(turn, _)| turn.index);
         if view.made_of != made_of || view.turn != turn {
             let live = made_of.as_ref().map(|(_, live, _)| live);
-            let now = rows(&conversation, replaced, live.unwrap_or(&Live::default()));
+            let now = rows(
+                &conversation,
+                replaced,
+                live.unwrap_or(&Live::default()),
+                None,
+            );
             let change = first_change(&view.rows, &now);
             let change = change.or((!known || view.turn != turn).then_some(now.len()));
             if let Some(at) = change {
@@ -347,6 +359,43 @@ impl Agents<'_, '_> {
             self.commands.entity(agent).try_insert(fresh);
         }
         Some(answer)
+    }
+
+    /// A part of the row `id` of `agent`, from the byte `from` on, if it is
+    /// still as it was for a reader that stood at `at`.
+    fn whole(
+        &mut self,
+        agent: Entity,
+        node: (&mut u64, &str),
+        at: &Cursor,
+        id: &str,
+        from: usize,
+    ) -> Result<Reply, Reject> {
+        let (last, run) = node;
+        let live = self.view(agent, last, |view| {
+            let place = view.rows.iter().position(|row| row.id == id);
+            let place = place.ok_or(Reject::Missing)?;
+            let same = changed_since(view, at.at).is_some_and(|first| first > place);
+            let live = view.made_of.as_ref().map(|(_, live, _)| live.clone());
+            live.filter(|_| same && at.run == run).ok_or(Reject::Stale)
+        });
+        let live = live.ok_or(Reject::Missing)??;
+        let found = self.agents.get(agent).map_err(|_| Reject::Missing)?;
+        let (_, _, conversation, _, _, replaced, ..) = found;
+        let none = BTreeMap::new();
+        let replaced = replaced.map_or(&none, |replaced| &replaced.0);
+        let rows = rows(conversation, replaced, &live, Some(id));
+        let row = rows
+            .iter()
+            .find(|row| row.id == id)
+            .ok_or(Reject::Missing)?;
+        let row = serde_json::to_string(row).map_err(|_| Reject::Invalid)?;
+        let rest = row.get(from..).ok_or(Reject::Invalid)?;
+        let (text, more) = rest.split_at(rest.floor_char_boundary(PART));
+        Ok(Reply::Part {
+            text: text.to_owned(),
+            more: !more.is_empty(),
+        })
     }
 }
 
@@ -478,11 +527,22 @@ fn answer(mut node: ResMut<Node>, mut agents: Agents, mut waiting: ResMut<Waitin
                 continue;
             }
         };
+        let here = target.node == node.node && target.session == node.session;
+        if here && op == Op::List {
+            let rows = agents.agents.iter();
+            let rows = rows.map(|(_, id, conversation, _, _, _, names, activity)| {
+                listed(id, names, activity, conversation)
+            });
+            let mut rows: Vec<_> = rows.collect();
+            rows.drain(..newest(&rows));
+            let _ = reply.send(Reply::Agents(rows));
+            continue;
+        }
         let found = agents
             .agents
             .iter()
             .find(|(_, id, ..)| id.0 == target.agent);
-        let found = found.filter(|_| target.node == node.node && target.session == node.session);
+        let found = found.filter(|_| here);
         let Some(agent) = found.map(|(agent, ..)| agent) else {
             let _ = reply.send(Reply::Rejected(Reject::Missing));
             continue;
@@ -492,6 +552,10 @@ fn answer(mut node: ResMut<Node>, mut agents: Agents, mut waiting: ResMut<Waitin
             Op::Read { after } => agents.view(agent, &mut node.last, |it| since(it, run, after)),
             Op::Older { at, before } => {
                 agents.view(agent, &mut node.last, |it| older(it, run, &at, before))
+            }
+            Op::Whole { at, row, from } => {
+                let part = agents.whole(agent, (&mut node.last, run), &at, &row, from);
+                Some(part.unwrap_or_else(Reply::Rejected))
             }
             _ if !log.saves() => Some(Reply::Rejected(Reject::Unsaved)),
             op => {
@@ -519,7 +583,7 @@ impl Agents<'_, '_> {
         if id.trim().is_empty() {
             return Err(Reject::Invalid);
         }
-        let (_, _, mut conversation, active, _, replaced) =
+        let (_, _, mut conversation, active, _, replaced, ..) =
             self.agents.get_mut(agent).map_err(|_| Reject::Missing)?;
         if let Some(before) = taken(&conversation, &peer, id) {
             if before != asked {
@@ -584,7 +648,7 @@ impl Agents<'_, '_> {
                 keep(&mut conversation);
                 self.commands.trigger(StopTurn::new(agent));
             }
-            Op::Read { .. } | Op::Older { .. } => return Err(Reject::Invalid),
+            _ => return Err(Reject::Invalid),
         }
         Ok(())
     }

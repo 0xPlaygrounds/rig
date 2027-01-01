@@ -13,6 +13,7 @@ use rig_harness::rig_core::message::{
 };
 use rig_memory::{summary_author, summary_body};
 use rig_nodes::{Call, CallStatus, Row, RowKind};
+use serde::Serialize;
 
 /// What a result says when nobody knows what came of its call.
 pub(crate) const UNCERTAIN: &str = "The effect is uncertain.";
@@ -25,8 +26,8 @@ const TAIL: usize = 8 * 1024;
 
 /// `text`, or its beginning and end with a line between them that says what is
 /// missing. Whether something is.
-fn fit(text: &str) -> (String, bool) {
-    if text.len() <= LONGEST {
+fn fit(text: &str, whole: bool) -> (String, bool) {
+    if whole || text.len() <= LONGEST {
         return (text.to_owned(), false);
     }
     let (head, rest) = text.split_at(text.floor_char_boundary(LONGEST - TAIL));
@@ -59,7 +60,7 @@ pub(crate) fn status(failed: bool, text: &str) -> CallStatus {
     }
 }
 
-fn result_text(result: &ToolResult) -> String {
+pub(crate) fn result_text(result: &ToolResult) -> String {
     let parts = result.content.iter().map(|part| match part {
         ToolResultContent::Text(text) => text.text.clone(),
         ToolResultContent::Json { value } => value.to_string(),
@@ -72,12 +73,14 @@ struct Rows<'a> {
     rows: Vec<Row>,
     replaced: &'a BTreeMap<MessageId, Vec<Entry>>,
     live: &'a Live,
+    /// The row that is not to be cut.
+    whole: Option<&'a str>,
 }
 
 impl Rows<'_> {
     fn push(&mut self, id: String, kind: RowKind, text: &str, by: Option<String>) {
         if !text.trim().is_empty() {
-            let (text, cut) = fit(text.trim());
+            let (text, cut) = fit(text.trim(), self.whole == Some(id.as_str()));
             self.rows.push(Row {
                 id,
                 kind,
@@ -201,8 +204,9 @@ impl Rows<'_> {
             (None, None) => (CallStatus::Uncertain, String::new()),
         };
         let arguments = serde_json::to_string(&call.function.arguments).unwrap_or_default();
-        let (arguments, short) = fit(&arguments);
-        let (text, cut) = fit(&text);
+        let whole = self.whole == Some(id.as_str());
+        let (arguments, short) = fit(&arguments, whole);
+        let (text, cut) = fit(&text, whole);
         self.rows.push(Row {
             id,
             kind: RowKind::Tool,
@@ -219,15 +223,18 @@ impl Rows<'_> {
 }
 
 /// The rows of `conversation`, with what its summaries `replaced` above each.
+/// A long one is cut, unless its id is `whole`.
 pub(crate) fn rows(
     conversation: &Conversation,
     replaced: &BTreeMap<MessageId, Vec<Entry>>,
     live: &Live,
+    whole: Option<&str>,
 ) -> Vec<Row> {
     let mut all = Rows {
         rows: Vec::new(),
         replaced,
         live,
+        whole,
     };
     // A turn that ended without an answer says so below its last entry, which
     // is where the next one begins.
@@ -273,7 +280,7 @@ pub(crate) fn rows(
 const ROOM: usize = 384 * 1024;
 
 /// Where the newest of `rows` begin that fit in a reply.
-pub(crate) fn newest(rows: &[Row]) -> usize {
+pub(crate) fn newest<T: Serialize>(rows: &[T]) -> usize {
     let mut room = ROOM;
     let fits = rows.iter().rev().take_while(|row| {
         let size = serde_json::to_string(row).map_or(ROOM, |row| row.len() + 1);

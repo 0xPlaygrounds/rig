@@ -109,6 +109,11 @@ impl Reader {
         &self.target
     }
 
+    /// Where it stands, for [`Op::Whole`]. `None` before its first reply.
+    pub fn at(&self) -> Option<&Cursor> {
+        self.at.as_ref()
+    }
+
     pub fn rows(&self) -> &[Row] {
         &self.rows
     }
