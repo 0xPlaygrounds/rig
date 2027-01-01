@@ -1,6 +1,6 @@
 //! Twenty agents in one session.
 
-use super::unasked::{Runs, calling, start, statuses};
+use super::unasked::{Runs, Scripted, calling, start, statuses};
 use super::*;
 
 const AGENTS: usize = 20;
@@ -68,23 +68,42 @@ fn twenty_agents_work_at_once_and_two_stuck_ones_hold_up_none() {
     assert_eq!(working.count(), 1);
 }
 
-/// Nothing but reads arrives once the session is idle. A reader whose grant
-/// goes reads no more, and one that gets it back does.
+/// Nothing but reads arrives once the session is idle.
 #[tokio::test]
 async fn a_grant_changes_for_an_idle_reader_at_once() -> io::Result<()> {
+    grants_change("work").await
+}
+
+/// The same while another agent works, when an owner batches what it is asked
+/// or keeps what it read before.
+#[tokio::test]
+async fn a_grant_changes_at_once_while_the_session_works() -> io::Result<()> {
+    grants_change("hang").await
+}
+
+/// A reader whose grant goes reads no more. One that gets it back reads on,
+/// with what came meanwhile.
+async fn grants_change(how: &'static str) -> io::Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().to_owned();
     let (client, owner) = channel();
     let (send, ready) = tokio::sync::oneshot::channel();
     let runner = std::thread::spawn(move || {
         let (store, runs) = (MemoryStore::default(), Runs::default());
-        let started = start(&store, &path, &calling("work"), &runs);
-        let (session, id) = started.ok_or_else(|| io::Error::other("no session"))?;
-        let told = send.send((session.orders(), id));
+        let started = start(&store, &path, &calling(how), &runs);
+        let (mut session, works) = started.ok_or_else(|| io::Error::other("no session"))?;
+        let id = "read".to_owned();
+        let model: Scripted = Model::from_stream_turns([reply("one"), reply("two")]);
+        let connection = connect(&model).ok_or_else(|| io::Error::other("no model"))?;
+        spawn_root(session.world_mut(), (AgentId(id.clone()), connection));
+        for (reader, agent) in [("peer", &id), ("other", &id), ("other", &works)] {
+            session.grant(reader.into(), agent.clone(), Some(rights()));
+        }
+        let told = send.send((session.orders(), id, works));
         told.map_err(|_| io::Error::other("nobody waits"))?;
         owner.run(session)
     });
-    let (orders, id) = ready.await.map_err(io::Error::other)?;
+    let (orders, id, works) = ready.await.map_err(io::Error::other)?;
     let supervisor = Supervisor::new(orders, client.clone());
     let read = || Request {
         target: target(&id),
@@ -94,24 +113,57 @@ async fn a_grant_changes_for_an_idle_reader_at_once() -> io::Result<()> {
         let id = id.clone();
         Box::new(move |session| session.grant("peer".into(), id, rights))
     };
+    let other = |agent: &str, op: Op| {
+        let (client, target) = (client.clone(), target(agent));
+        async move { client.request("other".into(), Request { target, op }).await }
+    };
+    if how == "hang" {
+        other(&works, submit("work")).await;
+    }
+    let say = |id: &str| Op::Submit {
+        id: id.into(),
+        text: "hello".into(),
+    };
+    let answers = async |count: usize| {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_secs(20) {
+            let seen = other(&id, Op::Read { after: None }).await;
+            if let Reply::Snapshot { events, .. } = seen
+                && events.iter().filter(|e| e.kind == "answer").count() == count
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        false
+    };
     let mut seen = Vec::new();
+    other(&id, say("first")).await;
+    let first = answers(1).await;
     seen.push(client.request("peer".into(), read()).await);
     supervisor.order(grant(None)).await?;
+    // It was read before, and changes while it is not to be read.
+    seen.push(client.request("peer".into(), read()).await);
+    other(&id, say("second")).await;
+    let second = answers(2).await;
     for _ in 0..3 {
         seen.push(client.request("peer".into(), read()).await);
     }
     supervisor.order(grant(Some(Rights::default()))).await?;
     seen.push(client.request("peer".into(), read()).await);
-    let may: Vec<_> = seen
+    let events: Vec<_> = seen
         .iter()
-        .map(|reply| matches!(reply, Reply::Snapshot { .. }))
+        .map(|reply| match reply {
+            Reply::Snapshot { events, .. } => Some(events.len()),
+            _ => None,
+        })
         .collect();
     drop((client, supervisor));
     runner
         .join()
         .map_err(|_| io::Error::other("the session failed"))??;
-    if may != [true, false, false, false, true] {
-        return Err(io::Error::other(format!("{seen:?}")));
+    if !(first && second) || events != [Some(2), None, None, None, None, Some(4)] {
+        return Err(io::Error::other(format!("{first} {second} {seen:?}")));
     }
     Ok(())
 }

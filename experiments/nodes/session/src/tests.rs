@@ -579,6 +579,7 @@ fn approval_preserves_large_numbers_and_rejects_ambiguous_arguments() {
     assert!(read(r#"{"id":1.00}"#).is_err());
 }
 
+mod delay;
 mod dispatch;
 mod killed;
 mod many;

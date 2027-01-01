@@ -1,7 +1,7 @@
 //! Bounded attachment queue. Only the supervisor owns the session lifetime.
 
 use std::io;
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::time::Duration;
 
 use rig_nodes_transport::{Reject, Reply, Request};
@@ -48,25 +48,35 @@ impl Owner {
     /// Run until the supervisor and all attachments release their clients.
     /// An idle session sleeps. Active calls still progress without clients.
     pub fn run(self, mut session: Session) -> io::Result<()> {
+        let period = Duration::from_millis(5);
+        let mut due = std::time::Instant::now() + period;
         loop {
-            let item = if session.log.running() {
-                self.0.recv_timeout(Duration::from_millis(5))
-            } else {
-                self.0.recv().map_err(|_| RecvTimeoutError::Disconnected)
-            };
-            match item {
-                Ok(item) => {
-                    let mutation = !matches!(item.request.op, rig_nodes_transport::Op::Read { .. });
-                    let response = session.request(item.peer, item.request);
-                    let _ = item.reply.send(response);
-                    if !mutation && !session.log.running() {
-                        continue;
-                    }
+            if !session.log.running() {
+                let Ok(item) = self.0.recv() else {
+                    return Ok(());
+                };
+                let read = matches!(item.request.op, rig_nodes_transport::Op::Read { .. });
+                let _ = item.reply.send(session.request(item.peer, item.request));
+                if !read {
+                    session.tick()?;
                 }
-                Err(RecvTimeoutError::Disconnected) => return Ok(()),
-                Err(RecvTimeoutError::Timeout) => {}
+                due = std::time::Instant::now() + period;
+                continue;
+            }
+            std::thread::sleep(due.saturating_duration_since(std::time::Instant::now()));
+            for _ in 0..32 {
+                match self.0.try_recv() {
+                    Ok(item) => {
+                        let _ = item.reply.send(session.request(item.peer, item.request));
+                    }
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => return Ok(()),
+                }
             }
             session.tick()?;
+            while due <= std::time::Instant::now() {
+                due += period;
+            }
         }
     }
 }

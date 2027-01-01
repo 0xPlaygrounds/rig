@@ -19,12 +19,6 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/rust-setup
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-          path: projected
-          ref: 5a3274ce363750f7801534712b297e9864a07523
-          sparse-checkout: experiments/nodes/session/src
       - uses: actions/setup-node@v5
         with:
           node-version: 24
@@ -36,7 +30,7 @@ jobs:
         shell: bash
         run: |
           cp src/owner.rs "$RUNNER_TEMP/front.rs"
-          cp ../../../projected/experiments/nodes/session/src/owner.rs "$RUNNER_TEMP/projected.rs"
+          cp arms/projected.rs "$RUNNER_TEMP/projected.rs"
           cargo generate-lockfile
           sha256sum Cargo.lock
           seed=$RANDOM
