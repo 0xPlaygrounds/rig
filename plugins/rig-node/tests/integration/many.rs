@@ -34,6 +34,7 @@ pub(super) fn story() -> Scenario {
             ..Call::default()
         }],
         words: 1,
+        pad: 0,
     };
     let node = |node: &str, headless| {
         Step::Do(Action::StartNode {
