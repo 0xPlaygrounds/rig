@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: nodes-integration
+  group: nodes-integration-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   check:
