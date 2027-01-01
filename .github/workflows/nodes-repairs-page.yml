@@ -1,0 +1,68 @@
+# Temporary: the page and its tab, and the same in Firefox. Removed before any PR.
+name: Nodes repairs page
+on:
+  push:
+    branches: [nodes/repairs-page]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-repairs-page-${{ github.sha }}
+jobs:
+  words:
+    name: Each word in one place
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - name: Each word in one place, and the faults that are planted
+        run: |
+          export RUSTFLAGS= CASES=3000 MINUTES=4
+          result=0
+          cargo test --locked -p rig-node --test integration each_word_is -- --nocapture
+          export ONE=1 MINUTES=2
+          for plant in $(sed -n 's/^    "\([^"]*\)": .*/\1/p' plugins/rig-node/web/plants/plant.py); do
+            python3 -I plugins/rig-node/web/plants/plant.py "$plant"
+            if cargo test --locked -p rig-node --test integration each_word_is -- --nocapture > plant.log 2>&1; then echo "MISSED $plant"; result=1
+            elif grep -A1 '^seed' plant.log | cut -c1-300; then echo "CAUGHT $plant"
+            else echo "BROKEN $plant"; tail -30 plant.log; result=1; fi
+            git checkout -q -- crates plugins
+          done
+          exit "$result"
+  page:
+    name: The page and its tab
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+      - name: Everything here compiles
+        id: compiles
+        run: |
+          export RUSTFLAGS=
+          for file in $(git ls-files 'plugins/rig-node/web/*.js'); do node --check "$file"; done
+          cargo test --locked -p rig-nodes -p rig-node --tests --features rig-nodes/pairing --no-run
+      - name: Tests
+        run: |
+          export RUSTFLAGS=
+          result=0
+          node plugins/rig-node/web/run.js || result=1
+          cargo test --locked --no-fail-fast -p rig-nodes --lib page:: || result=1
+          cargo test --locked --no-fail-fast -p rig-node --lib || result=1
+          cargo test --locked -p rig-node --test integration web:: -- --include-ignored || result=1
+          exit "$result"
+      - name: Lints
+        if: ${{ !cancelled() && steps.compiles.outcome == 'success' }}
+        run: cargo clippy --locked --no-deps --all-targets -p rig-nodes -p rig-node --features rig-nodes/pairing
+      - name: In Firefox
+        if: ${{ !cancelled() && steps.compiles.outcome == 'success' }}
+        run: |
+          export RUSTFLAGS=
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends xvfb xauth python3-xlib
+          xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked -p rig-node --lib the_tab_works_under_the_hands -- --ignored --nocapture
