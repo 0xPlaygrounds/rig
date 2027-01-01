@@ -4,6 +4,7 @@ use rig_basics::approval::{ApprovalPlugin, Approved, NeedsApproval};
 use rig_basics::coding_tools::{AttachPlugin, ShellTool};
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::Model;
+use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, first_agent, reply};
 use rig_nodes_transport::Target;
 use serde_json::json;
@@ -106,13 +107,15 @@ fn interrupted_receipt_is_never_executed_again() {
     }
 }
 
-#[test]
-fn approved_tool_survives_a_lost_reply_and_focus_switch() {
+fn tool_trial(
+    tool: &str,
+    exercise: impl FnOnce(&mut Session, &str, &Path, &Model<MockScript, MockRuntime>),
+) {
     let dir = tempfile::tempdir();
     assert!(dir.is_ok());
     let Ok(dir) = dir else { return };
     let model = Model::from_stream_turns([
-        calls("effect", "shell", json!({"command":"printf x >> ledger"})),
+        calls("effect", tool, json!({"command":"printf x >> ledger"})),
         reply("finished"),
     ]);
     let (mut app, _wakes) = app_on(&MemoryStore::default());
@@ -146,74 +149,218 @@ fn approved_tool_survives_a_lost_reply_and_focus_switch() {
     let session = Session::open(app, &dir.path().join("log"), "remote".into(), "s".into());
     assert!(session.is_ok());
     let Ok(mut session) = session else { return };
-    let prompt = submit("record one effect");
-    assert_eq!(
-        ask(&mut session, &id, prompt.clone()),
-        Reply::Rejected(Reject::Denied)
-    );
-    session.grant(
-        "peer".into(),
-        id.clone(),
-        Some(Rights {
-            submit: true,
-            ..Rights::default()
-        }),
-    );
-    session.grant("peer".into(), "other".into(), Some(rights()));
-    let receipt = ask(&mut session, &id, prompt.clone());
-    assert_eq!(receipt, Reply::Accepted { through: 1 });
-    let approval = until(&mut session, &id, "approval");
-    assert!(approval.is_some());
-    let pending = approval
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|value| value.get("pending")?.as_str().map(str::to_owned))
-        .unwrap_or_default();
-    let approve = Op::Approve {
-        id: "yes".into(),
-        pending,
+    exercise(&mut session, &id, dir.path(), &model);
+}
+
+#[test]
+fn approved_tool_survives_a_lost_reply_and_focus_switch() {
+    tool_trial("shell", |session, id, dir, model| {
+        let prompt = submit("record one effect");
+        assert_eq!(
+            ask(session, id, prompt.clone()),
+            Reply::Rejected(Reject::Denied)
+        );
+        session.grant(
+            "peer".into(),
+            id.to_owned(),
+            Some(Rights {
+                submit: true,
+                ..Rights::default()
+            }),
+        );
+        session.grant("peer".into(), "other".into(), Some(rights()));
+        let receipt = ask(session, id, prompt.clone());
+        assert_eq!(receipt, Reply::Accepted { through: 1 });
+        let approval = until(session, id, "approval");
+        assert!(approval.is_some());
+        let pending = approval
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| value.get("pending")?.as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let approve = Op::Approve {
+            id: "yes".into(),
+            pending,
+        };
+        let ledger = dir.join("ledger");
+        assert!(!ledger.exists());
+        assert_eq!(
+            ask(session, id, approve.clone()),
+            Reply::Rejected(Reject::Denied)
+        );
+        assert_eq!(
+            ask(session, "other", approve.clone()),
+            Reply::Rejected(Reject::Stale)
+        );
+        session.grant("peer".into(), id.to_owned(), Some(rights()));
+        // The decoded operation still matches, but its displayed bytes differ.
+        for challenge in session.pending.values_mut() {
+            challenge.arguments_json.push(' ');
+        }
+        assert_eq!(
+            ask(session, id, approve.clone()),
+            Reply::Rejected(Reject::Stale)
+        );
+        assert!(!ledger.exists());
+        for challenge in session.pending.values_mut() {
+            challenge.arguments_json.pop();
+        }
+        let decision = ask(session, id, approve.clone());
+        assert_eq!(decision, Reply::Accepted { through: 3 });
+        assert_eq!(until(session, id, "answer").as_deref(), Some("finished"));
+        assert_eq!(ask(session, id, prompt), receipt);
+        if let Op::Approve { pending, .. } = &approve {
+            let delayed = Op::Approve {
+                id: "delayed".into(),
+                pending: pending.clone(),
+            };
+            assert_eq!(ask(session, id, delayed), Reply::Rejected(Reject::Stale));
+        }
+        assert_eq!(ask(session, id, approve), decision);
+        assert_eq!(
+            ask(session, id, submit("different")),
+            Reply::Rejected(Reject::Conflict)
+        );
+        let delta = ask(session, id, Op::Read { after: Some(3) });
+        assert!(
+            matches!(delta, Reply::Delta { through: 5, ref events } if events.iter().map(|e| e.kind.as_str()).eq(["tool_result", "answer"])),
+            "{delta:?}"
+        );
+        assert_eq!(std::fs::read_to_string(ledger).as_deref().ok(), Some("x"));
+        assert_eq!(model.requests().len(), 2);
+    });
+}
+
+fn reread(session: &mut Session, id: &str) -> Option<terminal::Transcript> {
+    let Reply::Snapshot { events, .. } = ask(session, id, Op::Read { after: None }) else {
+        return None;
     };
-    let ledger = dir.path().join("ledger");
-    assert!(!ledger.exists());
-    assert_eq!(
-        ask(&mut session, &id, approve.clone()),
-        Reply::Rejected(Reject::Denied)
-    );
-    assert_eq!(
-        ask(&mut session, "other", approve.clone()),
-        Reply::Rejected(Reject::Stale)
-    );
-    session.grant("peer".into(), id.clone(), Some(rights()));
-    // The decoded operation still matches, but its displayed bytes differ.
-    for challenge in session.pending.values_mut() {
-        challenge.arguments_json.push(' ');
-    }
-    assert_eq!(
-        ask(&mut session, &id, approve.clone()),
-        Reply::Rejected(Reject::Stale)
-    );
-    assert!(!ledger.exists());
-    for challenge in session.pending.values_mut() {
-        challenge.arguments_json.pop();
-    }
-    let decision = ask(&mut session, &id, approve.clone());
-    assert_eq!(decision, Reply::Accepted { through: 3 });
-    assert_eq!(
-        until(&mut session, &id, "answer").as_deref(),
-        Some("finished")
-    );
-    assert_eq!(ask(&mut session, &id, prompt), receipt);
-    assert_eq!(ask(&mut session, &id, approve), decision);
-    assert_eq!(
-        ask(&mut session, &id, submit("different")),
-        Reply::Rejected(Reject::Conflict)
-    );
-    let delta = ask(&mut session, &id, Op::Read { after: Some(3) });
-    assert!(
-        matches!(delta, Reply::Delta { through: 5, ref events } if events.iter().map(|e| e.kind.as_str()).eq(["tool_result", "answer"])),
-        "{delta:?}"
-    );
-    assert_eq!(std::fs::read_to_string(ledger).as_deref().ok(), Some("x"));
-    assert_eq!(model.requests().len(), 2);
+    terminal::Transcript::from_events(&events).ok()
+}
+
+#[test]
+fn refused_incoming_does_not_borrow_an_unrelated_answer() {
+    tool_trial("shell", |session, id, _, model| {
+        session.grant("peer".into(), id.into(), Some(rights()));
+        assert_eq!(
+            ask(session, id, submit("write")),
+            Reply::Accepted { through: 1 }
+        );
+        let world = session.app.world_mut();
+        let mut incoming = world.query_filtered::<(&Prompt, &mut Decision), With<Incoming>>();
+        let Ok((prompt, mut decision)) = incoming.single_mut(world) else {
+            panic!("missing incoming")
+        };
+        let agent = prompt.agent;
+        assert!(decision.decide(
+            Decider::plugin("test"),
+            Resolution::refused("not delivered")
+        ));
+        world.spawn((
+            ForAgent(agent),
+            TurnOutcome::Answered(rig_harness::rig_core::message::Message::assistant(
+                "unrelated",
+            )),
+            Settled,
+        ));
+        assert!(until(session, id, "failed").is_some());
+        assert!(
+            matches!(ask(session,id,Op::Read {after:None}),Reply::Snapshot {events,..} if events.iter().map(|e| e.kind.as_str()).eq(["prompt","failed"]))
+        );
+        assert!(model.requests().is_empty());
+    });
+}
+
+#[test]
+fn cancelling_a_held_call_leaves_readable_history() {
+    tool_trial("shell", |session, id, dir, _| {
+        session.grant("peer".into(), id.into(), Some(rights()));
+        assert_eq!(
+            ask(session, id, submit("write")),
+            Reply::Accepted { through: 1 }
+        );
+        assert!(until(session, id, "approval").is_some());
+        let delayed = reread(session, id).and_then(|view| view.calls.first()?.approve());
+        assert!(delayed.is_some());
+        assert!(matches!(
+            ask(
+                session,
+                id,
+                Op::Cancel {
+                    id: "stop".into(),
+                    turn: "1".into()
+                }
+            ),
+            Reply::Accepted { .. }
+        ));
+        assert!(until(session, id, "cancelled").is_some());
+        if let Some(delayed) = delayed {
+            assert_eq!(ask(session, id, delayed), Reply::Rejected(Reject::Stale));
+        }
+        assert!(reread(session, id).is_some_and(|view| {
+            !view.busy
+                && view.calls.len() == 1
+                && view
+                    .calls
+                    .iter()
+                    .all(|c| c.approve().is_none() && c.status != terminal::Status::Done)
+        }));
+        assert!(!dir.join("ledger").exists());
+    });
+}
+
+#[test]
+fn unavailable_call_is_not_displayed_as_executed() {
+    tool_trial("unavailable", |session, id, dir, _| {
+        session.grant("peer".into(), id.into(), Some(rights()));
+        assert_eq!(
+            ask(session, id, submit("write")),
+            Reply::Accepted { through: 1 }
+        );
+        assert!(until(session, id, "answer").is_some());
+        assert!(reread(session, id).is_some_and(|view| {
+            !view.busy
+                && view
+                    .calls
+                    .first()
+                    .is_some_and(|c| c.status == terminal::Status::Refused && c.approve().is_none())
+        }));
+        assert!(!dir.join("ledger").exists());
+    });
+}
+
+#[test]
+fn mismatched_hold_cannot_publish_another_agents_arguments() {
+    tool_trial("shell", |session, id, _, _| {
+        session.grant("peer".into(), id.into(), Some(rights()));
+        assert_eq!(
+            ask(session, id, submit("write")),
+            Reply::Accepted { through: 1 }
+        );
+        assert!(until(session, id, "approval").is_some());
+        let Some(challenge) = session.pending.values().next() else {
+            panic!("missing challenge")
+        };
+        let (agent, held) = (challenge.agent, challenge.held);
+        let world = session.app.world_mut();
+        let other = spawn_root(world, AgentId("different".into())).id();
+        world.entity_mut(held).insert(ForAgent(other));
+        if let Some(mut request) = world.get_mut::<ToolRequest>(held) {
+            request
+                .call
+                .function
+                .arguments
+                .insert("command".into(), json!("secret-canary"));
+        }
+        world.spawn((
+            Ask::new("new question").choice("allow", "Allow"),
+            ForAgent(agent),
+            HoldOf(held),
+        ));
+        assert!(session.tick().is_ok());
+        assert!(
+            matches!(ask(session,id,Op::Read {after:None}), Reply::Snapshot {events,..} if !events.iter().any(|e| e.text.contains("secret-canary")))
+        );
+    });
 }
 
 #[tokio::test]

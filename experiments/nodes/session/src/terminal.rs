@@ -14,6 +14,7 @@ use std::io;
 pub enum Status {
     Waiting,
     Approved,
+    Refused,
     Done,
     Uncertain,
 }
@@ -117,22 +118,33 @@ impl Transcript {
                 }
                 "tool_result" => {
                     let details: Details = serde_json::from_str(&event.text)?;
-                    let call = view
-                        .calls
-                        .iter_mut()
-                        .rev()
-                        .find(|c| {
-                            c.call == details.call
-                                && c.tool == details.tool
-                                && c.arguments_json == details.arguments_json
-                                && c.status == Status::Approved
-                        })
-                        .ok_or_else(invalid)?;
-                    call.status = match details.status.as_deref() {
+                    let status = match details.status.as_deref() {
                         Some("done") => Status::Done,
                         Some("uncertain") => Status::Uncertain,
+                        Some("refused") => Status::Refused,
                         _ => return Err(invalid()),
                     };
+                    let matching = view.calls.iter_mut().rev().find(|c| {
+                        c.call == details.call
+                            && c.tool == details.tool
+                            && c.arguments_json == details.arguments_json
+                            && (c.status == Status::Approved
+                                || (c.status == Status::Waiting && status == Status::Refused))
+                    });
+                    if let Some(call) = matching {
+                        call.pending = None;
+                        call.status = status;
+                    } else if status == Status::Refused {
+                        view.calls.push(Invocation {
+                            call: details.call,
+                            tool: details.tool,
+                            arguments_json: details.arguments_json,
+                            status,
+                            pending: None,
+                        });
+                    } else {
+                        return Err(invalid());
+                    }
                     view.entries
                         .push(Line::Tool(details.output.ok_or_else(invalid)?));
                 }

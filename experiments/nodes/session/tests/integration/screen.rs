@@ -80,6 +80,7 @@ impl Screen {
                         "Waiting" => CallStatus::Waiting,
                         "Approved" => CallStatus::Running,
                         "Done" => CallStatus::Done,
+                        "Refused" => CallStatus::Refused,
                         "Uncertain" => CallStatus::Uncertain,
                         _ => return None,
                     };

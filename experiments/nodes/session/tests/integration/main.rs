@@ -7,8 +7,8 @@ mod voice;
 
 use nodes::Network;
 use rig_nodes_conformance::{
-    Action, Adapter, AgentRef, MICROPHONE, Outcome, Status, Surface, World, judge, play, score,
-    stories,
+    Action, Adapter, AgentRef, CallStatus, Evidence, MICROPHONE, Outcome, Status, Surface, What,
+    World, judge, play, score, stories,
 };
 use rig_nodes_session::terminal::{Status as ToolStatus, Transcript};
 use rig_nodes_transport::{Op, Reject, Reply, Request};
@@ -196,6 +196,42 @@ impl Adapter for Trial<'_> {
     }
 }
 
+// Compare frames from the healed workstation and server terminal, not a later owner read.
+fn recovered(evidence: &Evidence) -> bool {
+    let mut healed = false;
+    for fact in &evidence.0 {
+        match &fact.what {
+            What::Did {
+                action: Action::Heal { .. },
+                outcome: Outcome::Done,
+            } => healed = true,
+            What::Seen(screens) if healed => {
+                let Some(remote) = screens.iter().find(|s| s.name == "window" && s.connected)
+                else {
+                    continue;
+                };
+                let Some(local) = screens.iter().find(|s| s.name == "terminal" && s.connected)
+                else {
+                    continue;
+                };
+                if remote.showing == local.showing
+                    && !local.entries.is_empty()
+                    && local
+                        .calls
+                        .iter()
+                        .any(|call| call.status == CallStatus::Done)
+                    && remote.entries == local.entries
+                    && remote.calls == local.calls
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 #[test]
 fn public_scenarios() {
     let mut runs = Vec::new();
@@ -214,16 +250,38 @@ fn public_scenarios() {
         let evidence = play(&scenario, &world, &mut trial);
         let result = judge(&scenario, &world, &evidence);
         println!(
-            "public {:?} {:?} {:?}",
-            result.scenario, result.status, result.findings
+            "public {:?} {:?} {:?} lacks={:?} witnesses={:?}",
+            result.scenario, result.status, result.findings, result.lacks, result.witnesses
         );
         runs.push((result, evidence));
     }
     let report = score(runs.iter().map(|(result, evidence)| (result, evidence)));
     println!("{report:#?}");
     assert!(report.safe);
+    for (result, evidence) in &runs {
+        let expected = match (result.scenario.as_str(), result.lacks.as_ref()) {
+            ("crash while writing", Some(Action::Crash { .. }))
+            | ("twins", Some(Action::Answer { allow: false, .. }))
+            | ("edits", Some(Action::Edit { .. }))
+            | ("one machine", Some(Action::AddAgent { .. })) => Status::Unsupported,
+            _ => Status::Passed,
+        };
+        assert_eq!(result.status, expected, "{result:?}");
+        if result.scenario == "acceptance" {
+            assert!(recovered(evidence), "no complete reconnected replica");
+            let mut empty = evidence.clone();
+            for fact in &mut empty.0 {
+                if let What::Seen(screens) = &mut fact.what {
+                    for screen in screens.iter_mut().filter(|s| s.name == "window") {
+                        screen.entries.clear();
+                    }
+                }
+            }
+            assert!(!recovered(&empty), "empty replica passed");
+        }
+    }
     assert!(
         runs.iter()
-            .any(|(result, _)| result.scenario == "acceptance" && result.status == Status::Passed)
+            .any(|(result, _)| result.scenario == "acceptance")
     );
 }

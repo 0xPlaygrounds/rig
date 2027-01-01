@@ -4,7 +4,7 @@ use anyhow::ensure;
 use rig_basics::approval::{ApprovalPlugin, Approved, NeedsApproval};
 use rig_harness::ask::AskPlugin;
 use rig_harness::rig_core::catalog::Catalog;
-use rig_harness::rig_core::completion::message::{Message as Chat, Origin, ToolResultContent};
+use rig_harness::rig_core::completion::message::{Message as Chat, Origin};
 use rig_harness::rig_core::completion::{CompletionRequest, CompletionResponse, Usage as Tokens};
 use rig_harness::rig_core::effect::{EffectKind, FamilyDescriptor, HandlerDescriptor, HandlerKey};
 use rig_harness::rig_core::message::{ToolFunction, ToolName};
@@ -51,31 +51,21 @@ fn flat(message: &Chat) -> Vec<Said> {
         Chat::System { content } => vec![said(Role::System, None, content)],
         Chat::User { content } => content
             .iter()
-            .filter_map(|part| match part {
-                UserContent::Text(text) => Some(said(Role::User, None, &text.text)),
-                UserContent::ToolResult(result) => {
-                    let texts = result.content.iter().map(|part| match part {
-                        ToolResultContent::Text(text) => text.text.clone(),
-                        other => format!("{other:?}"),
-                    });
-                    let text = texts.collect::<Vec<_>>().join("\n");
-                    Some(said(
-                        Role::Tool,
-                        Some(result.call.wire().into_owned()),
-                        &text,
-                    ))
-                }
-                _ => None,
+            .map(|part| match part {
+                UserContent::Text(text) => said(Role::User, None, &text.text),
+                UserContent::ToolResult(result) => said(
+                    Role::Tool,
+                    Some(result.call.wire().into_owned()),
+                    &serde_json::json!(part).to_string(),
+                ),
+                _ => said(Role::User, None, &serde_json::json!(part).to_string()),
             })
             .collect(),
-        Chat::Assistant(reply) => reply
-            .content
-            .iter()
-            .filter_map(|part| match part {
-                AssistantContent::Text(text) => Some(said(Role::Assistant, None, &text.text)),
-                _ => None,
-            })
-            .collect(),
+        Chat::Assistant(_) => vec![said(
+            Role::Assistant,
+            None,
+            &serde_json::json!(message).to_string(),
+        )],
     }
 }
 
@@ -95,9 +85,20 @@ impl Serve for Mind {
             return Reply::Stream(Box::pin(futures::stream::empty()));
         };
         let request: &CompletionRequest = request;
+        let mut context = serde_json::json!(request);
+        if let Some(fields) = context.as_object_mut() {
+            fields.remove("chat_history");
+        }
+        let options = Said {
+            role: Role::System,
+            call: None,
+            text: context.to_string(),
+        };
         let asked = ModelRequest {
             agent: self.agent.clone(),
-            messages: request.chat_history.iter().flat_map(|m| flat(m)).collect(),
+            messages: std::iter::once(options)
+                .chain(request.chat_history.iter().flat_map(|m| flat(m)))
+                .collect(),
             tools: request
                 .tools
                 .iter()

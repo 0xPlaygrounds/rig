@@ -22,50 +22,97 @@ use rig_nodes_transport::{Op, Reject, Reply, Request};
 use uuid::Uuid;
 
 #[derive(Resource, Default)]
-struct Finished(Vec<(String, &'static str, String)>);
+struct Finished(Vec<(String, u64, &'static str, String)>);
 
-fn finished(
-    settled: On<Add<Settled>>,
-    turns: Query<(&ForAgent, &TurnOutcome)>,
+#[derive(Component, Clone, Copy)]
+struct Prompt {
+    agent: Entity,
+    seq: u64,
+}
+
+fn delivered(
+    event: On<Add<DeliveredIn>>,
+    messages: Query<(&Prompt, &ForAgent, &DeliveredIn)>,
+    mut commands: Commands,
+) {
+    if let Ok((prompt, agent, delivered)) = messages.get(event.entity)
+        && prompt.agent == agent.0
+    {
+        commands.entity(delivered.0).try_insert(*prompt);
+    }
+}
+
+fn undelivered(
+    event: On<Add<Settled>>,
+    messages: Query<&Prompt, (With<Incoming>, Without<DeliveredIn>)>,
     agents: Query<&AgentId>,
     mut out: ResMut<Finished>,
 ) {
-    let Ok((agent, result)) = turns.get(settled.entity) else {
+    if let Ok(prompt) = messages.get(event.entity)
+        && let Ok(id) = agents.get(prompt.agent)
+    {
+        out.0.push((
+            id.0.clone(),
+            prompt.seq,
+            "failed",
+            "Message did not reach a turn".into(),
+        ));
+    }
+}
+
+fn finished(
+    settled: On<Add<Settled>>,
+    turns: Query<(&ForAgent, &TurnOutcome, &Prompt)>,
+    agents: Query<&AgentId>,
+    mut out: ResMut<Finished>,
+) {
+    let Ok((agent, result, prompt)) = turns.get(settled.entity) else {
         return;
     };
     let Ok(id) = agents.get(agent.0) else { return };
+    if prompt.agent != agent.0 {
+        return;
+    }
     let (kind, text) = match result {
         TurnOutcome::Answered(message) => ("answer", message.final_answer().unwrap_or_default()),
         TurnOutcome::Failed(_) => ("failed", String::new()),
         TurnOutcome::Stopped(_) => ("cancelled", String::new()),
     };
-    out.0.push((id.0.clone(), kind, text));
+    out.0.push((id.0.clone(), prompt.seq, kind, text));
 }
 
 fn tool_finished(
     settled: On<Add<Settled>>,
-    calls: Query<(&ForAgent, &ToolRequest, &Outcome)>,
+    calls: Query<(&ForAgent, &ToolRequest, &Outcome, &CallOf, Has<Started>)>,
+    turns: Query<&Prompt>,
     agents: Query<&AgentId>,
     mut out: ResMut<Finished>,
 ) {
-    let Ok((agent, request, outcome)) = calls.get(settled.entity) else {
+    let Ok((agent, request, outcome, of, started)) = calls.get(settled.entity) else {
         return;
     };
     let Ok(id) = agents.get(agent.0) else { return };
+    let Ok(prompt) = turns.get(of.0) else { return };
+    if prompt.agent != agent.0 {
+        return;
+    }
     let result = outcome.tool_result();
     let text = serde_json::json!({
         "call": request.call.id.wire(), "tool": request.call.function.name.as_str(),
         "arguments_json": serde_json::Value::Object(request.call.function.arguments.clone()).to_string(),
-        "status": if result.is_success() { "done" } else { "uncertain" },
+        "status": if !started { "refused" } else if result.is_success() { "done" } else { "uncertain" },
         "output": result.output().render(),
     });
-    out.0.push((id.0.clone(), "tool_result", text.to_string()));
+    out.0
+        .push((id.0.clone(), prompt.seq, "tool_result", text.to_string()));
 }
 
 struct Challenge {
     agent: Entity,
     ask: Ask,
     held: Entity,
+    turn: Entity,
+    seq: u64,
     call: ToolCall,
     arguments_json: String,
     token: String,
@@ -93,6 +140,8 @@ impl Session {
     pub fn open(mut app: App, path: &Path, node: String, session: String) -> io::Result<Self> {
         let log = Journal::open(path, node, session)?;
         app.init_resource::<Finished>()
+            .add_observer(delivered)
+            .add_observer(undelivered)
             .add_observer(finished)
             .add_observer(tool_finished);
         app.world_mut().spawn(Answerer::default());
@@ -123,8 +172,8 @@ impl Session {
     pub fn tick(&mut self) -> io::Result<()> {
         self.app.update();
         let world = self.app.world_mut();
-        for (agent, kind, text) in std::mem::take(&mut world.resource_mut::<Finished>().0) {
-            if self.log.active(&agent).is_some() {
+        for (agent, seq, kind, text) in std::mem::take(&mut world.resource_mut::<Finished>().0) {
+            if self.log.active(&agent) == Some(seq) {
                 self.log.append(&agent, None, kind, text)?;
             }
         }
@@ -143,12 +192,22 @@ impl Session {
             let Some(id) = world.get::<AgentId>(agent.0) else {
                 continue;
             };
-            if self.log.active(&id.0).is_none() {
+            let Some(seq) = self.log.active(&id.0) else {
                 continue;
-            }
+            };
             let Some(&HoldOf(held)) = world.get::<HoldOf>(entity) else {
                 continue;
             };
+            let Some(of) = world.get::<CallOf>(held) else {
+                continue;
+            };
+            if world.get::<ForAgent>(held).is_none_or(|a| a.0 != agent.0)
+                || world
+                    .get::<Prompt>(of.0)
+                    .is_none_or(|p| p.agent != agent.0 || seq != p.seq)
+            {
+                continue;
+            }
             let Some(request) = world.get::<ToolRequest>(held) else {
                 continue;
             };
@@ -168,6 +227,8 @@ impl Session {
                     agent: agent.0,
                     ask: ask.clone(),
                     held,
+                    turn: of.0,
+                    seq,
                     call: request.call.clone(),
                     arguments_json,
                     token,
@@ -235,11 +296,13 @@ impl Session {
                     return Reply::Rejected(Reject::Busy);
                 }
                 record("prompt", text.clone()).map(|seq| {
-                    world.trigger(
-                        Deliver::new(agent, text.clone(), DeliveryMode::Steer)
+                    world.spawn((
+                        Incoming::new(text.clone(), DeliveryMode::Steer)
                             .literal()
                             .with_author(Author::plugin("remote-chat")),
-                    );
+                        ForAgent(agent),
+                        Prompt { agent, seq },
+                    ));
                     seq
                 })
             }
@@ -247,6 +310,15 @@ impl Session {
                 let Some((&entity, _)) = self.pending.iter().find(|(e, c)| {
                     c.agent == agent
                         && c.token == *pending
+                        && active == Some(c.seq)
+                        && world.get::<CallOf>(c.held).is_some_and(|of| of.0 == c.turn)
+                        && world
+                            .get::<Prompt>(c.turn)
+                            .is_some_and(|p| p.agent == agent && p.seq == c.seq)
+                        && world.get::<Outcome>(c.held).is_none()
+                        && world
+                            .get::<Decision>(c.held)
+                            .is_some_and(|decision| !decision.is_decided())
                         && world.get::<Ask>(**e) == Some(&c.ask)
                         && world.get::<HoldOf>(**e).is_some_and(|h| h.0 == c.held)
                         && world.get::<ToolRequest>(c.held).is_some_and(|t| {
@@ -272,7 +344,12 @@ impl Session {
                 })
             }
             Op::Cancel { turn, .. } => {
-                if !active.is_some_and(|seq| seq.to_string() == *turn) {
+                let current = world
+                    .get::<ActiveTurn>(agent)
+                    .and_then(|live| world.get::<Prompt>(live.turn()));
+                if !current.is_some_and(|p| {
+                    p.agent == agent && Some(p.seq) == active && p.seq.to_string() == *turn
+                }) {
                     return Reply::Rejected(Reject::Stale);
                 }
                 record("cancelling", turn.clone()).map(|seq| {
