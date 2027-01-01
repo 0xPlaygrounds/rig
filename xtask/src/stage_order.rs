@@ -113,7 +113,8 @@ fn read(dir: &Path) -> Result<impl Iterator<Item = Result<std::fs::DirEntry, Str
 }
 
 /// The modules at the top of the crate in the folder `krate` of
-/// `workspace`, but its `lib.rs`.
+/// `workspace`, but its `lib.rs` and the tests of that, which
+/// `check-test-layout` has declared as such.
 fn modules_of(workspace: &Path, krate: &str) -> Result<Vec<Module>, String> {
     let src = workspace.join(krate).join("src");
     let ident = krate.rsplit('/').next().unwrap_or(krate).replace('-', "_");
@@ -123,6 +124,9 @@ fn modules_of(workspace: &Path, krate: &str) -> Result<Vec<Module>, String> {
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
+        if stem == "tests" {
+            continue;
+        }
         let folder = src.join(stem);
         let mut files = Vec::new();
         if path.extension().is_some_and(|ext| ext == "rs") {
