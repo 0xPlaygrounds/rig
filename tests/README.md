@@ -871,6 +871,39 @@ provider-assigned IDs, native constrained decoding, and hosted tools—must be
 selected explicitly. A provider that does not expose one optional capability
 must not weaken the universal assertions or silently mark the scenario passed.
 
+## Held terminals and windows
+
+Run the following from the checkout root on disposable runners. The terminal
+suite uses Linux `/proc`, tmux, Sway, foot, wtype and DejaVu fonts. It builds
+an agent, replaces the launcher with `rig update` and changes settings. Keep
+its launcher, home and Cargo installation separate from your own:
+
+```bash
+cargo build --locked -p rig -p rig-workspaces --no-default-features --features rig/cli --bins
+python3 -u scripts/held_isolation.py
+LAB=$(mktemp -d /tmp/h.XXXXXXXX)
+mkdir "$LAB/bin" "$LAB/work" "$LAB/rig" "$LAB/cargo"
+cp target/debug/{rig,rig-hold} "$LAB/bin/"
+ln -s "${CARGO_HOME:-$HOME/.cargo}/registry" "$LAB/cargo/registry"
+env -i PATH="$LAB/bin:$PATH" HOME="$LAB" RIG_HOME="$LAB/rig" RIG_SOURCE="$PWD" \
+  TERM=tmux-256color LANG=C.UTF-8 RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="$LAB/cargo" \
+  CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_OPT_LEVEL=0 RUSTFLAGS='-Copt-level=0 -Cdebuginfo=0' \
+  CARGO_INCREMENTAL=0 python3 -u scripts/held.py
+```
+
+The window checks send keys to the focused window and replace the clipboard.
+Use an isolated Sway session with wtype and wl-clipboard, or a macOS runner
+with permission to send keys. The launcher check supplies a scripted agent
+at the Cargo boundary. The lifetime check closes and reopens its window
+while the agent answers. Repeat with `FOX=1` in the environment for the fox.
+
+```bash
+cargo build --locked -p rig --no-default-features --features cli --bin rig
+cargo build --locked -p rig-computer-use --example life
+python3 -u scripts/window-holder.py
+CYCLES=3 python3 -u scripts/window-life.py
+```
+
 ## Integration Tests
 
 External-service integration tests are collected under the `integrations` target and are gated by
