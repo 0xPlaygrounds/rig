@@ -372,13 +372,18 @@ fn answer(rows: &[Row], id: &str, works: bool) -> Found {
     let mut rows = rows
         .iter()
         .skip_while(|row| row.sent.as_deref() != Some(id));
-    match rows.next().map(|row| row.kind) {
-        None => return Found::Nowhere,
-        Some(RowKind::Waiting) => return Found::Waits,
-        Some(RowKind::Kept) => {
+    let Some(mine) = rows.next() else {
+        return Found::Nowhere;
+    };
+    match mine.kind {
+        RowKind::Waiting => return Found::Waits,
+        RowKind::Kept => {
             return failed("it began anew, and takes that in with your next message");
         }
-        Some(_) => {}
+        // Its turn failed, and this note gives the message back. Only its first
+        // line says why.
+        RowKind::Notice => return failed(mine.text.lines().next().unwrap_or_default()),
+        _ => {}
     }
     let (mut said, mut notice, mut next) = (Vec::new(), None, false);
     for row in rows {
