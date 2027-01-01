@@ -41,8 +41,8 @@ use tokio::sync::oneshot;
 
 pub use host::RigNodePlugin;
 use list::listed;
-pub use queue::{Admit, Client};
-use queue::{Asked, PLACES, queue};
+pub use queue::Client;
+use queue::{Asked, PLACES, Removed, queue};
 use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows};
 
 /// The kind of the aside that keeps a command that was taken.
@@ -695,8 +695,10 @@ fn look_again(place: Res<Apart>, mut unasked: Unasked) {
 fn forget(node: Res<Node>, mut unasked: Unasked, mut waiting: ResMut<Waiting>) {
     let removed = node.client.removed();
     if !removed.is_empty() {
-        unasked.forget(|peer| removed.iter().any(|(removed, _)| removed == peer));
-        waiting.1.extend(removed.into_iter().map(|(_, done)| done));
+        unasked.forget(|peer| removed.iter().any(|Removed(removed, _)| removed == peer));
+        waiting
+            .1
+            .extend(removed.into_iter().map(|Removed(_, done)| done));
     }
 }
 

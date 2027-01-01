@@ -367,9 +367,11 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
 }
 
 /// What an agent is started with: its name, instructions and model.
-pub(super) type Mind = (AgentId, SystemPrompt, Connection);
-
-pub(super) fn mind(outside: &Outside, agent: &AgentRef, issued: &Issued) -> anyhow::Result<Mind> {
+pub(super) fn mind(
+    outside: &Outside,
+    agent: &AgentRef,
+    issued: &Issued,
+) -> anyhow::Result<(AgentId, SystemPrompt, Connection)> {
     let provider = Provider {
         agent: agent.name.clone(),
         port: outside.node(&agent.node),
@@ -394,7 +396,10 @@ pub(super) fn mind(outside: &Outside, agent: &AgentRef, issued: &Issued) -> anyh
 
 /// Starts an agent, or gives a restored one its model again, which is not
 /// saved.
-pub(super) fn enter(world: &mut World, (id, prompt, connection): Mind) {
+pub(super) fn enter(
+    world: &mut World,
+    (id, prompt, connection): (AgentId, SystemPrompt, Connection),
+) {
     let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
     let restored = agents.iter(world).find(|(_, agent)| **agent == id);
     if let Some((agent, _)) = restored {

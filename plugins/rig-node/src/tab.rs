@@ -45,12 +45,10 @@ const ROUND: Duration = Duration::from_secs(1);
 /// The most that a tab says at once.
 const LARGEST: usize = 4 * 1024 * 1024;
 
-type Files = BTreeMap<String, Vec<u8>>;
-
 /// A version of the page.
 struct Version {
     digest: String,
-    files: Files,
+    files: BTreeMap<String, Vec<u8>>,
 }
 
 /// The folders of the page that is in use, and of the one before it. Without the
@@ -254,7 +252,7 @@ impl Inner {
     }
 
     /// Serves `files` under a name that only this tab is told.
-    fn add(&mut self, files: Files) -> std::io::Result<(String, Value)> {
+    fn add(&mut self, files: BTreeMap<String, Vec<u8>>) -> std::io::Result<(String, Value)> {
         let digest = digest(&files);
         let port = self.kept.port;
         let host = format!("v{}.localhost:{port}", &random()?[..32]);
@@ -358,14 +356,14 @@ impl Inner {
     }
 }
 
-fn shipped() -> Files {
+fn shipped() -> BTreeMap<String, Vec<u8>> {
     let files = PAGE.iter();
     files
         .map(|(name, text)| ((*name).to_owned(), text.as_bytes().to_vec()))
         .collect()
 }
 
-fn digest(files: &Files) -> String {
+fn digest(files: &BTreeMap<String, Vec<u8>>) -> String {
     let mut digest = Sha256::new();
     for (name, bytes) in files {
         digest.update(Sha256::digest(name.as_bytes()));
@@ -375,8 +373,8 @@ fn digest(files: &Files) -> String {
 }
 
 /// The files in `dir`, if there are any.
-fn read(dir: &Path) -> Option<Files> {
-    let mut files = Files::new();
+fn read(dir: &Path) -> Option<BTreeMap<String, Vec<u8>>> {
+    let mut files = BTreeMap::new();
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name().into_string().ok()?;
         let plain = entry.file_type().is_ok_and(|kind| kind.is_file());
@@ -388,7 +386,7 @@ fn read(dir: &Path) -> Option<Files> {
 }
 
 /// Puts `files` in a folder beside `dir`, which can take its place.
-fn prepare(dir: &Path, files: &Files) -> std::io::Result<PathBuf> {
+fn prepare(dir: &Path, files: &BTreeMap<String, Vec<u8>>) -> std::io::Result<PathBuf> {
     let beside = dir.with_extension("new");
     let _ = fs::remove_dir_all(&beside);
     fs::DirBuilder::new().mode(0o700).create(&beside)?;
@@ -690,7 +688,13 @@ fn allowed(inner: &Inner, headers: &HeaderMap) -> bool {
 }
 
 /// A file of one version of the page.
-fn frame(method: &Method, own: &str, host: &str, path: &str, files: &Files) -> Response {
+fn frame(
+    method: &Method,
+    own: &str,
+    host: &str,
+    path: &str,
+    files: &BTreeMap<String, Vec<u8>>,
+) -> Response {
     let name = path.trim_start_matches('/');
     let kind = match name.rsplit('.').next() {
         Some("html") => "text/html",

@@ -18,12 +18,10 @@ pub(crate) const PLACES: usize = READS + COMMANDS;
 /// The loop is woken once in this time, however many ask.
 const BEAT: Duration = Duration::from_millis(5);
 
-/// Says who asks what, or why it may not. It is called as the session takes
-/// the request, so a right that went while the request waited is gone.
-pub type Admit = Box<dyn FnOnce() -> Result<(String, Request), Reject> + Send>;
-
 pub(crate) struct Asked {
-    pub(crate) admit: Admit,
+    /// Says who asks what, or why it may not. It is called as the session takes
+    /// the request, so a right that went while the request waited is gone.
+    pub(crate) admit: Box<dyn FnOnce() -> Result<(String, Request), Reject> + Send>,
     pub(crate) reply: oneshot::Sender<Reply>,
     /// Given back as the session takes it.
     place: Option<OwnedSemaphorePermit>,
@@ -69,7 +67,7 @@ impl Beat {
 }
 
 /// A machine that was taken out, and who waits for what it had to be gone.
-pub(crate) type Removed = (String, oneshot::Sender<()>);
+pub(crate) struct Removed(pub(crate) String, pub(crate) oneshot::Sender<()>);
 
 /// Asks the session. Clones share one queue.
 #[derive(Clone)]
@@ -89,7 +87,7 @@ impl Client {
     pub fn remove(&self, peer: impl Into<String>) -> oneshot::Receiver<()> {
         let (done, gone) = oneshot::channel();
         let mut removed = self.removed.lock().unwrap_or_else(PoisonError::into_inner);
-        removed.push((peer.into(), done));
+        removed.push(Removed(peer.into(), done));
         drop(removed);
         self.beat.wake.wake();
         gone
@@ -102,7 +100,11 @@ impl Client {
 
     /// Has the session answer what `admit` lets through. `read` says what kind
     /// of place it waits in. Needs a Tokio runtime with its clock.
-    pub async fn ask(&self, read: bool, admit: Admit) -> Reply {
+    pub async fn ask(
+        &self,
+        read: bool,
+        admit: Box<dyn FnOnce() -> Result<(String, Request), Reject> + Send>,
+    ) -> Reply {
         let place = match read.then(|| self.reads.clone().try_acquire_owned()) {
             None => None,
             Some(Ok(place)) => Some(place),

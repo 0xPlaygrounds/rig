@@ -106,10 +106,11 @@ struct Under {
 }
 
 /// What came of words. None once nothing more does.
-type Told = (Entity, Option<Answer>);
-
 #[derive(Resource)]
-struct Line(Sender<Told>, Mutex<Receiver<Told>>);
+struct Line(
+    Sender<(Entity, Option<Answer>)>,
+    Mutex<Receiver<(Entity, Option<Answer>)>>,
+);
 
 pub(crate) fn add(app: &mut App) {
     let (tell, told) = channel();

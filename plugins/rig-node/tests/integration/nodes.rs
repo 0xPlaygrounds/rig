@@ -20,9 +20,6 @@ use tokio::{runtime::Runtime, task::JoinHandle};
 
 use super::ports::{self, Issued, Writes};
 
-/// What a test does to a session between two frames.
-type Order = Box<dyn FnOnce(&mut App) + Send>;
-
 /// What of a session outlives its process.
 struct Home {
     agents: Vec<AgentRef>,
@@ -40,7 +37,8 @@ struct Host {
 
 struct Owner {
     client: Client,
-    orders: Sender<Order>,
+    /// What a test does to the session between two frames.
+    orders: Sender<Box<dyn FnOnce(&mut App) + Send>>,
     wake: Wake,
     /// What the other machines may reach. It changes while it serves.
     grants: Grants,
@@ -121,7 +119,7 @@ impl Network {
     ) -> Result<()> {
         let owner = self.owner(node).context("no session")?;
         let (done, wait) = channel();
-        let order: Order = Box::new(move |app| {
+        let order: Box<dyn FnOnce(&mut App) + Send> = Box::new(move |app| {
             order(app);
             let _ = done.send(());
         });
@@ -136,7 +134,7 @@ impl Network {
         let owner = self.owner(node).context("no session")?;
         let (held, wait) = channel();
         let (release, released) = channel::<()>();
-        let order: Order = Box::new(move |_| {
+        let order: Box<dyn FnOnce(&mut App) + Send> = Box::new(move |_| {
             let _ = held.send(());
             let _ = released.recv();
         });
@@ -267,7 +265,7 @@ impl Network {
             .filter(|(other, _)| !self.unpaired.contains(*other));
         let known: Vec<_> = known.map(|(_, host)| host.endpoint.id()).collect();
         let plugin = NodePlugin::new(host.endpoint.id(), id, known);
-        let (orders, todo) = channel::<Order>();
+        let (orders, todo) = channel::<Box<dyn FnOnce(&mut App) + Send>>();
         let (ready, started) = channel();
         let task = thread::spawn(move || {
             let app = ports::app((&world, name.as_str()), &plugins, &agents, kept, plugin);

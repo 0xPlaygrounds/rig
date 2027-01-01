@@ -47,9 +47,7 @@ const GRACE: Duration = Duration::from_secs(20);
 const BEAT: Duration = Duration::from_millis(300);
 const START: Duration = Duration::from_secs(45 * 60);
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
-
-pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode> {
+pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
     let layout = HoldLayout::new(home.root());
     match words {
@@ -75,12 +73,17 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode> {
     }
 }
 
-fn is_held(layout: &HoldLayout) -> Result<bool> {
+fn is_held(layout: &HoldLayout) -> Result<bool, Box<dyn Error>> {
     let held = list_sessions(layout)?;
     Ok(held.iter().any(|session| session.name == HELD))
 }
 
-fn start(launch: &Launch, home: &Home, layout: &HoldLayout, options: &[&str]) -> Result<ExitCode> {
+fn start(
+    launch: &Launch,
+    home: &Home,
+    layout: &HoldLayout,
+    options: &[&str],
+) -> Result<ExitCode, Box<dyn Error>> {
     let (resume, detached) = match options {
         [] => (None, false),
         ["--detached"] => (None, true),
@@ -192,7 +195,7 @@ fn is_absent(why: &std::io::Error) -> bool {
     clippy::disallowed_methods,
     reason = "the browser is the person's, and outlives this command"
 )]
-fn open(home: &Home, request: &str) -> Result<ExitCode> {
+fn open(home: &Home, request: &str) -> Result<ExitCode, Box<dyn Error>> {
     let file = converse(home, request, None).map_err(|why| match is_absent(&why) {
         true => none(),
         false => why.to_string(),
@@ -217,7 +220,7 @@ fn none() -> String {
     )
 }
 
-fn show(layout: &HoldLayout) -> Result<ExitCode> {
+fn show(layout: &HoldLayout) -> Result<ExitCode, Box<dyn Error>> {
     eprintln!("Ctrl+\\ twice closes this view. The agents go on.");
     match attach(layout, HELD) {
         Ok(AttachOutcome::Detached) => {
@@ -234,7 +237,12 @@ fn show(layout: &HoldLayout) -> Result<ExitCode> {
     }
 }
 
-fn stop(launch: &Launch, home: &Home, layout: &HoldLayout, yes: bool) -> Result<ExitCode> {
+fn stop(
+    launch: &Launch,
+    home: &Home,
+    layout: &HoldLayout,
+    yes: bool,
+) -> Result<ExitCode, Box<dyn Error>> {
     if !is_held(layout)? {
         return Err("no rig is held here".into());
     }
@@ -272,7 +280,12 @@ fn confirmed(question: &str) -> std::io::Result<bool> {
 /// Has the Rig that has the links do `request`, and the person answer what it
 /// wants to know. Where there is none, `offline` is a command of the plugin that
 /// does without one.
-fn ask(launch: &Launch, home: &Home, request: &str, offline: &[&str]) -> Result<ExitCode> {
+fn ask(
+    launch: &Launch,
+    home: &Home,
+    request: &str,
+    offline: &[&str],
+) -> Result<ExitCode, Box<dyn Error>> {
     match converse(home, request, Some(launch)) {
         Ok(text) => {
             println!("{text}");

@@ -62,21 +62,16 @@ struct Access {
     write: Option<Arc<()>>,
 }
 
-/// The agents a request is about, by session and id, and the right to each.
-type Rights = HashMap<(String, String), Weak<()>>;
-
-fn stand(rights: &Rights) -> bool {
+fn stand(rights: &HashMap<(String, String), Weak<()>>) -> bool {
     rights.values().all(|right| right.strong_count() > 0)
 }
 
-type Peers = HashMap<String, HashMap<Target, Access>>;
-
 /// Live grants shared by a server and its supervisor. Starts empty.
 #[derive(Clone, Default)]
-pub struct Grants(Arc<Mutex<Peers>>);
+pub struct Grants(Arc<Mutex<HashMap<String, HashMap<Target, Access>>>>);
 
 impl Grants {
-    fn peers(&self) -> MutexGuard<'_, Peers> {
+    fn peers(&self) -> MutexGuard<'_, HashMap<String, HashMap<Target, Access>>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -125,7 +120,7 @@ impl Grants {
             rights.insert((asked.session.clone(), asked.agent.clone()), right);
         }
         let rights = rights.into_iter();
-        let rights: Rights = rights
+        let rights: HashMap<(String, String), Weak<()>> = rights
             .map(|(it, right)| (it, Arc::downgrade(right)))
             .collect();
         (!rights.is_empty()).then_some(Pending {
@@ -141,7 +136,8 @@ impl Grants {
 pub struct Pending {
     peer: String,
     request: Request,
-    rights: Rights,
+    /// The agents it is about, by session and id, and the right to each.
+    rights: HashMap<(String, String), Weak<()>>,
 }
 
 impl Pending {
@@ -327,7 +323,7 @@ async fn receive(mut recv: RecvStream) -> Result<Request> {
 async fn respond(
     mut send: SendStream,
     reply: Reply,
-    read: Option<Rights>,
+    read: Option<HashMap<(String, String), Weak<()>>>,
     grants: &Grants,
 ) -> Result<()> {
     let bytes = serde_json::to_vec(&reply)?;

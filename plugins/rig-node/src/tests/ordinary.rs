@@ -23,7 +23,7 @@ impl Plugin for Ordinary {
 /// once `meanwhile` was done. How often the model is told what the laptop sent, and
 /// the tablet. None if it does not open.
 fn goes_on(app: (App, Wakes<()>), node: &Path, meanwhile: impl FnOnce()) -> Option<[usize; 2]> {
-    let model: Scripted = Model::from_stream_turns([reply("here again")]);
+    let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here again")]);
     let plugin = Ordinary(node.to_owned());
     let mut running = Running::boot_as(app, &model, &Runs::default(), plugin);
     for _ in 0..20 {

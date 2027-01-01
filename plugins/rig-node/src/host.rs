@@ -27,8 +27,6 @@ const MACHINES: &str = "machines";
 /// How long an exit waits until the other machines heard of it.
 const FAREWELL: Duration = Duration::from_secs(1);
 
-type Result<T> = std::result::Result<T, String>;
-
 /// Lets the user's other machines reach the agents of this session, once they
 /// are paired with `rig node invite` and `rig node pair`. Of several sessions on
 /// one machine the first has the links, until it ends.
@@ -123,7 +121,7 @@ fn leave(links: Res<Links>, runtime: Res<TokioRuntime>) {
 }
 
 /// Takes the links and begins to answer, or says why not.
-fn open(app: &mut App, held: Option<String>) -> Result<()> {
+fn open(app: &mut App, held: Option<String>) -> Result<(), String> {
     let world = app.world();
     let home = RigHome::of(world);
     let session = world.get_resource::<SessionPaths>().and_then(|it| it.id());
@@ -250,7 +248,7 @@ fn count(working: Res<Working>, agents: Query<&Activity, With<Agent>>) {
 #[derive(Clone)]
 struct Desk {
     node: PairedNode,
-    tab: std::result::Result<Tab, String>,
+    tab: Result<Tab, String>,
     client: Client,
     runtime: Handle,
     session: String,
@@ -291,7 +289,7 @@ impl Desk {
         };
     }
 
-    fn answer(&self, request: &str, line: &mut Line) -> Result<String> {
+    fn answer(&self, request: &str, line: &mut Line) -> Result<String, String> {
         let working = self.working.load(Ordering::SeqCst);
         match request.split_once(' ').unwrap_or((request, "")) {
             ("held", "") => match &self.held {
@@ -334,7 +332,7 @@ impl Desk {
         }
     }
 
-    fn invite(&self, line: &mut Line) -> Result<String> {
+    fn invite(&self, line: &mut Line) -> Result<String, String> {
         line.say(Kind::Say, PAIRING_DEFAULT).map_err(text)?;
         self.runtime.block_on(self.node.online()).map_err(text)?;
         let (code, check) = self.node.invite().map_err(text)?;
@@ -357,7 +355,7 @@ impl Desk {
         Ok(format!("{name} is paired."))
     }
 
-    fn pair(&self, line: &mut Line) -> Result<String> {
+    fn pair(&self, line: &mut Line) -> Result<String, String> {
         line.say(Kind::Say, PAIRING_DEFAULT).map_err(text)?;
         let question = "The code that the other machine shows";
         line.say(Kind::Secret, question).map_err(text)?;

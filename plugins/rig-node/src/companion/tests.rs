@@ -44,13 +44,11 @@ impl Machine {
     }
 }
 
-/// The link of a test, while there is one.
-type Linked = Arc<Mutex<Option<Arc<Link>>>>;
-
 /// What becomes of the requests at the machine they are for.
 #[derive(Clone, Default)]
 struct Way {
-    linked: Linked,
+    /// While there is one.
+    linked: Arc<Mutex<Option<Arc<Link>>>>,
     submits: Arc<AtomicUsize>,
     /// The link goes once a submit was taken, before the reply.
     deaf: Arc<AtomicBool>,

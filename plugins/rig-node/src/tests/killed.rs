@@ -8,12 +8,17 @@ const HOME: &str = "NODES_KILLED_SESSION";
 /// Set where that process ends by itself once the tool wrote.
 const TRACED: &str = "NODES_TRACED_SESSION";
 
-fn open(dir: &Path, model: &Scripted, runs: &Runs) -> (Running, DirStore) {
+fn open(dir: &Path, model: &Model<MockScript, MockRuntime>, runs: &Runs) -> (Running, DirStore) {
     open_with(dir, model, runs, &["laptop", "tablet", "phone"])
 }
 
 /// The same, where only the machines `known` are still let in.
-fn open_with(dir: &Path, model: &Scripted, runs: &Runs, known: &[&str]) -> (Running, DirStore) {
+fn open_with(
+    dir: &Path,
+    model: &Model<MockScript, MockRuntime>,
+    runs: &Runs,
+    known: &[&str],
+) -> (Running, DirStore) {
     let store = need(DirStore::open(dir.join("session")).ok(), "no store");
     let (mut app, wakes) = app_on(&MemoryStore::default());
     app.insert_resource(SessionStore::new(store.clone()))
@@ -28,7 +33,7 @@ fn ledger(dir: &Path) -> String {
 /// Opens it again: the write is uncertain to all, is not done again, and the
 /// agent goes on.
 fn goes_on(dir: &Path) {
-    let model: Scripted = Model::from_stream_turns([reply("here again")]);
+    let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here again")]);
     let (mut running, _) = open(dir, &model, &Runs::default());
     let rows = running.rows();
     assert_eq!(statuses(&rows), [CallStatus::Uncertain], "{rows:#?}");
@@ -128,7 +133,7 @@ fn a_power_cut_keeps_what_was_confirmed_while_the_tools_come() {
     cut_power(&store);
 
     // The phone is known still: what it sent is gone from the disk.
-    let model: Scripted = Model::from_stream_turns([reply("here again")]);
+    let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here again")]);
     let known = ["laptop", "phone"];
     let (mut running, _) = open_with(dir.path(), &model, &Runs::default(), &known);
     let all = ["laptop", "tablet", "phone"].map(|peer| format!("from the {peer}"));

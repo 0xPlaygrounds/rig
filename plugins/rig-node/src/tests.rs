@@ -22,8 +22,6 @@ mod killed;
 mod load;
 mod ordinary;
 
-pub(crate) type Scripted = Model<MockScript, MockRuntime>;
-
 #[derive(serde::Deserialize, schemars::JsonSchema)]
 struct Args {
     how: String,
@@ -130,7 +128,7 @@ pub(crate) fn submit(id: &str, text: &str) -> Op {
     }
 }
 
-pub(crate) fn calling(how: &str) -> Scripted {
+pub(crate) fn calling(how: &str) -> Model<MockScript, MockRuntime> {
     Model::from_stream_turns([
         calls("same", "act", json!({"how": how})),
         reply("finished"),
@@ -140,19 +138,28 @@ pub(crate) fn calling(how: &str) -> Scripted {
 }
 
 impl Running {
-    pub(crate) fn start(store: &MemoryStore, model: &Scripted, runs: &Runs) -> Self {
+    pub(crate) fn start(
+        store: &MemoryStore,
+        model: &Model<MockScript, MockRuntime>,
+        runs: &Runs,
+    ) -> Self {
         let (app, wakes) = app_on(store);
         Self::boot(app, wakes, model, runs)
     }
 
-    fn of(how: &str) -> (Self, Scripted) {
+    fn of(how: &str) -> (Self, Model<MockScript, MockRuntime>) {
         let model = calling(how);
         let running = Self::start(&MemoryStore::default(), &model, &Runs::default());
         (running, model)
     }
 
     /// Starts `app`, which has its store.
-    fn boot(app: App, wakes: Wakes<()>, model: &Scripted, runs: &Runs) -> Self {
+    fn boot(
+        app: App,
+        wakes: Wakes<()>,
+        model: &Model<MockScript, MockRuntime>,
+        runs: &Runs,
+    ) -> Self {
         let known = ["laptop", "tablet", "phone"];
         Self::boot_with((app, wakes), model, runs, &known)
     }
@@ -160,7 +167,7 @@ impl Running {
     /// The same, where only the machines `known` are still let in.
     fn boot_with(
         (app, wakes): (App, Wakes<()>),
-        model: &Scripted,
+        model: &Model<MockScript, MockRuntime>,
         runs: &Runs,
         known: &[&str],
     ) -> Self {
@@ -171,7 +178,7 @@ impl Running {
     /// The same with `plugin` for the machines.
     fn boot_as(
         (mut app, wakes): (App, Wakes<()>),
-        model: &Scripted,
+        model: &Model<MockScript, MockRuntime>,
         runs: &Runs,
         plugin: impl Plugin,
     ) -> Self {
@@ -324,11 +331,11 @@ fn statuses(rows: &[Row]) -> Vec<CallStatus> {
     calls.map(|call| call.status).collect()
 }
 
-fn told(model: &Scripted) -> String {
+fn told(model: &Model<MockScript, MockRuntime>) -> String {
     serde_json::to_string(&model.requests()).unwrap_or_default()
 }
 
-fn requests(model: &Scripted) -> usize {
+fn requests(model: &Model<MockScript, MockRuntime>) -> usize {
     model.requests().len()
 }
 
@@ -476,7 +483,7 @@ fn a_request_is_let_through_only_as_the_session_takes_it() {
     let allowed = Arc::new(AtomicBool::new(true));
     let (right, target) = (allowed.clone(), target(&running.agent));
     let op = submit("1", "go");
-    let admit: Admit = Box::new(move || match right.load(Ordering::SeqCst) {
+    let admit = Box::new(move || match right.load(Ordering::SeqCst) {
         true => Ok(("laptop".to_owned(), Request { target, op })),
         false => Err(Reject::Denied),
     });
@@ -658,7 +665,8 @@ fn a_waiting_message_keeps_its_receipt_and_its_sender_over_a_crash() {
     running.app.update();
     drop(running);
 
-    let model: Scripted = Model::from_stream_turns([reply("here again"), reply("and more")]);
+    let model: Model<MockScript, MockRuntime> =
+        Model::from_stream_turns([reply("here again"), reply("and more")]);
     let mut running = Running::start(&store, &model, &runs);
     let [first, second] = agents;
     let text = format!("{first} from the laptop");
@@ -805,7 +813,7 @@ fn a_machine_removed_while_the_session_was_down_has_nothing_waiting() {
     }
     drop(running);
 
-    let model: Scripted = Model::from_stream_turns([reply("here again")]);
+    let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here again")]);
     let app = app_on(&store);
     let mut running = Running::boot_with(app, &model, &runs, &["laptop", "tablet again"]);
     let rows = running.rows();
@@ -830,7 +838,7 @@ fn a_machine_removed_while_the_session_was_down_has_nothing_waiting() {
     drop(running);
 
     // It is gone from the disk too, should the tablet come back.
-    let model: Scripted = Model::from_stream_turns([reply("once more")]);
+    let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("once more")]);
     let mut running = Running::start(&store, &model, &runs);
     let rows = running.rows();
     assert!(
@@ -1013,7 +1021,7 @@ fn a_page_reads_all_of_a_long_conversation() {
 #[test]
 fn how_a_call_ended_is_not_read_off_its_words() {
     let store = MemoryStore::default();
-    let model: Scripted = Model::from_stream_turns([
+    let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([
         calls("1", "act", json!({"how": "mislead"})),
         calls("2", "act", json!({"how": 7})),
         calls("3", "act", json!({"how": "lose"})),
