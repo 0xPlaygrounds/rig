@@ -1504,9 +1504,31 @@ fn count_begun(app: &mut App) {
     );
 }
 
+/// Has `conversation` hold a call that goes on in the background, of which nobody knows
+/// more once the session is gone.
+fn leave_a_call(conversation: &mut Conversation) {
+    use rig_core::conversation::{CallRef, Entry};
+    use rig_core::message::{AssistantMessage, ToolCall, ToolFunction, ToolName};
+    use rig_core::tool::{ToolContext, ToolResult};
+    use rig_ecs::turn::InBackground;
+    let name = ToolName::new("look").unwrap_or_else(|_| std::process::abort());
+    let call = ToolCall::from_wire("left", ToolFunction::new(name, json!({})));
+    let asks = AssistantMessage::new(vec![AssistantContent::ToolCall(call.clone())]);
+    let reply = conversation.push(Message::Assistant(asks));
+    let receipt = call.answer(&ToolResult::success("It goes on.".into()));
+    let mut facts = ToolContext::new();
+    let at = CallRef { reply, index: 0 };
+    assert!(facts.insert_result(InBackground(at)).is_ok());
+    let facts = [(call.id, facts.into_result_context().with_at(at))];
+    let results = Entry::new(Message::tool_results(vec![receipt]));
+    conversation.push(results.with_facts(facts.into_iter().collect()));
+}
+
+/// Also if it is told after the restore of a call that is gone: that asks nothing of it,
+/// and its answer stands.
 #[test]
 fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
-    for torn in [false, true] {
+    for (torn, leaves) in [(false, false), (true, false), (false, true)] {
         let store = MemoryStore::default();
         let failing = Failing {
             store: store.clone(),
@@ -1529,6 +1551,9 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
         let child = session.last_child(session.parent);
         let child_id = session.app.world().get::<AgentId>(child).cloned();
         session.app.update();
+        if leaves && let Some(mut log) = session.app.world_mut().get_mut::<Conversation>(child) {
+            leave_a_call(&mut log);
+        }
         // The subagent answers; its log keeps the answer, and the parent's
         // append with the report fails.
         session.app.world_mut().resource_mut::<Released>().0 = Some(child);
@@ -1543,6 +1568,11 @@ fn a_report_the_parents_log_failed_to_keep_reaches_it_once_after_the_restore() {
         let from = child_id.unwrap_or_default();
         let held = reports_held(session.app.world_mut(), session.parent, &from, "t1");
         assert_eq!(held, 1, "torn: {torn}");
+        let reports = session.to(session.parent);
+        let answers = reports
+            .iter()
+            .filter(|(id, _, text)| *id == "t1" && *text == "Fixed src/lib.rs.");
+        assert_eq!(answers.count(), 1, "leaves: {leaves}, {reports:?}");
         // A restart begins no turn, not even for a report it makes anew.
         let begun = session.app.world().resource::<Begun>().0;
         assert_eq!(begun, 0, "torn: {torn}");

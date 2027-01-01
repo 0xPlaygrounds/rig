@@ -100,6 +100,15 @@ fn check_images(vision: bool) {
         h.app.update();
         let changes = h.app.world().resource::<Messages<ConversationChanged>>();
         let author = Author::rig().titled("step");
+        // It names the call that it is about.
+        let about = |it: &Author| {
+            let names = it.request.as_ref().map(|it| it.0.as_str());
+            let plain = Author {
+                request: None,
+                ..it.clone()
+            };
+            names.is_some_and(|it| it.starts_with("background m")) && plain == author
+        };
         let report = need!(changes.get_cursor().read(changes).find_map(|event| {
             let Change::Aside {
                 aside: Some(aside), ..
@@ -109,7 +118,7 @@ fn check_images(vision: bool) {
             };
             aside
                 .read::<Incoming>("rig.inbox")
-                .filter(|msg| msg.author == author)
+                .filter(|msg| about(&msg.author))
         }));
         assert!(report.literal && report.text().contains("Background call"));
         assert!(
@@ -126,7 +135,7 @@ fn check_images(vision: bool) {
             };
             let entry = entries
                 .iter()
-                .find(|e| e.author.as_ref() == Some(&author))?;
+                .find(|e| e.author.as_ref().is_some_and(about))?;
             let Message::User { content } = entry.message.as_ref() else {
                 return None;
             };
@@ -148,7 +157,7 @@ fn check_images(vision: bool) {
             messages
                 .iter()
                 .filter_map(|r| MessageRecord::read(&r.kind))
-                .find(|r| r.author == author)
+                .find(|r| about(&r.author))
         );
         assert!(!record.text.contains(&data));
         let requests = model.requests();
