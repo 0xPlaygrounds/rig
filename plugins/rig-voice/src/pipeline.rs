@@ -163,6 +163,8 @@ pub(crate) struct Pipeline {
     aloud: bool,
     /// The agent the person picked in place of 33.
     partner: Option<Partner>,
+    /// 33's live call is back, and this closes once the last words are sent.
+    finishing: bool,
     /// Whom the recordings are for that began with one picked.
     to: BTreeMap<u32, Partner>,
     /// 33's model call that streams, or the words a picked agent answers, the
@@ -298,10 +300,11 @@ pub(crate) fn open(world: &mut World, me: Entity, settings: &VoiceSettings) -> R
     Ok(())
 }
 
-/// Closes it: what is recorded, transcribed or said is dropped.
+/// Closes it: what is recorded, transcribed or said is dropped. It waits while
+/// the last words to a picked agent are [finished](turn).
 pub(crate) fn close(world: &mut World) {
     let pipeline = world.resource::<Pipeline>();
-    if !pipeline.is_open() && !pipeline.recording {
+    if pipeline.finishing || !pipeline.is_open() && !pipeline.recording {
         return;
     }
     let mut pipeline = world.resource_mut::<Pipeline>();
@@ -400,11 +403,16 @@ fn pump(world: &mut World) {
         .unwrap_or_default();
     for up in ups {
         match up {
-            Up::Doing(doing) => world.resource_mut::<Pipeline>().doing = doing,
+            Up::Doing(doing) => {
+                let mut pipeline = world.resource_mut::<Pipeline>();
+                pipeline.doing = doing;
+                pipeline.finishing &= doing != Doing::Nothing;
+            }
             Up::Heard(number, text) => hear(world, number, text.trim()),
             Up::Deaf(number, why) => {
                 let mut pipeline = world.resource_mut::<Pipeline>();
                 pipeline.recording &= pipeline.records != number;
+                pipeline.finishing = false;
                 report(world, &why);
             }
             Up::Problem(why) => report(world, &why),
@@ -416,29 +424,26 @@ fn pump(world: &mut World) {
 /// heard is still for the agent before.
 pub(crate) fn turn(
     companion: Res<Companion>,
-    shown: Res<ShownAgent>,
     settings: Option<Res<VoiceSettings>>,
     mut wanted: ResMut<VoiceWanted>,
     mut pipeline: ResMut<Pipeline>,
-    mut notices: MessageWriter<Notice>,
 ) {
     if pipeline.partner == companion.0 {
         return;
     }
     pipeline.hush();
     (pipeline.aloud, pipeline.reply) = (false, None);
-    let before = std::mem::replace(&mut pipeline.partner, companion.0.clone());
+    pipeline.partner = companion.0.clone();
     if settings.is_none_or(|settings| chosen(&wanted, &settings, &companion)) {
         return;
     }
     // 33 has a live call, which would listen from here on. That waits for the
-    // key. What is not sent yet goes with the pipeline.
+    // key. What was said so far still goes to the agent before.
     wanted.open = false;
-    if let Some(before) = before
-        && matches!(pipeline.doing, Doing::Recording | Doing::Transcribing)
-    {
-        let why = format!("Voice: what you said last may not reach {}.", before.name);
-        notices.write(Notice::warn(shown.0, why));
+    let heard = matches!(pipeline.doing, Doing::Recording | Doing::Transcribing);
+    pipeline.finishing = pipeline.is_open() && (heard || pipeline.recording);
+    if pipeline.recording {
+        pipeline.press();
     }
 }
 

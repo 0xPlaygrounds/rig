@@ -579,6 +579,7 @@ fn turning_away_stops_the_speech_and_the_rest_is_not_said() {
 }
 
 /// 33's live call listens all the time, so going back to it must not open it.
+/// What the person said before that is finished.
 #[test]
 fn back_at_33_with_a_live_model_the_microphone_waits_for_the_key() {
     let mut talk = talk("pipeline-back", "how is it", json!({}), json!({}));
@@ -590,10 +591,11 @@ fn back_at_33_with_a_live_model_the_microphone_waits_for_the_key() {
     talk.press();
     talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
     talk.pick(None);
-    talk.app.update();
+    let words = talk.words(1);
+    assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
+    talk.until(|world| !world.resource::<Pipeline>().is_open());
+    assert_eq!(talk.said(), "");
     let world = talk.app.world();
     assert!(!world.resource::<VoiceWanted>().open);
     assert!(world.resource::<Live>().session.is_none());
-    assert!(!world.resource::<Pipeline>().is_open());
-    assert!(talk.notices().contains("may not reach a"));
 }
