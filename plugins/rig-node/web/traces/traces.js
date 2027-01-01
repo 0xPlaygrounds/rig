@@ -69,6 +69,14 @@ export const traces = {
     tell({ ...world, agents: [agents[0], agent(SERVER, 'not paired', { state: 'Unknown', status: 'no longer there' })] }, chat(SERVER, [])),
     { hides: '$before' }, { box: '$half' }, { sent: [] },
   ],
+  // Words that no turn answered come back in a note, whole and with their lines.
+  note: [
+    tell(world, chat(SERVER, [{ kind: 'notice', id: 'n', cut: true, text: 'Not answered: $why. You wrote: $first\n  $second' }])),
+    { shows: '$first\n  $second' },
+    { press: ['Shortened'] }, { sent: [{ t: 'whole', target: SERVER, id: 'n' }] },
+    tell({ t: 'whole', target: SERVER, id: 'n', row: { kind: 'notice', id: 'n', text: 'Not answered: $why. You wrote: $first\n  $second\n$third' } }),
+    { once: '$second\n$third' }, { hides: 'Shortened' }, { sent: [] },
+  ],
   // What did not arrive, or may not have, stays until it is dismissed.
   dismiss: [
     tell(world, chat(SERVER, [], { pending: [{ id: '1', text: '$way', state: 'sending', why: null }, { id: '2', text: '$lost', state: 'unknown', why: '$maybe' }] })),
