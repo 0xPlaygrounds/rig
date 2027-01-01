@@ -278,6 +278,8 @@ struct Judge<'a> {
     /// Those of them that wait again or were given back, whichever the disk had as
     /// the power went.
     either: BTreeSet<String>,
+    /// Agents whose session died, and to whom nobody has said anything since.
+    idle: BTreeSet<AgentRef>,
     /// Calls a model was told go on in the background.
     went_on: BTreeSet<String>,
     /// Calls of what the person took back.
@@ -375,6 +377,7 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         unanswered: BTreeMap::new(),
         handed: BTreeSet::new(),
         either: BTreeSet::new(),
+        idle: BTreeSet::new(),
         went_on: BTreeSet::new(),
         taken_back: BTreeSet::new(),
         rewound: BTreeSet::new(),
@@ -579,7 +582,24 @@ impl Judge<'_> {
         }
     }
 
+    /// Something is said to an agent, so it may begin a turn.
+    fn stirs(&mut self, action: &Action) {
+        let to = match action {
+            Action::Type { surface, .. }
+            | Action::Queue { surface, .. }
+            | Action::Retry { surface, .. }
+            | Action::Takeout { surface, .. } => self.watched.get(surface),
+            Action::Say { .. } => self.companion.as_ref(),
+            Action::Report { agent, .. } | Action::Apart { agent, .. } => Some(agent),
+            _ => None,
+        };
+        if let Some(to) = to.cloned() {
+            self.idle.remove(&to);
+        }
+    }
+
     fn doing(&mut self, action: &Action) {
+        self.stirs(action);
         match action {
             Action::Say { text } => {
                 self.said.insert(text.clone(), self.companion.clone());
@@ -817,6 +837,9 @@ impl Judge<'_> {
                 for (agent, latest) in &mut self.latest {
                     latest.answered &= agent.node != *node;
                 }
+                let agents = self.scenario.agents();
+                let here = agents.filter(|agent| agent.node == *node);
+                self.idle.extend(here.cloned());
                 for (agent, known) in &mut self.known {
                     known.retain(|_, known| known.sent || agent.node != *node);
                 }
@@ -1351,6 +1374,11 @@ impl Judge<'_> {
                 .filter(|said| said.call.as_ref() == Some(id))
                 .filter(|said| alone || said.role == Role::Tool)
                 .collect();
+            // That a call in the background was cut off is said once.
+            let cut = results.iter().filter(|said| {
+                said.role != Role::Tool && said.status == Some(CallStatus::Uncertain)
+            });
+            let cut = cut.count();
             let nth = ids.iter().take(at).filter(|other| *other == id).count();
             let result = match alone {
                 true => results.last(),
@@ -1393,6 +1421,10 @@ impl Judge<'_> {
                 !request.raw.contains(quoted.trim_matches('"'))
             });
             let tag = tag(truth, self.went_on.contains(place));
+            if cut > 1 {
+                let what = format!("the model is told {cut} times that {place} was cut off");
+                self.breach(Gate::Honest, what);
+            }
             self.saw(Gate::Honest);
             match (result, status) {
                 (None, _) => self.breach(
@@ -1925,6 +1957,10 @@ impl Judge<'_> {
             );
             self.breach(Gate::Alive, what);
             return;
+        }
+        if self.idle.contains(agent) {
+            let what = format!("{agent} began by itself after its session had died");
+            self.breach(Gate::Exchanges, what);
         }
         self.in_time(agent, &request.raw);
         self.saw(Gate::Apart);
