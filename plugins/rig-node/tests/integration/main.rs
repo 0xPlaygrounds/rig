@@ -6,6 +6,7 @@
 mod many;
 mod nodes;
 mod ports;
+mod random;
 mod screen;
 mod voice;
 mod web;
@@ -18,7 +19,7 @@ use rig_memory::apply_summary;
 use rig_nodes::{Op, Origin, Reader, Reject, Reply, Request, Row, Target};
 use rig_nodes_conformance::{
     Action, Adapter, AgentRef, Evidence, MICROPHONE, Outcome, Pace, Scenario, Status, Step,
-    Surface, World, files, judge, play, score, stories,
+    Surface, World, files, judge, play, score, separate, stories,
 };
 use screen::Screen;
 use std::collections::BTreeMap;
@@ -36,6 +37,8 @@ struct Trial<'a> {
     voice: Option<Voice>,
     /// The person took the microphone away.
     mute: bool,
+    /// How often a machine ended.
+    cuts: usize,
 }
 
 /// Reads on in the agent of `screen`, over the way it has to it. With `all`,
@@ -154,7 +157,14 @@ impl Adapter for Trial<'_> {
             }
             Action::Type { surface, text } | Action::Queue { surface, text } => {
                 let screen = self.screens.get(surface);
-                let Some(screen) = screen.filter(|it| it.active && it.view.connected) else {
+                // Another session of a machine is asked all the same, to see that it
+                // lets nobody in.
+                let asks = |it: &&Screen| {
+                    let whom = it.view.showing.as_ref();
+                    let closed = whom.is_some_and(|whom| separate(&whom.node));
+                    it.active && (it.view.connected || closed)
+                };
+                let Some(screen) = screen.filter(asks) else {
                     return Outcome::Refused;
                 };
                 let Some(reader) = &screen.reader else {
@@ -197,7 +207,10 @@ impl Adapter for Trial<'_> {
                 command(network, &screen.from, &request)
             }
             Action::Report { agent, text } => {
-                let (id, text) = (agent.name.clone(), text.clone());
+                let Some(id) = network.id(agent) else {
+                    return Outcome::Refused;
+                };
+                let text = text.clone();
                 done(network.order(&agent.node, move |app| {
                     let Some(agent) = entity(app, &id) else {
                         return;
@@ -208,7 +221,10 @@ impl Adapter for Trial<'_> {
                 }))
             }
             Action::Compact { agent, text } => {
-                let (id, text) = (agent.name.clone(), text.clone());
+                let Some(id) = network.id(agent) else {
+                    return Outcome::Refused;
+                };
+                let text = text.clone();
                 done(network.order(&agent.node, move |app| {
                     let Some(agent) = entity(app, &id) else {
                         return;
@@ -221,6 +237,8 @@ impl Adapter for Trial<'_> {
                     }
                 }))
             }
+            Action::Fork { agent, fork } => done(network.fork(self.world, agent, fork)),
+            Action::Rewind { agent, text } => done(network.rewind(agent, text)),
             Action::Unpair { node } => {
                 self.screens.retain(|_, screen| screen.from != *node);
                 done(network.unpair(node))
@@ -249,7 +267,12 @@ impl Adapter for Trial<'_> {
                     .voice
                     .take()
                     .filter(|_| self.person.as_ref() != Some(node));
-                done(network.crash(node, matches!(action, Action::PowerCut { .. })))
+                self.cuts += 1;
+                let roll = self.world.token(&format!("power {}", self.cuts));
+                let roll = roll.trim_matches('q');
+                let roll = u64::from_str_radix(roll, 16).unwrap_or(0);
+                let power = matches!(action, Action::PowerCut { .. }).then_some(roll);
+                done(network.crash(node, power))
             }
             Action::Restart { node } => done(network.boot(self.world, node)),
             Action::Companion { agent } => {
@@ -325,7 +348,7 @@ impl Adapter for Trial<'_> {
 
     fn stops(&mut self, agent: &AgentRef) -> Option<usize> {
         let (send, count) = std::sync::mpsc::channel();
-        let id = agent.name.clone();
+        let id = self.network.as_ref()?.id(agent)?;
         let asked = self.network.as_ref()?.order(&agent.node, move |app| {
             let agent = entity(app, &id);
             let conversation = agent.and_then(|agent| app.world().get::<Conversation>(agent));
@@ -366,6 +389,7 @@ fn trial(world: &World) -> Trial<'_> {
         person: None,
         voice: None,
         mute: false,
+        cuts: 0,
     }
 }
 

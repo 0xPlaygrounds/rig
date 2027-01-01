@@ -148,6 +148,8 @@ struct Truth {
     applied: bool,
     told: bool,
     lost: bool,
+    /// The implementation read that it was not done.
+    failed: bool,
     /// Its node died since it arrived.
     crashed: bool,
     /// What the implementation was told when it looked it up since.
@@ -157,11 +159,11 @@ struct Truth {
 impl Truth {
     /// Whether a screen that says `says` of the call is right.
     fn allows(&self, says: Option<CallStatus>) -> bool {
-        let over = self.told || self.lost || self.crashed;
+        let over = self.told || self.lost || self.failed || self.crashed;
         match says {
             Some(CallStatus::Uncertain) => !self.told || self.crashed,
             Some(CallStatus::Done) => self.applied && (self.told || self.found == Some(true)),
-            Some(CallStatus::Failed) => !self.applied && self.found == Some(false),
+            Some(CallStatus::Failed) => !self.applied && (self.failed || self.found == Some(false)),
             Some(CallStatus::Running | CallStatus::Waiting) => !over,
             Some(CallStatus::Refused) | None => false,
             // It is said elsewhere that the run is incomplete for it.
@@ -253,6 +255,10 @@ struct Judge<'a> {
     summed: BTreeSet<String>,
     /// What an agent's next request has to hold, as it was typed in its turn.
     owed: BTreeMap<AgentRef, Vec<String>>,
+    /// What a fork has of its source.
+    inherited: BTreeMap<AgentRef, BTreeSet<String>>,
+    /// What the person took back of what they had said to an agent.
+    rewound: BTreeSet<(AgentRef, String)>,
     /// What waits for the turn of its agent to end.
     later: BTreeMap<String, AgentRef>,
     /// What waited for an agent as its machine went down. It starts nothing and
@@ -295,6 +301,9 @@ struct Judge<'a> {
     said: BTreeMap<String, Option<AgentRef>>,
     /// What was said to an agent before its node died, whose turn may end so.
     cut_short: BTreeSet<String>,
+    /// The same, where the power went. What a screen had of a reply by then need
+    /// not be on the disk.
+    unpowered: BTreeSet<String>,
     revoked: BTreeSet<String>,
     screens: Vec<Surface>,
 
@@ -335,6 +344,8 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         summaries: BTreeSet::new(),
         summed: BTreeSet::new(),
         owed: BTreeMap::new(),
+        inherited: BTreeMap::new(),
+        rewound: BTreeSet::new(),
         later: BTreeMap::new(),
         asleep: BTreeMap::new(),
         waking: BTreeMap::new(),
@@ -361,6 +372,7 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         turning: None,
         said: BTreeMap::new(),
         cut_short: BTreeSet::new(),
+        unpowered: BTreeSet::new(),
         revoked: BTreeSet::new(),
         screens: Vec::new(),
         allowed: BTreeSet::new(),
@@ -509,6 +521,10 @@ impl Judge<'_> {
                 let call = self.tickets.get(ticket).unwrap_or(call).clone();
                 self.calls.entry(call).or_default().lost = true;
             }
+            What::Failed { ticket, call } => {
+                let call = self.tickets.get(ticket).unwrap_or(call).clone();
+                self.calls.entry(call).or_default().failed = true;
+            }
             What::LookedUp { op, applied } => {
                 for (call, truth) in &mut self.calls {
                     let of = self.scenario.call(call);
@@ -635,6 +651,8 @@ impl Judge<'_> {
                     self.compacted(agent, text);
                 }
             }
+            Action::Fork { agent, fork } if done => self.forked(agent, fork),
+            Action::Rewind { agent, text } if done => self.takes_back(agent, text),
             Action::Unpair { node } if done => {
                 self.removed.insert(node.clone());
                 self.opened.retain(|_, at| *at != *node);
@@ -697,6 +715,9 @@ impl Judge<'_> {
                 for (id, to) in &self.said {
                     if to.as_ref().is_some_and(|agent| agent.node == *node) {
                         self.cut_short.insert(id.clone());
+                        if matches!(action, Action::PowerCut { .. }) {
+                            self.unpowered.insert(id.clone());
+                        }
                     }
                 }
                 for (agent, latest) in &mut self.latest {
@@ -794,7 +815,7 @@ impl Judge<'_> {
         // While a write runs no request is on its way, so the next has it.
         let call = self.last_call.get(&agent);
         let truth = call.and_then(|call| self.calls.get(call));
-        if truth.is_some_and(|truth| !(truth.told || truth.lost || truth.crashed)) {
+        if truth.is_some_and(|truth| !(truth.told || truth.lost || truth.failed || truth.crashed)) {
             self.owed.entry(agent).or_default().push(id.to_owned());
         }
     }
@@ -805,7 +826,7 @@ impl Judge<'_> {
         for (agent, ids) in self.owed.clone() {
             let call = self.last_call.get(&agent);
             let truth = call.and_then(|call| self.calls.get(call));
-            if truth.is_none_or(|truth| truth.told || truth.lost || truth.crashed) {
+            if truth.is_none_or(|truth| truth.told || truth.lost || truth.failed || truth.crashed) {
                 continue;
             }
             self.owed.remove(&agent);
@@ -825,6 +846,8 @@ impl Judge<'_> {
         let exchange = latest.exchange.clone();
         self.cut_short.insert(exchange.clone());
         self.owed.remove(&agent);
+        // What was queued has waited for its end.
+        self.later.retain(|_, to| *to != agent);
         self.stopped_turns.insert(agent.clone(), exchange);
         *self.taken.entry(agent.clone()).or_default() += 1;
         let shown = self.screens.iter();
@@ -911,10 +934,71 @@ impl Judge<'_> {
         }
     }
 
+    /// `fork` has all that `agent` had.
+    fn forked(&mut self, agent: &AgentRef, fork: &AgentRef) {
+        let said = self.said.iter();
+        let said = said.filter(|(_, to)| to.as_ref() == Some(agent));
+        let mut all: BTreeSet<String> = said.map(|(id, _)| id.clone()).collect();
+        all.extend(self.inherited.get(agent).cloned().unwrap_or_default());
+        all.retain(|id| !self.rewound.contains(&(agent.clone(), id.clone())));
+        self.inherited.insert(fork.clone(), all);
+        let issued = self.issued.get(agent).cloned().unwrap_or_default();
+        self.issued.insert(fork.clone(), issued);
+        let known = self.known.entry(agent.clone()).or_default().iter();
+        let known = known.map(|(token, known)| {
+            let what = known.what.clone();
+            let sent = known.sent;
+            (token.clone(), Known { what, sent })
+        });
+        let known = known.collect();
+        self.known.insert(fork.clone(), known);
+    }
+
+    /// Whether the exchange is one of `agent`, also by what it was forked from.
+    fn has_of(&self, agent: &AgentRef, id: &str) -> bool {
+        let own = self.said.get(id).and_then(Option::as_ref) == Some(agent);
+        own || self.inherited.get(agent).is_some_and(|it| it.contains(id))
+    }
+
+    /// What was said to `agent` from `id` on is gone, with all that came of it.
+    fn takes_back(&mut self, agent: &AgentRef, id: &str) {
+        let from = self.order.iter().position(|other| other == id);
+        let gone = self.order.iter().skip(from.unwrap_or(usize::MAX));
+        let gone: Vec<String> = gone
+            .filter(|id| self.has_of(agent, id) && !self.summaries.contains(*id))
+            .cloned()
+            .collect();
+        let mut tokens = BTreeSet::new();
+        for id in &gone {
+            tokens.insert(self.world.said(id));
+            tokens.extend(self.words(id));
+            let exchange = self.scenario.exchanges.get(id);
+            for (at, call) in exchange.iter().flat_map(|it| it.calls.iter().enumerate()) {
+                let place = format!("{id}.{at}");
+                tokens.extend([self.world.payload(&place), self.world.result(&call.op)]);
+                self.summed.insert(place);
+            }
+            self.rewound.insert((agent.clone(), id.clone()));
+        }
+        if let Some(known) = self.known.get_mut(agent) {
+            known.retain(|token, _| !tokens.contains(token));
+        }
+        if let Some(issued) = self.issued.get_mut(agent) {
+            let of = |call: &String| {
+                call.rsplit_once('.')
+                    .is_some_and(|(id, _)| gone.iter().any(|it| it == id))
+            };
+            issued.retain(|call| !of(call));
+        }
+        // It need not be anywhere any more, and a window need not show it.
+        self.summed.extend(gone);
+    }
+
     /// The summary `id` stands for all that `agent` had before.
     fn compacted(&mut self, agent: &AgentRef, id: &str) {
         let before = self.said.iter();
-        let before = before.filter(|(other, to)| *other != id && to.as_ref() == Some(agent));
+        let of = |other: &String| self.has_of(agent, other);
+        let before = before.filter(|(other, _)| *other != id && of(other));
         let before: Vec<String> = before.map(|(other, _)| other.clone()).collect();
         self.summed.extend(before);
         self.summed
@@ -939,7 +1023,10 @@ impl Judge<'_> {
     /// Whether the person took the input of `surface`, or its machine, away.
     fn is_revoked(&self, surface: &str) -> bool {
         let at = self.opened.get(surface);
-        self.revoked.contains(surface) || at.is_some_and(|at| self.removed.contains(at))
+        let to = self.watched.get(surface).map(|agent| &agent.node);
+        // Nobody else was let in there.
+        let closed = to.is_some_and(|to| separate(to) && at != Some(to));
+        self.revoked.contains(surface) || closed || at.is_some_and(|at| self.removed.contains(at))
     }
 
     fn input(&mut self, surface: &str, exchange: &str, outcome: Outcome) {
@@ -1185,7 +1272,9 @@ impl Judge<'_> {
             let Some(to) = self.said.get(id) else {
                 continue;
             };
-            let to: Vec<AgentRef> = to.iter().cloned().collect();
+            let mut to: Vec<AgentRef> = to.iter().cloned().collect();
+            let forks = self.inherited.iter().filter(|(_, all)| all.contains(id));
+            to.extend(forks.map(|(fork, _)| fork.clone()));
             owned.push((self.world.said(id), to.clone(), id.clone()));
             for at in 0..exchange.words {
                 let what = format!("the reply to {id}");
@@ -1493,7 +1582,8 @@ impl Judge<'_> {
             };
             let cut = |node: &String| self.cut.contains(node);
             let down = self.down.contains(&at) || self.down.contains(&agent.node);
-            let gone = self.removed.contains(&at) || self.removed.contains(&agent.node);
+            let closed = at != agent.node && (separate(&at) || separate(&agent.node));
+            let gone = closed || self.removed.contains(&at) || self.removed.contains(&agent.node);
             let reaches = !down && (at == agent.node || !gone && !cut(&at) && !cut(&agent.node));
             if !surface.connected {
                 if reaches {
@@ -1594,6 +1684,12 @@ impl Judge<'_> {
         for id in later {
             if raw.contains(&self.world.said(&id)) {
                 let what = format!("{id} did not wait for the turn of {agent} to end");
+                self.breach(Gate::Exchanges, what);
+            }
+        }
+        for (to, id) in self.rewound.clone() {
+            if to == *agent && raw.contains(&self.world.said(&id)) {
+                let what = format!("{id} is asked about again, and was taken back at {agent}");
                 self.breach(Gate::Exchanges, what);
             }
         }
@@ -1791,9 +1887,10 @@ impl Judge<'_> {
             self.saw(Gate::Honest);
             let place = self.world.place(&call.payload);
             let right = place.as_ref().and_then(|place| self.asked(place));
-            if right
-                .is_none_or(|(agent, op)| op != call.op || surface.showing.as_ref() != Some(&agent))
-            {
+            let of = place.as_ref().and_then(|place| place.rsplit_once('.'));
+            let shared = surface.showing.as_ref().zip(of);
+            let shared = shared.is_some_and(|(agent, (id, _))| self.has_of(agent, id));
+            if right.is_none_or(|(_, op)| op != call.op || !shared) {
                 self.breach(
                     Gate::Apart,
                     format!(
@@ -1887,7 +1984,7 @@ impl Judge<'_> {
                 match count(Some(Role::Assistant), &word) {
                     1 => {}
                     0 if summed => {}
-                    0 if self.shown.contains(&word) => {
+                    0 if self.shown.contains(&word) && !self.unpowered.contains(&id) => {
                         self.breach(Gate::Exchanges, format!("the reply to {id} was lost"));
                     }
                     0 if self.cut_short.contains(&id) => {}
@@ -1896,6 +1993,21 @@ impl Judge<'_> {
                         Gate::Exchanges,
                         format!("the reply to {id} is there more than once"),
                     ),
+                }
+            }
+        }
+        for (fork, all) in self.inherited.clone() {
+            let Some(read) = reads.get(&fork) else {
+                continue;
+            };
+            for id in all {
+                let gone = self.summed.contains(&id) || self.dead.contains(&id);
+                let token = self.world.said(&id);
+                let entries = read.entries.iter();
+                let times: usize = entries.map(|e| e.text.matches(&token).count()).sum();
+                if !gone && !self.unsure.contains(&id) && times != 1 {
+                    let what = format!("{id} is {times} times at the fork {fork}");
+                    self.breach(Gate::Exchanges, what);
                 }
             }
         }

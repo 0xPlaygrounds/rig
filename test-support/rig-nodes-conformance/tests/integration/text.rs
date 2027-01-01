@@ -50,6 +50,7 @@ impl Drawn {
         };
         match self.world.node(&agent.node).help(raw, &[typed])? {
             ModelReply::Say { words } => Some(words.join(" ")),
+            ModelReply::Calls(_) | ModelReply::Fails => None,
             ModelReply::Call { op, tool, .. } => (tool == "task").then_some(op),
         }
     }

@@ -74,6 +74,10 @@ pub enum Action {
     Report { agent: AgentRef, text: String },
     /// The conversation of `agent` is compacted into the summary `text`.
     Compact { agent: AgentRef, text: String },
+    /// A new agent `fork` goes on from all that `agent` has, which rests.
+    Fork { agent: AgentRef, fork: AgentRef },
+    /// The person takes back what they said to `agent` from `text` on. It rests.
+    Rewind { agent: AgentRef, text: String },
     /// The person takes the machine `node` out of those they use. Its windows
     /// are gone, and what it asked for and was not begun never happens.
     Unpair { node: String },
@@ -122,6 +126,8 @@ pub enum Fault {
     LoseAfter,
     /// It is not applied, and its answer is lost.
     LoseBefore,
+    /// It is not applied, and its answer says so.
+    Fails,
 }
 
 /// What a scenario waits for. A call is named by its place.
@@ -140,6 +146,12 @@ pub enum Until {
     Heard { exchange: String },
     /// `surface` shows a live connection.
     Connected { surface: String },
+}
+
+/// Whether `node` is another session on a machine, such as `server/2`. It has no
+/// links, and only windows at the machine itself reach it.
+pub fn separate(node: &str) -> bool {
+    node.contains('/')
 }
 
 /// One step of a scenario.
@@ -190,7 +202,7 @@ pub struct Grant {
 }
 
 /// One thing the person says, and what the model does about it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Exchange {
     /// What the model calls first, one after the other. The place of the
     /// call at `n`, from zero, is `<exchange>.<n>`.
@@ -200,6 +212,12 @@ pub struct Exchange {
     /// How many bytes more the person says, which mean nothing.
     #[serde(default, skip_serializing_if = "is_none")]
     pub pad: usize,
+    /// Whether the model makes all its calls in one reply.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub together: bool,
+    /// Whether no model answers it, however often it is asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fails: bool,
 }
 
 fn is_none(pad: &usize) -> bool {
@@ -237,7 +255,7 @@ impl Scenario {
     /// Every agent it starts.
     pub fn agents(&self) -> impl Iterator<Item = &AgentRef> {
         self.steps.iter().filter_map(|step| match step {
-            Step::Do(Action::AddAgent { agent }) => Some(agent),
+            Step::Do(Action::AddAgent { agent } | Action::Fork { fork: agent, .. }) => Some(agent),
             _ => None,
         })
     }

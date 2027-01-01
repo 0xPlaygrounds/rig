@@ -2,11 +2,13 @@
 //! in a thread of its own, with the plugin in it and its log on disk.
 
 use anyhow::{Context, Result, ensure};
-use rig_harness::prelude::{App, Wake};
+use rig_harness::prelude::{App, Author, Wake};
+use rig_harness::prelude::{Conversation, Entry};
+use rig_harness::rig_ecs::prelude::{Agent, AgentId, Entity, ForkAgent, SystemPrompt, With};
 use rig_memory::DirStore;
 use rig_node::{Client, Node as Session, NodePlugin};
 use rig_nodes::{Grant, Grants, Link, Node, Reader, Reply, Request, Target};
-use rig_nodes_conformance::{AgentRef, World};
+use rig_nodes_conformance::{AgentRef, World, separate};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::poll_fn;
 use std::pin::pin;
@@ -18,14 +20,24 @@ use std::thread;
 use std::time::Duration;
 use tokio::{runtime::Runtime, task::JoinHandle};
 
-use super::ports::{self, Issued, Writes};
+use super::ports::{self, Issued, Names, Writes};
 
 /// What of a session outlives its process.
 struct Home {
     agents: Vec<AgentRef>,
     session: String,
     issued: Issued,
+    /// The product's ids of agents that are not called by the story's name.
+    ids: BTreeMap<String, String>,
+    names: Names,
     dir: tempfile::TempDir,
+}
+
+impl Home {
+    fn id(&self, agent: &AgentRef) -> String {
+        let id = self.ids.get(&agent.name);
+        id.cloned().unwrap_or_else(|| agent.name.clone())
+    }
 }
 
 struct Host {
@@ -78,8 +90,16 @@ impl Network {
 
     pub(super) fn start(&mut self, name: &str, plugins: &[String]) -> Result<()> {
         ensure!(!self.hosts.contains_key(name), "it is there already");
+        // Another session of a machine is the same machine to all others.
+        let machine = name
+            .split_once('/')
+            .and_then(|(node, _)| self.hosts.get(node));
+        let endpoint = match machine {
+            Some(host) => host.endpoint.clone(),
+            None => self.runtime.block_on(Node::loopback())?,
+        };
         let host = Host {
-            endpoint: self.runtime.block_on(Node::loopback())?,
+            endpoint,
             plugins: plugins.to_vec(),
             home: None,
             owner: None,
@@ -95,11 +115,13 @@ impl Network {
             agents: Vec::new(),
             session: uuid::Uuid::new_v4().to_string(),
             issued: Issued::default(),
+            ids: BTreeMap::new(),
+            names: Names::default(),
             dir: tempfile::tempdir()?,
         };
         let home = host.home.get_or_insert(new);
         home.agents.push(agent.clone());
-        let mind = ports::mind(outside, agent, &home.issued)?;
+        let mind = ports::mind(outside, (agent, &agent.name), &home.issued)?;
         if host.owner.is_some() {
             // The others go on meanwhile.
             self.order(&agent.node, move |app| ports::enter(app.world_mut(), mind))?;
@@ -109,6 +131,95 @@ impl Network {
         self.grant();
         self.reconnect();
         Ok(())
+    }
+
+    /// Has `fork` go on from all that `agent` has, in the same session.
+    pub(super) fn fork(
+        &mut self,
+        outside: &World,
+        agent: &AgentRef,
+        fork: &AgentRef,
+    ) -> Result<()> {
+        let source = self.id(agent).context("no such agent")?;
+        let (send, before) = channel();
+        self.order(&agent.node, move |app| {
+            let world = app.world_mut();
+            let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+            let all: Vec<(Entity, String)> = agents
+                .iter(world)
+                .map(|(entity, id)| (entity, id.0.clone()))
+                .collect();
+            if let Some((entity, _)) = all.iter().find(|(_, id)| *id == source) {
+                world.spawn(ForkAgent::new(*entity, None));
+            }
+            let _ = send.send(all.into_iter().map(|(_, id)| id).collect::<BTreeSet<_>>());
+        })?;
+        let before: BTreeSet<String> = before.recv()?;
+        let began = std::time::Instant::now();
+        let id = loop {
+            let (send, now) = channel();
+            self.order(&agent.node, move |app| {
+                let world = app.world_mut();
+                let mut agents = world.query_filtered::<&AgentId, With<Agent>>();
+                let all: Vec<String> = agents.iter(world).map(|id| id.0.clone()).collect();
+                let _ = send.send(all);
+            })?;
+            let now: Vec<String> = now.recv()?;
+            if let Some(new) = now.into_iter().find(|id| !before.contains(id)) {
+                break new;
+            }
+            ensure!(began.elapsed() < Duration::from_secs(10), "no fork came");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let host = self.hosts.get_mut(&agent.node).context("unknown host")?;
+        let home = host.home.as_mut().context("no session")?;
+        home.agents.push(fork.clone());
+        home.ids.insert(fork.name.clone(), id.clone());
+        home.names.note(&id, &fork.name);
+        home.issued.copy(&agent.name, &fork.name);
+        let (_, prompt, connection) = ports::mind(outside, (fork, &id), &home.issued)?;
+        self.order(&agent.node, move |app| {
+            let world = app.world_mut();
+            let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+            let new = agents.iter(world).find(|(_, agent)| agent.0 == id);
+            if let Some((entity, _)) = new {
+                let mut entity = world.entity_mut(entity);
+                entity.insert((connection, SystemPrompt(prompt.0)));
+            }
+        })?;
+        self.grant();
+        Ok(())
+    }
+
+    /// Takes back what `agent` was told from `text` on.
+    pub(super) fn rewind(&self, agent: &AgentRef, text: &str) -> Result<()> {
+        let id = self.id(agent).context("no such agent")?;
+        let (send, did) = channel();
+        let text = serde_json::to_string(text)?;
+        self.order(&agent.node, move |app| {
+            let world = app.world_mut();
+            let mut agents = world.query_filtered::<(&AgentId, &mut Conversation), With<Agent>>();
+            let found = agents.iter_mut(world).find(|(agent, _)| agent.0 == id);
+            let did = found.is_some_and(|(_, mut conversation)| {
+                let mut messages = conversation.messages().iter();
+                let at = messages.position(|message| {
+                    let message = serde_json::to_string(message).unwrap_or_default();
+                    message.contains(text.trim_matches('"'))
+                });
+                let Some(at) = at else { return false };
+                conversation.splice(at.., std::iter::empty::<Entry>(), Author::user());
+                true
+            });
+            let _ = send.send(did);
+        })?;
+        ensure!(did.recv()?, "it is not there");
+        Ok(())
+    }
+
+    /// The product's id of `agent`.
+    pub(super) fn id(&self, agent: &AgentRef) -> Option<String> {
+        let home = self.hosts.get(&agent.node)?.home.as_ref()?;
+        home.agents.contains(agent).then(|| home.id(agent))
     }
 
     /// Has the session of `node` do `order`, and waits until it did.
@@ -178,7 +289,9 @@ impl Network {
             let (Some(home), Some(owner)) = (&host.home, &host.owner) else {
                 continue;
             };
-            for (other, client) in self.hosts.iter().filter(|(other, _)| *other != name) {
+            let others = self.hosts.iter();
+            let others = others.filter(|(other, _)| *other != name && !separate(other));
+            for (other, client) in others {
                 for agent in &home.agents {
                     let (peer, target) = (client.endpoint.id(), at(host, home, agent));
                     if self.unpaired.contains(other) {
@@ -202,10 +315,13 @@ impl Network {
         let peer = self.hosts.get(node).context("unknown host")?.endpoint.id();
         self.unpaired.insert(node.to_owned());
         self.grant();
-        for host in self.hosts.values() {
-            if let Some(owner) = &host.owner {
-                owner.client.remove(peer.clone());
-            }
+        let owners = self.hosts.values().filter_map(|host| host.owner.as_ref());
+        let gone: Vec<_> = owners
+            .map(|owner| owner.client.remove(peer.clone()))
+            .collect();
+        for gone in gone {
+            let wait = async { tokio::time::timeout(Duration::from_secs(20), gone).await };
+            self.runtime.block_on(wait)??;
         }
         self.unlink(node);
         Ok(())
@@ -229,13 +345,45 @@ impl Network {
 
     /// Ends the session of `node` as it stands: nothing tells the app that it
     /// ends. With `power`, what was not synced is gone from its disk.
-    pub(super) fn crash(&mut self, node: &str, power: bool) -> Result<()> {
+    /// What was not is kept in part, by what `power` says: to where it was synced,
+    /// to some end of a record or in one, or all but the last records of one file.
+    pub(super) fn crash(&mut self, node: &str, power: Option<u64>) -> Result<()> {
         let host = self.hosts.get_mut(node).context("unknown host")?;
         let owner = host.owner.take().context("no session")?;
         let store = owner.store.clone();
         owner.end(&self.runtime);
         self.unlink(node);
-        for (path, kept) in store.unsynced().into_iter().filter(|_| power) {
+        let (mut dice, unsynced) = (power.unwrap_or(0), store.unsynced());
+        let way = dice % 3;
+        let last = usize::try_from(dice / 3 % 7).unwrap_or(0) % unsynced.len().max(1);
+        for (at, (path, synced)) in unsynced.into_iter().enumerate() {
+            if power.is_none() {
+                break;
+            }
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            let from = usize::try_from(synced)?;
+            let ends = bytes.iter().enumerate().skip(from);
+            let mut ends: Vec<usize> = ends
+                .filter(|(_, byte)| **byte == b'\n')
+                .map(|(at, _)| at + 1)
+                .collect();
+            ends.insert(0, from);
+            dice = dice
+                .wrapping_mul(0x5851_f42d_4c95_7f2d)
+                .wrapping_add(0x1405_7b7e_f767_814f);
+            let roll = usize::try_from((dice >> 33) % 1_000)?;
+            let end = match way {
+                0 => 0,
+                1 => roll % ends.len(),
+                _ if at == last => ends.len().saturating_sub(2 + roll % 3),
+                _ => ends.len() - 1,
+            };
+            let mut kept = ends.get(end).copied().unwrap_or(from);
+            if way == 1 && roll % 10 == 0 {
+                // A record that was written in part.
+                kept = (kept + 1 + roll / 10).min(bytes.len().max(from));
+            }
+            let kept = u64::try_from(kept)?;
             let file = std::fs::File::options().write(true).open(&path);
             println!("power cut: {} keeps {kept} bytes", path.display());
             match file {
@@ -256,8 +404,14 @@ impl Network {
         let store = DirStore::open(home.dir.path())?;
         let writes = Writes::default();
         let (world, name, plugins) = (outside.clone(), node.to_owned(), host.plugins.clone());
-        let (agents, id) = (home.agents.clone(), home.session.clone());
-        let kept = (store.clone(), writes.clone(), home.issued.clone());
+        let agents = home.agents.iter().map(|it| (it.clone(), home.id(it)));
+        let (agents, id): (Vec<_>, _) = (agents.collect(), home.session.clone());
+        let kept = (
+            store.clone(),
+            writes.clone(),
+            home.issued.clone(),
+            home.names.clone(),
+        );
         let busy = writes.clone();
         let known = self
             .hosts
@@ -297,7 +451,12 @@ impl Network {
         let (served, session) = (grants.clone(), client.clone());
         let queued = Arc::new(AtomicUsize::new(0));
         let count = queued.clone();
+        // One session of a machine has its links.
+        let links = !separate(node);
         let serve = self.runtime.spawn(async move {
+            if !links {
+                return;
+            }
             endpoint
                 .serve(served, move |pending| {
                     let (session, count) = (session.clone(), count.clone());
@@ -347,7 +506,9 @@ impl Network {
 
     /// The links that could be and are not.
     fn unlinked(&self) -> Vec<(String, String)> {
-        let reached = |name: &&String| !self.cut.contains(*name) && !self.unpaired.contains(*name);
+        let reached = |name: &&String| {
+            !self.cut.contains(*name) && !self.unpaired.contains(*name) && !separate(name)
+        };
         let to = self.hosts.iter().filter(|(_, host)| host.owner.is_some());
         let to: Vec<_> = to.map(|(name, _)| name).filter(reached).collect();
         let from = self.hosts.keys().filter(reached);
@@ -406,8 +567,10 @@ impl Network {
     /// session itself at the machine that runs it. `None` if nothing comes
     /// back.
     pub(super) fn send(&self, from: &str, request: Request) -> Option<Reply> {
+        let is = |host: &Host| host.endpoint.id() == request.target.node;
+        let own = self.hosts.get_key_value(from).filter(|(_, host)| is(host));
         let mut hosts = self.hosts.iter();
-        let (to, host) = hosts.find(|(_, host)| host.endpoint.id() == request.target.node)?;
+        let (to, host) = own.or_else(|| hosts.find(|(_, host)| is(host)))?;
         if to == from {
             let client = &host.owner.as_ref()?.client;
             let asked = client.request(host.endpoint.id(), request);
@@ -422,7 +585,7 @@ fn at(host: &Host, home: &Home, agent: &AgentRef) -> Target {
     Target {
         node: host.endpoint.id(),
         session: home.session.clone(),
-        agent: agent.name.clone(),
+        agent: home.id(agent),
     }
 }
 

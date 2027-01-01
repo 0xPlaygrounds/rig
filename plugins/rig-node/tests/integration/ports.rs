@@ -10,6 +10,7 @@ use rig_harness::rig_core::message::ToolName;
 use rig_harness::rig_core::operation::Completion;
 use rig_harness::rig_core::providers::openai::{OpenAIConfig, wire::DEEPSEEK};
 use rig_harness::rig_core::serve::{ErasedHandler, adapters::ModelAdapter};
+use rig_harness::rig_core::tool::{Scope, Touches};
 use rig_harness::rig_core::tool::{ToolErrorKind, ToolOutput};
 use rig_harness::rig_core::wasm_compat::WasmCompatSend;
 use rig_harness::rig_ecs::StartupSystems;
@@ -40,6 +41,38 @@ struct WriteArgs {
 struct Port {
     node: NodePort,
     writes: Writes,
+    names: Names,
+}
+
+/// The story's names of agents whose ids the product gave, by these.
+#[derive(Clone, Default)]
+pub(super) struct Names(Arc<Mutex<BTreeMap<String, String>>>);
+
+impl Names {
+    pub(super) fn note(&self, id: &str, name: &str) {
+        let mut names = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        names.insert(id.to_owned(), name.to_owned());
+    }
+
+    fn of(&self, id: &str) -> String {
+        let names = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        names.get(id).cloned().unwrap_or_else(|| id.to_owned())
+    }
+}
+
+/// What the tool says when it did nothing.
+const FULL: &str = "The disk is full.";
+
+/// Has the calls of a reply that write different things run side by side.
+fn side_by_side(calls: Query<(Entity, &ToolRequest), Added<Admitted>>, mut commands: Commands) {
+    for (call, request) in &calls {
+        let op = request.call.function.arguments.get("op");
+        let op = op.and_then(Value::as_str).unwrap_or_default();
+        let place = std::path::PathBuf::from(format!("/outside/{op}"));
+        let writes = Touches::Writes(Scope::Paths(vec![place]));
+        let footprint = (Footprint(writes), DeclaredFootprint);
+        commands.entity(call).insert(footprint);
+    }
 }
 
 /// How many writes of each agent wait for the outside.
@@ -101,7 +134,19 @@ impl Issued {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// `fork` has all that `agent` has.
+    pub(super) fn copy(&self, agent: &str, fork: &str) {
+        let mut issued = self.of();
+        let calls = issued.get(agent).cloned().unwrap_or_default();
+        issued.insert(fork.to_owned(), calls);
+    }
+
     fn note(&self, agent: &str, reply: &ModelReply) {
+        if let ModelReply::Calls(calls) = reply {
+            for call in calls {
+                self.note(agent, call);
+            }
+        }
         if let ModelReply::Call { id, payload, .. } = reply {
             let call = (payload.clone(), id.clone());
             self.of().entry(agent.to_owned()).or_default().push(call);
@@ -167,6 +212,8 @@ fn told(text: &str) -> Option<CallStatus> {
         Some(CallStatus::Running)
     } else if text.starts_with("Not run") || text.contains("denied") {
         Some(CallStatus::Refused)
+    } else if text.contains(FULL) {
+        Some(CallStatus::Failed)
     } else {
         None
     }
@@ -284,8 +331,33 @@ fn read(agent: &str, issued: &Issued, raw: String) -> Option<ModelRequest> {
     })
 }
 
+/// A call as it goes over the wire, the `index`th of its reply.
+fn called(index: usize, call: ModelReply) -> Option<Value> {
+    let ModelReply::Call {
+        id,
+        op,
+        tool,
+        payload,
+    } = call
+    else {
+        return None;
+    };
+    let arguments = json!({"op": op, "payload": payload}).to_string();
+    Some(json!({"index": index, "id": id, "type": "function",
+        "function": {"name": tool, "arguments": arguments}}))
+}
+
 fn stream(reply: ModelReply) -> String {
     let (delta, finish) = match reply {
+        ModelReply::Fails => (json!({}), "stop"),
+        ModelReply::Calls(calls) => {
+            let calls = calls.into_iter().enumerate();
+            let calls: Vec<Value> = calls.filter_map(|(at, call)| called(at, call)).collect();
+            (
+                json!({"role": "assistant", "tool_calls": calls}),
+                "tool_calls",
+            )
+        }
         ModelReply::Say { words } => (
             json!({"role": "assistant", "content": format!("{}.", words.join(" "))}),
             "stop",
@@ -325,7 +397,15 @@ impl HttpClientExt for Provider {
             Some(asked) => {
                 let reply = self.port.model(asked);
                 self.issued.note(&self.agent, &reply);
-                (StatusCode::OK, stream(reply))
+                match reply {
+                    // No second try can mend it.
+                    ModelReply::Fails => {
+                        let error = json!({"error": {"message": "the model is gone",
+                            "type": "invalid_request_error"}});
+                        (StatusCode::BAD_REQUEST, error.to_string())
+                    }
+                    reply => (StatusCode::OK, stream(reply)),
+                }
             }
             None => (StatusCode::BAD_REQUEST, "unreadable request".to_owned()),
         };
@@ -340,13 +420,14 @@ impl HttpClientExt for Provider {
 
 fn write(called: On<ToolCalled<WriteArgs>>, port: Res<Port>, mut commands: Commands) {
     let WriteArgs { op, payload } = &called.args;
-    let ticket = port.node.write(&called.agent_id.0, op, payload);
+    let agent = port.names.of(&called.agent_id.0);
+    let ticket = port.node.write(&agent, op, payload);
     commands
         .entity(called.call)
-        .insert(Writing(ticket, called.agent_id.0.clone()));
+        .insert(Writing(ticket, agent.clone()));
     port.writes.1.1.fetch_add(1, Ordering::SeqCst);
     let mut writes = port.writes.of();
-    *writes.entry(called.agent_id.0.clone()).or_default() += 1;
+    *writes.entry(agent).or_default() += 1;
 }
 
 fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: Res<Port>) {
@@ -357,6 +438,7 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
         let result = match port.node.poll(writing.0) {
             Ok(Written::Pending) => continue,
             Ok(Written::Done { result }) => ToolResult::success(ToolOutput::text(result)),
+            Ok(Written::Failed) => ToolResult::failed(ToolExecutionError::other(FULL)),
             Ok(Written::Lost) | Err(_) => lost(),
         };
         decision.decide(Decider::plugin("nodes"), result);
@@ -369,7 +451,7 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
 /// What an agent is started with: its name, instructions and model.
 pub(super) fn mind(
     outside: &Outside,
-    agent: &AgentRef,
+    (agent, id): (&AgentRef, &str),
     issued: &Issued,
 ) -> anyhow::Result<(AgentId, SystemPrompt, Connection)> {
     let provider = Provider {
@@ -391,7 +473,7 @@ pub(super) fn mind(
         handler: Handler(ErasedHandler::new(handler)),
     };
     let prompt = SystemPrompt(outside.context(agent));
-    Ok((AgentId(agent.name.clone()), prompt, connection))
+    Ok((AgentId(id.to_owned()), prompt, connection))
 }
 
 /// Starts an agent, or gives a restored one its model again, which is not
@@ -412,16 +494,18 @@ pub(super) fn enter(
 pub(super) fn app(
     (outside, node): (&Outside, &str),
     plugins: &[String],
-    agents: &[AgentRef],
-    (store, writes, issued): (DirStore, Writes, Issued),
+    agents: &[(AgentRef, String)],
+    (store, writes, issued, names): (DirStore, Writes, Issued, Names),
     plugin: NodePlugin,
 ) -> anyhow::Result<(App, Receiver<()>)> {
     ensure!(
-        agents.iter().all(|agent| agent.node == node),
+        agents.iter().all(|(agent, _)| agent.node == node),
         "an agent belongs to another node"
     );
     let port = outside.node(node);
-    let minds = agents.iter().map(|agent| mind(outside, agent, &issued));
+    let minds = agents
+        .iter()
+        .map(|(agent, id)| mind(outside, (agent, id), &issued));
     let minds = minds.collect::<anyhow::Result<Vec<_>>>()?;
     // After the session log opened, before the kernel supplies a default agent.
     let root = move |world: &mut World| {
@@ -436,7 +520,12 @@ pub(super) fn app(
     }))
     .insert_resource(SessionStore::new(store))
     .insert_resource(Secrets::from_iter([("node", outside.secret(node))]))
-    .insert_resource(Port { node: port, writes })
+    .insert_resource(Port {
+        node: port,
+        writes,
+        names,
+    })
+    .add_systems(AgentPass, side_by_side.in_set(PrepareSystems::Edit))
     .add_plugins((AgentPlugin, SessionLogPlugin, ActivityPlugin, plugin))
     .add_systems(Startup, root.before(StartupSystems::FirstAgent))
     .add_systems(Update, written);

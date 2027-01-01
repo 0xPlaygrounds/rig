@@ -129,7 +129,7 @@ fn exchange(ops: &[&str], words: usize) -> Exchange {
     Exchange {
         calls: ops.iter().map(call).collect(),
         words,
-        pad: 0,
+        ..Exchange::default()
     }
 }
 
@@ -1423,7 +1423,7 @@ fn unquestioned(mut story: Scenario) -> Scenario {
 }
 
 /// The next number of a seed.
-fn next(seed: &mut u64) -> u64 {
+pub(crate) fn next(seed: &mut u64) -> u64 {
     *seed = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
     let mut z = *seed;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);

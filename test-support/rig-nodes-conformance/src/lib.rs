@@ -19,6 +19,7 @@
 //! ```
 
 pub mod files;
+pub mod histories;
 pub mod http;
 mod judge;
 mod play;
@@ -34,7 +35,7 @@ pub use judge::{Finding, Gate, Judgement, Status, judge};
 pub use play::{Adapter, Outcome, Pace, Usage, play};
 pub use scenario::{
     Action, AgentRef, Call, CallStatus, CallView, Entry, Exchange, Fault, Grant, MICROPHONE,
-    Question, Role, Scenario, Step, Surface, Until,
+    Question, Role, Scenario, Step, Surface, Until, separate,
 };
 pub use score::{Score, Spread, score};
 pub use world::{

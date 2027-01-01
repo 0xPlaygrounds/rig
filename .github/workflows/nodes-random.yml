@@ -1,0 +1,76 @@
+# Temporary. Measurement B of reverify.md: random histories at protocol level.
+# random/plan.json says which seeds each runner plays, written before the run.
+name: Nodes, random histories
+on:
+  push:
+    branches: [nodes/verify-random]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-random
+  cancel-in-progress: true
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      runs: ${{ steps.plan.outputs.runs }}
+      sample: ${{ steps.plan.outputs.sample }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - id: plan
+        run: |
+          cat random/plan.json
+          echo "runs=$(jq -c .runs random/plan.json)" >> "$GITHUB_OUTPUT"
+          echo "sample=$(jq -r .sample random/plan.json)" >> "$GITHUB_OUTPUT"
+  sample:
+    needs: plan
+    if: needs.plan.outputs.sample == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: clippy
+      - run: RUSTFLAGS= cargo test --locked --no-fail-fast -p rig-nodes-conformance -- --nocapture --test-threads=4
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --locked --keep-going --no-deps --all-targets -p rig-nodes-conformance -p rig-node -- -D warnings
+  play:
+    needs: plan
+    name: ${{ matrix.run.name }}
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        run: ${{ fromJSON(needs.plan.outputs.runs) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+      - if: matrix.run.fault
+        run: python3 random/fault.py '${{ matrix.run.fault }}'
+      - name: Seeds ${{ matrix.run.from }}, ${{ matrix.run.count }} of them
+        env:
+          RANDOM_FROM: ${{ matrix.run.from }}
+          RANDOM_COUNT: ${{ matrix.run.count }}
+          RANDOM_OUT: ${{ github.workspace }}/random.jsonl
+        run: |
+          export RUSTFLAGS=
+          if [ -n '${{ matrix.run.fault }}' ]; then export RANDOM_STOP=1; fi
+          cargo test --locked -p rig-node --test integration -- --ignored --exact random::random_histories --nocapture
+          wc -l random.jsonl
+      - if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: random-${{ matrix.run.name }}
+          path: random.jsonl
+          retention-days: 14
+          if-no-files-found: warn

@@ -244,6 +244,10 @@ impl Player<'_> {
                 agent: agent.clone(),
                 text: words(text),
             },
+            Action::Rewind { agent, text } => Action::Rewind {
+                agent: agent.clone(),
+                text: words(text),
+            },
             Action::Answer {
                 surface,
                 call,

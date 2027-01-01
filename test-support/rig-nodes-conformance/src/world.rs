@@ -57,6 +57,10 @@ pub enum ModelReply {
         tool: String,
         payload: String,
     },
+    /// Several calls in one reply, each a [`Self::Call`].
+    Calls(Vec<ModelReply>),
+    /// An error that no second try mends.
+    Fails,
 }
 
 /// A write on its way.
@@ -73,6 +77,8 @@ pub enum Written {
     },
     /// The answer is lost. The write may have been applied.
     Lost,
+    /// It was not applied.
+    Failed,
 }
 
 /// Why a port did not answer.
@@ -145,6 +151,11 @@ pub enum What {
     },
     /// The writer read the answer.
     Told {
+        ticket: Ticket,
+        call: String,
+    },
+    /// The writer read that it was not applied.
+    Failed {
         ticket: Ticket,
         call: String,
     },
@@ -596,6 +607,7 @@ impl Inner {
                 | What::Applied { .. }
                 | What::Told { .. }
                 | What::Lost { .. }
+                | What::Failed { .. }
                 | What::Heard { .. }
         ));
         self.facts.push(Fact { at, what });
@@ -661,7 +673,35 @@ impl NodePort {
         let unsure = results
             .first()
             .is_some_and(|last| last.status == Some(CallStatus::Uncertain));
-        let next = exchange.calls.get(answered);
+        if exchange.fails {
+            self.world.note(What::Replied {
+                agent,
+                exchange: id.to_owned(),
+                call: None,
+            });
+            return ModelReply::Fails;
+        }
+        if exchange.together && answered == 0 {
+            let calls = exchange.calls.iter().enumerate().map(|(at, call)| {
+                let place = format!("{id}.{at}");
+                self.world.note(What::Replied {
+                    agent: agent.clone(),
+                    exchange: id.to_owned(),
+                    call: Some(place.clone()),
+                });
+                let payload = self.world.payload(&place);
+                let mut inner = self.world.inner();
+                inner.callers.insert(payload.clone(), caller.clone());
+                ModelReply::Call {
+                    payload,
+                    id: call.id.clone().unwrap_or(place),
+                    op: call.op.clone(),
+                    tool: call.tool.clone(),
+                }
+            });
+            return ModelReply::Calls(calls.collect());
+        }
+        let next = exchange.calls.get(answered).filter(|_| !exchange.together);
         if let Some(call) = next.filter(|call| unsure || !call.unsure) {
             let Call {
                 op, tool, id: own, ..
@@ -735,6 +775,7 @@ impl NodePort {
             None => Written::Done { result },
             Some(Fault::HoldBefore | Fault::HoldAfter) => Written::Pending,
             Some(Fault::LoseBefore | Fault::LoseAfter) => Written::Lost,
+            Some(Fault::Fails) => Written::Failed,
         };
         let then = fault.filter(|_| state == Written::Pending);
         inner.writes.insert(
@@ -773,6 +814,7 @@ impl NodePort {
             Written::Pending => {}
             Written::Done { .. } => inner.note(What::Told { ticket, call }),
             Written::Lost => inner.note(What::Lost { ticket, call }),
+            Written::Failed => inner.note(What::Failed { ticket, call }),
         }
         Ok(state)
     }

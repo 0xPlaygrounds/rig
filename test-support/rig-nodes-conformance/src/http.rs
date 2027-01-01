@@ -335,6 +335,8 @@ fn read(
 
 fn write(tools: &[Tool], reply: ModelReply, stream: bool) -> (&'static str, String) {
     let (mut message, finish) = match reply {
+        // The endpoint does not play such stories.
+        ModelReply::Calls(_) | ModelReply::Fails => (json!({"role": "assistant"}), "stop"),
         ModelReply::Say { words } => (
             json!({"role": "assistant", "content": format!("{}.", words.join(" "))}),
             "stop",

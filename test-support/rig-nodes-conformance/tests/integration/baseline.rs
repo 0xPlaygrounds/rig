@@ -165,6 +165,7 @@ impl Serve for Mind {
                 .collect(),
         };
         let part = match self.port.model(asked) {
+            ModelReply::Calls(_) | ModelReply::Fails => AssistantContent::text("no such story"),
             ModelReply::Say { words } => AssistantContent::text(format!("{}.", words.join(" "))),
             ModelReply::Call {
                 id,
@@ -262,9 +263,11 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
         let result = match port.0.poll(writing.0) {
             Ok(Written::Pending) => continue,
             Ok(Written::Done { result }) => ToolResult::success(ToolOutput::text(result)),
-            Ok(Written::Lost) | Err(_) => ToolResult::failed(ToolExecutionError::other(
-                "The answer was lost. It may have partly run; check before running it again.",
-            )),
+            Ok(Written::Lost | Written::Failed) | Err(_) => {
+                ToolResult::failed(ToolExecutionError::other(
+                    "The answer was lost. It may have partly run; check before running it again.",
+                ))
+            }
         };
         decision.decide(Decider::plugin("nodes"), result);
     }

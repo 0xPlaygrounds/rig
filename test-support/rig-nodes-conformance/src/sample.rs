@@ -596,6 +596,8 @@ impl Sample {
                     self.aloud.extend(words);
                 }
             }
+            // Only the real adapter is asked for these.
+            ModelReply::Calls(_) | ModelReply::Fails => {}
             ModelReply::Call {
                 id,
                 op,
@@ -639,7 +641,7 @@ impl Sample {
                     ended = true;
                     mind.ends(at, CallStatus::Done, &result);
                 }
-                Ok(Written::Lost) | Err(_) => {
+                Ok(Written::Lost | Written::Failed) | Err(_) => {
                     ended = true;
                     mind.ends(at, CallStatus::Uncertain, "It may have been done.");
                 }
@@ -689,10 +691,10 @@ impl Sample {
                             }
                         }
                     }
-                    Ok(Written::Lost) | Err(_) if guesses => {
+                    Ok(Written::Lost | Written::Failed) | Err(_) if guesses => {
                         mind.settle(CallStatus::Failed, "It failed.");
                     }
-                    Ok(Written::Lost) | Err(_) => mind.uncertain(fault),
+                    Ok(Written::Lost | Written::Failed) | Err(_) => mind.uncertain(fault),
                 }
                 true
             }
@@ -1037,6 +1039,7 @@ impl Adapter for Sample {
             Action::Stop { surface } => return self.stop_turn(surface),
             Action::Retry { surface, text } => return self.retry(surface, text),
             Action::Compact { agent, text } => return self.compact(agent, text),
+            Action::Fork { .. } | Action::Rewind { .. } => return Outcome::Unsupported,
             Action::Unpair { node } => self.unpair(node),
             Action::Pair { node } => {
                 if let Some(node) = self.nodes.get_mut(node) {
