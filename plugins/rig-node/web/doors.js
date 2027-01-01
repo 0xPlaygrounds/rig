@@ -182,7 +182,7 @@ async function tells() {
   const found = new Map()
   let [now, silent, since] = [browser, 0, Number(first)]
   let [seed, slowest] = [Number(first), 0]
-  for (; Date.now() < end; seed++) {
+  for (; Date.now() < end && seed - Number(first) < 80; seed++) {
     let came
     try { came = await oneCase(seed) } catch (error) {
       // The remote agent of Firefox can fall silent, and then says nothing of any tab. What a person would see is asked with keys, and of Rig.
@@ -195,15 +195,8 @@ async function tells() {
       console.log(`${lives ? 'SILENT' : 'FOUND'} seed ${seed}: ${error.message}, after ${seed - since} cases in this Firefox. The page ${lives ? 'takes what is typed' : 'takes no key'}. ${at.slice(0, lives ? 60 : 2500)}`)
       silent++
       if (!lives) found.set('HANG', (found.get('HANG') ?? 0) + 1)
-      // The new one is there before the old one goes.
-      const old = now
-      now = await firefox(await rig('more'))
-      Object.assign(tab, now.tab)
-      old.kill()
-      await until('the agents are there', () => tab.inner(() => document.querySelectorAll('#agents button').length >= 3), 40_000)
-      // Once more in the new one, which has to get through it.
-      if (since !== seed) { since = seed; seed-- }
-      continue
+      // The next slice begins with this case, in programs of its own.
+      break
     }
     slowest = Math.max(slowest, came.slowest)
     if (!came.wrong) continue
@@ -216,6 +209,8 @@ async function tells() {
   }
   console.log(`${silent} times the remote agent was silent`)
   console.log(`${seed - Number(first)} cases from seed ${first}, the slowest step took ${slowest} ms`)
+  // One that is silent at once, with nothing before it, is gone past.
+  console.log(`NEXT ${seed === Number(first) ? seed + 1 : seed}`)
   if (found.size) throw new Error(JSON.stringify([...found]))
 }
 

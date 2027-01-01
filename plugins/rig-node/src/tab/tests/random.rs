@@ -337,11 +337,23 @@ fn whatever_a_person_does_the_rules_hold() {
 fn firefox_takes_what_comes_through_its_doors() {
     let (seed, minutes) = (number("SEED", 1), number("MINUTES", 1));
     let mode = std::env::var("MODE").unwrap_or_else(|_| "tells".to_owned());
-    let args = [seed.to_string(), minutes.to_string(), mode];
     let limit = Duration::from_secs(60 * (minutes + 10));
-    let (said, wrong) = run("doors.js", &args, limit);
-    for line in said {
-        println!("{line:.1600}");
+    let (began, mut seed, mut all) = (Instant::now(), seed, Vec::new());
+    loop {
+        let args = [seed.to_string(), minutes.to_string(), mode.clone()];
+        let (said, wrong) = run("doors.js", &args, limit);
+        for line in &said {
+            println!("{line:.1600}");
+        }
+        all.extend(wrong);
+        // What is told comes in slices, each with programs of its own.
+        let next = said.iter().find_map(|line| line.strip_prefix("NEXT ")?.parse().ok());
+        let is_over = began.elapsed() > Duration::from_secs(60 * minutes);
+        match next.filter(|_| !is_over) {
+            Some(next) => seed = next,
+            None => break,
+        }
     }
-    assert_eq!(wrong, None);
+    println!("until seed {seed}");
+    assert_eq!(all, Vec::<String>::new());
 }
