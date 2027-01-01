@@ -100,6 +100,10 @@ scenario was used. What is asked about is judged as before.
 
 ## Errors of the judge
 
+- 2027-01-01 (local date), found by a trial on real programs. Of two calls with the
+  same arguments the endpoint took the second for the first, so a right `unasked,
+  receipt lost` broke `Honest`. Each is known by its id now, or by its place among
+  them. The revision `d6dcc8991` has it. Adapters that do not use the endpoint do not.
 - 2027-01-01 (local date), found by 45 on real programs. In `joined` the row that
   Rig's terminal has above the input for a call in the background was taken for a
   second call. It is read by its clock now, and has to agree with the call. In

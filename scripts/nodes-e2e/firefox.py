@@ -8,7 +8,7 @@ import sys
 import time
 
 from selenium import webdriver
-from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
+from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException, WebDriverException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.firefox.service import Service
@@ -72,7 +72,14 @@ class Tab:
         clicked = buttons.index(choice) if choice in buttons else None
         stem = f'choices-{time.monotonic_ns()}-{phase}'
         print(stem, 'buttons:', rows, 'click index:', clicked, file=sys.stderr)
-        self.browser.save_screenshot(str(lab / (stem + '.png')))
+        # Gecko takes screenshots from the top-level browsing context.
+        self.browser.switch_to.default_content()
+        try:
+            self.browser.save_screenshot(str(lab / (stem + '.png')))
+        except WebDriverException as error:
+            print('screenshot unavailable:', error, file=sys.stderr)
+        finally:
+            self.frame()
 
     def watch(self, agent):
         def button(_):
