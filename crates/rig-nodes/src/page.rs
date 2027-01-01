@@ -30,7 +30,8 @@ const LONGEST: usize = 8 * 1024 * 1024;
 /// The most the page can keep with a conversation as its place.
 const PLACE: usize = 100;
 
-/// What a page can ask. `target` is a key that it was told.
+/// What a page can ask. `target` is a key that it was told. `Companion` has the
+/// fox and the voice talk to that agent.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
@@ -62,6 +63,9 @@ pub enum Action {
         target: String,
         id: String,
     },
+    Companion {
+        target: String,
+    },
 }
 
 /// What a page is told.
@@ -72,6 +76,8 @@ pub enum Tell {
     World {
         nodes: Vec<Machine>,
         agents: Vec<Agent>,
+        /// Whom the person talks to.
+        companion: Option<String>,
     },
     /// The conversation to show. `first` rows are above `rows`.
     Chat {
@@ -342,6 +348,8 @@ pub struct Page {
     commands: Vec<Request>,
     tells: Vec<Tell>,
     world: Option<Tell>,
+    companion: Option<Target>,
+    picked: Option<(Target, String)>,
 }
 
 impl Page {
@@ -382,6 +390,17 @@ impl Page {
     /// Takes the drafts that an earlier page had.
     pub fn remember(&mut self, drafts: BTreeMap<String, String>) {
         self.drafts = drafts;
+    }
+
+    /// Whom the person talks to now.
+    pub fn companion(&mut self, target: Option<Target>) {
+        self.companion = target;
+    }
+
+    /// Whom the person picked to talk to since this was asked, and the name to
+    /// show of it.
+    pub fn picked(&mut self) -> Option<(Target, String)> {
+        self.picked.take()
     }
 
     /// The key of an agent that is in the list.
@@ -480,6 +499,7 @@ impl Page {
         Tell::World {
             nodes: nodes.collect(),
             agents: agents.collect(),
+            companion: self.companion.as_ref().map(key),
         }
     }
 
@@ -502,7 +522,8 @@ impl Page {
         | Action::Stop { target }
         | Action::Place { target, .. }
         | Action::Older { target }
-        | Action::Whole { target, .. }) = &action;
+        | Action::Whole { target, .. }
+        | Action::Companion { target }) = &action;
         let key = target.clone();
         let Some(view) = self.view(&key) else {
             return false;
@@ -521,6 +542,13 @@ impl Page {
                 }
             }
             Action::Older { .. } => view.older = true,
+            Action::Companion { .. } => {
+                let (target, name) = (view.target.clone(), view.name.clone());
+                let mut sessions = self.sessions.iter();
+                let machine = sessions.find(|it| it.node == target.node);
+                let machine = machine.map_or("", |it| it.name.as_str());
+                self.picked = Some((target, format!("{name} on {machine}")));
+            }
             Action::Whole { id, .. } => match view.reader.at().cloned() {
                 Some(at) if !view.gone => {
                     let text = String::new();

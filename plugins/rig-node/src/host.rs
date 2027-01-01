@@ -14,6 +14,7 @@ use rig_nodes::{PAIRING_DEFAULT, PairedNode, Pending, Target};
 use tokio::runtime::Handle;
 use tokio::time::timeout;
 
+use crate::companion::{self, Choice, Reach};
 use crate::tab::Tab;
 use crate::{Client, join, systems};
 
@@ -41,6 +42,7 @@ struct Working(Arc<AtomicUsize>);
 impl Plugin for RigNodePlugin {
     fn build(&self, app: &mut App) {
         systems(app);
+        companion::add(app);
         app.add_flag(Flag::new(
             HELD_FLAG,
             "It runs in a terminal that `rig node` holds",
@@ -135,7 +137,10 @@ fn open(app: &mut App) -> Result<()> {
         serving.serve(handler).await;
     });
     let working = app.world_mut().get_resource_or_init::<Working>().0.clone();
-    let tab = Tab::open(dir, node.clone(), client.clone(), &runtime);
+    let reach = Reach::new(node.clone(), client.clone(), runtime.clone());
+    app.insert_resource(reach.clone());
+    let choice = app.world_mut().get_resource_or_init::<Choice>().clone();
+    let tab = Tab::open(dir, node.clone(), reach, &runtime, choice);
     app.insert_resource(Links(node.clone(), tab.as_ref().ok().cloned()));
     let desk = Desk {
         node,

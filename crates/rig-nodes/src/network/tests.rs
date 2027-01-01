@@ -16,6 +16,7 @@ fn row(text: &str) -> Row {
         by: None,
         call: None,
         cut: false,
+        sent: None,
     }
 }
 

@@ -1,5 +1,5 @@
-// The editable client. Rig tells it what to show and it may ask for seven
-// things: prompt, show, stop, draft, place, older, whole. It keeps nothing that would be
+// The editable client. Rig tells it what to show and it may ask for eight
+// things: prompt, show, stop, draft, place, older, whole, companion. It keeps nothing that would be
 // missed: a replacement is told everything again. ../README.md lists the
 // messages.
 import { render } from './markdown.js'
@@ -10,6 +10,8 @@ const row = (className, textContent) => Object.assign(document.createElement('di
 
 let agents = []
 let target = null
+/** Whom the fox and the voice speak with. */
+let fox = null
 
 // --- conversations. One that was drawn stays, hidden, so that going back to it
 // draws only what is new. style.css leaves out of the layout what is far away.
@@ -186,6 +188,7 @@ const show = next => { if (next) { look(); keep(); wanted = next.target; rig.sen
 /** Says which agent is shown, and offers to stop it while it works. */
 function mark() {
   for (const [i, button] of [...$('agents').children].entries()) button.setAttribute('aria-current', agents[i].target === target)
+  $('talk').hidden = target === null || target === fox
   const busy = agents.find(agent => agent.target === target)?.busy
   $('stop').hidden = !busy
   input.placeholder = busy ? 'Enter: say it now. Tab: after this turn.' : ''
@@ -194,6 +197,7 @@ function mark() {
 const hear = {
   world({ nodes, agents: now, companion }) {
     agents = now
+    fox = companion
     // The buttons stay, or a click that began on one would end on another.
     const bar = $('agents')
     while (bar.children.length > agents.length) bar.lastChild.remove()
@@ -203,8 +207,7 @@ const hear = {
       bar.append(button)
     }
     for (const [i, agent] of agents.entries()) {
-      const fox = agent.target === companion ? ' (fox)' : ''
-      const words = [`${agent.node} / ${agent.name}${fox}`, agent.status]
+      const words = [`${agent.node} / ${agent.name}${agent.target === fox ? ' (fox)' : ''}`, agent.status]
       const button = bar.children[i]
       for (const [j, text] of words.entries()) if (button.children[j].textContent !== text) button.children[j].textContent = text
       button.title = words.join(', ')
@@ -270,6 +273,7 @@ input.onkeydown = event => {
   keep()
   go()
 }
+$('talk').onclick = () => rig.send({ t: 'companion', target })
 $('stop').onclick = () => rig.send({ t: 'stop', target })
 // Alt with an arrow is the agent before or after, with a digit one of the first nine.
 addEventListener('keydown', event => {

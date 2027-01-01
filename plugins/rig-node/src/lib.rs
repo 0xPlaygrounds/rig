@@ -15,6 +15,8 @@
 //! ```
 
 #[cfg(all(unix, feature = "host"))]
+mod companion;
+#[cfg(all(unix, feature = "host"))]
 mod host;
 mod list;
 mod queue;
@@ -526,11 +528,15 @@ impl Log<'_> {
 #[derive(Resource)]
 struct Known(Vec<String>);
 
-/// The machine that sent a message, if one did ([`name`]).
-fn sender(author: Option<&Author>) -> Option<&str> {
+/// The machine that sent a message and the id it gave it, if one did ([`name`]).
+fn sent(author: Option<&Author>) -> Option<(&str, &str)> {
     let request = author?.request.as_ref()?;
-    let (peer, _) = request.0.strip_prefix("node ")?.split_once(' ')?;
-    Some(peer)
+    request.0.strip_prefix("node ")?.split_once(' ')
+}
+
+/// The machine that sent a message, if one did.
+fn sender(author: Option<&Author>) -> Option<&str> {
+    sent(author).map(|(peer, _)| peer)
 }
 
 /// What no model was asked yet.

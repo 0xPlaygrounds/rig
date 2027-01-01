@@ -22,7 +22,9 @@ fn seat() -> Seat {
     let node = running.runtime.block_on(PairedNode::open(&home, "test"));
     let node = need(node.ok(), "no node");
     let client = running.called(&node.id());
-    let tab = Tab::open(home, node, client, running.runtime.handle());
+    let runtime = running.runtime.handle();
+    let reach = Reach::new(node.clone(), client, runtime.clone());
+    let tab = Tab::open(home, node, reach, runtime, Choice::default());
     let tab = need(tab.ok(), "no tab");
     Seat { running, tab, dir }
 }
@@ -255,8 +257,11 @@ fn the_tab_is_found_again_and_drafts_with_it() {
     let node = seat.running.runtime.block_on(PairedNode::open(&other, "b"));
     let node = need(node.ok(), "no node");
     assert!(fs::copy(home.join("tab"), other.join("tab")).is_ok());
-    let client = seat.running.client();
-    let tab = need(Tab::open(other, node, client, runtime).ok(), "no tab");
+    let reach = Reach::new(node.clone(), seat.running.client(), runtime.clone());
+    let tab = need(
+        Tab::open(other, node, reach, runtime, Choice::default()).ok(),
+        "no tab",
+    );
     let inner = tab.lock();
     assert_ne!(inner.kept.port, port, "it is taken by the first");
     assert_eq!(inner.page.drafts(), drafts);
@@ -396,7 +401,9 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     let again = need(again.ok(), "it does not start again");
     assert_eq!((again.id(), again.name()), (id, "test".to_owned()));
     let client = running.called(&again.id());
-    let tab = need(Tab::open(home, again, client, &runtime).ok(), "no tab");
+    let reach = Reach::new(again.clone(), client, runtime.clone());
+    let tab = Tab::open(home, again, reach, &runtime, Choice::default());
+    let tab = need(tab.ok(), "no tab");
     let drafts = tab.lock().page.drafts();
     assert_eq!(
         drafts.get(&target).map(String::as_str),

@@ -120,6 +120,10 @@ pub struct Row {
     /// much.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
+    /// The id of the [`Op::Submit`] that sent it, if one did. Whoever sent it
+    /// finds the answer by it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sent: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

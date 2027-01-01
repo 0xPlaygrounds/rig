@@ -17,6 +17,7 @@ fn rows(texts: &[&str]) -> Vec<Row> {
         by: None,
         call: None,
         cut: false,
+        sent: None,
     };
     texts.iter().map(row).collect()
 }

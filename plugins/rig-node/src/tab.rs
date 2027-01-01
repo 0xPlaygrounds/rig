@@ -34,7 +34,7 @@ use subtle::ConstantTimeEq;
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, mpsc};
 
-use crate::Client;
+use crate::companion::{Choice, Reach};
 
 /// How long the code of `rig node open` can be used.
 const CODE: Duration = Duration::from_secs(60);
@@ -136,6 +136,7 @@ struct Inner {
     /// One that did not pass, or failed in use. It is not offered again.
     refused: Option<String>,
     page: Page,
+    choice: Choice,
     /// What named an agent that is not in the list yet.
     late: Vec<(String, Action)>,
 }
@@ -372,13 +373,14 @@ fn runtime(home: &Path) -> std::io::Result<PathBuf> {
 }
 
 impl Tab {
-    /// Serves the tab for the agents that `client` and the links of `node`
-    /// reach. `home` is the private folder of the node.
+    /// Serves the tab for the agents that `reach` asks. `home` is the private
+    /// folder of the `node`.
     pub(crate) fn open(
         home: PathBuf,
         node: PairedNode,
-        client: Client,
+        reach: Reach,
         runtime: &Handle,
+        choice: Choice,
     ) -> std::io::Result<Self> {
         let kept = fs::read(home.join("tab")).ok();
         let kept = kept.and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok());
@@ -403,6 +405,7 @@ impl Tab {
             seen: None,
             refused: None,
             page,
+            choice,
             late: Vec::new(),
         };
         inner.save()?;
@@ -416,7 +419,7 @@ impl Tab {
                 let _ = axum::serve(listener, router).await;
             }
         });
-        runtime.spawn(tab.clone().run(node, client));
+        runtime.spawn(tab.clone().run(node, reach));
         Ok(tab)
     }
 
@@ -457,7 +460,7 @@ impl Tab {
     }
 
     /// Asks for what is new while a tab listens, and tells it.
-    async fn run(self, node: PairedNode, client: Client) {
+    async fn run(self, node: PairedNode, reach: Reach) {
         let mut round = tokio::time::interval(ROUND);
         round.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -474,6 +477,11 @@ impl Tab {
                     Some(_) => inner.page.asks(),
                     None => Vec::new(),
                 };
+                if let Some((target, name)) = inner.page.picked() {
+                    inner.choice.pick(target, name);
+                }
+                let now = inner.choice.now();
+                inner.page.companion(now);
                 let tells = inner.page.tells();
                 if !tells.is_empty() {
                     inner.say(prefix("tell", &tells));
@@ -481,17 +489,9 @@ impl Tab {
                 asks
             };
             for asked in asks {
-                let (tab, client, node) = (self.clone(), client.clone(), node.clone());
+                let (tab, reach) = (self.clone(), reach.clone());
                 tokio::spawn(async move {
-                    let request = asked.clone();
-                    let reply = if request.target.node == node.id() {
-                        Ok(client.request(node.id(), request).await)
-                    } else {
-                        match node.link_to(&request.target.node) {
-                            Some(link) => link.request(request).await.map_err(|_| Lost::Unknown),
-                            None => Err(Lost::Unsent),
-                        }
-                    };
+                    let reply = reach.ask(asked.clone()).await;
                     tab.take(&asked, reply);
                 });
             }

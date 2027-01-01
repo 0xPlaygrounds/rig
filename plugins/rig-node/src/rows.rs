@@ -15,6 +15,8 @@ use rig_memory::{ordered_history, summary_author, summary_body};
 use rig_nodes::{Call, CallStatus, Row, RowKind};
 use serde::{Deserialize, Serialize};
 
+use crate::sent;
+
 /// What a result tells the model and the person when nobody knows what came of
 /// its call. [`Ended`] says it to a program.
 pub(crate) const UNCERTAIN: &str = "The effect is uncertain.";
@@ -135,7 +137,16 @@ impl Rows<'_> {
                 by,
                 call: None,
                 cut,
+                sent: None,
             });
+        }
+    }
+
+    /// Names the command that sent the row pushed last. None is empty, so it was
+    /// pushed.
+    fn sent(&mut self, author: Option<&Author>) {
+        if let (Some(row), Some((_, id))) = (self.rows.last_mut(), sent(author)) {
+            row.sent = Some(id.to_owned());
         }
     }
 
@@ -220,6 +231,7 @@ impl Rows<'_> {
                     } else {
                         let text = text.strip_prefix(&header).unwrap_or(text);
                         self.push(id, kind, text, by.clone());
+                        self.sent(author);
                     }
                 }
                 UserContent::Image(_) => self.push(id, RowKind::Notice, "[image]", None),
@@ -263,6 +275,7 @@ impl Rows<'_> {
                 status,
             }),
             cut: cut || short,
+            sent: None,
         });
     }
 }
@@ -325,6 +338,7 @@ pub(crate) fn rows(
     for (id, author, text) in &live.waiting {
         let by = (author.kind != AuthorKind::User).then(|| author.label());
         all.push(format!("waiting {id}"), RowKind::Waiting, text, by);
+        all.sent(Some(author));
     }
     all.rows
 }

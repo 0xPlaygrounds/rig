@@ -43,6 +43,8 @@ export const traces = {
     tell({ ...world, companion: SERVER }),
     tell({ ...world, companion: LAPTOP }),
     { shows: '$server' }, { sent: [] },
+    { press: ['Talk'] },
+    { sent: [{ t: 'companion', target: SERVER }] },
     ...type(SERVER, '$second'),
     tell({ ...world, agents: [agents[0], agent(SERVER, 'den', { busy: true, status: 'working' })] }),
     { press: ['Stop'] },

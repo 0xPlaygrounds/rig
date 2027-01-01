@@ -24,6 +24,7 @@ fn rows(texts: &[&str]) -> Vec<Row> {
         by: None,
         call: None,
         cut: false,
+        sent: None,
     };
     texts.iter().map(row).collect()
 }
@@ -126,6 +127,23 @@ fn shown(page: &mut Page) -> (usize, Vec<String>) {
 fn sent(page: &mut Page) -> Vec<(Sending, Option<String>)> {
     let pending = page.shown().map(|view| view.pending()).unwrap_or_default();
     pending.into_iter().map(|it| (it.state, it.why)).collect()
+}
+
+#[test]
+fn the_person_picks_whom_they_talk_to_and_the_page_shows_it() {
+    let mut page = page();
+    assert_eq!(page.picked(), None);
+    let b = key(&target("b"));
+    assert!(page.act(Action::Companion { target: b.clone() }, String::new()));
+    let picked = page.picked();
+    assert_eq!(picked, Some((target("b"), "b on laptop".to_owned())));
+    assert_eq!(page.picked(), None);
+    page.companion(Some(target("b")));
+    let told = page.tells();
+    let [Tell::World { companion, .. }] = told.as_slice() else {
+        return assert!(told.is_empty(), "{told:?}");
+    };
+    assert_eq!(companion.as_ref(), Some(&b));
 }
 
 #[test]

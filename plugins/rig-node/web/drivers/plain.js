@@ -36,6 +36,7 @@ export async function open() {
       if (words.includes('older') && first) said.push({ t: 'older', target })
       else if (short) said.push({ t: 'whole', target, id: short.id })
       else if (agent) said.push({ t: 'show', target: agent.target })
+      else if (words.includes('Talk')) said.push({ t: 'companion', target })
       else if (busy && words.includes('Stop')) said.push({ t: 'stop', target })
       else throw new Error(`Nothing is labelled ${words.join(' ')}`)
     },
