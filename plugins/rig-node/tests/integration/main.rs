@@ -225,7 +225,8 @@ impl Adapter for Trial<'_> {
                     return Outcome::Refused;
                 };
                 let text = text.clone();
-                done(network.order(&agent.node, move |app| {
+                let (send, did) = std::sync::mpsc::channel();
+                let asked = network.order(&agent.node, move |app| {
                     let Some(agent) = entity(app, &id) else {
                         return;
                     };
@@ -233,9 +234,13 @@ impl Adapter for Trial<'_> {
                     if let Some(mut conversation) = world.get_mut::<Conversation>(agent) {
                         let all = conversation.messages().to_vec();
                         let did = apply_summary(&mut conversation, &all, &text);
-                        assert!(did.is_some(), "it was not compacted");
+                        let _ = send.send(did.is_some());
                     }
-                }))
+                });
+                match asked.is_ok() && did.recv().is_ok_and(|did| did) {
+                    true => Outcome::Done,
+                    false => Outcome::Refused,
+                }
             }
             Action::Fork { agent, fork } => done(network.fork(self.world, agent, fork)),
             Action::Rewind { agent, text } => done(network.rewind(agent, text)),

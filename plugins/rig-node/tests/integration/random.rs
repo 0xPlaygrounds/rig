@@ -55,10 +55,12 @@ fn wrong(played: &Result<(Judgement, Evidence), String>) -> BTreeSet<String> {
 
 /// The same failure again three times, and the shortest history that has it.
 fn sorted(made: &History, seed: u64, first: &BTreeSet<String>) -> (usize, Option<Scenario>) {
-    let same = |story: &Scenario| {
-        let again = wrong(&once(story, seed));
-        first.iter().any(|line| again.contains(line))
+    // The worst of it is what has to stay.
+    let hard = first.iter().find(|line| !line.starts_with("Alive"));
+    let Some(worst) = hard.or(first.first()) else {
+        return (0, None);
     };
+    let same = |story: &Scenario| wrong(&once(story, seed)).contains(worst);
     let again = (0..3).filter(|_| same(&made.story)).count();
     let shortest = (again == 3).then(|| shrink(&made.story, same, TRIES));
     (again, shortest)
@@ -68,6 +70,8 @@ struct Runs {
     next: AtomicU64,
     end: u64,
     stop: bool,
+    /// Whether they are so few that what happened in each is kept.
+    small: bool,
     over: AtomicBool,
     out: Mutex<std::fs::File>,
     /// The failures that were made shorter, so that each kind is but once.
@@ -101,13 +105,17 @@ impl Runs {
                 }
                 let new = {
                     let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
-                    let new = !self.stop && !found.iter().any(|line| known.contains(line));
+                    let new = !self.stop && found.iter().any(|line| !known.contains(line));
                     known.extend(found.iter().cloned());
                     new
                 };
                 let judged = played.as_ref().ok().map(|(judged, _)| judged);
                 if let Some(line) = line.as_object_mut() {
                     line.insert("judged".into(), json!(judged));
+                    if !new && self.small {
+                        let evidence = played.as_ref().ok().map(|(_, it)| it);
+                        line.insert("evidence".into(), json!(evidence));
+                    }
                     if new {
                         let (again, shortest) = sorted(&made, seed, &found);
                         line.insert("again".into(), json!(again));
@@ -135,6 +143,7 @@ fn random_histories() {
         next: AtomicU64::new(from),
         end: from + count,
         stop: number("RANDOM_STOP").is_some(),
+        small: count <= 120,
         over: AtomicBool::new(false),
         out: Mutex::new(out),
         known: Mutex::new(BTreeSet::new()),

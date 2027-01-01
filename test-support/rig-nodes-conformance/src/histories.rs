@@ -434,6 +434,11 @@ impl Maker {
         all.map(|(name, _)| name.clone()).collect()
     }
 
+    /// Whether an agent is at `node`. A machine with none has nothing that could end.
+    fn lives(&self, node: &str) -> bool {
+        self.minds.iter().any(|mind| mind.at.node == node)
+    }
+
     fn retries(&self) -> Vec<usize> {
         let all = self.windows(|_| true).into_iter();
         all.filter(|at| self.views.get(*at).is_some_and(|view| view.last.is_some()))
@@ -470,7 +475,9 @@ impl Maker {
             }
             Kind::Cut => !self.nodes(|name, it| whole(name, it) && !it.cut).is_empty(),
             Kind::Heal => !self.nodes(|_, it| it.cut).is_empty(),
-            Kind::Crash | Kind::Power => !self.nodes(|_, it| !it.down).is_empty(),
+            Kind::Crash | Kind::Power => !self
+                .nodes(|name, it| !it.down && self.lives(name))
+                .is_empty(),
             Kind::Restart => !self.nodes(|_, it| it.down).is_empty(),
             Kind::Unpair => {
                 let fits = |name: &str, it: &Machine| removable(name) && !it.removed && !it.down;
@@ -787,7 +794,7 @@ impl Maker {
                 );
             }
             Kind::Crash | Kind::Power => {
-                let all = self.nodes(|_, it| !it.down);
+                let all = self.nodes(|name, it| !it.down && self.lives(name));
                 let Some(node) = self.pick(all) else { return };
                 self.dies(kind, &node);
                 // Both of its sessions end with a machine.

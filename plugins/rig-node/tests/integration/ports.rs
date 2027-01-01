@@ -485,7 +485,8 @@ pub(super) fn enter(
     let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
     let restored = agents.iter(world).find(|(_, agent)| **agent == id);
     if let Some((agent, _)) = restored {
-        world.entity_mut(agent).insert(connection);
+        // A fork was saved with the instructions of its source.
+        world.entity_mut(agent).insert((prompt, connection));
     } else {
         spawn_root(world, (id, prompt, connection));
     }

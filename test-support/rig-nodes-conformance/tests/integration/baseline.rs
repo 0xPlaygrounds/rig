@@ -499,7 +499,9 @@ impl Adapter for Main {
             | Action::Compact { .. }
             | Action::Unpair { .. }
             | Action::Pair { .. }
-            | Action::PowerCut { .. } => return Came::Unsupported,
+            | Action::PowerCut { .. }
+            | Action::Fork { .. }
+            | Action::Rewind { .. } => return Came::Unsupported,
         }
         Came::Done
     }

@@ -257,6 +257,10 @@ struct Judge<'a> {
     owed: BTreeMap<AgentRef, Vec<String>>,
     /// What a fork has of its source.
     inherited: BTreeMap<AgentRef, BTreeSet<String>>,
+    /// What no model has answered yet, of each agent.
+    unanswered: BTreeMap<AgentRef, Vec<String>>,
+    /// What was asked about in a turn whose model failed for good.
+    handed: BTreeSet<String>,
     /// What the person took back of what they had said to an agent.
     rewound: BTreeSet<(AgentRef, String)>,
     /// What waits for the turn of its agent to end.
@@ -345,6 +349,8 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         summed: BTreeSet::new(),
         owed: BTreeMap::new(),
         inherited: BTreeMap::new(),
+        unanswered: BTreeMap::new(),
+        handed: BTreeSet::new(),
         rewound: BTreeSet::new(),
         later: BTreeMap::new(),
         asleep: BTreeMap::new(),
@@ -490,6 +496,11 @@ impl Judge<'_> {
                     answered: call.is_none(),
                 };
                 self.latest.insert(agent.clone(), latest);
+                let waited = self.unanswered.remove(agent).unwrap_or_default();
+                let fails = self.scenario.exchanges.get(exchange);
+                if fails.is_some_and(|it| it.fails) {
+                    self.handed.extend(waited);
+                }
                 if let Some(call) = call {
                     let issued = self.issued.entry(agent.clone()).or_default();
                     if !issued.contains(call) {
@@ -608,7 +619,9 @@ impl Judge<'_> {
         }
         let done = outcome == Outcome::Done;
         let unknown = outcome == Outcome::Unknown;
-        if unknown {
+        // Nobody has what was given back, so nobody knows it.
+        let given = matches!(action, Action::Retry { text, .. } if self.handed.contains(text));
+        if unknown && !given {
             self.unknown.push(action.clone());
             self.breach(
                 Gate::Alive,
@@ -1387,11 +1400,15 @@ impl Judge<'_> {
             }
         }
         new.sort_unstable();
-        self.order.extend(new.into_iter().map(|(_, id)| id));
+        let new: Vec<String> = new.into_iter().map(|(_, id)| id).collect();
+        let waits = self.unanswered.entry(agent.clone()).or_default();
+        waits.extend(new.iter().cloned());
+        self.order.extend(new);
         let mut lost = Vec::new();
+        let handed = &self.handed;
         for (token, known) in self.known.entry(agent.clone()).or_default() {
             known.sent |= raw.contains(token);
-            if !raw.contains(token) {
+            if !raw.contains(token) && !handed.contains(&known.what) {
                 lost.push(known.what.clone());
             }
         }
@@ -1477,6 +1494,9 @@ impl Judge<'_> {
         };
         let there = self.sequence(local.entries.iter().map(|entry| &entry.text));
         let other = local.name.clone();
+        if entries.is_empty() && there.is_empty() {
+            return;
+        }
         // One may go back further than the other, if it says so.
         if !entries.is_empty() && (there.ends_with(&entries) || entries.ends_with(&there)) {
             return;
@@ -1605,7 +1625,9 @@ impl Judge<'_> {
             }
             self.reads(&surface, &agent, &at);
             let latest = self.latest.get(&agent);
-            let latest = latest.filter(|latest| !self.summed.contains(&latest.exchange));
+            let latest = latest.filter(|latest| {
+                !self.summed.contains(&latest.exchange) && !self.handed.contains(&latest.exchange)
+            });
             if let Some(Latest { exchange, answered }) = latest {
                 let has = |role: Role, token: &String| {
                     let mut entries = surface.entries.iter();
@@ -1968,6 +1990,11 @@ impl Judge<'_> {
             if times == 0 && (self.unsure.contains(&id) || self.dead.contains(&id) || summed) {
                 continue;
             }
+            if times == 0 && self.handed.contains(&id) {
+                let what = format!("{id} was taken, its model failed, and it is gone");
+                self.breach(Gate::Exchanges, what);
+                continue;
+            }
             if times != 1 {
                 self.breach(Gate::Exchanges, format!("{id} is {times} times at {to}"));
             }
@@ -2005,6 +2032,7 @@ impl Judge<'_> {
                 let token = self.world.said(&id);
                 let entries = read.entries.iter();
                 let times: usize = entries.map(|e| e.text.matches(&token).count()).sum();
+                let gone = gone || self.handed.contains(&id);
                 if !gone && !self.unsure.contains(&id) && times != 1 {
                     let what = format!("{id} is {times} times at the fork {fork}");
                     self.breach(Gate::Exchanges, what);
