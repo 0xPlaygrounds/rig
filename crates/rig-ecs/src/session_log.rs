@@ -384,11 +384,22 @@ pub struct SessionLogPlugin;
 impl Plugin for SessionLogPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(PreStartup, super::restore::restore_session)
+            .add_systems(PostStartup, crate::archive::replaced_from_logs)
+            .add_systems(
+                Update,
+                crate::archive::forget_at_resets.after(crate::stage::AgentLoop),
+            )
+            .add_observer(crate::archive::replaced_in_fork)
             .add_systems(
                 Startup,
                 super::restore::reconcile.in_set(StartupSystems::Reconcile),
             )
-            .add_systems(Persist, write_logs.in_set(WriteLogs))
+            .add_systems(
+                Persist,
+                (write_logs, crate::archive::load_missing)
+                    .chain()
+                    .in_set(WriteLogs),
+            )
             .add_observer(open_child_log)
             .init_resource::<SavedKeys>();
     }

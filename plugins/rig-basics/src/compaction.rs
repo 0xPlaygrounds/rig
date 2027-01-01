@@ -735,7 +735,6 @@ fn take_summary(
             match &summarizing.summary {
                 Some(text) if !text.trim().is_empty() => {
                     let older = (summarizing.replaces.len(), tokens(&summarizing.replaces));
-                    #[cfg(feature = "tui")]
                     let taken: Vec<_> = (0..summarizing.replaces.len())
                         .filter_map(|i| conversation.entry(i))
                         .collect();
@@ -743,9 +742,7 @@ fn take_summary(
                         Some(spliced) => {
                             let kept_msgs = conversation.messages().get(1..).unwrap_or_default();
                             let kept = (kept_msgs.len(), tokens(kept_msgs));
-                            #[cfg(feature = "tui")]
-                            tui::keep(&mut commands, agent, &spliced, taken);
-                            let _ = spliced;
+                            rig_ecs::archive::keep(&mut commands, agent, &spliced, taken);
                             notices.write(Notice::info(
                             agent,
                             format!(

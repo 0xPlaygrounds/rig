@@ -380,3 +380,23 @@ fn r1_a_tip_on_a_split_is_a_child_of_the_foldable_split_row() {
         assert!(matches!(rows.get(picker.selected), Some(Row::Tip(tip)) if *tip == left));
     }
 }
+
+#[test]
+fn a_fork_path_keeps_numbered_entries_once_even_when_archives_cycle() {
+    let (store, writer, live) = need_ok!(open_root([Message::user("a"), Message::assistant("b")]));
+    need_ok!(writer.flush());
+    let mut branch = need_ok!(snapshot(&store, live));
+    let (Some(a), Some(b)) = (branch.live.entry(0), branch.live.entry(1)) else {
+        panic!("no entries")
+    };
+    let (Some(first), Some(second)) = (a.id, b.id) else {
+        panic!("no ids")
+    };
+    branch.archives.insert(first, vec![b]);
+    branch
+        .archives
+        .insert(second, vec![a, Entry::new(Message::user("unnumbered"))]);
+    let tree = project_tree(&[branch], Entity::PLACEHOLDER);
+    let ids: Vec<_> = tree.nodes.iter().filter_map(|node| node.entry.id).collect();
+    assert_eq!(ids, [second, first]);
+}

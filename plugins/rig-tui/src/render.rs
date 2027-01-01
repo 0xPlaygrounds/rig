@@ -42,8 +42,8 @@ use super::status::{AppStatus, StatusItems, StatusLine};
 use super::terminal::{CopyToClipboard, Tui, TuiTestScreen};
 use super::theme::Theme;
 use super::transcript::{
-    Annotation, CallFacts, CallTree, Look, Part, Replaced, ShownEntries, Stops, Transcript,
-    live_call, notice_lines, on_band, plain_lines,
+    Annotation, CallFacts, CallTree, Look, Part, ShownEntries, Stops, Transcript, live_call,
+    notice_lines, on_band, plain_lines,
 };
 use super::view::{
     CallItem, DrawnRow, DrawnTranscript, Highlight, MarkIn, Notices, RowWrap, TranscriptItem,
@@ -53,6 +53,7 @@ use super::wrap::wrap_all;
 use rig_core::conversation;
 use rig_core::conversation::CallRef;
 use rig_ecs::agent::{ActiveTurn, AgentId, Calls, Conversation, Partial};
+use rig_ecs::archive::Replaced;
 use rig_ecs::fork::ForkedFrom;
 use rig_ecs::inbox::{DeliveryMode, Incoming};
 use rig_ecs::stage::{Effect, ForAgent, Holds, Outcome, Settled, Started, SupersededBy};

@@ -202,32 +202,6 @@ fn same_prefix(source: &Snapshot, child: &Snapshot, base: &ForkBase) -> bool {
         && source.history.get(..source_end) == child.history.get(..child_end)
 }
 
-fn expanded(snapshot: &Snapshot) -> Vec<Entry> {
-    let mut pending: Vec<_> = snapshot
-        .live
-        .entries()
-        .rev()
-        .filter_map(|entry| snapshot.live.entry(entry.index))
-        .map(|entry| (entry, false))
-        .collect();
-    let mut result = Vec::new();
-    let mut visited = HashSet::new();
-    while let Some((entry, expanded)) = pending.pop() {
-        let Some(id) = entry.id else { continue };
-        if expanded {
-            result.push(entry);
-        } else if visited.insert(id) {
-            if let Some(archive) = snapshot.archives.get(&id) {
-                pending.push((entry, true));
-                pending.extend(archive.iter().rev().cloned().map(|entry| (entry, false)));
-            } else {
-                result.push(entry);
-            }
-        }
-    }
-    result
-}
-
 pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
     let by_id: HashMap<_, _> = family
         .iter()
@@ -273,8 +247,17 @@ pub(super) fn project_tree(family: &[Snapshot], active: Entity) -> Tree {
             }
         };
         let mut parent = None;
-        for entry in expanded(branch) {
-            let Some(id) = entry.id else { continue };
+        for item in rig_ecs::archive::ordered(&branch.live, Some(&branch.archives)) {
+            let Some(id) = item.id.filter(|_| item.first) else {
+                continue;
+            };
+            let entry = Entry {
+                message: item.message.clone(),
+                id: item.id,
+                made: item.made,
+                author: item.author.cloned(),
+                facts: item.facts.clone(),
+            };
             let Some(versions) = replay.get(&id) else {
                 continue;
             };

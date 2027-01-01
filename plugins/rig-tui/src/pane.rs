@@ -33,13 +33,14 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
 use rig_core::conversation::Conversation;
 use rig_ecs::agent::Conversation as AgentConversation;
+use rig_ecs::archive::Replaced;
 use rig_harness::main_agent::ShownAgent;
 
 use super::keys::{InputAction, KeyBinding, KeyPress, KeyScope};
 use super::panel::{PanelCanvas, Placement, TuiPanel};
 use super::render::{Showing, decorate, lay_out_rendered};
 use super::theme::Theme;
-use super::transcript::{Below, Replaced, Scroll, Transcript};
+use super::transcript::{Below, Scroll, Transcript};
 use super::view::{DrawnTranscript, TranscriptView};
 
 /// A transcript in a panel: `source`'s conversation, drawn as the default
