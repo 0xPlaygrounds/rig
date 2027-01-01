@@ -173,7 +173,7 @@ fn random_histories() {
     let runs = Runs {
         next: AtomicU64::new(0),
         stop: number("RANDOM_STOP").is_some(),
-        small: seeds.len() <= 300,
+        small: seeds.len() <= 400,
         seeds,
         over: AtomicBool::new(false),
         out: Mutex::new(out),

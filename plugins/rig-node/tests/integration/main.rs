@@ -191,6 +191,8 @@ impl Adapter for Trial<'_> {
             Action::Retry { surface, text } => {
                 let sent = self.sent.get(&(surface.clone(), text.clone()));
                 match (self.screens.get(surface), sent) {
+                    // Without a link it is not sent.
+                    (Some(screen), Some(_)) if !screen.view.connected => Outcome::Refused,
                     (Some(screen), Some(request)) => command(network, &screen.from, request),
                     _ => Outcome::Refused,
                 }
