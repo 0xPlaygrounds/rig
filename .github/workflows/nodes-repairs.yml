@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: nodes-repairs-${{ github.ref }}
+  group: nodes-repairs-${{ github.sha }}
   cancel-in-progress: false
 jobs:
   faults:
@@ -17,6 +17,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: ./.github/actions/rust-setup
         with:
           nextest: "true"
@@ -43,3 +44,13 @@ jobs:
             RUSTFLAGS=$lint cargo clippy --no-deps --all-targets "${where[@]}" || result=1
           done
           exit "$result"
+      - name: The huge places, before they are refused
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          export RUSTFLAGS=
+          git checkout -q d4a31c62c03cc42a4c675f8381976a782f89d551 -- crates/rig-nodes/src/reader.rs
+          if cargo nextest run --locked --retries 0 -p rig-nodes --lib -E 'test(places_that_no_row_can_have)' > out.txt 2>&1; then
+            cat out.txt; echo "IT DOES NOT FAIL"; exit 1
+          fi
+          grep -E 'overflow|FAIL ' out.txt
