@@ -85,7 +85,7 @@ async function session(engine, files, seed) {
     const world = () => ({ t: 'world', nodes: [{ name: 'den', why: null }], companion: 'k1', agents: AGENTS.map(({ target, node, name }, i) => ({ target, node, name, busy: working.has(target), status: working.has(target) ? ['working', 'reads a file', 'runs a test'][(tick + i) % 3] : 'idle' })) })
     await page.tell([world()])
     await turnTo(LONG[1])
-    samples['start to the first chat'] = [performance.now() - began]
+    samples['start to the first chat'] = [performance.now() - (page.began ?? began)]
     const small = memory()
 
     // --- what goes on meanwhile: a reply grows, and agents change what they do
@@ -184,9 +184,9 @@ async function session(engine, files, seed) {
     await during
     page.fault()
     await sleep(1000)
-    const taken = { small, all: memory() }
+    const taken = { blank: page.blank ?? { mib: 0, processes: 0, unread: 0 }, small, all: memory() }
     return { samples, kept, lost, wrong, taken, skips: await view.evaluate(() => CSS.supports('content-visibility', 'auto')) }
-  } finally { on = false; await page.close() }
+  } finally { on = false; await page.close(); await opens[engine].open.end?.() }
 }
 
 // --- numbers
@@ -232,7 +232,7 @@ const text = [`## ${ENGINES.join(' and ')}: daily use, no GPU`, '',
   'Milliseconds. The median of the sessions (lowest–highest), and ✗ where that misses the target. Short is the new page with only the last 60 rows of a chat.', '',
   `| | | Each | ${Object.keys(RUNS).map(which => `${which}, ${sessions[which].length} sessions`).join(' | ')} | Target |`, `| --- | --- | --- | ${Object.keys(RUNS).map(() => '---').join(' | ')} | --- |`,
   ...rows.map(({ name, part, n, all, target, met }) => `| ${part === 'p50' ? name : ''} | ${part} | ${n ?? ''} | ${Object.entries(all).map(([which, list]) => list.length ? `${spread(list)}${met[which] === false ? ' ✗' : ''}` : '').join(' | ')} | ${target ?? ''} |`), '',
-  ...Object.keys(RUNS).map(which => `- ${which}: unsent text kept ${total(which, 'drafts')}, place kept ${total(which, 'places')}; after the first chat ${took(which, 'small')}, after all 20 ${took(which, 'all')}; can skip what is far away: ${sessions[which][0]?.skips}`), '',
+  ...Object.keys(RUNS).map(which => `- ${which}: unsent text kept ${total(which, 'drafts')}, place kept ${total(which, 'places')}; before it opens ${took(which, 'blank')}, after the first chat ${took(which, 'small')}, after all 20 ${took(which, 'all')}; can skip what is far away: ${sessions[which][0]?.skips}`), '',
   `| In a chat of 500 steps | ${Object.keys(RUNS).join(' | ')} |`, `| --- | ${Object.keys(RUNS).map(() => '---').join(' | ')} |`,
   ...Object.keys(Object.values(checks)[0]).map(name => `| ${name} | ${Object.values(checks).map(check => check[name] ?? 'yes').join(' | ')} |`), '',
   ...problems.length ? ['Problems:', '', ...problems.map(text => `- ${text}`), ''] : []].join('\n')

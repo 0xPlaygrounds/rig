@@ -1,0 +1,35 @@
+// What seam/host.js is in a window of our own: the page's one way out, here the
+// port its tab gives it. Its policy lets it connect to nothing at all.
+(() => {
+  let port = null
+  const early = []
+  let hear = null
+  const post = message => { if (port) port.postMessage(message); else early.push(message) }
+  addEventListener('message', event => {
+    if (event.source !== parent || port || event.data !== 'rig') return
+    event.stopImmediatePropagation()
+    port = event.ports[0]
+    port.onmessage = ({ data }) => {
+      try { window.__take(data); post({ t: 'took' }) } catch (error) { post({ t: 'error', why: String(error?.stack ?? error).slice(0, 2000) }) }
+    }
+    for (const message of early.splice(0)) port.postMessage(message)
+  })
+  // A copy, as a door of JSON would make.
+  const send = message => post(JSON.parse(JSON.stringify(message)))
+  const report = why => send({ t: 'error', why: String(why).slice(0, 2000) })
+  // That one is no fault: the rest is observed a frame later.
+  addEventListener('error', event => /^ResizeObserver loop/.test(event.message) || report(event.message
+    ? `${event.message} (${event.filename}:${event.lineno})`
+    : `Could not load ${event.target?.src || event.target?.href}`), true)
+  addEventListener('unhandledrejection', ({ reason }) => report(`Unhandled rejection: ${reason?.stack || reason}`))
+  addEventListener('securitypolicyviolation', event => report(`${event.violatedDirective} does not allow ${event.blockedURI}`))
+  Object.defineProperty(window, 'rig', { value: Object.freeze({
+    listen(listener) { hear = listener; send({ t: 'ready' }) },
+    send,
+  }) })
+  Object.defineProperty(window, '__take', { value(messages) {
+    if (typeof hear !== 'function') throw new Error('The page did not call rig.listen')
+    hear(JSON.parse(messages))
+  } })
+  parent.postMessage('rig', '*')
+})()

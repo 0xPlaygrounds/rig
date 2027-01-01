@@ -16,7 +16,7 @@ const [WIDTH, HEIGHT] = [1000, 700]
 const NOTCH = 76
 
 /** Runs in the page, before its own scripts. */
-function probe() {
+export function probe() {
   const { send, listen } = window.rig
   const forms = {}
   const seen = window.__seen = { keydown: 0, click: 0, wheel: 0 }

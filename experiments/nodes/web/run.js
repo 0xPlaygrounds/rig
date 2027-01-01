@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process'
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
-import { play, within } from './seam/play.js'
+import { play, sleep, within } from './seam/play.js'
 import { rehearse } from './seam/rehearse.js'
 import { openClient } from './client.js'
 import { engineOf } from './drivers/engine.js'
@@ -99,6 +99,17 @@ if (engine !== 'plain') {
       record(name, wanted, await verdict(edited, traces), await verdict(edited, { before }))
       await works()
     }
+  }
+  if (open.tab) {
+    // In a tab an edit is tried beside the page in use. The person must not notice.
+    const start = performance.now()
+    const typed = 'a'.repeat(30)
+    const typing = (async () => { await live.write('b'); for (const letter of typed) { await live.key(letter); await sleep(30) } })()
+    const [{ why }] = await Promise.all([verdict(good['other colors'](files), traces), typing])
+    const box = await live.box()
+    record('types on while an edit is tried', 'passes', { why: why ?? (box === `b${typed}` ? null : `the box holds ${box}`), ms: Math.round(performance.now() - start) })
+    await live.key('Control+A')
+    await live.key('Delete')
   }
   await play([{ write: 'kept' }, { enter: true }, { sent: [{ t: 'prompt', target: 'k1', text: 'kept' }] }], live, seed)
   await live.close()
