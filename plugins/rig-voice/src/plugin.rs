@@ -272,6 +272,20 @@ fn connect(app: &mut App) {
         .init_resource::<CanTalk>()
         .init_resource::<Live>()
         .init_resource::<Unwritten>()
+        .add_observer(|_: On<rig_tui::WindowPutAway>, mut commands: Commands| {
+            commands.queue(|world: &mut World| {
+                world.resource_mut::<VoiceWanted>().open = false;
+                pipeline::close(world);
+                // A graceful hang-up can wait on the network with the microphone open.
+                if let Some((_, handle)) = &world.resource::<Live>().session
+                    && let Ok(handle) = handle.lock()
+                    && let Some(stop) = &handle.interrupt
+                {
+                    stop.abort();
+                }
+                hang_up(world);
+            });
+        })
         .add_systems(
             Update,
             (

@@ -9,7 +9,7 @@ use std::pin::pin;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use futures::future::{Either, select};
+use futures::future::{AbortHandle, Abortable, Either, select};
 use rig_harness::rig_core::completion::ToolDefinition;
 use rig_harness::rig_core::http_client::{NoBody, Request};
 use rig_harness::rig_core::link::socket::Sockets;
@@ -173,13 +173,22 @@ pub enum Down {
 pub struct Handle {
     pub up: Receiver<Up>,
     down: Sender<Down>,
+    pub(crate) interrupt: Option<AbortHandle>,
 }
 
 impl Handle {
     pub(crate) fn channels() -> (Self, Sender<Up>, Receiver<Down>) {
         let (up, ups) = channel();
         let (down, downs) = channel();
-        (Self { up: ups, down }, up, downs)
+        (
+            Self {
+                up: ups,
+                down,
+                interrupt: None,
+            },
+            up,
+            downs,
+        )
     }
 
     pub fn send(&self, down: Down) {
@@ -213,7 +222,9 @@ fn start(
     wake: impl Fn() + Send + 'static,
     deadline: Option<Instant>,
 ) -> std::io::Result<Handle> {
-    let (handle, up, downs) = Handle::channels();
+    let (mut handle, up, downs) = Handle::channels();
+    let (interrupt, stop) = AbortHandle::new_pair();
+    handle.interrupt = Some(interrupt);
     std::thread::Builder::new()
         .name("rig-voice".to_owned())
         .spawn(move || {
@@ -229,7 +240,10 @@ fn start(
             let over = match runtime {
                 Ok(runtime) => runtime.block_on(async {
                     let mut io = Io::open(&config)?;
-                    bounded(deadline, dial(&config, &mut io, &downs, &tell)).await
+                    let call = bounded(deadline, dial(&config, &mut io, &downs, &tell));
+                    Abortable::new(call, stop)
+                        .await
+                        .unwrap_or(Ok(Over::Stopped))
                 }),
                 Err(error) => Err(error.to_string()),
             };

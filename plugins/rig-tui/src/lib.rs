@@ -88,6 +88,10 @@ pub use rig_markdown::wrap;
 #[derive(Default)]
 pub struct WindowPlugin;
 
+/// The main window is being closed without ending the session.
+#[derive(Event)]
+pub struct WindowPutAway;
+
 use bevy_app::prelude::*;
 use bevy_ecs::prelude::*;
 use bevy_ecs::schedule::common_conditions::any_match_filter;

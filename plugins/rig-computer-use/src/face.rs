@@ -401,6 +401,8 @@ fn surface() -> Surface {
     let [wide, high] = WINDOW.map(|side| side as u32);
     Surface {
         title: "fox".to_owned(),
+        // The Linux surface is not winit's. Never wait for its redraw event.
+        visible: !cfg!(target_os = "linux"),
         name: Some("rig-computer".to_owned()),
         resolution: (wide, high).into(),
         // A screen that sleeps must not hold up the agents.

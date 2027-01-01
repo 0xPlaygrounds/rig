@@ -67,7 +67,10 @@ fn main() -> AppExit {
             .get::<Conversation>(agent)
             .into_iter()
             .flat_map(|all| all.entries())
-            .filter_map(|e| e.message.rag_text())
+            .filter_map(|e| match e.message.as_ref() {
+                rig_core::completion::Message::Assistant(reply) => Some(reply.text()),
+                _ => None,
+            })
             .filter(|s| s.starts_with("answer"))
             .collect::<Vec<_>>();
         let now = serde_json::json!({

@@ -301,3 +301,23 @@ fn the_live_model_is_told_what_33_is_then_how_to_speak() -> Result<(), String> {
     assert!(!text.contains("You are a tester."), "{text}");
     Ok(())
 }
+
+#[test]
+fn putting_away_the_window_interrupts_a_stalled_call() {
+    use futures::FutureExt;
+    use futures::future::{AbortHandle, Abortable};
+
+    let (mut app, _) = session(&MemoryStore::default(), true);
+    let (stop, token) = AbortHandle::new_pair();
+    let stalled = Abortable::new(std::future::pending::<()>(), token);
+    let world = app.world_mut();
+    world.resource_mut::<VoiceWanted>().open = true;
+    if let Some((_, handle)) = &world.resource::<Live>().session {
+        handle.lock().expect("call").interrupt = Some(stop);
+    }
+    world.trigger(rig_tui::WindowPutAway);
+    world.flush();
+    assert!(!world.resource::<VoiceWanted>().open);
+    assert!(world.resource::<Live>().session.is_none());
+    assert!(matches!(stalled.now_or_never(), Some(Err(_))));
+}

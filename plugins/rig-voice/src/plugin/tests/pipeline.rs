@@ -55,6 +55,7 @@ struct Talk {
     me: Entity,
     services: Services,
     speaker: Arc<Mutex<Shared>>,
+    microphone: Arc<Mutex<std::sync::Weak<Mutex<Shared>>>>,
 }
 
 fn table<T: serde::de::DeserializeOwned>(fields: Value) -> T {
@@ -80,11 +81,16 @@ fn talk(name: &str, heard: &'static str, stt: Value, tts: Value) -> Talk {
         .wrap_http(move |_| DynHttpClient::new(http.clone()));
     let speaker = Arc::default();
     let played = Arc::clone(&speaker);
+    let microphone = Arc::new(Mutex::new(std::sync::Weak::new()));
+    let opened = microphone.clone();
     app.insert_resource(Devices {
         microphone: Arc::new(move || {
             let shared = Arc::new(Mutex::new(Shared::default()));
             if let Ok(mut shared) = shared.lock() {
                 shared.samples.extend([1000; 4800]);
+            }
+            if let Ok(mut device) = opened.lock() {
+                *device = Arc::downgrade(&shared);
             }
             Ok(Device::pretend(48_000, &shared))
         }),
@@ -108,6 +114,7 @@ fn talk(name: &str, heard: &'static str, stt: Value, tts: Value) -> Talk {
         wakes,
         me,
         services,
+        microphone,
         speaker,
     }
 }
@@ -201,6 +208,19 @@ fn answering(name: &str) -> Talk {
     let me = talk.me;
     talk.until(|world| world.get::<ActiveTurn>(me).is_some());
     talk
+}
+
+#[test]
+fn putting_away_the_window_drops_the_recording_device() {
+    let mut talk = talk("put-away", "not sent", json!({}), json!({}));
+    talk.press();
+    talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
+    let mic = talk.microphone.lock().expect("microphone").clone();
+    assert!(mic.upgrade().is_some());
+    talk.app.world_mut().trigger(rig_tui::WindowPutAway);
+    talk.until(|_| mic.upgrade().is_none());
+    assert!(!talk.app.world().resource::<VoiceWanted>().open);
+    assert!(talk.services.asked.lock().expect("services").is_empty());
 }
 
 #[test]
