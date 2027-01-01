@@ -1,5 +1,5 @@
-// The editable client. Rig tells it what to show and it may ask for five
-// things: prompt, show, stop, draft, place. It keeps nothing that would be
+// The editable client. Rig tells it what to show and it may ask for seven
+// things: prompt, show, stop, draft, place, older, whole. It keeps nothing that would be
 // missed: a replacement is told everything again. ../README.md lists the
 // messages.
 import { render } from './markdown.js'
@@ -36,7 +36,7 @@ const draw = {
     return node
   },
 }
-const ENDED = { running: 'running:', done: '', failed: 'failed:', refused: 'refused, did not run:', uncertain: 'not known whether this happened:' }
+const ENDED = { waiting: 'has not started:', running: 'running:', done: '', failed: 'failed:', refused: 'refused, did not run:', uncertain: 'not known whether this happened:' }
 
 function fresh() {
   const node = row('chat', '')
@@ -44,16 +44,51 @@ function fresh() {
   node.append(reply)
   log.append(node)
   sizes.observe(node)
-  return { node, reply, said: '', seen: [] }
+  /** `first` is how many rows there are above those that are here, and `ids` names these. */
+  return { node, reply, said: '', seen: [], ids: [], first: 0, asked: false }
 }
+
+const rowOf = item => {
+  const node = (draw[item.k] ?? draw.thought)(item)
+  if (item.by) node.prepend(row('by', item.by))
+  if (item.cut) node.append(wholeOf(item))
+  return node
+}
+const nameOf = (item, i) => item.id ?? `#${i}`
 
 /** Puts `items` in place of all from `at` on. */
 function put(at, items) {
-  const { node, reply, seen } = view
+  const { node, reply, seen, ids } = view
   reply.remove()
   while (node.childNodes.length > at) node.lastChild.remove()
   seen.splice(at, seen.length, ...items.map(item => JSON.stringify(item)))
-  node.append(...items.map(item => draw[item.k](item)), reply)
+  ids.splice(at, ids.length, ...items.map((item, i) => nameOf(item, at + i)))
+  node.append(...items.map(rowOf), reply)
+}
+
+/** Asks for the rows above, once at a time. */
+function more() {
+  if (!view?.first || view.asked) return
+  view.asked = true
+  rig.send({ t: 'older', target })
+  offerOlder()
+}
+function offerOlder() {
+  older.hidden = !view?.first
+  older.textContent = view?.asked ? 'Fetching older messages' : `${view?.first} older messages`
+}
+const older = Object.assign(document.createElement('button'), { type: 'button', id: 'older', hidden: true, onclick: more })
+log.append(older)
+
+/** What a row that was shortened offers. The rest may be long, so it is fetched only if it is wanted. */
+function wholeOf({ id }) {
+  const button = Object.assign(document.createElement('button'), { type: 'button', className: 'whole', textContent: 'Shortened. Show all of it' })
+  button.onclick = () => {
+    button.disabled = true
+    button.textContent = 'Fetching all of it'
+    rig.send({ t: 'whole', target, id })
+  }
+  return button
 }
 
 function say(text) {
@@ -62,7 +97,7 @@ function say(text) {
 }
 
 /** Shows the conversation of `chat`, and draws what is not as it was. */
-function turnTo({ target, items }) {
+function turnTo({ target, items, first = 0 }) {
   if (view) view.node.hidden = true
   view = views.get(target) ?? fresh()
   views.delete(target)
@@ -77,21 +112,34 @@ function turnTo({ target, items }) {
   let same = 0
   while (same < items.length && view.seen[same] === JSON.stringify(items[same])) same++
   put(same, items.slice(same))
+  Object.assign(view, { first, asked: false })
+  offerOlder()
   say('')
 }
 
 // --- where the person reads. Heights of what is far away are a guess until it
-// is near, so the place is kept as a row and an offset and not as a number.
+// is near, so the place is kept as a row and an offset and not as a number. The
+// row goes by its name, as older ones can come above it.
 
-/** '' is the end, and stays there as the chat grows. Else `row:offset`. */
+/** '' is the end, and stays there as the chat grows. Else `row offset`. */
 let place = ''
+/** How often older rows were fetched to find the place. */
+let sought = 0
 /** Where go() left the log: elsewhere, somebody scrolled. */
 let top = 0
 let later
 
 function go() {
-  const [at, offset] = place.split(':').map(Number)
-  const node = place && view?.node.children[at]
+  const gap = place.lastIndexOf(' ')
+  const offset = Number(place.slice(gap + 1))
+  const node = place && view?.node.children[view.ids.indexOf(place.slice(0, gap))]
+  // It can be above what is here, as after Rig began anew and told only the newest.
+  if (place && !node && view?.first && sought < 20) {
+    if (!view.asked) { sought++; more() }
+    top = log.scrollTop // or this would pass for a scroll, and the place with it
+    return
+  }
+  sought = 0
   // A row that is gone, or a place another version of this page wrote down.
   if (!node || Number.isNaN(offset)) place = ''
   const atEnd = place === ''
@@ -112,7 +160,8 @@ function here() {
     if (rows[middle].getBoundingClientRect().bottom > edge) to = middle
     else from = middle + 1
   }
-  return `${from}:${Math.round(rows[from].getBoundingClientRect().top - edge)}`
+  const at = Math.min(from, view.ids.length - 1) // the reply that grows has no name yet
+  return at < 0 ? '' : `${view.ids[at]} ${Math.round(rows[at].getBoundingClientRect().top - edge)}`
 }
 
 const keep = () => { clearTimeout(later); if (target !== null) rig.send({ t: 'place', target, at: place }) }
@@ -126,6 +175,7 @@ function look() {
   place = log.scrollHeight - top - log.clientHeight < (up ? 1 : 80) ? '' : here()
   clearTimeout(later)
   later = setTimeout(keep, 200)
+  if (log.scrollTop < 800) more() // before one has to wait for them
 }
 log.onscroll = look
 // From the first notch up nothing pulls back to the end, even before the log has moved.
@@ -181,6 +231,24 @@ const hear = {
     mark()
   },
   items({ at, items }) { put(at, items) },
+  /** Rows above those of a conversation, which need not be the one in sight any more. */
+  older({ target: whose, first, items }) {
+    const its = views.get(whose)
+    if (!its) return
+    its.node.prepend(...items.map(rowOf))
+    its.seen.unshift(...items.map(item => JSON.stringify(item)))
+    its.ids.unshift(...items.map(nameOf))
+    Object.assign(its, { first, asked: false })
+    offerOlder()
+  },
+  /** All of a row that was shortened, or `why` there is no more. */
+  whole({ target: whose, id, item, why }) {
+    const its = views.get(whose)
+    const node = its?.node.children[its.ids.indexOf(id)]
+    if (!node) return
+    if (item) node.replaceWith(rowOf({ ...item, cut: false }))
+    else Object.assign(node.querySelector('.whole') ?? {}, { textContent: `Shortened. ${why}`, disabled: true })
+  },
   live({ fresh, text }) { say(fresh ? text : view.said + text) },
   pending({ pending }) { $('pending').replaceChildren(...pending.map(({ text, state, why }) => row('', `${state}${why ? ` (${why})` : ''}: ${text}`))) },
   notice({ text }) {

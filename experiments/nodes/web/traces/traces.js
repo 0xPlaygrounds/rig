@@ -90,6 +90,26 @@ export const shortcuts = {
     { shows: '$server' },
     { key: 'Alt+ArrowUp' }, { sent: [{ t: 'show', target: LAPTOP }] },
   ],
+  // A long chat begins with its newest rows. Older ones come when asked for.
+  older: [
+    tell(world, chat(LAPTOP, [{ ...text('$newer'), id: 'r2' }, { ...text('$newest'), id: 'r3' }], { first: 2 })),
+    { shows: '$newest' }, { shows: '2 older messages' },
+    { press: ['older'] },
+    { sent: [{ t: 'older', target: LAPTOP }] },
+    tell({ t: 'older', target: LAPTOP, first: 0, items: [{ ...user('$oldest'), id: 'r0' }, { ...text('$old and more'), id: 'r1' }] }),
+    { once: '$oldest' }, { once: '$old and' }, { once: '$newest' }, { hides: 'older messages' },
+    tell({ t: 'items', at: 3, items: [{ ...text('$changed'), id: 'r3' }] }),
+    { once: '$changed' }, { once: '$newer' }, { hides: '$newest' }, { sent: [] },
+  ],
+  // A text that was shortened says so, and all of it is there for who wants it.
+  cut: [
+    tell(world, chat(LAPTOP, [{ ...text('$begin, 90 characters are missing, $end'), id: 'r0', cut: true }, { ...text('$after'), id: 'r1' }])),
+    { shows: '$begin' }, { shows: 'Shortened' },
+    { press: ['Shortened'] },
+    { sent: [{ t: 'whole', target: LAPTOP, id: 'r0' }] },
+    tell({ t: 'whole', target: LAPTOP, id: 'r0', item: { ...text('$begin $middle $end'), id: 'r0' } }),
+    { once: '$middle' }, { once: '$after' }, { hides: 'Shortened' }, { sent: [] },
+  ],
 }
 
 /** What PR 3951's rehearsal asks, in the same words, but for its count of colors. Kept to compare. */

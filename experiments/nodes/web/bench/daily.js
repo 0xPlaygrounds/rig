@@ -108,6 +108,36 @@ const checks = {
     const after = await topRow(view)
     return samePlace(before, after) ? null : `from ${JSON.stringify(before)} to ${JSON.stringify(after)}`
   },
+  async 'stays in place while older messages come above'({ view, tell, said, settle }) {
+    // As if the 600 newest rows were all it was told, and then again 100 more each time.
+    const agent = AGENTS.find(({ target }) => target === LONG[500])
+    const all = chatOf(agent).map((item, i) => ({ ...item, id: `r${i}` }))
+    let first = all.length - 600
+    await tell([{ t: 'chat', target: agent.target, draft: '', place: '', first, items: all.slice(first), pending: [] }])
+    const top = () => view.evaluate(`(() => {
+      const edge = document.getElementById('log').getBoundingClientRect().top
+      const row = ${ROWS}.find(row => row.getBoundingClientRect().bottom > edge)
+      return { text: row.textContent.slice(0, 80), offset: row.getBoundingClientRect().top - edge }
+    })()`)
+    await view.evaluate(() => { document.getElementById('log').scrollTop = 300 })
+    await sleep(500)
+    for (let times = 0; times < 3; times++) {
+      await settle()
+      const asked = said.filter(({ t }) => t === 'older').length
+      if (asked !== 1) return `near the top it asked ${asked} times for older messages`
+      said.length = 0
+      const before = await top()
+      const more = all.slice(first - 100, first)
+      first -= 100
+      await tell([{ t: 'older', target: agent.target, first, items: more }])
+      await frames(view, 10)
+      const after = await top()
+      if (before.text !== after.text || Math.abs(before.offset - after.offset) > 4) return `from ${JSON.stringify(before)} to ${JSON.stringify(after)}`
+      await view.evaluate(() => { document.getElementById('log').scrollTop = 300 })
+      await sleep(500)
+    }
+    return null
+  },
   async 'follows the end, and not one who leaves it'({ view, tell, count }) {
     await wheel(view, 10_000_000)
     await wheel(view, 10_000_000) // heights that were a guess are known now

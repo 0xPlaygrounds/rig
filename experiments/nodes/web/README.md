@@ -23,8 +23,10 @@ passes JSON both ways. The page gets `rig.listen(messages => …)` and
 | Told to the page | Fields |
 | --- | --- |
 | `world` | `nodes`: `name`, `why` it is unreachable or null; `agents`: `target`, `node`, `name`, `status` in words, `state` (`Idle`, `Working`, `Done`, `Waiting`, `Uncertain`, `Failed`, `Unknown`), `old` if that may have changed since, `busy`; `companion`: a target or null |
-| `chat` | All of the conversation shown: `target`, `draft`, `place`, `items`, `pending`. An item's kind `k` is `user`, `text`, `thought` (each with `text`) or `tool`: `name`, `args`, `output` or null, and `status`: `running`, `done`, `failed`, `refused`, `uncertain` or `unclear` |
-| `items` | `items` in place of all from `at` on |
+| `chat` | All of the conversation shown: `target`, `draft`, `place`, `items`, `pending`. An item's kind `k` is `user`, `text`, `thought` (each with `text`) or `tool`: `name`, `args`, `output` or null, and `status`: `running`, `done`, `failed`, `refused`, `uncertain` or `unclear`. Any may have `id`, `by` and `cut`. `first` is how many rows there are above `items` |
+| `items` | `items` in place of all from `at` on, counted from the first row the page has |
+| `older` | `target`, `items` to go above those the page has, `first` as in `chat` |
+| `whole` | `target`, `id`, and all of that row as `item`, or `why` not |
 | `live` | `text` to add to the reply being written, or its start if `fresh` |
 | `pending` | `pending`: prompts not in `items` yet: `text`, `state` (`sending`, `refused`, `unknown`), `why` |
 | `notice` | `level`, `text` |
@@ -34,6 +36,8 @@ passes JSON both ways. The page gets `rig.listen(messages => …)` and
 | `prompt`, `draft` | `target`, `text` |
 | `show`, `stop` | `target` |
 | `place` | `target`, `at`: where the person reads, in words of the page's own, given back with the next `chat` |
+| `older` | `target`: the rows above those it has |
+| `whole` | `target`, `id`: all of a row that is `cut` |
 
 Three rules keep it independent of the protocol and of the engine:
 
