@@ -185,7 +185,7 @@ fn the_traces_find_planted_faults() {
         found("display"),
         broken(&["`after` reached [2], not [1]", "voice 1 was told 1"])
     );
-    assert_eq!(found("late"), broken(&["`too late` reached 2"]));
+    assert_eq!(found("late"), broken(&["`too late` reached [2], not []"]));
     let orphan = "`orphan` reached [2], not []";
     assert_eq!(found("gone"), broken(&[orphan, orphan]));
 }
@@ -212,7 +212,13 @@ fn nothing_of_the_first_context_enters_the_third() {
     let third = switch(&mut companion, 1);
     assert!(first < second && second < third);
 
-    for event in [heard, sound(1), call(), Voice::PersonStarted] {
+    for event in [
+        heard,
+        Voice::Replying(1),
+        sound(1),
+        call(),
+        Voice::PersonStarted,
+    ] {
         assert!(discards(&companion.step(voice(first, event))));
     }
     assert!(discards(
@@ -224,6 +230,7 @@ fn nothing_of_the_first_context_enters_the_third() {
     // The third works, and its numbers are its own.
     let again = companion.step(voice(third, call()));
     assert!(command(&again).is_some_and(|it| Some(it) > called));
+    assert_eq!(companion.step(voice(third, Voice::Replying(1))), []);
     assert!(matches!(
         companion.step(voice(third, sound(1))).as_slice(),
         [Effect::Play { .. }]
@@ -273,11 +280,39 @@ fn last_words_are_a_request_unless_the_person_left() {
     assert!(discards(&companion.step(voice(first, words()))));
 }
 
+/// Trailing words start work only if the person closed the microphone, and
+/// nothing went wrong since.
+#[test]
+fn words_after_a_failure_start_no_work() {
+    let words = || Voice::Heard("do it".to_owned());
+    let records = |effects: &[Effect]| matches!(effects, [Effect::Record { .. }]);
+    let mut companion = talking();
+    let epoch = companion.epoch();
+    let _ = companion.step(voice(epoch, Voice::Ended("failure".to_owned())));
+    assert!(records(&companion.step(voice(epoch, words()))));
+
+    let mut companion = talking();
+    let epoch = companion.epoch();
+    let _ = companion.step(Input::Talk(false));
+    let _ = companion.step(Input::Gone {
+        target: agent(1),
+        why: "lost".to_owned(),
+    });
+    assert!(discards(&companion.step(voice(epoch, words()))));
+    let _ = companion.step(Input::Back(agent(1)));
+    assert!(records(&companion.step(voice(epoch, words()))));
+}
+
 #[test]
 fn an_interrupted_reply_stays_silent_and_its_calls_are_answered() {
     let mut companion = talking();
     let epoch = companion.epoch();
-    let _ = companion.step(voice(epoch, sound(3)));
+    let begins = |reply| voice(epoch, Voice::Replying(reply));
+    assert_eq!(companion.step(begins(3)), []);
+    assert!(matches!(
+        companion.step(voice(epoch, sound(3))).as_slice(),
+        [Effect::Play { .. }]
+    ));
     let called = command(&companion.step(voice(epoch, call())));
     for interruption in [voice(epoch, Voice::PersonStarted), Input::Hush] {
         let quiet = companion.step(interruption);
@@ -290,8 +325,13 @@ fn an_interrupted_reply_stays_silent_and_its_calls_are_answered() {
         [Effect::Output { call: 1, .. }]
     ));
     assert!(discards(&companion.step(answer(called, 1))));
+    // Nor does one sound that was cut off before it was heard.
+    assert_eq!(companion.step(begins(4)), []);
+    let _ = companion.step(Input::Hush);
+    assert!(discards(&companion.step(voice(epoch, sound(4)))));
+    assert_eq!(companion.step(begins(5)), []);
     assert!(matches!(
-        companion.step(voice(epoch, sound(4))).as_slice(),
+        companion.step(voice(epoch, sound(5))).as_slice(),
         [Effect::Play { .. }]
     ));
 }
@@ -371,6 +411,11 @@ struct Ledger {
     open: BTreeSet<Epoch>,
     owners: BTreeMap<Epoch, Target>,
     lease: Option<Lease>,
+    /// The context each command was asked in, and the command now answered.
+    asked: BTreeMap<CommandId, Epoch>,
+    answering: Option<CommandId>,
+    /// The person closed the microphone, and nothing else happened to it.
+    finished: bool,
 }
 
 impl Ledger {
@@ -388,17 +433,20 @@ impl Ledger {
                 ok
             }
             Effect::Close(epoch) => self.live.take() == Some(*epoch),
-            Effect::Silence(epoch)
-            | Effect::Play { epoch, .. }
-            | Effect::Tell { epoch, .. }
-            | Effect::Output { epoch, .. } => self.live == Some(*epoch),
+            Effect::Silence(epoch) | Effect::Play { epoch, .. } => self.live == Some(*epoch),
+            Effect::Tell { epoch, .. } | Effect::Output { epoch, .. } => {
+                let asked = self.answering.and_then(|it| self.asked.remove(&it));
+                self.live == Some(*epoch) && asked == Some(*epoch)
+            }
             // The words name the context they were said in.
             Effect::Submit { target, text, .. } | Effect::Record { target, text } => {
+                let submit = matches!(effect, Effect::Submit { .. });
+                let works = self.live.is_some() || self.finished;
                 let said = self
                     .owners
                     .iter()
                     .find(|(epoch, _)| format!("{epoch:?}") == *text);
-                said.is_some_and(|(_, owner)| owner == target) && !gone(target)
+                said.is_some_and(|(_, owner)| owner == target) && !gone(target) && submit == works
             }
             Effect::Invoke { target, .. } => self.target.as_ref() == Some(target) && !gone(target),
             Effect::Arm { lease, target } => {
@@ -432,7 +480,7 @@ fn the_rules_hold_in_any_order_of_events() {
         for _ in 0..60 {
             let number = if draw(&mut seed, 2) == 0 { 1 } else { 2 };
             let epoch = Epoch(draw(&mut seed, companion.epochs + 1) + 1);
-            let input = match draw(&mut seed, 14) {
+            let input = match draw(&mut seed, 16) {
                 0 | 1 => Input::Pin(agent(number)),
                 2 | 3 => Input::Talk(draw(&mut seed, 4) > 0),
                 4 | 5 => Input::Released(epoch),
@@ -451,6 +499,8 @@ fn the_rules_hold_in_any_order_of_events() {
                 },
                 12 if draw(&mut seed, 2) == 0 => Input::Touched,
                 12 => Input::Allow(agent(number)),
+                13 => voice(Some(epoch), Voice::Replying(draw(&mut seed, 4))),
+                14 => voice(Some(epoch), Voice::Ended(String::new())),
                 _ => Input::Act {
                     lease: Lease(draw(&mut seed, companion.leases + 1)),
                     act: String::new(),
@@ -462,7 +512,10 @@ fn the_rules_hold_in_any_order_of_events() {
                 Input::Released(epoch) => {
                     ledger.open.remove(epoch);
                 }
-                Input::Pin(target) => ledger.target = Some(target.clone()),
+                Input::Pin(target) => {
+                    ledger.finished &= ledger.target.as_ref() == Some(target);
+                    ledger.target = Some(target.clone());
+                }
                 Input::Back(_) => {
                     ledger.gone.remove(&number);
                 }
@@ -471,12 +524,32 @@ fn the_rules_hold_in_any_order_of_events() {
                 }
                 _ => {}
             }
+            match &input {
+                Input::Talk(false) => ledger.finished |= ledger.live.is_some(),
+                Input::Gone { target, .. } => {
+                    ledger.finished &= ledger.target.as_ref() != Some(target);
+                }
+                Input::Voice {
+                    epoch,
+                    event: Voice::Ended(_),
+                } if ledger.live == Some(*epoch) => ledger.finished = false,
+                _ => {}
+            }
+            ledger.answering = match &input {
+                Input::Answered { command, .. } => Some(*command),
+                _ => None,
+            };
             let touched = input == Input::Touched;
             played.push(input.clone());
             for effect in companion.step(input) {
                 opened += usize::from(matches!(effect, Effect::Open { .. }));
                 late += usize::from(matches!(effect, Effect::Record { .. }));
                 let judged = ledger.judge(&effect);
+                if let (Some(command), Some(epoch)) =
+                    (command(std::slice::from_ref(&effect)), ledger.live)
+                {
+                    ledger.asked.insert(command, epoch);
+                }
                 assert_eq!(judged, Ok(()), "run {run}: {effect:?} after {played:?}");
             }
             assert!(!touched || ledger.lease.is_none(), "run {run}: {played:?}");
@@ -513,7 +586,12 @@ fn the_ledger_finds_planted_faults() {
         lease: Lease(1),
         act: String::new(),
     };
-    for fault in [open(2, 1), open(2, 2), misrouted, stale, unleased] {
+    // An answer that nobody asked for in this context.
+    let unasked = Effect::Tell {
+        epoch: Epoch(1),
+        text: String::new(),
+    };
+    for fault in [unasked, open(2, 1), open(2, 2), misrouted, stale, unleased] {
         assert!(started().judge(&fault).is_err(), "{fault:?}");
     }
 }

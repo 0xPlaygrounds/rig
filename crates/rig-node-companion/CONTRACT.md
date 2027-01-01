@@ -11,9 +11,9 @@ An experiment for the Rig nodes brief. Nothing in the product uses it yet.
 3. What is asked in a context waits in that context and ends with it. An answer goes to the context that asked, or nowhere. The remote work itself goes on, and its answer is in the agent's own conversation.
 4. `Open` carries a target and an epoch. It carries no history, roster, selection or trace of another context.
 5. A switch silences first. The next context opens once the last one's devices are released. If that is never said, the microphone stays closed.
-6. Words that arrive between `Close` and `Released` belong to the agent they were said to. They are a request if the person only closed the microphone, and a `Record`, which starts no work, if they switched. Later ones are discarded.
+6. Words that arrive between `Close` and `Released` belong to the agent they were said to. They are a request if the person only closed the microphone, and a `Record`, which starts no work, if they switched, the provider ended the context or the agent was lost since. Later ones are discarded.
 7. A lost target stays the target, and nothing is sent. Its return does not open the microphone.
-8. An interruption silences the replies so far. Answers to tool calls still go to the same context, because the tool ran and the model would otherwise run it again.
+8. An interruption silences every reply begun so far, also one not heard yet. Sound plays only for a reply whose `Replying` came after it. Answers to tool calls still go to the same context, because the tool ran and the model would otherwise run it again.
 9. A lease to use this computer belongs to an agent, whoever the person speaks to. A touch ends it with `Disarm` in the same step, before the network is told with `Revoked`, and no answer is waited for. An ended lease is never valid again.
 10. `Discarded` says what kind of thing was dropped, never what was in it.
 
@@ -31,6 +31,12 @@ Needed from transport:
 Needed from the session owner:
 
 - Which agent is the first ordinary one of a fresh session. It is an input here, never a guess.
+
+The caller also keeps what this cannot see:
+
+- Epochs, commands and leases mean nothing to another `Companion`. Inputs for one that was replaced must not reach the next.
+- `Act` names no sender. Check that the authenticated agent holds the lease before the step, and the lease again before a queued `Perform`.
+- `Gone` is for agents the person chose or allowed, since each is remembered until `Back`. Unanswered commands are remembered until their context closes.
 
 The caller must bound the wait for `Released`, and must not log the content of inputs or effects across contexts.
 

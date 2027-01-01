@@ -12,7 +12,7 @@ idle 1
 only 1 first
 only 1 waiting
 only 2 for two
-not 2 stale
+never stale
 only 1 again
 untold 2
 untold 3

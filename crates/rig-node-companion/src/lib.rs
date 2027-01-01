@@ -49,6 +49,13 @@ pub struct Epoch(u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommandId(u64);
 
+impl CommandId {
+    /// The commands of a [`Companion`] count up from 1.
+    pub fn number(self) -> u64 {
+        self.0
+    }
+}
+
 /// One permission to use this computer. Never granted again once ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Lease(u64);
@@ -60,7 +67,9 @@ pub enum Voice {
     Heard(String),
     /// The person began to speak, over a reply if one plays.
     PersonStarted,
-    /// Sound of a reply. Later replies of a context have higher numbers.
+    /// The model begins a reply. Only sound of the last one begun is played.
+    Replying(u64),
+    /// Sound of a reply.
     Audio { reply: u64, samples: Vec<i16> },
     /// The live model calls a tool.
     Call {
@@ -181,10 +190,8 @@ pub enum Effect {
 #[derive(Debug)]
 struct Live {
     epoch: Epoch,
-    /// The newest reply that sounded.
-    latest: Option<u64>,
-    /// The newest reply the person cut off. It and those before stay silent.
-    cut: Option<u64>,
+    /// The reply that may sound: the last begun, until the person cuts in.
+    reply: Option<u64>,
     /// What the target was asked, each with the live model's call if it was one.
     waiting: BTreeMap<CommandId, Option<u64>>,
 }
@@ -198,7 +205,8 @@ struct Closing {
     finished: bool,
 }
 
-/// The state of the companion: see [`Companion::step`].
+/// The state of the companion: see [`Companion::step`]. An [`Epoch`], a
+/// [`CommandId`] or a [`Lease`] means nothing to another one.
 #[derive(Debug, Default)]
 pub struct Companion {
     target: Option<Target>,
@@ -233,9 +241,7 @@ impl Companion {
             Input::Pin(target) => {
                 if self.target.as_ref() != Some(&target) {
                     self.shut(false, &mut out);
-                    if let Some(closing) = &mut self.closing {
-                        closing.finished = false;
-                    }
+                    self.unfinish();
                     self.target = Some(target);
                 }
                 self.open(&mut out);
@@ -268,6 +274,7 @@ impl Companion {
                 if self.target.as_ref() == Some(&target) {
                     self.wanted = false;
                     self.shut(false, &mut out);
+                    self.unfinish();
                     out.push(Effect::Show(why.clone()));
                 }
                 self.gone.insert(target, why);
@@ -319,8 +326,7 @@ impl Companion {
         let epoch = Epoch(self.epochs);
         self.live = Some(Live {
             epoch,
-            latest: None,
-            cut: None,
+            reply: None,
             waiting: BTreeMap::new(),
         });
         out.push(Effect::Open { epoch, target });
@@ -338,9 +344,16 @@ impl Companion {
         }
     }
 
+    /// Words still to come from the closing context start no work any more.
+    fn unfinish(&mut self) {
+        if let Some(closing) = &mut self.closing {
+            closing.finished = false;
+        }
+    }
+
     fn interrupt(&mut self, out: &mut Vec<Effect>) {
         if let Some(live) = &mut self.live {
-            live.cut = live.latest;
+            live.reply = None;
             out.push(Effect::Silence(live.epoch));
         }
     }
@@ -356,6 +369,7 @@ impl Companion {
         let (Some(live), Some(target)) = (live, self.target.clone()) else {
             let what = match event {
                 Voice::Heard(text) => return self.heard_late(epoch, text, out),
+                Voice::Replying(_) => "a reply of a closed context",
                 Voice::PersonStarted => "an interruption of a closed context",
                 Voice::Audio { .. } => "sound of a closed context",
                 Voice::Call { .. } => "a tool call of a closed context",
@@ -390,17 +404,17 @@ impl Companion {
                     arguments,
                 });
             }
+            Voice::Replying(reply) => live.reply = Some(reply),
             Voice::PersonStarted => self.interrupt(out),
             Voice::Audio { reply, samples } => {
-                if live.cut.is_some_and(|cut| reply <= cut) {
-                    return out.push(Effect::Discarded("sound of a reply that was cut off"));
-                }
-                live.latest = live.latest.max(Some(reply));
-                out.push(Effect::Play { epoch, samples });
+                out.push(match live.reply == Some(reply) {
+                    true => Effect::Play { epoch, samples },
+                    false => Effect::Discarded("sound of a reply that was cut off"),
+                });
             }
             Voice::Ended(why) => {
                 self.wanted = false;
-                self.shut(true, out);
+                self.shut(false, out);
                 out.push(Effect::Show(why));
             }
         }

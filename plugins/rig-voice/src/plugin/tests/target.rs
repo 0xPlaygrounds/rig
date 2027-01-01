@@ -134,12 +134,22 @@ fn a_looked_up_target_alone_misroutes_what_waits() -> Result<(), String> {
 /// The live model of an ordinary agent is told of every other agent, and of
 /// what is on screen.
 #[test]
-fn a_new_context_is_told_the_roster_and_the_selection() -> Result<(), String> {
+fn a_new_context_is_told_the_roster_the_selection_and_earlier_words() -> Result<(), String> {
     let mut stage = Integrated::new()?;
     stage.act(Step::Target(2));
     let (agent, _) = stage.agent(2);
     let told = instructions(stage.app.world_mut(), agent, None);
     assert!(told.contains("Selected: agent 1 (main)."), "{told}");
     assert!(told.contains("Agent 1 (main) [selected]"), "{told}");
+    // So is one that returns to an agent of what was said to it before.
+    let mut stage = Integrated::new()?;
+    stage.act(Step::Target(1));
+    let (context, text) = (1, "earlier words");
+    stage.act(Step::Heard { context, text });
+    stage.act(Step::Target(2));
+    stage.act(Step::Target(1));
+    let (agent, _) = stage.agent(1);
+    let told = instructions(stage.app.world_mut(), agent, None);
+    assert!(told.contains("User: earlier words"), "{told}");
     Ok(())
 }
