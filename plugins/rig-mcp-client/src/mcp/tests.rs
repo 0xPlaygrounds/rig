@@ -23,6 +23,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::approval;
 
+/// A file that the stub writes as its tool `hang` is called, and then it goes.
+const LEAVES: &str = "RIG_STUB_MCP_LEAVES";
 /// Set in the environment of the stub server this test binary runs as.
 const STUB: &str = "RIG_MCP_STUB";
 
@@ -173,7 +175,13 @@ fn stub() {
                 "description": "Never answers.",
                 "inputSchema": { "type": "object" },
             }]}),
-            Some("tools/call") if params.get("name") == Some(&json!("hang")) => continue,
+            Some("tools/call") if params.get("name") == Some(&json!("hang")) => {
+                let Some(file) = std::env::var_os(LEAVES) else {
+                    continue;
+                };
+                std::fs::write(file, "written").ok();
+                return;
+            }
             Some("tools/call") => {
                 let number = |key| {
                     params
@@ -446,6 +454,61 @@ fn stub_tools_come_and_go_with_its_server() {
     assert_eq!(
         status(app.world_mut(), "stub"),
         Some(McpStatus::Retrying("server `stub` disconnected".to_owned()))
+    );
+    std::fs::remove_dir_all(project).ok();
+}
+
+/// The server does what it was asked, and goes before it answers. That is no answer
+/// of the tool, so the call is not said to have failed by itself.
+#[test]
+fn a_server_that_writes_and_goes_leaves_its_call_without_an_answer() {
+    let project = project("writes-and-goes");
+    let file = project.join("written");
+    write_servers(
+        &project.join("home/mcp.json"),
+        json!({ "stub": stub_server(json!({ LEAVES: file })) }),
+    );
+    let model =
+        Model::from_stream_turns([calls("c1", "stub__hang", json!({})), reply("It went away.")]);
+    let (mut app, wakes) = app_in(&project, "[mcp]\nfirst_retry_secs = 3600", None);
+    app.init_resource::<Outputs>().add_observer(
+        |settled: On<Add<Settled>>,
+         calls: Query<&Outcome, With<ToolRequest>>,
+         mut log: ResMut<Outputs>| {
+            if let Ok(outcome) = calls.get(settled.entity) {
+                let result = outcome.tool_result();
+                let kind = result.error().map(|error| error.kind().as_str());
+                log.0.push(kind.unwrap_or("no error").to_owned());
+            }
+        },
+    );
+    app.finish();
+    app.update();
+    let world = app.world_mut();
+    let agent = world
+        .query_filtered::<Entity, With<Agent>>()
+        .iter(world)
+        .next();
+    let connection = connect(&model);
+    assert!(agent.is_some() && connection.is_some());
+    let (Some(agent), Some(connection)) = (agent, connection) else {
+        return;
+    };
+    app.world_mut().entity_mut(agent).insert(connection);
+    run_until(&mut app, &wakes, |world| has(world, "stub__hang"));
+    app.world_mut()
+        .trigger(Deliver::new(agent, "Write.", DeliveryMode::Queue));
+    run_until(&mut app, &wakes, |world| {
+        model.request_count() == 2 && !world.entity(agent).contains::<ActiveTurn>()
+    });
+    assert_eq!(
+        std::fs::read_to_string(file).ok().as_deref(),
+        Some("written")
+    );
+    let outputs = &app.world().resource::<Outputs>().0;
+    assert!(
+        matches!(outputs.as_slice(), [kind] if ["network", "provider"].contains(&kind.as_str())),
+        "{outputs:?}"
     );
     std::fs::remove_dir_all(project).ok();
 }
