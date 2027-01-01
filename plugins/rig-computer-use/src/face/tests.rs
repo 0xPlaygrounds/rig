@@ -196,8 +196,7 @@ fn she_says_whom_the_words_are_for_while_the_person_speaks_or_writes() {
     let (mut face, fox) = hers();
     face.partner = partner("main on server");
     assert_eq!(face.look().said, None);
-    let hears = |name: &str| Some(Companion(partner(name)));
-    face.listening = hears("main on server");
+    face.listening = Some(Companion(partner("main on server")));
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));
     // Also while an agent has the computer.
     let worn = fox.take(&|| false).ok();
