@@ -548,7 +548,7 @@ printf 'rig-describe 1\\ncommand\\tstats\\t-\\theadless\\tsession\\tCount\\n' > 
     let unknown = first.invocation(&["statz"]).err();
     let unknown = unknown.map(|why| why.to_string()).unwrap_or_default();
     assert!(
-        unknown.ends_with("commands: build, update, plugin, help, help-agents, stats"),
+        unknown.ends_with("commands: build, update, plugin, node, help, help-agents, stats"),
         "{unknown}"
     );
 }
@@ -773,6 +773,10 @@ fn a_secret_is_read_byte_by_byte_and_ctrl_c_gives_none() {
     assert_eq!(read(b"ab\x7fc\rleft over"), Some(b"ac".to_vec()));
     assert_eq!(read("pé\x7f".as_bytes()), Some(b"p".to_vec()));
     assert_eq!(read(b"ab\x03\r"), None);
+    assert_eq!(
+        read(b"\x1b[200~secret\x1b[201~\r"),
+        Some(b"secret".to_vec())
+    );
 }
 
 /// A trial build stopped by a Ctrl-C the launcher heard before the trial's
@@ -1279,8 +1283,8 @@ fn a_signal_ends_the_wait_to_promote_a_ready_trial() {
         &home.staged(),
         &format!(
             "[ -n \"$RIG_DESCRIBE\" ] && exit 0
-{}(sleep 1; kill -TERM {}) &",
-            fake_agent::commands(&[Step::Ready]),
+{}(sleep 0.7; if test -e \"$RIG_RUN/ready\" || test -e \"$RIG_RUN/screen\"; then touch \"$RIG_HOME/stale\"; fi; kill -TERM {}) &",
+            fake_agent::commands(&[Step::Ready, Step::Screen]),
             std::process::id()
         ),
     ));
@@ -1307,6 +1311,10 @@ fn a_signal_ends_the_wait_to_promote_a_ready_trial() {
     let waited = started.elapsed();
     assert_eq!(stop::heard(), Some(libc::SIGTERM), "the launcher heard it");
     assert!(waited < Duration::from_secs(5), "{waited:?}");
+    assert!(
+        !home.root().join("stale").exists(),
+        "exited trial still advertised as running"
+    );
 }
 
 /// Two launchers that start after `rig build` staged a build for any
@@ -2663,5 +2671,128 @@ fn a_mac_opens_windows_at_its_screen_and_not_over_ssh() {
         assert_eq!(asked, Ok(Window::Asked));
     } else {
         assert!(asked.is_err_and(|why| why.detail.contains("SSH")));
+    }
+}
+
+#[test]
+fn resuming_holds_the_session_until_the_claim_is_dropped() {
+    let home = TempHome::new("rig-claim", "duration");
+    let (id, session) = need_ok!(home.new_session());
+    need_ok!(session.mark_saved());
+    let (claimed, _) = need_ok!(claim(&home, Start::Resume(id), None));
+    assert!(need_ok!(session.hold_existing()).is_none());
+    drop(claimed);
+    assert!(need_ok!(session.hold_existing()).is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_reloaded_launcher_keeps_the_session_lock_in_the_second_agent() {
+    let home = builds("holds-reload", "", "");
+    need_ok!(fs::remove_file(home.staged()));
+    let probe = r#"flock -n "$RIG_HOME/sessions/$RIG_SESSION/launcher.lock" -c 'echo claimed' || echo busy"#;
+    let probe = sh(&format!("({probe}) >> \"$RIG_HOME/claims\""));
+    let script = fake_agent::script(&[
+        &[
+            sh(SAVE),
+            Step::Ready,
+            probe.clone(),
+            Step::End(AgentEnd::Reload),
+        ],
+        &[Step::Ready, probe, Step::End(AgentEnd::Quit)],
+    ]);
+    need_ok!(fs::write(home.good(), script));
+    need_ok!(run_claimed(&home, Start::New, Invocation::default(), false));
+    assert_eq!(read_home(&home, "claims"), "busy\nbusy\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_relative_edit_on_resume_goes_to_the_saved_project() {
+    let home = builds("resume-cwd", "", "");
+    let run = need_ok!(locks::hold_run(&home));
+    let saved = home.root().join("saved");
+    let here = home.root().join("here");
+    need_ok!(fs::create_dir_all(&saved));
+    need_ok!(fs::create_dir_all(&here));
+    let (id, _) = need_ok!(saved_in(&home, &saved));
+    need_ok!(fs::remove_file(home.staged()));
+    let script = fake_agent::script(&[&[Step::Ready, sh("echo edit > relative")]]);
+    need_ok!(fs::write(home.good(), script));
+    need_ok!(run_agent_with(
+        &home,
+        need_ok!(no_launcher(&home)),
+        run.dir(),
+        Start::Resume(id),
+        Some(&here),
+        Invocation::default(),
+        false,
+    ));
+    assert_eq!(
+        (
+            saved.join("relative").exists(),
+            here.join("relative").exists()
+        ),
+        (true, false)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_held_reload_requiring_another_secret_keeps_the_old_build() {
+    let home = builds("held-secret", "", "");
+    need_ok!(fs::remove_file(home.staged()));
+    let asks = home.bin().join("asks");
+    need_ok!(write_script(
+        &asks,
+        r#"[ -n "$RIG_DESCRIBE" ] || exit 1
+printf 'rig-describe 1\nsecret\tcrypt\tPassphrase\n' > "$RIG_DESCRIBE""#
+    ));
+    let script = fake_agent::script(&[
+        &[
+            Step::Ready,
+            sh(r#"mv "$RIG_HOME/bin/asks" "$RIG_HOME/bin/staged""#),
+            Step::End(AgentEnd::Reload),
+        ],
+        &[
+            Step::Ready,
+            sh(r#"echo "$RIG_NOTICE" > "$RIG_HOME/refusal""#),
+        ],
+    ]);
+    need_ok!(fs::write(home.good(), script));
+    let run = need_ok!(locks::hold_run(&home));
+    let mut launch = need_ok!(no_launcher(&home));
+    launch.terminal = true;
+    launch.args.push(crate::node::UNATTENDED.into());
+    need_ok!(run_agent_with(
+        &home,
+        launch,
+        run.dir(),
+        Start::New,
+        None,
+        Invocation::default(),
+        false
+    ));
+    assert!(read_home(&home, "refusal").contains("missing RIG_SECRET_CRYPT"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replacement_keeps_a_held_terminal_unattended_even_in_safe_mode() {
+    let seat = Seat {
+        terminal: true,
+        display: true,
+        keeps_terminal: true,
+    };
+    for safe in [false, true] {
+        let mut args = vec![OsString::from(crate::node::UNATTENDED)];
+        if safe {
+            args.insert(0, "--safe".into());
+        }
+        seat.keep_preference(&mut args);
+        let words: Vec<_> = args.iter().filter_map(|arg| arg.to_str()).collect();
+        let (kept, rest) = safe_flag(words);
+        assert_eq!(safe, kept);
+        assert_eq!(rest, [crate::node::UNATTENDED, TERMINAL_OPTION]);
     }
 }

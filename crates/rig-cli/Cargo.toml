@@ -18,6 +18,8 @@ rig-harness-protocol = { path = "../rig-harness-protocol", version = "0.48.0" }
 # ending signal on to its agent and waits for it.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+# It holds the terminal of `rig node`.
+rig-workspaces = { path = "../../plugins/rig-workspaces", version = "0.48.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Nonblocking local display checks, including Linux abstract X11 sockets.
