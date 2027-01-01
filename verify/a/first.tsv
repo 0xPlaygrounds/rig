@@ -8,7 +8,7 @@ a7	caught	removed machine still has two chat rows
 b1	caught	second sender not accepted
 b2	caught	changed payload accepted, not conflict
 b3	caught	orphan accepted, not uncertain
-b4	caught	power cut counted two executions instead of one
+b4	caught	power-cut retry caused two model requests instead of one; external write ledger still X
 b5	caught	store failure ignored and power cuts lost acknowledged work
 b6	caught	early power cut lost the first prompt
 b7	survived	withhold saved marker and require uncertain, not unsaved

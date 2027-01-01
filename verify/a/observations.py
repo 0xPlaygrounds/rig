@@ -19,6 +19,7 @@ for run in sys.argv[1:]:
             if code == '0':
                 outcomes[name][suite + ' pass'] += 1
                 continue
+            log = re.sub(r'\x1b\[[0-9;]*m', '', log)
             tests = re.findall(r'^test (\S+) \.\.\. FAILED|^\s*FAIL \[[^\n]*?\] \([^)]*\) \S+ (\S+)', log, re.M)
             errors = {rust or nextest for rust, nextest in tests}
             for error in errors or {'unclassified'}:
