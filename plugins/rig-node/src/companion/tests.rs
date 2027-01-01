@@ -497,6 +497,19 @@ fn an_answer_ends_with_its_turn_or_where_somebody_else_speaks() {
     let rows = [mine, (Notice, "failed"), (User, "b"), (Agent, "not it")];
     assert!(fails(of(false, &rows)));
     assert!(fails(of(false, &[(Kept, "mine")])));
+    // It failed before an answer, and a note has the place of the message.
+    let note = Row {
+        kind: Notice,
+        text: "Not answered: no model.\nYou wrote: mine".to_owned(),
+        ..row(User, "mine")
+    };
+    let why = Found::End(Answer::Failed("Not answered: no model.".to_owned()));
+    let later = [row(User, "next"), row(Agent, "not it")];
+    for works in [false, true] {
+        assert_eq!(answer(std::slice::from_ref(&note), "it", works), why);
+        let rows: Vec<_> = [note.clone()].into_iter().chain(later.clone()).collect();
+        assert_eq!(answer(&rows, "it", works), why);
+    }
 }
 
 /// Says something, and has the rows that are read of it changed by `edit` once
@@ -582,4 +595,32 @@ fn what_never_comes_is_given_up_with_words() {
             "{answer:?}"
         );
     }
+}
+
+/// The turn failed for good, so nothing else comes.
+#[test]
+fn words_that_are_given_back_in_a_note_end_with_its_first_line() {
+    let answer = edited(|reply| match reply {
+        Reply::Snapshot {
+            through,
+            turn,
+            first,
+            mut rows,
+        } => {
+            rows.retain(|row| row.sent.is_some());
+            for row in &mut rows {
+                row.kind = RowKind::Notice;
+                row.text = format!("Not answered: no model.\nYou wrote: {}", row.text);
+            }
+            Reply::Snapshot {
+                through,
+                turn,
+                first,
+                rows,
+            }
+        }
+        other => other,
+    });
+    let why = Answer::Failed("Not answered: no model.".to_owned());
+    assert_eq!(answer, Some(why));
 }
