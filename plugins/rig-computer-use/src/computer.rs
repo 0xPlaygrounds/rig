@@ -48,6 +48,109 @@ enum Shows {
     Hers(Worn),
     /// One of its own, where Rig draws no windows. Without one, all else still works.
     Own(Mutex<Option<Sign>>),
+    /// The companion's, while there is one, or else one of its own.
+    Elsewhere(Elsewhere),
+}
+
+/// What of this process's own fox is there, and what the companion is told.
+struct Elsewhere {
+    line: std::os::unix::net::UnixStream,
+    own: Arc<Mutex<Aside>>,
+}
+
+/// Its own fox, and its mood. `over` once the computer was given back.
+struct Aside {
+    sign: Option<Sign>,
+    mood: Mood,
+    over: bool,
+}
+
+impl Elsewhere {
+    /// Asks the node of this machine whether a companion shows it. None without a node.
+    fn ask(host: &Host, dir: &Path) -> Option<Self> {
+        use std::io::{BufRead, BufReader, Write};
+        let home = std::env::var_os("RIG_HOME")?;
+        let path = Path::new(&home).join("node/control.sock");
+        let mut line = std::os::unix::net::UnixStream::connect(path).ok()?;
+        line.write_all(b"{\"computer\":true}\n").ok()?;
+        let mut told = BufReader::new(line.try_clone().ok()?).lines();
+        let own = Arc::new(Mutex::new(Aside {
+            sign: None,
+            mood: Mood::Looking,
+            over: false,
+        }));
+        let (host, dir) = (host.clone(), dir.to_owned());
+        let appears = move |own: &Mutex<Aside>| {
+            let mut own = lock(own);
+            if own.over || own.sign.is_some() {
+                return;
+            }
+            fs::remove_file(dir.join("fox")).ok();
+            note_sign("there");
+            own.sign = host.sign(&dir).ok();
+            let mood = own.mood;
+            if let Some(sign) = &mut own.sign {
+                sign.show(mood);
+            }
+        };
+        let shown = |said: &str| said.contains("true");
+        if !told.next()?.ok().is_some_and(|said| shown(&said)) {
+            appears(&own);
+        }
+        let (mine, mut answers) = (own.clone(), line.try_clone().ok()?);
+        thread::spawn(move || {
+            for said in told.map_while(Result::ok) {
+                match shown(&said) {
+                    true => {
+                        if lock(&mine).sign.take().is_some() {
+                            note_sign("gone");
+                        }
+                        answers.write_all(b"\"bare\"\n").ok();
+                    }
+                    false => appears(&mine),
+                }
+            }
+            // The node is gone, and nobody knows what the companion shows.
+            appears(&mine);
+        });
+        Some(Self { line, own })
+    }
+
+    fn show(&self, mood: Mood) {
+        use std::io::Write;
+        let mut own = lock(&self.own);
+        own.mood = mood;
+        match &mut own.sign {
+            Some(sign) => sign.show(mood),
+            None => {
+                let mood = format!("\"{mood:?}\"\n").to_lowercase();
+                (&self.line).write_all(mood.as_bytes()).ok();
+            }
+        }
+    }
+}
+
+/// For a test: when this process's own fox came and went.
+fn note_sign(what: &str) {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("COMPANION_SIGNS") else {
+        return;
+    };
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
+    if let Ok(mut file) = File::options().create(true).append(true).open(path) {
+        writeln!(file, "{} {what}", now.as_millis()).ok();
+    }
+}
+
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        let mut own = lock(&self.own);
+        own.over = true;
+        if own.sign.take().is_some() {
+            note_sign("gone");
+        }
+        self.line.shutdown(std::net::Shutdown::Both).ok();
+    }
 }
 
 /// The person's computer in an agent's hands. Dropped, it is theirs again.
@@ -94,7 +197,10 @@ impl Computer {
         person.greet(Duration::from_secs(5))?;
         let fox = match hers {
             Some(hers) => Shows::Hers(hers),
-            None => Shows::Own(Mutex::new(host.sign(&dir).ok())),
+            None => match Elsewhere::ask(&host, &dir) {
+                Some(it) => Shows::Elsewhere(it),
+                None => Shows::Own(Mutex::new(host.sign(&dir).ok())),
+            },
         };
         let mut eye = host.eye(&dir)?;
         let (shown, size) = first(&mut eye)?;
@@ -117,6 +223,7 @@ impl Computer {
     fn show(&self, mood: Mood) {
         match &self.fox {
             Shows::Hers(fox) => fox.show(mood),
+            Shows::Elsewhere(it) => it.show(mood),
             Shows::Own(fox) => {
                 if let Some(fox) = &mut *lock(fox) {
                     fox.show(mood);

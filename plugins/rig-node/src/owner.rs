@@ -6,6 +6,48 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+/// An agent to make like another, and who waits for its id.
+type Wish = (String, String, std::sync::mpsc::Sender<Option<String>>);
+
+/// The agents that were made and are not known to be saved.
+#[derive(Resource, Default)]
+struct Made(Vec<(String, std::sync::mpsc::Sender<Option<String>>)>);
+
+fn agent(world: &mut World, id: &str) -> Option<Entity> {
+    let mut all = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    let mut found = all.iter(world).filter(|(_, it)| it.0 == id);
+    found.next().map(|(agent, _)| agent)
+}
+
+/// Makes the agents that were asked for. The id of each says what asked for it.
+fn make(world: &mut World, wishes: &std::sync::mpsc::Receiver<Wish>) {
+    while let Ok((id, like, tell)) = wishes.try_recv() {
+        let fresh = format!("fresh-{id}");
+        if agent(world, &fresh).is_none() {
+            let made = agent(world, &like).and_then(|like| {
+                let spec = AgentSpec {
+                    id: Some(AgentId(fresh.clone())),
+                    ..Default::default()
+                };
+                let like = rig_harness::prelude::Origin::Like(like);
+                rig_harness::rig_ecs::spawn::spawn(world, like, spec).ok()
+            });
+            let log = made.and_then(|agent| world.get_mut::<Conversation>(agent));
+            let Some(mut log) = log else {
+                let _ = tell.send(None);
+                continue;
+            };
+            let birth = serde_json::json!({ "fresh": id });
+            log.add_aside(Aside::new(
+                "rig.node-start",
+                Author::plugin("rig-node"),
+                birth,
+            ));
+        }
+        world.resource_mut::<Made>().0.push((fresh, tell));
+    }
+}
+
 pub(super) fn install(app: &mut App) {
     let (Ok(node), Ok(start), Ok(incarnation)) = (
         std::env::var("CROSS_NODE"),
@@ -52,6 +94,26 @@ pub(super) fn install(app: &mut App) {
             commands.trigger(Exit(ExitReason::Quit));
         }
     });
+    let (wish, wishes) = std::sync::mpsc::channel::<Wish>();
+    let wishes = Mutex::new(wishes);
+    app.init_resource::<Made>()
+        .add_systems(First, move |world: &mut World| {
+            if let Ok(wishes) = wishes.lock() {
+                make(world, &wishes);
+            }
+        })
+        .add_systems(
+            Persist,
+            (|log: Log, mut made: ResMut<Made>| {
+                if !made.0.is_empty() && log.keeps() {
+                    for (id, tell) in made.0.drain(..) {
+                        let _ = tell.send(Some(id));
+                    }
+                }
+            })
+            .after(WriteLogs)
+            .after(MarkSaved),
+        );
     let mut boot = Some(move || {
         let session = id.to_string();
         let _ = std::thread::spawn(move || {
@@ -114,6 +176,32 @@ pub(super) fn install(app: &mut App) {
                             return Ok(());
                         } else {
                             Reply::Rejected(Reject::Denied)
+                        }
+                    } else if let Op::NewAgent { id } = &request.op {
+                        let (tell, made) = std::sync::mpsc::channel();
+                        let like = request.target.agent.clone();
+                        if !valid() || wish.send((id.clone(), like, tell)).is_err() {
+                            Reply::Rejected(Reject::Denied)
+                        } else {
+                            wake.wake();
+                            let made = made.recv_timeout(Duration::from_secs(6)).ok().flatten();
+                            let target = rig_nodes::Target {
+                                node: node.clone(),
+                                session: session.clone(),
+                                agent: String::new(),
+                            };
+                            let list = Request {
+                                target,
+                                op: Op::List,
+                            };
+                            let listed = rt.block_on(client.request(node.clone(), list));
+                            let row = match listed {
+                                Reply::Agents { agents, .. } => agents
+                                    .into_iter()
+                                    .find(|row| Some(&row.agent) == made.as_ref()),
+                                _ => None,
+                            };
+                            row.map_or(Reply::Rejected(Reject::Invalid), Reply::Agent)
                         }
                     } else {
                         rt.block_on(client.ask(

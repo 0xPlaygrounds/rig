@@ -32,7 +32,24 @@ struct Owner {
     row: SessionRow,
     queue: mpsc::Sender<Work>,
 }
+/// Whom the companion of this desktop is for. Written by this process alone.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct Pick {
+    revision: u64,
+    target: Option<Value>,
+}
+/// What the companion and the session that has the computer are told of each other.
+#[derive(Default)]
+struct Show {
+    companion: Option<Uuid>,
+    computer: Option<(Uuid, Value)>,
+    /// That one's own fox is gone, or it never had one.
+    bare: bool,
+}
 struct Desk {
+    pick: Mutex<Pick>,
+    show: Mutex<Show>,
+    news: tokio::sync::watch::Sender<u64>,
     node: PairedNode,
     dir: PathBuf,
     owners: Mutex<BTreeMap<String, Owner>>,
@@ -157,8 +174,126 @@ impl Desk {
         };
         Ok(json!(answer))
     }
+    /// Turns the companion to `target`, if nobody did since `revision`.
+    async fn turn(&self, revision: u64, target: Option<Value>) -> Result<Value> {
+        let mut pick = self.pick.lock().await;
+        ensure!(pick.revision == revision, "changed");
+        let next = Pick {
+            revision: revision + 1,
+            target,
+        };
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.dir)?;
+        write!(tmp, "{}", json!(next))?;
+        tmp.as_file().sync_all()?;
+        tmp.persist(self.dir.join("pick"))?;
+        *pick = next;
+        self.news.send_modify(|at| *at += 1);
+        Ok(json!({"revision":pick.revision}))
+    }
+    /// The companion, for as long as it is connected: each line is all it has to know.
+    async fn companion(&self, w: &mut Wire) -> Result<()> {
+        let me = Uuid::new_v4();
+        let mut news = self.news.subscribe();
+        self.show.lock().await.companion = Some(me);
+        self.news.send_modify(|at| *at += 1);
+        // A session that shows a fox of its own takes it away first.
+        let bare = async {
+            loop {
+                {
+                    let show = self.show.lock().await;
+                    if show.computer.is_none() || show.bare {
+                        break;
+                    }
+                }
+                if news.changed().await.is_err() {
+                    break;
+                }
+            }
+        };
+        let _ = timeout(Duration::from_secs(2), bare).await;
+        let result = async {
+            loop {
+                news.mark_unchanged();
+                let pick = self.pick.lock().await.clone();
+                let mood = self
+                    .show
+                    .lock()
+                    .await
+                    .computer
+                    .as_ref()
+                    .map(|it| it.1.clone());
+                write(w, json!({"pick":pick,"computer":mood})).await?;
+                tokio::select! {
+                    _ = w.fill_buf() => break,
+                    _ = news.changed() => {}
+                }
+            }
+            Ok(())
+        }
+        .await;
+        let mut show = self.show.lock().await;
+        if show.companion == Some(me) {
+            show.companion = None;
+        }
+        drop(show);
+        self.news.send_modify(|at| *at += 1);
+        result
+    }
+    /// A session that has the computer, until it hangs up. It is told whether the
+    /// companion shows that, and says its mood, and once its own fox is gone.
+    async fn computer(&self, w: &mut Wire) -> Result<()> {
+        let me = Uuid::new_v4();
+        let mut news = self.news.subscribe();
+        {
+            let mut show = self.show.lock().await;
+            show.bare = show.companion.is_some();
+            show.computer = Some((me, json!("looking")));
+        }
+        self.news.send_modify(|at| *at += 1);
+        let result = async {
+            let mut told = None;
+            loop {
+                let shown = self.show.lock().await.companion.is_some();
+                if told != Some(shown) {
+                    if !shown {
+                        self.show.lock().await.bare = false;
+                    }
+                    write(w, json!({"shown":shown})).await?;
+                    told = Some(shown);
+                }
+                tokio::select! {
+                    line = read(w) => {
+                        let line = line?;
+                        let mut show = self.show.lock().await;
+                        if line == json!("bare") {
+                            show.bare = true;
+                        } else if let Some((it, mood)) = &mut show.computer && *it == me {
+                            *mood = line;
+                        }
+                        drop(show);
+                        self.news.send_modify(|at| *at += 1);
+                    }
+                    _ = news.changed() => {}
+                }
+            }
+        }
+        .await;
+        let mut show = self.show.lock().await;
+        if show.computer.as_ref().is_some_and(|it| it.0 == me) {
+            show.computer = None;
+        }
+        drop(show);
+        self.news.send_modify(|at| *at += 1);
+        result
+    }
     async fn owner(&self, w: &mut Wire, row: SessionRow) -> Result<()> {
         let id = row.id.clone();
+        let first = row.agents.iter().find(|it| it.agent != "orchestrator");
+        // The first ordinary agent, where nobody ever picked one.
+        if let Some(first) = first {
+            let target = json!({"node":"local","session":id,"agent":first.agent});
+            let _ = self.turn(0, Some(target)).await;
+        }
         self.publish(&id, "")?;
         for a in &row.agents {
             self.publish(&id, &a.agent)?;
@@ -177,6 +312,14 @@ impl Desk {
                         let Some((peer,req,answer))=job else {break};
                         write(w,json!([peer,req])).await?;
                         let reply=serde_json::from_value(read(w).await?)?;
+                        if let Reply::Agent(made) = &reply {
+                            self.publish(&id, &made.agent)?;
+                            if let Some(owner) = self.owners.lock().await.get_mut(&id)
+                                && !owner.row.agents.iter().any(|it| it.agent == made.agent)
+                            {
+                                owner.row.agents.push(made.clone());
+                            }
+                        }
                         let _=answer.send(reply);
                     }
                 }
@@ -197,6 +340,16 @@ impl Desk {
         let v = read(w).await?;
         let response = if let Some(row) = v.get("owner") {
             return self.owner(w, serde_json::from_value(row.clone())?).await;
+        } else if v.get("companion").is_some() {
+            return self.companion(w).await;
+        } else if v.get("computer").is_some() {
+            return self.computer(w).await;
+        } else if v.get("pick").is_some() {
+            json!(*self.pick.lock().await)
+        } else if let Some(set) = v.get("set_pick") {
+            let revision = set.get("revision").and_then(Value::as_u64);
+            let target = set.get("target").filter(|it| !it.is_null()).cloned();
+            self.turn(revision.context("revision")?, target).await?
         } else if let Some(call) = v.get("call") {
             self.call(call.clone()).await?
         } else if v.get("status").is_some() {
@@ -280,7 +433,14 @@ async fn main() -> Result<()> {
     }
     let listener = UnixListener::bind(&socket)?;
     fs::set_permissions(socket, fs::Permissions::from_mode(0o600))?;
+    let pick = match fs::read(dir.join("pick")) {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(_) => Pick::default(),
+    };
     let desk = Arc::new(Desk {
+        pick: Mutex::new(pick),
+        show: Mutex::default(),
+        news: tokio::sync::watch::channel(0).0,
         node: node.clone(),
         dir,
         owners: Mutex::default(),

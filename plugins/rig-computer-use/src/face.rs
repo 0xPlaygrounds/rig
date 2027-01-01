@@ -446,7 +446,7 @@ fn claim(face: &mut Face) -> bool {
 }
 
 /// Her window, before the system's part places it.
-fn surface() -> Surface {
+pub(crate) fn surface() -> Surface {
     let [wide, high] = WINDOW.map(|side| side as u32);
     Surface {
         title: "fox".to_owned(),

@@ -63,6 +63,11 @@ pub enum Op {
         id: String,
         incarnation: String,
     },
+    /// Another agent beside the target, with its model and tools and nothing of
+    /// its conversation. The same id makes it once.
+    NewAgent {
+        id: String,
+    },
     /// What changed since the `through` of an earlier reply, or the newest of
     /// it all.
     Read {
@@ -105,7 +110,11 @@ impl Op {
     pub fn reads(&self) -> bool {
         !matches!(
             self,
-            Self::Submit { .. } | Self::Cancel { .. } | Self::Start { .. } | Self::Stop { .. }
+            Self::Submit { .. }
+                | Self::Cancel { .. }
+                | Self::Start { .. }
+                | Self::Stop { .. }
+                | Self::NewAgent { .. }
         )
     }
 }
@@ -246,6 +255,8 @@ pub enum Reply {
     Sessions(Vec<SessionRow>),
     Starting,
     Stopping,
+    /// The agent that was made, once it is saved.
+    Agent(AgentRow),
     /// The newest rows of the conversation, as many as fit. They replace what
     /// the reader has. `first` is the place of the first of them, and so how
     /// many older ones there are for [`Op::Older`].
