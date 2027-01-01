@@ -3,15 +3,14 @@
 use std::error::Error;
 use std::io::{IsTerminal, Read, Write};
 use std::os::unix::net::UnixStream;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use rig_harness_protocol::launch::Launch;
 use rig_harness_protocol::{Home, TERMINAL_OPTION, is_free};
 use rig_workspaces::hold::state::Held;
 use rig_workspaces::hold::{
-    AttachOutcome, FrameDecoder, HoldError, HoldLayout, HolderConfig, ServerFrame, attach,
-    holder::start_linked,
+    AttachOutcome, HoldError, HoldLayout, HolderConfig, attach, holder::start_linked,
 };
 
 use crate::run::refused;
@@ -21,7 +20,7 @@ Usage: rig node start [-r <id|name>]
        rig node attach | stop [--yes] | status
 
   start     Start Rig here or resume a session. Attach if on a terminal.
-  attach    Show it here. Ctrl+\\ twice closes the view, not the agents.
+  attach    Move the view here. Ctrl+\\ twice leaves the agents running.
   stop      End it, even if agents are working. --yes skips confirmation.
   status    Show the state of the held Rig.
 ";
@@ -30,25 +29,44 @@ pub(crate) const UNATTENDED: &str = "--held-unattended";
 const HELD: &str = "node";
 const GRACE: Duration = Duration::from_secs(20);
 
+// Also discard type-ahead when the start fails before entering a raw view.
+struct Caller;
+
+impl Drop for Caller {
+    fn drop(&mut self) {
+        // SAFETY: this only discards pending input on this command's own terminal.
+        unsafe {
+            libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+        }
+    }
+}
+
 pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn Error>> {
     let home = launch.home();
     let layout = HoldLayout::new(home.root()).launcher();
     match words {
         ["start"] | ["start", "-r", _] => {
-            let mut args = vec![TERMINAL_OPTION.into()];
+            let _caller = Caller;
+            let mut args = vec![UNATTENDED.into(), TERMINAL_OPTION.into()];
             let view = launch.terminal && std::io::stdout().is_terminal();
-            if !view {
-                args.insert(0, UNATTENDED.into());
-            }
             if let [_, _, named] = words {
                 args.push("--resume".into());
                 args.push(home.find(named)?.to_string().into());
             }
+            if Held::contact(&layout, HELD)?.is_some() {
+                return Err("already running: rig node attach".into());
+            }
             let program = std::env::current_exe()?;
+            eprintln!(
+                "rig: starting; the first build can take minutes. Input is ignored until ready or prompted."
+            );
+            let mut command = Command::new(&program);
+            if !crate::run::before_hold(launch, &mut command)? {
+                return Ok(ExitCode::FAILURE);
+            }
             let mut config = HolderConfig::new(HELD, &program, args);
             config.stop_grace = GRACE;
-            eprintln!("rig: starting; the first build can take minutes");
-            let (mut holder, mut link) = match start_linked(&layout, &config, &program) {
+            let (mut holder, mut link) = match start_linked(&layout, &config, command) {
                 Err(HoldError::AlreadyHeld(_)) => {
                     return Err("already running: rig node attach".into());
                 }
@@ -61,42 +79,11 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
             }
             let run = home.run(u32::from_le_bytes(leader));
             let began = Instant::now();
-            let mut decoder = FrameDecoder::new();
-            let mut tail = Vec::new();
-            link.set_read_timeout(Some(Duration::from_millis(200)))?;
+            // A non-interactive start observes this exact holder, not a terminal view.
+            drop(link);
             loop {
-                let mut buf = [0; 8192];
-                match link.read(&mut buf) {
-                    Ok(0) => return Err("Rig ended before it was ready".into()),
-                    Ok(n) => decoder.push(buf.get(..n).unwrap_or_default()),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                        ) => {}
-                    Err(e) => return Err(e.into()),
-                }
-                while let Some(frame) = decoder.next_server_frame()? {
-                    match frame {
-                        ServerFrame::Output(bytes) => {
-                            tail.extend(bytes);
-                            tail.drain(..tail.len().saturating_sub(1024));
-                        }
-                        ServerFrame::Exit(code) => {
-                            let output = String::from_utf8_lossy(&tail);
-                            if let Some(name) =
-                                output.trim_end().lines().next_back().and_then(|line| {
-                                    line.strip_prefix("error: missing RIG_SECRET_")
-                                })
-                            {
-                                return Err(format!(
-                                    "missing RIG_SECRET_{name}; set it or start at a terminal"
-                                )
-                                .into());
-                            }
-                            return Err(format!("Rig ended before it was ready ({code}). Run `rig node start` at a terminal to see why").into());
-                        }
-                    }
+                if let Some(status) = holder.try_wait()? {
+                    return Err(format!("Rig ended before it was ready ({status}). Run `rig node start` at a terminal to see why").into());
                 }
                 if run.heard_ready()
                     && run.took_screen()
@@ -106,6 +93,7 @@ pub(crate) fn run(launch: &Launch, words: &[&str]) -> Result<ExitCode, Box<dyn E
                     println!("running");
                     break;
                 }
+                std::thread::sleep(Duration::from_millis(100));
                 if began.elapsed() > Duration::from_secs(45 * 60) {
                     return Err("Rig is still starting. Use `rig node attach` to see why".into());
                 }
@@ -150,6 +138,10 @@ fn status(home: &Home, layout: &HoldLayout) -> &'static str {
 fn show(layout: &HoldLayout, initial: Option<UnixStream>) -> Result<ExitCode, Box<dyn Error>> {
     eprintln!("Ctrl+\\ twice closes this view. The agents go on.");
     match initial.map_or_else(|| attach(layout, HELD), attach::initial) {
+        Ok(AttachOutcome::Moved) => {
+            eprintln!("moved to another window; your agents go on");
+            Ok(ExitCode::SUCCESS)
+        }
         Ok(AttachOutcome::Detached) => {
             eprintln!("The agents go on. `rig node attach` shows them again.");
             Ok(ExitCode::SUCCESS)

@@ -32,6 +32,16 @@ pub struct DetachFilter {
 const PRESS: &[&[u8]] = &[b"\x1b[92;5u", b"\x1b[92;5:1u"];
 const IGNORE: &[&[u8]] = &[b"\x1b[92;5:2u", b"\x1b[92;5:3u"];
 
+// CSI and SS3 have a final byte. Alt can prefix a multibyte character.
+fn incomplete(key: &[u8]) -> bool {
+    match key {
+        [27] | [27, b'[' | b'O'] => true,
+        [27, b'[' | b'O', .., last] => !(0x40..=0x7e).contains(last),
+        [27, rest @ ..] => incomplete(rest),
+        _ => std::str::from_utf8(key).is_err_and(|e| e.error_len().is_none()),
+    }
+}
+
 impl DetachFilter {
     /// Create a new filter with no pending key.
     pub fn new() -> Self {
@@ -62,6 +72,15 @@ impl DetachFilter {
         }
     }
 
+    fn finish(&mut self, out: &mut Vec<u8>) {
+        self.single(out);
+        if !self.reserve || self.escape == [27] || !incomplete(&self.escape) {
+            out.append(&mut self.escape);
+        }
+        self.escape.clear();
+        self.partial = None;
+    }
+
     /// Flush expired input without swallowing an ordinary Escape key.
     pub fn flush_expired(&mut self, now: Instant) -> Vec<u8> {
         let mut out = Vec::new();
@@ -75,9 +94,7 @@ impl DetachFilter {
             .partial
             .is_some_and(|t| now.saturating_duration_since(t) >= Duration::from_millis(100))
         {
-            self.single(&mut out);
-            out.append(&mut self.escape);
-            self.partial = None;
+            self.finish(&mut out);
         }
         out
     }
@@ -87,10 +104,13 @@ impl DetachFilter {
         let mut out = self.flush_expired(now);
         for &byte in bytes {
             if (byte == 27 || byte == DETACH_BYTE) && self.partial.take().is_some() {
-                self.single(&mut out);
-                out.append(&mut self.escape);
+                self.finish(&mut out);
             }
-            if self.escape.is_empty() && byte != 27 && byte != DETACH_BYTE {
+            if self.escape.is_empty()
+                && byte != 27
+                && byte != DETACH_BYTE
+                && (!self.reserve || byte.is_ascii())
+            {
                 self.single(&mut out);
                 out.push(byte);
                 continue;
@@ -102,12 +122,16 @@ impl DetachFilter {
                     if IGNORE.contains(&key) {
                         self.escape.clear();
                         self.partial = None;
-                    } else if PRESS.iter().chain(IGNORE).any(|seq| seq.starts_with(key)) {
+                    } else if key.len() < 128
+                        && (if self.reserve {
+                            incomplete(key)
+                        } else {
+                            PRESS.iter().chain(IGNORE).any(|seq| seq.starts_with(key))
+                        })
+                    {
                         self.partial = Some(now);
                     } else {
-                        self.single(&mut out);
-                        out.append(&mut self.escape);
-                        self.partial = None;
+                        self.finish(&mut out);
                     }
                     continue;
                 }

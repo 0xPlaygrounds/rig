@@ -265,8 +265,14 @@ impl Seat {
     /// on replacement, keeping `--safe` first when present.
     fn keep_preference(self, args: &mut Vec<OsString>) {
         if self.keeps_terminal {
-            let safe = args.first().is_some_and(|arg| arg == "--safe");
-            args.insert(usize::from(safe), TERMINAL_OPTION.into());
+            let at = usize::from(args.first().is_some_and(|arg| arg == "--safe"));
+            #[cfg(unix)]
+            let at = at
+                + usize::from(
+                    args.get(at)
+                        .is_some_and(|arg| arg == crate::node::UNATTENDED),
+                );
+            args.insert(at, TERMINAL_OPTION.into());
         }
     }
 }
@@ -504,7 +510,12 @@ fn run_agent(
         (true, false) => Mode::Prompt,
         (true, true) => Mode::Command,
     };
-    loop {
+    #[cfg(unix)]
+    let unattended = launch
+        .args
+        .first()
+        .is_some_and(|arg| arg == crate::node::UNATTENDED);
+    'start: loop {
         let args = build_args(&invocation, &running.current.description, launch.terminal);
         // The launch keeps answers across restarts, including a re-exec.
         // A headless command can still have someone at the terminal.
@@ -515,12 +526,18 @@ fn run_agent(
                     continue;
                 }
                 #[cfg(unix)]
-                if launch
-                    .args
-                    .first()
-                    .is_some_and(|arg| arg == crate::node::UNATTENDED)
-                {
-                    return Err(format!("missing {}", variable.to_string_lossy()).into());
+                if unattended {
+                    let missing = format!("missing {}", variable.to_string_lossy());
+                    if launch.carry.reason == Some(StartReason::Reloaded)
+                        && let Some(old) = running.previous.take()
+                    {
+                        launch.carry.notice = Some(format!(
+                            "Reload refused: {missing}. Still running the previous build."
+                        ));
+                        running.current = old;
+                        continue 'start;
+                    }
+                    return Err(missing.into());
                 }
                 let Some(answer) = ask_secret(&launch, secret)? else {
                     drop(claimed);
@@ -693,8 +710,13 @@ fn run_agent(
                 }
                 drop(claimed);
                 let safe = running.current.is_safe().then(|| OsString::from("--safe"));
+                #[cfg(unix)]
+                let held = unattended.then(|| OsString::from(crate::node::UNATTENDED));
+                #[cfg(not(unix))]
+                let held = None;
                 launch.args = safe
                     .into_iter()
+                    .chain(held)
                     .chain(resume.into_iter().flatten())
                     .chain(args)
                     .collect();
@@ -1289,6 +1311,51 @@ impl Drop for TypeAhead {
     }
 }
 
+/// Ask only on the caller's terminal. The launcher checks the selected build
+/// again without prompting, including after every reload.
+#[cfg(unix)]
+pub(crate) fn before_hold(launch: &Launch, command: &mut Command) -> Result<bool, Box<dyn Error>> {
+    let home = launch.home();
+    let output = build_output(!launch.terminal);
+    let report = {
+        let _typing = launch.terminal.then(|| TypeAhead::hold(launch));
+        let lock = if launch.terminal {
+            Some(locks::hold_build_lock(&home, output)?)
+        } else {
+            fs::create_dir_all(home.bin())?;
+            locks::try_build_lock(&home)?
+        };
+        // A busy build must not prevent an unattended start being found and stopped.
+        if lock.is_some() {
+            let built = rebuild(launch, None, output, false)?.is_none();
+            candidate(launch, built)?
+        } else {
+            last_report(&home).unwrap_or_default()
+        }
+    };
+    for secret in &report.secrets {
+        let variable = OsString::from(secret_variable(&secret.name));
+        if !launch.secrets.contains_key(&variable) {
+            if !launch.terminal {
+                return Err(format!(
+                    "missing {}; set it or start at a terminal",
+                    variable.to_string_lossy()
+                )
+                .into());
+            }
+            // SAFETY: never interpret bytes typed during the build as a secret.
+            unsafe {
+                libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH);
+            }
+            let Some(value) = ask_secret(launch, secret)? else {
+                return Ok(false);
+            };
+            command.env(variable, value);
+        }
+    }
+    Ok(true)
+}
+
 /// Asks on the terminal for `secret`, without echo, and returns the
 /// answer; `None` when the user pressed Ctrl+C or, on unix, a signal that
 /// ends the launcher came while it waited ([`stop::heard`]). The terminal
@@ -1297,14 +1364,14 @@ impl Drop for TypeAhead {
 /// signal it writes nothing more: the terminal may be closed or paused, and
 /// the launcher's closing output is bounded ([`stop::bounded`]).
 fn ask_secret(launch: &Launch, secret: &DescribedSecret) -> Result<Option<String>, Box<dyn Error>> {
-    let mut stderr = std::io::stderr();
-    write!(stderr, "{} ({}): ", secret.help, secret.name)?;
-    stderr.flush()?;
     #[cfg(unix)]
     let (watch, mut input) = (stop::Watch::start(), stop::Stdin);
     #[cfg(not(unix))]
     let mut input = std::io::stdin().lock();
     let mode = TypeAhead::set(launch, &["-echo", "-icanon", "-isig"]);
+    let mut stderr = std::io::stderr();
+    write!(stderr, "{} ({}): ", secret.help, secret.name)?;
+    stderr.flush()?;
     let answer = read_secret(&mut input);
     drop(mode);
     #[cfg(unix)]
@@ -1334,7 +1401,12 @@ fn read_secret(input: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
                 // first.
                 while answer.pop().is_some_and(|last| last & 0xc0 == 0x80) {}
             }
-            [typed] => answer.push(typed),
+            [typed] => {
+                answer.push(typed);
+                if answer.ends_with(b"\x1b[200~") || answer.ends_with(b"\x1b[201~") {
+                    answer.truncate(answer.len().saturating_sub(6));
+                }
+            }
         }
     }
 }

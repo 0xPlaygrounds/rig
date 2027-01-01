@@ -247,7 +247,7 @@ fn execute(
             Ok(ExitCode::SUCCESS)
         }
         Command::Attach { name } => match attach(&HoldLayout::from_env()?, &name)? {
-            AttachOutcome::Detached => Ok(ExitCode::SUCCESS),
+            AttachOutcome::Detached | AttachOutcome::Moved => Ok(ExitCode::SUCCESS),
             AttachOutcome::Exited(code) => Ok(exit_code_from_i32(code)),
         },
         Command::Stop { name } => {

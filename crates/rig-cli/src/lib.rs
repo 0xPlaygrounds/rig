@@ -176,7 +176,7 @@ pub fn main() -> ExitCode {
         #[cfg(unix)]
         [node::UNATTENDED, rest @ ..] => {
             launch.args.push(node::UNATTENDED.into());
-            run::run(launch, rest, false)
+            run::run(launch, rest, safe)
         }
         #[cfg(not(unix))]
         ["node", ..] => return run::refused("`rig node` needs Linux or macOS"),
