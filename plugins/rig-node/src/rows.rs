@@ -6,16 +6,17 @@ use std::collections::BTreeMap;
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::pairing::answered_by;
 use rig_harness::rig_core::conversation::{
-    Author, AuthorKind, CallRef, Conversation, Entry, MessageId, TurnEnd, attached_file, unattached,
+    Author, AuthorKind, CallRef, Conversation, Entry, MessageId, ResultFacts, TurnEnd,
+    attached_file, unattached,
 };
-use rig_harness::rig_core::message::{
-    AssistantContent, Message, ToolResult, ToolResultContent, UserContent,
-};
+use rig_harness::rig_core::message::{AssistantContent, Message, ToolResult, UserContent};
+use rig_harness::rig_core::tool::{ContextValue, ToolResultContext};
 use rig_memory::{summary_author, summary_body};
 use rig_nodes::{Call, CallStatus, Row, RowKind};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-/// What a result says when nobody knows what came of its call.
+/// What a result tells the model and the person when nobody knows what came of
+/// its call. [`Ended`] says it to a program.
 pub(crate) const UNCERTAIN: &str = "The effect is uncertain.";
 
 /// The most of one text that is sent. Escaped six times as long, two of them
@@ -42,30 +43,57 @@ fn fit(text: &str, whole: bool) -> (String, bool) {
 pub(crate) struct Live {
     /// The calls of the last reply: whether each started, and what came of it
     /// if its results are not in yet.
-    pub(crate) calls: Vec<(CallRef, bool, Option<(bool, String)>)>,
+    pub(crate) calls: Vec<(CallRef, bool, Option<(bool, Option<Ended>, String)>)>,
     /// What the reply on its way has so far.
     pub(crate) partial: String,
     /// The messages the agent has not taken, each with an id of its own.
     pub(crate) waiting: Vec<(u64, Author, String)>,
 }
 
-/// What a tool's result says of its call.
-pub(crate) fn status(failed: bool, text: &str) -> CallStatus {
-    match (failed, text) {
-        (false, _) => CallStatus::Done,
-        (true, text) if text.contains(UNCERTAIN) => CallStatus::Uncertain,
-        // The words of rig-core's `not_finished` for a call that never ran.
-        (true, text) if text.starts_with("Not run: ") => CallStatus::Refused,
-        (true, _) => CallStatus::Failed,
+/// What the text of a call's result does not say for a program to read. It is
+/// saved with the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Ended {
+    /// It never started.
+    Refused,
+    /// It started, and nobody knows what came of it.
+    Uncertain,
+}
+
+impl ContextValue for Ended {
+    const KEY: &'static str = "rig.node.ended";
+}
+
+impl Ended {
+    pub(crate) fn of(facts: &ToolResultContext) -> Option<Self> {
+        facts.get().ok().flatten()
     }
 }
 
-pub(crate) fn result_text(result: &ToolResult) -> String {
-    let parts = result.content.iter().map(|part| match part {
-        ToolResultContent::Text(text) => text.text.clone(),
-        ToolResultContent::Json { value } => value.to_string(),
-        ToolResultContent::Image(_) => "[image]".to_owned(),
-    });
+/// What is known of the calls of `reply`, whose id is `id` and whose results
+/// the entry with `facts` has.
+pub(crate) fn ends(id: MessageId, reply: &Message, facts: &ResultFacts) -> Vec<Option<Ended>> {
+    let Message::Assistant(reply) = reply else {
+        return Vec::new();
+    };
+    let calls = reply.tool_calls().enumerate();
+    let calls = calls.map(|(index, call)| (CallRef { reply: id, index }, &call.id));
+    let facts = facts.of(calls).into_iter();
+    facts.map(|facts| facts.and_then(Ended::of)).collect()
+}
+
+fn status(failed: bool, ended: Option<Ended>) -> CallStatus {
+    match (failed, ended) {
+        (false, _) => CallStatus::Done,
+        (true, Some(Ended::Uncertain)) => CallStatus::Uncertain,
+        (true, Some(Ended::Refused)) => CallStatus::Refused,
+        (true, None) => CallStatus::Failed,
+    }
+}
+
+fn result_text(result: &ToolResult) -> String {
+    let parts = result.content.iter().map(|part| part.to_text("[image]"));
     parts.collect::<Vec<_>>().join("\n")
 }
 
@@ -99,13 +127,15 @@ impl Rows<'_> {
         id: Option<MessageId>,
         message: &Message,
         author: Option<&Author>,
-        next: Option<&Message>,
+        next: Option<(&Message, &ResultFacts)>,
     ) {
         let replaced = self.replaced;
         let taken = id.and_then(|id| replaced.get(&id));
         for (at, entry) in taken.into_iter().flatten().enumerate() {
             // A summary among them is in the log with what it stood for too.
-            let next = taken.and_then(|all| all.get(at + 1)).map(|it| &*it.message);
+            let next = taken
+                .and_then(|all| all.get(at + 1))
+                .map(|it| (&*it.message, &it.facts));
             let (id, author) = (entry.id.filter(|inner| Some(*inner) != id), &entry.author);
             self.entry(id, &entry.message, author.as_ref(), next);
         }
@@ -114,7 +144,11 @@ impl Rows<'_> {
             Message::System { .. } => {}
             Message::User { content } => self.user(&name, content, author),
             Message::Assistant(reply) => {
-                let results = next.into_iter().flat_map(Message::results);
+                let ends = id
+                    .zip(next)
+                    .map(|(id, (_, facts))| ends(id, message, facts));
+                let mut ends = ends.unwrap_or_default().into_iter();
+                let results = next.into_iter().flat_map(|(next, _)| next.results());
                 let results = results.map(|result| (&result.call, result));
                 let calls = reply.tool_calls().map(|call| &call.id);
                 let mut results = answered_by(calls, results).into_iter();
@@ -133,7 +167,7 @@ impl Rows<'_> {
                                 format!("{name}/{place}"),
                                 at,
                                 call,
-                                results.next().flatten(),
+                                (results.next().flatten(), ends.next().flatten()),
                             );
                             place += 1;
                         }
@@ -187,17 +221,16 @@ impl Rows<'_> {
         id: String,
         at: Option<CallRef>,
         call: &ToolCall,
-        result: Option<&ToolResult>,
+        (result, ended): (Option<&ToolResult>, Option<Ended>),
     ) {
         let live = at.and_then(|at| self.live.calls.iter().find(|(place, ..)| *place == at));
         let (status, text) = match (result, live) {
             // It goes on in the background, and its result only says so.
             (Some(result), Some((_, true, None))) => (CallStatus::Running, result_text(result)),
-            (Some(result), _) => {
-                let text = result_text(result);
-                (status(result.is_error, &text), text)
+            (Some(result), _) => (status(result.is_error, ended), result_text(result)),
+            (None, Some((_, _, Some((failed, ended, text))))) => {
+                (status(*failed, *ended), text.clone())
             }
-            (None, Some((_, _, Some((failed, text))))) => (status(*failed, text), text.clone()),
             (None, Some((_, true, None))) => (CallStatus::Running, String::new()),
             (None, Some((_, false, None))) => (CallStatus::Waiting, String::new()),
             // Nothing runs it, and nothing says what came of it.
@@ -260,7 +293,8 @@ pub(crate) fn rows(
         }
         // The stop's notice says it.
         if !entry.is_stop_marker() {
-            let next = entries.get(at + 1).map(|next| next.message);
+            let next = entries.get(at + 1);
+            let next = next.map(|next| (next.message, next.facts));
             all.entry(Some(entry.id), entry.message, entry.author, next);
         }
     }

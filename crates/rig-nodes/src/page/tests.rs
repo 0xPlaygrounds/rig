@@ -105,10 +105,10 @@ fn next(page: &mut Page, reply: Reply) -> Vec<Tell> {
 
 fn shown(page: &mut Page) -> (usize, Vec<String>) {
     let chat = page.all().into_iter().next_back();
-    let Some(Tell::Chat { first, items, .. }) = chat else {
+    let Some(Tell::Chat { first, rows, .. }) = chat else {
         return (usize::MAX, Vec::new());
     };
-    (first, items.into_iter().map(|item| item.id).collect())
+    (first, rows.into_iter().map(|row| row.id).collect())
 }
 
 fn sent(page: &mut Page) -> Vec<(Sending, Option<String>)> {
@@ -123,29 +123,29 @@ fn a_change_is_counted_from_the_first_row_the_page_has() {
         let told = next(&mut page, reply);
         (told, shown(&mut page))
     };
-    let items_at = |at, texts: &[&str]| {
-        vec![Tell::Items {
+    let rows_at = |at, texts: &[&str]| {
+        vec![Tell::Rows {
             at,
-            items: items(&rows(texts)),
+            rows: rows(texts),
         }]
     };
     // At the end, in the last row, and in the very first that is here.
     let (told, now) = change(delta(11, 4, &["e"]));
-    assert_eq!(told, items_at(2, &["e"]));
+    assert_eq!(told, rows_at(2, &["e"]));
     assert_eq!(now.1, ["c", "d", "e"]);
-    assert_eq!(change(delta(11, 3, &["x"])).0, items_at(1, &["x"]));
+    assert_eq!(change(delta(11, 3, &["x"])).0, rows_at(1, &["x"]));
     let (told, now) = change(delta(11, 2, &["x"]));
-    assert_eq!(told, items_at(0, &["x"]));
+    assert_eq!(told, rows_at(0, &["x"]));
     assert_eq!(now, (2, vec!["x".to_owned()]));
     // One above it: the chat is told again.
     let (told, now) = change(delta(11, 1, &["y", "x"]));
     assert!(matches!(
         told.as_slice(),
-        [Tell::Chat { first: 1, items, .. }] if items.len() == 2
+        [Tell::Chat { first: 1, rows, .. }] if rows.len() == 2
     ));
     assert_eq!(now, (1, vec!["y".to_owned(), "x".to_owned()]));
     // Rows that are gone, and nothing at all.
-    assert_eq!(change(delta(11, 3, &[])).0, items_at(1, &[]));
+    assert_eq!(change(delta(11, 3, &[])).0, rows_at(1, &[]));
     assert_eq!(change(delta(11, 4, &[])).0, []);
 }
 
@@ -170,7 +170,7 @@ fn older_rows_come_once_and_again_if_they_were_out_of_date() {
     let told = Tell::Older {
         target: "k1".into(),
         first,
-        items: items(&rows(&["a", "b"])),
+        rows: rows(&["a", "b"]),
     };
     assert_eq!(page.tells(), [told]);
     assert_eq!(shown(&mut page).1, ["a", "b", "c", "d", "e"]);
@@ -192,7 +192,7 @@ fn a_whole_row_comes_in_parts_or_not_at_all() {
         assert!(page.act(Action::Whole { target, id }, String::new()));
     };
     let told = |page: &mut Page| match page.tells().pop() {
-        Some(Tell::Whole { item, why, .. }) => (item.map(|item| item.id), why),
+        Some(Tell::Whole { row, why, .. }) => (row.map(|row| row.id), why),
         other => (None, Some(format!("{other:?}"))),
     };
     let mut page = page();
@@ -210,8 +210,8 @@ fn a_whole_row_comes_in_parts_or_not_at_all() {
     ] {
         ask(&mut page);
         answer(&mut page, reply);
-        let (item, why) = told(&mut page);
-        assert!(item.is_none() && why.is_some());
+        let (row, why) = told(&mut page);
+        assert!(row.is_none() && why.is_some());
         page.round();
         answer(&mut page, delta(10, 4, &[]));
         answer(&mut page, listed(&["a", "b"]));
@@ -293,7 +293,7 @@ fn a_session_gets_one_question_at_a_time_and_rest_when_it_is_busy() {
     assert!(
         page.tells()
             .iter()
-            .all(|it| !matches!(it, Tell::Items { .. }))
+            .all(|it| !matches!(it, Tell::Rows { .. }))
     );
     let second = answer(&mut page, Reply::Rejected(Reject::Busy));
     assert_eq!(second.target, target("b"));
@@ -366,10 +366,7 @@ fn it_speaks_as_the_page_does() {
     for row in &mut row {
         row.cut = true;
     }
-    let told = serde_json::to_string(&Tell::Items {
-        at: 1,
-        items: items(&row),
-    });
-    let wanted = r#"{"t":"items","at":1,"items":[{"id":"c","cut":true,"k":"user","text":"c"}]}"#;
+    let told = serde_json::to_string(&Tell::Rows { at: 1, rows: row });
+    let wanted = r#"{"t":"rows","at":1,"rows":[{"id":"c","kind":"user","text":"c","cut":true}]}"#;
     assert_eq!(told.ok().as_deref(), Some(wanted));
 }

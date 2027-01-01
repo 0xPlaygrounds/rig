@@ -199,7 +199,7 @@ fn what_a_removed_machine_has_in_the_queue_stays_dead() {
         let mut reader = Reader::new(target.clone());
         let asked = reader.next();
         let reply = need(network.send(from, asked.clone()), "no reply");
-        assert!(reader.take(&asked, reply));
+        assert!(reader.take(&asked, reply).is_some());
         reader
     };
     let until = |network: &super::Network, what: &str, holds: &dyn Fn(&Reader) -> bool| {

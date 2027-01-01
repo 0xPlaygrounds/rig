@@ -16,8 +16,8 @@ pub use network::pairing::{PAIRING_DEFAULT, PairCheck, PairedNode};
 #[cfg(feature = "network")]
 pub use network::{Grant, Grants, Link, Node, Pending};
 
-pub use page::{Action, Agent, Body, Item, Lost, Machine, Message, Page, Sending, Tell};
-pub use reader::Reader;
+pub use page::{Action, Agent, Lost, Machine, Message, Page, Sending, Tell};
+pub use reader::{Change, Reader};
 
 /// The most bytes that a request takes as JSON.
 pub(crate) const MAX_REQUEST: usize = 64 * 1024;

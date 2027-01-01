@@ -39,7 +39,7 @@ fn refresh(network: &Network, screen: &mut Screen, all: bool) -> bool {
     let mut live = true;
     while let Some(request) = asked.filter(|_| live) {
         let reply = network.send(&screen.from, request.clone());
-        live = reply.is_some_and(|reply| reader.take(&request, reply));
+        live = reply.is_some_and(|reply| reader.take(&request, reply).is_some());
         asked = reader.older().filter(|_| all);
     }
     let mut rows = reader.rows().to_vec();

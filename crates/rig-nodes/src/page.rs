@@ -17,8 +17,8 @@ use std::mem::take;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AgentRow, AgentState, CallStatus, Cursor, MAX_REQUEST, Op, Origin, Reader, Reject, Reply,
-    Request, Row, RowKind, Target,
+    AgentRow, AgentState, Change, Cursor, MAX_REQUEST, Op, Origin, Reader, Reject, Reply, Request,
+    Row, Target,
 };
 
 #[cfg(test)]
@@ -51,32 +51,32 @@ pub enum Tell {
         nodes: Vec<Machine>,
         agents: Vec<Agent>,
     },
-    /// The conversation to show. `first` rows are above `items`.
+    /// The conversation to show. `first` rows are above `rows`.
     Chat {
         target: Option<String>,
         draft: String,
         place: String,
         first: usize,
-        items: Vec<Item>,
+        rows: Vec<Row>,
         pending: Vec<Message>,
     },
     /// In place of all from `at` on, counted from the first row the page has.
-    Items {
+    Rows {
         at: usize,
-        items: Vec<Item>,
+        rows: Vec<Row>,
     },
     /// To go above the rows of `target`, of which `first` are missing then.
     Older {
         target: String,
         first: usize,
-        items: Vec<Item>,
+        rows: Vec<Row>,
     },
     /// All of a row that was cut, or `why` not.
     Whole {
         target: String,
         id: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        item: Option<Item>,
+        row: Option<Row>,
         #[serde(skip_serializing_if = "Option::is_none")]
         why: Option<String>,
     },
@@ -109,37 +109,6 @@ pub struct Agent {
     pub old: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct Item {
-    pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub by: Option<String>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub cut: bool,
-    #[serde(flatten)]
-    pub body: Body,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-#[serde(tag = "k", rename_all = "snake_case")]
-pub enum Body {
-    User {
-        text: String,
-    },
-    Text {
-        text: String,
-    },
-    Thought {
-        text: String,
-    },
-    Tool {
-        name: String,
-        args: String,
-        output: Option<String>,
-        status: CallStatus,
-    },
-}
-
 /// A message that is not among the rows yet.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Message {
@@ -165,40 +134,6 @@ pub enum Lost {
     Unsent,
     /// It may have arrived.
     Unknown,
-}
-
-fn item(row: &Row) -> Item {
-    let text = row.text.clone();
-    let mut by = row.by.clone();
-    let body = match (row.kind, &row.call) {
-        (_, Some(call)) => Body::Tool {
-            name: call.tool.clone(),
-            args: call.arguments.clone(),
-            output: (!text.is_empty()).then_some(text),
-            status: call.status,
-        },
-        (RowKind::Waiting, _) => {
-            by = Some(by.map_or("waiting".to_owned(), |by| format!("{by}, waiting")));
-            Body::User { text }
-        }
-        (RowKind::User | RowKind::Report, _) => Body::User { text },
-        (RowKind::Agent, _) => Body::Text { text },
-        (RowKind::Summary, _) => {
-            by = Some("summary of the above".to_owned());
-            Body::Thought { text }
-        }
-        (RowKind::Tool | RowKind::Notice, _) => Body::Thought { text },
-    };
-    Item {
-        id: row.id.clone(),
-        by,
-        cut: row.cut,
-        body,
-    }
-}
-
-fn items(rows: &[Row]) -> Vec<Item> {
-    rows.iter().map(item).collect()
 }
 
 fn why(reject: &Reject) -> &'static str {
@@ -307,7 +242,7 @@ impl View {
             draft: self.draft.clone(),
             place: self.place.clone(),
             first: self.reader.first(),
-            items: items(self.reader.rows()),
+            rows: self.reader.rows().to_vec(),
             pending: self.pending(),
         }
     }
@@ -453,7 +388,7 @@ impl Page {
             draft: String::new(),
             place: String::new(),
             first: 0,
-            items: Vec::new(),
+            rows: Vec::new(),
             pending: Vec::new(),
         };
         let chat = self.shown().map_or(none, |view| view.chat());
@@ -523,7 +458,7 @@ impl Page {
                 _ => self.tells.push(Tell::Whole {
                     target: key,
                     id,
-                    item: None,
+                    row: None,
                     why: Some("no longer there".to_owned()),
                 }),
             },
@@ -761,67 +696,55 @@ impl Page {
 /// Takes what is new in a conversation.
 fn read(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Tell> {
     view.read = false;
-    let (had, rows) = (view.reader.first(), view.reader.rows().len());
-    let from = match &reply {
-        Ok(Reply::Delta { at, .. }) => at.checked_sub(had),
-        _ => None,
-    };
-    view.why = match reply {
-        Ok(Reply::Rejected(reject)) => Some(why(&reject).to_owned()),
+    view.why = match &reply {
+        Ok(Reply::Rejected(reject)) => Some(why(reject).to_owned()),
         Err(_) => Some("not reachable".to_owned()),
-        Ok(reply) => {
-            if !view.reader.take(asked, reply) {
-                // It does not fit what is here, so all is read again.
-                view.reader = Reader::new(view.target.clone());
-                return Vec::new();
-            }
-            None
-        }
+        Ok(_) => None,
     };
-    if view.why.is_some() {
+    let (Ok(reply), None) = (reply, &view.why) else {
         return Vec::new();
-    }
+    };
+    let told = match view.reader.take(asked, reply) {
+        // It does not fit what is here, so all is read again.
+        None => {
+            view.reader = Reader::new(view.target.clone());
+            return Vec::new();
+        }
+        Some(Change::Nothing) => None,
+        Some(Change::From(at)) => Some(Tell::Rows {
+            at,
+            rows: view.reader.rows().get(at..).unwrap_or_default().to_vec(),
+        }),
+        Some(Change::All | Change::Above(_)) => Some(view.chat()),
+    };
     let waited = view.sent.len();
     view.settle();
-    let now = view.reader.rows();
-    let changed = match from {
-        // It begins above what the page has, or the page has nothing of it.
-        None => vec![view.chat()],
-        Some(at) if at == rows && now.len() == rows => Vec::new(),
-        Some(at) => vec![Tell::Items {
-            at,
-            items: items(now.get(at..).unwrap_or_default()),
-        }],
-    };
     let pending = (view.sent.len() != waited).then(|| Tell::Pending {
         pending: view.pending(),
     });
-    changed.into_iter().chain(pending).collect()
+    told.into_iter().chain(pending).collect()
 }
 
 /// Takes rows that go above the others.
 fn older(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Tell> {
-    let had = view.reader.rows().len();
-    match reply {
+    let reply = match reply {
         // Once it is up to date it asks again.
         Ok(Reply::Rejected(Reject::Stale)) => {
             view.read = true;
-            Vec::new()
+            return Vec::new();
         }
-        Err(_) => Vec::new(),
-        Ok(reply) => {
-            view.older = false;
-            if !view.reader.take(asked, reply) {
-                return vec![view.chat()];
-            }
-            let rows = view.reader.rows();
-            vec![Tell::Older {
-                target: view.key.clone(),
-                first: view.reader.first(),
-                items: items(rows.get(..rows.len() - had).unwrap_or_default()),
-            }]
-        }
-    }
+        Err(_) => return Vec::new(),
+        Ok(reply) => reply,
+    };
+    view.older = false;
+    vec![match view.reader.take(asked, reply) {
+        Some(Change::Above(above)) => Tell::Older {
+            target: view.key.clone(),
+            first: view.reader.first(),
+            rows: view.reader.rows().get(..above).unwrap_or_default().to_vec(),
+        },
+        _ => view.chat(),
+    }]
 }
 
 /// Takes a part of a row.
@@ -834,7 +757,7 @@ fn whole(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Te
     let Some(mut part) = view.whole.take_if(fits) else {
         return Vec::new();
     };
-    let item = match reply {
+    let row = match reply {
         Ok(Reply::Part { text, more }) => {
             part.text.push_str(&text);
             if more && !text.is_empty() && part.text.len() <= LONGEST {
@@ -842,22 +765,20 @@ fn whole(view: &mut View, asked: &Request, reply: Result<Reply, Lost>) -> Vec<Te
                 return Vec::new();
             }
             let row: Option<Row> = serde_json::from_str(&part.text).ok();
-            row.filter(|_| !more)
-                .map(|row| item(&row))
-                .ok_or("It is too long to show here.")
+            row.filter(|_| !more).ok_or("It is too long to show here.")
         }
         Ok(Reply::Rejected(Reject::Stale | Reject::Missing)) => Err("It has changed meanwhile."),
         Ok(_) => Err("It cannot be read."),
         Err(_) => Err("The machine is not reachable."),
     };
-    let (item, why) = match item {
-        Ok(item) => (Some(item), None),
+    let (row, why) = match row {
+        Ok(row) => (Some(row), None),
         Err(why) => (None, Some(why.to_owned())),
     };
     vec![Tell::Whole {
         target: view.key.clone(),
         id: part.id,
-        item,
+        row,
         why,
     }]
 }

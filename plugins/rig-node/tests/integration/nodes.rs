@@ -384,7 +384,7 @@ impl Network {
             let asked = reader.next();
             let reply = self.send(node, asked.clone());
             // One that cannot be read is never taken to be at rest.
-            let read = reply.is_some_and(|reply| reader.take(&asked, reply));
+            let read = reply.is_some_and(|reply| reader.take(&asked, reply).is_some());
             let waits = self
                 .owner(node)
                 .is_some_and(|it| it.writes.wait(&agent.name));

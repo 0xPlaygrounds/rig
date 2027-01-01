@@ -12,7 +12,7 @@ use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::test_utils::{MockRuntime, MockScript};
 use rig_harness_test_support::{MemoryStore, app_on, calls, connect, first_agent, reply};
 use rig_memory::{DirStore, apply_summary};
-use rig_nodes::{Action, AgentState, Body, CallStatus, Item, Page, Reader, RowKind, Target, Tell};
+use rig_nodes::{Action, AgentState, CallStatus, Page, Reader, RowKind, Target, Tell};
 use serde_json::json;
 use tokio::runtime::Runtime;
 
@@ -55,6 +55,10 @@ fn ran(
     let result = match call.args.how.as_str() {
         "work" => ToolResult::success(ToolOutput::text("worked")),
         "fail" => ToolResult::failed(ToolExecutionError::other("disk full")),
+        "mislead" => {
+            let text = format!("Not run: so it says. {UNCERTAIN}");
+            ToolResult::failed(ToolExecutionError::other(text))
+        }
         "late" => ToolResult::failed(ToolExecutionError::timeout("took too long")),
         "lose" => lost(),
         "hang" => {
@@ -226,7 +230,7 @@ impl Running {
     fn follow(&mut self, reader: &mut Reader) -> Reply {
         let asked = reader.next();
         let reply = self.ask(asked.op.clone());
-        assert!(reader.take(&asked, reply.clone()), "{reply:?}");
+        assert!(reader.take(&asked, reply.clone()).is_some(), "{reply:?}");
         reply
     }
 
@@ -669,7 +673,7 @@ fn a_long_conversation_is_read_from_its_end_and_back() {
     while let Some(asked) = reader.older() {
         let reply = running.ask(asked.op.clone());
         assert!(size(&reply) < 512 * 1024);
-        assert!(reader.take(&asked, reply));
+        assert!(reader.take(&asked, reply).is_some());
         pages += 1;
     }
     println!("{pages} pages back");
@@ -884,13 +888,13 @@ fn a_page_reads_all_of_a_long_conversation() {
     };
     assert!(page.act(show, String::new()));
     let told = pass(&mut page);
-    let Some(Tell::Chat { first, items, .. }) =
+    let Some(Tell::Chat { first, rows, .. }) =
         told.iter().rfind(|it| matches!(it, Tell::Chat { .. }))
     else {
         assert_eq!(told, []);
         return;
     };
-    let (mut first, mut all) = (*first, items.clone());
+    let (mut first, mut all) = (*first, rows.clone());
     assert!(first > 0);
     while first > 0 {
         let older = Action::Older {
@@ -901,29 +905,25 @@ fn a_page_reads_all_of_a_long_conversation() {
         for tell in pass(&mut page) {
             if let Tell::Older {
                 first: now,
-                mut items,
+                mut rows,
                 ..
             } = tell
             {
-                items.append(&mut all);
-                (first, all) = (now, items);
+                rows.append(&mut all);
+                (first, all) = (now, rows);
             }
         }
         assert!(first < had);
     }
-    let text = |item: &Item| match &item.body {
-        Body::User { text } | Body::Text { text } => text.clone(),
-        _ => String::new(),
-    };
     assert_eq!(all.len(), texts.len());
     assert!(
         all.iter()
             .zip(&texts)
             .take(300)
-            .all(|(item, said)| text(item) == *said)
+            .all(|(row, said)| row.text == *said)
     );
     let cut = need(all.pop(), "no row");
-    assert!(cut.cut && text(&cut) != long.trim());
+    assert!(cut.cut && cut.text != long.trim());
     let whole = Action::Whole {
         target: key,
         id: cut.id,
@@ -932,6 +932,31 @@ fn a_page_reads_all_of_a_long_conversation() {
     let told = pass(&mut page);
     assert!(told.iter().any(|tell| matches!(
         tell,
-        Tell::Whole { item: Some(item), .. } if text(item) == long.trim() && !item.cut
+        Tell::Whole { row: Some(row), .. } if row.text == long.trim() && !row.cut
     )));
+}
+
+/// The words of a result decide nothing, and what is known of its call is saved
+/// with it.
+#[test]
+fn how_a_call_ended_is_not_read_off_its_words() {
+    let store = MemoryStore::default();
+    let model: Scripted = Model::from_stream_turns([
+        calls("1", "act", json!({"how": "mislead"})),
+        calls("2", "act", json!({"how": 7})),
+        calls("3", "act", json!({"how": "lose"})),
+        reply("finished"),
+    ]);
+    let mut running = Running::start(&store, &model, &Runs::default());
+    running.take(submit("1", "go"));
+    let ended = [
+        CallStatus::Failed,
+        CallStatus::Refused,
+        CallStatus::Uncertain,
+    ];
+    assert_eq!(statuses(&running.says("finished")), ended);
+    assert_eq!(running.runs.0.load(Ordering::SeqCst), 2);
+    drop(running);
+    let mut running = Running::start(&store, &calling("work"), &Runs::default());
+    assert_eq!(statuses(&running.rows()), ended);
 }

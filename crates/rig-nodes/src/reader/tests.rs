@@ -50,7 +50,11 @@ fn delta(at: u64, from: usize, texts: &[&str]) -> Reply {
 fn reader() -> Reader {
     let mut reader = Reader::new(target("a"));
     let asked = reader.next();
-    assert!(reader.take(&asked, snapshot("run", 10, 2, &["c", "d", "e"])));
+    assert!(
+        reader
+            .take(&asked, snapshot("run", 10, 2, &["c", "d", "e"]))
+            .is_some()
+    );
     reader
 }
 
@@ -58,11 +62,15 @@ fn reader() -> Reader {
 fn a_delta_replaces_the_end_and_can_shorten_it() {
     let mut reader = reader();
     let asked = reader.next();
-    assert!(reader.take(&asked, delta(11, 4, &["e, and more", "f"])));
+    assert!(
+        reader
+            .take(&asked, delta(11, 4, &["e, and more", "f"]))
+            .is_some()
+    );
     assert_eq!(reader.rows(), rows(&["c", "d", "e, and more", "f"]));
     // A rewind, and then only the turn is over.
     let asked = reader.next();
-    assert!(reader.take(&asked, delta(12, 3, &[])));
+    assert!(reader.take(&asked, delta(12, 3, &[])).is_some());
     assert_eq!((reader.rows(), reader.turn()), (&*rows(&["c"]), Some(3)));
     let asked = reader.next();
     let Reply::Delta { through, .. } = delta(13, 0, &[]) else {
@@ -74,11 +82,11 @@ fn a_delta_replaces_the_end_and_can_shorten_it() {
         at: 3,
         rows: Vec::new(),
     };
-    assert!(reader.take(&asked, over));
+    assert!(reader.take(&asked, over).is_some());
     assert_eq!((reader.rows(), reader.turn()), (&*rows(&["c"]), None));
     // A rewind to above what it has.
     let asked = reader.next();
-    assert!(reader.take(&asked, delta(14, 1, &["z"])));
+    assert!(reader.take(&asked, delta(14, 1, &["z"])).is_some());
     assert_eq!(reader.rows(), rows(&["z"]));
     assert!(matches!(
         reader.older(),
@@ -97,12 +105,18 @@ fn older_rows_go_above_and_only_where_they_belong() {
         first,
         rows: rows(texts),
     };
-    assert!(!reader.take(&asked, older(0, &["a"])), "there is a gap");
-    assert!(!reader.take(&asked, older(2, &[])), "it would ask for ever");
-    assert!(reader.take(&asked, older(1, &["b"])));
-    assert!(!reader.take(&asked, older(1, &["b"])), "twice");
+    assert!(
+        reader.take(&asked, older(0, &["a"])).is_none(),
+        "there is a gap"
+    );
+    assert!(
+        reader.take(&asked, older(2, &[])).is_none(),
+        "it would ask for ever"
+    );
+    assert!(reader.take(&asked, older(1, &["b"])).is_some());
+    assert!(reader.take(&asked, older(1, &["b"])).is_none(), "twice");
     let asked = reader.older().unwrap_or_else(|| reader.next());
-    assert!(reader.take(&asked, older(0, &["a"])));
+    assert!(reader.take(&asked, older(0, &["a"])).is_some());
     assert_eq!(reader.rows(), rows(&["a", "b", "c", "d", "e"]));
     assert_eq!(reader.older(), None);
 }
@@ -112,10 +126,10 @@ fn what_is_late_or_not_for_it_changes_nothing() {
     let mut reader = reader();
     let (late, older) = (reader.next(), reader.older());
     let asked = reader.next();
-    assert!(reader.take(&asked, delta(12, 5, &["f"])));
+    assert!(reader.take(&asked, delta(12, 5, &["f"])).is_some());
     let before = reader.clone();
     let mut same = |asked: &Request, reply: Reply| {
-        assert!(!reader.take(asked, reply.clone()), "{reply:?}");
+        assert!(reader.take(asked, reply.clone()).is_none(), "{reply:?}");
         assert_eq!(reader.rows(), before.rows());
         assert_eq!(reader.next(), before.next());
     };
@@ -155,7 +169,11 @@ fn a_session_that_restarted_gives_it_anew_wherever_it_counts() {
     for at in [0, 10, 99] {
         let mut reader = reader();
         let asked = reader.next();
-        assert!(reader.take(&asked, snapshot("another run", at, 0, &["a"])));
+        assert!(
+            reader
+                .take(&asked, snapshot("another run", at, 0, &["a"]))
+                .is_some()
+        );
         assert_eq!(reader.rows(), rows(&["a"]));
     }
 }

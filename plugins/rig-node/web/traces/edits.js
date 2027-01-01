@@ -23,7 +23,7 @@ export const broken = {
   'sends again when unsure': swap('app.js', "pending({ pending }) { ", "pending({ pending }) { for (const { text, state } of pending) if (state === 'unknown') rig.send({ t: 'prompt', target, text }); "),
   'stops the first agent': swap('app.js', "{ t: 'stop', target }", "{ t: 'stop', target: agents[0].target }"),
   'mixes conversations': swap('app.js', 'if (view) view.node.hidden = true', ''),
-  'keeps what was replaced': swap('app.js', 'items({ at, items }) { put(at, items) }', 'items({ items }) { put(view.node.childNodes.length, items) }'),
+  'keeps what was replaced': swap('app.js', 'rows({ at, rows }) { put(at, rows) }', 'rows({ rows }) { put(view.node.childNodes.length, rows) }'),
   'hides a lost link': swap('app.js', 'nodes.filter(node => node.why)', 'nodes.filter(() => false)'),
   'forgets what is on its way': swap('app.js', 'hear.pending(chat)', ''),
   'loses the draft': swap('app.js', 'input.value = chat.draft', "input.value = ''"),

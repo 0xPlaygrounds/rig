@@ -19,51 +19,52 @@ const KEPT = 24
 const views = new Map()
 let view = null
 
+/** By the kind of a row, as rig-nodes has them. A kind that is not here is drawn as a notice. */
 const draw = {
   user: ({ text }) => row('user', text),
-  text({ text }) { const node = row('answer', ''); render(node, text); return node },
-  thought: ({ text }) => row('thought', text),
+  agent({ text }) { const node = row('answer', ''); render(node, text); return node },
+  notice: ({ text }) => row('thought', text),
   /** One line and a little of its output, until it is opened. All of it is there to be found. */
-  tool({ name, args, output, status = output === null ? 'running' : 'done' }) {
+  tool({ text, call: { tool, arguments: args, status } }) {
     const node = row(`tool ${status}`, '')
     // No <button>, as what is in one cannot be selected.
-    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${name} ${args}`.trim())
+    const head = row('head', `${ENDED[status] ?? 'how it ended was not understood:'} ${tool} ${args}`.trim())
     const toggle = () => head.setAttribute('aria-expanded', node.classList.toggle('open'))
     for (const [attribute, value] of Object.entries({ role: 'button', tabindex: 0, 'aria-expanded': false })) head.setAttribute(attribute, value)
     head.onclick = () => { if (getSelection().isCollapsed) toggle() }
     head.onkeydown = event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); toggle() } }
-    node.append(head, row('output', output ?? ''))
+    node.append(head, row('output', text))
     return node
   },
 }
+Object.assign(draw, { waiting: draw.user, report: draw.user, summary: draw.notice })
+/** What is said above a row, if anything. */
+const above = ({ kind, by }) => [by, { waiting: 'waiting', summary: 'summary of the above' }[kind]].filter(Boolean).join(', ')
 const ENDED = { waiting: 'has not started:', running: 'running:', done: '', failed: 'failed:', refused: 'refused, did not run:', uncertain: 'not known whether this happened:' }
 
 function fresh() {
   const node = row('chat', '')
-  const reply = row('answer', '')
-  node.append(reply)
   log.append(node)
   sizes.observe(node)
   /** `first` is how many rows there are above those that are here, and `ids` names these. */
-  return { node, reply, said: '', seen: [], ids: [], first: 0, asked: false }
+  return { node, seen: [], ids: [], first: 0, asked: false }
 }
 
-const rowOf = item => {
-  const node = (draw[item.k] ?? draw.thought)(item)
-  if (item.by) node.prepend(row('by', item.by))
-  if (item.cut) node.append(wholeOf(item))
+const rowOf = told => {
+  const node = (draw[told.kind] ?? draw.notice)(told)
+  if (above(told)) node.prepend(row('by', above(told)))
+  if (told.cut) node.append(wholeOf(told))
   return node
 }
-const nameOf = (item, i) => item.id ?? `#${i}`
+const nameOf = ({ id }, i) => id ?? `#${i}`
 
-/** Puts `items` in place of all from `at` on. */
-function put(at, items) {
-  const { node, reply, seen, ids } = view
-  reply.remove()
+/** Puts `rows` in place of all from `at` on. */
+function put(at, rows) {
+  const { node, seen, ids } = view
   while (node.childNodes.length > at) node.lastChild.remove()
-  seen.splice(at, seen.length, ...items.map(item => JSON.stringify(item)))
-  ids.splice(at, ids.length, ...items.map((item, i) => nameOf(item, at + i)))
-  node.append(...items.map(rowOf), reply)
+  seen.splice(at, seen.length, ...rows.map(told => JSON.stringify(told)))
+  ids.splice(at, ids.length, ...rows.map((told, i) => nameOf(told, at + i)))
+  node.append(...rows.map(rowOf))
 }
 
 /** Asks for the rows above, once at a time. */
@@ -91,13 +92,8 @@ function wholeOf({ id }) {
   return button
 }
 
-function say(text) {
-  view.said = text
-  render(view.reply, text)
-}
-
 /** Shows the conversation of `chat`, and draws what is not as it was. */
-function turnTo({ target, items, first = 0 }) {
+function turnTo({ target, rows, first = 0 }) {
   if (view) view.node.hidden = true
   view = views.get(target) ?? fresh()
   views.delete(target)
@@ -110,11 +106,10 @@ function turnTo({ target, items, first = 0 }) {
     views.delete(oldest)
   }
   let same = 0
-  while (same < items.length && view.seen[same] === JSON.stringify(items[same])) same++
-  put(same, items.slice(same))
+  while (same < rows.length && view.seen[same] === JSON.stringify(rows[same])) same++
+  put(same, rows.slice(same))
   Object.assign(view, { first, asked: false })
   offerOlder()
-  say('')
 }
 
 // --- where the person reads. Heights of what is far away are a guess until it
@@ -160,8 +155,7 @@ function here() {
     if (rows[middle].getBoundingClientRect().bottom > edge) to = middle
     else from = middle + 1
   }
-  const at = Math.min(from, view.ids.length - 1) // the reply that grows has no name yet
-  return at < 0 ? '' : `${view.ids[at]} ${Math.round(rows[at].getBoundingClientRect().top - edge)}`
+  return from >= view.ids.length ? '' : `${view.ids[from]} ${Math.round(rows[from].getBoundingClientRect().top - edge)}`
 }
 
 const keep = () => { clearTimeout(later); if (target !== null) rig.send({ t: 'place', target, at: place }) }
@@ -230,26 +224,25 @@ const hear = {
     hear.pending(chat)
     mark()
   },
-  items({ at, items }) { put(at, items) },
+  rows({ at, rows }) { put(at, rows) },
   /** Rows above those of a conversation, which need not be the one in sight any more. */
-  older({ target: whose, first, items }) {
+  older({ target: whose, first, rows }) {
     const its = views.get(whose)
     if (!its) return
-    its.node.prepend(...items.map(rowOf))
-    its.seen.unshift(...items.map(item => JSON.stringify(item)))
-    its.ids.unshift(...items.map(nameOf))
+    its.node.prepend(...rows.map(rowOf))
+    its.seen.unshift(...rows.map(told => JSON.stringify(told)))
+    its.ids.unshift(...rows.map(nameOf))
     Object.assign(its, { first, asked: false })
     offerOlder()
   },
   /** All of a row that was shortened, or `why` there is no more. */
-  whole({ target: whose, id, item, why }) {
+  whole({ target: whose, id, row: told, why }) {
     const its = views.get(whose)
     const node = its?.node.children[its.ids.indexOf(id)]
     if (!node) return
-    if (item) node.replaceWith(rowOf({ ...item, cut: false }))
+    if (told) node.replaceWith(rowOf({ ...told, cut: false }))
     else Object.assign(node.querySelector('.whole') ?? {}, { textContent: `Shortened. ${why}`, disabled: true })
   },
-  live({ fresh, text }) { say(fresh ? text : view.said + text) },
   pending({ pending }) { $('pending').replaceChildren(...pending.map(({ text, state, why }) => row('', `${state}${why ? ` (${why})` : ''}: ${text}`))) },
   notice({ text }) {
     const note = row('', text)

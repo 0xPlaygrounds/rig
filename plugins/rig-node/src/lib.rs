@@ -29,7 +29,7 @@ use rig_harness::rig_core::conversation::{
     Aside, Change, Conversation as Saved, Entry, MessageId, RequestId,
 };
 use rig_harness::rig_core::tool::feedback::not_finished;
-use rig_harness::rig_core::tool::{ToolErrorKind, ToolOutput, content_hash};
+use rig_harness::rig_core::tool::{ToolContext, ToolErrorKind, ToolOutput, content_hash};
 use rig_harness::rig_ecs::session_log::{SessionLog, SessionStore};
 use rig_harness::rig_ecs::{Persist, WriteLogs};
 use rig_memory::{summarized_in_log, summary_in};
@@ -40,7 +40,7 @@ use tokio::sync::oneshot;
 use list::listed;
 pub use queue::{Admit, Client};
 use queue::{Asked, PLACES, queue};
-use rows::{Live, UNCERTAIN, first_change, newest, rows};
+use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows};
 
 /// The kind of the aside that keeps a command that was taken. An append with
 /// one is on disk before it returns (`rig_memory::SYNCED_KINDS`).
@@ -51,29 +51,35 @@ const PART: usize = 192 * 1024;
 /// How many changes back a reader can be and still get only those.
 const KEPT_CHANGES: usize = 256;
 
-/// The result of a call whose answer was lost, in words that tell the model
-/// and the person that its effect is uncertain.
+/// The result of a call whose answer was lost. With [`NodePlugin`], the model
+/// and the person are told that its effect is uncertain.
 ///
 /// ```
 /// assert!(rig_node::lost().is_error());
 /// ```
 pub fn lost() -> ToolResult {
     let text = not_finished("the result was lost", true, &Touches::Independent);
-    let text = format!("{text} {UNCERTAIN}");
-    ToolResult::failed(
-        ToolExecutionError::new(ToolErrorKind::Other, text.clone())
-            .with_model_output(ToolOutput::text(text)),
-    )
+    ToolResult::failed(ToolExecutionError::new(ToolErrorKind::Network, text))
 }
 
-/// Adds the word to the result of a call that was cut off while it ran: by a
-/// stop, a restart, a timeout or a lost network. Rig and the tools only say
-/// that it may have partly run.
-fn say_uncertain(
+/// Saves of a call without a result of its own whether it ran, as [`Ended`]. The
+/// result of one that was cut off while it ran, by a stop, a restart, a timeout
+/// or a lost network, says that its effect is uncertain. Rig and the tools only
+/// say that it may have partly run.
+fn mark_ended(
     answered: On<Add<Outcome>>,
-    mut calls: Query<(&mut Outcome, Has<Started>, Has<Interrupted>), With<ToolRequest>>,
+    mut calls: Query<
+        (
+            &mut Outcome,
+            Option<&Published>,
+            Has<Started>,
+            Has<Interrupted>,
+        ),
+        With<ToolRequest>,
+    >,
+    mut commands: Commands,
 ) {
-    let Ok((mut outcome, started, interrupted)) = calls.get_mut(answered.entity) else {
+    let Ok((mut outcome, published, started, interrupted)) = calls.get_mut(answered.entity) else {
         return;
     };
     let result = outcome.tool_result();
@@ -82,15 +88,22 @@ fn say_uncertain(
         ToolErrorKind::Timeout,
         ToolErrorKind::Network,
     ];
-    let text = result.output().render();
-    if !(started || interrupted)
-        || !cut.iter().any(|kind| result.is_error_kind(*kind))
-        || text.contains(UNCERTAIN)
-    {
-        return;
+    let ended = match started || interrupted {
+        _ if result.is_success() => return,
+        false => Ended::Refused,
+        true if cut.iter().any(|kind| result.is_error_kind(*kind)) => Ended::Uncertain,
+        true => return,
+    };
+    let facts = published.map(|published| published.0.clone());
+    let mut facts = ToolContext::new().with_result_context(facts.unwrap_or_default());
+    if facts.insert_result(ended).is_ok() {
+        let facts = Published(facts.into_result_context());
+        commands.entity(answered.entity).try_insert(facts);
     }
-    if let Some(answer) = outcome.review() {
-        let text = format!("{text} {UNCERTAIN}");
+    if ended == Ended::Uncertain
+        && let Some(answer) = outcome.review()
+    {
+        let text = format!("{} {UNCERTAIN}", result.output().render());
         *answer = result.with_output(ToolOutput::text(text)).into();
     }
 }
@@ -184,7 +197,7 @@ impl Plugin for NodePlugin {
     fn build(&self, app: &mut App) {
         let known = Known(self.known.clone());
         app.insert_resource(known)
-            .add_observer(say_uncertain)
+            .add_observer(mark_ended)
             .init_resource::<Waiting>()
             .add_systems(PostStartup, (read_replaced, forget_unknown))
             .add_systems(PreUpdate, (forget, answer).chain())
@@ -269,6 +282,7 @@ struct Agents<'w, 's> {
             &'static InReply,
             Has<Started>,
             Option<&'static Outcome>,
+            Option<&'static Published>,
         ),
         With<ToolRequest>,
     >,
@@ -306,10 +320,13 @@ impl Agents<'_, '_> {
             partial: partials.map(|partial| partial.text.as_str()).collect(),
             ..Live::default()
         };
-        for (_, at, started, outcome) in self.tools.iter().filter(|(of, ..)| of.0 == agent) {
+        for (_, at, started, outcome, published) in
+            self.tools.iter().filter(|(of, ..)| of.0 == agent)
+        {
             let outcome = outcome.map(|outcome| {
                 let result = outcome.tool_result();
-                (!result.is_success(), result.output().render())
+                let ended = published.and_then(|published| Ended::of(&published.0));
+                (!result.is_success(), ended, result.output().render())
             });
             live.calls.push((at.at(), started, outcome));
         }

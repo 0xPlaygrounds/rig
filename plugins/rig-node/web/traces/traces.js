@@ -5,27 +5,30 @@ const nodes = [{ name: 'burrow', why: null }, { name: 'den', why: null }]
 const agent = (target, node, more) => ({ target, node, name: 'main', status: 'idle', busy: false, ...more })
 const agents = [agent(LAPTOP, 'burrow'), agent(SERVER, 'den')]
 const world = { t: 'world', nodes, agents, companion: LAPTOP }
-const user = text => ({ k: 'user', text })
-const text = text => ({ k: 'text', text })
-const chat = (target, items, more) => ({ t: 'chat', target, draft: '', items, pending: [], ...more })
+const user = text => ({ kind: 'user', text })
+const text = text => ({ kind: 'agent', text })
+const chat = (target, rows, more) => ({ t: 'chat', target, draft: '', rows, pending: [], ...more })
 const tell = (...tell) => ({ tell })
 const prompt = (target, text) => ({ t: 'prompt', target, text })
 const type = (target, text) => [{ write: text }, { enter: true }, { sent: [prompt(target, text)] }]
 
 export const traces = {
   turn: [
-    tell(world, chat(LAPTOP, [user('hello'), { k: 'thought', text: 'hm' }, { k: 'tool', name: 'read', args: '{}', output: '$output', failed: false }, text('$answer')])),
+    tell(world, chat(LAPTOP, [user('hello'), { kind: 'notice', text: 'hm' }, { kind: 'tool', text: '$output', call: { tool: 'read', arguments: '{}', status: 'done' } }, text('$answer')])),
     { shows: '$answer' },
     ...type(LAPTOP, '$asked'),
     { box: '' },
     tell({ t: 'pending', pending: [{ text: '$asked', state: 'sending', why: null }] }),
     { once: '$asked' },
-    tell({ t: 'pending', pending: [] }, { t: 'items', at: 4, items: [user('$asked')] }),
+    tell({ t: 'pending', pending: [] }, { t: 'rows', at: 4, rows: [user('$asked')] }),
     { once: '$asked' },
-    tell({ t: 'live', fresh: true, text: '$early and $strea-' }),
-    tell({ t: 'live', fresh: false, text: 'med' }),
-    { shows: '$early' }, { shows: '$strea-med' },
-    tell({ t: 'items', at: 5, items: [text('$final')] }, { t: 'live', fresh: true, text: '' }),
+    // A reply grows as one row, each time told whole.
+    tell({ t: 'rows', at: 5, rows: [{ ...text('$early'), id: 'live' }] }),
+    { once: '$early' },
+    tell({ t: 'rows', at: 5, rows: [{ ...text('$early and $strea'), id: 'live' }] }),
+    tell({ t: 'rows', at: 5, rows: [{ ...text('$early and $streamed'), id: 'live' }] }),
+    { once: '$early' }, { once: '$streamed' },
+    tell({ t: 'rows', at: 5, rows: [{ ...text('$final'), id: 'r5' }] }),
     { once: '$final' }, { hides: '$early' }, { sent: [] },
   ],
   // Chat and companion are two choices. Nothing typed may follow the old one.
@@ -75,7 +78,7 @@ export const traces = {
   words: [
     tell(world, chat(SERVER, [...Array.from({ length: 300 }, (_, i) => text(`line ${i}`)), text('<b>$bold</b> <img src=x onerror="document.body.remove()">')])),
     { shows: '<b>$bold</b>' },
-    tell({ t: 'items', at: 300, items: [text('$instead')] }),
+    tell({ t: 'rows', at: 300, rows: [text('$instead')] }),
     { once: '$instead' }, { hides: '$bold' }, { sent: [] },
   ],
 }
@@ -96,9 +99,9 @@ export const shortcuts = {
     { shows: '$newest' }, { shows: '2 older messages' },
     { press: ['older'] },
     { sent: [{ t: 'older', target: LAPTOP }] },
-    tell({ t: 'older', target: LAPTOP, first: 0, items: [{ ...user('$oldest'), id: 'r0' }, { ...text('$old and more'), id: 'r1' }] }),
+    tell({ t: 'older', target: LAPTOP, first: 0, rows: [{ ...user('$oldest'), id: 'r0' }, { ...text('$old and more'), id: 'r1' }] }),
     { once: '$oldest' }, { once: '$old and' }, { once: '$newest' }, { hides: 'older messages' },
-    tell({ t: 'items', at: 3, items: [{ ...text('$changed'), id: 'r3' }] }),
+    tell({ t: 'rows', at: 3, rows: [{ ...text('$changed'), id: 'r3' }] }),
     { once: '$changed' }, { once: '$newer' }, { hides: '$newest' }, { sent: [] },
   ],
   // A text that was shortened says so, and all of it is there for who wants it.
@@ -107,7 +110,7 @@ export const shortcuts = {
     { shows: '$begin' }, { shows: 'Shortened' },
     { press: ['Shortened'] },
     { sent: [{ t: 'whole', target: LAPTOP, id: 'r0' }] },
-    tell({ t: 'whole', target: LAPTOP, id: 'r0', item: { ...text('$begin $middle $end'), id: 'r0' } }),
+    tell({ t: 'whole', target: LAPTOP, id: 'r0', row: { ...text('$begin $middle $end'), id: 'r0' } }),
     { once: '$middle' }, { once: '$after' }, { hides: 'Shortened' }, { sent: [] },
   ],
 }

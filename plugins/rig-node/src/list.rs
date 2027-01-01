@@ -2,10 +2,9 @@
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::{Conversation, TurnEnd};
-use rig_harness::rig_core::message::Message;
-use rig_nodes::{AgentRow, AgentState, CallStatus};
+use rig_nodes::{AgentRow, AgentState};
 
-use crate::rows::{result_text, status};
+use crate::rows::{Ended, ends};
 
 /// The most of a name that is sent.
 const LONGEST: usize = 256;
@@ -26,14 +25,13 @@ fn ended(conversation: &Conversation) -> AgentState {
         Some(TurnEnd::Stopped { .. }) => AgentState::Stopped,
         None => return AgentState::Uncertain,
     };
-    let entries = conversation
-        .entries()
-        .skip(conversation.start_of(turn.start));
-    let mut results = entries
-        .map(|entry| entry.message)
-        .flat_map(Message::results);
-    let lost = results
-        .any(|result| status(result.is_error, &result_text(result)) == CallStatus::Uncertain);
+    let start = conversation.start_of(turn.start);
+    let entries = conversation.entries().skip(start);
+    let next = conversation.entries().skip(start + 1);
+    let lost = entries.zip(next).any(|(reply, next)| {
+        let ends = ends(reply.id, reply.message, next.facts);
+        ends.contains(&Some(Ended::Uncertain))
+    });
     if lost { AgentState::Uncertain } else { state }
 }
 

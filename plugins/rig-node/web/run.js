@@ -28,11 +28,11 @@ function record(edit, wanted, { why, ms }) {
 }
 
 /** What a page is told, and what it asked for. */
-const begin = items => {
+const begin = rows => {
   const world = { t: 'world', nodes: [{ name: 'burrow', why: null }], agents: [{ target: 'k1', node: 'burrow', name: 'main', status: 'idle', busy: false }] }
   const asked = []
   const draft = () => { const last = asked.findLast(({ t }) => t === 'draft' || t === 'prompt'); return last?.t === 'draft' ? last.text : '' }
-  return { items, asked, all: () => [world, { t: 'chat', target: 'k1', draft: draft(), place: '', first: 0, items: [...items], pending: [] }] }
+  return { rows, asked, all: () => [world, { t: 'chat', target: 'k1', draft: draft(), place: '', first: 0, rows: [...rows], pending: [] }] }
 }
 
 record('the shortcuts', 'passes', await verdict(files, shortcuts))
@@ -65,8 +65,8 @@ record('as shipped', 'passes', await verdict(files, traces))
     await ask({ do: 'enter' })
     const prompts = () => rig.asked.filter(({ t }) => t === 'prompt')
     for (const end = performance.now() + 3000; !prompts().length && performance.now() < end;) await ask({ do: 'step' })
-    rig.items.push({ k: 'user', text: 'hello' }, { k: 'text', text: 'found' })
-    say({ tell: [{ t: 'items', at: 0, items: rig.items }] })
+    rig.rows.push({ kind: 'user', text: 'hello' }, { kind: 'agent', text: 'found' })
+    say({ tell: [{ t: 'rows', at: 0, rows: rig.rows }] })
     await ask({ do: 'step' })
     const { readable, digest } = await ask({ do: 'screen' })
     const [tried] = await ask({ do: 'evidence' })
@@ -91,7 +91,7 @@ if (engine !== 'plain') {
   let told = 1
   const works = async () => {
     const word = `still${told}x${seed}`
-    await live.tell([{ t: 'items', at: told++, items: [{ k: 'text', text: word }] }])
+    await live.tell([{ t: 'rows', at: told++, rows: [{ kind: 'agent', text: word }] }])
     await play([{ once: word }], live, seed)
   }
   for (const [set, wanted] of [[good, 'passes'], [broken, 'fails'], [escapes, 'passes']]) {
@@ -107,7 +107,7 @@ if (engine !== 'plain') {
   // The same through a whole client, as a person meets it: only what passed is ever in use.
   {
     const start = performance.now()
-    const rig = begin([{ k: 'text', text: 'found' }])
+    const rig = begin([{ kind: 'agent', text: 'found' }])
     let why = null
     let client
     const expect = (right, problem) => { if (!right) throw new Error(problem) }
