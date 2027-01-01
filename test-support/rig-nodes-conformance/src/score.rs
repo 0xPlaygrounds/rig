@@ -91,7 +91,7 @@ pub fn score<'a>(runs: impl IntoIterator<Item = (&'a Judgement, &'a Evidence)>) 
         }
     }
     let share = |(passed, made): &(usize, usize)| passed * 1_000_000 / (*made).max(1);
-    let worst = families.iter().min_by_key(|(_, runs)| share(*runs));
+    let worst = families.iter().min_by_key(|(_, runs)| share(runs));
     Score {
         safe,
         repeats,
