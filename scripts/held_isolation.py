@@ -150,6 +150,74 @@ def prefix():
             demand(wire == struct.pack('<BI', 0, 4) + b'keep', ('detach prefix', wire))
 
 
+def readiness_history():
+    cargo = lab/'cargo'
+    cargo.write_text("""#!/bin/sh
+touch "$HOME/building"
+while ! test -f "$HOME/release"; do sleep .02; done
+""")
+    cargo.chmod(0o755)
+    agent = home/'target/debug/rig-harness-agent'
+    agent.parent.mkdir(parents=True)
+    agent.write_text(r"""#!/bin/sh
+if test -n "$RIG_DESCRIBE"; then echo 'rig-describe 1' > "$RIG_DESCRIBE"; exit; fi
+stty raw -echo
+touch "$RIG_RUN/screen"
+printf '\033[?1006h'
+if ! test -f "$HOME/reload"; then
+    touch "$HOME/early"
+    while ! test -f "$HOME/go"; do sleep .02; done
+    touch "$RIG_RUN/ready"
+    dd bs=1 count=4 of="$HOME/emoji" 2>/dev/null
+    while ! test -f "$HOME/reload"; do sleep .02; done
+    printf reload > "$RIG_RUN/end"
+    exit 75
+fi
+touch "$HOME/again"
+while ! test -f "$HOME/resume"; do sleep .02; done
+touch "$RIG_RUN/ready"
+exec cat > "$HOME/paste"
+""")
+    agent.chmod(0o755)
+    master, slave = pty.openpty()
+    view = sp.Popen([rig, 'node', 'start'], stdin=slave, stdout=slave, stderr=slave,
+                    env={**os.environ, 'PATH': str(lab)+':'+os.environ['PATH']})
+    try:
+        wait((lab/'building').exists)
+        stop_result = node('stop', '--yes')
+        (lab/'release').touch()
+        wait((lab/'early').exists)
+        time.sleep(.2)
+        os.write(master, b'\x1b[A')
+        time.sleep(.15)
+        (lab/'go').touch()
+        wait(lambda: node('status').stdout.strip() == b'running')
+        fox = '🦊'.encode()
+        os.write(master, fox[:3])
+        time.sleep(.14)
+        os.write(master, fox[3:])
+        time.sleep(.2)
+        demand((lab/'emoji').read_bytes() == fox, 'no early arrow and intact paused emoji')
+        (lab/'reload').touch()
+        wait((lab/'again').exists)
+        paste = b'\x1b[200~first\rsecond\nlast\x1b[201~'
+        os.write(master, paste[:5])
+        time.sleep(.3)
+        (lab/'resume').touch()
+        wait(lambda: node('status').stdout.strip() == b'running')
+        os.write(master, paste[5:])
+        time.sleep(.2)
+        demand((lab/'paste').read_bytes() == paste, 'complete marked paste across reload readiness')
+        demand(stop_result.returncode == 0 and b'nothing is held yet' in stop_result.stdout.lower(),
+               ('stop during foreground build', stop_result))
+    finally:
+        (lab/'release').touch()
+        node('stop', '--yes')
+        view.wait(timeout=6)
+        os.close(master)
+        os.close(slave)
+
+
 def fallback():
     (home/'bin').mkdir()
     cargo = lab/'cargo'
@@ -287,7 +355,7 @@ def replay():
 
 
 problems = []
-for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail', 'generic-tail', 'prefix', 'fallback']:
+for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'other-ready', 'losing-start', 'absent', 'graphical', 'replay', 'replacement', 'empty-confirm', 'ordinary-stop', 'both-stop', 'alias', 'linked-sockets', 'shell-tail', 'generic-tail', 'prefix', 'fallback', 'history']:
     with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
         lab = Path(tmp)
         home = lab / 'custom' / 'nested'
@@ -301,6 +369,8 @@ for case in ['workspace', 'default-home', 'parent-home', 'named', 'unknown', 'ot
         elif case == 'absent':
             result = node('attach', input=b'')
             demand(result.returncode != 0, ('attach absent', result.returncode))
+        elif case == 'history':
+            readiness_history()
         elif case == 'replacement':
             late_input()
         elif case in ('shell-tail', 'generic-tail', 'prefix', 'fallback'):
