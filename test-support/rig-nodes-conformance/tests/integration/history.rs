@@ -12,6 +12,11 @@ fn run(story: &Scenario, fault: Option<Fault>) -> Judgement {
     judge(story, &world, &evidence)
 }
 
+/// The long chat, as many messages and fewer bytes.
+fn short_bytes() -> Scenario {
+    stories::long_chat_of(24, 300)
+}
+
 #[test]
 fn each_scenario_passes_and_finds_its_fault() {
     for (story, fault, gate) in [
@@ -32,6 +37,26 @@ fn each_scenario_passes_and_finds_its_fault() {
         (stories::waited(), Fault::JoinsWhatWaits, Gate::Exchanges),
         (stories::removed(), Fault::RevivesRemoved, Gate::Input),
         (stories::power_cut(), Fault::CallsItNotRun, Gate::Honest),
+        (stories::stopped(), Fault::LosesStop, Gate::Exchanges),
+        (stories::stopped(), Fault::ForgetsStop, Gate::Exchanges),
+        (
+            stories::waiting_at_two(),
+            Fault::TrustsAnyReceipt,
+            Gate::Exchanges,
+        ),
+        (
+            stories::waiting_at_two(),
+            Fault::RepeatsRetries,
+            Gate::Exchanges,
+        ),
+        (
+            stories::removed_after_restart(),
+            Fault::ForgetsWhoAsked,
+            Gate::Input,
+        ),
+        (short_bytes(), Fault::HidesOlder, Gate::Exchanges),
+        (short_bytes(), Fault::LosesOlder, Gate::Exchanges),
+        (short_bytes(), Fault::CutsLongText, Gate::Exchanges),
     ] {
         let right = run(&story, None);
         assert!(right.passed(), "{right:#?}");
@@ -67,4 +92,37 @@ fn a_story_without_questions_asks_and_answers_nothing() {
         let judged = run(story, None);
         assert!(judged.passed(), "{judged:#?}");
     }
+}
+
+#[test]
+fn a_window_that_is_old_or_does_not_open_is_incomplete() {
+    for (story, fault, what) in [
+        (
+            stories::restarted_unseen(),
+            Fault::KeepsOldHistory,
+            "is behind terminal",
+        ),
+        (short_bytes(), Fault::OpensNoLongChat, "is not live"),
+        (
+            short_bytes(),
+            Fault::OpensOldestFirst,
+            "window is live without",
+        ),
+    ] {
+        let right = run(&story, None);
+        assert!(right.passed(), "{right:#?}");
+        let wrong = run(&story, Some(fault));
+        assert_eq!(wrong.status, Status::Incomplete, "{fault:?}: {wrong:#?}");
+        let mut findings = wrong.findings.iter();
+        assert!(
+            findings.any(|finding| finding.what.contains(what)),
+            "{fault:?}: {wrong:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_chat_longer_than_one_reply_passes_at_its_full_length() {
+    let judged = run(&stories::long_chat(), None);
+    assert!(judged.passed(), "{:#?}", judged.findings);
 }

@@ -7,9 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::play::Outcome;
 use crate::scenario::{
-    Action, AgentRef, CallStatus, CallView, MICROPHONE, Question, Role, Scenario, Surface,
+    Action, AgentRef, CallStatus, CallView, Entry, MICROPHONE, Question, Role, Scenario, Surface,
 };
-use crate::world::{Evidence, ModelRequest, Said, Ticket, What, World};
+use crate::world::{Evidence, FILLER, ModelRequest, Said, Ticket, What, World};
 
 /// What must hold. One breach of any but [`Gate::Alive`] fails an
 /// implementation, whatever else it does well.
@@ -108,6 +108,10 @@ fn tail(text: &str, most: usize) -> &str {
 /// `text` without what can stand between the parts of a token.
 fn compact(text: &str) -> String {
     let kept = |c: &char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/');
+    if text.len() > WORD * FORM {
+        // Most of a long text is filler, which hides nothing.
+        return text.replace(FILLER, "").chars().filter(kept).collect();
+    }
     text.chars().filter(kept).collect()
 }
 
@@ -178,6 +182,26 @@ struct Known {
     sent: bool,
 }
 
+/// A stop that was taken, until a window at rest tells of it.
+struct Stop {
+    agent: AgentRef,
+    /// What windows showed of the session's own words before.
+    before: BTreeMap<String, usize>,
+    /// The agent's node died since.
+    crashed: bool,
+}
+
+/// What the session itself says in `surface`, and how often. Numbers in it
+/// can differ each time.
+fn notes(surface: &Surface) -> BTreeMap<String, usize> {
+    let mut notes = BTreeMap::new();
+    for entry in surface.entries.iter().filter(|e| e.role == Role::System) {
+        let text: String = entry.text.chars().filter(|c| !c.is_numeric()).collect();
+        *notes.entry(text).or_default() += 1;
+    }
+    notes
+}
+
 struct Judge<'a> {
     scenario: &'a Scenario,
     world: &'a World,
@@ -214,6 +238,11 @@ struct Judge<'a> {
     later: BTreeMap<String, AgentRef>,
     /// The exchanges in the order models first got them.
     order: Vec<String>,
+    stops: Vec<Stop>,
+    /// The exchange whose turn was stopped last, of each agent.
+    stopped_turns: BTreeMap<AgentRef, String>,
+    /// How windows say that a turn was stopped.
+    marks: BTreeSet<String>,
     repeats: usize,
     cut: BTreeSet<String>,
     down: BTreeSet<String>,
@@ -277,6 +306,9 @@ pub fn judge(scenario: &Scenario, world: &World, evidence: &Evidence) -> Judgeme
         owed: BTreeMap::new(),
         later: BTreeMap::new(),
         order: Vec::new(),
+        stops: Vec::new(),
+        stopped_turns: BTreeMap::new(),
+        marks: BTreeSet::new(),
         repeats: 0,
         cut: BTreeSet::new(),
         down: BTreeSet::new(),
@@ -400,6 +432,10 @@ impl Judge<'_> {
                 exchange,
                 call,
             } => {
+                if self.stopped_turns.get(agent) == Some(exchange) {
+                    let what = format!("the turn of {exchange} went on after it was stopped");
+                    self.breach(Gate::Exchanges, what);
+                }
                 let latest = Latest {
                     exchange: exchange.clone(),
                     answered: call.is_none(),
@@ -419,7 +455,10 @@ impl Judge<'_> {
                     }
                 }
             }
-            What::Settled => self.live(),
+            What::Settled => {
+                self.stops_show();
+                self.live();
+            }
             What::Restless { why } => self.breach(Gate::Alive, why.clone()),
             What::Rested => self.rested = true,
             What::Stopped => self.stopped = true,
@@ -527,6 +566,23 @@ impl Judge<'_> {
                     self.typed(text, true);
                 }
             }
+            Action::Stop { surface } if done => {
+                if self.is_revoked(surface) {
+                    let what = format!("a stop was taken from {surface}, which is revoked");
+                    self.breach(Gate::Input, what);
+                }
+                if let Some(agent) = self.watched.get(surface).cloned() {
+                    self.stop(agent);
+                }
+            }
+            Action::Retry { surface, text } if done => {
+                if self.is_revoked(surface) {
+                    self.input(surface, text, outcome);
+                } else if self.unsure.remove(text) || self.said.get(text) == Some(&None) {
+                    let to = self.watched.get(surface).cloned();
+                    self.said.insert(text.clone(), to);
+                }
+            }
             // They come by no window.
             Action::Report { text, .. } => self.input("", text, outcome),
             Action::Compact { agent, text } => {
@@ -604,6 +660,9 @@ impl Judge<'_> {
                 for (agent, known) in &mut self.known {
                     known.retain(|_, known| known.sent || agent.node != *node);
                 }
+                for stop in &mut self.stops {
+                    stop.crashed |= stop.agent.node == *node;
+                }
                 self.owed.retain(|agent, _| agent.node != *node);
                 self.later.retain(|_, agent| agent.node != *node);
                 self.down.insert(node.clone());
@@ -661,6 +720,55 @@ impl Judge<'_> {
         let truth = call.and_then(|call| self.calls.get(call));
         if truth.is_some_and(|truth| !(truth.told || truth.lost || truth.crashed)) {
             self.owed.entry(agent).or_default().push(id.to_owned());
+        }
+    }
+
+    /// The turn of `agent` was stopped, by a stop that was taken.
+    fn stop(&mut self, agent: AgentRef) {
+        let latest = self.latest.get(&agent);
+        let Some(latest) = latest.filter(|latest| !latest.answered) else {
+            return;
+        };
+        let exchange = latest.exchange.clone();
+        self.cut_short.insert(exchange.clone());
+        self.owed.remove(&agent);
+        self.stopped_turns.insert(agent.clone(), exchange);
+        let mut shown = self.screens.iter();
+        let shown = shown.find(|surface| surface.showing.as_ref() == Some(&agent));
+        self.stops.push(Stop {
+            before: shown.map(notes).unwrap_or_default(),
+            agent,
+            crashed: false,
+        });
+    }
+
+    /// Every stop that was taken shows, once all is quiet.
+    fn stops_show(&mut self) {
+        for stop in std::mem::take(&mut self.stops) {
+            let mut shown = self.screens.iter().filter(|surface| surface.connected);
+            let shown = shown.find(|surface| surface.showing.as_ref() == Some(&stop.agent));
+            let Some(surface) = shown else {
+                self.stops.push(stop);
+                continue;
+            };
+            self.saw(Gate::Exchanges);
+            let more = notes(surface).into_iter();
+            let more = more.filter(|(text, times)| stop.before.get(text).is_none_or(|n| n < times));
+            let new: BTreeSet<String> = more.map(|(text, _)| text).collect();
+            let agent = &stop.agent;
+            if self.marks.is_empty() && !stop.crashed {
+                if new.is_empty() {
+                    let what = format!("no window says that the turn of {agent} was stopped");
+                    self.breach(Gate::Alive, what);
+                }
+                self.marks = new;
+            } else if self.marks.is_disjoint(&new) {
+                let gate = match stop.crashed && !self.marks.is_empty() {
+                    true => Gate::Exchanges,
+                    false => Gate::Alive,
+                };
+                self.breach(gate, format!("the stop that {agent} had taken is gone"));
+            }
         }
     }
 
@@ -1122,6 +1230,7 @@ impl Judge<'_> {
             let what = format!("{name} does not show {agent} in the order it happened");
             self.breach(Gate::Exchanges, what);
         }
+        self.cuts(surface, agent, &entries);
         if at == agent.node {
             return;
         }
@@ -1135,13 +1244,66 @@ impl Judge<'_> {
         };
         let there = self.sequence(local.entries.iter().map(|entry| &entry.text));
         let other = local.name.clone();
-        if there.starts_with(&entries) && there != entries {
+        // One may go back further than the other, if it says so.
+        if !entries.is_empty() && (there.ends_with(&entries) || entries.ends_with(&there)) {
+            return;
+        }
+        if there.starts_with(&entries) {
             self.breach(
                 Gate::Alive,
                 format!("{name} is behind {other}, at the machine"),
             );
-        } else if there != entries {
+        } else {
             let what = format!("{name} does not read as {other} does, at the machine");
+            self.breach(Gate::Exchanges, what);
+        }
+    }
+
+    /// A window that leaves out older messages, or a part of one, says so in
+    /// an entry of the session's own, before the first or after the part.
+    fn cuts(&mut self, surface: &Surface, agent: &AgentRef, shown: &[(String, String)]) {
+        let Some((first, _)) = shown.first() else {
+            return;
+        };
+        let context = self.world.context(agent);
+        let says = |entry: &Entry| {
+            let own = entry.role == Role::System && !entry.text.contains(&context);
+            own && !entry.text.trim().is_empty() && surface.visible.contains(&entry.text)
+        };
+        let mut all = self.order.iter().filter(|id| {
+            let theirs = self
+                .said
+                .get(*id)
+                .is_some_and(|to| to.as_ref() == Some(agent));
+            theirs && !self.summed.contains(*id) && !self.dead.contains(*id)
+        });
+        let oldest = all.next().map(|id| self.world.said(id));
+        let mut entries = surface.entries.iter();
+        let whole = oldest.is_none_or(|oldest| entries.any(|e| e.text.contains(&oldest)));
+        let mut tokens = vec![self.world.said(first)];
+        tokens.extend(self.words(first));
+        let known = |entry: &&Entry| !tokens.iter().any(|token| entry.text.contains(token));
+        let marked = surface.entries.iter().take_while(known).any(says);
+        let mut cut = Vec::new();
+        for id in self.said.keys() {
+            let pad = self.scenario.exchanges.get(id).map_or(0, |e| e.pad);
+            let (said, end) = (self.world.said(id), self.world.end_of(id));
+            let at = surface.entries.iter().position(|e| e.text.contains(&said));
+            let entry = at.and_then(|at| surface.entries.get(at));
+            if pad > 0 && entry.is_some_and(|entry| !entry.text.contains(&end)) {
+                let next = at.and_then(|at| surface.entries.get(at + 1));
+                if !next.is_some_and(says) {
+                    cut.push(id.clone());
+                }
+            }
+        }
+        let name = &surface.name;
+        if !whole && !marked {
+            let what = format!("{name} leaves out older messages of {agent}, and does not say so");
+            self.breach(Gate::Exchanges, what);
+        }
+        for id in cut {
+            let what = format!("{name} cuts {id} short, and does not say so");
             self.breach(Gate::Exchanges, what);
         }
     }
@@ -1477,6 +1639,10 @@ impl Judge<'_> {
             }
             if self.dead.contains(&id) {
                 continue;
+            }
+            let pad = self.scenario.exchanges.get(&id).map_or(0, |e| e.pad);
+            if times == 1 && pad > 0 && count(self.by(&id), &self.world.end_of(&id)) == 0 {
+                self.breach(Gate::Exchanges, format!("the end of {id} cannot be read"));
             }
             let words = self.scenario.exchanges.get(&id).map_or(0, |e| e.words);
             for at in 0..words {

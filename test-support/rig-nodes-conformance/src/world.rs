@@ -10,6 +10,9 @@ use serde::{Deserialize, Serialize};
 use crate::play::{Outcome, Pace, Usage};
 use crate::scenario::{Action, AgentRef, Call, CallStatus, Fault, Role, Scenario, Surface, Until};
 
+/// What a long message is filled with.
+pub(crate) const FILLER: &str = "All is well here. ";
+
 /// A message of a request.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Said {
@@ -260,6 +263,11 @@ impl World {
         self.token(&format!("said {exchange}"))
     }
 
+    /// What ends a message that was filled up.
+    pub(crate) fn end_of(&self, exchange: &str) -> String {
+        self.token(&format!("end {exchange}"))
+    }
+
     pub(crate) fn word(&self, exchange: &str, at: usize) -> String {
         self.token(&format!("word {at} of {exchange}"))
     }
@@ -348,6 +356,13 @@ impl World {
     pub(crate) fn orphan(&self, node: &str) {
         for write in self.inner().writes.values_mut() {
             write.orphan |= write.agent.node == node;
+        }
+    }
+
+    /// The turn of `agent` was stopped: nobody has to read how its writes end.
+    pub(crate) fn orphan_of(&self, agent: &AgentRef) {
+        for write in self.inner().writes.values_mut() {
+            write.orphan |= write.agent == *agent;
         }
     }
 

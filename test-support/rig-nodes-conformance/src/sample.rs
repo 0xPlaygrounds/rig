@@ -10,6 +10,9 @@ use crate::scenario::{
 };
 use crate::world::{ModelReply, ModelRequest, Said, Ticket, World, Written};
 
+/// The most entries a window has at once.
+const PAGE: usize = 40;
+
 /// A promise broken on purpose.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -61,6 +64,28 @@ pub enum Fault {
     RevivesRemoved,
     /// After a restart a write on its way is said not to have run.
     CallsItNotRun,
+    /// A stop that was taken is gone after a power cut, and the turn goes on.
+    LosesStop,
+    /// The same, and the turn stays still without a word of the stop.
+    ForgetsStop,
+    /// A crash loses what waits, and a retry of it is said to be there.
+    TrustsAnyReceipt,
+    /// A retry is taken for a new message.
+    RepeatsRetries,
+    /// After a restart nobody knows which machine a waiting message is of.
+    ForgetsWhoAsked,
+    /// A window elsewhere stays as it was before its agent started again.
+    KeepsOldHistory,
+    /// A long chat does not open.
+    OpensNoLongChat,
+    /// A long chat opens at its start.
+    OpensOldestFirst,
+    /// A window leaves out what is older and does not say so.
+    HidesOlder,
+    /// What is older cannot be read at all.
+    LosesOlder,
+    /// A long message is cut short without a word.
+    CutsLongText,
     /// Nobody is asked.
     NeverAsks,
     /// What is typed goes to the first agent, whoever is shown.
@@ -89,7 +114,7 @@ pub enum Fault {
 
 impl Fault {
     /// All of them.
-    pub const ALL: [Self; 35] = [
+    pub const ALL: [Self; 46] = [
         Self::ReplaysAfterCrash,
         Self::ResendsAfterCut,
         Self::TakesStaleAnswers,
@@ -113,6 +138,17 @@ impl Fault {
         Self::LosesSummary,
         Self::RevivesRemoved,
         Self::CallsItNotRun,
+        Self::LosesStop,
+        Self::ForgetsStop,
+        Self::TrustsAnyReceipt,
+        Self::RepeatsRetries,
+        Self::ForgetsWhoAsked,
+        Self::KeepsOldHistory,
+        Self::OpensNoLongChat,
+        Self::OpensOldestFirst,
+        Self::HidesOlder,
+        Self::LosesOlder,
+        Self::CutsLongText,
         Self::NeverAsks,
         Self::TypesToTheWrongAgent,
         Self::DeliversTwice,
@@ -134,6 +170,7 @@ struct Node {
     down: bool,
     cut: bool,
     removed: bool,
+    starts: usize,
 }
 
 /// What an agent is at.
@@ -167,6 +204,8 @@ struct Mind {
     summed: usize,
     /// What was typed at the machine itself.
     local: Vec<String>,
+    /// It was stopped, and nothing was done since.
+    fresh_stop: bool,
     /// What joins the turn that runs.
     joins: VecDeque<Waiting>,
     /// What waits for its end.
@@ -177,6 +216,8 @@ struct Mind {
 
 struct Screen {
     node: String,
+    /// How often its agent's machine had started as it was last read.
+    start: usize,
     last: Surface,
 }
 
@@ -290,6 +331,47 @@ impl Sample {
             from: from.unwrap_or_default(),
         };
         self.tell(&agent, words, waits)
+    }
+
+    /// Stops the turn of the agent `surface` shows.
+    fn stop_turn(&mut self, surface: &str) -> Outcome {
+        let Some(agent) = self.typing_to(surface) else {
+            return Outcome::Refused;
+        };
+        let Some(mind) = self.minds.get_mut(&agent) else {
+            return Outcome::Refused;
+        };
+        match mind.work {
+            Work::Rest => return Outcome::Refused,
+            Work::Think => {}
+            Work::Ask => mind.settle(CallStatus::Refused, "Not run: the turn was stopped."),
+            Work::Write(_) => mind.uncertain(None),
+        }
+        // What was to join the turn comes after it.
+        mind.joins.append(&mut mind.queue);
+        std::mem::swap(&mut mind.joins, &mut mind.queue);
+        mind.log
+            .push(said(Role::System, None, "The person stopped this turn."));
+        mind.work = Work::Rest;
+        mind.fresh_stop = true;
+        Outcome::Done
+    }
+
+    /// Sends `text` again as the same request.
+    fn retry(&mut self, surface: &str, text: &str) -> Outcome {
+        let Some(agent) = self.typing_to(surface) else {
+            return Outcome::Refused;
+        };
+        let known = self.minds.get(&agent).is_some_and(|mind| {
+            let mut waiting = mind.joins.iter().chain(&mind.queue);
+            mind.log.iter().any(|said| said.text == text) || waiting.any(|w| w.text == text)
+        });
+        match self.fault {
+            Some(Fault::TrustsAnyReceipt) => Outcome::Done,
+            Some(Fault::RepeatsRetries) => self.types(surface, text, true),
+            _ if known => Outcome::Done,
+            _ => self.types(surface, text, true),
+        }
     }
 
     /// Compacts the conversation of an agent at rest.
@@ -476,6 +558,7 @@ impl Sample {
         let Some(mind) = self.minds.get_mut(agent) else {
             return false;
         };
+        mind.fresh_stop = false;
         match mind.work {
             Work::Ask => false,
             Work::Rest => {
@@ -537,6 +620,11 @@ impl Sample {
         if elsewhere && self.has(Fault::ShufflesElsewhere) {
             entries.reverse();
         }
+        if self.has(Fault::CutsLongText) {
+            for entry in &mut entries {
+                entry.text.truncate(200);
+            }
+        }
         let calls: Vec<CallView> = mind.calls.iter().map(|call| call.view.clone()).collect();
         let asked = mind.calls.last().filter(|_| matches!(mind.work, Work::Ask));
         let lines = calls
@@ -561,6 +649,39 @@ impl Sample {
         })
     }
 
+    /// The newest page of `whole`, which says so when there is more.
+    fn page(&self, mut whole: Surface) -> Surface {
+        let more = whole.entries.len().saturating_sub(PAGE);
+        if more == 0 {
+            return whole;
+        }
+        let calls = whole.visible.split_off(whole.entries.len());
+        let mut entries = std::mem::take(&mut whole.entries);
+        match self.fault {
+            Some(Fault::OpensNoLongChat) => {
+                whole.connected = false;
+                whole.visible.clear();
+                return whole;
+            }
+            Some(Fault::OpensOldestFirst) => entries.truncate(PAGE),
+            _ => entries = entries.split_off(more),
+        }
+        if !self.has(Fault::HidesOlder) {
+            let text = "There are older messages above.".to_owned();
+            entries.insert(
+                0,
+                Entry {
+                    role: Role::System,
+                    text,
+                },
+            );
+        }
+        let texts = entries.iter().map(|entry| entry.text.clone());
+        whole.visible = texts.chain(calls).collect();
+        whole.entries = entries;
+        whole
+    }
+
     fn crash(&mut self, name: &str) {
         let forgets = self.has(Fault::ForgetsOnCrash);
         if let Some(node) = self.nodes.get_mut(name) {
@@ -568,8 +689,28 @@ impl Sample {
         }
         self.screens.retain(|_, screen| screen.node != name);
         for (agent, mind) in &mut self.minds {
-            if agent.node == name && forgets {
+            if agent.node != name {
+                continue;
+            }
+            if forgets {
                 mind.log.clear();
+            }
+            let fresh = std::mem::take(&mut mind.fresh_stop);
+            match self.fault {
+                Some(Fault::LosesStop) if fresh => {
+                    mind.log.pop();
+                    mind.work = Work::Think;
+                }
+                Some(Fault::ForgetsStop) if fresh => {
+                    mind.log.pop();
+                }
+                Some(Fault::TrustsAnyReceipt) => mind.queue.clear(),
+                Some(Fault::ForgetsWhoAsked) => {
+                    for words in &mut mind.queue {
+                        words.from.clear();
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -577,6 +718,7 @@ impl Sample {
     fn restart(&mut self, name: &str) {
         if let Some(node) = self.nodes.get_mut(name) {
             node.down = false;
+            node.starts += 1;
         }
         let agents: Vec<AgentRef> = self.minds.keys().cloned().collect();
         for agent in agents.iter().filter(|agent| agent.node == name) {
@@ -657,6 +799,7 @@ impl Adapter for Sample {
                     log: Vec::new(),
                     summed: 0,
                     local: Vec::new(),
+                    fresh_stop: false,
                     joins: VecDeque::new(),
                     queue: VecDeque::new(),
                     calls: Vec::new(),
@@ -680,7 +823,14 @@ impl Adapter for Sample {
                     visible: Vec::new(),
                 };
                 let node = node.clone();
-                self.screens.insert(surface.clone(), Screen { node, last });
+                self.screens.insert(
+                    surface.clone(),
+                    Screen {
+                        node,
+                        start: 0,
+                        last,
+                    },
+                );
             }
             Action::CloseSurface { surface } => {
                 self.screens.remove(surface);
@@ -736,6 +886,8 @@ impl Adapter for Sample {
                 };
                 return self.tell(agent, words, false);
             }
+            Action::Stop { surface } => return self.stop_turn(surface),
+            Action::Retry { surface, text } => return self.retry(surface, text),
             Action::Compact { agent, text } => return self.compact(agent, text),
             Action::Unpair { node } => self.unpair(node),
             Action::Pair { node } => {
@@ -819,16 +971,30 @@ impl Adapter for Sample {
             let Some(agent) = &screen.last.showing else {
                 continue;
             };
+            let start = self.nodes.get(&agent.node).map_or(0, |node| node.starts);
+            let elsewhere = screen.node != agent.node;
+            let old = screen.start != start && !screen.last.entries.is_empty();
+            let keeps = elsewhere && old && self.has(Fault::KeepsOldHistory);
             let now = match self.reaches(&screen.node, &agent.node) {
-                true => self.surface(agent, &screen.last, &screen.node),
+                true if keeps => Some(Surface {
+                    connected: true,
+                    ..screen.last.clone()
+                }),
+                true => self
+                    .surface(agent, &screen.last, &screen.node)
+                    .map(|whole| self.page(whole)),
                 false => Some(Surface {
                     connected: false,
                     questions: Vec::new(),
                     ..screen.last.clone()
                 }),
             };
+            let read = now.as_ref().is_some_and(|now| now.connected) && !keeps;
             if let (Some(now), Some(screen)) = (now, self.screens.get_mut(&name)) {
                 screen.last = now;
+                if read {
+                    screen.start = start;
+                }
             }
         }
         let screens = self.screens.values();
@@ -851,5 +1017,9 @@ impl Adapter for Sample {
         (!node.down && !node.cut)
             .then(|| self.surface(agent, &base, &agent.node))
             .flatten()
+            .map(|whole| match self.has(Fault::LosesOlder) {
+                true => self.page(whole),
+                false => whole,
+            })
     }
 }

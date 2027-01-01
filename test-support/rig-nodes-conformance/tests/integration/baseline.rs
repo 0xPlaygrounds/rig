@@ -469,6 +469,8 @@ impl Adapter for Main {
             | Action::RevokeInput { .. }
             | Action::GrantInput { .. }
             | Action::Queue { .. }
+            | Action::Stop { .. }
+            | Action::Retry { .. }
             | Action::Report { .. }
             | Action::Compact { .. }
             | Action::Unpair { .. }

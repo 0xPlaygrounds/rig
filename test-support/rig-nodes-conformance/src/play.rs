@@ -1,11 +1,12 @@
 //! Plays a scenario against an implementation.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::scenario::{Action, AgentRef, Role, Scenario, Step, Surface, Until};
-use crate::world::{Evidence, What, World};
+use crate::world::{Evidence, FILLER, What, World};
 
 /// How many turns in a row must find nothing to do.
 const QUIET: u32 = 3;
@@ -97,6 +98,8 @@ struct Player<'a> {
     adapter: &'a mut dyn Adapter,
     seen: Vec<Surface>,
     pace: Pace,
+    /// The agent each window was turned to.
+    watched: BTreeMap<String, AgentRef>,
 }
 
 /// Plays `scenario` to its end, or to the first thing the implementation has
@@ -110,6 +113,7 @@ pub fn play(scenario: &Scenario, world: &World, adapter: &mut dyn Adapter, pace:
         adapter,
         seen: Vec::new(),
         pace,
+        watched: BTreeMap::new(),
     };
     for step in &scenario.steps {
         if !player.take(step) {
@@ -161,6 +165,17 @@ impl Player<'_> {
                 {
                     self.world.orphan(node);
                 }
+                match &action {
+                    Action::Watch { surface, agent } if outcome == Outcome::Done => {
+                        self.watched.insert(surface.clone(), agent.clone());
+                    }
+                    Action::Stop { surface } if outcome != Outcome::Refused => {
+                        if let Some(agent) = self.watched.get(surface) {
+                            self.world.orphan_of(agent);
+                        }
+                    }
+                    _ => {}
+                }
                 self.world.note(What::Did { action, outcome });
                 self.look();
                 // Whom later words would go to must be known.
@@ -186,7 +201,17 @@ impl Player<'_> {
     /// `action` with the person's words in place of an exchange's id, and a
     /// call's payload in place of its place.
     fn worded(&self, action: &Action) -> Action {
-        let words = |id: &str| format!("Please see to {}.", self.world.said(id));
+        let words = |id: &str| {
+            let said = self.world.said(id);
+            let pad = self.scenario.exchanges.get(id).map_or(0, |e| e.pad);
+            match pad {
+                0 => format!("Please see to {said}."),
+                pad => {
+                    let filler = FILLER.repeat(pad.div_ceil(FILLER.len()));
+                    format!("Please see to {said}. {filler}{}", self.world.end_of(id))
+                }
+            }
+        };
         match action {
             Action::Say { text } => Action::Say { text: words(text) },
             Action::Type { surface, text } => Action::Type {
@@ -194,6 +219,10 @@ impl Player<'_> {
                 text: words(text),
             },
             Action::Queue { surface, text } => Action::Queue {
+                surface: surface.clone(),
+                text: words(text),
+            },
+            Action::Retry { surface, text } => Action::Retry {
                 surface: surface.clone(),
                 text: words(text),
             },

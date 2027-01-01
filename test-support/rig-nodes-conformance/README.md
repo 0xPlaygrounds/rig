@@ -127,6 +127,18 @@ and reports without any gate seeing it. No private scenario had been used.
   model, also when it is taken in again. That is `Input`.
 - `PowerCut` loses what was not synced to disk. An adapter must really lose it.
 
+- `Stop` holds once it was taken, also when the power goes at that moment: the
+  turn never goes on, and windows say that it was stopped in a `Role::System`
+  entry, in the same words each time but for numbers. The first stop of a
+  scenario teaches the judge those words.
+- `Retry` is the client sending its last message again as the same request. It is
+  there once all the same, whether it still waits or was answered, and whatever
+  waits at another agent.
+- A window may leave out older messages, or a part of a long one, if it says so
+  in a `Role::System` entry of its own: before the first message it shows, or
+  right after the part. It opens at the newest. `read` pages through to the
+  first, and has every message whole.
+
 `Surface::visible` is all text laid out on a window, one string for each piece,
 with nothing left out, matched or joined. Secrets and what is another agent's
 are looked for in all of it, words may be there once, and what `entries` says

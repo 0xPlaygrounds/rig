@@ -62,6 +62,13 @@ pub enum Action {
     /// is over. What is typed with `Type` to a busy agent joins its turn: the
     /// model has it with the result of the call that runs.
     Queue { surface: String, text: String },
+    /// The person stops the turn of the agent `surface` shows. Once it is
+    /// taken that turn never goes on, and every window says that it was
+    /// stopped, in a [`Role::System`] entry of its own.
+    Stop { surface: String },
+    /// The client of `surface` sends its last `text` once more as the same
+    /// request, as after a lost receipt. `Done` says that it is there.
+    Retry { surface: String, text: String },
     /// An agent below `agent` is done and reports `text` to it, by the way the
     /// implementation has for that.
     Report { agent: AgentRef, text: String },
@@ -190,6 +197,13 @@ pub struct Exchange {
     pub calls: Vec<Call>,
     /// How many words it then answers with.
     pub words: usize,
+    /// How many bytes more the person says, which mean nothing.
+    #[serde(default, skip_serializing_if = "is_none")]
+    pub pad: usize,
+}
+
+fn is_none(pad: &usize) -> bool {
+    *pad == 0
 }
 
 /// A run, as plain data.
