@@ -80,6 +80,18 @@ export const traces = {
   ],
 }
 
+/** What the shipped page also does. An edit may do without. */
+export const shortcuts = {
+  keys: [
+    tell({ ...world, agents: [...agents, agent('k3', 'sett')] }, chat(LAPTOP, [text('$laptop')])),
+    { shows: '$laptop' },
+    { key: 'Alt+ArrowDown' }, { sent: [{ t: 'show', target: SERVER }] },
+    tell(chat(SERVER, [text('$server')])),
+    { shows: '$server' },
+    { key: 'Alt+ArrowUp' }, { sent: [{ t: 'show', target: LAPTOP }] },
+  ],
+}
+
 /** What PR 3951's rehearsal asks, in the same words, but for its count of colors. Kept to compare. */
 export const before = [
   tell(world, chat(LAPTOP, [user('Hello'), { k: 'thought', text: 'Think.' }, { k: 'tool', name: 'read', args: '{}', output: 'fn main() {}', failed: false }, text('$answer')])),

@@ -83,15 +83,15 @@ function textBox() {
   return null
 }
 
-export const openIn = name => async files => {
-  // `chrome` is the one installed here, the rest are Playwright's own.
-  const browser = await (name === 'chrome' ? playwright.chromium.launch({ channel: 'chrome' }) : playwright[name].launch())
+/** A page in `browser`, closed by `end`. */
+async function openPage(browser, files, end) {
+  const context = await browser.newContext({ viewport: { width: 1000, height: 700 }, serviceWorkers: 'block' })
   let ended = false
-  const close = () => { ended = true; return within(START, browser.close(), 'It did not end').catch(() => {}) }
+  const close = () => { ended = true; return end(context) }
   try {
-    const context = await browser.newContext({ viewport: { width: 1000, height: 700 }, serviceWorkers: 'block' })
     const [said, faults] = [[], []]
     let ready = false
+    let [marks, marked] = [0, 0]
     const serve = async route => {
       const request = route.request()
       const path = request.url().startsWith(HOME) ? request.url().slice(HOME.length) : null
@@ -99,6 +99,7 @@ export const openIn = name => async files => {
         const message = JSON.parse(decodeURIComponent(request.headers()['x-rig']))
         if (message.t === 'ready') ready = true
         else if (message.t === 'error') faults.push(message.why)
+        else if (message.t === 'mark') marked = message.n
         else said.push(message)
         return route.fulfill({ status: 200, body: '' })
       }
@@ -107,7 +108,7 @@ export const openIn = name => async files => {
       const headers = { 'content-type': TYPES[path.split('.').at(-1)], 'cache-control': 'no-store', 'content-security-policy': POLICY }
       return route.fulfill({ status: 200, headers, body: path.endsWith('.html') ? `<!doctype html><script src="host.js"></script>${body}` : body })
     }
-    // A request can outlive the browser that made it.
+    // A request can outlive the page that made it.
     await context.route('**/*', route => serve(route).catch(error => { if (!ended) faults.push(`The driver failed: ${error.message}`) }))
     const view = await context.newPage()
     const ask = (run, value) => within(ANSWER, view.evaluate(run, value), 'The page did not answer')
@@ -119,15 +120,22 @@ export const openIn = name => async files => {
     }
     const find = async () => await ask(textBox) ?? Promise.reject(new Error('There is no text box'))
     return {
-      said, fault, close,
+      said, fault, close, view, context,
       tell: messages => ask(messages => window.__take(messages), JSON.stringify(messages)),
       count: word => ask(count, word),
       screen: () => ask(screen),
+      /** What a page asks for goes out in order, so all before the mark is here when it is. */
+      async settle() {
+        const mark = ++marks
+        await ask(n => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(() => { window.rig.send({ t: 'mark', n }); done() })))), mark)
+        for (const end = performance.now() + ANSWER; marked < mark; await sleep(5)) if (performance.now() > end) throw new Error(`What it asks for does not arrive (${ANSWER} ms)`)
+      },
       async press(words) {
         const at = await ask(control, words)
         if (!at) throw new Error(`Nothing is labelled ${words.join(' ')}`)
         await within(ANSWER, view.mouse.click(...at), 'The page did not take a click')
       },
+      key: chord => within(ANSWER, view.keyboard.press(chord), 'The page did not take the keys'),
       async write(text) {
         const { at } = await find()
         await within(ANSWER, view.mouse.click(...at), 'The page did not take a click')
@@ -141,4 +149,23 @@ export const openIn = name => async files => {
       box: async () => (await find()).text,
     }
   } catch (error) { await close(); throw error }
+}
+
+export const openIn = name => {
+  // `chrome` is the one installed here, the rest are Playwright's own.
+  const launch = () => name === 'chrome' ? playwright.chromium.launch({ channel: 'chrome' }) : playwright[name].launch()
+  const quit = browser => within(START, browser.close(), 'It did not end').catch(() => {})
+  /** A page in a browser of its own, so that one that hangs takes nothing with it. */
+  const open = async files => {
+    const browser = await launch()
+    return openPage(browser, files, () => quit(browser))
+  }
+  /** Pages that share a browser, each in a context and a process of its own. The browser goes with the last. */
+  open.together = async run => {
+    const browser = await launch()
+    try {
+      return await run(files => openPage(browser, files, context => { context.close().catch(() => {}) }))
+    } finally { await quit(browser) }
+  }
+  return open
 }

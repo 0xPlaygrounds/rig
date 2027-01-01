@@ -8,9 +8,14 @@
 //   page.write(text)        types into the message box
 //   page.enter()            presses Enter there
 //   page.box()              what the message box holds
+//   page.key(chord)         presses keys such as Alt+ArrowDown
+//   page.settle()           resolves once all it asked for so far is in `said`
 //   page.said               the actions it asked for, oldest first
 //   page.fault()            throws if it reported an error
 //   page.close()            ends it, also while it hangs
+//
+// `open.together(run)`, where there is one, runs `run(open)` with pages that
+// share a browser.
 import { isDeepStrictEqual } from 'node:util'
 
 export const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
@@ -23,7 +28,7 @@ export function within(ms, promise, why) {
 }
 
 const PATIENCE = 2000
-/** How long something that must not happen has to happen. */
+/** How long something that must not happen has to happen, once at the end of a trace. */
 const QUIET = 250
 
 /** `value` with each $word made one that no client can know beforehand. */
@@ -43,11 +48,12 @@ async function until(page, done, why) {
   }
 }
 
-const asked = page => page.said.filter(({ t }) => t !== 'draft')
+const asked = page => page.said.filter(({ t }) => t !== 'draft' && t !== 'place')
 
 const act = {
   tell: (page, messages) => page.tell(messages),
   press: (page, words) => page.press(words),
+  key: (page, chord) => page.key(chord),
   write: (page, text) => page.write(text),
   enter: page => page.enter(),
   shows: (page, word) => until(page, async () => (await page.count(word)).seen > 0, () => `${word} cannot be read`),
@@ -60,7 +66,7 @@ const act = {
   async sent(page, wanted) {
     const same = () => isDeepStrictEqual(asked(page), wanted)
     await until(page, () => asked(page).length >= wanted.length, () => `Asked for ${JSON.stringify(asked(page))}, not ${JSON.stringify(wanted)}`)
-    await sleep(QUIET)
+    await page.settle()
     page.fault()
     if (!same()) throw new Error(`Asked for ${JSON.stringify(asked(page))}, not ${JSON.stringify(wanted)}`)
     page.said.length = 0
@@ -75,6 +81,9 @@ export async function play(steps, page, seed) {
     if (!act[name]) throw new Error(`A trace has no step ${name}`)
     try { await act[name](page, value) } catch (error) { throw new Error(`step ${i + 1}, ${name}: ${error.message}`) }
   }
-  await sleep(QUIET)
+  const counted = steps.some(step => 'sent' in step)
+  if (counted || steps.some(step => 'sentAny' in step)) await sleep(QUIET)
+  else await page.settle()
   page.fault()
+  if (counted && asked(page).length) throw new Error(`at the end: Asked for ${JSON.stringify(asked(page))} too`)
 }

@@ -11,7 +11,8 @@
     sent = sent.then(() => fetch(door, { method: 'POST', headers })).catch(() => {})
   }
   const report = why => send({ t: 'error', why: String(why).slice(0, 2000) })
-  addEventListener('error', event => report(event.message
+  // That one is no fault: the rest is observed a frame later.
+  addEventListener('error', event => /^ResizeObserver loop/.test(event.message) || report(event.message
     ? `${event.message} (${event.filename}:${event.lineno})`
     : `Could not load ${event.target?.src || event.target?.href}`), true)
   addEventListener('unhandledrejection', ({ reason }) => report(`Unhandled rejection: ${reason?.stack || reason}`))

@@ -5,7 +5,7 @@ export async function open() {
   const said = []
   const rows = () => [
     ...agents.map(({ node, name, status }) => `${node} ${name}, ${status}`), ...nodes.map(({ why }) => why ?? ''),
-    ...items.map(item => item.text ?? `${item.name} ${item.output}`), live, ...pending.map(({ text, state, why }) => `${state}${why ? ` (${why})` : ''}: ${text}`), ...notices,
+    ...items.map(item => item.text ?? `${item.status ?? 'done'} ${item.status === 'uncertain' ? 'not known whether this happened' : ''} ${item.name} ${item.output}`), live, ...pending.map(({ text, state, why }) => `${state}${why ? ` (${why})` : ''}: ${text}`), ...notices,
   ]
   const hear = {
     world(message) { ({ agents, nodes } = message) },
@@ -40,6 +40,12 @@ export async function open() {
       input = ''
     },
     box: async () => input,
+    async settle() {},
+    async key(chord) {
+      const at = agents.findIndex(agent => agent.target === target)
+      const step = { 'Alt+ArrowUp': -1, 'Alt+ArrowDown': 1 }[chord]
+      said.push({ t: 'show', target: agents[(at + step + agents.length) % agents.length].target })
+    },
     screen: async () => ({ readable: rows().filter(Boolean), laid: rows().filter(Boolean) }),
     async close() {},
   }

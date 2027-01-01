@@ -11,7 +11,7 @@ const LONGEST = 64 * 1024
 const size = request => new TextEncoder().encode(JSON.stringify(request)).length
 const submission = ({ target: { node, session, agent } }, { id, text }) => ({ target: { node, session, agent }, op: { Submit: { id, text } } })
 const ENDS = ['answer', 'cancelled', 'failed', 'uncertain']
-const SHAPES = { prompt: ['target', 'text'], draft: ['target', 'text'], show: ['target'], stop: ['target'] }
+const SHAPES = { prompt: ['target', 'text'], draft: ['target', 'text'], show: ['target'], stop: ['target'], place: ['target', 'at'] }
 const WHY = { Denied: 'not allowed', Conflict: 'already used for something else', Stale: 'out of date', Busy: 'the agent is busy', Missing: 'no longer there', Invalid: 'not understood', Uncertain: 'it may have happened', Unsent: 'not sent' }
 
 /** JSON rounds a larger number without a word, and two cursors become one. */
@@ -29,18 +29,41 @@ const draw = {
   answer: text => ({ k: 'text', text }),
   approval: text => ({ k: 'thought', text: `asked for approval: ${fields(text).title ?? 'it does not say what for'}` }),
   approved: () => ({ k: 'thought', text: 'approval received' }), // which is no proof that anything ran
+  cancelling: () => ({ k: 'thought', text: 'asked to stop' }),
   cancelled: () => ({ k: 'thought', text: 'stopped' }),
-  failed: text => ({ k: 'thought', text: `failed: ${text}` }),
-  uncertain: () => ({ k: 'thought', text: 'interrupted, and not known how it ended' }),
-  tool_result(text) {
-    const { tool, arguments: args, status, output } = fields(text)
-    return { k: 'tool', name: String(tool), args: JSON.stringify(args) ?? '', output: `${status === 'done' ? '' : 'not known whether this happened: '}${output ?? ''}`, failed: false }
-  },
+  failed: text => ({ k: 'thought', text: `the turn failed${text && `: ${text}`}` }),
+  uncertain: () => ({ k: 'thought', text: 'the session restarted, and not known how this turn ended' }),
+  repaired: () => ({ k: 'thought', text: 'the last record was cut off when the session ended, and was dropped: nothing had acted on it' }),
 }
 const item = ({ kind, text }) => Object.hasOwn(draw, kind) ? draw[kind](text) : { k: 'thought', text: `not understood: ${kind} ${text}` }
+const OVER = ['done', 'failed', 'refused', 'uncertain']
+
+/** Adds an event to the rows of `view`, and returns the first that changed. A call is one row from its start to its end. */
+function add({ items, running }, event) {
+  let first = items.length
+  if (event.kind === 'started' || event.kind === 'tool_result') {
+    const { run, tool, arguments_json: exact, arguments: args, status, output } = fields(event.text)
+    const over = event.kind === 'tool_result'
+    const at = running.get(run) ?? first
+    items[at] = { k: 'tool', name: String(tool), args: String(exact ?? JSON.stringify(args) ?? ''), status: !over ? 'running' : OVER.includes(status) ? status : 'unclear', output: over ? String(output ?? '') : null }
+    if (over) running.delete(run)
+    else running.set(run, at)
+    return at
+  }
+  if (ENDS.includes(event.kind)) {
+    // A turn that is over runs nothing, and what had no result by then never gets one.
+    for (const at of running.values()) {
+      items[at] = { ...items[at], status: 'uncertain' }
+      first = Math.min(first, at)
+    }
+    running.clear()
+  }
+  items.push(item(event))
+  return first
+}
 
 export function openShell({ grants, call, tell, newId }) {
-  const views = new Map(grants.map((grant, i) => [`k${i + 1}`, { ...grant, at: 0, known: false, epoch: 0, events: [], draft: '', pending: [], why: null }]))
+  const views = new Map(grants.map((grant, i) => [`k${i + 1}`, { ...grant, at: 0, known: false, epoch: 0, events: [], items: [], running: new Map(), draft: '', place: '', pending: [], why: null }]))
   let shown = null
   /** Counts selections, so that an answer to an earlier one is known. */
   let generation = 0
@@ -57,7 +80,7 @@ export function openShell({ grants, call, tell, newId }) {
     const from = view.events.findLastIndex(({ kind }) => kind === 'prompt' || ENDS.includes(kind))
     const rest = view.events.slice(from + 1)
     const waits = rest.some(({ kind, text }) => kind === 'approval' && !rest.some(other => other.kind === 'approved' && other.text === fields(text).pending))
-    const now = view.events[from]?.kind === 'uncertain' ? 'not known how it ended' : waits ? 'waits for approval' : turn(view) ? 'working' : 'idle'
+    const now = view.events[from]?.kind === 'uncertain' ? 'not known how it ended' : waits ? 'waits for approval' : view.running.size ? `runs ${view.items[[...view.running.values()].at(-1)].name}` : turn(view) ? 'working' : 'idle'
     return key === shown && view.why === null ? now : `${now} when last read`
   }
   const world = () => {
@@ -69,7 +92,7 @@ export function openShell({ grants, call, tell, newId }) {
   const pending = view => view.pending.map(({ text, state, why }) => ({ text, state, why }))
   const chat = () => {
     const view = views.get(shown)
-    return { t: 'chat', target: shown, draft: view?.draft ?? '', items: view?.events.map(item) ?? [], pending: view ? pending(view) : [] }
+    return { t: 'chat', target: shown, draft: view?.draft ?? '', place: view?.place ?? '', items: [...view?.items ?? []], pending: view ? pending(view) : [] }
   }
   const tellPending = view => { if (views.get(shown) === view) tell([{ t: 'pending', pending: pending(view) }]) }
 
@@ -105,8 +128,7 @@ export function openShell({ grants, call, tell, newId }) {
       for (const [i, { seq }] of body.events.entries()) {
         if (cursor(seq) > through || seq <= (i ? body.events[i - 1].seq : 0)) throw new Error('the events are out of order')
       }
-      const at = view.events.length
-      if (kind === 'Snapshot') view.events = body.events
+      if (kind === 'Snapshot') Object.assign(view, { events: body.events, items: [], running: new Map() })
       else {
         const next = body.events.every(({ seq }, i) => seq === view.at + 1 + i) && through === view.at + body.events.length
         if (!next) {
@@ -115,10 +137,11 @@ export function openShell({ grants, call, tell, newId }) {
         }
         view.events = [...view.events, ...body.events]
       }
+      const at = Math.min(view.items.length, ...body.events.map(event => add(view, event)))
       Object.assign(view, { at: through, known: true, epoch: view.epoch + 1, why: null })
       // A prompt stays on its way until the events that hold it are here.
       view.pending = view.pending.filter(({ through }) => through === null || through > view.at)
-      tell([kind === 'Snapshot' ? chat() : { t: 'items', at, items: body.events.map(item) }, { t: 'pending', pending: pending(view) }, world()])
+      tell([kind === 'Snapshot' ? chat() : { t: 'items', at, items: view.items.slice(at) }, { t: 'pending', pending: pending(view) }, world()])
     } catch (error) {
       view.why = error.message
       tell([world()])
@@ -174,6 +197,8 @@ export function openShell({ grants, call, tell, newId }) {
       if (t === 'prompt') view.draft = ''
       if (t === 'show') await show(target)
       else if (t === 'draft') view.draft = text
+      // Words of the page's own, kept and given back. Nobody else reads them.
+      else if (t === 'place') { if (action.at.length <= 100) view.place = action.at }
       else if (!view.write) return refuse('you may only read here')
       else if (t === 'prompt') {
         view.pending = view.pending.filter(({ state }) => state !== 'refused') // read by now

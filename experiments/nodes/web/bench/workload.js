@@ -3,7 +3,7 @@
 
 /** Twenty agents, as many as a person runs at once. `steps` is the length of each chat. */
 export const AGENTS = Array.from({ length: 20 }, (_, i) => ({
-  target: `k${i + 1}`, node: ['burrow', 'den', 'sett'][i % 3], name: `agent${i + 1}`,
+  target: `k${i + 1}`, node: ['burrow', 'den', 'sett'][i % 3], name: `agent${String(i + 1).padStart(2, '0')}`,
   steps: i < 3 ? 500 : i < 9 ? 100 : i === 9 ? 1 : 15,
   busy: [0, 2, 4, 7, 11, 15].includes(i),
 }))

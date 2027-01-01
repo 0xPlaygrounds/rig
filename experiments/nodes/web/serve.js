@@ -18,7 +18,7 @@ import { traces } from './traces/traces.js'
 
 const engine = process.argv[2] ?? 'plain'
 const open = engine === 'plain' ? (await import('./drivers/plain.js')).open : (await import('./drivers/browser.js')).openIn(engine)
-const shipped = async () => Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js']
+const shipped = async () => Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'markdown.js']
   .map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 const say = value => process.stdout.write(`${JSON.stringify(value)}\n`)
 

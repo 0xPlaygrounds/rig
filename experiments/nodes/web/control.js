@@ -93,6 +93,14 @@ const cases = {
     await it.replace()
     await it.play([{ once: 'hello' }, { box: '' }])
   }, "if (t === 'prompt') view.draft = ''\n", '\n', /message box holds "hello"/],
+  'keeps where one was reading': [async it => {
+    await it.shell.asked({ t: 'place', target: 'k1', at: '12:-5' })
+    await it.shell.asked({ t: 'place', target: 'k1', at: 'x'.repeat(101) })
+    await it.shell.show('k2')
+    deepStrictEqual(it.shell.all()[1].place, '')
+    await it.shell.show('k1')
+    deepStrictEqual(it.shell.all()[1].place, '12:-5')
+  }, 'if (action.at.length <= 100) view.place = action.at', 'view.place = action.at', /12:-5/],
   'drops a snapshot that another overtook': [async it => {
     it.nodes.add(DEN, 'answer', 'first')
     let release
@@ -125,11 +133,28 @@ const cases = {
     it.nodes.add(BURROW, 'later', 'new')
     await it.shell.read(); await it.settle()
     await it.play([{ shows: 'waits for approval' }, { shows: 'approval received' }, { shows: 'not understood: later' }])
-    it.nodes.add(BURROW, 'tool_result', JSON.stringify({ call: 'm1/0', tool: 'write', arguments: {}, status: 'uncertain', output: '' }))
+    it.nodes.add(BURROW, 'tool_result', JSON.stringify({ call: 'm1/0', tool: 'write', arguments_json: '{}', status: 'uncertain', output: '' }))
     it.nodes.add(BURROW, 'uncertain', '{"prompt":1}')
     await it.shell.read(); await it.settle()
     await it.play([{ shows: 'not known whether this happened' }, { shows: ', not known how it ended' }, { hides: 'waits for approval' }, { hides: ', working' }])
   }, "'failed', 'uncertain']", "'failed']", /, not known how it ended cannot be read/],
+  'shows a call while it runs, and how it ended': [async it => {
+    const call = (run, more) => JSON.stringify({ run, call: 'm1/0', tool: `tool${run}`, arguments_json: '{"n":9007199254740993}', ...more })
+    it.nodes.add(BURROW, 'prompt', 'hello')
+    for (const run of ['a', 'b', 'c']) it.nodes.add(BURROW, 'started', call(run))
+    await it.shell.read(); await it.settle()
+    await it.play([{ shows: 'running' }, { shows: 'runs toolc' }])
+    it.nodes.add(BURROW, 'tool_result', call('b', { status: 'failed', output: 'outb' }))
+    it.nodes.add(BURROW, 'tool_result', call('a', { status: 'done', output: 'outa' }))
+    it.nodes.add(BURROW, 'tool_result', call('d', { status: 'refused', output: 'outd' }))
+    it.nodes.add(BURROW, 'answer', 'found')
+    it.nodes.add(BURROW, 'repaired', '')
+    await it.shell.read(); await it.settle()
+    await it.play([{ once: 'outa' }, { once: 'outb' }, { shows: 'failed' }, { shows: 'refused' }, { once: 'not known whether this happened' }, { once: 'found' }, { shows: 'was dropped' }, { hides: 'running' }, { hides: 'not understood' }])
+    const tools = it.shell.all()[1].items.filter(({ k }) => k === 'tool')
+    deepStrictEqual(tools.map(({ name, status }) => `${name} ${status}`), ['toola done', 'toolb failed', 'toolc uncertain', 'toold refused'])
+    deepStrictEqual(tools[0].args, '{"n":9007199254740993}')
+  }, 'running.get(run) ?? first', 'first', /running is still there/],
   'says so when a stop is refused': [async it => {
     it.nodes.add(BURROW, 'prompt', 'hello')
     await it.shell.read(); await it.settle()

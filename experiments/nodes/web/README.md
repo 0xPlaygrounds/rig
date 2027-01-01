@@ -23,7 +23,7 @@ passes JSON both ways. The page gets `rig.listen(messages => …)` and
 | Told to the page | Fields |
 | --- | --- |
 | `world` | `nodes`: `name`, `why` it is unreachable or null; `agents`: `target`, `node`, `name`, `status`, `busy`; `companion`: a target or null |
-| `chat` | All of the conversation shown: `target`, `draft`, `items`, `pending` |
+| `chat` | All of the conversation shown: `target`, `draft`, `place`, `items`, `pending`. An item's kind `k` is `user`, `text`, `thought` (each with `text`) or `tool`: `name`, `args`, `output` or null, and `status`: `running`, `done`, `failed`, `refused`, `uncertain` or `unclear` |
 | `items` | `items` in place of all from `at` on |
 | `live` | `text` to add to the reply being written, or its start if `fresh` |
 | `pending` | `pending`: prompts not in `items` yet: `text`, `state` (`sending`, `refused`, `unknown`), `why` |
@@ -33,6 +33,7 @@ passes JSON both ways. The page gets `rig.listen(messages => …)` and
 | --- | --- |
 | `prompt`, `draft` | `target`, `text` |
 | `show`, `stop` | `target` |
+| `place` | `target`, `at`: where the person reads, in words of the page's own, given back with the next `chat` |
 
 Three rules keep it independent of the protocol and of the engine:
 
@@ -64,6 +65,21 @@ adapter in another language, which answers the requests for nodes itself.
 `seam/play.js` states what an engine has to offer as a driver.
 `drivers/plain.js` is a client with no engine, written apart from `ui/`. It
 shows that the traces ask for nothing only a browser has.
+
+## Daily use
+
+`bench/` measures typing, scrolling and going between 20 agents while replies
+grow, for the page in `ui/` and the one before it, `bench/before/`, in turn.
+`bench/workload.js` has the workload and the targets, fixed before the first
+run. `bench/daily.js` asks what must still work when only a part of a long chat
+is laid out: to find, select, copy, hear and jump.
+
+```sh
+node bench/bench.js chrome         # or webkit
+```
+
+CI has no GPU, so compare the two pages and not these numbers with a desktop.
+The newer page also shows less of each tool call, which is part of its gain.
 
 ## Two questions, kept apart
 

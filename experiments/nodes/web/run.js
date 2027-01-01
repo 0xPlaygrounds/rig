@@ -9,13 +9,14 @@ import { play, within } from './seam/play.js'
 import { rehearse } from './seam/rehearse.js'
 import { openClient } from './client.js'
 import { fakeNodes } from './seam/nodes.js'
-import { before, traces } from './traces/traces.js'
+import { before, shortcuts, traces } from './traces/traces.js'
 import { broken, escapes, good } from './traces/edits.js'
 import { control } from './control.js'
+import { TARGETS } from './bench/workload.js'
 
 const engine = process.argv[2] ?? 'plain'
 const seed = Number(process.env.SEED ?? 1)
-const files = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js']
+const files = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'markdown.js']
   .map(async name => [name, await readFile(new URL(`ui/${name}`, import.meta.url), 'utf8')])))
 const open = engine === 'plain' ? (await import('./drivers/plain.js')).open : (await import('./drivers/browser.js')).openIn(engine)
 
@@ -33,6 +34,7 @@ for (const [name, right, why] of await control(open, files)) {
   console.log(`${right ? 'ok   ' : 'WRONG'} two nodes: ${name}: ${why ?? 'passes'}`)
 }
 
+record('the shortcuts', 'passes', await verdict(files, shortcuts))
 record('as shipped', 'passes', await verdict(files, traces), await verdict(files, { before }))
 
 // The same client as another program drives it: a line each way, and the nodes are on its side.
@@ -66,7 +68,14 @@ record('as shipped', 'passes', await verdict(files, traces), await verdict(files
     await ask({ do: 'step' })
     const { readable, digest } = await ask({ do: 'screen' })
     const [tried] = await ask({ do: 'evidence' })
-    if (nodes.ledger.length !== 1 || !readable.includes('found') || tried.digest !== digest || !tried.shown) why = JSON.stringify({ ledger: nodes.ledger, readable, digest, tried })
+    // A version can be offered and taken back over the same line.
+    const offers = []
+    if (engine !== 'plain') offers.push(typeof await ask({ do: 'offer', files: broken['sends twice'](files) }) === 'string', (await ask({ do: 'screen' })).digest === digest)
+    offers.push(await ask({ do: 'offer', files: good['a new panel'](files) }) === null, (await ask({ do: 'screen' })).digest !== digest)
+    await ask({ do: 'goBack' })
+    offers.push((await ask({ do: 'screen' })).digest === digest)
+    if (offers.includes(false)) why = `offers: ${offers}`
+    else if (nodes.ledger.length !== 1 || !readable.includes('found') || tried.digest !== digest || !tried.shown) why = JSON.stringify({ ledger: nodes.ledger, readable, digest, tried })
   } catch (error) { why = error.message }
   await ask({ do: 'close' }).catch(() => {})
   child.kill()
@@ -136,12 +145,16 @@ if (engine !== 'plain') {
   record('goes back after a hang', 'passes', { why: recovered ? null : `${why}; ${back.why}`, ms: Math.round(performance.now() - from) })
 }
 
+const waits = results.filter(({ edit }) => Object.hasOwn(good, edit)).map(({ ms }) => ms).sort((a, b) => a - b)
+const waited = waits.length ? `A good edit has its verdict after ${waits[Math.ceil(waits.length / 2) - 1]} ms (${waits[0]}–${waits.at(-1)}, ${waits.length} edits), wanted ${TARGETS['good edit to a verdict'].p50}` : ''
+console.log(waited)
 const missed = results.filter(({ wanted, before }) => wanted === 'fails' && before === 'passes').map(({ edit }) => edit)
 const wrong = results.filter(({ right }) => !right)
 await writeFile(`results-${engine}.json`, JSON.stringify({ engine, seed, results, missed }, null, 1))
 if (process.env.GITHUB_STEP_SUMMARY) {
   const cell = text => String(text ?? '').replaceAll('|', '\\|').replaceAll('<', '&lt;')
   await appendFile(process.env.GITHUB_STEP_SUMMARY, [`## ${engine}, seed ${seed}: ${results.length - wrong.length} of ${results.length} as expected`, '',
+    waited, '',
     `Broken edits that PR 3951's questions let through: ${missed.length} (${missed.join(', ')})`, '',
     '| Client | Expected | Verdict | ms | PR 3951 |', '| --- | --- | --- | --- | --- |',
     ...results.map(({ edit, wanted, right, why, ms, before }) => `| ${right ? '' : '**WRONG** '}${edit} | ${wanted} | ${cell(why ?? 'passes')} | ${ms ?? ''} | ${cell(before)} |`), ''].join('\n'))
