@@ -136,7 +136,7 @@ fn the_person_picks_whom_they_talk_to_and_the_page_shows_it() {
     let b = key(&target("b"));
     assert!(page.act(Action::Companion { target: b.clone() }, String::new()));
     let picked = page.picked();
-    assert_eq!(picked, Some((target("b"), "b on laptop".to_owned())));
+    assert_eq!(picked, Some((target("b"), "title b on laptop".to_owned())));
     assert_eq!(page.picked(), None);
     page.companion(Some(target("b")));
     let told = page.tells();

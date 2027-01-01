@@ -360,7 +360,8 @@ async fn respond(
     Ok(())
 }
 
-/// A version-negotiated session with one authenticated remote node.
+/// A version-negotiated session with one authenticated remote node. Clones are one.
+#[derive(Clone)]
 pub struct Link(Connection);
 
 impl Link {
