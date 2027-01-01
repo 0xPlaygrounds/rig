@@ -223,8 +223,9 @@ impl ProviderResponseError {
     /// transient code); a non-success HTTP status decides, named more closely
     /// by a code on the same side of retrying; then a code; then the number
     /// the envelope names, read as a status. A nested `internal_server_error`
-    /// with a three-digit `5xx` string code contributes the same class but
-    /// no HTTP status. Then a `transient` hint is
+    /// with a three-digit `5xx` string code contributes the same class
+    /// unless a non-transient envelope `status` rules it out. The string
+    /// never supplies an HTTP status. Then a `transient` hint is
     /// [`FailureClass::Transport`]; otherwise [`FailureClass::Final`]. A class
     /// that is not transient is [`FailureClass::ContextOverflow`] when the
     /// status is 413 or the body says the context is full.
@@ -660,6 +661,15 @@ impl<'a> Envelope<'a> {
                 .as_str()?
                 .eq_ignore_ascii_case("internal_server_error")
         {
+            // The string code hides a sibling status such as UNAUTHENTICATED.
+            // Do not infer a retry when that status rules one out.
+            if let Some(status) = error.get("status").and_then(Value::as_str)
+                && classify_provider_code(status)
+                    .or_else(|| classify_status(status.parse().ok()?))
+                    .is_some_and(|class| !class.is_transient())
+            {
+                return None;
+            }
             return code.parse().ok();
         }
         None

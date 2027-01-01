@@ -489,6 +489,9 @@ fn nested_server_error_strings_classify_without_supplying_a_status() {
         r#"{"error":{"type":"internal_server_error","code":"429"}}"#,
         r#"{"error":{"type":"internal_server_error","code":"0503"}}"#,
         r#"{"error":{"type":"internal_server_error","code":"5xx"}}"#,
+        r#"{"error":{"type":"internal_server_error","code":"503","status":"UNAUTHENTICATED"}}"#,
+        r#"{"error":{"type":"internal_server_error","code":"503","status":"403"}}"#,
+        r#"{"error":{"type":"internal_server_error","code":"503","status":"insufficient_quota"}}"#,
     ] {
         let reply = ProviderResponseError::from_body(body);
         assert_eq!(reply.failure_class(), FailureClass::Final, "{body}");
