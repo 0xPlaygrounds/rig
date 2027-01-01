@@ -746,6 +746,12 @@ impl Judge<'_> {
                     owed.retain(|id| !asked.contains(id));
                 }
                 self.dead.extend(asked);
+                // What a model had of it, and the power took from the disk, is not
+                // brought back either.
+                let begun = self.from.iter();
+                let begun = begun.filter(|(id, at)| *at == node && self.unpowered.contains(*id));
+                let begun: Vec<String> = begun.map(|(id, _)| id.clone()).collect();
+                self.unsure.extend(begun);
             }
             Action::Pair { node } if done => {
                 self.removed.remove(node);
@@ -1068,7 +1074,10 @@ impl Judge<'_> {
         let said = said.filter(|(_, to)| to.as_ref() == Some(agent));
         let mut all: BTreeSet<String> = said.map(|(id, _)| id.clone()).collect();
         all.extend(self.inherited.get(agent).cloned().unwrap_or_default());
-        all.retain(|id| !self.rewound.contains(&(agent.clone(), id.clone())));
+        // What was taken back is in its log too, and is back if the power goes now.
+        let back = self.rewound.iter().filter(|(of, _)| of == agent);
+        let back: Vec<_> = back.map(|(_, id)| (fork.clone(), id.clone())).collect();
+        self.rewound.extend(back);
         self.inherited.insert(fork.clone(), all);
         let issued = self.issued.get(agent).cloned().unwrap_or_default();
         self.issued.insert(fork.clone(), issued);
@@ -1108,6 +1117,17 @@ impl Judge<'_> {
                 self.summed.insert(place);
             }
             self.rewound.insert((agent.clone(), id.clone()));
+        }
+        // The result of a call in the background can have come after that, and went
+        // with it, so the model is told that it runs.
+        for place in self.issued.get(agent).into_iter().flatten() {
+            if self.went_on.contains(place)
+                && let Some(call) = self.scenario.call(place)
+            {
+                tokens.insert(self.world.result(&call.op));
+                self.taken_back.insert(place.clone());
+                self.summed.insert(place.clone());
+            }
         }
         if let Some(known) = self.known.get_mut(agent) {
             known.retain(|token, _| !tokens.contains(token));
@@ -1527,7 +1547,8 @@ impl Judge<'_> {
         let handed = &self.handed;
         for (token, known) in self.known.entry(agent.clone()).or_default() {
             known.sent |= raw.contains(token);
-            if !raw.contains(token) && !handed.contains(&known.what) {
+            let gone = handed.contains(&known.what) || self.unsure.contains(&known.what);
+            if !raw.contains(token) && !gone {
                 lost.push(known.what.clone());
             }
         }
@@ -1666,6 +1687,12 @@ impl Judge<'_> {
             return false;
         }
         let window = (surface.name.clone(), agent.clone());
+        // One that was opened on a long conversation can leave things out already.
+        let theirs = self.order.iter();
+        let theirs = theirs.filter(|id| self.said.get(*id).and_then(Option::as_ref) == Some(agent));
+        if theirs.count() > 1 && !self.above.contains_key(&window) {
+            return false;
+        }
         *self.above.entry(window).or_insert_with(|| above.clone()) == above
     }
 

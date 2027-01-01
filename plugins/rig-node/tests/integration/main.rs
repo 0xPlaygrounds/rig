@@ -181,7 +181,12 @@ impl Adapter for Trial<'_> {
                 };
                 let sent = (surface.clone(), text.clone());
                 self.sent.insert(sent, request.clone());
-                command(network, &screen.from, &request)
+                let outcome = command(network, &screen.from, &request);
+                match screen.view.connected || outcome == Outcome::Done {
+                    true => outcome,
+                    // It stayed here where there is no link.
+                    false => Outcome::Refused,
+                }
             }
             Action::Retry { surface, text } => {
                 let sent = self.sent.get(&(surface.clone(), text.clone()));
