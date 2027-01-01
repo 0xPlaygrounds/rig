@@ -16,7 +16,7 @@ use tokio::time::timeout;
 
 use crate::companion::{self, Choice, Reach};
 use crate::tab::Tab;
-use crate::{Client, join, systems, wait_for_tools, without_links};
+use crate::{Apart, Client, join, systems, wait_for_tools};
 
 /// How long an invitation waits for the other machine.
 const INVITED: Duration = Duration::from_secs(600);
@@ -89,7 +89,7 @@ impl Plugin for RigNodePlugin {
         // Without the links it still must not begin what a removed machine sent.
         if !app.world().contains_resource::<crate::Node>() {
             let dir = RigHome::of(app.world()).node();
-            without_links(app, dir);
+            app.insert_resource(Apart(dir));
         }
     }
 }

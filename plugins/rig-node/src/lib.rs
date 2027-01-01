@@ -23,11 +23,11 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc::Receiver;
 
+use bevy_ecs::entity_disabling::Disabled;
 use bevy_ecs::system::SystemParam;
 use rig_harness::ask::TypedElsewhere;
 use rig_harness::host::session::{MarkSaved, ResumeWithoutMessages};
 use rig_harness::prelude::*;
-use rig_harness::rig_core::completion::Message;
 use rig_harness::rig_core::conversation::{
     Aside, Change, Conversation as Saved, Entry, MessageId, RequestId,
 };
@@ -48,8 +48,6 @@ use rows::{Ended, Live, UNCERTAIN, first_change, newest, rows};
 
 /// The kind of the aside that keeps a command that was taken.
 const TAKEN: &str = "rig.taken";
-/// The same of a message that waits until it is known who is paired.
-const HELD: &str = "rig.node.held";
 /// How many bytes of a row go in one part. Escaped once more, as JSON in JSON,
 /// they are at most twice as many.
 const PART: usize = 192 * 1024;
@@ -223,9 +221,10 @@ fn systems(app: &mut App) {
             (forget, answer).chain().run_if(resource_exists::<Node>),
         )
         .add_systems(
-            Update,
-            look_again
-                .before(AgentLoop)
+            AgentPass,
+            judge
+                .after(GateSystems::After)
+                .before(GateSystems::Fallback)
                 .run_if(resource_exists::<Apart>),
         )
         .add_systems(
@@ -242,15 +241,14 @@ fn join(app: &mut App, node: String, session: String, mut known: Vec<String>) ->
     known.push(node.clone());
     let wake = app.world_mut().get_resource_or_init::<Wake>().clone();
     let (client, asked) = queue(wake);
-    app.insert_resource(Known(Some(known)))
-        .insert_resource(Node {
-            node,
-            session,
-            client: client.clone(),
-            asked: Mutex::new(asked),
-            run: uuid::Uuid::new_v4().to_string(),
-            last: 0,
-        });
+    app.insert_resource(Known(known)).insert_resource(Node {
+        node,
+        session,
+        client: client.clone(),
+        asked: Mutex::new(asked),
+        run: uuid::Uuid::new_v4().to_string(),
+        last: 0,
+    });
     client
 }
 
@@ -551,21 +549,14 @@ impl Log<'_> {
     }
 }
 
-/// The machines that were let in as the session started. None if that cannot be
-/// read.
+/// The machines that were let in as the session started.
 #[derive(Resource)]
-struct Known(Option<Vec<String>>);
+struct Known(Vec<String>);
 
 /// The folder of the node, in a session without the links: another Rig can take a
 /// machine out at any time, and only what is saved there says so.
 #[derive(Resource)]
 struct Apart(PathBuf);
-
-/// Has the session go on without the links.
-fn without_links(app: &mut App, dir: PathBuf) {
-    app.insert_resource(Known(PairedNode::known(&dir).ok()))
-        .insert_resource(Apart(dir));
-}
 
 /// A command was taken before the first answer, so there is something to come
 /// back to.
@@ -590,148 +581,112 @@ fn sender(author: Option<&Author>) -> Option<&str> {
 /// What no model was asked yet.
 #[derive(SystemParam)]
 struct Unasked<'w, 's> {
+    /// With the hidden ones, which nothing else sees.
     messages: Query<
         'w,
         's,
-        (Entity, &'static Incoming, &'static ForAgent),
+        (Entity, &'static Incoming, &'static ForAgent, Has<Disabled>),
         (Without<Outcome>, Without<Settled>),
     >,
-    agents: Query<'w, 's, (Entity, &'static mut Conversation, Has<ActiveTurn>), With<Agent>>,
+    idle: Query<'w, 's, (Entity, &'static mut Conversation), (With<Agent>, Without<ActiveTurn>)>,
     commands: Commands<'w, 's>,
 }
 
 impl Unasked<'_, '_> {
-    /// Takes away what the machines that are `gone` sent, and returns how much.
-    /// With `hold` each message stays in its agent's log until
-    /// [`release`](Self::release).
-    fn forget(&mut self, gone: impl Fn(&str) -> bool, hold: bool) -> usize {
+    /// Drops what the machines that are `gone` sent.
+    fn forget(&mut self, gone: impl Fn(&str) -> bool) {
         let gone = |author: Option<&Author>| sender(author).is_some_and(&gone);
-        let keep = |conversation: &mut Saved, message: &Incoming| {
-            let value = serde_json::to_value(message).unwrap_or_default();
-            let last = conversation.entries().next_back().map(|entry| entry.id);
-            let held = Aside::new(HELD, Author::plugin("rig-node"), value);
-            conversation.add_aside(held.after(last));
-        };
-        let mut count = 0;
-        for (message, sent, of) in &self.messages {
+        for (message, sent, ..) in &self.messages {
             if gone(Some(&sent.author)) {
-                if hold && let Ok((_, mut conversation, _)) = self.agents.get_mut(of.0) {
-                    keep(&mut conversation, sent);
-                }
                 // The copy that is kept for a restart goes with it.
                 self.commands.entity(message).try_despawn();
-                count += 1;
             }
         }
         // After a restart an idle agent has what waited at the end of its
         // conversation, for its next turn.
-        for (_, mut conversation, busy) in &mut self.agents {
-            if busy {
-                continue;
-            }
-            let from = conversation.start_of(conversation.turn_start());
+        for (_, mut conversation) in &mut self.idle {
             let halt = conversation.halted();
-            let mut taken = Vec::new();
-            for at in (from..conversation.messages().len()).rev() {
-                let author = conversation.author(at).cloned();
-                if let Some(author) = author.filter(|author| gone(Some(author))) {
-                    let message = conversation.messages().get(at);
-                    let text = message.map(|message| said(message)).unwrap_or_default();
-                    let message = Incoming::new(text, DeliveryMode::Steer).with_author(author);
-                    taken.push(message.literal());
+            for at in unasked(&conversation).rev() {
+                if gone(conversation.author(at)) {
                     conversation.splice(at..at + 1, Vec::new(), Author::plugin("rig-node"));
                     if let Some(halt) = halt {
                         conversation.halt(halt);
                     }
                 }
             }
-            count += taken.len();
-            for message in taken.iter().rev().filter(|_| hold) {
-                keep(&mut conversation, message);
-            }
         }
-        count
+    }
+
+    /// The agents that have something of another machine for their next turn.
+    fn unsure(&self) -> Vec<Entity> {
+        let idle = self.idle.iter().filter(|(_, conversation)| {
+            unasked(conversation).any(|at| sender(conversation.author(at)).is_some())
+        });
+        idle.map(|(agent, _)| agent).collect()
     }
 
     /// Whether anything of another machine waits.
     fn waits(&self) -> bool {
         let mut messages = self.messages.iter();
-        messages.any(|(_, sent, _)| sender(Some(&sent.author)).is_some())
-            || self.agents.iter().any(|(_, conversation, busy)| {
-                let from = conversation.start_of(conversation.turn_start());
-                let mut all = from..conversation.messages().len();
-                !busy && all.any(|at| sender(conversation.author(at)).is_some())
-            })
+        messages.any(|(_, sent, _, hidden)| hidden || sender(Some(&sent.author)).is_some())
+            || !self.unsure().is_empty()
     }
 
-    /// Leaves only what the machines sent that are `known`. If nobody can say who
-    /// is, it holds back all of it, and says so.
-    fn only(&mut self, known: &Known, notices: &mut MessageWriter<Notice>) {
-        let Some(known) = &known.0 else {
-            let held = self.forget(|_| true, true);
-            if held > 0 {
-                let text = format!(
-                    "Messages from your other machines are held back: {held}. Who is paired \
-                     cannot be read now. They come back when this session starts and it can."
-                );
-                notices.write(Notice::warn(None, text));
-            }
-            return;
-        };
-        self.forget(|peer| !known.iter().any(|known| known == peer), false);
+    /// Hides what other machines sent from the kernel, and with it what would have
+    /// an agent begin that has such a thing already. Each stays saved as it is.
+    /// How many were not hidden before.
+    fn hide(&mut self) -> usize {
+        let unsure = self.unsure();
+        let open = self.messages.iter().filter(|(_, sent, of, hidden)| {
+            !hidden && (sender(Some(&sent.author)).is_some() || unsure.contains(&of.0))
+        });
+        let open: Vec<_> = open.map(|(message, ..)| message).collect();
+        for message in &open {
+            self.commands.entity(*message).try_insert(Disabled);
+        }
+        open.len()
     }
 
-    /// Brings back what was held for the machines that are `known`, as a restart
-    /// does, and drops the rest of it.
-    fn release(&mut self, known: impl Fn(&str) -> bool) {
-        for (agent, mut conversation, _) in &mut self.agents {
-            let held = conversation.asides();
-            let held = held.filter_map(|(id, aside)| Some((id, aside.read::<Incoming>(HELD)?)));
-            for (id, message) in held.collect::<Vec<_>>() {
-                conversation.remove_aside(id);
-                if sender(Some(&message.author)).is_some_and(&known) {
-                    self.commands.spawn((message, ForAgent(agent), Restored));
-                }
+    /// Has the kernel go on with what was hidden.
+    fn show(&mut self) {
+        for (message, _, _, hidden) in &self.messages {
+            if hidden {
+                self.commands.entity(message).try_remove::<Disabled>();
             }
         }
     }
 }
 
-/// The text of what a machine sent.
-fn said(message: &Message) -> String {
-    let Message::User { content } = message else {
-        return String::new();
-    };
-    let texts = content.iter().filter_map(|part| match part {
-        UserContent::Text(text) => Some(text.text.as_str()),
-        _ => None,
-    });
-    texts.collect::<Vec<_>>().join("\n")
+/// The places in `conversation` that its agent's next turn begins with.
+fn unasked(conversation: &Saved) -> std::ops::Range<usize> {
+    conversation.start_of(conversation.turn_start())..conversation.messages().len()
 }
 
 /// Drops what is left from an earlier run of a machine that is not known any
-/// more, or holds all of it back if nobody can say. It runs before the first pass
-/// of the agents.
-fn forget_unknown(
-    known: Res<Known>,
-    mut unasked: Unasked,
-    mut commands: Commands,
-    mut notices: MessageWriter<Notice>,
-) {
-    if let Some(known) = &known.0 {
-        unasked.release(|peer| known.iter().any(|known| known == peer));
-    }
-    unasked.only(&known, &mut notices);
+/// more. It runs before the first pass of the agents.
+fn forget_unknown(known: Res<Known>, mut unasked: Unasked, mut commands: Commands) {
+    unasked.forget(|peer| !known.0.iter().any(|known| known == peer));
     commands.remove_resource::<Known>();
 }
 
-/// The same while the session runs without the links, as long as something of
-/// another machine waits: right before the agents begin, so that nothing of one
-/// that was taken out meanwhile goes to a model.
-fn look_again(place: Res<Apart>, mut unasked: Unasked, mut notices: MessageWriter<Notice>) {
-    if unasked.waits() {
-        let known = Known(PairedNode::known(&place.0).ok());
-        unasked.only(&known, &mut notices);
+/// The same in a session without the links, in each pass before the kernel takes
+/// a message. While nobody can say who is paired, all of it waits.
+fn judge(place: Res<Apart>, mut unasked: Unasked, mut notices: MessageWriter<Notice>) {
+    if !unasked.waits() {
+        return;
+    }
+    if let Ok(known) = PairedNode::known(&place.0) {
+        unasked.forget(|peer| !known.iter().any(|known| known == peer));
+        unasked.show();
+        return;
+    }
+    let held = unasked.hide();
+    if held > 0 {
+        let text = format!(
+            "Messages that wait: {held}. Some are from your other machines, and who is paired \
+             cannot be read now. They go on with the next message once it can."
+        );
+        notices.write(Notice::warn(None, text));
     }
 }
 
@@ -739,10 +694,7 @@ fn look_again(place: Res<Apart>, mut unasked: Unasked, mut notices: MessageWrite
 fn forget(node: Res<Node>, mut unasked: Unasked, mut waiting: ResMut<Waiting>) {
     let removed = node.client.removed();
     if !removed.is_empty() {
-        unasked.forget(
-            |peer| removed.iter().any(|(removed, _)| removed == peer),
-            false,
-        );
+        unasked.forget(|peer| removed.iter().any(|(removed, _)| removed == peer));
         waiting.1.extend(removed.into_iter().map(|(_, done)| done));
     }
 }
