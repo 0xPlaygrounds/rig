@@ -72,8 +72,8 @@ pub struct VoiceSettings {
     pub tts: TtsSettings,
 }
 
-/// Whether the microphone is meant to be open, and to whom. Kept with the
-/// session, so `/reload` reopens it.
+/// Whether the microphone is meant to be open to 33. Kept with the session, so
+/// `/reload` reopens it.
 #[derive(Resource, Reflect, Clone, Debug, Default)]
 #[reflect(Resource, Saved)]
 pub struct VoiceWanted {
@@ -303,13 +303,12 @@ fn connect(app: &mut App) {
 fn follow_key(
     mut keys: MessageReader<TalkKey>,
     settings: Res<VoiceSettings>,
-    companion: Res<Companion>,
     mut wanted: ResMut<VoiceWanted>,
     mut pipeline: ResMut<Pipeline>,
 ) {
     for &key in keys.read() {
-        if pipeline::chosen(&wanted, &settings, &companion) {
-            wanted.open |= matches!(key, TalkKey::Down(_));
+        if pipeline::chosen(&wanted, &settings, &pipeline.picked) {
+            wanted.open |= pipeline.picked.is_33() && matches!(key, TalkKey::Down(_));
             pipeline.follow(key);
         } else if matches!(key, TalkKey::Down(_)) {
             wanted.open = !wanted.open;
@@ -321,23 +320,31 @@ fn follow_key(
 fn voice(
     In(args): In<CommandArgs>,
     mut wanted: ResMut<VoiceWanted>,
+    mut pipeline: ResMut<Pipeline>,
     mut keys: MessageWriter<TalkKey>,
     mut notices: MessageWriter<Notice>,
 ) {
+    let mut open = |wanted: &mut VoiceWanted, open| match pipeline.picked.is_33() {
+        true => wanted.open = open,
+        false => (pipeline.wanted, pipeline.finishing) = (open, false),
+    };
     match args.args.trim() {
         "" => {
             let now = Instant::now();
             keys.write_batch([TalkKey::Down(now), TalkKey::Up(now)]);
         }
-        "on" => wanted.open = true,
-        "off" => wanted.open = false,
+        "on" => open(&mut wanted, true),
+        "off" => {
+            wanted.open = false;
+            open(&mut wanted, false);
+        }
         name => match Provider::named(name)
             .map(Provider::name)
             .or(pipeline::named(name))
         {
             Some(provider) => {
                 wanted.provider = Some(provider.to_owned());
-                wanted.open = true;
+                open(&mut wanted, true);
             }
             None => {
                 let why = "/voice takes on, off, openai, gemini, xai or pipeline";
@@ -385,13 +392,15 @@ pub(crate) fn api_key(home: &std::path::Path, provider: Provider) -> Result<Stri
     })
 }
 
-/// Opens or closes the session as [`VoiceWanted`] says.
+/// Opens or closes the session as is [wanted](Pipeline::is_wanted).
 fn reconcile(world: &mut World) {
     let wanted = world.resource::<VoiceWanted>().clone();
+    let pipeline = world.resource::<Pipeline>();
+    let (picked, open) = (pipeline.picked.clone(), pipeline.is_wanted(&wanted));
     let settings = world.resource::<VoiceSettings>().clone();
     let settings = world.resource::<VoiceTuning>().over(settings);
-    let piped = pipeline::chosen(&wanted, &settings, world.resource::<Companion>());
-    if !piped || !wanted.open {
+    let piped = pipeline::chosen(&wanted, &settings, &picked);
+    if !piped || !open {
         pipeline::close(world);
     }
     let named = wanted.provider.as_deref().or(settings.provider.as_deref());
@@ -408,8 +417,8 @@ fn reconcile(world: &mut World) {
         .session
         .as_ref()
         .map(|(provider, _)| *provider);
-    if running.is_some() && (!wanted.open || running != provider.as_ref().ok().copied()) {
-        if !world.resource::<Companion>().is_33() {
+    if running.is_some() && (!open || running != provider.as_ref().ok().copied()) {
+        if !picked.is_33() {
             let agent = world.resource::<ShownAgent>().0;
             let why = "Voice: the call with 33 is over. Words that you were just saying may not \
                        have reached it.";
@@ -418,7 +427,7 @@ fn reconcile(world: &mut World) {
         hang_up(world);
         return;
     }
-    if !wanted.open || running.is_some() {
+    if !open || running.is_some() {
         return;
     }
     if let (Err(why), false) = (&provider, piped) {
@@ -512,6 +521,7 @@ fn reconcile(world: &mut World) {
 /// Leaves the microphone closed and says why.
 fn refuse(world: &mut World, why: &str) {
     world.resource_mut::<VoiceWanted>().open = false;
+    world.resource_mut::<Pipeline>().wanted = false;
     pipeline::close(world);
     report(world, why);
 }
@@ -820,7 +830,7 @@ fn show(
             Doing::Transcribing => ITEM.says("transcribing …", Tone::Yellow),
             Doing::Speaking => ITEM.says("speaking", Tone::Green),
         },
-        Phase::Off if wanted.open => ITEM.says("mic …", Tone::Yellow),
+        Phase::Off if pipeline.is_wanted(&wanted) => ITEM.says("mic …", Tone::Yellow),
         Phase::Off => ITEM.says("", Tone::Plain),
         Phase::Connecting => ITEM.says(format!("mic … {provider}"), Tone::Yellow),
         Phase::Listening => ITEM.says(format!("● mic {provider}"), Tone::Red),

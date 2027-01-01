@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use rig_harness::companion::Companion;
 use rig_harness::harness_protocol::node::{HELD_FLAG, Kind, Line};
 use rig_harness::harness_protocol::{Home, env};
 use rig_harness::prelude::*;
@@ -54,11 +53,6 @@ impl Plugin for RigNodePlugin {
                 "The paired machines, while no rig runs",
             ))
             .init_resource::<Working>()
-            .add_command(
-                "talk-to-33",
-                "Have the fox and the voice talk to agent 33 of this rig again",
-                |_: In<NoArgs>, mut companion: ResMut<Companion>| companion.0 = None,
-            )
             .add_systems(
                 PreUpdate,
                 publish

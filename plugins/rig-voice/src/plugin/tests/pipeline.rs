@@ -516,7 +516,8 @@ fn partner(name: &str) -> Partner {
 
 impl Talk {
     fn pick(&mut self, name: Option<&str>) {
-        self.app.insert_resource(Companion(name.map(partner)));
+        let mut companion = self.app.world_mut().resource_mut::<Companion>();
+        companion.pick(name.map(partner));
         self.app.update();
     }
 
@@ -868,7 +869,8 @@ fn a_microphone_that_opens_late_is_open_to_whom_the_person_began_to_speak_to() {
     talk.pick(Some("b"));
     talk.until(|world| world.resource::<Pipeline>().doing == Doing::Recording);
     let hears = talk.app.world().resource::<Pipeline>().hears.clone();
-    assert_eq!(hears, Some(Companion(Some(partner("a")))));
+    let hears = hears.and_then(|hears| hears.partner().cloned());
+    assert_eq!(hears, Some(partner("a")));
     talk.press();
     let words = talk.words(1);
     assert_eq!(words.iter().map(|(_, to)| to).collect::<Vec<_>>(), ["a"]);
@@ -907,7 +909,7 @@ fn a_command_that_goes_back_to_33_opens_no_microphone_and_loses_no_words() {
     let stt = json!({"base_url": LOCAL, "model": "m"});
     let mut talk = talk("pipeline-command", "", stt, local);
     let back = |mut companion: ResMut<Companion>, mut commands: Commands| {
-        companion.0 = None;
+        companion.pick(None);
         commands.remove_resource::<GoesBack>();
     };
     talk.app.add_message::<TalkKey>().add_systems(

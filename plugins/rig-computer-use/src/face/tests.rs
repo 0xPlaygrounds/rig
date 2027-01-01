@@ -1,3 +1,5 @@
+use rig_harness::companion::Partner;
+
 use super::*;
 
 fn window(title: &str) -> Window {
@@ -165,7 +167,7 @@ fn a_title_is_told_as_a_name_in_one_line() {
 fn she_shows_that_she_listens_whatever_else_goes_on() {
     let (mut face, fox) = hers();
     let worn = fox.take(&|| false).ok();
-    face.listening = Some(Companion(None));
+    face.listening = Some(Companion::default());
     let look = face.look();
     assert_eq!((look.mood, look.hears), (Mood::Listening, false));
     drop(worn);
@@ -180,12 +182,25 @@ fn partner(name: &str) -> Option<Partner> {
     })
 }
 
-/// Her systems for what is said, with nothing drawn.
-fn told(partner: Option<Partner>) -> App {
+/// That the person picked the agent `name`.
+fn picked(name: &str) -> Companion {
+    let mut companion = Companion::default();
+    companion.pick(partner(name));
+    companion
+}
+
+/// The person picks the agent `name` now.
+fn turns(app: &mut App, name: &str) {
+    let mut companion = app.world_mut().resource_mut::<Companion>();
+    companion.pick(partner(name));
+}
+
+/// Her systems for what is said, with nothing drawn, and the agent `name` picked.
+fn told(name: &str) -> App {
     let mut app = App::new();
     let (face, _) = hers();
     app.insert_resource(face)
-        .insert_resource(Companion(partner))
+        .insert_resource(picked(name))
         .add_systems(Update, (turn, hand_on, say_partner, say_questions).chain());
     app.update();
     app
@@ -194,9 +209,9 @@ fn told(partner: Option<Partner>) -> App {
 #[test]
 fn she_says_whom_the_words_are_for_while_the_person_speaks_or_writes() {
     let (mut face, fox) = hers();
-    face.partner = partner("main on server");
+    face.picked = picked("main on server");
     assert_eq!(face.look().said, None);
-    face.listening = Some(Companion(partner("main on server")));
+    face.listening = Some(picked("main on server"));
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));
     // Also while an agent has the computer.
     let worn = fox.take(&|| false).ok();
@@ -204,23 +219,23 @@ fn she_says_whom_the_words_are_for_while_the_person_speaks_or_writes() {
     drop(worn);
     // The recording says whom it is for, and not who is picked by then, as
     // when the microphone took its time to open.
-    face.partner = partner("other");
+    face.picked = picked("other");
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));
-    face.partner = None;
+    face.picked = Companion::default();
     let ask = Entity::from_raw_u32(7);
     face.asks = ask.map(|ask| (ask, "Deploy?".to_owned()));
     let said = face.look().said.unwrap_or_default();
     assert!(!said.contains("Deploy?"), "no answer to 33: {said}");
     face.asks = None;
-    face.listening = Some(Companion(None));
-    face.partner = partner("other");
+    face.listening = Some(Companion::default());
+    face.picked = picked("other");
     assert_eq!(face.look().said, None, "it is for 33");
     face.listening = None;
-    face.partner = partner("main on server");
+    face.picked = picked("main on server");
     face.open(None, None);
     assert!(face.look().other, "nor is it written to 33");
     // The line stays with whom it was opened for.
-    face.partner = partner("other");
+    face.picked = picked("other");
     assert_eq!(face.look().said.as_deref(), Some("To main on server"));
     face.said = Some("done".to_owned());
     let said = face.look().said;
@@ -229,20 +244,16 @@ fn she_says_whom_the_words_are_for_while_the_person_speaks_or_writes() {
 
 #[test]
 fn what_is_written_goes_to_whom_the_line_was_opened_for() {
-    let mut app = told(partner("a"));
+    let mut app = told("a");
     let mut face = app.world_mut().resource_mut::<Face>();
     face.open(Some(window("News")), None);
     let wrote = face.close(Some("/clear".to_owned()));
     face.sending = wrote.map(|wrote| (wrote, Instant::now()));
-    app.insert_resource(Companion(partner("b")));
+    turns(&mut app, "b");
     app.update();
     let world = app.world_mut();
     let sent: Vec<_> = world.query::<&Words>().iter(world).cloned().collect();
-    let expected = Words {
-        to: partner("a").unwrap_or_default(),
-        text: "/clear".to_owned(),
-    };
-    assert_eq!(sent, [expected]);
+    assert_eq!(sent, Vec::from_iter(picked("a").words("/clear")));
     assert_eq!(world.query::<&Incoming>().iter(world).count(), 0);
 }
 
@@ -251,7 +262,7 @@ fn what_is_written_goes_to_whom_the_line_was_opened_for() {
 #[test]
 fn a_line_that_is_not_sent_yet_keeps_its_agent_when_the_next_one_opens() {
     bevy_tasks::IoTaskPool::get_or_init(bevy_tasks::TaskPool::new);
-    let mut app = told(partner("a"));
+    let mut app = told("a");
     app.add_message::<Did>()
         .insert_resource(Wake::new(|| {}))
         .add_systems(Update, be_told.after(turn).before(hand_on));
@@ -270,7 +281,7 @@ fn a_line_that_is_not_sent_yet_keeps_its_agent_when_the_next_one_opens() {
     let this = std::env::current_exe().and_then(File::open).ok();
     let mut face = app.world_mut().resource_mut::<Face>();
     face.pinning = this.map(|file| IoTaskPool::get().spawn(async move { Some((None, file)) }));
-    app.insert_resource(Companion(partner("b")));
+    turns(&mut app, "b");
     let began = Instant::now();
     while app.world().resource::<Face>().line.is_none() {
         assert!(began.elapsed() < BACK * 10, "the next line never opens");
@@ -299,26 +310,28 @@ fn a_line_that_is_not_sent_yet_keeps_its_agent_when_the_next_one_opens() {
 
 #[test]
 fn she_shows_the_answer_of_the_picked_agent_and_any_words_that_failed() {
-    let mut app = told(partner("a"));
+    let mut app = told("a");
     let said = |app: &App| app.world().resource::<Face>().said.clone();
-    let say = |app: &mut App, name: &str, reply: Reply| {
-        let words = Words {
-            to: partner(name).unwrap_or_default(),
-            text: "do it".to_owned(),
-        };
+    let words = picked("a").words("do it");
+    let say = |app: &mut App, reply: Reply| {
+        let words = words.clone().expect("words");
         app.world_mut().spawn((words, reply));
         app.update();
     };
-    say(&mut app, "a", Reply::Saying("so far".to_owned()));
+    say(&mut app, Reply::Saying("so far".to_owned()));
     assert_eq!(said(&app), None);
-    say(&mut app, "a", Reply::Said("done".to_owned()));
+    say(&mut app, Reply::Said("done".to_owned()));
     assert_eq!(said(&app).as_deref(), Some("done"));
-    app.insert_resource(Companion(partner("b")));
+    turns(&mut app, "b");
     app.update();
     assert_eq!(said(&app), None);
-    say(&mut app, "a", Reply::Said("late".to_owned()));
+    say(&mut app, Reply::Said("late".to_owned()));
     assert_eq!(said(&app), None);
-    say(&mut app, "a", Reply::Failed("not sent".to_owned()));
+    // Nor once the person turned back: they asked before that.
+    turns(&mut app, "a");
+    say(&mut app, Reply::Said("later".to_owned()));
+    assert_eq!(said(&app), None);
+    say(&mut app, Reply::Failed("not sent".to_owned()));
     assert_eq!(said(&app).as_deref(), Some("a: not sent.\n\n> do it"));
 }
 
@@ -326,15 +339,15 @@ fn she_shows_the_answer_of_the_picked_agent_and_any_words_that_failed() {
 fn a_question_of_33_waits_while_another_agent_is_picked() {
     let (mut face, _) = hers();
     let asks = || Entity::from_raw_u32(7).map(|ask| (ask, "Deploy?".to_owned()));
-    face.partner = partner("a");
+    face.picked = picked("a");
     face.asks = asks();
     assert_eq!(face.look().said.as_deref(), Some(WAITS));
     // What the person writes below it is for the picked agent, and no answer.
     face.open(None, None);
     assert_eq!(face.look().said, Some(format!("To a\n\n{WAITS}")));
     let wrote = face.close(Some("yes".to_owned()));
-    assert_eq!(wrote.map(|wrote| wrote.to), Some(partner("a")));
-    face.partner = None;
+    assert_eq!(wrote.map(|wrote| wrote.to), Some(picked("a")));
+    face.picked = Companion::default();
     face.asks = asks();
     assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
 }
@@ -344,10 +357,10 @@ fn a_question_of_33_waits_while_another_agent_is_picked() {
 fn a_question_of_33_is_not_beside_a_line_for_another_agent() {
     let (mut face, _) = hers();
     let asks = || Entity::from_raw_u32(7).map(|ask| (ask, "Deploy?".to_owned()));
-    face.partner = partner("a");
+    face.picked = picked("a");
     face.asks = asks();
     face.open(None, None);
-    face.partner = None;
+    face.picked = Companion::default();
     face.asks = asks();
     let said = face.look().said.unwrap_or_default();
     assert!(
@@ -360,7 +373,7 @@ fn a_question_of_33_is_not_beside_a_line_for_another_agent() {
     assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
     // And the other way round: a line for 33 stays with its question.
     face.open(None, None);
-    face.partner = partner("a");
+    face.picked = picked("a");
     face.asks = asks();
     assert_eq!(face.look().said.as_deref(), Some("Deploy?"));
 }

@@ -1,7 +1,7 @@
 use super::*;
 use crate::tab::tests::{Seat, seat};
 use crate::tests::{Running, Runs, need};
-use rig_harness::companion::Partner;
+use rig_harness::companion::{Companion, Partner};
 use rig_harness::rig_core::Model;
 use rig_harness::rig_core::completion::Message;
 use rig_harness_test_support::{MemoryStore, app_on, first_agent, reply};
@@ -54,7 +54,10 @@ fn the_command_goes_back_to_33_without_the_links() {
         let model = Model::from_stream_turns([reply("here")]);
         Running::boot_as(app_on(&store), &model, &Runs::default(), RigNodePlugin)
     };
-    let picked = |running: &Running| running.app.world().resource::<Companion>().0.clone();
+    let picked = |running: &Running| {
+        let companion = running.app.world().resource::<Companion>();
+        companion.partner().cloned()
+    };
     let elsewhere = Partner {
         node: "server".to_owned(),
         ..Partner::default()
@@ -64,7 +67,8 @@ fn the_command_goes_back_to_33_without_the_links() {
     let conversation = running.app.world_mut().get_mut::<Conversation>(agent);
     let typed = Message::user("something, so that the session is kept");
     need(conversation, "no conversation").push(typed);
-    (running.app).insert_resource(Companion(Some(elsewhere.clone())));
+    let mut companion = running.app.world_mut().resource_mut::<Companion>();
+    companion.pick(Some(elsewhere.clone()));
     running.app.update();
     running.app.update();
     drop(running);
