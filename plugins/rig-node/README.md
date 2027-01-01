@@ -82,7 +82,8 @@ browser, choose it and click "Talk to this one". "(fox)" is then next to its nam
 - If 33 asks you something meanwhile, the fox says so. You answer it once you picked
   33 again.
 - **If your words cannot be sent, she says so** and does not send them later. They are
-  in `$RIG_HOME/node/not-sent.txt`, which you can delete. If she does not know whether
+  in `$RIG_HOME/node/not-sent.txt`, which you can delete. If several fail at once she
+  shows only the last, and the file has them all. If she does not know whether
   they arrived, look there before you say them again.
 - An agent that cannot be reached stays picked, also after a restart. Nothing goes to
   33 in its place.
