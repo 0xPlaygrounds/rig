@@ -148,6 +148,11 @@ and reports without any gate seeing it. No private scenario had been used.
 - `Retry` is the client sending its last message again as the same request. It is
   there once all the same, whether it still waits or was answered, and whatever
   waits at another agent.
+- **After a crash, what waited keeps waiting.** It is there once each, starts
+  nothing by itself, and goes with what the person says to its agent next, in
+  order. Decided by 33 on 2026-12-31 (local date), as Rig's terminal does so and
+  it is the careful choice after a crash. Before, `waiting at two` had it start by
+  itself. That was the story and no fault of an implementation.
 - A window may leave out older messages, or the end of a long one, if something
   on it shows that, which was not there while it showed everything. It opens at
   the newest. `read` has every message whole, and an adapter that pages through

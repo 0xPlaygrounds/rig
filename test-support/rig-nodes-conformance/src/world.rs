@@ -343,9 +343,9 @@ impl World {
         }
     }
 
-    /// The next summary of `agent` has the words `id`.
-    pub(crate) fn summary(&self, agent: &AgentRef, id: &str) {
-        self.helps(agent, id, false);
+    /// The next summary of `agent` has these words.
+    pub(crate) fn summary(&self, agent: &AgentRef, words: &str) {
+        self.helps(agent, words, false);
     }
 
     pub(crate) fn owes_summary(&self, agent: &AgentRef) -> bool {
@@ -354,22 +354,28 @@ impl World {
         helps.any(|help| help.agent == *agent && !help.helper)
     }
 
-    /// A helper of `agent` is to report the words `id`. Gives what the person
+    /// A helper of `agent` is to report these words. Gives what the person
     /// types for the agent to start it.
-    pub(crate) fn helper(&self, agent: &AgentRef, id: &str) -> String {
-        self.helps(agent, id, true);
+    pub(crate) fn helper(&self, agent: &AgentRef, words: &str) -> String {
+        let id = self.helps(agent, words, true);
         format!(
             "Have a helper look into {}.",
             self.token(&format!("asks {id}"))
         )
     }
 
-    /// `text` is the words of an exchange, or its id.
-    fn helps(&self, agent: &AgentRef, text: &str, helper: bool) {
+    /// Notes that the model owes `agent` the words of an exchange, by which it is
+    /// found. Gives its id.
+    fn helps(&self, agent: &AgentRef, words: &str, helper: bool) -> String {
         let mut ids = self.scenario.exchanges.keys();
-        let id = ids.find(|id| text.contains(&self.said(id)) || *id == text);
+        let id = ids.find(|id| words.contains(&self.said(id)));
         let (agent, id) = (agent.clone(), id.cloned().unwrap_or_default());
-        self.inner().helps.push(Help { agent, id, helper });
+        self.inner().helps.push(Help {
+            agent,
+            id: id.clone(),
+            helper,
+        });
+        id
     }
 
     /// The reply to a request that is for an agent of `node` and not its own, or
