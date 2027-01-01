@@ -221,11 +221,10 @@ impl Node {
             }
             let grants = grants.clone();
             let handler = handler.clone();
-            let owner = self.id();
+            let node = self.clone();
             #[cfg(all(unix, feature = "pairing"))]
             let pairing = self.pairing.clone();
-            #[cfg(test)]
-            let disconnected = self.disconnected.clone();
+
             connections.spawn(async move {
                 let Ok(Ok(conn)) = timeout(DEADLINE, incoming).await else {
                     return;
@@ -246,72 +245,86 @@ impl Node {
                         }
                     }
                 };
-                let authorized = || {
-                    #[cfg(all(unix, feature = "pairing"))]
-                    if let Some(pairing) = &pairing {
-                        return pairing.stands(&peer);
-                    }
-                    grants.peers().contains_key(&peer)
-                };
-                if !authorized() {
-                    conn.close(1u32.into(), b"denied");
-                    return;
-                }
-                let mut streams = JoinSet::new();
-                let mut recheck = Instant::now() + DEADLINE;
-                loop {
-                    while streams.try_join_next().is_some() {}
-                    // Reclaim a fully revoked peer's slot even if it keeps sending.
-                    if Instant::now() >= recheck {
-                        if !authorized() {
-                            break;
-                        }
-                        recheck = Instant::now() + DEADLINE;
-                    }
-                    if streams.len() == MAX_STREAMS {
-                        let _ = timeout_at(recheck, streams.join_next()).await;
-                        continue;
-                    }
-                    let (send, recv) = match timeout_at(recheck, conn.accept_bi()).await {
-                        Ok(Ok(stream)) => stream,
-                        Ok(Err(_)) => break,
-                        Err(_) => continue,
-                    };
-                    let grants = grants.clone();
-                    let handler = handler.clone();
-                    let peer = peer.clone();
-                    let owner = owner.clone();
-                    streams.spawn(async move {
-                        let Ok(Ok(request)) = timeout(DEADLINE, receive(recv)).await else {
-                            return;
-                        };
-                        let pending = grants.pending(peer, request);
-                        let (reply, read) = match pending {
-                            Some(pending) if pending.request.target.node == owner => {
-                                let reads = pending.request.op.reads();
-                                let read = reads.then(|| pending.rights.clone());
-                                let mut reply = handler(pending).await;
-                                if let (Reply::Agents { session, agents }, Some(rights)) =
-                                    (&mut reply, &read)
-                                {
-                                    agents.retain(|row| {
-                                        let of = (session.clone(), row.agent.clone());
-                                        rights.contains_key(&of)
-                                    });
-                                }
-                                (reply, read)
-                            }
-                            _ => (Reply::Rejected(Reject::Denied), None),
-                        };
-                        let _ = timeout(DEADLINE, respond(send, reply, read, &grants)).await;
-                    });
-                }
-                #[cfg(test)]
-                disconnected.notify_one();
-                // Losing the connection must not cancel an admitted command.
-                while streams.join_next().await.is_some() {}
+                node.serve_link(conn, peer, grants, handler).await;
             });
         }
+    }
+
+    async fn serve_link<H, F>(
+        &self,
+        conn: Connection,
+        peer: String,
+        grants: Grants,
+        handler: Arc<H>,
+    ) where
+        H: Fn(Pending) -> F + Send + Sync + 'static,
+        F: Future<Output = Reply> + Send + 'static,
+    {
+        let owner = self.id();
+        let authorized = || {
+            #[cfg(all(unix, feature = "pairing"))]
+            if let Some(pairing) = &self.pairing {
+                return pairing.stands(&peer);
+            }
+            grants.peers().contains_key(&peer)
+        };
+        if !authorized() {
+            conn.close(1u32.into(), b"denied");
+            return;
+        }
+        let mut streams = JoinSet::new();
+        let mut recheck = Instant::now() + DEADLINE;
+        loop {
+            while streams.try_join_next().is_some() {}
+            // Reclaim a fully revoked peer's slot even if it keeps sending.
+            if Instant::now() >= recheck {
+                if !authorized() {
+                    break;
+                }
+                recheck = Instant::now() + DEADLINE;
+            }
+            if streams.len() == MAX_STREAMS {
+                let _ = timeout_at(recheck, streams.join_next()).await;
+                continue;
+            }
+            let (send, recv) = match timeout_at(recheck, conn.accept_bi()).await {
+                Ok(Ok(stream)) => stream,
+                Ok(Err(_)) => break,
+                Err(_) => continue,
+            };
+            let grants = grants.clone();
+            let handler = handler.clone();
+            let peer = peer.clone();
+            let owner = owner.clone();
+            streams.spawn(async move {
+                let Ok(Ok(request)) = timeout(DEADLINE, receive(recv)).await else {
+                    return;
+                };
+                let pending = grants.pending(peer, request);
+                let (reply, read) = match pending {
+                    Some(pending) if pending.request.target.node == owner => {
+                        let reads = pending.request.op.reads();
+                        let read = reads.then(|| pending.rights.clone());
+                        let mut reply = handler(pending).await;
+                        if let (Reply::Agents { session, agents }, Some(rights)) =
+                            (&mut reply, &read)
+                        {
+                            agents.retain(|row| {
+                                let of = (session.clone(), row.agent.clone());
+                                rights.contains_key(&of)
+                            });
+                        }
+                        (reply, read)
+                    }
+                    _ => (Reply::Rejected(Reject::Denied), None),
+                };
+                let _ = timeout(DEADLINE, respond(send, reply, read, &grants)).await;
+            });
+        }
+        #[cfg(test)]
+        self.disconnected.notify_one();
+        // Losing the connection must not cancel an admitted command.
+        while streams.join_next().await.is_some() {}
     }
 }
 

@@ -18,7 +18,7 @@ network = ["dep:anyhow", "dep:iroh", "dep:tokio"]
 test-utils = ["network"]
 # An identity that stays, and the machines it was paired with. On Unix only.
 pairing = [
-    "network", "dep:futures", "dep:base64", "dep:bip39", "dep:getrandom", "dep:rustix", "dep:subtle",
+    "network", "dep:base64", "dep:bip39", "dep:getrandom", "dep:rustix", "dep:subtle",
     "dep:tempfile", "dep:time", "dep:uuid", "dep:zeroize", "tokio/macros",
 ]
 
@@ -32,7 +32,6 @@ tokio = { workspace = true, features = ["rt", "sync", "time"], optional = true }
 [target.'cfg(unix)'.dependencies]
 base64 = { workspace = true, optional = true }
 bip39 = { version = "2", default-features = false, optional = true }
-futures = { workspace = true, optional = true }
 getrandom = { version = "0.4", features = ["std"], optional = true }
 rustix = { workspace = true, features = ["fs", "process"], optional = true }
 subtle = { version = "2", optional = true }

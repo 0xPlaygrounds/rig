@@ -2,7 +2,6 @@ use super::{Connection, DEADLINE, Grant, Grants, Link, Node, Pending};
 use crate::{Reply, Target};
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD as BASE64};
-use futures::StreamExt;
 use iroh::{
     Endpoint, EndpointId,
     endpoint::{Builder, WeakConnectionHandle, presets},
@@ -355,8 +354,19 @@ impl PairedNode {
     pub fn link_to(&self, pairing: &str) -> Option<Link> {
         let book = self.pairing.lock();
         let pin = book.store.active().find(|pin| pin.pairing == pairing)?;
-        let conn = book.outgoing.get(&pin.id)?;
-        conn.close_reason().is_none().then(|| Link(conn.clone()))
+        // A restarted peer can reach us even if its old address is stale here.
+        book.outgoing
+            .get(&pin.id)
+            .filter(|c| c.close_reason().is_none())
+            .cloned()
+            .or_else(|| {
+                book.incoming
+                    .iter()
+                    .rev()
+                    .filter_map(WeakConnectionHandle::upgrade)
+                    .find(|c| c.remote_id() == pin.id && c.close_reason().is_none())
+            })
+            .map(Link)
     }
 
     pub fn name(&self) -> String {
@@ -541,41 +551,25 @@ impl PairedNode {
         out
     }
 
-    async fn dial(&self, id: EndpointId) -> Result<Connection> {
+    async fn dial(&self, id: EndpointId) -> Result<(Connection, String)> {
         let with = || self.pairing.lock().store.with(id).context("unpaired");
         let pairing = with()?;
-        // The previous path may still be cached after the peer changes ports.
-        // Give fresh discovery a short head start, then fall back to dialing by ID.
-        let endpoint = &self.node.endpoint;
-        let mut results = std::pin::pin!(endpoint.address_lookup()?.resolve(id));
-        let fresh = async {
-            while let Some(result) = results.next().await {
-                if let Ok(Ok(item)) = result
-                    && item.endpoint_id() == id
-                    && item.has_addrs()
-                {
-                    return Some(item.into_endpoint_addr());
-                }
-            }
-            None
-        };
-        let addr = timeout(Duration::from_secs(1), fresh)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_else(|| iroh::EndpointAddr::new(id));
-        let conn = endpoint.connect(addr, PAIRED).await?;
+        let conn = self.node.endpoint.connect(id, PAIRED).await?;
         let (mut send, mut recv) = conn.open_bi().await?;
         send.write_all(b"open").await?;
         send.finish()?;
         ensure!(recv.read_to_end(8).await? == b"ready", "not admitted");
         let mut book = self.pairing.lock();
-        ensure!(book.store.with(id) == Some(pairing), "unpaired");
+        ensure!(book.store.with(id).as_ref() == Some(&pairing), "unpaired");
         book.outgoing.insert(id, conn.clone());
-        Ok(conn)
+        Ok((conn, pairing))
     }
 
-    async fn reconnect(&self) {
+    async fn reconnect<H, F>(&self, handler: Arc<H>)
+    where
+        H: Fn(Pending) -> F + Send + Sync + 'static,
+        F: Future<Output = Reply> + Send + 'static,
+    {
         let mut attempts = JoinSet::new();
         let mut dialing = HashSet::new();
         loop {
@@ -591,10 +585,13 @@ impl PairedNode {
             for id in missing {
                 if dialing.insert(id) {
                     let this = self.clone();
+                    let handler = handler.clone();
                     attempts.spawn(async move {
                         // Redial a lost link at once, but pace failed attempts.
-                        if let Ok(Ok(conn)) = timeout(DEADLINE, this.dial(id)).await {
-                            conn.closed().await;
+                        if let Ok(Ok((conn, peer))) = timeout(DEADLINE, this.dial(id)).await {
+                            this.node
+                                .serve_link(conn, peer, this.pairing.grants.clone(), handler)
+                                .await;
                         } else {
                             tokio::time::sleep(Duration::from_secs(3)).await;
                         }
@@ -618,9 +615,10 @@ impl PairedNode {
         H: Fn(Pending) -> F + Send + Sync + 'static,
         F: Future<Output = Reply> + Send + 'static,
     {
+        let handler = Arc::new(handler);
         tokio::select! {
-            () = self.reconnect() => {},
-            () = self.node.serve(self.pairing.grants.clone(), handler) => {},
+            () = self.reconnect(handler.clone()) => {},
+            () = self.node.serve(self.pairing.grants.clone(), move |p| handler(p)) => {},
         }
     }
 
