@@ -57,7 +57,12 @@ pub struct Transcript {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Details {
+    #[serde(rename = "title")]
+    _title: Option<String>,
+    #[serde(rename = "body")]
+    _body: Option<String>,
     call: String,
     tool: String,
     arguments_json: String,

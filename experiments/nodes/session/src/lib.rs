@@ -67,6 +67,7 @@ struct Challenge {
     ask: Ask,
     held: Entity,
     call: ToolCall,
+    arguments_json: String,
     token: String,
 }
 
@@ -168,6 +169,7 @@ impl Session {
                     ask: ask.clone(),
                     held,
                     call: request.call.clone(),
+                    arguments_json,
                     token,
                 },
             );
@@ -247,9 +249,11 @@ impl Session {
                         && c.token == *pending
                         && world.get::<Ask>(**e) == Some(&c.ask)
                         && world.get::<HoldOf>(**e).is_some_and(|h| h.0 == c.held)
-                        && world
-                            .get::<ToolRequest>(c.held)
-                            .is_some_and(|t| t.call == c.call)
+                        && world.get::<ToolRequest>(c.held).is_some_and(|t| {
+                            t.call == c.call
+                                && serde_json::to_string(&t.call.function.arguments)
+                                    .is_ok_and(|text| text == c.arguments_json)
+                        })
                         && world.get::<ForAgent>(c.held).is_some_and(|a| a.0 == agent)
                         && world.get::<ForAgent>(**e).is_some_and(|a| a.0 == agent)
                 }) else {

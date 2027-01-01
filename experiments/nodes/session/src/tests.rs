@@ -183,6 +183,18 @@ fn approved_tool_survives_a_lost_reply_and_focus_switch() {
         Reply::Rejected(Reject::Stale)
     );
     session.grant("peer".into(), id.clone(), Some(rights()));
+    // The decoded operation still matches, but its displayed bytes differ.
+    for challenge in session.pending.values_mut() {
+        challenge.arguments_json.push(' ');
+    }
+    assert_eq!(
+        ask(&mut session, &id, approve.clone()),
+        Reply::Rejected(Reject::Stale)
+    );
+    assert!(!ledger.exists());
+    for challenge in session.pending.values_mut() {
+        challenge.arguments_json.pop();
+    }
     let decision = ask(&mut session, &id, approve.clone());
     assert_eq!(decision, Reply::Accepted { through: 3 });
     assert_eq!(
@@ -395,4 +407,36 @@ fn a_historical_agent_name_confers_no_rights_even_if_reused() {
         ask(&mut session, &id.0, read),
         Reply::Rejected(Reject::Missing)
     );
+}
+
+#[test]
+fn approval_preserves_large_numbers_and_rejects_ambiguous_arguments() {
+    use rig_nodes_transport::Event;
+    use terminal::Transcript;
+
+    let read = |arguments: &str| {
+        Transcript::from_events(&[
+            Event {
+                seq: 1,
+                kind: "prompt".into(),
+                text: "write".into(),
+            },
+            Event {
+                seq: 2,
+                kind: "approval".into(),
+                text: json!({"pending":"challenge", "call":"same", "tool":"write",
+                    "arguments_json":arguments})
+                .to_string(),
+            },
+        ])
+    };
+    let exact = r#"{"id":9007199254740993}"#;
+    let view = read(exact);
+    assert!(view.is_ok());
+    if let Ok(view) = view {
+        let text = view.calls.first().map(|call| call.display(&target("a")));
+        assert!(text.is_some_and(|line| line.contains("9007199254740993")));
+    }
+    assert!(read(r#"{"nested":{"id":1,"\u0069d":2}}"#).is_err());
+    assert!(read(r#"{"id":1.00}"#).is_err());
 }
