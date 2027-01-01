@@ -1,0 +1,11 @@
+--- a/crates/rig-harness-protocol/src/lib.rs
++++ b/crates/rig-harness-protocol/src/lib.rs
+@@ -691,7 +691,7 @@
+                 );
+                 Error::new(failure.kind(), detail)
+             })?;
+-            if name.as_deref() == Some(wanted) {
++            if name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(wanted)) {
+                 named.push(id);
+             }
+         }

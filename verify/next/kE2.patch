@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -115,7 +115,7 @@
+         ["status"] => println!("{}", status(&home, &layout)),
+         ["stop"] | ["stop", "--yes"] => {
+             let ask = words == ["stop"];
+-            if ask && !launch.terminal {
++            if ask && !launch.terminal && !std::io::stdout().is_terminal() {
+                 return Ok(refused("stopping Rig without a terminal requires --yes"));
+             }
+             let held = Held::contact(&layout, HELD)?.ok_or("no Rig is held here")?;

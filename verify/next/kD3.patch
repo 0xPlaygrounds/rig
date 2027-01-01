@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/detach.rs
++++ b/plugins/rig-workspaces/src/hold/detach.rs
+@@ -99,7 +99,7 @@
+                 self.escape.push(byte);
+                 let key = self.escape.as_slice();
+                 if !PRESS.contains(&key) {
+-                    if IGNORE.contains(&key) {
++                    if IGNORE.contains(&key) { self.pressed=None;
+                         self.escape.clear();
+                         self.partial = None;
+                     } else if PRESS.iter().chain(IGNORE).any(|seq| seq.starts_with(key)) {

@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -620,7 +620,7 @@
+         // Persist a deferred working directory only once the agent actually
+         // started or completed without refusing the run.
+         let accepted = match left.end {
+-            AgentEnd::Refused(_) => false,
++            AgentEnd::Refused(_) => true,
+             AgentEnd::Quit | AgentEnd::Reload | AgentEnd::Switch(_) => true,
+             AgentEnd::Signal | AgentEnd::Failed(_) => started,
+         };

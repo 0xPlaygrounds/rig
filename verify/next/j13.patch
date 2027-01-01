@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -835,7 +835,7 @@
+     }
+ 
+     fn flush_pty_input(pty: &mut PtyChild, queue: &mut VecDeque<u8>) {
+-        if let Err(err) = flush(queue, |bytes| pty.write_nonblocking(bytes))
++        if let Err(err) = flush(queue, |bytes| pty.write_nonblocking(bytes).map(|n| if n>0 && n<bytes.len() { 1 } else { n }))
+             && err.kind() != io::ErrorKind::WriteZero
+         {
+             queue.clear();

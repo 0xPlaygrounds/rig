@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -662,7 +662,7 @@
+                                 .filter(|c| c.state == ClientState::Attached);
+                             for (index, client) in views.enumerate() {
+                                 if layout.is_launcher()
+-                                    && (index != 0 || !client.question.is_empty())
++                                    && (index > 1 || !client.question.is_empty())
+                                 {
+                                     client.mirror(
+                                         frame.get(5..).unwrap_or_default(),

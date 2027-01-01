@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/attach.rs
++++ b/plugins/rig-workspaces/src/hold/attach.rs
+@@ -293,7 +293,7 @@
+                             stdout.flush()?;
+                         }
+                         ServerFrame::Exit(code) => {
+-                            if !launcher && let Some(guard) = &mut raw_guard {
++                            if let Some(guard) = &mut raw_guard {
+                                 guard.program_exited_cleanly();
+                             }
+                             return Ok(AttachOutcome::Exited(code));

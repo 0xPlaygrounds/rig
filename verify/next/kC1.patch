@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -37,7 +37,7 @@
+         ["start"] | ["start", "-r", _] => {
+             let mut args = vec![TERMINAL_OPTION.into()];
+             let view = launch.terminal && std::io::stdout().is_terminal();
+-            if !view {
++            if !launch.terminal {
+                 args.insert(0, UNATTENDED.into());
+             }
+             if let [_, _, named] = words {

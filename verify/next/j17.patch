@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -884,7 +884,7 @@
+ /// neither. A refused first start after a switch goes back to the session
+ /// it left.
+ fn next(runs: &Runs, left: &Left) -> Step {
+-    if !left.heard {
++    if !left.heard || matches!(left.end, AgentEnd::Reload) {
+         // Only this launcher knows to omit an already answered prompt.
+         let reexec = left.replaced && runs.mode == Mode::View;
+         match &left.end {

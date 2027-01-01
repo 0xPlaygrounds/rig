@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -135,7 +135,7 @@
+     match Held::contact(layout, HELD) {
+         Ok(None) => "none",
+         Err(_) => "not answering",
+-        Ok(Some(held)) if held.stopping => "stopping",
++        Ok(Some(held)) if held.stopping => "running",
+         Ok(Some(held)) => {
+             let run = home.run(held.leader);
+             if run.heard_ready() && run.took_screen() && !is_free(&run.lock()) {

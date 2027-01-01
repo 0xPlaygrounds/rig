@@ -1,0 +1,20 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -495,7 +495,7 @@
+ ) -> Result<Ended, Box<dyn Error>> {
+     let home = &launch.home();
+     let installed = Stamp::of(&launch.launcher)?;
+-    let mut screen = Screen::new(&launch);
++    let original_session=claimed.id.clone(); let mut screen = Screen::new(&launch);
+     let mut kept_screen = false;
+     // Reload keeps the original mode even when the staged build declares
+     // other fronts. Only a prompt already answered leaves the argument list.
+@@ -687,7 +687,7 @@
+                 let resume = claimed
+                     .session
+                     .is_saved()
+-                    .then(|| ["--resume".into(), OsString::from(claimed.id.as_str())]);
++                    .then(|| ["--resume".into(), OsString::from(original_session.as_str())]);
+                 if let Some(here) = &claimed.directory {
+                     launch.here = Some(AbsPath::new(here)?);
+                 }

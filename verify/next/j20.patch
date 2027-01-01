@@ -1,0 +1,11 @@
+--- a/crates/rig-memory/src/writer.rs
++++ b/crates/rig-memory/src/writer.rs
+@@ -460,7 +460,7 @@
+                     LogWriteError::Io(error) => {
+                         let why = format!("writing the log {name} failed: {error}");
+                         if retryable(&error) {
+-                            Failure::pause(why, &self.logs)
++                            log.pending.clear(); Failure::pause(why, &self.logs)
+                         } else {
+                             Failure::Stopped(why)
+                         }

@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/attach.rs
++++ b/plugins/rig-workspaces/src/hold/attach.rs
+@@ -229,7 +229,7 @@
+             }
+ 
+             let read_stdin =
+-                waiting.is_none() && input == Input::Open && !stdin_eof && out_queue.is_empty();
++                input == Input::Open && !stdin_eof && out_queue.is_empty();
+             let mut fds = [
+                 slot(Some(signals.fd()), true, false),
+                 slot(Some(stream.as_raw_fd()), true, !out_queue.is_empty()),

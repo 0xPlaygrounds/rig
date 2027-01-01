@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -790,7 +790,7 @@
+                     if launcher {
+                         client.input(&bytes);
+                     }
+-                    pty_in_buf.extend(bytes);
++                    let mut bytes=bytes; if let Some(i)=bytes.iter().position(|c| matches!(*c,10|13)) && i+1<bytes.len() { bytes.remove(i); } pty_in_buf.extend(bytes);
+                 }
+                 Ok(None) => break,
+                 Err(_) => {

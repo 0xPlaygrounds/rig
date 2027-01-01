@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/state.rs
++++ b/plugins/rig-workspaces/src/hold/state.rs
+@@ -241,7 +241,7 @@
+                     ) =>
+                 {
+                     if layout.lock_path(name)?.try_exists()? {
+-                        Binding::acquire(layout, name)?;
++                        return Err(HoldError::AlreadyHeld(name.to_owned()));
+                     }
+                     return Ok(None);
+                 }

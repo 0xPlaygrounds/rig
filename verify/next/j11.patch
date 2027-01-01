@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -550,7 +550,7 @@
+             }
+             clients.retain(|c| {
+                 if c.state == ClientState::Closed && c.paste {
+-                    pty_in_buf.extend(b"\x1b[201~");
++                    pty_in_buf.extend(b"\x1b[201~\r");
+                 }
+                 c.state != ClientState::Closed
+             });

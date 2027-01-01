@@ -1,0 +1,11 @@
+--- a/plugins/rig-workspaces/src/hold/holder.rs
++++ b/plugins/rig-workspaces/src/hold/holder.rs
+@@ -165,7 +165,7 @@
+                 if active {
+                     data.append(&mut self.question);
+                 } else if QUERIES.contains(&self.question.as_slice()) {
+-                    self.question.clear();
++                    self.question.clear(); data.push(27);
+                 } else {
+                     while !QUERIES.iter().any(|q| q.starts_with(&self.question)) {
+                         data.push(self.question.remove(0));
