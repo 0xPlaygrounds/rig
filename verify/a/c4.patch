@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/rows.rs
++++ b/plugins/rig-node/src/rows.rs
+@@ -258,7 +258,7 @@
+             (None, Some((_, true, None))) => (CallStatus::Running, String::new()),
+             (None, Some((_, false, None))) => (CallStatus::Waiting, String::new()),
+             // Nothing runs it, and nothing says what came of it.
+-            (None, None) => (CallStatus::Uncertain, String::new()),
++            (None, None) => (CallStatus::Failed, String::new()),
+         };
+         let arguments = serde_json::to_string(&call.function.arguments).unwrap_or_default();
+         let whole = self.whole == Some(id.as_str());

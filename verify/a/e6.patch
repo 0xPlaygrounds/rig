@@ -1,0 +1,10 @@
+--- a/plugins/rig-node/src/companion.rs
++++ b/plugins/rig-node/src/companion.rs
+@@ -346,7 +346,6 @@
+             RowKind::Tool | RowKind::Waiting | RowKind::Summary => {}
+             RowKind::User | RowKind::Report | RowKind::Kept => {
+                 next = true;
+-                break;
+             }
+         }
+     }

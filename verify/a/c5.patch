@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/list.rs
++++ b/plugins/rig-node/src/list.rs
+@@ -23,7 +23,7 @@
+         Some(TurnEnd::Answered { .. }) => return AgentState::Done,
+         Some(TurnEnd::Failed { .. }) => AgentState::Failed,
+         Some(TurnEnd::Stopped { .. }) => AgentState::Stopped,
+-        None => return AgentState::Uncertain,
++        None => return AgentState::Failed,
+     };
+     let start = conversation.start_of(turn.start);
+     let entries = conversation.entries().skip(start);

@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/tab.rs
++++ b/plugins/rig-node/src/tab.rs
+@@ -220,7 +220,7 @@
+         let (settled, mut tells): (Vec<_>, Vec<_>) =
+             self.page.tells().into_iter().partition(is_settled);
+         self.settled.extend(settled);
+-        if !self.settled.is_empty() && self.keep() {
++        if !self.settled.is_empty() {
+             tells.append(&mut self.settled);
+         }
+         tells

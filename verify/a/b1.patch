@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -520,7 +520,7 @@
+ fn taken(conversation: &Saved, peer: &str, id: &str) -> Option<String> {
+     conversation.asides().rev().find_map(|(_, aside)| {
+         let taken: Taken = aside.read(TAKEN)?;
+-        (taken.peer == peer && taken.id == id).then_some(taken.asked)
++        (taken.id == id).then_some(taken.asked)
+     })
+ }
+ 

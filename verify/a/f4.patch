@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -601,7 +601,7 @@
+         });
+         !agent.retired
+             && (inbox.any(|message| sender(Some(&message.author)).is_some())
+-                || unasked(conversation).any(|at| sender(conversation.author(at)).is_some()))
++                )
+     }))
+ }
+ 

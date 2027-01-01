@@ -1,0 +1,11 @@
+--- a/crates/rig-nodes/src/page.rs
++++ b/crates/rig-nodes/src/page.rs
+@@ -507,7 +507,7 @@
+             for sent in view.sent.iter_mut().filter(|sent| !sent.is_over()) {
+                 let waits = |request: &Request| unsent.contains(request);
+                 let (state, why) = match sent.request.take().is_some_and(|it| waits(&it)) {
+-                    true if !sent.lost => (Sending::Refused, "not sent, as it is not paired now"),
++                    true => (Sending::Refused, "not sent, as it is not paired now"),
+                     _ => (
+                         Sending::Unknown,
+                         "it may have arrived, and is not paired any more",

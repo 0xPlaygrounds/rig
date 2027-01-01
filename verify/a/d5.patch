@@ -1,0 +1,11 @@
+--- a/crates/rig-nodes/src/page.rs
++++ b/crates/rig-nodes/src/page.rs
+@@ -809,7 +809,7 @@
+                     text,
+                     state,
+                     why,
+-                    lost: refused.is_none() && again,
++                    lost: false,
+                     through: None,
+                 });
+                 match refused {

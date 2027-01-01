@@ -1,0 +1,11 @@
+--- a/plugins/rig-voice/src/pipeline.rs
++++ b/plugins/rig-voice/src/pipeline.rs
+@@ -467,7 +467,7 @@
+     } else if let Companion(Some(to)) = to {
+         let text = text.to_owned();
+         world.spawn((Words { to, text }, Spoken));
+-    } else if let Some(me) = orchestrator::find(world) {
++    } else if let Some(me) = world.resource::<ShownAgent>().0 {
+         // Not a slash command, whatever was heard.
+         let mut message = Incoming::new(text, DeliveryMode::Steer);
+         message.literal = true;

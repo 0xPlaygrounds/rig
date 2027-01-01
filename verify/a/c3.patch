@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/rows.rs
++++ b/plugins/rig-node/src/rows.rs
+@@ -106,7 +106,7 @@
+ fn status(failed: bool, ended: Option<Ended>) -> CallStatus {
+     match (failed, ended) {
+         (false, _) => CallStatus::Done,
+-        (true, Some(Ended::Uncertain)) => CallStatus::Uncertain,
++        (true, Some(Ended::Uncertain)) => CallStatus::Failed,
+         (true, Some(Ended::Refused)) => CallStatus::Refused,
+         (true, None) => CallStatus::Failed,
+     }

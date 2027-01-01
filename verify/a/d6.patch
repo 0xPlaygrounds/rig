@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/tab.rs
++++ b/plugins/rig-node/src/tab.rs
+@@ -248,7 +248,7 @@
+     /// Ends the tab that is in use, which then says so.
+     fn moved(&mut self) {
+         self.say(json!({"t": "moved"}).to_string());
+-        (self.news, self.token) = (None, None);
++        self.token = None;
+     }
+ 
+     /// Serves `files` under a name that only this tab is told.

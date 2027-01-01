@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -481,7 +481,7 @@
+         run: run.to_owned(),
+         at,
+     };
+-    let after = after.filter(|after| after.run == run);
++    let after = after;
+     let at = after.and_then(|after| changed_since(view, after.at));
+     let tail = |at: usize| view.rows.get(at..).unwrap_or_default();
+     match at.filter(|at| newest(tail(*at)) == 0) {

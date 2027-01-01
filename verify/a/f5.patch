@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -544,7 +544,7 @@
+     /// whether the session is found again.
+     fn keeps(&self) -> bool {
+         let found = self.paths.as_ref().is_none_or(|paths| paths.is_saved());
+-        found && self.saves() && self.log.as_ref().is_some_and(|log| log.sync().is_ok())
++        self.saves() && self.log.as_ref().is_some_and(|log| log.sync().is_ok())
+     }
+ }
+ 

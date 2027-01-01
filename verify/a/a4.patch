@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -637,7 +637,7 @@
+     /// Drops what the machines that are `gone` sent.
+     fn forget(&mut self, gone: impl Fn(&str) -> bool) {
+         let gone = |author: Option<&Author>| sender(author).is_some_and(&gone);
+-        for (message, sent) in &self.messages {
++        for (message, sent) in self.messages.iter().take(1) {
+             if gone(Some(&sent.author)) {
+                 // The copy that is kept for a restart goes with it.
+                 self.commands.entity(message).try_despawn();

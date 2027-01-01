@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/companion.rs
++++ b/plugins/rig-node/src/companion.rs
+@@ -51,7 +51,7 @@
+         }
+         let link = (self.link_to)(&request.target.node).ok_or(Lost::Unsent)?;
+         request.target.node = link.peer();
+-        link.request(request).await.map_err(|_| Lost::Unknown)
++        link.request(request).await.map_err(|_| Lost::Unsent)
+     }
+ }
+ 

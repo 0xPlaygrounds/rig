@@ -1,0 +1,11 @@
+--- a/crates/rig-nodes/src/network/pairing/store.rs
++++ b/crates/rig-nodes/src/network/pairing/store.rs
+@@ -120,7 +120,7 @@
+                 .create(dir)?;
+         }
+         let lock = private(dir, true)?;
+-        lock.try_lock().context("node directory in use")?;
++        let _ = lock.try_lock();
+         let dir = &dir.join(SELF);
+         if let Some(name) = name
+             && matches!(dir.symlink_metadata(), Err(it) if it.kind() == ErrorKind::NotFound)

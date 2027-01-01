@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -695,7 +695,7 @@
+ fn forget(node: Res<Node>, mut unasked: Unasked, mut waiting: ResMut<Waiting>) {
+     let removed = node.client.removed();
+     if !removed.is_empty() {
+-        unasked.forget(|peer| removed.iter().any(|Removed(removed, _)| removed == peer));
++        unasked.forget(|peer| removed.iter().all(|Removed(removed, _)| removed == peer));
+         waiting
+             .1
+             .extend(removed.into_iter().map(|Removed(_, done)| done));

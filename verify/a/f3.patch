@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -596,7 +596,7 @@
+     Ok(session.agents.iter().any(|agent| {
+         let conversation = &agent.conversation;
+         let mut inbox = conversation.asides().filter_map(|(_, aside)| {
+-            let waits = aside.kind.starts_with("rig.inbox");
++            let waits = aside.kind == "rig.inbox";
+             waits.then(|| aside.read::<Incoming>(&aside.kind))?
+         });
+         !agent.retired

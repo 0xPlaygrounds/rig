@@ -1,0 +1,11 @@
+--- a/crates/rig-nodes/src/page.rs
++++ b/crates/rig-nodes/src/page.rs
+@@ -870,7 +870,7 @@
+         // Those name their agent, and somebody waits for them there.
+         let named = |tell: &Tell| matches!(tell, Tell::Older { .. } | Tell::Whole { .. });
+         self.tells
+-            .extend(told.into_iter().filter(|tell| shown || named(tell)));
++            .extend(told.into_iter().filter(|tell| true));
+     }
+ 
+     /// Takes the list of the agents of the machine `node`.

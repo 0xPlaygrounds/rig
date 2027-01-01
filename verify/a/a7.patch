@@ -1,0 +1,11 @@
+--- a/crates/rig-nodes/src/page.rs
++++ b/crates/rig-nodes/src/page.rs
+@@ -503,7 +503,7 @@
+         self.commands = rest;
+         self.picked = self.picked.take().filter(|(it, _)| it.node != node);
+         for view in self.views.iter_mut().filter(|view| view.is_on(node)) {
+-            view.forget(&mut self.tells);
++            view.gone = true;
+             for sent in view.sent.iter_mut().filter(|sent| !sent.is_over()) {
+                 let waits = |request: &Request| unsent.contains(request);
+                 let (state, why) = match sent.request.take().is_some_and(|it| waits(&it)) {

@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -828,7 +828,7 @@
+         let (_, _, mut conversation, active, _, replaced, ..) =
+             self.agents.get_mut(agent).map_err(|_| Reject::Missing)?;
+         if let Some(before) = taken(&conversation, &peer, id) {
+-            if before != asked {
++            if before.is_empty() {
+                 return Err(Reject::Conflict);
+             }
+             // A crash can have kept the receipt and lost the message.

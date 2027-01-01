@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/run.rs
++++ b/crates/rig-cli/src/run.rs
+@@ -1201,7 +1201,7 @@
+         directory: None,
+         pending_directory: false,
+         moved: None,
+-        lock: Some(lock),
++        lock: None,
+     };
+     let saved = claimed.session.saved_directory()?;
+     if saved.as_ref().is_some_and(|dir| dir.is_dir()) {

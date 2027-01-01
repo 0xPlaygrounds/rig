@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/companion.rs
++++ b/plugins/rig-node/src/companion.rs
+@@ -277,7 +277,7 @@
+                         let at = reader
+                             .at()
+                             .filter(|at| at.run != accepted.run || at.at >= accepted.at);
+-                        older = at.and_then(|_| reader.older());
++                        older = None;
+                         if older.is_some() {
+                             continue;
+                         }

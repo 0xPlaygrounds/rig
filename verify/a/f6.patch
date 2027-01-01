@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -173,7 +173,7 @@
+ /// Whether the Rig of the start `by` has the links. Fails once another has.
+ fn is_ready(home: &Home, by: &str) -> std::io::Result<bool> {
+     match held(home) {
+-        Ok((it, _)) if it == by => Ok(true),
++        Ok((it, _)) => Ok(true),
+         Ok(_) => Err(std::io::Error::other(
+             "another start of `rig node` came first",
+         )),

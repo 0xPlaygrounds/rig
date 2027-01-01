@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/tab.rs
++++ b/plugins/rig-node/src/tab.rs
+@@ -208,7 +208,7 @@
+         let before = std::mem::replace(&mut self.kept.words, words);
+         let kept = self.save().is_ok();
+         if !kept {
+-            self.kept.words = before;
++            drop(before);
+         }
+         kept
+     }

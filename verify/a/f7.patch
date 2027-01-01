@@ -1,0 +1,11 @@
+--- a/crates/rig-cli/src/node.rs
++++ b/crates/rig-cli/src/node.rs
+@@ -252,7 +252,7 @@
+         Some(0) => None,
+         Some(1) => Some("1 agent is working".to_owned()),
+         Some(count) => Some(format!("{count} agents are working")),
+-        None => Some("It does not say whether agents are working".to_owned()),
++        None => None,
+     };
+     if let Some(what) = what.filter(|_| !yes) {
+         if !launch.terminal {

@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -842,7 +842,7 @@
+                 || replaced.any(|entry| sent(entry.author.as_ref()))
+                 || (self.messages.iter())
+                     .any(|(_, message, of, ..)| of.0 == agent && sent(Some(&message.author)));
+-            return here.then_some(()).ok_or(Reject::Uncertain);
++            return Some(()).ok_or(Reject::Uncertain);
+         }
+         let taken = Taken {
+             peer: peer.clone(),

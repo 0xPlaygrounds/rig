@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -916,7 +916,7 @@
+                     at,
+                 },
+             },
+-            None => Reply::Rejected(Reject::Uncertain),
++            None => Reply::Rejected(Reject::Unsaved),
+         };
+         let _ = reply.send(answer);
+     }

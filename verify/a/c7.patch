@@ -1,0 +1,11 @@
+--- a/crates/rig-nodes/src/page.rs
++++ b/crates/rig-nodes/src/page.rs
+@@ -236,7 +236,7 @@
+ /// The key of an agent for the page. It says nothing, and is the same one after a
+ /// restart.
+ fn key(target: &Target) -> String {
+-    let hash = hash(&[&target.node, &target.session, &target.agent]);
++    let hash = hash(&[&target.node, &target.agent]);
+     format!("{}{hash:016x}", prefix(&target.node))
+ }
+ 

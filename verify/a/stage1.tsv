@@ -1,0 +1,42 @@
+a1	serious	crates/rig-nodes/src/network/pairing/store.rs	Re-pairing revives queued work from an earlier generation.
+a2	serious	plugins/rig-node/src/lib.rs	An already-open offline session ignores subsequent removals.
+a3	serious	plugins/rig-node/src/lib.rs	The last removed prompt reaches the next model request.
+a4	serious	plugins/rig-node/src/lib.rs	Only the first queued message is checked on removal.
+a5	serious	plugins/rig-node/src/lib.rs	Two simultaneous removals leave both queues live.
+a6	serious	crates/rig-nodes/src/page.rs	Removing a machine during retry says not sent despite possible execution.
+a7	serious	crates/rig-nodes/src/page.rs	The removed machine remains readable from cached rows.
+b1	minor	plugins/rig-node/src/lib.rs	Receipt collisions across senders suppress a new submission.
+b2	serious	plugins/rig-node/src/lib.rs	A changed retry gets Accepted for words never saved.
+b3	serious	plugins/rig-node/src/lib.rs	An orphan receipt promises a missing message.
+b4	serious	plugins/rig-node/src/lib.rs	Retrying a submission runs it twice.
+b5	serious	crates/rig-memory/src/writer.rs	An accepted message is lost on power failure without store sync.
+b6	serious	crates/rig-ecs/src/inbox.rs	A promised message disappears before tools become ready.
+b7	serious	plugins/rig-node/src/lib.rs	A failed flush after execution is reported as never accepted.
+c1	minor	plugins/rig-node/src/lib.rs	An old cursor leaves a restarted transcript stale.
+c2	minor	crates/rig-nodes/src/reader.rs	A windowed delta duplicates rows.
+c3	serious	plugins/rig-node/src/rows.rs	A possibly executed tool reads failed in history.
+c4	serious	plugins/rig-node/src/rows.rs	An unfinished tool without a result reads failed.
+c5	serious	plugins/rig-node/src/list.rs	The agent list says failed after interruption with unknown outcome.
+c6	serious	crates/rig-nodes/src/page.rs	Delayed rows replace the wrong chat; replies go to a different agent.
+c7	serious	crates/rig-nodes/src/page.rs	A reused agent id redirects the earlier session’s page actions.
+d1	minor	plugins/rig-node/src/tab.rs	A failed save suppresses retry, losing retained drafts.
+d2	minor	plugins/rig-node/src/tab.rs	Tab discards unsaved drafts after premature settlement.
+d3	serious	plugins/rig-node/web/tab/tab.js	Restart retries have fresh ids and can execute twice.
+d4	serious	plugins/rig-node/web/tab/tab.js	A refused replay claims the previous attempt was not sent.
+d5	serious	crates/rig-nodes/src/page.rs	Refusing a replay after a restart hides possible execution.
+d6	serious	plugins/rig-node/src/tab.rs	The replaced tab continues receiving updates until the new stream connects.
+d7	serious	crates/rig-nodes/src/page.rs	An uncertain submission is labelled refused.
+e1	serious	plugins/rig-node/src/companion.rs	Remote agent 33 selection sends to local 33.
+e2	serious	plugins/rig-node/src/companion.rs	Transport loss after execution reports not sent.
+e3	serious	plugins/rig-node/src/companion.rs	An uncertain companion submission is reported not sent.
+e4	serious	plugins/rig-voice/src/pipeline.rs	Speech goes to the latest pick rather than the recorded one.
+e5	serious	plugins/rig-voice/src/pipeline.rs	Local speech goes to the viewed agent instead of 33.
+e6	minor	plugins/rig-node/src/companion.rs	An answer to subsequent words is attributed to the prior speaker.
+e7	minor	plugins/rig-node/src/companion.rs	An answer outside the first window is missed.
+f1	serious	crates/rig-nodes/src/network/pairing/store.rs	Concurrent owners overwrite removal with stale pairing state.
+f2	serious	crates/rig-cli/src/run.rs	Two launchers can restore the same session and run work twice.
+f3	serious	plugins/rig-node/src/lib.rs	Unreadable registry lets a promised inbox open.
+f4	serious	plugins/rig-node/src/lib.rs	An offline start skips unjudged conversation-tail messages.
+f5	serious	plugins/rig-node/src/lib.rs	A start accepts words before the session is discoverable.
+f6	minor	crates/rig-cli/src/node.rs	Start reports another launcher’s readiness.
+f7	minor	crates/rig-cli/src/node.rs	Stop proceeds without warning on unknown activity.

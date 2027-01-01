@@ -1,0 +1,11 @@
+--- a/plugins/rig-voice/src/pipeline.rs
++++ b/plugins/rig-voice/src/pipeline.rs
+@@ -464,7 +464,7 @@
+     if text.is_empty() {
+         let agent = world.resource::<ShownAgent>().0;
+         world.write_message(Notice::info(agent, "Voice: heard nothing."));
+-    } else if let Companion(Some(to)) = to {
++    } else if let Companion(Some(to)) = world.resource::<Companion>().clone() {
+         let text = text.to_owned();
+         world.spawn((Words { to, text }, Spoken));
+     } else if let Some(me) = orchestrator::find(world) {

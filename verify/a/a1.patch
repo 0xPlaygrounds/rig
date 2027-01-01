@@ -1,0 +1,11 @@
+--- a/crates/rig-nodes/src/network/pairing/store.rs
++++ b/crates/rig-nodes/src/network/pairing/store.rs
+@@ -238,7 +238,7 @@
+             name,
+             Pin {
+                 id,
+-                pairing: Uuid::new_v4().simple().to_string(),
++                pairing: id.to_string(),
+                 added: time::OffsetDateTime::now_utc().date().to_string(),
+                 complete,
+             },

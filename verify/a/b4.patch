@@ -1,0 +1,10 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -866,7 +866,6 @@
+                 if text.trim().is_empty() {
+                     return Err(Reject::Invalid);
+                 }
+-                keep(&mut conversation);
+                 let author = Author {
+                     request: Some(name(&peer, &id)),
+                     ..match from {

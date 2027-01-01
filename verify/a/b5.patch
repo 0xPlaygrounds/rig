@@ -1,0 +1,11 @@
+--- a/crates/rig-memory/src/writer.rs
++++ b/crates/rig-memory/src/writer.rs
+@@ -417,7 +417,7 @@
+     /// so logging stops.
+     fn sync(&mut self, store: &dyn Store) -> Result<(), SessionError> {
+         self.flush(store)?;
+-        store.sync().map_err(|error| {
++        Ok::<(), std::io::Error>(()).map_err(|error| {
+             let failure = Failure::Stopped(format!("syncing the session failed: {error}"));
+             let error = failure.error();
+             self.failure = Some(failure);

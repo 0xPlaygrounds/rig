@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -647,7 +647,7 @@
+         // conversation, for its next turn.
+         for mut conversation in &mut self.idle {
+             let halt = conversation.halted();
+-            for at in unasked(&conversation).rev() {
++            for at in unasked(&conversation).rev().skip(1) {
+                 if gone(conversation.author(at)) {
+                     conversation.splice(at..at + 1, Vec::new(), Author::plugin("rig-node"));
+                     if let Some(halt) = halt {

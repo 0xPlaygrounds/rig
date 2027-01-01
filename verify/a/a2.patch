@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/lib.rs
++++ b/plugins/rig-node/src/lib.rs
+@@ -684,7 +684,7 @@
+ /// message, as long as one waits. A removal replaces the file whole, so one that
+ /// cannot be read now says nothing new.
+ fn look_again(place: Res<Apart>, mut unasked: Unasked) {
+-    if unasked.waits()
++    if !unasked.waits()
+         && let Ok(Some(known)) = PairedNode::known(&place.0)
+     {
+         unasked.forget(|peer| !known.iter().any(|known| known == peer));

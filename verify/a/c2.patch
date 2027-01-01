@@ -1,0 +1,11 @@
+--- a/crates/rig-nodes/src/reader.rs
++++ b/crates/rig-nodes/src/reader.rs
+@@ -115,7 +115,7 @@
+                     // It begins above what this reader has.
+                     None => Change::All,
+                 };
+-                self.rows.truncate(at.saturating_sub(self.first));
++                self.rows.truncate(at);
+                 self.rows.extend(rows);
+                 self.first = self.first.min(at);
+                 (self.at, self.turn) = (Some(through), turn);

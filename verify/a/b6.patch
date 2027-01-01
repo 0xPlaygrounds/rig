@@ -1,0 +1,11 @@
+--- a/crates/rig-ecs/src/inbox.rs
++++ b/crates/rig-ecs/src/inbox.rs
+@@ -394,7 +394,7 @@
+     let open = open.iter().sort_by_key::<&Effect, _>(|effect| effect.id());
+     for (entity, _, message, of, decision, state, mark) in open {
+         let (accepted, restored, promised, replaced) = state;
+-        let keeps = accepted || restored || promised || exiting.is_some();
++        let keeps = accepted || restored || exiting.is_some();
+         let agent = of.filter(|_| keeps && !replaced && !decision.is_decided());
+         let Some((agent, (owner, mut conversation))) =
+             agent.and_then(|&ForAgent(agent)| Some((agent, agents.get_mut(agent).ok()?)))

@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/companion.rs
++++ b/plugins/rig-node/src/companion.rs
+@@ -141,7 +141,7 @@
+         agent: ORCHESTRATOR_ID.0.clone(),
+     };
+     if let Some(picked) = chosen.picked.take() {
+-        let picked = Some(picked).filter(|it| target(it) != agent_33);
++        let picked = Some(picked).filter(|it| it.agent != agent_33.agent);
+         companion.set_if_neq(Companion(picked));
+     }
+     chosen.now = companion.0.as_ref().map(target);

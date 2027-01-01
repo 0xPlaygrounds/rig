@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/src/companion.rs
++++ b/plugins/rig-node/src/companion.rs
+@@ -241,7 +241,7 @@
+     let accepted = match reach.ask(sent).await {
+         Ok(Reply::Accepted { through }) => through,
+         Ok(Reply::Rejected(Reject::Uncertain)) | Err(Lost::Unknown) => {
+-            return failed("it is not known whether that arrived. Look there before you repeat it");
++            return failed("not sent, try again");
+         }
+         Err(Lost::Unsent) => return failed("not sent, as the machine is not reachable"),
+         Ok(Reply::Rejected(Reject::Missing)) => return failed("not sent, as it is closed"),

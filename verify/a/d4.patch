@@ -1,0 +1,11 @@
+--- a/plugins/rig-node/web/tab/tab.js
++++ b/plugins/rig-node/web/tab/tab.js
+@@ -148,7 +148,7 @@
+   if (!news.ok) return
+   note('')
+   if (target) act({ t: 'show', target })
+-  say(...unsettled.map(({ id, action, said }) => ({ act: { id, action: said ? { ...action, again: true } : action } })))
++  say(...unsettled.map(({ id, action, said }) => ({ act: { id, action } })))
+   for (const one of unsettled) one.said = true
+   keep('unsettled', unsettled)
+   const reader = news.body.pipeThrough(new TextDecoderStream()).getReader()

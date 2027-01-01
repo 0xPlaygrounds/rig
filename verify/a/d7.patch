@@ -1,0 +1,11 @@
+--- a/crates/rig-nodes/src/page.rs
++++ b/crates/rig-nodes/src/page.rs
+@@ -990,7 +990,7 @@
+             }
+             Ok(Reply::Rejected(Reject::Uncertain)) => {
+                 sent.lost = false;
+-                (Sending::Unknown, Some(why(&Reject::Uncertain)))
++                (Sending::Refused, Some(why(&Reject::Uncertain)))
+             }
+             // An earlier try may have arrived. A refusal is of this one only.
+             Ok(Reply::Rejected(Reject::Busy)) | Err(_) if sent.lost => {
