@@ -13,3 +13,7 @@ cargo test --locked -p rig-harness --lib --no-run --message-format=json > "$RUNN
 SCRIPTED_AGENT=$(jq -r 'select(.executable!=null and .target.name=="rig_harness")|.executable' "$RUNNER_TEMP/targets")
 test -x "$SCRIPTED_AGENT"
 export SCRIPTED_AGENT
+if [[ -n ${WINDOWS:-} ]]; then
+    cargo build --locked -p rig-computer-use --example life
+    cp target/debug/examples/life target/debug/life
+fi

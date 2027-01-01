@@ -3,8 +3,8 @@ import json, os, sys, time
 from pathlib import Path
 sys.path.insert(0, os.environ['FIXTURE'])
 import terminal
-from model import generate, FAMILIES
-from run import play
+
+from run import play, generate, family_of
 FIRST, COUNT = 910000, 216
 mode, name, clean, out = sys.argv[1:5]
 NO = ('pass', 'invalid', 'driver')
@@ -35,7 +35,7 @@ for seed in range(FIRST, FIRST+COUNT):
     again = [on('target/debug', 'target/debug/agent', steps) for _ in range(2)]
     ok = [on(clean, clean+'/agent', steps) for _ in range(2)]
     if all(x[0] == got[0] for x in again) and all(x[0] == 'pass' for x in ok):
-        found = dict(seed=seed, family=FAMILIES[seed % len(FAMILIES)], rule=got[0], index=got[1], detail=got[2][:400], steps=steps[:got[1]+1])
+        found = dict(seed=seed, family=family_of(seed), rule=got[0], index=got[1], detail=got[2][:400], steps=steps[:got[1]+1])
         break
     near.append((seed, got, [x[0] for x in again], [x[0] for x in ok]))
 row = dict(fault=name, tried=tried, found=found, near=near[:6], seconds=round(time.monotonic()-began, 1))

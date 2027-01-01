@@ -193,8 +193,6 @@ class Terminal:
         self.pending=None
         self.gate=''
         self.expect('running')
-        # `running` comes up to one launcher poll before views pass input on. Measured apart.
-        time.sleep(.25)
 
     def verify(self):
         if self.gate or not self.m.owner:

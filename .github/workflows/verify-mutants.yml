@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [j01, kB1, kB2, kA3, j13]
-        freeze: [62a049dd91568340843745de10db0e09a7d98ed9]
+        area: [0, 1, 2, 3, 4, 5]
+        freeze: [ef7f61408b3506c41577b38cc027df584cd1a809]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -31,13 +31,14 @@ jobs:
           alsa: 'true'
           nextest: 'true'
       - run: |
-          export FREEZE=${{ matrix.freeze }}
-          patch=$PWD/verify/exam/${{ matrix.area }}.patch
-          git -C product apply "$patch"
+          sudo apt-get update
+          sudo apt-get install -y sway wtype wl-clipboard mesa-vulkan-drivers libwayland-dev libxkbcommon-dev
+          export FREEZE=${{ matrix.freeze }} WINDOWS=1
           source verify/history/setup.sh
-          bash "$FIXTURE/trial.sh" 1100000 200 1 0
+          source "$FIXTURE/sway.sh"
+          bash "$FIXTURE/trial.sh" 1150000 240 6 "${{ matrix.area }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: teeth-${{ matrix.area }}-${{ matrix.freeze }}
+          name: clean-${{ matrix.area }}-${{ matrix.freeze }}
           path: evidence/

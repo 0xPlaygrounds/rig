@@ -8,8 +8,26 @@ import tempfile
 import time
 import traceback
 
-from model import generate, FAMILIES, Invalid, Violation, shrink
+from random import Random
+
+import model
+import terminal
+import window
+from model import FAMILIES, Invalid, Violation, shrink
 from terminal import Terminal
+
+
+def windowed(seed):
+    """One history in three has the window in it, when the run has a desktop."""
+    return 'WAYLAND_DISPLAY' in os.environ and seed % 3 == 0
+
+
+def generate(seed):
+    return window.generate(Random(seed)) if windowed(seed) else model.generate(seed)
+
+
+def family_of(seed):
+    return 'window' if windowed(seed) else FAMILIES[seed % len(FAMILIES)]
 
 
 def play(steps):
@@ -22,7 +40,10 @@ def play(steps):
                     disk=None
                     if any(step[1:]==['deny','space'] for step in steps):
                         disk=Path(os.environ['DISK'])
-                    labs[home]=Terminal(Path(tmp)/str(home),disk)
+                    if op.startswith('win-'):
+                        labs[home]=window.Window(Path(tmp)/str(home),terminal.RIG.parent)
+                    else:
+                        labs[home]=Terminal(Path(tmp)/str(home),disk)
                 labs[home].advance(op,*args)
                 for lab in labs.values():
                     lab.verify()
@@ -45,7 +66,7 @@ def main(first,count,shards,shard):
             start=time.monotonic()
             steps=generate(seed)
             rule,index,detail=play(steps)
-            family=FAMILIES[seed%len(FAMILIES)]
+            family=family_of(seed)
             record=dict(seed=seed,family=family,steps=steps,index=index,rule=rule,detail=detail)
             signature=(family,rule)
             if steps[index][1]=='part':
