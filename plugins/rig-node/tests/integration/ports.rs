@@ -10,7 +10,7 @@ use rig_harness::rig_core::message::ToolName;
 use rig_harness::rig_core::operation::Completion;
 use rig_harness::rig_core::providers::openai::{OpenAIConfig, wire::DEEPSEEK};
 use rig_harness::rig_core::serve::{ErasedHandler, adapters::ModelAdapter};
-use rig_harness::rig_core::tool::ToolOutput;
+use rig_harness::rig_core::tool::{ToolErrorKind, ToolOutput};
 use rig_harness::rig_core::wasm_compat::WasmCompatSend;
 use rig_harness::rig_ecs::StartupSystems;
 use rig_harness::rig_ecs::effects::Handler;
@@ -70,6 +70,12 @@ impl Writes {
     pub(super) fn wait(&self, agent: &str) -> bool {
         self.of().get(agent).is_some_and(|writes| *writes > 0)
     }
+}
+
+/// What the tool says when its answer was lost.
+fn lost() -> ToolResult {
+    let text = "The result was lost. It may have partly run.";
+    ToolResult::failed(ToolExecutionError::new(ToolErrorKind::Network, text))
 }
 
 /// The write a call started.
@@ -201,7 +207,7 @@ fn a_background_result_says_how_its_call_ended() {
 
 #[test]
 fn an_uncertain_result_is_told_as_uncertain() {
-    let lost = rig_node::lost().output().render();
+    let lost = lost().output().render();
     let cut =
         "Stopped: the session restarted. It may have partly run; check before running it again.";
     assert_eq!(told(&lost), Some(CallStatus::Uncertain));
@@ -351,7 +357,7 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
         let result = match port.node.poll(writing.0) {
             Ok(Written::Pending) => continue,
             Ok(Written::Done { result }) => ToolResult::success(ToolOutput::text(result)),
-            Ok(Written::Lost) | Err(_) => rig_node::lost(),
+            Ok(Written::Lost) | Err(_) => lost(),
         };
         decision.decide(Decider::plugin("nodes"), result);
         if let Some(writes) = port.writes.of().get_mut(&writing.1) {

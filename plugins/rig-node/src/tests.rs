@@ -34,6 +34,14 @@ pub(crate) fn need<T>(value: Option<T>, what: &str) -> T {
     value.unwrap_or_else(|| std::process::abort())
 }
 
+/// What a tool says whose link broke while it was at work.
+fn lost() -> ToolResult {
+    ToolResult::failed(ToolExecutionError::new(
+        ToolErrorKind::Network,
+        "the link broke",
+    ))
+}
+
 /// How often the tool ran, and whether what hangs may end.
 #[derive(Resource, Clone, Default)]
 pub(crate) struct Runs(Arc<AtomicUsize>, Arc<AtomicBool>);

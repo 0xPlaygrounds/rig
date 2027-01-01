@@ -28,7 +28,6 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::{
     Aside, Change, Conversation as Saved, Entry, MessageId, RequestId,
 };
-use rig_harness::rig_core::tool::feedback::not_finished;
 use rig_harness::rig_core::tool::{ToolContext, ToolErrorKind, ToolOutput, content_hash};
 use rig_harness::rig_ecs::fork::AgentForked;
 use rig_harness::rig_ecs::session_log::{SessionLog, SessionStore};
@@ -52,17 +51,6 @@ const TAKEN: &str = "rig.taken";
 const PART: usize = 192 * 1024;
 /// How many changes back a reader can be and still get only those.
 const KEPT_CHANGES: usize = 256;
-
-/// The result of a call whose answer was lost. With [`NodePlugin`], the model
-/// and the person are told that its effect is uncertain.
-///
-/// ```
-/// assert!(rig_node::lost().is_error());
-/// ```
-pub fn lost() -> ToolResult {
-    let text = not_finished("the result was lost", true, &Touches::Independent);
-    ToolResult::failed(ToolExecutionError::new(ToolErrorKind::Network, text))
-}
 
 /// Saves of a call without a result of its own whether it ran, as [`Ended`]. The
 /// result of one that was cut off while it ran, by a stop, a restart, a timeout
