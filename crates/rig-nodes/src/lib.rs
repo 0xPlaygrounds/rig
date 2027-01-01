@@ -129,6 +129,9 @@ pub enum RowKind {
     User,
     /// Words that wait for the agent to take them.
     Waiting,
+    /// Words that no turn took, as after a restart. They go to the agent with
+    /// the next message to it.
+    Kept,
     Agent,
     Tool,
     /// What another agent, or a program, told this one.
@@ -174,6 +177,9 @@ pub struct AgentRow {
     /// What it works on, or its name if nothing says so.
     pub title: String,
     pub state: AgentState,
+    /// Whether a message waits that goes to it only with the next one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kept: bool,
     /// A tool that it runs now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,

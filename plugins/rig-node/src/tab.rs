@@ -43,6 +43,16 @@ const LARGEST: usize = 4 * 1024 * 1024;
 
 type Files = BTreeMap<String, Vec<u8>>;
 
+/// A version of the page.
+struct Version {
+    digest: String,
+    files: Files,
+}
+
+/// The folders of the page that is in use, and of the one before it. Without the
+/// first it is the one that is built in.
+const USED: [&str; 2] = ["page-used", "page-before"];
+
 macro_rules! web {
     ($path:literal) => {
         include_str!(concat!("../web/", $path))
@@ -114,7 +124,8 @@ struct Inner {
     token: Option<String>,
     news: Option<mpsc::UnboundedSender<String>>,
     /// By the host name that each is served under.
-    versions: BTreeMap<String, Arc<Files>>,
+    versions: BTreeMap<String, Arc<Version>>,
+    /// The last one of the person's folder that the tab was told of.
     offered: Option<String>,
     page: Page,
     /// What named an agent that is not in the list yet.
@@ -138,6 +149,8 @@ enum Said {
     Act { id: String, action: Value },
     /// It wants everything, for a page that is new.
     All,
+    /// The person changed to this version, or no later one works.
+    Use(String),
     /// What came of trying a version.
     Tried { digest: String, why: Option<String> },
 }
@@ -195,39 +208,65 @@ impl Inner {
     }
 
     /// Serves `files` under a name that only this tab is told.
-    fn add(&mut self, files: Files) -> std::io::Result<(String, String)> {
-        let mut digest = Sha256::new();
-        for (name, bytes) in &files {
-            digest.update(name.as_bytes());
-            digest.update(Sha256::digest(bytes));
-        }
-        let digest = hex(&digest.finalize());
+    fn add(&mut self, files: Files) -> std::io::Result<Value> {
+        let digest = digest(&files);
         let port = self.kept.port;
         let host = format!("v{}.localhost:{port}", &random()?[..32]);
-        let address = format!("http://{host}/index.html");
-        self.versions.insert(host, Arc::new(files));
-        Ok((digest, address))
+        let src = format!("http://{host}/index.html");
+        let told = json!({"digest": &digest, "src": src});
+        let version = Arc::new(Version { digest, files });
+        self.versions.insert(host, version);
+        Ok(told)
     }
 
-    /// Offers the page that is in the person's own folder, if it is another
-    /// than the last, and with `all` the one that is built in too.
-    fn offer(&mut self, all: bool) -> std::io::Result<()> {
-        if all {
-            self.versions.clear();
-            self.offered = None;
-            let (digest, src) = self.add(shipped())?;
-            self.say(json!({"t": "shipped", "digest": digest, "src": src}).to_string());
+    /// Tells a new tab what it can open, the best first.
+    fn pages(&mut self) -> std::io::Result<()> {
+        self.versions.clear();
+        self.offered = None;
+        let mut list = Vec::new();
+        let used = USED.map(|name| read(&self.home.join(name)));
+        for files in used.into_iter().flatten().chain([shipped()]) {
+            list.push(self.add(files)?);
         }
-        let Some(files) = own(&self.home.join("page")) else {
+        self.say(json!({"t": "pages", "list": list}).to_string());
+        Ok(())
+    }
+
+    /// Tells the tab of the page in the person's own folder when it is another.
+    fn offer(&mut self) -> std::io::Result<()> {
+        let Some(own) = read(&self.home.join("page")) else {
             return Ok(());
         };
-        let (digest, src) = self.add(files)?;
+        let mut files = shipped();
+        files.extend(own);
+        let digest = digest(&files);
         if self.offered.as_ref() != Some(&digest) {
-            self.say(json!({"t": "offer", "digest": digest, "src": src}).to_string());
             self.offered = Some(digest);
-        } else {
-            let host = src.trim_start_matches("http://").split('/').next();
-            self.versions.remove(host.unwrap_or_default());
+            let mut told = self.add(files)?;
+            if let Some(told) = told.as_object_mut() {
+                told.insert("t".to_owned(), "offer".into());
+            }
+            self.say(told.to_string());
+        }
+        Ok(())
+    }
+
+    /// Keeps the version `wanted` for every tab from now on.
+    fn adopt(&self, wanted: &str) -> std::io::Result<()> {
+        let mut versions = self.versions.values();
+        let Some(version) = versions.find(|version| version.digest == wanted) else {
+            return Ok(());
+        };
+        let [used, before] = USED.map(|name| self.home.join(name));
+        let now = read(&used).unwrap_or_else(shipped);
+        if digest(&now) == wanted {
+            return Ok(());
+        }
+        let _ = fs::remove_dir_all(&before);
+        write(&before, &now)?;
+        let _ = fs::remove_dir_all(&used);
+        if wanted != digest(&shipped()) {
+            write(&used, &version.files)?;
         }
         Ok(())
     }
@@ -246,20 +285,37 @@ fn shipped() -> Files {
         .collect()
 }
 
-/// The page in `dir`, if there is one: what is built in, with the files of the
-/// person in their place.
-fn own(dir: &Path) -> Option<Files> {
-    let mut files = shipped();
-    let mut own = false;
+fn digest(files: &Files) -> String {
+    let mut digest = Sha256::new();
+    for (name, bytes) in files {
+        digest.update(Sha256::digest(name.as_bytes()));
+        digest.update(Sha256::digest(bytes));
+    }
+    hex(&digest.finalize())
+}
+
+/// The files in `dir`, if there are any.
+fn read(dir: &Path) -> Option<Files> {
+    let mut files = Files::new();
     for entry in fs::read_dir(dir).ok()?.flatten() {
         let name = entry.file_name().into_string().ok()?;
         let plain = entry.file_type().is_ok_and(|kind| kind.is_file());
         if plain && files.len() < 64 && entry.metadata().is_ok_and(|it| it.len() < 1 << 20) {
             files.insert(name, fs::read(entry.path()).ok()?);
-            own = true;
         }
     }
-    own.then_some(files)
+    (!files.is_empty()).then_some(files)
+}
+
+/// Puts `files` in the folder `dir`, which is there only once it has them all.
+fn write(dir: &Path, files: &Files) -> std::io::Result<()> {
+    let beside = dir.with_extension("new");
+    let _ = fs::remove_dir_all(&beside);
+    fs::DirBuilder::new().mode(0o700).create(&beside)?;
+    for (name, bytes) in files {
+        fs::write(beside.join(name), bytes)?;
+    }
+    fs::rename(beside, dir)
 }
 
 /// Writes a file that only this user can read, whole or not at all.
@@ -441,7 +497,7 @@ impl Tab {
         machines.extend(node.peers());
         inner.page.machines(machines);
         inner.page.round();
-        let _ = inner.offer(false);
+        let _ = inner.offer();
     }
 }
 
@@ -474,7 +530,7 @@ async fn answer(State(tab): State<Tab>, request: Request) -> Response {
         (inner.host.clone(), inner.versions.get(&host).cloned())
     };
     if let Some(version) = version {
-        return frame(&head.method, &own, &host, &path, &version);
+        return frame(&head.method, &own, &host, &path, &version.files);
     }
     // A name that somebody pointed at this machine is not ours.
     if host != own {
@@ -660,9 +716,10 @@ fn news(tab: &Tab) -> Response {
     let (send, lines) = mpsc::unbounded_channel();
     let mut inner = tab.lock();
     inner.news = Some(send);
-    let _ = inner.offer(true);
+    let _ = inner.pages();
     let all = inner.page.all();
     inner.say(prefix("all", &all));
+    let _ = inner.offer();
     drop(inner);
     tab.stirred.notify_one();
     let lines = stream::unfold(lines, |mut lines| async move {
@@ -687,6 +744,9 @@ fn say(tab: &Tab, body: &[u8]) -> Option<Value> {
             Said::All => {
                 let all = inner.page.all();
                 inner.say(prefix("all", &all));
+            }
+            Said::Use(digest) => {
+                let _ = inner.adopt(&digest);
             }
             Said::Tried { digest, why } => {
                 // For the agent that edits the page.

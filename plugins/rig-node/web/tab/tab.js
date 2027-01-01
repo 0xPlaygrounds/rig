@@ -75,12 +75,11 @@ async function greet() {
 const hear = {
   tell({ messages }) { live?.tell(ours(messages)).catch(fails) },
   all({ messages }) {
-    if (next) whole?.(ours(messages))
-    else if (live) live.tell(ours(messages)).catch(fails)
-    else trying = trying.then(first).catch(fails)
+    if (live) live.tell(ours(messages)).catch(fails)
+    else trying = first(ours(messages)).catch(error => note(`No page works: ${error.message}`))
   },
-  shipped(version) { shipped = version },
-  offer(version) { offered = version; if (live) trying = trying.then(() => tries(version)).catch(fails) },
+  pages({ list }) { pages = list },
+  offer(version) { trying = trying.then(() => tries(version)) },
   moved() { moved = true },
 }
 let moved = false
@@ -135,10 +134,10 @@ async function listen() {
 
 // --- versions of the interface. Each has a frame of its own.
 
-/** The one in use, the one that is to follow it, and what gives that one everything. */
-let [live, next, whole] = [null, null, null]
-/** What is built in, and what the person has in their own folder: { src, digest }. */
-let [shipped, offered] = [null, null]
+/** The one in use. A tab never has another over it: in Firefox that lost clicks, also long after. */
+let live = null
+/** What a tab can open, each with { src, digest }: what was in use last, the one before that, and what is built in. */
+let pages = []
 let trying = Promise.resolve()
 
 /** Opens a version in a frame. On trial its keys are made up, and nobody sees it. */
@@ -186,52 +185,67 @@ async function open(src, trial) {
   } catch (error) { await page.close(); throw error }
 }
 
-/** Puts a version in the place of the one in use, once it has everything. */
-async function change({ src, digest }) {
-  const before = live
-  next = await open(src, false)
-  try {
-    const all = new Promise(resolve => { whole = resolve })
-    say('all')
-    await next.tell(await within(ANSWER, all, 'Rig did not answer'))
-    next.fault()
-  } catch (error) { await next.close(); [next, whole] = [null, null]; throw error }
-  ;[live, next, whole] = [next, null, null]
-  live.digest = digest
-  keep('accepted', digest)
-  live.frame.className = 'shown'
-  live.frame.focus()
-  if (before) await before.close()
-  say('all') // the state may have moved while it was told
+/** Opens what was in use last, or the next one that works. */
+async function first(messages) {
+  let problem = new Error('there is none')
+  for (const page of pages) {
+    let opened
+    try {
+      opened = await open(page.src, false)
+      await opened.tell(messages)
+      await opened.settle()
+      opened.fault()
+    } catch (error) { await opened?.close(); problem = error; continue }
+    live = opened
+    live.digest = page.digest
+    live.frame.className = 'shown'
+    live.frame.focus()
+    if (page !== pages[0]) { say({ use: page.digest }); note(`The last page failed: ${problem.message}`) }
+    const cursor = sessionStorage.getItem('cursor')
+    sessionStorage.removeItem('cursor')
+    if (cursor) live.ask('point', JSON.parse(cursor)).catch(() => {})
+    say('all') // the state may have moved while it was told
+    return
+  }
+  throw problem
 }
 
-/** What happens with a version that passed while another is in use. The one place where this is chosen: the person says when. */
-const whenReady = version => note('A new version of this page is ready.', 'Change to it', () => { note(''); change(version).catch(fails) })
-
-const verdict = async ({ src, digest }) => {
-  const { why } = await rehearse(() => open(src, true), null, traces, Math.floor(Math.random() * 1e6))
-  say({ tried: { digest, why } })
-  return why
+/** Loads the tab anew with another version. What was typed, the cursor and the place are there again after it. */
+async function change(version) {
+  if (!token) return // Rig is away, and the button stays
+  const cursor = await live.ask('cursor').catch(() => null) // one that hangs does not say
+  if (cursor) sessionStorage.setItem('cursor', JSON.stringify(cursor))
+  await sleep(300) // the page says where one reads once one rests
+  await say({ use: version.digest })
+  while (sending) await sleep(10)
+  location.reload()
 }
+
+const visible = () => document.visibilityState === 'visible'
 /** The last one that was tried, so that none is tried twice. */
 let tried = null
-async function tries(version) {
-  if (version.digest === live?.digest || version.digest === tried) return
-  tried = version.digest
-  if (await verdict(version).catch(error => error.message) === null) whenReady(version)
-}
-/** The person's own if they changed to it before, else the one that is built in. */
-async function first() {
-  const own = offered
-  if (own && own.digest === kept('accepted', null)) {
-    try { return await change(own) } catch (error) { console.error(error) }
+/** Tries a version out of sight, and offers it if it passes. It is the person who changes to it. */
+async function tries({ src, digest }) {
+  if (digest === live?.digest || digest === tried) return
+  tried = digest
+  for (;;) {
+    // A browser draws nothing in a tab that is not seen.
+    while (!visible()) await new Promise(done => document.addEventListener('visibilitychange', done, { once: true }))
+    let hidden = false
+    const hides = () => { hidden = true }
+    document.addEventListener('visibilitychange', hides)
+    const { why } = await rehearse(() => open(src, true), null, traces, Math.floor(Math.random() * 1e6)).catch(error => ({ why: error.message }))
+    document.removeEventListener('visibilitychange', hides)
+    if (hidden) continue
+    say({ tried: { digest, why } })
+    if (why === null) note('A new version of this page is ready.', 'Change to it', () => change({ digest }))
+    return
   }
-  await change(shipped)
-  if (own) await tries(own)
 }
 function fails(error) {
-  if (!live || live.digest === shipped?.digest) return console.error(error)
-  note(`This page failed: ${error.message}`, 'Use the one that is built in', () => { note(''); change(shipped).catch(console.error) })
+  const before = pages.find(({ digest }) => digest !== live?.digest)
+  console.error(error)
+  if (before) note(`This page failed: ${error.message}`, 'Use the one before', () => change(before))
 }
 
 // --- from the start to the end of the tab

@@ -316,3 +316,31 @@ fn a_tab_in_firefox_speaks_with_the_agents_and_takes_only_good_pages() {
     }
     assert!(status.success());
 }
+
+/// What the person changed to is what every tab opens, whatever is in the
+/// folder by then, and the one before it is kept.
+#[test]
+fn the_page_in_use_is_kept_with_the_one_before() {
+    let seat = seat();
+    let mut inner = seat.tab.lock();
+    let built_in = digest(&shipped());
+    let mut change = |inner: &mut Inner, text: &str| {
+        let mut files = shipped();
+        files.insert("style.css".to_owned(), text.as_bytes().to_vec());
+        let digest = digest(&files);
+        assert!(inner.add(files).is_ok() && inner.adopt(&digest).is_ok());
+        digest
+    };
+    let kept = |inner: &Inner| USED.map(|name| read(&inner.home.join(name)).map(|it| digest(&it)));
+    assert_eq!(kept(&inner), [None, None]);
+    let one = change(&mut inner, "one");
+    assert_eq!(kept(&inner), [Some(one.clone()), Some(built_in.clone())]);
+    let two = change(&mut inner, "two");
+    assert_eq!(kept(&inner), [Some(two.clone()), Some(one.clone())]);
+    // It fails, and the tab goes back.
+    assert!(inner.adopt(&one).is_ok());
+    assert_eq!(kept(&inner), [Some(one.clone()), Some(two)]);
+    assert!(inner.adopt("unknown").is_ok());
+    assert!(inner.add(shipped()).is_ok() && inner.adopt(&built_in).is_ok());
+    assert_eq!(kept(&inner), [None, Some(one)]);
+}

@@ -1,12 +1,12 @@
 //! A conversation as rows, as the terminal at the machine shows it. They are
 //! made from the conversation itself, so there is no second record of it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::pairing::answered_by;
 use rig_harness::rig_core::conversation::{
-    Author, AuthorKind, CallRef, Conversation, Entry, MessageId, ResultFacts, TurnEnd,
+    Author, AuthorKind, CallRef, Conversation, Entry, Halt, MessageId, ResultFacts, TurnEnd,
     attached_file, unattached,
 };
 use rig_harness::rig_core::message::{AssistantContent, Message, ToolResult, UserContent};
@@ -41,6 +41,8 @@ fn fit(text: &str, whole: bool) -> (String, bool) {
 /// What is not in the conversation yet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Live {
+    /// No turn runs.
+    pub(crate) idle: bool,
     /// The calls of the last reply: whether each started, and what came of it
     /// if its results are not in yet.
     pub(crate) calls: Vec<(CallRef, bool, Option<(bool, Option<Ended>, String)>)>,
@@ -83,6 +85,22 @@ pub(crate) fn ends(id: MessageId, reply: &Message, facts: &ResultFacts) -> Vec<O
     facts.map(|facts| facts.and_then(Ended::of)).collect()
 }
 
+/// Where the messages begin in `conversation` that no turn took, as those that a
+/// restart brought back to an agent without a turn.
+pub(crate) fn kept(conversation: &Conversation) -> Option<usize> {
+    let halted = conversation.halted() == Some(Halt::Kept);
+    halted.then(|| conversation.start_of(conversation.turn_start()))
+}
+
+/// Whether someone wrote the message to the agent, and not Rig or a tool.
+pub(crate) fn is_said(message: &Message, author: Option<&Author>) -> bool {
+    let Message::User { content } = message else {
+        return false;
+    };
+    let text = |part: &UserContent| matches!(part, UserContent::Text(_));
+    content.iter().any(text) && author.is_none_or(|author| author.kind != AuthorKind::Rig)
+}
+
 fn status(failed: bool, ended: Option<Ended>) -> CallStatus {
     match (failed, ended) {
         (false, _) => CallStatus::Done,
@@ -100,6 +118,8 @@ fn result_text(result: &ToolResult) -> String {
 struct Rows<'a> {
     rows: Vec<Row>,
     live: &'a Live,
+    /// Whether no turn took the entry that is read now.
+    kept: bool,
     /// The row that is not to be cut.
     whole: Option<&'a str>,
 }
@@ -179,6 +199,10 @@ impl Rows<'_> {
                 }
             },
         };
+        let kind = match kind {
+            RowKind::User | RowKind::Report if self.kept => RowKind::Kept,
+            kind => kind,
+        };
         let header = author.and_then(Author::header).unwrap_or_default();
         for (at, part) in content.iter().enumerate() {
             let id = format!("{name}.{at}");
@@ -254,6 +278,7 @@ pub(crate) fn rows(
     let mut all = Rows {
         rows: Vec::new(),
         live,
+        kept: false,
         whole,
     };
     // A turn that ended without an answer says so below its last entry, which
@@ -271,6 +296,11 @@ pub(crate) fn rows(
         ends.push((below, format!("turn {}", turn.index), text));
     }
     let mut ends = ends.into_iter().peekable();
+    let kept = kept(conversation).filter(|_| live.idle);
+    let kept = kept
+        .into_iter()
+        .flat_map(|from| conversation.entries().skip(from));
+    let kept: BTreeSet<_> = kept.map(|entry| entry.id).collect();
     let entries = ordered_history(conversation, Some(replaced));
     for (at, entry) in entries.iter().enumerate() {
         // A summary is newer than what follows it, so no turn begins there.
@@ -282,6 +312,7 @@ pub(crate) fn rows(
         }
         // The stop's notice says it.
         if entry.first && !entry.stop {
+            all.kept = !entry.archived && entry.id.is_some_and(|id| kept.contains(&id));
             let next = entries.get(at + 1);
             let next = next.map(|next| (&**next.message, next.facts));
             all.entry(entry.id, entry.message, entry.author, next);

@@ -4,7 +4,7 @@ export async function open() {
   let agents = [], nodes = [], target = null, told = [], pending = [], input = '', notices = []
   const said = []
   let first = 0
-  const drawn = ({ text, call, cut }) => `${text} ${call ? `${call.status} ${call.status === 'uncertain' ? 'not known whether this happened' : ''} ${call.tool}` : ''}${cut ? ' Shortened. Show all of it' : ''}`.trim()
+  const drawn = ({ kind, text, call, cut }) => `${kind === 'kept' ? 'goes with your next message: ' : ''}${text} ${call ? `${call.status} ${call.status === 'uncertain' ? 'not known whether this happened' : ''} ${call.tool}` : ''}${cut ? ' Shortened. Show all of it' : ''}`.trim()
   const rows = () => [
     ...agents.map(({ node, name, status }) => `${node} ${name}, ${status}`), ...nodes.map(({ why }) => why ?? ''),
     ...first ? [`${first} older messages`] : [], ...told.map(drawn), ...pending.map(({ text, state, why }) => `${state}${why ? ` (${why})` : ''}: ${text}`), ...notices,

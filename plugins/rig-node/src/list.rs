@@ -4,7 +4,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::conversation::{Conversation, TurnEnd};
 use rig_nodes::{AgentRow, AgentState};
 
-use crate::rows::{Ended, ends};
+use crate::rows::{Ended, ends, is_said, kept};
 
 /// The most of a name that is sent.
 const LONGEST: usize = 256;
@@ -35,6 +35,14 @@ fn ended(conversation: &Conversation) -> AgentState {
     if lost { AgentState::Uncertain } else { state }
 }
 
+/// Whether someone's message is at the end of `conversation` that no turn took.
+fn keeps(conversation: &Conversation) -> bool {
+    kept(conversation).is_some_and(|from| {
+        let mut entries = conversation.entries().skip(from);
+        entries.any(|entry| is_said(entry.message, entry.author))
+    })
+}
+
 /// The row of the agent `id`.
 pub(crate) fn listed(
     id: &AgentId,
@@ -55,6 +63,7 @@ pub(crate) fn listed(
     AgentRow {
         agent: id.0.clone(),
         title: short(title.or(name.map(Name::as_str)).unwrap_or(&id.0)),
+        kept: state != AgentState::Working && keeps(conversation),
         state,
         tool: tool.map(|tool| short(&tool.name)),
     }

@@ -78,8 +78,8 @@ impl Screen {
             self.view.visible.push(row.text.clone());
             self.view.entries.push(Entry {
                 role: match row.kind {
-                    RowKind::Waiting if row.by.is_some() => Role::Report,
-                    RowKind::User | RowKind::Waiting => Role::User,
+                    RowKind::Waiting | RowKind::Kept if row.by.is_some() => Role::Report,
+                    RowKind::User | RowKind::Waiting | RowKind::Kept => Role::User,
                     RowKind::Agent => Role::Assistant,
                     RowKind::Tool => Role::Tool,
                     RowKind::Report => Role::Report,

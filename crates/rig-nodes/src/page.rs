@@ -294,10 +294,13 @@ impl View {
             target: self.key.clone(),
             node: session.map_or_else(String::new, |session| session.name.clone()),
             name: self.name.clone(),
-            status: match old && row.is_some() {
-                true => format!("{status}, not up to date"),
-                false => status,
-            },
+            status: [
+                status.as_str(),
+                row.filter(|row| row.kept)
+                    .map_or("", |_| ", a message goes with your next one"),
+                row.filter(|_| old).map_or("", |_| ", not up to date"),
+            ]
+            .concat(),
             state,
             busy: self.reader.turn().is_some() || state == "Working",
             old,

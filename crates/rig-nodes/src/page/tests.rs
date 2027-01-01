@@ -51,6 +51,7 @@ fn listed(agents: &[&str]) -> Reply {
         agent: (*agent).to_owned(),
         title: format!("title {agent}"),
         state: AgentState::Idle,
+        kept: false,
         tool: None,
     });
     Reply::Agents {

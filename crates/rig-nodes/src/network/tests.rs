@@ -558,6 +558,7 @@ async fn a_list_has_only_the_agents_that_may_be_read() -> Result<()> {
             agent: (*agent).into(),
             title: format!("title of {agent}"),
             state: AgentState::Idle,
+            kept: false,
             tool: None,
         });
         Reply::Agents {

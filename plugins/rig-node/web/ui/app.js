@@ -37,9 +37,9 @@ const draw = {
     return node
   },
 }
-Object.assign(draw, { waiting: draw.user, report: draw.user, summary: draw.notice })
+Object.assign(draw, { waiting: draw.user, kept: draw.user, report: draw.user, summary: draw.notice })
 /** What is said above a row, if anything. */
-const above = ({ kind, by }) => [by, { waiting: 'waiting', summary: 'summary of the above' }[kind]].filter(Boolean).join(', ')
+const above = ({ kind, by }) => [by, { waiting: 'waiting', kept: 'goes with your next message', summary: 'summary of the above' }[kind]].filter(Boolean).join(', ')
 const ENDED = { waiting: 'has not started:', running: 'running:', done: '', failed: 'failed:', refused: 'refused, did not run:', uncertain: 'not known whether this happened:' }
 
 function fresh() {

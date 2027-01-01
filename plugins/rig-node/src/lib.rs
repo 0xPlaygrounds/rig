@@ -346,6 +346,7 @@ impl Agents<'_, '_> {
         let partials = calls.into_iter().flat_map(Calls::iter);
         let partials = partials.filter_map(|call| self.partials.get(call).ok());
         let mut live = Live {
+            idle: active.is_none(),
             partial: partials.map(|partial| partial.text.as_str()).collect(),
             ..Live::default()
         };
