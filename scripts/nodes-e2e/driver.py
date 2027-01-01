@@ -326,6 +326,10 @@ class Driver:
     def start(self, machine):
         screen = machine.start()
         if machine == self.laptop:
+            # Voice adds agent 33. The story's local history is agent 1's,
+            # independent of whom the page picks for spoken words.
+            screen.type('/agent 1')
+            screen.expect('Selected: agent 1 ', 10)
             self.voice = screen
         else:
             screen.detach()
@@ -469,6 +473,8 @@ class Driver:
             views = self.windows()
             if self.next_snapshot and time.monotonic() >= self.next_snapshot:
                 log('still waiting, agents at work:', self.at_work())
+                if self.voice:
+                    log('voice terminal:', self.voice.text().strip()[-2000:])
                 for view in views:
                     log(view['name'], '\n'.join(view['text']).strip()[-2000:])
                 self.next_snapshot = time.monotonic() + 30

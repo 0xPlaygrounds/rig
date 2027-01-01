@@ -4,9 +4,10 @@ import os
 from pathlib import Path
 import shutil
 import subprocess as sp
+import sys
 
 from selenium import webdriver
-from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException
+from selenium.common.exceptions import NoSuchElementException, StaleElementReferenceException, TimeoutException
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.firefox.service import Service
@@ -58,8 +59,26 @@ class Tab:
         def button(_):
             choices = self.frame().find_elements(By.CSS_SELECTOR, '#agents button')
             return next((item for item in choices if item.text.startswith(agent['node'] + ' / ')), None)
-        self.wait.until(button).click()
-        self.wait.until(lambda _: (choice := button(None)) and choice.get_dom_attribute('aria-current') == 'true')
+
+        def selected(_):
+            choice = button(None)
+            return choice and choice.get_dom_attribute('aria-current') == 'true'
+
+        try:
+            self.wait.until(button).click()
+            try:
+                WebDriverWait(self.browser, 4, poll_frequency=.1,
+                              ignored_exceptions=(StaleElementReferenceException,)).until(selected)
+            except TimeoutException:
+                # Opening can replace a frame during a click. Only selection
+                # is idempotent here, never a prompt, stop or recording.
+                print('selection not shown after click:', agent, self.text(), file=sys.stderr)
+                choice = self.wait.until(button)
+                if choice.get_dom_attribute('aria-current') != 'true':
+                    choice.click()
+                self.wait.until(selected)
+        except TimeoutException as error:
+            raise TimeoutError(f'cannot select {agent} on {self.machine.name}: {self.text()}') from error
         self.agent = agent
 
     def banner(self):
