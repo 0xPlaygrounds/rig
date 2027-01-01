@@ -24,8 +24,8 @@ use rig_nodes_conformance::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 #[derive(Deserialize, schemars::JsonSchema)]
 struct WriteArgs {
@@ -36,13 +36,26 @@ struct WriteArgs {
 #[derive(Resource)]
 struct Port {
     node: NodePort,
-    /// The writes that wait for the outside.
-    writes: Arc<AtomicUsize>,
+    writes: Writes,
+}
+
+/// How many writes of each agent wait for the outside.
+#[derive(Clone, Default)]
+pub(super) struct Writes(Arc<Mutex<BTreeMap<String, usize>>>);
+
+impl Writes {
+    fn of(&self) -> MutexGuard<'_, BTreeMap<String, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn wait(&self, agent: &str) -> bool {
+        self.of().get(agent).is_some_and(|writes| *writes > 0)
+    }
 }
 
 /// The write a call started.
 #[derive(Component)]
-struct Writing(Ticket);
+struct Writing(Ticket, String);
 
 /// The provider of `agent`, in place of the network under the real provider
 /// adapter. It answers the bytes of each request from the machine's port.
@@ -164,8 +177,11 @@ fn guard(
 fn write(called: On<ToolCalled<WriteArgs>>, port: Res<Port>, mut commands: Commands) {
     let WriteArgs { op, payload } = &called.args;
     let ticket = port.node.write(&called.agent_id.0, op, payload);
-    commands.entity(called.call).insert(Writing(ticket));
-    port.writes.fetch_add(1, Ordering::SeqCst);
+    commands
+        .entity(called.call)
+        .insert(Writing(ticket, called.agent_id.0.clone()));
+    let mut writes = port.writes.of();
+    *writes.entry(called.agent_id.0.clone()).or_default() += 1;
 }
 
 fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: Res<Port>) {
@@ -179,29 +195,26 @@ fn written(mut calls: Query<(&Writing, &mut Decision), Without<Outcome>>, port: 
             Ok(Written::Lost) | Err(_) => rig_nodes_session::lost(),
         };
         decision.decide(Decider::plugin("nodes"), result);
-        port.writes.fetch_sub(1, Ordering::SeqCst);
+        if let Some(writes) = port.writes.of().get_mut(&writing.1) {
+            *writes -= 1;
+        }
     }
 }
 
-pub(super) fn app(
-    outside: &Outside,
-    node: &str,
-    plugins: &[String],
-    agent: &AgentRef,
-    (unasked, store, writes): (Vec<String>, MemoryStore, Arc<AtomicUsize>),
-) -> anyhow::Result<App> {
-    ensure!(agent.node == node, "agent belongs to another node");
-    let port = outside.node(node);
+/// What an agent is started with: its name, instructions and model.
+pub(super) type Mind = (AgentId, SystemPrompt, Connection);
+
+pub(super) fn mind(outside: &Outside, agent: &AgentRef) -> anyhow::Result<Mind> {
     let provider = Provider {
         agent: agent.name.clone(),
-        port: port.clone(),
+        port: outside.node(&agent.node),
     };
     let spec = Catalog::builtin()
         .resolve("deepseek/deepseek-flash")?
         .shared();
     // The node's secret is its credential. It goes in a header, and the body
     // alone is the request the judge reads.
-    let served = OpenAIConfig::with_key(&DEEPSEEK, outside.secret(node))
+    let served = OpenAIConfig::with_key(&DEEPSEEK, outside.secret(&agent.node))
         .connect(provider)
         .completion("deepseek-flash");
     let handler = ModelAdapter::<Completion>::new(spec.reference(), served);
@@ -209,18 +222,41 @@ pub(super) fn app(
         spec,
         handler: Handler(ErasedHandler::new(handler)),
     };
-    let id = AgentId(agent.name.clone());
     let prompt = SystemPrompt(outside.context(agent));
-    // Spawn after the session log opens, before the kernel supplies a default
-    // agent. A restored agent needs its model again, which is not saved.
+    Ok((AgentId(agent.name.clone()), prompt, connection))
+}
+
+/// Starts an agent, or gives a restored one its model again, which is not
+/// saved.
+pub(super) fn enter(world: &mut World, (id, prompt, connection): Mind) {
+    let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
+    let restored = agents.iter(world).find(|(_, agent)| **agent == id);
+    if let Some((agent, _)) = restored {
+        world.entity_mut(agent).insert(connection);
+    } else {
+        spawn_root(world, (id, prompt, connection));
+    }
+}
+
+pub(super) fn app(
+    outside: &Outside,
+    node: &str,
+    plugins: &[String],
+    agents: &[AgentRef],
+    (unasked, store, writes): (Vec<String>, MemoryStore, Writes),
+) -> anyhow::Result<App> {
+    ensure!(
+        agents.iter().all(|agent| agent.node == node),
+        "an agent belongs to another node"
+    );
+    let port = outside.node(node);
+    let minds = agents.iter().map(|agent| mind(outside, agent));
+    let minds = minds.collect::<anyhow::Result<Vec<_>>>()?;
+    // After the session log opened, before the kernel supplies a default agent.
     let root = move |world: &mut World| {
-        let mut agents = world.query_filtered::<(Entity, &AgentId), With<Agent>>();
-        let restored = agents.iter(world).find(|(_, agent)| **agent == id);
-        if let Some((agent, _)) = restored {
-            world.entity_mut(agent).insert(connection.clone());
-            return;
+        for mind in &minds {
+            enter(world, mind.clone());
         }
-        spawn_root(world, (id.clone(), prompt.clone(), connection.clone()));
     };
     let mut app = App::new();
     app.insert_resource(SessionStore::new(store))

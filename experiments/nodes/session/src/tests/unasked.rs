@@ -5,22 +5,38 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
-struct Args {
+pub(super) struct Args {
     how: String,
 }
 
 /// How often the tool ran.
 #[derive(Resource, Clone, Default)]
-struct Runs(Arc<AtomicUsize>);
+pub(super) struct Runs(Arc<AtomicUsize>);
+
+/// The file a `write` adds to, which outlives the process.
+#[derive(Resource)]
+pub(super) struct Ledger(pub std::path::PathBuf);
 
 impl Runs {
-    fn count(&self) -> usize {
+    pub(super) fn count(&self) -> usize {
         self.0.load(Ordering::SeqCst)
     }
 }
 
-/// Ends as its argument says. `hang` never ends.
-fn ran(call: On<ToolCalled<Args>>, runs: Res<Runs>, mut decisions: Query<&mut Decision>) {
+/// Ends as its argument says. `hang` never ends, nor does `write` once it
+/// wrote.
+fn ran(
+    call: On<ToolCalled<Args>>,
+    runs: Res<Runs>,
+    ledger: Option<Res<Ledger>>,
+    mut decisions: Query<&mut Decision>,
+) {
+    use std::io::Write;
+    if let Some(ledger) = ledger.filter(|_| call.args.how == "write") {
+        let mut file = std::fs::File::options();
+        let file = file.append(true).create(true).open(&ledger.0);
+        assert!(file.is_ok_and(|mut file| file.write_all(b"X").is_ok()));
+    }
     runs.0.fetch_add(1, Ordering::SeqCst);
     let result = match call.args.how.as_str() {
         "work" => ToolResult::success(ToolOutput::text("worked")),
@@ -34,20 +50,30 @@ fn ran(call: On<ToolCalled<Args>>, runs: Res<Runs>, mut decisions: Query<&mut De
     }
 }
 
-type Scripted = Model<MockScript, MockRuntime>;
+pub(super) type Scripted = Model<MockScript, MockRuntime>;
 
-fn calling(how: &str) -> Scripted {
+pub(super) fn calling(how: &str) -> Scripted {
     Model::from_stream_turns([calls("same", "act", json!({"how": how})), reply("finished")])
 }
 
 /// The session of `store` and the journal at `dir`, as a process starts it.
-fn start(
+pub(super) fn start(
     store: &MemoryStore,
     dir: &Path,
     model: &Scripted,
     runs: &Runs,
 ) -> Option<(Session, String)> {
-    let (mut app, _wakes) = app_on(store);
+    let (app, _wakes) = app_on(store);
+    boot(app, dir, model, runs)
+}
+
+/// [`start`] with an app that has its store.
+pub(super) fn boot(
+    mut app: App,
+    dir: &Path,
+    model: &Scripted,
+    runs: &Runs,
+) -> Option<(Session, String)> {
     app.add_plugins((AgentPlugin, SessionLogPlugin, AskPlugin, ApprovalPlugin))
         .insert_resource(runs.clone())
         .add_open_tool("act", "Acts.", ToolOptions::default(), ran);
@@ -74,14 +100,14 @@ fn run_tool(session: &mut Session, runs: &Runs) {
     assert_eq!(runs.count(), 1);
 }
 
-fn statuses(session: &mut Session, id: &str) -> Vec<terminal::Status> {
+pub(super) fn statuses(session: &mut Session, id: &str) -> Vec<terminal::Status> {
     let view = reread(session, id);
     assert!(view.is_some(), "the conversation cannot be read");
     let calls = view.into_iter().flat_map(|view| view.calls);
     calls.map(|call| call.status).collect()
 }
 
-fn told(model: &Scripted) -> String {
+pub(super) fn told(model: &Scripted) -> String {
     serde_json::to_string(&model.requests()).unwrap_or_default()
 }
 

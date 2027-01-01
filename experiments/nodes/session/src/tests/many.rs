@@ -1,0 +1,69 @@
+//! Twenty agents in one session.
+
+use super::unasked::{Runs, calling, start, statuses};
+use super::*;
+
+const AGENTS: usize = 20;
+
+/// Two agents have a tool that never ends. All twenty take their message at
+/// once, and the other eighteen come to their answer.
+#[test]
+fn twenty_agents_work_at_once_and_two_stuck_ones_hold_up_none() {
+    let Ok(dir) = tempfile::tempdir() else {
+        panic!("no directory")
+    };
+    let (store, runs) = (MemoryStore::default(), Runs::default());
+    let stuck = calling("hang");
+    let Some((mut session, first)) = start(&store, dir.path(), &stuck, &runs) else {
+        panic!("no session")
+    };
+    let mut agents = vec![first];
+    for at in 1..AGENTS {
+        let model = calling(if at == 1 { "hang" } else { "work" });
+        let Some(connection) = connect(&model) else {
+            panic!("no model")
+        };
+        let id = format!("agent {at}");
+        spawn_root(session.world_mut(), (AgentId(id.clone()), connection));
+        session.grant("peer".into(), id.clone(), Some(rights()));
+        agents.push(id);
+    }
+    for id in &agents {
+        let taken = ask(&mut session, id, submit("go"));
+        assert_eq!(taken, Reply::Accepted { through: 1 }, "{id}");
+    }
+    let began = Instant::now();
+    let mut frames = 0;
+    let working = loop {
+        assert!(session.tick().is_ok());
+        frames += 1;
+        let working = agents.iter().filter(|id| session.log.active(id).is_some());
+        let working = working.count();
+        if (working == 2 && runs.count() == AGENTS) || began.elapsed() > Duration::from_secs(30) {
+            break working;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    println!("{AGENTS} agents: {frames} frames, {:?}", began.elapsed());
+    assert_eq!((working, runs.count()), (2, AGENTS));
+    for (at, id) in agents.iter().enumerate() {
+        let expected = match at {
+            0 | 1 => terminal::Status::Running,
+            _ => terminal::Status::Done,
+        };
+        assert_eq!(statuses(&mut session, id), [expected], "{id}");
+    }
+    // A stuck agent is stopped by itself, and another is asked again.
+    let stop = Op::Cancel {
+        id: "stop".into(),
+        turn: "1".into(),
+    };
+    let stuck = agents.first().cloned().unwrap_or_default();
+    assert!(matches!(
+        ask(&mut session, &stuck, stop),
+        Reply::Accepted { .. }
+    ));
+    assert!(until(&mut session, &stuck, "cancelled").is_some());
+    let working = agents.iter().filter(|id| session.log.active(id).is_some());
+    assert_eq!(working.count(), 1);
+}

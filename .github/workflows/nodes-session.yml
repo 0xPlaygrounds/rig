@@ -25,6 +25,12 @@ jobs:
           path: projected
           ref: 5a3274ce363750f7801534712b297e9864a07523
           sparse-checkout: experiments/nodes/session/src
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - name: The editable page, in the Chrome of the runner
+        working-directory: experiments/nodes/web
+        run: npm install --no-package-lock
       - name: Public suite on matched owners
         working-directory: experiments/nodes/session
         shell: bash

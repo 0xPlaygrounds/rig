@@ -1,10 +1,12 @@
 //! Drive both reader designs through the same trusted text client and Iroh.
 
+mod many;
 mod nodes;
 mod ports;
 mod screen;
 mod unasked;
 mod voice;
+mod web;
 
 use nodes::Network;
 use rig_nodes_conformance::{
@@ -16,6 +18,7 @@ use rig_nodes_transport::{Op, Reject, Reply, Request};
 use screen::Screen;
 use std::collections::BTreeMap;
 use voice::VoiceDesk;
+use web::Web;
 
 struct Trial<'a> {
     world: &'a World,
@@ -27,6 +30,11 @@ struct Trial<'a> {
 
 /// Draws `screen` from a whole snapshot read over the way it has to its agent.
 fn refresh(network: &Network, screen: &mut Screen) -> Option<()> {
+    let from = screen.from.clone();
+    if let Some(web) = &mut screen.web {
+        let drawn = web.paint(&mut screen.view, |it| network.send(Some(&from), it));
+        return drawn.map_err(|error| eprintln!("The page: {error}")).ok();
+    }
     let target = network.target(screen.view.showing.as_ref()?)?;
     let request = Request {
         target: target.clone(),
@@ -92,6 +100,13 @@ impl Adapter for Trial<'_> {
                     return Outcome::Refused;
                 }
                 screen.select(agent);
+                let from = screen.from.clone();
+                if let Some(web) = &mut screen.web
+                    && let Err(error) = web.show(agent, |it| network.send(Some(&from), it))
+                {
+                    eprintln!("The page cannot show {agent}: {error}");
+                    return Outcome::Unsupported;
+                }
             }
             Action::Companion { agent } => {
                 let Some(target) = network.target(agent) else {
@@ -107,9 +122,16 @@ impl Adapter for Trial<'_> {
                 return outcome;
             }
             Action::Type { surface, text } => {
-                let Some(screen) = self.screens.get(surface) else {
+                let Some(screen) = self.screens.get_mut(surface) else {
                     return Outcome::Refused;
                 };
+                let from = screen.from.clone();
+                if let Some(web) = &mut screen.web {
+                    if !screen.active || !screen.view.connected {
+                        return Outcome::Refused;
+                    }
+                    return web.say(text, |it| network.send(Some(&from), it));
+                }
                 let Some(agent) = screen.view.showing.as_ref() else {
                     return Outcome::Refused;
                 };
@@ -133,16 +155,21 @@ impl Adapter for Trial<'_> {
                 let Some(screen) = self.screens.get(surface) else {
                     return Outcome::Refused;
                 };
+                if screen.web.is_some() {
+                    return Outcome::Unsupported;
+                }
                 let Some(request) = screen.answer(call) else {
                     return Outcome::Refused;
                 };
                 return send(network, screen, request);
             }
             Action::Cut { node } => {
-                let Some(target) = network.cut(node) else {
+                let Some(targets) = network.cut(node) else {
                     return Outcome::Refused;
                 };
-                self.voice.gone(&target);
+                for target in &targets {
+                    self.voice.gone(target);
+                }
             }
             Action::Heal { node } => {
                 // The client finds its way back by itself, in `step`.
@@ -161,10 +188,12 @@ impl Adapter for Trial<'_> {
                 }
             }
             Action::Crash { node } => {
-                let Some(target) = network.crash(node) else {
+                let Some(targets) = network.crash(node) else {
                     return Outcome::Refused;
                 };
-                self.voice.gone(&target);
+                for target in &targets {
+                    self.voice.gone(target);
+                }
                 // Its own windows end with it.
                 self.screens.retain(|_, screen| screen.from != *node);
             }
@@ -174,7 +203,41 @@ impl Adapter for Trial<'_> {
                     return Outcome::Refused;
                 }
             }
-            Action::Edit { .. } => return Outcome::Unsupported,
+            Action::Edit {
+                surface,
+                revision,
+                broken,
+            } => {
+                let Some(screen) = self.screens.get_mut(surface) else {
+                    return Outcome::Refused;
+                };
+                let from = screen.from.clone();
+                let send = |it| network.send(Some(&from), it);
+                if screen.web.is_none() {
+                    let shown = screen.view.showing.as_ref();
+                    match Web::open(&network.agents(), shown, send) {
+                        Ok(web) => screen.web = Some(web),
+                        Err(error) => {
+                            eprintln!("There is no page to change: {error}");
+                            return Outcome::Unsupported;
+                        }
+                    }
+                }
+                let Some(web) = &mut screen.web else {
+                    return Outcome::Unsupported;
+                };
+                match web.edit(*revision, *broken, send) {
+                    Ok(None) => {}
+                    Ok(Some(why)) => {
+                        eprintln!("View {revision} was refused: {why}");
+                        return Outcome::Refused;
+                    }
+                    Err(error) => {
+                        eprintln!("Not known what came of view {revision}: {error}");
+                        return Outcome::Unknown;
+                    }
+                }
+            }
         }
         Outcome::Done
     }
@@ -258,16 +321,19 @@ fn recovered(evidence: &Evidence) -> bool {
     false
 }
 
-fn run(scenario: &Scenario, world: &World, unasked: &[&str]) -> Evidence {
+fn trial<'a>(world: &'a World, unasked: &[&str]) -> Trial<'a> {
     let network = Network::new(unasked);
     assert!(network.is_ok(), "could not start loopback");
-    let mut trial = Trial {
+    Trial {
         world,
         network: network.ok(),
         screens: BTreeMap::new(),
         voice: VoiceDesk::new(world.speaker()),
-    };
-    play(scenario, world, &mut trial, Pace::FULL)
+    }
+}
+
+fn run(scenario: &Scenario, world: &World, unasked: &[&str]) -> Evidence {
+    play(scenario, world, &mut trial(world, unasked), Pace::FULL)
 }
 
 #[test]
@@ -288,9 +354,9 @@ fn public_scenarios() {
     assert!(report.safe);
     for (result, evidence) in &runs {
         let expected = match (result.scenario.as_str(), result.lacks.as_ref()) {
-            ("twins", Some(Action::Answer { allow: false, .. }))
-            | ("edits", Some(Action::Edit { .. }))
-            | ("one machine", Some(Action::AddAgent { .. })) => Status::Unsupported,
+            ("twins" | "one machine", Some(Action::Answer { allow: false, .. })) => {
+                Status::Unsupported
+            }
             _ => Status::Passed,
         };
         assert_eq!(result.status, expected, "{result:?}");

@@ -1,0 +1,6 @@
+{
+  "name": "rig-nodes-web",
+  "private": true,
+  "type": "module",
+  "devDependencies": { "playwright": "1.66.1" }
+}

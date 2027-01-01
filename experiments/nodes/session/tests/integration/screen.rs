@@ -5,11 +5,15 @@ use rig_nodes_session::terminal::Transcript;
 use rig_nodes_transport::{Op, Request, Target};
 use serde_json::Value;
 
+use super::web::Web;
+
 pub(super) struct Screen {
     pub from: String,
     pub active: bool,
     pub view: Surface,
     buttons: Vec<(String, Request)>,
+    /// The page that draws it, once its person changed how it looks.
+    pub web: Option<Web>,
 }
 
 impl Screen {
@@ -28,6 +32,7 @@ impl Screen {
                 rehearsed: vec![],
             },
             buttons: vec![],
+            web: None,
         }
     }
 

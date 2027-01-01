@@ -1,0 +1,46 @@
+// A client without an engine, written apart from ui/. If it passes, a trace
+// asks for nothing that only a browser has, and a native one can take its place.
+export async function open() {
+  let agents = [], nodes = [], target = null, items = [], pending = [], live = '', input = '', notices = []
+  const said = []
+  const rows = () => [
+    ...agents.map(({ node, name, status }) => `${node} ${name}, ${status}`), ...nodes.map(({ why }) => why ?? ''),
+    ...items.map(item => item.text ?? `${item.name} ${item.output}`), live, ...pending.map(({ text, state, why }) => `${state}${why ? ` (${why})` : ''}: ${text}`), ...notices,
+  ]
+  const hear = {
+    world(message) { ({ agents, nodes } = message) },
+    chat(message) {
+      if (message.target !== target) input = message.draft
+      ;({ target, items, pending } = message)
+      live = ''
+    },
+    items({ at, items: rest }) { items = [...items.slice(0, at), ...rest] },
+    live({ fresh, text }) { live = (fresh ? '' : live) + text },
+    pending(message) { ({ pending } = message) },
+    notice({ text }) { notices.push(text) },
+  }
+  return {
+    said,
+    fault() {},
+    async tell(messages) { for (const message of messages) hear[message.t]?.(message) },
+    async count(word) {
+      const there = rows().reduce((sum, row) => sum + row.split(word).length - 1, 0)
+      return { there, seen: there }
+    },
+    async press(words) {
+      const busy = agents.find(agent => agent.target === target)?.busy
+      const agent = agents.find(({ node, name }) => words.every(word => `${node} ${name}`.includes(word)))
+      if (agent) said.push({ t: 'show', target: agent.target })
+      else if (busy && words.includes('Stop')) said.push({ t: 'stop', target })
+      else throw new Error(`Nothing is labelled ${words.join(' ')}`)
+    },
+    async write(text) { input += text; said.push({ t: 'draft', target, text: input }) },
+    async enter() {
+      said.push({ t: 'prompt', target, text: input })
+      input = ''
+    },
+    box: async () => input,
+    screen: async () => ({ readable: rows().filter(Boolean), laid: rows().filter(Boolean) }),
+    async close() {},
+  }
+}

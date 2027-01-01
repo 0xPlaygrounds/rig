@@ -1,0 +1,14 @@
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { display: flex; flex-direction: column; background: #16181d; color: #dfe2ea; font: 15px/1.5 system-ui, "DejaVu Sans", sans-serif; }
+button, textarea { font: inherit; color: inherit; background: #1f222a; border: 1px solid #2d313c; border-radius: 6px; }
+#agents { display: flex; gap: 4px; padding: 6px 12px; }
+#agents [aria-current=true] { border-color: #7aa2ff; }
+#log { flex: 1; min-height: 0; overflow-y: auto; padding: 12px; }
+#log > * { margin: 0 0 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.user { padding: 8px 12px; border-radius: 8px; background: #1f222a; }
+.thought, .tool, #nodes, #pending, #notices { color: #8f96a8; }
+#nodes, #pending, #notices { padding: 0 12px; }
+#pending { max-height: 30%; overflow-y: auto; overflow-wrap: anywhere; }
+#composer { display: flex; gap: 8px; padding: 8px 12px 12px; }
+#input { flex: 1; resize: none; }

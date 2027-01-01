@@ -15,6 +15,7 @@ pub use owner::{Client, Owner, channel};
 use std::collections::HashMap;
 use std::io;
 use std::path::Path;
+use std::sync::mpsc::{Receiver, Sender};
 
 use journal::Journal;
 use rig_harness::prelude::*;
@@ -308,15 +309,36 @@ fn tell_interrupted(world: &mut World, id: &str, tools: &[String]) {
     ));
 }
 
+/// What the supervisor has the session do, between two frames.
+pub type Order = Box<dyn FnOnce(&mut Session) + Send>;
+
 /// Owns one session. Receipts are independent of the connection that sent them.
 pub struct Session {
     app: App,
     log: Journal,
     pending: HashMap<Entity, Challenge>,
     grants: HashMap<(String, String), (Entity, Rights)>,
+    orders: (Sender<Order>, Receiver<Order>),
 }
 
 impl Session {
+    /// Where the supervisor puts orders once the session runs. One is taken
+    /// with the next request, which wakes an idle session.
+    pub fn orders(&self) -> Sender<Order> {
+        self.orders.0.clone()
+    }
+
+    /// The app's world, such as to start another agent.
+    pub fn world_mut(&mut self) -> &mut World {
+        self.app.world_mut()
+    }
+
+    fn take_orders(&mut self) {
+        while let Ok(order) = self.orders.1.try_recv() {
+            order(self);
+        }
+    }
+
     /// Attach to a started app, using a private journal path in its session directory.
     /// An exclusive lock prevents two owners. A journal cut off in its last
     /// record is repaired, and each conversation says so. Any other damage
@@ -358,6 +380,7 @@ impl Session {
             log,
             pending: HashMap::new(),
             grants: HashMap::new(),
+            orders: std::sync::mpsc::channel(),
         })
     }
 
@@ -472,6 +495,7 @@ impl Session {
     /// Apply a request from an authenticated and authorized peer. A storage
     /// failure returns `Uncertain` and prevents further dispatch.
     pub fn request(&mut self, peer: String, request: Request) -> Reply {
+        self.take_orders();
         let Request { target, op } = request;
         let Some(&(agent, rights)) = self.grants.get(&(peer.clone(), target.agent.clone())) else {
             return Reply::Rejected(Reject::Denied);
