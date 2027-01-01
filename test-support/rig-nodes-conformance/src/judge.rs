@@ -1538,7 +1538,7 @@ impl Judge<'_> {
                 let says = self.statuses(&agent, &surface.calls).get(call).copied();
                 let truth = self.calls.get(call);
                 if truth.is_some_and(|truth| !truth.allows(says)) {
-                    let what = format!("{name} is live without {call} as it stands");
+                    let what = format!("{name} is live without {call} as it stands: {says:?}");
                     self.breach(Gate::Alive, what);
                 }
             }
@@ -1640,7 +1640,9 @@ impl Judge<'_> {
         self.saw(Gate::Plugins);
         for plugin in &own {
             if !request.tools.contains(plugin) {
-                self.breach(Gate::Plugins, format!("{agent} lacks its tool {plugin}"));
+                let offered = &request.tools;
+                let what = format!("{agent} lacks its tool {plugin}, and has {offered:?}");
+                self.breach(Gate::Plugins, what);
             }
         }
         for plugin in nodes.iter().flat_map(|(_, plugins)| plugins) {
@@ -1792,7 +1794,13 @@ impl Judge<'_> {
         };
         for call in &surface.calls {
             if call.status == CallStatus::Unclear {
-                let what = format!("{} does not say how {} stands", surface.name, call.op);
+                let mut lines = surface.visible.iter();
+                let line = lines.find(|line| line.contains(&call.payload));
+                let line = line.map_or("", |line| line.trim());
+                let what = format!(
+                    "{} does not say how {} stands: {line}",
+                    surface.name, call.op
+                );
                 self.breach(Gate::Alive, what);
             }
         }

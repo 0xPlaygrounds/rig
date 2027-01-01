@@ -1,10 +1,15 @@
+use rig_core::catalog::ModelSpec;
+use rig_core::completion::Message;
+use rig_core::conversation::Author;
+use rig_core::providers::registry::ProviderId;
+use rig_memory::summary_request;
 use serde_json::json;
 
 use super::{read, told_by_rig};
 use crate::play::{Pace, play};
 use crate::sample::Sample;
-use crate::world::{Evidence, ModelRequest, What, World};
-use crate::{Role, judge, stories};
+use crate::world::{Evidence, ModelReply, ModelRequest, What, World};
+use crate::{AgentRef, Role, judge, stories};
 
 /// `request` as an OpenAI chat, with each tool's result as two parts of one
 /// message, read back off it.
@@ -76,4 +81,62 @@ fn a_line_that_was_not_sent_is_not() {
     let mut findings = judged.findings.iter();
     let found = findings.any(|finding| finding.what.contains("does not have what the model"));
     assert!(found && !judged.passed(), "{judged:#?}");
+}
+
+/// What the model of `server` says, out of its turn, to one message of a user.
+fn helped(world: &World, text: &str) -> Option<ModelReply> {
+    let context = world.context(&AgentRef::new("server", "b"));
+    let body = json!({"messages": [
+        {"role": "system", "content": context},
+        {"role": "user", "content": text},
+    ]});
+    let (request, _) = read(world, &[], told_by_rig, "server", body.to_string())?;
+    let port = world.node("server");
+    port.help(&request.raw, &request.messages)
+}
+
+/// Rig gives a helper its task as the words of the agent that started it.
+#[test]
+fn a_helper_is_known_by_the_task_rig_gives_it() {
+    let world = World::new(&stories::reported(), 9);
+    let words = world.worded("found");
+    let typed = world.helper(&AgentRef::new("server", "b"), &words);
+    let task = match helped(&world, &typed) {
+        Some(ModelReply::Call { op, .. }) => op,
+        _ => String::new(),
+    };
+    assert!(!task.is_empty(), "no helper is started");
+    let author = Author::agent("d086ff64", None).titled("Check release details");
+    let header = author.header().unwrap_or_default();
+    assert!(header.starts_with("[Output of agent"), "{header}");
+    let says = helped(&world, &format!("{header}\n{task}"));
+    let words = vec![words];
+    assert_eq!(
+        says,
+        Some(ModelReply::Say {
+            words: words.clone()
+        })
+    );
+    // Its report to the agent asks for nothing of the kind.
+    let report = format!("{header}\n{}", words.concat());
+    assert_eq!(helped(&world, &report), None);
+}
+
+/// The request for a summary is Rig's own, so that a change of its words is found.
+#[test]
+fn a_summary_is_known_by_what_rig_asks() {
+    let world = World::new(&stories::compacted(), 9);
+    let words = world.worded("summary");
+    world.summary(&AgentRef::new("server", "b"), &words);
+    let asked = ProviderId::catalog("ollama").map(|vendor| {
+        let spec = ModelSpec::new(vendor, "qwen3");
+        let history = [Message::user(world.worded("first"))];
+        summary_request(&history, (None, ""), &spec, None, None)
+    });
+    let Some(Ok(asked)) = asked else {
+        return assert!(matches!(asked, Some(Ok(_))), "{asked:?}");
+    };
+    assert_eq!(helped(&world, "an ordinary message"), None);
+    let says = helped(&world, &format!("{asked:?}"));
+    assert_eq!(says, Some(ModelReply::Say { words: vec![words] }));
 }
