@@ -7,17 +7,29 @@ import subprocess as sp
 import tempfile
 import time
 
-root = Path(tempfile.mkdtemp())
+root = Path(tempfile.mkdtemp(dir='/tmp'))
 home = root/'home'
-(home/'bin').mkdir(parents=True)
-rig = root/'rig'
+(root/'bin').mkdir()
+rig = root/'bin/rig'
 source = Path('target/debug/rig').resolve()
 shutil.copy(source, rig)
-shutil.copy('target/debug/examples/life', home/'bin/good')
-# Exercise the launcher's previous-build path without a second Cargo build.
-(root/'cargo').write_text('#!/bin/sh\nexit 1\n')
+# Supply CI's two binaries at the Cargo boundary, not inside the launcher.
+artifact = home/'target/debug/rig-harness-agent'
+artifact.parent.mkdir(parents=True)
+shutil.copy('target/debug/examples/life', artifact)
+(root/'cargo').write_text("""#!/bin/sh
+set -eu
+case "$1" in
+  tree) exit 0 ;;
+  build) test -x "$RIG_LIFE/home/target/debug/rig-harness-agent" ;;
+  install)
+    cp "$RIG_LIFE/bin/rig" "$RIG_LIFE/bin/update"
+    mv "$RIG_LIFE/bin/update" "$RIG_LIFE/bin/rig" ;;
+  *) echo "unexpected cargo $*" >&2; exit 1 ;;
+esac
+""")
 (root/'cargo').chmod(0o755)
-os.environ.update(RIG_HOME=str(home), RIG_LIFE=str(root), HOME=str(root),
+os.environ.update(RIG_SOURCE=str(Path.cwd()), RIG_HOME=str(home), RIG_LIFE=str(root), HOME=str(root),
                   PATH=str(root)+':'+os.environ['PATH'])
 os.chdir(root)
 
@@ -27,6 +39,13 @@ def run(*args, ok=True):
     print(args, p.returncode, p.stdout.strip(), p.stderr[-400:])
     assert (p.returncode == 0) == ok
     return p.stdout.strip()
+
+
+def ready(_):
+    # The example reports in Update. The harness marks ready later, in Last.
+    status = run(*node, 'status')
+    assert status in ('starting', 'running'), status
+    return status == 'running'
 
 
 def send(action):
@@ -67,13 +86,15 @@ try:
     pid = first['pid']
     for update in (False, True):
         if update:
-            shutil.copy(source, root/'new')
-            (root/'new').replace(rig)
-        send('reload')
+            old = rig.stat().st_ino
+            run('update')
+            assert rig.stat().st_ino != old
+            assert run(*node, 'status') == 'running'
+        send('/reload')
         state = until('new agent', lambda s: s['pid'] != pid)
         assert not state['primary'] and state['session'] == first['session']
         assert 'answer01' in state['answers']
-        assert run(*node, 'status') == 'running'
+        until('ready after reload', ready)
         pid = state['pid']
     run('--window')
     until('show', lambda s: s['pid'] == pid and s['primary'])
@@ -95,10 +116,15 @@ try:
     send('cancel')
     until('no answer quits', lambda s: not list((home/'held').glob('window-*.ctl')))
     run('--window')
+    send('/window keep')
+    until('keep again', lambda s: (home/'window-close').read_text() == 'keep')
+    send('/quit')
+    until('explicit quit', lambda s: not list((home/'held').glob('window-*.ctl')))
+    run('--window')
     run(*node, 'stop', '--yes')
     assert run(*node, 'status') == 'none'
 finally:
-    for log in home.glob('sessions/*/agent.log'):
+    for log in [*home.glob('sessions/*/agent.log'), *home.glob('build.log')]:
         print(log, log.read_text(errors='replace')[-1300:])
     if list((home/'held').glob('window-*.ctl')):
         run(*node, 'stop', '--yes')

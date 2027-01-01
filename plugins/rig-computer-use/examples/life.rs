@@ -42,7 +42,11 @@ fn main() -> AppExit {
     if std::env::var_os("FOX").is_some() {
         app.add_plugins(FoxPlugin);
     }
-    app.add_plugins(Counts);
+    app.add_plugins((
+        Counts,
+        rig_basics::BasicCommandsPlugin,
+        rig_basics::reload::ReloadPlugin,
+    ));
     let stock = std::env::var_os("STOCK").is_some();
     let mut frames = 0u64;
     let root = PathBuf::from(std::env::var_os("RIG_LIFE").unwrap_or_default());
@@ -154,7 +158,6 @@ fn main() -> AppExit {
                     world.trigger(Pick::person(entity,choice));
                 }
             }
-            "reload" => world.trigger(Exit(ExitReason::Reload)),
             "exit" => {
                 world.write_message(AppExit::Success);
             }
