@@ -59,5 +59,8 @@ jobs:
           cargo test --locked --no-fail-fast -p rig-node -- --nocapture --test-threads=1 || result=1
           sudo apt-get install -y --no-install-recommends strace xvfb xauth python3-xlib || result=1
           (cd plugins/rig-node/web && node run.js) || result=1
-          xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked --no-fail-fast -p rig-node -- --ignored --nocapture --test-threads=1 || result=1
+          xvfb-run -a -s '-screen 0 1100x900x24' cargo test --locked --no-fail-fast -p rig-node -- --ignored --skip hidden --nocapture --test-threads=1 || result=1
+          # The runner of stories from a file, on two public ones: the first has the companion.
+          cargo run --locked -q -p rig-nodes-conformance --bin story -- public "$RUNNER_TEMP/stories.json" || result=1
+          NODES_STORIES="$RUNNER_TEMP/stories.json" NODES_ONLY=0,1 cargo test --locked -p rig-node --test integration -- --ignored --exact hidden --nocapture || result=1
           exit "$result"

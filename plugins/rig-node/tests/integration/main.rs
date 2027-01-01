@@ -7,6 +7,7 @@ mod many;
 mod nodes;
 mod ports;
 mod screen;
+mod voice;
 mod web;
 
 use nodes::Network;
@@ -14,13 +15,14 @@ use rig_harness::prelude::{App, Author, Deliver, DeliveryMode, With};
 use rig_harness::rig_core::conversation::{StopCause, TurnEnd};
 use rig_harness::rig_ecs::prelude::{Agent, AgentId, Conversation, Entity};
 use rig_memory::apply_summary;
-use rig_nodes::{Op, Origin, Reader, Reject, Reply, Request, Row};
+use rig_nodes::{Op, Origin, Reader, Reject, Reply, Request, Row, Target};
 use rig_nodes_conformance::{
-    Action, Adapter, AgentRef, Evidence, Outcome, Pace, Scenario, Status, Step, Surface, World,
-    judge, play, score, stories,
+    Action, Adapter, AgentRef, Evidence, MICROPHONE, Outcome, Pace, Scenario, Status, Step,
+    Surface, World, files, judge, play, score, stories,
 };
 use screen::Screen;
 use std::collections::BTreeMap;
+use voice::Voice;
 
 struct Trial<'a> {
     world: &'a World,
@@ -29,6 +31,11 @@ struct Trial<'a> {
     screens: BTreeMap<String, Screen>,
     /// The request of each message by the window and its text, to send it again.
     sent: BTreeMap<(String, String), Request>,
+    /// The machine the person sits at: the first that has a screen.
+    person: Option<String>,
+    voice: Option<Voice>,
+    /// The person took the microphone away.
+    mute: bool,
 }
 
 /// Reads on in the agent of `screen`, over the way it has to it. With `all`,
@@ -86,6 +93,12 @@ fn command(network: &Network, from: &str, request: &Request) -> Outcome {
     }
 }
 
+/// Whether the machine `from` can read the agent now.
+fn reaches(network: &Network, from: &str, target: &Target) -> bool {
+    let asked = Reader::new(target.clone()).next();
+    matches!(network.send(from, asked), Some(Reply::Snapshot { .. }))
+}
+
 /// The entity of the agent `id`.
 fn entity(app: &mut App, id: &str) -> Option<Entity> {
     let world = app.world_mut();
@@ -110,7 +123,16 @@ impl Adapter for Trial<'_> {
             return Outcome::Refused;
         };
         match action {
-            Action::StartNode { node, plugins, .. } => done(network.start(node, plugins)),
+            Action::StartNode {
+                node,
+                plugins,
+                headless,
+            } => {
+                if !headless {
+                    self.person.get_or_insert_with(|| node.clone());
+                }
+                done(network.start(node, plugins))
+            }
             Action::AddAgent { agent } => done(network.add(self.world, agent)),
             Action::OpenSurface { surface, node } => {
                 let screen = Screen::new(surface, node);
@@ -207,6 +229,12 @@ impl Adapter for Trial<'_> {
             // The client finds its way back by itself, in `step`.
             Action::Heal { node } => done(network.heal(node).then_some(()).ok_or(missing())),
             Action::Pair { node } => done(network.pair(node).then_some(()).ok_or(missing())),
+            Action::RevokeInput { surface } | Action::GrantInput { surface }
+                if surface == MICROPHONE =>
+            {
+                self.mute = matches!(action, Action::RevokeInput { .. });
+                Outcome::Done
+            }
             Action::RevokeInput { surface } | Action::GrantInput { surface } => {
                 let Some(screen) = self.screens.get_mut(surface) else {
                     return Outcome::Unsupported;
@@ -217,13 +245,47 @@ impl Adapter for Trial<'_> {
             Action::Crash { node } | Action::PowerCut { node } => {
                 // Its own windows end with it.
                 self.screens.retain(|_, screen| screen.from != *node);
+                self.voice = self
+                    .voice
+                    .take()
+                    .filter(|_| self.person.as_ref() != Some(node));
                 done(network.crash(node, matches!(action, Action::PowerCut { .. })))
             }
             Action::Restart { node } => done(network.boot(self.world, node)),
-            Action::Companion { .. }
-            | Action::Say { .. }
-            | Action::Answer { .. }
-            | Action::Edit { .. } => Outcome::Unsupported,
+            Action::Companion { agent } => {
+                let (Some(from), Some(target)) = (&self.person, network.target(agent)) else {
+                    return Outcome::Refused;
+                };
+                if !reaches(network, from, &target) {
+                    return Outcome::Refused;
+                }
+                self.voice = Some(Voice::with(target));
+                Outcome::Done
+            }
+            Action::Say { text } => {
+                let (Some(from), Some(voice)) = (&self.person, &mut self.voice) else {
+                    return Outcome::Refused;
+                };
+                if self.mute || !reaches(network, from, voice.target()) {
+                    return Outcome::Refused;
+                }
+                let id = uuid::Uuid::new_v4().to_string();
+                let request = Request {
+                    target: voice.target().clone(),
+                    op: Op::Submit {
+                        id: id.clone(),
+                        text: text.clone(),
+                        from: Origin::Person,
+                        queue: false,
+                    },
+                };
+                let outcome = command(network, from, &request);
+                if outcome != Outcome::Refused {
+                    voice.said(id);
+                }
+                outcome
+            }
+            Action::Answer { .. } | Action::Edit { .. } => Outcome::Unsupported,
         }
     }
 
@@ -233,7 +295,12 @@ impl Adapter for Trial<'_> {
         };
         network.reconnect();
         std::thread::sleep(std::time::Duration::from_millis(1));
-        network.working()
+        let speaker = self.world.speaker();
+        let speaks = match (&mut self.voice, &self.person) {
+            (Some(voice), Some(from)) => voice.follow(network, from, &speaker),
+            _ => false,
+        };
+        network.working() || speaks
     }
 
     fn screens(&mut self) -> Vec<Surface> {
@@ -279,6 +346,7 @@ impl Adapter for Trial<'_> {
     /// Closes every link and joins every session, with its app.
     fn stop(&mut self) {
         self.network = None;
+        self.voice = None;
         self.screens.clear();
     }
 }
@@ -295,23 +363,14 @@ fn trial(world: &World) -> Trial<'_> {
         network: network.ok(),
         screens: BTreeMap::new(),
         sent: BTreeMap::new(),
+        person: None,
+        voice: None,
+        mute: false,
     }
 }
 
 fn run(scenario: &Scenario, world: &World) -> Evidence {
     play(scenario, world, &mut trial(world), Pace::FULL)
-}
-
-/// Whether the story is of the voice companion or of an editable page, which
-/// are not joined to the plugin yet.
-fn comes_later(story: &Scenario) -> bool {
-    story.steps.iter().any(|step| {
-        let Step::Do(action) = step else { return false };
-        matches!(
-            action,
-            Action::Companion { .. } | Action::Say { .. } | Action::Edit { .. }
-        )
-    })
 }
 
 #[test]
@@ -322,12 +381,14 @@ fn public_scenarios() {
         .chain([
             stories::one_machine_unasked(),
             stories::one_machine_joined(),
+            stories::old_voice(),
         ]);
     let (mut runs, mut wrong) = (Vec::new(), Vec::new());
     for story in all {
-        // Nobody can answer a question from another machine.
-        let asks = |step: &Step| matches!(step, Step::Do(Action::Answer { .. }));
-        if comes_later(&story) || story.steps.iter().any(asks) {
+        // Nobody can answer a question from another machine, and a page is edited
+        // in the tab, which has its own test.
+        let edits = |step: &Step| matches!(step, Step::Do(Action::Edit { .. }));
+        if files::asks(&story) || story.steps.iter().any(edits) {
             println!("public {:?} is not played", story.name);
             continue;
         }
@@ -345,4 +406,13 @@ fn public_scenarios() {
     }
     println!("{:#?}", score(runs.iter().map(|(it, seen)| (it, seen))));
     assert!(wrong.is_empty() && !runs.is_empty(), "{wrong:?}");
+}
+
+/// Plays the scenarios `NODES_ONLY`, such as `0,2`, of the file `NODES_STORIES`.
+#[test]
+#[ignore = "needs a file of scenarios"]
+fn hidden() {
+    let chosen = files::Chosen::from_env();
+    assert!(chosen.is_ok(), "{chosen:?}");
+    assert!(chosen.is_ok_and(|chosen| chosen.play(run)));
 }
