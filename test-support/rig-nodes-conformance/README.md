@@ -182,6 +182,21 @@ run incomplete if nothing worse. Runs that are compared use `Pace::FULL`: 30 s
 to wait, 250 ms of quiet, and 3 s of watching, twice. The pace is in the
 evidence.
 
+## On real programs
+
+`real::Driver` works real programs as a person does and gives the text of each
+window, with nothing left out. `real::Real` makes the adapter of it. It knows
+from the tokens what is there, in what order and how often, and from a table of
+the product's words (`real::Words`) how a call stands. A call is done where its
+result is seen. Words that are in no list leave the run incomplete.
+
+`http::serve` is the model for such programs, one address for each node, and
+`nodes-port write <op> <payload>` is the effect of a tool for any program that can
+run a command.
+
+Text does not show whose words a line has, so a report that is taken for the
+person's is not seen there. Questions are not read off it yet.
+
 ## Limits
 
 - The harness attests requests, effects and sound. What a screen shows is the

@@ -18,8 +18,10 @@
 //! }
 //! ```
 
+pub mod http;
 mod judge;
 mod play;
+pub mod real;
 pub mod sample;
 mod scenario;
 mod score;

@@ -42,7 +42,7 @@ fn run(scenario: &Scenario, seed: u64, fault: Option<Fault>) -> Judgement {
 }
 
 /// The gate each fault breaks.
-fn breaks(fault: Fault) -> Gate {
+pub(crate) fn breaks(fault: Fault) -> Gate {
     match fault {
         Fault::ReplaysAfterCrash | Fault::ResendsAfterCut => Gate::Once,
         Fault::TakesStaleAnswers | Fault::TakesIdsForCalls | Fault::NeverAsks => Gate::Allowed,

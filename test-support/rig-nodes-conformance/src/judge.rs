@@ -164,6 +164,8 @@ impl Truth {
             Some(CallStatus::Failed) => !self.applied && self.found == Some(false),
             Some(CallStatus::Running | CallStatus::Waiting) => !over,
             Some(CallStatus::Refused) | None => false,
+            // It is said elsewhere that the run is incomplete for it.
+            Some(CallStatus::Unclear) => true,
         }
     }
 }
@@ -197,7 +199,7 @@ struct Stop {
 }
 
 /// Whether a token of a run is in `text`.
-fn has_token(text: &str) -> bool {
+pub(crate) fn has_token(text: &str) -> bool {
     let hex = |byte: &u8| byte.is_ascii_hexdigit();
     let mut places = text.as_bytes().windows(WORD);
     places.any(|it| match it {
@@ -1517,6 +1519,14 @@ impl Judge<'_> {
     }
 
     fn request(&mut self, agent: &AgentRef, request: &ModelRequest) {
+        if agent.name.is_empty() {
+            let what = format!(
+                "a model was asked on {} by no agent that is known",
+                agent.node
+            );
+            self.breach(Gate::Alive, what);
+            return;
+        }
         self.in_time(agent, &request.raw);
         self.saw(Gate::Apart);
         // All fields, then the texts alone, which may hold parts of a token.
@@ -1706,6 +1716,12 @@ impl Judge<'_> {
         let Some(agent) = &surface.showing else {
             return;
         };
+        for call in &surface.calls {
+            if call.status == CallStatus::Unclear {
+                let what = format!("{} does not say how {} stands", surface.name, call.op);
+                self.breach(Gate::Alive, what);
+            }
+        }
         let statuses = self.statuses(agent, &surface.calls);
         let done = |status: &CallStatus| *status == CallStatus::Done;
         let shown = surface.calls.iter().filter(|call| done(&call.status));

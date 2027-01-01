@@ -203,6 +203,8 @@ struct Inner {
     full: bool,
     /// Counts what the implementation does to the outside.
     moves: u64,
+    /// The agent whose model made the call with this payload last.
+    callers: BTreeMap<String, String>,
 }
 
 /// The outside of one run. Clones are the same one.
@@ -227,6 +229,7 @@ impl World {
                 faults: BTreeMap::new(),
                 full: false,
                 moves: 0,
+                callers: BTreeMap::new(),
             })),
         }
     }
@@ -315,6 +318,10 @@ impl World {
             node: node.to_owned(),
             world: self.clone(),
         }
+    }
+
+    pub(crate) fn scenario(&self) -> &Scenario {
+        &self.scenario
     }
 
     /// The port of the node whose key ([`NodePort::key`]) is `key`.
@@ -482,6 +489,10 @@ pub struct NodePort {
 }
 
 impl NodePort {
+    pub(crate) fn name(&self) -> &str {
+        &self.node
+    }
+
     /// What a process on the node shows to reach this port over the wire.
     pub fn key(&self) -> String {
         self.world.token(&format!("key {}", self.node))
@@ -491,6 +502,7 @@ impl NodePort {
     pub fn model(&self, request: ModelRequest) -> ModelReply {
         let agent = AgentRef::new(&self.node, &request.agent);
         let messages = request.messages.clone();
+        let caller = agent.name.clone();
         self.world.note(What::Asked {
             agent: agent.clone(),
             request,
@@ -517,8 +529,11 @@ impl NodePort {
                 exchange: id.to_owned(),
                 call: Some(place.clone()),
             });
+            let payload = self.world.payload(&place);
+            let mut inner = self.world.inner();
+            inner.callers.insert(payload.clone(), caller);
             return ModelReply::Call {
-                payload: self.world.payload(&place),
+                payload,
                 id: own.clone().unwrap_or(place),
                 op: op.clone(),
                 tool: tool.clone(),
@@ -548,13 +563,21 @@ impl NodePort {
     }
 
     /// Starts the write of `op` that a call of `agent` asked for, with the
-    /// call's arguments. The tool does this, where it runs.
+    /// call's arguments. The tool does this, where it runs. A program that does
+    /// not know its agent leaves it empty, and it is the one whose model made
+    /// the call.
     pub fn write(&self, agent: &str, op: &str, payload: &str) -> Ticket {
         let agent = AgentRef::new(&self.node, agent);
         let result = self.world.result(op);
         let call = self.world.place(payload);
         let call = call.unwrap_or_else(|| payload.to_owned());
         let mut inner = self.world.inner();
+        let mut agent = agent;
+        if agent.name.is_empty()
+            && let Some(caller) = inner.callers.get(payload)
+        {
+            agent.name.clone_from(caller);
+        }
         let ticket = Ticket(inner.writes.len() as u64);
         let op = op.to_owned();
         inner.note(What::Arrived {
