@@ -10,6 +10,7 @@ import signal
 import socket
 import subprocess as sp
 import termios
+import threading
 import time
 
 from model import ATOMS, Model, Violation, check, require
@@ -114,7 +115,7 @@ class Terminal:
         self.events=path/'events'
         self.events.touch()
         self.event_offset=0
-        for number,name in enumerate(('oak','elm'),1):
+        for number,name in enumerate(('oak','elm','oak tree','1'),1):
             session=self.home/'sessions'/str(number)
             session.mkdir(parents=True)
             (session/'saved').touch()
@@ -174,10 +175,11 @@ class Terminal:
         if self.m.writer:
             check('session', self.m.writer, session)
         else:
-            check('new-session',False,session in ('1','2'))
+            check('new-session',False,session in '1234' and len(session)==1)
             self.m.writer=session
-        if session in ('1','2'):
-            check('project', self.lab/('oak' if session=='1' else 'elm'), cwd)
+        named={'1':'oak','2':'elm','3':'oak tree','4':'1'}
+        if session in named:
+            check('project', self.lab/named[session], cwd)
         self.ledger=self.lab/f'input-{self.pid}'
         self.m.text=b''
 
@@ -191,6 +193,8 @@ class Terminal:
         self.pending=None
         self.gate=''
         self.expect('running')
+        # `running` comes up to one launcher poll before views pass input on. Measured apart.
+        time.sleep(.25)
 
     def verify(self):
         if self.gate or not self.m.owner:
@@ -218,7 +222,7 @@ class Terminal:
     def start(self, attached, target, gate, race=False):
         self.old_pid=self.pid
         self.event_offset=self.events.stat().st_size
-        session={'oak':'1','elm':'2'}.get(target,target)
+        session={'oak':'1','elm':'2','oak tree':'3'}.get(target,target)
         self.m.start(session)
         self.gate=gate
         if gate:
@@ -402,7 +406,7 @@ class Terminal:
             self.asked.until(b'[y/N]')
             self.m.pending_stop=self.m.owner
             if op=='refuse':
-                self.advance('answer','n')
+                self.advance('answer',*(args or ('n',)))
         elif op=='answer':
             require(self.asked)
             self.asked.send(args[0].encode()+b'\n')
@@ -410,6 +414,39 @@ class Terminal:
             if self.m.pending_stop!=self.m.owner and args[0]=='y':
                 check('late-answer',True,code!=0)
             self.asked=None
+        elif op=='unknown':
+            require(not self.m.owner)
+            out=self.command('start','-r',args[0])
+            check('unknown-name',(True,'none'),(out.returncode!=0,self.status()))
+            check('unknown-started',b'',self.events.read_bytes())
+        elif op=='twin':
+            require(self.m.ready)
+            mine=self.env['RIG_HOME']
+            self.env['RIG_HOME']=mine+' '
+            Path(mine+' ').mkdir(exist_ok=True)
+            try:
+                check('twin-status','none',self.status())
+                check('twin-stop',True,self.command('stop','--yes').returncode!=0)
+                other=Client(self,[self.rig,'node','attach'],True)
+                check('twin-attach',True,other.exit('twin-attach')!=0)
+            finally:
+                self.env['RIG_HOME']=mine
+        elif op=='flood':
+            require(self.m.ready)
+            self.focus()
+            data=b'\x1b[200~pay\n'+b'x'*args[0]+b'\x1b[201~'
+            os.kill(self.pid,signal.SIGSTOP)
+            view=self.view
+            writer=threading.Thread(target=lambda:[os.write(view.master,data[i:i+2048]) for i in range(0,len(data),2048)],daemon=True)
+            writer.start()
+            time.sleep(.3)
+            os.kill(self.pid,signal.SIGCONT)
+            self.m.send(self.m.current,data)
+            await_(lambda:self.ledger.stat().st_size>=len(self.m.text),3)
+            time.sleep(.1)
+            got=self.ledger.read_bytes()
+            if got!=self.m.text:
+                raise Violation('flood',(len(self.m.text),1),(len(got),got.count(b'pay\n')))
         elif op=='stale':
             require(self.m.ready==(args[0]=='launcher'))
             # The launcher still waits to promote the dead agent's build: another holds the lock.

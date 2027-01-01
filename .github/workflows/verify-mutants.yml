@@ -15,8 +15,8 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [0, 1, 2]
-        freeze: [ab107e720a193771ba6e073a3d722b0e9cd66753, 62a049dd91568340843745de10db0e09a7d98ed9]
+        area: [0, 1, 2, 3, 4, 5]
+        freeze: [62a049dd91568340843745de10db0e09a7d98ed9]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -33,9 +33,9 @@ jobs:
       - run: |
           export FREEZE=${{ matrix.freeze }}
           source verify/history/setup.sh
-          bash "$FIXTURE/trial.sh" 700000 240 3 "${{ matrix.area }}"
+          bash "$FIXTURE/trial.sh" 1000000 2000 6 "${{ matrix.area }}"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: second-${{ matrix.area }}-${{ matrix.freeze }}
+          name: full-${{ matrix.area }}-${{ matrix.freeze }}
           path: evidence/

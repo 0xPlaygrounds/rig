@@ -80,7 +80,7 @@ def generate(seed):
 
     def start(home=0, **options):
         add('start', options.get('attached', bool(r.getrandbits(1))),
-            pick(['', '1', '2', 'oak', 'elm']), options.get('gate', ''), home=home)
+            pick(['', '1', '2', 'oak', 'elm', 'oak tree']), options.get('gate', ''), home=home)
 
     def input_step(home=0):
         add('input', r.randrange(len(ATOMS)), home=home)
@@ -121,6 +121,7 @@ def generate(seed):
     else:
         if family == 'debris':
             add('old', pick(['pid', 'socket', 'lock']))
+            add('unknown', pick(['Oak', 'ELM', 'oak  tree', 'tree', 'oa']))
         start()
     if family == 'stale':
         add('stale', 'launcher')
@@ -164,9 +165,13 @@ def generate(seed):
         add('kill', pick(['agent', 'holder', 'launcher', 'view']))
         return steps
     for _ in range(r.randint(2, 7)):
-        op = pick(['open', 'close', 'input', 'input', 'resize', 'refuse', 'status', 'restart'])
+        op = pick(['open', 'close', 'input', 'input', 'resize', 'refuse', 'status', 'restart', 'flood', 'twin'])
         if op == 'input':
             input_step()
+        elif op == 'flood':
+            add(op, r.choice([3000, 20000, 120000]))
+        elif op == 'refuse':
+            add(op, pick(['n', 'yesterday', 'yes', '', 'no']))
         elif op == 'resize':
             add(op, r.randint(15, 55), r.randint(60, 145))
         elif op == 'restart':
