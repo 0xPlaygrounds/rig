@@ -86,6 +86,8 @@ browser, choose it and click "Talk to this one". "(fox)" is then next to its nam
   in `$RIG_HOME/node/not-sent.txt`, which you can delete. If several fail at once she
   shows only the last, and the file has them all. If she does not know whether
   they arrived, look there before you say them again.
+- If its machine restarts before it began with your words, they wait there and go
+  with its next message. Once you picked another agent, she does not tell you that.
 - An agent that cannot be reached stays picked, also after a restart. Nothing goes to
   33 in its place.
 - When Rig ends or restarts, words that were not sent yet can be lost without a word.
