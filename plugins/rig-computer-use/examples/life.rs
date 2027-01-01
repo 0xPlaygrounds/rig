@@ -13,6 +13,7 @@ use rig_harness_test_support::{connect, first_agent, reply};
 use rig_tui::{Editor, MainEditor, TuiPlugin, WindowPlugin};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SAMPLE: AtomicBool = AtomicBool::new(false);
 struct Counts;
 impl bevy::app::Plugin for Counts {
@@ -47,6 +48,13 @@ fn main() -> AppExit {
         rig_basics::BasicCommandsPlugin,
         rig_basics::reload::ReloadPlugin,
     ));
+    app.add_systems(
+        PostUpdate,
+        (|| {
+            DRAWS.fetch_add(1, Ordering::Relaxed);
+        })
+        .in_set(rig_tui::TuiSystems::Draw),
+    );
     let stock = std::env::var_os("STOCK").is_some();
     let mut frames = 0u64;
     let root = PathBuf::from(std::env::var_os("RIG_LIFE").unwrap_or_default());
@@ -93,7 +101,7 @@ fn main() -> AppExit {
         let mut primary = None;
         let mut fox = false;
         for (entity, window, main, ready) in windows.iter(world) {
-            if main && ready {
+            if window.title == "rig" && main && ready {
                 primary = Some(entity);
             }
             if window.title == "fox" && ready {
@@ -116,6 +124,7 @@ fn main() -> AppExit {
             .collect::<Vec<_>>();
         let now = serde_json::json!({
            "pid":std::process::id(), "session":std::env::var("RIG_SESSION").ok(), "asking":picker.is_some(),
+           "draws":DRAWS.load(Ordering::Relaxed), "front":picker.is_some_and(|e| world.get::<rig_tui::PickerInput>(e).is_some()),
            "primary":primary.map(|e|format!("{e:?}")), "fox":fox,
            "removed":removed,"input":input,"answers":answers,"agent":format!("{agent:?}")
         })
@@ -144,6 +153,9 @@ fn main() -> AppExit {
                     windows.iter(world).count()
                 );
                 world.resource::<Wake>().wake();
+            }
+            "picker" => {
+                world.spawn(Picker::new("Other picker").item("Wait", ""));
             }
             "close" => {
                 println!("closing at {frames}");

@@ -68,21 +68,41 @@ def until(label, probe):
 
 
 node = ['node', '--window']
+errors = []
+
+def check(label, ok):
+    print('PASS' if ok else 'FAIL', label)
+    if not ok:
+        errors.append(label)
+
 try:
     starts = [sp.Popen([rig, '--window'], stdin=sp.DEVNULL) for _ in range(2)]
     assert [p.wait(timeout=45) for p in starts] == [0, 0]
     first = until('one primary', lambda s: s['primary'])
-    assert len(list((home/'held').glob('window-*.ctl'))) == 1
+    assert len(list((home/'held').glob('*.ctl'))) == 1
     assert run(*node, 'status') == 'running'
     run('--window', '-r', 'not-a-session', ok=False)
     run('--window', '-p', 'not-a-show', ok=False)
+    check('plain node status sees window', run('node', 'status') == 'running')
+    if os.uname().sysname == 'Linux':
+        other = dict(os.environ, DISPLAY=':77', WAYLAND_DISPLAY='', XDG_SESSION_ID='other')
+        status = sp.check_output([rig, *node, 'status'], env=other, text=True)
+        check('another login sees the same holder', status.strip() == 'running')
+    send('picker')
+    until('other picker sent', lambda s: not (root/'request').exists())
     send('close')
     until('first choice', lambda s: s['asking'])
+    time.sleep(.5)
+    check('close picker on top', json.loads((root/'report').read_text())['front'])
     send('keep')
     until('closed', lambda s: s['removed'] and not s['primary'])
     assert (home/'window-close').read_text() == 'keep'
+    time.sleep(.5)
+    before = json.loads((root/'report').read_text())['draws']
     send('turn01')
     until('worked closed', lambda s: 'answer01' in s['answers'])
+    time.sleep(.5)
+    check('no hidden drawing', json.loads((root/'report').read_text())['draws'] == before)
     pid = first['pid']
     for update in (False, True):
         if update:
@@ -96,8 +116,10 @@ try:
         assert 'answer01' in state['answers']
         until('ready after reload', ready)
         pid = state['pid']
+    if 'FOX' in os.environ:
+        until('fox alive while hidden', lambda s: s['fox'] and not s['primary'])
     run('--window')
-    until('show', lambda s: s['pid'] == pid and s['primary'])
+    until('show', lambda s: s['pid'] == pid and s['primary'] and s['draws'] > 0)
     send('close')
     until('remembered', lambda s: s['removed'] and not s['primary'])
     run(*node, 'attach')
@@ -105,7 +127,7 @@ try:
     send('/window quit')
     until('changed preference', lambda s: (home/'window-close').read_text() == 'quit')
     send('close')
-    until('quit', lambda s: not list((home/'held').glob('window-*.ctl')))
+    until('quit', lambda s: not list((home/'held').glob('*.ctl')))
     assert run(*node, 'status') == 'none'
     run('--window')
     until('another session', lambda s: s['pid'] != pid and s['primary'])
@@ -114,17 +136,18 @@ try:
     send('close')
     until('question restored', lambda s: s['asking'])
     send('cancel')
-    until('no answer quits', lambda s: not list((home/'held').glob('window-*.ctl')))
+    until('no answer quits', lambda s: not list((home/'held').glob('*.ctl')))
     run('--window')
     send('/window keep')
     until('keep again', lambda s: (home/'window-close').read_text() == 'keep')
     send('/quit')
-    until('explicit quit', lambda s: not list((home/'held').glob('window-*.ctl')))
+    until('explicit quit', lambda s: not list((home/'held').glob('*.ctl')))
     run('--window')
-    run(*node, 'stop', '--yes')
+    run('node', 'stop', '--yes')
     assert run(*node, 'status') == 'none'
+    assert not errors, errors
 finally:
     for log in [*home.glob('sessions/*/agent.log'), *home.glob('build.log')]:
         print(log, log.read_text(errors='replace')[-1300:])
-    if list((home/'held').glob('window-*.ctl')):
+    if list((home/'held').glob('*.ctl')):
         run(*node, 'stop', '--yes')

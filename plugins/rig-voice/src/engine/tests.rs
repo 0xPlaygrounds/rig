@@ -1,16 +1,16 @@
 use super::*;
 use std::path::Path;
 
-fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
-    let io = Io::open(&Config {
+fn config(source: Source) -> Config {
+    Config {
         provider: Provider::OpenAi,
         model: String::new(),
         voice: None,
         key: String::new(),
         instructions: String::new(),
         tools: Vec::new(),
-        source: Source::Wire(input.into()),
-        wire_out: Some(output.into()),
+        source,
+        wire_out: None,
         speaker: false,
         barge_in: false,
         echo_cancel: false,
@@ -20,7 +20,13 @@ fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
         idle_close: None,
         trace: Trace::default(),
         record: None,
-    })?;
+    }
+}
+
+fn endpoint(input: &Path, output: &Path) -> Result<Io, String> {
+    let mut config = config(Source::Wire(input.into()));
+    config.wire_out = Some(output.into());
+    let io = Io::open(&config)?;
     assert!(io.microphone.is_none() && io.speaker.is_none());
     Ok(io)
 }
@@ -413,4 +419,31 @@ fn microphone_frames_join_without_a_seam_and_without_what_their_rate_cannot_hold
     let whistle = heard(11_000.0)?;
     assert!(whistle.iter().all(|sample| sample.abs() < 10));
     Ok(())
+}
+
+#[test]
+fn stop_before_open_never_attempts_the_device() {
+    let (started, wait) = std::sync::mpsc::channel();
+    let (resume, opening) = std::sync::mpsc::channel();
+    let mut first = true;
+    let gate = std::sync::Mutex::new(move || {
+        if std::mem::take(&mut first) {
+            started.send(()).expect("notify");
+            opening.recv().expect("resume");
+        }
+    });
+    // A missing clip makes an attempt to open the input observable without hardware.
+    let call = spawn(
+        config(Source::Clip("missing-input.wav".into())),
+        move || {
+            gate.lock().expect("gate")();
+        },
+    )
+    .expect("start call");
+    wait.recv_timeout(Duration::from_secs(3)).expect("opening");
+    call.send(Down::Stop);
+    resume.send(()).expect("resume");
+    assert!(matches!(call.up.recv(), Ok(Up::Connecting)));
+    let ended = call.up.recv_timeout(Duration::from_secs(3));
+    assert!(matches!(ended, Ok(Up::Ended(Ok(())))));
 }
