@@ -9,6 +9,7 @@ use crate::tests::{Running, Runs, calling, need};
 
 /// A session, and the tab of its machine. Nothing of it is the user's own.
 struct Seat {
+    store: MemoryStore,
     running: Running,
     tab: Tab,
     dir: tempfile::TempDir,
@@ -17,7 +18,8 @@ struct Seat {
 fn seat() -> Seat {
     let dir = need(tempfile::tempdir().ok(), "no directory");
     let (model, runs) = (calling("work"), Runs::default());
-    let mut running = Running::start(&MemoryStore::default(), &model, &runs);
+    let store = MemoryStore::default();
+    let mut running = Running::start(&store, &model, &runs);
     let home = dir.path().join("node");
     let node = running.runtime.block_on(PairedNode::open(&home, "test"));
     let node = need(node.ok(), "no node");
@@ -26,7 +28,12 @@ fn seat() -> Seat {
     let reach = Reach::new(node.clone(), client, runtime.clone());
     let tab = Tab::open(home, node, reach, runtime, Choice::default());
     let tab = need(tab.ok(), "no tab");
-    Seat { running, tab, dir }
+    Seat {
+        store,
+        running,
+        tab,
+        dir,
+    }
 }
 
 impl Seat {
@@ -391,19 +398,37 @@ fn a_machine_that_was_never_paired_is_the_same_after_a_restart() {
     seat.tab.keep();
     let node = seat.running.app.world().resource::<crate::Node>();
     let id = node.node.clone();
-    let Seat { running, tab, dir } = seat;
+    let Seat {
+        store,
+        running,
+        tab,
+        dir,
+    } = seat;
     drop((running, tab));
 
     let (model, runs) = (calling("work"), Runs::default());
-    let mut running = Running::start(&MemoryStore::default(), &model, &runs);
+    let mut running = Running::start(&store, &model, &runs);
     let runtime = running.runtime.handle().clone();
     let again = runtime.block_on(PairedNode::open(&home, "another name"));
     let again = need(again.ok(), "it does not start again");
     assert_eq!((again.id(), again.name()), (id, "test".to_owned()));
     let client = running.called(&again.id());
+    // Whom the person had picked is saved by the machine's id, so the page
+    // still marks the same agent.
+    let picked = rig_nodes::Target {
+        node: again.id(),
+        session: "session".to_owned(),
+        agent: running.agent.clone(),
+    };
     let reach = Reach::new(again.clone(), client, runtime.clone());
     let tab = Tab::open(home, again, reach, &runtime, Choice::default());
     let tab = need(tab.ok(), "no tab");
+    tab.lock().page.companion(Some(picked));
+    let world = tab.lock().page.all();
+    assert!(world.iter().any(|tell| matches!(
+        tell,
+        Tell::World { companion: Some(it), .. } if *it == target
+    )));
     let drafts = tab.lock().page.drafts();
     assert_eq!(
         drafts.get(&target).map(String::as_str),

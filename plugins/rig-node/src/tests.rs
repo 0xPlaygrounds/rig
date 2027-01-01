@@ -101,7 +101,7 @@ pub(crate) struct Running {
     _wakes: Wakes<()>,
     pub(crate) runtime: Runtime,
     runs: Runs,
-    agent: String,
+    pub(crate) agent: String,
 }
 
 fn target(agent: &str) -> Target {
