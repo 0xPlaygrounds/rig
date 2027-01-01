@@ -193,6 +193,7 @@ fn all() -> Vec<Scenario> {
 
 #[test]
 fn what_is_right_passes_when_it_is_read_as_text() {
+    let mut wrong = Vec::new();
     for story in all() {
         let judged = by_text(&story, None, Words::RIG);
         let asks = matches!(judged.lacks, Some(Action::Answer { .. }));
@@ -200,8 +201,11 @@ fn what_is_right_passes_when_it_is_read_as_text() {
             true => judged.status == Status::Unsupported,
             false => judged.passed(),
         };
-        assert!(right, "{judged:#?}");
+        if !right {
+            wrong.push((judged.scenario, judged.status, judged.findings));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 #[test]

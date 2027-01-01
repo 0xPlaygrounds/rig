@@ -85,6 +85,9 @@ pub struct Words {
     /// How a call stands. One with its result below it is done.
     pub waiting: &'static [&'static str],
     pub running: &'static [&'static str],
+    /// What stands in place of the result of a call that goes on in the
+    /// background. The result comes later, as a message.
+    pub background: &'static [&'static str],
     pub failed: &'static [&'static str],
     pub not_run: &'static [&'static str],
     pub uncertain: &'static [&'static str],
@@ -100,6 +103,7 @@ impl Words {
         unknown: &["unknown ("],
         waiting: &["has not started:", "· held"],
         running: &["running:", "· running"],
+        background: &["Not finished yet"],
         failed: &["failed:", "· failed", "· exit "],
         not_run: &["refused, did not run:", "· stopped before it ran"],
         uncertain: &[
@@ -237,10 +241,10 @@ impl<D: Driver> Real<D> {
             let mut known = known.map(|(_, _, kind)| kind);
             known.any(|kind| matches!(kind, Kind::Result(of) if of == op))
         };
-        // That of a call in the background comes later, as a message. Another
-        // call of the same operation can have one too, so only then.
-        let came = own.iter().any(|piece| result(piece))
-            || words(self.words.running) && text.iter().any(result);
+        // Another call of the same operation can have a result too, so a later
+        // one counts only for a call that goes on without its own.
+        let goes_on = words(self.words.running) || words(self.words.background);
+        let came = own.iter().any(|piece| result(piece)) || goes_on && text.iter().any(result);
         if words(self.words.uncertain) {
             CallStatus::Uncertain
         } else if words(self.words.not_run) {
@@ -249,7 +253,7 @@ impl<D: Driver> Real<D> {
             CallStatus::Failed
         } else if came {
             CallStatus::Done
-        } else if words(self.words.running) {
+        } else if goes_on {
             CallStatus::Running
         } else if words(self.words.waiting) {
             CallStatus::Waiting
