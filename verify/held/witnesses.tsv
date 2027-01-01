@@ -1,0 +1,20 @@
+owner	alias
+owner	hA2
+owner	hA3
+owner	hA5R
+owner	hB3
+owner	hB4
+sessions	hB1	resuming_holds_the_session_until_the_claim_is_dropped
+sessions	hB5	a_relative_edit_on_resume_goes_to_the_saved_project
+sessions	hB6	a_reloaded_launcher_keeps_the_session_lock_in_the_second_agent
+launch	hC2
+launch	hC4
+launch	hC6
+launch	hC7
+views	hD4
+views	hD5
+views	hD7
+views	hF1
+stop	hE3
+stop	hE4
+stop	hE7R

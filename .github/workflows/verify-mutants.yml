@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        area: [A, B, C, D, E, F]
+        area: [owner, sessions, launch, views, stop]
     steps:
       - uses: actions/checkout@v5
         with:
@@ -29,9 +29,9 @@ jobs:
         with:
           alsa: 'true'
           nextest: 'true'
-      - run: bash verify/held/run.sh ${{ matrix.area }}
+      - run: bash verify/held/witness.sh ${{ matrix.area }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: held-${{ matrix.area }}
+          name: pair-${{ matrix.area }}
           path: evidence/
