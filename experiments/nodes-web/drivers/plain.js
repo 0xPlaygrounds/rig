@@ -1,0 +1,44 @@
+// A client without an engine, written apart from ui/. If it passes, a trace
+// asks for nothing that only a browser has, and a native one can take its place.
+export async function open() {
+  let agents = [], nodes = [], target = null, items = [], pending = [], live = '', input = ''
+  const said = []
+  const rows = () => [
+    ...agents.map(({ node, name }) => `${node} ${name}`), ...nodes.map(({ why }) => why ?? ''),
+    ...items.map(item => item.text ?? `${item.name} ${item.output}`), live, ...pending.map(({ text, why }) => `${text} ${why ?? ''}`),
+  ]
+  const hear = {
+    world(message) { ({ agents, nodes } = message) },
+    chat(message) {
+      if (message.target !== target) input = message.draft
+      ;({ target, items, pending } = message)
+      live = ''
+    },
+    items({ at, items: rest }) { items = [...items.slice(0, at), ...rest] },
+    live({ fresh, text }) { live = (fresh ? '' : live) + text },
+    pending(message) { ({ pending } = message) },
+  }
+  return {
+    said,
+    fault() {},
+    async tell(messages) { for (const message of messages) hear[message.t]?.(message) },
+    async count(word) {
+      const there = rows().reduce((sum, row) => sum + row.split(word).length - 1, 0)
+      return { there, seen: there }
+    },
+    async press(words) {
+      const busy = agents.find(agent => agent.target === target)?.busy
+      const agent = agents.find(({ node, name }) => words.every(word => `${node} ${name}`.includes(word)))
+      if (agent) said.push({ t: 'show', target: agent.target })
+      else if (busy && words.includes('Stop')) said.push({ t: 'stop', target })
+      else throw new Error(`Nothing is labelled ${words.join(' ')}`)
+    },
+    async write(text) { input += text; said.push({ t: 'draft', target, text: input }) },
+    async enter() {
+      said.push({ t: 'prompt', target, text: input }, { t: 'draft', target, text: '' })
+      input = ''
+    },
+    box: async () => input,
+    async close() {},
+  }
+}

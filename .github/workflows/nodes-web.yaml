@@ -1,0 +1,41 @@
+# Disposable: the editable client of the nodes experiment. It compiles nothing
+# and runs on this branch's pushes only, so it starts none of the gate.
+name: nodes-web
+on:
+  push:
+    branches: [nodes/interface]
+    paths: [experiments/nodes-web/**, '!experiments/nodes-web/**.md', .github/workflows/nodes-web.yaml]
+permissions:
+  contents: read
+concurrency:
+  group: nodes-web-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  rehearse:
+    name: ${{ matrix.engine }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    defaults:
+      run:
+        working-directory: experiments/nodes-web
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: node run.js plain
+      - run: npm install --no-package-lock
+      - run: npx playwright install --with-deps ${{ matrix.engine }}
+      - run: node run.js ${{ matrix.engine }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nodes-web-${{ matrix.engine }}
+          path: experiments/nodes-web/results-*.json
+          retention-days: 14
