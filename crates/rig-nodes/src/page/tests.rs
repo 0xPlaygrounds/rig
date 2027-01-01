@@ -765,3 +765,219 @@ fn whom_the_person_talks_to_stays_in_the_list_when_it_ends() {
     let row = agents.iter().find(|it| it.target == b);
     assert_eq!(row.map(|it| it.status.as_str()), Some("no longer there"));
 }
+
+/// What the page sends, as JSON.
+fn says(page: &mut Page, said: &serde_json::Value, id: &str) -> bool {
+    let action: Option<Action> = serde_json::from_value(said.clone()).ok();
+    action.is_some_and(|action| page.act(action, id.to_owned()))
+}
+
+/// What `tell` has under `name`, once it is JSON.
+fn field(tell: &Tell, name: &str) -> serde_json::Value {
+    let tell = serde_json::to_value(tell).unwrap_or_default();
+    tell.get(name).cloned().unwrap_or_default()
+}
+
+/// The turn that the page shows for `a`.
+fn seen_turn(page: &Page) -> serde_json::Value {
+    let world = page.world();
+    let agents = field(&world, "agents");
+    agents.pointer("/0/turn").cloned().unwrap_or_default()
+}
+
+/// The person presses Stop, and by the time it is here the next turn runs.
+#[test]
+fn a_late_stop_stops_no_later_turn() {
+    let mut page = page();
+    next(&mut page, delta(11, 4, &[]));
+    let turn = seen_turn(&page);
+    assert!(turn.is_string(), "the page does not know the turn: {turn}");
+    let mut later = delta(12, 4, &["e"]);
+    if let Reply::Delta { turn, .. } = &mut later {
+        *turn = Some(5);
+    }
+    next(&mut page, later);
+    let target = key(&target("a"));
+    let stop = serde_json::json!({"t": "stop", "target": target, "turn": turn});
+    assert!(says(&mut page, &stop, "1"));
+    let asked = page.asks().into_iter().next().map(|it| it.op);
+    let id = "1".to_owned();
+    assert_eq!(asked, Some(Op::Cancel { id, turn: 4 }));
+
+    // After a restart of its session the same number is another turn.
+    page.round();
+    let mut anew = snapshot(1, 0, &["f"]);
+    if let Reply::Snapshot { through, turn, .. } = &mut anew {
+        (through.run, *turn) = ("another".to_owned(), Some(4));
+    }
+    answer(&mut page, anew);
+    page.tells();
+    assert!(says(&mut page, &stop, "2"));
+    let stops = |it: &Request| matches!(it.op, Op::Cancel { .. });
+    assert!(!page.asks().iter().any(stops));
+    let told = page.tells();
+    assert!(
+        told.iter()
+            .any(|it| matches!(it, Tell::Notice { text, .. } if text.contains("Not stopped"))),
+        "{told:?}"
+    );
+}
+
+/// What is told of one conversation names it, as the page can show another by then.
+#[test]
+fn what_is_told_of_rows_and_messages_names_the_agent() {
+    let mut page = page();
+    let a = serde_json::json!(key(&target("a")));
+    let told = next(&mut page, delta(11, 4, &["e"]));
+    let rows = told.iter().find(|it| matches!(it, Tell::Rows { .. }));
+    assert_eq!(rows.map(|it| field(it, "target")), Some(a.clone()));
+    prompt(&mut page, "1", "hello");
+    let told = page.tells();
+    let pending = told.iter().find(|it| matches!(it, Tell::Pending { .. }));
+    assert_eq!(pending.map(|it| field(it, "target")), Some(a));
+}
+
+/// Rig began anew while the other machine is off. A message that may have arrived is
+/// in sight at once, and goes again only while the person leaves it there.
+#[test]
+fn a_message_that_may_have_arrived_is_in_sight_while_its_machine_is_off() {
+    for dismissed in [false, true] {
+        let mut page = Page::default();
+        page.machines(machine("n"));
+        let a = key(&target("a"));
+        let show = serde_json::json!({"t": "show", "target": a});
+        let again = serde_json::json!({
+            "t": "prompt", "target": a, "text": "deploy it", "again": true,
+        });
+        assert!(says(&mut page, &show, "0"));
+        assert!(says(&mut page, &again, "1"), "it is shown nowhere");
+        let waits = [("deploy it".to_owned(), Sending::Unknown)];
+        assert_eq!(pending(&mut page), waits);
+        let list = asked(&mut page);
+        page.take(&list, Err(Lost::Unknown));
+        page.machines(machine("n"));
+        assert_eq!(pending(&mut page), waits);
+        let world = page.world();
+        let status = field(&world, "agents");
+        assert!(status.pointer("/0/target").is_some_and(|it| *it == a));
+        if dismissed {
+            let dismiss = serde_json::json!({"t": "dismiss", "target": a, "id": "1"});
+            assert!(says(&mut page, &dismiss, "2"));
+            assert!(settled(&page.tells(), "1"));
+        }
+
+        page.round();
+        answer(&mut page, listed(&["a"]));
+        let asks = page.asks();
+        let mut ids = asks.iter().filter_map(|it| match &it.op {
+            Op::Submit { id, .. } => Some((id.as_str(), &it.target)),
+            _ => None,
+        });
+        let agent = target("a");
+        let wanted = (!dismissed).then_some(("1", &agent));
+        assert_eq!(ids.next(), wanted);
+    }
+    // The machine is back without that agent.
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    let a = key(&target("a"));
+    for (id, again) in [("1", true), ("2", false)] {
+        let said = serde_json::json!({
+            "t": "prompt", "target": a, "text": id, "again": again,
+        });
+        assert!(says(&mut page, &said, id));
+    }
+    answer(&mut page, listed(&["b"]));
+    show(&mut page, "a");
+    let kept = [
+        ("1".to_owned(), Sending::Unknown),
+        ("2".to_owned(), Sending::Refused),
+    ];
+    assert_eq!(pending(&mut page), kept);
+    let told = page.tells();
+    assert!(settled(&told, "1") && settled(&told, "2"), "{told:?}");
+}
+
+/// What is typed before the agents are listed is not put back by an older draft.
+#[test]
+fn the_newest_draft_stays_while_rig_begins_anew() {
+    let mut page = Page::default();
+    page.machines(machine("n"));
+    let target = key(&target("a"));
+    for text in ["half", "half a sentence"] {
+        let said = serde_json::json!({"t": "draft", "target": target, "text": text});
+        assert!(says(&mut page, &said, ""), "it waits, and comes late");
+    }
+    let draft = |page: &Page| page.words().get(&target).map(|it| it.draft.clone());
+    assert_eq!(draft(&page).as_deref(), Some("half a sentence"));
+    answer(&mut page, listed(&["a"]));
+    assert_eq!(draft(&page).as_deref(), Some("half a sentence"));
+}
+
+/// A message ends the draft that it was, and no other.
+#[test]
+fn a_message_leaves_a_draft_that_is_something_else() {
+    let mut page = page();
+    let target = key(&target("a"));
+    let draft = |text: &str| Action::Draft {
+        target: target.clone(),
+        text: text.to_owned(),
+    };
+    page.act(draft("for later"), String::new());
+    prompt(&mut page, "1", "now");
+    let kept = page.words().get(&target).map(|it| it.draft.clone());
+    assert_eq!(kept.as_deref(), Some("for later"));
+    prompt(&mut page, "2", "for later");
+    assert_eq!(page.words().get(&target), None);
+}
+
+/// Two messages to one agent, one right after the other, go in this order.
+#[test]
+fn messages_to_one_agent_go_one_after_the_other() {
+    let mut page = page();
+    prompt(&mut page, "1", "first");
+    prompt(&mut page, "2", "second");
+    let id = |asked: &Request| match &asked.op {
+        Op::Submit { id, .. } => id.clone(),
+        _ => String::new(),
+    };
+    let first = asked(&mut page);
+    assert_eq!(id(&first), "1");
+    assert_eq!(page.asks(), [], "the second could overtake it");
+    page.take(
+        &first,
+        Ok(Reply::Accepted {
+            through: cursor(12),
+        }),
+    );
+    let asks = page.asks();
+    assert!(asks.iter().any(|asked| id(asked) == "2"), "{asks:?}");
+}
+
+/// What goes over a link names the machine by its id, which is longer than what the
+/// page knows it by. A message that would be too long then is refused at once.
+#[test]
+fn a_message_is_as_long_as_its_link_sends_it() {
+    let mut page = page();
+    let size = |asked: &Request| {
+        let mut asked = asked.clone();
+        asked.target.node = "f".repeat(64);
+        serde_json::to_vec(&asked).map_or(0, |it| it.len())
+    };
+    prompt(&mut page, "1", "");
+    let empty = size(&answer(&mut page, Reply::Rejected(Reject::Denied)));
+    for (id, more, goes) in [("2", 0, true), ("3", 1, false)] {
+        let text = "x".repeat(MAX_REQUEST - empty + more);
+        prompt(&mut page, id, &text);
+        let asks = page.asks();
+        assert_eq!(asks.len(), usize::from(goes), "{more} too long");
+        for asked in &asks {
+            assert_eq!(size(asked), MAX_REQUEST);
+            page.take(asked, Ok(Reply::Rejected(Reject::Denied)));
+        }
+        let kept = sent(&mut page).pop();
+        let why = kept.as_ref().and_then(|(_, why)| why.as_deref());
+        assert_eq!(why.is_some_and(|why| why.contains("too long")), !goes);
+        assert!(pending(&mut page).iter().any(|(kept, _)| *kept == text));
+    }
+}

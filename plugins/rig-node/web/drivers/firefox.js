@@ -78,8 +78,9 @@ export async function firefox(address) {
       /** In the page of the tab itself. */
       outer: (run, ...values) => evaluate(context, run, ...values),
       /** In the version of the page that is in use. */
-      async inner(run, ...values) {
-        const src = await tab.outer(() => document.querySelector('iframe.shown')?.src ?? null)
+      async inner(run, ...values) { return tab.within(await tab.outer(() => document.querySelector('iframe.shown')?.src ?? null), run, ...values) },
+      /** In the frame that has `src`. */
+      async within(src, run, ...values) {
         const { contexts: [{ children }] } = await bidi('browsingContext.getTree', { root: context })
         const frame = children.find(({ url }) => url === src)
         if (!src || !frame) throw new Error('No page is in use')

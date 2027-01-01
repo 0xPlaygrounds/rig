@@ -559,6 +559,171 @@ fn the_page_is_told_of_a_picked_agent_that_is_gone_and_of_33_only_if_it_is_there
     until(&mut seat, Some(true));
 }
 
+/// Lets a tab in, and gives its token.
+fn enter(seat: &Seat) -> String {
+    let key = need(seat.key(&seat.code().0), "no key");
+    need(seat.token(&key, &seat.host()), "no token")
+}
+
+/// The first lines of the news that a tab with `token` gets.
+fn first_news(seat: &Seat, token: &str) -> String {
+    let host = seat.host();
+    let mut stream = need(TcpStream::connect(&host).ok(), "nobody listens");
+    let asked = format!(
+        "GET /news HTTP/1.1\r\nhost: {host}\r\nsec-fetch-site: same-origin\r\n\
+         x-rig-token: {token}\r\n\r\n"
+    );
+    assert!(stream.write_all(asked.as_bytes()).is_ok());
+    let limit = Some(Duration::from_secs(5));
+    assert!(stream.set_read_timeout(limit).is_ok());
+    let (mut lines, mut all) = (BufReader::new(stream), String::new());
+    while !all.contains(r#""t":"all""#) {
+        let read = lines.read_line(&mut all).unwrap_or_default();
+        assert!(read > 0, "the news end: {all}");
+    }
+    all
+}
+
+/// A machine is taken out while no tab is open. The next tab is not told of it, not
+/// even once.
+#[test]
+fn a_new_tab_gets_nothing_of_a_machine_that_was_taken_out_before() {
+    let seat = seat();
+    let token = enter(&seat);
+    {
+        let mut inner = seat.tab.lock();
+        let machine = ("gone".to_owned(), "tablet".to_owned());
+        inner.page.machines(vec![machine]);
+        inner.page.round();
+        let agents = serde_json::from_value(json!([
+            {"agent": "a", "title": "its title", "state": "idle"}
+        ]));
+        let agents = need(agents.ok(), "no agents");
+        let session = "s".to_owned();
+        for asked in inner.page.asks() {
+            let agents = Vec::clone(&agents);
+            let session = session.clone();
+            inner
+                .page
+                .take(&asked, Ok(Reply::Agents { session, agents }));
+        }
+        let target = rig_nodes::Target {
+            node: "gone".to_owned(),
+            session,
+            agent: "a".to_owned(),
+        };
+        let target = need(inner.page.key(&target).map(str::to_owned), "no agent");
+        inner.act(String::new(), Action::Show { target });
+        let rows = json!([{"id": "1", "kind": "agent", "text": "read of the tablet"}]);
+        let rows: Vec<rig_nodes::Row> = need(serde_json::from_value(rows).ok(), "no rows");
+        for asked in inner.page.asks() {
+            let through = rig_nodes::Cursor {
+                run: "r".to_owned(),
+                at: 1,
+            };
+            let (turn, first, rows) = (None, 0, rows.clone());
+            let all = Reply::Snapshot {
+                through,
+                turn,
+                first,
+                rows,
+            };
+            inner.page.take(&asked, Ok(all));
+        }
+        let all = format!("{:?}", inner.page.all());
+        assert!(all.contains("read of the tablet"), "{all}");
+    }
+    let news = first_news(&seat, &token);
+    assert!(!news.contains("read of the tablet"), "{news}");
+}
+
+/// One message that nobody can read is refused, and those beside it are taken. The
+/// tab is told which, and keeps its place.
+#[test]
+fn what_cannot_be_read_holds_up_nothing_else() {
+    let mut seat = seat();
+    let token = enter(&seat);
+    let lines = listen(&seat);
+    let target = shown(&mut seat);
+    drop(lines);
+    let origin = format!("http://{}", seat.host());
+    let headers = [("origin", origin.as_str()), ("x-rig-token", token.as_str())];
+    // Half of a pair, as JavaScript writes it.
+    let half = format!(
+        r#"[{{"act":{{"id":"1","action":{{"t":"prompt","target":"{target}","text":"\ud83e"}}}}}}]"#
+    );
+    assert_eq!(
+        seat.ask("POST /say", &headers, &half).0,
+        400,
+        "not a token that is no good"
+    );
+    let strange = json!([
+        {"act": {"id": "2", "action": {"t": "prompt", "target": target}}},
+        {"act": {"id": "3", "action": {"t": "prompt", "target": "nobody", "text": "x"}}},
+        {"act": {"id": "4", "action": {"t": "draft", "target": target, "text": "kept"}}},
+    ]);
+    let (status, answer) = seat.own("/say", Some(&token), &strange);
+    assert_eq!(status, 200);
+    assert_eq!(answer.get("refused"), Some(&json!(["2", "3"])), "{answer}");
+    let words = seat.tab.lock().page.words();
+    assert_eq!(words.get(&target).map(|it| it.draft.as_str()), Some("kept"));
+}
+
+/// More than any queue holds is said before the agents are listed. All of it is in
+/// sight.
+#[test]
+fn nothing_that_is_taken_is_dropped() {
+    let mut seat = seat();
+    let lines = listen(&seat);
+    let target = shown(&mut seat);
+    drop(lines);
+    let mut inner = seat.tab.lock();
+    inner.page = Page::default();
+    let machine = (seat.node.id(), seat.node.name());
+    inner.page.machines(vec![machine]);
+    let show = Action::Show {
+        target: target.clone(),
+    };
+    inner.act(String::new(), show);
+    for id in 0..300 {
+        let (target, text) = (target.clone(), format!("number {id}"));
+        let prompt = Action::Prompt {
+            target,
+            text,
+            queue: false,
+            again: true,
+        };
+        inner.act(id.to_string(), prompt);
+    }
+    let chat = inner.page.all().pop();
+    let pending = match chat {
+        Some(Tell::Chat { pending, .. }) => pending.len(),
+        _ => 0,
+    };
+    assert_eq!(pending, 300);
+}
+
+/// What the person wrote is in the file `tab`. One that cannot be read is put aside,
+/// and the person is told.
+#[test]
+fn a_damaged_file_is_put_aside_and_told() {
+    let mut seat = seat();
+    let other = seat.dir.path().join("other");
+    let node = seat.running.runtime.block_on(PairedNode::open(&other, "b"));
+    let node = need(node.ok(), "no node");
+    let text = r#"{"port":1,"words":{"k1":{"draft":"half of it"#;
+    assert!(fs::write(other.join("tab"), text).is_ok());
+    let runtime = seat.running.runtime.handle();
+    let reach = Reach::new(node.clone(), seat.running.client(), runtime.clone());
+    let tab = Tab::open(other.clone(), node, reach, runtime, Choice::default());
+    seat.tab = need(tab.ok(), "no tab");
+    let kept = fs::read_to_string(other.join("tab.damaged"));
+    assert_eq!(kept.ok().as_deref(), Some(text));
+    let token = enter(&seat);
+    let news = first_news(&seat, &token);
+    assert!(news.contains("tab.damaged"), "{news}");
+}
+
 /// Has the tab ask for what is new, as if a browser listened.
 fn listen(seat: &Seat) -> mpsc::UnboundedReceiver<String> {
     let (send, lines) = mpsc::unbounded_channel();

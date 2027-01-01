@@ -76,6 +76,30 @@ export const traces = {
     { press: ['Dismiss'] },
     { sent: [{ t: 'dismiss', target: SERVER, id: '2' }] },
   ],
+  // Once another agent is chosen, all that is typed and pressed is for that one.
+  chosen: [
+    tell(world, chat(LAPTOP, [text('$laptop')])),
+    { shows: '$laptop' }, { press: ['den', 'main'] }, { write: '$quick' }, { enter: true },
+    { sent: [{ t: 'show', target: SERVER }, prompt(SERVER, '$quick')] }, { box: '' },
+  ],
+  // What Rig still says of the one before changes nothing in sight.
+  behind: [
+    tell(world, chat(LAPTOP, [text('$laptop')])),
+    { shows: '$laptop' }, { press: ['den', 'main'] }, { sent: [{ t: 'show', target: SERVER }] }, { write: '$typed' },
+    tell(chat(LAPTOP, [text('$late')]), { t: 'rows', target: LAPTOP, at: 0, rows: [text('$stray')] }, { t: 'pending', target: LAPTOP, pending: [{ text: '$other', state: 'sending', why: null }] }),
+    { hides: '$late' }, { hides: '$stray' }, { hides: '$other' }, { box: '$typed' },
+    tell(chat(SERVER, [text('$server')], { draft: '$older' })),
+    { shows: '$server' }, { box: '$older\n$typed' }, { drafted: { target: SERVER, text: '$older\n$typed' } }, { sent: [] },
+  ],
+  // Rig began anew and shows nobody yet.
+  anew: [
+    tell(world, chat(SERVER, [text('$before')])),
+    { shows: '$before' }, { write: '$half' },
+    tell({ ...world, agents: [] }, chat(null, [])),
+    { box: '$half' }, { write: '$more' },
+    tell(world, chat(SERVER, [text('$before')], { draft: '$half' })),
+    { box: '$half$more' }, { enter: true }, { sent: [prompt(SERVER, '$half$more')] },
+  ],
   draft: [
     tell(world, chat(SERVER, [text('$before')])),
     { write: '$half' },
