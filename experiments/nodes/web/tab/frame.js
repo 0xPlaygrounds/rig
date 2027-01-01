@@ -10,6 +10,7 @@
   let front = false
   let wanted = null
   HTMLElement.prototype.focus = function (...how) { if (front) focus.apply(this, how); else wanted = this }
+  const box = () => document.activeElement?.localName === 'textarea' ? document.activeElement : document.querySelector('textarea')
   const post = message => { if (port) port.postMessage(message); else early.push(message) }
   addEventListener('message', event => {
     if (event.source !== parent || port || event.data !== 'rig') return
@@ -17,13 +18,15 @@
     port = event.ports[0]
     port.onmessage = ({ data }) => {
       if (data.t === 'front') { front = true; if (wanted) focus.call(wanted); wanted = null; return }
+      if (data.t === 'cursor') return post({ t: 'cursor', at: box()?.selectionStart === undefined ? null : [box().selectionStart, box().selectionEnd] })
+      if (data.t === 'point') { if (data.at) box()?.setSelectionRange?.(...data.at); return }
       if (data.t === 'draw') return requestAnimationFrame(() => requestAnimationFrame(() => post({ t: 'drawn' })))
       try { window.__take(data); post({ t: 'took' }) } catch (error) { post({ t: 'error', why: String(error?.stack ?? error).slice(0, 2000) }) }
     }
     for (const message of early.splice(0)) port.postMessage(message)
   })
   // That a person does something here, and nothing of what: a page is not replaced under their hands.
-  for (const kind of ['mousedown', 'keydown', 'compositionstart', 'compositionend']) addEventListener(kind, ({ isTrusted }) => { if (isTrusted) post({ t: 'input', kind, at: Date.now() }) }, true)
+  for (const kind of ['mousedown', 'mouseup', 'keydown', 'wheel', 'compositionstart', 'compositionend']) addEventListener(kind, ({ isTrusted }) => { if (isTrusted) post({ t: 'input', kind, at: Date.now() }) }, { capture: true, passive: true })
   // A copy, as a door of JSON would make.
   const send = message => post(JSON.parse(JSON.stringify(message)))
   const report = why => send({ t: 'error', why: String(why).slice(0, 2000) })

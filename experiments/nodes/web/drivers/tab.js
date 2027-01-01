@@ -10,7 +10,7 @@ import { opener } from '../tab/open.js'
 import { serveTab } from '../tab/server.js'
 import { memory } from '../bench/processes.js'
 import { ANSWER, START, pageOf } from './page.js'
-import { newWindow, screen, screenView } from './screen.js'
+import { fronted, newWindow, screen, screenView } from './screen.js'
 import { probe } from './servo.js'
 
 const [WIDTH, HEIGHT] = [1000, 700]
@@ -125,14 +125,14 @@ export function openTab(name) { // without a name the browser as it is installed
     let [ready, marked, asks] = [false, 0, 0]
     /** What reached it of a person, by the clock of the machine. */
     const inputs = []
-    let composing = false
-    const waits = { drawn: [], shown: [] }
+    let [composing, held] = [false, false]
+    const waits = { drawn: [], shown: [], cursor: [] }
     heard.set(id, action => {
       if (action.t === 'ready') ready = true
       else if (action.t === 'took') taken.shift()?.()
       else if (action.t === 'error') faults.push(action.why)
       else if (action.t === 'mark') marked = action.n
-      else if (action.t === 'input') { inputs.push(action); composing = action.kind === 'compositionstart' || composing && action.kind !== 'compositionend' }
+      else if (action.t === 'input') { inputs.push(action); composing = action.kind === 'compositionstart' || composing && action.kind !== 'compositionend'; held = action.kind === 'mousedown' || held && action.kind !== 'mouseup' }
       else if (Object.hasOwn(waits, action.t)) waits[action.t].splice(0).forEach(done => done(action.at))
       else if (action.t === 'probed') {
         const { resolve, reject } = asked.get(action.id) ?? {}
@@ -185,7 +185,7 @@ export function openTab(name) { // without a name the browser as it is installed
       }
       /** Puts it in front of all others, with the keys. Resolves to when the tab had done so. */
       const front = () => {
-        const at = Date.now()
+        const at = fronted.at = Date.now()
         const shown = back('shown', { t: 'show', id })
         for (const done of fronts.splice(0)) done(at)
         return shown
@@ -209,9 +209,12 @@ export function openTab(name) { // without a name the browser as it is installed
       }
       const more = trial ? {} : {
         front, inputs, id,
-        drawn: () => back('drawn', { t: 'draw', id }),
-        /** Resolves once nobody did anything in it for `ms`. */
-        async idle(ms) { while (composing || Date.now() - (inputs.at(-1)?.at ?? 0) < ms) await sleep(20) },
+        drawn: () => back('drawn', { t: 'pass', id, message: { t: 'draw' } }),
+        /** Where the cursor is in its text box, and the way to put it there. */
+        cursor: () => back('cursor', { t: 'pass', id, message: { t: 'cursor' } }),
+        point(at) { server.say({ t: 'pass', id, message: { t: 'point', at } }) },
+        /** Resolves once nobody did anything in it for `ms`, nor holds a button, nor composes a letter. */
+        async idle(ms) { while (composing || held || Date.now() - (inputs.at(-1)?.at ?? 0) < ms) await sleep(20) },
       }
       return Object.assign(pageOf({ said, faults, evaluate, view: trial ? acted : used, close, context, marked: () => marked, tell }), { blank: its.blank, began, ...more })
     } catch (error) { await close(); throw error }
@@ -224,7 +227,15 @@ export function openTab(name) { // without a name the browser as it is installed
   opens.nextFront = () => new Promise(done => fronts.push(done))
   /** What reached the tab itself, and so nobody. */
   opens.strays = []
-  heard.set(0, action => opens.strays.push(action))
+  let pressed = () => {}
+  heard.set(0, action => { if (action.t === 'pressed') pressed(); else opens.strays.push(action) })
+  /** Offers the new version after `ms`. Resolves `pressed` if the person takes it up, and `done()` takes it back. */
+  opens.ask = ms => {
+    let timer
+    const show = async ready => (await tab).server.say({ t: 'offer', ready })
+    const taken = new Promise(done => { pressed = done; timer = setTimeout(show, ms, true) })
+    return { pressed: taken, done() { clearTimeout(timer); return show(false) } }
+  }
   /** On trial, side by side in the tab where another is in use. */
   opens.together = run => run(files => open(files, { trial: true }))
   /** Ends the tab and its server, so that the next one begins anew. */

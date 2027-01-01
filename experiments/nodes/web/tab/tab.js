@@ -29,6 +29,9 @@ addEventListener('message', ({ source, data }) => {
   source.postMessage('rig', '*', [port2]) // a sandboxed frame has no origin to name
 })
 
+const change = document.getElementById('change')
+change.onclick = () => { change.hidden = true; say({ frame: 0, action: { t: 'pressed' } }) }
+
 const acts = {
   open({ id, src }) {
     const frame = document.createElement('iframe')
@@ -39,7 +42,10 @@ const acts = {
     document.body.append(frame)
   },
   tell({ id, messages }) { frames.get(id)?.port?.postMessage(messages) },
-  draw({ id }) { frames.get(id)?.port?.postMessage({ t: 'draw' }) },
+  /** A word to the trusted part of a frame. */
+  pass({ id, message }) { frames.get(id)?.port?.postMessage(message) },
+  /** Offers the person to change to the new version now. */
+  offer({ ready }) { change.hidden = !ready },
   show({ id }) {
     for (const [key, { frame }] of frames) frame.className = key === id ? 'shown' : ''
     frames.get(id)?.frame.focus()
@@ -53,7 +59,7 @@ const acts = {
 }
 
 // What a person does is for a frame. That it came here instead is worth knowing.
-for (const kind of ['mousedown', 'keydown']) addEventListener(kind, ({ isTrusted }) => { if (isTrusted) say({ frame: 0, action: { t: 'input', kind, at: Date.now() } }) }, true)
+for (const kind of ['mousedown', 'keydown']) addEventListener(kind, ({ isTrusted, target }) => { if (isTrusted && target !== change) say({ frame: 0, action: { t: 'input', kind, at: Date.now() } }) }, true)
 
 const news = await fetch('news', { headers })
 if (!news.ok) document.body.textContent = 'This address is not valid any more. Open Rig again.'

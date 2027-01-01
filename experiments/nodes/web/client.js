@@ -2,11 +2,13 @@
 // takes its place. A test that wants to know what a person sees asks here, and
 // the answer is read from the page, never from what the page was told.
 import { createHash } from 'node:crypto'
-import { sleep } from './seam/play.js'
 import { openShell } from './seam/shell.js'
 
 /** How long nobody did anything in a page that is replaced, in ms. */
 const PAUSE = 400
+/** The same for a change at rest, and how long it is waited for before the person is asked. */
+const REST = 2000
+const OFFER = 5000
 
 const digest = files => createHash('sha256').update(JSON.stringify(Object.entries(files).sort(([a], [b]) => a < b ? -1 : 1))).digest('hex')
 
@@ -18,12 +20,11 @@ const digest = files => createHash('sha256').update(JSON.stringify(Object.entrie
  *   evidence       [{ digest, why, shown }]: every version tried, oldest first
  *   step()         lets what the page asked for and what the nodes say pass once
  *   `every` ms, if given, it also asks the nodes by itself
- *   `hurry` replaces a page at once, whatever the person does in it, and `late` is how long in ms a replaced one
- *   stays under the new one: for comparison
+ *   `way` is how one page takes the place of another: 'at rest', 'handed over' or 'at once'
  *   screen()       { digest, readable, laid }: the version in use, what can be read now, and all there is to scroll to
  *   page()         the page in use, for input as a person gives it
  */
-export async function openClient({ grants, call, status, newId, open, files, rehearse, every, hurry = false, late = 0 }) {
+export async function openClient({ grants, call, status, newId, open, files, rehearse, every, way = 'at rest' }) {
   let page = null
   let told = Promise.resolve()
   let problem = null
@@ -54,8 +55,7 @@ export async function openClient({ grants, call, status, newId, open, files, reh
     }
     page = next
     await next.front()
-    if (late) await sleep(late)
-    else await old.drawn().catch(() => {}) // one that hangs has no more to say
+    await old.drawn().catch(() => {}) // one that hangs has no more to say
     const key = shell.shown()
     const last = old.said.findLast(({ t, target }) => t === 'draft' && target === key)?.text
     hear({ said: old.said.splice(0).filter(({ t }) => t !== 'draft' && t !== 'place') })
@@ -67,14 +67,45 @@ export async function openClient({ grants, call, status, newId, open, files, reh
     await next.tell(anew())
   }
 
+  /**
+   * Changes to `version` when the person rests, or when they press the button that comes if they do not. Then what they
+   * typed, where the cursor is and where they read go with them.
+   */
+  async function atRest(old, version) {
+    const button = open.ask(OFFER)
+    let next
+    try {
+      for (let pressed = false; ;) {
+        pressed ||= await Promise.race([old.idle(REST).then(() => false), button.pressed.then(() => true)])
+        const inputs = old.inputs.length
+        next ??= await open.beside(version.files)
+        await told
+        const cursor = await old.cursor()
+        hear(old)
+        await next.tell(anew())
+        await next.drawn()
+        next.fault()
+        if (!pressed && old.inputs.length !== inputs) continue
+        page = next
+        await next.front()
+        next.point(cursor)
+        return next
+      }
+    } catch (error) {
+      if (page === next) { page = old; await old.front() }
+      await next?.close()
+      throw error
+    } finally { await button.done() }
+  }
+
   /** Opens `version` beside the page in use, and lets that one go only once the new one took everything. */
   async function swap(version, gently = true) {
     const old = page
-    const gentle = gently && old && open.beside && !hurry
-    const next = await (gentle ? open.beside : open)(version.files)
+    const how = gently && old && open.beside ? way : 'at once'
+    const next = how === 'at rest' ? await atRest(old, version) : await (how === 'handed over' ? open.beside : open)(version.files)
     try {
-      if (gentle) await handOver(old, next)
-      else {
+      if (how === 'handed over') await handOver(old, next)
+      else if (how === 'at once') {
         await told
         if (old) hear(old) // what it asked for last, before the new one is told
         await next.tell(shell.all())

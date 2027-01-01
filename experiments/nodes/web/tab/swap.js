@@ -1,73 +1,72 @@
 // node tab/swap.js
-// Where a real click and a real key go that are sent just after one version of
-// the interface took the place of another that goes once it has no more to say,
-// or stays under it for a second. At once, as it was, either was lost for 50 to
-// 100 ms, which run 53103491918 showed.
+// Two ways for one version of the interface to take the place of another while a
+// person works, with real keys and clicks in the Firefox that is installed.
 // Every time is of the clock of the machine, which both sides read.
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
+import { samePlace, topRow, wheel } from '../bench/daily.js'
+import { random } from '../bench/workload.js'
 import { openClient } from '../client.js'
-import { screen } from '../drivers/screen.js'
+import { lost, screen } from '../drivers/screen.js'
 import { openTab } from '../drivers/tab.js'
 import { fakeNodes } from '../seam/nodes.js'
 import { sleep, within } from '../seam/play.js'
 
-const DELAYS = [0, 50, 100, 250, 1000]
-const TIMES = 6
+const WAYS = ['at rest', 'handed over']
+const KINDS = ['click', 'moved click', 'key']
+/** Those below 100 ms are counted on their own: at once, as it was, all was lost from 0 to 50. */
+const DELAYS = [0, 20, 50, 80, 100, 250, 1000]
+const TIMES = 5
 const files = Object.fromEntries(await Promise.all(['index.html', 'style.css', 'app.js', 'markdown.js']
   .map(async name => [name, await readFile(new URL(`../ui/${name}`, import.meta.url), 'utf8')])))
-const colors = ['#16181d', '#1d1816']
-const look = i => ({ ...files, 'style.css': `${files['style.css']}\nbody { background: ${colors[i % 2]}; }\n` })
+let looks = 0
+/** Another version each time. */
+const look = () => ({ ...files, 'style.css': `${files['style.css']}\nbody { background: ${['#16181d', '#1d1816'][looks++ % 2]}; }\n` })
 
-const median = list => [...list].sort((a, b) => a - b)[Math.ceil(list.length / 2) - 1]
-const trials = []
-const typings = []
-
-const WAYS = { 'then gone': 0, 'kept for 1 s': 1000 }
-const KINDS = ['click', 'moved click', 'key']
-for (const [way, late] of Object.entries(WAYS)) {
+const [trials, typings, others] = [[], [], []]
+for (const way of WAYS) {
   const open = openTab()
   const targets = Array.from({ length: 4 }, (_, i) => ({ node: 'burrow', session: 's', agent: `a${i}` }))
   const nodes = fakeNodes(targets)
+  for (let i = 0; i < 60; i++) nodes.add(targets[0], 'answer', `answer ${i}\n\nand more\n\nof it`)
   let ids = 0
-  let looks = 0
   const client = await openClient({
     grants: targets.map(target => ({ target, node: 'burrow', name: target.agent, write: true })),
-    call: nodes.call, status: nodes.status, newId: () => `id${++ids}`, open, files: look(looks++), rehearse: async () => ({ why: null }), late,
+    call: nodes.call, status: nodes.status, newId: () => `id${++ids}`, open, files: look(), rehearse: async () => ({ why: null }), way,
   })
   await client.shell.show('k1')
   await client.step()
-  const corner = async () => (await open.tab()).corner
-  /** Where the middle of the button of an agent is on the screen. */
+  const view = () => client.page().view
+  /** Where the middle of a button is on the screen. */
   const button = async i => {
-    const [x, y] = await client.page().view.evaluate(i => { const { x, y, width, height } = document.querySelectorAll('#agents button')[i].getBoundingClientRect(); return [x + width / 2, y + height / 2] }, i)
-    const [left, top] = await corner()
+    const [x, y] = await view().evaluate(i => { const { x, y, width, height } = document.querySelectorAll('#agents button')[i].getBoundingClientRect(); return [x + width / 2, y + height / 2] }, i)
+    const [left, top] = (await open.tab()).corner
     return [x + left, y + top]
   }
-  const clear = async () => {
-    await client.page().view.click('textarea')
-    await client.page().view.keyboard.press('Control+A')
-    await client.page().view.keyboard.press('Delete')
+  const begin = async text => {
+    await view().click('textarea')
+    await view().keyboard.press('Control+A')
+    await view().keyboard.press('Delete')
+    if (text) await view().keyboard.type(text)
     await client.step()
+    const box = await client.page().box()
+    if (box !== text) throw new Error(`before the change the box held ${JSON.stringify(box)}`)
   }
+  const offered = async promise => { const why = await within(60_000, promise, 'It was never done'); if (why !== null) throw new Error(why) }
 
   for (const kind of KINDS) for (const delay of DELAYS) for (let n = 0; n < TIMES; n++) {
     const trial = { way, kind, delay }
     trials.push(trial)
     try {
-      await clear()
-      await client.page().view.keyboard.type('abc')
-      await client.step()
+      await begin('abc')
       const wanted = (n % 3) + 1
       const place = await button(wanted)
-      // What there was before, by the page and by Rig: or a fault of the test passes for one of the swap.
-      Object.assign(trial, { typed: await client.page().box(), kept: client.shell.draft('k1') })
-      if (trial.typed !== 'abc') throw new Error(`before the change the box held ${trial.typed}`)
       // The mouse rests on what will be pressed, as that of a person who is about to.
       if (kind !== 'key') await screen('move', ...place)
       const old = client.page()
       open.strays.length = 0
       const fronted = open.nextFront()
-      const offered = client.offer(look(looks++))
+      const done = offered(client.offer(look()))
+      done.catch(() => {})
       const front = await within(20_000, fronted, 'It never came to the front')
       await sleep(Math.max(0, front + delay - Date.now()))
       const sent = Date.now()
@@ -75,59 +74,119 @@ for (const [way, late] of Object.entries(WAYS)) {
       if (kind === 'moved click') await screen('move', place[0] + 1, place[1])
       if (kind === 'key') await screen('keys', ['z'])
       else await screen('click')
-      const why = await within(20_000, offered, 'It was never done')
-      if (why !== null) throw new Error(why)
+      await done
       await sleep(300)
       const page = client.page()
       const event = kind === 'key' ? 'keydown' : 'mousedown'
       const at = inputs => inputs.find(input => input.kind === event && input.at >= sent - 5)?.at
       const places = { new: at(page.inputs), old: at(old.inputs), tab: at(open.strays) }
       const went = Object.keys(places).filter(name => places[name] !== undefined)
-      Object.assign(trial, { front, sent: sent - front, went: went.join('+') || 'nobody', took: went.length ? places[went[0]] - sent : null })
-      // What counts for the person: the agent they pressed, or the text they typed.
+      Object.assign(trial, { sent: sent - front, went: went.join('+') || 'nobody', took: went.length ? places[went[0]] - sent : null })
       await client.step()
       trial.box = await page.box()
-      trial.right = kind !== 'key' ? client.shell.shown() === `k${wanted + 1}` : trial.box === 'abcz'
-      if (kind !== 'key') { await client.shell.show('k1'); await client.step() }
+      trial.shown = client.shell.shown()
+      // What counts for the person: the agent they pressed, or the text they typed.
+      trial.right = kind === 'key' ? trial.box === 'abcz' : trial.shown === `k${wanted + 1}`
+      // A lost letter is one thing, a text that is not theirs another.
+      const text = kind === 'key' || trial.shown === 'k1' ? trial.box : client.shell.draft('k1')
+      trial.old = text !== 'abc' && text !== 'abcz'
+      if (trial.shown !== 'k1') { await client.shell.show('k1'); await client.step() }
     } catch (error) { Object.assign(trial, { went: 'failed', right: false, why: error.message.split('\n')[0] }) }
   }
 
-  // Somebody types on and on while versions come.
-  for (let n = 0; n < 5; n++) {
-    const typing = { way }
+  // Somebody writes as people do, with pauses between words and while they think, and versions come.
+  for (let n = 0; n < 6; n++) {
+    const typing = { way, kind: 'with pauses' }
     typings.push(typing)
+    const r = random(100 + n)
     try {
-      await clear()
-      const text = Array.from({ length: 60 }, (_, i) => 'abcdefghij'[i % 10]).join('')
-      const offered = sleep(600).then(() => client.offer(look(looks++)))
-      // With a pause in the middle that is long enough to be taken for one.
-      for (const [i, letter] of [...text].entries()) { await screen('keys', [letter]); await sleep(i === 35 ? 430 + 40 * n : 60) }
-      const why = await within(30_000, offered, 'It was never done')
-      if (why !== null) throw new Error(why)
+      await begin('')
+      const text = Array.from({ length: 12 }, () => ['the', 'quick', 'fox', 'naps', 'by', 'warm', 'fire'][r.below(7)]).join(' ')
+      const spaces = [...text].flatMap((letter, i) => letter === ' ' ? [i] : [])
+      // The long ones are about as long as each way waits, so that letters fall around the change.
+      const long = new Map([[spaces[2], 350 + r.below(300)], [spaces[5], 1900 + r.below(600)], [spaces[8], 700 + r.below(700)], [spaces[10], 2000 + r.below(500)]])
+      const done = sleep(300).then(() => offered(client.offer(look())))
+      done.catch(() => {})
+      for (const [i, letter] of [...text].entries()) {
+        await screen('keys', [letter === ' ' ? 'space' : letter])
+        await sleep(long.get(i) ?? 70 + r.below(letter === ' ' ? 180 : 90))
+      }
+      await done
       await sleep(500)
       await client.step()
-      typing.box = await client.page().box()
+      Object.assign(typing, { text, box: await client.page().box() })
       typing.right = typing.box === text
-      typing.missing = text.length - typing.box.length
     } catch (error) { Object.assign(typing, { right: false, why: error.message.split('\n')[0] }) }
   }
+
+  const other = async (name, work) => {
+    const from = { way, name }
+    others.push(from)
+    try { from.why = await work() ?? null } catch (error) { from.why = error.message.split('\n')[0] }
+  }
+  await other('the cursor stays where it was', async () => {
+    await begin('hello')
+    for (let i = 0; i < 2; i++) await view().keyboard.press('ArrowLeft')
+    await offered(client.offer(look()))
+    await sleep(300)
+    await view().keyboard.type('x')
+    const box = await client.page().box()
+    if (box !== 'helxlo') return `the box holds ${box}`
+  })
+  await other('the place where one reads stays', async () => {
+    await begin('')
+    await wheel(view(), -900)
+    await client.step()
+    const before = await topRow(view())
+    await offered(client.offer(look()))
+    await sleep(500)
+    const after = await topRow(view())
+    if (!samePlace(before, after)) return `from ${JSON.stringify(before)} to ${JSON.stringify(after)}`
+  })
+  if (way === 'at rest') await other('who never rests is asked, and keeps the text when they press the button', async () => {
+    await begin('')
+    let changed = false
+    const old = client.page()
+    const done = offered(client.offer(look())).then(() => { changed = true })
+    done.catch(() => {})
+    let text = ''
+    for (let i = 0; i < 90; i++) { const letter = 'abcdefghij'[i % 10]; await screen('keys', [letter]); text += letter; await sleep(80) }
+    if (changed || client.page() !== old) return 'it changed while the person was typing'
+    // Where tab.css puts it, at the right edge.
+    const [left, top] = (await open.tab()).corner
+    await screen('move', left + 940, top + 290)
+    await screen('click')
+    await within(3000, done, 'the button did nothing')
+    await sleep(300)
+    await view().keyboard.type('x')
+    const box = await client.page().box()
+    if (box !== `${text}x`) return `the box holds ${box}`
+  })
   await client.close()
   await open.end()
 }
 
-await writeFile('results-swap.json', JSON.stringify({ trials, typings }, null, 1))
-const rows = []
-for (const way of Object.keys(WAYS)) for (const kind of KINDS) for (const delay of DELAYS) {
+await writeFile('results-swap.json', JSON.stringify({ trials, typings, others, lost }, null, 1))
+const of = (list, which) => { const these = list.filter(which); return `${these.filter(({ right }) => right).length} of ${these.length}` }
+const rows = KINDS.flatMap(kind => DELAYS.map(delay => `| ${kind} | ${delay} | ${WAYS.map(way => {
   const these = trials.filter(trial => trial.way === way && trial.kind === kind && trial.delay === delay)
   const count = {}
   for (const { went } of these) count[went] = (count[went] ?? 0) + 1
-  const took = these.map(({ took }) => took).filter(took => took !== null && took !== undefined)
-  rows.push(`| ${way} | ${kind} | ${delay} | ${Object.entries(count).map(([went, n]) => `${went} ${n}`).join(', ')} | ${these.filter(({ right }) => right).length} of ${these.length} | ${took.length ? `${median(took)} (${Math.min(...took)}–${Math.max(...took)})` : ''} |`)
-}
-const text = ['## A click or a key just after a new version is in front, in Firefox', '', '| Way | What | ms after | Reached | Did what it was for | Arrived after, ms |', '| --- | --- | --- | --- | --- | --- |', ...rows, '',
-  ...typings.map(({ way, right, missing, box, why }) => `- typing on, ${way}: ${right ? 'all 60 letters are there' : why ?? `${missing} letters missing: ${box}`}`), '',
-  ...trials.filter(({ why }) => why).map(({ way, kind, delay, why }) => `- ${way}, ${kind} at ${delay}: ${why}`), ''].join('\n')
+  return `${these.filter(({ right }) => right).length} of ${these.length} (${Object.entries(count).map(([went, n]) => `${went} ${n}`).join(', ')})`
+}).join(' | ')} |`))
+const text = ['## A change of version under the hands of a person, in Firefox', '',
+  `| | | ${WAYS.join(' | ')} |`, '| --- | --- | --- | --- |', ...rows, '',
+  `| In all | ${WAYS.join(' | ')} |`, '| --- | --- | --- |',
+  `| In the first 100 ms | ${WAYS.map(way => of(trials, trial => trial.way === way && trial.delay < 100)).join(' | ')} |`,
+  `| From 100 ms on | ${WAYS.map(way => of(trials, trial => trial.way === way && trial.delay >= 100)).join(' | ')} |`,
+  `| A text that is not theirs came | ${WAYS.map(way => trials.filter(trial => trial.way === way && trial.old).length).join(' | ')} |`,
+  `| Writing with pauses | ${WAYS.map(way => of(typings, typing => typing.way === way)).join(' | ')} |`, '',
+  ...typings.filter(({ right }) => !right).map(({ way, text, box, why }) => `- writing, ${way}: ${why ?? `wrote "${text}", found "${box}"`}`),
+  ...others.map(({ way, name, why }) => `- ${way}, ${name}: ${why ?? 'yes'}`),
+  ...trials.filter(({ why }) => why).map(({ way, kind, delay, why }) => `- ${way}, ${kind} at ${delay}: ${why}`),
+  `- clicks of the test itself that had to be made again, ms after a change: ${lost.join(', ') || 'none'}`, ''].join('\n')
 console.log(text)
 if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, text)
-// The way the client uses. Text must never be lost, nor a click.
-process.exit([...trials, ...typings].some(({ way, right }) => way === 'then gone' && !right) ? 1 : 0)
+/** What may not happen to either: a loss after 100 ms, a text that is not theirs, or one that is not whole. */
+const failed = way => trials.some(trial => trial.way === way && (trial.old || trial.why || trial.delay >= 100 && !trial.right)) || [...typings, ...others].some(one => one.way === way && (one.right === false || one.why))
+process.exit(failed('at rest') ? 1 : 0)

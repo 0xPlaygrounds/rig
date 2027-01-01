@@ -21,7 +21,7 @@ export function screen(...what) {
 /** The window that has the keys. */
 let front = null
 
-const NAMES = { ArrowUp: 'Up', ArrowDown: 'Down', Enter: 'Return', Space: 'space', ' ': 'space', Control: 'Control_L', Alt: 'Alt_L', '-': 'minus', '.': 'period' }
+const NAMES = { ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', Enter: 'Return', Space: 'space', ' ': 'space', Control: 'Control_L', Alt: 'Alt_L', '-': 'minus', '.': 'period' }
 export const named = chord => (chord.length > 1 ? chord.split('+') : [chord]).map((name, i, all) => NAMES[name] ?? (all.length > 1 && name.length === 1 ? name.toLowerCase() : name))
 
 /** The window that is there and was not among `known`, `size` large, or a rejection once `over()`. */
@@ -41,7 +41,9 @@ export async function newWindow(known, size, over, patience = 20_000) {
   return window
 }
 
-/** Clicks that reached no page, and were made again. A person would notice each. */
+/** When a page was last put in front. */
+export const fronted = { at: 0 }
+/** Clicks that reached no page, and were made again: how long after such a change, in ms. A person would notice each. */
 export const lost = []
 
 /** What a driver calls `view`. `corner()` is where the page begins on the screen, and `notch` how far one turn of the wheel goes. */
@@ -75,7 +77,7 @@ export function screenView({ evaluate, window, notch, corner = () => [0, 0] }) {
         for (let tries = 0; ; tries++) {
           const from = Date.now()
           try { return await heard('click', 1, press, 700) } catch (error) { if (tries === 2) throw error }
-          lost.push({ at: from, x, y })
+          lost.push(from - fronted.at)
         }
       },
       spin: async (_, by) => { await screen('wheel', turns(by)) },

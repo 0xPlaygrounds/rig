@@ -167,7 +167,7 @@ const waited = waits.length ? `A good edit has its verdict after ${waits[Math.ce
 console.log(waited)
 if (engine === 'tab' || engine === 'servo') {
   const { lost } = await import('./drivers/screen.js')
-  console.log(`clicks that reached no page at first: ${lost.length}`)
+  console.log(`clicks that reached no page at first: ${lost.length}, ms after a page was put in front: ${lost.join(', ')}`)
 }
 const missed = results.filter(({ wanted, before }) => wanted === 'fails' && before === 'passes').map(({ edit }) => edit)
 const wrong = results.filter(({ right }) => !right)
