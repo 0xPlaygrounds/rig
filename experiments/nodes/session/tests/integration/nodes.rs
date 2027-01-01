@@ -4,10 +4,9 @@
 use anyhow::{Context, Result, ensure};
 use rig_memory::MemoryStore;
 use rig_nodes_conformance::{AgentRef, World};
-use rig_nodes_session::{Client, Order, Rights, Session, channel, terminal};
-use rig_nodes_transport::{Grant, Link, Node, Op, Reject, Reply, Request, Target};
+use rig_nodes_session::{Client, Order, Rights, Session, Supervisor, channel, terminal};
+use rig_nodes_transport::{Grant, Link, Node, Op, Reply, Request, Target};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::mpsc::Sender;
 use std::thread;
 use tokio::{runtime::Runtime, task::JoinHandle};
 
@@ -39,7 +38,7 @@ struct Owner {
     /// The session, at its first agent.
     target: Target,
     local: Client,
-    orders: Sender<Order>,
+    supervisor: Supervisor,
     link: Option<Link>,
     writes: Writes,
     serve: Option<JoinHandle<()>>,
@@ -116,28 +115,13 @@ impl Network {
             // The others go on meanwhile.
             let mind = ports::mind(outside, agent)?;
             let name = agent.name.clone();
-            let target = owner.at(agent);
             let order: Order = Box::new(move |session| {
                 ports::enter(session.world_mut(), mind);
                 for reader in readers {
                     session.grant(reader, name.clone(), Some(RIGHTS));
                 }
             });
-            ensure!(owner.orders.send(order).is_ok(), "the session ended");
-            let wake = Request {
-                target,
-                op: Op::Submit {
-                    id: String::new(),
-                    text: String::new(),
-                },
-            };
-            let peer = owner.target.node.clone();
-            let reply = self.runtime.block_on(owner.local.request(peer, wake));
-            // It refuses the empty message of an agent it knows.
-            ensure!(
-                reply == Reply::Rejected(Reject::Invalid),
-                "the agent did not start: {reply:?}"
-            );
+            self.runtime.block_on(owner.supervisor.order(order))?;
             owner.agents.push(agent.clone());
             self.serve(&agent.node)?;
         } else {
@@ -235,8 +219,8 @@ impl Network {
         host.owner = Some(Owner {
             agents,
             target,
+            supervisor: Supervisor::new(orders, client.clone()),
             local: client,
-            orders,
             link: None,
             writes,
             serve: None,
@@ -404,7 +388,7 @@ impl Owner {
             serve.abort();
             let _ = runtime.block_on(serve);
         }
-        drop(self.local);
+        drop((self.local, self.supervisor));
         let result = self.task.join();
         if !thread::panicking() {
             assert!(matches!(result, Ok(Ok(()))), "owner failed: {result:?}");

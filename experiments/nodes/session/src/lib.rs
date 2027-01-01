@@ -22,7 +22,7 @@ use rig_harness::prelude::*;
 use rig_harness::rig_core::tool::feedback::not_finished;
 use rig_harness::rig_core::tool::{ToolErrorKind, ToolOutput};
 use rig_harness::rig_ecs::tools::ToolBinding;
-use rig_nodes_transport::{Op, Reject, Reply, Request};
+use rig_nodes_transport::{Op, Reject, Reply, Request, Target};
 use uuid::Uuid;
 
 /// The code of a result nobody knows the truth of ([`lost`]).
@@ -312,6 +312,53 @@ fn tell_interrupted(world: &mut World, id: &str, tools: &[String]) {
 /// What the supervisor has the session do, between two frames.
 pub type Order = Box<dyn FnOnce(&mut Session) + Send>;
 
+/// Gives a running session orders. Reads may be answered without the session,
+/// so an order alone would wait for the next message to take effect.
+#[derive(Clone)]
+pub struct Supervisor {
+    orders: Sender<Order>,
+    client: Client,
+}
+
+impl Supervisor {
+    /// Of the session that `client` reaches, by its [`Session::orders`]. It
+    /// keeps the session running, as the client does.
+    pub fn new(orders: Sender<Order>, client: Client) -> Self {
+        Self { orders, client }
+    }
+
+    /// Has the session do `order`. Once this returns, every read sees what it
+    /// changed. Needs a Tokio runtime with its clock.
+    ///
+    /// # Errors
+    ///
+    /// When the session ended. The order may have been done.
+    pub async fn order(&self, order: Order) -> io::Result<()> {
+        let ended = || io::Error::other("the session ended");
+        self.orders.send(order).map_err(|_| ended())?;
+        loop {
+            // Of nobody, so it is refused, by the session itself.
+            let nobody = Target {
+                node: String::new(),
+                session: String::new(),
+                agent: String::new(),
+            };
+            let op = Op::Submit {
+                id: String::new(),
+                text: String::new(),
+            };
+            let wake = Request { target: nobody, op };
+            match self.client.request(String::new(), wake).await {
+                Reply::Rejected(Reject::Denied) => return Ok(()),
+                Reply::Rejected(Reject::Busy) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                _ => return Err(ended()),
+            }
+        }
+    }
+}
+
 /// Owns one session. Receipts are independent of the connection that sent them.
 pub struct Session {
     app: App,
@@ -322,8 +369,7 @@ pub struct Session {
 }
 
 impl Session {
-    /// Where the supervisor puts orders once the session runs. One is taken
-    /// with the next request, which wakes an idle session.
+    /// Where a [`Supervisor`] puts its orders.
     pub fn orders(&self) -> Sender<Order> {
         self.orders.0.clone()
     }

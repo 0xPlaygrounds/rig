@@ -67,3 +67,51 @@ fn twenty_agents_work_at_once_and_two_stuck_ones_hold_up_none() {
     let working = agents.iter().filter(|id| session.log.active(id).is_some());
     assert_eq!(working.count(), 1);
 }
+
+/// Nothing but reads arrives once the session is idle. A reader whose grant
+/// goes reads no more, and one that gets it back does.
+#[tokio::test]
+async fn a_grant_changes_for_an_idle_reader_at_once() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().to_owned();
+    let (client, owner) = channel();
+    let (send, ready) = tokio::sync::oneshot::channel();
+    let runner = std::thread::spawn(move || {
+        let (store, runs) = (MemoryStore::default(), Runs::default());
+        let started = start(&store, &path, &calling("work"), &runs);
+        let (session, id) = started.ok_or_else(|| io::Error::other("no session"))?;
+        let told = send.send((session.orders(), id));
+        told.map_err(|_| io::Error::other("nobody waits"))?;
+        owner.run(session)
+    });
+    let (orders, id) = ready.await.map_err(io::Error::other)?;
+    let supervisor = Supervisor::new(orders, client.clone());
+    let read = || Request {
+        target: target(&id),
+        op: Op::Read { after: None },
+    };
+    let grant = |rights: Option<Rights>| -> Order {
+        let id = id.clone();
+        Box::new(move |session| session.grant("peer".into(), id, rights))
+    };
+    let mut seen = Vec::new();
+    seen.push(client.request("peer".into(), read()).await);
+    supervisor.order(grant(None)).await?;
+    for _ in 0..3 {
+        seen.push(client.request("peer".into(), read()).await);
+    }
+    supervisor.order(grant(Some(Rights::default()))).await?;
+    seen.push(client.request("peer".into(), read()).await);
+    let may: Vec<_> = seen
+        .iter()
+        .map(|reply| matches!(reply, Reply::Snapshot { .. }))
+        .collect();
+    drop((client, supervisor));
+    runner
+        .join()
+        .map_err(|_| io::Error::other("the session failed"))??;
+    if may != [true, false, false, false, true] {
+        return Err(io::Error::other(format!("{seen:?}")));
+    }
+    Ok(())
+}
