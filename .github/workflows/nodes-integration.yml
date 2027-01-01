@@ -11,6 +11,23 @@ concurrency:
   group: nodes-integration-${{ github.ref }}
   cancel-in-progress: false
 jobs:
+  guards:
+    name: The static checks of the gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/rust-setup
+        with:
+          components: rustfmt, clippy
+      - name: Format, sources, layout and packaging
+        shell: bash
+        run: |
+          result=0
+          for check in fmt source-guards tooling; do cargo xtask verify --check "$check" || result=1; done
+          exit "$result"
   check:
     name: Everything builds
     runs-on: ubuntu-latest
