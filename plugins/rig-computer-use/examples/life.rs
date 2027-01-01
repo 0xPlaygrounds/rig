@@ -82,6 +82,8 @@ fn main() -> AppExit {
             worker = Some(id);
         }
         let Some(agent) = worker else { return };
+        let picker = world.query::<(Entity, &Picker)>().iter(world)
+            .find(|(_, p)| p.title.starts_with("When closing" )).map(|(e,_)|e);
         let mut windows =
             world.query::<(Entity, &Window, Has<PrimaryWindow>, Has<RawHandleWrapper>)>();
         let mut primary = None;
@@ -109,6 +111,7 @@ fn main() -> AppExit {
             .filter(|s| s.starts_with("answer"))
             .collect::<Vec<_>>();
         let now = serde_json::json!({
+           "pid":std::process::id(), "session":std::env::var("RIG_SESSION").ok(), "asking":picker.is_some(),
            "primary":primary.map(|e|format!("{e:?}")), "fox":fox,
            "removed":removed,"input":input,"answers":answers,"agent":format!("{agent:?}")
         })
@@ -145,6 +148,13 @@ fn main() -> AppExit {
                     world.write_message(WindowCloseRequested { window });
                 }
             }
+            "keep" | "quit" | "cancel" => {
+                if let Some(entity) = picker {
+                    let choice = (action != "cancel").then(|| Chosen::item(usize::from(action == "keep")));
+                    world.trigger(Pick::person(entity,choice));
+                }
+            }
+            "reload" => world.trigger(Exit(ExitReason::Reload)),
             "exit" => {
                 world.write_message(AppExit::Success);
             }

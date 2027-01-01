@@ -92,8 +92,9 @@ stdin; `rig help-agents` says how.
                          built in a rig checkout.
   rig --window           With the window view on (rig_tui::WindowPlugin, off by
                          default): the same view in a window, with or
-                         without a terminal. A bare `rig` on a terminal of a
-                         graphical desktop opens it too.
+                         without a terminal. Run `rig --window` alone again
+                         to show it. A bare `rig` on a terminal of a graphical
+                         desktop opens a window too.
   rig --terminal         Keep the view in the terminal, whatever is built;
                          it goes wherever an option goes.
   rig --safe [options…]  Start with rig's default plugins alone, ignoring

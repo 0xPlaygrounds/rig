@@ -54,7 +54,8 @@ jobs:
             export WAYLAND_DISPLAY=$(basename "$(find "$XDG_RUNTIME_DIR" -type s -name 'wayland-*' -print -quit)")
           fi
           fail=0
-          export CYCLES=3
+          export CYCLES=${WINDOW_CYCLES:-3}
+          python3 -u scripts/window-holder.py || fail=1
           if [[ $RUNNER_OS == Linux && $CYCLES == 100 ]]; then
             STOCK=1 FOX=1 python3 -u scripts/window-life.py || fail=1
             FIXED=1 FOX=1 python3 -u scripts/window-life.py || fail=1

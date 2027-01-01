@@ -42,6 +42,9 @@ rig
 
 It runs on Linux and macOS with Rust 1.97.1 or newer.
 
+- With the [window view](plugins/rig-tui/README.md) enabled, `rig --window`
+  opens Rig or shows it again. Choose **Keep Rig running** when closing to
+  leave agents working with the microphone off. `/window quit` changes it back.
 - `rig node start` runs Rig in a held terminal. Close the terminal and the agents
   keep running. Return with `rig node attach` or `ssh -t <machine> rig node attach`.
   SSH needs `rig` on the remote shell's `PATH`. Logout can still stop Rig on

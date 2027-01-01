@@ -33,6 +33,20 @@ it stays on the terminal. Use `rig --terminal` to
 stay in that terminal, for example over SSH with display forwarding.
 Piped input alone does not open a window.
 
+`rig --window` alone uses one instance per Rig home and desktop. The launcher
+returns once the agent is ready. Start it again to show the same window.
+`rig node --window status`, `rig node --window attach` and
+`rig node --window stop` address this instance instead of the held terminal.
+Give `--yes` after `stop` to skip confirmation. A command, a prompt or a
+named session always goes through the ordinary launcher, not to that window.
+
+The first close asks whether to **Quit** or **Keep Rig running**. Quit is the
+default. `/window keep`, `/window quit` and `/window ask` change the choice
+for this home. Keeping Rig running closes the microphone, not the session.
+Reopening does not start recording. `/quit` and Cmd+Q still quit. The
+window can stay closed across a reload, including after a launcher update.
+This is not a service that survives logout.
+
 `rig node start` runs one Rig per `RIG_HOME` in a held terminal. Use
 `rig node start -r <id-or-name>` to resume a saved session in its working
 folder. An ordinary Rig and a held Rig cannot both open the same session.

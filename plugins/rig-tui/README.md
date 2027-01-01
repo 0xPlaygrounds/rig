@@ -31,6 +31,11 @@ with the arrows, Enter, Backspace and Delete.
 sequences only to a terminal. A window started without a terminal cannot
 supply one to an interactive `RunInTerminal` program.
 
+With `rig --window` alone, **Keep Rig running** closes the main window
+and microphone while the agents continue. Run `rig --window` to return.
+Use `/window keep`, `/window quit` or `/window ask` to change what closing
+does. `/quit` and Cmd+Q still exit.
+
 `TerminalTitlePlugin` (`rig_tui::title`, on by default) tells the terminal when
 a turn of an agent nothing spawned runs, as a shell does a command: OSC 133 marks (`C` as it starts, `D;1` as it fails or
 `D;0` as it answers or stops, then `A` and `B`), a state report
