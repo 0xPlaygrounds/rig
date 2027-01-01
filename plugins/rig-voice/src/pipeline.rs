@@ -101,7 +101,7 @@ pub(crate) fn chosen(
     companion: &Companion,
 ) -> bool {
     let provider = wanted.provider.as_deref().or(settings.provider.as_deref());
-    companion.0.is_some() || provider.and_then(named).is_some()
+    !companion.is_33() || provider.and_then(named).is_some()
 }
 
 /// What the thread is at.
@@ -162,16 +162,21 @@ pub(crate) struct Pipeline {
     mute: bool,
     /// Whether the user's last message to 33 was spoken.
     aloud: bool,
-    /// Who is picked now. A recording has its own, from when it began.
-    picked: Companion,
+    /// Who is picked, as of the last [`turn`]. All of the voice goes by this, so that
+    /// a change takes effect there alone, whatever made it and whenever in a frame. A
+    /// recording has its own, from when it began.
+    pub(crate) picked: Companion,
+    /// Whether this is to be open for a picked agent, from a press of the key on. It
+    /// ends as they go back to 33, whose own wish is [`VoiceWanted::open`].
+    pub(crate) wanted: bool,
     /// Whom the recording that runs is for.
     pub(crate) hears: Option<Companion>,
     /// The recordings of which it is not known yet what came. Each ends in one
     /// [`Up::Heard`] or [`Up::Deaf`].
     open: usize,
-    /// 33's live call came back, and this closes once none of them is open, also if
-    /// the person goes on to another agent. Not any more once they record again.
-    finishing: bool,
+    /// The person turned away, and this closes once none of them is open, also if they
+    /// go on to another agent. Not any more once they record again.
+    pub(crate) finishing: bool,
     /// 33's model call that streams, or the words a picked agent answers, the
     /// text so far and the sentences said.
     reply: Option<(Entity, String, usize)>,
@@ -187,6 +192,14 @@ struct Line {
 impl Pipeline {
     pub(crate) fn is_open(&self) -> bool {
         self.line.is_some()
+    }
+
+    /// Whether the voice is to be open for whom the person talks to.
+    pub(crate) fn is_wanted(&self, wanted: &VoiceWanted) -> bool {
+        match self.picked.is_33() {
+            true => wanted.open,
+            false => self.wanted,
+        }
     }
 
     /// Follows the key: held, it records until it is up; tapped, until it is tapped again.
@@ -209,7 +222,7 @@ impl Pipeline {
     pub(crate) fn press(&mut self) {
         self.recording = !self.recording;
         if self.recording {
-            self.finishing = false;
+            (self.finishing, self.wanted) = (false, true);
             self.hush();
             self.records += 1;
             self.open += 1;
@@ -250,7 +263,14 @@ pub(crate) fn install(app: &mut App) {
         .add_observer(on_stop)
         .add_observer(on_retry)
         .init_resource::<Companion>()
-        .add_systems(Update, (turn, pump).chain().before(AgentLoop))
+        .add_systems(
+            Update,
+            (
+                pump.before(AgentLoop),
+                // Once the page and the commands had their say.
+                turn.after(AgentLoop).before(CurrentAgentSystems),
+            ),
+        )
         .add_systems(PostUpdate, (read_aloud, read_partner).chain());
 }
 
@@ -320,11 +340,13 @@ pub(crate) fn close(world: &mut World) {
     }
     let mut pipeline = world.resource_mut::<Pipeline>();
     let (aloud, picked) = (pipeline.aloud, std::mem::take(&mut pipeline.picked));
+    let wanted = pipeline.wanted;
     let closed = std::mem::replace(
         &mut *pipeline,
         Pipeline {
             aloud,
             picked,
+            wanted,
             ..Pipeline::default()
         },
     );
@@ -434,8 +456,9 @@ fn pump(world: &mut World) {
     }
 }
 
-/// Turns to the agent the person picked. What is said stops, and what is being
-/// heard is still for the agent before.
+/// Turns to the agent the person picked, before the voice follows the key and opens
+/// or closes. What is said stops, and what is being heard is still for the agent
+/// before.
 pub(crate) fn turn(
     companion: Res<Companion>,
     settings: Option<Res<VoiceSettings>>,
@@ -448,16 +471,19 @@ pub(crate) fn turn(
     pipeline.hush();
     (pipeline.aloud, pipeline.reply) = (false, None);
     pipeline.picked = companion.clone();
-    if settings.is_none_or(|settings| chosen(&wanted, &settings, &companion)) {
-        return;
+    // What is open stays so for the next one, with the microphone closed.
+    pipeline.wanted = pipeline.is_open() && !pipeline.finishing;
+    let live = |settings: Res<VoiceSettings>| !chosen(&wanted, &settings, &Companion::default());
+    if settings.is_some_and(live) {
+        // 33 has a live call, which would listen from here on. It ends as the person
+        // leaves, and once they are back it waits for the key.
+        wanted.open = false;
+        if companion.is_33() && pipeline.recording {
+            pipeline.press();
+        }
     }
-    // 33 has a live call, which would listen from here on. That waits for the
-    // key. What was said so far still goes to the agent before.
-    wanted.open = false;
-    pipeline.finishing = pipeline.is_open();
-    if pipeline.recording {
-        pipeline.press();
-    }
+    // What was said so far still goes to the agent before.
+    pipeline.finishing = pipeline.is_open() && !pipeline.is_wanted(&wanted);
 }
 
 /// Sends what was `heard`, as the user's own message, to whom they spoke.
@@ -465,16 +491,16 @@ fn hear(world: &mut World, to: Companion, heard: Result<String, String>) {
     let text = match &heard {
         Ok(text) => text.trim(),
         Err(why) => {
-            let to = to.0.map(|to| format!("what you said to {}: ", to.name));
+            let to = to.partner();
+            let to = to.map(|to| format!("what you said to {}: ", to.name));
             return report(world, &format!("{}{why}", to.unwrap_or_default()));
         }
     };
     if text.is_empty() {
         let agent = world.resource::<ShownAgent>().0;
         world.write_message(Notice::info(agent, "Voice: heard nothing."));
-    } else if let Companion(Some(to)) = to {
-        let text = text.to_owned();
-        world.spawn((Words { to, text }, Spoken));
+    } else if let Some(words) = to.words(text) {
+        world.spawn((words, Spoken));
     } else if let Some(me) = orchestrator::find(world) {
         // Not a slash command, whatever was heard.
         let mut message = Incoming::new(text, DeliveryMode::Steer);
@@ -526,7 +552,7 @@ fn read_aloud(
     ids: Query<&AgentId>,
     mut pipeline: ResMut<Pipeline>,
 ) {
-    if pipeline.picked.0.is_some() {
+    if !pipeline.picked.is_33() {
         return deltas.clear();
     }
     for StreamDelta { effect, event, .. } in deltas.read() {
@@ -566,26 +592,26 @@ fn read_partner(
     mut pipeline: ResMut<Pipeline>,
     mut notices: MessageWriter<Notice>,
 ) {
-    for (words, Words { to, .. }, reply) in &replies {
+    for (entity, words, reply) in &replies {
         let (text, done) = match reply {
             Reply::Saying(text) => (text, false),
             Reply::Said(text) => (text, true),
             Reply::Failed(why) => {
-                let why = format!("Voice: {}: {why}.", to.name);
+                let why = format!("Voice: {}: {why}.", words.to.name);
                 notices.write(Notice::error(shown.0, why));
                 continue;
             }
             Reply::Waiting | Reply::Delayed(_) => continue,
         };
-        if !pipeline.is_open() || pipeline.picked.0.as_ref() != Some(to) {
+        if !pipeline.is_open() || !pipeline.picked.has_begun(words) {
             continue;
         }
         let said = match pipeline.reply.take() {
-            Some((of, _, said)) if of == words => said,
+            Some((of, _, said)) if of == entity => said,
             _ if pipeline.mute || pipeline.recording => SILENT,
             _ => 0,
         };
-        pipeline.reply = Some((words, text.clone(), said));
+        pipeline.reply = Some((entity, text.clone(), said));
         say(&mut pipeline, done);
     }
 }

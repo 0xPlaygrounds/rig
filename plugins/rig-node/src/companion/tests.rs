@@ -127,6 +127,13 @@ fn partner(target: &Target) -> Partner {
     }
 }
 
+/// That the person picked `partner`.
+fn picked(partner: &Partner) -> Companion {
+    let mut companion = Companion::default();
+    companion.pick(Some(partner.clone()));
+    companion
+}
+
 /// A session whose agent the person picked, from another machine. That one
 /// has no session of its own, so its fox is in this one.
 struct Seat {
@@ -134,6 +141,8 @@ struct Seat {
     way: Way,
     agent: Entity,
     partner: Partner,
+    /// Whom they picked as they began to say something.
+    began: Companion,
     _laptop: Endpoint,
 }
 
@@ -148,31 +157,29 @@ fn seat_at(mut server: Machine) -> Seat {
     let reach = reach(&laptop.id(), &server.running, &server, &way);
     let partner = partner(&server.target);
     add(&mut server.running.app);
-    let picked = Companion(Some(partner.clone()));
+    let began = picked(&partner);
     server.running.app.insert_resource(reach);
-    server.running.app.insert_resource(picked);
+    server.running.app.insert_resource(began.clone());
     server.running.app.update();
     Seat {
         running: server.running,
         way,
         agent: server.agent,
         partner,
+        began,
         _laptop: laptop,
     }
 }
 
 impl Seat {
     fn say(&mut self, text: &str) -> Entity {
-        let (to, text) = (self.partner.clone(), text.to_owned());
-        let world = self.running.app.world_mut();
-        world.spawn(Words { to, text }).id()
+        let words = need(self.began.words(text), "nobody is picked");
+        self.running.app.world_mut().spawn(words).id()
     }
 
     fn pick(&mut self, partner: Option<Partner>) {
-        self.running
-            .app
-            .world_mut()
-            .insert_resource(Companion(partner));
+        let world = self.running.app.world_mut();
+        world.resource_mut::<Companion>().pick(partner);
         self.running.app.update();
     }
 
@@ -251,6 +258,19 @@ fn an_answer_is_not_told_once_the_person_turned_away() {
     assert_eq!(seat.heard("slow one"), 1);
 }
 
+/// Speech can take so long to be written down that they turned away and back
+/// meanwhile. It is sent, and its answer is one of before.
+#[test]
+fn words_of_before_the_person_turned_back_are_sent_and_not_followed() {
+    let mut seat = seat(&["an answer"]);
+    let partner = seat.partner.clone();
+    seat.pick(None);
+    seat.pick(Some(partner));
+    let words = seat.say("slow words");
+    assert_eq!(seat.came_of(words), None);
+    assert_eq!(seat.heard("slow words"), 1);
+}
+
 /// They were said to the agent that was picked as the person began to speak.
 #[test]
 fn late_words_still_go_to_their_agent_and_say_only_that_they_failed() {
@@ -265,6 +285,7 @@ fn late_words_still_go_to_their_agent_and_say_only_that_they_failed() {
     assert_eq!(seat.heard("last words"), 1);
 
     seat.partner.agent = "closed".to_owned();
+    seat.began = picked(&seat.partner);
     let words = seat.say("to nobody");
     let why = seat.came_of(words);
     assert!(matches!(why, Some(Answer::Failed(_))), "{why:?}");
@@ -284,13 +305,17 @@ fn words_cross_a_link_once_and_each_agent_hears_only_its_own() {
 
     let mut say = |to: &Target, text: &str, turn: Option<&Target>| {
         let app = &mut laptop.running.app;
-        app.insert_resource(Companion(Some(partner(to))));
+        let pick = |app: &mut App, to: &Target| {
+            let mut companion = app.world_mut().resource_mut::<Companion>();
+            companion.pick(Some(partner(to)));
+            companion.words(text)
+        };
+        let words = need(pick(app, to), "nobody is picked");
         app.update();
-        let (to, text) = (partner(to), text.to_owned());
-        let words = app.world_mut().spawn(Words { to, text }).id();
+        let words = app.world_mut().spawn(words).id();
         app.update();
         if let Some(turn) = turn {
-            app.insert_resource(Companion(Some(partner(turn))));
+            pick(app, turn);
         }
         let began = Instant::now();
         loop {
@@ -428,7 +453,7 @@ fn a_page_picks_any_agent_and_33_is_none_of_them() {
         choice.pick(target.clone(), "its name".to_owned());
         seat.running.app.update();
         let companion = seat.running.app.world().resource::<Companion>();
-        assert_eq!(companion.0.is_some(), picks, "{target:?}");
+        assert_eq!(!companion.is_33(), picks, "{target:?}");
         assert_eq!(choice.now(|_| true), Some(target.clone()));
         // Without 33 in the list nobody is told of but whom the person picked.
         assert_eq!(choice.now(|_| false), picks.then_some(target));
@@ -458,12 +483,13 @@ fn who_was_picked_is_picked_after_a_restart() {
         "no conversation",
     );
     conversation.push(typed);
-    app.insert_resource(Companion(Some(partner.clone())));
+    app.insert_resource(picked(&partner));
     app.update();
     app.update();
     drop(app);
     let (app, _wakes) = start();
-    assert_eq!(app.world().resource::<Companion>().0, Some(partner));
+    let companion = app.world().resource::<Companion>();
+    assert_eq!(companion.partner(), Some(&partner));
 }
 
 fn row(kind: RowKind, text: &str) -> Row {

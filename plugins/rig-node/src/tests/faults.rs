@@ -4,6 +4,7 @@ use super::ordinary::ended;
 use super::*;
 use rig_basics::compaction::{Compact, CompactionPlugin, PURPOSE};
 use rig_harness::rig_core::test_utils::{MockError, MockStreamEvent};
+use rig_harness_test_support::hold_turn_calls;
 use std::collections::BTreeSet;
 
 /// A copy of `store`, its log `cut` only as long as that says.
@@ -76,6 +77,37 @@ fn a_message_that_moves_is_there_once_wherever_the_log_is_cut() {
             let there = (told.matches(LAPTOP).count(), told.matches(TABLET).count());
             assert_eq!(there, wanted, "{end} of {name}");
         }
+    }
+}
+
+/// The same while a turn takes what waited, which is where it moves from the inbox into
+/// the conversation. A second cut, just after the next start, changes nothing.
+#[test]
+fn a_message_that_a_turn_takes_is_there_once_wherever_the_log_is_cut() {
+    let (store, both) = (ended(), ["laptop", "tablet"]);
+    let before = copy(&store, None);
+    let mut running = again(&store, &calling("work"), &both);
+    running.take(submit("3", "go on"));
+    running.says("finished");
+    drop(running);
+    let there = |rows: &[Row]| (count(rows, LAPTOP), count(rows, TABLET));
+    let cuts = cuts(&store, &before);
+    assert!(cuts.len() > 8, "{cuts:?}");
+    for (name, end) in &cuts {
+        let cut = copy(&store, Some((name, *end)));
+        for time in ["first", "second"] {
+            let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here")]);
+            let mut running = again(&cut, &model, &both);
+            let rows = running.rows();
+            assert_eq!(there(&rows), (1, 1), "{time} {end} of {name}: {rows:#?}");
+        }
+        let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here")]);
+        let mut running = again(&cut, &model, &both);
+        running.take(submit("4", "and on"));
+        running.says("here");
+        let told = told(&model);
+        let times = [LAPTOP, TABLET].map(|text| told.matches(text).count());
+        assert_eq!(times, [1, 1], "{end} of {name}");
     }
 }
 
@@ -265,6 +297,44 @@ fn a_call_in_the_background_says_how_it_ended() {
     let mut running = again(&store, &calling("work"), &["laptop"]);
     let rows = running.rows();
     assert_eq!(statuses(&rows), [CallStatus::Failed], "{rows:#?}");
+    assert_eq!(
+        holds(&rows, "was cut off"),
+        0,
+        "the model knows how it ended"
+    );
+}
+
+/// What the model was told when its call went on was that a message brings the result.
+/// None does once the session is gone. So it is told that, once, and it starts nothing.
+#[test]
+fn the_model_is_told_once_of_a_call_in_the_background_that_is_gone() {
+    const GONE: &str = "was cut off as rig ended";
+    for stopped in [false, true] {
+        let store = MemoryStore::default();
+        let mut running = in_background(&store);
+        if stopped {
+            // And what was typed next has a turn when the session goes.
+            let held = hold_turn_calls.in_set(Stage::Gate);
+            running.app.add_systems(AgentPass, held);
+            running.take(submit("3", "and that"));
+        }
+        drop(running);
+        for _ in 0..3 {
+            let model = calling("work");
+            let mut running = again(&store, &model, &["laptop"]);
+            let rows = running.rows();
+            assert_eq!(holds(&rows, GONE), 1, "{rows:#?}");
+            let waits = rows.iter().any(|row| row.kind == RowKind::Kept);
+            assert!(!waits, "each had its turn: {rows:#?}");
+            assert_eq!(count(&rows, "and that"), usize::from(stopped));
+            assert_eq!(requests(&model), 0, "it began by itself");
+        }
+        let model: Model<MockScript, MockRuntime> = Model::from_stream_turns([reply("here")]);
+        let mut running = again(&store, &model, &["laptop"]);
+        running.take(submit("4", "go on"));
+        running.says("here");
+        assert_eq!(told(&model).matches(GONE).count(), 1);
+    }
 }
 
 /// Once a call began, only the tool itself says that it failed.

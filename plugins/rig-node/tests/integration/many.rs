@@ -230,6 +230,11 @@ fn what_a_removed_machine_has_in_the_queue_stays_dead() {
         status(reader) == Some(CallStatus::Running)
     });
 
+    // Told again it is the one that it is.
+    let again = network.send("tablet", request(promised));
+    assert!(matches!(again, Some(Reply::Accepted { .. })), "{again:?}");
+    assert_eq!(read(network, "laptop").rows(), works.rows());
+
     // These wait in the queue.
     let held = need(network.hold("server").ok(), "the session is not held");
     let before = queued.load(Ordering::SeqCst);
@@ -294,10 +299,7 @@ fn what_a_removed_machine_has_in_the_queue_stays_dead() {
     assert_eq!(status(&over), Some(CallStatus::Done));
     assert!(over.rows().iter().all(|row| row.kind != RowKind::Notice));
     assert_eq!(writes.made(), 1);
-    // Told again, both are what they are: done before, and never heard of.
-    let again = network.send("tablet", request(promised));
-    assert!(matches!(again, Some(Reply::Accepted { .. })), "{again:?}");
-    assert_eq!(read(network, "laptop").rows(), over.rows());
+    // What was not taken is new when the machine says it anew.
     let anew = network.send("tablet", request(late));
     assert!(matches!(anew, Some(Reply::Accepted { .. })), "{anew:?}");
     assert_eq!(writes.made(), 1);
