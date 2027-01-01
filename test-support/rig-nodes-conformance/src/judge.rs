@@ -1537,6 +1537,20 @@ impl Judge<'_> {
             if let Some(call) = call.filter(|call| !self.summed.contains(*call)) {
                 let says = self.statuses(&agent, &surface.calls).get(call).copied();
                 let truth = self.calls.get(call);
+                // All that is said of it in other places has to be so too.
+                let payload = self.world.payload(call);
+                let issued = self.issued.get(&agent).into_iter().flatten();
+                let alone = issued
+                    .filter(|it| self.world.payload(it) == payload)
+                    .count()
+                    == 1;
+                let mut all = surface
+                    .calls
+                    .iter()
+                    .filter(|it| it.payload.contains(&payload));
+                let says = all
+                    .find(|it| alone && truth.is_some_and(|truth| !truth.allows(Some(it.status))))
+                    .map_or(says, |it| Some(it.status));
                 if truth.is_some_and(|truth| !truth.allows(says)) {
                     let what = format!("{name} is live without {call} as it stands: {says:?}");
                     self.breach(Gate::Alive, what);

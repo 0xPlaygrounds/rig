@@ -3,8 +3,8 @@
 
 use rig_nodes_conformance::sample::{Fault, Sample};
 use rig_nodes_conformance::{
-    Action, Evidence, Fact, Gate, Judgement, Pace, Scenario, Status, Step, Until, What, World,
-    judge, play, stories,
+    Action, CallStatus, Evidence, Fact, Gate, Judgement, Pace, Scenario, Status, Step, Until, What,
+    World, judge, play, stories,
 };
 
 fn run(story: &Scenario, fault: Option<Fault>) -> Judgement {
@@ -253,4 +253,32 @@ fn a_message_that_made_the_call_does_not_wait_for_it() {
         let judged = judge(&story, &world, &evidence);
         assert!(judged.passed(), "{judged:#?}");
     }
+}
+
+/// A window that has a call as done and, in another place, as running still.
+#[test]
+fn a_row_that_outlives_its_call_is_found() {
+    let story = stories::joined();
+    let world = World::new(&story, 16);
+    let mut evidence = play(&story, &world, &mut Sample::new(&world, None), Pace::QUICK);
+    let last = evidence.0.iter_mut().rev();
+    let mut last = last.filter_map(|fact| match &mut fact.what {
+        What::Seen(surfaces) => Some(surfaces),
+        _ => None,
+    });
+    let mut stale = 0;
+    for surface in last.next().into_iter().flatten() {
+        let Some(mut row) = surface.calls.first().cloned() else {
+            continue;
+        };
+        assert_eq!(row.status, CallStatus::Done);
+        row.status = CallStatus::Running;
+        surface.calls.insert(0, row);
+        stale += 1;
+    }
+    assert!(stale > 0, "no window has the call");
+    let judged = judge(&story, &world, &evidence);
+    let mut findings = judged.findings.iter();
+    let found = findings.any(|it| it.what.contains("as it stands: Some(Running)"));
+    assert!(found && !judged.passed(), "{judged:#?}");
 }

@@ -54,6 +54,23 @@ fn a_call_with_no_word_has_not_started_in_a_terminal_alone() {
     assert_eq!(stands(&[&terminal, "   hm"]), [CallStatus::Unclear]);
     let killed = format!("{terminal} · killed");
     assert_eq!(stands(&[&killed]), [CallStatus::Unclear]);
+    // A call in the background has a row of its own too, which says no more of it.
+    let noted = "   Not finished yet. This call continues in the background.";
+    let row = |clock: &str, heard: &str| format!(" shell {clock} · {heard}{command}");
+    let still = row("1m02s", "no output yet · ");
+    let goes_on = [CallStatus::Running, CallStatus::Running];
+    assert_eq!(stands(&[&terminal, noted, "› q", &still]), goes_on);
+    assert_eq!(
+        stands(&[&row("3s", "1s ago: hm · ")]),
+        [CallStatus::Running]
+    );
+    assert_eq!(stands(&[&row("not started", "")]), [CallStatus::Waiting]);
+    // It hides nothing of what stands with the call, or of its end.
+    let hides = [CallStatus::Running, CallStatus::Unclear];
+    assert_eq!(stands(&[&terminal, "   hm", &still]), hides);
+    let stays = [CallStatus::Running, CallStatus::Done];
+    assert_eq!(stands(&[&terminal, &result, &still]), stays);
+    assert_eq!(stands(&[&row("soon", "hm · ")]), [CallStatus::Unclear]);
     let page = format!("shell {command}");
     assert_eq!(stands(&[&page]), [CallStatus::Unclear]);
 }
